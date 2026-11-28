@@ -41,18 +41,6 @@ pub fn icon_tint_variable(condition: WeatherCondition, is_day: bool) -> Option<&
 mod tests {
     use super::*;
 
-    const ALL: [WeatherCondition; 9] = [
-        WeatherCondition::Clear,
-        WeatherCondition::FewClouds,
-        WeatherCondition::Overcast,
-        WeatherCondition::Fog,
-        WeatherCondition::Drizzle,
-        WeatherCondition::Rain,
-        WeatherCondition::Snow,
-        WeatherCondition::Storm,
-        WeatherCondition::Unknown,
-    ];
-
     const SHELL_CSS: &str = include_str!("../../../ui/shell/flamewm.css");
 
     /// Body of the shell sheet's `:root` block.
@@ -83,7 +71,7 @@ mod tests {
     // Unknown maps to none. MUTATION: a typo'd name, or a tint for Unknown, fails here.
     #[test]
     fn every_known_condition_maps_to_a_root_variable_and_unknown_to_none() {
-        for condition in ALL {
+        for condition in WeatherCondition::ALL {
             for is_day in [true, false] {
                 match icon_tint_variable(condition, is_day) {
                     None => assert_eq!(condition, WeatherCondition::Unknown),
@@ -153,7 +141,7 @@ mod tests {
     // OBSERVABLE: day/night changes only the clear sky; other conditions ignore it.
     #[test]
     fn night_flag_only_changes_clear_sky() {
-        for condition in ALL {
+        for condition in WeatherCondition::ALL {
             if condition != WeatherCondition::Clear {
                 assert_eq!(
                     icon_tint_variable(condition, true),

@@ -11,19 +11,6 @@ pub use flamewm_weather::weather_view::{
     condition_label, place_name, popup_view, tray_view, WEATHER_DAY_ROWS,
 };
 
-/// Every condition, one icon node each (`tray-weather-<suffix>`, `weather-icon-<suffix>`).
-pub const WEATHER_CONDITIONS: [WeatherCondition; 9] = [
-    WeatherCondition::Clear,
-    WeatherCondition::FewClouds,
-    WeatherCondition::Overcast,
-    WeatherCondition::Fog,
-    WeatherCondition::Drizzle,
-    WeatherCondition::Rain,
-    WeatherCondition::Snow,
-    WeatherCondition::Storm,
-    WeatherCondition::Unknown,
-];
-
 /// Icon node suffix, e.g. `Clear` -> `clear`, `Unknown` -> `none-available`.
 #[must_use]
 pub fn icon_suffix(condition: WeatherCondition) -> &'static str {
@@ -40,7 +27,7 @@ fn set_icons(
     active: Option<WeatherCondition>,
     shown: bool,
 ) -> Result<(), String> {
-    for condition in WEATHER_CONDITIONS {
+    for condition in WeatherCondition::ALL {
         document.visible(
             &format!("{prefix}{}", icon_suffix(condition)),
             shown && active == Some(condition),
@@ -56,7 +43,7 @@ fn set_icon_tints(
     active: WeatherCondition,
     tint: Option<&'static str>,
 ) -> Result<(), String> {
-    for condition in WEATHER_CONDITIONS {
+    for condition in WeatherCondition::ALL {
         let id = format!("tray-weather-{}", icon_suffix(condition));
         match tint.filter(|_| condition == active) {
             Some(name) => document.foreground_variable(&id, name)?,
@@ -216,7 +203,7 @@ mod tests {
     fn every_condition_icon_resolves_to_a_breeze_asset() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../ui/shell/assets/web/breeze");
-        for condition in WEATHER_CONDITIONS {
+        for condition in WeatherCondition::ALL {
             let file = dir.join(format!("{}.svg", condition.icon_name()));
             assert!(file.is_file(), "missing icon asset {}", file.display());
         }

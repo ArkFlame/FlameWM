@@ -332,3 +332,7 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - New `flamewm_dbus_reactor::DormantWatch` (owner of BusWatch/BusPump): `new()` (socketpair, same `unavailable` error text) and `watch(Option<&BusPump>)`. The five providers now hold one `dormant: DormantWatch` instead of two UnixStream fields; their imports of AsRawFd/UnixStream/FdEvents dropped. +1 test.
 - Diff: 6 files, +69/-91 (net -22 including the new type and test). Behaviour identical (same fd readiness semantics, same error). Tests: integrations-linux 410 passed / 2 ignored, dbus-reactor 3 passed.
 - Not yet: weather projection duplicate, settings app_impl_1/2, shared atom-name table in x11 crates.
+
+## ROUND 31: WeatherCondition::ALL, one owner for the nine-condition list
+- find-dup-blocks cluster: the 9-variant list was written in flamewm-shell projection/weather.rs (`WEATHER_CONDITIONS`), flamewm-weather weather.rs (`condition_from_tag`) and weather_tint.rs tests. Now `WeatherCondition::ALL` (enum's owning crate); the three copies are gone, plus a compile-time-exhaustive test that ALL lists every variant once in order.
+- Tests: flamewm-weather all pass, flamewm-shell `weather` filter 55 passed. Binary size not re-measured.

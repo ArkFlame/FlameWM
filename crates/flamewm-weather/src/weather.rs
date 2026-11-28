@@ -83,6 +83,19 @@ pub enum WeatherCondition {
 }
 
 impl WeatherCondition {
+    /// Every condition, in declaration order: the one list icon nodes, tags and tints iterate.
+    pub const ALL: [Self; 9] = [
+        Self::Clear,
+        Self::FewClouds,
+        Self::Overcast,
+        Self::Fog,
+        Self::Drizzle,
+        Self::Rain,
+        Self::Snow,
+        Self::Storm,
+        Self::Unknown,
+    ];
+
     /// WMO weather interpretation codes, as used by Open-Meteo.
     #[must_use]
     pub fn from_wmo_code(code: u8) -> Self {
@@ -442,19 +455,9 @@ fn condition_tag(condition: WeatherCondition) -> &'static str {
 }
 
 fn condition_from_tag(tag: &str) -> Option<WeatherCondition> {
-    [
-        WeatherCondition::Clear,
-        WeatherCondition::FewClouds,
-        WeatherCondition::Overcast,
-        WeatherCondition::Fog,
-        WeatherCondition::Drizzle,
-        WeatherCondition::Rain,
-        WeatherCondition::Snow,
-        WeatherCondition::Storm,
-        WeatherCondition::Unknown,
-    ]
-    .into_iter()
-    .find(|c| condition_tag(*c) == tag)
+    WeatherCondition::ALL
+        .into_iter()
+        .find(|c| condition_tag(*c) == tag)
 }
 
 fn error_tag(error: WeatherError) -> &'static str {
@@ -488,6 +491,25 @@ mod feed_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exhaustive on purpose: adding a variant breaks this match until `ALL` lists it too.
+    #[test]
+    fn all_lists_every_condition_once_in_declaration_order() {
+        let index = |c: WeatherCondition| match c {
+            WeatherCondition::Clear => 0,
+            WeatherCondition::FewClouds => 1,
+            WeatherCondition::Overcast => 2,
+            WeatherCondition::Fog => 3,
+            WeatherCondition::Drizzle => 4,
+            WeatherCondition::Rain => 5,
+            WeatherCondition::Snow => 6,
+            WeatherCondition::Storm => 7,
+            WeatherCondition::Unknown => 8,
+        };
+        for (at, c) in WeatherCondition::ALL.into_iter().enumerate() {
+            assert_eq!(index(c), at);
+        }
+    }
 
     fn berlin() -> WeatherLocation {
         WeatherLocation::new("Berlin", 52.52, 13.41, Some("Germany")).unwrap()
