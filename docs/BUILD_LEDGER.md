@@ -294,3 +294,8 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 ## ROUND 23: baseline snapshot + wave24 r01 written
 - LOC 427,659 (rs under crates/), 58 crates, 252 unique normal-edge packages, release flamewm 5,902,920 B (unchanged vs round 22).
 - Wrote docs/swarm/wave24/r01-lazy-node-decode.md: measurement first (per-tier node bytes), lazy decode only if >1 MB is never painted. Not launched yet.
+
+## ROUND 24: lazy node decode measured (wave24 r01) -> not justified outside terminal
+- Node counts from .rwr headers: terminal-2 36,866 (~5.2 MB est. decoded), terminal-1 12,290 (~1.7 MB), all others <= 5,359 (<= 0.75 MB). Estimate uses 140 B/node, UNMEASURED RSS.
+- No code change; binary/RSS unchanged. Worker stalled twice (provider limit, then 300 s silent) and was aborted.
+- next: real per-tier terminal RSS via scripts/measure-idle.
