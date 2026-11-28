@@ -215,3 +215,8 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 ## ROUND 7: startup statx root cause FOUND (symbolized release build + strace -k + addr2line)
 - Cause: icon_theme/watch.rs watch_dirs listed every theme's cursors/ (depth 2) and read_dir_items stat'ed each symlink. Fix: watch skips dirs named cursors (not icons) + test. flamewm-integrations-linux 435 tests pass.
 - MEASURED startup statx 3912 -> 3361 (-551), cursors/ stats 544 -> 6. Binary 5,898,888 B unchanged. Method: CARGO_PROFILE_RELEASE_STRIP=none DEBUG=line-tables-only into cargo-target-sym.
+
+## ROUND 8 (wave 19): REJECTED
+- n01 (theme_dir via root listing) cut statx 3361->3295 but re-reads the whole icon root per lookup and its own test failed (fixture AlreadyExists): reverted.
+- n02 (process-wide PATH cache in opener.rs): ~/.local/bin statx 114->123 (no gain), never invalidates: reverted.
+- Remaining startup statx 3361: ~/.local/share 404, icons subdirs ~900, ~/.local/bin 114. Next: symbolized trace of the subdir stats (breeze-dark/mimetypes/22@3x) and ~/.local/share before any edit.
