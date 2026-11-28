@@ -792,27 +792,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// Page-switch projection: the nodes a page change can alter. A full `settle` walks every
     /// page's nodes, but the settings/displays/panels snapshots and the nav query are unchanged
     /// here; `sync_nodes` writes everything else from those same values.
-    pub(crate) fn sync_page(&mut self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
-        self.error = None;
-        self.sync_error(document);
-        let index = self.nav_index();
-        let filtering = !self.nav_query.is_empty();
-        document.position("nav-selection", 8.0, nav_top(index))?;
-        let accent = match self.setting_value("accent") {
-            Some(SettingValue::Text(value)) => Some(solid_color(value.as_str())?),
-            _ => None,
-        };
-        if let Some(ink) = accent.map(flamewm_ui_x11::on_accent_color) {
-            let selected = NAV_PAGES[index].0;
-            for (slug, _) in NAV_PAGES {
-                let id = format!("nav-{slug}");
-                if slug == selected && !filtering {
-                    document.foreground(&id, ink)?;
-                } else {
-                    document.foreground_clear(&id)?;
-                }
-            }
-        }
+    /// Page and appearance-tab visibility, plus the live XDG projection of the two pages that need it.
+    /// Startup and Defaults read XDG state only while visible (memoized per XDG stamp, see `xdg_cache`).
+    pub(crate) fn sync_page_visibility(
+        &self,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
         for tab in AppearanceTab::ALL {
             document.visible(
                 &format!("page-{}", tab.node()),
@@ -842,6 +827,30 @@ impl<T: ControlTransport> SettingsApplication<T> {
             _ => {}
         }
         Ok(())
+    }
+
+    pub(crate) fn sync_page(&mut self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
+        self.error = None;
+        self.sync_error(document);
+        let index = self.nav_index();
+        let filtering = !self.nav_query.is_empty();
+        document.position("nav-selection", 8.0, nav_top(index))?;
+        let accent = match self.setting_value("accent") {
+            Some(SettingValue::Text(value)) => Some(solid_color(value.as_str())?),
+            _ => None,
+        };
+        if let Some(ink) = accent.map(flamewm_ui_x11::on_accent_color) {
+            let selected = NAV_PAGES[index].0;
+            for (slug, _) in NAV_PAGES {
+                let id = format!("nav-{slug}");
+                if slug == selected && !filtering {
+                    document.foreground(&id, ink)?;
+                } else {
+                    document.foreground_clear(&id)?;
+                }
+            }
+        }
+        self.sync_page_visibility(document)
     }
 
     /// Clamps both page cursors to the authoritative snapshots and stamps them with the

@@ -741,36 +741,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 )?;
             }
         }
-        for tab in AppearanceTab::ALL {
-            document.visible(
-                &format!("page-{}", tab.node()),
-                self.client.ui().page == SettingsPage::Appearance && self.appearance_tab == tab,
-            )?;
-        }
-        for (name, page) in [
-            ("desktop", SettingsPage::Desktop),
-            ("taskbar", SettingsPage::Taskbar),
-            ("dock", SettingsPage::Dock),
-            ("displays", SettingsPage::Displays),
-            ("fonts", SettingsPage::Fonts),
-            ("accessibility", SettingsPage::Accessibility),
-            ("hotkeys", SettingsPage::Hotkeys),
-            ("startup", SettingsPage::Startup),
-            ("defaults", SettingsPage::Defaults),
-            ("assistant", SettingsPage::Assistant),
-            ("usage", SettingsPage::Usage),
-            ("about", SettingsPage::About),
-        ] {
-            document.visible(&format!("page-{name}"), self.client.ui().page == page)?;
-        }
-        // Both pages project live XDG state, so they sync only while their page is the visible
-        // one and their file reads are memoized per XDG stamp (see `xdg_cache`). Switching pages
-        // runs a refresh, so a page is always current when it is shown.
-        match self.client.ui().page {
-            SettingsPage::Startup => self.sync_startup(document)?,
-            SettingsPage::Defaults => self.sync_defaults(document)?,
-            _ => {}
-        }
+        self.sync_page_visibility(document)?;
         // One visual-order sort feeds every slot; `output_page_slot` would sort per lookup.
         let output_order = self.ordered_output_indices();
         let outputs = self.output_count();

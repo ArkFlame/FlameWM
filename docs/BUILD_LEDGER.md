@@ -336,3 +336,8 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 ## ROUND 31: WeatherCondition::ALL, one owner for the nine-condition list
 - find-dup-blocks cluster: the 9-variant list was written in flamewm-shell projection/weather.rs (`WEATHER_CONDITIONS`), flamewm-weather weather.rs (`condition_from_tag`) and weather_tint.rs tests. Now `WeatherCondition::ALL` (enum's owning crate); the three copies are gone, plus a compile-time-exhaustive test that ALL lists every variant once in order.
 - Tests: flamewm-weather all pass, flamewm-shell `weather` filter 55 passed. Binary size not re-measured.
+
+## ROUND 32: settings sync_page_visibility, one owner for page/tab visibility
+- find-dup-blocks cluster: `sync_page` (app_impl_1) and `sync_nodes` (app_impl_2) each carried the same appearance-tab loop, 12-page visibility table and Startup/Defaults live-XDG match. Now one `sync_page_visibility`, called from both.
+- Diff: 2 files, +31/-51 (net -20). Same node calls in the same order. flamewm-settings 270 tests passed. Binary size not re-measured.
+- Not yet: shared `_NET_WM_STATE_*` atom-name table in the x11 crates; the 12-page name table could become a `SettingsPage` method.
