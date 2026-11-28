@@ -312,3 +312,7 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - Drag second 2: process 68.3% CPU, but loop-thread spans are only render 17.5% + wayland dispatch 4.2% (wall share, 78% wait). So ~2/3 of the drag CPU runs OUTSIDE the event-loop thread, in Mesa llvmpipe rasterizer threads (hotlist row 14), which no in-loop span can see.
 - Consequence: nested-software-GL drag CPU cannot rank compositor subsystems (row 1 dock/backdrop blur is inside `render`, 17.5% wall); a real-GPU session is still needed for row 1 (u166 stays UNMEASURED). No code change; binary/RSS unchanged.
 - next: per-thread split of the drag second (WAYLAND_RESIZE_THREADS=1 during the drag window, not only idle) to quantify llvmpipe threads vs main.
+
+## ROUND 27: drag CPU split by thread (WAYLAND_RESIZE_THREADS=1, content mode, nested)
+- compositor drag total 102 ticks: main thread `flamewm-wayland` 29 (28%); llvmpipe-0..11 rasterizer threads ~5-6 each (about 70 ticks, 68%). Confirms round 26: two thirds of nested drag CPU is Mesa software GL, which the compositor cannot reduce except by painting fewer/smaller regions. The main-thread 29 ticks is the number to track for compositor changes.
+- scripts/wayland-resize-check now prints per-thread drag ticks with WAYLAND_RESIZE_THREADS=1. No product change.

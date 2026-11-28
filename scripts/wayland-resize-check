@@ -45,10 +45,15 @@ snap >"$LOG/threads1.txt"
 if [[ "${WAYLAND_RESIZE_THREADS:-0}" == 1 ]]; then   # which thread burns the idle second
   paste "$LOG/threads0.txt" "$LOG/threads1.txt" | awk "{d=\$6-\$3; if (d>0) print \"  idle thread \"\$2\" tid=\"\$1\": \"d\" ticks\"}" | sort -k5 -rn | head -n 6
 fi
+snap >"$LOG/threads2.txt"
 c0=$(cpu "$comp_pid"); x0=$(cpu "$xvfb_pid"); k0=$(cpu "$client_pid")
 DISPLAY="$DISPLAY_NAME" timeout 15s "$DRIVER" --start 699,510 --delta 200,120 --steps 400 --duration-ms 1000 >"$LOG/drive.log" 2>&1 \
   || fail "drive failed: $(cat "$LOG/drive.log")"
 c1=$(cpu "$comp_pid"); x1=$(cpu "$xvfb_pid"); k1=$(cpu "$client_pid")
+snap >"$LOG/threads3.txt"
+if [[ "${WAYLAND_RESIZE_THREADS:-0}" == 1 ]]; then   # which threads burn the drag second
+  paste "$LOG/threads2.txt" "$LOG/threads3.txt" | awk "{d=\$6-\$3; if (d>0) print \"  drag thread \"\$2\" tid=\"\$1\": \"d\" ticks\"}" | sort -k5 -rn | head -n 8
+fi
 wait "$client_pid" 2>/dev/null || true
 configures="$(grep -c CONFIGURE "$LOG/client.log" || true)"
 summary="$(grep SUMMARY "$LOG/client.log" | tail -n 1 || true)"
