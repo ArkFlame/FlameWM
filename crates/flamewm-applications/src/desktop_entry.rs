@@ -303,8 +303,15 @@ pub(super) fn desktop_environment_matches(
 /// stat'ed once per launcher. The snapshot is keyed by the PATH value and
 /// replaced (never mutated), so a changed PATH sees the new directories while
 /// repeated checks over the same PATH are memory-only.
-fn path_names(paths: &OsStr) -> Arc<HashSet<OsString>> {
-    type Snapshots = HashMap<OsString, Arc<OnceLock<Arc<HashSet<OsString>>>>>;
+/// Regular-file names plus symlink names (whose `is_file` is only stat-ed when queried).
+#[derive(Default)]
+struct PathIndex {
+    files: HashSet<OsString>,
+    links: HashSet<OsString>,
+}
+
+fn path_names(paths: &OsStr) -> Arc<PathIndex> {
+    type Snapshots = HashMap<OsString, Arc<OnceLock<Arc<PathIndex>>>>;
     static SNAPSHOTS: OnceLock<Mutex<Snapshots>> = OnceLock::new();
     let snapshots = SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()));
     let snapshot = {
@@ -320,7 +327,7 @@ fn path_names(paths: &OsStr) -> Arc<HashSet<OsString>> {
     // No lock is held across the reads: concurrent callers may build the same
     // snapshot, but each publishes one identical Arc through the OnceLock.
     let build = || {
-        let mut names = HashSet::new();
+        let mut index = PathIndex::default();
         // Same lossy colon split as the previous per-candidate probe, including
         // the skip of empty components.
         for directory in paths
@@ -332,18 +339,20 @@ fn path_names(paths: &OsStr) -> Arc<HashSet<OsString>> {
                 continue;
             };
             for entry in read.flatten() {
-                // `file_type` uses d_type on Linux; only symlinks need a stat
-                // to keep the exact `Path::is_file` answer.
-                let is_file = match entry.file_type() {
-                    Ok(kind) if !kind.is_symlink() => kind.is_file(),
-                    _ => entry.path().is_file(),
-                };
-                if is_file {
-                    names.insert(entry.file_name());
+                // `file_type` uses d_type on Linux. Symlinks (e.g. most of /usr/bin on merged-usr
+                // systems) are not stat-ed here; `try_exec_is_available` resolves only the names asked.
+                match entry.file_type() {
+                    Ok(kind) if kind.is_file() => {
+                        index.files.insert(entry.file_name());
+                    }
+                    Ok(kind) if !kind.is_symlink() => {}
+                    _ => {
+                        index.links.insert(entry.file_name());
+                    }
                 }
             }
         }
-        Arc::new(names)
+        Arc::new(index)
     };
     Arc::clone(snapshot.get_or_init(build))
 }
@@ -362,7 +371,15 @@ pub(super) fn try_exec_is_available(value: Option<&String>) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
-    path_names(&paths).contains(OsStr::new(program))
+    try_exec_in(&paths, program)
+}
+
+fn try_exec_in(paths: &OsStr, program: &str) -> bool {
+    let index = path_names(paths);
+    let name = OsStr::new(program);
+    index.files.contains(name)
+        || (index.links.contains(name)
+            && std::env::split_paths(paths).any(|dir| dir.join(name).is_file()))
 }
 
 #[cfg(test)]
@@ -401,14 +418,31 @@ mod try_exec_path_index_tests {
         let dirs = [first, second];
         let paths = std::env::join_paths(dirs.iter().map(PathBuf::as_path)).unwrap();
         let expected = direct_names(&dirs);
-        for _ in 0..3 {
-            assert_eq!(*path_names(&paths), expected);
+        for name in [
+            "tool",
+            "other.svg",
+            "second-tool",
+            "linked-tool",
+            "subdir",
+            "linked-dir",
+            "dangling",
+            "absent",
+        ] {
+            for _ in 0..2 {
+                assert_eq!(
+                    try_exec_in(&paths, name),
+                    expected.contains(OsStr::new(name)),
+                    "{name}"
+                );
+            }
         }
-        assert!(path_names(&paths).contains(OsStr::new("tool")));
-        assert!(path_names(&paths).contains(OsStr::new("linked-tool")));
-        assert!(!path_names(&paths).contains(OsStr::new("subdir")));
-        assert!(!path_names(&paths).contains(OsStr::new("linked-dir")));
-        assert!(!path_names(&paths).contains(OsStr::new("dangling")));
+        let index = path_names(&paths);
+        assert!(index.files.contains(OsStr::new("tool")));
+        assert!(
+            index.links.contains(OsStr::new("linked-tool")),
+            "symlinks are indexed unstatted"
+        );
+        assert!(!index.files.contains(OsStr::new("linked-tool")));
         fs::remove_dir_all(&root).unwrap();
     }
 }

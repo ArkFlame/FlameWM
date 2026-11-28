@@ -225,3 +225,9 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - o01: rewrote PATH index with an exec-bit requirement; HEAD already had a one-readdir-per-PATH snapshot using is_file semantics. Behavior change + failing test: reverted.
 - o02: gtk3_theme_name once + passed down: tests pass but statx 3361 -> 3366 and ~/.local/share 404 -> 411 (no gain): reverted.
 - Lesson: ~/.local/share stats are not the multiplied gtk3 lookup. Next: symbolize ~/.local/share/themes/Breeze-Dark/gtk-3.0 stat counts per call site (strace -k -e trace=statx, group by top flamewm frame), then icon subdirs.
+
+## ROUND 10: PATH index no longer stats symlinks (MEASURED)
+- Cause (symbolized, grouped by first crates/ frame over all statx): 1915 of 2257 statx came from the TryExec PATH index (desktop_entry.rs path_names): is_file() on every symlink in /usr/bin, /bin (-> usr/bin), /usr/sbin, /sbin.
+- Fix: index regular-file names from d_type with no stat, keep symlink names in a second set; is_file only for a queried symlink name (same semantics as HEAD). New test try_exec_in vs direct probes (flamewm-applications 56 tests pass).
+- statx 3361 -> 1691 (-50%). Binary 5,898,888 -> 5,902,920 (+4,032 B: second HashSet); stated reason: statx halved.
+- Remaining ~1691: icons subdirs ~920 (walk.rs:51 204, theme_roots.rs:115 66, rest), ~/.local 508.
