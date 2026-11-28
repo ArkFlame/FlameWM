@@ -5,6 +5,8 @@
 //! After each turn it re-reads `watch()` and adjusts the engine registration if libdbus changed the
 //! read/write interest.
 
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 pub use dbus::arg::messageitem::{MessageItem, MessageItemArray, MessageItemDict};
@@ -197,9 +199,48 @@ fn map_dbus_error(error: dbus::Error) -> FlameError {
     FlameError::unavailable(format!("D-Bus connection failed: {error}"))
 }
 
+/// Stand-in watch for a service whose bus is absent. It owns a socketpair: the read end is what the
+/// reactor polls and the peer is kept open, so the fd never reports readiness (or hangup) and an
+/// unavailable service costs no wakeups. One owner for what every D-Bus provider used to spell out.
+#[derive(Debug)]
+pub struct DormantWatch {
+    _peer: UnixStream,
+    fd: UnixStream,
+}
+
+impl DormantWatch {
+    /// Only socketpair creation can fail (fd exhaustion).
+    pub fn new() -> FlameResult<Self> {
+        let (peer, fd) = UnixStream::pair()
+            .map_err(|io| FlameError::unavailable(format!("socketpair failed: {io}")))?;
+        Ok(Self { _peer: peer, fd })
+    }
+
+    /// The pump's own watch when the bus is connected, otherwise the dormant fd.
+    #[must_use]
+    pub fn watch(&self, pump: Option<&BusPump>) -> BusWatch {
+        pump.map_or_else(
+            || BusWatch {
+                fd: self.fd.as_raw_fd(),
+                events: FdEvents::READABLE,
+            },
+            BusPump::watch,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dormant_watch_polls_a_quiet_readable_fd_without_a_pump() {
+        let dormant = DormantWatch::new().expect("socketpair");
+        let watch = dormant.watch(None);
+        assert!(watch.fd >= 0);
+        assert_eq!(watch.events, FdEvents::READABLE);
+        assert_eq!(dormant.watch(None), watch, "the fd is stable across calls");
+    }
 
     #[test]
     fn dbus_watch_maps_read_write_and_always_error_hangup() {

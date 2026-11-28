@@ -326,3 +326,9 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - Landed: `shared::window_feature_atom(WindowFeature)` replaces the identical 8-arm `_NET_WM_STATE_*` match in both `ports.rs` (-22 lines of duplicates, +test that all 8 features map to distinct atoms). Reference: the existing `shared.rs` extraction (round-earlier x11-desktop/shared).
 - Tests: flamewm-x11-desktop 49 + flamewm-wm-x11 691 passed. Binary size not re-measured (tiny).
 - next: shared atom-name table (7 spelled copies of `_NET_WM_STATE_*` incl. atoms.rs:137, lib.rs in both crates), then the integrations-linux cluster (4 files) and weather projection.
+
+## ROUND 30: DormantWatch, one owner for the "no bus" stand-in fd (5 providers)
+- Duplicate found by scripts/find-dup-blocks: power, power_profiles, mpris, bluetooth and network_slot each built a socketpair, kept the peer alive and spelled out the same 8-line `watch()` fallback.
+- New `flamewm_dbus_reactor::DormantWatch` (owner of BusWatch/BusPump): `new()` (socketpair, same `unavailable` error text) and `watch(Option<&BusPump>)`. The five providers now hold one `dormant: DormantWatch` instead of two UnixStream fields; their imports of AsRawFd/UnixStream/FdEvents dropped. +1 test.
+- Diff: 6 files, +69/-91 (net -22 including the new type and test). Behaviour identical (same fd readiness semantics, same error). Tests: integrations-linux 410 passed / 2 ignored, dbus-reactor 3 passed.
+- Not yet: weather projection duplicate, settings app_impl_1/2, shared atom-name table in x11 crates.

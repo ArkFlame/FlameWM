@@ -1,17 +1,14 @@
 //! MPRIS session-bus source adapter.
 
 use std::collections::BTreeMap;
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use crate::network_manager::{item_bool, item_string, one_string, unwrap_variant};
 use dbus::arg::messageitem::MessageItem;
 use dbus::{Message, MessageType};
-use flamewm_api::ports::FdEvents;
 use flamewm_api::system::{MediaSnapshot, PlaybackState, SystemAction};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
-use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
+use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisposition};
 use flamewm_integrations_core::mpris::{MediaIntent, MprisController, PlayerInfo};
 
 pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
@@ -92,9 +89,8 @@ pub struct MprisProvider {
     /// A connection that dropped inside a reactor callback. Kept open until the next
     /// `refresh` removes its registration, so the reactor never sees a closed fd.
     dead_pump: Option<BusPump>,
-    /// Keeps the socketpair peer alive so the dormant fd never reports readiness.
-    _dormant_peer: UnixStream,
-    dormant: UnixStream,
+    /// Quiet fd polled while the session bus is unreachable (see [`DormantWatch`]).
+    dormant: DormantWatch,
     /// `start()` was requested; applied on the initial successful connect only.
     wanted: bool,
     controller: MprisController,
@@ -115,12 +111,10 @@ impl MprisProvider {
     /// Never fails on an absent session bus: the provider starts offline. Players are discovered
     /// from `NameOwnerChanged`; no timer or polling is armed.
     pub fn connect() -> FlameResult<Self> {
-        let (peer, dormant) = UnixStream::pair()
-            .map_err(|io| FlameError::unavailable(format!("socketpair failed: {io}")))?;
+        let dormant = DormantWatch::new()?;
         let mut provider = Self {
             pump: None,
             dead_pump: None,
-            _dormant_peer: peer,
             dormant,
             wanted: false,
             controller: MprisController::default(),
@@ -220,13 +214,7 @@ impl MprisProvider {
 
     #[must_use]
     pub fn watch(&self) -> BusWatch {
-        match &self.pump {
-            Some(pump) => pump.watch(),
-            None => BusWatch {
-                fd: self.dormant.as_raw_fd(),
-                events: FdEvents::READABLE,
-            },
-        }
+        self.dormant.watch(self.pump.as_ref())
     }
 
     #[must_use]
@@ -739,6 +727,7 @@ fn apply_changes(info: &mut PlayerInfo, changes: PropertyChanges) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flamewm_api::ports::FdEvents;
 
     fn owner_changed_signal(path: &str, interface: &str, member: &str) -> Message {
         Message::new_signal(path, interface, member)
@@ -840,11 +829,10 @@ mod tests {
 
     /// Builds an offline provider without touching the environment of other tests.
     fn offline_provider_for_test() -> MprisProvider {
-        let (peer, dormant) = UnixStream::pair().expect("socketpair");
+        let dormant = DormantWatch::new().expect("socketpair");
         MprisProvider {
             pump: None,
             dead_pump: None,
-            _dormant_peer: peer,
             dormant,
             wanted: false,
             controller: MprisController::default(),

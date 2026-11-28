@@ -3,13 +3,9 @@
 //! An unreachable system bus must not abort the desktop: the slot degrades to
 //! `Unavailable`, which publishes the same snapshot as a missing `NetworkManager`.
 
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
-
-use flamewm_api::ports::FdEvents;
 use flamewm_api::system::{NetworkKind, NetworkSnapshot, ServiceAvailability, SystemAction};
 use flamewm_api::{FlameError, FlameResult};
-use flamewm_dbus_reactor::BusWatch;
+use flamewm_dbus_reactor::{BusWatch, DormantWatch};
 
 use crate::network_manager::NetworkManagerProvider;
 
@@ -22,8 +18,7 @@ pub enum NetworkManagerSlot {
 
 pub struct Unavailable {
     reason: String,
-    _peer: UnixStream,
-    dormant: UnixStream,
+    dormant: DormantWatch,
 }
 
 impl NetworkManagerSlot {
@@ -38,11 +33,9 @@ impl NetworkManagerSlot {
         match connect() {
             Ok(provider) => Ok(Self::Connected(provider)),
             Err(error) => {
-                let (peer, dormant) = UnixStream::pair()
-                    .map_err(|io| FlameError::unavailable(format!("socketpair failed: {io}")))?;
+                let dormant = DormantWatch::new()?;
                 Ok(Self::Unavailable(Unavailable {
                     reason: error.to_string(),
-                    _peer: peer,
                     dormant,
                 }))
             }
@@ -86,10 +79,7 @@ impl NetworkManagerSlot {
     pub fn watch(&self) -> BusWatch {
         match self {
             Self::Connected(provider) => provider.watch(),
-            Self::Unavailable(unavailable) => BusWatch {
-                fd: unavailable.dormant.as_raw_fd(),
-                events: FdEvents::READABLE,
-            },
+            Self::Unavailable(unavailable) => unavailable.dormant.watch(None),
         }
     }
 
@@ -124,6 +114,7 @@ impl NetworkManagerSlot {
 
 #[cfg(test)]
 mod tests {
+    use flamewm_api::ports::FdEvents;
     use std::process::Command;
 
     use flamewm_api::ErrorCode;

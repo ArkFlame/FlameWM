@@ -10,15 +10,12 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 
 use dbus::arg::messageitem::MessageItem;
 use dbus::strings::Path;
 use dbus::{Message, MessageType};
-use flamewm_api::ports::FdEvents;
 use flamewm_api::{FlameError, FlameResult};
-use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
+use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisposition};
 
 pub use flamewm_api::system::BluetoothDeviceOp as DeviceOp;
 
@@ -492,20 +489,17 @@ fn is_reply(message: &Message) -> bool {
 pub struct BluetoothDeviceControl {
     pump: Option<BusPump>,
     state: RefCell<BluetoothState>,
-    dormant: UnixStream,
-    _peer: UnixStream,
+    dormant: DormantWatch,
     rfkill_blocked: bool,
 }
 
 impl BluetoothDeviceControl {
     pub fn connect() -> FlameResult<Self> {
-        let (peer, dormant) = UnixStream::pair()
-            .map_err(|io| FlameError::unavailable(format!("socketpair failed: {io}")))?;
+        let dormant = DormantWatch::new()?;
         let control = Self {
             pump: BusPump::connect(BusKind::System).ok(),
             state: RefCell::new(BluetoothState::new(adapter_object(DEFAULT_ADAPTER))),
             dormant,
-            _peer: peer,
             rfkill_blocked: adapter_rfkill_blocked(DEFAULT_ADAPTER),
         };
         if let Err(error) = control.subscribe() {
@@ -529,13 +523,7 @@ impl BluetoothDeviceControl {
     /// Bus readiness; a dormant socket stands in while the system bus is absent.
     #[must_use]
     pub fn watch(&self) -> BusWatch {
-        match &self.pump {
-            Some(pump) => pump.watch(),
-            None => BusWatch {
-                fd: self.dormant.as_raw_fd(),
-                events: FdEvents::READABLE,
-            },
-        }
+        self.dormant.watch(self.pump.as_ref())
     }
 
     /// Latest adapter and device state. Empty and unpowered until the first reply arrives.
@@ -920,12 +908,11 @@ mod tests {
 
     #[test]
     fn absent_bus_rejects_requests_without_panicking() {
-        let (peer, dormant) = UnixStream::pair().expect("pair");
+        let dormant = DormantWatch::new().expect("pair");
         let control = BluetoothDeviceControl {
             pump: None,
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant,
-            _peer: peer,
             rfkill_blocked: false,
         };
         assert!(
@@ -939,12 +926,11 @@ mod tests {
 
     #[test]
     fn shared_device_action_seam_fails_soft_without_bus() {
-        let (peer, dormant) = UnixStream::pair().expect("pair");
+        let dormant = DormantWatch::new().expect("pair");
         let control = BluetoothDeviceControl {
             pump: None,
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant,
-            _peer: peer,
             rfkill_blocked: false,
         };
         let action = flamewm_api::system::BluetoothDeviceAction::new(DeviceOp::Pair, MAC)

@@ -5,14 +5,10 @@
 //! There is no polling timer. When neither service answers the snapshot stays unavailable and the
 //! tile must stay hidden.
 
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
-
 use dbus::arg::messageitem::{MessageItem, MessageItemDict};
 use dbus::{Message, MessageType};
-use flamewm_api::ports::FdEvents;
 use flamewm_api::{FlameError, FlameResult};
-use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
+use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisposition};
 
 /// Service names probed in order; the first that answers `GetAll` owns the profile state.
 pub const PROFILE_SERVICES: [&str; 2] = [
@@ -143,8 +139,7 @@ enum Event {
 /// Fail-soft profile facade on the system bus. Read via `refresh`; write via `set_active`.
 pub struct PowerProfilesProvider {
     pump: Option<BusPump>,
-    dormant: UnixStream,
-    _peer: UnixStream,
+    dormant: DormantWatch,
     service: usize,
     pending_get_all: Option<u32>,
     pending_set: Option<u32>,
@@ -155,12 +150,10 @@ pub struct PowerProfilesProvider {
 impl PowerProfilesProvider {
     /// An unreachable system bus degrades to an unavailable snapshot; only socketpair failure errors.
     pub fn connect() -> FlameResult<Self> {
-        let (peer, dormant) = UnixStream::pair()
-            .map_err(|io| FlameError::unavailable(format!("socketpair failed: {io}")))?;
+        let dormant = DormantWatch::new()?;
         Ok(Self {
             pump: BusPump::connect(BusKind::System).ok(),
             dormant,
-            _peer: peer,
             service: 0,
             pending_get_all: None,
             pending_set: None,
@@ -258,13 +251,7 @@ impl PowerProfilesProvider {
 
     #[must_use]
     pub fn watch(&self) -> BusWatch {
-        match &self.pump {
-            Some(pump) => pump.watch(),
-            None => BusWatch {
-                fd: self.dormant.as_raw_fd(),
-                events: FdEvents::READABLE,
-            },
-        }
+        self.dormant.watch(self.pump.as_ref())
     }
 
     #[must_use]
@@ -509,8 +496,7 @@ mod tests {
     fn absent_service_provider_stays_unavailable_without_a_bus() {
         let mut provider = PowerProfilesProvider {
             pump: None,
-            dormant: UnixStream::pair().expect("pair").1,
-            _peer: UnixStream::pair().expect("pair").0,
+            dormant: DormantWatch::new().expect("pair"),
             service: 0,
             pending_get_all: None,
             pending_set: None,

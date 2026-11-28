@@ -3,15 +3,11 @@
 //! The system-bus connection is fail-soft: when `UPower` or the system bus is absent the provider
 //! publishes `ServiceAvailability::Unavailable`. The sysfs/uevent fallback is not implemented.
 
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
-
 use dbus::arg::messageitem::MessageItem;
 use dbus::{Message, MessageType};
-use flamewm_api::ports::FdEvents;
 use flamewm_api::system::{PowerSnapshot, PowerState, ServiceAvailability};
 use flamewm_api::{FlameError, FlameResult};
-use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
+use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisposition};
 
 pub const UPOWER_SERVICE: &str = "org.freedesktop.UPower";
 pub const UPOWER_DISPLAY_DEVICE: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
@@ -154,8 +150,7 @@ enum Event {
 /// Fail-soft `UPower` `DisplayDevice` provider on the system bus.
 pub struct PowerProvider {
     pump: Option<BusPump>,
-    dormant: UnixStream,
-    _peer: UnixStream,
+    dormant: DormantWatch,
     pending_get_all: Option<u32>,
     snapshot: PowerSnapshot,
     cpu: CpuSampler,
@@ -167,8 +162,7 @@ impl PowerProvider {
     /// An unreachable system bus or absent `UPower` degrades to `Unavailable`; only socketpair
     /// creation failure is an error.
     pub fn connect() -> FlameResult<Self> {
-        let (peer, dormant) = UnixStream::pair()
-            .map_err(|io| FlameError::unavailable(format!("socketpair failed: {io}")))?;
+        let dormant = DormantWatch::new()?;
         let pump = BusPump::connect(BusKind::System).ok();
         let snapshot = PowerSnapshot {
             available: if pump.is_some() {
@@ -181,7 +175,6 @@ impl PowerProvider {
         Ok(Self {
             pump,
             dormant,
-            _peer: peer,
             pending_get_all: None,
             snapshot,
             cpu: CpuSampler::default(),
@@ -235,13 +228,7 @@ impl PowerProvider {
 
     #[must_use]
     pub fn watch(&self) -> BusWatch {
-        match &self.pump {
-            Some(pump) => pump.watch(),
-            None => BusWatch {
-                fd: self.dormant.as_raw_fd(),
-                events: FdEvents::READABLE,
-            },
-        }
+        self.dormant.watch(self.pump.as_ref())
     }
 
     #[must_use]
@@ -521,8 +508,7 @@ mod tests {
     fn test_provider() -> PowerProvider {
         PowerProvider {
             pump: None,
-            dormant: UnixStream::pair().expect("pair").0,
-            _peer: UnixStream::pair().expect("pair").0,
+            dormant: DormantWatch::new().expect("pair"),
             pending_get_all: None,
             snapshot: PowerSnapshot::default(),
             cpu: CpuSampler::default(),
