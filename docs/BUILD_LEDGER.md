@@ -341,3 +341,7 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - find-dup-blocks cluster: `sync_page` (app_impl_1) and `sync_nodes` (app_impl_2) each carried the same appearance-tab loop, 12-page visibility table and Startup/Defaults live-XDG match. Now one `sync_page_visibility`, called from both.
 - Diff: 2 files, +31/-51 (net -20). Same node calls in the same order. flamewm-settings 270 tests passed. Binary size not re-measured.
 - Not yet: shared `_NET_WM_STATE_*` atom-name table in the x11 crates; the 12-page name table could become a `SettingsPage` method.
+
+## ROUND 33: feature_snapshot derives atom names from window_feature_atom
+- `shared::feature_snapshot` respelled the eight `_NET_WM_STATE_*` names that `window_feature_atom` already owns; it now asks that function per `WindowFeature`. Names are spelled once in code (the atom intern list in lib.rs remains a separate startup list).
+- flamewm-x11-desktop 49+4 tests passed. wm-x11 copy not touched this round.

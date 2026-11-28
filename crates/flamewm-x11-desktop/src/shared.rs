@@ -67,16 +67,16 @@ pub fn window_feature_atom(feature: WindowFeature) -> &'static str {
 }
 
 pub fn feature_snapshot(states: &[u32], atom: impl Fn(&str) -> Atom) -> WindowFeatureSnapshot {
-    let has = |name| states.contains(&atom(name));
+    let has = |feature| states.contains(&atom(window_feature_atom(feature)));
     WindowFeatureSnapshot {
-        sticky: has("_NET_WM_STATE_STICKY"),
-        modal: has("_NET_WM_STATE_MODAL"),
-        shaded: has("_NET_WM_STATE_SHADED"),
-        skip_taskbar: has("_NET_WM_STATE_SKIP_TASKBAR"),
-        skip_pager: has("_NET_WM_STATE_SKIP_PAGER"),
-        above: has("_NET_WM_STATE_ABOVE"),
-        below: has("_NET_WM_STATE_BELOW"),
-        demands_attention: has("_NET_WM_STATE_DEMANDS_ATTENTION"),
+        sticky: has(WindowFeature::Sticky),
+        modal: has(WindowFeature::Modal),
+        shaded: has(WindowFeature::Shaded),
+        skip_taskbar: has(WindowFeature::SkipTaskbar),
+        skip_pager: has(WindowFeature::SkipPager),
+        above: has(WindowFeature::Above),
+        below: has(WindowFeature::Below),
+        demands_attention: has(WindowFeature::DemandsAttention),
     }
 }
 
