@@ -235,3 +235,8 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 ## ROUND 11: skip every cursors* theme dir (MEASURED)
 - icon watch + unindexed walk skipped only "cursors"; "cursors_scalable" (Oxygen, Breeze) still cost ~385 stats. Now any dir whose name starts with "cursors" is skipped (not icons). Test extended; flamewm-integrations-linux 435 pass.
 - statx 1691 -> 1306 (cursors_scalable 0). Binary size unchanged. Remaining ~1306: ~/.local/share/icons ~372 (inheritance_chain/expand -> read_theme_inherits, resolve_cursor_theme probes of ~/.local/share/icons/<theme>/cursors across roots), hicolor/breeze subdirs, flatpak exports 43.
+
+## MEASURE ROUND 12: X11 resize (current HEAD release, Xvfb, XTEST 600 steps / 1 s, load avg 8.2 so noisy)
+- scripts/x11-resize-check: PASS, max_rasters_per_sec=53 (cap 60).
+- scripts/x11-resize-cpu x3: flamewm 25/29/26 ticks (~0.26 s CPU per 1 s drag), Xvfb 6-7, xterm 0, final size 604x394, wm alive, rasters_per_sec 49-50, received 640 coalesced 2-10 commit=0 throttled=0.
+- Startup statx now 1306 (was 3912 at round 4). Wayland resize fix still UNVERIFIED (needs nested session).
