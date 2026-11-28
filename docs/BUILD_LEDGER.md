@@ -205,3 +205,8 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - scripts/measure-idle steady-state (warmup 6 s): wakeups_per_s=1.6, statx_per_s=0.8, idle_rss_kb=9592 (UNVERIFIED which process). Idle is already low; the earlier 358/s was startup.
 - Startup statx 3910 total, breakdown in docs/STARTUP_STATX.md: icon theme dirs about 1500, ~/.local/bin about 600 (6x repeats), ~/.local/share about 400.
 - flamewm-api blue_light.rs small edit, tests 113 pass. k02/k03 PARTIAL (no traces from workers); I measured k03 myself.
+
+## ROUND 6 (wave 17)
+- walk_theme_dir: dirent type instead of stat per entry, skips top-level cursors/; icons PathListingCache: symlinks stat'ed lazily per query only. flamewm-integrations-linux 434 tests pass.
+- Startup statx still 3910 (cursors/ stats 544 unchanged): these edits did NOT remove the dominant source. UNVERIFIED benefit. The real caller opens <theme>/cursors directly (strace: openat cursors before the theme dir listing); stripped release hides it. Next: k-unit with an unstripped build + strace -k + addr2line.
+- Wave 17 workers l01-l04: PARTIAL (shared PATH helper in flamewm-api/paths.rs + directory_open.rs migrated, others not).

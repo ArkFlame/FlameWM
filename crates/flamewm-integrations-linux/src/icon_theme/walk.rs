@@ -86,7 +86,17 @@ pub(super) fn walk_theme_dir(
         };
         for item in read.flatten() {
             let path = item.path();
-            if path.is_dir() {
+            // The dirent already carries the type; stat only symlinks (they may point at dirs).
+            let is_dir = match item.file_type() {
+                Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                _ => path.is_dir(),
+            };
+            if is_dir {
+                // A theme's top-level cursors/ holds X cursors (hundreds of extensionless symlinks),
+                // never icons; walking it costs one stat per entry at startup.
+                if depth == 0 && item.file_name() == "cursors" {
+                    continue;
+                }
                 if depth + 1 > THEME_WALK_MAX_DEPTH {
                     continue;
                 }

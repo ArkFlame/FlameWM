@@ -10,6 +10,19 @@ pub fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME").map(PathBuf::from)
 }
 
+/// Find a file with this name in the current process's `PATH`.
+#[must_use]
+pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    let paths = env::var_os("PATH")?;
+    find_in_path_from(name, &paths)
+}
+
+fn find_in_path_from(name: &str, paths: &OsStr) -> Option<PathBuf> {
+    env::split_paths(paths)
+        .map(|directory| directory.join(name))
+        .find(|path| path.is_file())
+}
+
 /// `$var` when set and non-empty, else `$HOME/<home_relative>`. `None` when neither resolves.
 #[must_use]
 pub fn xdg_dir(var: &str, home_relative: &str) -> Option<PathBuf> {
@@ -125,6 +138,28 @@ pub fn workspace_packaged_root() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_in_path_finds_file_in_temp_path() {
+        let root = env::temp_dir().join(format!(
+            "flamewm-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let directory = root.join("bin");
+        std::fs::create_dir_all(&directory).unwrap();
+        let expected = directory.join("test-command");
+        std::fs::write(&expected, "").unwrap();
+
+        assert_eq!(
+            find_in_path_from("test-command", directory.as_os_str()),
+            Some(expected)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn installed_binary_maps_to_sibling_share_data_root() {

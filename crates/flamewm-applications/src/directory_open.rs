@@ -119,11 +119,7 @@ pub fn explorer_binary() -> PathBuf {
     if let Some(sibling) = sibling.filter(|candidate| candidate.is_file()) {
         return sibling;
     }
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .map(|dir| dir.join("flamewm-explorer"))
-        .find(|candidate| candidate.is_file())
+    flamewm_api::paths::find_in_path("flamewm-explorer")
         .unwrap_or_else(|| PathBuf::from("flamewm-explorer"))
 }
 

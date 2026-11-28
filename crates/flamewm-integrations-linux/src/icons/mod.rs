@@ -319,7 +319,8 @@ pub struct IconResolver {
 #[derive(Clone, Debug)]
 struct PathListingCache {
     /// parent directory -> names for which `is_file()` was true at listing time
-    names: HashMap<PathBuf, HashSet<OsString>>,
+    /// second set: symlink names, resolved with one `is_file` only when queried
+    names: HashMap<PathBuf, (HashSet<OsString>, HashSet<OsString>)>,
     /// parent directories whose listing failed; probes there fall back to `is_file`
     failed: HashSet<PathBuf>,
     /// generation the cached listings belong to
@@ -363,10 +364,14 @@ impl PathListingCache {
                 return None;
             };
             let mut names = HashSet::new();
+            let mut links = HashSet::new();
             for entry in read.flatten() {
                 let is_file = match entry.file_type() {
                     Ok(kind) if kind.is_file() => true,
-                    Ok(kind) if kind.is_symlink() => entry.path().is_file(),
+                    Ok(kind) if kind.is_symlink() => {
+                        links.insert(entry.file_name());
+                        false
+                    }
                     Ok(_) => false,
                     Err(_) => entry.path().is_file(),
                 };
@@ -374,12 +379,13 @@ impl PathListingCache {
                     names.insert(entry.file_name());
                 }
             }
-            self.insert(parent.to_path_buf(), names);
+            self.insert(parent.to_path_buf(), (names, links));
         }
-        Some(self.names[parent].contains(name))
+        let (files, links) = &self.names[parent];
+        Some(files.contains(name) || (links.contains(name) && path.is_file()))
     }
 
-    fn insert(&mut self, parent: PathBuf, names: HashSet<OsString>) {
+    fn insert(&mut self, parent: PathBuf, names: (HashSet<OsString>, HashSet<OsString>)) {
         if self.names.len() >= self.cap && !self.names.contains_key(&parent) {
             if let Some(old) = self.names.keys().next().cloned() {
                 self.names.remove(&old);
@@ -401,7 +407,13 @@ impl PathListingCache {
         self.names
             .iter()
             .map(|(dir, names)| {
-                dir.as_os_str().len() + names.iter().map(|name| name.len() + 16).sum::<usize>()
+                dir.as_os_str().len()
+                    + names
+                        .0
+                        .iter()
+                        .chain(names.1.iter())
+                        .map(|name| name.len() + 16)
+                        .sum::<usize>()
             })
             .sum()
     }
