@@ -7,6 +7,7 @@ mod chrome;
 mod classifier;
 mod client;
 pub(crate) mod decoration;
+mod display;
 pub mod event_pump;
 mod frame;
 mod geometry;
@@ -23,6 +24,7 @@ mod wm;
 mod zoom;
 mod zoom_transform;
 
+pub(crate) use display::{empty_randr_resources, randr_resource_fault};
 pub use flamewm_render_x11::{apply_cursor_appearance, apply_cursor_theme};
 pub use runtime::{
     SettingsObserver, SettingsWake, persisted_appearance, persisted_cursor_theme, run,
@@ -39,7 +41,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use flamewm_api::applications::ApplicationLaunchOptions;
-use flamewm_api::background::BackgroundState;
 use flamewm_api::display::{DisplayMode, DisplaySnapshot, OutputSnapshot};
 use flamewm_api::input::PointerPosition;
 use flamewm_api::ports::*;
@@ -49,15 +50,13 @@ use flamewm_api::wm_features::{FeatureAction, WindowFeature, WindowFeatureSnapsh
 use flamewm_api::workspace::{WorkspacePlan, WorkspacePlanKind, WorkspaceSnapshot};
 use flamewm_api::{
     DesktopAppId, ErrorCode, FlameError, FlameResult, ModeId, OutputId, Point, Rect, Size,
-    TransactionId, WindowRef, WorkspaceRef,
+    WindowRef, WorkspaceRef,
 };
 use flamewm_applications::{ApplicationCatalog, WindowApplicationIdentity};
 use flamewm_x11_desktop::shared::{self, PendingMode};
 use flamewm_x11_desktop::shortcuts::{ShortcutGrabs, XGrabBackend, read_keyboard_table};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection;
-use x11rb::errors::ReplyError;
-use x11rb::protocol::randr::{self, ConnectionExt as RandrConnectionExt};
 use x11rb::protocol::xproto::{self, Atom, AtomEnum, ConnectionExt, Window};
 use x11rb::rust_connection::RustConnection;
 
@@ -876,65 +875,6 @@ pub(crate) fn log_committed_startup_shortcuts(
     }
 }
 
-impl MainLoopPort for X11Desktop {
-    fn add_poll(
-        &mut self,
-        _fd: i32,
-        _events: FdEvents,
-        _callback: FdCallback,
-    ) -> FlameResult<FdHandle> {
-        Err(unsupported("desktop host owns X11 event loop"))
-    }
-    fn remove_poll(&mut self, _handle: FdHandle) {}
-    fn add_timer(
-        &mut self,
-        _delay_ms: u64,
-        _callback: TimerCallback,
-        _repeat: bool,
-    ) -> FlameResult<TimerHandle> {
-        Err(unsupported("desktop host owns timers"))
-    }
-    fn remove_timer(&mut self, _handle: TimerHandle) {}
-    fn defer(&mut self, _callback: TimerCallback) -> FlameResult<TimerHandle> {
-        Err(unsupported("desktop host owns deferred callbacks"))
-    }
-}
-const BACKGROUND_UNSUPPORTED: &str = "X11 desktop adapter does not own wallpaper rendering";
-const TRAY_UNSUPPORTED: &str = "X11 desktop adapter does not implement system tray ownership";
-
-impl BackgroundPort for X11Desktop {
-    fn project_background(&mut self, _state: &BackgroundState) -> FlameResult<()> {
-        Err(unsupported(BACKGROUND_UNSUPPORTED))
-    }
-    fn reload_background(&mut self) -> FlameResult<()> {
-        Err(unsupported(BACKGROUND_UNSUPPORTED))
-    }
-}
-impl TrayPort for X11Desktop {
-    fn set_tray_owner(&mut self, _output: &OutputId) -> FlameResult<()> {
-        Err(unsupported(TRAY_UNSUPPORTED))
-    }
-    fn clear_tray_owner(&mut self) -> FlameResult<()> {
-        Err(unsupported(TRAY_UNSUPPORTED))
-    }
-    fn tray_owner(&self) -> FlameResult<Option<OutputId>> {
-        Err(unsupported(TRAY_UNSUPPORTED))
-    }
-}
-impl WorkAreaPort for X11Desktop {
-    fn base_work_areas(&self) -> FlameResult<Vec<(OutputId, Rect)>> {
-        let work_area = self.root_work_area()?;
-        let outputs = self.display_snapshot()?;
-        Ok(shared::base_work_areas(work_area, &outputs.outputs))
-    }
-    fn apply_flame_reservations(&mut self, _reservations: &[(OutputId, Rect)]) -> FlameResult<()> {
-        Err(unsupported(
-            "X11 desktop adapter does not own work-area reservations",
-        ))
-    }
-    fn request_recompute(&mut self) {}
-}
-
 // Only a single RandR output may use the drawable root as a fallback.
 // Disabled outputs on multi-monitor hardware must remain geometryless.
 fn single_output_root_geometry(
@@ -951,393 +891,9 @@ fn single_output_root_geometry(
         .map_or(ModeId(0), |mode| mode.id);
     (Rect::from_parts(Point::new(0, 0), root_size), mode)
 }
-
-/// Pure: RandR resources failed, so output geometry falls back to the root window.
-pub(crate) fn randr_resource_fault(error: String) -> crate::wm::StartupFault {
-    crate::wm::StartupFault {
-        stage: "randr-resources",
-        message: format!(
-            "flamewm: RandR screen resources unavailable: {error}; blast radius: no per-output geometry/modes, falling back to root geometry"
-        ),
-        exit_code: None,
-    }
-}
-
-/// Pure: values used when RandR resources are unavailable (no timestamp, no
-/// outputs, no modes), so the single root-output fallback supplies geometry.
-pub(crate) fn empty_randr_resources() -> (u32, Vec<u32>, Vec<randr::ModeInfo>) {
-    (0, Vec::new(), Vec::new())
-}
-
-impl DisplayPort for X11Desktop {
-    fn display_snapshot(&self) -> FlameResult<DisplaySnapshot> {
-        // RandR is optional: without it the WM must still start. Blast radius: no
-        // per-output modes or hotplug geometry; the existing root-output fallback below
-        // supplies a single connected output so panels and geometry still work.
-        let resources = self
-            .conn
-            .randr_get_screen_resources_current(self.root)
-            .map_err(ReplyError::from)
-            .and_then(|cookie| cookie.reply());
-        if let Err(error) = &resources {
-            eprintln!("{}", randr_resource_fault(error.to_string()).message);
-        }
-        let (config_timestamp, output_ids, resource_modes) = resources.map_or_else(
-            |_| empty_randr_resources(),
-            |resources| {
-                (
-                    resources.config_timestamp,
-                    resources.outputs,
-                    resources.modes,
-                )
-            },
-        );
-        // Stable physical output identity: never infer primary from RandR
-        // resource enumeration order (it can change after hotplug/rotation).
-        let primary_output = self
-            .conn
-            .randr_get_output_primary(self.root)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .map_or(0, |reply| reply.output);
-        // A multi-output server can have connected but disabled CRTCs. Only a
-        // genuinely single RandR output may use Xephyr's CRTC=0 fallback.
-        let single_randr_output = output_ids.len() == 1;
-        let mut outputs = Vec::new();
-        for output in output_ids {
-            let info = self
-                .conn
-                .randr_get_output_info(output, config_timestamp)
-                .map_err(FlameError::io)?
-                .reply()
-                .map_err(FlameError::io)?;
-            // X lists any output scanning out from a CRTC as a monitor, even when the
-            // driver cannot sense a sink (virtual heads, some docks). Follow that rule.
-            if u8::from(info.connection) != u8::from(randr::Connection::CONNECTED) && info.crtc == 0
-            {
-                continue;
-            }
-            let modes = shared::display_modes(&info.modes, &resource_modes);
-            let crtc = info.crtc;
-            let (geometry, current_mode) = if crtc != 0 {
-                let c = self
-                    .conn
-                    .randr_get_crtc_info(crtc, config_timestamp)
-                    .map_err(FlameError::io)?
-                    .reply()
-                    .map_err(FlameError::io)?;
-                (
-                    Rect::new(
-                        i32::from(c.x),
-                        i32::from(c.y),
-                        i32::from(c.width),
-                        i32::from(c.height),
-                    ),
-                    ModeId(u64::from(c.mode)),
-                )
-            } else {
-                let root_size = self.root_size();
-                // A lone Xephyr/legacy output can draw into the root even
-                // when RandR has no matching mode. Keep its real geometry and
-                // use mode 0 only to denote an unavailable mode switch.
-                single_output_root_geometry(single_randr_output, root_size, &modes)
-            };
-            // Do not turn an attached-but-disabled RandR output into an
-            // imaginary root-sized monitor. Its CRTC is zero and its geometry
-            // is invalid; the UI may show it as disabled, but panel/workarea
-            // ownership MUST NOT treat it as another active display. Xephyr's
-            // single-output CRTC=0 compatibility is handled above only when
-            // a reported mode exactly matches the real root resolution.
-            outputs.push(OutputSnapshot {
-                id: OutputId::new(String::from_utf8_lossy(&info.name).into_owned()),
-                connector: String::from_utf8_lossy(&info.name).into_owned(),
-                edid_identity: String::new(),
-                connected: true,
-                primary: output == primary_output,
-                geometry,
-                current_mode,
-                modes,
-                shell_scale_percent: 100,
-
-                rotation: flamewm_api::display::Rotation::Normal,
-            });
-        }
-        if outputs.is_empty() {
-            let root_size = self.root_size();
-            if root_size.is_valid() {
-                outputs.push(OutputSnapshot {
-                    id: OutputId::new("default"),
-                    connector: String::from("default"),
-                    edid_identity: String::new(),
-                    connected: true,
-                    primary: true,
-                    geometry: Rect::from_parts(Point::new(0, 0), root_size),
-                    current_mode: ModeId(0),
-                    modes: Vec::new(),
-                    shell_scale_percent: 100,
-
-                    rotation: flamewm_api::display::Rotation::Normal,
-                });
-            }
-        }
-        // Some nested and legacy X servers do not implement RandR primary.
-        // In that case stabilize fallback by connector, not enumeration order.
-        if !outputs
-            .iter()
-            .any(|output| output.primary && output.geometry.is_valid())
-        {
-            for output in &mut outputs {
-                output.primary = false;
-            }
-            outputs.sort_by(|a, b| a.connector.cmp(&b.connector));
-            if let Some(output) = outputs.iter_mut().find(|output| output.geometry.is_valid()) {
-                output.primary = true;
-            }
-        }
-        Ok(DisplaySnapshot {
-            generation: u64::from(config_timestamp),
-            outputs,
-            pending: None,
-        })
-    }
-    fn apply_mode(&mut self, output_name: &OutputId, mode: ModeId) -> FlameResult<TransactionId> {
-        shared::apply_mode(
-            &self.conn,
-            self.root,
-            &mut self.pending_mode,
-            &mut self.next_transaction,
-            output_name,
-            mode,
-        )
-    }
-    fn keep_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
-        if self.pending_mode.map(|p| p.transaction) != Some(transaction) {
-            return Err(FlameError::not_found("RandR mode transaction not found"));
-        }
-        self.pending_mode = None;
-        Ok(())
-    }
-    fn revert_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
-        let pending = self
-            .pending_mode
-            .ok_or_else(|| FlameError::not_found("RandR mode transaction not found"))?;
-        if pending.transaction != transaction {
-            return Err(FlameError::not_found("RandR mode transaction not found"));
-        }
-        let resources = self
-            .conn
-            .randr_get_screen_resources_current(self.root)
-            .map_err(FlameError::io)?
-            .reply()
-            .map_err(FlameError::io)?;
-        let status = self
-            .conn
-            .randr_set_crtc_config(
-                pending.crtc,
-                CURRENT_TIME,
-                resources.config_timestamp,
-                pending.old_x,
-                pending.old_y,
-                pending.old_mode,
-                pending.old_rotation,
-                &[pending.output],
-            )
-            .map_err(FlameError::io)?
-            .reply()
-            .map_err(FlameError::io)?
-            .status;
-        if u8::from(status) != u8::from(randr::SetConfig::SUCCESS) {
-            return Err(FlameError::new(
-                ErrorCode::EngineRejected,
-                "RandR rejected mode rollback",
-            ));
-        }
-        self.pending_mode = None;
-        self.flush()
-    }
-}
-
 #[cfg(test)]
-mod restore_state_tests {
-    use super::RESTORE_REMOVED_STATES;
-
-    #[test]
-    fn restore_unminimizes_without_clearing_maximize() {
-        assert_eq!(RESTORE_REMOVED_STATES, ["_NET_WM_STATE_HIDDEN"]);
-        assert!(!RESTORE_REMOVED_STATES.contains(&"_NET_WM_STATE_MAXIMIZED_VERT"));
-        assert!(!RESTORE_REMOVED_STATES.contains(&"_NET_WM_STATE_MAXIMIZED_HORZ"));
-    }
-}
-
+mod application_identity_tests;
 #[cfg(test)]
-mod output_derivation_tests {
-    use super::{DisplayMode, OutputId, OutputSnapshot, Rect, Size, output_for_window_rect};
-    use flamewm_api::ModeId;
-
-    fn output(name: &str, geometry: Rect, primary: bool) -> OutputSnapshot {
-        OutputSnapshot {
-            id: OutputId::new(name),
-            connector: name.to_owned(),
-            edid_identity: String::new(),
-            connected: true,
-            primary,
-            geometry,
-            current_mode: ModeId(1),
-            modes: Vec::new(),
-            shell_scale_percent: 100,
-
-            rotation: flamewm_api::display::Rotation::Normal,
-        }
-    }
-
-    fn two_outputs() -> Vec<OutputSnapshot> {
-        vec![
-            output("A", Rect::new(0, 0, 1000, 800), true),
-            output("B", Rect::new(1000, 0, 1000, 800), false),
-        ]
-    }
-
-    #[test]
-    fn centre_containment_picks_the_output_under_the_window_centre() {
-        let outputs = two_outputs();
-        let on_b = Rect::new(1100, 100, 200, 200);
-        assert_eq!(
-            output_for_window_rect(&outputs, on_b),
-            Some(OutputId::new("B"))
-        );
-        // Straddling the seam: centre at x=1000 belongs to B.
-        let seam = Rect::new(900, 100, 200, 200);
-        assert_eq!(
-            output_for_window_rect(&outputs, seam),
-            Some(OutputId::new("B"))
-        );
-    }
-
-    #[test]
-    fn negative_origin_output_is_found_by_centre() {
-        let outputs = vec![
-            output("LEFT", Rect::new(-1920, 0, 1920, 1080), false),
-            output("A", Rect::new(0, 0, 1920, 1080), true),
-        ];
-        let window = Rect::new(-1800, 100, 400, 300);
-        assert_eq!(
-            output_for_window_rect(&outputs, window),
-            Some(OutputId::new("LEFT"))
-        );
-        let spanning = Rect::new(-100, 100, 400, 300);
-        assert_eq!(
-            output_for_window_rect(&outputs, spanning),
-            Some(OutputId::new("A"))
-        );
-    }
-
-    #[test]
-    fn off_screen_window_falls_back_to_largest_overlap_then_primary() {
-        let outputs = two_outputs();
-        // Centre (2100, 800) is off both outputs; overlap with B is 100x100.
-        let mostly_b = Rect::new(1900, 700, 400, 200);
-        assert_eq!(
-            output_for_window_rect(&outputs, mostly_b),
-            Some(OutputId::new("B"))
-        );
-        // No overlap at all: primary output wins.
-        let nowhere = Rect::new(5000, 5000, 100, 100);
-        assert_eq!(
-            output_for_window_rect(&outputs, nowhere),
-            Some(OutputId::new("A"))
-        );
-    }
-
-    #[test]
-    fn lone_xephyr_output_without_mode_keeps_its_root_geometry() {
-        let size = Size::new(1350, 641);
-        assert_eq!(
-            super::single_output_root_geometry(true, size, &[]),
-            (Rect::new(0, 0, 1350, 641), ModeId(0))
-        );
-        assert_eq!(
-            super::single_output_root_geometry(false, size, &[]),
-            (Rect::default(), ModeId(0))
-        );
-        assert_eq!(
-            super::single_output_root_geometry(true, Size::new(0, 0), &[]),
-            (Rect::default(), ModeId(0))
-        );
-    }
-
-    #[test]
-    fn lone_xephyr_output_uses_real_mode_when_advertised() {
-        let mode = DisplayMode {
-            id: ModeId(42),
-            resolution: Size::new(1350, 641),
-            refresh_millihz: 60_000,
-            preferred: true,
-        };
-        assert_eq!(
-            super::single_output_root_geometry(true, Size::new(1350, 641), &[mode]),
-            (Rect::new(0, 0, 1350, 641), ModeId(42))
-        );
-    }
-
-    #[test]
-    fn no_outputs_yields_none_so_caller_keeps_its_fallback() {
-        assert_eq!(output_for_window_rect(&[], Rect::new(0, 0, 10, 10)), None);
-    }
-}
-
+mod output_derivation_tests;
 #[cfg(test)]
-mod application_identity_tests {
-    use super::{ApplicationCatalog, DesktopAppId, parse_wm_class, window_application_id};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn wm_class_property_preserves_instance_and_class_order() {
-        assert_eq!(
-            parse_wm_class(b"firefox\0Firefox\0"),
-            ("firefox".to_owned(), "Firefox".to_owned())
-        );
-    }
-
-    #[test]
-    fn unmatched_identity_uses_normalized_class_then_instance_fallback() {
-        let catalog = ApplicationCatalog::default();
-        assert_eq!(
-            window_application_id(&catalog, "  MyInstance  ", "  MyClass  "),
-            DesktopAppId::new("myclass")
-        );
-        assert_eq!(
-            window_application_id(&catalog, "  MyInstance  ", "  "),
-            DesktopAppId::new("myinstance")
-        );
-        assert_eq!(
-            window_application_id(&catalog, "", ""),
-            DesktopAppId::new("unknown")
-        );
-    }
-
-    #[test]
-    fn matched_window_identity_uses_canonical_desktop_entry_id() {
-        let root = std::env::temp_dir().join(format!(
-            "flamewm-window-identity-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system clock after epoch")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).expect("create desktop fixture directory");
-        std::fs::write(
-            root.join("org.example.Editor.desktop"),
-            "[Desktop Entry]\nType=Application\nName=Editor\nExec=editor\nStartupWMClass=EditorClass\n",
-        )
-        .expect("write desktop fixture");
-        let catalog = ApplicationCatalog::from_dirs(std::slice::from_ref(&root))
-            .expect("load desktop fixture");
-
-        assert_eq!(
-            window_application_id(&catalog, "editor-instance", "EditorClass"),
-            DesktopAppId::new("org.example.Editor.desktop")
-        );
-        std::fs::remove_dir_all(root).expect("remove desktop fixture directory");
-    }
-}
+mod restore_state_tests;

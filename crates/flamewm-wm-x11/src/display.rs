@@ -1,0 +1,277 @@
+//! Display, work-area and shell-level ports for the X11 desktop adapter.
+//!
+//! Split from `lib.rs`: the facade keeps connection state, window snapshots,
+//! workspace generation, and the window/workspace/input/session/shortcut ports.
+//! This module owns RandR display snapshots, mode transactions, and the shell
+//! ports the X11 adapter does not own. `use super::*` keeps the existing
+//! `X11Desktop` helpers and imports in scope; no behaviour or visual result changes.
+
+use super::*;
+use flamewm_api::TransactionId;
+use flamewm_api::background::BackgroundState;
+use x11rb::errors::ReplyError;
+use x11rb::protocol::randr::{self, ConnectionExt as RandrConnectionExt};
+
+impl MainLoopPort for X11Desktop {
+    fn add_poll(
+        &mut self,
+        _fd: i32,
+        _events: FdEvents,
+        _callback: FdCallback,
+    ) -> FlameResult<FdHandle> {
+        Err(unsupported("desktop host owns X11 event loop"))
+    }
+    fn remove_poll(&mut self, _handle: FdHandle) {}
+    fn add_timer(
+        &mut self,
+        _delay_ms: u64,
+        _callback: TimerCallback,
+        _repeat: bool,
+    ) -> FlameResult<TimerHandle> {
+        Err(unsupported("desktop host owns timers"))
+    }
+    fn remove_timer(&mut self, _handle: TimerHandle) {}
+    fn defer(&mut self, _callback: TimerCallback) -> FlameResult<TimerHandle> {
+        Err(unsupported("desktop host owns deferred callbacks"))
+    }
+}
+const BACKGROUND_UNSUPPORTED: &str = "X11 desktop adapter does not own wallpaper rendering";
+const TRAY_UNSUPPORTED: &str = "X11 desktop adapter does not implement system tray ownership";
+
+impl BackgroundPort for X11Desktop {
+    fn project_background(&mut self, _state: &BackgroundState) -> FlameResult<()> {
+        Err(unsupported(BACKGROUND_UNSUPPORTED))
+    }
+    fn reload_background(&mut self) -> FlameResult<()> {
+        Err(unsupported(BACKGROUND_UNSUPPORTED))
+    }
+}
+impl TrayPort for X11Desktop {
+    fn set_tray_owner(&mut self, _output: &OutputId) -> FlameResult<()> {
+        Err(unsupported(TRAY_UNSUPPORTED))
+    }
+    fn clear_tray_owner(&mut self) -> FlameResult<()> {
+        Err(unsupported(TRAY_UNSUPPORTED))
+    }
+    fn tray_owner(&self) -> FlameResult<Option<OutputId>> {
+        Err(unsupported(TRAY_UNSUPPORTED))
+    }
+}
+impl WorkAreaPort for X11Desktop {
+    fn base_work_areas(&self) -> FlameResult<Vec<(OutputId, Rect)>> {
+        let work_area = self.root_work_area()?;
+        let outputs = self.display_snapshot()?;
+        Ok(shared::base_work_areas(work_area, &outputs.outputs))
+    }
+    fn apply_flame_reservations(&mut self, _reservations: &[(OutputId, Rect)]) -> FlameResult<()> {
+        Err(unsupported(
+            "X11 desktop adapter does not own work-area reservations",
+        ))
+    }
+    fn request_recompute(&mut self) {}
+}
+
+/// Pure: RandR resources failed, so output geometry falls back to the root window.
+pub(crate) fn randr_resource_fault(error: String) -> crate::wm::StartupFault {
+    crate::wm::StartupFault {
+        stage: "randr-resources",
+        message: format!(
+            "flamewm: RandR screen resources unavailable: {error}; blast radius: no per-output geometry/modes, falling back to root geometry"
+        ),
+        exit_code: None,
+    }
+}
+
+/// Pure: values used when RandR resources are unavailable (no timestamp, no
+/// outputs, no modes), so the single root-output fallback supplies geometry.
+pub(crate) fn empty_randr_resources() -> (u32, Vec<u32>, Vec<randr::ModeInfo>) {
+    (0, Vec::new(), Vec::new())
+}
+
+impl DisplayPort for X11Desktop {
+    fn display_snapshot(&self) -> FlameResult<DisplaySnapshot> {
+        // RandR is optional: without it the WM must still start. Blast radius: no
+        // per-output modes or hotplug geometry; the existing root-output fallback below
+        // supplies a single connected output so panels and geometry still work.
+        let resources = self
+            .conn
+            .randr_get_screen_resources_current(self.root)
+            .map_err(ReplyError::from)
+            .and_then(|cookie| cookie.reply());
+        if let Err(error) = &resources {
+            eprintln!("{}", randr_resource_fault(error.to_string()).message);
+        }
+        let (config_timestamp, output_ids, resource_modes) = resources.map_or_else(
+            |_| empty_randr_resources(),
+            |resources| {
+                (
+                    resources.config_timestamp,
+                    resources.outputs,
+                    resources.modes,
+                )
+            },
+        );
+        // Stable physical output identity: never infer primary from RandR
+        // resource enumeration order (it can change after hotplug/rotation).
+        let primary_output = self
+            .conn
+            .randr_get_output_primary(self.root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map_or(0, |reply| reply.output);
+        // A multi-output server can have connected but disabled CRTCs. Only a
+        // genuinely single RandR output may use Xephyr's CRTC=0 fallback.
+        let single_randr_output = output_ids.len() == 1;
+        let mut outputs = Vec::new();
+        for output in output_ids {
+            let info = self
+                .conn
+                .randr_get_output_info(output, config_timestamp)
+                .map_err(FlameError::io)?
+                .reply()
+                .map_err(FlameError::io)?;
+            // X lists any output scanning out from a CRTC as a monitor, even when the
+            // driver cannot sense a sink (virtual heads, some docks). Follow that rule.
+            if u8::from(info.connection) != u8::from(randr::Connection::CONNECTED) && info.crtc == 0
+            {
+                continue;
+            }
+            let modes = shared::display_modes(&info.modes, &resource_modes);
+            let crtc = info.crtc;
+            let (geometry, current_mode) = if crtc != 0 {
+                let c = self
+                    .conn
+                    .randr_get_crtc_info(crtc, config_timestamp)
+                    .map_err(FlameError::io)?
+                    .reply()
+                    .map_err(FlameError::io)?;
+                (
+                    Rect::new(
+                        i32::from(c.x),
+                        i32::from(c.y),
+                        i32::from(c.width),
+                        i32::from(c.height),
+                    ),
+                    ModeId(u64::from(c.mode)),
+                )
+            } else {
+                let root_size = self.root_size();
+                // A lone Xephyr/legacy output can draw into the root even
+                // when RandR has no matching mode. Keep its real geometry and
+                // use mode 0 only to denote an unavailable mode switch.
+                single_output_root_geometry(single_randr_output, root_size, &modes)
+            };
+            // Do not turn an attached-but-disabled RandR output into an
+            // imaginary root-sized monitor. Its CRTC is zero and its geometry
+            // is invalid; the UI may show it as disabled, but panel/workarea
+            // ownership MUST NOT treat it as another active display. Xephyr's
+            // single-output CRTC=0 compatibility is handled above only when
+            // a reported mode exactly matches the real root resolution.
+            outputs.push(OutputSnapshot {
+                id: OutputId::new(String::from_utf8_lossy(&info.name).into_owned()),
+                connector: String::from_utf8_lossy(&info.name).into_owned(),
+                edid_identity: String::new(),
+                connected: true,
+                primary: output == primary_output,
+                geometry,
+                current_mode,
+                modes,
+                shell_scale_percent: 100,
+
+                rotation: flamewm_api::display::Rotation::Normal,
+            });
+        }
+        if outputs.is_empty() {
+            let root_size = self.root_size();
+            if root_size.is_valid() {
+                outputs.push(OutputSnapshot {
+                    id: OutputId::new("default"),
+                    connector: String::from("default"),
+                    edid_identity: String::new(),
+                    connected: true,
+                    primary: true,
+                    geometry: Rect::from_parts(Point::new(0, 0), root_size),
+                    current_mode: ModeId(0),
+                    modes: Vec::new(),
+                    shell_scale_percent: 100,
+
+                    rotation: flamewm_api::display::Rotation::Normal,
+                });
+            }
+        }
+        // Some nested and legacy X servers do not implement RandR primary.
+        // In that case stabilize fallback by connector, not enumeration order.
+        if !outputs
+            .iter()
+            .any(|output| output.primary && output.geometry.is_valid())
+        {
+            for output in &mut outputs {
+                output.primary = false;
+            }
+            outputs.sort_by(|a, b| a.connector.cmp(&b.connector));
+            if let Some(output) = outputs.iter_mut().find(|output| output.geometry.is_valid()) {
+                output.primary = true;
+            }
+        }
+        Ok(DisplaySnapshot {
+            generation: u64::from(config_timestamp),
+            outputs,
+            pending: None,
+        })
+    }
+    fn apply_mode(&mut self, output_name: &OutputId, mode: ModeId) -> FlameResult<TransactionId> {
+        shared::apply_mode(
+            &self.conn,
+            self.root,
+            &mut self.pending_mode,
+            &mut self.next_transaction,
+            output_name,
+            mode,
+        )
+    }
+    fn keep_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
+        if self.pending_mode.map(|p| p.transaction) != Some(transaction) {
+            return Err(FlameError::not_found("RandR mode transaction not found"));
+        }
+        self.pending_mode = None;
+        Ok(())
+    }
+    fn revert_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
+        let pending = self
+            .pending_mode
+            .ok_or_else(|| FlameError::not_found("RandR mode transaction not found"))?;
+        if pending.transaction != transaction {
+            return Err(FlameError::not_found("RandR mode transaction not found"));
+        }
+        let resources = self
+            .conn
+            .randr_get_screen_resources_current(self.root)
+            .map_err(FlameError::io)?
+            .reply()
+            .map_err(FlameError::io)?;
+        let status = self
+            .conn
+            .randr_set_crtc_config(
+                pending.crtc,
+                CURRENT_TIME,
+                resources.config_timestamp,
+                pending.old_x,
+                pending.old_y,
+                pending.old_mode,
+                pending.old_rotation,
+                &[pending.output],
+            )
+            .map_err(FlameError::io)?
+            .reply()
+            .map_err(FlameError::io)?
+            .status;
+        if u8::from(status) != u8::from(randr::SetConfig::SUCCESS) {
+            return Err(FlameError::new(
+                ErrorCode::EngineRejected,
+                "RandR rejected mode rollback",
+            ));
+        }
+        self.pending_mode = None;
+        self.flush()
+    }
+}

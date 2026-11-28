@@ -1,0 +1,884 @@
+//! On-demand UI facade for the process monitor: document painting, cached row/sort state,
+//! and every user interaction that runs on the X11 thread.
+//! The sampler and window lifecycle stay in the crate root facade.
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::mpsc::SyncSender;
+
+use flamewm_api::settings::SettingsSnapshot;
+use flamewm_ui_core::context_menu::menu_surface;
+use flamewm_ui_core::surface::surface_fill;
+use flamewm_ui_x11::{
+    UiActionEvent, UiActionPhase, UiColor, UiDocumentAccess, UiKeyEvent, UiKeyPhase,
+};
+
+use crate::sort::{Sort, folded_cmp, process_matches};
+use crate::ui_state::{Histories, RowText};
+use crate::{HEIGHT, ProcessRequest, WIDTH, WorkerMsg, graph, model};
+
+const ROWS: usize = 40;
+const CORES: usize = 32;
+const CORES_PER_COLUMN: usize = 8;
+const CORE_COLUMNS: usize = CORES / CORES_PER_COLUMN;
+const ROW_HEIGHT: u32 = 30;
+const LIST_TOP: u32 = 50 + 196 + 46 + 1 + 4;
+const FIXED_HEIGHT: u32 = LIST_TOP + 30;
+const MENU_WIDTH: f32 = 215.0;
+const MENU_HEIGHT: f32 = 290.0;
+const NICE_LEVELS: [(i32, &str); 5] = [
+    (-5, "Above normal priority"),
+    (0, "Normal priority"),
+    (5, "Below normal priority"),
+    (10, "Low priority"),
+    (19, "Idle priority"),
+];
+const CPU_RGB: u32 = 0x003d_aee9;
+const MEMORY_RGB: u32 = 0x00b7_7ee0;
+const DOWNLOAD_RGB: u32 = 0x004f_d18b;
+const UPLOAD_RGB: u32 = 0x00f4_a259;
+const HEAT_RGB: u32 = 0x003d_aee9;
+const DANGER_RGB: u32 = 0x00ff_858d;
+const MIN_NETWORK_SCALE: f32 = 64.0 * 1024.0;
+
+pub(super) fn visible_rows(height: u32) -> usize {
+    (height.saturating_sub(FIXED_HEIGHT) / ROW_HEIGHT).clamp(1, ROWS as u32) as usize
+}
+
+/// Visible row slots for the current first row and hit count. Only these slots are formatted;
+/// the always-empty tail of the table is never touched.
+fn visible_slots(first: usize, viewport: usize, hits: usize) -> std::ops::Range<usize> {
+    0..viewport.min(hits.saturating_sub(first)).min(ROWS)
+}
+pub(super) struct Application {
+    snapshot: model::Snapshot,
+    histories: Histories,
+    graphs_dirty: bool,
+    pub(super) theme: SettingsSnapshot,
+    pub(super) theme_dirty: bool,
+    /// Metrics text and core meters change only with a new sample or a resize.
+    pub(super) metrics_dirty: bool,
+    /// Text last emitted into each core meter lane. A lane whose rendered percent did not change
+    /// skips its document calls and its colour math on the next sample.
+    core_text: [[u8; 4]; CORES],
+    /// Forces the next metrics paint to emit every lane (first paint, resize: the track width).
+    pub(super) core_marks_dirty: bool,
+    /// Core count whose lane visibility and static labels were last emitted.
+    lanes_shown: usize,
+    /// Row slots currently marked visible in the document. Hides are emitted only for the slots
+    /// that left the window, so the always-empty tail of the table costs nothing per paint.
+    painted_rows: usize,
+    sort: Sort,
+    descending: bool,
+    search_active: bool,
+    query: String,
+    first: usize,
+    selected: Option<(u32, u64)>,
+    hovered: Option<usize>,
+    rows: Vec<(u32, u64)>,
+    /// Formatted cells for the visible row slots, indexed by slot.
+    row_text: Vec<RowText>,
+    /// Matching process indices in display order. Rebuilt only when the snapshot, the sort or the
+    /// query changes, so a repaint for hover, a click or a scroll never re-sorts the whole table.
+    hits: Vec<usize>,
+    hits_dirty: bool,
+    /// Two ping-pong raster buffers per graph card: `image_rgba8_shared` keeps the last raster
+    /// alive, so the next sample draws into the uniquely-owned alternate instead of a new `Vec`.
+    graph_rasters: [[Arc<Vec<u8>>; 2]; 3],
+    graph_phase: usize,
+    context: bool,
+    confirm: bool,
+    pub(super) viewport: usize,
+    pub(super) window: (f32, f32),
+    pub(super) message: String,
+    actions: SyncSender<WorkerMsg>,
+    pub(super) window_visible: bool,
+}
+impl Application {
+    pub(super) fn new(theme: SettingsSnapshot, actions: SyncSender<WorkerMsg>) -> Self {
+        Self {
+            snapshot: model::Snapshot::default(),
+            histories: Histories::default(),
+            graphs_dirty: true,
+            theme,
+            theme_dirty: true,
+            metrics_dirty: true,
+            core_text: [[0_u8; 4]; CORES],
+            core_marks_dirty: true,
+            lanes_shown: usize::MAX,
+            painted_rows: 0,
+            sort: Sort::Cpu,
+            descending: true,
+            search_active: false,
+            query: String::new(),
+            first: 0,
+            selected: None,
+            hovered: None,
+            rows: Vec::new(),
+            row_text: (0..ROWS).map(|_| RowText::default()).collect(),
+            hits: Vec::new(),
+            hits_dirty: true,
+            graph_rasters: [
+                [Arc::default(), Arc::default()],
+                [Arc::default(), Arc::default()],
+                [Arc::default(), Arc::default()],
+            ],
+            graph_phase: 0,
+            context: false,
+            confirm: false,
+            viewport: visible_rows(HEIGHT),
+            window: (WIDTH as f32, HEIGHT as f32),
+            message: "Monitoring active · updates every second".into(),
+            actions,
+            window_visible: true,
+        }
+    }
+    pub(super) fn accept(&mut self, snapshot: model::Snapshot) {
+        let memory = if snapshot.mem_total == 0 {
+            0.0
+        } else {
+            100.0 * snapshot.mem_used as f32 / snapshot.mem_total as f32
+        };
+        self.histories.cpu.push(snapshot.cpu_total as f32);
+        self.histories.memory.push(memory);
+        self.histories.download.push(snapshot.net_rx as f32);
+        self.histories.upload.push(snapshot.net_tx as f32);
+        self.snapshot = snapshot;
+        self.hits_dirty = true;
+        self.graphs_dirty = true;
+        self.metrics_dirty = true;
+    }
+    /// Matching processes in display order, rebuilt only after the snapshot, sort or query changed.
+    fn ensure_hits(&mut self) {
+        if !self.hits_dirty {
+            return;
+        }
+        self.hits_dirty = false;
+        // A folded copy is only needed for a real query: `process_matches` short-circuits on `""`.
+        let query = if self.query.is_empty() {
+            String::new()
+        } else {
+            self.query.to_lowercase()
+        };
+        let sort = self.sort;
+        let descending = self.descending;
+        let processes = &self.snapshot.processes;
+        self.hits.clear();
+        self.hits.extend(
+            processes
+                .iter()
+                .enumerate()
+                .filter(|(_, process)| process_matches(process, &query))
+                .map(|(index, _)| index),
+        );
+        // The sampler hands processes over in ascending pid order. If that order already satisfies
+        // the selected sort, sorting cannot change it, so skip the O(n log n) pass; the check walks
+        // the list once and stops at the first inversion in the usual (pid-ordered) case.
+        let compare = |&ai: &usize, &bi: &usize| {
+            let a = &processes[ai];
+            let b = &processes[bi];
+            let order = match sort {
+                Sort::Cpu => a.cpu.total_cmp(&b.cpu),
+                Sort::Memory => a.rss_kib.cmp(&b.rss_kib),
+                Sort::Pid => a.pid.cmp(&b.pid),
+                // Folded in the comparator, so a name sort copies no `String` per process.
+                Sort::Name => folded_cmp(&a.name, &b.name),
+            };
+            let order = if descending { order.reverse() } else { order };
+            order.then_with(|| a.pid.cmp(&b.pid))
+        };
+        if !self
+            .hits
+            .windows(2)
+            .all(|pair| compare(&pair[0], &pair[1]).is_le())
+        {
+            self.hits.sort_unstable_by(compare);
+        }
+    }
+    fn selected_process(&self) -> Option<&model::Process> {
+        let (pid, start) = self.selected?;
+        self.snapshot
+            .processes
+            .iter()
+            .find(|p| p.pid == pid && p.start == start)
+    }
+    pub(super) fn paint(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+        let accent = accent_color(&self.theme);
+        if std::mem::take(&mut self.theme_dirty) {
+            self.paint_theme(doc, accent)?;
+        }
+        if std::mem::take(&mut self.metrics_dirty) {
+            self.paint_metrics(doc)?;
+        }
+        if std::mem::take(&mut self.graphs_dirty) {
+            self.paint_graphs(doc)?;
+        }
+        if self.window_visible {
+            self.paint_table(doc, accent)?;
+        }
+        self.paint_menus(doc)
+    }
+    fn paint_theme(&self, doc: &mut impl UiDocumentAccess, accent: u32) -> Result<(), String> {
+        let surface = surface_fill(&self.theme);
+        doc.background(
+            "task-manager",
+            UiColor::from_rgb(surface.rgb, surface.alpha),
+        )?;
+        flamewm_ui_x11::surface_style::project_surface_outline(doc, "task-manager", &self.theme)?;
+        doc.color_variable("--accent", UiColor::from_rgb(accent, 255))?;
+        doc.color_variable("--accent-soft", UiColor::from_rgb(accent, 42))?;
+        // Text and overlay tokens follow the appearance; the root defaults in task-manager.css are Dark.
+        flamewm_ui_document::appearance_tokens::project_appearance_tokens(doc, &self.theme)?;
+        doc.color_variable(
+            "--border",
+            flamewm_ui_x11::surface_style::surface_outline(&self.theme),
+        )?;
+        let menu = menu_surface(&self.theme);
+        for id in ["context", "confirm"] {
+            doc.background(
+                id,
+                UiColor::from_rgb(menu.fill.rgb, menu.fill.alpha.max(242)),
+            )?;
+            doc.corner_radius(id, menu.radius as f32)?;
+        }
+        doc.foreground("menu-end-text", UiColor::from_rgb(DANGER_RGB, 255))
+    }
+    fn paint_metrics(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+        let snapshot = &self.snapshot;
+        let count = snapshot.cores.len();
+        let columns = count.div_ceil(CORES_PER_COLUMN).clamp(1, CORE_COLUMNS);
+        let track = core_track_width(self.window.0, columns);
+        let force = std::mem::take(&mut self.core_marks_dirty);
+        // Two buffers reused for every element id and text cell: the metrics card updates on each
+        // sample, and `text_ref` then skips unchanged cells instead of allocating ~80 strings.
+        let mut id = String::with_capacity(24);
+        let mut text = String::with_capacity(64);
+        // Lane visibility and the static `0`..`31`/`31+` labels depend only on the core count, so
+        // they are emitted when it changes instead of on every 1 s sample.
+        if force || self.lanes_shown != count {
+            self.lanes_shown = count;
+            for column in 0..CORE_COLUMNS {
+                id.clear();
+                let _ = write!(id, "core-col-{column}");
+                doc.visible(&id, column == 0 || column * CORES_PER_COLUMN < count)?;
+            }
+            for i in 0..CORES {
+                id.clear();
+                let _ = write!(id, "core-{i}");
+                doc.visible(&id, i < count)?;
+            }
+            for i in 0..count.min(CORES) {
+                id.clear();
+                let _ = write!(id, "core-label-{i}");
+                text.clear();
+                if i == CORES - 1 && count > CORES {
+                    let _ = write!(text, "{i}+");
+                } else {
+                    let _ = write!(text, "{i}");
+                }
+                doc.text_ref(&id, &text)?;
+            }
+        }
+        let lanes = count.min(CORES);
+        for i in 0..lanes {
+            let overflow = i == CORES - 1 && count > CORES;
+            let value = if overflow {
+                snapshot.cores[i..].iter().sum::<f64>() / (count - i) as f64
+            } else {
+                snapshot.cores[i]
+            }
+            .clamp(0.0, 100.0);
+            // The lane renders an integer percent; when that rendered text is unchanged the
+            // meter keeps its previous text, fill width and colour, so an idle core costs no
+            // document call and no colour interpolation at all.
+            text.clear();
+            let _ = write!(text, "{value:.0}%");
+            let mut slot = [0_u8; 4];
+            slot[..text.len()].copy_from_slice(text.as_bytes());
+            if !force && self.core_text[i] == slot {
+                continue;
+            }
+            self.core_text[i] = slot;
+            id.clear();
+            let _ = write!(id, "core-pct-{i}");
+            doc.text_ref(&id, &text)?;
+            id.clear();
+            let _ = write!(id, "cpu-fill-{i}");
+            doc.size(&id, track * value as f32 / 100.0, 7.0)?;
+            doc.background(&id, UiColor::from_rgb(load_color(value), 255))?;
+        }
+        text.clear();
+        let _ = write!(text, "{count} threads");
+        doc.text_ref("cores-count", &text)?;
+        text.clear();
+        let _ = write!(text, "{:.0}%", snapshot.cpu_total);
+        doc.text_ref("cpu-total", &text)?;
+        doc.text_ref("cpu-value", &text)?;
+        text.clear();
+        let _ = write!(text, "Load {}", snapshot.load);
+        doc.text_ref("cpu-foot", &text)?;
+        text.clear();
+        let _ = write!(
+            text,
+            "{:.1} / {:.1} GiB",
+            gib(snapshot.mem_used),
+            gib(snapshot.mem_total)
+        );
+        doc.text_ref("mem-value", &text)?;
+        text.clear();
+        let _ = write!(
+            text,
+            "{:.1} / {:.1} GiB",
+            gib(snapshot.swap_used),
+            gib(snapshot.swap_total)
+        );
+        doc.text_ref("swap-text", &text)?;
+        doc.size(
+            "swap-fill",
+            fraction_width(snapshot.swap_used, snapshot.swap_total, 60),
+            5.0,
+        )?;
+        rate_into(&mut text, snapshot.net_rx + snapshot.net_tx);
+        doc.text_ref("net-value", &text)?;
+        rate_into(&mut text, snapshot.net_rx);
+        doc.text_ref("net-down", &text)?;
+        rate_into(&mut text, snapshot.net_tx);
+        doc.text_ref("net-up", &text)?;
+        text.clear();
+        let _ = write!(
+            text,
+            "{} processes · {} threads · {} running · up {}",
+            snapshot.tasks, snapshot.threads, snapshot.running, snapshot.uptime
+        );
+        doc.text_ref("summary", &text)?;
+        text.clear();
+        let _ = write!(text, "{:.0}%", snapshot.cpu_total);
+        doc.text_ref("head-cpu-pct", &text)?;
+        text.clear();
+        let _ = write!(
+            text,
+            "{:.0}%",
+            fraction_width(snapshot.mem_used, snapshot.mem_total, 100)
+        );
+        doc.text_ref("head-mem-pct", &text)
+    }
+    fn paint_graphs(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+        let network_scale = self
+            .histories
+            .download
+            .peak()
+            .max(self.histories.upload.peak())
+            .max(MIN_NETWORK_SCALE);
+        // Alternate the two raster buffers so the one the document still holds from the previous
+        // sample is never the one being overwritten: `Arc::make_mut` then reuses it in place.
+        self.graph_phase ^= 1;
+        let phase = self.graph_phase;
+        {
+            let histories = &self.histories;
+            let cpu = Arc::make_mut(&mut self.graph_rasters[0][phase]);
+            graph::render_into(
+                &[graph::Series {
+                    history: &histories.cpu,
+                    rgb: CPU_RGB,
+                    filled: true,
+                }],
+                100.0,
+                cpu,
+            );
+            let memory = Arc::make_mut(&mut self.graph_rasters[1][phase]);
+            graph::render_into(
+                &[graph::Series {
+                    history: &histories.memory,
+                    rgb: MEMORY_RGB,
+                    filled: true,
+                }],
+                100.0,
+                memory,
+            );
+            let net = Arc::make_mut(&mut self.graph_rasters[2][phase]);
+            graph::render_into(
+                &[
+                    graph::Series {
+                        history: &histories.download,
+                        rgb: DOWNLOAD_RGB,
+                        filled: true,
+                    },
+                    graph::Series {
+                        history: &histories.upload,
+                        rgb: UPLOAD_RGB,
+                        filled: false,
+                    },
+                ],
+                network_scale,
+                net,
+            );
+        }
+        let rasters = [
+            Arc::clone(&self.graph_rasters[0][phase]),
+            Arc::clone(&self.graph_rasters[1][phase]),
+            Arc::clone(&self.graph_rasters[2][phase]),
+        ];
+        for (id, pixels) in ["cpu-graph", "mem-graph", "net-graph"]
+            .into_iter()
+            .zip(rasters)
+        {
+            doc.image_rgba8_shared(id, id.to_owned(), graph::WIDTH, graph::HEIGHT, pixels)?;
+        }
+        Ok(())
+    }
+    fn paint_table(&mut self, doc: &mut impl UiDocumentAccess, accent: u32) -> Result<(), String> {
+        self.ensure_hits();
+        let max_first = self.hits.len().saturating_sub(self.viewport);
+        self.first = self.first.min(max_first);
+        // One id buffer and one value buffer for the search box and the column headers: a repaint
+        // costs no `String` per cell, and `text_ref` skips unchanged text inside the document. Row
+        // cells come from the per-slot `RowText` cache and are re-formatted only when they change.
+        let mut id = String::with_capacity(32);
+        let mut value = String::with_capacity(96);
+        value.clear();
+        if self.search_active {
+            let _ = write!(value, "{}▌", self.query);
+        } else if self.query.is_empty() {
+            value.push_str("Search processes");
+        } else {
+            let _ = write!(value, "{}  ×", self.query);
+        }
+        doc.text_ref("search", &value)?;
+        doc.text_ref("status", &self.message)?;
+        for (sort, id, label) in [
+            (Sort::Name, "head-name-label", "Name"),
+            (Sort::Pid, "head-pid-label", "PID"),
+            (Sort::Cpu, "head-cpu-label", "CPU"),
+            (Sort::Memory, "head-mem-label", "Memory"),
+        ] {
+            let arrow = match (self.sort == sort, self.descending) {
+                (false, _) => "",
+                (true, true) => " ↓",
+                (true, false) => " ↑",
+            };
+            value.clear();
+            let _ = write!(value, "{label}{arrow}");
+            doc.text_ref(id, &value)?;
+        }
+        self.rows.clear();
+        let total = self.snapshot.mem_total.max(1);
+        // Row slots that can be visible with the current first row. Their visibility flags are
+        // emitted only when this count moves: restating all 40 slots (25 of them always empty at
+        // the default window size) cost 40 document calls on every sample, repaint and scroll.
+        let shown_slots = visible_slots(self.first, self.viewport, self.hits.len());
+        let shown = shown_slots.end;
+        if shown != self.painted_rows {
+            for slot in self.painted_rows..shown {
+                id.clear();
+                let _ = write!(id, "row-{slot}");
+                doc.visible(&id, true)?;
+            }
+            for slot in shown..self.painted_rows {
+                id.clear();
+                let _ = write!(id, "row-{slot}");
+                doc.visible(&id, false)?;
+            }
+            self.painted_rows = shown;
+        }
+        for slot in 0..shown {
+            let p = &self.snapshot.processes[self.hits[self.first + slot]];
+            self.rows.push((p.pid, p.start));
+            let cells = &mut self.row_text[slot];
+            cells.update(p);
+            cell_id(&mut id, slot, "name");
+            doc.text_ref(&id, &cells.name_text)?;
+            cell_id(&mut id, slot, "dot");
+            doc.background(&id, UiColor::from_rgb(state_color(p.state), 255))?;
+            cell_id(&mut id, slot, "pid");
+            doc.text_ref(&id, &cells.pid_text)?;
+            cell_id(&mut id, slot, "user");
+            doc.text_ref(&id, &p.user)?;
+            cell_id(&mut id, slot, "state");
+            doc.text_ref(&id, state_name(p.state))?;
+            cell_id(&mut id, slot, "threads");
+            doc.text_ref(&id, &cells.threads_text)?;
+            cell_id(&mut id, slot, "pri");
+            doc.text_ref(&id, &cells.priority_text)?;
+            cell_id(&mut id, slot, "nice");
+            doc.text_ref(&id, &cells.nice_text)?;
+            cell_id(&mut id, slot, "virt");
+            doc.text_ref(&id, &cells.virt_text)?;
+            cell_id(&mut id, slot, "cpu");
+            doc.text_ref(&id, &cells.cpu_text)?;
+            cell_id(&mut id, slot, "mem");
+            doc.text_ref(&id, &cells.mem_text)?;
+            cell_id(&mut id, slot, "cmd");
+            doc.text_ref(&id, &p.command)?;
+            let memory_share = 100.0 * p.rss_kib as f64 / total as f64;
+            cell_id(&mut id, slot, "cpu");
+            doc.background(&id, UiColor::from_rgb(HEAT_RGB, heat_alpha(p.cpu / 50.0)))?;
+            cell_id(&mut id, slot, "mem");
+            doc.background(
+                &id,
+                UiColor::from_rgb(HEAT_RGB, heat_alpha(memory_share / 10.0)),
+            )?;
+            id.clear();
+            let _ = write!(id, "row-{slot}");
+            if self.selected == Some((p.pid, p.start)) {
+                doc.background(&id, UiColor::from_rgb(accent, 60))?;
+            } else if self.hovered == Some(slot) {
+                doc.background(&id, UiColor::from_rgb(accent, 32))?;
+            } else {
+                doc.background_clear(&id)?;
+            }
+        }
+        Ok(())
+    }
+    fn paint_menus(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+        doc.visible("context", self.context)?;
+        doc.visible("confirm", self.confirm)?;
+        // No menu open: skip the title/label formatting and the selected-process scan entirely.
+        if !self.context && !self.confirm {
+            return Ok(());
+        }
+        if let Some(process) = self.selected_process() {
+            doc.text(
+                "context-title",
+                format!("{} · PID {}", process.name, process.pid),
+            )?;
+            for (nice, label) in NICE_LEVELS {
+                let mark = if process.nice == nice {
+                    "✓  "
+                } else {
+                    "    "
+                };
+                doc.text(&format!("menu-nice-{nice}-text"), format!("{mark}{label}"))?;
+            }
+            doc.text(
+                "confirm-text",
+                format!("End {} (PID {})?", process.name, process.pid),
+            )?;
+        }
+        Ok(())
+    }
+    fn enqueue(&mut self, request: ProcessRequest) {
+        self.message = if self.actions.try_send(WorkerMsg::Action(request)).is_ok() {
+            "Applying process action…".into()
+        } else {
+            "Process action queue is full or unavailable".into()
+        };
+    }
+    fn choose(&mut self, row: usize) {
+        if let Some(identity) = self.rows.get(row).copied() {
+            self.selected = Some(identity);
+        }
+    }
+    fn choose_sort(&mut self, next: Sort) {
+        if self.sort == next {
+            self.descending = !self.descending;
+        } else {
+            self.sort = next;
+            self.descending = matches!(next, Sort::Cpu | Sort::Memory);
+        }
+        self.hits_dirty = true;
+        self.first = 0;
+    }
+    pub(super) fn action(
+        &mut self,
+        event: &UiActionEvent,
+        doc: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        if event.action == "scroll" {
+            // Native wheel events carry signed (dx,dy) text; do not scroll for pointer motion.
+            let dy = event
+                .text
+                .as_deref()
+                .and_then(|v| v.split_once(','))
+                .and_then(|(_, dy)| dy.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            if dy != 0.0 && event.y >= LIST_TOP as f32 {
+                self.ensure_hits();
+                let max = self.hits.len().saturating_sub(self.viewport);
+                if dy > 0.0 {
+                    self.first = (self.first + 3).min(max);
+                } else {
+                    self.first = self.first.saturating_sub(3);
+                }
+                self.context = false;
+                return self.paint(doc);
+            }
+            return Ok(());
+        }
+        if matches!(event.phase, UiActionPhase::Hover | UiActionPhase::Motion) {
+            let next = event
+                .action
+                .strip_prefix("tm.row.")
+                .and_then(|slot| slot.parse::<usize>().ok())
+                .filter(|slot| *slot < self.rows.len());
+            if next != self.hovered {
+                let previous = std::mem::replace(&mut self.hovered, next);
+                let accent = accent_color(&self.theme);
+                // One reused id buffer for the two rows that changed highlight.
+                let mut id = String::with_capacity(16);
+                for slot in [previous, next].into_iter().flatten() {
+                    id.clear();
+                    let _ = write!(id, "row-{slot}");
+                    if let Some((pid, start)) = self.rows.get(slot).copied() {
+                        if self.selected == Some((pid, start)) {
+                            doc.background(&id, UiColor::from_rgb(accent, 60))?;
+                        } else if next == Some(slot) {
+                            doc.background(&id, UiColor::from_rgb(accent, 32))?;
+                        } else {
+                            doc.background_clear(&id)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if event.phase != UiActionPhase::Release {
+            return Ok(());
+        }
+        let action = event.action.as_str();
+        if let Some(slot) = action
+            .strip_prefix("tm.row.")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            self.choose(slot);
+            self.confirm = false;
+            self.context = event.button == 3;
+            if self.context {
+                let (width, height) = self.window;
+                doc.position(
+                    "context",
+                    event.x.min(width - MENU_WIDTH).max(5.0),
+                    event.y.min(height - MENU_HEIGHT).max(5.0),
+                )?;
+            }
+        } else {
+            match action {
+                "tm.sort.cpu" => self.choose_sort(Sort::Cpu),
+                "tm.sort.mem" => self.choose_sort(Sort::Memory),
+                "tm.sort.pid" => self.choose_sort(Sort::Pid),
+                "tm.sort.name" => self.choose_sort(Sort::Name),
+                "tm.search" => {
+                    self.search_active = true;
+                    self.context = false;
+                }
+                "tm.refresh" => self.message = "Live data refreshes every second".into(),
+                "tm.cancel" => {
+                    self.context = false;
+                    self.confirm = false;
+                }
+                "tm.terminate" => {
+                    self.context = false;
+                    self.confirm = self.selected_process().is_some();
+                }
+                "tm.confirm-terminate" => {
+                    self.confirm = false;
+                    if let Some((pid, start)) = self.selected {
+                        self.enqueue(ProcessRequest::Terminate { pid, start });
+                    }
+                }
+                _ => {
+                    if let Some(nice) = action
+                        .strip_prefix("tm.nice.")
+                        .and_then(|s| s.parse::<i32>().ok())
+                    {
+                        self.context = false;
+                        if let Some((pid, start)) = self.selected {
+                            self.enqueue(ProcessRequest::Nice { pid, start, nice });
+                        }
+                    }
+                }
+            }
+        }
+        self.paint(doc)
+    }
+    pub(super) fn key(
+        &mut self,
+        key: &UiKeyEvent,
+        doc: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        if key.phase != UiKeyPhase::Press {
+            return Ok(());
+        }
+        let name = key.key.to_lowercase();
+        if self.confirm {
+            if name == "escape" {
+                self.confirm = false;
+            }
+            return self.paint(doc);
+        }
+        if self.search_active {
+            match name.as_str() {
+                "escape" | "return" | "enter" => self.search_active = false,
+                "backspace" => {
+                    self.query.pop();
+                    self.hits_dirty = true;
+                    self.first = 0;
+                }
+                _ => {
+                    if let Some(text) = &key.text {
+                        self.query
+                            .extend(text.chars().filter(|c| !c.is_control()).take(8));
+                        if self.query.chars().count() > 128 {
+                            self.query = self.query.chars().take(128).collect();
+                        }
+                        self.hits_dirty = true;
+                        self.first = 0;
+                    }
+                }
+            }
+        } else {
+            match name.as_str() {
+                "f3" | "/" => self.search_active = true,
+                "escape" => {
+                    self.query.clear();
+                    self.hits_dirty = true;
+                    self.context = false;
+                }
+                "f6" => self.choose_sort(match self.sort {
+                    Sort::Cpu => Sort::Memory,
+                    Sort::Memory => Sort::Pid,
+                    Sort::Pid => Sort::Name,
+                    Sort::Name => Sort::Cpu,
+                }),
+                "up" | "down" | "page_up" | "page_down" | "prior" | "next" => {
+                    self.ensure_hits();
+                    let len = self.hits.len();
+                    if len == 0 {
+                        return Ok(());
+                    }
+                    let pos = self
+                        .selected
+                        .and_then(|identity| {
+                            self.hits.iter().position(|&i| {
+                                let p = &self.snapshot.processes[i];
+                                (p.pid, p.start) == identity
+                            })
+                        })
+                        .unwrap_or(0);
+                    let step = match name.as_str() {
+                        "page_up" | "page_down" | "prior" | "next" => self.viewport,
+                        _ => 1,
+                    };
+                    let index = if matches!(name.as_str(), "up" | "page_up" | "prior") {
+                        pos.saturating_sub(step)
+                    } else {
+                        (pos + step).min(len - 1)
+                    };
+                    let proc_index = self.hits[index];
+                    let p = &self.snapshot.processes[proc_index];
+                    self.selected = Some((p.pid, p.start));
+                    if index < self.first {
+                        self.first = index;
+                    } else if index >= self.first + self.viewport {
+                        self.first = index + 1 - self.viewport;
+                    }
+                }
+                "f7" | "f8" => {
+                    if let Some(p) = self.selected_process() {
+                        let (pid, start, target) = (
+                            p.pid,
+                            p.start,
+                            (p.nice + if name == "f7" { -1 } else { 1 }).clamp(-20, 19),
+                        );
+                        self.enqueue(ProcessRequest::Nice {
+                            pid,
+                            start,
+                            nice: target,
+                        });
+                    }
+                }
+                "f9" => self.confirm = self.selected_process().is_some(),
+                _ => (),
+            }
+        }
+        self.paint(doc)
+    }
+}
+/// Writes one row-cell element id into the reused buffer: no `format!` per cell per paint.
+fn cell_id(id: &mut String, slot: usize, cell: &str) {
+    id.clear();
+    let _ = write!(id, "r-{slot}-{cell}");
+}
+fn rate_into(out: &mut String, bytes_per_second: f64) {
+    out.clear();
+    let value = bytes_per_second.max(0.0);
+    if value >= 1_048_576.0 {
+        let _ = write!(out, "{:.1} MiB/s", value / 1_048_576.0);
+    } else if value >= 1024.0 {
+        let _ = write!(out, "{:.1} KiB/s", value / 1024.0);
+    } else {
+        let _ = write!(out, "{value:.0} B/s");
+    }
+}
+fn state_name(state: char) -> &'static str {
+    match state {
+        'R' => "Running",
+        'S' => "Sleeping",
+        'D' => "Disk wait",
+        'Z' => "Zombie",
+        'T' => "Stopped",
+        't' => "Traced",
+        'I' => "Idle",
+        'X' | 'x' => "Dead",
+        _ => "Unknown",
+    }
+}
+fn state_color(state: char) -> u32 {
+    match state {
+        'R' => 0x004f_d18b,
+        'D' => 0x00f4_c152,
+        'Z' | 'X' | 'x' => 0x00ff_6b6b,
+        'T' | 't' => 0x00b7_7ee0,
+        _ => 0x007f_8389,
+    }
+}
+/// htop/btop-style meter colour: teal when idle, amber when busy, red when saturated.
+fn load_color(percent: f64) -> u32 {
+    const STOPS: [(f64, [f64; 3]); 3] = [
+        (0.0, [61.0, 219.0, 217.0]),
+        (60.0, [244.0, 193.0, 82.0]),
+        (100.0, [255.0, 107.0, 107.0]),
+    ];
+    let value = percent.clamp(0.0, 100.0);
+    let upper = STOPS
+        .iter()
+        .position(|(at, _)| value <= *at)
+        .unwrap_or(2)
+        .max(1);
+    let (low_at, low) = STOPS[upper - 1];
+    let (high_at, high) = STOPS[upper];
+    let t = (value - low_at) / (high_at - low_at);
+    let channel = |index: usize| (low[index] + (high[index] - low[index]) * t).round() as u32;
+    channel(0) << 16 | channel(1) << 8 | channel(2)
+}
+/// Windows 11-style heat cell: a faint tint at rest that deepens with the share in `fraction`.
+fn heat_alpha(fraction: f64) -> u8 {
+    (14.0 + 116.0 * fraction.clamp(0.0, 1.0)).round() as u8
+}
+/// Inner width of one core meter track, from the CSS geometry of `.metrics`, `.cores-card`,
+/// `.core-col` and `.core`: the flexible tracks share what the fixed cards and labels leave.
+fn core_track_width(window_width: f32, columns: usize) -> f32 {
+    const GRAPH_CARDS: f32 = 3.0 * 232.0;
+    const METRIC_GAPS: f32 = 3.0 * 12.0;
+    const METRIC_PADDING: f32 = 2.0 * 16.0;
+    const CARD_CHROME: f32 = 2.0 * 12.0 + 2.0 + 2.0;
+    const CORE_FIXED: f32 = 16.0 + 30.0 + 2.0 * 6.0;
+    const TRACK_CHROME: f32 = 2.0 * 1.0 + 2.0 * 1.0;
+    let columns = columns.max(1) as f32;
+    let card = window_width - GRAPH_CARDS - METRIC_GAPS - METRIC_PADDING - CARD_CHROME;
+    ((card - 14.0 * (columns - 1.0)) / columns - CORE_FIXED - TRACK_CHROME).max(0.0)
+}
+fn gib(value: u64) -> f64 {
+    value as f64 / 1_048_576.0
+}
+fn fraction_width(used: u64, total: u64, width: u32) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        (used.min(total) as f64 / total as f64 * f64::from(width)) as f32
+    }
+}
+fn accent_color(snapshot: &SettingsSnapshot) -> u32 {
+    flamewm_ui_core::accent::accent(snapshot).0
+}
+
+#[cfg(test)]
+mod tests;

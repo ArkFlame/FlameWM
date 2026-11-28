@@ -51,8 +51,7 @@ pub fn apply_render_acceleration(snapshot: &flamewm_api::settings::SettingsSnaps
     flamewm_render_x11::apply_render_backend_setting(snapshot);
 }
 
-use calloop::Interest;
-use flamewm_reactor::{FdAction, Reactor};
+use flamewm_reactor::{FdAction, Interest, Reactor};
 
 pub use flamewm_render_core::{ActionPhase, Overflow, PointerButton};
 pub use flamewm_render_x11::{

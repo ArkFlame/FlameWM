@@ -1212,7 +1212,6 @@ dependencies = [
 name = "flamewm-ui-x11"
 version = "0.1.7"
 dependencies = [
- "calloop 0.14.4",
  "flamewm-api",
  "flamewm-reactor",
  "flamewm-render-core",

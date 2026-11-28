@@ -12,7 +12,11 @@ use std::time::{Duration, Instant};
 
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, Interest, Mode, PostAction, Readiness, RegistrationToken};
+use calloop::{EventLoop, Mode, PostAction, Readiness, RegistrationToken};
+
+/// FD interest flag accepted by the registration methods. Re-exported through this facade so
+/// callers need no direct `calloop` dependency (`.vendor/smithay-master/src/reexports.rs:5`).
+pub use calloop::Interest;
 
 pub mod child_pipe;
 pub mod timeline;

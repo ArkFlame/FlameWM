@@ -180,3 +180,10 @@ release_binary_path: /home/linsaftw/.cache/cargo-target/release/flamewm
 {"crate_count":58,"total_rust_loc":427100,"direct_dependency_count":348,"release_binary_bytes":5897784,"binary_present":true}
 
 MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 release_binary=5897784 (binary from batch 1; not rebuilt). Wave 12 tests: 2367 pass 0 fail on 7 touched crates. FINDING: wave11 splits barely shrank big files (glass.rs 1604, projection.rs 1444, task-manager lib.rs 1434, icon_service.rs 1486): next wave must move whole responsibilities into new files, not helper stubs.
+
+## BATCH BUILD 3 / MEASURE ROUND 2 (wave 13: h01-h08)
+- Tests on touched crates: 1527 passed, 0 failed (fixes: stray `mod test_support;` in icon_service.rs, missing `Application` import and `pub(super) window_visible` in task-manager).
+- Release build OK: 5,898,008 bytes (round 1: 5,897,784; +224, splits only, no feature change).
+- x11-resize-check: PASS (max_rasters_per_sec=0 in summary; rate UNVERIFIED as a cap proof). CPU ticks not re-measured (machine load).
+- measure-loc: crates=58 (same), rust_loc=427,328 (+71 vs 427,257; splits add module headers), direct_deps=347 (-1, h06).
+- Splits: glass.rs 1604->570, others per unit Results. Levers in docs/BINARY_SIZE_LEVERS.md.
