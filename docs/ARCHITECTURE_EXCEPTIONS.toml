@@ -237,6 +237,7 @@ capability = "renderer-symbol"
 reason = "The template wrapper stores `RuntimeDocument`, layout results and backdrop slots so UI callers never build a document themselves."
 canonical_target = "crates/flamewm-render-core/src"
 remove_by = "0.3.0"
+[[exception]] path = "crates/flamewm-ui-document/src/template/tests.rs" capability = "renderer-symbol" reason = "Tests moved out of template.rs by the wave 14 split; they exercise the same RuntimeDocument wrapper the template.rs exception covers." canonical_target = "crates/flamewm-render-core/src" remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-wm/Cargo.toml"
