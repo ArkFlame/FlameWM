@@ -305,3 +305,10 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - Measured decode delta: terminal-0 516 kB (3,842 nodes), terminal-1 1,640 kB (12,290), terminal-2 4,904 kB (36,866), desktop 760 kB (5,359). About 133 B/node, matching the 140 B estimate.
 - The terminal decodes ONE tier at a time (main.rs:176/257), so the default 880x540 window pays 516 kB and tier 2 only appears for big windows. Lazy node decode has nothing left to save; rejected.
 - Remaining lever: shrink CompiledNode (3 Cow<str> = 72 B of ~133 B). Wide blast radius (codec, layout, paint); not started. Binary/RSS unchanged this round.
+
+## ROUND 26: Wayland drag composition, measured with FLAMEWM_PROFILE_COMPOSE=1 (content mode, nested, Xvfb, llvmpipe)
+- Idle: 0.6% CPU, 100% wait (confirms round 21).
+- Drag second 1 (ramp): process 33.7% CPU; loop-thread spans render 8.5% + wayland dispatch 1.8%.
+- Drag second 2: process 68.3% CPU, but loop-thread spans are only render 17.5% + wayland dispatch 4.2% (wall share, 78% wait). So ~2/3 of the drag CPU runs OUTSIDE the event-loop thread, in Mesa llvmpipe rasterizer threads (hotlist row 14), which no in-loop span can see.
+- Consequence: nested-software-GL drag CPU cannot rank compositor subsystems (row 1 dock/backdrop blur is inside `render`, 17.5% wall); a real-GPU session is still needed for row 1 (u166 stays UNMEASURED). No code change; binary/RSS unchanged.
+- next: per-thread split of the drag second (WAYLAND_RESIZE_THREADS=1 during the drag window, not only idle) to quantify llvmpipe threads vs main.
