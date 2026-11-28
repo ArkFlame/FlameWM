@@ -256,3 +256,6 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - Root cause: scripts/measure-panic-profile counted inline test modules. Fixed (stops at first #[cfg(test)], skips tests_*.rs/*_tests.rs). Production total 633 -> see docs/PANIC_PROFILE.md. Binary 5,902,920 B unchanged; resize check PASS 53 rasters/s.
 - Next: duplicate deps (cargo tree -d), idle RSS owner, startup statx floor.
 - Duplicate deps (cargo tree -d): all pairs come from upstream crates we do not own (winit 0.30 -> calloop 0.13/rustix 0.38/ahash->getrandom 0.3; smithay -> sha2 0.10/digest 0.10/cpufeatures 0.2/rand 0.9; fontdue -> hashbrown 0.15; png/tiny-skia -> miniz_oxide 0.8). Removing them needs patching vendored smithay/winit or dropping fontdue; not worth the risk without a measured binary-size gain. Revisit only with a size measurement.
+
+## ROUND 16
+- Idle RSS owner VERIFIED: scripts/measure-idle selects the process whose /proc/<pid>/exe ends in /flamewm, so 9,536 kB is the WM process itself (not Xvfb/strace). Steady state under strace: 2.4 wakeups/s, 1.2 statx/s (strace overhead inflates both vs the earlier 1.6/0.8 reading; noise, not a regression). Next: break down the 9.5 MB with scripts/proc-smaps-top.
