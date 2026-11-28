@@ -125,3 +125,10 @@ Real targets:
 | desktop | [anon] | 3592 kB | 3600 kB | +0 |
 | desktop | total Rss | 31320 kB | 30440 kB | -0.9 MB |
 Conclusion: the desktop "+5.7 MB regression" (R5, p87) is NOT real; the shell carries about +1.8 MB heap from the app-catalog warm-up. Profiles differ (fast vs release), so only [heap]/[anon] are compared.
+
+## Re-rank, rounds 21-28 (measured)
+- Row 2 (terminal tiers): MEASURED decode RSS per tier: 516 kB / 1,640 kB / 4,904 kB (tier 0/1/2, `tests/decode_rss.rs`). The terminal decodes one tier at a time, so a default window pays 516 kB; tier 2 is paid only by very large windows. Lazy node decode rejected (nothing left to save); the remaining lever is CompiledNode size (~133 B/node, 3 Cow<str> = 72 B), a wide-blast refactor worth about 1 MB at tier 2. Moves DOWN.
+- Rows 1 and 14: nested drag CPU is 68% llvmpipe threads, 28% compositor main thread (29 of 102 ticks, round 27). Row 1 (dock/backdrop blur, inside `render` = 17.5% wall) cannot be ranked without a real-GPU capture; both stay gated on that.
+- Row 10 (idle wakeups): compositor idle 0.6% CPU, 100% wait (round 26); the apparent nested spin was the test client (round 21). Stands.
+- Row 12 (dependency trim): the x11rb 0.13/0.14 split is smithay + winit only (round 22); upstream-held.
+- Largest actionable share now: none without a GPU session; next measured candidates are row 5 (task-manager 1 Hz /proc sampler, ~2.5% of one core while visible) and row 9 (PTY queue).
