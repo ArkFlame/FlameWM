@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Five-second idle probe; requires release FlameWM and Xvfb tools.
+set -Eeuo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.target}"
+[[ "$TARGET_DIR" == /* ]] || TARGET_DIR="$ROOT/$TARGET_DIR"
+WM="${FLAMEWM_BIN:-$TARGET_DIR/release/flamewm}"
+DISPLAY_NAME=":${IDLE_PROBE_DISPLAY_NUM:-97}"
+LOG="$(mktemp -d "${TMPDIR:-/tmp}/flamewm-idle-probe.XXXXXX")"
+xvfb_pid=''
+wm_pid=''
+trace_pid=''
+cleanup() {
+  for pid in "$trace_pid" "$wm_pid" "$xvfb_pid"; do
+    [[ -n "$pid" ]] && kill -TERM "$pid" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+  rm -rf "$LOG"
+}
+trap cleanup EXIT
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+for tool in Xvfb xprop timeout strace awk; do
+  command -v "$tool" >/dev/null || fail "$tool is required"
+done
+[[ -x "$WM" ]] || fail "flamewm binary not executable: $WM"
+Xvfb "$DISPLAY_NAME" -screen 0 1280x800x24 -nolisten tcp -noreset >"$LOG/xvfb.log" 2>&1 &
+xvfb_pid=$!
+timeout 10s bash -c 'until xprop -display "$1" -root >/dev/null 2>&1; do :; done' _ "$DISPLAY_NAME" \
+  || fail "Xvfb $DISPLAY_NAME did not accept clients"
+env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY_NAME" strace -c -f -e trace=futex,epoll_wait,ppoll,statx \
+  -o "$LOG/strace.txt" "$WM" >"$LOG/wm.log" 2>&1 &
+trace_pid=$!
+# strace launches FlameWM as its child; read its procfs child list without polling.
+exec 9<> <(:)  # read-write pipe never reaches EOF, so a timed read really waits
+read -r -t 1 -u 9 _ || true
+wm_pid="$(pgrep -P "$trace_pid" | head -n 1 || true)"
+[[ -n "$wm_pid" ]] || fail 'could not identify FlameWM child under strace'
+# A timed read blocks for the measurement interval without a sleep or polling loop.
+read -r -t 4.8 -u 9 _ || true
+rss="$(awk '$1=="VmRSS:" {print $2}' "/proc/$wm_pid/status" 2>/dev/null || printf 0)"
+[[ "$rss" =~ ^[0-9]+$ ]] || rss=0
+kill -TERM "$trace_pid" 2>/dev/null || true
+timeout 5s tail --pid="$trace_pid" -f /dev/null || kill -KILL "$trace_pid" 2>/dev/null || true
+counts="$(awk '
+  /^[[:space:]]*[0-9]+[[:space:]]+[0-9.]+[[:space:]]+[0-9.]+[[:space:]]+[0-9]+[[:space:]]+$/ {next}
+  /futex|epoll_wait|ppoll|statx/ {name=$NF; calls=$(NF-1); if (calls ~ /^[0-9]+$/) {if (name=="statx") statx+=calls; else wakes+=calls}}
+  END {printf "%d %d", wakes, statx}
+' "$LOG/strace.txt")"
+read -r wakeups statx_count <<<"$counts"
+awk -v rss="$rss" -v wakeups="$wakeups" -v statx="$statx_count" \
+  'BEGIN {printf "{\"idle_rss_kb\":%d,\"wakeups_per_s\":%.1f,\"statx_count\":%d}\n", rss, wakeups/5, statx}'

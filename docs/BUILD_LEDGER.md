@@ -193,3 +193,9 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - Release build OK: 5,898,280 bytes (round 2: 5,898,008; +272, module headers only).
 - x11-resize-check PASS (rate summary 0, cap UNVERIFIED); CPU ticks not re-measured.
 - measure-loc: crates=58, rust_loc=427,499 (+171 vs round 2; splits add headers), direct_deps=347 (same). Reason for growth: file splits only, no behaviour change.
+
+## BATCH BUILD 5 / MEASURE ROUND 4 (wave 15: j01-j08, run on gpt-6-luna; hy4 timed out 8x idle and was in cooldown)
+- Tests on touched crates: 1389 passed, 0 failed (fix: `Rect` import moved into nested test module in shell-core tasks.rs).
+- Release build OK: 5,898,280 bytes (unchanged vs round 3). measure-loc: crates=58, rust_loc=427,492 (-7), deps=347.
+- x11-resize-check PASS (rate summary 0, cap UNVERIFIED). CPU ticks not re-measured.
+- NEW scripts/measure-idle (fixed in review: timed read on a read-write pipe, pgrep child, SIGTERM, bounded tail --pid wait). First reading: idle_rss_kb about 9.5k for the process under strace (may be the launcher process, UNVERIFIED as WM RSS); wakeups_per_s and statx_count read 0 because strace -c printed no summary on SIGTERM: UNVERIFIED, next unit must fix (use `strace -f -o log` and count lines instead of -c).

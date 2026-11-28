@@ -5,7 +5,7 @@
 use flamewm_api::applications::DesktopApplication;
 use flamewm_api::panels::{PanelsSnapshot, TaskEntry, TaskEntryKind};
 use flamewm_api::window::{WindowSnapshot, WindowState};
-use flamewm_api::{DesktopAppId, OutputId, Rect, TaskEntryId, WindowRef};
+use flamewm_api::{DesktopAppId, OutputId, TaskEntryId, WindowRef};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskVisualState {
@@ -135,12 +135,10 @@ pub fn task_click_action(entry: &TaskEntry, windows: &[WindowSnapshot]) -> TaskC
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     mod task_output {
         use super::super::*;
         use flamewm_api::window::WindowState;
-        use flamewm_api::{DesktopAppId, TaskEntryId, WindowRef};
+        use flamewm_api::{DesktopAppId, Rect, TaskEntryId, WindowRef};
 
         fn window(id: u64, output: &str, state: WindowState) -> WindowSnapshot {
             WindowSnapshot {

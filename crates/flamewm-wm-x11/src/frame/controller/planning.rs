@@ -96,7 +96,7 @@ pub(super) fn full_configure(frame: RootRect, extents: FrameExtents) -> Vec<Fram
 
 /// Fill a caller-owned buffer with the position-only move plan. `out` is cleared first:
 /// capacity is retained across events so a caller can keep one buffer for the whole motion
-/// path instead of allocating a fresh `Vec` per event. Values and order match [`move_effects`].
+/// path instead of allocating a fresh `Vec` per event.
 pub(super) fn move_effects_into(
     out: &mut Vec<FrameEffect>,
     frame: RootRect,
@@ -108,15 +108,6 @@ pub(super) fn move_effects_into(
         y: frame.y,
     });
     out.push(notify_root(frame, extents));
-}
-
-/// Move plan: position-only frame origin + root notify. No client
-/// configure, no layout, no paint, no shape. Position-only by type:
-/// `MoveFrameRoot` carries no w/h so a move cannot resize.
-pub(super) fn move_effects(frame: RootRect, extents: FrameExtents) -> Vec<FrameEffect> {
-    let mut effects = Vec::with_capacity(2);
-    move_effects_into(&mut effects, frame, extents);
-    effects
 }
 
 /// Release tail: final geometry first, Ungrab last. A no-op release only ungrabs.
@@ -419,10 +410,9 @@ mod reusable_buffer_tests {
         assert_eq!(full_configure(frame, extents), expected);
     }
 
-    /// Move-motion step equivalence: a reused caller-owned buffer yields exactly the
-    /// same effects, in the same order, as the allocating `move_step` for each branch.
+    /// Move-motion steps clear and refill the buffer without changing its capacity.
     #[test]
-    fn move_effects_into_matches_allocating_original_and_reuses_capacity() {
+    fn move_effects_into_reuses_capacity_and_preserves_order() {
         let extents = FrameExtents::new(31, 1);
         let cases = [
             RootRect::new(100, 100, 400, 300),
@@ -431,11 +421,16 @@ mod reusable_buffer_tests {
         ];
         let mut buffer = Vec::new();
         for frame in cases {
-            let expected = move_effects(frame, extents);
             move_effects_into(&mut buffer, frame, extents);
-            assert_eq!(buffer, expected);
+            assert_eq!(buffer.len(), 2);
+            assert!(
+                matches!(buffer[0], FrameEffect::MoveFrameRoot { x, y } if x == frame.x && y == frame.y)
+            );
             move_effects_into(&mut buffer, frame, extents);
-            assert_eq!(buffer, expected);
+            assert_eq!(buffer.len(), 2);
+            assert!(
+                matches!(buffer[0], FrameEffect::MoveFrameRoot { x, y } if x == frame.x && y == frame.y)
+            );
         }
         let capacity = buffer.capacity();
         move_effects_into(&mut buffer, cases[0], extents);

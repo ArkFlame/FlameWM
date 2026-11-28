@@ -562,8 +562,8 @@ mod settings;
 
 pub use settings::*;
 pub(crate) use settings::{
-    glass_blur_px_from_settings, non_inherit_dock_material_from_settings,
-    reduce_transparency_from_settings, regular_blur_percent_from_settings,
+    non_inherit_dock_material_from_settings, reduce_transparency_from_settings,
+    regular_blur_percent_from_settings,
 };
 
 #[cfg(test)]
