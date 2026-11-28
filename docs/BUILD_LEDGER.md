@@ -250,3 +250,8 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - display_order.rs: temp-file cleanup failures now logged (stage/cause/blast_radius) except NotFound; event_pump.rs: .expect on infallible fetch replaced by an exhaustive match on Infallible + test.
 - scripts/measure-panic-profile + docs/PANIC_PROFILE.md added by p04 (unverified by me beyond the file existing; check it before relying on its totals).
 - p03 (canary split) and p06 (wm-x11 unwraps): no diff produced; p05 PARTIAL.
+
+## ROUND 15 (wave 22): panic profile corrected
+- Wave 22 (6 unwrap audits by crate) produced no code edits: workers classified every hit as test code or an infallible constant. 2433 tests pass in platform/shell/render-compiler/integrations-linux/wm-x11/ui-x11 (no source change).
+- Root cause: scripts/measure-panic-profile counted inline test modules. Fixed (stops at first #[cfg(test)], skips tests_*.rs/*_tests.rs). Production total 633 -> see docs/PANIC_PROFILE.md. Binary 5,902,920 B unchanged; resize check PASS 53 rasters/s.
+- Next: duplicate deps (cargo tree -d), idle RSS owner, startup statx floor.

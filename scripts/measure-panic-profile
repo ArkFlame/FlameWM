@@ -47,9 +47,9 @@ cmd_source() {
     crate="${src#crates/}"; crate="${crate%%/*}"
     count=0
     while IFS= read -r file; do
-      [[ "$file" == */tests.rs || "$file" == */tests/* ]] && continue
-      rg -q '#\[cfg\(test\)\]' "$file" && continue
-      matches="$( (rg --count-matches --no-heading 'unwrap[[:space:]]*\(|expect[[:space:]]*\(|panic![[:space:]]*\(|unreachable![[:space:]]*\(|todo![[:space:]]*\(' "$file" 2>/dev/null || true) | awk -F: '{n += $NF} END {print n+0}')"
+      [[ "$file" == */tests.rs || "$file" == */tests/* || "$file" == *_tests.rs || "$file" == */test_*.rs || "$file" == */tests_*.rs ]] && continue
+      # Count only production code: stop at the first #[cfg(test)] (inline test modules sit at file end); skip comments.
+      matches="$(awk '/^#\[cfg\(test\)\]/{exit} /^[[:space:]]*\/\//{next} /unwrap[[:space:]]*\(|expect[[:space:]]*\(|panic![[:space:]]*\(|unreachable![[:space:]]*\(|todo![[:space:]]*\(/{n++} END{print n+0}' "$file" 2>/dev/null)"
       count=$(( count + matches ))
     done < <(rg --files "$src" -g '*.rs' | sort)
     counts["$crate"]=$count
