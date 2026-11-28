@@ -106,16 +106,7 @@ impl WindowPort for X11Desktop {
         feature: WindowFeature,
         action: FeatureAction,
     ) -> FlameResult<()> {
-        let atom = match feature {
-            WindowFeature::Sticky => "_NET_WM_STATE_STICKY",
-            WindowFeature::Modal => "_NET_WM_STATE_MODAL",
-            WindowFeature::Shaded => "_NET_WM_STATE_SHADED",
-            WindowFeature::SkipTaskbar => "_NET_WM_STATE_SKIP_TASKBAR",
-            WindowFeature::SkipPager => "_NET_WM_STATE_SKIP_PAGER",
-            WindowFeature::Above => "_NET_WM_STATE_ABOVE",
-            WindowFeature::Below => "_NET_WM_STATE_BELOW",
-            WindowFeature::DemandsAttention => "_NET_WM_STATE_DEMANDS_ATTENTION",
-        };
+        let atom = shared::window_feature_atom(feature);
         self.send_state(self.check_window(w)?, self.atom(atom), action)
     }
 }

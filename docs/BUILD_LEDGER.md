@@ -320,3 +320,9 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 ## ROUND 28: panic profile overcounted test modules (60 -> 40), triage found no runtime-input panic
 - scripts/measure-panic-profile now skips `#[cfg(test)] mod x;` files. See docs/PANIC_PROFILE.md. Binary/RSS unchanged.
 - Damage-tracking review of the Wayland nested render path (render/mod.rs, gl_probe.rs): partial repaint is already in place and latched by a one-time buffer-age probe; nothing to cut without a real-GPU session.
+
+## ROUND 29: first duplicate-block sweep (scripts/find-dup-blocks) + one dedup landed
+- New reusable scripts/find-dup-blocks [WINDOW] [MIN_LINE_LEN]: windows of significant lines repeated across files. At 8/30 only 2 pairs; at 6/18 the real clusters are: wm-x11 vs x11-desktop `ports.rs`/`lib.rs` (two `X11Desktop` structs over the same ports; ~83 + 68 shared significant lines), integrations-linux bluetooth/mpris/power*, weather vs shell weather projection, settings app_impl_1/2.
+- Landed: `shared::window_feature_atom(WindowFeature)` replaces the identical 8-arm `_NET_WM_STATE_*` match in both `ports.rs` (-22 lines of duplicates, +test that all 8 features map to distinct atoms). Reference: the existing `shared.rs` extraction (round-earlier x11-desktop/shared).
+- Tests: flamewm-x11-desktop 49 + flamewm-wm-x11 691 passed. Binary size not re-measured (tiny).
+- next: shared atom-name table (7 spelled copies of `_NET_WM_STATE_*` incl. atoms.rs:137, lib.rs in both crates), then the integrations-linux cluster (4 files) and weather projection.

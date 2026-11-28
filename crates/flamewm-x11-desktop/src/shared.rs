@@ -5,7 +5,7 @@
 
 use flamewm_api::display::{DisplayMode, DisplaySnapshot, OutputSnapshot};
 use flamewm_api::input::PointerPosition;
-use flamewm_api::wm_features::{FeatureAction, WindowFeatureSnapshot};
+use flamewm_api::wm_features::{FeatureAction, WindowFeature, WindowFeatureSnapshot};
 use flamewm_api::workspace::WorkspaceSnapshot;
 use flamewm_api::{
     ErrorCode, FlameError, FlameResult, ModeId, OutputId, Point, Rect, Size, TransactionId,
@@ -50,6 +50,20 @@ pub fn window_geometry_aux(geometry: Rect) -> FlameResult<ConfigureWindowAux> {
             u32::try_from(geometry.height)
                 .map_err(|_| FlameError::invalid("window height is invalid"))?,
         ))
+}
+
+/// The EWMH `_NET_WM_STATE_*` atom name a [`WindowFeature`] toggles; one owner for both `X11Desktop`s.
+pub fn window_feature_atom(feature: WindowFeature) -> &'static str {
+    match feature {
+        WindowFeature::Sticky => "_NET_WM_STATE_STICKY",
+        WindowFeature::Modal => "_NET_WM_STATE_MODAL",
+        WindowFeature::Shaded => "_NET_WM_STATE_SHADED",
+        WindowFeature::SkipTaskbar => "_NET_WM_STATE_SKIP_TASKBAR",
+        WindowFeature::SkipPager => "_NET_WM_STATE_SKIP_PAGER",
+        WindowFeature::Above => "_NET_WM_STATE_ABOVE",
+        WindowFeature::Below => "_NET_WM_STATE_BELOW",
+        WindowFeature::DemandsAttention => "_NET_WM_STATE_DEMANDS_ATTENTION",
+    }
 }
 
 pub fn feature_snapshot(states: &[u32], atom: impl Fn(&str) -> Atom) -> WindowFeatureSnapshot {
@@ -326,6 +340,24 @@ mod tests {
         assert_eq!(aux.height, Some(480));
         assert!(window_geometry_aux(Rect::new(0, 0, 0, 10)).is_err());
         assert!(window_geometry_aux(Rect::new(0, 0, -1, 10)).is_err());
+    }
+
+    #[test]
+    fn every_window_feature_maps_to_a_distinct_net_wm_state_atom() {
+        let all = [
+            WindowFeature::Sticky,
+            WindowFeature::Modal,
+            WindowFeature::Shaded,
+            WindowFeature::SkipTaskbar,
+            WindowFeature::SkipPager,
+            WindowFeature::Above,
+            WindowFeature::Below,
+            WindowFeature::DemandsAttention,
+        ];
+        let names: std::collections::BTreeSet<_> =
+            all.iter().map(|f| window_feature_atom(*f)).collect();
+        assert_eq!(names.len(), all.len(), "each feature owns its own atom");
+        assert!(names.iter().all(|n| n.starts_with("_NET_WM_STATE_")));
     }
 
     #[test]

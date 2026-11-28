@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Find duplicated code blocks across production Rust files (no python, one awk pass).
+# Usage: scripts/find-dup-blocks [WINDOW=10] [MIN_LINE_LEN=30]
+# A block is WINDOW consecutive significant lines (trimmed, no blanks/comments, each >= MIN_LINE_LEN
+# chars) that appears in at least two different files. Prints `count files first-location` ranked by
+# count. Test files and build.rs are skipped. Output is a candidate list for a dedup unit, not a verdict.
+set -Eeuo pipefail
+W="${1:-10}"; MIN="${2:-30}"
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
+rg --files crates -g '*.rs' | rg -v '/tests?(/|_|\.rs)|_tests\.rs|/test_|build\.rs|examples/|fault_tests' | sort |
+  xargs awk -v W="$W" -v MIN="$MIN" '
+    FNR==1 { n=0; delete L; delete N }
+    /^[[:space:]]*(\/\/|#\[|$)/ { next }
+    { s=$0; gsub(/^[[:space:]]+|[[:space:]]+$/,"",s); if (length(s) < MIN) { n=0; delete L; delete N; next }
+      n++; L[n]=s; N[n]=FNR
+      if (n >= W) { k=""; for (i=n-W+1;i<=n;i++) k=k L[i] "\n"
+        if (!(k in first)) { first[k]=FILENAME ":" N[n-W+1]; files[k]=FILENAME; cnt[k]=1 }
+        else if (files[k] != FILENAME) { cnt[k]++; files[k]=FILENAME; loc[k]=loc[k] " " FILENAME ":" N[n-W+1] } } }
+    END { for (k in cnt) if (cnt[k] >= 2) print cnt[k], first[k] loc[k] }' |
+  sort -rn | head -n 40
