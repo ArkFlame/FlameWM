@@ -200,3 +200,8 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - x11-resize-check PASS (rate summary 0, cap UNVERIFIED). CPU ticks not re-measured.
 - NEW scripts/measure-idle (fixed in review: timed read on a read-write pipe, pgrep child, SIGTERM, bounded tail --pid wait). First reading: idle_rss_kb about 9.5k for the process under strace (may be the launcher process, UNVERIFIED as WM RSS); wakeups_per_s and statx_count read 0 because strace -c printed no summary on SIGTERM: UNVERIFIED, next unit must fix (use `strace -f -o log` and count lines instead of -c).
 - measure-idle fixed (raw `strace -f` lines + grep -c): FIRST REAL READING (window = first 5.8 s, INCLUDES STARTUP): idle_rss_kb=9568 (process under strace, may be the launcher), epoll/ppoll wakeups=358/s, statx=3912 total. Steady-state idle and per-source breakdown are the next units (wave16 k01/k02).
+
+## MEASURE ROUND 5 (wave 16, luna): idle and startup now measured
+- scripts/measure-idle steady-state (warmup 6 s): wakeups_per_s=1.6, statx_per_s=0.8, idle_rss_kb=9592 (UNVERIFIED which process). Idle is already low; the earlier 358/s was startup.
+- Startup statx 3910 total, breakdown in docs/STARTUP_STATX.md: icon theme dirs about 1500, ~/.local/bin about 600 (6x repeats), ~/.local/share about 400.
+- flamewm-api blue_light.rs small edit, tests 113 pass. k02/k03 PARTIAL (no traces from workers); I measured k03 myself.

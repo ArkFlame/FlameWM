@@ -132,7 +132,11 @@ pub fn parse_minutes(text: &str) -> Option<u32> {
 /// `start > end`. An empty window (`start == end`) is never active: it is the only reading that
 /// does not make the schedule either always-on or undefined.
 #[must_use]
-pub const fn schedule_active(now_minutes: u32, start_minutes: u32, end_minutes: u32) -> bool {
+pub(crate) const fn schedule_active(
+    now_minutes: u32,
+    start_minutes: u32,
+    end_minutes: u32,
+) -> bool {
     let now = now_minutes % MINUTES_PER_DAY;
     let start = start_minutes % MINUTES_PER_DAY;
     let end = end_minutes % MINUTES_PER_DAY;
