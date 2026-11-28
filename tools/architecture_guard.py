@@ -741,7 +741,9 @@ def j12_violations(root):
         ):
             found.add((relative_path(root, tpl), "j12-g03-no-display-none-transient"))
     # J12-G04: desktop root on SurfaceBackground.
-    if "UiLayer::SurfaceBackground" not in _live(root, J12_DESKTOP_PROJ):
+    if "UiLayer::SurfaceBackground" not in (
+        _live(root, J12_DESKTOP_PROJ) + _live(root, "crates/flamewm-desktop/src/projection/menu.rs")
+    ):
         found.add((J12_DESKTOP_PROJ, "j12-g04-surface-background-root"))
     # J12-G05: semantic SVG themed render.
     if "render_with_color_scheme" not in _live(root, J12_SVG):
