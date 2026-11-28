@@ -267,3 +267,6 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 
 ## ROUND 18: opt-level z rejected
 - flamewm-terminal release, same sources: opt-level z overrides 14,628,352 B vs committed s 14,385,136 B. z is LARGER by 243,216 B (+1.7%); on the flamewm binary it was identical (5,902,920 B both). No size gain anywhere measured, so the uncommitted z overrides were discarded (git checkout Cargo.toml). docs/OPT_LEVEL_PLAN.md decision: keep s.
+
+## ROUND 19: terminal doc-tier feasibility (r01) -> rejected
+- Worker study of crates/flamewm-terminal build.rs/pool.rs: tiers are not byte prefixes of each other (row-first nesting), a shared max tier cannot leave nodes unallocated (CompiledDocument owns the full Vec<CompiledNode>), and runtime generation would make flamewm-render-compiler a runtime dependency with unmeasured compile time. The only simple cut (embed only tier 2, ~3.0 MB less binary) would force the 12.2 MB decoded tier-2 document resident at every window size: trades disk for RAM, wrong direction. Rejected. Terminal binary stays 14,385,136 B; the real lever would be lazy node insertion in render-core (large change, needs a live per-tier RSS measurement first).
