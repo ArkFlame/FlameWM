@@ -187,3 +187,9 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - x11-resize-check: PASS (max_rasters_per_sec=0 in summary; rate UNVERIFIED as a cap proof). CPU ticks not re-measured (machine load).
 - measure-loc: crates=58 (same), rust_loc=427,328 (+71 vs 427,257; splits add module headers), direct_deps=347 (-1, h06).
 - Splits: glass.rs 1604->570, others per unit Results. Levers in docs/BINARY_SIZE_LEVERS.md.
+
+## BATCH BUILD 4 / MEASURE ROUND 3 (wave 14: i01-i08)
+- Tests on touched crates: 1578 + lock 171 re-run, 0 failed after fixes: lock `include_bytes!` paths need `../../../../` from `document/`; icons test `decode::builtin_glyph`; worker had inverted a lock-power-message assertion (restored to HEAD semantics).
+- Release build OK: 5,898,280 bytes (round 2: 5,898,008; +272, module headers only).
+- x11-resize-check PASS (rate summary 0, cap UNVERIFIED); CPU ticks not re-measured.
+- measure-loc: crates=58, rust_loc=427,499 (+171 vs round 2; splits add headers), direct_deps=347 (same). Reason for growth: file splits only, no behaviour change.

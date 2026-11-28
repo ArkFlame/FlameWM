@@ -1,43 +1,31 @@
 //! Lock screen document: compiled template, layout-driven geometry, theme,
 //! the per-output background, and the icon and avatar pixels.
-use std::fs;
-use std::path::Path;
-use std::sync::OnceLock;
-
-use flamewm_api::Rect;
-use flamewm_image_core::scale::{ScaleFilter, scale_rgba};
-use flamewm_image_core::{ImageSourceFormat, RgbaImage, SvgColorScheme, decode_bytes, svg};
 use flamewm_ui_document::{RuntimeImage, UiColor, UiDocumentAccess, UiTemplate, decode_document};
 
-use crate::background;
+mod pixels;
+mod wallpaper;
+
+pub use pixels::circle_crop;
+pub use wallpaper::{
+    background_for_output, background_image, cover_rgba, release_wallpaper_caches,
+    shared_root_background,
+};
+
+use pixels::{avatar_runtime, svg_image};
+
 use crate::layout::{self, LockLayout, Placed, RefRect};
 use crate::power::{POWER_ORDER, PowerView};
-use crate::settings::{DEFAULT_BACKGROUND, LockBackgroundMode, LockSettings};
+use crate::settings::LockSettings;
 use crate::view::LockView;
 
 const LOCK_ARTIFACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-lock.rwr"));
 const BACKGROUND_ID: &str = "lock-bg";
-/// Lock background used when `lockBackgroundImage` is empty (Unsplash License, see LICENSES/).
-const BUILTIN_BACKGROUND: &[u8] = include_bytes!("../../../assets/wallpapers/fitz-roy-laguna.webp");
-const BUILTIN_BACKGROUND_SOURCE: &str = "builtin:fitz-roy-laguna.webp";
-/// Lazily decoded built-in wallpaper. Ported from
-/// `.vendor/coconut-main/crates/core/src/geo.rs:18-24`: the `include_bytes!` blob stays on the
-/// cold path and `get_or_init` parses it once, only when a default background is first requested.
-fn builtin_background_rgba() -> Option<&'static RgbaImage> {
-    static DECODED: OnceLock<Option<RgbaImage>> = OnceLock::new();
-    DECODED
-        .get_or_init(|| decode_bytes(BUILTIN_BACKGROUND, ImageSourceFormat::Webp).ok())
-        .as_ref()
-}
 const POWER_ICONS: [&[u8]; 4] = [
     include_bytes!("../../../assets/web/breeze/lock/system-suspend.svg"),
     include_bytes!("../../../assets/web/breeze/lock/system-reboot.svg"),
     include_bytes!("../../../assets/web/breeze/lock/system-shutdown.svg"),
     include_bytes!("../../../assets/web/breeze/lock/system-switch-user.svg"),
 ];
-const AVATAR_OUTLINE: &[u8] = include_bytes!("../../../assets/web/lock/avatar-outline.svg");
-/// Profile picture diameter as a share of the avatar ring, so the ring stays visible.
-const AVATAR_PICTURE_SCALE: f64 = 0.8;
 /// Liquid-glass password field: a translucent white fill and a lighter rim (iOS style).
 const FIELD_GLASS: UiColor = UiColor {
     r: 255,
@@ -100,244 +88,6 @@ pub fn self_test() -> Result<(), String> {
         return Err("lock view projection changed unexpectedly".to_string());
     }
     Ok(())
-}
-
-/// Background for a `width` x `height` output: the cover-scaled background image
-/// when one decodes, else the reference navy gradient (default colour) or a flat
-/// fill of the configured `lockBackgroundColor`.
-#[must_use]
-pub fn background_image(settings: &LockSettings, width: u32, height: u32) -> RuntimeImage {
-    let mut image = decoded_background(settings, width, height).unwrap_or_else(|| {
-        let pixels = if settings.background_color == DEFAULT_BACKGROUND {
-            background::reference_navy(width, height)
-        } else {
-            background::flat(width, height, settings.background_color)
-        };
-        RuntimeImage {
-            source: "lock-background".to_string(),
-            width,
-            height,
-            pixels,
-        }
-    });
-    // Blur and dim once here; a failed blur keeps the sharp picture rather than no background.
-    let _ = background::post_process(
-        &mut image.pixels,
-        width,
-        height,
-        settings.blur_percent,
-        settings.dim_percent,
-    );
-    image
-}
-
-/// The root-sized lock background that every output crops from when `shareWallpaper` is on.
-/// Compute it once per pass and pass it to `background_for_output`; `None` when sharing is off
-/// or the root is empty.
-#[must_use]
-pub fn shared_root_background(settings: &LockSettings, root: Rect) -> Option<RuntimeImage> {
-    (settings.share_wallpaper && root.is_valid())
-        .then(|| background_image(settings, root.width as u32, root.height as u32))
-}
-
-/// Background for `output`: the matching crop of the shared `canvas` when one is given,
-/// else an independent cover-scaled background for the output.
-#[must_use]
-pub fn background_for_output(
-    settings: &LockSettings,
-    root: Rect,
-    output: Rect,
-    canvas: Option<&RuntimeImage>,
-) -> RuntimeImage {
-    let width = output.width.max(1) as u32;
-    let height = output.height.max(1) as u32;
-    if let Some(canvas) = canvas.filter(|_| output.is_valid())
-        && let Some(crop) = crop_runtime_image(
-            canvas,
-            (output.x - root.x).max(0) as u32,
-            (output.y - root.y).max(0) as u32,
-            width,
-            height,
-        )
-    {
-        return crop;
-    }
-    background_image(settings, width, height)
-}
-
-fn crop_runtime_image(
-    image: &RuntimeImage,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-) -> Option<RuntimeImage> {
-    if width == 0
-        || height == 0
-        || x.checked_add(width)? > image.width
-        || y.checked_add(height)? > image.height
-    {
-        return None;
-    }
-    let stride = usize::try_from(image.width).ok()?.checked_mul(4)?;
-    let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
-    let capacity = row_bytes.checked_mul(usize::try_from(height).ok()?)?;
-    if image.pixels.len() != stride.checked_mul(usize::try_from(image.height).ok()?)? {
-        return None;
-    }
-    let left = usize::try_from(x).ok()?.checked_mul(4)?;
-    let top = usize::try_from(y).ok()?;
-    let mut pixels = Vec::with_capacity(capacity);
-    for row in top..top + usize::try_from(height).ok()? {
-        let start = row.checked_mul(stride)?.checked_add(left)?;
-        pixels.extend_from_slice(image.pixels.get(start..start.checked_add(row_bytes)?)?);
-    }
-    Some(RuntimeImage {
-        source: image.source.clone(),
-        width,
-        height,
-        pixels,
-    })
-}
-
-/// Identity of one cached cover-scaled wallpaper raster. Output size is part of the key: a fresh
-/// output geometry must not reuse pixels composed for a different geometry. Byte length and mtime
-/// match the on-disk decode cache, so an edited file cannot serve stale pixels.
-#[derive(Clone, PartialEq, Eq)]
-struct OutputRasterKey {
-    source: String,
-    len: u64,
-    mtime_ns: u128,
-    width: u32,
-    height: u32,
-}
-
-/// Bound on retained wallpaper rasters. One entry per source and output size; the least recently
-/// used entry is evicted, so a changing monitor layout cannot grow the cache without limit.
-const MAX_OUTPUT_RASTERS: usize = 8;
-
-static OUTPUT_RASTERS: OnceLock<std::sync::Mutex<Vec<(OutputRasterKey, RuntimeImage)>>> =
-    OnceLock::new();
-
-fn output_rasters() -> &'static std::sync::Mutex<Vec<(OutputRasterKey, RuntimeImage)>> {
-    OUTPUT_RASTERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-}
-
-/// Returns the cached raster for `key`, decoding only on a miss. The full-resolution image is
-/// owned by the decode closure and dropped as soon as `cover_rgba` returns, so no second,
-/// source-sized copy stays resident beside the output-sized one.
-fn cached_cover(
-    key: OutputRasterKey,
-    decode: impl FnOnce() -> Option<RgbaImage>,
-    width: u32,
-    height: u32,
-) -> Option<RuntimeImage> {
-    {
-        let mut cache = output_rasters()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(index) = cache.iter().position(|(cached, _)| *cached == key) {
-            let (_, image) = cache.remove(index);
-            let result = image.clone();
-            cache.push((key, result.clone()));
-            return Some(result);
-        }
-    }
-    let natural = decode()?;
-    let image = RuntimeImage::from_rgba(key.source.clone(), cover_rgba(&natural, width, height)?);
-    // `natural` ends here; only the output-sized raster is retained below.
-    let mut cache = output_rasters()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.len() >= MAX_OUTPUT_RASTERS {
-        cache.remove(0);
-    }
-    cache.push((key, image.clone()));
-    Some(image)
-}
-
-/// Drops the cached output-sized rasters after unlock. A later lock show decodes the same bytes
-/// and composes them with the same cover, so every presented pixel is unchanged.
-pub fn release_wallpaper_caches() {
-    if let Some(cache) = OUTPUT_RASTERS.get()
-        && let Ok(mut guard) = cache.lock()
-    {
-        guard.clear();
-    }
-    flamewm_image_core::decode_cache::release_shared_raster();
-}
-
-/// Reads and cover-scales the configured background image to the screen, or the
-/// built-in lock background when none is configured. Any failure returns `None`,
-/// so the caller falls back to a colour.
-fn decoded_background(settings: &LockSettings, width: u32, height: u32) -> Option<RuntimeImage> {
-    match (
-        settings.background_mode,
-        settings.background_image.as_deref(),
-    ) {
-        (LockBackgroundMode::Custom, Some(path)) => {
-            let identity = fs::metadata(path).ok().and_then(|meta| {
-                Some((
-                    meta.len(),
-                    meta.modified()
-                        .ok()?
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()?
-                        .as_nanos(),
-                ))
-            });
-            let (len, mtime_ns) = identity.unwrap_or((0, 0));
-            cached_cover(
-                OutputRasterKey {
-                    source: path.display().to_string(),
-                    len,
-                    mtime_ns,
-                    width,
-                    height,
-                },
-                || flamewm_image_core::wallpaper::decode_file(path).ok(),
-                width,
-                height,
-            )
-        }
-        (LockBackgroundMode::Default, _) => cached_cover(
-            OutputRasterKey {
-                source: BUILTIN_BACKGROUND_SOURCE.to_string(),
-                len: 0,
-                mtime_ns: 0,
-                width,
-                height,
-            },
-            || builtin_background_rgba().cloned(),
-            width,
-            height,
-        ),
-        // Solid colour, or a custom mode without a saved path: the caller paints the colour.
-        _ => None,
-    }
-}
-
-/// Scales `image` to fully cover `width` x `height` and crops the centre.
-#[must_use]
-pub fn cover_rgba(image: &RgbaImage, width: u32, height: u32) -> Option<RgbaImage> {
-    if image.width == 0 || image.height == 0 || width == 0 || height == 0 {
-        return None;
-    }
-    let scale_x = f64::from(width) / f64::from(image.width);
-    let scale_y = f64::from(height) / f64::from(image.height);
-    let scale = scale_x.max(scale_y);
-    let scaled_w = ((f64::from(image.width) * scale).ceil() as u32).max(width);
-    let scaled_h = ((f64::from(image.height) * scale).ceil() as u32).max(height);
-    let scaled = scale_rgba(image, scaled_w, scaled_h, ScaleFilter::Bilinear)?;
-    let left = (scaled_w - width) / 2;
-    let top = (scaled_h - height) / 2;
-    let row_bytes = width as usize * 4;
-    let mut pixels = Vec::with_capacity(row_bytes * height as usize);
-    for row in 0..height {
-        let start = ((top + row) as usize * scaled_w as usize + left as usize) * 4;
-        pixels.extend_from_slice(&scaled.pixels[start..start + row_bytes]);
-    }
-    RgbaImage::from_rgba8(width, height, pixels)
 }
 
 /// Applies the settings that do not change while the lock is shown: the
@@ -664,98 +414,6 @@ fn px(placed: Placed) -> u32 {
     placed.rect.w as u32
 }
 
-/// Renders an SVG icon to a square `size` x `size` image, resolving
-/// `currentColor` the same way the compiled shell assets do.
-fn svg_image(bytes: &[u8], size: u32) -> Result<RuntimeImage, String> {
-    let image = if svg::uses_current_color_scheme(bytes) {
-        svg::render_with_color_scheme(bytes, size, size, &SvgColorScheme::flame_default())?
-    } else {
-        svg::render(bytes, size, size)?
-    };
-    Ok(RuntimeImage::from_rgba(format!("lock-svg-{size}"), image))
-}
-
-/// The avatar ring at `size`, with the profile picture composited inside it when one decodes.
-/// Any decode failure falls back to the default ring icon.
-fn avatar_runtime(settings: &LockSettings, size: u32) -> Result<RuntimeImage, String> {
-    let ring = svg_image(AVATAR_OUTLINE, size)?;
-    let inner = ((f64::from(size) * AVATAR_PICTURE_SCALE).round() as u32).max(1);
-    let picture = settings
-        .avatar_image
-        .as_deref()
-        .and_then(decode_file)
-        .and_then(|image| circle_crop(&image, inner));
-    let Some(picture) = picture else {
-        return Ok(ring);
-    };
-    let Some(mut base) = RgbaImage::from_rgba8(ring.width, ring.height, ring.pixels.clone()) else {
-        return Ok(ring);
-    };
-    let offset = (size - inner) / 2;
-    composite_over(&mut base, &picture, offset, offset);
-    Ok(RuntimeImage::from_rgba(
-        format!("lock-avatar-picture-{size}"),
-        base,
-    ))
-}
-
-fn decode_file(path: &Path) -> Option<RgbaImage> {
-    let format = ImageSourceFormat::from_extension(path)?;
-    let bytes = fs::read(path).ok()?;
-    decode_bytes(&bytes, format).ok()
-}
-
-/// Square `diameter` crop of `image` (cover-scaled, centred) clipped to a circle. The edge
-/// is anti-aliased over one pixel; everything outside the circle is transparent.
-#[must_use]
-pub fn circle_crop(image: &RgbaImage, diameter: u32) -> Option<RgbaImage> {
-    let square = cover_rgba(image, diameter, diameter)?;
-    let (width, height) = (square.width, square.height);
-    let mut pixels = square.pixels;
-    let radius = f64::from(diameter) / 2.0;
-    for y in 0..height {
-        for x in 0..width {
-            let dx = f64::from(x) + 0.5 - radius;
-            let dy = f64::from(y) + 0.5 - radius;
-            let coverage = (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
-            let alpha = ((y * width + x) * 4 + 3) as usize;
-            pixels[alpha] = (f64::from(pixels[alpha]) * coverage).round() as u8;
-        }
-    }
-    RgbaImage::from_rgba8(width, height, pixels)
-}
-
-/// Straight-alpha "over" of `top` onto `base` with its top-left corner at (`x0`, `y0`).
-fn composite_over(base: &mut RgbaImage, top: &RgbaImage, x0: u32, y0: u32) {
-    for ty in 0..top.height {
-        for tx in 0..top.width {
-            let (bx, by) = (x0 + tx, y0 + ty);
-            if bx >= base.width || by >= base.height {
-                continue;
-            }
-            let src = ((ty * top.width + tx) * 4) as usize;
-            let dst = ((by * base.width + bx) * 4) as usize;
-            let sa = f64::from(top.pixels[src + 3]) / 255.0;
-            if sa == 0.0 {
-                continue;
-            }
-            let da = f64::from(base.pixels[dst + 3]) / 255.0;
-            let oa = sa + da * (1.0 - sa);
-            for channel in 0..3 {
-                let sc = f64::from(top.pixels[src + channel]);
-                let dc = f64::from(base.pixels[dst + channel]);
-                let oc = if oa > 0.0 {
-                    (sc * sa + dc * da * (1.0 - sa)) / oa
-                } else {
-                    0.0
-                };
-                base.pixels[dst + channel] = oc.round() as u8;
-            }
-            base.pixels[dst + 3] = (oa * 255.0).round() as u8;
-        }
-    }
-}
-
 fn scaled(reference_px: f64, s: f64) -> u32 {
     (reference_px * s)
         .round()
@@ -771,50 +429,12 @@ mod tests {
     use flamewm_ui_document::UiDocument;
 
     use super::*;
+    use crate::background;
     use crate::clock::ClockFormat;
     use crate::native_time::LocalTime;
     use crate::power::Confirmable;
     use crate::secret::PasswordBuffer;
     use crate::state::Status;
-
-    #[test]
-    fn output_raster_cache_reuses_pixels_and_stays_bounded() {
-        release_wallpaper_caches();
-        for size in 1..=(MAX_OUTPUT_RASTERS + 2) as u8 {
-            let key = OutputRasterKey {
-                source: format!("cache-test-{size}"),
-                len: 0,
-                mtime_ns: 0,
-                width: 2,
-                height: 2,
-            };
-            let first = cached_cover(
-                key.clone(),
-                || {
-                    Some(RgbaImage {
-                        width: 2,
-                        height: 2,
-                        pixels: vec![size; 16],
-                    })
-                },
-                2,
-                2,
-            )
-            .expect("first cover");
-            let second = cached_cover(key, || panic!("a cache hit must not decode"), 2, 2)
-                .expect("cached cover");
-            assert_eq!(
-                first.pixels, second.pixels,
-                "cache hit must be pixel-identical"
-            );
-        }
-        let held = output_rasters()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len();
-        assert!(held <= MAX_OUTPUT_RASTERS, "cache grew to {held} rasters");
-        release_wallpaper_caches();
-    }
 
     /// Records what the document layer writes, keyed by node id.
     #[derive(Default)]
@@ -1110,76 +730,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn empty_image_uses_builtin_background_and_undecodable_falls_back_to_colour() {
-        let builtin = background_image(&LockSettings::default(), 64, 36);
-        assert_eq!(builtin.source, BUILTIN_BACKGROUND_SOURCE);
-        assert_eq!((builtin.width, builtin.height), (64, 36));
-        assert_ne!(builtin.pixels, background::reference_navy(64, 36));
-
-        let missing = unreadable(LockBackgroundMode::Custom);
-        let navy = background_image(&missing, 64, 36);
-        assert_eq!(navy.pixels, background::reference_navy(64, 36));
-
-        let custom = LockSettings {
-            background_color: [1, 2, 3],
-            ..unreadable(LockBackgroundMode::Custom)
-        };
-        let flat = background_image(&custom, 4, 4);
-        assert_eq!(&flat.pixels[..4], &[1, 2, 3, 255]);
-    }
-
-    #[test]
-    fn builtin_background_decode_is_cached_and_pixel_identical() {
-        let cached = super::builtin_background_rgba().expect("builtin wallpaper decodes");
-        let direct = decode_bytes(BUILTIN_BACKGROUND, ImageSourceFormat::Webp)
-            .expect("direct wallpaper decode");
-        assert_eq!(cached.width, direct.width);
-        assert_eq!(cached.height, direct.height);
-        assert_eq!(cached.pixels, direct.pixels);
-        let again = super::builtin_background_rgba().expect("cached wallpaper decode");
-        assert!(std::ptr::eq(cached, again), "decode must be reused");
-    }
-
-    #[test]
-    fn solid_mode_paints_the_colour_and_default_mode_keeps_the_builtin_picture() {
-        let builtin = background_image(&LockSettings::default(), 64, 36);
-        let solid = unreadable(LockBackgroundMode::Solid);
-        let cleared = background_image(&solid, 64, 36);
-        assert_eq!(cleared.pixels, background::reference_navy(64, 36));
-        assert_ne!(
-            builtin.pixels, cleared.pixels,
-            "Clear must not look like Default"
-        );
-    }
-
-    /// Settings whose picture path does not exist, with blur and dim off.
-    fn unreadable(mode: LockBackgroundMode) -> LockSettings {
-        LockSettings {
-            background_image: Some("/nonexistent/flamewm-lock-background.png".into()),
-            background_mode: mode,
-            blur_percent: 0,
-            dim_percent: 0,
-            ..LockSettings::default()
-        }
-    }
-
-    fn solid(width: u32, height: u32) -> RgbaImage {
-        // Left half red, right half blue, so cropping is observable.
-        let mut pixels = Vec::new();
-        for _ in 0..height {
-            for x in 0..width {
-                let color = if x < width / 2 {
-                    [255, 0, 0, 255]
-                } else {
-                    [0, 0, 255, 255]
-                };
-                pixels.extend_from_slice(&color);
-            }
-        }
-        RgbaImage::from_rgba8(width, height, pixels).expect("valid image")
-    }
-
     /// Every `lock-*` node in the template must be hidden by the saver, or a widget stays
     /// visible and clickable during Ribbons. Only the root and background stay shown.
     #[test]
@@ -1220,29 +770,6 @@ mod tests {
                 "{id} must be hidden"
             );
         }
-    }
-
-    #[test]
-    fn cover_scales_and_crops_to_exact_size() {
-        let source = solid(4, 2);
-        let cover = cover_rgba(&source, 3, 3).expect("cover");
-        assert_eq!((cover.width, cover.height), (3, 3));
-        assert_eq!(cover.pixels.len(), 3 * 3 * 4);
-        assert!(cover.is_fully_opaque());
-    }
-
-    #[test]
-    fn cover_keeps_aspect_by_cropping_not_stretching() {
-        // A 2x1 image onto a 1x1 target: the wide image crops its sides.
-        let source = solid(2, 1);
-        let cover = cover_rgba(&source, 1, 1).expect("cover");
-        assert_eq!(cover.pixels.len(), 4);
-    }
-
-    #[test]
-    fn cover_rejects_empty_dimensions() {
-        let source = solid(2, 2);
-        assert!(cover_rgba(&source, 0, 4).is_none());
     }
 
     #[test]
@@ -1298,43 +825,6 @@ mod tests {
     }
 
     #[test]
-    fn circle_crop_is_opaque_in_the_centre_and_transparent_in_the_corners() {
-        let circle = circle_crop(&solid(40, 20), 20).expect("crop");
-        assert_eq!((circle.width, circle.height), (20, 20));
-        let alpha = |x: usize, y: usize| circle.pixels[(y * 20 + x) * 4 + 3];
-        assert_eq!(alpha(10, 10), 255);
-        assert_eq!(alpha(0, 0), 0);
-        assert_eq!(alpha(19, 19), 0);
-        assert!(
-            circle.pixels.chunks(4).any(|p| p[3] > 0 && p[3] < 255),
-            "edge is anti-aliased"
-        );
-    }
-
-    #[test]
-    fn composite_puts_an_opaque_picture_over_the_ring() {
-        let mut base = RgbaImage::from_rgba8(4, 4, [0, 0, 0, 0].repeat(16)).expect("base");
-        composite_over(&mut base, &solid(2, 2), 1, 1);
-        assert_eq!(
-            &base.pixels[(4 + 1) * 4..(4 + 1) * 4 + 4],
-            &[255, 0, 0, 255]
-        );
-        assert_eq!(base.pixels[3], 0, "outside the picture stays transparent");
-    }
-
-    #[test]
-    fn default_avatar_has_no_picture_when_path_is_unset_or_undecodable() {
-        let default = avatar_runtime(&LockSettings::default(), 68).expect("default");
-        let broken = LockSettings {
-            avatar_image: Some("/nonexistent/flamewm-avatar.png".into()),
-            ..LockSettings::default()
-        };
-        let fallback = avatar_runtime(&broken, 68).expect("fallback");
-        assert_eq!(default.pixels, fallback.pixels);
-        assert_eq!(default.source, "lock-svg-68");
-    }
-
-    #[test]
     fn self_test_document_decodes() {
         self_test().expect("compiled lock document decodes");
     }
@@ -1351,49 +841,5 @@ mod tests {
         apply_document(&mut document, &settings, 1280, 720, background(1280, 720))
             .expect("apply document");
         assert_eq!(document.font_defaults, Some((3.0, true)));
-    }
-
-    #[test]
-    fn shared_wallpaper_crop_uses_each_output_region() {
-        let image = RuntimeImage {
-            source: "test".to_string(),
-            width: 2,
-            height: 2,
-            pixels: vec![1, 0, 0, 255, 2, 0, 0, 255, 3, 0, 0, 255, 4, 0, 0, 255],
-        };
-        let crop = crop_runtime_image(&image, 1, 0, 1, 2).expect("valid crop");
-        assert_eq!((crop.width, crop.height), (1, 2));
-        assert_eq!(crop.pixels, vec![2, 0, 0, 255, 4, 0, 0, 255]);
-        assert!(crop_runtime_image(&image, 2, 0, 1, 1).is_none());
-    }
-
-    /// Runtime path for an undecodable wallpaper: a file no decoder accepts and a missing file
-    /// both fall back to the navy gradient. The cover must stay full size and fully opaque.
-    #[test]
-    fn undecodable_wallpaper_still_yields_an_opaque_full_size_cover() {
-        let dir = std::env::temp_dir().join(format!(
-            "flamewm-lock-wallpaper-fallback-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let garbage = dir.join("not-an-image.png");
-        std::fs::write(&garbage, b"this is not an image").expect("write garbage");
-        let missing = dir.join("missing.png");
-        for path in [garbage, missing] {
-            let settings = crate::settings::LockSettings {
-                background_mode: crate::settings::LockBackgroundMode::Custom,
-                background_image: Some(path.clone()),
-                ..crate::settings::LockSettings::default()
-            };
-            let image = background_image(&settings, 64, 48);
-            assert_eq!((image.width, image.height), (64, 48), "{}", path.display());
-            assert_eq!(image.pixels.len(), 64 * 48 * 4, "{}", path.display());
-            assert!(
-                image.pixels.chunks_exact(4).all(|px| px[3] == 255),
-                "cover not opaque for {}",
-                path.display()
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

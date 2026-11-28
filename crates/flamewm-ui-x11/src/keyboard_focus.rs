@@ -1,0 +1,611 @@
+//! Keyboard focus routing for controller events.
+//!
+//! Owns the focus state machine, the focus-reveal scroll walk, and the test hook that drives
+//! them. The `lib.rs` facade keeps the public API and calls the router through a typed seam.
+
+use flamewm_ui_document::focus::{FocusKey, FocusOwner, action_for};
+
+use crate::surface_runtime;
+use crate::{UiActionEvent, UiActionPhase, UiControllerEvent, UiKeyPhase};
+
+/// Text the X11 layer types for a key press, delivered as a `keyboard.input` action right after
+/// that press. Focus activation consumes the press, so this text must not reach a field the
+/// activation just focused.
+const KEYBOARD_INPUT_ACTION: &str = "keyboard.input";
+
+/// Turns controller events into the events a window handler receives while keyboard focus is on.
+/// Keeps one bit of state: whether the next typed text belongs to a key press that focus consumed.
+#[derive(Debug, Default)]
+pub(crate) struct KeyboardRouter {
+    text_of_activating_press: bool,
+}
+
+impl KeyboardRouter {
+    /// `captured` windows (an open text field, an armed recorder) keep every key. Focus activation
+    /// becomes a press and release pair: archiver acts on press, Settings acts on release.
+    pub(crate) fn route(
+        &mut self,
+        document: &mut flamewm_render_core::RuntimeDocument,
+        event: UiControllerEvent,
+        captured: bool,
+    ) -> Vec<UiControllerEvent> {
+        if matches!(event, UiControllerEvent::Key(_)) {
+            self.text_of_activating_press = false;
+        }
+        if self.text_of_activating_press && is_keyboard_text(&event) {
+            self.text_of_activating_press = false;
+            return Vec::new();
+        }
+        if captured {
+            return vec![event];
+        }
+        match route_focus(document, event.clone()) {
+            None => Vec::new(),
+            Some(routed) if routed == event => vec![routed],
+            Some(UiControllerEvent::Action(press)) => {
+                self.text_of_activating_press = true;
+                let release = UiActionEvent {
+                    phase: UiActionPhase::Release,
+                    ..press.clone()
+                };
+                vec![
+                    UiControllerEvent::Action(press),
+                    UiControllerEvent::Action(release),
+                ]
+            }
+            Some(other) => vec![other],
+        }
+    }
+}
+
+fn is_keyboard_text(event: &UiControllerEvent) -> bool {
+    matches!(
+        event,
+        UiControllerEvent::Action(action)
+            if action.action == KEYBOARD_INPUT_ACTION && action.text.is_some()
+    )
+}
+
+/// Routes one controller event through the window's keyboard focus. The focused node lives on
+/// the document, so the focus owner is rebuilt from it per key and the render path mirrors it
+/// into `InteractionState::focus`. `None` means focus consumed the key (Tab traversal). Enter and
+/// Space on a focused node return the synthesized press of its `data-action`. Any other event is
+/// returned unchanged for the window's handler.
+fn route_focus(
+    document: &mut flamewm_render_core::RuntimeDocument,
+    event: UiControllerEvent,
+) -> Option<UiControllerEvent> {
+    let UiControllerEvent::Key(key) = &event else {
+        return Some(event);
+    };
+    if key.phase != UiKeyPhase::Press {
+        return Some(event);
+    }
+    let traversal = matches!(key.key.as_str(), "Tab" | "ISO_Left_Tab");
+    let shift = key.modifiers.iter().any(|modifier| modifier == "Shift");
+    let mut owner = FocusOwner::default();
+    owner.set(&document.document, document.focus());
+    let visible = |index: u32| document.is_effectively_visible(index);
+    match owner.handle_key_where(&document.document, &key.key, shift, visible) {
+        FocusKey::Moved => {
+            document.set_focus(owner.focus());
+            reveal_focus(document);
+            None
+        }
+        FocusKey::Ignored if traversal => None,
+        FocusKey::Ignored => Some(event),
+        FocusKey::Activate(index) => match action_for(&document.document, index) {
+            Some(action) => Some(UiControllerEvent::Action(UiActionEvent {
+                action: action.to_owned(),
+                phase: UiActionPhase::Press,
+                inside: true,
+                button: 1,
+                modifiers: 0,
+                x: 0.0,
+                y: 0.0,
+                text: None,
+            })),
+            None => Some(event),
+        },
+    }
+}
+
+/// Scrolls each `overflow-y: auto|scroll` ancestor of the focused node just enough to show it, so
+/// Tab never lands on a clipped row (the Settings nav case). Same walk and `reveal_delta` rule as
+/// render-x11 `reveal_focus`: browser `scrollIntoView` nearest alignment, WAI-ARIA focus visibility.
+fn reveal_focus(document: &mut flamewm_render_core::RuntimeDocument) {
+    let Some(focus) = document.focus() else {
+        return;
+    };
+    let layout = surface_runtime::default_layout(document);
+    let Some(entry) = layout.boxes.get(focus as usize) else {
+        return;
+    };
+    let mut node = entry.rect;
+    let interaction = flamewm_render_core::InteractionState {
+        focus: Some(focus),
+        ..Default::default()
+    };
+    let mut ancestor = document.document.nodes[focus as usize].parent;
+    while let Some(index) = ancestor {
+        let style = document.runtime_style_cow(index, interaction);
+        if matches!(
+            style.overflow_y,
+            flamewm_render_core::Overflow::Auto | flamewm_render_core::Overflow::Scroll
+        ) {
+            let view = layout.boxes[index as usize].rect;
+            let (dx, dy) = flamewm_render_core::reveal_delta(view, node);
+            if dx != 0.0 || dy != 0.0 {
+                let before = document.scroll_offset(index);
+                let metrics = layout.metrics_for(index, before);
+                let after = document.apply_scroll_delta(
+                    index,
+                    flamewm_render_core::ScrollDelta { dx, dy },
+                    (metrics.max_x, metrics.max_y),
+                );
+                node.x -= after.offset_x - before.offset_x;
+                node.y -= after.offset_y - before.offset_y;
+            }
+        }
+        ancestor = document.document.nodes[index as usize].parent;
+    }
+}
+
+/// Where the control with a given action sits after Tab reveals it. `row` and `viewport` are
+/// `[x, y, width, height]` in window space; `offset_y` is the nearest scroll ancestor's scroll.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FocusProbe {
+    pub action: String,
+    pub row: [f32; 4],
+    pub viewport: [f32; 4],
+    pub offset_y: f32,
+}
+
+/// Test hook: presses Tab on a real window document, as the event loop does, until the control
+/// with `action` takes focus. Reports its painted rect against its nearest scrolling ancestor.
+#[cfg(any(test, feature = "test-support"))]
+pub fn tab_to_action_for_test(
+    document: crate::UiDocument,
+    extent: (f32, f32),
+    action: &str,
+    max_presses: usize,
+) -> Option<FocusProbe> {
+    let (mut runtime, _, _, _, _) = document.into_parts();
+    // The render path records the window extent before laying out; mirror it here.
+    runtime.set_live_viewport(extent);
+    for _ in 0..max_presses {
+        let tab = UiControllerEvent::Key(crate::UiKeyEvent {
+            phase: UiKeyPhase::Press,
+            modifiers: Vec::new(),
+            key: "Tab".to_owned(),
+            text: None,
+        });
+        if route_focus(&mut runtime, tab).is_some() {
+            return None;
+        }
+        let focus = runtime.focus()?;
+        if action_for(&runtime.document, focus) != Some(action) {
+            continue;
+        }
+        let layout = surface_runtime::default_layout(&runtime);
+        let row = layout.boxes.get(focus as usize)?.rect;
+        let mut ancestor = runtime.document.nodes[focus as usize].parent;
+        while let Some(index) = ancestor {
+            let style =
+                runtime.runtime_style_cow(index, flamewm_render_core::InteractionState::default());
+            if matches!(
+                style.overflow_y,
+                flamewm_render_core::Overflow::Auto | flamewm_render_core::Overflow::Scroll
+            ) {
+                let offset = runtime.scroll_offset(index);
+                let view = layout.boxes[index as usize].rect;
+                return Some(FocusProbe {
+                    action: action.to_owned(),
+                    row: [row.x, row.y - offset.offset_y, row.width, row.height],
+                    viewport: [view.x, view.y, view.width, view.height],
+                    offset_y: offset.offset_y,
+                });
+            }
+            ancestor = runtime.document.nodes[index as usize].parent;
+        }
+        return None;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use flamewm_render_core::{
+        Color, ColorValue, CompiledDocument, CompiledNode, InteractionState, NodeKind,
+        RuntimeDocument, Style,
+    };
+
+    use super::{KEYBOARD_INPUT_ACTION, KeyboardRouter, route_focus};
+    use crate::{UiActionEvent, UiActionPhase, UiControllerEvent, UiKeyEvent, UiKeyPhase};
+
+    fn button(action: &'static str) -> CompiledNode {
+        CompiledNode {
+            action: std::borrow::Cow::Borrowed(action),
+            ..crate::test_support::compiled_node("", NodeKind::Element)
+        }
+    }
+
+    /// 0 root, 1 button `ar.prev`, 2 label, 3 button `ar.next`.
+    fn window_document() -> RuntimeDocument {
+        RuntimeDocument::new(CompiledDocument {
+            source_fingerprint: 0,
+            root: 0,
+            variables: Vec::new(),
+            assets: Vec::new(),
+            nodes: vec![button(""), button("ar.prev"), button(""), button("ar.next")],
+        })
+        .expect("fixture validates")
+    }
+
+    fn key(
+        name: &str,
+        phase: UiKeyPhase,
+        modifiers: &[&str],
+        text: Option<&str>,
+    ) -> UiControllerEvent {
+        UiControllerEvent::Key(UiKeyEvent {
+            phase,
+            modifiers: modifiers.iter().map(|m| (*m).to_owned()).collect(),
+            key: name.to_owned(),
+            text: text.map(str::to_owned),
+        })
+    }
+
+    fn press(action: &str) -> UiControllerEvent {
+        UiControllerEvent::Action(UiActionEvent {
+            action: action.to_owned(),
+            phase: UiActionPhase::Press,
+            inside: true,
+            button: 1,
+            modifiers: 0,
+            x: 0.0,
+            y: 0.0,
+            text: None,
+        })
+    }
+
+    /// 0 root, 1 `overflow-y: scroll` 40px list, 2..=6 twenty-pixel rows with actions.
+    fn scroll_list_document() -> RuntimeDocument {
+        let list = flamewm_render_core::Style {
+            width: flamewm_render_core::Length::Px(100.0),
+            height: flamewm_render_core::Length::Px(40.0),
+            overflow_y: flamewm_render_core::Overflow::Scroll,
+            ..Default::default()
+        };
+        let mut nodes = vec![
+            crate::test_support::compiled_node("", NodeKind::Element),
+            CompiledNode {
+                style: std::sync::Arc::new(list),
+                ..crate::test_support::compiled_node("", NodeKind::Element)
+            },
+        ];
+        for index in 2..=6u32 {
+            let row = flamewm_render_core::Style {
+                width: flamewm_render_core::Length::Px(100.0),
+                height: flamewm_render_core::Length::Px(20.0),
+                ..Default::default()
+            };
+            nodes.push(CompiledNode {
+                style: std::sync::Arc::new(row),
+                action: std::borrow::Cow::Owned(format!("row.{index}")),
+                ..crate::test_support::compiled_node("", NodeKind::Element)
+            });
+        }
+        nodes[0].first_child = Some(1);
+        nodes[1].parent = Some(0);
+        nodes[1].first_child = Some(2);
+        for (index, node) in nodes.iter_mut().enumerate().take(7).skip(2) {
+            node.parent = Some(1);
+            node.next_sibling = (index < 6).then_some(index as u32 + 1);
+        }
+        RuntimeDocument::new(CompiledDocument {
+            source_fingerprint: 0,
+            root: 0,
+            variables: Vec::new(),
+            assets: Vec::new(),
+            nodes,
+        })
+        .expect("fixture validates")
+    }
+
+    #[test]
+    fn tab_into_clipped_row_scrolls_its_scroll_container() {
+        let mut document = scroll_list_document();
+        document.set_focus(Some(5));
+        assert_eq!(
+            route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None)),
+            None
+        );
+        assert_eq!(document.focus(), Some(6));
+        assert!(document.scroll_offset(1).offset_y > 0.0);
+    }
+
+    #[test]
+    fn tab_walks_focusable_controls_in_order_and_writes_document_focus() {
+        let mut document = window_document();
+        assert_eq!(
+            route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None)),
+            None
+        );
+        assert_eq!(document.focus(), Some(1));
+        assert_eq!(
+            route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None)),
+            None
+        );
+        assert_eq!(document.focus(), Some(3));
+        assert_eq!(
+            route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None)),
+            None
+        );
+        assert_eq!(document.focus(), Some(1), "wraps to the first control");
+        assert_eq!(
+            route_focus(
+                &mut document,
+                key("ISO_Left_Tab", UiKeyPhase::Press, &["Shift"], None)
+            ),
+            None
+        );
+        assert_eq!(document.focus(), Some(3), "Shift+Tab wraps backwards");
+    }
+
+    #[test]
+    fn enter_and_space_activate_the_focused_control_only() {
+        let mut document = window_document();
+        assert_eq!(
+            route_focus(&mut document, key("Return", UiKeyPhase::Press, &[], None)),
+            Some(key("Return", UiKeyPhase::Press, &[], None)),
+            "nothing focused: Enter goes to the window"
+        );
+        route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
+        route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
+        assert_eq!(
+            route_focus(&mut document, key("Return", UiKeyPhase::Press, &[], None)),
+            Some(press("ar.next"))
+        );
+        assert_eq!(
+            route_focus(
+                &mut document,
+                key("Space", UiKeyPhase::Press, &[], Some(" "))
+            ),
+            Some(press("ar.next")),
+            "X11 canonical Space name activates"
+        );
+        assert_eq!(document.focus(), Some(3), "activation keeps focus in place");
+    }
+
+    fn release(action: &str) -> UiControllerEvent {
+        let UiControllerEvent::Action(press) = press(action) else {
+            unreachable!("press helper builds an action");
+        };
+        UiControllerEvent::Action(UiActionEvent {
+            phase: UiActionPhase::Release,
+            ..press
+        })
+    }
+
+    fn typed(text: &str) -> UiControllerEvent {
+        UiControllerEvent::Action(UiActionEvent {
+            action: KEYBOARD_INPUT_ACTION.to_owned(),
+            phase: UiActionPhase::Release,
+            inside: true,
+            button: 0,
+            modifiers: 0,
+            x: 0.0,
+            y: 0.0,
+            text: Some(text.to_owned()),
+        })
+    }
+
+    #[test]
+    fn activation_delivers_press_then_release_to_the_focused_control() {
+        let mut document = window_document();
+        let mut router = KeyboardRouter::default();
+        route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
+        route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
+        assert_eq!(
+            router.route(
+                &mut document,
+                key("Space", UiKeyPhase::Press, &[], Some(" ")),
+                false
+            ),
+            vec![press("ar.next"), release("ar.next")],
+            "press first (archiver acts on press), then release (Settings acts on release)"
+        );
+        let space_release = key("Space", UiKeyPhase::Release, &[], Some(" "));
+        assert_eq!(
+            router.route(&mut document, space_release.clone(), false),
+            vec![space_release]
+        );
+    }
+
+    #[test]
+    fn text_typed_by_the_activating_press_never_reaches_the_focused_field() {
+        // X11 emits the press's text right after the press. Enter's "\r" would end the search
+        // field the activation just focused, and Space's " " would type into it.
+        let mut document = window_document();
+        let mut router = KeyboardRouter::default();
+        route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
+        assert_ne!(
+            router.route(
+                &mut document,
+                key("Return", UiKeyPhase::Press, &[], Some("\r")),
+                false
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            router.route(&mut document, typed("\r"), false),
+            Vec::new(),
+            "activating text dropped"
+        );
+        assert_eq!(
+            router.route(&mut document, typed("x"), false),
+            vec![typed("x")],
+            "later text flows"
+        );
+        assert_ne!(
+            router.route(
+                &mut document,
+                key("Escape", UiKeyPhase::Press, &[], None),
+                false
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            router.route(&mut document, typed("y"), false),
+            vec![typed("y")]
+        );
+    }
+
+    #[test]
+    fn captured_window_keeps_tab_space_and_enter_for_its_own_owner() {
+        let mut document = window_document();
+        route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
+        assert_eq!(document.focus(), Some(1));
+        for event in [
+            key("Tab", UiKeyPhase::Press, &[], None),
+            key("ISO_Left_Tab", UiKeyPhase::Press, &["Shift"], None),
+            key("Return", UiKeyPhase::Press, &[], Some("\r")),
+            key("Space", UiKeyPhase::Press, &[], Some(" ")),
+        ] {
+            assert_eq!(
+                KeyboardRouter::default().route(&mut document, event.clone(), true),
+                vec![event]
+            );
+        }
+        assert_eq!(
+            document.focus(),
+            Some(1),
+            "captured keys never move focus or activate"
+        );
+    }
+
+    #[test]
+    fn uncaptured_window_routes_tab_and_escape_as_before() {
+        let mut document = window_document();
+        assert_eq!(
+            KeyboardRouter::default()
+                .route(
+                    &mut document,
+                    key("Tab", UiKeyPhase::Press, &[], None),
+                    false
+                )
+                .len(),
+            0
+        );
+        assert_eq!(document.focus(), Some(1));
+        let escape = key("Escape", UiKeyPhase::Press, &[], None);
+        assert_eq!(
+            KeyboardRouter::default().route(&mut document, escape.clone(), false),
+            vec![escape]
+        );
+        assert_eq!(document.focus(), Some(1));
+    }
+
+    #[test]
+    fn non_focus_keys_and_releases_pass_through_unchanged() {
+        let mut document = window_document();
+        route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
+        let escape = key("Escape", UiKeyPhase::Press, &[], None);
+        assert_eq!(route_focus(&mut document, escape.clone()), Some(escape));
+        let release = key("Tab", UiKeyPhase::Release, &[], None);
+        assert_eq!(route_focus(&mut document, release.clone()), Some(release));
+        assert_eq!(document.focus(), Some(1), "neither key moves focus");
+    }
+
+    #[test]
+    fn window_without_focusable_controls_consumes_tab_and_keeps_no_focus() {
+        let mut document = RuntimeDocument::new(CompiledDocument {
+            source_fingerprint: 0,
+            root: 0,
+            variables: Vec::new(),
+            assets: Vec::new(),
+            nodes: vec![button("")],
+        })
+        .expect("fixture validates");
+        assert_eq!(
+            route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None)),
+            None
+        );
+        assert_eq!(document.focus(), None);
+    }
+
+    /// Focusable control with the shared ring as its `:focus-visible` style, as the compiler emits.
+    fn ringed_button(id: &str, action: &'static str) -> CompiledNode {
+        CompiledNode {
+            action: std::borrow::Cow::Borrowed(action),
+            focus_style: Some(std::sync::Arc::new(Style {
+                border_width: 1.0,
+                border_color: ColorValue::Literal(RING),
+                ..Style::default()
+            })),
+            ..crate::test_support::compiled_node(id, NodeKind::Element)
+        }
+    }
+
+    const RING: Color = Color {
+        r: 0x3d,
+        g: 0xae,
+        b: 0xe9,
+        a: 0xff,
+    };
+
+    /// The style the render path resolves for `index` at the document's current focus.
+    fn painted_style(document: &RuntimeDocument, index: u32) -> Style {
+        let interaction = InteractionState {
+            focus: document.focus(),
+            ..InteractionState::default()
+        };
+        interaction
+            .style_for(index, &document.document.nodes[index as usize])
+            .clone()
+    }
+
+    #[test]
+    fn tab_paints_the_focus_ring_on_the_focused_control_and_skips_hidden_ones() {
+        let mut document = RuntimeDocument::new(CompiledDocument {
+            source_fingerprint: 0,
+            root: 0,
+            variables: Vec::new(),
+            assets: Vec::new(),
+            nodes: vec![
+                crate::test_support::compiled_node("root", NodeKind::Element),
+                ringed_button("first", "ar.first"),
+                ringed_button("hidden", "ar.hidden"),
+                ringed_button("last", "ar.last"),
+            ],
+        })
+        .expect("fixture validates");
+        document
+            .set_visible("hidden", false)
+            .expect("hidden node exists");
+        assert_eq!(
+            painted_style(&document, 1).border_width,
+            0.0,
+            "no ring before Tab"
+        );
+
+        route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
+        assert_eq!(document.focus(), Some(1));
+        let ring = painted_style(&document, 1);
+        assert_eq!(
+            (ring.border_width, ring.border_color),
+            (1.0, ColorValue::Literal(RING))
+        );
+
+        route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
+        assert_eq!(document.focus(), Some(3), "the hidden control is skipped");
+        assert_eq!(painted_style(&document, 3).border_width, 1.0);
+        assert_eq!(
+            painted_style(&document, 1).border_width,
+            0.0,
+            "the ring moves off the old control"
+        );
+    }
+}

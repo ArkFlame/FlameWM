@@ -1,3 +1,4 @@
+use super::decode::{decode_ppm, raster_has_visible_pixels};
 use super::*;
 
 const HICOLOR_16_INDEX: &str =
@@ -841,7 +842,7 @@ fn missing_packaged_glyph_uses_generated_fallback() {
 
 #[test]
 fn builtin_glyph_is_opaque_inside_and_clear_at_corners() {
-    let glyph = super::builtin_glyph(20);
+    let glyph = super::decode::builtin_glyph(20);
     assert_eq!(
         (glyph.width, glyph.height),
         (20, 20),

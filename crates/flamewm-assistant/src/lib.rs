@@ -5,15 +5,21 @@
 //! back over a channel plus a wake pipe that the window's event loop reads.
 
 mod chat_header;
+mod host;
 mod instance;
 mod model;
 pub mod osd;
 pub mod osd_host;
 mod popover;
+mod render;
 pub mod voice_background;
 mod voice_setup;
 mod voice_setup_ui;
 
+use host::{
+    Bus, Msg, api_key_setting, centred, drain, fallback_models, flag, nonblocking_pair, state_dir,
+    turn_job, window_backdrop,
+};
 use voice_setup::{apply_defaults, default_voice_dir, ready_model};
 
 use osd::{Osd, OsdEvent, OsdInput, OsdState};
@@ -58,55 +64,9 @@ const HEIGHT: u32 = 780;
 const WHEEL_STEP: isize = 3;
 /// A UI-thread step at or above this length is logged to stderr.
 const SEND_STALL_LOG: Duration = Duration::from_millis(50);
-/// Bounded backoff for a transient chat failure. A turn waits at most the sum of these delays,
-/// and a cancelled turn waits for none of them. No timer runs while the window is idle.
-const CHAT_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1_000)];
 /// Settings `accent` default; keep equal to `DEFAULT_ACCENT` in `flamewm-platform/src/settings.rs`.
 const ACCENT_RGB: u32 = flamewm_api::settings::DEFAULT_ACCENT_RGB;
 const KEY_TINT: u32 = 0x00ff_ffff;
-
-/// Messages from worker threads to the window.
-enum Msg {
-    /// Model ids of the running Hermes proxy, or `None` when it is not running.
-    Proxy(Option<Vec<String>>),
-    /// A line for the notice, such as a fallback from the proxy to ARK AI.
-    Notice(String),
-    /// One step of the working animation.
-    Tick,
-    /// One streamed text piece of the running reply.
-    Delta(String),
-    /// The reply finished with its full text, or ended with the reason it did not.
-    /// The label names the endpoint that answered, for error text.
-    TurnDone(Result<String, AssistantError>, &'static str),
-    /// Clears text streamed by a failed attempt before a retry starts.
-    ResetPending,
-    /// Voice setup progress: percent and the step it is on.
-    VoiceProgress(u8, String),
-    /// The voice setup finished, with the TTS model directory or the reason it failed.
-    VoiceSetup(Result<PathBuf, AssistantError>),
-    /// A transcript, or the reason none was produced.
-    Heard(Result<String, AssistantError>),
-    /// Speech finished, was stopped, or failed.
-    Spoke(Result<(), AssistantError>),
-    /// The user clicked the speaking OSD.
-    OsdClick,
-}
-
-/// Sends a message to the window and pokes its wake pipe.
-#[derive(Clone)]
-struct Bus {
-    tx: Sender<Msg>,
-    wake: Arc<UnixStream>,
-}
-
-impl Bus {
-    fn send(&self, msg: Msg) {
-        if self.tx.send(msg).is_ok() {
-            // A full pipe already holds a wake byte, so a dropped write loses nothing.
-            let _ = (&*self.wake).write(&[1]);
-        }
-    }
-}
 
 struct Assistant {
     /// `$XDG_STATE_HOME/flamewm/assistant`: chat history, saved settings and the speech scratch dir.
@@ -162,10 +122,6 @@ impl model::Pager for ChatStore {
         self.load_page(before, limit)
             .map_err(|error| error.to_string())
     }
-}
-
-fn fallback_models() -> Vec<String> {
-    FALLBACK_MODELS.iter().map(|id| (*id).to_owned()).collect()
 }
 
 impl Assistant {
@@ -361,7 +317,7 @@ impl Assistant {
 
     /// Rows of the model picker: ARK AI first, then the proxy when it is running. Each group
     /// has a header row, and the filter applies to every group.
-    fn menu_rows(&self) -> Vec<MenuRow> {
+    pub(crate) fn menu_rows(&self) -> Vec<MenuRow> {
         let mut groups: Vec<(Provider, &[String])> = vec![(Provider::Ark, self.models.as_slice())];
         if let Some(ids) = &self.proxy {
             groups.push((Provider::HermesProxy, ids.as_slice()));
@@ -774,287 +730,6 @@ impl Assistant {
             KeyCmd::Ignore => {}
         }
     }
-
-    fn paint(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let surface = surface_fill(&self.theme);
-        doc.background("assistant", UiColor::from_rgb(surface.rgb, surface.alpha))?;
-        flamewm_ui_x11::surface_style::project_surface_outline(doc, "assistant", &self.theme)?;
-        doc.color_variable("--accent", UiColor::from_rgb(accent(&self.theme), 255))?;
-        self.paint_chat(doc)
-    }
-
-    fn paint_models(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        doc.text("model", model_label(&pretty_model(&self.selection.model)))?;
-        let open = self.model_menu;
-        doc.visible("model-menu", open)?;
-        // Listing the picker filters and allocates every model id, so it is skipped while the
-        // picker is closed, which is the normal state on each streaming repaint.
-        let rows = if open { self.menu_rows() } else { Vec::new() };
-        doc.visible("model-empty", open && rows.is_empty())?;
-        doc.visible("model-hint", open && self.model_query.is_empty())?;
-        doc.text("model-query", self.model_query.clone())?;
-        let pages = rows.len().div_ceil(MODEL_ROWS).max(1);
-        doc.text("model-page", format!("{} / {}", self.model_page + 1, pages))?;
-        for slot in 0..MODEL_ROWS {
-            let row = rows.get(self.model_page * MODEL_ROWS + slot);
-            let header = match row {
-                Some(MenuRow::Header(provider)) => Some(*provider),
-                _ => None,
-            };
-            doc.visible(&format!("mhead-{slot}"), open && header.is_some())?;
-            if let Some(provider) = header {
-                doc.text_ref(&format!("mhead-text-{slot}"), provider.title())?;
-            }
-            let model_row = match row {
-                Some(MenuRow::Model { provider, id }) => Some((*provider, id)),
-                _ => None,
-            };
-            doc.visible(&format!("mrow-{slot}"), open && model_row.is_some())?;
-            if let Some((provider, id)) = model_row {
-                let current = provider == self.selection.provider && *id == self.selection.model;
-                doc.text(&format!("mtext-{slot}"), pretty_model(id))?;
-                doc.visible(&format!("mcheck-{slot}"), current)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn paint_chat(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let rows: Vec<Row<'_>> = self.history.rows();
-        for slot in 0..SLOTS {
-            let row = rows.get(slot);
-            let user = row.filter(|row| row.role == Role::User);
-            let other = row.filter(|row| row.role != Role::User);
-            // A wrapping message gets the fixed-width bubble so painted wrap matches measured height.
-            let wide = user.is_some_and(|row| model::wraps(row.text));
-            doc.visible(&format!("u-{slot}"), user.is_some() && !wide)?;
-            doc.visible(&format!("uw-{slot}"), wide)?;
-            doc.visible(&format!("a-{slot}"), other.is_some())?;
-            if let Some(row) = user {
-                doc.text_ref(&format!("ut-{slot}"), row.text)?;
-                doc.text_ref(&format!("utw-{slot}"), row.text)?;
-            }
-            if let Some(row) = other {
-                doc.text_ref(&format!("at-{slot}"), row.text)?;
-            }
-        }
-        let empty = self.input.is_empty();
-        let no_rows = rows.is_empty();
-        doc.visible("list", !no_rows && !self.model_menu)?;
-        doc.visible("menu-fill", self.model_menu)?;
-        doc.visible("empty", no_rows)?;
-        let working = self.working.then_some(self.phase);
-        doc.text("subtitle", chat_header::subtitle(working))?;
-        doc.text("working-text", chat_header::working_text(self.phase))?;
-        let ark = self.selection.provider == Provider::Ark;
-        doc.visible("powered-ark", ark)?;
-        doc.visible("powered-hermes", !ark)?;
-        let mic = self.speech_in && empty && !self.working;
-        self.paint_models(doc)?;
-        doc.visible("clear-confirm", self.clear_confirm)?;
-        doc.visible("clear", !self.clear_confirm)?;
-        doc.visible("working", self.working)?;
-        doc.visible("speaking", self.speaking)?;
-        doc.visible("placeholder", empty)?;
-        doc.visible("input", !empty)?;
-        doc.visible("caret-empty", empty)?;
-        doc.visible("caret", !empty)?;
-        doc.text_ref("input-text", &self.input)?;
-        doc.visible("record", self.speech_in && !self.working)?;
-        doc.visible("mic", mic)?;
-        doc.visible("send", !self.working && !mic)?;
-        doc.visible("stop", self.working)?;
-        doc.visible("tts", self.speech_out)?;
-        let tts = if self.tts_on {
-            UiColor::from_rgb(accent(&self.theme), 255)
-        } else {
-            UiColor::from_rgb(KEY_TINT, 36)
-        };
-        doc.background("tts", tts)?;
-        self.paint_composer(doc)?;
-        doc.text("notice", or_blank(self.notice.clone()))
-    }
-
-    /// Sizes the composer box to its wrapped text and places the text and caret on the last line.
-    /// Runs last so the box width reflects every button visibility change made above.
-    fn paint_composer(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let viewport = (WIDTH as f32, HEIGHT as f32);
-        let Some((_, _, box_w, _)) = doc.layout_box("input-area", viewport) else {
-            return Ok(());
-        };
-        let Some((_, _, pill_w, _)) = doc.layout_box("pill", viewport) else {
-            return Ok(());
-        };
-        let c = model::composer(&self.input, box_w);
-        doc.size("pill", pill_w, c.pill_h)?;
-        doc.size("input-area", box_w, c.box_h)?;
-        doc.size("input", c.text_w, c.text_h)?;
-        doc.size("input-text", c.text_w, c.text_h)?;
-        doc.position("input", 0.0, c.text_top)?;
-        doc.position("caret", c.caret.0, c.caret.1)?;
-        doc.size("caret", 2.0, c.caret_h)?;
-        Ok(())
-    }
-}
-
-/// Offset that centres a window of `size` on the root span `root` (`axis` 0 = x, 1 = y).
-fn centred(root: (u32, u32), size: u32, axis: usize) -> i32 {
-    let span = if axis == 0 { root.0 } else { root.1 };
-    (i64::from(span).saturating_sub(i64::from(size)) / 2).clamp(0, i64::from(i32::MAX)) as i32
-}
-
-fn or_blank(text: String) -> String {
-    if text.is_empty() {
-        "\u{200b}".to_owned()
-    } else {
-        text
-    }
-}
-
-fn flag(theme: &SettingsSnapshot, key: &str) -> bool {
-    matches!(theme.values.get(key), Some(SettingValue::Boolean(true)))
-}
-
-/// The `assistant.apiKey` setting, or the public default when it is missing or blank. A stored
-/// value that is not a valid key is kept, so the request reports why it fails.
-fn api_key_setting(theme: &SettingsSnapshot) -> String {
-    match theme.values.get("assistant.apiKey") {
-        Some(SettingValue::Text(key)) => key_or_default(Some(key)),
-        _ => key_or_default(None),
-    }
-}
-
-/// Display name for a model id: `solar-pro` -> `Solar Pro`.
-fn pretty_model(id: &str) -> String {
-    id.split(['-', '_'])
-        .filter(|word| !word.is_empty())
-        .map(|word| {
-            let mut chars = word.chars();
-            chars.next().map_or_else(String::new, |first| {
-                first.to_uppercase().chain(chars).collect()
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Short header label for a model id: the part after the last `/`, cut to 18 characters.
-fn model_label(id: &str) -> String {
-    let name = id.rsplit('/').next().unwrap_or(id);
-    if name.chars().count() > 18 {
-        format!("{}...", name.chars().take(15).collect::<String>())
-    } else {
-        name.to_owned()
-    }
-}
-
-fn accent(theme: &SettingsSnapshot) -> u32 {
-    match theme.values.get("accent") {
-        Some(SettingValue::Rgb(rgb)) => rgb & 0x00ff_ffff,
-        Some(SettingValue::Text(hex)) => u32::from_str_radix(hex.trim_start_matches('#'), 16)
-            .map_or(ACCENT_RGB, |rgb| rgb & 0x00ff_ffff),
-        _ => ACCENT_RGB,
-    }
-}
-
-/// Runs the proxy probe on its own thread, so a stopped turn does not wait for it. Returns `None`
-/// when the probe fails or the turn is cancelled first.
-fn probe_proxy_off_thread(cancel: &CancelToken) -> Option<Vec<String>> {
-    let (tx, rx) = mpsc::channel();
-    let probe_cancel = cancel.clone();
-    thread::spawn(move || {
-        let _ = tx.send(proxy_models(&probe_cancel));
-    });
-    // Blocks until the probe thread reports. The probe honours `cancel` and its own
-    // PROBE_LIMIT, so this wait is bounded without a 50 Hz poll.
-    let found = rx.recv().ok().flatten();
-    if cancel.is_cancelled() { None } else { found }
-}
-
-/// One streamed reply. A selected Hermes proxy is probed first (300 ms limit, cancellable); when it
-/// is gone the turn falls back to ARK AI with a notice. Each text piece and the final result go back
-/// to the window.
-fn turn_job(bus: &Bus, selected: &Selection, ark_key: &str, turns: &[Turn], cancel: &CancelToken) {
-    let proxy_up = if selected.provider == Provider::HermesProxy {
-        let found = probe_proxy_off_thread(cancel);
-        let up = found.is_some();
-        bus.send(Msg::Proxy(found));
-        up
-    } else {
-        true
-    };
-    let (used, notice) = resolve(selected, proxy_up);
-    if let Some(notice) = notice {
-        bus.send(Msg::Notice(notice));
-    }
-    let ep = endpoint(used.provider, ark_key);
-    let label = ep.label;
-    let attempt = || {
-        OpenAiClient::new(ep.clone()).and_then(|client| {
-            client.chat(&used.model, turns, cancel, &mut |delta| {
-                bus.send(Msg::Delta(delta.to_owned()));
-            })
-        })
-    };
-    let mut result = attempt();
-    for delay in CHAT_RETRY_DELAYS {
-        if !result
-            .as_ref()
-            .err()
-            .is_some_and(AssistantError::is_retryable)
-            || cancel.is_cancelled()
-        {
-            break;
-        }
-        bus.send(Msg::ResetPending);
-        bus.send(Msg::Notice(format!(
-            "Connection problem, retrying in {:.1}s...",
-            delay.as_secs_f64()
-        )));
-        thread::sleep(delay);
-        if cancel.is_cancelled() {
-            result = Err(AssistantError::Cancelled);
-            break;
-        }
-        result = attempt();
-    }
-    bus.send(Msg::TurnDone(result, label));
-}
-
-/// Drains the wake pipe. It carries only "something changed" bytes, so the data is discarded.
-fn drain(reader: &mut UnixStream) -> UiWakeDrain {
-    let mut buffer = [0_u8; 64];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => return UiWakeDrain::Retire,
-            Ok(_) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                return UiWakeDrain::Keep;
-            }
-            Err(_) => return UiWakeDrain::Retire,
-        }
-    }
-}
-
-fn nonblocking_pair() -> Result<(UnixStream, UnixStream), String> {
-    let (reader, writer) = UnixStream::pair().map_err(|error| error.to_string())?;
-    reader
-        .set_nonblocking(true)
-        .map_err(|error| error.to_string())?;
-    writer
-        .set_nonblocking(true)
-        .map_err(|error| error.to_string())?;
-    Ok((reader, writer))
-}
-
-/// `$XDG_STATE_HOME/flamewm/assistant`, falling back to `~/.local/state`.
-fn state_dir() -> Option<PathBuf> {
-    let home = env::home_dir()?;
-    let base = env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home.join(".local/state"));
-    Some(base.join("flamewm").join("assistant"))
 }
 
 /// Starts the window. Returns `Ok` without a window when this launch toggled an open one off.
@@ -1211,120 +886,4 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
             Ok(())
         },
     )
-}
-
-fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::WindowBackdrop {
-    let text = |key: &str| match snapshot.values.get(key) {
-        Some(SettingValue::Text(value)) => value.clone(),
-        _ => String::new(),
-    };
-    let blur = match snapshot.values.get("surfaceBlurPercent") {
-        Some(SettingValue::Percent(value)) => (*value).min(100),
-        _ => 80,
-    };
-    let opacity = match snapshot.values.get("surfaceOpacity") {
-        Some(SettingValue::Percent(value)) => (*value).min(100),
-        _ => 50,
-    };
-    let fit = text("wallpaperFit");
-    flamewm_ui_x11::backdrop::WindowBackdrop {
-        wallpaper: text("wallpaper"),
-        fit: if fit.is_empty() { "fill".into() } else { fit },
-        packaged_root: flamewm_api::paths::workspace_packaged_root(),
-        opacity_percent: opacity,
-        blur_percent: blur,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cancelled_proxy_probe_yields_nothing_without_polling() {
-        let cancel = CancelToken::new();
-        cancel.cancel();
-        assert_eq!(probe_proxy_off_thread(&cancel), None);
-    }
-
-    #[test]
-    fn api_key_comes_from_settings_or_the_public_default() {
-        let mut theme = SettingsSnapshot::new(1);
-        assert_eq!(api_key_setting(&theme), DEFAULT_API_KEY_FOR_TESTS);
-        theme
-            .values
-            .insert("assistant.apiKey".into(), SettingValue::Text("   ".into()));
-        assert_eq!(api_key_setting(&theme), DEFAULT_API_KEY_FOR_TESTS);
-        theme.values.insert(
-            "assistant.apiKey".into(),
-            SettingValue::Text("ark_mine".into()),
-        );
-        assert_eq!(api_key_setting(&theme), "ark_mine");
-        // A retired Hermes URL setting is never read as a key.
-        let mut legacy = SettingsSnapshot::new(1);
-        legacy.values.insert(
-            "assistant.hermesUrl".into(),
-            SettingValue::Text("http://127.0.0.1:8642".into()),
-        );
-        assert_eq!(api_key_setting(&legacy), DEFAULT_API_KEY_FOR_TESTS);
-    }
-
-    const DEFAULT_API_KEY_FOR_TESTS: &str = flamewm_assistant_core::DEFAULT_API_KEY;
-
-    #[test]
-    fn speech_flags_default_off() {
-        let mut theme = SettingsSnapshot::new(1);
-        assert!(!flag(&theme, "assistant.speechToText"));
-        theme
-            .values
-            .insert("assistant.speechToText".into(), SettingValue::Boolean(true));
-        assert!(flag(&theme, "assistant.speechToText"));
-        assert!(!flag(&theme, "assistant.textToSpeech"));
-    }
-
-    #[test]
-    fn accent_follows_the_settings_key() {
-        let mut theme = SettingsSnapshot::new(1);
-        assert_eq!(accent(&theme), ACCENT_RGB);
-        theme
-            .values
-            .insert("accent".into(), SettingValue::Rgb(0x00ef_4048));
-        assert_eq!(accent(&theme), 0x00ef_4048);
-    }
-
-    #[test]
-    fn blank_text_keeps_a_line_box() {
-        assert_eq!(or_blank(String::new()), "\u{200b}");
-        assert_eq!(or_blank("x".into()), "x");
-    }
-
-    #[test]
-    fn accent_reads_the_settings_hex_text() {
-        let mut theme = SettingsSnapshot::new(1);
-        theme.values.insert(
-            "accent".to_owned(),
-            SettingValue::Text("#EF4048".to_owned()),
-        );
-        assert_eq!(accent(&theme), 0x00ef_4048);
-    }
-
-    #[test]
-    fn pretty_model_title_cases_words() {
-        assert_eq!(pretty_model("solar-pro"), "Solar Pro");
-        assert_eq!(pretty_model("pro"), "Pro");
-    }
-
-    #[test]
-    fn model_label_and_fit_are_short_and_stable() {
-        assert_eq!(model_label("pro"), "pro");
-        assert_eq!(
-            model_label("org/long-model-name-here-x"),
-            "long-model-name..."
-        );
-    }
-
-    #[test]
-    fn fallback_list_is_lite_flash_pro() {
-        assert_eq!(fallback_models(), vec!["lite", "flash", "pro"]);
-    }
 }
