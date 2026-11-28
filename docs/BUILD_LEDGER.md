@@ -220,3 +220,8 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - n01 (theme_dir via root listing) cut statx 3361->3295 but re-reads the whole icon root per lookup and its own test failed (fixture AlreadyExists): reverted.
 - n02 (process-wide PATH cache in opener.rs): ~/.local/bin statx 114->123 (no gain), never invalidates: reverted.
 - Remaining startup statx 3361: ~/.local/share 404, icons subdirs ~900, ~/.local/bin 114. Next: symbolized trace of the subdir stats (breeze-dark/mimetypes/22@3x) and ~/.local/share before any edit.
+
+## ROUND 9 (wave 20): REJECTED, no measured gain
+- o01: rewrote PATH index with an exec-bit requirement; HEAD already had a one-readdir-per-PATH snapshot using is_file semantics. Behavior change + failing test: reverted.
+- o02: gtk3_theme_name once + passed down: tests pass but statx 3361 -> 3366 and ~/.local/share 404 -> 411 (no gain): reverted.
+- Lesson: ~/.local/share stats are not the multiplied gtk3 lookup. Next: symbolize ~/.local/share/themes/Breeze-Dark/gtk-3.0 stat counts per call site (strace -k -e trace=statx, group by top flamewm frame), then icon subdirs.
