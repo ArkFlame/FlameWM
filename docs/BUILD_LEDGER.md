@@ -240,3 +240,7 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - scripts/x11-resize-check: PASS, max_rasters_per_sec=53 (cap 60).
 - scripts/x11-resize-cpu x3: flamewm 25/29/26 ticks (~0.26 s CPU per 1 s drag), Xvfb 6-7, xterm 0, final size 604x394, wm alive, rasters_per_sec 49-50, received 640 coalesced 2-10 commit=0 throttled=0.
 - Startup statx now 1306 (was 3912 at round 4). Wayland resize fix still UNVERIFIED (needs nested session).
+
+## ROUND 13: remaining startup statx is the icon watch baseline (design floor)
+- Symbolized: ~/.local/share/icons <theme>/<size>/<ctx> stats come from icon_theme/watch.rs:85 current_watch_mtime (fs::metadata per watch dir, depth 3, ~100 themes), called once from build_with at resolver construction. Lazy DirItem::is_dir was tried (tests pass) with NO statx change (1306 -> 1308): reverted.
+- Reducing it means shrinking WATCH_DEPTH/the watched leaf dirs, a freshness tradeoff, not a free win. Candidate only with a measured bound (e.g. stat leaf dirs lazily on first lookup instead of at build). Startup statx floor for now: ~1306.
