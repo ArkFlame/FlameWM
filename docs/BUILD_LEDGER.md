@@ -350,3 +350,8 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - The slug->SettingsPage table was spelled in actions.rs `page()`, launch.rs `parse_page` and app_impl_1 `sync_page_visibility`. Now `actions::PAGE_NAMES`; all three use it.
 - Diff: 4 files, net about -20 lines. One test (`launch_parser_accepts_page_value`) grepped launch.rs for the literal "desktop"; it now asserts `parse_page("desktop")` returns the Desktop/Theme pair (stronger, behavioural). flamewm-settings 270 passed.
 - wm-x11 `_NET_WM_STATE_*` check: no repeated feature-name table there (only per-use atoms in ports.rs).
+
+## ROUND 35: session-core failure record re-exports flamewm-api (completes the w41 migration step)
+- find-dup-blocks 8/24 reported failure_record.rs:180 == failure.rs:236: `flamewm_api::failure_record` was created as the canonical schema (wave2 w41 step 1, "re-export migration later"), but session-core still carried its own FailureCode, BlastRadius, FailureRecord, format_startup_failure, quote, quote_names and unix_seconds_now (byte-for-byte).
+- `diagnostics/failure.rs` now `pub use`s them from flamewm-api; the public path `flamewm_session_core::diagnostics::*` is unchanged. StageTimingTable, append_record, guard and the restart policy stay. Two now-unused imports dropped.
+- Diff: 1 file, +4/-188. Log-line format has a single owner, so the two can no longer drift. Tests: session-core 73 and api 114 passed (existing line-format tests run against the shared type); `cargo check --workspace --tests` clean. Binary size not re-measured (expect a small drop from one fewer copy of the code, UNVERIFIED).

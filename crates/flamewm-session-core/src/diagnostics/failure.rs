@@ -10,156 +10,17 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use crate::{ChildExit, ProcessSupervisorPolicy, SupervisorDecision, SupervisorPolicy};
-
-/// Stable machine-readable failure codes. The string form is part of the log contract: adding a
-/// variant must not change the text of an existing one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FailureCode {
-    /// A panic was observed by the installed hook, or captured by [`guard`] only in builds that
-    /// unwind; release builds set `panic = "abort"`, so no capture happens there.
-    Panic,
-    /// A restart was refused because the per-window limit was reached.
-    RestartLimit,
-    /// A subsystem returned a recoverable error.
-    SubsystemError,
-}
-
-impl FailureCode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Panic => "panic",
-            Self::RestartLimit => "restart_limit",
-            Self::SubsystemError => "subsystem_error",
-        }
-    }
-}
-
-/// What the failure took down. Names are subsystem ids (for example `wm`, `panel`, `dock`), not
-/// free-form prose, so a reader can diff one record against another.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BlastRadius {
-    /// Subsystems still fully working after the failure.
-    pub still_works: Vec<String>,
-    /// Subsystems that remain present but with lost functionality.
-    pub degraded: Vec<String>,
-}
-
-impl BlastRadius {
-    #[must_use]
-    pub fn new(
-        still_works: impl IntoIterator<Item = impl Into<String>>,
-        degraded: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        Self {
-            still_works: still_works.into_iter().map(Into::into).collect(),
-            degraded: degraded.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-/// One failure in a session. `timestamp` is unix seconds; callers that build records away from a
-/// clock can pass an injected value and keep the rest of the module pure.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FailureRecord {
-    pub stage: String,
-    pub code: FailureCode,
-    pub cause: String,
-    pub blast_radius: BlastRadius,
-    pub fallback_taken: bool,
-    pub timestamp: u64,
-}
-
-impl FailureRecord {
-    #[must_use]
-    pub fn new(
-        stage: impl Into<String>,
-        code: FailureCode,
-        cause: impl Into<String>,
-        blast_radius: BlastRadius,
-        fallback_taken: bool,
-        timestamp: u64,
-    ) -> Self {
-        Self {
-            stage: stage.into(),
-            code,
-            cause: cause.into(),
-            blast_radius,
-            fallback_taken,
-            timestamp,
-        }
-    }
-
-    /// Convenience constructor using [`unix_seconds_now`] for the timestamp.
-    #[must_use]
-    pub fn at_now(
-        stage: impl Into<String>,
-        code: FailureCode,
-        cause: impl Into<String>,
-        blast_radius: BlastRadius,
-        fallback_taken: bool,
-    ) -> Self {
-        Self::new(
-            stage,
-            code,
-            cause,
-            blast_radius,
-            fallback_taken,
-            unix_seconds_now(),
-        )
-    }
-
-    /// One line, no embedded newline: `timestamp=<u64> stage=<quoted> code=<code>
-    /// cause=<quoted> still_works=<quoted-list> degraded=<quoted-list> fallback_taken=<bool>`.
-    /// Quoted values escape `\`, `"`, tab, CR, LF and other control characters; list items are
-    /// comma-separated with commas inside a name escaped as `\,`.
-    #[must_use]
-    pub fn to_log_line(&self) -> String {
-        format!(
-            "timestamp={} stage={} code={} cause={} still_works={} degraded={} fallback_taken={}",
-            self.timestamp,
-            quote(&self.stage),
-            self.code.as_str(),
-            quote(&self.cause),
-            quote_names(&self.blast_radius.still_works),
-            quote_names(&self.blast_radius.degraded),
-            self.fallback_taken
-        )
-    }
-}
-
-/// Format a startup-stage failure into the canonical typed record. Pure: `timestamp` is injected so
-/// the caller owns the clock and this function never touches the filesystem. The blast radius takes
-/// subsystem ids for what still works and what is degraded, matching the records produced by
-/// supervisor aborts so failures from different stages can be compared field by field.
-#[must_use]
-pub fn format_startup_failure(
-    stage: impl Into<String>,
-    code: FailureCode,
-    cause: impl Into<String>,
-    still_works: &[&str],
-    degraded: &[&str],
-    fallback_taken: bool,
-    timestamp: u64,
-) -> FailureRecord {
-    FailureRecord::new(
-        stage,
-        code,
-        cause,
-        BlastRadius::new(still_works.iter().copied(), degraded.iter().copied()),
-        fallback_taken,
-        timestamp,
-    )
-}
+pub use flamewm_api::failure_record::{
+    BlastRadius, FailureCode, FailureRecord, format_startup_failure, unix_seconds_now,
+};
 
 /// One startup stage's monotonic timestamp, in milliseconds from the session clock origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,51 +87,6 @@ impl StageTimingTable {
     pub fn is_empty(&self) -> bool {
         self.timings.is_empty()
     }
-}
-
-fn quote(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other if other.is_control() => {
-                let code = u32::from(other);
-                let _ = write!(out, "\\u{code:04x}");
-            }
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn quote_names(names: &[String]) -> String {
-    let joined = names
-        .iter()
-        .map(|name| {
-            name.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace(',', "\\,")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\t', "\\t")
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("\"{joined}\"")
-}
-
-#[must_use]
-pub fn unix_seconds_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 /// Append one failure record to a log file, creating the file (and its parent directory) if
