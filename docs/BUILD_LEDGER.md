@@ -285,3 +285,8 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - Fix: client now uses `blocking_dispatch` with a one-shot timer thread for the deadline. Idle compositor ticks over 1 s: 0 (8 of 8 runs, both modes).
 - Drag CPU ticks (400 steps / 1 s, compositor): outline 99-105, content 107-117 (61 configures). Xvfb software GL dominates; no compositor change made. Binary size and RSS unchanged.
 - PERF_HOTLIST row 10 ("compositor ~99% wait") stands; the contrary nested measurement is retracted.
+
+## ROUND 22: duplicate-dependency and flake audit (no code change)
+- `cargo tree -d` x11rb 0.13.2 vs 0.14.0: 0.13.2 is pulled only by third_party/smithay (flamewm-wm-wayland) and by registry winit 0.30.13 (which also pins it). Merging needs a patched winit, so it stays; thiserror 1/2, rustix 0.38/1.x, syn 2/3 and miniz_oxide 0.8/0.9 are likewise upstream-held.
+- x11-resize-check: 6 of 6 runs PASS at 52-53 rasters/s; the earlier single 0 reading did not reproduce (still unexplained, likely a post-rebuild cold start).
+- No LOC/binary/RSS change this round (binary 5,902,920 B, idle RSS 9,536 kB unchanged).
