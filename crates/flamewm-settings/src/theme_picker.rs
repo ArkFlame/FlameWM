@@ -1,6 +1,7 @@
 //! Icon and cursor theme picker: the live catalog registry, off-thread scan and
 //! install jobs. Filesystem scans and previews never run on the UI thread.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use flamewm_integrations_linux::themes::import::{
 use flamewm_integrations_linux::themes::{ThemeCatalog, ThemeKind};
 use flamewm_integrations_linux::{DirListings, IconLookupIndex};
 use flamewm_session_core::{
-    CURSOR_THEME_ID, CursorThemeFamily, STANDARD_CURSOR_NAMES, cursor_covers, cursor_theme_family,
+    CURSOR_ALIASES, CURSOR_THEME_ID, CursorThemeFamily, STANDARD_CURSOR_NAMES, cursor_theme_family,
 };
 
 use crate::file_chooser::publish_background_completion;
@@ -78,9 +79,26 @@ fn cursor_picker_rank(id: &str) -> u8 {
 /// Count of standard cursor names the theme provides, raw or through an alias.
 #[must_use]
 pub fn cursor_coverage(theme: &Path) -> (usize, usize) {
+    let cursors = theme.join("cursors");
+    let present: BTreeSet<_> = std::fs::read_dir(cursors)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            (file_type.is_file() || (file_type.is_symlink() && entry.path().is_file()))
+                .then(|| entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect();
     let have = STANDARD_CURSOR_NAMES
         .iter()
-        .filter(|name| cursor_covers(theme, name))
+        .filter(|name| {
+            present.contains(**name)
+                || CURSOR_ALIASES
+                    .iter()
+                    .find(|(standard, _)| *standard == **name)
+                    .is_some_and(|(_, target)| present.contains(*target))
+        })
         .count();
     (have, STANDARD_CURSOR_NAMES.len())
 }
@@ -848,6 +866,7 @@ mod tests {
         let cursors = root.join("cursors");
         std::fs::create_dir_all(&cursors).expect("cursors dir");
         std::fs::write(cursors.join("left_ptr"), b"x").expect("left_ptr");
+        std::fs::create_dir(cursors.join("directory-only")).expect("cursor-shaped directory");
         assert_eq!(
             cursor_coverage(&root),
             (1, 15),
