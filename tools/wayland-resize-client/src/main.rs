@@ -4,7 +4,7 @@ use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface};
+use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -68,7 +68,7 @@ macro_rules! ignore {
         }
     )*};
 }
-ignore!(wl_compositor::WlCompositor, wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer, wl_surface::WlSurface);
+ignore!(wl_callback::WlCallback, wl_compositor::WlCompositor, wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer, wl_surface::WlSurface);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let run_secs = std::env::args().skip_while(|a| a != "--run-secs").nth(1).map(|v| v.parse::<u64>()).transpose()?.unwrap_or(15);
@@ -101,8 +101,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
     std::fs::remove_file(path)?;
     let mut buffer: Option<wl_buffer::WlBuffer> = None;
+    // Block until the compositor sends something; a timer thread issues one wl_display.sync at the
+    // deadline so the wait ends. (A roundtrip loop here spun the compositor at ~60k turns/s and
+    // polluted every idle CPU reading taken with this client.)
+    let waker_conn = conn.clone();
+    let waker_qh = qh.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(run_secs).saturating_sub(start.elapsed()));
+        let _callback = waker_conn.display().sync(&waker_qh, ());
+        let _ = waker_conn.flush();
+        std::thread::sleep(Duration::from_secs(2));
+    });
     while !app.closed && start.elapsed() < Duration::from_secs(run_secs) {
-        queue.roundtrip(&mut app)?;
         if let (Some(serial), Some((w, h))) = (app.serial.take(), app.pending_size.take()) {
             let (w, h) = (w.max(1), h.max(1));
             let bytes = vec![0xC1, 0x86, 0x2E, 0xFF].repeat((w * h) as usize);
@@ -121,6 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.final_size = (w, h);
             println!("CONFIGURE w={w} h={h} serial={serial} t_ms={}", start.elapsed().as_millis());
         }
+        queue.blocking_dispatch(&mut app)?;
     }
     println!("SUMMARY configures={} commits={} final_w={} final_h={}", app.configures, app.commits, app.final_size.0, app.final_size.1);
     Ok(())

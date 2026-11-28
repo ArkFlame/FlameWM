@@ -12,7 +12,7 @@ CLIENT="${WAYLAND_RESIZE_CLIENT_BIN:-$TOOLS_DIR/release/wayland-resize-client}"
 DRIVER="${X11_RESIZE_DRIVE_BIN:-$TOOLS_DIR/release/x11-resize-drive}"
 DISPLAY_NAME=":${WAYLAND_RESIZE_DISPLAY_NUM:-93}"
 SOCKET="wayland-flame-resize-$$"
-LOG="$(mktemp -d "${TMPDIR:-/tmp}/flamewm-wayland-resize-check.XXXXXX")"
+LOG="${WAYLAND_RESIZE_LOG_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/flamewm-wayland-resize-check.XXXXXX")}"; mkdir -p "$LOG"
 pids=()
 cleanup() { for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }
 trap cleanup EXIT
@@ -27,19 +27,35 @@ timeout 10s bash -c 'until xprop -display "$1" -root >/dev/null 2>&1; do :; done
 content="${WAYLAND_RESIZE_CONTENT:-0}"
 if [[ "$content" == 1 ]]; then printf "showContentWhileDragging = true\n" >"$LOG/settings.toml"; else : >"$LOG/settings.toml"; fi
 env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY_NAME" FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_SETTINGS_PATH="$LOG/settings.toml" FLAMEWM_WAYLAND_SOCKET="$SOCKET" \
-  FLAMEWM_WAYLAND_AUTOSTART='' "$COMP" >"$LOG/compositor.log" 2>&1 & pids+=($!)
+  FLAMEWM_WAYLAND_AUTOSTART='' ${WAYLAND_RESIZE_STRACE:+strace -f -ttt -o "$LOG/strace.txt"} "$COMP" >"$LOG/compositor.log" 2>&1 & pids+=($!)
 timeout 15s bash -c 'until [[ -S "$1/$2" ]]; do :; done' _ "$XDG_RUNTIME_DIR" "$SOCKET" || fail 'compositor socket did not appear'
-env WAYLAND_DISPLAY="$SOCKET" "$CLIENT" --run-secs 8 >"$LOG/client.log" 2>&1 & pids+=($!)
+env WAYLAND_DISPLAY="$SOCKET" "$CLIENT" --run-secs $((8 + ${WAYLAND_RESIZE_SETTLE_S:-0})) >"$LOG/client.log" 2>&1 & pids+=($!)
 client_pid=$!
 timeout 10s bash -c 'until grep -q CONFIGURE "$1"; do :; done' _ "$LOG/client.log" || fail 'client never configured'
 first="$(grep -m1 CONFIGURE "$LOG/client.log")"
+xvfb_pid="${pids[0]}"; comp_pid="${pids[1]}"
+cpu() { awk "{print \$14+\$15}" "/proc/$1/stat"; }   # utime+stime, 1 tick = 10 ms
+# WAYLAND_RESIZE_SETTLE_S lets startup work finish before the baseline (default 0 keeps the run short).
+timeout "${WAYLAND_RESIZE_SETTLE_S:-0}s" tail -f /dev/null || true
+# Idle baseline: one second with no input, same process, billed separately from the drag.
+snap() { for t in /proc/$comp_pid/task/*; do echo "$(basename $t) $(cat $t/comm) $(awk "{print \$14+\$15}" $t/stat)"; done; }
+snap >"$LOG/threads0.txt"
+i0=$(cpu "$comp_pid"); timeout 1s tail -f /dev/null || true; i1=$(cpu "$comp_pid")
+snap >"$LOG/threads1.txt"
+if [[ "${WAYLAND_RESIZE_THREADS:-0}" == 1 ]]; then   # which thread burns the idle second
+  paste "$LOG/threads0.txt" "$LOG/threads1.txt" | awk "{d=\$6-\$3; if (d>0) print \"  idle thread \"\$2\" tid=\"\$1\": \"d\" ticks\"}" | sort -k5 -rn | head -n 6
+fi
+c0=$(cpu "$comp_pid"); x0=$(cpu "$xvfb_pid"); k0=$(cpu "$client_pid")
 DISPLAY="$DISPLAY_NAME" timeout 15s "$DRIVER" --start 699,510 --delta 200,120 --steps 400 --duration-ms 1000 >"$LOG/drive.log" 2>&1 \
   || fail "drive failed: $(cat "$LOG/drive.log")"
+c1=$(cpu "$comp_pid"); x1=$(cpu "$xvfb_pid"); k1=$(cpu "$client_pid")
 wait "$client_pid" 2>/dev/null || true
 configures="$(grep -c CONFIGURE "$LOG/client.log" || true)"
 summary="$(grep SUMMARY "$LOG/client.log" | tail -n 1 || true)"
 fw="$(sed -n 's/.*final_w=\([0-9]*\).*/\1/p' <<<"$summary")"; fh="$(sed -n 's/.*final_h=\([0-9]*\).*/\1/p' <<<"$summary")"
 printf 'first: %s\nsummary: %s\n' "$first" "$summary"
+printf "compositor idle ticks over 1 s before the drag: %s\n" $((i1-i0))
+printf "CPU ticks during the drag: compositor=%s xvfb=%s client=%s\n" $((c1-c0)) $((x1-x0)) $((k1-k0))
 [[ -n "$fw" && -n "$fh" ]] || fail 'no SUMMARY from client'
 min=2; [[ "$content" == 1 ]] && min=10   # outline mode (default) configures once on release
 (( configures >= min )) || fail "only $configures CONFIGUREs (need $min, content=$content)"

@@ -278,3 +278,10 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
   - content mode (showContentWhileDragging=true): `PASS configures=30 final=840x540`, 30 configures in ~1 s, under the 60/s ResizePaintGate cap; final size exact, no wedge.
 - X11 regression check after the driver edit: x11-resize-check max_rasters_per_sec=53 on 3 of 4 runs with the new driver and 2 of 2 with the old; ONE run printed 0 (flake right after a rebuild, not reproduced; UNEXPLAINED, watch for it).
 - Limits: nested winit only (not DRM/TTY); coordinates assume the first window cascade (60, 91) at 640x420 and a 31 px titlebar; CPU ticks for the Wayland drag not measured yet.
+
+## ROUND 21: Wayland idle "spin" was the test client, not the compositor
+- Symptom: nested flamewm-wayland burned 64-90 ticks/s idle with one mapped client (strace: zero-timeout epoll loop, ~60k dispatch turns/s via FLAMEWM_PROFILE_COMPOSE=1).
+- Cause: tools/wayland-resize-client looped `queue.roundtrip()`, so every turn sent a wl_display.sync that the compositor answered (sendmsg/recvmsg on the client fd each turn). Compositor redraw pacing (WINIT_FRAME_INTERVAL, scene-dirty gate) was correct.
+- Fix: client now uses `blocking_dispatch` with a one-shot timer thread for the deadline. Idle compositor ticks over 1 s: 0 (8 of 8 runs, both modes).
+- Drag CPU ticks (400 steps / 1 s, compositor): outline 99-105, content 107-117 (61 configures). Xvfb software GL dominates; no compositor change made. Binary size and RSS unchanged.
+- PERF_HOTLIST row 10 ("compositor ~99% wait") stands; the contrary nested measurement is retracted.
