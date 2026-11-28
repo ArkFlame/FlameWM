@@ -617,6 +617,7 @@ fn watch_dirs_skips_cursor_dirs_and_their_symlink_stats() {
     // X cursors are not icons; listing cursors/ stats every symlink in it at startup.
     let root = fixture_root("watch-cursors", line!());
     fs::create_dir_all(root.join("Theme/cursors")).unwrap();
+    fs::create_dir_all(root.join("Theme/cursors_scalable")).unwrap();
     fs::create_dir_all(root.join("Theme/48x48")).unwrap();
     let watched = watch_dirs(std::slice::from_ref(&root), &[], None);
     assert!(watched.contains(&root.join("Theme/48x48")));

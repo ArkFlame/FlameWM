@@ -49,7 +49,7 @@ pub(super) fn watch_dirs(
 pub(super) fn child_dirs(dir: &Path, listings: Option<&DirListings>) -> Vec<PathBuf> {
     dir_items(dir, listings)
         .iter()
-        .filter(|item| item.is_dir && item.name != "cursors")
+        .filter(|item| item.is_dir && !item.name.to_string_lossy().starts_with("cursors"))
         .map(|item| item.path.clone())
         .collect()
 }

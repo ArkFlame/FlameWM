@@ -231,3 +231,7 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - Fix: index regular-file names from d_type with no stat, keep symlink names in a second set; is_file only for a queried symlink name (same semantics as HEAD). New test try_exec_in vs direct probes (flamewm-applications 56 tests pass).
 - statx 3361 -> 1691 (-50%). Binary 5,898,888 -> 5,902,920 (+4,032 B: second HashSet); stated reason: statx halved.
 - Remaining ~1691: icons subdirs ~920 (walk.rs:51 204, theme_roots.rs:115 66, rest), ~/.local 508.
+
+## ROUND 11: skip every cursors* theme dir (MEASURED)
+- icon watch + unindexed walk skipped only "cursors"; "cursors_scalable" (Oxygen, Breeze) still cost ~385 stats. Now any dir whose name starts with "cursors" is skipped (not icons). Test extended; flamewm-integrations-linux 435 pass.
+- statx 1691 -> 1306 (cursors_scalable 0). Binary size unchanged. Remaining ~1306: ~/.local/share/icons ~372 (inheritance_chain/expand -> read_theme_inherits, resolve_cursor_theme probes of ~/.local/share/icons/<theme>/cursors across roots), hicolor/breeze subdirs, flatpak exports 43.

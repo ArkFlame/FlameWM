@@ -94,7 +94,7 @@ pub(super) fn walk_theme_dir(
             if is_dir {
                 // A theme's top-level cursors/ holds X cursors (hundreds of extensionless symlinks),
                 // never icons; walking it costs one stat per entry at startup.
-                if depth == 0 && item.file_name() == "cursors" {
+                if depth == 0 && item.file_name().to_string_lossy().starts_with("cursors") {
                     continue;
                 }
                 if depth + 1 > THEME_WALK_MAX_DEPTH {
