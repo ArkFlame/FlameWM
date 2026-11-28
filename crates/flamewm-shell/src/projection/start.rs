@@ -2,7 +2,6 @@
 
 use super::*;
 use flamewm_shell_core::start_menu::StartView;
-use std::fmt::Write as _;
 
 /// The single Start result owner: every projection and click path reads this.
 /// A non-empty query searches ALL categories (the category rail is hidden);

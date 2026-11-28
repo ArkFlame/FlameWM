@@ -6,6 +6,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use flamewm_api::format::hex;
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 
 const HEADER: &str = "flamewm-settings-cache 1";
@@ -23,19 +24,8 @@ pub fn cache_path() -> PathBuf {
         .join("settings.snapshot")
 }
 
-fn hex(text: &str) -> String {
-    text.bytes().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn unhex(text: &str) -> Option<String> {
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    let bytes = (0..text.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(text.get(index..index + 2)?, 16).ok())
-        .collect::<Option<Vec<u8>>>()?;
-    String::from_utf8(bytes).ok()
+    String::from_utf8(flamewm_api::format::unhex(text)?).ok()
 }
 
 /// Serialises a snapshot to the cache format.

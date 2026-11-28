@@ -72,39 +72,20 @@ impl LayoutStore {
     }
 }
 
-#[must_use]
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+pub use flamewm_api::format::hex;
 
 pub fn unhex(
     value: &str,
     odd_length_error: &str,
     invalid_digit_error: &str,
 ) -> FlameResult<Vec<u8>> {
-    if value.len() % 2 != 0 {
-        return Err(FlameError::invalid(odd_length_error));
-    }
-    value
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let high = nibble(pair[0]).ok_or_else(|| FlameError::invalid(invalid_digit_error))?;
-            let low = nibble(pair[1]).ok_or_else(|| FlameError::invalid(invalid_digit_error))?;
-            Ok((high << 4) | low)
-        })
-        .collect()
-}
-
-fn nibble(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
+    flamewm_api::format::unhex(value).ok_or_else(|| {
+        if value.len() % 2 != 0 {
+            FlameError::invalid(odd_length_error)
+        } else {
+            FlameError::invalid(invalid_digit_error)
+        }
+    })
 }
 
 #[cfg(test)]

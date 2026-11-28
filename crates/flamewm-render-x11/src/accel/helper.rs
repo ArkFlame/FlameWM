@@ -18,7 +18,7 @@ const HELPER_NAME: &str = "flamewm-gpu-helper";
 /// Which GL device the helper child opens. `Software` asks Mesa for an llvmpipe context and is the
 /// second stage of the fallback chain when hardware GL cannot start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GpuMode {
+pub(crate) enum GpuMode {
     Hardware,
     Software,
 }

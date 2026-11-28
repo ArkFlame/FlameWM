@@ -123,7 +123,6 @@ mod tests {
             {
                 assert!(gate.take_due(now).is_some());
                 paints += 1;
-                pending = None;
             }
             match gate.note(now, geometry) {
                 PaintDecision::Now => {

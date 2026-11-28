@@ -131,7 +131,11 @@ pub(super) fn accent_tint(snapshot: &SettingsSnapshot, base_alpha: u8) -> UiColo
 }
 
 pub(super) fn opacity_alpha(percent: u8) -> u8 {
-    ((u16::from(percent) * 255) / 100) as u8
+    // Settings files validate 0..100, but the control wire accepts any u8. Clamp at the
+    // conversion boundary so an out-of-range percent saturates to full alpha instead of
+    // wrapping when narrowed back to u8.
+    let scaled = (u16::from(percent.min(100)) * 255) / 100;
+    u8::try_from(scaled).unwrap_or(u8::MAX)
 }
 
 pub(super) fn rgb(value: u32, alpha: u8) -> UiColor {
@@ -168,5 +172,24 @@ mod start_header_tests {
             "ratio {ratio}"
         );
         assert_eq!(start_header_ink(accent, false), accent);
+    }
+}
+
+#[cfg(test)]
+mod opacity_alpha_tests {
+    use super::opacity_alpha;
+
+    #[test]
+    fn valid_percents_keep_the_existing_alpha() {
+        assert_eq!(opacity_alpha(0), 0);
+        assert_eq!(opacity_alpha(50), 127);
+        assert_eq!(opacity_alpha(100), u8::MAX);
+    }
+
+    #[test]
+    fn out_of_range_percent_saturates_instead_of_wrapping() {
+        for percent in [101, 128, 200, u8::MAX] {
+            assert_eq!(opacity_alpha(percent), u8::MAX, "percent {percent}");
+        }
     }
 }

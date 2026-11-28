@@ -83,3 +83,100 @@ BUILD FREEZE from 08:01 (user order): no builds until a big batch (40+ landed un
 FREEZE LEAD (08:2x, d02, UNBUILT): Wayland request_cursor_paint (crates/flamewm-wm-wayland/src/state/redraw.rs) ran a full scene rebuild + damage + backdrop blur on every pointer motion during Grab::Resize (device rate). d02 added state/resize_pacing.rs ResizePaintGate (60/s, trailing edge, final geometry on release) and gates the sink. This is the best candidate for the real-session freeze (X11 path was already capped). VERIFY at the build: nested Wayland smoke (scripts/flamewm-nested-smoke) and a scoped Wayland resize repaint count. Not yet proof.
 
 BATCH BUILD 1 (09:0x, waves 8-11, 54 crate files): fmt ok; tests on 18 touched crates 4592+1287 pass after fixing: wm-wayland Cargo fontdue inherit, snap_preview mut/test, timers test base, dock_backdrop test 51ms. Release build ok 3m51s, binary 5897784 bytes. x11-resize-check PASS max_rasters_per_sec=47. x11-resize-cpu 13-29 ticks at load avg 29: UNVERIFIED vs baseline 11-18 (machine loaded); re-measure on a quiet machine. LOC/crate/deps/idle RSS/wakeups/statx not measured this round (next round: statx via STATX=1 to confirm e10).
+
+## MEASURE ROUND 1
+
+# Measure baseline (read-only)
+
+## Rust LOC per crate
+
+| crate | rust LOC |
+| --- | --- |
+| flamewm-api | 6625 |
+| flamewm-applications | 3361 |
+| flamewm-apps | 76 |
+| flamewm-archiver-app | 984 |
+| flamewm-archiver | 3325 |
+| flamewm-assistant | 4447 |
+| flamewm-assistant-core | 4173 |
+| flamewm-audio-helper | 504 |
+| flamewm-clipboard | 1379 |
+| flamewm-control-core | 1677 |
+| flamewm-control-dbus | 1704 |
+| flamewm-control-wire | 5049 |
+| flamewm-conversion-core | 1411 |
+| flamewm-dbus-reactor | 222 |
+| flamewm-debug | 362 |
+| flamewm-desktop | 14972 |
+| flamewm-desktop-core | 3330 |
+| flamewm-downloads-core | 483 |
+| flamewm-explorer | 16831 |
+| flamewm-finder | 4990 |
+| flamewm-image-core | 5581 |
+| flamewm-imageviewer | 1762 |
+| flamewm-integrations-core | 1274 |
+| flamewm-integrations-linux | 30076 |
+| flamewm-lock | 10120 |
+| flamewm-platform | 16785 |
+| flamewm-profiler | 1877 |
+| flamewm-reactor | 1458 |
+| flamewm-remote-fs | 2768 |
+| flamewm-render-compiler | 5344 |
+| flamewm-render-core | 13365 |
+| flamewm-render-x11 | 41655 |
+| flamewm-ribbons | 2463 |
+| flamewm-screenshot | 4243 |
+| flamewm-session-core | 3654 |
+| flamewm-settings | 17108 |
+| flamewm-settings-core | 3076 |
+| flamewm-shell | 48505 |
+| flamewm-shell-core | 5441 |
+| flamewm-skin | 2353 |
+| flamewm-task-manager | 3263 |
+| flamewm-terminal | 15427 |
+| flamewm-tray | 2117 |
+| flamewm-ui | 498 |
+| flamewm-ui-core | 4677 |
+| flamewm-ui-document | 2002 |
+| flamewm-ui-layout-core | 635 |
+| flamewm-ui-x11 | 2838 |
+| flamewm-usage | 799 |
+| flamewm-weather | 1422 |
+| flamewm-widgets-core | 3064 |
+| flamewm-window-core | 2855 |
+| flamewm-wm | 4116 |
+| flamewm-wm-wayland | 33881 |
+| flamewm-wm-x11 | 38734 |
+| flamewm-x11-canary | 10751 |
+| flamewm-x11-desktop | 3622 |
+| flamewm-xsettings | 1586 |
+
+crate_count: 58
+total_rust_loc: 427100
+direct_dependency_count: 348
+
+## Largest 15 Rust files by LOC
+
+| LOC | file |
+| --- | --- |
+| 1968 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-x11-canary/src/scenarios/interaction_regressions.rs |
+| 1604 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-ui-core/src/glass.rs |
+| 1562 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-control-wire/src/tests.rs |
+| 1516 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-wm-x11/src/wm/tests.rs |
+| 1486 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-integrations-linux/src/icon_service.rs |
+| 1444 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-desktop/src/projection.rs |
+| 1438 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-render-x11/src/app/mod.rs |
+| 1434 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-task-manager/src/lib.rs |
+| 1428 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-wm-wayland/src/model/tests.rs |
+| 1421 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-integrations-linux/src/icons/mod.rs |
+| 1411 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-wm-x11/src/animation.rs |
+| 1405 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-x11-canary/src/scenarios/t15_t18.rs |
+| 1404 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-platform/src/settings/tests.rs |
+| 1399 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-lock/src/document.rs |
+| 1343 | /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/crates/flamewm-wm-x11/src/lib.rs |
+
+release_binary_bytes: 5897784
+release_binary_path: /home/linsaftw/.cache/cargo-target/release/flamewm
+{"crate_count":58,"total_rust_loc":427100,"direct_dependency_count":348,"release_binary_bytes":5897784,"binary_present":true}
+
+MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 release_binary=5897784 (binary from batch 1; not rebuilt). Wave 12 tests: 2367 pass 0 fail on 7 touched crates. FINDING: wave11 splits barely shrank big files (glass.rs 1604, projection.rs 1444, task-manager lib.rs 1434, icon_service.rs 1486): next wave must move whole responsibilities into new files, not helper stubs.

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Read-only source-size baseline: Rust LOC per workspace crate, crate count,
+# direct dependency count from workspace Cargo.toml manifests, the 15 largest
+# Rust files by LOC, and the byte size of the release flamewm binary.
+# Tools: rg, wc, jq and coreutils only. No cargo, no builds, no python, no git.
+set -Eeuo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+CRATES="$ROOT/crates"
+BIN="/home/linsaftw/.cache/cargo-target/release/flamewm"
+
+# Workspace-owned manifests only (root + crates/* members). Vendored
+# (third_party/, .vendor/) and tool manifests are not product crates.
+MANIFESTS=("$ROOT/Cargo.toml")
+while IFS= read -r m; do MANIFESTS+=("$m"); done < <(rg --files -g 'Cargo.toml' "$CRATES" | sort)
+
+printf '# Measure baseline (read-only)\n\n'
+
+# 1. Rust LOC per member crate. '^' matches every line, blank lines included;
+#    the count matches `wc -l` on the discovered .rs files.
+printf '## Rust LOC per crate\n\n'
+printf '| crate | rust LOC |\n| --- | --- |\n'
+crate_count=0
+total_loc=0
+for m in "${MANIFESTS[@]:1}"; do
+  dir="$(dirname "$m")"
+  crate="$(basename "$dir")"
+  loc="$(rg --no-heading -n '^' -g '*.rs' "$dir" | wc -l || true)"
+  printf '| %s | %s |\n' "$crate" "$loc"
+  crate_count=$((crate_count + 1))
+  total_loc=$((total_loc + loc))
+done
+printf '\ncrate_count: %s\n' "$crate_count"
+printf 'total_rust_loc: %s\n' "$total_loc"
+
+# 2. Direct dependencies: entries in [dependencies] / [dev-dependencies] /
+#    [build-dependencies] tables of workspace-owned manifests. Bare [package],
+#    [workspace.*], [features] and [lints] tables are intentionally excluded.
+dep_count="$(printf '%s\n' "${MANIFESTS[@]}" | xargs awk '
+  /^[[:space:]]*\[/ {
+    s=$0; gsub(/[[:space:]]/,"",s)
+    in_deps = (s=="[dependencies]" || s=="[dev-dependencies]" || s=="[build-dependencies]")
+    next
+  }
+  in_deps && /^[[:space:]]*[[:alnum:]_.-]+[[:space:]]*=/ { n++ }
+  END { print n+0 }
+')"
+printf 'direct_dependency_count: %s\n' "$dep_count"
+
+# 3. Largest 15 Rust files by LOC. awk reads the whole stream, so no SIGPIPE
+#    under pipefail (unlike `head`).
+printf '\n## Largest 15 Rust files by LOC\n\n'
+printf '| LOC | file |\n| --- | --- |\n'
+rg --files -g '*.rs' "$CRATES" \
+  | xargs wc -l \
+  | awk '$2 != "total" { print $1, $2 }' \
+  | sort -rn \
+  | awk 'NR<=15 { printf "| %s | %s |\n", $1, $2 }'
+
+# 4. Release binary bytes.
+if [[ -f "$BIN" ]]; then
+  bin_bytes="$(wc -c < "$BIN")"
+  bin_present=true
+else
+  bin_bytes=0
+  bin_present=false
+fi
+printf '\nrelease_binary_bytes: %s\n' "$bin_bytes"
+printf 'release_binary_path: %s\n' "$BIN"
+
+# Machine-readable summary (jq only validates/compacts one JSON object).
+printf '{"crate_count":%s,"total_rust_loc":%s,"direct_dependency_count":%s,"release_binary_bytes":%s,"binary_present":%s}\n' \
+  "$crate_count" "$total_loc" "$dep_count" "$bin_bytes" "$bin_present" \
+  | jq -c .

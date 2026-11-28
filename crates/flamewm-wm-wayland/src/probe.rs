@@ -186,20 +186,31 @@ pub fn run() -> i32 {
     }
 }
 
+/// Stats `XDG_RUNTIME_DIR` once to produce both the verdict and the detail line, instead of
+/// `metadata` here and a second `Path::is_dir` stat at the report site.
+fn runtime_dir_check(runtime: Option<&Path>) -> (bool, String) {
+    match runtime {
+        None => (false, "unset".to_owned()),
+        Some(path) => match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => (
+                true,
+                format!(
+                    "{} (mode {:o})",
+                    path.display(),
+                    meta.permissions().mode() & 0o7777
+                ),
+            ),
+            _ => (
+                false,
+                format!("{} (missing or not a directory)", path.display()),
+            ),
+        },
+    }
+}
+
 fn environment(report: &mut Report) {
     let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let detail = match runtime.as_deref() {
-        None => "unset".to_owned(),
-        Some(path) => match fs::metadata(path) {
-            Ok(meta) if meta.is_dir() => format!(
-                "{} (mode {:o})",
-                path.display(),
-                meta.permissions().mode() & 0o7777
-            ),
-            _ => format!("{} (missing or not a directory)", path.display()),
-        },
-    };
-    let ok = runtime.as_deref().is_some_and(Path::is_dir);
+    let (ok, detail) = runtime_dir_check(runtime.as_deref());
     report.check(true, ok, "XDG_RUNTIME_DIR", &detail);
     for var in [
         "XDG_SESSION_TYPE",
@@ -319,7 +330,7 @@ fn session_services(report: &mut Report) {
 /// informational check and is skipped unless this process really owns an active user session,
 /// because logind's `TakeDevice` is the path the compositor uses.
 fn drm_nodes(report: &mut Report, native: bool, usable_session: bool) {
-    let mut cards = list_names(Path::new("/dev/dri"), "card");
+    let (mut cards, mut renders) = dri_names();
     cards.sort();
     if cards.is_empty() {
         report.check(native, false, "DRM card nodes", "none in /dev/dri");
@@ -349,7 +360,6 @@ fn drm_nodes(report: &mut Report, native: bool, usable_session: bool) {
         report.info("direct-open skipped", "no active user session");
     }
 
-    let mut renders = list_names(Path::new("/dev/dri"), "renderD");
     renders.sort();
     let render_open = usable_session
         && renders.iter().any(|name| {
@@ -516,6 +526,32 @@ fn list_names(dir: &Path, prefix: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Splits directory entry names into DRM card and render node names in one pass. Pure so the
+/// split can be tested without touching the filesystem; the prefixes cannot overlap.
+fn partition_dri_names(names: impl IntoIterator<Item = String>) -> (Vec<String>, Vec<String>) {
+    let (mut cards, mut renders) = (Vec::new(), Vec::new());
+    for name in names {
+        if name.starts_with("card") {
+            cards.push(name);
+        } else if name.starts_with("renderD") {
+            renders.push(name);
+        }
+    }
+    (cards, renders)
+}
+
+/// Reads `/dev/dri` once for both card and render nodes, mirroring smithay's single
+/// `Enumerator::scan_devices()` in `all_gpus` instead of one directory scan per prefix.
+fn dri_names() -> (Vec<String>, Vec<String>) {
+    partition_dri_names(
+        fs::read_dir("/dev/dri")
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned()),
+    )
+}
+
 fn read_trimmed(path: &Path) -> Option<String> {
     fs::read_to_string(path)
         .ok()
@@ -532,7 +568,10 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LIBRARIES, Need, last_quoted, list_names, output_bounded, required_sonames};
+    use super::{
+        LIBRARIES, Need, last_quoted, list_names, output_bounded, partition_dri_names,
+        required_sonames, runtime_dir_check,
+    };
     use crate::Backend;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -602,5 +641,30 @@ mod tests {
             list_names(Path::new("/nonexistent/flamewm-probe"), "card").len(),
             0
         );
+    }
+
+    #[test]
+    fn partition_dri_names_splits_one_listing_without_overlap() {
+        let (cards, renders) = partition_dri_names(
+            ["renderD128", "card0", "unrelated", "card1", "renderD129"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        assert_eq!(cards, vec!["card0", "card1"]);
+        assert_eq!(renders, vec!["renderD128", "renderD129"]);
+        assert!(cards.iter().all(|name| !renders.contains(name)));
+    }
+
+    #[test]
+    fn runtime_dir_check_derives_verdict_and_detail_from_one_stat() {
+        let (ok, detail) = runtime_dir_check(Some(Path::new("/")));
+        assert!(ok);
+        assert!(detail.starts_with("/ (mode "));
+        let (ok, detail) = runtime_dir_check(Some(Path::new("/nonexistent/flamewm-probe-runtime")));
+        assert!(!ok);
+        assert!(detail.contains("missing or not a directory"));
+        let (ok, detail) = runtime_dir_check(None);
+        assert!(!ok);
+        assert_eq!(detail, "unset");
     }
 }

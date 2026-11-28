@@ -16,10 +16,12 @@ use smithay::utils::Transform;
 
 #[cfg(feature = "drm")]
 use crate::drm;
+#[cfg(feature = "drm")]
+use crate::native_init_failure_detail;
 use crate::state::State;
 use crate::{
     Stage, StageStatus, append_headless_entry_record, backend_failure_log_path,
-    native_init_failure_detail, record_backend_failure, stage_line, stage_reported,
+    record_backend_failure, stage_line, stage_reported,
 };
 use crate::{control, dmabuf, presentation_scale, profile, render};
 

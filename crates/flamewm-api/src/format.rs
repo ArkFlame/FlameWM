@@ -89,6 +89,39 @@ pub fn truncate_chars(text: &str, keep: usize) -> String {
     out
 }
 
+/// Lowercase hex encoding of a byte sequence.
+#[must_use]
+pub fn hex<T: AsRef<[u8]>>(bytes: T) -> String {
+    bytes
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Decodes hex bytes, or `None` for odd length or a non-hex digit.
+#[must_use]
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    text.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
+        .collect()
+}
+
+fn nibble(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +140,17 @@ mod tests {
         assert_eq!(truncate_chars("abcdefghij", 3), "abc…");
         assert_eq!(truncate_chars("éééé", 2), "éé…");
         assert_eq!(char_prefix("éééé", 2), "éé");
+    }
+
+    #[test]
+    fn hex_and_unhex_round_trip_bytes_and_text() {
+        let bytes = [0x61_u8, 0x2f, 0xff];
+        assert_eq!(hex(bytes.as_slice()), "612fff");
+        assert_eq!(hex("ab"), "6162");
+        assert_eq!(unhex("612fff"), Some(bytes.to_vec()));
+        assert_eq!(unhex("A2"), Some(vec![0xa2]));
+        assert_eq!(unhex("abc"), None);
+        assert_eq!(unhex("zz"), None);
     }
 
     #[test]

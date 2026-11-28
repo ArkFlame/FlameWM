@@ -19,36 +19,42 @@ use crate::entry::{
     pointer_button, pointer_on_output, selected_menu_id, sync_menu,
 };
 
-const STICKY_SLOTS: usize = projection::STICKY_SLOT_COUNT;
-const RESIZE_CORNERS: [&str; 4] = ["nw", "ne", "sw", "se"];
+/// Slot-id cache: one owner for the node ids of each sticky slot.
+mod ids {
+    use crate::entry::projection;
 
-/// Node ids one sticky slot owns, formatted once per process. Each visible note used to rebuild
-/// six ids (plus one per resize corner) on every sync.
-struct StickySlotIds {
-    note: String,
-    text: String,
-    drag: String,
-    resize: [String; RESIZE_CORNERS.len()],
-}
+    pub(super) const STICKY_SLOTS: usize = projection::STICKY_SLOT_COUNT;
+    pub(super) const RESIZE_CORNERS: [&str; 4] = ["nw", "ne", "sw", "se"];
 
-impl StickySlotIds {
-    fn new(number: usize) -> Self {
-        Self {
-            note: format!("sticky-{number}"),
-            text: format!("sticky-{number}-text"),
-            drag: format!("sticky-{number}-drag"),
-            resize: RESIZE_CORNERS.map(|corner| format!("sticky-{number}-resize-{corner}")),
+    /// Node ids one sticky slot owns, formatted once per process. Each visible note used to rebuild
+    /// six ids (plus one per resize corner) on every sync.
+    pub(super) struct StickySlotIds {
+        pub(super) note: String,
+        pub(super) text: String,
+        pub(super) drag: String,
+        pub(super) resize: [String; RESIZE_CORNERS.len()],
+    }
+
+    impl StickySlotIds {
+        pub(super) fn new(number: usize) -> Self {
+            Self {
+                note: format!("sticky-{number}"),
+                text: format!("sticky-{number}-text"),
+                drag: format!("sticky-{number}-drag"),
+                resize: RESIZE_CORNERS.map(|corner| format!("sticky-{number}-resize-{corner}")),
+            }
         }
     }
-}
 
-/// Cached ids for one sticky slot; callers pass the 1-based slot number.
-fn sticky_ids(number: usize) -> &'static StickySlotIds {
-    static IDS: std::sync::OnceLock<Box<[StickySlotIds; STICKY_SLOTS]>> =
-        std::sync::OnceLock::new();
-    &IDS.get_or_init(|| Box::new(std::array::from_fn(|slot| StickySlotIds::new(slot + 1))))
-        [number - 1]
+    /// Cached ids for one sticky slot; callers pass the 1-based slot number.
+    pub(super) fn sticky_ids(number: usize) -> &'static StickySlotIds {
+        static IDS: std::sync::OnceLock<Box<[StickySlotIds; STICKY_SLOTS]>> =
+            std::sync::OnceLock::new();
+        &IDS.get_or_init(|| Box::new(std::array::from_fn(|slot| StickySlotIds::new(slot + 1))))
+            [number - 1]
+    }
 }
+use ids::*;
 /// Coalesced save delay: every mutation within this window shares one write.
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Upper bound for the exponential retry delay after failed saves.
@@ -476,93 +482,100 @@ fn sync_sticky_move_preview(
     document.size("sticky-move-preview", rect.width as f32, rect.height as f32)
 }
 
-pub(crate) fn is_editing(state: &DesktopState) -> bool {
-    state.sticky.edit.is_some()
-}
+/// Edit and menu actions: one owner for note creation, edit commit/cancel and sticky menu actions.
+mod edit_actions {
+    use super::*;
 
-pub(crate) fn commit_edit(state: &mut DesktopState) {
-    commit_sticky_edit(&mut state.sticky);
-}
-
-fn commit_sticky_edit(sticky: &mut StickyState) {
-    if sticky.edit.take().is_some() {
-        sticky.arm_persist(Instant::now());
+    pub(crate) fn is_editing(state: &DesktopState) -> bool {
+        state.sticky.edit.is_some()
     }
-}
 
-/// Transient-cancel path: commits any active edit and drops an in-flight gesture.
-pub(crate) fn cancel_edit_and_gesture(sticky: &mut StickyState) {
-    commit_sticky_edit(sticky);
-    sticky.gesture = None;
-    sticky.pending_pointer = None;
-}
+    pub(crate) fn commit_edit(state: &mut DesktopState) {
+        commit_sticky_edit(&mut state.sticky);
+    }
 
-/// Creates a note at `anchor` on the active workspace, respecting the slot cap.
-pub(crate) fn create_note(state: &mut DesktopState, anchor: Point) {
-    if state.sticky.store.enabled() {
-        let workspace = state.workspace.active_index();
-        let count = state.sticky.store.count_for_workspace(workspace);
-        if count < STICKY_SLOTS {
-            let id = format!("sticky-{workspace}-{}", count + 1);
-            state.sticky.store.create(StickyNote::new(
-                id,
-                OutputId::new("default"),
-                workspace,
-                anchor.x,
-                anchor.y,
-            ));
-            schedule_persist(state);
+    fn commit_sticky_edit(sticky: &mut StickyState) {
+        if sticky.edit.take().is_some() {
+            sticky.arm_persist(Instant::now());
         }
     }
-}
 
-/// Applies a sticky menu action (delete, colour preset, bold) to the selected note.
-pub(crate) fn apply_menu_action(action: &str, state: &mut DesktopState) -> Result<(), String> {
-    match action {
-        "sticky.menu.delete" => {
-            let note_id = selected_menu_id(state).or_else(|| {
-                state
-                    .sticky
-                    .store
-                    .notes()
-                    .first()
-                    .map(|note| note.id.clone())
-            });
-            if let Some(note_id) = note_id {
-                state.sticky.store.remove(&note_id);
-                if state
-                    .sticky
-                    .edit
-                    .as_ref()
-                    .is_some_and(|edit| edit.note_id == note_id)
-                {
-                    state.sticky.edit = None;
+    /// Transient-cancel path: commits any active edit and drops an in-flight gesture.
+    pub(crate) fn cancel_edit_and_gesture(sticky: &mut StickyState) {
+        commit_sticky_edit(sticky);
+        sticky.gesture = None;
+        sticky.pending_pointer = None;
+    }
+
+    /// Creates a note at `anchor` on the active workspace, respecting the slot cap.
+    pub(crate) fn create_note(state: &mut DesktopState, anchor: Point) {
+        if state.sticky.store.enabled() {
+            let workspace = state.workspace.active_index();
+            let count = state.sticky.store.count_for_workspace(workspace);
+            if count < STICKY_SLOTS {
+                let id = format!("sticky-{workspace}-{}", count + 1);
+                state.sticky.store.create(StickyNote::new(
+                    id,
+                    OutputId::new("default"),
+                    workspace,
+                    anchor.x,
+                    anchor.y,
+                ));
+                schedule_persist(state);
+            }
+        }
+    }
+
+    /// Applies a sticky menu action (delete, colour preset, bold) to the selected note.
+    pub(crate) fn apply_menu_action(action: &str, state: &mut DesktopState) -> Result<(), String> {
+        match action {
+            "sticky.menu.delete" => {
+                let note_id = selected_menu_id(state).or_else(|| {
+                    state
+                        .sticky
+                        .store
+                        .notes()
+                        .first()
+                        .map(|note| note.id.clone())
+                });
+                if let Some(note_id) = note_id {
+                    state.sticky.store.remove(&note_id);
+                    if state
+                        .sticky
+                        .edit
+                        .as_ref()
+                        .is_some_and(|edit| edit.note_id == note_id)
+                    {
+                        state.sticky.edit = None;
+                    }
+                    persist(state)?;
                 }
-                persist(state)?;
             }
-        }
-        "sticky.menu.yellow" | "sticky.menu.green" | "sticky.menu.pink" | "sticky.menu.blue" => {
-            let preset = match action {
-                "sticky.menu.yellow" => 0,
-                "sticky.menu.green" => 1,
-                "sticky.menu.pink" => 2,
-                _ => 3,
-            };
-            if let Some(note_id) = selected_menu_id(state) {
-                state.sticky.store.set_color(&note_id, preset);
-                schedule_persist(state);
+            "sticky.menu.yellow" | "sticky.menu.green" | "sticky.menu.pink"
+            | "sticky.menu.blue" => {
+                let preset = match action {
+                    "sticky.menu.yellow" => 0,
+                    "sticky.menu.green" => 1,
+                    "sticky.menu.pink" => 2,
+                    _ => 3,
+                };
+                if let Some(note_id) = selected_menu_id(state) {
+                    state.sticky.store.set_color(&note_id, preset);
+                    schedule_persist(state);
+                }
             }
-        }
-        "sticky.menu.bold" => {
-            if let Some(note_id) = selected_menu_id(state) {
-                state.sticky.store.toggle_bold(&note_id);
-                schedule_persist(state);
+            "sticky.menu.bold" => {
+                if let Some(note_id) = selected_menu_id(state) {
+                    state.sticky.store.toggle_bold(&note_id);
+                    schedule_persist(state);
+                }
             }
+            _ => {}
         }
-        _ => {}
+        Ok(())
     }
-    Ok(())
 }
+pub(crate) use edit_actions::*;
 
 pub(crate) fn handle_text_input(
     action: &UiActionEvent,
@@ -869,42 +882,50 @@ fn slot_number(action: &str) -> Option<usize> {
         .and_then(|number| number.parse::<usize>().ok())
 }
 
-/// Pointer travel (logical px) before a note press becomes a move.
-const STICKY_DRAG_THRESHOLD_PX: f32 = 5.0;
+/// Gesture math: one owner for the drag threshold, preview target and release commit test.
+mod gesture_math {
+    use flamewm_api::Rect;
 
-fn update_move_preview(
-    gesture: &mut StickyGesture,
-    x: f32,
-    y: f32,
-    work_area: Rect,
-) -> Option<Rect> {
-    if gesture.mode != StickyGestureMode::Move {
-        return None;
+    use super::{StickyGesture, StickyGestureMode, move_rect};
+
+    /// Pointer travel (logical px) before a note press becomes a move.
+    pub(super) const STICKY_DRAG_THRESHOLD_PX: f32 = 5.0;
+
+    pub(super) fn update_move_preview(
+        gesture: &mut StickyGesture,
+        x: f32,
+        y: f32,
+        work_area: Rect,
+    ) -> Option<Rect> {
+        if gesture.mode != StickyGestureMode::Move {
+            return None;
+        }
+        let dx = x - gesture.start_x;
+        let dy = y - gesture.start_y;
+        gesture.moved |= sticky_drag_exceeded(dx, dy);
+        if !gesture.moved {
+            return None;
+        }
+        let rect = move_rect(gesture.original, dx as i32, dy as i32, work_area);
+        gesture.preview = Some(rect);
+        Some(rect)
     }
-    let dx = x - gesture.start_x;
-    let dy = y - gesture.start_y;
-    gesture.moved |= sticky_drag_exceeded(dx, dy);
-    if !gesture.moved {
-        return None;
+
+    pub(super) fn committed_move(gesture: &StickyGesture) -> Option<Rect> {
+        (gesture.mode == StickyGestureMode::Move && gesture.moved)
+            .then_some(gesture.preview)
+            .flatten()
     }
-    let rect = move_rect(gesture.original, dx as i32, dy as i32, work_area);
-    gesture.preview = Some(rect);
-    Some(rect)
-}
 
-fn committed_move(gesture: &StickyGesture) -> Option<Rect> {
-    (gesture.mode == StickyGestureMode::Move && gesture.moved)
-        .then_some(gesture.preview)
-        .flatten()
-}
+    pub(super) fn is_note_body_action(action: &str) -> bool {
+        action.ends_with(".move") || action.ends_with(".drag") || action.ends_with(".text")
+    }
 
-fn is_note_body_action(action: &str) -> bool {
-    action.ends_with(".move") || action.ends_with(".drag") || action.ends_with(".text")
+    pub(super) fn sticky_drag_exceeded(dx: f32, dy: f32) -> bool {
+        dx * dx + dy * dy >= STICKY_DRAG_THRESHOLD_PX * STICKY_DRAG_THRESHOLD_PX
+    }
 }
-
-fn sticky_drag_exceeded(dx: f32, dy: f32) -> bool {
-    dx * dx + dy * dy >= STICKY_DRAG_THRESHOLD_PX * STICKY_DRAG_THRESHOLD_PX
-}
+use gesture_math::*;
 
 #[cfg(test)]
 mod tests {
