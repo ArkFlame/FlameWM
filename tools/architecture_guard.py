@@ -975,7 +975,8 @@ def j12h_violations(root):
     runtime = _live(root, "crates/flamewm-shell/src/runtime.rs")
     popup_controller = _live(root, "crates/flamewm-shell/src/popup_controller.rs")
     status_surface = _live(root, "crates/flamewm-shell/src/runtime/status_surface.rs")
-    main = _live(root, "crates/flamewm-shell/src/main.rs")
+    # e03 moved the startup spans out of main.rs into startup.rs; the rule scans both.
+    main = _live(root, "crates/flamewm-shell/src/main.rs") + _live(root, "crates/flamewm-shell/src/startup.rs")
     audio = _live(root, "crates/flamewm-shell/src/taskbar/status/audio.rs")
     network = _live(root, "crates/flamewm-shell/src/taskbar/status/network.rs")
     file_actions = _live(root, "crates/flamewm-desktop-core/src/file_actions.rs")
