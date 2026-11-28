@@ -177,10 +177,9 @@ fn entry_for(path: &Path) -> Option<PathBuf> {
 }
 
 fn cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
+    let base = flamewm_api::paths::XdgDirs::from_env()
+        .cache_dir()?
+        .to_path_buf();
     Some(base.join("flamewm").join("decoded"))
 }
 

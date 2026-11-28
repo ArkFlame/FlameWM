@@ -16,9 +16,9 @@ pub(super) fn explicit_password_store(args: &[String]) -> Option<String> {
 
 /// Wallet name Chromium/KWallet opens. It is configuration metadata, never a secret.
 pub(super) fn default_wallet_name() -> String {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+    let config = flamewm_api::paths::XdgDirs::from_env()
+        .config_dir()
+        .map(PathBuf::from);
     let Some(path) = config.map(|dir| dir.join("kwalletrc")) else {
         return "kdewallet".to_owned();
     };

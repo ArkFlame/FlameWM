@@ -183,6 +183,39 @@ fn workspace_root() -> PathBuf {
 }
 
 #[test]
+fn path_exists_uses_one_read_dir_per_parent_and_matches_is_file() {
+    let dir = test_dir("e10-listings");
+    let present = dir.join("present.ppm");
+    write_ppm(&present, [1, 2, 3]);
+    let missing = dir.join("missing.ppm");
+    let directory = dir.join("directory.ppm");
+    fs::create_dir(&directory).expect("directory entry");
+    let nested = dir.join("nested");
+    let nested_file = nested.join("nested.ppm");
+    write_ppm(&nested_file, [4, 5, 6]);
+
+    let mut resolver = IconResolver::new(dir.clone(), Vec::new(), Vec::new(), 0);
+    // Baseline: the listing cache must agree with the old is_file answer.
+    assert!(present.is_file());
+    assert!(!missing.is_file());
+    assert!(!directory.is_file());
+    assert!(nested_file.is_file());
+
+    assert!(resolver.path_exists(&present));
+    assert!(!resolver.path_exists(&missing));
+    assert!(!resolver.path_exists(&directory));
+    assert!(resolver.path_exists(&nested_file));
+    // Repeat probes are served without another directory enumeration.
+    assert!(resolver.path_exists(&present));
+    assert!(resolver.path_exists(&nested_file));
+
+    assert_eq!(
+        resolver.path_listings.read_dirs, 2,
+        "one read_dir per parent directory (dir + nested)"
+    );
+}
+
+#[test]
 fn absolute_name_uses_explicit_path_first() {
     let dir = test_dir("explicit");
     let path = dir.join("custom.ppm");

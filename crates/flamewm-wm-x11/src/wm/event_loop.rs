@@ -58,16 +58,20 @@ where
         )
     })?;
     let conn = Rc::new(conn);
+    crate::startup_failure::mark_startup_stage("connect");
     // Dropped on every return from this function (exit, `?` error, unwind): restores identity.
-    let _zoom_reset = crate::zoom_transform::ResetOnExit::new(
-        Rc::clone(&conn),
-        conn.setup().roots[screen_num].root,
-    );
-    let _gamma_reset = crate::blue_light::GammaResetOnExit::new(
-        Rc::clone(&conn),
-        conn.setup().roots[screen_num].root,
-    );
-    let screen = &conn.setup().roots[screen_num];
+    // Resolve the server-reported screen once with checked lookup: a malformed
+    // screen number must become a typed startup error, not an indexing panic.
+    let setup = conn.setup();
+    let Some(screen) = setup.roots.get(screen_num) else {
+        return Err(crate::startup_failure::startup_stage(
+            "connect",
+            format!("X server reported no screen {screen_num}"),
+        ));
+    };
+    let root = screen.root;
+    let _zoom_reset = crate::zoom_transform::ResetOnExit::new(Rc::clone(&conn), root);
+    let _gamma_reset = crate::blue_light::GammaResetOnExit::new(Rc::clone(&conn), root);
     become_wm(conn.as_ref(), screen)
         .map_err(|error| crate::startup_failure::startup_stage("become-wm", error))?;
     if let Err(error) = flamewm_clipboard::spawn_keeper(None) {
@@ -82,9 +86,11 @@ where
         icon_service,
     )
     .map_err(|error| crate::startup_failure::startup_stage("become-wm", error))?;
+    crate::startup_failure::mark_startup_stage("become-wm");
     wm.publish_desktop_state()?;
     wm.scan_existing()
         .map_err(|error| crate::startup_failure::startup_stage("scan", error))?;
+    crate::startup_failure::mark_startup_stage("scan");
     if let Err(error) = wm.select_raw_keys() {
         eprintln!("flamewm: raw escape-key feed unavailable: {error}");
     }

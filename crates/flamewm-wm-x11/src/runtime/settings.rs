@@ -83,10 +83,9 @@ pub(crate) fn settings_path() -> (PathBuf, &'static str) {
             "FLAMEWM_CONFIG_DIR",
         );
     }
-    let config_home = env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
+    let config_home = flamewm_api::paths::XdgDirs::from_env()
+        .config_dir()
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .unwrap_or_else(|| PathBuf::from("/root/.config"));
     (
         config_home.join("flamewm").join("settings.toml"),

@@ -73,19 +73,30 @@ fn rounded_span(w: f32, h: f32, r: f32, y: u16) -> Option<(f32, f32)> {
 /// rectangle.
 #[must_use]
 pub(crate) fn ring_rectangles(width: u16, height: u16) -> Vec<Rectangle> {
+    let mut out = Vec::new();
+    ring_rectangles_into(&mut out, width, height);
+    out
+}
+
+/// Fills `out` with the ring rectangles for `width`×`height`, keeping any existing capacity so a
+/// resize-outline drag can refill the same buffer on every raster. The result is the same as
+/// [`ring_rectangles`]; only the allocation owner differs.
+fn ring_rectangles_into(out: &mut Vec<Rectangle>, width: u16, height: u16) {
     let border = RING_BORDER_PX;
     if width <= 2 * border || height <= 2 * border {
-        return vec![Rectangle {
+        out.clear();
+        out.push(Rectangle {
             x: 0,
             y: 0,
             width,
             height,
-        }];
+        });
+        return;
     }
     let (w, h, b) = (f32::from(width), f32::from(height), f32::from(border));
     let radius = f32::from(RING_RADIUS_PX).min(w.min(h) / 2.0);
     let corner = radius.ceil() as u16;
-    let mut out = Vec::new();
+    out.clear();
     let push = |out: &mut Vec<Rectangle>, y: u16, x0: f32, x1: f32| {
         let (x0, x1) = (x0.round().max(0.0) as i32, x1.round().min(w) as i32);
         if x1 > x0 {
@@ -127,14 +138,13 @@ pub(crate) fn ring_rectangles(width: u16, height: u16) -> Vec<Rectangle> {
         );
         match inner.filter(|_| y >= border && y < height - border) {
             Some((i0, i1)) => {
-                push(&mut out, y, o0, b + i0);
-                push(&mut out, y, b + i1, o1);
+                push(out, y, o0, b + i0);
+                push(out, y, b + i1, o1);
             }
-            None => push(&mut out, y, o0, o1),
+            None => push(out, y, o0, o1),
         }
         y += 1;
     }
-    out
 }
 
 /// Preview ring: hidden until a drag candidate or outline arrives.
@@ -145,6 +155,9 @@ pub struct SnapPreviewSurface {
     geometry: Option<Rect>,
     /// Size whose ring shape is currently applied.
     shape_size: Option<(u16, u16)>,
+    /// Reused storage for the ring rectangles. A resize outline emits one new size per raster;
+    /// refilling this buffer keeps those rasters from allocating a fresh `Vec` each time.
+    shape_rects: Vec<Rectangle>,
     /// Accent pixel currently set as the window background.
     pixel: Option<u32>,
 }
@@ -158,6 +171,7 @@ impl SnapPreviewSurface {
             candidate: None,
             geometry: None,
             shape_size: None,
+            shape_rects: Vec::new(),
             pixel: None,
         }
     }
@@ -258,6 +272,7 @@ impl SnapPreviewSurface {
             self.pixel = Some(pixel);
         }
         if self.shape_size != Some((width, height)) {
+            ring_rectangles_into(&mut self.shape_rects, width, height);
             ok &= conn
                 .shape_rectangles(
                     SO::SET,
@@ -266,7 +281,7 @@ impl SnapPreviewSurface {
                     window,
                     0,
                     0,
-                    &ring_rectangles(width, height),
+                    &self.shape_rects,
                 )
                 .is_ok();
             self.shape_size = Some((width, height));
@@ -369,6 +384,34 @@ mod tests {
     }
 
     #[test]
+    fn refilled_shape_buffer_matches_fresh_ring_rectangles_and_keeps_capacity() {
+        let mut buffer = Vec::new();
+        for (w, h) in [(100, 50), (120, 70), (3, 40), (640, 480)] {
+            let fresh = ring_rectangles(w, h);
+            ring_rectangles_into(&mut buffer, w, h);
+            assert_eq!(
+                buffer.len(),
+                fresh.len(),
+                "a reused buffer must produce the same shape for {w}x{h}"
+            );
+            assert!(
+                buffer
+                    .iter()
+                    .zip(&fresh)
+                    .all(|(a, b)| (a.x, a.y, a.width, a.height) == (b.x, b.y, b.width, b.height)),
+                "rect mismatch for {w}x{h}"
+            );
+        }
+        let capacity = buffer.capacity();
+        ring_rectangles_into(&mut buffer, 100, 50);
+        assert_eq!(
+            buffer.capacity(),
+            capacity,
+            "successive resize rasters reuse the allocation"
+        );
+    }
+
+    #[test]
     fn border_follows_stored_accent() {
         let mut snapshot = flamewm_api::settings::SettingsSnapshot::new(1);
         snapshot.values.insert(
@@ -409,6 +452,7 @@ mod tests {
             candidate: Some(SnapTarget::LeftHalf),
             geometry: Some(geometry()),
             shape_size: None,
+            shape_rects: Vec::new(),
             pixel: None,
         };
         assert!(preview.is_current(SnapTarget::LeftHalf, geometry(), 20));

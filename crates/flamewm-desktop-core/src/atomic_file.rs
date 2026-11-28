@@ -1,40 +1,18 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+#[cfg(test)]
+use std::fs;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
 pub fn write_text(path: &Path, owner: &str, text: &str) -> FlameResult<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| FlameError::invalid(format!("{owner} path has no parent")))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| io_error(&format!("create {owner} directory"), error))?;
-    let temp = PathBuf::from(format!("{}.tmp", path.display()));
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temp)
-        .map_err(|error| io_error(&format!("open {owner} temp file"), error))?;
-    let committed = file
-        .write_all(text.as_bytes())
-        .map_err(|error| io_error(&format!("write {owner}"), error))
-        .and_then(|()| {
-            file.sync_all()
-                .map_err(|error| io_error(&format!("sync {owner}"), error))
-        })
-        .and_then(|()| {
-            fs::rename(&temp, path).map_err(|error| io_error(&format!("commit {owner}"), error))
-        });
-    if let Err(error) = committed {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
+    if path.parent().is_none() {
+        return Err(FlameError::invalid(format!("{owner} path has no parent")));
     }
-    if let Ok(directory) = File::open(parent) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
+    flamewm_api::safe_config::atomic_write_text(path, text)
+        .map_err(|error| io_error(&format!("commit {owner}"), error))
 }
 
 #[must_use]

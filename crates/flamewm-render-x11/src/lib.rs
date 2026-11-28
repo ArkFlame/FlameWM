@@ -48,7 +48,7 @@ mod external_drawable;
 mod ffi;
 mod native;
 mod xdnd;
-pub use native::xresource::{ResourceLedger, process_pixmap_ledger};
+pub use native::xresource::ResourceLedger;
 mod runtime;
 mod surface_controller;
 

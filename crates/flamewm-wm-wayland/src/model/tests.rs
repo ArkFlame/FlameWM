@@ -1409,3 +1409,20 @@ fn configure_reflows_each_window_in_its_own_output_work_area() {
     assert_eq!(model.get(1).unwrap().frame(), left);
     assert_eq!(model.get(2).unwrap().frame(), right);
 }
+
+/// An unplugged output must not keep its cached work area forever.
+#[test]
+fn retain_work_areas_drops_unplugged_outputs_and_keeps_primary() {
+    let left = Rect::new(0, 0, 1000, 700);
+    let right = Rect::new(1000, 0, 800, 600);
+    let mut model = model_with(&[]);
+    model.record_work_area("left", left);
+    model.record_work_area("right", right);
+    model.record_work_area("old-dock", Rect::new(2000, 0, 400, 300));
+    model.set_primary_output("left");
+    model.retain_work_areas(&["left".to_owned(), "right".to_owned()]);
+    assert_eq!(model.work_area_on("left"), Some(left));
+    assert_eq!(model.work_area_on("right"), Some(right));
+    assert_eq!(model.work_area_on("old-dock"), None);
+    assert_eq!(model.work_area(), Some(left));
+}

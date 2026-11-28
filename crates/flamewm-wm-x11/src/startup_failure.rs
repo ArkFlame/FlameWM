@@ -64,3 +64,28 @@ pub fn startup_failure_report(error: &(dyn Error + 'static)) -> String {
         None => startup_failure_line("unclassified", &error.to_string()),
     }
 }
+
+/// One debug timing line for a completed startup stage. Pure: no clock, no env, no I/O, so the
+/// exact format can be asserted in tests. Ported from smithay anvil's `start.elapsed()` trace
+/// line (`.vendor/smithay-master/anvil/src/udev.rs:1552-1553`): capture a monotonic origin once,
+/// subtract it at each stage, log the elapsed value. `elapsed_ms` is milliseconds since the
+/// first marked startup stage.
+pub fn startup_stage_timing_line(stage: &str, elapsed_ms: u128) -> String {
+    format!("FLAMEWM-X11-STARTUP-STAGE stage={stage} elapsed_ms={elapsed_ms}")
+}
+
+/// Monotonic origin for startup timing, anchored lazily on the first marked stage.
+fn startup_clock() -> &'static std::time::Instant {
+    static CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    CLOCK.get_or_init(std::time::Instant::now)
+}
+
+/// Emit one debug line for a completed startup stage when `FLAMEWM_DEBUG=1`. The gate returns
+/// before the clock read and before formatting, so a normal startup pays nothing here.
+pub fn mark_startup_stage(stage: &'static str) {
+    if !flamewm_debug::enabled() {
+        return;
+    }
+    let elapsed_ms = startup_clock().elapsed().as_millis();
+    eprintln!("{}", startup_stage_timing_line(stage, elapsed_ms));
+}

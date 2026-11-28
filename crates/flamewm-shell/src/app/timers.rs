@@ -123,11 +123,15 @@ impl ShellLoop {
         }
         // The reactor minute timer covers minute boundaries and suspend realignment; the
         // shell deadline covers seconds mode and a hidden clock (it is `None` then).
+        let clock_visible = self.clock_next_at.is_some();
         let clock_boundary_due = self.clock_next_at.is_some_and(|at| now_instant >= at);
         let clock_forced =
             std::mem::take(&mut self.time_zone_changed) | settled | clock_settings_changed;
-        let clock_fired =
-            clock_due.swap(false, Ordering::Acquire) | clock_boundary_due | clock_forced;
+        // A hidden clock has no visible text: a bare reactor minute flag must not drive a
+        // rearm scan. Forced content/settings changes still realign so becoming visible is exact.
+        let clock_fired = (clock_due.swap(false, Ordering::Acquire) & clock_visible)
+            | clock_boundary_due
+            | clock_forced;
         if clock_fired {
             self.rearm_clock(now_instant);
             // A hidden clock consumes the tick without formatting or repainting a panel.
@@ -222,13 +226,14 @@ impl ShellLoop {
         let taskbar_on = self.settings_cache.as_ref().is_none_or(taskbar_enabled);
         let shown = taskbar_on
             && crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).clock;
-        // Anchor the monotonic deadline after the wall-clock read inside `clock_boundary_delay`.
-        // Reading it first can land the deadline microseconds before the displayed boundary, so
-        // the tick paints the previous value and stays stale until the following minute/second.
-        // A hidden clock still re-arms to `None`: no epoch read, wakeup or panel repaint.
+        // Anchor the monotonic deadline after the wall-clock read below. Reading it first can
+        // land the deadline microseconds before the displayed boundary, so the tick paints the
+        // previous value and stays stale until the following minute/second. A hidden clock still
+        // re-arms to `None`: no epoch read, wakeup or panel repaint.
         self.clock_next_at = shown.then(|| {
-            let delay = clock_boundary_delay(display.show_seconds);
-            Instant::now() + delay
+            use flamewm_reactor::{SystemWallClock, WallClockSource};
+            let now_ms = SystemWallClock.now_epoch_ms();
+            Instant::now() + clock_boundary_delay(now_ms, display.show_seconds)
         });
     }
 
@@ -342,13 +347,15 @@ impl ShellLoop {
     }
 }
 
-/// Delay to the next wall-clock second or minute boundary, measured from the current epoch
-/// time so repeated calls never drift. The reactor's wall-clock owner exposes the same
-/// alignment rule; the shell deadline reuses it because the reactor timer is minute-only.
-fn clock_boundary_delay(with_seconds: bool) -> std::time::Duration {
-    use flamewm_reactor::{SystemWallClock, WallClockSource};
-    let now_ms = SystemWallClock.now_epoch_ms();
-    std::time::Duration::from_millis(flamewm_reactor::wall_clock_delay_ms(now_ms, with_seconds))
+/// Delay to the next wall-clock second or minute boundary, measured from `now_epoch_ms` so
+/// repeated calls never drift. Uses the shell-core clock owner's alignment rule — the same one
+/// the reactor wall-clock timer uses — so the shared wake deadline and the panel text compute
+/// one boundary; taking the epoch read as an argument makes the next-deadline rule testable.
+fn clock_boundary_delay(now_epoch_ms: u64, with_seconds: bool) -> std::time::Duration {
+    std::time::Duration::from_millis(flamewm_shell_core::clock::wall_clock_delay_ms(
+        now_epoch_ms,
+        with_seconds,
+    ))
 }
 
 /// Animation gate for a pending launch hop. `tick_dock_bounce` writes no icon position while the
@@ -368,10 +375,31 @@ fn dock_bounce_deadline(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn clock_boundary_delay_never_exceeds_the_cadence() {
-        assert!(super::clock_boundary_delay(false) <= std::time::Duration::from_secs(60));
-        assert!(super::clock_boundary_delay(true) <= std::time::Duration::from_secs(1));
-        assert!(!super::clock_boundary_delay(true).is_zero());
+    fn clock_next_deadline_lands_on_the_minute_or_second_boundary() {
+        use std::time::Duration;
+        // Exactly on a minute boundary: advance a full cadence so two consecutive wakes
+        // never share the same displayed "%H:%M" (Vela lock/main.cpp redraws only on change).
+        assert_eq!(
+            super::clock_boundary_delay(120_000, false),
+            Duration::from_secs(60)
+        );
+        // Mid-minute: the next deadline is the remaining milliseconds, never past a minute.
+        assert_eq!(
+            super::clock_boundary_delay(120_001, false),
+            Duration::from_millis(59_999)
+        );
+        // Seconds shown: cadence is one second, still aligned to the wall-clock second.
+        assert_eq!(
+            super::clock_boundary_delay(90_001, true),
+            Duration::from_millis(999)
+        );
+        assert_eq!(
+            super::clock_boundary_delay(90_000, true),
+            Duration::from_secs(1)
+        );
+        // Every arm advances: an idle clock never requests a zero-delay wake.
+        assert!(!super::clock_boundary_delay(90_001, true).is_zero());
+        assert!(!super::clock_boundary_delay(90_001, false).is_zero());
     }
 
     #[test]

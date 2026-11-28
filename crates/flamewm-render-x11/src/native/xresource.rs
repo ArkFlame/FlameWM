@@ -182,14 +182,6 @@ fn process_failure() {
         .note_failure();
 }
 
-/// Aggregate snapshot for resources tracked by this process's checked pixmap owners.
-pub fn process_pixmap_ledger() -> ResourceLedger {
-    process_pixmaps()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .totals
-}
-
 unsafe extern "C" fn trap_handler(
     _display: *mut Display,
     event: *mut XErrorEvent,

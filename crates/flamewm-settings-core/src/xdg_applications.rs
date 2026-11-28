@@ -3,15 +3,16 @@
 //! Filesystem operations use explicit XDG roots, so tests never modify the real home.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use flamewm_applications::ApplicationCatalog;
 
+#[cfg(test)]
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// XDG roots in descending precedence, including the writable user root first.
@@ -450,43 +451,7 @@ fn validate_key(key: &str) -> io::Result<()> {
 }
 
 pub(crate) fn atomic_write(path: &Path, text: &str) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| invalid("missing parent"))?;
-    fs::create_dir_all(parent)?;
-    for _ in 0..16 {
-        let temp = parent.join(format!(
-            ".flamewm-{}-{}.tmp",
-            std::process::id(),
-            TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        };
-        let result = (|| {
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp, path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result?;
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-        return Ok(());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "cannot reserve temporary file",
-    ))
+    flamewm_api::safe_config::atomic_write_text(path, text)
 }
 
 /// Return the last value for a key in a named group.

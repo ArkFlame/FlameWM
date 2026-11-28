@@ -12,6 +12,13 @@ use crate::xlib::{Display, Drawable, Pixmap, Visual};
 /// Upper bound on retained ARGB32 source pictures; reaching it releases them all.
 const PIXMAP_PICTURE_CAP: usize = 64;
 
+/// Solid-fill colours come from settings, so their key space is not fixed either.
+const SOLID_PICTURE_CAP: usize = 64;
+
+fn solid_cache_needs_flush(len: usize) -> bool {
+    len >= SOLID_PICTURE_CAP
+}
+
 const PICT_OP_OVER: c_int = 3;
 
 type Picture = c_ulong;
@@ -388,6 +395,12 @@ impl XRenderBackend {
         if let Some(picture) = self.solids.get(&color).copied() {
             return Ok(picture);
         }
+        if solid_cache_needs_flush(self.solids.len()) {
+            for (_, picture) in self.solids.drain() {
+                // SAFETY: the display is live and the picture is backend-owned.
+                unsafe { (self.api.free_picture)(self.display, picture) };
+            }
+        }
         // Render protocol colors are premultiplied by alpha. Passing full RGB
         // channels with a low alpha makes translucent overlays appear far too
         // bright because PictOpOver treats the source channels as already
@@ -450,6 +463,13 @@ mod tests {
     #[test]
     fn opaque_channel_is_unchanged() {
         assert_eq!(premultiplied_u16(200, 255), 51400);
+    }
+
+    #[test]
+    fn solid_picture_cache_flushes_at_cap() {
+        assert!(!solid_cache_needs_flush(SOLID_PICTURE_CAP - 1));
+        assert!(solid_cache_needs_flush(SOLID_PICTURE_CAP));
+        assert!(solid_cache_needs_flush(SOLID_PICTURE_CAP + 1));
     }
 
     /// A freed pixmap's cached source picture must not survive into a later blit,

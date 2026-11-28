@@ -372,14 +372,6 @@ impl IconLookupIndex {
         )
     }
 
-    /// Normalizes `foo`, `foo.png`, `foo.svg`, `foo.xpm` to
-    /// `(base, Option<explicit ext>)`. Explicit ext pins the filename.
-    #[must_use]
-    pub fn normalize_name(name: &str) -> (String, Option<String>) {
-        let (base, explicit) = normalize_parts(name);
-        (base.into_owned(), explicit)
-    }
-
     /// Memory-only lookup: normalized -> files -> global exact-size first
     /// in chain order, then per-theme best (nearest size, directory order,
     /// format order) in theme-rank order -> pixmaps. Returned files were

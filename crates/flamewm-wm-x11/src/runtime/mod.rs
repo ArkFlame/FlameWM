@@ -163,6 +163,7 @@ fn run_session(
     let mut power_registration = register(LinuxIntegrationSource::Power)?;
     let mut power_profiles_registration = register(LinuxIntegrationSource::PowerProfiles)?;
     let _bluetooth_registration = register(LinuxIntegrationSource::Bluetooth)?;
+    crate::startup_failure::mark_startup_stage("integrations");
     let (audio_sender, audio_receiver) = mpsc::sync_channel::<AudioSnapshot>(32);
     let (audio_reader, mut audio_writer) = UnixStream::pair()
         .and_then(|(reader, writer)| {
@@ -265,6 +266,7 @@ fn run_session(
     let catalog = discover_catalog_once()
         .map_err(|error| crate::startup_failure::startup_stage("catalog", error))?;
     drop(_startup_guard);
+    crate::startup_failure::mark_startup_stage("catalog");
     // One worker is sufficient for this single WM; the shared index is built
     // before the event loop and all cold reads/decodes remain off-loop.
     let icon_base = flamewm_integrations_linux::IconResolver::from_environment(

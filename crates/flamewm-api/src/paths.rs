@@ -1,6 +1,7 @@
 //! XDG base-directory resolution from the process environment.
 
 use std::env;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// `$HOME` as a path, when set (empty values included, matching the historical callers).
@@ -16,6 +17,79 @@ pub fn xdg_dir(var: &str, home_relative: &str) -> Option<PathBuf> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| home_dir().map(|home| home.join(home_relative)))
+}
+
+/// The four XDG user directories, resolved once from the process environment.
+///
+/// An environment value is honoured only when it is non-empty and absolute; empty
+/// or relative values fall back to `$HOME` as required by the XDG specification.
+/// `XDG_RUNTIME_DIR` has no home fallback, so it stays `None` when unusable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XdgDirs {
+    config_home: Option<PathBuf>,
+    data_home: Option<PathBuf>,
+    cache_home: Option<PathBuf>,
+    runtime_dir: Option<PathBuf>,
+}
+
+impl XdgDirs {
+    /// Resolve all four directories from the current environment.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_values(
+            home_dir().as_deref(),
+            env::var_os("XDG_CONFIG_HOME").as_deref(),
+            env::var_os("XDG_DATA_HOME").as_deref(),
+            env::var_os("XDG_CACHE_HOME").as_deref(),
+            env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        )
+    }
+
+    fn from_values(
+        home: Option<&Path>,
+        config: Option<&OsStr>,
+        data: Option<&OsStr>,
+        cache: Option<&OsStr>,
+        runtime: Option<&OsStr>,
+    ) -> Self {
+        let resolve = |value: Option<&OsStr>, relative: Option<&str>| {
+            value
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .or_else(|| relative.and_then(|relative| home.map(|home| home.join(relative))))
+        };
+        Self {
+            config_home: resolve(config, Some(".config")),
+            data_home: resolve(data, Some(".local/share")),
+            cache_home: resolve(cache, Some(".cache")),
+            runtime_dir: resolve(runtime, None),
+        }
+    }
+
+    /// `$XDG_CONFIG_HOME`, else `$HOME/.config`.
+    #[must_use]
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.config_home.as_deref()
+    }
+
+    /// `$XDG_DATA_HOME`, else `$HOME/.local/share`.
+    #[must_use]
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_home.as_deref()
+    }
+
+    /// `$XDG_CACHE_HOME`, else `$HOME/.cache`.
+    #[must_use]
+    pub fn cache_dir(&self) -> Option<&Path> {
+        self.cache_home.as_deref()
+    }
+
+    /// `$XDG_RUNTIME_DIR` when absolute; no home fallback is defined by the spec.
+    #[must_use]
+    pub fn runtime_dir(&self) -> Option<&Path> {
+        self.runtime_dir.as_deref()
+    }
 }
 
 /// `usr/share/flamewm` for an executable installed as `usr/bin/<name>`.
@@ -66,5 +140,35 @@ mod tests {
             installed_data_root(Path::new("/workspace/flamewm/target/debug/flamewm-desktop")),
             None
         );
+    }
+
+    #[test]
+    fn xdg_dirs_honour_absolute_environment_values() {
+        let dirs = XdgDirs::from_values(
+            Some(Path::new("/home/u")),
+            Some(OsStr::new("/cfg")),
+            Some(OsStr::new("/data")),
+            Some(OsStr::new("/cache")),
+            Some(OsStr::new("/run/u")),
+        );
+        assert_eq!(dirs.config_dir(), Some(Path::new("/cfg")));
+        assert_eq!(dirs.data_dir(), Some(Path::new("/data")));
+        assert_eq!(dirs.cache_dir(), Some(Path::new("/cache")));
+        assert_eq!(dirs.runtime_dir(), Some(Path::new("/run/u")));
+    }
+
+    #[test]
+    fn xdg_dirs_ignore_empty_and_relative_environment_values() {
+        let dirs = XdgDirs::from_values(
+            Some(Path::new("/home/u")),
+            Some(OsStr::new("")),
+            Some(OsStr::new("relative")),
+            None,
+            Some(OsStr::new("relative/run")),
+        );
+        assert_eq!(dirs.config_dir(), Some(Path::new("/home/u/.config")));
+        assert_eq!(dirs.data_dir(), Some(Path::new("/home/u/.local/share")));
+        assert_eq!(dirs.cache_dir(), Some(Path::new("/home/u/.cache")));
+        assert_eq!(dirs.runtime_dir(), None);
     }
 }

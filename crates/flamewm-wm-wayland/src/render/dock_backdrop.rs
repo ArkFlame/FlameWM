@@ -12,6 +12,7 @@
 
 use super::backing_element::RoundedMemoryElement;
 use super::*;
+use crate::state::Grab;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::utils::Scale;
 use std::hash::Hash;
@@ -115,6 +116,27 @@ fn reuse_while_moving(cached: &DockBacking, wanted: &BackdropKey, now: Instant) 
         && key.rect.2 == wanted.rect.2
         && key.rect.3 == wanted.rect.3
         && (key.rect.0 != wanted.rect.0 || key.rect.1 != wanted.rect.1)
+        && key.radius == wanted.radius
+        && key.window_radii == wanted.window_radii
+        && key.scale_milli == wanted.scale_milli
+        && key.material == wanted.material
+        && (now.saturating_duration_since(cached.captured_at)
+            < std::time::Duration::from_millis(50)
+            || cached.reused.get() < MAX_STALE_FRAMES)
+}
+
+/// An interactive resize changes the window rect every motion, so the exact-key and move-reuse
+/// paths both miss and a full render, readback and blur would run on each paced paint. The cached
+/// blur is still a valid backdrop of the scene it was captured from: keep painting it stretched to
+/// the new rect for the same bounded budget as a move. Every reuse requests another frame and the
+/// budget is capped, so a fresh capture lands at the final geometry and the settled frame is
+/// pixel-identical to the uncached path. The caller gates this on `Grab::Resize`; every other size
+/// change recaptures at once.
+fn reuse_while_resizing(cached: &DockBacking, wanted: &BackdropKey, now: Instant) -> bool {
+    let key = &cached.key;
+    key.site == wanted.site
+        && matches!(key.site, BackdropSite::Window(_))
+        && (key.rect.2 != wanted.rect.2 || key.rect.3 != wanted.rect.3)
         && key.radius == wanted.radius
         && key.window_radii == wanted.window_radii
         && key.scale_milli == wanted.scale_milli
@@ -497,13 +519,18 @@ pub(crate) fn refresh_dock_backdrops(
                 scene: backing.key.scene.clone(),
             };
             // Bounded staleness (50 ms or MAX_STALE_FRAMES) replaces the scene check here: a sliding
-            // window crosses new element edges every frame, which would defeat the reuse.
+            // window crosses new element edges every frame, which would defeat the reuse. An
+            // interactive resize changes the size too, so it gets the same bounded reuse while the
+            // grab is active; the forced redraw below lands a fresh capture at the final geometry.
             if matches!(site.site, BackdropSite::Window(_))
-                && reuse_while_moving(backing, &wanted, Instant::now())
+                && (reuse_while_moving(backing, &wanted, Instant::now())
+                    || (matches!(state.grab, Some(Grab::Resize { .. }))
+                        && reuse_while_resizing(backing, &wanted, Instant::now())))
             {
                 backing.reused.set(backing.reused.get().saturating_add(1));
-                // The window may stop moving now: guarantee a later frame that recaptures at the final
-                // position once the reuse limit passes, instead of leaving a stale backdrop on screen.
+                // The window may stop moving or resizing now: guarantee a later frame that recaptures
+                // at the final rect once the reuse limit passes, instead of leaving a stale backdrop
+                // on screen.
                 state.request_redraw();
                 live.push(site.site);
                 continue;
@@ -627,6 +654,109 @@ mod tests {
             material: DockMaterial { opacity, blur },
             scene: scene.to_vec(),
         }
+    }
+
+    #[test]
+    fn resizing_window_reuses_only_brief_size_changes() {
+        let now = Instant::now();
+        let make = |key: BackdropKey| DockBacking {
+            key,
+            reduced: (1, 1),
+            buffer: MemoryRenderBuffer::from_slice(
+                &[0, 0, 0, 0],
+                Fourcc::Argb8888,
+                (1, 1),
+                1,
+                Transform::Normal,
+                None,
+            ),
+            captured_at: now,
+            cost: std::time::Duration::ZERO,
+            reused: std::cell::Cell::new(0),
+        };
+        let mut cached = key((10, 20, 300, 40), 20, 80, 50, &[]);
+        cached.site = BackdropSite::Window(1);
+        let backing = make(cached.clone());
+        let mut wanted = cached.clone();
+        wanted.rect.2 += 8;
+        assert!(reuse_while_resizing(
+            &backing,
+            &wanted,
+            now + std::time::Duration::from_millis(49)
+        ));
+        // A budget-exhausted resize recaptures, so the final size lands a fresh blur.
+        backing.reused.set(MAX_STALE_FRAMES);
+        assert!(!reuse_while_resizing(
+            &backing,
+            &wanted,
+            now + std::time::Duration::from_millis(51)
+        ));
+        // A resize slower than the time budget stops reusing too.
+        assert!(!reuse_while_resizing(
+            &backing,
+            &wanted,
+            now + std::time::Duration::from_millis(1000)
+        ));
+        backing.reused.set(0);
+        // Position-only changes belong to the move path, not this one.
+        wanted = cached.clone();
+        wanted.rect.0 += 1;
+        assert!(!reuse_while_resizing(
+            &backing,
+            &wanted,
+            now + std::time::Duration::from_millis(1)
+        ));
+        // An unchanged rect is handled by the exact-key path, not by stale reuse.
+        wanted = cached.clone();
+        assert!(!reuse_while_resizing(
+            &backing,
+            &wanted,
+            now + std::time::Duration::from_millis(1)
+        ));
+        // Docks never reuse a stale capture, resize or otherwise.
+        let dock_cached = key((10, 20, 300, 40), 20, 80, 50, &[]);
+        let dock_backing = make(dock_cached.clone());
+        let mut dock_wanted = dock_cached;
+        dock_wanted.rect.2 += 8;
+        assert!(!reuse_while_resizing(
+            &dock_backing,
+            &dock_wanted,
+            now + std::time::Duration::from_millis(1)
+        ));
+        // Any visual parameter change still forces a real capture.
+        wanted = cached.clone();
+        wanted.rect.3 += 8;
+        wanted.material.blur += 1;
+        assert!(!reuse_while_resizing(
+            &backing,
+            &wanted,
+            now + std::time::Duration::from_millis(1)
+        ));
+        wanted = cached.clone();
+        wanted.rect.3 += 8;
+        wanted.window_radii[0] += 1;
+        assert!(!reuse_while_resizing(
+            &backing,
+            &wanted,
+            now + std::time::Duration::from_millis(1)
+        ));
+        wanted = cached.clone();
+        wanted.rect.3 += 8;
+        wanted.scale_milli += 1;
+        assert!(!reuse_while_resizing(
+            &backing,
+            &wanted,
+            now + std::time::Duration::from_millis(1)
+        ));
+        // A different window never borrows another window's blur.
+        wanted = cached.clone();
+        wanted.rect.2 += 8;
+        wanted.site = BackdropSite::Window(2);
+        assert!(!reuse_while_resizing(
+            &backing,
+            &wanted,
+            now + std::time::Duration::from_millis(1)
+        ));
     }
 
     #[test]

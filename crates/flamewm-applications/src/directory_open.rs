@@ -32,13 +32,9 @@ pub trait DirectorySpawner {
 /// the `applications/` subdirectory of the data home and data dirs.
 #[must_use]
 pub fn mimeapps_search_paths() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|home| home.join(".config")));
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|home| home.join(".local/share")));
+    let xdg = flamewm_api::paths::XdgDirs::from_env();
+    let config_home = xdg.config_dir().map(PathBuf::from);
+    let data_home = xdg.data_dir().map(PathBuf::from);
     let config_dirs = split_env("XDG_CONFIG_DIRS", "/etc/xdg");
     let data_dirs = split_env("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
     config_home

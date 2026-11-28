@@ -288,6 +288,13 @@ impl WindowModel {
         self.work_areas.insert(output.to_owned(), work);
     }
 
+    /// Drops cached work areas for outputs no longer in `live`. Without this sweep a
+    /// hot-plugged output keeps its entry forever; `live` always includes the primary
+    /// output, so [`WindowModel::work_area`] keeps answering.
+    pub fn retain_work_areas(&mut self, live: &[String]) {
+        self.work_areas.retain(|output, _| live.contains(output));
+    }
+
     /// Names the output whose work area the primary accessor reads.
     pub fn set_primary_output(&mut self, output: &str) {
         output.clone_into(&mut self.primary_output);

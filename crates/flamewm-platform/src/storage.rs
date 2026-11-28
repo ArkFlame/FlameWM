@@ -1,101 +1,60 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io;
+use std::path::Path;
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
+/// Commits `text` through the canonical atomic-write owner in `flamewm-api`.
 pub(crate) fn write_atomic_text(path: &Path, text: &str) -> io::Result<()> {
-    if path.as_os_str().is_empty() || path.file_name().is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "atomic text path must name a file",
-        ));
-    }
-    let parent = parent_dir(path);
-    fs::create_dir_all(parent)?;
-    for _ in 0..16 {
-        let temp = temp_path(path);
-        match write_atomic_with(
-            path,
-            &temp,
-            |file| file.write_all(text.as_bytes()),
-            |parent| {
-                if let Ok(directory) = File::open(parent) {
-                    let _ = directory.sync_all();
-                }
-            },
-        ) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            result => return result,
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not reserve a unique atomic-write temporary file",
-    ))
-}
-
-fn parent_dir(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-fn temp_path(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .expect("validated file path")
-        .to_os_string();
-    name.push(format!(
-        ".{}.{}.tmp",
-        std::process::id(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    parent_dir(path).join(name)
-}
-
-fn write_atomic_with<W, S>(path: &Path, temp: &Path, write: W, sync_parent: S) -> io::Result<()>
-where
-    W: FnOnce(&mut File) -> io::Result<()>,
-    S: FnOnce(&Path),
-{
-    let parent = parent_dir(path);
-    if parent_dir(temp) != parent {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "atomic-write temporary file must be a sibling",
-        ));
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(temp)?;
-    let result = (|| {
-        write(&mut file)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(temp, path)
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(temp);
-        return Err(error);
-    }
-    sync_parent(parent);
-    Ok(())
+    flamewm_api::safe_config::atomic_write_text(path, text)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::io;
-    use std::os::unix::fs::PermissionsExt;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    // Test-only injection seam: the production writer lives in `flamewm-api`, but these tests
+    // deliberately inject a failed write and observe parent-directory sync, which the public
+    // `atomic_write_text` contract does not expose.
+    fn parent_dir(path: &Path) -> &Path {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    fn write_atomic_with<W, S>(path: &Path, temp: &Path, write: W, sync_parent: S) -> io::Result<()>
+    where
+        W: FnOnce(&mut File) -> io::Result<()>,
+        S: FnOnce(&Path),
+    {
+        let parent = parent_dir(path);
+        if parent_dir(temp) != parent {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "atomic-write temporary file must be a sibling",
+            ));
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(temp)?;
+        let result = (|| {
+            write(&mut file)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(temp, path)
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(temp);
+            return Err(error);
+        }
+        sync_parent(parent);
+        Ok(())
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let path =

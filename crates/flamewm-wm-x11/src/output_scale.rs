@@ -7,16 +7,11 @@
 //! panning region) to the resulting logical size, and apply the result through `x11rb`.
 //!
 //! Planning is pure data with no native handles, so the arithmetic is unit-tested without
-//! an X server. [`apply_scale`] is the only function that touches the connection.
+//! an X server.
 
 use std::collections::BTreeMap;
 
-use flamewm_api::{ErrorCode, FlameError, FlameResult};
-use x11rb::CURRENT_TIME;
-use x11rb::connection::Connection;
-use x11rb::protocol::randr::{self, ConnectionExt as RandrConnectionExt};
-use x11rb::protocol::render::{self, Fixed};
-use x11rb::protocol::xproto::Window;
+use x11rb::protocol::render::Fixed;
 
 /// 16.16 fixed-point value for `1.0` (the third diagonal element of the matrix).
 const FIXED_ONE: Fixed = 1 << 16;
@@ -29,24 +24,6 @@ pub struct ScalePlan {
     pub logical_height: u16,
     /// 3x3 16.16 fixed-point transform matrix; scales content up by the chosen factor.
     pub transform: [[Fixed; 3]; 3],
-}
-
-impl ScalePlan {
-    /// Converts the planned matrix into the `Render` transform used by `x11rb`.
-    fn render_transform(self) -> render::Transform {
-        let [[m11, m12, m13], [m21, m22, m23], [m31, m32, m33]] = self.transform;
-        render::Transform {
-            matrix11: m11,
-            matrix12: m12,
-            matrix13: m13,
-            matrix21: m21,
-            matrix22: m22,
-            matrix23: m23,
-            matrix31: m31,
-            matrix32: m32,
-            matrix33: m33,
-        }
-    }
 }
 
 /// Plans the `RandR` transform for `output` from the persisted per-output scale map.
@@ -85,72 +62,6 @@ pub fn plan_scale(percent: u16, physical_width: u16, physical_height: u16) -> Op
 fn logical_dimension(physical: u16, scale: f64) -> u16 {
     let logical = (f64::from(physical) / scale).round();
     logical.clamp(1.0, f64::from(u16::MAX)) as u16
-}
-
-/// Applies `plan` to `crtc`: disable panning, install the scale transform, resize the
-/// framebuffer to the logical size, then lock panning to that logical region.
-///
-/// Panning is disabled first because `RandR` requires it before changing a CRTC transform.
-/// The framebuffer resize is global to the X screen; coordinating different scales across
-/// multiple outputs is the caller's responsibility, not this helper's.
-pub fn apply_scale<C: Connection>(
-    conn: &C,
-    root: Window,
-    crtc: randr::Crtc,
-    plan: &ScalePlan,
-) -> FlameResult<()> {
-    let config_timestamp = conn
-        .randr_get_screen_resources_current(root)
-        .map_err(FlameError::io)?
-        .reply()
-        .map_err(FlameError::io)?
-        .config_timestamp;
-
-    // `RandR` will not accept a transform while panning is active on the CRTC.
-    let _ = conn
-        .randr_set_panning(crtc, config_timestamp, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-        .map_err(FlameError::io)?
-        .reply()
-        .map_err(FlameError::io)?;
-
-    conn.randr_set_crtc_transform(crtc, plan.render_transform(), b"bilinear", &[])
-        .map_err(FlameError::io)?
-        .check()
-        .map_err(FlameError::io)?;
-
-    conn.randr_set_screen_size(root, plan.logical_width, plan.logical_height, 0, 0)
-        .map_err(FlameError::io)?
-        .check()
-        .map_err(FlameError::io)?;
-
-    let status = conn
-        .randr_set_panning(
-            crtc,
-            CURRENT_TIME,
-            0,
-            0,
-            plan.logical_width,
-            plan.logical_height,
-            0,
-            0,
-            plan.logical_width,
-            plan.logical_height,
-            0,
-            0,
-            0,
-            0,
-        )
-        .map_err(FlameError::io)?
-        .reply()
-        .map_err(FlameError::io)?
-        .status;
-    if u8::from(status) != u8::from(randr::SetConfig::SUCCESS) {
-        return Err(FlameError::new(
-            ErrorCode::EngineRejected,
-            "RandR rejected scale panning",
-        ));
-    }
-    conn.flush().map_err(FlameError::io)
 }
 
 #[cfg(test)]

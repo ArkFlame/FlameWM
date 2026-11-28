@@ -4,9 +4,9 @@
 //! resolver performs filesystem work only on cache misses; callers must bump
 //! `theme_generation` when host theme state changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -299,8 +299,107 @@ pub struct IconResolver {
     cache: HashMap<CacheKey, Result<Rgba8Raster, IconError>>,
     max_entries: usize,
     theme_caches: ThemeLookupCaches,
+    path_listings: PathListingCache,
     raster: RasterCache,
     shared_index: std::sync::Arc<IconLookupIndex>,
+}
+
+/// Bounded one-read-per-directory listing cache behind `path_exists`.
+///
+/// KDE caches parsed `KIconTheme` objects and pixmaps instead of re-probing
+/// them per request (`.vendor/LingmoOS-main/core32/kcms/icons/main.cpp:73,103`);
+/// this applies the same shape to path existence: enumerate a parent once,
+/// answer every candidate in it from memory. A parent whose `read_dir` failed
+/// is remembered so callers fall back to `is_file` without re-reading it.
+#[derive(Clone, Debug)]
+struct PathListingCache {
+    /// parent directory -> names for which `is_file()` was true at listing time
+    names: HashMap<PathBuf, HashSet<OsString>>,
+    /// parent directories whose listing failed; probes there fall back to `is_file`
+    failed: HashSet<PathBuf>,
+    /// generation the cached listings belong to
+    generation: u64,
+    /// number of `read_dir` calls made (one-read-per-directory evidence)
+    read_dirs: u64,
+    cap: usize,
+}
+
+impl Default for PathListingCache {
+    fn default() -> Self {
+        Self {
+            names: HashMap::new(),
+            failed: HashSet::new(),
+            generation: 0,
+            read_dirs: 0,
+            cap: 512,
+        }
+    }
+}
+
+impl PathListingCache {
+    /// Answers `path.is_file()` from the parent listing. `None` means the
+    /// listing could not answer (no parent/name, or a failed `read_dir`) and
+    /// the caller must fall back to `is_file`.
+    fn contains(&mut self, path: &Path, generation: u64) -> Option<bool> {
+        if self.generation != generation {
+            self.names.clear();
+            self.failed.clear();
+            self.generation = generation;
+        }
+        let parent = path.parent()?;
+        let name = path.file_name()?;
+        if self.failed.contains(parent) {
+            return None;
+        }
+        if !self.names.contains_key(parent) {
+            self.read_dirs += 1;
+            let Ok(read) = fs::read_dir(parent) else {
+                self.remember_failed(parent.to_path_buf());
+                return None;
+            };
+            let mut names = HashSet::new();
+            for entry in read.flatten() {
+                let is_file = match entry.file_type() {
+                    Ok(kind) if kind.is_file() => true,
+                    Ok(kind) if kind.is_symlink() => entry.path().is_file(),
+                    Ok(_) => false,
+                    Err(_) => entry.path().is_file(),
+                };
+                if is_file {
+                    names.insert(entry.file_name());
+                }
+            }
+            self.insert(parent.to_path_buf(), names);
+        }
+        Some(self.names[parent].contains(name))
+    }
+
+    fn insert(&mut self, parent: PathBuf, names: HashSet<OsString>) {
+        if self.names.len() >= self.cap && !self.names.contains_key(&parent) {
+            if let Some(old) = self.names.keys().next().cloned() {
+                self.names.remove(&old);
+            }
+        }
+        self.names.insert(parent, names);
+    }
+
+    fn remember_failed(&mut self, parent: PathBuf) {
+        if self.failed.len() >= self.cap && !self.failed.contains(&parent) {
+            if let Some(old) = self.failed.iter().next().cloned() {
+                self.failed.remove(&old);
+            }
+        }
+        self.failed.insert(parent);
+    }
+
+    fn memory_estimate_bytes(&self) -> usize {
+        self.names
+            .iter()
+            .map(|(dir, names)| {
+                dir.as_os_str().len() + names.iter().map(|name| name.len() + 16).sum::<usize>()
+            })
+            .sum()
+    }
 }
 
 /// Bounded decoded-raster LRU keyed by path + physical size + origin.
@@ -420,6 +519,7 @@ impl IconResolver {
             cache: HashMap::new(),
             max_entries: 128,
             theme_caches: ThemeLookupCaches::default(),
+            path_listings: PathListingCache::default(),
             raster: RasterCache {
                 budget_bytes: 512 * 1024,
                 ..RasterCache::default()
@@ -532,6 +632,7 @@ impl IconResolver {
     #[must_use]
     pub fn memory_estimate_bytes(&self) -> usize {
         self.theme_caches.memory_estimate_bytes()
+            + self.path_listings.memory_estimate_bytes()
             + self.raster.memory_estimate_bytes()
             + self.request_bytes()
     }
@@ -766,7 +867,10 @@ impl IconResolver {
         if let Some(hit) = self.theme_caches.cached_exists(path, generation) {
             return hit;
         }
-        let exists = path.is_file();
+        let exists = self
+            .path_listings
+            .contains(path, generation)
+            .unwrap_or_else(|| path.is_file());
         self.theme_caches.store_exists(path, generation, exists);
         exists
     }

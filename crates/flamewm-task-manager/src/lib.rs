@@ -3,6 +3,8 @@
 mod graph;
 mod model;
 mod sample_gate;
+mod sort;
+mod ui_state;
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -24,6 +26,8 @@ use flamewm_ui_x11::{
     UiKeyPhase, UiWakeDrain, UiWindowConfig, UiWindowRole, X11WindowIdentity, decode_document,
     run_with_controller_events_role_and_two_readable_fds,
 };
+use sort::{Sort, contains_folded, folded_cmp, pid_contains, process_matches};
+use ui_state::{Histories, RowText, display_name, memory_text_into};
 
 const UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-task-manager.rwr"));
 const ROWS: usize = 40;
@@ -33,18 +37,6 @@ const CORE_COLUMNS: usize = CORES / CORES_PER_COLUMN;
 const WIDTH: u32 = 1180;
 const HEIGHT: u32 = 805;
 const ROW_HEIGHT: u32 = 30;
-/// Pre-indented tree labels: index is the clamped depth, so rows never allocate padding.
-const INDENTS: [&str; 9] = [
-    "",
-    "  ",
-    "    ",
-    "      ",
-    "        ",
-    "          ",
-    "            ",
-    "              ",
-    "                ",
-];
 const LIST_TOP: u32 = 50 + 196 + 46 + 1 + 4;
 const FIXED_HEIGHT: u32 = LIST_TOP + 30;
 const MENU_WIDTH: f32 = 215.0;
@@ -72,14 +64,6 @@ fn visible_rows(height: u32) -> usize {
 /// the always-empty tail of the table is never touched.
 fn visible_slots(first: usize, viewport: usize, hits: usize) -> std::ops::Range<usize> {
     0..viewport.min(hits.saturating_sub(first)).min(ROWS)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Sort {
-    Cpu,
-    Memory,
-    Pid,
-    Name,
 }
 
 // Only the existing on-demand sampler may execute process-control commands.
@@ -110,99 +94,6 @@ impl ProcessRequest {
 enum WorkerMsg {
     Action(ProcessRequest),
     VisibilityChanged,
-}
-
-#[derive(Default)]
-struct Histories {
-    cpu: graph::History,
-    memory: graph::History,
-    download: graph::History,
-    upload: graph::History,
-}
-
-/// Formatted cells of one visible row, kept until the value each cell renders changes. A repaint
-/// for a click, a key or a scroll (or a sample where the row is unchanged) then reuses these
-/// strings instead of formatting a dozen values per row. The raw `Arc<str>` fields make the
-/// change test a refcount-free `str` compare while the cell text stays owned here.
-#[derive(Default)]
-struct RowText {
-    /// Process identity: a different PID/start-time pair rebuilds every cell.
-    pid: u32,
-    start: u64,
-    live: bool,
-    name: Option<Arc<str>>,
-    command: Option<Arc<str>>,
-    depth: Option<u32>,
-    threads: Option<u32>,
-    priority: Option<i64>,
-    nice: Option<i32>,
-    rss_kib: Option<u64>,
-    virt_kib: Option<u64>,
-    cpu: Option<f64>,
-    name_text: String,
-    pid_text: String,
-    virt_text: String,
-    cpu_text: String,
-    mem_text: String,
-    threads_text: String,
-    priority_text: String,
-    nice_text: String,
-}
-
-impl RowText {
-    /// Refreshes the cells whose process value moved. Untouched cells keep their old string.
-    fn update(&mut self, process: &model::Process) {
-        let reset = !self.live || self.pid != process.pid || self.start != process.start;
-        self.live = true;
-        self.pid = process.pid;
-        self.start = process.start;
-        if reset {
-            self.pid_text.clear();
-            let _ = write!(self.pid_text, "{}", process.pid);
-        }
-        if reset
-            || self.name.as_deref() != Some(&*process.name)
-            || self.command.as_deref() != Some(&*process.command)
-            || self.depth != Some(process.depth)
-        {
-            // `display_name` reads both `name` and `command`, so either one moving rebuilds it.
-            self.name = Some(Arc::clone(&process.name));
-            self.command = Some(Arc::clone(&process.command));
-            self.depth = Some(process.depth);
-            self.name_text.clear();
-            self.name_text
-                .push_str(INDENTS[process.depth.min(8) as usize]);
-            self.name_text.push_str(display_name(process));
-        }
-        if reset || self.threads != Some(process.threads) {
-            self.threads = Some(process.threads);
-            self.threads_text.clear();
-            let _ = write!(self.threads_text, "{}", process.threads);
-        }
-        if reset || self.priority != Some(process.priority) {
-            self.priority = Some(process.priority);
-            self.priority_text.clear();
-            let _ = write!(self.priority_text, "{}", process.priority);
-        }
-        if reset || self.nice != Some(process.nice) {
-            self.nice = Some(process.nice);
-            self.nice_text.clear();
-            let _ = write!(self.nice_text, "{}", process.nice);
-        }
-        if reset || self.virt_kib != Some(process.virt_kib) {
-            self.virt_kib = Some(process.virt_kib);
-            memory_text_into(&mut self.virt_text, process.virt_kib);
-        }
-        if reset || self.cpu != Some(process.cpu) {
-            self.cpu = Some(process.cpu);
-            self.cpu_text.clear();
-            let _ = write!(self.cpu_text, "{:.1}%", process.cpu);
-        }
-        if reset || self.rss_kib != Some(process.rss_kib) {
-            self.rss_kib = Some(process.rss_kib);
-            memory_text_into(&mut self.mem_text, process.rss_kib);
-        }
-    }
 }
 
 struct Application {
@@ -944,33 +835,10 @@ impl Application {
         self.paint(doc)
     }
 }
-/// The kernel cuts `comm` to 15 bytes; the executable name from the command line is the full one.
-fn display_name(process: &model::Process) -> &str {
-    const COMM_LIMIT: usize = 15;
-    if process.name.len() < COMM_LIMIT {
-        return process.name.as_ref();
-    }
-    process
-        .command
-        .split_whitespace()
-        .next()
-        .and_then(|program| program.rsplit('/').next())
-        .filter(|program| program.starts_with(process.name.as_ref()))
-        .unwrap_or(process.name.as_ref())
-}
 /// Writes one row-cell element id into the reused buffer: no `format!` per cell per paint.
 fn cell_id(id: &mut String, slot: usize, cell: &str) {
     id.clear();
     let _ = write!(id, "r-{slot}-{cell}");
-}
-/// Formats a memory size into the reused buffer; `text_ref` then skips unchanged cells.
-fn memory_text_into(out: &mut String, kib: u64) {
-    out.clear();
-    if kib >= 1024 * 1024 {
-        let _ = write!(out, "{:.2} GB", kib as f64 / 1_048_576.0);
-    } else {
-        let _ = write!(out, "{:.1} MB", kib as f64 / 1024.0);
-    }
 }
 fn rate_into(out: &mut String, bytes_per_second: f64) {
     out.clear();
@@ -982,59 +850,6 @@ fn rate_into(out: &mut String, bytes_per_second: f64) {
     } else {
         let _ = write!(out, "{value:.0} B/s");
     }
-}
-/// One process matches the search box: name, command or PID contains the (already lowercased)
-/// query. A free function so `ensure_hits` can borrow `processes` and `hits` as disjoint fields.
-fn process_matches(process: &model::Process, query: &str) -> bool {
-    query.is_empty()
-        || contains_folded(process.name.as_ref(), query)
-        || contains_folded(process.command.as_ref(), query)
-        || pid_contains(process.pid, query)
-}
-/// Substring test that ignores ASCII case, where `needle` is already lowercased. The search runs
-/// on every process on every paint; doing it on bytes avoids the two `String` allocations that
-/// `to_lowercase()` made per process. Non-ASCII text keeps the exact former behaviour.
-fn contains_folded(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if haystack.is_ascii() && needle.is_ascii() {
-        let (haystack, needle) = (haystack.as_bytes(), needle.as_bytes());
-        return haystack
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle));
-    }
-    haystack.to_lowercase().contains(needle)
-}
-/// Orders two names the way the former `to_lowercase()` keys did, without allocating for ASCII
-/// names (`name` order is rebuilt after every sample and has to look at every process). Pairs
-/// with non-ASCII text keep the exact `String` comparison by folding both sides.
-fn folded_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        return a
-            .bytes()
-            .map(|byte| byte.to_ascii_lowercase())
-            .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()));
-    }
-    a.to_lowercase().cmp(&b.to_lowercase())
-}
-/// Matches a PID against `needle` by writing its decimal digits into a stack buffer, so the
-/// search never allocates the `to_string()` of every process.
-fn pid_contains(pid: u32, needle: &str) -> bool {
-    let mut digits = [0_u8; 10];
-    let mut start = digits.len();
-    let mut value = pid;
-    loop {
-        start -= 1;
-        digits[start] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    std::str::from_utf8(&digits[start..])
-        .unwrap_or_default()
-        .contains(needle)
 }
 fn state_name(state: char) -> &'static str {
     match state {

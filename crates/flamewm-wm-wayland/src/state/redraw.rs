@@ -19,12 +19,62 @@ impl State {
     /// Repaint for pointer motion only: the scene is unchanged, so the paint may reuse it and move the
     /// cursor element. The caller guarantees nothing else it draws changed (hover included).
     pub fn request_cursor_paint(&self) {
+        // Pointer resize motion arrives at input rate and every paint is a full scene rebuild with
+        // backdrop capture and blur. Gate those requests to 60/s with a trailing edge (port of
+        // `flamewm-wm-x11/src/wm/resize_raster.rs`): the newest geometry still lands after motion
+        // stops, so visuals and final geometry are unchanged.
+        if matches!(self.grab, Some(Grab::Resize { .. })) {
+            let now = std::time::Instant::now();
+            let mut gate = self.resize_pacing.get();
+            let decision = gate.note(now, ());
+            self.resize_pacing.set(gate);
+            if let super::resize_pacing::PaintDecision::Wait(due) = decision {
+                self.arm_resize_paint_timer(due.saturating_duration_since(now));
+                return;
+            }
+        }
         self.redraw_dirty.set(true);
         self.request_winit_frame();
+        self.ping_drm();
+    }
+
+    /// Pings the tty backend; a closed source only reports an error, which is nothing the
+    /// compositor can act on. The ping coalesces in the kernel.
+    fn ping_drm(&self) {
         if let Some(waker) = self.drm_waker.as_ref() {
-            // The ping coalesces in the kernel and a closed source only reports an error, which is
-            // nothing the compositor can act on.
             let () = waker.borrow_mut().ping();
+        }
+    }
+
+    /// Arms one bounded timer so a paced resize request still gets its trailing paint even when no
+    /// other event wakes the loop. Idle time never arms a timer (`remaining` is `None` then).
+    fn arm_resize_paint_timer(&self, wait: Duration) {
+        if self.resize_paint_timer_armed.replace(true) {
+            return;
+        }
+        let armed = self.loop_handle.insert_source(
+            smithay::reexports::calloop::timer::Timer::from_duration(wait),
+            |_, (), state| {
+                let _span = crate::profile::timer();
+                state.resize_paint_timer_armed.set(false);
+                let mut gate = state.resize_pacing.get();
+                let now = std::time::Instant::now();
+                if gate.remaining(now).is_some_and(|left| left.is_zero()) {
+                    let _ = gate.take_due(now);
+                }
+                state.resize_pacing.set(gate);
+                state.redraw_dirty.set(true);
+                state.request_winit_frame();
+                state.ping_drm();
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            },
+        );
+        if armed.is_err() {
+            self.resize_paint_timer_armed.set(false);
+            // Without a timer, fall back to the unpaced paint rather than lose the last frame.
+            self.redraw_dirty.set(true);
+            self.request_winit_frame();
+            self.ping_drm();
         }
     }
 

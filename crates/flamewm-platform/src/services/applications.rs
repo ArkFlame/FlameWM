@@ -1,6 +1,6 @@
 use flamewm_api::applications::{ApplicationLaunchOptions, DesktopApplication};
 use flamewm_api::ports::ApplicationPort;
-use flamewm_api::{DesktopAppId, ErrorCode, FlameError, FlameResult};
+use flamewm_api::{DesktopAppId, FlameResult};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ApplicationService {
@@ -28,13 +28,6 @@ impl ApplicationService {
         self.applications = applications;
         self.revision = self.revision.saturating_add(1);
         true
-    }
-
-    pub fn find_by_id(&self, id: &DesktopAppId) -> FlameResult<&DesktopApplication> {
-        self.applications
-            .iter()
-            .find(|app| &app.id == id)
-            .ok_or_else(|| FlameError::new(ErrorCode::NotFound, "application id not found"))
     }
 
     #[must_use]

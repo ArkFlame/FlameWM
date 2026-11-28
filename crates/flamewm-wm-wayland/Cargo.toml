@@ -69,7 +69,7 @@ smithay = { version = "0.7", default-features = false, features = [
     # renderer's EGL display bound to this compositor's wl_display.
     "use_system_lib",
 ] }
-fontdue = { version = "0.9", default-features = false }
+fontdue.workspace = true
 
 [features]
 # Real-hardware tty backend (logind session over D-Bus, udev, DRM/KMS, GBM, libinput). Needs the libinput,

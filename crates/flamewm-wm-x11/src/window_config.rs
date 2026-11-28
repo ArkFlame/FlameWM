@@ -4,7 +4,7 @@
 //! files and the reactor. Both files sit beside the settings file.
 
 use std::cell::RefCell;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -132,15 +132,7 @@ fn from_rect(rect: Rect) -> flamewm_api::Rect {
 
 /// Temp file plus rename, so a crash never leaves a half-written memory file.
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temp = path.with_extension("conf.tmp");
-    let mut file = std::fs::File::create(&temp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(temp, path)
+    flamewm_api::safe_config::atomic_write_text(path, text)
 }
 
 /// Registers an inotify watch on the config directory. Only changes to the rules file reload it,

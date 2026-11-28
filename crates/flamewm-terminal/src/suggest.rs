@@ -380,14 +380,10 @@ fn shell_history_lines(path: &Path) -> String {
     out
 }
 
-/// Replaces `path` with `body` through a temporary file in the same directory.
+/// Replaces `path` with `body` through the canonical atomic-write owner (0600 temp, `sync_all`,
+/// rename, best-effort parent fsync).
 fn atomic_write(path: &Path, body: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, path)
+    flamewm_api::safe_config::atomic_write_text(path, body)
 }
 
 /// Appends one store line under an exclusive lock and returns the store size after the write, so the caller needs

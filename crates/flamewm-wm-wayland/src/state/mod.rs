@@ -12,6 +12,7 @@ pub(crate) use frame_pacing::{NestedFrame, nested_frame};
 mod outputs;
 mod process;
 mod redraw;
+mod resize_pacing;
 #[cfg(test)]
 mod tests;
 
@@ -254,6 +255,10 @@ pub struct State {
     /// Set by any change that can alter the shell's mirror (windows, focus, settings): the control
     /// service rebuilds and publishes the mirror only then, so pointer motion never pays for it.
     mirror_dirty: Cell<bool>,
+    /// 60/s repaint gate for pointer-driven resize motion (`resize_pacing`), and whether its
+    /// trailing-edge timer is armed. `Copy` so the gate lives in a `Cell` beside the other flags.
+    resize_pacing: Cell<resize_pacing::ResizePaintGate<()>>,
+    resize_paint_timer_armed: Cell<bool>,
     /// Why a running session has to end as a startup failure, set by the tty backend's first-frame
     /// deadline (`startup::FirstFrameGate`) and read by `main` after the loop, so the process exits
     /// non-zero.
@@ -408,6 +413,8 @@ impl State {
             winit_frame_at: Cell::new(None),
             winit_frame_armed: Cell::new(false),
             mirror_dirty: Cell::new(true),
+            resize_pacing: Cell::new(resize_pacing::ResizePaintGate::default()),
+            resize_paint_timer_armed: Cell::new(false),
             startup_failure: Cell::new(None),
             drm_waker: None,
             loop_handle,
@@ -640,16 +647,17 @@ impl State {
             names.push(primary);
         }
         let current: Vec<(String, Rect)> = names
-            .into_iter()
+            .iter()
             .map(|name| {
-                let work = self.work_area_on(&name);
-                (name, work)
+                let work = self.work_area_on(name);
+                (name.clone(), work)
             })
             .collect();
         self.model.set_primary_output(&self.primary_name);
         for (name, work) in &current {
             self.model.record_work_area(name, *work);
         }
+        self.model.retain_work_areas(&names);
         let changed = changed_work_areas(&self.cached_work_areas, &current);
         self.cached_work_areas = current;
         // A shrunk or unplugged output can leave the pointer past its edge; keep it on screen.
@@ -711,6 +719,13 @@ impl State {
     pub fn flush_pending_configure(&mut self) {
         // Same once-per-frame point: apply a ring frame the resize pacing deferred.
         self.snap_preview.settle();
+        if self.grab.is_none() {
+            // A finished (or cancelled) drag must not leave a trailing slot for the next one;
+            // release already committed the final geometry and asked for its paint.
+            let mut gate = self.resize_pacing.get();
+            gate.clear();
+            self.resize_pacing.set(gate);
+        }
         if let Some(id) = self.pending_configure.take() {
             self.apply_geometry(id);
         }

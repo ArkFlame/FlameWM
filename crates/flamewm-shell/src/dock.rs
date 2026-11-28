@@ -220,12 +220,9 @@ pub fn layout_for(settings: &DockSettings, windows: &[WindowSnapshot]) -> DockLa
 /// `$XDG_DATA_HOME` or `~/.local/share`: the base of the freedesktop Trash folder.
 #[must_use]
 pub fn trash_data_home() -> std::path::PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
+    flamewm_api::paths::XdgDirs::from_env()
+        .data_dir()
         .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/share"))
-        })
         .unwrap_or_default()
 }
 

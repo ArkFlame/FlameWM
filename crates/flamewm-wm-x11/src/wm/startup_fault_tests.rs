@@ -9,6 +9,7 @@ use super::{
 use super::{ExtensionQuery, is_destroyed_window_race, optional_extension_fault, renderer_fault};
 use crate::startup_failure::{
     connect_cause, startup_failure_line, startup_failure_report, startup_stage,
+    startup_stage_timing_line,
 };
 use crate::{empty_randr_resources, randr_resource_fault};
 use x11rb::errors::ReplyOrIdError;
@@ -320,4 +321,20 @@ fn tagged_startup_error_keeps_its_stage_and_cause() {
 fn untagged_startup_error_is_unclassified() {
     let error = std::io::Error::other("boom");
     assert!(startup_failure_report(&error).contains("stage=unclassified cause=boom"));
+}
+
+#[test]
+fn startup_stage_timing_line_formats_each_stage_with_elapsed_ms() {
+    for (stage, ms) in [
+        ("connect", 0),
+        ("integrations", 12),
+        ("catalog", 345),
+        ("become-wm", 67),
+        ("scan", 8),
+    ] {
+        assert_eq!(
+            startup_stage_timing_line(stage, ms),
+            format!("FLAMEWM-X11-STARTUP-STAGE stage={stage} elapsed_ms={ms}")
+        );
+    }
 }

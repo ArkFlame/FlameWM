@@ -10,10 +10,9 @@ use std::path::PathBuf;
 pub const MAX_OUTPUTS: usize = 16;
 
 pub fn preference_path() -> Option<PathBuf> {
-    let root = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    let root = flamewm_api::paths::XdgDirs::from_env()
+        .config_dir()?
+        .to_path_buf();
     Some(root.join("flamewm").join("display-order"))
 }
 

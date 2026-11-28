@@ -48,14 +48,6 @@ const REQUEST_DEFAULT: &str = "RequestDefaultAgent";
 const UNREGISTER: &str = "UnregisterAgent";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Agent methods that ask for a decision. Each one is queued until `decide` or the timeout.
-pub const PROMPT_METHODS: [&str; 5] = [
-    "RequestPinCode",
-    "RequestPasskey",
-    "RequestConfirmation",
-    "RequestAuthorization",
-    "AuthorizeService",
-];
 /// Agent methods that carry no decision (display notices, cancel, release). They get an empty reply.
 pub const ACKNOWLEDGED_METHODS: [&str; 4] =
     ["DisplayPinCode", "DisplayPasskey", "Cancel", "Release"];

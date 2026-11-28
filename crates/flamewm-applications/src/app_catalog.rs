@@ -187,7 +187,9 @@ impl ApplicationCatalog {
 #[must_use]
 pub fn xdg_application_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let data_home = flamewm_api::paths::xdg_dir("XDG_DATA_HOME", ".local/share");
+    let data_home = flamewm_api::paths::XdgDirs::from_env()
+        .data_dir()
+        .map(PathBuf::from);
     if let Some(path) = data_home {
         dirs.push(path.join("applications"));
     }
