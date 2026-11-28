@@ -87,19 +87,9 @@ fn parse_page(value: &str) -> Option<(SettingsPage, AppearanceTab)> {
         "animations" => appearance(AppearanceTab::Animations),
         "lock-screen" | "lock_screen" => appearance(AppearanceTab::LockScreen),
         "screensaver" => appearance(AppearanceTab::Screensaver),
-        "desktop" => Some((SettingsPage::Desktop, AppearanceTab::Theme)),
-        "taskbar" => Some((SettingsPage::Taskbar, AppearanceTab::Theme)),
-        "dock" => Some((SettingsPage::Dock, AppearanceTab::Theme)),
-        "displays" => Some((SettingsPage::Displays, AppearanceTab::Theme)),
-        "fonts" => Some((SettingsPage::Fonts, AppearanceTab::Theme)),
-        "accessibility" => Some((SettingsPage::Accessibility, AppearanceTab::Theme)),
-        "hotkeys" => Some((SettingsPage::Hotkeys, AppearanceTab::Theme)),
-        "startup" => Some((SettingsPage::Startup, AppearanceTab::Theme)),
-        "defaults" => Some((SettingsPage::Defaults, AppearanceTab::Theme)),
-        "assistant" => Some((SettingsPage::Assistant, AppearanceTab::Theme)),
-        "usage" => Some((SettingsPage::Usage, AppearanceTab::Theme)),
-        "about" => Some((SettingsPage::About, AppearanceTab::Theme)),
-        _ => None,
+        _ => crate::actions::PAGE_NAMES
+            .iter()
+            .find_map(|(name, page)| (*name == value).then_some((*page, AppearanceTab::Theme))),
     }
 }
 
@@ -214,7 +204,8 @@ mod tests {
         let launch = production(include_str!("launch.rs"));
         let main = production(include_str!("main.rs"));
         assert!(
-            launch.contains("--page") && launch.contains("desktop"),
+            launch.contains("--page")
+                && parse_page("desktop") == Some((SettingsPage::Desktop, AppearanceTab::Theme)),
             "launch parser must recognize --page desktop"
         );
         assert!(

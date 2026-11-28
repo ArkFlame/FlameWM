@@ -804,20 +804,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.client.ui().page == SettingsPage::Appearance && self.appearance_tab == tab,
             )?;
         }
-        for (name, page) in [
-            ("desktop", SettingsPage::Desktop),
-            ("taskbar", SettingsPage::Taskbar),
-            ("dock", SettingsPage::Dock),
-            ("displays", SettingsPage::Displays),
-            ("fonts", SettingsPage::Fonts),
-            ("accessibility", SettingsPage::Accessibility),
-            ("hotkeys", SettingsPage::Hotkeys),
-            ("startup", SettingsPage::Startup),
-            ("defaults", SettingsPage::Defaults),
-            ("assistant", SettingsPage::Assistant),
-            ("usage", SettingsPage::Usage),
-            ("about", SettingsPage::About),
-        ] {
+        for (name, page) in crate::actions::PAGE_NAMES {
             document.visible(&format!("page-{name}"), self.client.ui().page == page)?;
         }
         // These two pages project live XDG state only while visible, exactly as in `sync_nodes`.

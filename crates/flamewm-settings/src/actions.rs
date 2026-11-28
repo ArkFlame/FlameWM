@@ -187,23 +187,29 @@ pub(crate) fn accent_color(value: &str) -> Result<UiColor, String> {
     Ok(UiColor { r, g, b, a: 56 })
 }
 
+/// Every non-Appearance page by its `--page` / node slug: the one name table (Appearance has tabs).
+pub(crate) const PAGE_NAMES: [(&str, SettingsPage); 12] = [
+    ("desktop", SettingsPage::Desktop),
+    ("taskbar", SettingsPage::Taskbar),
+    ("dock", SettingsPage::Dock),
+    ("displays", SettingsPage::Displays),
+    ("fonts", SettingsPage::Fonts),
+    ("accessibility", SettingsPage::Accessibility),
+    ("hotkeys", SettingsPage::Hotkeys),
+    ("startup", SettingsPage::Startup),
+    ("defaults", SettingsPage::Defaults),
+    ("assistant", SettingsPage::Assistant),
+    ("usage", SettingsPage::Usage),
+    ("about", SettingsPage::About),
+];
+
 pub(crate) fn page(value: &str) -> Option<SettingsPage> {
-    match value {
-        "appearance" => Some(SettingsPage::Appearance),
-        "desktop" => Some(SettingsPage::Desktop),
-        "taskbar" => Some(SettingsPage::Taskbar),
-        "dock" => Some(SettingsPage::Dock),
-        "displays" => Some(SettingsPage::Displays),
-        "fonts" => Some(SettingsPage::Fonts),
-        "accessibility" => Some(SettingsPage::Accessibility),
-        "hotkeys" => Some(SettingsPage::Hotkeys),
-        "startup" => Some(SettingsPage::Startup),
-        "defaults" => Some(SettingsPage::Defaults),
-        "assistant" => Some(SettingsPage::Assistant),
-        "usage" => Some(SettingsPage::Usage),
-        "about" => Some(SettingsPage::About),
-        _ => None,
+    if value == "appearance" {
+        return Some(SettingsPage::Appearance);
     }
+    PAGE_NAMES
+        .iter()
+        .find_map(|(name, page)| (*name == value).then_some(*page))
 }
 
 pub(crate) fn control_error(error: ControlError) -> String {

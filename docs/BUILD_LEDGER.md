@@ -345,3 +345,8 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 ## ROUND 33: feature_snapshot derives atom names from window_feature_atom
 - `shared::feature_snapshot` respelled the eight `_NET_WM_STATE_*` names that `window_feature_atom` already owns; it now asks that function per `WindowFeature`. Names are spelled once in code (the atom intern list in lib.rs remains a separate startup list).
 - flamewm-x11-desktop 49+4 tests passed. wm-x11 copy not touched this round.
+
+## ROUND 34: settings PAGE_NAMES, one name table for the 12 non-Appearance pages
+- The slug->SettingsPage table was spelled in actions.rs `page()`, launch.rs `parse_page` and app_impl_1 `sync_page_visibility`. Now `actions::PAGE_NAMES`; all three use it.
+- Diff: 4 files, net about -20 lines. One test (`launch_parser_accepts_page_value`) grepped launch.rs for the literal "desktop"; it now asserts `parse_page("desktop")` returns the Desktop/Theme pair (stronger, behavioural). flamewm-settings 270 passed.
+- wm-x11 `_NET_WM_STATE_*` check: no repeated feature-name table there (only per-use atoms in ports.rs).
