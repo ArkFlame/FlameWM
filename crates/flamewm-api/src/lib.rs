@@ -42,6 +42,7 @@ pub mod weather;
 pub mod window;
 pub mod wm_features;
 pub mod workspace;
+pub mod zoom;
 
 pub use error::{ErrorCode, FlameError, FlameResult};
 pub use geometry::{Point, Rect, Size};
