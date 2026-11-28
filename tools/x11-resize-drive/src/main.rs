@@ -41,7 +41,7 @@ enum Mode {
     AltButton3,
 }
 
-const USAGE: &str = "usage: x11-resize-drive <WM_NAME> [--display DISPLAY] [--mode corner|alt-button3] [--steps N] [--duration-ms MS] [--delta X,Y]";
+const USAGE: &str = "usage: x11-resize-drive <WM_NAME> [--display DISPLAY] [--mode corner|alt-button3] [--steps N] [--duration-ms MS] [--delta X,Y] [--start X,Y]";
 
 fn main() -> ExitCode {
     match run() {
@@ -76,6 +76,9 @@ fn run() -> Result<String, Box<dyn Error>> {
     let mut steps = DEFAULT_STEPS;
     let mut duration_ms = DEFAULT_DURATION_MS;
     let mut delta = DEFAULT_DELTA;
+    // Absolute root-window start point: drives a window the X server does not own (a nested
+    // Wayland compositor draws its own frames inside one X window), so no title lookup happens.
+    let mut start: Option<(i32, i32)> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -101,12 +104,15 @@ fn run() -> Result<String, Box<dyn Error>> {
                 )?);
             }
             "--delta" => delta = parse_delta(&args.next().ok_or("--delta needs a value")?)?,
+            "--start" => start = Some(parse_delta(&args.next().ok_or("--start needs a value")?)?),
             other if other.starts_with('-') => return Err(format!("unknown flag {other:?}").into()),
             other if title.is_none() => title = Some(other.to_string()),
             other => return Err(format!("unexpected argument {other:?}").into()),
         }
     }
-    let title = title.ok_or(USAGE)?;
+    if start.is_none() && title.is_none() {
+        return Err(USAGE.into());
+    }
     if steps == 0 {
         return Err("--steps must be at least 1".into());
     }
@@ -114,21 +120,29 @@ fn run() -> Result<String, Box<dyn Error>> {
     // `None` selects the DISPLAY environment variable, as required by the brief.
     let (connection, _) = x11rb::connect(display.as_deref())?;
     let root = connection.setup().roots[0].root;
-    // The title can be set a moment after the window is created or reparented; retry briefly.
-    let find_deadline = Instant::now() + Duration::from_secs(5);
-    let client = loop {
-        if let Some(window) = find_window(&connection, &title)? {
-            break window;
+    let (start_x, start_y) = match (start, title) {
+        (Some((x, y)), _) => (clamp_coord(x), clamp_coord(y)),
+        (None, title) => {
+            let title = title.ok_or(USAGE)?;
+            // The title can be set a moment after the window is created or reparented; retry briefly.
+            let find_deadline = Instant::now() + Duration::from_secs(5);
+            let client = loop {
+                if let Some(window) = find_window(&connection, &title)? {
+                    break window;
+                }
+                if Instant::now() >= find_deadline {
+                    return Err(format!("no top-level window named {title:?}").into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            wait_framed(&connection, client, root)?;
+            let (frame_x, frame_y, width, height) = frame_rect(&connection, client)?;
+            (
+                clamp_coord(i32::from(frame_x) + i32::from(width) - CORNER_INSET),
+                clamp_coord(i32::from(frame_y) + i32::from(height) - CORNER_INSET),
+            )
         }
-        if Instant::now() >= find_deadline {
-            return Err(format!("no top-level window named {title:?}").into());
-        }
-        std::thread::sleep(Duration::from_millis(20));
     };
-    wait_framed(&connection, client, root)?;
-    let (frame_x, frame_y, width, height) = frame_rect(&connection, client)?;
-    let start_x = clamp_coord(i32::from(frame_x) + i32::from(width) - CORNER_INSET);
-    let start_y = clamp_coord(i32::from(frame_y) + i32::from(height) - CORNER_INSET);
 
     let mut held_keys: Vec<u8> = Vec::new();
     if mode == Mode::AltButton3 {

@@ -270,3 +270,11 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 
 ## ROUND 19: terminal doc-tier feasibility (r01) -> rejected
 - Worker study of crates/flamewm-terminal build.rs/pool.rs: tiers are not byte prefixes of each other (row-first nesting), a shared max tier cannot leave nodes unallocated (CompiledDocument owns the full Vec<CompiledNode>), and runtime generation would make flamewm-render-compiler a runtime dependency with unmeasured compile time. The only simple cut (embed only tier 2, ~3.0 MB less binary) would force the 12.2 MB decoded tier-2 document resident at every window size: trades disk for RAM, wrong direction. Rejected. Terminal binary stays 14,385,136 B; the real lever would be lazy node insertion in render-core (large change, needs a live per-tier RSS measurement first).
+
+## ROUND 20: Wayland resize VERIFIED nested (first time)
+- New: tools/wayland-resize-client (minimal xdg_toplevel/wl_shm client, wayland-client 0.31.15 as locked) + scripts/wayland-resize-check (Xvfb :93 + flamewm-wayland winit backend + hermetic FLAMEWM_SETTINGS_PATH + XTEST corner drag via `x11-resize-drive --start X,Y`, a new absolute-start mode; the title lookup mode is unchanged).
+- Evidence, 400 motion steps over 1000 ms dragging the client's bottom-right corner (+200,+120) from 640x420:
+  - outline mode (default): `PASS configures=2 final=840x540` (one configure at map, one on release; matches pointer.rs:199 "outline mode leaves the window until release").
+  - content mode (showContentWhileDragging=true): `PASS configures=30 final=840x540`, 30 configures in ~1 s, under the 60/s ResizePaintGate cap; final size exact, no wedge.
+- X11 regression check after the driver edit: x11-resize-check max_rasters_per_sec=53 on 3 of 4 runs with the new driver and 2 of 2 with the old; ONE run printed 0 (flake right after a rebuild, not reproduced; UNEXPLAINED, watch for it).
+- Limits: nested winit only (not DRM/TTY); coordinates assume the first window cascade (60, 91) at 640x420 and a 31 px titlebar; CPU ticks for the Wayland drag not measured yet.

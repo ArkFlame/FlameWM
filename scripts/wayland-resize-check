@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Bounded nested Wayland resize check: Xvfb + flamewm-wayland (winit backend) + tools/wayland-resize-client
+# + XTEST corner drag (tools/x11-resize-drive --start). No python, no sleep; every wait is bounded by `timeout`.
+# Geometry (crates/flamewm-wm-wayland/src/model.rs): first client rect = (60, 60+TITLEBAR 31) size 640x420,
+# so its bottom-right corner is (700, 511); the nested winit window sits at the Xvfb origin (no X WM).
+set -Eeuo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.target}"; [[ "$TARGET_DIR" == /* ]] || TARGET_DIR="$ROOT/$TARGET_DIR"
+COMP="${FLAMEWM_WAYLAND_BIN:-$TARGET_DIR/release/flamewm-wayland}"
+TOOLS_DIR="${TOOLS_TARGET_DIR:-$HOME/.cache/cargo-target-tools}"
+CLIENT="${WAYLAND_RESIZE_CLIENT_BIN:-$TOOLS_DIR/release/wayland-resize-client}"
+DRIVER="${X11_RESIZE_DRIVE_BIN:-$TOOLS_DIR/release/x11-resize-drive}"
+DISPLAY_NAME=":${WAYLAND_RESIZE_DISPLAY_NUM:-93}"
+SOCKET="wayland-flame-resize-$$"
+LOG="$(mktemp -d "${TMPDIR:-/tmp}/flamewm-wayland-resize-check.XXXXXX")"
+pids=()
+cleanup() { for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; }
+trap cleanup EXIT
+fail() { printf 'FAIL: %s (logs: %s)\n' "$1" "$LOG" >&2; trap - EXIT; cleanup; exit 1; }
+for tool in Xvfb xprop timeout; do command -v "$tool" >/dev/null || fail "$tool required"; done
+for bin in "$COMP" "$CLIENT" "$DRIVER"; do [[ -x "$bin" ]] || fail "not executable: $bin"; done
+[[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]] || fail 'XDG_RUNTIME_DIR unavailable'
+
+Xvfb "$DISPLAY_NAME" -screen 0 1600x900x24 -nolisten tcp -noreset >"$LOG/xvfb.log" 2>&1 & pids+=($!)
+timeout 10s bash -c 'until xprop -display "$1" -root >/dev/null 2>&1; do :; done' _ "$DISPLAY_NAME" || fail 'Xvfb not ready'
+# Hermetic settings: never read the user config. WAYLAND_RESIZE_CONTENT=1 selects live-content resize.
+content="${WAYLAND_RESIZE_CONTENT:-0}"
+if [[ "$content" == 1 ]]; then printf "showContentWhileDragging = true\n" >"$LOG/settings.toml"; else : >"$LOG/settings.toml"; fi
+env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY_NAME" FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_SETTINGS_PATH="$LOG/settings.toml" FLAMEWM_WAYLAND_SOCKET="$SOCKET" \
+  FLAMEWM_WAYLAND_AUTOSTART='' "$COMP" >"$LOG/compositor.log" 2>&1 & pids+=($!)
+timeout 15s bash -c 'until [[ -S "$1/$2" ]]; do :; done' _ "$XDG_RUNTIME_DIR" "$SOCKET" || fail 'compositor socket did not appear'
+env WAYLAND_DISPLAY="$SOCKET" "$CLIENT" --run-secs 8 >"$LOG/client.log" 2>&1 & pids+=($!)
+client_pid=$!
+timeout 10s bash -c 'until grep -q CONFIGURE "$1"; do :; done' _ "$LOG/client.log" || fail 'client never configured'
+first="$(grep -m1 CONFIGURE "$LOG/client.log")"
+DISPLAY="$DISPLAY_NAME" timeout 15s "$DRIVER" --start 699,510 --delta 200,120 --steps 400 --duration-ms 1000 >"$LOG/drive.log" 2>&1 \
+  || fail "drive failed: $(cat "$LOG/drive.log")"
+wait "$client_pid" 2>/dev/null || true
+configures="$(grep -c CONFIGURE "$LOG/client.log" || true)"
+summary="$(grep SUMMARY "$LOG/client.log" | tail -n 1 || true)"
+fw="$(sed -n 's/.*final_w=\([0-9]*\).*/\1/p' <<<"$summary")"; fh="$(sed -n 's/.*final_h=\([0-9]*\).*/\1/p' <<<"$summary")"
+printf 'first: %s\nsummary: %s\n' "$first" "$summary"
+[[ -n "$fw" && -n "$fh" ]] || fail 'no SUMMARY from client'
+min=2; [[ "$content" == 1 ]] && min=10   # outline mode (default) configures once on release
+(( configures >= min )) || fail "only $configures CONFIGUREs (need $min, content=$content)"
+(( fw >= 640 + 100 && fh >= 420 + 60 )) || fail "final size ${fw}x${fh} did not grow"
+printf "PASS: mode=%s configures=%s final=%sx%s\n" "$([[ $content == 1 ]] && echo content || echo outline)" "$configures" "$fw" "$fh"

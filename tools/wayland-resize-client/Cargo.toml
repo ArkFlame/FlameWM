@@ -1,0 +1,16 @@
+[package]
+name = "wayland-resize-client"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "wayland-resize-client"
+path = "src/main.rs"
+
+[dependencies]
+wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client", "unstable"] }
+wayland-backend = "=0.3.17"
