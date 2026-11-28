@@ -27,7 +27,7 @@ Xvfb "$DISPLAY_NAME" -screen 0 1280x800x24 -nolisten tcp -noreset >"$LOG/xvfb.lo
 xvfb_pid=$!
 timeout 10s bash -c 'until xprop -display "$1" -root >/dev/null 2>&1; do :; done' _ "$DISPLAY_NAME" \
   || fail "Xvfb $DISPLAY_NAME did not accept clients"
-env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY_NAME" strace -c -f -e trace=futex,epoll_wait,ppoll,statx \
+env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY_NAME" strace -f -e trace=futex,epoll_wait,epoll_pwait,ppoll,statx \
   -o "$LOG/strace.txt" "$WM" >"$LOG/wm.log" 2>&1 &
 trace_pid=$!
 # strace launches FlameWM as its child; read its procfs child list without polling.
@@ -41,11 +41,7 @@ rss="$(awk '$1=="VmRSS:" {print $2}' "/proc/$wm_pid/status" 2>/dev/null || print
 [[ "$rss" =~ ^[0-9]+$ ]] || rss=0
 kill -TERM "$trace_pid" 2>/dev/null || true
 timeout 5s tail --pid="$trace_pid" -f /dev/null || kill -KILL "$trace_pid" 2>/dev/null || true
-counts="$(awk '
-  /^[[:space:]]*[0-9]+[[:space:]]+[0-9.]+[[:space:]]+[0-9.]+[[:space:]]+[0-9]+[[:space:]]+$/ {next}
-  /futex|epoll_wait|ppoll|statx/ {name=$NF; calls=$(NF-1); if (calls ~ /^[0-9]+$/) {if (name=="statx") statx+=calls; else wakes+=calls}}
-  END {printf "%d %d", wakes, statx}
-' "$LOG/strace.txt")"
-read -r wakeups statx_count <<<"$counts"
+statx_count=$(grep -c 'statx(' "$LOG/strace.txt" || true)
+wakeups=$(grep -cE '(epoll_wait|epoll_pwait|ppoll)\(' "$LOG/strace.txt" || true)
 awk -v rss="$rss" -v wakeups="$wakeups" -v statx="$statx_count" \
   'BEGIN {printf "{\"idle_rss_kb\":%d,\"wakeups_per_s\":%.1f,\"statx_count\":%d}\n", rss, wakeups/5, statx}'
