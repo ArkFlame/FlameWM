@@ -299,3 +299,9 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 - Node counts from .rwr headers: terminal-2 36,866 (~5.2 MB est. decoded), terminal-1 12,290 (~1.7 MB), all others <= 5,359 (<= 0.75 MB). Estimate uses 140 B/node, UNMEASURED RSS.
 - No code change; binary/RSS unchanged. Worker stalled twice (provider limit, then 300 s silent) and was aborted.
 - next: real per-tier terminal RSS via scripts/measure-idle.
+
+## ROUND 25: decode RSS MEASURED (replaces round 24 estimates) -> lazy decode rejected
+- New ignored probe crates/flamewm-render-core/tests/decode_rss.rs (RWR_PATH=<.rwr>, resident delta of `decode_static`, file bytes pre-touched).
+- Measured decode delta: terminal-0 516 kB (3,842 nodes), terminal-1 1,640 kB (12,290), terminal-2 4,904 kB (36,866), desktop 760 kB (5,359). About 133 B/node, matching the 140 B estimate.
+- The terminal decodes ONE tier at a time (main.rs:176/257), so the default 880x540 window pays 516 kB and tier 2 only appears for big windows. Lazy node decode has nothing left to save; rejected.
+- Remaining lever: shrink CompiledNode (3 Cow<str> = 72 B of ~133 B). Wide blast radius (codec, layout, paint); not started. Binary/RSS unchanged this round.
