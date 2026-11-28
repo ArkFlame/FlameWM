@@ -316,3 +316,7 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 ## ROUND 27: drag CPU split by thread (WAYLAND_RESIZE_THREADS=1, content mode, nested)
 - compositor drag total 102 ticks: main thread `flamewm-wayland` 29 (28%); llvmpipe-0..11 rasterizer threads ~5-6 each (about 70 ticks, 68%). Confirms round 26: two thirds of nested drag CPU is Mesa software GL, which the compositor cannot reduce except by painting fewer/smaller regions. The main-thread 29 ticks is the number to track for compositor changes.
 - scripts/wayland-resize-check now prints per-thread drag ticks with WAYLAND_RESIZE_THREADS=1. No product change.
+
+## ROUND 28: panic profile overcounted test modules (60 -> 40), triage found no runtime-input panic
+- scripts/measure-panic-profile now skips `#[cfg(test)] mod x;` files. See docs/PANIC_PROFILE.md. Binary/RSS unchanged.
+- Damage-tracking review of the Wayland nested render path (render/mod.rs, gl_probe.rs): partial repaint is already in place and latched by a one-time buffer-age probe; nothing to cut without a real-GPU session.

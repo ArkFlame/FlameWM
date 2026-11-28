@@ -46,8 +46,12 @@ cmd_source() {
     [[ -d "$src" ]] || continue
     crate="${src#crates/}"; crate="${crate%%/*}"
     count=0
+    # Modules declared under #[cfg(test)] (`mod x;`) are test code whatever their file is called.
+    test_mods="$(rg -U --no-filename -o -r '$3' '#\[cfg\(test\)\]\s*\n\s*(pub(\([a-z]+\))? )?mod (\w+);' "$src" -g '*.rs' 2>/dev/null | sort -u || true)"
     while IFS= read -r file; do
       [[ "$file" == */tests.rs || "$file" == */tests/* || "$file" == *_tests.rs || "$file" == */test_*.rs || "$file" == */tests_*.rs ]] && continue
+      base="$(basename "$file" .rs)"; [[ "$base" == mod ]] && base="$(basename "$(dirname "$file")")"
+      [[ -n "$test_mods" ]] && grep -qxF "$base" <<<"$test_mods" && continue
       # Count only production code: stop at the first #[cfg(test)] (inline test modules sit at file end); skip comments.
       matches="$(awk '/^#\[cfg\(test\)\]/{exit} /^[[:space:]]*\/\//{next} /unwrap[[:space:]]*\(|expect[[:space:]]*\(|panic![[:space:]]*\(|unreachable![[:space:]]*\(|todo![[:space:]]*\(/{n++} END{print n+0}' "$file" 2>/dev/null)"
       count=$(( count + matches ))
