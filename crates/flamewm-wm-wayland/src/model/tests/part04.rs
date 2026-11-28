@@ -1,0 +1,136 @@
+use super::*;
+
+/// A zero or negative output has no usable area: nothing moves and nothing panics.
+#[test]
+#[allow(clippy::assert_is_empty)]
+fn clamp_floating_into_ignores_zero_sized_outputs() {
+    let mut model = model_with(&[1]);
+    model.get_mut(1).unwrap().rect = Rect::new(40, 40, 300, 200);
+    assert_eq!(model.clamp_floating_into(Rect::new(0, 0, 0, 0)).len(), 0);
+    assert!(
+        model
+            .clamp_floating_into(Rect::new(0, 0, -5, 300))
+            .is_empty()
+    );
+    assert_eq!(model.get(1).unwrap().rect, Rect::new(40, 40, 300, 200));
+}
+
+/// A pointer left past a shrunk or unplugged output lands on that output's last pixel.
+#[test]
+fn clamp_point_into_pulls_pointer_onto_shrunk_output() {
+    let shrunk = Rect::new(0, 0, 800, 600);
+    assert_eq!(clamp_point_into(1900.0, 1000.0, shrunk), (799.0, 599.0));
+    assert_eq!(clamp_point_into(-5.0, -3.0, shrunk), (0.0, 0.0));
+    assert_eq!(clamp_point_into(120.5, 40.0, shrunk), (120.5, 40.0));
+    let offset = Rect::new(1920, 0, 1280, 1024);
+    assert_eq!(clamp_point_into(100.0, 2000.0, offset), (1920.0, 1023.0));
+    let empty = Rect::new(0, 0, 0, 0);
+    assert_eq!(clamp_point_into(7.0, 9.0, empty), (7.0, 9.0));
+}
+
+/// Odd-sized outputs (1px, non-even dimensions) clamp without an inverted range.
+#[test]
+fn clamp_into_output_handles_one_pixel_and_odd_outputs() {
+    let one = clamp_into_output(Rect::new(50, 50, 30, 30), Rect::new(0, 0, 1, 1));
+    assert_eq!(one, Rect::new(0, 0, 1, 1));
+    let odd = clamp_into_output(Rect::new(1000, -20, 333, 333), Rect::new(0, 0, 1921, 1081));
+    assert_eq!(odd, Rect::new(1000, 0, 333, 333));
+    let inside = Rect::new(3, 4, 5, 6);
+    assert_eq!(clamp_into_output(inside, Rect::new(0, 0, 999, 999)), inside);
+}
+
+/// Right and bottom handles never take the client's last pixels: a press 3 px inside either edge
+/// stays a client press (scrollbar), while the handle reaches outside the client rect.
+#[test]
+fn right_and_bottom_handles_leave_the_scrollbar_clickable() {
+    let mut model = WindowModel::new(1);
+    model.add(1, Rect::new(100, 100, 300, 200), 0);
+    let window = model.get(1).unwrap();
+    let (rect, frame) = (window.rect, window.frame());
+    let mid_x = f64::from(rect.x + rect.w / 2);
+    let mid_y = f64::from(rect.y + rect.h / 2);
+    let right = f64::from(rect.x + rect.w);
+    let bottom = f64::from(rect.y + rect.h);
+    assert_eq!(model.hit(right - 3.0, mid_y), Some(Hit::Client(1)));
+    assert_eq!(model.hit(mid_x, bottom - 3.0), Some(Hit::Client(1)));
+    assert_eq!(model.hit(right - 1.0, mid_y), Some(Hit::Resize(1)));
+    assert_eq!(model.hit(mid_x, bottom - 1.0), Some(Hit::Resize(1)));
+    assert_eq!(model.hit(right + 3.0, mid_y), Some(Hit::Resize(1)));
+    assert_eq!(model.hit(mid_x, bottom + 3.0), Some(Hit::Resize(1)));
+    assert_eq!(model.hit(right + 6.0, mid_y), None, "reach ends at 6 px");
+    // Bottom-right corner: both axes, inside and outside the client.
+    let corner = resize_edge_at(frame, rect, right + 3.0, bottom + 3.0);
+    assert_eq!(
+        corner,
+        ResizeEdge {
+            left: false,
+            right: true,
+            top: false,
+            bottom: true,
+        }
+    );
+    assert_eq!(model.hit(right - 1.0, bottom - 1.0), Some(Hit::Resize(1)));
+    // Left and top keep their 12 px client band.
+    assert_eq!(
+        model.hit(f64::from(rect.x) + 5.0, mid_y),
+        Some(Hit::Resize(1))
+    );
+}
+
+#[test]
+fn switcher_lists_minimised_and_other_workspace_windows_most_recent_first() {
+    let mut model = model_with(&[1, 2, 3]);
+    model.minimize(2);
+    model.switch_workspace(1);
+    assert_eq!(model.switcher_order(), vec![3, 2, 1]);
+    assert!(model.is_hidden(1) && model.is_hidden(2) && model.is_hidden(3));
+    assert_eq!(model.visible_top_first().len(), 0);
+}
+
+#[test]
+fn reveal_restores_a_minimised_window_and_switches_to_its_workspace() {
+    let mut model = model_with(&[1, 2]);
+    model.minimize(1);
+    model.switch_workspace(1);
+    assert!(model.reveal(1));
+    assert!(!model.is_hidden(1));
+    assert_eq!(model.visible_top_first(), vec![1, 2]);
+    assert!(!model.reveal(9), "unknown window is refused");
+}
+
+/// Two outputs: a titlebar toggle reflows each maximized window inside its own output's work area.
+/// The window laid out last must not pull the other output's window into its area.
+#[test]
+fn configure_reflows_each_window_in_its_own_output_work_area() {
+    let left = Rect::new(0, 0, 1000, 700);
+    let right = Rect::new(1000, 0, 800, 600);
+    let mut model = model_with(&[1, 2]);
+    model.configure(true, 0);
+    model.toggle_maximize(1, left);
+    model.toggle_maximize(2, right);
+    model.record_work_area("left", left);
+    model.record_work_area("right", right);
+    model.set_primary_output("left");
+    assert_eq!(model.work_area_on("right"), Some(right));
+    assert_eq!(model.work_area(), Some(left));
+    model.configure(false, 0);
+    assert_eq!(model.get(1).unwrap().frame(), left);
+    assert_eq!(model.get(2).unwrap().frame(), right);
+}
+
+/// An unplugged output must not keep its cached work area forever.
+#[test]
+fn retain_work_areas_drops_unplugged_outputs_and_keeps_primary() {
+    let left = Rect::new(0, 0, 1000, 700);
+    let right = Rect::new(1000, 0, 800, 600);
+    let mut model = model_with(&[]);
+    model.record_work_area("left", left);
+    model.record_work_area("right", right);
+    model.record_work_area("old-dock", Rect::new(2000, 0, 400, 300));
+    model.set_primary_output("left");
+    model.retain_work_areas(&["left".to_owned(), "right".to_owned()]);
+    assert_eq!(model.work_area_on("left"), Some(left));
+    assert_eq!(model.work_area_on("right"), Some(right));
+    assert_eq!(model.work_area_on("old-dock"), None);
+    assert_eq!(model.work_area(), Some(left));
+}

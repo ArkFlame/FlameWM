@@ -1,0 +1,23 @@
+use super::*;
+use flamewm_api::shortcuts::{ACTION_LAUNCHER, ACTION_WINDOW_SWITCH, ACTION_WINDOW_SWITCH_PREV};
+use flamewm_api::workspace::GridDirection as D;
+use flamewm_platform::shortcuts::ShortcutRegistry;
+
+const WORK: Rect = Rect::new(0, 0, 1000, 700);
+
+fn model_with(ids: &[WindowId]) -> WindowModel {
+    let mut model = WindowModel::new(4);
+    for id in ids {
+        let rect = model.cascade_rect(0);
+        model.add(*id, rect, 0);
+    }
+    model
+}
+
+mod part01;
+
+mod part02;
+
+mod part03;
+
+mod part04;

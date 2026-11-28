@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Split one flat Rust test file into <dir>/mod.rs (imports, helpers, consts, `mod x;` lines) plus
+# part files of whole #[test] blocks, at most MAX lines each (default 450). Pure move: blocks are
+# top-level items separated by blank lines at column 0, so no test is ever cut mid-function.
+# Usage: scripts/split-flat-tests <tests.rs> <out-dir> [max-lines] [prefix]
+# Afterwards: git rm the old file, rename part files by topic if wanted, run cargo test.
+set -Eeuo pipefail
+src="${1:?tests.rs}"; out="${2:?out-dir}"; max="${3:-450}"; prefix="${4:-part}"
+[[ -f "$src" ]] || { echo "no such file: $src" >&2; exit 2; }
+mkdir -p "$out"
+awk -v out="$out" -v max="$max" -v prefix="$prefix" '
+function flush(   file) {
+  if (blk == "") return
+  if (istest) {
+    if (lines + nblk > max && lines > 0) { part++; lines = 0 }
+    if (lines == 0) { file = sprintf("%s/%s%02d.rs", out, prefix, part); printf "use super::*;\n\n" > file; parts[part] = 1 }
+    file = sprintf("%s/%s%02d.rs", out, prefix, part)
+    printf "%s\n", blk >> file
+    lines += nblk + 1
+  } else {
+    helpers = helpers blk "\n"
+  }
+  blk = ""; nblk = 0; istest = 0
+}
+BEGIN { part = 1; lines = 0 }
+{
+  line = $0
+  startnew = ((prevblank || prevend) && line ~ /^[^ \t}\)]/)
+  if (startnew || NR == 1) flush()
+  if (blk == "") { blk = line } else { blk = blk "\n" line }
+  nblk++
+  if (line ~ /^#\[test\]/ || line ~ /^#\[tokio::test\]/) istest = 1
+  prevblank = (line ~ /^[ \t]*$/)
+  prevend = (line ~ /^\}$/ || line ~ /^[^ \t/#].*;$/)
+}
+END {
+  flush()
+  printf "%s", helpers > (out "/mod.rs")
+  for (p = 1; p <= part; p++) if (parts[p]) printf "\nmod %s%02d;\n", prefix, p >> (out "/mod.rs")
+}' "$src"
+# Test bodies moved one module deeper: `super::x` paths (not the glob import) must climb one more level.
+for f in "$out"/$prefix*.rs; do sed -i -E "2,\$ s/\bsuper::([A-Za-z_{])/super::super::\1/g" "$f"; done
+echo "wrote $(ls "$out" | wc -l) files to $out"

@@ -75,11 +75,23 @@ pub fn save_order(order: &[String]) -> Result<(), String> {
         .open(&temp)
         .map_err(|e| e.to_string())?;
     if let Err(e) = file.write_all(format!("order={}\n", order.join(",")).as_bytes()) {
-        let _ = std::fs::remove_file(&temp);
+        if let Err(cleanup) = std::fs::remove_file(&temp) {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "flamewm: display-order stage=write-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
+                );
+            }
+        }
         return Err(e.to_string());
     }
     if let Err(e) = std::fs::rename(&temp, &dest) {
-        let _ = std::fs::remove_file(&temp);
+        if let Err(cleanup) = std::fs::remove_file(&temp) {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "flamewm: display-order stage=rename-cleanup cause={cleanup}; blast_radius=works:current-layout|degraded:temporary-preference-file"
+                );
+            }
+        }
         return Err(e.to_string());
     }
     Ok(())

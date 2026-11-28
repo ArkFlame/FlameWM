@@ -244,3 +244,9 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 ## ROUND 13: remaining startup statx is the icon watch baseline (design floor)
 - Symbolized: ~/.local/share/icons <theme>/<size>/<ctx> stats come from icon_theme/watch.rs:85 current_watch_mtime (fs::metadata per watch dir, depth 3, ~100 themes), called once from build_with at resolver construction. Lazy DirItem::is_dir was tried (tests pass) with NO statx change (1306 -> 1308): reverted.
 - Reducing it means shrinking WATCH_DEPTH/the watched leaf dirs, a freshness tradeoff, not a free win. Candidate only with a measured bound (e.g. stat leaf dirs lazily on first lookup instead of at build). Startup statx floor for now: ~1306.
+
+## ROUND 14 (wave 21): splits, panic profile, silent errors
+- Worker splits of wm-x11/wm/tests.rs and wm-wayland/model/tests.rs were TRUNCATED at fixed line counts (unclosed delimiter, dangling #[test]); discarded. Replaced by scripts/split-flat-tests (brace-safe: whole top-level blocks, helpers+imports in mod.rs, super:: paths shifted one level). 56 + 66 tests preserved (counted before/after); 1279 tests pass in flamewm-session-core/wm-x11/wm-wayland; architecture guard OK.
+- display_order.rs: temp-file cleanup failures now logged (stage/cause/blast_radius) except NotFound; event_pump.rs: .expect on infallible fetch replaced by an exhaustive match on Infallible + test.
+- scripts/measure-panic-profile + docs/PANIC_PROFILE.md added by p04 (unverified by me beyond the file existing; check it before relying on its totals).
+- p03 (canary split) and p06 (wm-x11 unwraps): no diff produced; p05 PARTIAL.

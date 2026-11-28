@@ -17,6 +17,9 @@
 #       Start the session in the normal way; <command> must be the real process
 #       (e.g. the shell or desktop binary), not a wrapper that forks and exits.
 #
+#   scripts/measure-panic-profile source
+#       Counts non-test panic-prone Rust calls by crate under crates/*/src.
+#
 # Output is a composition/size report with variant names; no pass/fail threshold is set here.
 set -Eeuo pipefail
 
@@ -33,6 +36,37 @@ median() {
 proc_field() {
   # proc_field <pid> <key>  -> value in kB, or "NA" if the process is gone
   awk -v k="$2:" '$1==k{print $2; found=1} END{if(!found) print "NA"}' "/proc/$1/status" 2>/dev/null || echo NA
+}
+
+cmd_source() {
+  (( $# == 0 )) || usage
+  declare -A counts=()
+  total=0
+  for src in crates/*/src; do
+    [[ -d "$src" ]] || continue
+    crate="${src#crates/}"; crate="${crate%%/*}"
+    count=0
+    while IFS= read -r file; do
+      [[ "$file" == */tests.rs || "$file" == */tests/* ]] && continue
+      rg -q '#\[cfg\(test\)\]' "$file" && continue
+      matches="$( (rg --count-matches --no-heading 'unwrap[[:space:]]*\(|expect[[:space:]]*\(|panic![[:space:]]*\(|unreachable![[:space:]]*\(|todo![[:space:]]*\(' "$file" 2>/dev/null || true) | awk -F: '{n += $NF} END {print n+0}')"
+      count=$(( count + matches ))
+    done < <(rg --files "$src" -g '*.rs' | sort)
+    counts["$crate"]=$count
+    total=$(( total + count ))
+  done
+  printf '%-32s %s\n' crate count
+  for crate in "${!counts[@]}"; do printf '%s\t%d\n' "$crate" "${counts[$crate]}"; done |
+    sort -k2,2nr -k1,1 |
+    while IFS=$'\t' read -r crate count; do printf '%-32s %s\n' "$crate" "$count"; done
+  printf '{"crates":['
+  first=1
+  while IFS=$'\t' read -r crate count; do
+    (( first )) || printf ','
+    printf '{"crate":"%s","count":%s}' "$crate" "$count"
+    first=0
+  done < <(for crate in "${!counts[@]}"; do printf '%s\t%d\n' "$crate" "${counts[$crate]}"; done | sort -k2,2nr -k1,1)
+  printf '],"total":%d}\n' "$total"
 }
 
 cmd_size() {
@@ -104,5 +138,6 @@ case "${1:-}" in
   size) shift; cmd_size "$@" ;;
   dirs) shift; cmd_dirs "$@" ;;
   rss)  shift; cmd_rss "$@" ;;
+  source) shift; cmd_source "$@" ;;
   *)    usage ;;
 esac

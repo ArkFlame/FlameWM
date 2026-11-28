@@ -41,8 +41,10 @@ impl WmEventPump {
         mut fetch_one: impl FnMut() -> Option<Event>,
     ) -> Option<PumpedEvent> {
         let mut fetch = || -> Result<Option<Event>, std::convert::Infallible> { Ok(fetch_one()) };
-        self.pump_next_result(&mut fetch)
-            .expect("infallible fetch cannot fail")
+        match self.pump_next_result(&mut fetch) {
+            Ok(pumped) => pumped,
+            Err(never) => match never {},
+        }
     }
 
     /// Error-aware fetch seam. `fetch_one` returns `Result` so transport
@@ -303,6 +305,12 @@ mod tests {
     fn script(events: Vec<Event>) -> impl FnMut() -> Option<Event> {
         let mut iter = events.into_iter();
         move || iter.next()
+    }
+
+    #[test]
+    fn infallible_convenience_returns_none_for_empty_source() {
+        let mut pump = WmEventPump::new();
+        assert!(pump.pump_next(|| None).is_none());
     }
 
     fn root_x_of(event: &Event) -> i16 {
