@@ -611,3 +611,15 @@ fn shared_listings_select_same_paths_as_fresh_build() {
     assert!(read_dirs > 0, "shared scan must record its directory reads");
     assert_eq!(read_dirs, read_dirs_after, "second build reuses listings");
 }
+
+#[test]
+fn watch_dirs_skips_cursor_dirs_and_their_symlink_stats() {
+    // X cursors are not icons; listing cursors/ stats every symlink in it at startup.
+    let root = fixture_root("watch-cursors", line!());
+    fs::create_dir_all(root.join("Theme/cursors")).unwrap();
+    fs::create_dir_all(root.join("Theme/48x48")).unwrap();
+    let watched = watch_dirs(std::slice::from_ref(&root), &[], None);
+    assert!(watched.contains(&root.join("Theme/48x48")));
+    assert!(!watched.iter().any(|p| p.ends_with("cursors")));
+    let _ = fs::remove_dir_all(&root);
+}
