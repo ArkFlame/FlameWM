@@ -264,3 +264,6 @@ MEASURE ROUND 1 (batch 2, 09:3x): crates=58 rust_loc=427257 direct_deps=348 rele
 ## ROUND 17: committed Cargo.toml was unbuildable; opt-level z measured on flamewm
 - BUG: HEAD's Cargo.toml lacked the `fontdue = "=0.9.5"` workspace dependency (it lived only in the uncommitted working diff), so a fresh checkout failed to load flamewm-apps ("dependency.fontdue was not found in workspace.dependencies"). Fixed by committing only that hunk (opt-level "z" hunks stay uncommitted). Verified with a clean worktree build of HEAD+pin: finished in 2m54s.
 - opt-level s vs z on the `flamewm` binary: 5,902,920 B vs 5,902,920 B, identical (the z overrides only touch packages not linked into flamewm). Gain on that binary is 0 B, below the 1% keep threshold. The z overrides apply to the app binaries only; their size delta is UNMEASURED (needs building each app twice).
+
+## ROUND 18: opt-level z rejected
+- flamewm-terminal release, same sources: opt-level z overrides 14,628,352 B vs committed s 14,385,136 B. z is LARGER by 243,216 B (+1.7%); on the flamewm binary it was identical (5,902,920 B both). No size gain anywhere measured, so the uncommitted z overrides were discarded (git checkout Cargo.toml). docs/OPT_LEVEL_PLAN.md decision: keep s.
