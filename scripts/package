@@ -46,8 +46,21 @@ esac
 BUILD_DIR="$TARGET_DIR/$PROFILE"
 STAGE="${STAGE_ONLY:-$STAGE_ROOT/flamewm-$PKG_VERSION}"
 SOURCE_ARCHIVE="$DIST/flamewm-$PKG_VERSION-source.tar.gz"
-LINUX_ARCHIVE="$DIST/flamewm-$PKG_VERSION-linux-x86_64.tar.gz"
-DEB="$DIST/flamewm_${PKG_VERSION}_amd64.deb"
+# Architecture pair: Debian arch from dpkg (uname maps it when dpkg is absent, --stage only).
+# amd64 keeps its established names (linux-x86_64); arm64 uses linux-aarch64.
+HOST_MACHINE="$(uname -m)"
+case "$HOST_MACHINE" in
+    x86_64) MACHINE_DEB_ARCH=amd64 ;;
+    aarch64) MACHINE_DEB_ARCH=arm64 ;;
+    *) MACHINE_DEB_ARCH="" ;;
+esac
+if command -v dpkg >/dev/null 2>&1; then
+    BUILD_ARCH="$(dpkg --print-architecture)"
+else
+    BUILD_ARCH="$MACHINE_DEB_ARCH"
+fi
+LINUX_ARCHIVE="$DIST/flamewm-$PKG_VERSION-linux-$HOST_MACHINE.tar.gz"
+DEB="$DIST/flamewm_${PKG_VERSION}_${BUILD_ARCH:-unknown}.deb"
 # If *any* later stage fails, do not leave an apparently installable partial
 # release or a deb from an earlier run. Only publish artifacts on full success.
 package_finished() {
@@ -60,13 +73,13 @@ package_finished() {
 [[ -n "$STAGE_ONLY" ]] || trap package_finished EXIT
 
 [[ -n "$VERSION" ]] || fail 'workspace version is empty'
-# This release script assembles native x86_64 binaries. Fail explicitly rather
-# than emitting a misleading *_amd64.deb on another build architecture.
+# This release script assembles native binaries only: the Debian arch must match the
+# host machine (amd64 on x86_64, arm64 on aarch64). Anything else fails explicitly
+# rather than emitting a mislabelled .deb.
 if [[ -z "$STAGE_ONLY" ]] && command -v dpkg-deb >/dev/null 2>&1; then
     command -v dpkg >/dev/null 2>&1 || fail 'dpkg is required alongside dpkg-deb'
-    BUILD_ARCH="$(dpkg --print-architecture)"
-    [[ "$BUILD_ARCH" == amd64 && "$(uname -m)" == x86_64 ]] \
-        || fail "this x86_64 release package requires amd64 host/target; detected $BUILD_ARCH / $(uname -m)"
+    [[ -n "$MACHINE_DEB_ARCH" && "$BUILD_ARCH" == "$MACHINE_DEB_ARCH" ]] \
+        || fail "native package needs a matching pair (amd64/x86_64 or arm64/aarch64); detected $BUILD_ARCH / $HOST_MACHINE"
 fi
 [[ -d "$BUILD_DIR" ]] || fail "missing $PROFILE build directory: $BUILD_DIR"
 if [[ -z "$STAGE_ONLY" ]]; then
@@ -134,6 +147,8 @@ done
 for application in flamewm flamewm-desktop flamewm-shell flamewm-settings flamewm-explorer flamewm-finder flamewm-terminal flamewm-task-manager flamefetch; do
     ln "$STAGE/usr/bin/flamewm-apps" "$STAGE/usr/bin/$application"
 done
+install -m 0755 "$ROOT/scripts/flamewm-doctor" "$STAGE/usr/bin/flamewm-doctor"
+install -m 0755 "$ROOT/scripts/flamewm-startx" "$STAGE/usr/bin/flamewm-startx"
 install -m 0644 "$PAM_SOURCE" "$STAGE/etc/pam.d/flamewm-lock"
 install -m 0644 "$ROOT/packaging/flamewm.desktop" "$STAGE/usr/share/applications/flamewm.desktop"
 install -m 0644 "$ROOT/packaging/flamewm-screenshot.desktop" "$STAGE/usr/share/applications/flamewm-screenshot.desktop"
@@ -143,7 +158,9 @@ install -m 0644 "$ROOT/packaging/flamewm-task-manager.desktop" "$STAGE/usr/share
 install -m 0644 "$ROOT/packaging/flamewm-finder.desktop" "$STAGE/usr/share/applications/flamewm-finder.desktop"
 install -m 0644 "$ROOT/packaging/flamewm-imageviewer.desktop" "$STAGE/usr/share/applications/flamewm-imageviewer.desktop"
 install -m 0644 "$ROOT/packaging/flamewm-archiver.desktop" "$STAGE/usr/share/applications/flamewm-archiver.desktop"
-install -m 0644 "$ROOT/packaging/flamewm-mimeapps.list" "$STAGE/usr/share/applications/mimeapps.list"
+# Not shipped as usr/share/applications/mimeapps.list: that path is shared by other
+# packages and would be a dpkg file conflict. postinst links it via update-alternatives.
+install -m 0644 "$ROOT/packaging/flamewm-mimeapps.list" "$STAGE/usr/share/flamewm/flamewm-mimeapps.list"
 install -m 0644 "$ROOT/packaging/ark-ai.desktop" "$STAGE/usr/share/applications/ark-ai.desktop"
 install -d -m 0755 "$STAGE/usr/share/icons/hicolor/scalable/apps"
 install -m 0644 "$ROOT/packaging/icons/flamewm-finder.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/flamewm-finder.svg"
@@ -153,7 +170,8 @@ install -m 0644 "$ROOT/packaging/flamewm-session.desktop" "$STAGE/usr/share/xses
 install -m 0644 "$ROOT/packaging/flamewm-wayland.desktop" "$STAGE/usr/share/wayland-sessions/flamewm-wayland.desktop"
 if [[ "$LIBEXECDIR" != /usr/libexec/flamewm ]]; then
     sed -i "s#=/usr/libexec/flamewm/#=$LIBEXECDIR/#" \
-        "$STAGE/usr/share/xsessions/flamewm.desktop" "$STAGE/usr/share/wayland-sessions/flamewm-wayland.desktop"
+        "$STAGE/usr/share/xsessions/flamewm.desktop" "$STAGE/usr/share/wayland-sessions/flamewm-wayland.desktop" \
+        "$STAGE/usr/bin/flamewm-startx"
 fi
 # Publish the KService menu selected by XDG_MENU_PREFIX=flamewm-.
 install -d -m 0755 "$STAGE/etc/xdg/menus"
@@ -196,6 +214,11 @@ chmod 0644 "$STAGE/usr/share/icons/FlameWM-Breeze-Dark/index.theme"
 mkdir -p "$STAGE/usr/share/icons"
 cp -a "$ROOT/assets/themes/icons/MacTahoe" "$STAGE/usr/share/icons/MacTahoe"
 cp -a "$ROOT/assets/themes/cursors/MacTahoe-dark-cursors" "$STAGE/usr/share/icons/MacTahoe-dark-cursors"
+# cp -a keeps git's 0664/0775 source modes; normalise the whole tree so dpkg ships
+# Debian-standard modes (dirs 0755, data 0644) and only the executables stay 0755.
+find "$STAGE" -type d -exec chmod 0755 {} +
+find "$STAGE" -type f -exec chmod 0644 {} +
+chmod 0755 "$STAGE"/usr/bin/* "$STAGE$LIBEXECDIR"/*
 if [[ -n "$STAGE_ONLY" ]]; then
     printf 'OK stage: %s\n' "$STAGE"
     exit 0
@@ -209,10 +232,21 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         "$ROOT/packaging/target-baseline.toml")" \
         || fail 'python3/tomllib cannot read [debian].glibc from packaging/target-baseline.toml'
     [[ "$GLIBC_BASELINE" =~ ^[0-9]+(\.[0-9]+)+$ ]] || fail "invalid glibc baseline: $GLIBC_BASELINE"
+    # Installed-Size is in KiB of the payload (DEBIAN/ excluded), as dpkg-gencontrol computes it.
+    INSTALLED_KB="$(du -sk --exclude=DEBIAN "$STAGE" | cut -f1)"
+    [[ "$INSTALLED_KB" =~ ^[0-9]+$ ]] || fail "invalid Installed-Size: $INSTALLED_KB"
     sed -e "s/@VERSION@/$PKG_VERSION/g" -e "s/@ARCH@/$BUILD_ARCH/g" -e "s/@GLIBC@/$GLIBC_BASELINE/g" \
+        -e "s/@INSTALLED_SIZE@/$INSTALLED_KB/g" \
         "$ROOT/packaging/debian/control.in" > "$STAGE/DEBIAN/control"
     grep -Fqx "Architecture: $BUILD_ARCH" "$STAGE/DEBIAN/control" \
         || fail 'invalid Debian binary control architecture'
+    ! grep -Fq '@INSTALLED_SIZE@' "$STAGE/DEBIAN/control" \
+        || fail 'unrendered @INSTALLED_SIZE@ placeholder in the Debian control file'
+    # md5sums (paths relative to the payload root, as dpkg expects) for debsums and
+    # post-install integrity checks.
+    (cd "$STAGE" && find . -type f ! -path './DEBIAN/*' -print0 | LC_ALL=C sort -z | xargs -0 md5sum) \
+        | sed 's#  \./#  #' > "$STAGE/DEBIAN/md5sums"
+    chmod 0644 "$STAGE/DEBIAN/md5sums"
     ! grep -Fq '@GLIBC@' "$STAGE/DEBIAN/control" \
         || fail 'unrendered @GLIBC@ placeholder in the Debian control file'
     grep -Fq "libc6 (>= $GLIBC_BASELINE)" "$STAGE/DEBIAN/control" \
@@ -224,6 +258,15 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     fi
     printf '%s\n' /etc/pam.d/flamewm-lock /etc/xdg/menus/flamewm-applications.menu > "$STAGE/DEBIAN/conffiles"
     chmod 0644 "$STAGE/DEBIAN/conffiles"
+    # Maintainer scripts: sources stay non-executable in git (no @exec registry
+    # needed); rendered with the libexec path and installed as 0755 in DEBIAN/.
+    for script in postinst prerm postrm; do
+        sed -e "s#@LIBEXECDIR@#$LIBEXECDIR#g" "$ROOT/packaging/debian/$script" > "$STAGE/DEBIAN/$script"
+        chmod 0755 "$STAGE/DEBIAN/$script"
+        ! grep -Fq '@LIBEXECDIR@' "$STAGE/DEBIAN/$script" \
+            || fail "unrendered @LIBEXECDIR@ placeholder in DEBIAN/$script"
+        sh -n "$STAGE/DEBIAN/$script" || fail "DEBIAN/$script has a shell syntax error"
+    done
     install -m 0644 "$ROOT/packaging/debian/copyright" "$STAGE/usr/share/doc/flamewm/copyright"
     deb_compress=()
     # Dev lane: zstd is ~25x faster than the default xz (2.8 s vs 71 s measured); release keeps xz.

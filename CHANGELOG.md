@@ -1,3 +1,10 @@
+## 0.1.8 — Install and startup reliability (Ubuntu, Lubuntu, Kubuntu, antiX, MX)
+
+- Packaging: new `postinst`/`prerm`/`postrm` (x-session-manager alternative, cache refresh, clean purge); `Installed-Size` and `md5sums`; normalised file modes; glibc floor 2.35 (Ubuntu 22.04 builder) so 22.04 installs; `libpam-modules`, `xkb-data` in Depends; elogind/xinit/xorg/seat fallbacks and fonts/polkit/`dbus-daemon` in Recommends; mimeapps shipped via alternatives; arch-aware package scripts; portal backend fallbacks.
+- Session: both session wrappers re-exec under bash from dash, create a private `XDG_RUNTIME_DIR` without logind, survive empty or read-only HOME, skip the DRM stage without a logind seat or when another compositor holds DRM master, skip nested without a parent display, attach only to own-uid live X sockets, chain from x-session-manager/startx (`flamewm-startx`).
+- Startup: integrations (D-Bus, Pulse), application catalog and bad bundled fonts degrade instead of aborting; corrupt settings are quarantined on X11 and Wayland; staged failure records for the reactor, icons, wake fds and Wayland core stages.
+- Tools: `flamewm-doctor` diagnoses missing libraries, session files, portals and PAM with apt fix lines; `docs/INSTALL.md` troubleshooting; goal and ledger in `docs/goals/`.
+
 ## Unreleased — Wayland session stops poisoning shared KDE/keyring environment
 
 - Fix: the Wayland wrapper pushed `KDE_FULL_SESSION=`, `KDE_SESSION_VERSION=` and `KDE_SESSION_UID=` (empty) into the shared D-Bus and systemd user environment, and on exit "restored" absent keys as empty. Present-but-empty KDE variables break presence checks (Chromium/Electron secret-storage selection, yt-dlp, KWallet/ksecretd discovery) in every other session sharing that manager. The wrapper now only drops them from its own environment and never writes them, or any empty value, to the shared managers, so an existing Plasma/ksecretd session keeps its own values. Reference: freedesktop `dbus-update-activation-environment` cannot unset, so the only safe write is a known value.

@@ -1,0 +1,29 @@
+#!/bin/sh
+# FlameWM prerm. POSIX sh, idempotent, never blocks removal or upgrade.
+# @LIBEXECDIR@ is rendered by scripts/package (see postinst).
+
+FLAMEWM_LIBEXECDIR='@LIBEXECDIR@'
+SESSION_WRAPPER="$FLAMEWM_LIBEXECDIR/flamewm-session-wrapper"
+
+case "${1:-}" in
+    remove|deconfigure)
+        # Withdraw our x-session-manager choice while the wrapper still exists.
+        # A removed target leaves a dangling /usr/bin/x-session-manager, so this
+        # runs before the files are deleted. postrm repeats it, harmlessly.
+        if command -v update-alternatives >/dev/null 2>&1; then
+            update-alternatives --remove x-session-manager "$SESSION_WRAPPER" >/dev/null 2>&1 || :
+            update-alternatives --remove mimeapps.list /usr/share/flamewm/flamewm-mimeapps.list >/dev/null 2>&1 || :
+        fi
+        ;;
+    upgrade|failed-upgrade)
+        # postinst of the new version re-registers the alternative with --install,
+        # so keep it in place across the upgrade and downgrade paths.
+        ;;
+    *)
+        ;;
+esac
+
+# Desktop sessions, running FlameWM processes and user state are not touched:
+# stopping a live session from a package script would log the user out.
+
+exit 0

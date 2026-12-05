@@ -1,0 +1,60 @@
+#!/bin/sh
+# FlameWM postinst. POSIX sh, idempotent, never fails the install.
+# Runs without systemd: every step is a plain tool call guarded by `command -v`
+# and a directory test, and every step's failure is ignored on purpose.
+# @LIBEXECDIR@ is rendered by scripts/package from the same --libexecdir value
+# as the .desktop Exec lines, so the alternative always points at the shipped wrapper.
+
+FLAMEWM_LIBEXECDIR='@LIBEXECDIR@'
+SESSION_WRAPPER="$FLAMEWM_LIBEXECDIR/flamewm-session-wrapper"
+
+case "${1:-}" in
+    configure) ;;
+    # abort-upgrade, abort-remove, abort-deconfigure, triggered, or no argument: nothing to do.
+    *) exit 0 ;;
+esac
+
+# Low priority: FlameWM is offered as the x-session-manager fallback on a system
+# with no other session manager, and never displaces an installed desktop
+# (the highest priority wins in auto mode). Re-running --install with the same
+# target only refreshes the entry, so upgrades and reinstalls are no-ops.
+if command -v update-alternatives >/dev/null 2>&1 && [ -x "$SESSION_WRAPPER" ]; then
+    update-alternatives --install /usr/bin/x-session-manager x-session-manager \
+        "$SESSION_WRAPPER" 10 >/dev/null 2>&1 || :
+fi
+
+# Default-apps list. /usr/share/applications/mimeapps.list is shared with other
+# packages, so it is an alternatives link to the packaged list (never a file
+# conflict). Install is idempotent; a foreign real file there makes this a no-op.
+FLAMEWM_MIMEAPPS="/usr/share/flamewm/flamewm-mimeapps.list"
+if command -v update-alternatives >/dev/null 2>&1 && [ -f "$FLAMEWM_MIMEAPPS" ]; then
+    update-alternatives --install /usr/share/applications/mimeapps.list mimeapps.list \
+        "$FLAMEWM_MIMEAPPS" 10 >/dev/null 2>&1 || :
+fi
+
+# Wayland sessions are discovered from /usr/share/wayland-sessions directly by
+# display managers; there is no alternatives slot for them, so nothing to register.
+
+# Desktop entries and MIME associations. Both tools are cheap and exit 0 when
+# the tree is already current.
+if command -v update-desktop-database >/dev/null 2>&1 && [ -d /usr/share/applications ]; then
+    update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || :
+fi
+if command -v update-mime-database >/dev/null 2>&1 && [ -d /usr/share/mime ]; then
+    update-mime-database /usr/share/mime >/dev/null 2>&1 || :
+fi
+
+# Icon caches: hicolor carries the FlameWM app icons. gtk-update-icon-cache
+# refuses a theme without index.theme, so the test keeps the call honest.
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f /usr/share/icons/hicolor/index.theme ]; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
+fi
+
+# Font cache: only when the package's own asset tree carries fonts.
+if command -v fc-cache >/dev/null 2>&1 && [ -d /usr/share/flamewm/assets ]; then
+    if find /usr/share/flamewm/assets -type f \( -iname '*.ttf' -o -iname '*.otf' \) -print -quit 2>/dev/null | grep -q .; then
+        fc-cache -q /usr/share/flamewm/assets >/dev/null 2>&1 || :
+    fi
+fi
+
+exit 0

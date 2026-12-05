@@ -28,6 +28,7 @@ depends=(
   'systemd-libs'
   'wayland'
   'xdg-utils'
+  'xkeyboard-config'
   'xorg-xwayland'
 )
 makedepends=('cargo' 'git' 'pkgconf')
@@ -47,8 +48,13 @@ optdepends=(
   'libxdamage: live backdrop damage tracking'
   'wayland: nested Wayland host backend'
   'systemd: systemd-logind seat access for the Wayland DRM session'
+  'elogind: logind seat access for the Wayland DRM session on non-systemd systems'
+  'xorg-server: X server for the X11 session when no display manager supplies one'
+  'xorg-xinit: startx and xinit launch of the X11 session'
   'libnotify: Explorer notifications'
   'dunst: notification daemon for the session'
+  'polkit: authorization backend (polkitd) for the authentication agent'
+  'ttf-dejavu: default sans UI font when no other font is installed'
   'xdg-desktop-portal: desktop portals (OpenURI, FileChooser)'
   'xdg-desktop-portal-gtk: fallback portal backend'
   'xorg-xrandr: display layout settings and restore at login'
@@ -97,4 +103,6 @@ package() {
   CARGO_TARGET_DIR=target ./scripts/package --stage "$pkgdir" \
     --libexecdir /usr/lib/flamewm --pam packaging/arch/flamewm-lock.pam
   install -Dm0644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSES/*
+  # Arch has no alternatives: link the shared default-apps path to the packaged list (matches postinst).
+  ln -sfn /usr/share/flamewm/flamewm-mimeapps.list "$pkgdir/usr/share/applications/mimeapps.list"
 }

@@ -76,13 +76,20 @@ type PointerInput = (i8, bool);
 /// resumed pointers get the same values without re-reading the file on each arrival.
 fn pointer_input_settings() -> PointerInput {
     static SETTINGS: OnceLock<PointerInput> = OnceLock::new();
-    *SETTINGS.get_or_init(|| pointer_input_at(&crate::control::settings_path()))
+    *SETTINGS.get_or_init(|| {
+        crate::control::startup_settings().map_or((0, false), |settings| {
+            let settings = settings.effective();
+            (settings.pointer_speed, settings.pointer_raw_input)
+        })
+    })
 }
 
 /// Reads the pointer controls from `path`, falling back to the documented defaults (speed 0,
-/// adaptive profile) when the file is missing or a line does not parse.
+/// adaptive profile) when the file is missing or a line does not parse. Test-only: the runtime
+/// read goes through `startup_settings`.
 ///
 /// Split from `settings_path` so a test can feed a real file instead of the environment.
+#[cfg(test)]
 pub fn pointer_input_at(path: &std::path::Path) -> PointerInput {
     std::fs::read_to_string(path)
         .ok()

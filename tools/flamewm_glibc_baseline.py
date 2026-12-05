@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Fail-closed glibc runtime baseline gate for packaged ELF payloads.
 
-The Debian lane targets the oldest supported runtime: Debian 12 "bookworm"
-(antiX 23 is bookworm-based). A package built on a newer host silently links
+The Debian lane targets the oldest supported runtime: glibc 2.35, which is
+Ubuntu 22.04 (Lubuntu and Kubuntu 22.04 included). Debian 12 and antiX 23 are
+newer and satisfy it. A package built on a newer host silently links
 against that host's glibc, so dpkg then refuses to install it on the target.
 
 This gate reads the symbol versions each ELF actually requires and compares
@@ -40,7 +41,7 @@ class GateError(Exception):
 
 
 def version_tuple(text: str) -> tuple[int, ...]:
-    """'2.2.5' -> (2, 2, 5) so GLIBC_2.2.5 ranks below GLIBC_2.36."""
+    """'2.2.5' -> (2, 2, 5) so GLIBC_2.2.5 ranks below GLIBC_2.35."""
     try:
         return tuple(int(part) for part in text.split("."))
     except ValueError as error:

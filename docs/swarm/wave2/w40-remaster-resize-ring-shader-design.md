@@ -55,10 +55,12 @@ Reference precedents:
 - `.vendor/smithay-master/src/backend/renderer/gles/shaders/mod.rs:117` (`texture_program`) compiles
   custom shader variants with extra `UniformName` entries and a `GlesTexProgram`. This is the
   mechanism for passing size, radius, thickness and colour to a custom element.
-- `.vendor/cosmic-epoch/cosmic-comp/src/backend/renderer/shaders/clipped_surface.frag:30`
-  (`rounding_alpha`) draws per-corner rounding in one fragment shader using a per-corner radius
-  uniform and `smoothstep(radius - 0.5, radius + 0.5, dist)`. It confirms the single-quad SDF
-  approach used here; our shader keeps the 4x4 sample count instead of `smoothstep` so pixels match.
+- `.vendor/cosmic-epoch/cosmic-comp/src/backend/render/shaders/rounded_outline.frag:6-56` draws the
+  ring as one quad: `uniform vec2 size`, `uniform float thickness`, `uniform vec3 color`,
+  `uniform vec4 radius` and `uniform float alpha`, with `outer_alpha * inner_alpha` giving the band
+  (outer rounded silhouette minus the inset silhouette). This is the exact parameter set used here.
+  It uses `smoothstep(r - half_px, r + half_px, dist)` for its corners; our shader deliberately keeps
+  the 4x4 sample count instead so pixels match the CPU raster bit-for-bit.
 
 ## Steps (each step compiles on its own)
 

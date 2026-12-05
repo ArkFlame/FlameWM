@@ -11,23 +11,37 @@ pub(super) unsafe fn register_application_fonts(api: FontconfigApi) -> Result<()
     }
     let mut added = 0usize;
     for path in env::split_paths(&value) {
+        // One bad entry must not disable Xft for every other font: log it and keep the rest.
         if !path.is_file() {
-            return Err(format!(
-                "FLAMEWM_RENDER_FONT_FILES entry does not exist: {}",
+            eprintln!(
+                "FLAMEWM_RENDER_FONT_FILES skipped missing entry: {}",
                 path.display()
-            ));
+            );
+            continue;
         }
-        let bytes = path_bytes(&path)?;
-        let c_path = CString::new(bytes)
-            .map_err(|_| format!("font path contains NUL: {}", path.display()))?;
+        let Ok(bytes) = path_bytes(&path) else {
+            eprintln!(
+                "FLAMEWM_RENDER_FONT_FILES skipped non-UTF-8 entry: {}",
+                path.display()
+            );
+            continue;
+        };
+        let Ok(c_path) = CString::new(bytes) else {
+            eprintln!(
+                "FLAMEWM_RENDER_FONT_FILES skipped entry with NUL: {}",
+                path.display()
+            );
+            continue;
+        };
         // SAFETY: `config` is non-NULL per the check above; `c_path` stays alive
-        // for the call. A zero return is handled as an error below.
+        // for the call. A zero return means fontconfig rejected the file.
         if unsafe { (api.config_app_font_add_file)(config, c_path.as_ptr() as *const c_uchar) } == 0
         {
-            return Err(format!(
-                "FcConfigAppFontAddFile rejected {}",
+            eprintln!(
+                "FLAMEWM_RENDER_FONT_FILES skipped entry fontconfig rejected: {}",
                 path.display()
-            ));
+            );
+            continue;
         }
         added += 1;
     }

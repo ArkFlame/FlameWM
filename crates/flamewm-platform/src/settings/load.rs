@@ -23,9 +23,9 @@ pub(crate) use flamewm_api::safe_config::{
 
 /// Result of a startup load: usable settings plus at most one user-visible notice.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct LoadOutcome {
-    pub(crate) settings: ProductSettings,
-    pub(crate) notice: Option<String>,
+pub struct LoadOutcome {
+    pub settings: ProductSettings,
+    pub notice: Option<String>,
 }
 
 /// Build the one user-visible notification. Pure: no printing, no IO.
@@ -57,7 +57,7 @@ fn report(notice: &str) -> String {
 /// non-UTF-8 or unparsable
 /// file is quarantined to `settings.corrupt-<epoch>` and reported once; defaults are used instead.
 /// This function never returns an `Err`, so a bad file or a read-only home cannot abort startup.
-pub(crate) fn load_settings(path: &Path, epoch_secs: u64) -> LoadOutcome {
+pub fn load_settings(path: &Path, epoch_secs: u64) -> LoadOutcome {
     let defaults = ProductSettings::default();
     match decode_read(read_bounded(path)) {
         Ok(text) => match ConfigStore::default().parse_snapshot(&text) {

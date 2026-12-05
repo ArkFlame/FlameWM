@@ -14,11 +14,11 @@ ownership, no runtime/perf claim without fresh evidence.
 | Lookup `exists` cache | `IconThemeCaches`, `EXISTS_CAP = 4096`, arbitrary first-key eviction | `crates/flamewm-integrations-linux/src/icon_theme/caches.rs:11`, `:19`, `:44-46`, `:54` |
 | Lookup name memo | `NameMemo`, arbitrary first-key eviction | `caches.rs:131`, `:141-162` |
 | Resolver use of both caches | `ThemeLookupCaches` alias; FS work only on miss | `crates/flamewm-integrations-linux/src/icons/mod.rs:14`, `:4-5` |
-| Service result cache | `RESULT_CACHE_ENTRIES = 2048`, `RESULT_CACHE_BYTES = 2 MiB`, `HashMap` first-key eviction | `crates/flamewm-integrations-linux/src/icon_service.rs:149-150`, `:520-529`, `:537-540` |
-| Service shared index / workers | one `Arc<IconLookupIndex>` behind `Mutex`, 20 workers with private caches | `icon_service.rs:3-8`, `:138`, `:145` |
-| Theme swap | `install_theme_index`, generation epoch; workers adopt before resolve | `icon_service.rs:352-373`, `:65-78` |
+| Service result cache | `RESULT_CACHE_ENTRIES = 2048`, `RESULT_CACHE_BYTES = 2 MiB`, `HashMap` first-key eviction | `crates/flamewm-integrations-linux/src/icon_service/cache.rs:10-11`, `icon_service.rs:439-460` |
+| Service shared index / workers | one `Arc<IconLookupIndex>` behind `Mutex`, 20 workers with private caches | `icon_service.rs:3-8`, `:91`, `:113`, `:165-169`, `:192-207` |
+| Theme swap | `install_theme_index`, generation epoch; workers adopt before resolve | `icon_service.rs:276-302` |
 | Shell loader index | one worker owns `IconResolver`; rebuild queued, applied on tick | `crates/flamewm-shell/src/icon_loader.rs:1`, `:20-28` |
-| Desktop index | own `IconResolver::from_environment`, own 2-worker service | `crates/flamewm-desktop/src/projection.rs:301-305` |
+| Desktop index | own `IconResolver::from_environment`, own 2-worker service | `crates/flamewm-desktop/src/projection.rs:206` |
 | Explorer index | own `IconResolver::from_environment_with_theme` | `crates/flamewm-explorer/src/mime.rs:256` |
 | X11 render image cache | adjacent native raster cache (not theme-index state) | `crates/flamewm-render-x11/src/app/images.rs:341-366` |
 
@@ -33,25 +33,25 @@ claimed here (see `flamewm-performance-proof`).
    image cache each keep their own entries and eviction rule (one LRU, five
    arbitrary/hash-order policies). Only one is a real LRU.
 2. **Three independent theme indexes per session.** Shell (`icon_loader.rs:1`,
-   `:20-28`), desktop (`projection.rs:301`), and explorer (`mime.rs:256`) each
+   `:20-28`), desktop (`projection.rs:206`), and explorer (`mime.rs:256`) each
    construct an `IconResolver` from the environment. Their directory walks and
    `index.theme` inheritance state are not shared; each process holds a copy.
 3. **Eager vs lazy split.** Desktop and explorer build an environment resolver
-   at service spawn / dialog open (`projection.rs:299-304`, `mime.rs:251-256`);
+   at service spawn / dialog open (`projection.rs:206`, `mime.rs:256`);
    the shell rebuilds on theme change (`icon_loader.rs:20-28`). Lookup itself is
    lazy — filesystem work happens only on a miss (`icons/mod.rs:4-5`) — but a
    full index build is eager and repeated per process.
 4. **Eviction is not recency-based where hit rate matters.** `exists` and the
    service result cache evict `keys().next()` (`caches.rs:54-69`,
-   `icon_service.rs:524-528`), and `NameMemo` evicts `inner.keys().next()`
-   (`caches.rs:151-162`). Those keys are hash-ordered, not least-recently-used,
+   `icon_service.rs:454-461`), and `NameMemo` evicts `inner.keys().next()`
+   (`caches.rs:141-162`). Those keys are hash-ordered, not least-recently-used,
    so a warm icon can be dropped while a cold one is retained.
 
 ### Reference precedent
 
 `.vendor/xfdesktop-master/src/xfdesktop-icon-view.c:2220` obtains one
-screen-scoped theme with `gtk_icon_theme_get_for_screen`, and `:2702`,
-`:2830-2850` connect/disconnect a theme-changed signal. Semantic finding: one
+screen-scoped theme with `gtk_icon_theme_get_for_screen`; `:2702` is its
+theme-changed handler and `:2830`/`:2849` connect/disconnect that signal. Semantic finding: one
 shared, screen-scoped theme index with change notification, rather than one
 index per icon view. This supports a single generation-scoped index owner in
 FlameWM; it does not override the current typed ownership boundary. No relevant
@@ -102,8 +102,8 @@ behavior-neutral.
 
 It plugs into step 2 at `caches.rs:11-52` (inner `exists` map + `evict_one_exists`),
 step 3 at `caches.rs:131-168` (`NameMemo`), and step 4 at
-`icon_service.rs:517-540` (`ResultCache::finish` eviction loop). A byte-budget
-cache such as `icon_service.rs:150` or `icon_cache.rs:11` needs a thin wrapper
+`icon_service.rs:439-460` (`ResultCache::finish` eviction loop). A byte-budget
+cache such as `icon_service/cache.rs:11` or `icon_cache.rs:11` needs a thin wrapper
 that tracks bytes; `BoundedLru` deliberately owns only entry count and recency.
 
 ## Rollback

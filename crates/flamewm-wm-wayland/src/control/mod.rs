@@ -73,6 +73,7 @@ use self::session::*;
 pub(crate) use self::settings::nested_output_scale_percent;
 #[cfg_attr(not(feature = "drm"), allow(unused_imports))]
 pub(crate) use self::settings::output_scale_percent;
+pub(crate) use self::settings::startup_settings;
 use self::settings::*;
 use self::switcher::*;
 
@@ -192,12 +193,51 @@ pub(crate) fn settings_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("FLAMEWM_CONFIG_DIR").filter(|value| !value.is_empty()) {
         return PathBuf::from(dir).join("settings.toml");
     }
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("/root/.config"));
-    config_home.join("flamewm").join("settings.toml")
+    let absolute_env = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    settings_path_from_env(absolute_env("XDG_CONFIG_HOME"), absolute_env("HOME"))
+}
+
+/// Pure: the settings file from the XDG config home, else `$HOME/.config`. With neither usable the
+/// result is an empty path: it reads as missing (defaults) and is never written, instead of
+/// guessing `/root/.config` for an arbitrary user.
+pub(crate) fn settings_path_from_env(
+    xdg_config_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> PathBuf {
+    match xdg_config_home.or_else(|| home.map(|home| home.join(".config"))) {
+        Some(config_home) => config_home.join("flamewm").join("settings.toml"),
+        None => PathBuf::new(),
+    }
+}
+
+#[cfg(test)]
+mod settings_path_fault_tests {
+    use super::settings_path_from_env;
+    use std::path::PathBuf;
+
+    #[test]
+    fn xdg_config_home_wins_over_home() {
+        let path =
+            settings_path_from_env(Some(PathBuf::from("/xdg")), Some(PathBuf::from("/home/u")));
+        assert_eq!(path, PathBuf::from("/xdg/flamewm/settings.toml"));
+    }
+
+    #[test]
+    fn home_is_used_when_xdg_is_absent() {
+        let path = settings_path_from_env(None, Some(PathBuf::from("/home/u")));
+        assert_eq!(path, PathBuf::from("/home/u/.config/flamewm/settings.toml"));
+    }
+
+    #[test]
+    fn empty_home_and_no_xdg_yield_empty_path_not_root_config() {
+        let path = settings_path_from_env(None, None);
+        assert!(path.as_os_str().is_empty(), "{}", path.display());
+    }
 }
 
 /// Installs the service: connects and turns it on every bus read wake. Outbound bytes that libdbus

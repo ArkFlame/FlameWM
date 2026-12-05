@@ -175,6 +175,18 @@ impl AutoLookup {
         }
         polled
     }
+
+    /// Next scheduled lookup wake for the shell's shared reactor deadline, or `None` while idle.
+    /// An in-flight worker already wakes the shell through its result fd, so it contributes no
+    /// deadline (a past-due absolute deadline would busy-poll until the worker answers).
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if !self.was_enabled || self.inflight.is_some() {
+            return None;
+        }
+        self.last_started
+            .map(|started| started + AUTO_LOOKUP_INTERVAL)
+    }
 }
 
 /// Settings change that writes the auto fix as the weather location. The current enabled and
@@ -398,6 +410,41 @@ mod tests {
         host.tick(t0, true, true, || pending);
         assert!(host.tick(t0, false, true, || finished(Ok(fix()))).is_none());
         assert!(host.inflight.is_none());
+    }
+
+    #[test]
+    fn next_deadline_is_armed_only_while_enabled_and_idle() {
+        let mut host = AutoLookup::default();
+        let t0 = Instant::now();
+        assert_eq!(host.next_deadline(), None, "disabled by default");
+
+        // Enable starts a worker; it wakes via the result fd, so no deadline is published.
+        assert!(host.tick(t0, true, true, || finished(Ok(fix()))).is_none());
+        assert_eq!(host.next_deadline(), None, "in flight");
+
+        // Result settles; the six-hour cadence is published for the shared wake slot.
+        let settled = t0 + Duration::from_secs(1);
+        assert!(host
+            .tick(settled, true, true, || unreachable!("settled"))
+            .is_some());
+        assert_eq!(host.next_deadline(), Some(t0 + AUTO_LOOKUP_INTERVAL));
+
+        // A due tick starts the next worker and drops the deadline until it settles.
+        let due = t0 + AUTO_LOOKUP_INTERVAL;
+        let (tx, pending) = mpsc::channel();
+        assert!(host.tick(due, true, true, || pending).is_none());
+        assert_eq!(host.next_deadline(), None, "second worker in flight");
+        tx.send(Ok(fix())).unwrap();
+        assert!(host
+            .tick(due, true, true, || unreachable!("settled"))
+            .is_some());
+        assert_eq!(host.next_deadline(), Some(due + AUTO_LOOKUP_INTERVAL));
+
+        // Disabling drops the deadline and the in-flight worker.
+        assert!(host
+            .tick(due, false, true, || unreachable!("disabled"))
+            .is_none());
+        assert_eq!(host.next_deadline(), None);
     }
 
     #[test]

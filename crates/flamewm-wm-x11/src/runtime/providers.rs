@@ -51,18 +51,25 @@ pub(super) fn cpu_deadline_moved(previous: Option<Instant>, next: Option<Instant
 
 pub(super) fn register_provider(
     reactor: &Rc<RefCell<Reactor>>,
-    integrations: &Rc<RefCell<LinuxIntegrationRuntime>>,
+    integrations: &Rc<RefCell<Option<LinuxIntegrationRuntime>>>,
     provider_error: &Rc<RefCell<Option<flamewm_api::FlameError>>>,
     source: LinuxIntegrationSource,
 ) -> Result<ProviderRegistration, AnyError> {
-    let watch = integrations.borrow().watch(source);
+    let watch = match integrations.borrow().as_ref() {
+        Some(runtime) => runtime.watch(source),
+        None => return Err("session integrations are not connected".into()),
+    };
     let integrations = Rc::clone(integrations);
     let provider_error = Rc::clone(provider_error);
     let token = reactor.borrow_mut().register_raw_fd_with_action(
         watch.fd,
         interest_for(watch.events),
         move |_, _| {
-            if let Err(error) = integrations.borrow_mut().on_ready(source) {
+            let result = integrations
+                .borrow_mut()
+                .as_mut()
+                .map(|runtime| runtime.on_ready(source));
+            if let Some(Err(error)) = result {
                 keep_first_error(&provider_error, error);
             }
             FdAction::Continue
@@ -76,18 +83,62 @@ pub(super) fn register_provider(
     })
 }
 
+/// Non-fatal registration: a source that cannot be watched is reported with its blast radius and
+/// left unregistered, so the WM keeps running. `None` also covers a disabled integration runtime.
+pub(super) fn register_provider_or_degrade(
+    reactor: &Rc<RefCell<Reactor>>,
+    integrations: &Rc<RefCell<Option<LinuxIntegrationRuntime>>>,
+    provider_error: &Rc<RefCell<Option<flamewm_api::FlameError>>>,
+    source: LinuxIntegrationSource,
+) -> Option<ProviderRegistration> {
+    if integrations.borrow().is_none() {
+        return None;
+    }
+    match register_provider(reactor, integrations, provider_error, source) {
+        Ok(registration) => Some(registration),
+        Err(error) => {
+            eprintln!(
+                "{}",
+                crate::startup_failure::integration_degraded_line(
+                    "register",
+                    &format!("source={source:?}: {error}"),
+                )
+            );
+            None
+        }
+    }
+}
+
 pub(super) fn refresh_provider(
     reactor: &Rc<RefCell<Reactor>>,
-    registration: &mut ProviderRegistration,
-    integrations: &Rc<RefCell<LinuxIntegrationRuntime>>,
+    registration: &mut Option<ProviderRegistration>,
+    integrations: &Rc<RefCell<Option<LinuxIntegrationRuntime>>>,
     provider_error: &Rc<RefCell<Option<flamewm_api::FlameError>>>,
 ) -> Result<(), AnyError> {
-    let watch = integrations.borrow().watch(registration.source);
-    if watch.fd == registration.fd && watch.events == registration.events {
+    let Some(current) = registration.as_ref() else {
+        return Ok(());
+    };
+    let source = current.source;
+    let token = current.token;
+    let watch = match integrations.borrow().as_ref() {
+        Some(runtime) => runtime.watch(source),
+        None => return Ok(()),
+    };
+    if watch.fd == current.fd && watch.events == current.events {
         return Ok(());
     }
-    reactor.borrow_mut().remove(registration.token)?;
-    *registration = register_provider(reactor, integrations, provider_error, registration.source)?;
+    if let Err(error) = reactor.borrow_mut().remove(token) {
+        eprintln!(
+            "{}",
+            crate::startup_failure::integration_degraded_line(
+                "register",
+                &format!("source={source:?} remove: {error}"),
+            )
+        );
+        *registration = None;
+        return Ok(());
+    }
+    *registration = register_provider_or_degrade(reactor, integrations, provider_error, source);
     Ok(())
 }
 

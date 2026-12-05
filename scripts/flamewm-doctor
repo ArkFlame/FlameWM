@@ -1,0 +1,481 @@
+#!/bin/sh
+# flamewm-doctor: read-only diagnostics for a FlameWM install and its session.
+# Checks shipped binaries (ldd), session files, Xwayland, D-Bus, XDG_RUNTIME_DIR,
+# input and render-node access, GPU/EGL, fonts, icon and cursor themes and PAM.
+# Each finding prints OK, WARN or FAIL with the fix. Package names are the
+# Debian/Ubuntu names, shared by Ubuntu, Debian, antiX and MX.
+# Makes no changes. Exit 0 when there is no FAIL, 1 when a check failed, 2 on bad usage.
+# POSIX sh; needs ldd and ldconfig (libc-bin) and stat (coreutils).
+
+set -u
+
+usage() {
+    cat <<'EOF'
+usage: flamewm-doctor [-h]
+
+Read-only. Prints OK / WARN / FAIL per check with the fix for each one.
+
+Environment overrides (for checking an unpacked tree):
+  FLAMEWM_BIN_DIR       default /usr/bin
+  FLAMEWM_LIBEXEC_DIR   default /usr/libexec/flamewm
+  FLAMEWM_SHARE_DIR     default /usr/share
+  FLAMEWM_ETC_DIR       default /etc
+EOF
+}
+
+case "${1:-}" in
+    '') ;;
+    -h|--help) usage; exit 0 ;;
+    *) printf 'flamewm-doctor: unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+esac
+
+BIN_DIR="${FLAMEWM_BIN_DIR:-/usr/bin}"
+LIBEXEC_DIR="${FLAMEWM_LIBEXEC_DIR:-/usr/libexec/flamewm}"
+SHARE_DIR="${FLAMEWM_SHARE_DIR:-/usr/share}"
+ETC_DIR="${FLAMEWM_ETC_DIR:-/etc}"
+
+OK_N=0
+WARN_N=0
+FAIL_N=0
+MISSING_PKGS=""
+
+ok() { OK_N=$((OK_N + 1)); printf 'OK    %s\n' "$*"; }
+warn() { WARN_N=$((WARN_N + 1)); printf 'WARN  %s\n' "$*"; }
+fail() { FAIL_N=$((FAIL_N + 1)); printf 'FAIL  %s\n' "$*"; }
+fix() { printf '      fix: %s\n' "$*"; }
+section() { printf '\n== %s ==\n' "$*"; }
+
+# Collects one apt package, once, for the final install line.
+add_pkg() {
+    # libpam-elogind conflicts with libpam-systemd: never suggest it on a systemd host.
+    if [ "$1" = libpam-elogind ] && [ -d /run/systemd/system ]; then
+        return 0
+    fi
+    case " $MISSING_PKGS " in
+        *" $1 "*) ;;
+        *) MISSING_PKGS="$MISSING_PKGS $1" ;;
+    esac
+}
+
+# Maps a missing shared-object soname to the Debian/Ubuntu package that ships it.
+# Prints nothing for an unknown soname; the caller then points at apt-file.
+pkg_for_soname() {
+    case "$1" in
+        libX11.so.6) echo libx11-6 ;;
+        libX11-xcb.so.1) echo libx11-xcb1 ;;
+        libXi.so.6) echo libxi6 ;;
+        libXft.so.2) echo libxft2 ;;
+        libXcursor.so.1) echo libxcursor1 ;;
+        libXext.so.6) echo libxext6 ;;
+        libXrender.so.1) echo libxrender1 ;;
+        libXcomposite.so.1) echo libxcomposite1 ;;
+        libXdamage.so.1) echo libxdamage1 ;;
+        libxcb.so.1) echo libxcb1 ;;
+        libxkbcommon.so.0) echo libxkbcommon0 ;;
+        libxkbcommon-x11.so.0) echo libxkbcommon-x11-0 ;;
+        libinput.so.10) echo libinput10 ;;
+        libgbm.so.1) echo libgbm1 ;;
+        libdrm.so.2) echo libdrm2 ;;
+        libudev.so.1) echo libudev1 ;;
+        libEGL.so.1) echo libegl1 ;;
+        libEGL_mesa.so.0) echo libegl-mesa0 ;;
+        libGLESv2.so.2) echo libgles2 ;;
+        libGL.so.1) echo libgl1 ;;
+        libfontconfig.so.1) echo libfontconfig1 ;;
+        libfreetype.so.6) echo libfreetype6 ;;
+        libdbus-1.so.3) echo libdbus-1-3 ;;
+        libpulse.so.0) echo libpulse0 ;;
+        libpam.so.0) echo libpam0g ;;
+        libsystemd.so.0) echo libsystemd0 ;;
+        libwayland-server.so.0) echo libwayland-server0 ;;
+        libwayland-client.so.0) echo libwayland-client0 ;;
+        libgcc_s.so.1) echo libgcc-s1 ;;
+        libpixman-1.so.0) echo libpixman-1-0 ;;
+        libxshmfence.so.1) echo libxshmfence1 ;;
+        libseat.so.1) echo libseat1 ;;
+        *) ;;
+    esac
+}
+
+# Reports a missing soname with its package, or an apt-file search when unknown.
+report_missing_soname() {
+    pkg="$(pkg_for_soname "$1")"
+    if [ -n "$pkg" ]; then
+        add_pkg "$pkg"
+        fix "$1 is provided by $pkg (sudo apt install $pkg)"
+    else
+        fix "$1: sudo apt install apt-file && sudo apt-file update && apt-file search $1"
+    fi
+}
+
+# ---------------------------------------------------------------- host
+section "Host"
+distro_id=""
+distro_like=""
+distro_name="unknown"
+if [ -r "$ETC_DIR/os-release" ]; then
+    distro_id="$(. "$ETC_DIR/os-release"; printf '%s' "${ID:-}")"
+    distro_like="$(. "$ETC_DIR/os-release"; printf '%s' "${ID_LIKE:-}")"
+    distro_name="$(. "$ETC_DIR/os-release"; printf '%s' "${PRETTY_NAME:-$distro_id}")"
+fi
+printf 'INFO  distribution: %s\n' "$distro_name"
+case " $distro_id $distro_like " in
+    *" debian "*|*" ubuntu "*|*" antix "*|*" mx "*)
+        printf 'INFO  apt family: yes (Ubuntu, Debian, antiX and MX names below apply)\n' ;;
+    *)
+        printf 'INFO  apt family: no; the package names below are Debian names, map them to your package manager\n' ;;
+esac
+if [ -d /run/systemd/system ]; then
+    printf 'INFO  init: systemd\n'
+else
+    printf 'INFO  init: not systemd (sysvinit, runit or elogind); XDG_RUNTIME_DIR and D-Bus need elogind and the dbus init script\n'
+fi
+if command -v getconf >/dev/null 2>&1; then
+    printf 'INFO  glibc: %s\n' "$(getconf GNU_LIBC_VERSION 2>/dev/null)"
+fi
+
+# ---------------------------------------------------------------- binaries
+section "Shipped binaries (ldd)"
+if ! command -v ldd >/dev/null 2>&1; then
+    warn "ldd not found, shared libraries cannot be checked"
+    fix "sudo apt install libc-bin"
+else
+    for name in flamewm-apps flamewm-session flamewm-wayland flamewm-lock \
+        flamewm-render-x11 flamewm-render-compile flamewm-render-inspect \
+        flamewm-audio-helper flamewm-screenshot flamewm-imageviewer \
+        flamewm-archiver flamewm-assistant; do
+        path="$BIN_DIR/$name"
+        if [ ! -x "$path" ]; then
+            fail "$path is missing or not executable"
+            fix "sudo apt install --reinstall flamewm"
+            continue
+        fi
+        missing="$(ldd "$path" 2>/dev/null | sed -n 's/^[[:space:]]*\([^[:space:]]*\)[[:space:]]*=> not found.*/\1/p')"
+        if [ -n "$missing" ]; then
+            fail "$name needs libraries that are not installed: $(printf '%s' "$missing" | tr '\n' ' ')"
+            for soname in $missing; do
+                report_missing_soname "$soname"
+            done
+        else
+            ok "$name: all shared libraries resolve"
+        fi
+    done
+    for alias in flamewm flamewm-desktop flamewm-shell flamewm-settings flamewm-explorer \
+        flamewm-finder flamewm-terminal flamewm-task-manager flamefetch; do
+        [ -x "$BIN_DIR/$alias" ] || { fail "$BIN_DIR/$alias is missing (hard link to flamewm-apps)"; fix "sudo apt install --reinstall flamewm"; }
+    done
+fi
+
+# ---------------------------------------------------------------- session files
+section "Session files"
+for entry in "$SHARE_DIR/xsessions/flamewm.desktop" "$SHARE_DIR/wayland-sessions/flamewm-wayland.desktop"; do
+    if [ ! -f "$entry" ]; then
+        fail "$entry is missing"
+        fix "sudo apt install --reinstall flamewm"
+        continue
+    fi
+    ok "$entry present"
+    for key in TryExec Exec; do
+        target="$(sed -n "s/^$key=//p" "$entry" | head -n 1 | cut -d' ' -f1)"
+        [ -n "$target" ] || continue
+        if [ -x "$target" ]; then
+            ok "$key in $(basename "$entry") -> $target is executable"
+        else
+            fail "$key in $(basename "$entry") points at $target, which is missing or not executable"
+            fix "sudo apt install --reinstall flamewm"
+        fi
+    done
+done
+for helper in flamewm-session-wrapper flamewm-wayland-session flamewm-desktop-services; do
+    if [ -x "$LIBEXEC_DIR/$helper" ]; then
+        ok "$LIBEXEC_DIR/$helper executable"
+    else
+        fail "$LIBEXEC_DIR/$helper is missing or not executable"
+        fix "sudo apt install --reinstall flamewm"
+    fi
+done
+for dm in lightdm sddm gdm3 lxdm slim; do
+    if command -v "$dm" >/dev/null 2>&1 || [ -x "/usr/sbin/$dm" ] || [ -x "/usr/bin/$dm" ]; then
+        printf 'INFO  display manager present: %s\n' "$dm"
+        dm_found=1
+    fi
+done
+if [ -z "${dm_found:-}" ] && ! command -v startx >/dev/null 2>&1; then
+    warn "no display manager (lightdm, sddm, gdm3, lxdm, slim) and no startx: the session cannot be selected at login"
+    fix "sudo apt install lightdm xinit  (lightdm: the session appears in the login menu)"
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+    warn "python3 is missing; flamewm-desktop-services needs it"
+    add_pkg python3
+    fix "sudo apt install python3"
+fi
+if ! command -v xdg-open >/dev/null 2>&1; then
+    warn "xdg-open is missing; opening files and links from apps will not work"
+    add_pkg xdg-utils
+    fix "sudo apt install xdg-utils"
+fi
+
+# ---------------------------------------------------------------- Xwayland
+section "Xwayland"
+if command -v Xwayland >/dev/null 2>&1; then
+    ok "Xwayland: $(command -v Xwayland)"
+else
+    warn "Xwayland is missing: the Wayland session cannot run X11 applications, and the Wayland login may fail"
+    add_pkg xwayland
+    fix "sudo apt install xwayland"
+fi
+
+# ---------------------------------------------------------------- session environment
+section "Session environment (XDG_RUNTIME_DIR, D-Bus, input)"
+uid="$(id -u)"
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    warn "XDG_RUNTIME_DIR is unset (this shell may not be a PAM login session)"
+    fix "log in through a PAM session that creates /run/user/$uid: systemd gives pam_systemd, sysvinit/runit/elogind need elogind and libpam-elogind; log out and back in"
+    add_pkg libpam-elogind
+elif [ ! -d "$XDG_RUNTIME_DIR" ]; then
+    fail "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR does not exist"
+    fix "log in again, or on non-systemd hosts: sudo apt install elogind libpam-elogind"
+    add_pkg libpam-elogind
+else
+    dir_owner="$(stat -c %u "$XDG_RUNTIME_DIR" 2>/dev/null || echo '?')"
+    dir_mode="$(stat -c %a "$XDG_RUNTIME_DIR" 2>/dev/null || echo '?')"
+    if [ "$dir_owner" != "$uid" ]; then
+        fail "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR is owned by uid $dir_owner, not $uid"
+        fix "log out and back in so the session creates $XDG_RUNTIME_DIR for uid $uid"
+    elif [ "$dir_mode" != 700 ]; then
+        warn "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR has mode $dir_mode (expected 700)"
+        fix "chmod 0700 $XDG_RUNTIME_DIR"
+    else
+        ok "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR (mode 700, owned by you)"
+    fi
+fi
+
+if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    ok "D-Bus session bus address is set"
+elif [ -S "${XDG_RUNTIME_DIR:-/nonexistent}/bus" ]; then
+    ok "D-Bus session socket exists at $XDG_RUNTIME_DIR/bus"
+else
+    warn "no D-Bus session bus: portals, notifications and the screenshot portal will be unavailable (FlameWM still starts)"
+    # dbus-user-session starts the user bus through systemd --user, so it is advised only on systemd hosts
+    # (same rule as libpam-elogind in add_pkg). Other hosts get the dbus-run-session path the wrapper uses.
+    if [ -d /run/systemd/system ]; then
+        fix "systemd: sudo apt install dbus-user-session"
+        add_pkg dbus-user-session
+    else
+        fix "no systemd (sysvinit/runit/elogind): sudo apt install dbus-x11 and start the session with dbus-run-session -- flamewm-session"
+    fi
+    add_pkg dbus-x11
+fi
+if command -v dbus-daemon >/dev/null 2>&1 || [ -x /usr/bin/dbus-daemon ]; then
+    ok "dbus-daemon present"
+else
+    warn "dbus-daemon is missing (older releases name the package dbus)"
+    add_pkg dbus-daemon
+    fix "sudo apt install dbus-daemon  (or dbus on older releases)"
+fi
+
+input_ok=0
+for event in /dev/input/event*; do
+    if [ -r "$event" ]; then
+        input_ok=1
+        break
+    fi
+done
+if [ "$input_ok" = 1 ]; then
+    ok "input event devices are readable"
+else
+    warn "no readable /dev/input/event* device: keyboard and pointer will not reach a Wayland session"
+    fix "sudo usermod -aG input $(id -un 2>/dev/null || echo \"\$USER\") and log out and back in"
+fi
+
+# ---------------------------------------------------------------- GPU and EGL
+section "GPU and EGL"
+LDCONFIG="$(command -v ldconfig 2>/dev/null || true)"
+[ -n "$LDCONFIG" ] || LDCONFIG=/sbin/ldconfig
+if [ ! -x "$LDCONFIG" ]; then
+    warn "ldconfig not found (PATH and /sbin): linker-cache checks skipped"
+    fix "sudo apt install libc-bin"
+elif "$LDCONFIG" -p 2>/dev/null | grep -q 'libEGL\.so\.1'; then
+    ok "libEGL.so.1 is in the linker cache"
+else
+    fail "libEGL.so.1 is not in the linker cache: the Wayland EGL path cannot load"
+    add_pkg libegl1
+    add_pkg libegl-mesa0
+    fix "sudo apt install libegl1 libegl-mesa0"
+fi
+dri_found=0
+for f in /usr/lib/*/dri/*_dri.so /usr/lib/dri/*_dri.so /usr/lib/*/libgallium*.so; do
+    [ -e "$f" ] && { dri_found=1; break; }
+done
+if [ "$dri_found" = 1 ]; then
+    ok "Mesa DRI driver is installed (software fallback available)"
+else
+    fail "no Mesa DRI driver: OpenGL and EGL have no fallback renderer"
+    add_pkg libgl1-mesa-dri
+    fix "sudo apt install libgl1-mesa-dri libegl-mesa0"
+fi
+render_nodes=0
+for node in /dev/dri/renderD*; do
+    [ -e "$node" ] && render_nodes=$((render_nodes + 1))
+done
+if [ "$render_nodes" -eq 0 ]; then
+    warn "no /dev/dri render node: FlameWM falls back to software rendering (slower, still works)"
+    fix "VM or no GPU: nothing to fix; real GPU: check the kernel driver, sudo apt install mesa-utils to see the renderer"
+else
+    usable=0
+    for node in /dev/dri/renderD*; do
+        [ -r "$node" ] && [ -w "$node" ] && usable=1
+    done
+    if [ "$usable" = 1 ]; then
+        ok "$render_nodes DRM render node(s) accessible"
+    else
+        warn "DRM render nodes exist but you cannot read and write them"
+        fix "sudo usermod -aG render,video $(id -un 2>/dev/null || echo \"\$USER\") and log out and back in"
+    fi
+fi
+if [ ! -f /usr/share/glvnd/egl_vendor.d/50_mesa.json ] && [ ! -f /usr/share/egl/egl_external_platform.d/10_nvidia_wayland.json ]; then
+    warn "no EGL vendor file for Mesa (/usr/share/glvnd/egl_vendor.d/50_mesa.json)"
+    add_pkg libegl-mesa0
+    fix "sudo apt install libegl-mesa0"
+fi
+
+# ---------------------------------------------------------------- fonts
+section "Fonts"
+if ! command -v fc-list >/dev/null 2>&1; then
+    fail "fc-list is missing (fontconfig)"
+    add_pkg fontconfig
+    fix "sudo apt install fontconfig"
+else
+    families="$(fc-list : family 2>/dev/null | wc -l | tr -d ' ')"
+    if [ "$families" -eq 0 ]; then
+        fail "no font families installed: text will not render"
+        add_pkg fonts-dejavu-core
+        add_pkg fonts-noto-core
+        fix "sudo apt install fonts-dejavu-core fonts-noto-core && sudo fc-cache -f"
+    else
+        ok "$families font families installed"
+    fi
+    sans="$(fc-match -f '%{family}' sans-serif 2>/dev/null)"
+    if [ -n "$sans" ]; then
+        ok "sans-serif resolves to: $sans"
+    else
+        warn "fontconfig cannot resolve sans-serif"
+        fix "sudo apt install fonts-dejavu-core && sudo fc-cache -f"
+    fi
+fi
+
+# ---------------------------------------------------------------- icons and cursors
+section "Icon and cursor themes"
+if [ -f "$SHARE_DIR/icons/hicolor/index.theme" ]; then
+    ok "hicolor base icon theme present"
+else
+    fail "hicolor base icon theme is missing: app icons cannot be found"
+    add_pkg hicolor-icon-theme
+    fix "sudo apt install hicolor-icon-theme"
+fi
+icon_themes=0
+for theme in breeze Adwaita Papirus MacTahoe; do
+    [ -d "$SHARE_DIR/icons/$theme" ] && icon_themes=$((icon_themes + 1))
+done
+if [ "$icon_themes" -gt 0 ]; then
+    ok "$icon_themes installed icon theme(s) beyond hicolor"
+else
+    warn "no icon theme beyond hicolor: most app and panel icons will be blank"
+    add_pkg breeze-icon-theme
+    add_pkg adwaita-icon-theme
+    fix "sudo apt install breeze-icon-theme adwaita-icon-theme papirus-icon-theme"
+fi
+if [ -f "$SHARE_DIR/icons/FlameWM-Breeze-Dark/cursors/left_ptr" ] || [ -d "$SHARE_DIR/icons/FlameWM-Breeze-Dark/cursors" ]; then
+    ok "bundled cursor theme FlameWM-Breeze-Dark present"
+else
+    warn "bundled cursor theme FlameWM-Breeze-Dark is missing; the default cursor falls back to the X core cursor"
+    fix "sudo apt install --reinstall flamewm  (or breeze-cursor-theme)"
+    add_pkg breeze-cursor-theme
+fi
+
+# ---------------------------------------------------------------- PAM
+section "PAM (lock screen)"
+pam_module_present() {
+    for dir in /lib/*/security /usr/lib/*/security /lib/security /usr/lib/security; do
+        [ -f "$dir/$1" ] && return 0
+    done
+    return 1
+}
+
+# Maps a PAM module to the package that ships it.
+pam_pkg_for_module() {
+    case "$1" in
+        pam_systemd.so) echo libpam-systemd ;;
+        pam_elogind.so) echo libpam-elogind ;;
+        pam_kwallet5.so) echo libpam-kwallet5 ;;
+        pam_gnome_keyring.so) echo libpam-gnome-keyring ;;
+        *) echo libpam-modules ;;
+    esac
+}
+
+# Walks one PAM service file ($1), following @include up to three levels deep ($2 = depth).
+# Only positional parameters carry file and depth: nested walks share no globals with this
+# level, so each level reports its own file and the depth limit is not inflated by siblings.
+pam_walk() {
+    [ "$2" -le 3 ] || return 0
+    while IFS= read -r pam_line; do
+        pam_kw=""
+        pam_arg=""
+        pam_n=0
+        for pam_word in $pam_line; do
+            pam_n=$((pam_n + 1))
+            case "$pam_n" in
+                1) pam_kw="$pam_word" ;;
+                2) pam_arg="$pam_word" ;;
+            esac
+            case "$pam_word" in
+                '#'*) break ;;
+                pam_*.so)
+                    if ! pam_module_present "$pam_word"; then
+                        pam_pkg="$(pam_pkg_for_module "$pam_word")"
+                        fail "PAM module $pam_word (from $1) is not installed"
+                        add_pkg "$pam_pkg"
+                        fix "sudo apt install $pam_pkg"
+                    fi
+                    ;;
+            esac
+        done
+        case "$pam_kw" in
+            ''|'#'*) continue ;;
+            @include)
+                if [ -f "$ETC_DIR/pam.d/$pam_arg" ]; then
+                    pam_walk "$ETC_DIR/pam.d/$pam_arg" $(($2 + 1))
+                else
+                    fail "$1 includes $pam_arg, which is missing from $ETC_DIR/pam.d"
+                    add_pkg libpam-runtime
+                    fix "sudo apt install --reinstall libpam-runtime"
+                fi
+                ;;
+        esac
+    done < "$1"
+}
+
+pam_service="$ETC_DIR/pam.d/flamewm-lock"
+if [ ! -f "$pam_service" ]; then
+    fail "$pam_service is missing: the lock screen cannot authenticate"
+    fix "sudo apt install --reinstall flamewm"
+else
+    ok "$pam_service present"
+    pam_before="$FAIL_N"
+    pam_walk "$pam_service" 0
+    if [ "$FAIL_N" -eq "$pam_before" ]; then
+        ok "every PAM module in the lock service is installed"
+    fi
+fi
+
+# ---------------------------------------------------------------- summary
+printf '\nSummary: %d OK, %d WARN, %d FAIL\n' "$OK_N" "$WARN_N" "$FAIL_N"
+if [ -n "$MISSING_PKGS" ]; then
+    printf 'Install the missing packages (Ubuntu, Debian, antiX, MX):\n'
+    printf '  sudo apt update && sudo apt install -y%s\n' "$MISSING_PKGS"
+fi
+if [ "$FAIL_N" -gt 0 ]; then
+    printf 'Fix the FAIL lines first; the WARN lines degrade the session but do not stop it.\n'
+    exit 1
+fi
+exit 0

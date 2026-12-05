@@ -160,6 +160,15 @@ pub(crate) enum NativeFallbackDecision {
 /// a session wrapper can tell "no seat" from every other failure.
 pub(crate) const EXIT_NO_SEAT: i32 = 2;
 
+/// Exit code when another compositor (Plasma/kwin, GNOME) holds DRM master. Distinct from 1
+/// (generic) and 2 (no seat) so the session wrapper records `stage=drm status=skip
+/// cause=drm_master_busy` and moves on to nested/x11 at once, with no retry.
+pub(crate) const EXIT_DRM_MASTER_BUSY: i32 = 9;
+
+/// Marker carried in the start error text when another process holds DRM master on every card.
+/// Defined here, not in the feature-gated `drm` module, because `main` matches on it in all builds.
+pub(crate) const DRM_MASTER_BUSY: &str = "drm_master_busy";
+
 /// Pure fallback chooser: availability facts in, one decision out. No I/O, no process state and no
 /// panic path, so every combination of missing resources has a defined, testable outcome.
 pub(crate) fn choose_native_fallback(facts: NativeAvailability) -> NativeFallbackDecision {

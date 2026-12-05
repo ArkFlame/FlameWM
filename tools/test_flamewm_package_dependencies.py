@@ -82,7 +82,8 @@ class DependencyTableTests(unittest.TestCase):
 
     def test_test_only_and_session_owned_tools_are_not_declared(self):
         declared = {pkg for names in control_fields().values() for pkg in names}
-        for pkg in ("xvfb", "xserver-xorg", "xinit", "pipewire-bin", "tesseract-ocr",
+        # xinit and xserver-xorg-core/xserver-xorg are Recommends by design (startx, bare-system X11); see docs/DEPENDENCIES.md.
+        for pkg in ("xvfb", "pipewire-bin", "tesseract-ocr",
                     "kwallet-pam", "libseat1", "ttf-ibm-plex"):
             with self.subTest(pkg=pkg):
                 self.assertNotIn(pkg, declared)

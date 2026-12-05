@@ -12,6 +12,8 @@ mod ui;
 mod wayland;
 
 use capture::{Capture as _, Image, Rect};
+use flamewm_session_core::diagnostics::{fallback_log_path, install_panic_hook, session_log_path};
+use rustix::process::getuid;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -488,6 +490,7 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn main() {
+    install_screenshot_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(error) = run(&args) {
         eprintln!("flamewm-screenshot: {error}");
@@ -495,9 +498,51 @@ fn main() {
     }
 }
 
+/// Install the shared panic hook at the canonical session log path, like the WM and shell
+/// binaries do. A panic in a portal/capture worker then leaves a `panic` record in the log
+/// even though this helper is not a supervised session role.
+fn install_screenshot_panic_hook() {
+    let fallback = fallback_log_path(getuid().as_raw());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    install_panic_hook_at(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        home.as_deref(),
+        &fallback,
+    );
+}
+
+fn install_panic_hook_at(
+    xdg_state_home: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    fallback: &Path,
+) {
+    install_panic_hook(session_log_path(xdg_state_home, home, fallback));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_panic_hook_records_to_resolved_session_log() {
+        let dir = std::env::temp_dir().join(format!("flamewm-shot-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let log = dir.join("session.log");
+        install_panic_hook_at(None, None, &log);
+        assert!(
+            std::panic::catch_unwind(|| panic!("screenshot hook boom")).is_err(),
+            "the caught panic must reach the installed hook"
+        );
+        let contents = std::fs::read_to_string(&log).expect("panic record file");
+        assert!(contents.contains("code=panic"), "{contents}");
+        assert!(
+            contents.contains("cause=\"screenshot hook boom\""),
+            "{contents}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn no_save_requires_clipboard() {
         assert!(parse(&["--no-save".into()]).is_err());

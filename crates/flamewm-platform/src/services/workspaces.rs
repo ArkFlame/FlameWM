@@ -17,6 +17,10 @@ use crate::workspace::WorkspacePlanner;
 /// would be dropped by the next settings save from the same session.
 #[must_use]
 pub fn count_store_path(settings_path: &Path) -> PathBuf {
+    // An empty settings path means no config root: never resolve to a `workspaces.conf` in the cwd.
+    if settings_path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
     settings_path.with_file_name("workspaces.conf")
 }
 
@@ -44,6 +48,11 @@ pub fn load_persisted_count(path: &Path) -> Option<usize> {
 }
 
 fn persist_count(path: &Path, count: usize) -> FlameResult<()> {
+    // No config root (empty path): nothing can be stored, so the count is session-only and the
+    // workspace operation still succeeds instead of failing on an unwritable empty path.
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
     quarantine_before_save(path, |text| parse_count(text).is_some()).map_err(FlameError::io)?;
     write_atomic_text(path, &format!("{WORKSPACE_COUNT_KEY}={count}\n")).map_err(FlameError::io)
 }
@@ -332,5 +341,11 @@ mod corrupt_count_tests {
         let dir = temp_dir("missing");
         assert_eq!(load_persisted_count(&dir.join("workspaces.conf")), None);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn empty_settings_path_never_resolves_into_the_working_directory() {
+        assert!(count_store_path(Path::new("")).as_os_str().is_empty());
+        assert_eq!(load_persisted_count(&count_store_path(Path::new(""))), None);
     }
 }

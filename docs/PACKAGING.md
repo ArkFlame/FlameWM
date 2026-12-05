@@ -23,7 +23,7 @@ Every packaging lane publishes into `.target/dist`, and nothing else is written 
 
 | Lane | Command | Artifacts |
 | --- | --- | --- |
-| Debian | `./scripts/build-deb` | `flamewm_VERSION_amd64.deb`, `flamewm-VERSION-source.tar.gz`, `flamewm-VERSION-linux-x86_64.tar.gz` |
+| Debian | `./scripts/build-deb` | `flamewm_VERSION_amd64.deb` (or `flamewm_VERSION_arm64.deb` on aarch64), `flamewm-VERSION-source.tar.gz`, `flamewm-VERSION-linux-x86_64.tar.gz` (or `linux-aarch64`) |
 | Arch | `./scripts/build-arch` | `flamewm-git-VERSION.rN.gHASH-1-x86_64.pkg.tar.zst` |
 | cpak | `./scripts/build-cpak` | `flamewm-terminal-VERSION-cpak.oci.tar`, plus `flamewm-terminal-VERSION-cpak.json` with `--push` |
 
@@ -140,6 +140,16 @@ live in its `[debian]` table. Nothing else repeats them — not the Debian contr
 template, not the packaging scripts, not CI. To move the supported floor, edit
 that file alone.
 
+The floor is glibc 2.35, so the container is Ubuntu 22.04 "jammy" (`ubuntu:22.04`).
+Debian 12 "bookworm" (`debian:12`) is glibc 2.36, which would let a binary require
+GLIBC_2.36 and fail the gate, so it is not the baseline image. The `[debian]` table
+name is legacy; it still holds the jammy values.
+
+antiX 22 and MX 21 ship glibc 2.31, below the 2.35 floor, so they are not covered
+by this lane. They need a separate bullseye (Debian 11) build lane. That lane is not
+built or verified yet. `packaging/debian/builder.Dockerfile` already takes
+`DEBIAN_IMAGE`, but the baseline file still names a single floor and image.
+
 `./scripts/build-deb` reads the file and, when the host glibc is newer than the
 baseline, re-executes itself inside the pinned container image (docker, then
 podman). CI runs the same command, so a package built on a newer distribution
@@ -153,7 +163,7 @@ Every `.deb`-producing path gates its payload in `scripts/package`:
 python3 -I tools/flamewm_glibc_baseline.py --deb .target/dist/flamewm_<version>_amd64.deb
 ```
 
-A pass prints `OK glibc-baseline: baseline=2.36 max=2.36 elfs=21`. The gate
+A pass prints `OK glibc-baseline: baseline=2.35 max=2.35 elfs=21`. The gate
 streams the payload out with `dpkg-deb --fsys-tarfile`, reads each ELF's required
 symbol versions with `readelf --version-info` (falling back to `objdump -T`) and
 exits 1 for every file whose `GLIBC_<n>.<n>` requirement exceeds the baseline.

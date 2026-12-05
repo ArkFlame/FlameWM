@@ -237,6 +237,7 @@ fn invalid_owned<T>(message: String) -> FlameResult<T> {
 
 pub mod icon_theme;
 mod load;
+pub use load::{LoadOutcome, load_settings};
 mod persist;
 mod product_validate;
 mod render_backend_migrate;
@@ -246,9 +247,6 @@ mod snapshot_serialize;
 mod validate;
 use validate::*;
 
-#[cfg(test)]
-pub(crate) use load::LoadOutcome;
-pub(crate) use load::load_settings;
 pub(crate) use persist::{PersistOutcome, cleanup_own_temps, persist_settings};
 
 #[cfg(test)]

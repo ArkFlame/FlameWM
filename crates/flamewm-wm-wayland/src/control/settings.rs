@@ -2,6 +2,29 @@
 
 use super::*;
 
+/// Settings read at startup through the quarantining platform loader.
+///
+/// `None` when no settings file exists (an unset profile, as before). A corrupt file is moved aside
+/// and defaults are returned; the loader prints its single notice. Read once per process, so every
+/// startup reader shares one result and the notice cannot repeat.
+pub(crate) fn startup_settings() -> Option<flamewm_platform::settings::ProductSettings> {
+    static STARTUP: std::sync::OnceLock<Option<flamewm_platform::settings::ProductSettings>> =
+        std::sync::OnceLock::new();
+    STARTUP
+        .get_or_init(|| {
+            let path = settings_path();
+            // Checked before the load: a corrupt file is moved aside by the load itself.
+            if !path.is_file() {
+                return None;
+            }
+            let epoch_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            Some(flamewm_platform::settings::load_settings(&path, epoch_secs).settings)
+        })
+        .clone()
+}
+
 /// `showContentWhileDragging`: true moves the live window during a drag; false (the default, as on
 /// X11) keeps the window in place and draws an outline of where it would land.
 pub(super) fn show_content_while_dragging(
@@ -206,7 +229,9 @@ pub(super) fn saved_shell_scales() -> BTreeMap<String, u16> {
 
 /// The saved scale of the nested output in percent (100 when none is saved), read at startup.
 pub(crate) fn nested_output_scale_percent() -> u16 {
-    saved_shell_scales()
+    startup_settings()
+        .map(|settings| settings.per_output_scale)
+        .unwrap_or_default()
         .get(OUTPUT_NAME)
         .copied()
         .unwrap_or(100)

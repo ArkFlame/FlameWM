@@ -268,6 +268,43 @@ If a previous failed installation left unrelated dependencies unpacked, use
 A successful build alone does not imply that `./scripts/package` completed;
 verify the output `.deb` architecture and `SHA256SUMS` above.
 
+## Troubleshooting
+
+First run the installed diagnostic. It is read-only, checks the shipped
+binaries, session files, Xwayland, D-Bus, `XDG_RUNTIME_DIR`, input and GPU
+access, EGL, fonts, icon and cursor themes and PAM, and prints the fix for
+each finding and one `apt install` line for everything missing:
+
+```bash
+flamewm-doctor
+```
+
+Exit status is 0 when nothing failed, 1 when a check failed, 2 on bad usage.
+`WARN` lines degrade the session but do not stop it; `FAIL` lines need fixing.
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| Session missing from the login menu | No display manager, or the session files were removed | `sudo apt install lightdm xinit`, then `sudo apt install --reinstall flamewm` |
+| `startx` opens the wrong session or nothing | `~/.xinitrc` or `/etc/X11/xinit/xinitrc` does not hand off to `x-session-manager` (antiX, MX, bare xinit) | Run `flamewm-startx` (wraps `startx /usr/libexec/flamewm/flamewm-session-wrapper`), or add `exec x-session-manager` to `~/.xinitrc`. Needs `xinit` installed |
+| Session chain log shows `stage=drm status=skip cause=no_logind_seat` | No systemd-logind or elogind on this system (sysvinit, runit, bare startx) | Expected: the DRM stage is skipped and the chain moves on to nested, X11 and safe mode. Install `elogind` for native Wayland |
+| Session chain log shows `stage=nested status=skip cause=no_parent_display` | Started from a display manager or console with no `DISPLAY` or `WAYLAND_DISPLAY`, so there is no host display to nest into | Expected: the chain moves on to X11 and safe mode. Use the X11 session or a native Wayland login |
+| `error while loading shared libraries: libX.so.N` | A runtime library the package did not pull in | `flamewm-doctor` names the library and its package; `sudo apt install <package>` |
+| Wayland login returns to the login screen | Xwayland or the render stack is missing | `sudo apt install xwayland libgl1-mesa-dri libegl1 libegl-mesa0` |
+| Black or unreadable text, no font | No font families installed | `sudo apt install fonts-dejavu-core fonts-noto-core && sudo fc-cache -f` |
+| Blank app icons | No icon theme beyond hicolor | `sudo apt install breeze-icon-theme adwaita-icon-theme papirus-icon-theme` |
+| Lock screen rejects the password or fails to start | A PAM module from `/etc/pam.d/flamewm-lock` is missing | `sudo apt install --reinstall libpam-runtime libpam-modules` |
+| `XDG_RUNTIME_DIR` unset (sysvinit, runit, antiX, MX) | No `pam_systemd` on the host | `sudo apt install elogind libpam-elogind`, then log out and back in |
+| Wayland session skips the DRM stage (`no_logind_seat` in the startup chain) | The native DRM backend takes its seat only from systemd-logind or elogind (`/run/systemd/seats` or `/run/elogind`); seatd and libseat are not used | `sudo apt install elogind libpam-elogind`, then log out and back in. Without it the session falls through to nested, then X11; seatd alone does not enable the DRM stage |
+| No portals, notifications or screenshot portal | No D-Bus session bus | `sudo apt install dbus-daemon` (provides `dbus-run-session`, which the session wrapper uses when no bus exists; `dbus-x11` gives `dbus-launch` as a fallback); on systemd install `dbus-user-session` |
+| Keyboard or pointer dead in a Wayland session | Your user cannot read `/dev/input` | `sudo usermod -aG input "$USER"`, then log out and back in |
+| GPU present but software rendering only | No access to `/dev/dri/renderD*` | `sudo usermod -aG render,video "$USER"`, then log out and back in |
+
+Package names are the Debian and Ubuntu names. antiX and MX use the same
+names; on their sysvinit or runit systems, the D-Bus and `XDG_RUNTIME_DIR`
+rows apply as written. For a library that no row covers, `apt-file search
+<soname>` (install `apt-file` first, then `sudo apt-file update`) names the
+package.
+
 ## Portable .deb build
 
 Run `./scripts/build-deb`. It builds inside the pinned baseline container named

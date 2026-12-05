@@ -14,6 +14,8 @@ path = "src/main.rs"
 flamewm-api = { path = "../flamewm-api" }
 flamewm-clipboard = { path = "../flamewm-clipboard" }
 flamewm-dbus-reactor = { path = "../flamewm-dbus-reactor" }
+flamewm-session-core = { path = "../flamewm-session-core" }
+rustix.workspace = true
 x11rb = { workspace = true, features = ["randr", "xfixes", "shm"] }
 png = "=0.18.1"
 # Native Wayland full-output capture through zwlr-screencopy (see src/wayland.rs).

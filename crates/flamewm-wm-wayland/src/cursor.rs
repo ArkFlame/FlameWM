@@ -268,14 +268,7 @@ fn fallback_arrow() -> Named {
 /// them at login. `None` for the theme leaves `XCURSOR_THEME` alone; the size always resolves to a
 /// supported value, so a saved profile and the X11 session agree on both.
 pub fn saved_appearance() -> (Option<String>, u32) {
-    let parsed = std::fs::read_to_string(crate::control::settings_path())
-        .ok()
-        .and_then(|text| {
-            flamewm_platform::settings::ConfigStore::default()
-                .parse_snapshot(&text)
-                .ok()
-        });
-    let parsed = parsed.map(|settings| settings.effective());
+    let parsed = crate::control::startup_settings().map(|settings| settings.effective());
     let theme = parsed
         .as_ref()
         .map(|settings| settings.cursor_theme.clone());

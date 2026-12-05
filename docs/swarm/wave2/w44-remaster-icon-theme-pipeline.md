@@ -7,11 +7,13 @@ Rules: user order 2026-11-27: whole areas may be recoded and remastered for perf
 
 ## Result
 
+STARTED
+
 | File:line | Finding | Change | Risk |
 | --- | --- | --- | --- |
-| `crates/flamewm-integrations-linux/src/icon_theme/lru.rs:26` (new) | Six independent cache owners; only the shell raster cache is an LRU. `exists`, `NameMemo`, and the service result cache evict hash-ordered first keys (`caches.rs:54`, `:151`, `icon_service.rs:524`). | Add generic `BoundedLru<K,V>` with lazy recency, entry-cap eviction, LRU refresh on `get`/`insert`, non-refreshing `peek`/`contains`, and 8 unit tests. No call site consumes it. | UNBUILT. Additive, unused type; no visual change because no production path calls it. |
-| `crates/flamewm-integrations-linux/src/icon_theme.rs:16-19` | `icon_theme` had no LRU submodule; the new primitive would not compile into the crate. | Add `mod lru; pub use lru::*;` next to the other icon-theme cache exports. | UNBUILT. Additive export; new name cannot collide with an existing symbol. |
-| `docs/swarm/wave2/w44-remaster-icon-theme-pipeline-design.md:1` (new) | No design record for cache consolidation; counted 3 per-process theme indexes (`icon_loader.rs:1`, `projection.rs:301`, `mime.rs:256`) and an eager/lazy split. | Add design doc: file:line inventory, counted problems, XFCE screen-scoped theme precedent, target design, 7 self-compiling steps, rollback, verification limits. | UNBUILT. Counts are static, not measured; no performance claim made. Reference is `.vendor` evidence only. |
+| `crates/flamewm-integrations-linux/src/icon_theme/lru.rs:22-249` (new) | Six independent cache owners; only the shell raster cache is an LRU. `exists`, `NameMemo`, and the service result cache evict hash-ordered first keys (`caches.rs:54`, `:141`, `icon_service.rs:454`). | Add generic `BoundedLru<K,V>` with lazy recency, entry-cap eviction, LRU refresh on `get`/`insert`, non-refreshing `peek`/`contains`, and 8 unit tests. No call site consumes it. | UNBUILT. Additive, unused type; no visual change because no production path calls it. |
+| `crates/flamewm-integrations-linux/src/icon_theme.rs:18-19` | `icon_theme` had no LRU submodule; the new primitive would not compile into the crate. | Add `mod lru; pub use lru::*;` next to the other icon-theme cache exports. | UNBUILT. Additive export; new name cannot collide with an existing symbol. |
+| `docs/swarm/wave2/w44-remaster-icon-theme-pipeline-design.md:1-123` (new) | No design record for cache consolidation; counted 3 per-process theme indexes (`icon_loader.rs:1`, `projection.rs:206`, `mime.rs:256`) and an eager/lazy split. | Add design doc: file:line inventory, counted problems, XFCE screen-scoped theme precedent, target design, 7 self-compiling steps, rollback, verification limits; file:line references re-checked against current source and corrected. | UNBUILT. Counts are static, not measured; no performance claim made. Reference is `.vendor` evidence only. |
 
 Every edit above is UNBUILT: the worker brief forbids `cargo`, builds, and tests, so the orchestrator must compile and run `icon_theme::lru::tests` before trusting this slice.
 

@@ -1,163 +1,136 @@
-# x02 idle wakeups in flamewm-shell — design
+# x02 idle wakeups in `crates/flamewm-shell`: design and step 1
 
-Scope: `crates/flamewm-shell` shell loop and timer registrations, plus the shared wake slot in
-`crates/flamewm-reactor`. Goal of the unit: every timer event is deadline-driven or coalesced, with
-each timer's period and owner recorded. Constraint: visuals pixel-identical, no new dependencies,
-`.vendor/**` is read-only evidence only. No build, test, Cargo, Git or Python command was run for
-this unit (worker rules and the orchestrator's post-batch checks own those).
+Scope: idle wakeups owned by the shell process (clock tick, polling timers and
+worker cadences). This is a design record plus the first compilable step. No
+build, runtime measurement, dependency change or visual change is part of this
+unit; all claims below are counted from current source, not measured.
 
-## 1. Current structure (file:line)
+## Current structure and timer inventory
 
-Wake plumbing — `crates/flamewm-reactor/src/lib.rs`:
+Line numbers are from the current shared checkout at the time of this edit.
+Concurrent workers may move them; the symbol names are the stable anchors.
 
-- `:66-90` `WakeDeadline`: one `Cell<Option<Instant>>` plus a dirty bit; `set` is a no-op for an
-  unchanged instant, so equal-period owners cannot retrigger epoll.
-- `:158-191` `Reactor` owns the shared slot and exposes `wake_deadline()` / `owned_wake_deadline()`.
-- `:430-445` `wall_clock_delay_ms` computes the delay to the next minute (or second) boundary from
-  the current epoch time; this is the drift-free alignment primitive.
-- `:454-490` `register_wall_clock` installs one self-rescheduling wall-clock timer; a forward jump
-  realigns on the following tick.
-- `:504-525` `Reactor::dispatch` reads the earliest wake only when an owner set one; idle turns pay
-  no clock read before parking.
+| Timer | Period | Owner | Wake path | Idle contribution |
+| --- | --- | --- | --- | --- |
+| Panel clock | 60 s with seconds hidden, 1 s shown | `ShellLoop::clock_next_at`, `crates/flamewm-shell/src/app/timers.rs:217` | `publish_wake`, `app/timers.rs:247`; wall-clock minute source `crates/flamewm-shell/src/startup.rs:164` through `flamewm-reactor/src/lib.rs:458` | 1/60 Hz or 1 Hz, intentional |
+| Volume/brightness OSD | hold 1200 ms + fade 180 ms | `HOLD`, `FADE`, `crates/flamewm-shell/src/osd.rs:25-26` | `self.osd.deadline()` in `publish_wake`, `app/timers.rs:250` | 0 while card hidden |
+| Alt+Tab switcher | hold 150 ms | `HOLD_DELAY`, `crates/flamewm-shell/src/switcher.rs:29` | `self.switcher.deadline()`, `app/timers.rs:251` | 0 while overlay hidden |
+| Time-zone settle | 1100 ms | `ZONE_SETTLE`, `crates/flamewm-shell/src/app/helpers.rs:185` | `zone_settle_at`, `app/timers.rs:252` | 0 after settle |
+| Task progress | deadline-driven | `task_progress_deadline`, `app/timers.rs:253` | `publish_wake` | 0 while idle |
+| Weather refresh | 30 min | `WEATHER_REFRESH_INTERVAL`, `crates/flamewm-shell/src/weather_host.rs:22`, `next_deadline` at `:222` | `app/timers.rs:255` | 0 while no fetch pending |
+| Automatic location lookup | 6 h | `AUTO_LOOKUP_INTERVAL`, `crates/flamewm-shell/src/weather_auto.rs:21`, `next_deadline` at `:183` | `app/timers.rs:256` (added in step 1) | 0 while disabled or in flight; one wake per 6 h when settled |
+| Dock auto-hide | deadline-driven | `dock_stage.autohide`, `app/timers.rs:257-258` | `publish_wake` | 0 while dock static |
+| Dock bounce | deadline-driven | `dock_bounce_deadline`, `app/timers.rs:259-266` | `publish_wake` | 0 while no bounce |
+| Bluetooth agent | deadline-driven | `bluetooth_agent.next_deadline()`, `app/timers.rs:267-269` | `publish_wake` | 0 while no prompt |
+| Usage refresh | 300 s | `USAGE_REFRESH_INTERVAL`, `crates/flamewm-shell/src/usage_host.rs:20`, `next_deadline` at `:105` | `app/timers.rs:270` | 0 while no fetch pending |
+| Usage reprojection | 60 s, only while the popup is open | `USAGE_REPROJECT_INTERVAL`, `crates/flamewm-shell/src/app/usage.rs:8` | `app/timers.rs:271-273` | 0 while popup closed |
+| Launch feedback badge | 50 ms moving, 250 ms still, 1 s motion window | `launch_feedback.rs:22-25`, `tick` at `:206` | merged into `shared_wake`, `crates/flamewm-shell/src/startup.rs:485-496` | 0 after all launches expire |
+| Notification and toast deadlines | owner-defined | notification host, `startup.rs:481` | `shared_wake` | 0 while no toast |
+| Startup heap trim | 10 s, one-shot | `STARTUP_HEAP_TRIM_DELAY`, `crates/flamewm-shell/src/notification_host.rs:15` | `startup.rs:169` | one wake at startup |
+| D-Bus retry | 30 s to 300 s backoff | `BUS_RETRY_INTERVAL`, `bus_retry_delay`, `notification_host.rs:19,30` | `startup.rs:699`, only when bus offline | 0 when bus online |
+| Profiler first window | 5 s, one-shot | `startup.rs:373-377` | gated by `flamewm_profiler::enabled()` | 0 when profiler disabled |
+| Profiler window report | `profile_interval_secs()` seconds, repeating | `startup.rs:426-429` | gated by `flamewm_profiler::enabled()` | 0 when profiler disabled |
+| Quick-control helper | no period; nonblocking pipe and `try_wait` | `quick_controls/supervisor.rs:230,284` | driven by shell turns and child fd | 0 dedicated wakeups |
 
-Shell tick — `crates/flamewm-shell/src/app/timers.rs`:
+The reactor coalesces all published slots in one place: `WakeDeadline` at
+`crates/flamewm-reactor/src/lib.rs:72`, dirty-slot recomputation at `:176`,
+timeout bounding at `:102` and `:508`, and anchored repeat scheduling at `:146`.
 
-- `:14-202` `ShellLoop::tick`: drains event/fd results, reconciles settings, then does the clock,
-  OSD, switcher, dock, weather, usage and badge turns. Steady state is signal-driven; `:178-180`
-  records that it never polls.
-- `:206` `attach_wake` stores the reactor wake slot in `ShellLoop` (`app.rs:222`).
-- `:213-236` `rearm_clock`: arms `clock_next_at` only when the taskbar and clock item are shown;
-  the delay comes from `clock_boundary_delay` (minute boundary, or one second in seconds mode).
-- `:242-264` `publish_wake`: publishes the earliest of **11** owner deadlines into the shared slot.
-- `:342-346` `clock_boundary_delay`: pure wrapper over the reactor's wall-clock alignment.
-- `:349-380` two tests: cadence bound and earliest-deadline selection.
+## Counted problems
 
-Typed owner state — `crates/flamewm-shell/src/app/`:
+1. One periodic owner had no deadline at all: the 6 h automatic-lookup cadence
+   in `weather_auto.rs:137-177` depended on unrelated clock, pointer or worker
+   events to wake the loop. Count: 1 unrepresented cadence out of 19 owner rows
+   above. With the shell otherwise idle, the lookup did not happen on time.
+2. The shared slot already coalesces 12 shell owners into one reactor deadline,
+   but four more owners (launch badge, notifications, profiler, D-Bus retry)
+   still arm separate calloop sources. Count: 4 separate source registrations.
+3. Two profiler sources exist (one-shot and repeating) even though both share
+   one gate and one flag; they are already disabled in the normal idle case, so
+   this is a structural duplication, not an idle cost. Count: 2 registrations.
 
-- `helpers.rs:185` `ZONE_SETTLE` (1100 ms), `helpers.rs:189-192` pure `earliest_wake`.
-- `app.rs:131-135` `clock_next_at`, `clock_settings_key`, `clock_projected_sec` (one wall second
-  is painted once even when two sources land together).
-- `usage.rs:8` `USAGE_REPROJECT_INTERVAL` (60 s, open card only), `settings.rs:86-115` auto-location.
-- `weather.rs:8-18` weather tick; `weather_host.rs:222` and `usage_host.rs:105` expose deadlines.
-- `osd.rs:228,287` and `switcher.rs:241` hide deadlines; both return `None` while idle.
+No absolute CPU or wake-per-second number is claimed: builds, timers and
+runtime tracing are out of scope for this unit.
 
-Timer registrations and polling cadences (period and owner) in `crates/flamewm-shell/src/`:
+## Target design
 
-| file:line | period | owner | idle contribution |
-| --- | --- | --- | --- |
-| `main.rs:1097-1101` | next wall minute (≤60 s), self-rescheduling | reactor clock → `clock_due` | **1/60 Hz even when the clock is hidden** |
-| `main.rs:1103-1108` | one-shot startup delay | free-heap trim | 0 |
-| `main.rs:1309-1315` | one-shot 5 s | profiler window, `flamewm_profiler::enabled()` gate | 0 when profiling off |
-| `main.rs:1362-1367` | repeating `profile_interval` | profiler, same gate | 0 when profiling off |
-| `main.rs:1632-1642` | `bus_retry_delay(attempt)` one-shot, exponential | session control-bus attach | 0 once attached |
-| `polkit_answer.rs:126` | `answer_timeout` one-shot | pending polkit helper | 0 |
-| `quick_controls/host/run.rs:165-173` | repeating `profile_interval_secs` | popup-host profiler, gated | 0 when profiling off |
-| `timers.rs:213-236` | next wall minute, or 1 s in seconds mode | panel clock, armed only while shown | 1/60 Hz or 1 Hz while shown, 0 hidden |
-| `timers.rs:242-264` | earliest of 11 owner deadlines | one shared reactor wake slot | coalesces equal deadlines |
-| `launch_feedback.rs:22-25,76-105` | 50 ms moving / 250 ms still | launch badge, only while a launch is visible | 0 |
-| `weather_host.rs:222`, `weather_auto.rs:21` | settings interval / 6 h | weather + auto-location fetch | 0 while not due |
-| `usage_host.rs:105`, `usage.rs:8` | settings interval / 60 s open-card reproject | usage fetch + card | 0 while card closed |
-| `osd.rs:228,287`, `switcher.rs:241` | hide deadline | OSD / Alt-Tab card | 0 |
-| `main.rs:1239,1262,1305,1369` + `:1420-1433` | n/a (handles, not timers) | 5 wake handles aliasing one slot | coalesced |
+Every shell timer exposes an absolute `Option<Instant>` deadline from its
+semantic owner. `ShellLoop::publish_wake` takes the earliest of those deadlines
+and writes a single reactor `WakeDeadline`. A timer contributes `None` while it
+has no outstanding work, so an idle shell publishes no deadline and parks in
+epoll until an fd event arrives. Repeating cadences are anchored to their start
+instant, never to `Instant::now()` of the callback, so a suspend produces one
+realigned wake instead of a catch-up burst. Worker completions keep their fd
+wake and deliberately publish no deadline while in flight.
 
-## 2. Counted problems (no fresh measurement was run)
+Visuals stay pixel-identical: no projection, template, style or redraw path is
+changed. The only new state is a deadline value consumed by the reactor timeout.
 
-These are static counts from `rg` over the named paths, not perf measurements:
+## Steps (each compiles alone)
 
-- **1** unconditional periodic wake source at idle: `register_wall_clock` at `main.rs:1097`, which
-  fires every minute even when the taskbar is disabled or the clock item is off. At that turn the
-  `timers.rs:134` guard sees `clock_next_at == None` and paints nothing — a pure idle wake.
-- **2** owners for one clock boundary: the reactor minute timer (`main.rs:1097`) and the shell
-  deadline (`timers.rs:229`). `app.rs:133-135` `clock_projected_sec` deduplicates the *paint* but
-  not the wake, so both can dispatch around the same wall boundary.
-- **6** `register_timer` calls in the crate (`main.rs` ×4, `polkit_answer.rs` ×1,
-  `quick_controls/host/run.rs` ×1); 5 of 6 are one-shot or profiler-gated and contribute 0 at idle.
-- **5** wake handles alias one slot (`main.rs:1239,1262,1305,1369` plus the badge path at
-  `:1420-1433`); this is already coalesced by `WakeDeadline`.
-- **11** deadlines are collected by `publish_wake`, but the step-1 test at `timers.rs:358-378`
-  exercises `earliest_wake` with only **6** placeholder entries, so the production list and the
-  test can drift apart without failing.
-- **0** measured idle-wake baseline: no scoped timer trace was collected in this unit. The reactor
-  has a `FLAMEWM_TIMER_TRACE` gate at `lib.rs:527-537` ready for step 5.
+1. **Implemented here.** Add `AutoLookup::next_deadline()` and include it in
+   `publish_wake`. Tests cover disabled, in-flight, settled and re-armed states.
+2. Move the launch-badge and notification deadlines into one typed contribution
+   list consumed by `publish_wake`, leaving the existing fd wakes intact.
+3. Replace the two gated profiler calloop timers with one gated deadline in the
+   shared slot, preserving the first-window and repeating report flags.
+4. Route the reactor wall-clock timer through the anchored
+   `next_repeat_deadline` helper used by other repeating sources, keeping the
+   minute alignment rule and the visual boundary unchanged.
+5. Replace the inline deadline array in `publish_wake` with a typed
+   `WakeContribution` list so each owner's period and idle behavior can be
+   audited in one place. A concurrent slice in this shared checkout already
+   introduced the pure `earliest_wake` minimum helper and its two tests; that
+   helper is retained as the selection rule and this step only types its inputs.
 
-## 3. Target design
+Each step is independently revertible and does not depend on a later step.
 
-One owner per mechanism, behind the existing typed facades:
+## Reference precedent and choice
 
-1. `WakeDeadline` stays the single reactor wake slot. Every shell owner publishes a deadline; equal
-   or later deadlines coalesce in `earliest_wake`. No owner creates its own periodic timer for a
-   boundary another owner already publishes.
-2. The panel clock has exactly one wake owner. In seconds mode the shell deadline (1 Hz) is that
-   owner; in minute mode the wall-boundary alignment comes from `clock_boundary_delay`, and the
-   redundant unconditional reactor timer is retired. Hidden taskbar/clock arms no deadline, so idle
-   wakeups drop to zero.
-3. Fetch/scheduler work (weather, auto-location, usage) stays deadline-driven: `None` while no
-   request is in flight, one absolute deadline while one is, never a free-running poll.
-4. Transient UI (OSD, switcher, badge, dock) arms a single hide/poll deadline only while visible.
-5. Visual alignment is preserved by deriving every deadline from the wall clock
-   (`wall_clock_delay_ms`), so `%H:%M` still changes exactly on the minute and seconds still change
-   on the second. No new dependencies; no pixel path is edited.
+- `.vendor/vela-main/common/audio/levelmeter.cpp:274-282` stops the tick timer
+  when there are no monitors and starts it only while work is active. Choice
+  ported: publish no deadline while automatic location is disabled or its
+  worker is in flight, and publish one absolute deadline only when idle and
+  settled.
+- `.vendor/cosmic-epoch/cosmic-comp/src/lib.rs:345-355` coalesces refreshes
+  with a single scheduled token instead of multiple timer sources. Choice
+  ported: one shared `earliest_wake` slot rather than a per-owner timer.
+- `.vendor/cosmic-epoch/cosmic-applets/cosmic-applet-time/src/window.rs:387-426`
+  aligns the minute period to `Timestamp::now() % period`, skips missed ticks
+  and re-arms when `show_seconds` changes. Choice ported: retain the same
+  semantics already implemented by `clock_boundary_delay` and `rearm_clock`.
+- `.vendor/cosmic-epoch/cosmic-panel/cosmic-panel-bin/src/xdg_shell_wrapper/mod.rs:99-125`
+  drives dispatch from registered sources rather than a poll. Choice ported:
+  keep the single-slot discipline realized by `WakeDeadline`.
+- `.vendor/vela-main/shell/src/requested.h:26-50` starts a single-shot timer only
+  while a request is pending. Choice ported: keep the arm-while-in-flight rule
+  already used by the OSD, switcher, weather and usage deadlines.
 
-## 4. Steps — each compiles alone
+The port is semantic only. No Qt or cosmic code, layout or dependency was
+copied; the implementation uses the crate's existing `Instant`, `Duration` and
+`WakeDeadline` types. `.vendor/**` remained read-only evidence.
 
-**Step 1 (implemented with tests, UNBUILT, already present in this shared checkout).** Pure
-`earliest_wake` in `app/helpers.rs:189-192`; wired into `publish_wake` at `app/timers.rs:242-264`
-so all 11 owner deadlines pass through one minimum; two tests at `app/timers.rs:351-380`
-(cadence bound, earliest selection). The helper is additive and behavior-neutral: the call site is
-one expression over the same deadlines. Rollback: remove the helper and tests and restore the
-inline minimum in `publish_wake`.
+## Step 1 changes and risk
 
-**Step 2.** Introduce a typed `WakeOwners` value holding the 11 deadlines, use it in `publish_wake`,
-and extend the step-1 test to pass the real owner set. Compiles alone because the value is additive
-and the call site stays one expression. Rollback: restore the inline array and the 6-entry test.
+- `crates/flamewm-shell/src/weather_auto.rs:183` adds `next_deadline`, returning
+  `None` while disabled or in flight and `last_started + AUTO_LOOKUP_INTERVAL`
+  otherwise. Risk: an in-flight worker publishes no deadline, so a worker that
+  never answers still relies on its existing result fd; this avoids a past-due
+  deadline busy-poll.
+- `crates/flamewm-shell/src/weather_auto.rs:416` adds the unit test.
+- `crates/flamewm-shell/src/app/timers.rs:256` adds the deadline to the shared
+  slot. Risk: an enabled automatic location now refreshes while idle every six
+  hours where it previously waited for another event; that is the configured
+  behavior of the feature, not a rendering change.
 
-**Step 3.** Remove the unconditional `register_wall_clock` block at `main.rs:1097-1101` and retire
-`clock_due` from `ShellLoop::tick` (`timers.rs:14,17,130`, call site `main.rs:1410`), leaving
-`clock_next_at` as the sole clock owner. `rearm_clock` already realigns from the wall clock after a
-resume jump. Compiles alone once the signature and its single call site change together; visuals
-are identical because both sources targeted the same wall boundary, and the `clock_projected_sec`
-guard is unchanged. Rollback: restore the registration, the flag and the parameter.
+## Rollback
 
-**Step 4.** Extract a pure `clock_deadline(shown, show_seconds) -> Option<Duration>` seam from
-`rearm_clock` (`timers.rs:213-236`) and test hidden/taskbar-off, minute and seconds transitions.
-Compiles alone with a delegation-only edit. Rollback: restore the inline body and delete the tests.
+Remove the `self.auto_lookup.next_deadline()` entry from `publish_wake`, delete
+`AutoLookup::next_deadline` and its test, and restore the `AutoLookup` impl to
+its prior form. No settings key, protocol, artifact or visual asset changes, so
+rollback is a source-only reversal.
 
-**Step 5.** Add a scoped idle-wake harness using the existing `FLAMEWM_TIMER_TRACE` gate
-(`reactor/src/lib.rs:527-537`) to count dispatches per minute before and after step 3; harness only,
-no production change. Compiles alone. Rollback: delete the harness.
+## Verification status
 
-No persistent state, schema or config changes in any step; rollback is a file-hunk revert.
-
-## 5. Reference-first port record
-
-Question: how do upstream shells drive a clock label without a free-running second timer, and how
-do they keep transient work from ticking while idle? Active owner: `app/timers.rs` (shell deadline
-and shared wake) and `flamewm-reactor` (single wake slot).
-
-- `.vendor/cosmic-epoch/cosmic-applets/cosmic-applet-time/src/window.rs:387-426`. The clock applet
-  uses a 1 s `tokio::time::interval` when `show_seconds` is on, re-arms to a 60 s `interval_at`
-  aligned to `Timestamp::now() % period` when it is off (`:413-424`), sets
-  `MissedTickBehavior::Skip` (`:390`), and re-arms on a settings change (`:405-425`).
-  **Choice:** port only the semantics — wall-clock-aligned 60 s period, skip missed ticks, re-arm on
-  settings change. FlameWM already has these in `clock_boundary_delay` (`timers.rs:342`) and
-  `rearm_clock` (`:213`); no `tokio` interval, constant or code was copied, and no new dependency.
-- `.vendor/cosmic-epoch/cosmic-panel/cosmic-panel-bin/src/xdg_shell_wrapper/mod.rs:99-125`. Pacing
-  is driven by frame callbacks and calloop sources, so `event_loop.dispatch` can use generous
-  timeouts because a source wakes the loop instead of a poll. **Choice:** adopt the same
-  single-source discipline, already realized by `WakeDeadline` (`reactor/src/lib.rs:66-90`) and
-  `publish_wake` (`timers.rs:242`); nothing ported verbatim.
-- `.vendor/vela-main/shell/src/requested.h:26-50`. A `QTimer` is `setSingleShot(true)` and started
-  only while a request is pending (`:33-48`), so an idle shell has no request timer at all.
-  **Choice:** port the "arm only while work is in flight" rule, already reflected in the OSD,
-  switcher, weather and usage deadlines (`timers.rs:249-263`); no Qt type or code was copied.
-
-All reference paths stayed read-only evidence; no path was added to
-`docs/ARCHITECTURE_EXCEPTIONS.toml`.
-
-## 6. Verification status
-
-Step 1's pure helper, its production wiring and its two tests are present in the shared checkout
-and were verified by reading current source; they were **not duplicated**. All counts above are
-static `rg` counts, not measurements. No `cargo`, build, test, Git or Python command was run (worker
-rules forbid them); the orchestrator runs checks after the batch lands. Step 1 is **UNBUILT** and
-its tests are unrun; every edit recorded in `x02-idle-wakeups-shell.md` is marked UNBUILT.
+All edits are UNBUILT. Builds, tests and commits are deliberately excluded from
+this worker brief and are delegated to the orchestrator after the batch lands.

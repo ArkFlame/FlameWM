@@ -21,15 +21,15 @@
   `inherits_only_parse_matches_full_parse` (lazy-index parity test).
 - `crates/flamewm-integrations-linux/src/icon_theme/caches.rs:19,44-51,107-113`
   — `EXISTS_CAP = 4096`, generation-scoped existence cache and byte estimate.
-- `crates/flamewm-integrations-linux/src/icon_service.rs:145-150` —
+- `crates/flamewm-integrations-linux/src/icon_service/cache.rs:10-11` —
   `RESULT_CACHE_ENTRIES = 2048`, `RESULT_CACHE_BYTES = 512 KiB * 4 = 2 MiB`.
-- `crates/flamewm-integrations-linux/src/icon_service.rs:517-536` —
+- `crates/flamewm-integrations-linux/src/icon_service.rs:439-465` —
   `IconService::finish`, which posts decoded results into the shared cache;
-  `icon_service.rs:539-573` — `ResultCache` with a running `bytes` total,
+  `icon_service/cache.rs:79-113` — `ResultCache` with a running `bytes` total,
   `result_memory` and `empty_index`.
-- `crates/flamewm-integrations-linux/src/icon_service.rs:1358-1395` —
+- `crates/flamewm-integrations-linux/src/icon_service/cache.rs:171-206` —
   `result_cache_eviction_honours_byte_and_entry_limits` (original budget test);
-  `icon_service.rs:1397-1418` — the new
+  `icon_service/cache.rs:208-228` — the new
   `oversized_result_is_not_cached_and_byte_bound_stays_absolute`.
 
 ## Counted problems
@@ -40,7 +40,7 @@
    1024x1024 RGBA result is `1024*1024*4 + 96 = 4,194,400` bytes, about 2.0x
    the 2,097,152-byte bound, so it emptied the cache and still left
    `cache.bytes > RESULT_CACHE_BYTES`, contradicting the assertion at
-   `icon_service.rs:1381`. Count: one oversized decoded icon was enough.
+   `icon_service/cache.rs:189`. Count: one oversized decoded icon was enough.
    `RasterCache::insert` already had the matching guard (`icons/mod.rs:358`);
    the two decoded-icon caches disagreed.
 2. Full `IconThemeIndex::parse` (`index.rs:18-79`) materialises a `sections`

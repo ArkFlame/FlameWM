@@ -253,6 +253,7 @@ impl ShellLoop {
             self.task_progress_deadline,
             self.clock_next_at,
             self.weather.next_deadline(now),
+            self.auto_lookup.next_deadline(),
             self.dock_stage
                 .autohide
                 .and_then(|model| model.deadline(now)),

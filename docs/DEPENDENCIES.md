@@ -43,6 +43,7 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 | libpulse0 | libpulse | Depends | flamewm-audio-helper (NEEDED) | Audio helper does not start |
 | libpam0g | pam | Depends | flamewm-lock loads libpam.so.0 | Lock screen cannot authenticate |
 | libpam-runtime | pambase | Depends | packaging/pam.d/flamewm-lock includes common-auth and common-account | Lock screen cannot authenticate |
+| libpam-modules | pam | Depends | pam_unix, pam_deny, pam_permit loaded by common-auth and common-account (the only modules the lock service reaches) | Lock screen cannot authenticate |
 | libxft2 | libxft | Depends | flamewm-render-x11 text (Xft loads on first text draw) | Text falls back to core X11 fonts (degraded, not fatal) |
 | libfontconfig1 | fontconfig | Depends | Xft font discovery; flamewm-lock and flamewm-render-x11 load libfontconfig | Same fallback as libxft2 |
 | libgbm1 | mesa | Depends | flamewm-wayland (NEEDED); DRM backend buffers | Wayland binary does not start |
@@ -51,8 +52,14 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 | libudev1 | systemd-libs | Depends | flamewm-wayland (NEEDED); device enumeration | Wayland binary does not start |
 | libegl1 | libglvnd | Depends | Wayland EGL renderer (probe requires it on both backends); flamewm-apps GPU blur (dlopen, CPU fallback) | Wayland session fails its probe; X11 uses CPU blur |
 | libgles2 | libglvnd | Depends | Wayland GLES renderer (probe requires it on both backends); flamewm-apps GPU blur (dlopen, CPU fallback) | Wayland session fails its probe; X11 uses CPU blur |
+| libegl-mesa0 | mesa | Depends | Mesa EGL vendor library that glvnd loads behind libegl1 (Wayland EGL renderer) | No Mesa EGL vendor; Wayland session fails its probe |
+| libgl1-mesa-dri | mesa | Depends | Mesa DRI and Gallium drivers loaded by libgbm and EGL (Wayland DRM backend, GPU blur) | No hardware or software GL driver; Wayland DRM session fails its probe |
 | python3 | python | Depends | packaging/libexec flamewm-desktop-services (autostart, polkit, notifications bridge) | Session starts without the services bridge (degraded) |
 | xwayland | xorg-xwayland | Depends | flamewm-wayland spawns Xwayland for X11 clients (probe requires it) | Wayland session fails its probe; X11 session unaffected |
+| xkb-data | xkeyboard-config | Depends | XKB rules, symbols and models read by libxkbcommon keymap compile (Wayland DRM and nested keyboard) | No keymap: keyboard input is dead on the Wayland path |
+| fonts-dejavu-core | ttf-dejavu | Recommends | Default sans UI font when no other font is installed (fontconfig fallback) | Only the bundled DejaVuSansMono is available; sans text may fall back to nothing |
+| policykit-1 | polkit | Recommends | polkitd, the authorization backend the FlameWM polkit authentication agent registers with | Agent cannot register; privileged actions get no prompt |
+| dbus-daemon | dbus | Recommends | Owns `dbus-run-session`, which the Wayland session wrapper uses to start a private bus when none exists (Arch `dbus` ships it too) | Wrapper runs `dbus-launch` if present, else no bus: portals, notifications and D-Bus activation degrade |
 | xdg-utils | xdg-utils | Depends | xdg-open and xdg-mime (Explorer `mime.rs` shells out to xdg-mime; portal file and URL opening) | Explorer MIME lookup and file/URL opening fail |
 | shared-mime-info | shared-mime-info | Depends | MIME type database read by xdg-mime (Explorer `mime.rs`) | MIME types unknown; default-app lookup fails |
 | breeze-icon-theme | breeze-icons | Recommends | Default icon theme Breeze (LGPL-3.0+); bundled glyphs cover shell only | App icons fall back to hicolor |
@@ -69,7 +76,10 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 | libnotify-bin | libnotify | Recommends | notify-send (Explorer notifications) | Notifications silently skipped |
 | dunst | dunst | Recommends | Notification daemon; bundled packaging/notifications/dunstrc | No notification popups (another daemon can be used) |
 | fontconfig | - | Recommends | fc-list font enumeration (covered on Arch by libfontconfig1 to fontconfig) | Font enumeration unavailable |
-| systemd | systemd | Recommends | systemd-logind seat for the Wayland DRM session; busctl, loginctl, systemctl (reboot and poweroff). elogind also provides logind | DRM Wayland session cannot take the seat; power actions fail |
+| elogind | elogind | Recommends | logind seat for the Wayland DRM session on non-systemd systems (sysvinit, runit); same D-Bus API as systemd-logind. Alternative: systemd | DRM Wayland session cannot take the seat; power actions fail |
+| libpam-elogind | elogind | Recommends | PAM session module that registers the login session with elogind (alternative: libpam-systemd) | Sessions are not registered with logind; DRM seat may be denied |
+| xinit | xorg-xinit | Recommends | `startx` and `xinit` launch of the X11 session on systems without a display manager | Session starts only through a display manager |
+| xserver-xorg-core | xorg-server | Recommends | X server for the X11 session when no display manager supplies one (alternative: xserver-xorg) | Nothing to start the X11 session on a bare system |
 | xdg-desktop-portal | xdg-desktop-portal | Recommends | Portal frontend for packaging/xdg-desktop-portal/flamewm-portals.conf | No portal dialogs |
 | xdg-desktop-portal-gtk | xdg-desktop-portal-gtk | Recommends | Default portal backend (`default=gtk`) | No GTK portal backend |
 | x11-xserver-utils | xorg-xrandr | Suggests | xrandr layout query and restore at login (flamewm-x11-desktop, flamewm-wm) | Display layout not restored |
@@ -92,9 +102,9 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 
 ## Deliberately not declared
 
-- **X server (xserver-xorg, Xorg) and xinit**: no shipped binary runs `startx` or
-  `xinit`. The X11 session is launched by a display manager, which supplies the X
-  server. The package does not depend on a display manager.
+- **Display manager**: the package does not depend on one. `xinit` and
+  `xserver-xorg-core` are Recommends (not Depends) so `startx` and bare-system X11
+  sessions work; a display manager that brings its own X server still works.
 - **Xvfb (xvfb)**: used only by `crates/*/tests`. Not runtime.
 - **pw-cli (pipewire-bin), tesseract (tesseract-ocr)**: used only by
   `crates/flamewm-x11-canary` (test harness). Not runtime.
@@ -103,9 +113,11 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
   requirement.
 - **Essential or base utilities**: bash, coreutils, util-linux (lsblk, setsid, renice),
   procps (pgrep), tar, xz-utils, sh, env, sleep, kill. Present on every base install.
-- **dbus-bin**: provides dbus-update-activation-environment. Used by the session wrapper,
-  which degrades portal environment integration without it. Not declared (dbus-daemon
-  installs the bus; dependency relation not verified here).
+- **dbus-bin**: provides dbus-update-activation-environment (verified with `dpkg -S`). Used by the
+  session wrapper, which degrades portal environment integration without it. Not declared.
+- **dbus-run-session**: owned by dbus-daemon (verified with `dpkg -S` on Ubuntu 26.10; declared
+  as a Recommends row above). **dbus-launch**: owned by dbus-x11, not declared; the wrapper
+  uses it only when present.
 - **Desktop applications launched by the user** (dolphin, konsole, flamewm-finder): chosen
   by the user, not dependencies.
 - **Hermes model proxy (optional runtime)**: when a Hermes OpenAI-compatible proxy already runs on

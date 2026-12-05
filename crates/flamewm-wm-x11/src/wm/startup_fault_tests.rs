@@ -8,8 +8,8 @@ use super::{
 };
 use super::{ExtensionQuery, is_destroyed_window_race, optional_extension_fault, renderer_fault};
 use crate::startup_failure::{
-    connect_cause, startup_failure_line, startup_failure_report, startup_stage,
-    startup_stage_timing_line,
+    connect_cause, shortcut_grab_notice, startup_failure_line, startup_failure_report,
+    startup_stage, startup_stage_timing_line,
 };
 use crate::{empty_randr_resources, randr_resource_fault};
 use x11rb::errors::ReplyOrIdError;
@@ -286,7 +286,15 @@ fn lost_connection_report_has_no_absent_extension_records() {
 
 #[test]
 fn startup_failure_line_names_each_stage() {
-    for stage in ["connect", "integrations", "catalog", "become-wm", "scan"] {
+    for stage in [
+        "connect",
+        "reactor",
+        "integrations",
+        "catalog",
+        "icons",
+        "become-wm",
+        "scan",
+    ] {
         let line = startup_failure_line(stage, "boom");
         assert!(
             line.starts_with(&format!(
@@ -337,4 +345,36 @@ fn startup_stage_timing_line_formats_each_stage_with_elapsed_ms() {
             format!("FLAMEWM-X11-STARTUP-STAGE stage={stage} elapsed_ms={ms}")
         );
     }
+}
+
+#[test]
+fn provider_stage_names_its_blast_radius() {
+    let line = startup_failure_line("provider", "provider stopped");
+    assert!(
+        line.starts_with(
+            "FLAMEWM-X11-STARTUP-FAIL stage=provider cause=provider stopped blast_radius="
+        ),
+        "{line}"
+    );
+    assert!(line.contains("blast_radius=session provider unavailable"));
+}
+
+#[test]
+fn tagged_provider_error_keeps_stage_and_cause() {
+    let error = startup_stage("provider", "provider stopped");
+    assert_eq!(
+        startup_failure_report(error.as_ref()),
+        startup_failure_line("provider", "provider stopped")
+    );
+}
+
+#[test]
+fn shortcut_grab_notice_keeps_cause_and_names_blast_radius() {
+    let notice = shortcut_grab_notice("access denied");
+    assert!(
+        notice.starts_with(
+            "flamewm: startup shortcuts were not grabbed: access denied; blast_radius="
+        )
+    );
+    assert!(notice.contains("blast_radius=keyboard shortcuts are unavailable"));
 }

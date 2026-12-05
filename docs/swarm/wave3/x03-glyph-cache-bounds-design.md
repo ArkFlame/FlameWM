@@ -4,7 +4,8 @@ Route evidence: workspace version 0.1.7 (`Cargo.toml:5`; `scripts/version` reads
 through Python, which this brief forbids, so the file was read instead). Routes from
 `.opencode/ROUTES.md`: source-first (callers and owners), reference-mining (`.vendor/**` evidence),
 rust-systems (ownership and native boundary). The task brief overrides skill read budgets, so no
-route skill was loaded for this unit. No build, Cargo, Git or Python command was run.
+route skill was loaded for this unit. No build, Cargo, Git or Python command was run. Line numbers
+are a snapshot taken at the end of this unit; this is a shared checkout and other workers shift them.
 
 ## Current structure (file:line)
 
@@ -12,22 +13,22 @@ All production code lives behind the `glyphs` facade of `crates/flamewm-render-c
 
 - `src/glyphs.rs:35-46` — `GlyphMask` (8-bit coverage bitmap plus placement).
 - `src/glyphs.rs:50-59` — `TextMask` (assembled run).
-- `src/glyphs.rs:62-65` — `GlyphEntry { mask, used }`; `src/glyphs.rs:68-71` — `AdvanceEntry`.
-- `src/glyphs.rs:76` — `GLYPH_BYTE_CAP = 8 * 1024 * 1024`.
-- `src/glyphs.rs:78-90` — `FontCache { font, glyphs, advances, uses, glyph_bytes }`.
-- `src/glyphs.rs:95-112` — `evict_for_glyph`, the LRU plus byte-cap policy (step 1 of this design).
-- `src/glyphs.rs:115-127` — `FontCache::tick` and `FontCache::make_room_for_glyph` delegation.
-- `src/glyphs.rs:129-140` — `make_room_for_advance` (entry cap only; fixed-size entries).
-- `src/glyphs.rs:238-262` — `Run::glyph`: lookup, rasterize, admit, insert.
-- `src/glyphs.rs:280-296` — `Run::advance`: shared glyph/advance lookup, no rasterization.
-- `src/glyphs.rs:322-335` — `trim_caches`; `src/glyphs.rs:337-349` — `unload`.
-- `src/glyphs.rs:355-359` — `cache_stats() -> Option<(usize, usize)>`.
-- `src/glyphs.rs:803-879` — unit tests added in step 1.
+- `src/glyphs.rs:115-118` — `GlyphEntry { mask, used }`; `src/glyphs.rs:121-124` — `AdvanceEntry`.
+- `src/glyphs.rs:129` — `GLYPH_BYTE_CAP = 8 * 1024 * 1024`; `src/glyphs.rs:204` — `CACHE_LIMIT = 1024`.
+- `src/glyphs.rs:131-143` — `FontCache { font, glyphs, advances, uses, glyph_bytes }`.
+- `src/glyphs.rs:145-169` — `evict_for_glyph`, the LRU plus byte-cap policy (step 1 of this design).
+- `src/glyphs.rs:172-183` — `FontCache::tick` and `FontCache::make_room_for_glyph` delegation.
+- `src/glyphs.rs:186-198` — `make_room_for_advance` (entry cap only; fixed-size entries).
+- `src/glyphs.rs:309-333` — `Run::glyph`: lookup, rasterize, admit, insert (call at `:326`).
+- `src/glyphs.rs:351-367` — `Run::advance`: shared glyph/advance lookup, no rasterization.
+- `src/glyphs.rs:393-405` — `trim_caches`; `src/glyphs.rs:412-418` — `unload`.
+- `src/glyphs.rs:426-430` — `cache_stats() -> Option<(usize, usize)>`.
+- `src/glyphs.rs:897-977` — unit tests added in step 1.
 
 ## Counted problems and gaps
 
 - Eviction tests before this unit: **0**. `rg` found `make_room_for_glyph` at only its definition
-  and one call site (`src/glyphs.rs:255`), with no test exercising it.
+  and one call site, with no test exercising it.
 - Byte-cap observability: `cache_stats` returns a **2**-tuple (glyph entries, advance entries);
   `glyph_bytes` is not exported, so a perf harness can see entry counts but not the byte budget.
 - Testability: the policy was a `FontCache` method, so any test needed a parsed `Font` and silently
@@ -66,15 +67,15 @@ entry table capped by `CACHE_LIMIT`. `trim_caches` clears both tables and their 
 
 ## Rollback
 
-Step 1 reverts by restoring the inline body of `FontCache::make_room_for_glyph` from
-`src/glyphs.rs:102-122` of the pre-change file and deleting `evict_for_glyph` plus the four tests;
-no other module imports the helper, so nothing else changes. Steps 2 and 3 revert independently by
-restoring the previous `cache_stats` signature or the linear scan. No new dependencies are added.
+Step 1 reverts by restoring the inline body of `FontCache::make_room_for_glyph` and deleting
+`evict_for_glyph` plus the four tests; no other module imports the helper, so nothing else changes.
+Steps 2 and 3 revert independently by restoring the previous `cache_stats` signature or the linear
+scan. No new dependencies are added.
 
 ## Step 1 result (UNBUILT)
 
-Production edit: one refactor at `src/glyphs.rs:95-112` and `:124-126` — the eviction body moved
+Production edit: one refactor at `src/glyphs.rs:145-169` and `:181-183` — the eviction body moved
 verbatim into `evict_for_glyph` and the method now delegates. No cap, tick, insertion order or
-raster path changed; pixels stay identical. Tests at `src/glyphs.rs:803-879` construct synthetic
+raster path changed; pixels stay identical. Tests at `src/glyphs.rs:897-977` construct synthetic
 `GlyphEntry` values with `Arc<GlyphMask>` coverage vectors, so they run without a font and exercise
 the real production helper. All edits are **UNBUILT**; no Cargo command was permitted in this unit.

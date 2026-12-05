@@ -1,145 +1,112 @@
-# x01 damage tracking and frame pacing — design
+# x01 damage tracking and frame pacing: design
 
-Scope: `crates/flamewm-wm-wayland` render path (nested winit and tty/DRM).
-Goal of the unit: repaint only damaged regions and issue zero frames when nothing changed.
-Constraint: visuals stay pixel-identical; no new dependencies; `.vendor/**` is evidence only.
+Scope: `crates/flamewm-wm-wayland` nested winit render path, with the tty path as the
+reference implementation of the same rule. Reference: `.vendor/smithay-master`.
 
-## 1. Current structure (file:line)
+## Current structure (file:line)
 
-Nested winit path — `crates/flamewm-wm-wayland/src/render/mod.rs`:
+| Where | Role |
+| --- | --- |
+| `state/frame_pacing.rs:6-34` | Typed `FrameDecision` / `plan_frame`: zero paints for an idle tty output. |
+| `state/frame_pacing.rs:39-54` | `SceneBuild::CursorOnly` versus `Full`. |
+| `state/redraw.rs:14-29` | `request_paint` (scene dirty) versus `request_cursor_paint` (repaint only). |
+| `state/redraw.rs:129-169` | `WINIT_FRAME_INTERVAL` coalescing and the frame timestamp. |
+| `render/gl_probe.rs:43-61` | Pure `buffer_age_probe_allowed` and `frame_age` (cursor-only age 1). |
+| `render/mod.rs:773-815` | `render_frame`: the nested winit frame opportunity and its inline gate. |
+| `render/mod.rs:817-1042` | `render_into`: element build, damage draw, submit, callbacks, scene cache. |
+| `render/mod.rs:988-1020` | `state.damage.render_output(...)` and the no-op-motion age-0 fallback. |
+| `render/mod.rs:1027` | `backend.submit(damage.as_deref())` on every paint. |
+| `drm/mod.rs:334-337` | TTY path consumes `take_scene_dirty()` and `scene_build`. |
 
-- `:1` module owns frame composition, layer surfaces, titlebars, popups and frame callbacks.
-- `:12` imports smithay's `OutputDamageTracker` as a real crate dependency (not `.vendor`).
-- `:66-79` `SCENE_GENERATION` atomic plus `bump_scene_generation` / `scene_generation`; one bump per
-  observed scene change, so cursor-only paints keep the previous generation.
-- `:81-97` `SceneCache` and the thread-local `WINIT_SCENE` slot (generation, size, scale, pointer
-  owner, cursor slice length, element list).
-- `:99` `CLEAR` colour used by every draw path.
-- `:353-369` `build_elements_into` appends the scene into one reusable `Vec<Elem>`.
-- `:386-395` `covers`, `:403-405` `frame_reaches_output`, `:416-439` `MAX_OCCLUDERS = 64` and
-  `collect_occluders`: opaque-region culling of lower windows.
-- `:773-819` `render_frame`: stamps pacing, consumes `scene_dirty`, and applies the zero-frame gate
-  at `:789-797` through `crate::state::nested_frame`.
-- `:821-1046` `render_into`: refresh backdrops, lock screen, cached/full scene selection at
-  `:873-893`, readbacks, damage swap and age at `:920-935`, composite pass at `:992-1006`, the
-  window damage draw at `:1007-1024`, submit at `:1027`, callbacks at `:1031`, cache store at
-  `:1033-1044`.
-- `:1013-1022` the cursor-only recovery: when smithay reports no damage, repeat with age 0 so a
-  damage swap can never present an undrawn back buffer.
-- `:1116-1187` `send_frame_callbacks` uses the same visibility predicate as element building.
+## Counted problems
 
-Damage-swap state — `src/render/gl_probe.rs`:
+1. The nested gate is one inline condition (`render/mod.rs:787-793`). The tty backend has a typed
+   decision (`frame_pacing.rs:24`); the nested path has none, so the "zero frames when nothing
+   changed" rule cannot be tested without a window system. One rule, two representations.
+2. `render_into` recaptures the desktop backdrop and the dock backdrops on *every* nested paint
+   (`render/mod.rs:835` and `:837`), two renderer passes before the damage decision is made, even
+   for a cursor-only frame that reuses the cached scene (`:869-889`).
+3. `backend.submit` is called once per paint (`render/mod.rs:1027`) unconditionally. Smithay's
+   tracker reports `damage: None` when nothing is damaged (`.vendor/.../damage/mod.rs:365-368`),
+   so an unchanged frame still performs a swap/present and drives callbacks.
+4. Repeated pointer motion at the same pixel has no element damage; `render/mod.rs:1013-1019`
+   re-renders with age 0, i.e. a full repaint for a frame whose pixels are identical.
+5. Frame callbacks go out on every submitted frame (`render/mod.rs:1027` then `:1031`). An idle
+   client is woken at the refresh rate even when its surface never changes.
 
-- `:4-9` `is_software_renderer`; `:11-25` four process statics (`BUFFER_AGE_REFUSED`,
-  `FIRST_FRAME_SUBMITTED`, `WINIT_DAMAGE_SWAP`, `WINIT_PROBE_DONE`).
-- `:30-40` `note_winit_buffer_age` records exactly one post-present answer.
-- `:43-45` `buffer_age_probe_allowed`; `:51-61` `frame_age` (age 1 for cursor-only damage swaps);
-  `:63-74` backend/renderer refusal latches; `:76-92` one-time GL renderer log.
+Visual contract: every step must leave the presented pixels byte-identical. Steps may reduce *how
+often* a frame is submitted, never what a submitted frame contains.
 
-Typed decision facade — `src/state/frame_pacing.rs`:
+## Reference port (path + choice)
 
-- `:3-249` tty decisions: `FrameDecision`, `plan_frame`, `SceneBuild`, `scene_build`, `arm_retry`,
-  `retry_owed`, `SYNC_WAIT_BUDGET`, `SyncWait`, `sync_wait_decision`, `scan_failed`, `GpuProbe`,
-  `pick_gpu`, `OutputFrames` with its typed transitions.
-- `:251-282` `NestedFrame` and the pure `const fn nested_frame` (four bool inputs, `Paint`/`Idle`).
-- `:284-308` three unit tests for that gate.
-- Re-exported at `src/state/mod.rs:5-11`.
+`.vendor/smithay-master/src/backend/renderer/damage/mod.rs`:
 
-tty/DRM path — `src/drm/mod.rs`:
+- `:326-371` `OutputDamageTracker::render_output(age, elements, clear)` returns
+  `RenderOutputResult::skipped` when `self.damage` is empty (`:365-368`).
+- `:742-761` an age with no matching old damage expands damage to the whole output; this is why
+  age 0 is the safe fallback and age 1 with a proven swap is the damage-only path.
+- `:435-469` `damage_output` can compute the same decision without rendering.
 
-- `:14` states the rule lives in the typed facade so it is testable without a GPU.
-- `:300-337` coalesced dirty flag, `plan_frame` gate and `scene_build` cache reuse.
-- `:473-565` `draw_pass` maps smithay's `is_empty` result to `empty`, queue, defer or fail.
+Choice: port the *semantic decision*, not the code. FlameWM keeps its own `state.damage`
+`OutputDamageTracker` and its `Elem` render-element enum; step 2 adds a small pure predicate that
+maps smithay's "damage empty" result to "no submit owed" instead of copying the tracker. No
+`.vendor` file becomes a dependency or runtime input. No new dependency is introduced.
 
-## 2. Counted problems (no fresh measurement was run)
+## Target design
 
-These are static counts from the source above, not performance numbers; this unit is UNBUILT.
+One typed decision per backend, both pure and unit-tested:
 
-1. Before step 1 the nested zero-frame rule existed only as one inline condition in
-   `render_frame` (`render/mod.rs:789-797`); the tty side already had 8 typed decision helpers in
-   `frame_pacing.rs`, so the two backends did not share the same testable decision vocabulary.
-2. The nested path carries 4 process-wide damage/age statics (`gl_probe.rs:11-28`) plus 2 scene
-   caches (`render/mod.rs:71,96`) that are read by one call site each.
-3. One frame can take 3 distinct age paths (`render/mod.rs:935`, `:1013-1021`, `:995-1005`); the
-   choice is a tuple of booleans rather than a named decision.
-4. Damage-rectangle shaping is entirely delegated to smithay; FlameWM owns no typed rectangle
-   budget, so the number of submitted damage rects is unbounded by local policy
-   (`render/mod.rs:1027` submits whatever the tracker returns).
-5. Occlusion culling is bounded at `MAX_OCCLUDERS = 64` (`render/mod.rs:416`) but the damage list is
-   not; a shared typed bound is absent.
+- tty: `plan_frame` already decides `Idle` / `Draw` / `Deferred` from queue, dirty, callback and
+  pause state. Keep it as the authority.
+- nested: `NestedFrame` / `nested_frame(scene_dirty, dump_pending, locked, host_draws_pointer)`
+  decides `Idle` / `Paint`. Step 1 introduces it; later steps add callback and damage inputs.
+- The damage decision stays a property of smithay's tracker result, consumed through one typed
+  predicate in `frame_pacing`, so no render-module local condition can bypass it.
+- Scene rebuild and backdrop recapture happen only on `SceneBuild::Full`; a cursor-only paint
+  reuses the cached element list and touches only cursor rectangles via age 1.
+- A paint with no damage and no callback owed ends at the decision: no submit, no present, no
+  callbacks. That is the "zero frames when nothing changed" state.
 
-## 3. Target design
+## Steps (each compiles alone)
 
-One typed owner per decision, in `frame_pacing.rs`, following the rule already used for the tty
-backend. Product code consumes a typed decision; UI never becomes damage authority.
+### Step 1 — typed nested frame facade (implemented, UNBUILT)
 
-- `NestedFrame` (done): whether a host opportunity spends a frame at all. Pure on four bools.
-- `DamageAge` (planned): typed age selection replacing the boolean tuple of
-  `render/mod.rs:920-935`; wraps the existing `frame_age` and `buffer_age_probe_allowed` predicates
-  without changing them.
-- `SubmitPlan` (planned): typed outcome of `render_output` — submit with damage, force full repaint,
-  or skip — folding the cursor-only recovery at `render/mod.rs:1013-1022` into one decision.
-- `DamageBudget` (planned): typed rect-shaping policy with a local cap, ported semantically from
-  smithay's shaper (see §5) but using project types and no new dependency.
-- Both backends call the same typed facade; each step only replaces expressions with typed calls,
-  leaving element construction, clear colour, transforms and feedback order untouched so pixels
-  remain identical.
+- `state/frame_pacing.rs:257-281`: add `NestedFrame` and the pure `nested_frame` decision.
+- `state/frame_pacing.rs:285-306`: add three tests covering idle, each owed input and a combination.
+- `state/mod.rs:6`: re-export the new facade ungated so the nested path does not need the `drm`
+  feature.
+- `render/mod.rs:786-797`: `render_frame` calls the facade instead of the inline condition. The
+  four inputs are identical, so behaviour and pixels are unchanged.
 
-## 4. Steps — each compiles alone
+Compile check: all four items are private to the crate; no new dependency, no feature-gate change.
+Rollback: revert those four hunks. No runtime state is introduced, so deletion is a complete undo.
 
-**Step 1 (implemented with tests, UNBUILT).** Add `NestedFrame` and `const fn nested_frame` in
-`src/state/frame_pacing.rs:251-282`, re-export at `src/state/mod.rs:6`, and replace the inline gate
-at `src/render/mod.rs:789-797` with one call. Three tests at `frame_pacing.rs:284-308`. Additive:
-the function and its tests compile before the call-site swap, and the call site is a single
-expression with identical operands. Rollback: revert those hunks and restore the inline condition.
+### Step 2 — port smithay's empty-damage decision (planned)
 
-**Step 2.** Move `frame_age` / `buffer_age_probe_allowed` behind the typed facade as `DamageAge`,
-re-export, and switch `render/mod.rs:924-935` to one typed call. Pure rename of existing predicates,
-no new state. Compiles alone. Rollback: revert the re-export and the one call site.
+Add `submit_needed` next to `frame_age` in `gl_probe.rs`, taking `result.damage.is_none()`, the
+cursor-only fallback outcome and a "client callback owed" flag. Only call `backend.submit` when it
+returns true. Keep the age-0 fallback for cursor-only no-op motion until step 4. Compile alone:
+pure function plus one call site. Rollback: keep calling `submit` unconditionally.
 
-**Step 3.** Introduce `SubmitPlan` from the `Option<damage>` result plus the cursor-only flag and
-replace `render/mod.rs:1012-1027`. Keep the forced age-0 redraw exactly as today. Compiles alone
-because the enum is additive and the call site is one expression. Rollback: restore the inline
-`if cursor_only && damage.is_none()` block.
+### Step 3 — move backdrop recapture behind the full build (planned)
 
-**Step 4.** Add `DamageBudget` in a new render module with rectangle-merge tests using smithay's
-`Rectangle` type already in scope; cap the submitted rect list at `render/mod.rs:1027`. Compiles
-alone, no new deps, no visual change when the cap is not exceeded. Rollback: delete the module and
-restore the direct `submit(damage.as_deref())`.
+Use `frame_pacing::scene_build(cached, scene_dirty)` in `render_into` and guard the two
+`refresh_*_backdrop` calls with `SceneBuild::Full`. Cursor-only frames then reuse cached pixels.
+Compile alone: one new import and two guards. Rollback: remove the guards.
 
-**Step 5.** Share `FramePlan` between `render/mod.rs` and `drm/mod.rs` by composing the step 1-3
-decisions. Compiles alone once those types exist. Rollback: restore each backend's own gate.
+### Step 4 — retire the age-0 no-op cursor repaint (planned)
 
-No persistent state, schema or config changes in any step; rollback is a file-hunk revert.
+When smithay returns no damage on a cursor-only frame, skip the draw but still report full damage
+to the swap, so the back buffer is never presented undrawn. Compile alone: one branch in
+`render/mod.rs:1013-1019`. Rollback: restore the second `render_output` call.
 
-## 5. Reference-first port record
+### Step 5 — callback budget (planned)
 
-Question: how do upstream compositors decide that an output owes no new frame, and how do they
-shape damage, without changing what is on screen? Active owner: `frame_pacing.rs` (decisions) and
-`render/mod.rs` (draw/submit).
+Track outstanding frame callbacks per surface and pass `has_callback` into the nested decision,
+mirroring `plan_frame`. Idle surfaces then get no callback and no frame. Compile alone: one field
+and one argument. Rollback: pass `true` for `has_callback`.
 
-- `.vendor/smithay-master/src/backend/renderer/damage/mod.rs:127-189, 321-371`. `OutputDamageTracker`
-  keeps element commit counters and geometry, and `render_output` returns early with `damage: None`
-  when `self.damage.is_empty()` (`:365-368`), i.e. zero draw work. `MAX_AGE = 4` at `:125`.
-  **Choice:** do not transplant the tracker. The active source already depends on the `smithay`
-  crate and uses `OutputDamageTracker` at `render/mod.rs:12, 1010-1011`; only the *decision*
-  semantics are reimplemented as project types (step 1), keeping tracking with the crate.
-- `.vendor/cosmic-epoch/cosmic-comp/src/backend/winit.rs:49-104`. Cosmic always submits, passing
-  `damage.map(|x| x.as_slice())` (`:72-74`, `None` = full repaint) and only presents feedback when
-  `damage.is_some()` (`:78-96`). **Choice:** not adopted. FlameWM's gate at `render/mod.rs:789-797`
-  returns before bind/submit, which is the stronger zero-frame behaviour the unit asks for; cosmic's
-  always-submit path would repaint a frame nothing changed. The cursor-only forced redraw at
-  `render/mod.rs:1013-1022` covers the undrawn-back-buffer case cosmic avoids differently.
-- `.vendor/smithay-master/src/backend/renderer/damage/shaper.rs:5-36, 46-89`. Tile shaping with
-  `DEFAULT_MIN_TILE_SIDE = 16`, `MAX_DAMAGE_TO_DAMAGE_BBOX_RATIO = 0.9`,
-  `TILE_DAMAGE_GAP_FRACTION = 4`. **Choice:** semantic input for step 4 only; no code, constant or
-  dependency copied now, and no effect on current pixels.
+## Verification status
 
-All reference material stayed read-only evidence; no path was added to
-`docs/ARCHITECTURE_EXCEPTIONS.toml`.
-
-## 6. Verification status
-
-No `cargo`, build, test or runtime command was run for this unit (worker rules forbid them and the
-orchestrator runs them after the batch lands). Step 1's three tests are present but **UNBUILT** and
-unrun. Every change recorded in `x01-damage-tracking.md` is marked UNBUILT.
+Nothing in this design was built or tested. All edits are marked UNBUILT; the orchestrator runs
+the build and tests after the batch lands.

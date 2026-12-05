@@ -4,7 +4,34 @@
 # tail through the supervisor below; FLAMEWM_SESSION_ATTEMPT=x11 re-enters the original single-attempt
 # path unchanged, so the lifecycle contract (one bridge, no extra bus) stays intact.
 # UNBUILT: no cargo/build/test was run in this unit; verification belongs to the orchestrator.
+#
+# POSIX entry guard: on Ubuntu/Debian/antiX/MX `sh` is dash, and `sh <script>` (or a DM that runs the
+# Exec line through sh) would hit bash-only syntax below. Hand over to bash before anything else; if
+# bash is missing, start the X11 session binary directly. Nothing above this line is bash-only.
+if [ -z "${BASH_VERSION:-}" ]; then
+    for _flamewm_bash in /bin/bash /usr/bin/bash; do
+        if [ -x "$_flamewm_bash" ]; then exec "$_flamewm_bash" "$0" "$@"; fi
+    done
+    printf '%s\n' 'flamewm-session-wrapper: bash not found; starting flamewm-session directly' >&2
+    exec "${FLAMEWM_SESSION_BINARY:-/usr/bin/flamewm-session}" "$@"
+fi
 set -uo pipefail
+
+# Private per-user runtime dir for sessions started without logind/elogind/pam_systemd (sysvinit,
+# runit, bare startx). Only ever a dir this uid owns with mode 0700; prints its path, or returns 1.
+make_private_runtime_dir() {
+    local uid dir mode
+    uid="$(id -u 2>/dev/null)" || return 1
+    dir="${TMPDIR:-/tmp}/flamewm-runtime-$uid"
+    if [[ ! -e "$dir" && ! -L "$dir" ]]; then mkdir -m 700 "$dir" 2>/dev/null || return 1; fi
+    [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 1
+    mode="$(stat -c %a "$dir" 2>/dev/null)" || return 1
+    if (( 8#$mode & 077 )); then chmod 700 "$dir" 2>/dev/null || return 1; fi
+    printf '%s' "$dir"
+}
+if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "${XDG_RUNTIME_DIR:-}" ]]; then
+    if _flamewm_rt="$(make_private_runtime_dir)"; then export XDG_RUNTIME_DIR="$_flamewm_rt"; fi
+fi
 
 CHAIN_CACHE_DIR=""
 if [[ -n "${HOME:-}${XDG_CACHE_HOME:-}" ]]; then
@@ -93,7 +120,7 @@ chain_cause() {
         *) cause="session_exit" ;;
     esac
     slog="${XDG_STATE_HOME:-${HOME:-}/.local/state}/flamewm/session.log"
-    if [[ -f "$slog" ]]; then
+    if [[ -n "${HOME:-}${XDG_STATE_HOME:-}" && -f "$slog" ]]; then
         grep -aqi 'fatal' "$slog" && cause+="+preflight_fatal"
         grep -aqF 'DEGRADED' "$slog" && cause+="+degraded_components"
     fi
@@ -116,16 +143,31 @@ esac; }
 # Last-resort minimal mode: only a window manager, with no shell, terminal or desktop components.
 # Reached when the full session and the safe-mode shell/desktop have both failed, so the user is
 # never left at a black greeter. An already-running safe-mode WM is reused when its pid is passed.
+# Attach only to an X display this uid owns and that answers a bounded probe. A foreign (greeter or
+# other user) or stale socket is skipped; without a probe tool nothing is attached and Xvfb is used.
+find_own_x_display() {
+    local uid candidate n sock_uid
+    uid="$(id -u 2>/dev/null)" || return 1
+    command -v timeout >/dev/null 2>&1 && command -v xdpyinfo >/dev/null 2>&1 || return 1
+    for candidate in /tmp/.X11-unix/X*; do
+        [[ -S "$candidate" && ! -L "$candidate" ]] || continue
+        sock_uid="$(stat -c %u "$candidate" 2>/dev/null)" || continue
+        [[ "$sock_uid" == "$uid" ]] || continue
+        n="${candidate##*X}"
+        [[ "$n" =~ ^[0-9]+$ ]] || continue
+        timeout 2 xdpyinfo -display ":$n" >/dev/null 2>&1 || continue
+        printf ':%s' "$n"
+        return 0
+    done
+    return 1
+}
+
 run_minimal_mode() { # [existing-wm-pid]
     local candidate pid="${1:-}" rc=1
     local -a children=()
     if [[ -z "$pid" ]]; then
         if [[ -z "${DISPLAY:-}" ]]; then
-            for candidate in /tmp/.X11-unix/X*; do
-                [[ -S "$candidate" ]] || continue
-                export DISPLAY=":${candidate##*X}"
-                break
-            done
+            if _flamewm_display="$(find_own_x_display)"; then export DISPLAY="$_flamewm_display"; fi
         fi
         if [[ -z "${DISPLAY:-}" ]] && command -v Xvfb >/dev/null 2>&1; then
             Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &
@@ -160,11 +202,7 @@ run_safe_mode() {
     local candidate child pid wm_pid="" rc=0
     local -a children=()
     if [[ -z "${DISPLAY:-}" ]]; then
-        for candidate in /tmp/.X11-unix/X*; do
-            [[ -S "$candidate" ]] || continue
-            export DISPLAY=":${candidate##*X}"
-            break
-        done
+        if _flamewm_display="$(find_own_x_display)"; then export DISPLAY="$_flamewm_display"; fi
     fi
     if [[ -z "${DISPLAY:-}" ]] && command -v Xvfb >/dev/null 2>&1; then
         Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &
@@ -261,7 +299,9 @@ if [[ -z "${FLAMEWM_SESSION_ATTEMPT:-}" && "${1:-}" != "--check" ]]; then
     case "${FLAMEWM_SESSION_FALLBACK:-auto}" in
         1|yes|true|on) CHAIN_WANTED=1 ;;
         0|no|false|off) CHAIN_WANTED=0 ;;
-        *) [[ -n "${XDG_SESSION_ID:-}${DESKTOP_SESSION:-}${XDG_SESSION_CLASS:-}${XDG_SESSION_TYPE:-}" ]] \
+        # x-session-manager (Debian Xsession.d, antiX/MX xinitrc) sets no XDG_SESSION_*, but it always
+        # runs under an X display: DISPLAY is the signal that the chain belongs here.
+        *) [[ -n "${XDG_SESSION_ID:-}${DESKTOP_SESSION:-}${XDG_SESSION_CLASS:-}${XDG_SESSION_TYPE:-}${DISPLAY:-}" ]] \
             && CHAIN_WANTED=1 ;;
     esac
 fi
@@ -302,9 +342,12 @@ session_preflight_record() { # stage status cause code works degraded [extra]
     [[ -n "${7:-}" ]] && line+=" detail=$7"
     printf '%s\n' "$line" >&2
     [[ -n "$CHAIN_LOG" ]] && printf '%s\n' "$line" >>"$CHAIN_LOG" 2>/dev/null || :
-    log_dir="${XDG_STATE_HOME:-${HOME:-}/.local/state}/flamewm"
-    mkdir -p "$log_dir" 2>/dev/null || :
-    printf '%s\n' "$line" >>"$log_dir/session.log" 2>/dev/null || :
+    # Read-only or absent HOME: the stderr and chain-log copies above still exist; never mkdir "/.local".
+    if [[ -n "${HOME:-}${XDG_STATE_HOME:-}" ]]; then
+        log_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/flamewm"
+        mkdir -p "$log_dir" 2>/dev/null || :
+        printf '%s\n' "$line" >>"$log_dir/session.log" 2>/dev/null || :
+    fi
 }
 
 # preflight_libs BIN: record every unresolved NEEDED library and return non-zero so the fallback
@@ -313,7 +356,8 @@ preflight_libs() { # bin -> 0 clean; non-zero when a missing-lib record was writ
     local bin="${1:-}" missing lib works degraded rc=0
     command -v ldd >/dev/null 2>&1 || return 0
     [[ -x "$bin" ]] || return 0
-    missing="$(ldd "$bin" 2>&1 | grep -F 'not found' || true)"
+    # LC_ALL=C: ldd and grep text is translated under odd locales; the match must stay English.
+    missing="$(LC_ALL=C ldd "$bin" 2>&1 | LC_ALL=C grep -F 'not found' || true)"
     [[ -n "$missing" ]] || return 0
     while IFS= read -r lib; do
         [[ -n "$lib" ]] || continue
@@ -329,7 +373,7 @@ session_preflight_missing_libs() { # [binary] -> 0 clean; otherwise the next fal
     local binary="${1:-$SESSION}" missing lib works degraded
     command -v ldd >/dev/null 2>&1 || return 0
     [[ -x "$binary" ]] || return 0
-    missing="$(ldd "$binary" 2>&1 | grep -E 'not found|version .* not found' || true)"
+    missing="$(LC_ALL=C ldd "$binary" 2>&1 | LC_ALL=C grep -E 'not found|version .* not found' || true)"
     [[ -n "$missing" ]] || return 0
 
     while IFS= read -r lib; do
@@ -337,7 +381,7 @@ session_preflight_missing_libs() { # [binary] -> 0 clean; otherwise the next fal
         read -r works degraded < <(session_preflight_blast "$lib")
         session_preflight_record preflight fail missing_lib 78 "$works" "$degraded" \
             "lib=$lib binary=$binary"
-    done < <(printf '%s\n' "$missing" | awk '/not found/ && !seen[$1]++ {print $1}')
+    done < <(printf '%s\n' "$missing" | LC_ALL=C awk '/not found/ && !seen[$1]++ {print $1}')
 
     # The chain order is x11 -> safe. A compositor that cannot load its NEEDED libraries
     # hands off to the next stage instead of returning the old exit-78 dead end.
@@ -352,6 +396,16 @@ if (( CHAIN_WANTED )); then
     exit $?
 fi
 
+# Missing or non-executable session binary (stale install, wrong FLAMEWM_SESSION_BINARY): without the
+# chain there is no fallback, so say so on stderr and the session log, then exit with the shell's code.
+if [[ ! -e "$SESSION" ]]; then
+    session_preflight_record preflight fail binary_missing 127 "$(chain_works safe)" "$(chain_degraded safe)" "binary=$SESSION"
+    exit 127
+fi
+if [[ ! -x "$SESSION" ]]; then
+    session_preflight_record preflight fail binary_not_executable 126 "$(chain_works safe)" "$(chain_degraded safe)" "binary=$SESSION"
+    exit 126
+fi
 # Graceful startup check: name unresolved libraries or a too-old C library, then take the next
 # fallback stage rather than exiting with a dead session.
 session_preflight_missing_libs "$SESSION" || exit $?

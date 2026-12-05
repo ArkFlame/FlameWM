@@ -212,20 +212,21 @@ fn tune_malloc() {
 /// Logs the saved `renderAcceleration` in the shared `RenderAcceleration` vocabulary. The compositor
 /// composites through smithay's GL renderer, so the shared pixel backends do not run here yet.
 fn report_render_acceleration() {
-    let requested = std::fs::read_to_string(control::settings_path())
-        .ok()
-        .and_then(|text| {
-            flamewm_platform::settings::ConfigStore::default()
-                .parse_snapshot(&text)
-                .ok()
-        })
-        .map_or(RenderAcceleration::Cpu, |settings| {
-            RenderAcceleration::from_setting(&settings.render_acceleration)
-        });
+    let requested = control::startup_settings().map_or(RenderAcceleration::Cpu, |settings| {
+        RenderAcceleration::from_setting(&settings.render_acceleration)
+    });
     eprintln!(
         "FLAMEWM_RENDER_ACCELERATION {} pixel-backends=x11-only",
         requested.as_setting()
     );
+}
+
+/// Fatal startup step: prints one classified `FLAMEWM-WAYLAND-FATAL` line naming the stage and what
+/// the operator loses, then returns the error so `main` still exits 1 with the same message.
+fn fatal_stage(stage: &str, blast_radius: &str, error: impl std::fmt::Display) -> Box<dyn Error> {
+    let cause = error.to_string();
+    eprintln!("FLAMEWM-WAYLAND-FATAL stage={stage} cause={cause} blast_radius={blast_radius}");
+    cause.into()
 }
 
 fn abort_startup(reason: &str) {
@@ -259,7 +260,16 @@ fn run() -> Result<i32, Box<dyn Error>> {
         flamewm_api::graphics::WAYLAND_PROVIDER_VARIABLE,
         flamewm_api::graphics::LEGACY_PROVIDER_VARIABLE,
     );
-    let graphics = choose_provider(DisplayProtocol::Wayland, graphics_request.as_deref(), false)?;
+    // An unknown or misspelled provider in the environment must not abort the session: log it and
+    // use the default GLES provider, which every Wayland request resolves to.
+    let graphics =
+        match choose_provider(DisplayProtocol::Wayland, graphics_request.as_deref(), false) {
+            Ok(provider) => provider,
+            Err(error) => {
+                eprintln!("flamewm-wayland: {error}; using the default graphics provider");
+                choose_provider(DisplayProtocol::Wayland, None, false)?
+            }
+        };
     eprintln!(
         "FLAMEWM_RENDER_PROVIDER {} (real GL driver reported as FLAMEWM_GL_RENDERER)",
         graphics.name()
@@ -290,24 +300,53 @@ fn run() -> Result<i32, Box<dyn Error>> {
 
     let socket_name =
         std::env::var("FLAMEWM_WAYLAND_SOCKET").unwrap_or_else(|_| "wayland-flame".to_owned());
-    let mut event_loop: EventLoop<State> = EventLoop::try_new()?;
+    let mut event_loop: EventLoop<State> = EventLoop::try_new().map_err(|error| {
+        fatal_stage(
+            "event-loop",
+            "compositor cannot start; no socket, windows or input",
+            error,
+        )
+    })?;
     let handle = event_loop.handle();
     let _ = guard_startup("profiling", || {
         profile::init();
         profile::install_compose_dump(&handle);
     });
-    let mut display: Display<State> = Display::new()?;
+    let mut display: Display<State> = Display::new().map_err(|error| {
+        fatal_stage(
+            "display",
+            "compositor cannot start; no Wayland clients can connect",
+            error,
+        )
+    })?;
     let dh = display.handle();
     // calloop watches a duplicate of the display fd; the Display itself is dispatched through the
     // shared cell, which keeps this crate free of `unsafe`.
-    let poll_fd = display.backend().poll_fd().try_clone_to_owned()?;
+    let poll_fd = display
+        .backend()
+        .poll_fd()
+        .try_clone_to_owned()
+        .map_err(|error| {
+            fatal_stage(
+                "display-fd",
+                "compositor cannot watch client traffic; no Wayland clients are served",
+                error,
+            )
+        })?;
     let xwayland_dh = dh.clone();
     let mut state = State::new(
         dh,
         event_loop.get_signal(),
         socket_name.clone(),
         handle.clone(),
-    )?;
+    )
+    .map_err(|error| {
+        fatal_stage(
+            "state",
+            "compositor state could not be built; no windows, input or Wayland clients",
+            error,
+        )
+    })?;
     // Advertise ext-session-lock-v1 before clients connect: the lock UI is an ordinary client,
     // so this global is the only way it can paint while the session is locked.
     let _ = guard_startup("session-protocols", || {
@@ -316,8 +355,12 @@ fn run() -> Result<i32, Box<dyn Error>> {
     });
     // Control service: a failed bus connection (or a panic in the bus setup) leaves the compositor
     // usable without the shell API.
+    // Non-fatal and classified: the compositor keeps windows, keys and the socket; only the shell
+    // control API (D-Bus) is missing until the session restarts.
     if let Some(Err(error)) = guard_startup("control", || control::install(&mut state)) {
-        eprintln!("flamewm-wayland: control service unavailable: {error}");
+        eprintln!(
+            "FLAMEWM-WAYLAND-DEGRADED stage=control cause={error} blast_radius=shell control API unavailable; windows, keys and the socket keep working"
+        );
     }
 
     // Backend first: the seat is taken here, and a failure must not leave a half-started
@@ -329,6 +372,14 @@ fn run() -> Result<i32, Box<dyn Error>> {
     let native = match backend {
         Backend::Native => match start_native(&mut state, &handle) {
             Ok(native) => Some(native),
+            Err(error) if error.cause.contains(DRM_MASTER_BUSY) => {
+                // Another compositor owns the panel. Nested would only be a second attempt on the same
+                // seat, so exit with a distinct code and let the session wrapper fall through.
+                eprintln!(
+                    "flamewm-wayland: {error}; DRM master held elsewhere, exiting with code {EXIT_DRM_MASTER_BUSY}"
+                );
+                return Ok(EXIT_DRM_MASTER_BUSY);
+            }
             Err(error) => {
                 // The facts come from the failed stage; the pure chooser decides between the nested
                 // window and a clear exit. A missing seat cannot be recovered by a session wrapper,

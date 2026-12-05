@@ -1,0 +1,53 @@
+#!/bin/sh
+# FlameWM postrm. POSIX sh, idempotent, never fails the removal.
+# @LIBEXECDIR@ is rendered by scripts/package (see postinst).
+
+FLAMEWM_LIBEXECDIR='@LIBEXECDIR@'
+SESSION_WRAPPER="$FLAMEWM_LIBEXECDIR/flamewm-session-wrapper"
+
+refresh_caches() {
+    if command -v update-desktop-database >/dev/null 2>&1 && [ -d /usr/share/applications ]; then
+        update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || :
+    fi
+    if command -v update-mime-database >/dev/null 2>&1 && [ -d /usr/share/mime ]; then
+        update-mime-database /usr/share/mime >/dev/null 2>&1 || :
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f /usr/share/icons/hicolor/index.theme ]; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
+    fi
+    if command -v fc-cache >/dev/null 2>&1 && [ -d /usr/share/flamewm/assets ]; then
+        fc-cache -q /usr/share/flamewm/assets >/dev/null 2>&1 || :
+    fi
+}
+
+case "${1:-}" in
+    remove)
+        # Withdraw the alternative (idempotent: prerm may already have done it),
+        # then refresh caches so removed menu entries and icons disappear.
+        if command -v update-alternatives >/dev/null 2>&1; then
+            update-alternatives --remove x-session-manager "$SESSION_WRAPPER" >/dev/null 2>&1 || :
+            update-alternatives --remove mimeapps.list /usr/share/flamewm/flamewm-mimeapps.list >/dev/null 2>&1 || :
+        fi
+        refresh_caches
+        ;;
+    purge)
+        if command -v update-alternatives >/dev/null 2>&1; then
+            update-alternatives --remove x-session-manager "$SESSION_WRAPPER" >/dev/null 2>&1 || :
+            update-alternatives --remove mimeapps.list /usr/share/flamewm/flamewm-mimeapps.list >/dev/null 2>&1 || :
+        fi
+        refresh_caches
+        # dpkg removes the conffiles (/etc/pam.d/flamewm-lock, /etc/xdg/menus/...).
+        # Only empty system directories this package may have created are removed;
+        # per-user files under $HOME and ~/.config are never touched.
+        rmdir /var/cache/flamewm >/dev/null 2>&1 || :
+        rmdir /var/lib/flamewm >/dev/null 2>&1 || :
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        # Upgrade: the new postinst re-registers everything; removing caches or
+        # the alternative here would only open a window with a missing session.
+        ;;
+    *)
+        ;;
+esac
+
+exit 0

@@ -1,5 +1,36 @@
 use super::*;
 
+/// Notice for a fontconfig library that cannot be loaded. When bundled font files were requested
+/// they are never registered on this path, so say so instead of failing silently.
+fn fontconfig_unavailable_notice(error: &str, bundled_fonts_requested: bool) -> String {
+    let mut notice =
+        format!("FLAMEWM_RENDER_FONTCONFIG_WARNING {error}; only system-visible fonts can be used");
+    if bundled_fonts_requested {
+        notice.push_str("; bundled FLAMEWM_RENDER_FONT_FILES not registered");
+    }
+    notice
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fontconfig_unavailable_notice;
+
+    #[test]
+    fn missing_fontconfig_notices_unregistered_bundled_fonts() {
+        let notice = fontconfig_unavailable_notice("libfontconfig.so.1: cannot open", true);
+        assert!(notice.contains("FLAMEWM_RENDER_FONTCONFIG_WARNING"));
+        assert!(notice.contains("only system-visible fonts can be used"));
+        assert!(notice.contains("bundled FLAMEWM_RENDER_FONT_FILES not registered"));
+    }
+
+    #[test]
+    fn missing_fontconfig_notice_unchanged_without_bundled_fonts() {
+        let notice = fontconfig_unavailable_notice("libfontconfig.so.1: cannot open", false);
+        assert!(notice.contains("FLAMEWM_RENDER_FONTCONFIG_WARNING"));
+        assert!(!notice.contains("FLAMEWM_RENDER_FONT_FILES"));
+    }
+}
+
 impl XftBackend {
     /// # Safety
     ///
@@ -36,30 +67,36 @@ impl XftBackend {
             color_free: unsafe { xft_library.symbol(b"XftColorFree\0") }?,
         };
 
-        let fontconfig_library = match DynamicLibrary::open(&[
-            "libfontconfig.so.1",
-            "libfontconfig.so",
-        ]) {
-            Ok(library) => {
-                // SAFETY: same contract as above; targets are the `FontconfigApi` ABI types.
-                let fc = FontconfigApi {
-                    config_get_current: unsafe { library.symbol(b"FcConfigGetCurrent\0") }?,
-                    config_app_font_add_file: unsafe {
-                        library.symbol(b"FcConfigAppFontAddFile\0")
-                    }?,
-                    config_build_fonts: unsafe { library.symbol(b"FcConfigBuildFonts\0") }?,
-                };
-                // SAFETY: `fc` holds live fontconfig symbols; paths are validated inside.
-                unsafe { register_application_fonts(fc) }?;
-                Some(library)
-            }
-            Err(error) => {
-                eprintln!(
-                    "FLAMEWM_RENDER_FONTCONFIG_WARNING {error}; only system-visible fonts can be used"
-                );
-                None
-            }
-        };
+        let fontconfig_library =
+            match DynamicLibrary::open(&["libfontconfig.so.1", "libfontconfig.so"]) {
+                Ok(library) => {
+                    // SAFETY: same contract as above; targets are the `FontconfigApi` ABI types.
+                    let fc = FontconfigApi {
+                        config_get_current: unsafe { library.symbol(b"FcConfigGetCurrent\0") }?,
+                        config_app_font_add_file: unsafe {
+                            library.symbol(b"FcConfigAppFontAddFile\0")
+                        }?,
+                        config_build_fonts: unsafe { library.symbol(b"FcConfigBuildFonts\0") }?,
+                    };
+                    // SAFETY: `fc` holds live fontconfig symbols; paths are validated inside.
+                    // Non-fatal: a failed registration keeps Xft and the system fonts running.
+                    if let Err(error) = unsafe { register_application_fonts(fc) } {
+                        eprintln!("flamewm: bundled app fonts not registered: {error}");
+                    }
+                    Some(library)
+                }
+                Err(error) => {
+                    // No fontconfig means bundled app fonts cannot be registered at all; surface
+                    // that in the same one-time notice instead of leaving the request unexplained.
+                    let bundled_fonts_requested = env::var_os("FLAMEWM_RENDER_FONT_FILES")
+                        .is_some_and(|value| !value.is_empty());
+                    eprintln!(
+                        "{}",
+                        fontconfig_unavailable_notice(&error, bundled_fonts_requested)
+                    );
+                    None
+                }
+            };
 
         let draw = unsafe { (api.draw_create)(display, drawable, visual, colormap) };
         if draw.is_null() {

@@ -63,6 +63,7 @@ pub struct PulseController {
     status: PulseStatus,
     reconnect_attempts: u8,
     reconnect_pending: bool,
+    slow_retry_attempts: u8,
     backoff: BackoffConfig,
     reconcile_pending: bool,
 }
@@ -90,6 +91,7 @@ impl PulseController {
         self.status.state = PulseState::Ready;
         self.reconnect_attempts = 0;
         self.reconnect_pending = false;
+        self.slow_retry_attempts = 0;
         true
     }
 
@@ -164,6 +166,11 @@ impl PulseController {
             &mut self.reconnect_attempts,
             &mut self.reconnect_pending,
         )
+    }
+
+    /// Delay for the keep-alive retry after the fast backoff is exhausted.
+    pub fn next_slow_retry_delay_ms(&mut self) -> u64 {
+        crate::backoff::next_slow_retry_delay_ms(&mut self.slow_retry_attempts)
     }
 
     #[must_use]

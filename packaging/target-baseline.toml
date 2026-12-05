@@ -1,7 +1,9 @@
 # Oldest supported runtime for the Debian package lane.
-# Debian 12 "bookworm" ships glibc 2.36; antiX 23 is bookworm-based.
+# glibc 2.35 is Ubuntu 22.04 "jammy" (Lubuntu and Kubuntu 22.04 included); the shipped
+# binaries need at most GLIBC_2.35. Debian 12 "bookworm" (glibc 2.36) and antiX 23 are newer.
+# antiX 22 and MX 21 (glibc 2.31) are below this floor and need a separate bullseye lane.
 [debian]
-release = "12"
-codename = "bookworm"
-image = "debian:12"
-glibc = "2.36"
+release = "22.04"
+codename = "jammy"
+image = "ubuntu:22.04"
+glibc = "2.35"

@@ -95,11 +95,35 @@
 # session-chain.log; only an exhausted chain returns non-zero. A time-boxed state file stops a
 # display manager that keeps restarting a crashing session from looping through the chain forever.
 # UNBUILT: no cargo/build/test was run in this unit; verification belongs to the orchestrator.
+#
+# POSIX entry guard: `sh <script>` (dash on Ubuntu/Debian/antiX/MX) must not run bash-only syntax.
+# Hand over to bash before anything else; without bash there is no safe way to supervise the
+# compositor, so fail with a message the display manager logs and the next session entry can take over.
+if [ -z "${BASH_VERSION:-}" ]; then
+    for _flamewm_bash in /bin/bash /usr/bin/bash; do
+        if [ -x "$_flamewm_bash" ]; then exec "$_flamewm_bash" "$0" "$@"; fi
+    done
+    printf '%s\n' 'flamewm-wayland-session: bash not found; cannot supervise the compositor' >&2
+    exit 127
+fi
 set -uo pipefail
+
+case "${1:-}" in
+    -h|--help)
+        printf "%s\n" "usage: flamewm-wayland-session [--backend=drm|native|winit|nested] [args...]" \
+            "Starts the FlameWM Wayland session (drm, then nested, x11 and safe-mode fallbacks)." \
+            "Normally launched by a display manager; see docs/INSTALL.md and run flamewm-doctor for diagnostics."
+        exit 0
+        ;;
+esac
 
 CHAIN_CACHE_DIR=""
 if [[ -n "${HOME:-}${XDG_CACHE_HOME:-}" ]]; then
     CHAIN_CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/flamewm"
+else
+    # No cache root means no chain log, chain guard state or durable failure report. Keep the
+    # chain itself working, but never lose the report silently to the greeter/journal.
+    printf '%s\n' 'flamewm-wayland-session: HOME and XDG_CACHE_HOME unset; chain cache and durable failure report disabled; blast_radius=degraded:failure-report' >&2
 fi
 CHAIN_LOG=""
 CHAIN_STATE=""
@@ -184,6 +208,7 @@ chain_cause() {
     case "$rc" in
         2) cause="capability_gate" ;;
         3) cause="xwayland_unavailable" ;;
+        9) if [[ "$stage" == drm ]]; then cause="drm_master_busy"; else cause="stage_exit"; fi ;;
         124) cause="presentation_timeout" ;;
         126) cause="binary_not_executable" ;;
         127) cause="binary_missing" ;;
@@ -219,6 +244,46 @@ chain_degraded() { case "$1" in
     safe) printf 'gui+shell+desktop+compositor' ;;
 esac; }
 
+# drm needs a seat granted by systemd-logind or elogind. Do not trust XDG_SEAT: LightDM exports it
+# even without logind (its ConsoleKit path), so only the daemons' runtime state counts.
+flamewm_logind_present() {
+    [[ -d /run/systemd/seats || -d /run/elogind ]]
+}
+
+# The nested stage needs a parent display named by the environment (winit connects to it). Presence
+# of the variable is the gate: a stale value fails fast in the stage itself, an absent one never starts it.
+flamewm_parent_display_present() {
+    [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]
+}
+
+# Another user session on this seat (Plasma/kwin, GNOME, an X or Wayland desktop) that is active already
+# holds DRM master, so the drm stage would be refused. Absent-safe: no loginctl, no XDG_SESSION_ID (we
+# could not tell ourselves apart), or no answer means "not known to be busy" and the stage is tried.
+# Greeter sessions (Class=greeter) and inactive sessions are ignored.
+flamewm_foreign_drm_master_active() {
+    command -v loginctl >/dev/null 2>&1 || return 1
+    [[ -n "${XDG_SESSION_ID:-}" ]] || return 1
+    local seat="${XDG_SEAT:-seat0}" sid info line active type class sseat
+    while read -r sid _; do
+        [[ -n "$sid" && "$sid" != "$XDG_SESSION_ID" ]] || continue
+        info="$(loginctl --no-pager show-session "$sid" -p Active -p Type -p Class -p Seat 2>/dev/null)" || continue
+        active=""; type=""; class=""; sseat=""
+        while IFS= read -r line; do
+            case "$line" in
+                Active=*) active="${line#Active=}" ;;
+                Type=*) type="${line#Type=}" ;;
+                Class=*) class="${line#Class=}" ;;
+                Seat=*) sseat="${line#Seat=}" ;;
+            esac
+        done <<<"$info"
+        if [[ "$active" == yes && "$class" == user && "$sseat" == "$seat" \
+            && ( "$type" == wayland || "$type" == x11 ) ]]; then
+            return 0
+        fi
+    done < <(loginctl --no-legend --no-pager list-sessions 2>/dev/null)
+    return 1
+}
+
 chain_supervisor() {
     local stage rc cause
     trap 'chain_forward TERM' TERM
@@ -245,6 +310,25 @@ chain_supervisor() {
         rm -f "$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}" 2>/dev/null || :
     fi
     for stage in drm nested x11 safe; do
+        # The drm stage takes its seat and devices from logind. Without systemd-logind or elogind
+        # (sysvinit/runit, bare startx, SLiM without pam_elogind) it can only fail after its
+        # ready timeout, so record the skip and go straight to the next stage.
+        if [[ "$stage" == drm ]] && ! flamewm_logind_present; then
+            chain_record drm skip no_logind_seat 0 "$(chain_works drm)" "$(chain_degraded drm)" "next=nested"
+            continue
+        fi
+        # Another desktop on this seat already holds DRM master: skip the stage before launching it.
+        if [[ "$stage" == drm ]] && flamewm_foreign_drm_master_active; then
+            chain_record drm skip drm_master_busy 0 "$(chain_works drm)" "$(chain_degraded drm)" "next=nested"
+            continue
+        fi
+        # The nested stage is a client of a parent display. Under a display manager that started us
+        # with no DISPLAY and no WAYLAND_DISPLAY there is nothing to nest into: record the skip now
+        # instead of launching a compositor that can only fail after its timeout.
+        if [[ "$stage" == nested ]] && ! flamewm_parent_display_present; then
+            chain_record nested skip no_parent_display 0 "$(chain_works nested)" "$(chain_degraded nested)" "next=x11"
+            continue
+        fi
         case "$stage" in
             drm|nested) env FLAMEWM_SESSION_ATTEMPT="$stage" "$0" "$@" --backend="$stage" & CHAIN_CHILD=$! ;;
             x11|safe) env FLAMEWM_SESSION_ATTEMPT="$stage" "$CHAIN_BINDIR/flamewm-session-wrapper" & CHAIN_CHILD=$! ;;
@@ -255,6 +339,11 @@ chain_supervisor() {
             chain_record "$stage" ok none 0 "$(chain_works "$stage")" "none" "chain_stopped"
             chain_clear_guard
             return 0
+        fi
+        # Exit 9 is the compositor's clean "DRM master held elsewhere" code: record a skip, no retry.
+        if [[ "$stage" == drm ]] && (( rc == 9 )); then
+            chain_record drm skip drm_master_busy "$rc" "$(chain_works drm)" "$(chain_degraded drm)" "next=nested"
+            continue
         fi
         cause="$(chain_cause "$stage" "$rc")"
         chain_record "$stage" fail "$cause" "$rc" "$(chain_works "$stage")" \
@@ -345,7 +434,8 @@ stage() {
 session_command() {
     local out arg
     out="$0"
-    for arg in "${ORIGINAL_ARGV[@]}"; do out+=" $(printf '%q' "$arg")"; done
+    # ${arr[@]+...} form: an empty array is an unbound-variable error under `set -u` on bash < 4.4.
+    for arg in ${ORIGINAL_ARGV[@]+"${ORIGINAL_ARGV[@]}"}; do out+=" $(printf '%q' "$arg")"; done
     printf '%s' "$out"
 }
 
@@ -470,16 +560,25 @@ if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
 elif [[ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]]; then
     session_bus=socket
 fi
-if [[ "$session_bus" == absent && -z "${FLAMEWM_WAYLAND_DBUS_WRAPPED:-}" ]] \
-    && command -v dbus-run-session >/dev/null 2>&1; then
-    export FLAMEWM_WAYLAND_DBUS_WRAPPED=1
-    if (( ${#compositor_args[@]} > 0 )); then
-        exec dbus-run-session -- "$0" "${compositor_args[@]}"
+# dbus-run-session comes from dbus-daemon (Debian/Ubuntu), dbus-launch from dbus-x11; either may be absent.
+# Without both the compositor runs with no bus and the record says so.
+if [[ "$session_bus" == absent && -z "${FLAMEWM_WAYLAND_DBUS_WRAPPED:-}" ]]; then
+    if command -v dbus-run-session >/dev/null 2>&1; then
+        export FLAMEWM_WAYLAND_DBUS_WRAPPED=1
+        if (( ${#compositor_args[@]} > 0 )); then
+            exec dbus-run-session -- "$0" "${compositor_args[@]}"
+        fi
+        exec dbus-run-session -- "$0"
+    elif command -v dbus-launch >/dev/null 2>&1; then
+        export FLAMEWM_WAYLAND_DBUS_WRAPPED=1
+        if (( ${#compositor_args[@]} > 0 )); then
+            exec dbus-launch --exit-with-session "$0" "${compositor_args[@]}"
+        fi
+        exec dbus-launch --exit-with-session "$0"
     fi
-    exec dbus-run-session -- "$0"
 fi
 if [[ "$session_bus" == absent ]]; then
-    printf 'flamewm-wayland-session: no session bus and no dbus-run-session; continuing without one; blast_radius=works:compositor,shell|degraded:dbus-activation,settings-services\n' >&2
+    printf 'flamewm-wayland-session: no session bus, no dbus-run-session and no dbus-launch; continuing without one; blast_radius=works:compositor,shell|degraded:dbus-activation,settings-services\n' >&2
 fi
 
 # Session identity is stated here instead of inherited: a display manager hands the greeter's own
@@ -520,6 +619,20 @@ if [[ -n "${HOME:-}${XDG_CACHE_HOME:-}" ]] && mkdir -p "$LOG_DIR" 2>/dev/null &&
     fi
 fi
 
+# Private per-user runtime dir when the session has none (no logind/elogind/pam_systemd: sysvinit, runit,
+# bare startx, some lightdm setups). Only a dir this uid owns with mode 0700 is accepted, never a
+# symlink and never another user's directory in the shared temp root. Prints the path or returns 1.
+make_private_runtime_dir() {
+    local uid dir mode
+    uid="$(id -u 2>/dev/null)" || return 1
+    dir="${TMPDIR:-/tmp}/flamewm-runtime-$uid"
+    if [[ ! -e "$dir" && ! -L "$dir" ]]; then mkdir -m 700 "$dir" 2>/dev/null || return 1; fi
+    [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 1
+    mode="$(stat -c %a "$dir" 2>/dev/null)" || return 1
+    if (( 8#$mode & 077 )); then chmod 700 "$dir" 2>/dev/null || return 1; fi
+    printf '%s' "$dir"
+}
+
 pid_alive() { [[ -n "${1:-}" ]] && kill -s 0 "$1" 2>/dev/null; }
 run_bounded() {
     local seconds="$1"; shift
@@ -557,6 +670,9 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
     if [[ -d "/run/user/$(id -u)" ]]; then
         export XDG_RUNTIME_DIR="/run/user/$(id -u)"
         runtime_detail="recovered=$XDG_RUNTIME_DIR"
+    elif runtime_fallback="$(make_private_runtime_dir)"; then
+        export XDG_RUNTIME_DIR="$runtime_fallback"
+        runtime_detail="recovered=$XDG_RUNTIME_DIR,private_fallback"
     else
         runtime_status=fail
         runtime_detail="unset,continuing,set_XDG_RUNTIME_DIR=/run/user/$(id -u)"
@@ -564,8 +680,16 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
 fi
 if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
     if [[ ! -d "$XDG_RUNTIME_DIR" ]]; then
-        runtime_status=fail
-        runtime_detail="not_a_directory,continuing,path=$XDG_RUNTIME_DIR,set_XDG_RUNTIME_DIR=/run/user/$(id -u)"
+        # A stale or bogus value (for example a leftover from another login): replace it with the
+        # private fallback rather than leaving the socket with no directory at all.
+        if runtime_fallback="$(make_private_runtime_dir)"; then
+            export XDG_RUNTIME_DIR="$runtime_fallback"
+            runtime_status=ok
+            runtime_detail="replaced_missing_dir,recovered=$XDG_RUNTIME_DIR,private_fallback"
+        else
+            runtime_status=fail
+            runtime_detail="not_a_directory,continuing,path=$XDG_RUNTIME_DIR,set_XDG_RUNTIME_DIR=/run/user/$(id -u)"
+        fi
     else
         runtime_uid="$(stat -c %u "$XDG_RUNTIME_DIR" 2>/dev/null || printf '')"
         runtime_mode="$(stat -c %a "$XDG_RUNTIME_DIR" 2>/dev/null || printf '')"

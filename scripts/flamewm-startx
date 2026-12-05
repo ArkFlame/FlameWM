@@ -1,0 +1,27 @@
+#!/bin/sh
+# flamewm-startx: start FlameWM from a console with startx/xinit, no display manager needed.
+# POSIX sh. Hands the shipped X11 session wrapper to startx as the client, so the
+# same fallback chain, failure record and logs apply as for a display-manager login.
+WRAPPER=/usr/libexec/flamewm/flamewm-session-wrapper
+
+# Answer help before startx runs: startx would start an X server and hand --help to the wrapper.
+case "${1:-}" in
+    -h|--help)
+        echo "usage: flamewm-startx   (run from a text console; starts an X server with FlameWM)"
+        echo "Needs xinit (apt install xinit). Diagnostics: flamewm-doctor"
+        exit 0 ;;
+esac
+
+if ! command -v startx >/dev/null 2>&1; then
+    echo "flamewm-startx: startx not found; install it with: sudo apt install xinit" >&2
+    exit 1
+fi
+if [ ! -x "$WRAPPER" ]; then
+    echo "flamewm-startx: $WRAPPER is missing; reinstall flamewm" >&2
+    exit 1
+fi
+# startx sets no XDG_SESSION_* variables, so the wrapper's auto mode would run a single attempt
+# without the fallback chain. Ask for the chain explicitly.
+FLAMEWM_SESSION_FALLBACK=1
+export FLAMEWM_SESSION_FALLBACK
+exec startx "$WRAPPER" "$@"

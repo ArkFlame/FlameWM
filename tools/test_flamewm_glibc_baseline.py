@@ -53,10 +53,10 @@ class BaselineParsingTest(unittest.TestCase):
 
 class VersionOrderingTest(unittest.TestCase):
     def test_three_component_versions_rank_below_two_component_baseline(self):
-        self.assertLess(gate.version_tuple("2.2.5"), gate.version_tuple("2.36"))
+        self.assertLess(gate.version_tuple("2.2.5"), gate.version_tuple("2.35"))
         self.assertLess(gate.version_tuple("2.9"), gate.version_tuple("2.17"))
-        self.assertEqual(gate.version_tuple("2.36"), gate.version_tuple("2.36"))
-        self.assertGreater(gate.version_tuple("2.43"), gate.version_tuple("2.36"))
+        self.assertEqual(gate.version_tuple("2.35"), gate.version_tuple("2.35"))
+        self.assertGreater(gate.version_tuple("2.43"), gate.version_tuple("2.35"))
 
     def test_non_numeric_version_is_rejected(self):
         with self.assertRaises(gate.GateError):

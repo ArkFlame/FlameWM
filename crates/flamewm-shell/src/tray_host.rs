@@ -162,6 +162,76 @@ pub fn pixmap_to_image(pixmap: &IconPixmap, key: &IconCacheKey) -> RuntimeImage 
     }
 }
 
+/// Append one diagnostics failure record when the StatusNotifier watcher cannot start. The tray
+/// is the only lost capability: the shell, panel, dock and window management keep running.
+fn record_tray_unavailable(cause: impl std::fmt::Display) {
+    use flamewm_session_core::diagnostics::{
+        append_record, session_log_path, BlastRadius, FailureCode, FailureRecord,
+    };
+    let fallback = std::path::PathBuf::from("/tmp/flamewm-session.log");
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let log = session_log_path(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        home.as_deref(),
+        &fallback,
+    );
+    let record = FailureRecord::at_now(
+        "tray",
+        FailureCode::SubsystemError,
+        cause.to_string(),
+        BlastRadius::new(
+            ["session", "shell", "wm", "panel", "dock"],
+            ["tray", "status_notifier"],
+        ),
+        true,
+    );
+    if let Err(error) = append_record(&log, &record) {
+        eprintln!("flamewm-shell: tray failure record write failed: {error}");
+    }
+}
+
+/// Pure snapshot of the watcher startup handshake. No bus, timer or reactor resource is held,
+/// so the degrade decision can be tested without a session bus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TrayStartup {
+    /// Watcher name, host name and matches installed: keep the tray host.
+    Connected,
+    /// No session bus, watcher name taken, host name taken, or match install failed.
+    WatcherUnavailable(String),
+}
+
+/// The one startup decision: `None` keeps the host; `Some(cause)` is the single notice to record
+/// before degrading to `None`. Only a connected watcher continues; every other outcome degrades,
+/// so a missing watcher never aborts the shell, WM, panel or dock.
+fn tray_degrade_cause(startup: &TrayStartup) -> Option<String> {
+    match startup {
+        TrayStartup::Connected => None,
+        TrayStartup::WatcherUnavailable(message) => {
+            Some(format!("StatusNotifier watcher unavailable: {message}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tray_startup_tests {
+    use super::*;
+
+    #[test]
+    fn only_connected_watcher_keeps_the_host_and_unavailable_degrades_with_one_notice() {
+        // The success path emits no notice and keeps the host.
+        assert_eq!(tray_degrade_cause(&TrayStartup::Connected), None);
+
+        // A missing watcher degrades with exactly one notice and never an abort path.
+        let cause = tray_degrade_cause(&TrayStartup::WatcherUnavailable(
+            "no session bus".to_owned(),
+        ));
+        assert_eq!(
+            cause.as_deref(),
+            Some("StatusNotifier watcher unavailable: no session bus")
+        );
+    }
+}
+
 pub struct TrayHost {
     watcher: TrayWatcher,
     entries: Vec<(ItemKey, ItemProps)>,
@@ -177,19 +247,26 @@ impl TrayHost {
     #[must_use]
     pub fn connect() -> Option<Self> {
         match TrayWatcher::connect() {
-            Ok(watcher) => Some(Self {
-                watcher,
-                entries: Vec::new(),
-                revision: None,
-                page: 0,
-                dirty: true,
-                menu_request: None,
-            }),
+            Ok(watcher) => {
+                // The connected decision emits no notice; the host stays live.
+                debug_assert!(tray_degrade_cause(&TrayStartup::Connected).is_none());
+                Some(Self {
+                    watcher,
+                    entries: Vec::new(),
+                    revision: None,
+                    page: 0,
+                    dirty: true,
+                    menu_request: None,
+                })
+            }
             Err(error) => {
-                eprintln!(
-                    "flamewm-shell: StatusNotifier tray disabled: {}",
-                    error.message
-                );
+                let startup = TrayStartup::WatcherUnavailable(error.message);
+                if let Some(cause) = tray_degrade_cause(&startup) {
+                    record_tray_unavailable(&cause);
+                    eprintln!(
+                        "flamewm-shell: StatusNotifier tray disabled (no tray items): {cause}"
+                    );
+                }
                 None
             }
         }

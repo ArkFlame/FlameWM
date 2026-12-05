@@ -35,10 +35,47 @@ pub fn connect_cause(error: &str) -> String {
     format!("DISPLAY unset or unreachable: {error}")
 }
 
+/// Pure: notice for startup shortcuts that could not be grabbed. The WM keeps running, so
+/// this is a notice rather than a fatal record; the blast radius names what the operator loses.
+pub fn shortcut_grab_notice(error: &str) -> String {
+    format!(
+        "flamewm: startup shortcuts were not grabbed: {error}; blast_radius=keyboard shortcuts are unavailable until the WM is restarted"
+    )
+}
+
+/// Pure: one non-fatal integration line. The WM keeps running without the named integration step;
+/// `blast_radius` says what the operator loses, so the degrade is visible in the session log.
+pub fn integration_degraded_line(stage: &str, cause: &str) -> String {
+    let blast = match stage {
+        "connect" => {
+            "session integrations (network, media, power, bluetooth) disabled; WM runs without them"
+        }
+        "start" => "session integrations stopped; WM runs without them until restart",
+        "register" => {
+            "one integration source is not watched; its panel state will not refresh until restart"
+        }
+        _ => "one session integration disabled; WM keeps running",
+    };
+    format!("FLAMEWM-X11-INTEGRATION-DEGRADED stage={stage} cause={cause} blast_radius={blast}")
+}
+
+/// Pure: one non-fatal catalog line. The WM keeps running with an empty application catalog,
+/// so the launcher and application menu show nothing until the session restarts.
+pub fn catalog_degraded_line(cause: &str) -> String {
+    format!(
+        "FLAMEWM-X11-CATALOG-DEGRADED stage=catalog cause={cause} blast_radius=application catalog is empty; launcher and application menu show nothing until restart, WM keeps running"
+    )
+}
+
 /// Pure: one classified startup-failure line. Unknown stages are reported as `unclassified`.
 pub fn startup_failure_line(stage: &str, cause: &str) -> String {
     let (name, blast) = match stage {
         "connect" => ("connect", "WM cannot start; no X11 session is managed"),
+        "reactor" => (
+            "reactor",
+            "event loop could not be created; WM cannot start",
+        ),
+        "icons" => ("icons", "icon service could not start; WM cannot start"),
         "integrations" => (
             "integrations",
             "session integrations (network, media, power, bluetooth) unavailable; WM cannot start",
@@ -47,10 +84,22 @@ pub fn startup_failure_line(stage: &str, cause: &str) -> String {
             "catalog",
             "application catalog unavailable; WM cannot start",
         ),
+        "audio-wake" => (
+            "audio-wake",
+            "audio snapshot wake channel could not be created; WM cannot start",
+        ),
+        "backdrop-wake" => (
+            "backdrop-wake",
+            "titlebar backdrop wake channel could not be created; WM cannot start",
+        ),
         "become-wm" => ("become-wm", "root window not claimed; WM cannot operate"),
         "scan" => (
             "scan",
             "existing windows could not be adopted; WM cannot start",
+        ),
+        "provider" => (
+            "provider",
+            "session provider unavailable; WM exits and must be restarted to reconnect providers",
         ),
         _ => ("unclassified", "startup stopped before the WM was running"),
     };
@@ -62,6 +111,38 @@ pub fn startup_failure_report(error: &(dyn Error + 'static)) -> String {
     match error.downcast_ref::<X11StartupFailure>() {
         Some(failure) => startup_failure_line(failure.stage, &failure.cause),
         None => startup_failure_line("unclassified", &error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod integration_degraded_tests {
+    use super::*;
+
+    #[test]
+    fn degraded_line_names_stage_cause_and_blast_radius() {
+        let line = integration_degraded_line("connect", "no bus");
+        assert!(line.starts_with(
+            "FLAMEWM-X11-INTEGRATION-DEGRADED stage=connect cause=no bus blast_radius="
+        ));
+        assert!(line.contains("WM runs without them"));
+    }
+
+    #[test]
+    fn catalog_degrade_line_names_stage_and_keeps_wm_running() {
+        let line = catalog_degraded_line("no xdg dirs");
+        assert!(line.starts_with(
+            "FLAMEWM-X11-CATALOG-DEGRADED stage=catalog cause=no xdg dirs blast_radius="
+        ));
+        assert!(line.contains("WM keeps running"));
+    }
+
+    #[test]
+    fn wake_pair_failures_are_classified_with_blast_radius() {
+        let line = startup_failure_line("audio-wake", "EMFILE");
+        assert!(line.starts_with("FLAMEWM-X11-STARTUP-FAIL stage=audio-wake cause=EMFILE"));
+        assert!(line.contains("WM cannot start"));
+        let line = startup_failure_line("backdrop-wake", "EMFILE");
+        assert!(line.starts_with("FLAMEWM-X11-STARTUP-FAIL stage=backdrop-wake"));
     }
 }
 

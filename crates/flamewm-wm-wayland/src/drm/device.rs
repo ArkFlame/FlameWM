@@ -36,6 +36,7 @@ pub(super) fn open_scanout_gpu(
     }
 
     let mut opened: Vec<(OpenedGpu, GpuProbe)> = Vec::new();
+    let mut master_busy = false;
     for (index, path) in paths.iter().enumerate() {
         let name = path
             .file_name()
@@ -53,10 +54,18 @@ pub(super) fn open_scanout_gpu(
                     break;
                 }
             }
-            Err(error) => eprintln!("flamewm-wayland: gpu {name} skip: {error}"),
+            Err(error) => {
+                master_busy |= is_drm_master_busy(error.as_ref());
+                eprintln!("flamewm-wayland: gpu {name} skip: {error}");
+            }
         }
     }
 
+    // Every card was refused because another compositor (Plasma/kwin, GNOME) holds DRM master.
+    // Retrying cannot succeed, so return the typed marker at once; `start_native` reports it.
+    if opened.is_empty() && master_busy {
+        return Err(crate::backend::DRM_MASTER_BUSY.into());
+    }
     let probes: Vec<GpuProbe> = opened.iter().map(|(_, probe)| *probe).collect();
     let chosen = pick_gpu(&probes).ok_or("no DRM device on seat")?;
     let detail = if probes[chosen].internal {
@@ -70,6 +79,13 @@ pub(super) fn open_scanout_gpu(
     // The cards that did not win are dropped here: their descriptors close and their master is
     // released before the compositor starts.
     Ok((gpu, detail.to_owned()))
+}
+
+/// True when a DRM open failed because the device is already mastered elsewhere (`EBUSY`, errno
+/// 16). Matched on the rendered text: smithay wraps the io error, and the text carries `os error 16`.
+pub(crate) fn is_drm_master_busy(error: &dyn Error) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("os error 16") || text.contains("device or resource busy")
 }
 
 /// Takes one DRM device from the session and opens it.

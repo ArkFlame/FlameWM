@@ -141,44 +141,39 @@ fn run_session(
     // is retried lazily with capped backoff from the hook (see `refresh_control`).
     let mut control_retry = BusRetry::new();
     let control: ControlSlot = Rc::new(RefCell::new(connect_control_session(&mut control_retry)));
-    let reactor = Rc::new(RefCell::new(Reactor::new().map_err(|error| {
-        crate::startup_failure::startup_stage("integrations", error)
-    })?));
-    let integrations = Rc::new(RefCell::new(
-        LinuxIntegrationRuntime::connect()
-            .map_err(|error| crate::startup_failure::startup_stage("integrations", error))?,
-    ));
-    if let Err(error) = integrations.borrow_mut().start() {
-        integrations.borrow_mut().stop();
-        return Err(crate::startup_failure::startup_stage("integrations", error));
-    }
+    let reactor =
+        Rc::new(RefCell::new(Reactor::new().map_err(|error| {
+            crate::startup_failure::startup_stage("reactor", error)
+        })?));
+    // Non-fatal: a failed connect or start leaves the integrations disabled (`None`), the WM runs
+    // without them, and every hook site below treats `None` as "no integration data".
+    let integrations: Rc<RefCell<Option<LinuxIntegrationRuntime>>> =
+        Rc::new(RefCell::new(connect_integrations()));
     let provider_error = Rc::new(RefCell::new(None));
-    let register = |source| {
-        register_provider(&reactor, &integrations, &provider_error, source)
-            .map_err(|error| crate::startup_failure::startup_stage("integrations", error))
-            .inspect_err(|_| integrations.borrow_mut().stop())
-    };
-    let mut network_registration = register(LinuxIntegrationSource::NetworkManager)?;
-    let mut mpris_registration = register(LinuxIntegrationSource::Mpris)?;
-    let mut power_registration = register(LinuxIntegrationSource::Power)?;
-    let mut power_profiles_registration = register(LinuxIntegrationSource::PowerProfiles)?;
-    let _bluetooth_registration = register(LinuxIntegrationSource::Bluetooth)?;
+    let register =
+        |source| register_provider_or_degrade(&reactor, &integrations, &provider_error, source);
+    let mut network_registration = register(LinuxIntegrationSource::NetworkManager);
+    let mut mpris_registration = register(LinuxIntegrationSource::Mpris);
+    let mut power_registration = register(LinuxIntegrationSource::Power);
+    let mut power_profiles_registration = register(LinuxIntegrationSource::PowerProfiles);
+    let _bluetooth_registration = register(LinuxIntegrationSource::Bluetooth);
     crate::startup_failure::mark_startup_stage("integrations");
     let (audio_sender, audio_receiver) = mpsc::sync_channel::<AudioSnapshot>(32);
     let (audio_reader, mut audio_writer) = UnixStream::pair()
+        .map_err(|error| crate::startup_failure::startup_stage("audio-wake", error))
         .and_then(|(reader, writer)| {
             reader.set_nonblocking(true)?;
             writer.set_nonblocking(true)?;
             Ok((reader, writer))
         })
-        .inspect_err(|_| integrations.borrow_mut().stop())?;
+        .inspect_err(|_| stop_integrations(&integrations))?;
     let pulse = Rc::new(
         AudioHelper::connect(move |snapshot| {
             if audio_sender.try_send(snapshot).is_ok() {
                 let _ = audio_writer.write(&[1]);
             }
         })
-        .inspect_err(|_| integrations.borrow_mut().stop())?,
+        .inspect_err(|_| stop_integrations(&integrations))?,
     );
     // Best effort: the one eager spawn. It starts the helper so the first volume key steps from a
     // real snapshot. The helper exits after its idle period; the last snapshot stays until next use.
@@ -208,7 +203,7 @@ fn run_session(
         Ok(token) => token,
         Err(error) => {
             drop(pulse);
-            integrations.borrow_mut().stop();
+            stop_integrations(&integrations);
             return Err(error.into());
         }
     };
@@ -230,7 +225,7 @@ fn run_session(
             Ok(registration) => Some(registration),
             Err(error) => {
                 drop(pulse);
-                integrations.borrow_mut().stop();
+                stop_integrations(&integrations);
                 return Err(error);
             }
         },
@@ -255,7 +250,7 @@ fn run_session(
                     }
                 })
                 .map_err(|error| {
-                    integrations.borrow_mut().stop();
+                    stop_integrations(&integrations);
                     AnyError::from(io::Error::other(error.to_string()))
                 })?,
         )
@@ -263,8 +258,18 @@ fn run_session(
         None
     };
     let _startup_guard = flamewm_profiler::start("wm.startup.catalog");
-    let catalog = discover_catalog_once()
-        .map_err(|error| crate::startup_failure::startup_stage("catalog", error))?;
+    // Non-fatal: a failed discovery leaves an empty catalog and one classified degrade line; the WM
+    // keeps managing windows without application launch data.
+    let catalog = match discover_catalog_once() {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                crate::startup_failure::catalog_degraded_line(&error.to_string())
+            );
+            std::sync::Arc::new(ApplicationCatalog::default())
+        }
+    };
     drop(_startup_guard);
     crate::startup_failure::mark_startup_stage("catalog");
     // One worker is sufficient for this single WM; the shared index is built
@@ -284,9 +289,10 @@ fn run_session(
         ),
     ));
     let Some(icon_fd) = icon_service.borrow().wake_fd() else {
-        return Err(Box::new(io::Error::other(
-            "IconService wake FD unavailable",
-        )));
+        return Err(crate::startup_failure::startup_stage(
+            "icons",
+            io::Error::other("IconService wake FD unavailable"),
+        ));
     };
     let icon_service_for_wake = Rc::clone(&icon_service);
     let _icon_registration = reactor.borrow_mut().register_raw_fd_with_action(
@@ -299,7 +305,8 @@ fn run_session(
     )?;
     // Titlebar backdrop canvas readiness: a worker writes one byte per stored canvas, and the
     // reactor turn ends so the WM repaints the chrome that painted flat while it built.
-    let (backdrop_reader, backdrop_writer) = UnixStream::pair()?;
+    let (backdrop_reader, backdrop_writer) = UnixStream::pair()
+        .map_err(|error| crate::startup_failure::startup_stage("backdrop-wake", error))?;
     backdrop_reader.set_nonblocking(true)?;
     backdrop_writer.set_nonblocking(true)?;
     crate::frame::titlebar_backdrop::set_canvas_wake(backdrop_writer);
@@ -434,9 +441,16 @@ fn run_session(
                         | SystemAction::BluetoothDevice(_)
                         | SystemAction::VpnConnection(_)
                         | SystemAction::BatteryMenuOpened
-                        | SystemAction::BatteryMenuClosed => integrations
-                            .borrow_mut()
-                            .perform_action(action, &snapshot.network, &snapshot.media),
+                        | SystemAction::BatteryMenuClosed => {
+                            match integrations.borrow_mut().as_mut() {
+                                Some(runtime) => runtime.perform_action(
+                                    action,
+                                    &snapshot.network,
+                                    &snapshot.media,
+                                ),
+                                None => Ok(()),
+                            }
+                        }
                     }
                 }));
                 *host_guard = Some(new_host);
@@ -451,7 +465,10 @@ fn run_session(
                         log_committed_startup_shortcuts(host.engine(), &snapshot.bindings);
                     }
                     Err(error) => {
-                        eprintln!("flamewm: startup shortcuts were not grabbed: {error}");
+                        eprintln!(
+                            "{}",
+                            crate::startup_failure::shortcut_grab_notice(&error.to_string())
+                        );
                     }
                 }
                 publish_settings_snapshot(&settings_observer_for_hook, &host.settings_snapshot());
@@ -467,12 +484,11 @@ fn run_session(
                 }
             }
             if let Some(error) = provider_error_for_hook.borrow_mut().take() {
-                return Err(error.into());
+                return Err(crate::startup_failure::startup_stage("provider", error));
             }
             // ProviderDirty network/media domains: reconcile event-coalesced state
             // without polling; snapshots only refresh on reported change.
-            {
-                let mut integrations = integrations_for_hook.borrow_mut();
+            if let Some(integrations) = integrations_for_hook.borrow_mut().as_mut() {
                 let reconciled = integrations.reconcile()?;
                 // Network replies (access points, profiles) land after reconcile
                 // queues its requests, so the network snapshot is compared on every
@@ -535,16 +551,24 @@ fn run_session(
                 battery_menu_open_for_hook.get(),
                 power_cpu_due_for_hook.get(),
                 Instant::now(),
-                || integrations_for_hook.borrow_mut().sample_power_cpu(),
+                || {
+                    integrations_for_hook
+                        .borrow_mut()
+                        .as_mut()
+                        .is_some_and(|runtime| runtime.sample_power_cpu())
+                },
             );
             let previous_cpu_due = power_cpu_due_for_hook.replace(next_cpu_due);
             if cpu_deadline_moved(previous_cpu_due, next_cpu_due) {
                 reactor_for_hook.borrow().wake_deadline().set(next_cpu_due);
             }
             if changed
-                && host
-                    .system_mut()
-                    .update_power(integrations_for_hook.borrow().power_snapshot())
+                && host.system_mut().update_power(
+                    integrations_for_hook
+                        .borrow()
+                        .as_ref()
+                        .map_or_else(Default::default, |runtime| runtime.power_snapshot()),
+                )
             {
                 emit_system_signals(host, &control_for_hook);
             }
@@ -623,7 +647,11 @@ fn run_session(
                 wait = Some(wait.map_or(delay, |current| current.min(delay)));
             }
             // An offline MPRIS bus is retried on backoff; wake at that deadline with no polling.
-            if let Some(delay) = integrations_for_hook.borrow().next_retry_in(Instant::now()) {
+            let retry_in = integrations_for_hook
+                .borrow()
+                .as_ref()
+                .and_then(|runtime| runtime.next_retry_in(Instant::now()));
+            if let Some(delay) = retry_in {
                 wait = Some(wait.map_or(delay, |current| current.min(delay)));
             }
             // Armed only by a close request: the one ping deadline, never a periodic timer.
@@ -643,8 +671,39 @@ fn run_session(
     );
     drop(icon_service);
     drop(pulse);
-    integrations.borrow_mut().stop();
+    stop_integrations(&integrations);
     result
+}
+
+/// Connects the Linux integrations. Any failure is logged with its stage and blast radius and
+/// yields `None`: the WM starts and runs without the integrations instead of exiting.
+fn connect_integrations() -> Option<LinuxIntegrationRuntime> {
+    let mut runtime = match LinuxIntegrationRuntime::connect() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                crate::startup_failure::integration_degraded_line("connect", &error.to_string())
+            );
+            return None;
+        }
+    };
+    if let Err(error) = runtime.start() {
+        eprintln!(
+            "{}",
+            crate::startup_failure::integration_degraded_line("start", &error.to_string())
+        );
+        runtime.stop();
+        return None;
+    }
+    Some(runtime)
+}
+
+/// Stops the integrations if they are connected; a no-op when they are disabled.
+fn stop_integrations(integrations: &RefCell<Option<LinuxIntegrationRuntime>>) {
+    if let Some(runtime) = integrations.borrow_mut().as_mut() {
+        runtime.stop();
+    }
 }
 
 fn emit_system_signals<E>(host: &PlatformHost<E>, control: &ControlSlot)
@@ -671,7 +730,7 @@ where
 fn flush_wm_changes<E>(
     host: &mut PlatformHost<E>,
     control: &ControlSlot,
-    integrations: &RefCell<LinuxIntegrationRuntime>,
+    integrations: &RefCell<Option<LinuxIntegrationRuntime>>,
     mut changes: WmChangeSet,
 ) -> Result<(), AnyError>
 where
@@ -706,8 +765,13 @@ where
         match host.media_brightness_key(key) {
             // Publish the observed backlight in the same turn so the brightness OSD shows now.
             Ok(()) => {
-                let brightness = integrations.borrow_mut().brightness_snapshot();
-                if host.system_mut().update_brightness(brightness) {
+                let brightness = integrations
+                    .borrow_mut()
+                    .as_mut()
+                    .map(|runtime| runtime.brightness_snapshot());
+                if let Some(brightness) = brightness
+                    && host.system_mut().update_brightness(brightness)
+                {
                     emit_system_signals(host, control);
                 }
             }

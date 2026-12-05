@@ -26,10 +26,15 @@ pub(super) fn xkb_config(layout: &str) -> XkbConfig<'static> {
 /// A missing or unreadable file leaves the default layout, exactly as an unset settings file does
 /// elsewhere in the compositor.
 pub(super) fn saved_keyboard_layout() -> String {
-    keyboard_layout_at(&crate::control::settings_path())
+    crate::control::startup_settings().map_or_else(
+        || DEFAULT_KEYBOARD_LAYOUT.to_owned(),
+        |settings| settings.effective().keyboard_layout,
+    )
 }
 
-/// Reads `keyboardLayout` from `path`, falling back to the default layout.
+/// Reads `keyboardLayout` from `path`, falling back to the default layout. Test-only: startup reads
+/// go through `startup_settings`.
+#[cfg(test)]
 pub fn keyboard_layout_at(path: &std::path::Path) -> String {
     std::fs::read_to_string(path)
         .ok()

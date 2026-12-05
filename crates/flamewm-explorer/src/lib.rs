@@ -40,6 +40,10 @@ pub const ROW_SLOTS: usize = 24;
     origin as isize + slot as isize - 1
 }
 pub const MAX_LISTED_ENTRIES: usize = 100_000;
+/// Navigation steps kept per tab. COSMIC Files (`.vendor/cosmic-epoch/cosmic-files/src/tab.rs:3504`)
+/// truncates forward history on visit but keeps every older step; here the oldest steps are dropped
+/// past the cap so a long browsing session retains only a few tens of KiB of paths per tab.
+pub const MAX_HISTORY: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortBy { Name, Size, Modified }
@@ -233,7 +237,15 @@ impl Tab {
     pub fn replace_current(&mut self, path: PathBuf) { self.history[self.cursor]=path; self.reset(); }
     pub fn visit(&mut self, path: PathBuf) {
         self.history.truncate(self.cursor + 1);
-        self.history.push(path); self.cursor += 1; self.reset();
+        self.history.push(path); self.cursor += 1;
+        // Drop the oldest steps past the bound. The cursor follows the current path, so back and
+        // forward still cover every retained step and the path shown to the user never changes.
+        if self.history.len() > MAX_HISTORY {
+            let excess = self.history.len() - MAX_HISTORY;
+            self.history.drain(..excess);
+            self.cursor -= excess;
+        }
+        self.reset();
     }
     pub fn back(&mut self) -> bool { if self.cursor == 0 { return false; } self.cursor -= 1; self.reset(); true }
     pub fn forward(&mut self) -> bool { if self.cursor + 1 >= self.history.len() { return false; } self.cursor += 1; self.reset(); true }
@@ -357,6 +369,42 @@ impl Tab {
         let count=self.entries.iter().filter(|entry| entry_matches(entry, &self.search)).count();
         *self.filter_cache.borrow_mut()=Some((self.revision,self.search.clone(),count));
         count
+    }
+}
+
+#[cfg(test)]
+mod history_bound_tests {
+    use super::*;
+
+    #[test]
+    fn visit_keeps_the_cap_and_the_current_path() {
+        let mut tab = Tab::new(PathBuf::from("/start"));
+        for i in 0..MAX_HISTORY + 8 {
+            tab.visit(PathBuf::from(format!("/dir-{i}")));
+        }
+        assert_eq!(tab.path(), Path::new(&format!("/dir-{}", MAX_HISTORY + 7)));
+        // The oldest visits were dropped; every retained step is still walkable, with no drain
+        // leaving the cursor pointing past the end of the history.
+        for _ in 0..MAX_HISTORY - 1 {
+            assert!(tab.back());
+        }
+        assert!(!tab.back());
+        assert!(tab.forward());
+    }
+
+    #[test]
+    fn visit_after_back_truncates_forward_history() {
+        let mut tab = Tab::new(PathBuf::from("/start"));
+        for i in 0..8 {
+            tab.visit(PathBuf::from(format!("/d{i}")));
+        }
+        for _ in 0..3 {
+            assert!(tab.back());
+        }
+        assert_eq!(tab.path(), Path::new("/d4"));
+        tab.visit(PathBuf::from("/branch"));
+        assert_eq!(tab.path(), Path::new("/branch"));
+        assert!(!tab.can_forward());
     }
 }
 /// Merge-joins a sorted listing into the sorted rows on screen, matching by path. Unchanged rows keep

@@ -37,7 +37,7 @@ packaging/flamewm-task-manager.desktop    usr/share/applications/flamewm-task-ma
 packaging/flamewm-finder.desktop          usr/share/applications/flamewm-finder.desktop
 packaging/flamewm-imageviewer.desktop    usr/share/applications/flamewm-imageviewer.desktop
 packaging/flamewm-archiver.desktop        usr/share/applications/flamewm-archiver.desktop
-packaging/flamewm-mimeapps.list           usr/share/applications/mimeapps.list
+packaging/flamewm-mimeapps.list           usr/share/flamewm/flamewm-mimeapps.list
 packaging/ark-ai.desktop        usr/share/applications/ark-ai.desktop
 packaging/icons/flamewm-finder.svg        usr/share/icons/hicolor/scalable/apps/flamewm-finder.svg
 packaging/icons/flamewm-imageviewer.svg   usr/share/icons/hicolor/scalable/apps/flamewm-imageviewer.svg
@@ -46,6 +46,9 @@ packaging/flamewm-session.desktop        usr/share/xsessions/flamewm.desktop
 packaging/flamewm-wayland.desktop        usr/share/wayland-sessions/flamewm-wayland.desktop
 packaging/menus/flamewm-applications.menu  etc/xdg/menus/flamewm-applications.menu
 packaging/notifications/dunstrc          usr/share/flamewm/dunstrc
+packaging/xdg-desktop-portal/flamewm.portal          usr/share/xdg-desktop-portal/portals/flamewm.portal
+packaging/xdg-desktop-portal/flamewm-portals.conf    usr/share/xdg-desktop-portal/flamewm-portals.conf
+packaging/dbus-1/org.freedesktop.impl.portal.desktop.flamewm.service  usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.flamewm.service
 LICENSE                                  usr/share/doc/flamewm/LICENSE
 README.md                                usr/share/doc/flamewm/README.md
 LICENSES/                                usr/share/doc/flamewm/LICENSES/
@@ -54,4 +57,6 @@ docs/PACKAGING.md                        usr/share/doc/flamewm/PACKAGING.md
 packaging/debian/copyright               usr/share/doc/flamewm/copyright
 scripts/flamewm-session-wrapper    usr/libexec/flamewm/flamewm-session-wrapper
 scripts/flamewm-wayland-session    usr/libexec/flamewm/flamewm-wayland-session
+scripts/flamewm-doctor             usr/bin/flamewm-doctor
+scripts/flamewm-startx               usr/bin/flamewm-startx
 tools/flamewm_desktop_services.py    usr/libexec/flamewm/flamewm-desktop-services

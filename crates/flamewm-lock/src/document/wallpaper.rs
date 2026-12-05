@@ -14,14 +14,13 @@ use crate::settings::{DEFAULT_BACKGROUND, LockBackgroundMode, LockSettings};
 const BUILTIN_BACKGROUND: &[u8] =
     include_bytes!("../../../../assets/wallpapers/fitz-roy-laguna.webp");
 const BUILTIN_BACKGROUND_SOURCE: &str = "builtin:fitz-roy-laguna.webp";
-/// Lazily decoded built-in wallpaper. Ported from
+/// Decodes the built-in wallpaper on demand. Ported from
 /// `.vendor/coconut-main/crates/core/src/geo.rs:18-24`: the `include_bytes!` blob stays on the
-/// cold path and `get_or_init` parses it once, only when a default background is first requested.
-fn builtin_background_rgba() -> Option<&'static RgbaImage> {
-    static DECODED: OnceLock<Option<RgbaImage>> = OnceLock::new();
-    DECODED
-        .get_or_init(|| decode_bytes(BUILTIN_BACKGROUND, ImageSourceFormat::Webp).ok())
-        .as_ref()
+/// cold path until a default background is first requested. The natural-size raster is owned by
+/// the caller and dropped as soon as `cached_cover` has composed the output-sized raster, so no
+/// full-resolution copy is retained for the process lifetime.
+fn builtin_background_rgba() -> Option<RgbaImage> {
+    decode_bytes(BUILTIN_BACKGROUND, ImageSourceFormat::Webp).ok()
 }
 
 /// Background for a `width` x `height` output: the cover-scaled background image
@@ -230,7 +229,7 @@ fn decoded_background(settings: &LockSettings, width: u32, height: u32) -> Optio
                 width,
                 height,
             },
-            || builtin_background_rgba().cloned(),
+            builtin_background_rgba,
             width,
             height,
         ),
@@ -325,15 +324,13 @@ mod tests {
     }
 
     #[test]
-    fn builtin_background_decode_is_cached_and_pixel_identical() {
-        let cached = super::builtin_background_rgba().expect("builtin wallpaper decodes");
+    fn builtin_background_decode_is_pixel_identical_without_retention() {
+        let decoded = super::builtin_background_rgba().expect("builtin wallpaper decodes");
         let direct = decode_bytes(BUILTIN_BACKGROUND, ImageSourceFormat::Webp)
             .expect("direct wallpaper decode");
-        assert_eq!(cached.width, direct.width);
-        assert_eq!(cached.height, direct.height);
-        assert_eq!(cached.pixels, direct.pixels);
-        let again = super::builtin_background_rgba().expect("cached wallpaper decode");
-        assert!(std::ptr::eq(cached, again), "decode must be reused");
+        assert_eq!(decoded.width, direct.width);
+        assert_eq!(decoded.height, direct.height);
+        assert_eq!(decoded.pixels, direct.pixels);
     }
 
     #[test]
