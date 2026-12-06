@@ -506,15 +506,15 @@ canonical_target = "crates/flamewm-screenshot/src/portal.rs"
 remove_by = "0.3.0"
 
 [[exception]]
-path = "crates/flamewm-desktop/src/widgets/paint_tests.rs"
+path = "crates/flamewm-desktop/src/widgets/paint_test.rs"
 capability = "renderer-symbol"
 reason = "Test-only: asserts widget syncs produce no or region-only damage by reading render-core `take_incremental_damage` on the real compiled desktop document."
-canonical_target = "crates/flamewm-desktop/src/widgets/paint_tests.rs"
+canonical_target = "crates/flamewm-desktop/src/widgets/paint_test.rs"
 remove_by = "0.3.0"
 
 [[exception]]
-path = "crates/flamewm-desktop/src/widgets/paint_tests.rs"
-capability = "j12-g12-wallpaper-not-cpu"
-reason = "Test-only: the test syncs custom text cards; the wallpaper rule matches on card kind names, no wallpaper code is involved."
-canonical_target = "crates/flamewm-desktop/src/widgets/paint_tests.rs"
+path = "crates/flamewm-desktop/Cargo.toml"
+capability = "renderer-dependency"
+reason = "Dev-dependency only: the widget paint-count test reads render-core incremental damage; nothing in the shipped desktop binary links it."
+canonical_target = "crates/flamewm-desktop/Cargo.toml"
 remove_by = "0.3.0"

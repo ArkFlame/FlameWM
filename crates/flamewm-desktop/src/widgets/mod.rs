@@ -266,6 +266,6 @@ const WIDGET_DATE_SIZE: f32 = 16.0;
 const WIDGET_EDGES: [&str; 8] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
 
 #[cfg(test)]
-mod paint_tests;
+mod paint_test;
 #[cfg(test)]
 mod tests;
