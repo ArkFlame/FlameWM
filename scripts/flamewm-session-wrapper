@@ -443,15 +443,76 @@ session_pid=""
 if [[ -x "$BRIDGE" ]]; then
     "$BRIDGE" --run & bridge_pid=$!
 fi
-"$SESSION" "$@" & session_pid=$!
+# Readiness watchdog (X11). The session binary writes FLAMEWM_SESSION_READY_FILE once the window
+# manager passed its readiness gate and the desktop and shell roles were started. A session that is
+# alive but never gets there (a wedged pre-WM command, a stuck bus call: the indefinite black screen)
+# is stopped after FLAMEWM_X11_READY_TIMEOUT_S (default 90, 0 disables): TERM, a bounded grace, then
+# KILL to that one pid and its direct children, so the chain falls through to safe mode and then to the
+# recovery screen. Armed only when the binary knows the marker (an older binary would be killed while
+# healthy), and only for this wrapper's own pid: nothing else on the machine is touched.
+READY_TIMEOUT_S="${FLAMEWM_X11_READY_TIMEOUT_S:-90}"
+[[ "$READY_TIMEOUT_S" =~ ^[0-9]+$ ]] || READY_TIMEOUT_S=90
+ready_file=""
+watchdog_pid=""
+if (( READY_TIMEOUT_S > 0 )) && grep -aqF FLAMEWM_SESSION_READY_FILE "$SESSION" 2>/dev/null; then
+    ready_dir="${CHAIN_CACHE_DIR:-${TMPDIR:-/tmp}}"
+    [[ -d "$ready_dir" && -w "$ready_dir" ]] || ready_dir="${TMPDIR:-/tmp}"
+    ready_file="$ready_dir/x11-session-ready.$$"
+    rm -f "$ready_file" "$ready_file.timeout" 2>/dev/null || :
+fi
+if [[ -n "$ready_file" ]]; then
+    env FLAMEWM_SESSION_READY_FILE="$ready_file" "$SESSION" "$@" & session_pid=$!
+else
+    "$SESSION" "$@" & session_pid=$!
+fi
+if [[ -n "$ready_file" ]]; then
+    (
+        trap 'exit 0' TERM INT HUP
+        spent=0
+        while (( spent < READY_TIMEOUT_S * 10 )); do
+            [[ -e "$ready_file" ]] && exit 0
+            kill -s 0 "$session_pid" 2>/dev/null || exit 0
+            sleep 0.1
+            spent=$(( spent + 1 ))
+        done
+        : >"$ready_file.timeout"
+        kill -TERM "$session_pid" 2>/dev/null || :
+        grace=0
+        while (( grace < 50 )) && kill -s 0 "$session_pid" 2>/dev/null; do sleep 0.1; grace=$(( grace + 1 )); done
+        if kill -s 0 "$session_pid" 2>/dev/null; then
+            command -v pkill >/dev/null 2>&1 && pkill -KILL -P "$session_pid" 2>/dev/null
+            kill -KILL "$session_pid" 2>/dev/null || :
+        fi
+    ) & watchdog_pid=$!
+fi
 forward() {
     trap - INT TERM HUP
     if [[ -n "$session_pid" ]]; then kill -TERM "$session_pid" 2>/dev/null || :; fi
 }
 trap forward INT TERM HUP
-wait "$session_pid"; result=$?
+# `wait` is re-entered: a forwarded signal interrupts it before the child is really gone.
+while :; do
+    wait "$session_pid"; result=$?
+    kill -s 0 "$session_pid" 2>/dev/null || break
+done
+if [[ -n "$watchdog_pid" ]]; then
+    kill -TERM "$watchdog_pid" 2>/dev/null || :
+    wait "$watchdog_pid" 2>/dev/null || :
+fi
+if [[ -n "$ready_file" ]]; then
+    if [[ -e "$ready_file.timeout" ]]; then
+        chain_record x11 fail no_ready_timeout 124 "$(chain_works x11)" "$(chain_degraded x11)" \
+            "timeout_s=$READY_TIMEOUT_S,marker=missing"
+        result=124
+    fi
+    rm -f "$ready_file" "$ready_file.timeout" 2>/dev/null || :
+fi
 if [[ -n "$bridge_pid" ]]; then
     kill -TERM "$bridge_pid" 2>/dev/null || :
+    # Bounded: a bridge that ignores TERM is killed after 3 s instead of holding the logout forever.
+    bridge_wait=0
+    while (( bridge_wait < 30 )) && kill -s 0 "$bridge_pid" 2>/dev/null; do sleep 0.1; bridge_wait=$(( bridge_wait + 1 )); done
+    kill -s 0 "$bridge_pid" 2>/dev/null && kill -KILL "$bridge_pid" 2>/dev/null
     wait "$bridge_pid" 2>/dev/null || :
 fi
 exit "$result"

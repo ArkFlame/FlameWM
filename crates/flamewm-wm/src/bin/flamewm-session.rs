@@ -522,6 +522,7 @@ fn execute() -> Result<(), String> {
             let started = start_optional(&mut role_plans[index], parent, &stop_requested)?;
             running.push(started);
         }
+        write_ready_marker();
         supervise(&mut running, parent, &role_plans, &stop_requested)
     })();
     let cleanup = stop_all(&mut running);
@@ -545,7 +546,7 @@ fn restore_saved_display_order() {
     let Some(order) = flamewm_session_core::display_order::load_order() else {
         return;
     };
-    let Ok(snapshot) = Command::new("xrandr").arg("--query").output() else {
+    let Ok(snapshot) = output_bounded(Command::new("xrandr").arg("--query"), PRE_WM_COMMAND_LIMIT) else {
         return;
     };
     if !snapshot.status.success() {
@@ -569,7 +570,9 @@ fn restore_saved_display_order() {
         .windows(2)
         .flat_map(|pair| ["--output", pair[1].as_str(), "--right-of", pair[0].as_str()])
         .collect();
-    match Command::new("xrandr").args(&args).status() {
+    match output_bounded(Command::new("xrandr").args(&args), PRE_WM_COMMAND_LIMIT)
+        .map(|output| output.status)
+    {
         Ok(status) if status.success() => (),
         Ok(status) => eprintln!("{SESSION_LOG_PREFIX}: monitor order restore rejected: {status}"),
         Err(error) => eprintln!("{SESSION_LOG_PREFIX}: monitor order restore unavailable: {error}"),

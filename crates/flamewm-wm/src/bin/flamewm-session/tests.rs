@@ -442,3 +442,30 @@ fn fault_repeated_crash_loop_gives_up_after_bounded_backoff() {
     assert!(supervisor.gave_up());
     assert_eq!(supervisor.restarts(), 3);
 }
+
+#[test]
+fn output_bounded_returns_output_of_a_fast_command() {
+    let output = output_bounded(Command::new("echo").arg("ready"), Duration::from_secs(5))
+        .expect("echo must run");
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ready");
+}
+
+#[test]
+fn output_bounded_kills_a_wedged_command_at_the_deadline() {
+    let started = Instant::now();
+    let error = output_bounded(Command::new("sleep").arg("30"), Duration::from_millis(300))
+        .expect_err("a command that outlives the limit must time out");
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(5), "bounded, not 30s");
+}
+
+#[test]
+fn output_bounded_reports_a_missing_program_as_not_found() {
+    let error = output_bounded(
+        &mut Command::new("flamewm-definitely-not-installed"),
+        Duration::from_secs(1),
+    )
+    .expect_err("missing program");
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+}

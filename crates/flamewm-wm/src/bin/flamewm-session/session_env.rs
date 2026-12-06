@@ -29,9 +29,10 @@ pub(super) fn add_keyring_environment(
 /// cosmic-session does so libsecret clients find a Secret Service. Never touches wallets.
 pub(super) fn start_session_keyring(keyring: Keyring) -> BTreeMap<String, String> {
     start_session_keyring_with(keyring, || {
-        Command::new("gnome-keyring-daemon")
-            .args(["--start", "--components=pkcs11,secrets,ssh"])
-            .output()
+        output_bounded(
+            Command::new("gnome-keyring-daemon").args(["--start", "--components=pkcs11,secrets,ssh"]),
+            PRE_WM_COMMAND_LIMIT,
+        )
     })
 }
 
@@ -183,17 +184,16 @@ impl ActivationEnvironmentSnapshot {
     }
 
     pub(super) fn capture(keys: Vec<String>) -> Result<Self, String> {
-        if !Command::new("busctl")
-            .arg("--version")
-            .output()
+        if !output_bounded(Command::new("busctl").arg("--version"), PRE_WM_COMMAND_LIMIT)
             .is_ok_and(|output| output.status.success())
         {
             return Err("busctl unavailable".to_owned());
         }
-        let output = Command::new("systemctl")
-            .args(["--user", "show-environment"])
-            .output()
-            .map_err(|_| "systemctl user environment unavailable".to_owned())?;
+        let output = output_bounded(
+            Command::new("systemctl").args(["--user", "show-environment"]),
+            PRE_WM_COMMAND_LIMIT,
+        )
+        .map_err(|_| "systemctl user environment unavailable".to_owned())?;
         if !output.status.success() {
             return Err(format!(
                 "systemctl show-environment exited with {}",
@@ -301,6 +301,58 @@ pub(super) fn run_bounded_activation_command(
     }
 }
 
+/// Upper bound for every subprocess the session runs before the window manager exists. A wedged
+/// X server or user bus must cost seconds, never the whole login: without these limits the
+/// session sits before the WM with nothing on screen and no deadline anywhere.
+pub(super) const PRE_WM_COMMAND_LIMIT: Duration = Duration::from_secs(5);
+
+/// `Command::output` with a deadline. The child is killed at `limit` and the call returns a
+/// `TimedOut` error. Output is drained on reader threads and collected for at most one extra
+/// second after the child exits, because a daemonizing child (gnome-keyring-daemon) can keep the
+/// pipes open; whatever was read by then is returned.
+pub(super) fn output_bounded(command: &mut Command, limit: Duration) -> std::io::Result<Output> {
+    use std::io::Read;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let drain = |stream: Option<Box<dyn Read + Send>>| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut stream) = stream {
+                let _ = stream.read_to_end(&mut bytes);
+            }
+            let _ = sender.send(bytes);
+        });
+        receiver
+    };
+    let stdout = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let stderr = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("timed out after {}s", limit.as_secs()),
+                ));
+            }
+        }
+    };
+    let grace = Duration::from_secs(1);
+    Ok(Output {
+        status,
+        stdout: stdout.recv_timeout(grace).unwrap_or_default(),
+        stderr: stderr.recv_timeout(grace).unwrap_or_default(),
+    })
+}
+
 impl Drop for ActivationEnvironmentSnapshot {
     fn drop(&mut self) {
         if let Err(error) = self.restore() {
@@ -354,7 +406,7 @@ pub(super) fn sync_activation_environment(
     };
     let mut command = Command::new("dbus-update-activation-environment");
     command.arg("--systemd").args(assignments);
-    match command.status() {
+    match output_bounded(&mut command, PRE_WM_COMMAND_LIMIT).map(|output| output.status) {
         Ok(status) if status.success() => (),
         Ok(status) => {
             eprintln!(
@@ -369,4 +421,17 @@ pub(super) fn sync_activation_environment(
         Err(error) => eprintln!("{SESSION_LOG_PREFIX}: activation environment: {error}"),
     }
     Some(snapshot)
+}
+
+/// Tells the supervising wrapper that the session is usable: the window manager passed its
+/// readiness gate and the desktop and shell roles were started. The wrapper owns the deadline; this
+/// only creates the file it was asked to (`FLAMEWM_SESSION_READY_FILE`). No variable, no file.
+pub(super) fn write_ready_marker() {
+    let Some(path) = std::env::var_os("FLAMEWM_SESSION_READY_FILE") else {
+        return;
+    };
+    match std::fs::write(&path, format!("pid={}\n", std::process::id())) {
+        Ok(()) => eprintln!("{SESSION_LOG_PREFIX}: ready marker written"),
+        Err(error) => eprintln!("{SESSION_LOG_PREFIX}: ready marker not written: {error}"),
+    }
 }
