@@ -802,6 +802,10 @@ pub(super) fn scaled_corner_radius(
 /// a window without the band rounds all four. Maximized and fullscreen clients stay square
 /// (`maximized_and_fullscreen_radius_zero`).
 pub(super) fn client_corner_radii(managed: &Managed, titlebars: bool) -> [u8; 4] {
+    // A client-side window draws its own rounded frame, so it takes no compositor rounding.
+    if managed.client_side {
+        return [0; 4];
+    }
     client_corner_radii_for(
         managed.mode,
         titlebars,

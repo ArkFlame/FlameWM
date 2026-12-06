@@ -31,6 +31,7 @@ pub(super) enum PaintDecision {
 /// it only guarantees the newest queued value wins. `Copy` so `State` can keep it in a `Cell`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ResizePaintGate<T: Copy> {
+    interval: Duration,
     last_paint: Option<Instant>,
     trailing: Option<(Instant, T)>,
 }
@@ -38,6 +39,7 @@ pub(super) struct ResizePaintGate<T: Copy> {
 impl<T: Copy> Default for ResizePaintGate<T> {
     fn default() -> Self {
         Self {
+            interval: RESIZE_PAINT_INTERVAL,
             last_paint: None,
             trailing: None,
         }
@@ -45,13 +47,18 @@ impl<T: Copy> Default for ResizePaintGate<T> {
 }
 
 impl<T: Copy> ResizePaintGate<T> {
+    /// Spacing between admitted paints; follows the output refresh rate (never above the cap).
+    pub(super) fn set_interval(&mut self, interval: Duration) {
+        self.interval = interval.max(Duration::from_millis(1));
+    }
+
     /// Records one resize motion. `Now` means this motion may request a paint; `Wait` means the
     /// payload is retained as the trailing edge until the deadline.
     #[must_use]
     pub(super) fn note(&mut self, now: Instant, geometry: T) -> PaintDecision {
         match self.last_paint {
-            Some(last) if now.saturating_duration_since(last) < RESIZE_PAINT_INTERVAL => {
-                let due = last + RESIZE_PAINT_INTERVAL;
+            Some(last) if now.saturating_duration_since(last) < self.interval => {
+                let due = last + self.interval;
                 self.trailing = Some((due, geometry)); // newest motion wins
                 PaintDecision::Wait(due)
             }

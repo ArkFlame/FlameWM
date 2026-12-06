@@ -149,6 +149,9 @@ impl State {
         let resolved = resolved.filter(|_| clamped == location);
         let location = clamped;
         self.pointer = location;
+        // Set when a live resize grab changed the rect, the one grab outcome that still needs the
+        // generic scene repaint below; a move grab requests its own paint only when something moved.
+        let mut resize_scene = false;
         if let Some(grab) = self.grab
             && grab_motion_needs_work(grab_anchor(grab), previous, location)
         {
@@ -166,7 +169,11 @@ impl State {
                 } => {
                     let (dx, dy) = grab_delta(pointer, (location.x, location.y));
                     let activated = move_activated(dx, dy);
-                    let titlebars = self.model.titlebars();
+                    // A client-side window draws its own bar: no band in its drag geometry.
+                    let titlebars = self
+                        .model
+                        .get(id)
+                        .map_or_else(|| self.model.titlebars(), crate::model::Managed::band_drawn);
                     let floating = clamp_move_candidate(
                         move_candidate(
                             start, start_mode, restore, pointer, location, anchor_num, anchor_den,
@@ -245,11 +252,16 @@ impl State {
                         self.model.set_rect(id, rect);
                         if !unchanged {
                             self.pending_configure = Some(id);
+                            resize_scene = true;
                         }
                     } else {
                         // Outline mode: the client is not reconfigured or repainted while the
                         // pointer moves. Only the landing ring is drawn; release commits once.
-                        let ring = frame_for_client(rect, self.model.titlebars());
+                        let band = self.model.get(id).map_or_else(
+                            || self.model.titlebars(),
+                            crate::model::Managed::band_drawn,
+                        );
+                        let ring = frame_for_client(rect, band);
                         if self.snap_preview.show(ring) {
                             self.request_paint();
                         }
@@ -292,11 +304,15 @@ impl State {
         // titlebar button hover change alters the scene's pixels; any other motion repaints the
         // cursor alone and reuses the cached scene (`drm::paint`, `scene_build`). Hit tests run only
         // outside a grab, where the target is resolved anyway.
-        let scene_changed = self.grab.is_some()
-            || motion_needs_scene(
+        let scene_changed = match self.grab {
+            // A move grab requests its own paint when the rect or the snap ring changed.
+            Some(Grab::Move { .. }) => false,
+            Some(Grab::Resize { .. }) => resize_scene,
+            None => motion_needs_scene(
                 self.model.hit(previous.x, previous.y),
                 self.model.hit(location.x, location.y),
-            );
+            ),
+        };
         if scene_changed {
             self.request_paint();
         } else {

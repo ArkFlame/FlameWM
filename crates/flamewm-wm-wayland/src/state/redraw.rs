@@ -29,6 +29,7 @@ impl State {
         if matches!(self.grab, Some(Grab::Resize { .. })) || self.scene_dirty.get() {
             let now = std::time::Instant::now();
             let mut gate = self.resize_pacing.get();
+            gate.set_interval(self.paint_interval());
             let decision = gate.note(now, ());
             self.resize_pacing.set(gate);
             if let super::resize_pacing::PaintDecision::Wait(due) = decision {
@@ -39,6 +40,18 @@ impl State {
         self.redraw_dirty.set(true);
         self.request_winit_frame();
         self.ping_drm();
+    }
+
+    /// Minimum spacing of scene repaints: one output refresh, never faster than 60/s. A 144 Hz panel
+    /// gains nothing from rebuilding the scene faster than a person can see it change, and a slow
+    /// CPU pays for every rebuild; cursor-only motion is not gated and still tracks at input rate.
+    fn paint_interval(&self) -> Duration {
+        let refresh_mhz = self
+            .output
+            .current_mode()
+            .map_or(60_000, |mode| mode.refresh)
+            .clamp(30_000, 60_000);
+        Duration::from_micros(1_000_000_000 / u64::try_from(refresh_mhz).unwrap_or(60_000))
     }
 
     /// Pings the tty backend; a closed source only reports an error, which is nothing the

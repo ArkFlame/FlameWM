@@ -102,7 +102,10 @@ impl State {
                             anchor_y, true,
                         ),
                         self.output_rect(),
-                        self.model.titlebars(),
+                        self.model.get(id).map_or_else(
+                            || self.model.titlebars(),
+                            crate::model::Managed::band_drawn,
+                        ),
                     );
                     // A Dock may have changed its strut while this drag was active. Refresh only
                     // at commit, after the motion hot path has kept its cached work area.
