@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Scoped CPU composition of a held-click rubber-band drag on the desktop wallpaper.
+# Runs the full flamewm-session on a private Xvfb, sweeps the pointer with the left button held
+# (xtest_input drag), and prints utime+stime ticks per process name over the drag window.
+# Usage: [DISP=:811] [WINDOW=5] [RATE=60] [BIN=dir] [KEEP=1] [FLAMEWM_DEBUG_PLAN=1] scripts/cpu-rubber
+# Only this scenario's session is sampled and stopped; host processes are never signalled.
+set -Eeuo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+disp=${DISP:-:811}; window=${WINDOW:-5}; rate=${RATE:-60}
+bin=${BIN:-$HOME/.cache/cargo-target/debug}
+xtest=${XTEST:-$HOME/.cache/cargo-target/debug/examples/xtest_input}
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/cpu-rubber.XXXXXX")
+mkdir -p "$tmp/home/.local/state" "$tmp/cfg"; mkdir -m 700 "$tmp/xdg"
+pause() { read -rt "$1" <> <(:) || true; }
+Xvfb "$disp" -screen 0 1920x1080x24 -nolisten tcp -noreset >"$tmp/xvfb.log" 2>&1 & xpid=$!
+setsid env -i DISPLAY="$disp" HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/xdg" XDG_CONFIG_HOME="$tmp/home/.config" \
+  FLAMEWM_CONFIG_DIR="$tmp/cfg" ${FLAMEWM_DEBUG_PLAN:+FLAMEWM_DEBUG_PLAN=1} \
+  ${FLAMEWM_RENDER_REGION:+FLAMEWM_RENDER_REGION=$FLAMEWM_RENDER_REGION} \
+  LANG=C.UTF-8 TZ=UTC XDG_CURRENT_DESKTOP=FlameWM PATH="$bin:/usr/bin:/bin" \
+  dbus-run-session -- flamewm-session >"$tmp/session.out" 2>&1 & spid=$!
+cleanup() {
+  for p in $(pgrep -f "$tmp" || true); do kill "$p" 2>/dev/null || true; done
+  kill "$spid" "$xpid" 2>/dev/null || true
+  [[ -n ${KEEP:-} ]] || rm -rf "$tmp"
+}
+trap cleanup EXIT
+pause 14
+sess=()
+for p in $(pgrep -x 'flamewm-desktop|flamewm|flamewm-shell' || true); do
+  tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qx "XDG_RUNTIME_DIR=$tmp/xdg" && sess+=("$p")
+done
+sess+=("$xpid")
+"$xtest" "$disp" drag 300 300 1500 900 "$((window + 1))" "$rate" &
+dpid=$!
+pause 0.5
+PIDS="${sess[*]}" "$here/cpu-window" "$window" flamewm-desktop flamewm flamewm-shell Xvfb
+wait "$dpid" 2>/dev/null || true
+echo "tmp=$tmp"

@@ -128,6 +128,7 @@ ui/
 @exec scripts/compose-scenario
 @exec scripts/cpu-scenario
 @exec scripts/cpu-window
+@exec scripts/cpu-rubber
 @exec scripts/bench-baseline
 @exec scripts/wayland
 @exec tools/flamewm_desktop_services.py

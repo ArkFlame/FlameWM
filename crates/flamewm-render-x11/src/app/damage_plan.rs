@@ -418,6 +418,104 @@ pub(crate) fn region_translucent(
     (!window_backdrop_present || window_backdrop_unchanged) && !surface_backdrop_present
 }
 
+/// Edge strips for a list whose only differences are rects that moved or resized (same variant,
+/// colour, radius and stroke width), such as the rubber-band marquee. Pixels inside every changed
+/// rect's old-and-new overlap, shrunk by the paint reach, are identical in both frames, so only the
+/// ring between that core and the old-or-new outer box needs repainting. `None` when any other
+/// kind of change is present; the caller then uses the single [`diff_region`] box.
+pub(crate) fn diff_strips(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    viewport: (u32, u32),
+) -> Option<Vec<PixelRegion>> {
+    if old.len() != new.len() {
+        return None;
+    }
+    let mut strips = Vec::new();
+    for (before, after) in old.iter().zip(new) {
+        if before == after {
+            continue;
+        }
+        let (a, b, reach) = match (before, after) {
+            (
+                PaintCommand::FillRect {
+                    rect: a,
+                    color: ca,
+                    radius: ra,
+                },
+                PaintCommand::FillRect {
+                    rect: b,
+                    color: cb,
+                    radius: rb,
+                },
+            ) if ca == cb && ra == rb => (*a, *b, *ra),
+            (
+                PaintCommand::StrokeRect {
+                    rect: a,
+                    color: ca,
+                    width: wa,
+                    radius: ra,
+                },
+                PaintCommand::StrokeRect {
+                    rect: b,
+                    color: cb,
+                    width: wb,
+                    radius: rb,
+                },
+            ) if ca == cb && wa == wb && ra == rb => (*a, *b, wa.max(*ra)),
+            _ => return None,
+        };
+        let pad = reach.ceil() + 2.0;
+        let grow = |r: Rect| Rect {
+            x: r.x - pad,
+            y: r.y - pad,
+            width: r.width + 2.0 * pad,
+            height: r.height + 2.0 * pad,
+        };
+        let (oa, ob) = (
+            pixel_region(grow(a), viewport),
+            pixel_region(grow(b), viewport),
+        );
+        let outer = match (oa, ob) {
+            (Some(p), Some(q)) => {
+                let x0 = p.x.min(q.x);
+                let y0 = p.y.min(q.y);
+                let x1 = (p.x + p.width as i32).max(q.x + q.width as i32);
+                let y1 = (p.y + p.height as i32).max(q.y + q.height as i32);
+                (x0, y0, x1, y1)
+            }
+            (Some(p), None) | (None, Some(p)) => {
+                (p.x, p.y, p.x + p.width as i32, p.y + p.height as i32)
+            }
+            (None, None) => continue,
+        };
+        // Core: overlap of both rects, shrunk by the reach and rounded inward.
+        let ix0 = ((a.x.max(b.x) + pad).ceil() as i32).max(outer.0);
+        let iy0 = ((a.y.max(b.y) + pad).ceil() as i32).max(outer.1);
+        let ix1 = (((a.x + a.width).min(b.x + b.width) - pad).floor() as i32).min(outer.2);
+        let iy1 = (((a.y + a.height).min(b.y + b.height) - pad).floor() as i32).min(outer.3);
+        let mut push = |x0: i32, y0: i32, x1: i32, y1: i32| {
+            if x1 > x0 && y1 > y0 {
+                strips.push(PixelRegion {
+                    x: x0,
+                    y: y0,
+                    width: (x1 - x0) as u32,
+                    height: (y1 - y0) as u32,
+                });
+            }
+        };
+        if ix1 <= ix0 || iy1 <= iy0 {
+            push(outer.0, outer.1, outer.2, outer.3);
+        } else {
+            push(outer.0, outer.1, outer.2, iy0);
+            push(outer.0, iy1, outer.2, outer.3);
+            push(outer.0, iy0, ix0, iy1);
+            push(ix1, iy0, outer.2, iy1);
+        }
+    }
+    (!strips.is_empty()).then_some(strips)
+}
+
 /// Smallest region that covers every command whose old or new form differs. Equal command
 /// lists give `None`. Pixels outside the region see the same sequence of covering commands
 /// in both lists, so they are unchanged.
@@ -479,6 +577,28 @@ mod region_tests {
             },
             radius: 0.0,
         }
+    }
+
+    #[test]
+    fn resized_marquee_repaints_edge_strips_not_the_whole_box() {
+        const VIEW: (u32, u32) = (400, 300);
+        let old = vec![fill(100.0, 100.0, 40.0, 30.0, 128)];
+        let new = vec![fill(100.0, 100.0, 60.0, 50.0, 128)];
+        let strips = diff_strips(&old, &new, VIEW).expect("resized rect");
+        let whole = diff_region(&old, &new, VIEW).expect("box");
+        let strip_area: u64 = strips.iter().map(|s| s.area()).sum();
+        assert!(strip_area < whole.area());
+        // The shared interior (old rect shrunk by the reach) is never repainted.
+        let core = PixelRegion {
+            x: 110,
+            y: 110,
+            width: 20,
+            height: 10,
+        };
+        assert!(strips.iter().all(|s| !s.intersects(core)));
+        // A colour change is not a pure move: no strips.
+        let recoloured = vec![fill(100.0, 100.0, 60.0, 50.0, 255)];
+        assert_eq!(diff_strips(&old, &recoloured, VIEW), None);
     }
 
     #[test]

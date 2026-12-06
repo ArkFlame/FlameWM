@@ -26,7 +26,8 @@ fn partial_fill_clip(part: Rect, region: Option<Rect>) -> Option<Rect> {
 }
 
 use super::damage_plan::{
-    PixelRegion, RedrawPlan, RegionInput, command_bounds, plan_region_paint, region_translucent,
+    PixelRegion, RedrawPlan, RegionInput, command_bounds, diff_strips, plan_region_paint,
+    region_translucent,
 };
 
 use flamewm_render_core::ImageTreatment;
@@ -230,6 +231,7 @@ impl X11App {
         let base_valid = std::mem::take(&mut self.region_base_valid);
         let backdrop_unchanged = self.window_backdrop_unchanged();
         let mut plan = RedrawPlan::Full;
+        let mut strips: Vec<PixelRegion> = Vec::new();
         if !cache_valid {
             self.ensure_xft();
             let Some(layout) = self.layout.as_mut() else {
@@ -272,6 +274,12 @@ impl X11App {
                 full_latched: force_full,
                 base_valid,
             });
+            if matches!(plan, RedrawPlan::Region(_)) {
+                if let Some(old) = previous.as_ref() {
+                    strips = diff_strips(&old.commands, &fresh, (self.width, self.height))
+                        .unwrap_or_default();
+                }
+            }
             self.cached_paint = Some(CachedPaint {
                 commands: fresh,
                 revision: document.revision(),
@@ -297,9 +305,24 @@ impl X11App {
         let mut region_done = None;
         if let RedrawPlan::Region(region) = plan {
             self.region_base_valid = false;
-            match unsafe { self.paint_region(region, document, scale) } {
-                Ok(visits) => region_done = Some((plan, visits)),
-                Err(error) => eprintln!("FLAMEWM_RENDER_REGION fallback reason={error}"),
+            // Edge strips when only a rect moved (marquee); else the one bounding box.
+            if strips.is_empty() {
+                strips.push(region);
+            }
+            let mut total = 0;
+            let mut failed = None;
+            for strip in &strips {
+                match unsafe { self.paint_region(*strip, document, scale) } {
+                    Ok(visits) => total += visits,
+                    Err(error) => {
+                        failed = Some(error);
+                        break;
+                    }
+                }
+            }
+            match failed {
+                None => region_done = Some((plan, total)),
+                Some(error) => eprintln!("FLAMEWM_RENDER_REGION fallback reason={error}"),
             }
         }
         // Paranoid mode (FLAMEWM_PARANOID_DAMAGE=1): keep the region frame, then present a full repaint of

@@ -58,6 +58,31 @@ fn main() -> Result<(), String> {
             fake(&conn, root, BUTTON_PRESS_EVENT, button, x, y)?;
             fake(&conn, root, BUTTON_RELEASE_EVENT, button, x, y)?;
         }
+        // drag X0 Y0 X1 Y1 SECONDS RATE_HZ: press at (X0,Y0), sweep the pointer back and forth
+        // to (X1,Y1) at RATE_HZ motions per second for SECONDS, then release at the far end.
+        "drag" => {
+            let (x0, y0): (i16, i16) = (parse(&args, 2, "x0")?, parse(&args, 3, "y0")?);
+            let (x1, y1): (i16, i16) = (parse(&args, 4, "x1")?, parse(&args, 5, "y1")?);
+            let seconds: f64 = parse(&args, 6, "seconds")?;
+            let rate: f64 = parse(&args, 7, "rate_hz")?;
+            fake(&conn, root, MOTION_NOTIFY_EVENT, 0, x0, y0)?;
+            fake(&conn, root, BUTTON_PRESS_EVENT, 1, x0, y0)?;
+            let step = std::time::Duration::from_secs_f64(1.0 / rate.max(1.0));
+            let start = std::time::Instant::now();
+            let (mut x, mut y) = (x0, y0);
+            let mut tick = 0_u32;
+            while start.elapsed().as_secs_f64() < seconds {
+                // Triangle wave 0..1..0 over 120 steps so the rectangle grows and shrinks.
+                let phase = f64::from(tick % 120) / 60.0;
+                let t = if phase > 1.0 { 2.0 - phase } else { phase };
+                x = x0 + (f64::from(x1 - x0) * t) as i16;
+                y = y0 + (f64::from(y1 - y0) * t) as i16;
+                fake(&conn, root, MOTION_NOTIFY_EVENT, 0, x, y)?;
+                tick += 1;
+                std::thread::sleep(step);
+            }
+            fake(&conn, root, BUTTON_RELEASE_EVENT, 1, x, y)?;
+        }
         "key" => {
             let keycode: u8 = parse(&args, 2, "keycode")?;
             fake(&conn, root, KEY_PRESS_EVENT, keycode, 0, 0)?;

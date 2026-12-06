@@ -3,7 +3,15 @@ use super::*;
 /// Only shapes independent of paint commands may skip coverage reconstruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StaticShapeKey {
-    Dock { size: (u32, u32), radius: u32 },
+    Dock {
+        size: (u32, u32),
+        radius: u32,
+    },
+    /// A desktop whose wallpaper image covers the whole surface: the silhouette is the full rect
+    /// whatever the marquee, icons or labels paint above it.
+    Covered {
+        size: (u32, u32),
+    },
 }
 
 pub(super) fn fixed_shape_unchanged(
@@ -72,6 +80,24 @@ impl X11App {
         }
     }
 
+    /// Desktop role only: an unscaled image command spanning the surface makes the shape the full
+    /// rect, so per-frame coverage over every command is skipped.
+    fn covered_shape_key(&self, commands: &[PaintCommand]) -> Option<StaticShapeKey> {
+        if self.role != X11WindowRole::Desktop || self.shape_override.is_some() {
+            return None;
+        }
+        let (w, h) = (self.width as f32, self.height as f32);
+        commands
+            .iter()
+            .any(|c| {
+                matches!(c, PaintCommand::Image { rect, .. }
+                    if rect.x <= 0.0 && rect.y <= 0.0 && rect.width >= w && rect.height >= h)
+            })
+            .then_some(StaticShapeKey::Covered {
+                size: (self.width, self.height),
+            })
+    }
+
     /// A fixed ring/dock silhouette depends on geometry and radius, never on paint commands.
     /// Coverage-based shapes and caller-supplied alpha silhouettes deliberately bypass the cache.
     /// A clipped slide invalidates `shape_applied`, which forces the next fixed mask to re-apply.
@@ -94,7 +120,9 @@ impl X11App {
         let Some(bridge) = self.xshape.as_ref() else {
             return;
         };
-        let static_key = self.static_shape_key();
+        let static_key = self
+            .static_shape_key()
+            .or_else(|| self.covered_shape_key(commands));
         if fixed_shape_unchanged(
             self.static_shape_applied.get(),
             static_key,
