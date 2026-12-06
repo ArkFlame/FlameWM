@@ -14,7 +14,7 @@ mkdir -p "$tmp/home/.local/state" "$tmp/cfg"; mkdir -m 700 "$tmp/xdg"
 pause() { read -rt "$1" <> <(:) || true; }
 Xvfb "$disp" -screen 0 1920x1080x24 -nolisten tcp -noreset >"$tmp/xvfb.log" 2>&1 & xpid=$!
 setsid env -i DISPLAY="$disp" HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/xdg" XDG_CONFIG_HOME="$tmp/home/.config" \
-  FLAMEWM_CONFIG_DIR="$tmp/cfg" ${FLAMEWM_DEBUG_PLAN:+FLAMEWM_DEBUG_PLAN=1} \
+  FLAMEWM_CONFIG_DIR="$tmp/cfg" ${FLAMEWM_DEBUG_PLAN:+FLAMEWM_DEBUG_PLAN=1} ${FLAMEWM_PROFILE:+FLAMEWM_PROFILE=1 FLAMEWM_PROFILE_DIR=$tmp FLAMEWM_PROFILE_INTERVAL=2} \
   ${FLAMEWM_RENDER_REGION:+FLAMEWM_RENDER_REGION=$FLAMEWM_RENDER_REGION} \
   LANG=C.UTF-8 TZ=UTC XDG_CURRENT_DESKTOP=FlameWM PATH="$bin:/usr/bin:/bin" \
   dbus-run-session -- flamewm-session >"$tmp/session.out" 2>&1 & spid=$!
