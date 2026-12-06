@@ -241,6 +241,21 @@ impl SurfaceController {
         };
         let rect = self.surface_device_rect(id)?;
         let (width, height) = (rect.width as u32, rect.height as u32);
+        if self.instance_mut(id)?.app.compositor_backdrop && opacity < 100 {
+            // The compositor owns the scene behind the popup and composites its translucent pixels
+            // over the real windows. A snapshot baked here can only hold the wallpaper (the server
+            // root has no windows), which is what showed through the rounded corners. Publish the
+            // corner radius so the compositor masks its own tile, and keep the buffer transparent.
+            let instance = self.instance_mut(id)?;
+            let radius = popup_backdrop_radius_px(&instance.document, width, height);
+            instance.app.clear_surface_backdrop();
+            super::dock::publish_dock_corner_radius(
+                instance.app.display,
+                instance.app.window,
+                radius,
+            );
+            return self.redraw(id);
+        }
         let words = if opacity < 100 && width > 0 && height > 0 {
             self.popup_backdrop_for(
                 id,

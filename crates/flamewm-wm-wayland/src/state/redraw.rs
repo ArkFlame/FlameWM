@@ -23,7 +23,10 @@ impl State {
         // backdrop capture and blur. Gate those requests to 60/s with a trailing edge (port of
         // `flamewm-wm-x11/src/wm/resize_raster.rs`): the newest geometry still lands after motion
         // stops, so visuals and final geometry are unchanged.
-        if matches!(self.grab, Some(Grab::Resize { .. })) {
+        // The same gate is the hard ceiling for every scene rebuild (hover, popups, animations): a
+        // pending scene repaint is never issued more than 60 times a second, and the newest state
+        // still lands on the trailing edge. Cursor-only motion with a clean scene stays unpaced.
+        if matches!(self.grab, Some(Grab::Resize { .. })) || self.scene_dirty.get() {
             let now = std::time::Instant::now();
             let mut gate = self.resize_pacing.get();
             let decision = gate.note(now, ());
