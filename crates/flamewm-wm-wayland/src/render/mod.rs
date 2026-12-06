@@ -717,8 +717,13 @@ fn scene_elements_into(
                         },
                         glass_flat(),
                     );
-                let radii = client_corner_radii(managed, managed.titlebars)
-                    .map(|radius| physical_radius(radius, scale));
+                let radii = if managed.client_side {
+                    // The client draws its own rounded frame; clipping it again would cut it.
+                    [0; 4]
+                } else {
+                    client_corner_radii(managed, managed.titlebars)
+                        .map(|radius| physical_radius(radius, scale))
+                };
                 let program = if radii.iter().any(|radius| *radius > 0) {
                     decorations.clip_program(renderer)
                 } else {
@@ -736,6 +741,12 @@ fn scene_elements_into(
                                     && RoundedSurfaceElement::clippable(&inner) =>
                             {
                                 Elem::Rounded(RoundedSurfaceElement::new(inner, program, radii))
+                            }
+                            // A client drawing its own rounded corners may declare an opaque
+                            // region that includes them; honouring it paints their zero-alpha
+                            // pixels black instead of blending the scene behind.
+                            (Elem::Surface(inner), _) if managed.client_side => {
+                                Elem::Translucent(backdrop::TranslucentPopupElement::new(inner))
                             }
                             (element, _) => element,
                         }),

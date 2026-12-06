@@ -165,6 +165,13 @@ impl Managed {
         }
     }
 
+    /// The titlebar band is part of this window's frame geometry: titlebars are on and the client
+    /// did not negotiate its own decorations. Unlike [`Self::decorated`] this ignores fullscreen,
+    /// because it sizes the maximize and snap rects the window returns to.
+    pub(crate) const fn band_drawn(&self) -> bool {
+        self.titlebars && !self.client_side
+    }
+
     /// Server-side titlebar band present: `titlebars` is on, the client did not negotiate its own
     /// decoration, and the window is not fullscreen. Single predicate for every frame consumer.
     pub const fn decorated(&self) -> bool {
@@ -265,6 +272,7 @@ impl WindowModel {
         let primary = self.work_area();
         for window in &mut self.windows {
             window.titlebars = titlebars;
+            let titlebars = window.band_drawn();
             // Each window reflows inside the area of its own output, never another output's.
             if let Some(work) = window.work.or(primary) {
                 match window.mode {
@@ -463,8 +471,9 @@ impl WindowModel {
     }
 
     /// Records the client's decoration negotiation. Returns true when the frame changed, so the
-    /// caller re-applies geometry. The client rectangle is untouched: only the band appears or goes.
+    /// caller re-applies geometry. A floating client keeps its rectangle; a maximized or snapped one is refitted.
     pub fn set_client_side(&mut self, id: WindowId, client_side: bool) -> bool {
+        let (primary, margin) = (self.work_area(), self.window_margin);
         let Some(window) = self.get_mut(id) else {
             return false;
         };
@@ -472,6 +481,18 @@ impl WindowModel {
             return false;
         }
         window.client_side = client_side;
+        // A maximized or snapped client fills the frame minus the band, so the band appearing or
+        // going resizes it: a client that draws its own titlebar must not keep the reserved strip.
+        if let Some(work) = window.work.or(primary) {
+            let band = window.band_drawn();
+            match window.mode {
+                Mode::Maximized => window.rect = maximized_client(work, band, margin),
+                Mode::Snapped(target) => {
+                    window.rect = snapped_client(target, work, window.restore, band, margin);
+                }
+                Mode::Normal | Mode::Fullscreen => {}
+            }
+        }
         true
     }
 
@@ -746,13 +767,13 @@ impl WindowModel {
     ) -> Option<Rect> {
         let window = self.get(id)?;
         Some(if target == SnapTarget::Maximize {
-            maximized_client(work, window.titlebars, self.window_margin)
+            maximized_client(work, window.band_drawn(), self.window_margin)
         } else {
             snapped_client(
                 target,
                 work,
                 window.restore,
-                window.titlebars,
+                window.band_drawn(),
                 self.window_margin,
             )
         })
@@ -782,12 +803,12 @@ impl WindowModel {
 
     /// Commits one snapped layout while retaining its floating restore geometry.
     pub fn snap_to(&mut self, id: WindowId, target: SnapTarget, work: Rect, restore: Rect) {
-        let titlebars = self.titlebars;
         let margin = self.window_margin;
         self.note_work(id, work);
         let Some(window) = self.get_mut(id) else {
             return;
         };
+        let titlebars = window.band_drawn();
         window.restore = restore;
         window.mode = Mode::Snapped(target);
         window.snap_frame = snapped_frame(target, work, restore);
@@ -806,7 +827,7 @@ impl WindowModel {
         work: Rect,
     ) -> Option<WindowId> {
         const MIN_TILE_EXTENT: i32 = 120;
-        let (titlebars, margin) = (self.titlebars, self.window_margin);
+        let margin = self.window_margin;
         let focused = self.get(id)?;
         if !matches!(focused.mode, Mode::Snapped(_)) {
             return None;
@@ -848,7 +869,10 @@ impl WindowModel {
                 if let Some(window) = self.get_mut(wid) {
                     window.snap_frame = tile;
                     window.rect =
-                        client_from_frame(apply_window_margin(tile, work, margin), titlebars);
+                        client_from_frame(
+                            apply_window_margin(tile, work, margin),
+                            window.band_drawn(),
+                        );
                 }
             }
             return Some(other);
@@ -858,12 +882,12 @@ impl WindowModel {
 
     /// Commits the top-center snap target as maximize, preserving its floating restore.
     pub fn maximize_to(&mut self, id: WindowId, work: Rect, restore: Rect) {
-        let titlebars = self.titlebars;
         let margin = self.window_margin;
         self.note_work(id, work);
         let Some(window) = self.get_mut(id) else {
             return;
         };
+        let titlebars = window.band_drawn();
         window.restore = restore;
         window.maximize_restore_mode = Mode::Normal;
         window.maximize_restore_rect = restore;
@@ -881,12 +905,12 @@ impl WindowModel {
 
     /// Toggle maximize into `work` (the usable area; the frame fills it, inset by `windowMargin`).
     pub fn toggle_maximize(&mut self, id: WindowId, work: Rect) {
-        let titlebars = self.titlebars;
         let margin = self.window_margin;
         self.note_work(id, work);
         let Some(window) = self.get_mut(id) else {
             return;
         };
+        let titlebars = window.band_drawn();
         match window.mode {
             Mode::Maximized => {
                 window.mode = window.maximize_restore_mode;
@@ -964,12 +988,12 @@ impl WindowModel {
     /// Refit work-area-sized placements without overwriting a floating window's restore geometry.
     /// Fullscreen fills the work area like maximize, so the taskbar stays visible.
     pub fn refit_output(&mut self, id: WindowId, work: Rect) {
-        let titlebars = self.titlebars;
         let margin = self.window_margin;
         self.note_work(id, work);
         let Some(window) = self.get_mut(id) else {
             return;
         };
+        let titlebars = window.band_drawn();
         match window.mode {
             Mode::Fullscreen => {
                 // Fullscreen is the whole output, not the work area: its rect is owned by the caller
