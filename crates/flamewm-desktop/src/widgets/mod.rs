@@ -153,6 +153,8 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(4);
 struct SurfaceKey {
     blur: Option<u8>,
     fill: UiColor,
+    /// `widgetOpacityPercent`: the card's subtree opacity, 100 is the shipped look.
+    opacity: u8,
 }
 
 /// Every input `sync_widgets` reads. An equal key means the document already shows this state,
@@ -263,5 +265,7 @@ const WIDGET_DATE_SIZE: f32 = 16.0;
 /// Edge and corner resize bands of each widget, named by compass direction.
 const WIDGET_EDGES: [&str; 8] = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
 
+#[cfg(test)]
+mod paint_tests;
 #[cfg(test)]
 mod tests;

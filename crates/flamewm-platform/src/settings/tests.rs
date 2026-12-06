@@ -718,6 +718,62 @@ fn out_of_range_appearance_values_fall_back_or_clamp() {
 }
 
 #[test]
+fn surface_padding_and_widget_opacity_default_to_the_shipped_look() {
+    let defaults = ProductSettings::default();
+    assert_eq!(defaults.surface_padding_px, 0, "0 keeps the style padding");
+    assert_eq!(
+        defaults.widget_opacity_percent, 100,
+        "100 is the shipped look"
+    );
+    let text = ConfigStore::serialize(&defaults);
+    assert!(!text.contains("surfacePaddingPx"), "{text}");
+    assert!(!text.contains("widgetOpacityPercent"), "{text}");
+}
+
+#[test]
+fn surface_padding_and_widget_opacity_round_trip_through_persistence() {
+    let mut chosen = ProductSettings::default();
+    chosen.surface_padding_px = 12;
+    chosen.widget_opacity_percent = 60;
+    let text = ConfigStore::serialize(&chosen);
+    assert!(text.contains("surfacePaddingPx=12"), "{text}");
+    assert!(text.contains("widgetOpacityPercent=60"), "{text}");
+
+    let parsed = load(&text).expect("serialized surface options reload");
+    assert_eq!(parsed.surface_padding_px, 12);
+    assert_eq!(parsed.widget_opacity_percent, 60);
+    assert_eq!(
+        ConfigStore::serialize(&parsed),
+        text,
+        "stable across a second save"
+    );
+}
+
+#[test]
+fn surface_padding_and_widget_opacity_clamp_or_reject_out_of_range() {
+    assert!(
+        load("revision=2\nsurfacePaddingPx=200\n").is_err(),
+        "padding above 24 is rejected on load"
+    );
+    assert!(
+        load("revision=2\nwidgetOpacityPercent=5\n").is_err(),
+        "opacity below 20 is rejected on load"
+    );
+    let mut clamped = ProductSettings::default();
+    clamped.surface_padding_px = 200;
+    clamped.widget_opacity_percent = 3;
+    clamped.clamp_ranges();
+    assert_eq!(
+        clamped.surface_padding_px,
+        flamewm_api::settings::SURFACE_PADDING_MAX_PX
+    );
+    assert_eq!(
+        clamped.widget_opacity_percent,
+        flamewm_api::settings::WIDGET_OPACITY_MIN_PERCENT
+    );
+}
+
+#[test]
 fn new_appearance_keys_round_trip_when_set() {
     let text = "revision=2\naccentOpacity=40\n\
         decoration=ios\n\

@@ -819,7 +819,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 } else if matches!(row.key, "nightShiftStart" | "nightShiftEnd") {
                     // Both are minutes after midnight, shown as the clock time the schedule uses.
                     flamewm_api::blue_light::format_minutes(u32::try_from(value).unwrap_or(0))
-                } else if matches!(row.key, "blueLightFilter" | "textScalePercent") {
+                } else if matches!(
+                    row.key,
+                    "blueLightFilter" | "textScalePercent" | "widgetOpacityPercent"
+                ) {
                     format!("{value}%")
                 } else {
                     value.to_string()

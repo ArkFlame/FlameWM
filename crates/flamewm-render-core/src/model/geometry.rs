@@ -96,7 +96,8 @@ impl RuntimeDocument {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
             self.touch_node(index, DirtyReason::Geometry, false);
         } else {
-            self.touch();
+            self.geometry_revision = self.geometry_revision.wrapping_add(1);
+            self.touch_layout_node(index);
         }
     }
 

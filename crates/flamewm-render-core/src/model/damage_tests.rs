@@ -378,15 +378,21 @@ fn bar_scene(fill_absolute: bool) -> RuntimeDocument {
 }
 
 #[test]
-fn one_bar_width_update_is_region_damage_only_when_fill_is_isolated() {
-    // Flow-placed fill: its width write is a non-isolated geometry change, which latches Full.
+fn one_bar_width_update_is_region_damage_wherever_the_fill_is_placed() {
+    // Flow-placed fill: its width write is tracked as a non-isolated layout change. The fill has
+    // no siblings and the track box is fixed, so the box diff proves the damage is the fill alone.
     let mut flow = bar_scene(false);
     let old = prime(&mut flow);
     flow.set_size_px("fill", 60.0, 7.0).expect("flow width");
+    let new = layout(&flow);
+    assert_eq!(new.boxes[2].rect.width, 60.0, "fill took the new width");
     assert_eq!(
-        damage(&mut flow, &old),
-        SurfaceDamage::Full,
-        "flow fill width write is the Full-damage cause"
+        flow.take_incremental_damage(&old, &new, InteractionState::default(), viewport()),
+        SurfaceDamage::Region(union(
+            outward(old.boxes[2].rect),
+            outward(new.boxes[2].rect)
+        )),
+        "flow fill width write damages the fill's old and new boxes"
     );
     // Absolutely placed fill: the same write stays node-scoped and damages only the bar.
     let mut isolated = bar_scene(true);
@@ -398,4 +404,243 @@ fn one_bar_width_update_is_region_damage_only_when_fill_is_isolated() {
         matches!(damage(&mut isolated, &old), SurfaceDamage::Region(_)),
         "isolated fill width write must not be Full"
     );
+}
+
+/// Isolated card(1) at (100,100) 200x120 holding a flow label(2) that owns text(4), then a flow
+/// sibling(3) below it. The card is absolutely placed, so its own size never depends on its parent.
+fn card_scene() -> RuntimeDocument {
+    let root = Style {
+        width: Length::Px(VIEW_W),
+        height: Length::Px(VIEW_H),
+        ..Style::default()
+    };
+    let card = Style {
+        position: Position::Absolute,
+        left: Length::Px(100.0),
+        top: Length::Px(100.0),
+        width: Length::Px(200.0),
+        height: Length::Px(120.0),
+        ..Style::default()
+    };
+    let label = Style {
+        width: Length::Px(80.0),
+        height: Length::Px(20.0),
+        ..Style::default()
+    };
+    let sibling = Style {
+        width: Length::Px(80.0),
+        height: Length::Px(20.0),
+        ..Style::default()
+    };
+    let nodes = vec![
+        node(NodeKind::Element, "root", "", None, Some(1), None, root),
+        node(NodeKind::Element, "card", "", Some(0), Some(2), None, card),
+        node(
+            NodeKind::Element,
+            "label",
+            "",
+            Some(1),
+            Some(4),
+            Some(3),
+            label,
+        ),
+        node(
+            NodeKind::Element,
+            "sibling",
+            "",
+            Some(1),
+            None,
+            None,
+            sibling,
+        ),
+        node(
+            NodeKind::Text,
+            "",
+            "hello",
+            Some(2),
+            None,
+            None,
+            Style::default(),
+        ),
+    ];
+    RuntimeDocument::new(CompiledDocument {
+        source_fingerprint: 0,
+        root: 0,
+        variables: Vec::new(),
+        assets: Vec::new(),
+        nodes,
+    })
+    .expect("card scene validates")
+}
+
+#[test]
+fn resized_text_leaf_in_isolated_card_damages_only_its_boxes() {
+    let mut doc = card_scene();
+    let old = prime(&mut doc);
+    doc.set_size_px("label", 120.0, 20.0).expect("label width");
+    let new = layout(&doc);
+    assert_eq!(new.boxes[2].rect.width, 120.0, "label took the new width");
+    assert_eq!(
+        new.boxes[1].rect, old.boxes[1].rect,
+        "the isolated card keeps its box"
+    );
+    assert_eq!(
+        doc.take_incremental_damage(&old, &new, InteractionState::default(), viewport()),
+        SurfaceDamage::Region(union(
+            outward(old.boxes[2].rect),
+            outward(new.boxes[2].rect)
+        )),
+        "a resized label damages its old and new boxes, not the card"
+    );
+}
+
+#[test]
+fn resized_leaf_that_shifts_a_flow_sibling_damages_both_positions() {
+    let mut doc = card_scene();
+    let old = prime(&mut doc);
+    // Taller label pushes the flow sibling down: its box moves, and the damage must cover where
+    // it was and where it is now.
+    doc.set_size_px("label", 80.0, 50.0).expect("label height");
+    let new = layout(&doc);
+    assert_ne!(
+        new.boxes[3].rect, old.boxes[3].rect,
+        "the sibling must actually move for this case to mean anything"
+    );
+    assert_eq!(
+        doc.take_incremental_damage(&old, &new, InteractionState::default(), viewport()),
+        SurfaceDamage::Region(union(
+            union(outward(old.boxes[2].rect), outward(new.boxes[2].rect)),
+            union(outward(old.boxes[3].rect), outward(new.boxes[3].rect)),
+        )),
+        "a flow sibling shifted by a tracked change damages its old and new boxes"
+    );
+}
+
+/// Wrapper(1) is in flow with auto height around label(2) and sibling(3), inside the root(0).
+fn wrap_scene() -> RuntimeDocument {
+    let root = Style {
+        width: Length::Px(VIEW_W),
+        height: Length::Px(VIEW_H),
+        ..Style::default()
+    };
+    let wrap = Style {
+        width: Length::Px(200.0),
+        ..Style::default()
+    };
+    let label = Style {
+        width: Length::Px(80.0),
+        height: Length::Px(20.0),
+        ..Style::default()
+    };
+    let sibling = Style {
+        width: Length::Px(80.0),
+        height: Length::Px(20.0),
+        ..Style::default()
+    };
+    let nodes = vec![
+        node(NodeKind::Element, "root", "", None, Some(1), None, root),
+        node(NodeKind::Element, "wrap", "", Some(0), Some(2), None, wrap),
+        node(
+            NodeKind::Element,
+            "label",
+            "",
+            Some(1),
+            None,
+            Some(3),
+            label,
+        ),
+        node(
+            NodeKind::Element,
+            "sibling",
+            "",
+            Some(1),
+            None,
+            None,
+            sibling,
+        ),
+    ];
+    RuntimeDocument::new(CompiledDocument {
+        source_fingerprint: 0,
+        root: 0,
+        variables: Vec::new(),
+        assets: Vec::new(),
+        nodes,
+    })
+    .expect("wrap scene validates")
+}
+
+#[test]
+fn resized_leaf_that_grows_an_auto_parent_falls_back_to_full() {
+    let mut doc = wrap_scene();
+    let old = prime(&mut doc);
+    doc.set_size_px("label", 80.0, 50.0).expect("label height");
+    let new = layout(&doc);
+    assert_ne!(
+        new.boxes[1].rect, old.boxes[1].rect,
+        "the auto-sized wrapper must move for this case to mean anything"
+    );
+    assert_eq!(
+        doc.take_incremental_damage(&old, &new, InteractionState::default(), viewport()),
+        SurfaceDamage::Full,
+        "an untracked parent box change is never damaged as a region"
+    );
+}
+
+#[test]
+fn same_size_image_replacement_damages_only_the_image_box() {
+    let mut doc = fixture_document_with_image();
+    let old = prime(&mut doc);
+    // First override: no prior entry, so the change stays untracked and repaints whole.
+    doc.replace_image_for_node("icon", "a".to_string(), 1, 1, vec![1, 2, 3, 255])
+        .expect("first replace");
+    let first = layout(&doc);
+    assert_eq!(
+        doc.take_incremental_damage(&old, &first, InteractionState::default(), viewport()),
+        SurfaceDamage::Full
+    );
+    // Same intrinsic size, new pixels: the image box is tracked paint damage.
+    let old = first;
+    doc.replace_image_for_node("icon", "b".to_string(), 1, 1, vec![9, 9, 9, 255])
+        .expect("same size replace");
+    let new = layout(&doc);
+    assert_eq!(
+        new.boxes[1].rect, old.boxes[1].rect,
+        "image box is unchanged"
+    );
+    assert_eq!(
+        doc.take_incremental_damage(&old, &new, InteractionState::default(), viewport()),
+        SurfaceDamage::Region(outward(old.boxes[1].rect))
+    );
+}
+
+fn fixture_document_with_image() -> RuntimeDocument {
+    let root = Style {
+        width: Length::Px(VIEW_W),
+        height: Length::Px(VIEW_H),
+        ..Style::default()
+    };
+    let icon = Style {
+        width: Length::Px(40.0),
+        height: Length::Px(30.0),
+        ..Style::default()
+    };
+    let mut image = node(NodeKind::Image, "icon", "", Some(0), None, None, icon);
+    image.image = Some(0);
+    let nodes = vec![
+        node(NodeKind::Element, "root", "", None, Some(1), None, root),
+        image,
+    ];
+    RuntimeDocument::new(CompiledDocument {
+        source_fingerprint: 0,
+        root: 0,
+        variables: Vec::new(),
+        assets: vec![ImageAsset {
+            source: "compiled".into(),
+            width: 2,
+            height: 2,
+            pixels: vec![0u8; 16].into(),
+        }],
+        nodes,
+    })
+    .expect("image scene validates")
 }

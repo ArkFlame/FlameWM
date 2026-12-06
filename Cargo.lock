@@ -832,6 +832,7 @@ dependencies = [
  "flamewm-profiler",
  "flamewm-reactor",
  "flamewm-render-compiler",
+ "flamewm-render-core",
  "flamewm-session-core",
  "flamewm-ui-core",
  "flamewm-ui-document",

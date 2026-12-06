@@ -265,6 +265,66 @@ pub const APPEARANCE_STYLES: &[&str] = &["default", "inir"];
 /// Largest `cornerRadiusPx` override. `0` keeps the preset or decoration radius.
 pub const CORNER_RADIUS_MAX_PX: u8 = 32;
 
+/// Largest `surfacePaddingPx`: inner padding of popup, widget and launcher surfaces. `0` keeps the
+/// style default.
+pub const SURFACE_PADDING_MAX_PX: u8 = 24;
+
+/// Bounds of `widgetOpacityPercent`, the opacity of desktop widget cards. `100` is the shipped look.
+pub const WIDGET_OPACITY_MIN_PERCENT: u8 = 20;
+pub const WIDGET_OPACITY_MAX_PERCENT: u8 = 100;
+
+/// Effective `surfacePaddingPx`: the stored value clamped into `0..=SURFACE_PADDING_MAX_PX`.
+#[must_use]
+pub fn surface_padding_px(snapshot: &SettingsSnapshot) -> u8 {
+    setting_percent(snapshot, "surfacePaddingPx", 0).min(SURFACE_PADDING_MAX_PX)
+}
+
+/// Effective `widgetOpacityPercent`, clamped into its bounds. Missing values mean the shipped 100.
+#[must_use]
+pub fn widget_opacity_percent(snapshot: &SettingsSnapshot) -> u8 {
+    setting_percent(snapshot, "widgetOpacityPercent", WIDGET_OPACITY_MAX_PERCENT)
+        .clamp(WIDGET_OPACITY_MIN_PERCENT, WIDGET_OPACITY_MAX_PERCENT)
+}
+
+#[cfg(test)]
+mod surface_option_tests {
+    use super::{
+        SURFACE_PADDING_MAX_PX, SettingValue, SettingsSnapshot, surface_padding_px,
+        widget_opacity_percent,
+    };
+
+    fn with(key: &str, value: SettingValue) -> SettingsSnapshot {
+        let mut snapshot = SettingsSnapshot::new(1);
+        snapshot.values.insert(key.into(), value);
+        snapshot
+    }
+
+    #[test]
+    fn defaults_keep_the_shipped_look() {
+        let empty = SettingsSnapshot::new(0);
+        assert_eq!(surface_padding_px(&empty), 0);
+        assert_eq!(widget_opacity_percent(&empty), 100);
+    }
+
+    #[test]
+    fn stored_values_round_trip_inside_their_bounds() {
+        let padding = with("surfacePaddingPx", SettingValue::Percent(12));
+        assert_eq!(surface_padding_px(&padding), 12);
+        let opacity = with("widgetOpacityPercent", SettingValue::Percent(60));
+        assert_eq!(widget_opacity_percent(&opacity), 60);
+    }
+
+    #[test]
+    fn out_of_range_values_clamp_into_bounds() {
+        let padding = with("surfacePaddingPx", SettingValue::Percent(200));
+        assert_eq!(surface_padding_px(&padding), SURFACE_PADDING_MAX_PX);
+        let low = with("widgetOpacityPercent", SettingValue::Percent(3));
+        assert_eq!(widget_opacity_percent(&low), 20);
+        let high = with("widgetOpacityPercent", SettingValue::Percent(250));
+        assert_eq!(widget_opacity_percent(&high), 100);
+    }
+}
+
 pub const KEYBOARD_LAYOUTS: &[&str] = &[
     "us", "gb", "de", "fr", "es", "it", "pt", "br", "nl", "be", "ch", "at", "se", "no", "dk", "fi",
     "pl", "cz", "hu", "ro", "ru", "ua", "tr", "gr", "ca", "jp", "kr",

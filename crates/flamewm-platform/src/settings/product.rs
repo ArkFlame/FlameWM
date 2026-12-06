@@ -217,6 +217,10 @@ pub struct ProductSettings {
     pub appearance_style: String,
     /// `cornerRadiusPx` (0..=32): popup and menu corner radius; `0` keeps the preset or decoration radius.
     pub corner_radius_px: u8,
+    /// `surfacePaddingPx` (0..=24): inner padding of popup, widget and launcher surfaces; `0` keeps the style default.
+    pub surface_padding_px: u8,
+    /// `widgetOpacityPercent` (20..=100): opacity of desktop widget cards only; `100` is the shipped look.
+    pub widget_opacity_percent: u8,
     pub decoration: String,
     pub render_acceleration: String,
     pub render_backend: String,
@@ -421,6 +425,8 @@ impl Default for ProductSettings {
             accent_opacity: 100,
             appearance_style: "default".to_owned(),
             corner_radius_px: 0,
+            surface_padding_px: 0,
+            widget_opacity_percent: 100,
             decoration: "rounded".to_owned(),
             render_acceleration: "cpu".to_owned(),
             render_backend: "cpu".to_owned(),

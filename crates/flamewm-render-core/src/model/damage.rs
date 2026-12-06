@@ -12,6 +12,10 @@ pub enum DirtyReason {
     Geometry,
     /// Text content change. Layout is verified by box diff, not assumed.
     Text,
+    /// Size change of a node that is not isolated (flow, content or a non-absolute parent).
+    /// Nothing is excused: the node's own box diff is checked, and any sibling or ancestor
+    /// box that moves without its own tracked entry resolves to `Full`.
+    Layout,
 }
 
 /// Node-tracked mutations since the last incremental resolve. `full` latches any mutation
@@ -80,16 +84,65 @@ fn pixel_rect(rect: Rect, halo: f32, viewport: Rect) -> Option<Rect> {
     })
 }
 
+/// Whether a tracked box change above `index` explains its move. Every moved box still damages
+/// its own old and new rects, so this only decides whether an untracked move is a `Full` cause.
+/// Siblings and other unrelated boxes are never excused.
 fn has_geometry_ancestor(
     document: &RuntimeDocument,
     mut index: u32,
     dirty: &BTreeMap<u32, DirtyReason>,
 ) -> bool {
     while let Some(parent) = document.document.nodes[index as usize].parent {
-        if dirty.get(&parent) == Some(&DirtyReason::Geometry) {
+        if matches!(
+            dirty.get(&parent),
+            Some(DirtyReason::Geometry | DirtyReason::Layout)
+        ) {
             return true;
         }
         index = parent;
+    }
+    false
+}
+
+/// Whether an untracked move of in-flow `node` is explained by a changed earlier sibling. The
+/// parent's box must be unchanged, so the only way the node's flow position can shift is through
+/// the sizes of the siblings before it. Those siblings are tracked or moved, and every moved box
+/// damages its own old and new rects, so the region stays exact. Absolute nodes never qualify:
+/// they do not depend on siblings. A moved parent (for example an auto-sized wrapper) gives `Full`.
+fn explained_by_flow_sibling(
+    document: &RuntimeDocument,
+    node: u32,
+    interaction: InteractionState,
+    old: &LayoutResult,
+    new: &LayoutResult,
+    dirty: &BTreeMap<u32, DirtyReason>,
+) -> bool {
+    let nodes = &document.document.nodes;
+    let Some(parent) = nodes[node as usize].parent else {
+        return false;
+    };
+    let p = parent as usize;
+    if old.boxes[p] != new.boxes[p] || old.contents[p] != new.contents[p] {
+        return false;
+    }
+    if document.runtime_style_cow(node, interaction).position == Position::Absolute {
+        return false;
+    }
+    let changed = |sibling: u32| {
+        let i = sibling as usize;
+        dirty.contains_key(&sibling)
+            || old.boxes[i] != new.boxes[i]
+            || old.contents[i] != new.contents[i]
+    };
+    let mut child = nodes[p].first_child;
+    while let Some(current) = child {
+        if current == node {
+            return false;
+        }
+        if changed(current) {
+            return true;
+        }
+        child = nodes[current as usize].next_sibling;
     }
     false
 }
@@ -129,7 +182,11 @@ fn resolve_node_damage(
         if !moved && tracked.is_none() {
             continue;
         }
-        if moved && tracked.is_none() && !has_geometry_ancestor(document, node, dirty) {
+        if moved
+            && tracked.is_none()
+            && !has_geometry_ancestor(document, node, dirty)
+            && !explained_by_flow_sibling(document, node, interaction, old, new, dirty)
+        {
             return SurfaceDamage::Full;
         }
         let halo = paint_halo(&document.runtime_style_cow(node, interaction));
@@ -227,6 +284,15 @@ impl RuntimeDocument {
         self.pending_damage = self.pending_damage.merge(SurfaceDamage::Full);
         self.dirty.nodes.insert(index, reason);
         true
+    }
+
+    /// Records a size change of a non-isolated node as tracked damage instead of latching
+    /// `dirty.full`. A text-only isolated owner is patched in place when provable; otherwise the
+    /// layout is recomputed and `resolve_node_damage` checks every moved box against this entry.
+    pub(super) fn touch_layout_node(&mut self, index: u32) {
+        if !self.touch_isolated_box(index, DirtyReason::Layout) {
+            self.touch_node(index, DirtyReason::Layout, true);
+        }
     }
 
     /// Resolves the mutations since the previous call into surface damage and clears them.

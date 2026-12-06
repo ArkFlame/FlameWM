@@ -702,6 +702,9 @@ mod tests {
     /// Re-pinned from 785_753 bytes: ARK AI branding (b8f6e15f) renamed the Assistant page labels (785_726 bytes),
     /// then the Dock page and sidebar scroll wrapper (58f66676) added its markup and styles (827_242 bytes).
     /// Re-pinned 860_016 -> 882_067 for the iNiR style preset and font picker rows (0.2.0).
+    /// Re-pinned 882_067 / 0x21d5_d5d5_4e49_3217 -> 889_079 / 0x6375_5010_3d22_7ed9 on 2026-12-06 for the
+    /// intended Surfaces rows `surfacePaddingPx` and `widgetOpacityPercent` in settings.html.
+    /// Re-pinned 889_079 -> 885_563: the surface padding row was removed until padding is painted (0.2.0).
     /// Update only for an intended settings page change.
     /// Re-pinned 0xdf93_9260_dd67_2338 -> 0xc575_3a91_ac46_57f8 for the --muted unification: settings.css
     /// text colour #aeb9cc -> #aeb4bb, now from ui/base/base.css. Byte count unchanged.
@@ -722,7 +725,7 @@ mod tests {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, true),
-            (882_067, 0x21d5_d5d5_4e49_3217)
+            (885_563, 0x522b_1421_41ce_ea5d)
         );
     }
 

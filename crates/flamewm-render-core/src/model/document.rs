@@ -528,6 +528,10 @@ impl RuntimeDocument {
                 rgba8.len()
             ));
         }
+        let same_box = self
+            .node_image_overrides
+            .get(&index)
+            .is_some_and(|entry| entry.width == width && entry.height == height);
         if let Some(entry) = self.node_image_overrides.get_mut(&index)
             && entry.width == width
             && entry.height == height
@@ -552,7 +556,13 @@ impl RuntimeDocument {
                 revision,
             },
         );
-        self.touch();
+        if same_box {
+            // Same intrinsic size: the box is unchanged, only the pixels are. Tracked paint damage
+            // keeps the retained layout and lets `resolve_node_damage` damage the image box alone.
+            self.touch_node(index, DirtyReason::Paint, false);
+        } else {
+            self.touch();
+        }
         Ok(())
     }
 

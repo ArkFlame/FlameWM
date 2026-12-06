@@ -54,6 +54,13 @@ impl ProductSettings {
         self.corner_radius_px = self
             .corner_radius_px
             .min(flamewm_api::settings::CORNER_RADIUS_MAX_PX);
+        self.surface_padding_px = self
+            .surface_padding_px
+            .min(flamewm_api::settings::SURFACE_PADDING_MAX_PX);
+        self.widget_opacity_percent = self.widget_opacity_percent.clamp(
+            flamewm_api::settings::WIDGET_OPACITY_MIN_PERCENT,
+            flamewm_api::settings::WIDGET_OPACITY_MAX_PERCENT,
+        );
         if !flamewm_api::settings::APPEARANCE_STYLES.contains(&self.appearance_style.as_str()) {
             self.appearance_style = "default".to_owned();
         }
@@ -217,6 +224,15 @@ impl ProductSettings {
         }
         if !flamewm_api::settings::APPEARANCE_STYLES.contains(&self.appearance_style.as_str()) {
             return invalid("appearanceStyle must be default or inir");
+        }
+        if self.surface_padding_px > flamewm_api::settings::SURFACE_PADDING_MAX_PX {
+            return invalid("surfacePaddingPx must be 0..24");
+        }
+        if !(flamewm_api::settings::WIDGET_OPACITY_MIN_PERCENT
+            ..=flamewm_api::settings::WIDGET_OPACITY_MAX_PERCENT)
+            .contains(&self.widget_opacity_percent)
+        {
+            return invalid("widgetOpacityPercent must be 20..100");
         }
         if self.accent_opacity > 100 {
             return invalid("accentOpacity must be 0..100");

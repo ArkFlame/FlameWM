@@ -207,3 +207,12 @@ yields `Full` instead of a region: `sync_custom` calls `document.size()` on text
 `replace_image_for_node_shared`. Fix belongs in render-core: record non-isolated geometry and same-size image
 changes as tracked node damage so `resolve_node_damage` validates moved boxes. Needs render-core damage tests
 (it changes damage semantics for every window). Test not committed because it fails by design until then.
+
+## 9. Surface padding: setting kept, row removed (0.2.0 follow-up)
+
+`surfacePaddingPx` (0..=24) is stored and validated, but nothing paints it: it needs a per-node padding override
+in `flamewm-render-core` next to `set_border_radius`. The Settings row was removed so no control ships without an
+effect. Re-add the row (settings.html, tables.rs `surface-padding`, golden re-pin) together with the painter.
+`widgetOpacityPercent` (20..=100) is live for desktop widget cards.
+Render-core now records node size changes and same-size image replacement as tracked damage (see section 8);
+the production X11 pump still maps document `Full` to `None`, so the region path is not yet the live consumer.

@@ -175,6 +175,8 @@ stable_settings! {
     (false, appearance, "accentOpacity", accent_opacity),
     (false, appearance, "appearanceStyle", appearance_style),
     (false, appearance, "cornerRadiusPx", corner_radius_px),
+    (false, appearance, "surfacePaddingPx", surface_padding_px),
+    (false, appearance, "widgetOpacityPercent", widget_opacity_percent),
     (false, appearance, "decoration", decoration),
     (false, appearance, "renderAcceleration", render_acceleration),
     (false, appearance, "renderBackend", render_backend),
