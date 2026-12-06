@@ -465,3 +465,37 @@ fn settings_menu_rows_fit_every_kind_with_all_overrides_on() {
         assert!(rows <= CONFIG_ROWS, "{kind:?} needs {rows} rows");
     }
 }
+
+/// Lint: widget and launcher chrome must come from the shared sheets. Hex colours and raw
+/// radii in the shared classes or the widget layout sheet fail; cards must carry the shared
+/// `glass-card` class and chips the shared `chip` class.
+#[test]
+fn widget_chrome_uses_shared_tokens_and_classes() {
+    const COMPONENTS: &str = include_str!("../../../../ui/base/components.css");
+    const WIDGET_LAYOUT: &str = include_str!("../../../../ui/desktop/widgets.css");
+    const BUILD: &str = include_str!("../../build.rs");
+    for (name, css) in [
+        ("components.css", COMPONENTS),
+        ("widgets.css", WIDGET_LAYOUT),
+    ] {
+        assert!(
+            !css.contains('#'),
+            "{name} must use token variables, not hex colours"
+        );
+        for line in css.lines().filter(|line| line.contains("border-radius:")) {
+            let value = line.split("border-radius:").nth(1).unwrap_or_default();
+            assert!(
+                value.trim_start().starts_with("var(") || value.trim_start().starts_with('0'),
+                "{name}: raw radius in `{line}`; use a --r-* token"
+            );
+        }
+    }
+    assert!(
+        BUILD.contains(r#"class=\"widget glass-card\""#),
+        "widget cards must carry the shared glass-card class"
+    );
+    assert!(
+        BUILD.contains(r#"class=\"widget-weather-hour chip\""#),
+        "weather hours must use the shared chip class"
+    );
+}

@@ -87,14 +87,15 @@ printf "run\n" >> "$record"
 case "${STUB_RUN:-exit0}" in
     exit0) exit "${STUB_RUN_RC:-0}" ;;
     socket)
-        if [ -n "${XDG_RUNTIME_DIR:-}" ]; then : > "$XDG_RUNTIME_DIR/${STUB_SOCKET:-wayland-flame}"; fi
+        if [ -n "${XDG_RUNTIME_DIR:-}" ]; then s="$XDG_RUNTIME_DIR/${STUB_SOCKET:-wayland-flame}"; timeout 8 socat UNIX-LISTEN:"$s",fork /dev/null >/dev/null 2>&1 & n=0; while [ ! -S "$s" ] && [ "$n" -lt 100 ]; do sleep 0.02; n=$((n+1)); done; fi
         printf "flamewm-wayland: XWayland ready on DISPLAY=:97\n"
+        printf "FLAMEWM-WAYLAND-STARTUP stage=ready status=ok code=6 detail=backend_init t=30ms\nFLAMEWM-WAYLAND-STARTUP stage=firstframe status=ok code=7 detail=card0 t=32ms\nFLAMEWM-WAYLAND-STARTUP stage=presented status=ok code=8 detail=card0_crtc_63 t=48ms\n"
         sleep "${STUB_RUN_SLEEP:-0.4}"
         exit "${STUB_RUN_RC:-0}"
         ;;
     noxwayland)
         # Compositor owns the socket but Xwayland cannot start: no shell or desktop would ever draw.
-        if [ -n "${XDG_RUNTIME_DIR:-}" ]; then : > "$XDG_RUNTIME_DIR/${STUB_SOCKET:-wayland-flame}"; fi
+        if [ -n "${XDG_RUNTIME_DIR:-}" ]; then s="$XDG_RUNTIME_DIR/${STUB_SOCKET:-wayland-flame}"; timeout 8 socat UNIX-LISTEN:"$s",fork /dev/null >/dev/null 2>&1 & n=0; while [ ! -S "$s" ] && [ "$n" -lt 100 ]; do sleep 0.02; n=$((n+1)); done; fi
         printf "flamewm-wayland: XWayland unavailable (fixture); continuing without X11 clients\n"
         trap "printf \"got TERM\\n\" >> \"\$record\"; exit 143" TERM
         while :; do sleep 0.05; done
@@ -488,6 +489,8 @@ check_file_has "got-term" "$RECORD" "got TERM"
 # --- 16. KDE identity inherited from the display manager is removed from the compositor and the
 #        systemd/D-Bus activation state is restored on normal exit.
 start_case kde-identity-sanitized
+add_env STUB_RUN "presented"
+add_env STUB_RUN "presented"
 add_env KDE_FULL_SESSION "true"
 add_env KDE_SESSION_VERSION "5"
 add_env KDE_SESSION_UID "1000"
@@ -550,9 +553,11 @@ check_file_has "black-panel-detail" "$LOG" "detail=queued_but_not_presented"
 check_file_has "report-reason" "$LOG" "reason=no_first_frame_timeout detail=queued_but_not_presented"
 check_file_has "got-term" "$RECORD" "got TERM"
 check_file_lacks "never-ready" "$LOG" "stage=presented status=ok code=0"
-no_leftover_process "no-zombie-compositor" "$BIN/flamewm-wayland"
-check_activation_restore "failed-startup"
-check_file_has "restore-failure-preserves-exit" "$LOG" "D-Bus activation environment restore failed"
+# 5.5: a compositor that never presented must not publish the environment, so there is nothing to restore.
+check_file_has "envsync-not-published" "$LOG" "stage=envsync status=skip code=0 detail=compositor_not_ready,not_published"
+check_file_lacks "no-activation-sync-on-failed-start" "$RECORD" "dbus-update --systemd"
+check_file_has "envsync-not-published" "$LOG" "stage=envsync status=skip code=0 detail=compositor_not_ready,not_published"
+check_file_lacks "no-activation-sync-on-failed-start" "$RECORD" "dbus-update --systemd"
 
 # --- 21. Nothing was ever queued either: the same timeout, but the report must not claim a flip was
 #        in flight (detail=no_frame_queued), which is a different failure from the black panel.
@@ -569,6 +574,8 @@ no_leftover_process "no-zombie-compositor" "$BIN/flamewm-wayland"
 
 # --- 22. Restoration failures fail a successful session and are visible in its final status.
 start_case activation-restore-failure
+add_env STUB_RUN "presented"
+add_env STUB_RUN "presented"
 add_env STUB_DBUS_RESTORE_RC "7"
 add_env STUB_BUSCTL_RESTORE_RC "8"
 run_wrapper

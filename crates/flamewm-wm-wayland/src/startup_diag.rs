@@ -484,3 +484,75 @@ pub(crate) fn install_smithay_logger() {
 pub(crate) fn xwayland_unavailable_detail(error: &dyn std::fmt::Display) -> String {
     format!("continuing,no_x11_client,autostart_skipped,error={error}")
 }
+
+/// Backend that actually initialised, as named in readiness lines. The label is what a log reader
+/// compares against the requested backend, so it is a closed set and never free text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadyBackend {
+    /// Tty backend; the readiness line is the DRM `presented` one.
+    Drm,
+    /// Window on a host session.
+    Winit,
+    /// Socket only, nothing is drawn anywhere.
+    Headless,
+}
+
+/// The `stage=presented` status and detail for a backend. Only DRM and winit can report `ok`
+/// (a flip completed / a host frame was submitted). Headless is always `skip` with
+/// `visible=no`, so a wrapper that gates on `status=ok` never mistakes it for a visible desktop.
+pub(crate) fn presented_report(backend: ReadyBackend) -> (StageStatus, &'static str) {
+    match backend {
+        ReadyBackend::Drm => (StageStatus::Ok, "backend=drm visible=yes"),
+        ReadyBackend::Winit => (StageStatus::Ok, "backend=winit host_frame visible=host"),
+        ReadyBackend::Headless => (StageStatus::Skip, "backend=headless visible=no"),
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+
+    #[test]
+    fn headless_is_never_ok() {
+        let (status, detail) = presented_report(ReadyBackend::Headless);
+        assert_eq!(status, StageStatus::Skip);
+        assert!(detail.contains("visible=no"));
+    }
+
+    #[test]
+    fn winit_and_drm_are_ok_and_named() {
+        let (s, d) = presented_report(ReadyBackend::Winit);
+        assert_eq!(s, StageStatus::Ok);
+        assert!(d.contains("backend=winit"));
+        let (s, d) = presented_report(ReadyBackend::Drm);
+        assert_eq!((s, d.contains("backend=drm")), (StageStatus::Ok, true));
+    }
+
+    #[test]
+    fn presented_line_keeps_code_8() {
+        let (s, d) = presented_report(ReadyBackend::Winit);
+        let line = stage_text(Stage::Presented, s, d);
+        assert!(line.starts_with("FLAMEWM-WAYLAND-STARTUP stage=presented status=ok code=8 "));
+    }
+}
+
+/// The one line written before every process exit: the exit code and a precise reason, so a
+/// compositor that ends right after output creation is never silent. Reason is token-reduced.
+pub(crate) fn exit_text(code: i32, reason: &str) -> String {
+    format!(
+        "FLAMEWM-WAYLAND-EXIT code={code} reason={} t={}ms",
+        detail_tokens(reason),
+        elapsed_ms()
+    )
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+
+    #[test]
+    fn exit_line_has_code_and_reason() {
+        let line = exit_text(9, "drm_master_busy");
+        assert!(line.starts_with("FLAMEWM-WAYLAND-EXIT code=9 reason=drm_master_busy "));
+    }
+}

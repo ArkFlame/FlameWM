@@ -351,6 +351,8 @@ mod tests {
             "taskbar-material-custom-tint",
             "decoration-rounded",
             "decoration-squared",
+            "appearance-style-default",
+            "appearance-style-inir",
             "titlebar-button-style-circle",
             "titlebar-button-style-square",
         ] {

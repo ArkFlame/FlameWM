@@ -25,6 +25,20 @@ use crate::{
 };
 use crate::{control, dmabuf, presentation_scale, profile, render};
 
+/// Name of the primary output before any backend has initialised. It is replaced by the real name
+/// (`rename_primary_output`) as the first backend step, so no client ever sees it on a running
+/// compositor; the old static `flamewm-winit` label named a backend that was often not running.
+pub(crate) const PENDING_OUTPUT_NAME: &str = "pending-1";
+/// Primary output name for the nested winit window.
+pub(crate) const NESTED_OUTPUT_NAME: &str = "winit-1";
+/// Primary output name for the socket-only headless run.
+pub(crate) const HEADLESS_OUTPUT_NAME: &str = "headless-1";
+
+/// The DRM connector name, e.g. `eDP-1` or `HDMI-A-1`: the kernel interface name and its id.
+pub(crate) fn drm_output_name(interface: &str, interface_id: u32) -> String {
+    format!("{interface}-{interface_id}")
+}
+
 /// Which compositor backend this process runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
@@ -276,6 +290,14 @@ pub(crate) fn start_nested_or_headless(
         }
         Err(error) => {
             record_backend_failure("nested_winit", &error, true);
+            // Headless is an explicit mode, never a silent fallback.
+            if std::env::var("FLAMEWM_WAYLAND_HEADLESS").as_deref() != Ok("1") {
+                eprintln!(
+                    "flamewm-wayland: nested backend failed ({error}); not starting headless without FLAMEWM_WAYLAND_HEADLESS=1"
+                );
+                state.backend = None;
+                return None;
+            }
             eprintln!(
                 "flamewm-wayland: nested backend unavailable ({error}); continuing headless/minimal"
             );
@@ -286,6 +308,11 @@ pub(crate) fn start_nested_or_headless(
                 // `init_winit` installs the renderer before it registers the source, so a late
                 // failure can leave a half-started window behind. Drop it before the socket-only run.
                 state.backend = None;
+                state.rename_primary_output(HEADLESS_OUTPUT_NAME, "Headless", (0, 0));
+                let (status, detail) = crate::startup_diag::presented_report(
+                    crate::startup_diag::ReadyBackend::Headless,
+                );
+                stage_line(Stage::Presented, status, detail);
                 for (stage, detail) in [
                     (Stage::Seat, "headless_fallback"),
                     (Stage::Drm, "headless_fallback"),
@@ -312,6 +339,7 @@ pub(crate) fn init_winit(
     render::log_gl_renderer(backend.renderer(), "winit");
     dmabuf::init(state, backend.renderer());
     let size = backend.window_size();
+    state.rename_primary_output(NESTED_OUTPUT_NAME, "Nested", (0, 0));
     let mode = smithay::output::Mode {
         size,
         refresh: 60_000,
@@ -366,4 +394,55 @@ fn explicit_window_size() -> Option<(u32, u32)> {
     let width = std::env::var("FLAMEWM_WAYLAND_WIDTH").ok()?.parse().ok()?;
     let height = std::env::var("FLAMEWM_WAYLAND_HEIGHT").ok()?.parse().ok()?;
     Some((width, height))
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    // G01/G02: the requested backend is the one selected; unknown values never pick a display.
+    #[test]
+    fn requested_backend_is_the_selected_one() {
+        assert_eq!(select_backend(Some("drm")), Backend::Native);
+        assert_eq!(select_backend(Some("winit")), Backend::Nested);
+        assert_eq!(Backend::Native.name(), "native");
+        assert_eq!(Backend::Nested.name(), "nested");
+    }
+
+    // G05: output names are the real backend, never the old static label.
+    #[test]
+    fn output_names_name_the_real_backend() {
+        assert_eq!(drm_output_name("eDP", 1), "eDP-1");
+        assert_eq!(drm_output_name("HDMI-A", 2), "HDMI-A-2");
+        for name in [
+            PENDING_OUTPUT_NAME,
+            NESTED_OUTPUT_NAME,
+            HEADLESS_OUTPUT_NAME,
+        ] {
+            assert_ne!(name, "flamewm-winit");
+        }
+    }
+
+    // W01-W05: the native failure never maps to an internal nested/headless start in main; the
+    // pure chooser still reports the gap so the wrapper's chain stays the single owner.
+    #[test]
+    fn missing_seat_exits_distinct_and_other_gaps_are_reported() {
+        let seat = NativeAvailability::from_failed_stage("seat");
+        assert_eq!(
+            choose_native_fallback(seat),
+            NativeFallbackDecision::ExitWithCode(EXIT_NO_SEAT)
+        );
+        assert_ne!(EXIT_NO_SEAT, EXIT_DRM_MASTER_BUSY);
+        let drm = NativeAvailability::from_failed_stage("drm");
+        assert!(!drm.drm_device && drm.logind_seat);
+        let input = NativeAvailability::from_failed_stage("libinput");
+        assert!(!input.input_devices && input.drm_device);
+    }
+
+    #[test]
+    fn headless_name_and_native_without_feature() {
+        assert!(native_unavailable_falls_back(Backend::Native, false));
+        assert!(!native_unavailable_falls_back(Backend::Nested, false));
+        assert_ne!(HEADLESS_OUTPUT_NAME, NESTED_OUTPUT_NAME);
+    }
 }

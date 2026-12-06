@@ -51,6 +51,12 @@ impl ProductSettings {
             flamewm_api::settings::POINTER_SPEED_MAX,
         );
         self.accent_opacity = self.accent_opacity.min(100);
+        self.corner_radius_px = self
+            .corner_radius_px
+            .min(flamewm_api::settings::CORNER_RADIUS_MAX_PX);
+        if !flamewm_api::settings::APPEARANCE_STYLES.contains(&self.appearance_style.as_str()) {
+            self.appearance_style = "default".to_owned();
+        }
         self.animation_speed = self.animation_speed.clamp(25, 200);
         self.lock_background_blur_percent = self.lock_background_blur_percent.min(100);
         self.lock_background_dim_percent = self.lock_background_dim_percent.min(80);
@@ -208,6 +214,9 @@ impl ProductSettings {
         }
         if !flamewm_api::settings::KEYBOARD_LAYOUTS.contains(&self.keyboard_layout.as_str()) {
             return invalid("keyboardLayout must be a supported xkb layout");
+        }
+        if !flamewm_api::settings::APPEARANCE_STYLES.contains(&self.appearance_style.as_str()) {
+            return invalid("appearanceStyle must be default or inir");
         }
         if self.accent_opacity > 100 {
             return invalid("accentOpacity must be 0..100");

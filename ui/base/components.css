@@ -1,0 +1,21 @@
+/* Shared iNiR-style components. Widget cards (ui/desktop) and the launcher (ui/shell) consume these
+   classes; widget CSS adds only layout that belongs to one card. Colours and radii come from
+   tokens.css. Nothing here animates or blurs: translucency is a flat rgba fill, borders are 1px. */
+
+/* Glass card: translucent fill, 18px corners, 1px low-alpha rim. */
+.glass-card { background:var(--glass-fill); border:1px solid var(--rim-glass); border-radius:var(--r-card); }
+
+/* Pill chip: small tonal capsule for values such as hours, dates and tags. */
+.chip { display:flex; align-items:center; justify-content:center; padding:2px 8px; border-radius:var(--r-pill); background:var(--chip-fill); }
+.chip-accent { background:var(--accent-soft); color:var(--accent); }
+
+/* Search pill: full-radius field used by the launcher. */
+.pill-search { height:40px; box-sizing:border-box; border-radius:var(--r-pill); background:var(--chip-fill); border:1px solid var(--rim-glass); }
+
+/* Circular primary button: accent disc with a centred glyph. */
+.circle-button { width:40px; height:40px; padding:0px; display:flex; align-items:center; justify-content:center; border:0px solid transparent; border-radius:var(--r-pill); background:var(--accent-strong); cursor:default; }
+.circle-button img { width:18px; height:18px; display:block; }
+
+/* Thin slider: 3px track with a round thumb-free fill. */
+.thin-slider { height:3px; border-radius:var(--r-pill); background:var(--chip-fill-strong); overflow:hidden; }
+.thin-slider-fill { height:100%; border-radius:var(--r-pill); background:var(--accent); }

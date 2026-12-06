@@ -1,0 +1,1017 @@
+# FlameWM — P0 Wayland Startup, Recovery & Hardware Compatibility
+
+## 1. Objective
+
+Make FlameWM reliably start on older hardware, particularly the affected Conectar Igualdad laptop where KDE Plasma Wayland works perfectly.
+
+Fix the underlying startup failures, implement the relevant compatibility workarounds used by KWin, and guarantee bounded session recovery whenever the operating system remains responsive.
+
+Do not stop after superficially fixing the error screen.
+
+## 2. Current observations
+
+| Environment | Result |
+|---|---|
+| KDE Plasma Wayland | Works perfectly |
+| FlameWM Wayland | Fails during startup |
+| FlameWM X11 | Complete apparent freeze |
+| LXQt X11 | Complete apparent freeze |
+| Wayland recovery Enter/OK | Accepted, but logout never completes |
+| Ctrl+Alt+F2/F3 during X11 freeze | Does not switch TTY |
+| FlameWM on primary computer | Works |
+
+### Important conclusions
+
+- Native Wayland is functional on the affected hardware with KWin.
+- The X11 problem affects multiple desktop environments, suggesting a shared Xorg, graphics driver, configuration, seat or kernel issue.
+- X11 must not be considered a reliable recovery mechanism on this computer.
+- The failure to return to the login screen is an independent FlameWM lifecycle issue requiring investigation.
+- The exact hardware-specific root cause remains unconfirmed.
+
+## 3. Observed Wayland errors
+
+```text
+result: FAIL (logind session usable)
+
+[FAIL] logind session usable:
+not an active user session;
+the native backend refuses to take it over
+
+flamewm-wayland: dmabuf egl bind unavailable
+EGL_WL_bind_wayland_display
+
+flamewm-wayland: dmabuf global
+zwp_linux_dmabuf_v1 formats=28
+
+flamewm-wayland: init phase=create_surface
+flamewm-wayland: init phase=compositor
+flamewm-wayland: output flamewm-winit 1366x768
+
+FLAMEWM-WAYLAND-STARTUP
+stage=socket status=fail
+detail=not_detected,continuing
+path=/run/user/1000/wayland-flame
+
+stage=xwayland status=skip
+detail=not_detected,continuing
+
+stage=envsync status=ok
+detail=activation_environment=synced
+
+stage=presented status=skip
+detail=compositor_exited_before_presented_frame
+
+stage=probe status=fail
+detail=advisory,continuing,exit=1
+
+FlameWM safe mode: no usable X display
+
+Reason: chain_exhausted
+Detail: exit=1
+
+Press Enter (or OK) to return to the login screen.
+Automatic in 90s.
+```
+
+The previous incident also reported:
+
+```text
+exit=134
+signal=ABRT
+reason=died_before_ready
+detail=no_frame_queued
+```
+
+After pressing Enter or OK, the recovery screen displays:
+
+```text
+Returning to the login screen...
+```
+
+However, the login screen never appears.
+
+### Interpretation
+
+The post-exit logind probe is not sufficient to establish whether the session was inactive before the compositor failed.
+
+The absence of `EGL_WL_bind_wayland_display` does not necessarily indicate that EGL rendering or DMA-BUF functionality is completely unavailable.
+
+Advertising 28 DMA-BUF formats does not establish that those formats can actually be allocated, imported and presented.
+
+The `flamewm-winit` output name is a default label in the reviewed source and does not establish which backend was initialized.
+
+Obtain the original failure, not merely the final fallback error.
+
+## 4. Mandatory: investigate KDE Plasma and KWin
+
+KDE Plasma Wayland is the known-good reference implementation.
+
+Perform an exhaustive compatibility comparison between FlameWM and the actual KWin version installed on the affected computer.
+
+Repositories:
+
+- https://invent.kde.org/plasma/kwin
+- https://invent.kde.org/plasma/plasma-workspace
+- https://github.com/KDE/kwin
+- https://github.com/ArkFlame/FlameWM
+
+Inspect existing `.vendor` references where available.
+
+Identify and integrate every relevant, safe and applicable compatibility workaround used by KWin.
+
+Do not blindly copy KDE code, introduce KDE dependencies, or port workarounds that are unrelated to FlameWM.
+
+### 4.1 Session initialization
+
+Compare:
+
+- Display manager integration.
+- PAM session initialization.
+- D-Bus initialization.
+- logind session identification.
+- Active session detection.
+- Session class.
+- Session ownership.
+- Seat discovery.
+- Virtual terminal discovery.
+- DRM master acquisition.
+- Device permissions.
+- Session activation timing.
+- Device pause and resume.
+- Session termination.
+- Display manager handoff.
+
+Relevant KWin source:
+
+```text
+src/core/session_logind.cpp
+src/core/session.cpp
+src/main_wayland.cpp
+src/backends/drm/drm_backend.cpp
+```
+
+### 4.2 DRM acquisition race workaround
+
+KWin contains a specific workaround for races occurring when switching graphical sessions and acquiring DRM devices.
+
+In the reviewed upstream implementation, KWin retries restricted DRM device acquisition on transient `EBUSY` or `EACCES` failures every 100 milliseconds for up to five seconds.
+
+Investigate whether FlameWM encounters the same race.
+
+Implement an equivalent bounded workaround where applicable:
+
+1. Resolve and verify the actual owned session.
+2. Wait for legitimate session activation.
+3. Attempt restricted DRM device acquisition.
+4. Retry only recognized transient failures.
+5. Stop when the deadline expires.
+6. Report the precise reason.
+7. Release all acquired resources on failure.
+
+Never use this workaround to bypass session ownership or permanent permission errors.
+
+Do not force acquisition of devices owned by another compositor.
+
+### 4.3 GPU and display discovery
+
+Compare KWin and FlameWM regarding:
+
+- GPU enumeration.
+- udev device discovery.
+- Seat-associated GPU selection.
+- Primary GPU selection.
+- Render node selection.
+- DRM device selection.
+- Connected display discovery.
+- EDID parsing.
+- CRTC allocation.
+- Plane allocation.
+- Supported resolutions.
+- Supported refresh rates.
+- Display configuration persistence.
+- Hotplug handling.
+
+Avoid assuming that `/dev/dri/card0` is necessarily the correct GPU.
+
+Select a valid connected output using actual hardware capabilities.
+
+Investigate whether FlameWM selects a different graphics device, connector or mode than Plasma.
+
+### 4.4 Atomic and legacy modesetting
+
+KWin supports compatibility paths for hardware that cannot reliably use atomic modesetting.
+
+Investigate the applicable KWin behavior for:
+
+- Failed atomic capability detection.
+- Missing DRM plane resources.
+- Unsupported atomic operations.
+- Legacy modesetting.
+- Framebuffer creation.
+- Older graphics drivers.
+
+Integrate equivalent capabilities where supported by Smithay and the existing FlameWM architecture.
+
+Do not force legacy modesetting globally.
+
+Use capability-driven selection.
+
+### 4.5 EGL, GBM and DMA-BUF
+
+Compare:
+
+- EGL platform selection.
+- EGL display creation.
+- EGL configuration selection.
+- EGL context initialization.
+- OpenGL ES requirements.
+- GBM device creation.
+- Buffer allocation.
+- DRM framebuffer creation.
+- DMA-BUF imports.
+- Buffer modifiers.
+- Supported pixel formats.
+- Texture imports.
+- Scanout compatibility.
+
+The following error must be investigated but must not automatically terminate startup if the unavailable functionality is optional:
+
+```text
+EGL_WL_bind_wayland_display unavailable
+```
+
+If supported by the actual renderer:
+
+- Continue using valid shared-memory buffers.
+- Advertise only DMA-BUF capabilities that actually work.
+- Fall back to compatible buffer formats.
+- Fall back to supported implicit or linear modifiers.
+- Avoid unsupported direct scanout.
+- Avoid unsupported overlay planes.
+- Use conservative composition when necessary.
+
+Do not claim that disabling DMA-BUF alone guarantees native DRM rendering.
+
+### 4.6 Framebuffer compatibility
+
+KWin contains capability-dependent framebuffer creation paths, including conditional use of modifier-aware framebuffer creation and legacy framebuffer APIs.
+
+Review:
+
+```text
+src/backends/drm/drm_gpu.cpp
+src/backends/drm/drm_layer.cpp
+src/backends/drm/drm_pipeline.cpp
+src/backends/drm/drm_pipeline_legacy.cpp
+src/core/renderdevice.cpp
+```
+
+Investigate and adapt relevant workarounds for:
+
+- Unsupported explicit modifiers.
+- Unsupported framebuffer formats.
+- Failed buffer imports.
+- Legacy framebuffer creation.
+- Compatible scanout buffers.
+- Multi-GPU buffer copies.
+- Conservative rendering paths.
+
+Each workaround must have:
+
+- A documented trigger.
+- A bounded execution path.
+- A regression test.
+- Correct resource cleanup.
+- No unnecessary performance degradation on modern hardware.
+
+### 4.7 Software rendering
+
+Investigate whether the affected hardware can use a reliable software rendering path.
+
+Potential implementations:
+
+- Mesa software rendering.
+- Compatible GLES software rendering.
+- Supported dumb-buffer presentation.
+- A software compositor backend, if justified.
+
+Do not assume that these paths already exist in FlameWM.
+
+Do not globally force software rendering.
+
+Prefer hardware acceleration whenever reliable.
+
+## 5. FlameWM source findings
+
+Reviewed FlameWM revision:
+
+```text
+Version: 0.1.9
+Commit: 1d401d26d5152c96c1718f5f67e010908060da17
+```
+
+Verify that the installed package matches the source being investigated.
+
+### 5.1 logind session resolution
+
+Relevant files:
+
+```text
+crates/flamewm-wm-wayland/src/logind.rs
+crates/flamewm-wm-wayland/src/probe.rs
+crates/flamewm-wm-wayland/src/drm/init.rs
+```
+
+The existing implementation may accept an existing session identifier obtained from `XDG_SESSION_ID` without sufficiently establishing that it belongs to the current process.
+
+The advisory probe and native backend use different session-resolution logic.
+
+Investigate and fix:
+
+- Stale session identifiers.
+- Incorrect session ownership.
+- Inactive sessions.
+- Greeter session confusion.
+- Multiple sessions belonging to the same user.
+- Incorrect seat identifiers.
+- Incorrect VT identifiers.
+- Activation races.
+- Divergent probe behavior.
+
+Use the actual process-associated session where available.
+
+Treat environment variables as hints rather than unconditional authority.
+
+Preserve session ownership protections.
+
+### 5.2 Backend selection
+
+Relevant files:
+
+```text
+scripts/flamewm-wayland-session
+crates/flamewm-wm-wayland/src/main.rs
+crates/flamewm-wm-wayland/src/backend.rs
+```
+
+The current architecture contains fallback behavior in both the session wrapper and compositor.
+
+Consolidate fallback ownership.
+
+A native Wayland login must not silently:
+
+- Attach to an unrelated display.
+- Attach to the display manager's greeter.
+- Start an invisible headless desktop.
+- Start a nested compositor without a verified parent.
+- Launch native X11 as an emergency recovery mechanism.
+
+Explicit nested and headless development modes must remain supported.
+
+### 5.3 Incorrect nested readiness contract
+
+The existing session wrapper expects:
+
+```text
+stage=presented status=ok code=8
+```
+
+The reviewed native DRM implementation emits this structured event.
+
+The nested rendering implementation does not emit an equivalent structured startup event after successful host-frame submission.
+
+This can cause a working nested compositor to be terminated by its own readiness watchdog.
+
+Implement backend-specific readiness contracts.
+
+Native DRM:
+
+- Correct active session.
+- Valid socket.
+- Live compositor.
+- Successful native output initialization.
+- First successfully presented frame.
+
+Nested Wayland:
+
+- Verified parent display.
+- Valid child socket.
+- Live compositor.
+- Successful host-frame submission.
+- Accurate presentation semantics.
+
+Headless:
+
+- Explicitly requested.
+- Valid headless readiness.
+- Never reported as a visible physical desktop.
+
+### 5.4 Socket validation
+
+Do not treat file existence as proof of Wayland readiness.
+
+A valid socket must:
+
+- Be an actual socket.
+- Belong to the correct runtime directory.
+- Belong to the current startup attempt.
+- Accept a valid protocol connection.
+- Not be an unrelated stale socket.
+
+Do not delete sockets belonging to other running sessions.
+
+### 5.5 Environment synchronization
+
+Do not publish invalid display environment variables when startup has failed.
+
+Separate:
+
+```text
+Environment synchronized
+```
+
+from:
+
+```text
+Desktop ready
+```
+
+Never start desktop services or providers before their prerequisites are available.
+
+Handle optional XWayland failures separately from native compositor failures.
+
+## 6. Required startup architecture
+
+```text
+Display manager
+    |
+    v
+Resolve and validate session
+    |
+    v
+Acquire correct seat and devices
+    |
+    v
+Discover compatible GPU and connected output
+    |
+    v
+Select compatible rendering path
+    |
+    v
+Initialize compositor
+    |
+    v
+Validate socket and first frame
+    |
+    +---------- Success ----------> Running desktop
+    |
+    +---------- Failure ----------> Bounded recovery
+                                          |
+                                          v
+                                   Release resources
+                                          |
+                                          v
+                                   Exit actual session
+                                          |
+                                          v
+                                   Original login manager
+```
+
+Compatibility attempts must be bounded.
+
+Do not retry indefinitely.
+
+Do not recursively start additional failed desktop sessions.
+
+Do not mask the first meaningful failure.
+
+## 7. Remove unsafe X11 recovery dependency
+
+The affected computer freezes when starting both FlameWM X11 and LXQt X11.
+
+Therefore, automatically attempting native X11 after failed Wayland initialization is unsafe.
+
+Change the production Wayland recovery policy to:
+
+```text
+Native Wayland
+    |
+    +-- Supported compatibility attempts
+    |
+    +-- Success: normal desktop
+    |
+    +-- Failure: independent error recovery
+                      |
+                      +-- Enter / OK
+                      +-- EOF
+                      +-- Timeout
+                      |
+                      v
+                    Logout
+```
+
+Do not require:
+
+- Xorg.
+- Xvfb.
+- TigerVNC.
+- An existing X display.
+- A functioning graphics renderer.
+- KDE Plasma libraries.
+
+Preserve explicit native X11 support for computers where X11 works.
+
+Do not confuse XWayland with a native X11 session.
+
+## 8. Fix actual logout after Enter or OK
+
+Relevant files:
+
+```text
+scripts/flamewm-session-recovery
+scripts/flamewm-wayland-session
+scripts/flamewm-session-wrapper
+crates/flamewm-wm-wayland/src/drm/init.rs
+crates/flamewm-wm-wayland/src/logind.rs
+```
+
+The recovery helper currently accepts user input and prints a message indicating that the session will return to the login screen.
+
+Printing that message is not proof that the session terminated.
+
+Investigate every stage between input acceptance and display manager recovery.
+
+### Required lifecycle
+
+```text
+FAILURE_DETECTED
+    |
+    v
+REPORT_PRESERVED
+    |
+    v
+RECOVERY_PROMPT
+    |
+    v
+ENTER / OK / EOF / TIMEOUT
+    |
+    v
+RECOVERY_HELPER_EXITED
+    |
+    v
+OWNED_CHILDREN_TERMINATED
+    |
+    v
+DRM_AND_INPUT_RELEASED
+    |
+    v
+SESSION_ENTRYPOINT_EXITED
+    |
+    v
+DISPLAY_MANAGER_RECOVERS
+```
+
+### Required functionality
+
+- Enter must terminate the failed session.
+- OK must perform the same operation.
+- EOF must terminate the failed session.
+- Timeout must terminate the failed session.
+- Missing keyboard input must not create an indefinite hang.
+- Missing graphical output must not prevent logout.
+- SIGTERM and SIGHUP must trigger bounded cleanup.
+- Failed report writing must not prevent logout.
+- Failed optional service shutdown must not prevent logout.
+
+### Resource cleanup
+
+Release:
+
+- Session-owned DRM descriptors.
+- Session-owned input descriptors.
+- Acquired logind devices.
+- Session control.
+- Owned child processes.
+- Owned Wayland sockets.
+- Owned rendering resources.
+- Terminal modifications.
+- VT state modifications where applicable and owned.
+
+Ensure cleanup is safe after partial initialization.
+
+Ensure cleanup is idempotent.
+
+Destroy framebuffer-dependent resources before destroying underlying rendering resources where required.
+
+Do not blindly switch to a hardcoded VT.
+
+Do not restart the entire display manager.
+
+Do not terminate all sessions belonging to the user.
+
+Do not kill unrelated Xorg or compositor processes.
+
+### Proposed acceptance deadlines
+
+For recoverable userspace failures:
+
+- Interactive recovery default: 90 seconds maximum before automatic termination.
+- Session cleanup after Enter: target maximum five seconds.
+- Original greeter recovery: target maximum ten seconds on a healthy display-manager stack.
+
+These are acceptance targets, not existing guarantees.
+
+Kernel or GPU hard locks require separate handling.
+
+### Required diagnostics
+
+Log explicit lifecycle events:
+
+```text
+recovery_start
+recovery_outcome
+recovery_helper_exit
+cleanup_start
+cleanup_end
+session_exit
+```
+
+The integration test must independently confirm that the original login screen returns.
+
+Do not claim that the greeter returned merely because a log message was printed.
+
+## 9. Investigate the system-wide X11 freeze
+
+The X11 freeze occurs outside FlameWM as well.
+
+Treat this as a separate investigation.
+
+Potential areas:
+
+- Xorg initialization.
+- Incorrect Xorg configuration.
+- Incorrect graphics driver selection.
+- GPU modesetting.
+- DRM master ownership.
+- logind integration.
+- VT switching.
+- Display manager configuration.
+- Kernel graphics regressions.
+- GPU hangs.
+- Incorrect monitor configuration.
+
+Collect evidence before changing system configuration.
+
+Inspect, where present:
+
+```text
+/etc/X11/xorg.conf
+/etc/X11/xorg.conf.d/
+/usr/share/X11/xorg.conf.d/
+~/.local/share/xorg/
+/var/log/Xorg.0.log
+```
+
+Determine whether Xorg fails before the selected window manager even starts.
+
+A FlameWM watchdog cannot resolve a display server or kernel failure occurring before FlameWM launches.
+
+Test XWayland independently under working Plasma Wayland.
+
+Do not disable drivers, modify kernel parameters or reset system configuration indiscriminately.
+
+## 10. Diagnostic commands
+
+Run from the working Plasma Wayland session.
+
+```bash
+cat /etc/os-release
+uname -a
+lscpu
+lspci -nnk
+
+loginctl list-sessions
+loginctl list-seats
+
+systemctl status display-manager --no-pager
+
+ls -l /dev/dri
+ls -l /dev/dri/by-path
+
+journalctl --list-boots
+journalctl -b -k --no-pager
+journalctl -b -1 -k --no-pager
+
+journalctl -b -u systemd-logind --no-pager
+journalctl -b -u display-manager --no-pager
+
+journalctl -b _COMM=Xorg --no-pager
+journalctl -b _COMM=kwin_wayland --no-pager
+
+journalctl --user -b --no-pager
+
+coredumpctl list --no-pager
+
+dpkg-query -W 'flamewm*' 'kwin*' \
+  'plasma-workspace*' 'xserver-xorg*' \
+  'xwayland' 'libegl*' 'libgbm*'
+
+ls -la "$HOME/.cache/flamewm"
+```
+
+### Session environment
+
+```bash
+printf 'Session: %s\n' "$XDG_SESSION_ID"
+printf 'Type: %s\n' "$XDG_SESSION_TYPE"
+printf 'Seat: %s\n' "$XDG_SEAT"
+printf 'VT: %s\n' "$XDG_VTNR"
+printf 'Wayland: %s\n' "$WAYLAND_DISPLAY"
+printf 'X11: %s\n' "$DISPLAY"
+printf 'Runtime: %s\n' "$XDG_RUNTIME_DIR"
+```
+
+### KWin graphics information
+
+If the corresponding tools are installed:
+
+```bash
+qdbus6 org.kde.KWin /KWin supportInformation
+kscreen-doctor -o
+eglinfo -B
+```
+
+Compare the working KWin renderer, GPU, output, mode and graphics capabilities against FlameWM.
+
+### FlameWM diagnostic files
+
+Preserve these before another failed startup rotates them:
+
+```text
+~/.cache/flamewm/wayland-session.log
+~/.cache/flamewm/wayland-session.log.1
+~/.cache/flamewm/wayland-session-last-failure.log
+~/.cache/flamewm/session-chain.log
+```
+
+Do not publish unrestricted logs, credentials or raw memory dumps.
+
+## 11. Immediate non-invasive workaround
+
+Use Plasma Wayland as the known-good recovery environment.
+
+An explicit nested FlameWM test can help isolate compositor logic from native DRM and seat acquisition.
+
+From a confirmed working Plasma Wayland terminal:
+
+```bash
+FLAMEWM_WAYLAND_BACKEND=winit \
+FLAMEWM_WAYLAND_SOCKET="wayland-flame-diagnostic-$$" \
+flamewm-wayland
+```
+
+This is a diagnostic nested launch, not a replacement for native FlameWM login.
+
+If Mesa is being used, an isolated software-rendering comparison may help:
+
+```bash
+LIBGL_ALWAYS_SOFTWARE=1 \
+FLAMEWM_WAYLAND_BACKEND=winit \
+FLAMEWM_WAYLAND_SOCKET="wayland-flame-software-$$" \
+flamewm-wayland
+```
+
+Do not apply these variables globally.
+
+Do not assume nested software rendering proves that native KMS software presentation works.
+
+## 12. Automated regression tests
+
+Implement deterministic failure-injection tests.
+
+Do not rely exclusively on manual testing.
+
+| ID | Scenario | Expected result |
+|---|---|---|
+| L01 | Stale session ID | Resolve correct session |
+| L02 | Incorrect seat | Reject safely |
+| L03 | Initially inactive session | Bounded legitimate activation |
+| L04 | Temporary DRM EBUSY | Retry and recover |
+| L05 | Persistent DRM failure | Bounded termination |
+| L06 | Foreign session | Never acquire its devices |
+| G01 | Missing optional EGL extension | Compatible rendering if available |
+| G02 | Unsupported buffer modifier | Valid alternative if available |
+| G03 | Unsupported atomic modesetting | Supported legacy path or clean failure |
+| G04 | Invalid output configuration | Select valid compatible output |
+| G05 | All rendering paths fail | Clean session termination |
+| W01 | SIGABRT before first frame | No false readiness |
+| W02 | Missing socket | No false readiness |
+| W03 | Stale socket | Reject stale readiness |
+| W04 | Nested frame submission | Correct nested readiness |
+| W05 | Invalid parent display | No accidental attachment |
+| R01 | Enter pressed | Actual session entrypoint exits |
+| R02 | OK pressed | Actual session entrypoint exits |
+| R03 | No input | Automatic bounded exit |
+| R04 | Recovery helper hangs | Watchdog terminates owned helper |
+| R05 | Report writing fails | Logout still completes |
+| R06 | Child process ignores TERM | Bounded owned escalation |
+| R07 | Partial initialization | All owned resources released |
+| R08 | Concurrent unrelated session | Unrelated session unaffected |
+| X01 | Native X11 unavailable | Wayland recovery never requires X11 |
+| S01 | Healthy Wayland startup | Successful visible desktop |
+| S02 | Healthy logout | Greeter restored |
+| S03 | Slow legitimate startup | No premature timeout |
+
+Use actual session entrypoints and real PTY input where practical.
+
+Assert:
+
+- Actual process termination.
+- Correct exit status.
+- Bounded execution time.
+- Child process cleanup.
+- Resource ownership.
+- No collateral termination.
+- Correct readiness.
+- Original failure preservation.
+
+Do not weaken existing tests to manufacture passing results.
+
+## 13. Baseline test results
+
+The following tests were executed against the unmodified reviewed FlameWM revision.
+
+| Test suite | Result |
+|---|---|
+| Shell syntax checks | PASS |
+| Wayland session matrix | 148/148 |
+| Session fallback tests | 111/112 |
+| X11 session watchdog | 12/12 |
+| PTY recovery tests | SKIPPED |
+
+Total executed checks:
+
+```text
+Passed: 271
+Failed: 1
+Passing rate: 99.63%
+```
+
+The PTY recovery suite was skipped because `socat` was unavailable.
+
+One existing fallback test failed:
+
+```text
+nested-no-parent:
+stub record shows injected compositor failure
+```
+
+Investigate this failure rather than ignoring it.
+
+These tests do not establish that the physical hardware or actual login-manager integration works.
+
+## 14. Dependency and performance requirements
+
+Audit all dependencies involved in:
+
+- Desktop startup.
+- Graphics initialization.
+- Session recovery.
+- Display server compatibility.
+- Testing.
+- Packaging.
+
+Investigate TigerVNC specifically.
+
+Determine whether it is:
+
+- Required at runtime.
+- Optional.
+- Development-only.
+- Test-only.
+- Unused.
+
+Remove unnecessary dependencies only after verifying complete feature parity.
+
+Do not introduce mandatory KDE, Xorg, Xvfb or VNC dependencies merely to implement recovery.
+
+Maintain FlameWM's lightweight architecture and performance advantages.
+
+Compatibility workarounds must not unnecessarily penalize modern hardware.
+
+## 15. Agent execution strategy
+
+Use Claude Code native agents in parallel where appropriate.
+
+### Agent 1 — KWin compatibility audit
+
+- Inspect the actual installed KWin version and its downstream patches.
+- Identify all applicable graphics and session workarounds.
+- Compare behavior against FlameWM.
+- Implement appropriate compatibility adaptations.
+- Document every adaptation and its triggering conditions.
+
+### Agent 2 — Wayland and DRM
+
+- Fix the underlying native startup failure.
+- Audit GPU and output selection.
+- Investigate EGL, GBM and DMA-BUF.
+- Fix backend selection.
+- Fix native and nested readiness.
+- Implement bounded compatibility paths.
+
+### Agent 3 — Session recovery
+
+- Trace the entire Enter/OK lifecycle.
+- Fix actual session termination.
+- Eliminate unsafe X11 recovery dependency.
+- Implement bounded cleanup.
+- Verify real display-manager handoff.
+
+### Agent 4 — X11 investigation
+
+- Investigate the shared X11 freeze affecting LXQt and FlameWM.
+- Determine whether Xorg starts successfully.
+- Investigate driver, seat, configuration and kernel failures.
+- Fix confirmed FlameWM-specific defects.
+- Preserve X11 compatibility on healthy systems.
+
+### Agent 5 — Testing and packaging
+
+- Expand deterministic regression tests.
+- Test actual session launchers.
+- Test real PTY recovery.
+- Test actual display-manager integration in an isolated environment.
+- Audit dependencies.
+- Verify clean installation and packaging.
+
+The lead agent must coordinate ownership, review every change, resolve integration conflicts and independently verify results.
+
+Avoid duplicate implementations and unnecessary architectural complexity.
+
+## 16. Definition of done
+
+Do not consider this incident resolved until:
+
+- [ ] Native FlameWM Wayland starts on affected hardware.
+- [ ] The actual underlying startup failure is identified.
+- [ ] Applicable KWin compatibility workarounds are integrated.
+- [ ] Correct GPU and connected output are selected.
+- [ ] EGL and rendering capabilities are negotiated correctly.
+- [ ] Missing optional functionality does not unnecessarily prevent startup.
+- [ ] Native and nested readiness are distinguished correctly.
+- [ ] Enter/OK actually returns to the original login screen.
+- [ ] Unattended recovery exits automatically.
+- [ ] Recovery does not require native X11.
+- [ ] Session resources are released correctly.
+- [ ] X11 system-wide freezing is independently investigated.
+- [ ] All deterministic regression tests pass.
+- [ ] Real PTY tests pass.
+- [ ] Display-manager integration tests pass.
+- [ ] Existing working computers remain supported.
+- [ ] No unnecessary dependencies are introduced.
+- [ ] Performance remains competitive.
+- [ ] Physical hardware acceptance is completed or explicitly documented as blocked.
+
+## 17. Reference sources
+
+### FlameWM
+
+https://github.com/ArkFlame/FlameWM
+
+Reviewed commit:
+
+https://github.com/ArkFlame/FlameWM/tree/1d401d26d5152c96c1718f5f67e010908060da17
+
+### KWin
+
+https://github.com/KDE/kwin
+
+Reviewed upstream reference commit:
+
+```text
+4a4eb466426249c1a71894e50b285864b0ce8a7e
+```
+
+Relevant implementation:
+
+https://github.com/KDE/kwin/tree/4a4eb466426249c1a71894e50b285864b0ce8a7e/src/backends/drm
+
+### System documentation
+
+- https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html
+- https://www.freedesktop.org/software/systemd/man/latest/loginctl.html
+- https://smithay.github.io/smithay/smithay/backend/egl/index.html
+- https://docs.kernel.org/gpu/drm-kms.html
+- https://docs.kernel.org/gpu/drm-uapi.html
+- https://docs.mesa3d.org/envvars.html
+
+## Final instruction
+
+Prioritize reliability over superficial fixes.
+
+Use KDE Plasma Wayland as the known-good hardware compatibility reference. Investigate why Plasma succeeds where FlameWM fails, and implement every relevant, verified workaround that closes that difference.
+
+Do not stop after fixing the error message, adding retries, or obtaining passing mock tests.
+
+The objective is a lightweight, reliable and maintainable desktop environment that works across older and modern hardware, recovers predictably from controllable failures, and never unnecessarily traps the user inside a failed graphical session.

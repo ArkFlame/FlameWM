@@ -58,6 +58,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(feature = "drm")]
+use crate::drm::acquire;
+#[cfg(feature = "drm")]
 mod system;
 #[cfg(test)]
 mod tests;
@@ -143,29 +145,45 @@ impl EventQueue {
 
 /// Session failure with the logind message, so the tty backend can report why it could not start.
 #[derive(Debug)]
-pub struct LogindError(String);
+pub struct LogindError {
+    text: String,
+    /// The errno behind the failure when logind named one (`EBUSY`, `EACCES`). Exposed through
+    /// `source()` and `AsErrno`, so the DRM retry classifies it by errno and not by its text.
+    cause: Option<std::io::Error>,
+}
 
 impl LogindError {
+    /// A failure with a message and no errno.
+    fn plain(text: String) -> Self {
+        Self { text, cause: None }
+    }
+
     fn rejected(reason: &str, message: String) -> Self {
-        Self(format!("reason={reason}: {message}"))
+        Self::plain(format!("reason={reason}: {message}"))
     }
 
     /// The validated rejection reason (`greeter`, `inactive`, `wrong-seat`, `no-session`) when this
     /// error came from session validation. The runtime path reports it through `Display`.
     #[cfg(test)]
     pub fn reason(&self) -> Option<&str> {
-        let rest = self.0.strip_prefix("reason=")?;
+        let rest = self.text.strip_prefix("reason=")?;
         Some(rest.split(':').next().unwrap_or(rest).trim())
     }
 }
 
 impl fmt::Display for LogindError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
-impl StdError for LogindError {}
+impl StdError for LogindError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.cause
+            .as_ref()
+            .map(|io| io as &(dyn StdError + 'static))
+    }
+}
 
 /// The D-Bus surface logind access needs. Implemented by the real system bus in `drm` builds and by
 /// a recording fake in the tests.
@@ -175,6 +193,8 @@ pub(crate) trait Bus {
     /// `(seat name, seat object path)` of a session.
     fn session_seat(&self, session_path: &str) -> Result<(String, String), LogindError>;
     fn session_class(&self, session_path: &str) -> Result<String, LogindError>;
+    /// Owner uid of a session (`User` property).
+    fn session_uid(&self, session_path: &str) -> Result<u32, LogindError>;
     fn session_active(&self, session_path: &str) -> Result<bool, LogindError>;
     fn take_control(&self, session_path: &str) -> Result<(), LogindError>;
     fn release_control(&self, session_path: &str) -> Result<(), LogindError>;
@@ -256,7 +276,7 @@ pub struct LogindSession {
 
 fn device_numbers(path: &Path) -> Result<(u32, u32), LogindError> {
     let rdev = std::fs::metadata(path)
-        .map_err(|e| LogindError(format!("stat {}: {e}", path.display())))?
+        .map_err(|e| LogindError::plain(format!("stat {}: {e}", path.display())))?
         .rdev();
     Ok((major(rdev), minor(rdev)))
 }
@@ -273,22 +293,61 @@ fn minor(dev: u64) -> u32 {
 ///
 /// `XDG_SESSION_ID` is only a hint: under login managers, wrappers and `su` it can be absent or
 /// stale, so any failure of `GetSession` falls back to `GetSessionByPID` for our own pid.
+///
+/// The process's own session (`GetSessionByPID`, the `sd_pid_get_session` answer) wins. A stale
+/// `XDG_SESSION_ID` (left over from a greeter, `su`, or an earlier login) used to be trusted first
+/// and pointed at an inactive or foreign session, which the backend then refused as "not an active
+/// user session". The hint is only consulted when the PID lookup fails, and then the session must be
+/// owned by our uid.
 fn resolve_session(bus: &dyn Bus, explicit: Option<&str>) -> Result<String, LogindError> {
-    if let Some(id) = explicit.map(str::trim).filter(|id| !id.is_empty()) {
-        match bus.get_session(id) {
-            Ok(path) => return Ok(path),
-            Err(error) => eprintln!(
-                "flamewm-wayland: logind GetSession failed ({error}); falling back to GetSessionByPID"
-            ),
+    let pid = std::process::id();
+    let hint = explicit.map(str::trim).filter(|id| !id.is_empty());
+    match bus.get_session_by_pid(pid) {
+        Ok(own) => {
+            if let Some(id) = hint
+                && let Ok(hinted) = bus.get_session(id)
+                && hinted != own
+            {
+                eprintln!(
+                    "flamewm-wayland: logind XDG_SESSION_ID={id} is {hinted} but this process belongs to {own}; using {own} detail=stale_session_hint"
+                );
+            }
+            Ok(own)
+        }
+        Err(pid_error) => {
+            let Some(id) = hint else {
+                return Err(LogindError::rejected(
+                    "no-session",
+                    format!("no logind session for pid {pid}: {pid_error}"),
+                ));
+            };
+            let path = bus.get_session(id).map_err(|error| {
+                LogindError::rejected(
+                    "no-session",
+                    format!(
+                        "no logind session for pid {pid} ({pid_error}) and GetSession({id}) failed: {error}"
+                    ),
+                )
+            })?;
+            let uid = rustix::process::getuid().as_raw();
+            match bus.session_uid(&path) {
+                Ok(owner) if owner == uid => {
+                    eprintln!(
+                        "flamewm-wayland: logind session {path} from XDG_SESSION_ID={id} detail=hint_after_pid_failure"
+                    );
+                    Ok(path)
+                }
+                Ok(owner) => Err(LogindError::rejected(
+                    "foreign-session",
+                    format!("session {path} belongs to uid {owner}, not {uid}"),
+                )),
+                Err(error) => Err(LogindError::rejected(
+                    "no-session",
+                    format!("cannot read the owner of {path}: {error}"),
+                )),
+            }
         }
     }
-    let pid = std::process::id();
-    bus.get_session_by_pid(pid).map_err(|error| {
-        LogindError::rejected(
-            "no-session",
-            format!("no logind session for pid {pid}: {error}"),
-        )
-    })
 }
 
 /// The properties a session must have before this compositor may take it over.
@@ -411,13 +470,34 @@ fn activate(
 
 /// Whether `session_path` is this process's own session.
 ///
-/// `GetSessionByPID` is how logind itself answers the question. A failed lookup counts as "ours",
-/// because the session path then came from `XDG_SESSION_ID` and `TakeControl` still enforces
-/// ownership on logind's side; refusing here would resurrect the very bug the wait exists to fix.
-fn is_own_session(bus: &dyn Bus, session_path: &str) -> bool {
-    match bus.get_session_by_pid(std::process::id()) {
-        Ok(own) => own == session_path,
-        Err(_) => true,
+/// `GetSessionByPID` is how logind itself answers the question. When that lookup fails, the session
+/// is ours only on a verified hint: the caller has already checked the class is `user`, and the
+/// session's owner must be `uid`. A failed lookup is never taken as "ours" on its own, because a
+/// stale `XDG_SESSION_ID` can name another user's session; then the error is precise.
+fn is_own_session(bus: &dyn Bus, session_path: &str, uid: u32) -> Result<bool, LogindError> {
+    let pid_error = match bus.get_session_by_pid(std::process::id()) {
+        Ok(own) => return Ok(own == session_path),
+        Err(error) => error,
+    };
+    match bus.session_uid(session_path) {
+        Ok(owner) if owner == uid => {
+            eprintln!(
+                "flamewm-wayland: logind session {session_path} detail=own_by_verified_hint pid_lookup_failed={pid_error}"
+            );
+            Ok(true)
+        }
+        Ok(owner) => Err(LogindError::rejected(
+            "foreign-session",
+            format!(
+                "GetSessionByPID failed ({pid_error}) and session {session_path} belongs to uid {owner}, not {uid}"
+            ),
+        )),
+        Err(error) => Err(LogindError::rejected(
+            "no-session",
+            format!(
+                "GetSessionByPID failed ({pid_error}) and the owner of {session_path} is unknown: {error}"
+            ),
+        )),
     }
 }
 
@@ -453,7 +533,7 @@ fn validate_session(
     let mut active = bus.session_active(session_path)?;
     let mut note = None;
     if !active {
-        if !is_own_session(bus, session_path) {
+        if !is_own_session(bus, session_path, rustix::process::getuid().as_raw())? {
             return Err(LogindError::rejected(
                 "inactive",
                 format!("session {session_path} is not the active session on its seat"),
@@ -515,7 +595,7 @@ impl LogindSession {
         let session_path = resolve_session(bus.as_ref(), session_id)?;
         let validated = validate_session(bus.as_ref(), &session_path, expected_seat, wait)?;
         bus.take_control(&session_path).map_err(|error| {
-            LogindError(format!(
+            LogindError::plain(format!(
                 "logind TakeControl on {session_path} failed; run from the user's own graphical session: {error}"
             ))
         })?;
@@ -628,7 +708,7 @@ impl LogindSession {
                     inner.pending.remove(index);
                 }
                 None => {
-                    return Err(LogindError(format!(
+                    return Err(LogindError::plain(format!(
                         "ack_pause({major}:{minor}): device is not pending a pause reply"
                     )));
                 }
@@ -697,18 +777,19 @@ impl LogindSession {
 #[cfg(feature = "drm")]
 impl smithay::backend::session::AsErrno for LogindError {
     fn as_errno(&self) -> Option<i32> {
-        None
+        self.cause.as_ref().and_then(std::io::Error::raw_os_error)
     }
 }
 
 #[cfg(feature = "drm")]
 impl From<dbus::Error> for LogindError {
     fn from(error: dbus::Error) -> Self {
-        Self(format!(
-            "{}: {}",
-            error.name().unwrap_or("dbus error"),
-            error.message().unwrap_or("")
-        ))
+        let name = error.name().unwrap_or("dbus error");
+        let cause = acquire::dbus_error_errno(name).map(std::io::Error::from_raw_os_error);
+        Self {
+            text: format!("{name}: {}", error.message().unwrap_or("")),
+            cause,
+        }
     }
 }
 
@@ -737,7 +818,7 @@ impl smithay::backend::session::Session for LogindSession {
     fn close(&mut self, fd: OwnedFd) -> Result<(), Self::Error> {
         let meta = File::from(fd)
             .metadata()
-            .map_err(|e| LogindError(format!("fstat device: {e}")))?;
+            .map_err(|e| LogindError::plain(format!("fstat device: {e}")))?;
         let key = (major(meta.rdev()), minor(meta.rdev()));
         let inner = self.inner.borrow();
         inner.bus.release_device(&inner.session_path, key.0, key.1)
@@ -745,7 +826,7 @@ impl smithay::backend::session::Session for LogindSession {
 
     fn change_vt(&mut self, vt: i32) -> Result<(), Self::Error> {
         let inner = self.inner.borrow();
-        let vt = u32::try_from(vt).map_err(|_| LogindError(format!("invalid VT {vt}")))?;
+        let vt = u32::try_from(vt).map_err(|_| LogindError::plain(format!("invalid VT {vt}")))?;
         inner.bus.switch_to(&inner.seat_path, vt)
     }
 

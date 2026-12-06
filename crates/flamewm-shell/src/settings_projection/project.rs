@@ -28,7 +28,13 @@ pub fn project(
         SurfaceKind::Dock => "dock-bar",
     };
     let accent = accent_color(snapshot);
+    // A blank or whitespace family would fail the whole projection; the default keeps the shell starting.
     let font_family = text_setting(snapshot, "fontFamily", DEFAULT_FONT_FAMILY);
+    let font_family = if font_family.trim().is_empty() {
+        DEFAULT_FONT_FAMILY.to_owned()
+    } else {
+        font_family
+    };
     document.font_family(font_family)?;
     document.ui_font_defaults(
         integer_setting(snapshot, "fontSizeOffset", 0) as f32,

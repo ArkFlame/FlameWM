@@ -213,6 +213,10 @@ pub struct ProductSettings {
     pub sticky_notes_enabled: bool,
     pub organize_downloads: bool,
     pub accent_opacity: u8,
+    /// `appearanceStyle`: `default` (shipped look) | `inir` (large panel and card radii).
+    pub appearance_style: String,
+    /// `cornerRadiusPx` (0..=32): popup and menu corner radius; `0` keeps the preset or decoration radius.
+    pub corner_radius_px: u8,
     pub decoration: String,
     pub render_acceleration: String,
     pub render_backend: String,
@@ -415,6 +419,8 @@ impl Default for ProductSettings {
             sticky_notes_enabled: true,
             organize_downloads: false,
             accent_opacity: 100,
+            appearance_style: "default".to_owned(),
+            corner_radius_px: 0,
             decoration: "rounded".to_owned(),
             render_acceleration: "cpu".to_owned(),
             render_backend: "cpu".to_owned(),

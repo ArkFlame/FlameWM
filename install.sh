@@ -116,7 +116,8 @@ install_deb_deps() {
     if [ "$DRY_RUN" = 1 ]; then say "+ apt-get install -y <Depends of $DEB>"; return; fi
     deps=$(dpkg-deb -f "$1" Depends | sed 's/([^)]*)//g; s/,/ /g')
     # shellcheck disable=SC2086
-    pkg apt-get install -y $deps
+    # fontconfig (font picker, fc-list) and hicolor-icon-theme (icon fallback) are Recommends in the .deb but the doctor FAILs without them
+    pkg apt-get install -y $deps fontconfig hicolor-icon-theme
 }
 
 build_checkout() {

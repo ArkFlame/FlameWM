@@ -15,6 +15,7 @@ use flamewm_window_core::window_rules::{WindowRule, match_rule, parse_rules};
 use inotify::{Inotify, WatchMask};
 
 use crate::atoms::AnyError;
+use flamewm_api::safe_config::{ReadFailure, failure_reason, read_text};
 
 pub const RULES_FILE: &str = "window-rules.conf";
 pub const GEOMETRY_FILE: &str = "window-geometry.conf";
@@ -38,12 +39,16 @@ impl WindowConfig {
             ..Self::default()
         };
         config.reload_rules();
-        if let Some(text) = config
-            .dir
-            .as_deref()
-            .and_then(|dir| std::fs::read_to_string(dir.join(GEOMETRY_FILE)).ok())
-        {
-            config.geometry = GeometryMemory::parse(&text);
+        // Bounded read: an oversized or non-UTF-8 file is logged and ignored, never loaded whole.
+        if let Some(path) = config.dir.as_deref().map(|dir| dir.join(GEOMETRY_FILE)) {
+            match read_text(&path) {
+                Ok(text) => config.geometry = GeometryMemory::parse(&text),
+                Err(ReadFailure::NotFound) => {}
+                Err(failure) => eprintln!(
+                    "flamewm: {GEOMETRY_FILE} ignored ({}); window positions start fresh",
+                    failure_reason(failure)
+                ),
+            }
         }
         config
     }
@@ -59,13 +64,16 @@ impl WindowConfig {
         let Some(dir) = self.dir.as_deref() else {
             return;
         };
-        match std::fs::read_to_string(dir.join(RULES_FILE)) {
+        match read_text(&dir.join(RULES_FILE)) {
             Ok(text) => match parse_rules(&text) {
                 Ok(rules) => self.rules = rules,
                 Err(error) => eprintln!("flamewm: {RULES_FILE} not applied: {error}"),
             },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => self.rules.clear(),
-            Err(error) => eprintln!("flamewm: {RULES_FILE} unreadable: {error}"),
+            Err(ReadFailure::NotFound) => self.rules.clear(),
+            Err(failure) => eprintln!(
+                "flamewm: {RULES_FILE} unreadable ({}); previous rules kept",
+                failure_reason(failure)
+            ),
         }
     }
 

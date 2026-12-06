@@ -283,7 +283,11 @@ fn sync_card_chrome(
     document.position(id, widget.rect.x as f32, widget.rect.y as f32)?;
     document.size(id, widget.rect.width as f32, widget.rect.height as f32)?;
     let surface = widget_surface_from(widget, &surface);
-    document.background(id, surface.fill)?;
+    // Cards without a surface leave the background to the shared `glass-card` class
+    // (ui/base/components.css). Writing a transparent inline fill here would override it.
+    if widget.has_surface() {
+        document.background(id, surface.fill)?;
+    }
     document.corner_radius(id, surface.radius)?;
     document.node_backdrop(id, surface.blur)?;
     for edge in WIDGET_EDGES {

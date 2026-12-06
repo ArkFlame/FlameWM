@@ -150,6 +150,8 @@ pub struct State {
     pub popups: PopupManager,
     pub seat: Seat<State>,
     pub output: Output,
+    /// Global of `output`; kept so the primary output can be replaced under its real backend name.
+    pub output_global: Option<smithay::reexports::wayland_server::backend::GlobalId>,
     pub output_size: Size<i32, Logical>,
     /// Name of the primary [`Self::output`], cached at construction.
     ///
@@ -314,7 +316,7 @@ impl State {
         let xwayland_shell = XWaylandShellState::new::<State>(&display);
 
         let output = Output::new(
-            "flamewm-winit".to_owned(),
+            crate::backend::PENDING_OUTPUT_NAME.to_owned(),
             PhysicalProperties {
                 size: (0, 0).into(),
                 subpixel: Subpixel::Unknown,
@@ -322,7 +324,7 @@ impl State {
                 model: "Nested".to_owned(),
             },
         );
-        let _global = output.create_global::<State>(&display);
+        let output_global = Some(output.create_global::<State>(&display));
 
         let mut seat = seat_state.new_wl_seat(&display, "seat0");
         seat.add_keyboard(crate::input::saved_xkb_config(), 200, 25)?;
@@ -354,6 +356,7 @@ impl State {
             shm,
             dmabuf_state: DmabufState::new(),
             dmabuf_global: None,
+            output_global,
             pending_dmabufs: Vec::new(),
             seat_state,
             data_device,
@@ -445,6 +448,31 @@ impl State {
         self.children
             .borrow_mut()
             .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
+    }
+
+    /// Replaces the primary output with one carrying the name of the backend that really started
+    /// (a DRM connector such as `eDP-1`, `winit`, `headless`). Smithay outputs cannot be renamed, so
+    /// the old global is withdrawn and a new one created; backends call this before any client can
+    /// have bound the output. A no-op when the name already matches.
+    pub fn rename_primary_output(&mut self, name: &str, model: &str, size_mm: (i32, i32)) {
+        if self.output.name() == name {
+            return;
+        }
+        let output = Output::new(
+            name.to_owned(),
+            PhysicalProperties {
+                size: size_mm.into(),
+                subpixel: Subpixel::Unknown,
+                make: "FlameWM".to_owned(),
+                model: model.to_owned(),
+            },
+        );
+        if let Some(old) = self.output_global.take() {
+            self.display.remove_global::<State>(old);
+        }
+        self.output_global = Some(output.create_global::<State>(&self.display));
+        self.damage = OutputDamageTracker::from_output(&output);
+        self.output = output;
     }
 
     /// Output resized by the nested host window: update the mode and re-fit fullscreen windows.

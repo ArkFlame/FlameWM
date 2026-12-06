@@ -42,7 +42,21 @@ pub(super) fn open_scanout_gpu(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        match open_gpu(session, path) {
+        let attempts = acquire::retry(
+            acquire::RetryPolicy::KWIN_LIKE,
+            std::thread::sleep,
+            |error: &Box<dyn Error>| {
+                acquire::classify(error.as_ref()) == acquire::Failure::Transient
+            },
+            || open_gpu(session, path),
+        );
+        if attempts.tries > 1 {
+            eprintln!(
+                "flamewm-wayland: gpu {name} acquire tries={} detail=transient_ebusy_eacces_retry",
+                attempts.tries
+            );
+        }
+        match attempts.result {
             Ok(gpu) => {
                 let probe = probe_gpu(&gpu.device);
                 // Only the boot GPU short-circuits, and only once a panel is in hand: on any other

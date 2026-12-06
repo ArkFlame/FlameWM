@@ -23,7 +23,7 @@ pub(super) struct SystemBus {
 pub(super) fn object_path(path: &str) -> Result<dbus::Path<'static>, LogindError> {
     dbus::Path::new(path)
         .map(dbus::Path::into_static)
-        .map_err(|error| LogindError(format!("invalid object path {path}: {error}")))
+        .map_err(|error| LogindError::plain(format!("invalid object path {path}: {error}")))
 }
 
 impl SystemBus {
@@ -77,6 +77,12 @@ impl Bus for SystemBus {
         let (name, path): (String, dbus::Path<'static>) =
             self.session_property(session_path, "Seat")?;
         Ok((name, path.to_string()))
+    }
+
+    fn session_uid(&self, session_path: &str) -> Result<u32, LogindError> {
+        let (uid, _path): (u32, dbus::Path<'static>) =
+            self.session_property(session_path, "User")?;
+        Ok(uid)
     }
 
     fn session_class(&self, session_path: &str) -> Result<String, LogindError> {

@@ -173,6 +173,8 @@ stable_settings! {
     (false, appearance, "pointerRawInput", pointer_raw_input),
     (false, appearance, "keyboardLayout", keyboard_layout),
     (false, appearance, "accentOpacity", accent_opacity),
+    (false, appearance, "appearanceStyle", appearance_style),
+    (false, appearance, "cornerRadiusPx", corner_radius_px),
     (false, appearance, "decoration", decoration),
     (false, appearance, "renderAcceleration", render_acceleration),
     (false, appearance, "renderBackend", render_backend),

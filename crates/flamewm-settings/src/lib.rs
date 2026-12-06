@@ -126,8 +126,13 @@ pub struct SettingsApplication<T: ControlTransport> {
     scale_drag: Option<(OutputId, u64, u16)>,
     /// Arrow keys affect scale only after the slider is focused by pointer.
     scale_slider_focused: bool,
-    /// Installed font families, listed once per window (fontconfig is slow and the set rarely changes).
-    font_families: Option<Vec<String>>,
+    /// Installed font families, scanned once per window and again on "Rescan fonts" (fontconfig is slow and
+    /// the set rarely changes).
+    font_scan: Option<installed_fonts::FontScan>,
+    /// Filter text of the installed-font picker, the page it shows, and whether typed text goes to it.
+    font_query: String,
+    font_search_focused: bool,
+    font_page: usize,
     /// Sidebar search text and whether the search field takes typed text.
     nav_query: String,
     nav_search_focused: bool,

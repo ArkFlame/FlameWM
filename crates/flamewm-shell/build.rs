@@ -100,6 +100,10 @@ fn main() {
     println!("cargo:rerun-if-changed={}", tokens.display());
     fs::create_dir_all(out_dir.join("base")).expect("create staged base dir");
     fs::copy(&tokens, out_dir.join("base/tokens.css")).expect("stage token CSS");
+    // Shared glass/chip/pill classes used by the launcher page (ui/base/components.css).
+    let components = root.join("ui/base/components.css");
+    println!("cargo:rerun-if-changed={}", components.display());
+    fs::copy(&components, out_dir.join("base/components.css")).expect("stage component CSS");
     // Keyed PPM refs are retired: stage true-alpha SVG/Breeze + branding
     // paths so compiled templates resolve local build inputs only.
     stage_tree(

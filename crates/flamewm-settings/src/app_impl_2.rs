@@ -3,6 +3,15 @@
 use super::*;
 use flamewm_api::settings::SettingsChange;
 
+/// The font scan held in `slot`, taken on first use. Borrows only the field, so the filter text and the page can
+/// be read or written alongside it.
+fn ensure_font_scan<'a>(
+    slot: &'a mut Option<installed_fonts::FontScan>,
+    current: &str,
+) -> &'a installed_fonts::FontScan {
+    slot.get_or_insert_with(|| installed_fonts::scan_installed_fonts(current))
+}
+
 impl<T: ControlTransport> SettingsApplication<T> {
     pub(crate) fn start_file_chooser(&mut self, target: ChooserTarget) -> Result<(), String> {
         if self.wallpaper_chooser.is_some() {
@@ -582,13 +591,145 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// Steps `fontFamily` through every installed family (`step` 1 = next, -1 = previous), wrapping.
     pub(crate) fn step_font_family(&mut self, step: i8) -> Result<(), String> {
         let current = self.text_setting("fontFamily")?;
-        let families = self
-            .font_families
-            .get_or_insert_with(|| installed_fonts::installed_families(&current));
-        let next = installed_fonts::step_family(families, &current, step)
+        let families =
+            installed_fonts::family_names(&ensure_font_scan(&mut self.font_scan, &current).picker);
+        let next = installed_fonts::step_family(&families, &current, step)
             .ok_or_else(|| "no installed font families found".to_owned())?
             .to_owned();
         self.apply_text("fontFamily", next)
+    }
+
+    /// Edits the installed-font filter from typed text: printable characters append, backspace deletes, Escape
+    /// clears and leaves the field, Enter leaves it with the filter kept. Any edit returns to the first page.
+    pub(crate) fn font_search_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            match ch {
+                '\u{1b}' => {
+                    self.font_query.clear();
+                    self.font_search_focused = false;
+                }
+                '\n' | '\r' => self.font_search_focused = false,
+                '\u{8}' => {
+                    self.font_query.pop();
+                }
+                ch if !ch.is_control() => self.font_query.push(ch),
+                _ => {}
+            }
+        }
+        self.font_page = 0;
+    }
+
+    /// The filtered picker rows for the current scan and filter. Scans once when no scan is held.
+    fn font_picker_rows(&mut self) -> Result<Vec<installed_fonts::PickerRow>, String> {
+        let current = self.text_setting("fontFamily")?;
+        let scan = ensure_font_scan(&mut self.font_scan, &current);
+        Ok(installed_fonts::picker_rows(&scan.picker, &self.font_query))
+    }
+
+    /// Takes the font scan before a projection when none is held, so the picker has rows on its first paint.
+    pub(crate) fn prepare_font_scan(&mut self) {
+        if self.font_scan.is_none() {
+            let current = match self.setting_value("fontFamily") {
+                Some(SettingValue::Text(family)) => family.clone(),
+                _ => String::new(),
+            };
+            self.font_scan = Some(installed_fonts::scan_installed_fonts(&current));
+        }
+    }
+
+    /// Runs a fresh bounded scan now (fontconfig, then the font folders) and returns to the first page.
+    pub(crate) fn rescan_fonts(&mut self) -> Result<(), String> {
+        let current = self.text_setting("fontFamily")?;
+        self.font_scan = Some(installed_fonts::scan_installed_fonts(&current));
+        self.font_page = 0;
+        Ok(())
+    }
+
+    /// Moves the picker one page: `step` 1 = next, -1 = previous. Stops at the first and last pages.
+    pub(crate) fn step_font_page(&mut self, step: i8) -> Result<(), String> {
+        let rows = self.font_picker_rows()?;
+        let last = installed_fonts::page_count(rows.len()) - 1;
+        let page = installed_fonts::clamp_page(self.font_page, rows.len());
+        self.font_page = if step >= 0 {
+            (page + 1).min(last)
+        } else {
+            page.saturating_sub(1)
+        };
+        Ok(())
+    }
+
+    /// Applies the family in picker row `slot` of the current page. Heading rows do nothing.
+    pub(crate) fn pick_font_row(&mut self, slot: usize) -> Result<(), String> {
+        let rows = self.font_picker_rows()?;
+        let page = installed_fonts::clamp_page(self.font_page, rows.len());
+        let Some(installed_fonts::PickerRow::Family(family)) =
+            installed_fonts::page_slice(&rows, page).get(slot).cloned()
+        else {
+            return Ok(());
+        };
+        self.apply_text("fontFamily", family)
+    }
+
+    /// Projects the installed-font picker: the filter text, the rows of the current page, the page and scan
+    /// status lines and the selected-family line. A blank or missing family shows as the fallback.
+    pub(crate) fn sync_font_picker(
+        &self,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        let configured = match self.setting_value("fontFamily") {
+            Some(SettingValue::Text(family)) => family.clone(),
+            _ => String::new(),
+        };
+        // The scan is taken by `prepare_font_scan` before projection; until then the page says so.
+        let Some(scan) = self.font_scan.as_ref() else {
+            document.text("font-scan-status", "Scanning installed fonts".to_owned())?;
+            return Ok(());
+        };
+        let active = installed_fonts::resolve_active_family(&configured, &scan.installed);
+        let rows = installed_fonts::picker_rows(&scan.picker, &self.font_query);
+        let page = installed_fonts::clamp_page(self.font_page, rows.len());
+        let search_text = match (self.font_search_focused, self.font_query.is_empty()) {
+            (false, true) => "Type to filter".to_owned(),
+            (true, _) => format!("{}|", self.font_query),
+            (false, false) => self.font_query.clone(),
+        };
+        document.text("font-search-text", search_text)?;
+        let slice = installed_fonts::page_slice(&rows, page);
+        for slot in 0..installed_fonts::FONT_ROW_SLOTS {
+            let id = format!("font-row-{slot}");
+            match slice.get(slot) {
+                Some(installed_fonts::PickerRow::Heading { group, count }) => {
+                    document.text(&id, format!("— {} ({count})", group.label()))?;
+                    document.visible(&id, true)?;
+                }
+                Some(installed_fonts::PickerRow::Family(name)) => {
+                    document.text(&id, name.clone())?;
+                    document.visible(&id, true)?;
+                }
+                None => document.visible(&id, false)?,
+            }
+        }
+        let families = rows
+            .iter()
+            .filter(|row| matches!(row, installed_fonts::PickerRow::Family(_)))
+            .count();
+        let pages = installed_fonts::page_count(rows.len());
+        document.text(
+            "font-page-status",
+            format!("Page {} of {pages} · {families} families", page + 1),
+        )?;
+        document.text(
+            "font-scan-status",
+            installed_fonts::status_text(scan, &active),
+        )?;
+        let selected = match &active {
+            installed_fonts::ActiveFamily::Installed(name) => name.clone(),
+            installed_fonts::ActiveFamily::Fallback { .. } => {
+                format!("{} (fallback)", installed_fonts::DEFAULT_FAMILY)
+            }
+        };
+        document.text("font-preview-name", format!("Selected: {selected}"))?;
+        Ok(())
     }
 
     pub(crate) fn cycle_panel_edge(&mut self) -> Result<(), String> {
@@ -984,8 +1125,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
             document.visible(off_id, !enabled)?;
         }
         if let Some(SettingValue::Text(family)) = self.setting_value("fontFamily") {
-            document.font_family(family.clone())?;
+            // A blank family would fail the whole page; the default keeps Settings drawing.
+            let family = if family.trim().is_empty() {
+                installed_fonts::DEFAULT_FAMILY.to_owned()
+            } else {
+                family.clone()
+            };
+            document.font_family(family)?;
         }
+        self.sync_font_picker(document)?;
         document.ui_font_defaults(
             self.integer_setting("fontSizeOffset").unwrap_or(0) as f32,
             self.bool_setting("fontBold"),
@@ -1019,6 +1167,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
             &[
                 ("rounded", "decoration-rounded"),
                 ("squared", "decoration-squared"),
+            ],
+        )?;
+        self.sync_option_setting(
+            document,
+            "appearanceStyle",
+            &[
+                ("default", "appearance-style-default"),
+                ("inir", "appearance-style-inir"),
             ],
         )?;
         self.sync_render_backend(document)?;

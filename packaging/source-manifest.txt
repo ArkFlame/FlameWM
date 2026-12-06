@@ -31,6 +31,7 @@ ui/
 @exec scripts/tests/measure-idle-steady-state.sh
 @exec scripts/tests/wayland-session-matrix.sh
 @exec scripts/tests/session-recovery.sh
+@exec scripts/tests/session-handoff.sh
 @exec scripts/tests/fatal-signal.sh
 @exec scripts/tests/x11-session-watchdog.sh
 @exec scripts/break/alt_hold.py

@@ -674,6 +674,50 @@ fn legacy_titlebar_color_is_tolerated_ignored_and_never_written() {
 }
 
 #[test]
+fn appearance_style_and_radius_round_trip_through_persistence() {
+    let defaults = ProductSettings::default();
+    assert_eq!(defaults.appearance_style, "default");
+    assert_eq!(defaults.corner_radius_px, 0, "0 keeps the shipped radius");
+
+    let mut chosen = ProductSettings::default();
+    chosen.appearance_style = "inir".to_owned();
+    chosen.corner_radius_px = 16;
+    chosen.window_margin = 6;
+    chosen.window_outline_width = 2;
+    chosen.window_outline_opacity = 40;
+    let text = ConfigStore::serialize(&chosen);
+    assert!(text.contains("appearanceStyle=inir"), "{text}");
+    assert!(text.contains("cornerRadiusPx=16"), "{text}");
+
+    let parsed = load(&text).expect("serialized appearance options reload");
+    assert_eq!(parsed.appearance_style, "inir");
+    assert_eq!(parsed.corner_radius_px, 16);
+    assert_eq!(parsed.window_margin, 6);
+    assert_eq!(parsed.window_outline_width, 2);
+    assert_eq!(parsed.window_outline_opacity, 40);
+    assert_eq!(
+        ConfigStore::serialize(&parsed),
+        text,
+        "stable across a second save"
+    );
+}
+
+#[test]
+fn out_of_range_appearance_values_fall_back_or_clamp() {
+    let text = "revision=2\nappearanceStyle=neon\ncornerRadiusPx=200\n";
+    assert!(
+        load(text).is_err(),
+        "unknown appearanceStyle is rejected on load"
+    );
+    let mut clamped = load("revision=2\ncornerRadiusPx=200\n").expect("radius parses");
+    clamped.clamp_ranges();
+    assert_eq!(
+        clamped.corner_radius_px,
+        flamewm_api::settings::CORNER_RADIUS_MAX_PX
+    );
+}
+
+#[test]
 fn new_appearance_keys_round_trip_when_set() {
     let text = "revision=2\naccentOpacity=40\n\
         decoration=ios\n\

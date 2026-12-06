@@ -45,7 +45,14 @@ pub(crate) struct IntegerStepper {
     pub(crate) maximum: i64,
 }
 
-pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 16] = [
+pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 17] = [
+    IntegerStepper {
+        slug: "corner-radius",
+        key: "cornerRadiusPx",
+        step: 2,
+        minimum: 0,
+        maximum: 32,
+    },
     IntegerStepper {
         slug: "dock-surface-outline-width",
         key: "dock.surfaceOutlineWidth",

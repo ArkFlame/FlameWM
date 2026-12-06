@@ -111,7 +111,7 @@ set -uo pipefail
 case "${1:-}" in
     -h|--help)
         printf "%s\n" "usage: flamewm-wayland-session [--backend=drm|native|winit|nested] [args...]" \
-            "Starts the FlameWM Wayland session (drm, then nested, x11 and safe-mode fallbacks)." \
+            "Starts the FlameWM Wayland session (drm, then a nested attempt with a verified parent, then the recovery screen)." \
             "Normally launched by a display manager; see docs/INSTALL.md and run flamewm-doctor for diagnostics."
         exit 0
         ;;
@@ -141,6 +141,12 @@ CHAIN_GUARD_MAX="${FLAMEWM_CHAIN_GUARD_MAX:-3}"
 [[ "$CHAIN_GUARD_MAX" =~ ^[0-9]+$ ]] || CHAIN_GUARD_MAX=3
 CHAIN_ATTEMPTS=0
 CHAIN_CHILD=""
+CHAIN_WATCHDOG_PID=""
+# Private per-run token in every descendant's environment: lets cleanup find reparented orphans.
+# The chain supervisor (no FLAMEWM_SESSION_ATTEMPT) always mints a fresh token so a token inherited from an
+# outer session can never make this run clean up someone else's processes; its attempts reuse it.
+if [[ -z "${FLAMEWM_SESSION_ATTEMPT:-}" || -z "${FLAMEWM_SESSION_TOKEN:-}" ]]; then FLAMEWM_SESSION_TOKEN="$$-${RANDOM}${RANDOM}"; fi
+export FLAMEWM_SESSION_TOKEN
 CHAIN_BINDIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
 chain_now_ms() {
@@ -285,48 +291,187 @@ flamewm_foreign_drm_master_active() {
 }
 
 
+# ---- Recovery, cleanup and exit: the path from "every stage failed" to the display manager ----------
+# Every wait below is bounded and polls with `read -t` on a private pipe (no sleep, no unbounded wait).
+chain_pause() { read -r -t "$1" <> <(:) 2>/dev/null || :; }
+
+# Lifecycle record: recovery_start, recovery_outcome, recovery_helper_exit, cleanup_start, cleanup_end,
+# session_exit. Same line format as the stage records so one grep reads the whole story.
+chain_lifecycle() { # event [detail]
+    chain_record lifecycle ok "$1" 0 "login_handoff" "none" "${2:-}"
+}
+
+# Own descendants only. Two sources, both scoped to this session and never by name or by user:
+#   1. a breadth-first walk of this shell's process tree (pgrep -P);
+#   2. processes whose environment carries this run's private FLAMEWM_SESSION_TOKEN, which finds
+#      orphans that were reparented to init after their parent exited (a compositor's leftover helpers).
+# Another session's processes and unrelated concurrent processes carry neither, so they are never touched.
+chain_descendants() {
+    local -a queue=("$$")
+    local p c f
+    if command -v pgrep >/dev/null 2>&1; then
+        while (( ${#queue[@]} > 0 )); do
+            p="${queue[0]}"; queue=("${queue[@]:1}")
+            for c in $(pgrep -P "$p" 2>/dev/null); do
+                printf '%s\n' "$c"
+                queue+=("$c")
+            done
+        done
+    fi
+    if [[ -n "${FLAMEWM_SESSION_TOKEN:-}" ]]; then
+        while IFS= read -r f; do
+            f="${f#/proc/}"; f="${f%%/*}"
+            [[ "$f" =~ ^[0-9]+$ ]] && printf '%s\n' "$f"
+        done < <(grep -alF "FLAMEWM_SESSION_TOKEN=$FLAMEWM_SESSION_TOKEN" /proc/[0-9]*/environ 2>/dev/null)
+    fi
+}
+
+# TERM every owned descendant, wait a bounded grace, KILL the survivors. Optional-service shutdown can
+# never block the logout: the whole function is bounded by grace + 1 s.
+chain_cleanup() { # grace-seconds
+    local grace="${1:-3}" pid t0 n=0 killed=0 i
+    local -a pids=() alive=()
+    [[ "$grace" =~ ^[0-9]+$ ]] || grace=3
+    mapfile -t pids < <(chain_descendants | sort -un)
+    local keep=()
+    for pid in "${pids[@]}"; do [[ "$pid" == "$$" || "$pid" == "$CHAIN_WATCHDOG_PID" ]] || keep+=("$pid"); done
+    pids=("${keep[@]}")
+    chain_lifecycle cleanup_start "descendants=${#pids[@]},grace_s=$grace"
+    t0="$(chain_now_ms)"
+    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null && n=$(( n + 1 )); done
+    for (( i = 0; i < grace * 10; i++ )); do
+        alive=()
+        for pid in "${pids[@]}"; do kill -s 0 "$pid" 2>/dev/null && alive+=("$pid"); done
+        (( ${#alive[@]} == 0 )) && break
+        chain_pause 0.1
+    done
+    for pid in "${alive[@]}"; do kill -KILL "$pid" 2>/dev/null && killed=$(( killed + 1 )); done
+    chain_lifecycle cleanup_end "termed=$n,killed=$killed,took_ms=$(( $(chain_now_ms) - t0 ))"
+}
+
+# Hard overall deadline for the logout path: after N seconds TERM ourselves (the handler cleans up and
+# exits), 5 s later KILL. Armed only once recovery/teardown starts, never against a healthy desktop.
+chain_arm_deadline() { # seconds
+    local sup=$$ secs="$1"
+    [[ -n "$CHAIN_WATCHDOG_PID" ]] && return 0
+    (
+        trap - TERM INT HUP
+        chain_pause "$secs"
+        kill -TERM "$sup" 2>/dev/null || exit 0
+        chain_pause 5
+        kill -KILL "$sup" 2>/dev/null || :
+    ) &
+    CHAIN_WATCHDOG_PID=$!
+}
+
+CHAIN_PHASE="stages"
+chain_on_signal() { # signal
+    local sig="$1"
+    if [[ "$CHAIN_PHASE" == stages ]]; then
+        # A stage is running: forward, its exit status ends the loop like a requested logout.
+        chain_forward "$sig"
+        return 0
+    fi
+    # Recovery or teardown: end the helper and go straight to cleanup. Never re-enter the stages.
+    CHAIN_SIGNALED="$sig"
+    chain_forward "$sig"
+}
+CHAIN_SIGNALED=""
+
 # Last resort, reached only when every stage failed: show a bounded, GUI-independent "press Enter"
 # screen (flamewm-session-recovery) and return, so the caller exits non-zero and the display manager
 # shows the login screen again. Never starts a shell, never kills anything outside this session, and
-# is bounded twice (the helper's own budget plus an outer timeout). A missing helper (stale install)
-# only logs: ending the session automatically is still the right outcome.
+# is bounded three times (the helper's own budget, an outer timeout, the supervisor's hard deadline).
+# A missing helper (stale install) only logs: ending the session automatically is still right.
 chain_recover() { # last-rc
-    local helper budget="${FLAMEWM_RECOVERY_TIMEOUT_S:-90}"
+    local helper budget="${FLAMEWM_RECOVERY_TIMEOUT_S:-90}" hrc=0 out="" outcome="unknown" line
     local -a args=(--reason chain_exhausted --detail "exit=$1")
     helper="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-recovery"
     [[ "$budget" =~ ^[0-9]+$ ]] || budget=90
+    CHAIN_PHASE="recover"
+    chain_arm_deadline "$(( budget + 25 ))"
     chain_record recovery start chain_exhausted "$1" "login_screen+diagnostics" "gui+desktop" "timeout_s=$budget"
+    chain_lifecycle recovery_start "timeout_s=$budget,last_rc=$1"
     [[ -n "${CHAIN_LOG:-}" ]] && args+=(--log "$CHAIN_LOG")
-    if [[ -x "$helper" ]]; then
+    if [[ -x "$helper" && -z "$CHAIN_SIGNALED" ]]; then
+        out="$(mktemp 2>/dev/null)" || out=""
         if command -v timeout >/dev/null 2>&1; then
-            timeout --foreground -k 2 "$(( budget + 10 ))" "$helper" "${args[@]}" || :
+            timeout --foreground -k 2 "$(( budget + 10 ))" "$helper" "${args[@]}" >"${out:-/dev/null}" 2>&1 & CHAIN_CHILD=$!
         else
-            "$helper" "${args[@]}" || :
+            "$helper" "${args[@]}" >"${out:-/dev/null}" 2>&1 & CHAIN_CHILD=$!
         fi
+        chain_wait "$CHAIN_CHILD"; hrc=$?
+        CHAIN_CHILD=""
+        if [[ -n "$out" && -r "$out" ]]; then
+            while IFS= read -r line; do
+                printf '%s\n' "$line" >&2
+                case "$line" in *"FLAMEWM-RECOVERY outcome="*) outcome="${line#*outcome=}"; outcome="${outcome%% *}" ;; esac
+            done <"$out"
+            rm -f "$out" 2>/dev/null || :
+        fi
+        chain_lifecycle recovery_helper_exit "rc=$hrc"
     else
         chain_record recovery skip helper_missing 0 "login_screen+diagnostics" "recovery_screen" "path=$helper"
+        chain_lifecycle recovery_helper_exit "rc=skipped"
+        outcome="skipped"
     fi
+    [[ -n "$CHAIN_SIGNALED" ]] && outcome="signal_$CHAIN_SIGNALED"
+    chain_lifecycle recovery_outcome "outcome=$outcome"
 }
+
+# Final step of every chain exit: bounded owned-descendant cleanup, watchdog disarm, then the record
+# that proves the entrypoint is about to exit (session_exit carries the total ms).
+chain_finish() { # rc
+    CHAIN_PHASE="teardown"
+    chain_arm_deadline 30
+    chain_cleanup "${FLAMEWM_SESSION_CLEANUP_GRACE_S:-3}"
+    if [[ -n "$CHAIN_WATCHDOG_PID" ]]; then
+        kill -TERM "$CHAIN_WATCHDOG_PID" 2>/dev/null || :
+        CHAIN_WATCHDOG_PID=""
+    fi
+    chain_lifecycle session_exit "rc=$1"
+}
+
+# Verified parent for the nested stage: a Wayland socket that really exists, or an X socket that really
+# exists, and never a greeter session. A bare DISPLAY string is not proof (a stale or greeter display).
+flamewm_verified_parent() {
+    [[ "${XDG_SESSION_CLASS:-}" != greeter ]] || return 1
+    if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+        case "$WAYLAND_DISPLAY" in
+            /*) [[ -S "$WAYLAND_DISPLAY" ]] && return 0 ;;
+            *) [[ -n "${XDG_RUNTIME_DIR:-}" && -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] && return 0 ;;
+        esac
+    fi
+    if [[ "${DISPLAY:-}" =~ ^:([0-9]+)(\.[0-9]+)?$ ]]; then
+        [[ -S "/tmp/.X11-unix/X${BASH_REMATCH[1]}" ]] && return 0
+    fi
+    return 1
+}
+
+# Production chain: drm, then the nested compatibility attempt (only with a verified parent), then the
+# recovery screen, then exit. Native X11 and Xvfb are NOT part of it: they need an X server the Wayland
+# session cannot rely on and one was observed to freeze the whole machine.
 chain_supervisor() {
-    local stage rc cause
-    trap 'chain_forward TERM' TERM
-    trap 'chain_forward INT' INT
-    trap 'chain_forward HUP' HUP
+    local rc=1
+    chain_supervisor_stages "$@"; rc=$?
+    case "$rc" in 0|129|130|143) ;; *) chain_recover "$rc" ;; esac
+    chain_finish "$rc"
+    return "$rc"
+}
+chain_supervisor_stages() {
+    local stage rc=1 cause
+    trap 'chain_on_signal TERM' TERM
+    trap 'chain_on_signal INT' INT
+    trap 'chain_on_signal HUP' HUP
     if chain_guard_trip; then
-        chain_record guard fail crash_loop 0 "$(chain_works safe)" "$(chain_degraded safe)" \
-            "attempts=$CHAIN_ATTEMPTS"
-        env FLAMEWM_SESSION_ATTEMPT=safe "$CHAIN_BINDIR/flamewm-session-wrapper" & CHAIN_CHILD=$!
-        chain_wait "$CHAIN_CHILD"; rc=$?
-        CHAIN_CHILD=""
-        # Keep counting while safe mode fails too; only a stage that actually came up clears the loop.
-        if (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )); then chain_clear_guard; fi
-        (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )) || chain_recover "$rc"
-        return "$rc"
+        chain_record guard fail crash_loop 0 "login_screen" "wayland_compositor+desktop" \
+            "attempts=$CHAIN_ATTEMPTS,next=recovery"
+        return 1
     fi
     # A crashed run can leave a regular file at our private socket name; the bounded wait in each
-    # attempt only checks `-e`, so it would mistake that file for a live compositor. Clean it here,
-    # in the chain only: a single-attempt diagnostic must see the environment exactly as given.
-    # A real socket is left alone: it may belong to a still-running session.
+    # attempt validates the socket, so it would never accept that file anyway. Clean it here, in the
+    # chain only: a single-attempt diagnostic must see the environment exactly as given. A real socket
+    # is left alone: it may belong to a still-running session.
     if [[ -n "${XDG_RUNTIME_DIR:-}" && -e "$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}" \
         && ! -S "$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}" ]]; then
         printf '%s flamewm-wayland-session: removed stale socket path %s\n' \
@@ -342,7 +487,7 @@ chain_supervisor() {
             *) base_args+=("$1"); shift ;;
         esac
     done
-    for stage in drm nested x11 safe; do
+    for stage in drm nested; do
         # The drm stage takes its seat and devices from logind. Without systemd-logind or elogind
         # (sysvinit/runit, bare startx, SLiM without pam_elogind) it can only fail after its
         # ready timeout, so record the skip and go straight to the next stage.
@@ -355,23 +500,19 @@ chain_supervisor() {
             chain_record drm skip drm_master_busy 0 "$(chain_works drm)" "$(chain_degraded drm)" "next=nested"
             continue
         fi
-        # The nested stage is a client of a parent display. Under a display manager that started us
-        # with no DISPLAY and no WAYLAND_DISPLAY there is nothing to nest into: record the skip now
-        # instead of launching a compositor that can only fail after its timeout.
-        if [[ "$stage" == nested ]] && ! flamewm_parent_display_present; then
-            chain_record nested skip no_parent_display 0 "$(chain_works nested)" "$(chain_degraded nested)" "next=x11"
+        # The nested stage is a client of a parent display, so it only starts with a VERIFIED parent
+        # (a live socket, not a greeter). Otherwise it would be an invisible compositor.
+        if [[ "$stage" == nested ]] && ! flamewm_verified_parent; then
+            chain_record nested skip no_verified_parent 0 "$(chain_works nested)" "$(chain_degraded nested)" "next=recovery"
             continue
         fi
-        case "$stage" in
-            drm|nested) env FLAMEWM_SESSION_ATTEMPT="$stage" "$0" ${base_args[@]+"${base_args[@]}"} --backend="$stage" & CHAIN_CHILD=$! ;;
-            x11|safe) env FLAMEWM_SESSION_ATTEMPT="$stage" "$CHAIN_BINDIR/flamewm-session-wrapper" & CHAIN_CHILD=$! ;;
-        esac
+        env FLAMEWM_SESSION_ATTEMPT="$stage" "$0" ${base_args[@]+"${base_args[@]}"} --backend="$stage" & CHAIN_CHILD=$!
         chain_wait "$CHAIN_CHILD"; rc=$?
         CHAIN_CHILD=""
         if (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )); then
             chain_record "$stage" ok none 0 "$(chain_works "$stage")" "none" "chain_stopped"
             chain_clear_guard
-            return 0
+            return "$rc"
         fi
         # Exit 9 is the compositor's clean "DRM master held elsewhere" code: record a skip, no retry.
         if [[ "$stage" == drm ]] && (( rc == 9 )); then
@@ -382,7 +523,8 @@ chain_supervisor() {
         chain_record "$stage" fail "$cause" "$rc" "$(chain_works "$stage")" \
             "$(chain_degraded "$stage")" "next=$stage"
     done
-    (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )) || chain_recover "$rc"
+    # Every stage failed or was skipped: rc is the last real exit code, or 1 when none ran.
+    (( rc == 0 )) && rc=1
     return "$rc"
 }
 
@@ -948,11 +1090,38 @@ log "flamewm-wayland started pid=$session_pid backend=$backend ms=$(now_ms)"
 # Wayland socket: bounded wait, never fatal. WAYLAND_DISPLAY is exported for native Wayland clients
 # and published to D-Bus activation once it exists.
 socket_ok=0
+# Socket validation (goal 5.4): a real socket, owned by us, created during THIS attempt, that accepts a
+# connection. Missing socat/nc degrades to the first checks (never fails closed). A foreign or stale
+# file is reported, never deleted.
+attempt_epoch="$(date +%s)"
+socket_detail="absent"
+socket_validate() { # path
+    local p="$1" mtime
+    [[ -e "$p" ]] || { socket_detail="absent"; return 1; }
+    [[ -S "$p" ]] || { socket_detail="not_a_socket"; return 1; }
+    [[ -O "$p" ]] || { socket_detail="not_owned"; return 1; }
+    mtime="$(stat -c %Y "$p" 2>/dev/null || printf 0)"
+    if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime + 1 < attempt_epoch )); then
+        socket_detail="stale_before_attempt"; return 1
+    fi
+    if command -v socat >/dev/null 2>&1; then
+        timeout --foreground 2 socat -u /dev/null "UNIX-CONNECT:$p" >/dev/null 2>&1 \
+            || { socket_detail="connect_refused"; return 1; }
+        socket_detail="connect_ok"
+    elif command -v nc >/dev/null 2>&1; then
+        timeout --foreground 2 nc -U -w1 "$p" </dev/null >/dev/null 2>&1 \
+            || { socket_detail="connect_refused"; return 1; }
+        socket_detail="connect_ok"
+    else
+        socket_detail="connect_unchecked"
+    fi
+    return 0
+}
 if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
     socket_path="$XDG_RUNTIME_DIR/$SOCKET_NAME"
     waited=0
     while (( waited < STARTUP_TIMEOUT_MS )); do
-        if [[ -e "$socket_path" ]]; then socket_ok=1; break; fi
+        if socket_validate "$socket_path"; then socket_ok=1; break; fi
         scan_compositor
         pid_alive "$session_pid" || break
         sleep 0.1
@@ -962,11 +1131,11 @@ fi
 scan_compositor
 if (( socket_ok )); then
     export WAYLAND_DISPLAY="$SOCKET_NAME"
-    stage socket ok 0 "wayland_display=$SOCKET_NAME"
+    stage socket ok 0 "wayland_display=$SOCKET_NAME,validation=$socket_detail"
 elif [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
     stage socket skip 0 "no_runtime_dir,continuing"
 else
-    stage socket fail 0 "not_detected,continuing,path=$XDG_RUNTIME_DIR/$SOCKET_NAME"
+    stage socket fail 0 "not_detected,continuing,reason=$socket_detail,path=$XDG_RUNTIME_DIR/$SOCKET_NAME"
 fi
 
 # XWayland DISPLAY: the compositor announces it on stderr, which this wrapper's log receives. Only
@@ -1110,18 +1279,20 @@ restore_activation_environment_on_exit() {
 # Activation-environment sync is bookkeeping, not readiness: it is reported as `stage=envsync` and is
 # restored on exit like every other key this wrapper touches.
 # `stage=ready` is emitted only after the presentation gate below validated the session.
-if ! command -v dbus-update-activation-environment >/dev/null 2>&1; then
-    stage envsync skip 0 "dbus_update_activation_environment_missing"
-elif activation_snapshot "${activation_keys[@]}"; then
-    trap restore_activation_environment_on_exit EXIT
-    if dbus-update-activation-environment --systemd "${activation_vars[@]}" >/dev/null 2>&1; then
-        stage envsync ok 0 "activation_environment=synced,vars=${activation_vars[*]// /+},wayland_display=${WAYLAND_DISPLAY:-none},display=${DISPLAY:-none}"
+envsync_publish() {
+    if ! command -v dbus-update-activation-environment >/dev/null 2>&1; then
+        stage envsync skip 0 "dbus_update_activation_environment_missing"
+    elif activation_snapshot "${activation_keys[@]}"; then
+        trap restore_activation_environment_on_exit EXIT
+        if run_bounded 5 dbus-update-activation-environment --systemd "${activation_vars[@]}" >/dev/null 2>&1; then
+            stage envsync ok 0 "activation_environment=synced,vars=${activation_vars[*]// /+},wayland_display=${WAYLAND_DISPLAY:-none},display=${DISPLAY:-none}"
+        else
+            stage envsync fail 0 "activation_environment=failed,continuing"
+        fi
     else
-        stage envsync fail 0 "activation_environment=failed,continuing"
+        stage envsync skip 0 "activation_environment=snapshot_unavailable,continuing"
     fi
-else
-    stage envsync skip 0 "activation_environment=snapshot_unavailable,continuing"
-fi
+}
 
 # Presentation gate. The compositor must report `stage=presented status=ok code=8`: a flip it queued
 # to KMS actually completed, so a pixel is on the panel. Neither `stage=ready status=ok code=6` (the
@@ -1190,6 +1361,13 @@ else
         # The compositor is already gone without ever presenting: the exit watchdog below names it.
         stage presented skip 0 "compositor_exited_before_presented_frame,continuing"
     fi
+fi
+# Environment sync is published only once the compositor presented a frame (5.5). Liveness is NOT the
+# test: a compositor that presented and then exited quickly was ready, and the exit path restores the env.
+if (( ! first_frame_timed_out )) && { [[ -z "$LOG_FILE" ]] || compositor_presented; }; then
+    envsync_publish
+else
+    stage envsync skip 0 "compositor_not_ready,not_published"
 fi
 
 # Advisory probe, off the critical path: the compositor is already running or gone, so this can no

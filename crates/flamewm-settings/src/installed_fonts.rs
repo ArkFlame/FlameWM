@@ -1,10 +1,11 @@
 //! Installed font families for the Fonts page.
 //!
-//! The list comes from `fc-list : family` (fontconfig sees `/usr/share/fonts`, `/usr/local/share/fonts`,
-//! `~/.local/share/fonts` under `XDG_DATA_HOME`, `~/.fonts` and every directory the fontconfig
-//! configuration adds). When `fc-list` is missing, fails or times out, the font directories are scanned
-//! by file name instead. The built-in defaults and the current value are always part of the list, so the
-//! page never shows an empty picker and never loses the family that is in use.
+//! The list comes from `fc-list -f '%{file}\t%{family}'` (fontconfig sees `/usr/share/fonts`, `/usr/local/share/fonts`,
+//! `~/.local/share/fonts` under `XDG_DATA_HOME`, `~/.fonts` and every directory the fontconfig configuration adds).
+//! Each face keeps its file path, so the picker can group families as System, `~/.fonts` and
+//! `~/.local/share/fonts`. When `fc-list` is missing, fails or times out, the font directories are scanned by file
+//! name instead. The built-in defaults and the current value are always part of the picker list, so the page never
+//! shows an empty picker and never loses the family that is in use.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -14,36 +15,140 @@ use std::time::{Duration, Instant};
 
 /// Families offered even on a machine with no fontconfig.
 pub(crate) const DEFAULT_FAMILIES: [&str; 3] = ["IBM Plex Sans", "Noto Sans", "DejaVu Sans"];
+/// The family used when the chosen one is not installed: the first built-in default.
+pub(crate) const DEFAULT_FAMILY: &str = DEFAULT_FAMILIES[0];
+/// Picker rows per page, group headings included.
+pub(crate) const FONT_ROW_SLOTS: usize = 8;
 
 const FC_LIST_LIMIT: Duration = Duration::from_secs(3);
 const FONT_EXTENSIONS: [&str; 5] = ["ttf", "otf", "ttc", "otc", "pfb"];
 const MAX_SCAN_DEPTH: usize = 8;
 const MAX_SCAN_FILES: usize = 20_000;
 
-/// Parses `fc-list : family` output: one line per face, `Family[,Alt family]`, with `\,` `\-` `\\` escapes.
-/// Only the first (primary) name of a line is kept; the alternates are localized aliases of the same face.
-pub(crate) fn parse_fc_list(output: &str) -> Vec<String> {
-    let mut families = Vec::new();
-    for line in output.lines() {
-        let mut name = String::new();
-        let mut chars = line.chars();
-        while let Some(character) = chars.next() {
-            match character {
-                '\\' => {
-                    if let Some(escaped) = chars.next() {
-                        name.push(escaped);
-                    }
-                }
-                ',' => break,
-                other => name.push(other),
-            }
-        }
-        let name = name.trim();
-        if !name.is_empty() {
-            families.push(name.to_owned());
+/// Where a family is listed in the picker. The order here is the order of the groups on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FontGroup {
+    System,
+    DotFonts,
+    LocalShare,
+}
+
+impl FontGroup {
+    pub(crate) const ALL: [FontGroup; 3] = [
+        FontGroup::System,
+        FontGroup::DotFonts,
+        FontGroup::LocalShare,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            FontGroup::System => "System",
+            FontGroup::DotFonts => "~/.fonts",
+            FontGroup::LocalShare => "~/.local/share/fonts",
         }
     }
-    families
+}
+
+/// One installed family and the group of the first face found for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InstalledFont {
+    pub(crate) family: String,
+    pub(crate) group: FontGroup,
+}
+
+/// How the list was obtained, shown on the page so a file-name scan is never mistaken for fontconfig.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScanSource {
+    Fontconfig,
+    Directories,
+}
+
+/// One picker scan: what is really installed, and the list the picker shows (installed plus defaults and current).
+#[derive(Clone, Debug)]
+pub(crate) struct FontScan {
+    pub(crate) installed: Vec<InstalledFont>,
+    pub(crate) picker: Vec<InstalledFont>,
+    pub(crate) source: ScanSource,
+}
+
+/// The family the page reports as active, and whether the chosen one had to be replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveFamily {
+    Installed(String),
+    /// `wanted` is blank or not installed; the default interface font is used instead.
+    Fallback {
+        wanted: String,
+    },
+}
+
+/// One row of the picker: a group heading or a family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PickerRow {
+    Heading { group: FontGroup, count: usize },
+    Family(String),
+}
+
+/// Group of a font file: `~/.fonts`, `~/.local/share/fonts` (or `XDG_DATA_HOME/fonts`), otherwise System.
+pub(crate) fn group_for_path(
+    path: &Path,
+    home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+) -> FontGroup {
+    if let Some(home) = home
+        && path.starts_with(home.join(".fonts"))
+    {
+        return FontGroup::DotFonts;
+    }
+    let local = match xdg_data_home.filter(|path| path.is_absolute()) {
+        Some(data_home) => Some(data_home.join("fonts")),
+        None => home.map(|home| home.join(".local/share/fonts")),
+    };
+    match local {
+        Some(local) if path.starts_with(&local) => FontGroup::LocalShare,
+        _ => FontGroup::System,
+    }
+}
+
+/// Parses `fc-list -f '%{file}\t%{family}\n'`: one face per line. Only the primary (first) family name of a
+/// face is kept; the alternates are localized aliases of the same face. `\,` `\-` `\\` escapes are undone.
+pub(crate) fn parse_fc_list(
+    output: &str,
+    home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+) -> Vec<InstalledFont> {
+    let mut fonts = Vec::new();
+    for line in output.lines() {
+        let Some((file, families)) = line.split_once('\t') else {
+            continue;
+        };
+        let name = primary_family(families);
+        if name.is_empty() {
+            continue;
+        }
+        let group = group_for_path(Path::new(file), home, xdg_data_home);
+        fonts.push(InstalledFont {
+            family: name,
+            group,
+        });
+    }
+    fonts
+}
+
+fn primary_family(families: &str) -> String {
+    let mut name = String::new();
+    let mut chars = families.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    name.push(escaped);
+                }
+            }
+            ',' => break,
+            other => name.push(other),
+        }
+    }
+    name.trim().to_owned()
 }
 
 /// A family name from a font file name: `DejaVuSans-Bold.ttf` -> `DejaVuSans`. A last resort only: the real
@@ -76,9 +181,14 @@ pub(crate) fn font_directories(home: Option<&Path>, xdg_data_home: Option<&Path>
     directories
 }
 
-/// Recursive file-name scan of `directories`, bounded in depth and file count.
-pub(crate) fn scan_font_directories(directories: &[PathBuf]) -> Vec<String> {
-    let mut families = Vec::new();
+/// Recursive file-name scan of `directories`, bounded in depth and file count. Each family is grouped by the
+/// location of the file it came from.
+pub(crate) fn scan_font_directories(
+    directories: &[PathBuf],
+    home: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+) -> Vec<InstalledFont> {
+    let mut fonts = Vec::new();
     let mut seen = 0usize;
     let mut pending: Vec<(PathBuf, usize)> =
         directories.iter().map(|path| (path.clone(), 0)).collect();
@@ -89,7 +199,7 @@ pub(crate) fn scan_font_directories(directories: &[PathBuf]) -> Vec<String> {
         for entry in entries.flatten() {
             seen += 1;
             if seen > MAX_SCAN_FILES {
-                return families;
+                return fonts;
             }
             let path = entry.path();
             let Ok(kind) = entry.file_type() else {
@@ -104,35 +214,53 @@ pub(crate) fn scan_font_directories(directories: &[PathBuf]) -> Vec<String> {
                 .and_then(|name| name.to_str())
                 .and_then(family_from_file_name)
             {
-                families.push(family);
+                let group = group_for_path(&path, home, xdg_data_home);
+                fonts.push(InstalledFont { family, group });
             }
         }
     }
-    families
+    fonts
 }
 
-/// Merges, drops hidden and blank names, de-duplicates case-insensitively (first spelling wins) and sorts
-/// case-insensitively. `current` and the defaults are always included.
-pub(crate) fn merge_families(found: Vec<String>, current: &str) -> Vec<String> {
-    let mut by_key: BTreeMap<String, String> = BTreeMap::new();
-    let extras = DEFAULT_FAMILIES
-        .iter()
-        .map(|name| (*name).to_owned())
-        .chain([current.to_owned()]);
-    for name in found.into_iter().chain(extras) {
-        let name = name.trim().to_owned();
+/// Drops hidden and blank names, de-duplicates case-insensitively (the first entry wins) and sorts
+/// case-insensitively.
+fn dedupe(fonts: impl IntoIterator<Item = InstalledFont>) -> Vec<InstalledFont> {
+    let mut by_key: BTreeMap<String, InstalledFont> = BTreeMap::new();
+    for mut font in fonts {
+        let name = font.family.trim().to_owned();
         if name.is_empty() || name.starts_with('.') {
             continue;
         }
-        by_key.entry(name.to_lowercase()).or_insert(name);
+        font.family = name;
+        by_key.entry(font.family.to_lowercase()).or_insert(font);
     }
     by_key.into_values().collect()
 }
 
-/// `fc-list : family` with a deadline; `None` when it is missing, fails or does not finish in time.
+/// The picker list: the installed families plus the built-in defaults and the current value. Installed
+/// entries come first so a family present in two places keeps its installed group.
+pub(crate) fn merge_fonts(installed: &[InstalledFont], current: &str) -> Vec<InstalledFont> {
+    let extras = DEFAULT_FAMILIES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain([current.to_owned()])
+        .map(|family| InstalledFont {
+            family,
+            group: FontGroup::System,
+        });
+    dedupe(installed.iter().cloned().chain(extras))
+}
+
+/// Family names in picker order, for stepping through the list.
+pub(crate) fn family_names(fonts: &[InstalledFont]) -> Vec<String> {
+    fonts.iter().map(|font| font.family.clone()).collect()
+}
+
+/// `fc-list -f` with a deadline; `None` when it is missing, fails or does not finish in time.
 fn run_fc_list(limit: Duration) -> Option<String> {
     let mut child = Command::new("fc-list")
-        .arg(": family")
+        .arg("-f")
+        .arg("%{file}\t%{family}\n")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -159,17 +287,114 @@ fn run_fc_list(limit: Duration) -> Option<String> {
     }
 }
 
-/// The picker list. Fontconfig first; a file-name scan when it gives nothing.
-pub(crate) fn installed_families(current: &str) -> Vec<String> {
+/// One bounded scan for the picker: fontconfig first, a file-name scan when it gives nothing. Used both for the
+/// first open and for the "Rescan fonts" action.
+pub(crate) fn scan_installed_fonts(current: &str) -> FontScan {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let (home, data_home) = (home.as_deref(), data_home.as_deref());
+    let mut source = ScanSource::Fontconfig;
     let mut found = run_fc_list(FC_LIST_LIMIT)
-        .map(|text| parse_fc_list(&text))
+        .map(|text| parse_fc_list(&text, home, data_home))
         .unwrap_or_default();
     if found.is_empty() {
-        found = scan_font_directories(&font_directories(home.as_deref(), data_home.as_deref()));
+        source = ScanSource::Directories;
+        found = scan_font_directories(&font_directories(home, data_home), home, data_home);
     }
-    merge_families(found, current)
+    // System first, so a family that is both system-wide and in a user folder is listed under System.
+    found.sort_by_key(|font| font.group);
+    let installed = dedupe(found);
+    let picker = merge_fonts(&installed, current);
+    FontScan {
+        installed,
+        picker,
+        source,
+    }
+}
+
+/// Resolves the configured family against what is really installed. A blank value or one that is not installed
+/// falls back to the default; the page reports the fallback instead of pretending the choice is active.
+pub(crate) fn resolve_active_family(configured: &str, installed: &[InstalledFont]) -> ActiveFamily {
+    let wanted = configured.trim();
+    if wanted.is_empty() {
+        return ActiveFamily::Fallback {
+            wanted: String::new(),
+        };
+    }
+    match installed
+        .iter()
+        .find(|font| font.family.eq_ignore_ascii_case(wanted))
+    {
+        Some(font) => ActiveFamily::Installed(font.family.clone()),
+        None => ActiveFamily::Fallback {
+            wanted: wanted.to_owned(),
+        },
+    }
+}
+
+/// The status line under the picker: where the list came from and whether the chosen family is in use.
+pub(crate) fn status_text(scan: &FontScan, active: &ActiveFamily) -> String {
+    let count = scan.installed.len();
+    let source = match scan.source {
+        ScanSource::Fontconfig => format!("{count} families from fontconfig"),
+        ScanSource::Directories => {
+            format!("{count} families from font folders (fc-list unavailable)")
+        }
+    };
+    match active {
+        ActiveFamily::Installed(_) => source,
+        ActiveFamily::Fallback { wanted } if wanted.is_empty() => {
+            format!("No family chosen; using {DEFAULT_FAMILY}. {source}")
+        }
+        ActiveFamily::Fallback { wanted } => {
+            format!("'{wanted}' is not installed; using {DEFAULT_FAMILY}. {source}")
+        }
+    }
+}
+
+/// The picker rows for `fonts` filtered by `query` (case-insensitive substring). Groups keep the fixed order
+/// System, `~/.fonts`, `~/.local/share/fonts`; a group with no matches is left out.
+pub(crate) fn picker_rows(fonts: &[InstalledFont], query: &str) -> Vec<PickerRow> {
+    let needle = query.trim().to_lowercase();
+    let mut rows = Vec::new();
+    for group in FontGroup::ALL {
+        let members: Vec<&str> = fonts
+            .iter()
+            .filter(|font| font.group == group)
+            .filter(|font| needle.is_empty() || font.family.to_lowercase().contains(&needle))
+            .map(|font| font.family.as_str())
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        rows.push(PickerRow::Heading {
+            group,
+            count: members.len(),
+        });
+        rows.extend(
+            members
+                .into_iter()
+                .map(|name| PickerRow::Family(name.to_owned())),
+        );
+    }
+    rows
+}
+
+/// Number of pages for `row_count` rows; an empty list still has one (empty) page.
+pub(crate) fn page_count(row_count: usize) -> usize {
+    row_count.div_ceil(FONT_ROW_SLOTS).max(1)
+}
+
+/// `page` clamped to the pages that exist for `row_count` rows.
+pub(crate) fn clamp_page(page: usize, row_count: usize) -> usize {
+    page.min(page_count(row_count) - 1)
+}
+
+/// The rows shown on `page`, at most [`FONT_ROW_SLOTS`].
+pub(crate) fn page_slice(rows: &[PickerRow], page: usize) -> &[PickerRow] {
+    let start = clamp_page(page, rows.len()) * FONT_ROW_SLOTS;
+    let end = (start + FONT_ROW_SLOTS).min(rows.len());
+    &rows[start.min(rows.len())..end]
 }
 
 /// The family after (`step = 1`) or before (`step = -1`) `current`, wrapping. A current value that is not in
@@ -197,32 +422,69 @@ pub(crate) fn step_family<'a>(families: &'a [String], current: &str, step: i8) -
 mod tests {
     use super::*;
 
+    fn font(family: &str, group: FontGroup) -> InstalledFont {
+        InstalledFont {
+            family: family.to_owned(),
+            group,
+        }
+    }
+
     #[test]
-    fn parses_primary_names_and_escapes() {
-        let text = "DejaVu Sans,DejaVu Sans Light\nNoto Sans CJK JP,Noto Sans CJK JP Bold\n\nFoo\\, Bar\n  \nIBM Plex Sans\n";
+    fn parses_primary_names_and_escapes_with_file_groups() {
+        let home = Path::new("/home/u");
+        let text = "/usr/share/fonts/dv.ttf\tDejaVu Sans,DejaVu Sans Light\n/home/u/.fonts/a.ttf\tFoo\\, Bar\n/home/u/.local/share/fonts/b.otf\tBeta\n\n/usr/share/fonts/x.ttf\t  \n";
         assert_eq!(
-            parse_fc_list(text),
+            parse_fc_list(text, Some(home), None),
             [
-                "DejaVu Sans",
-                "Noto Sans CJK JP",
-                "Foo, Bar",
-                "IBM Plex Sans"
+                font("DejaVu Sans", FontGroup::System),
+                font("Foo, Bar", FontGroup::DotFonts),
+                font("Beta", FontGroup::LocalShare),
             ]
         );
     }
 
     #[test]
-    fn merge_dedupes_case_insensitively_sorts_and_drops_hidden() {
-        let found = vec![
-            "zeta".to_owned(),
-            "Alpha".to_owned(),
-            "alpha".to_owned(),
-            ".Hidden".to_owned(),
-            "  ".to_owned(),
-        ];
-        let merged = merge_families(found, "Mine Custom");
+    fn groups_follow_home_and_xdg_data_home() {
+        let home = Path::new("/home/u");
         assert_eq!(
-            merged,
+            group_for_path(Path::new("/home/u/.fonts/x.ttf"), Some(home), None),
+            FontGroup::DotFonts
+        );
+        assert_eq!(
+            group_for_path(
+                Path::new("/home/u/.local/share/fonts/x.ttf"),
+                Some(home),
+                None
+            ),
+            FontGroup::LocalShare
+        );
+        assert_eq!(
+            group_for_path(
+                Path::new("/data/fonts/x.ttf"),
+                Some(home),
+                Some(Path::new("/data"))
+            ),
+            FontGroup::LocalShare
+        );
+        assert_eq!(
+            group_for_path(Path::new("/usr/share/fonts/x.ttf"), Some(home), None),
+            FontGroup::System
+        );
+    }
+
+    #[test]
+    fn merge_dedupes_case_insensitively_sorts_and_drops_hidden() {
+        let installed = vec![
+            font("zeta", FontGroup::System),
+            font("Alpha", FontGroup::System),
+            font("alpha", FontGroup::DotFonts),
+            font(".Hidden", FontGroup::System),
+            font("  ", FontGroup::System),
+        ];
+        let merged = merge_fonts(&installed, "Mine Custom");
+        let names: Vec<&str> = merged.iter().map(|font| font.family.as_str()).collect();
+        assert_eq!(
+            names,
             [
                 "Alpha",
                 "DejaVu Sans",
@@ -232,11 +494,111 @@ mod tests {
                 "zeta"
             ]
         );
+        assert_eq!(merged[0].group, FontGroup::System, "first entry wins");
     }
 
     #[test]
     fn current_value_survives_when_not_installed() {
-        assert!(merge_families(Vec::new(), "Not Installed").contains(&"Not Installed".to_owned()));
+        let merged = merge_fonts(&[], "Not Installed");
+        assert!(merged.iter().any(|font| font.family == "Not Installed"));
+    }
+
+    #[test]
+    fn picker_rows_group_in_fixed_order_and_filter_case_insensitively() {
+        let fonts = vec![
+            font("Alpha Local", FontGroup::LocalShare),
+            font("Beta Dot", FontGroup::DotFonts),
+            font("Gamma System", FontGroup::System),
+            font("Dotted Sans", FontGroup::DotFonts),
+        ];
+        assert_eq!(
+            picker_rows(&fonts, ""),
+            [
+                PickerRow::Heading {
+                    group: FontGroup::System,
+                    count: 1
+                },
+                PickerRow::Family("Gamma System".to_owned()),
+                PickerRow::Heading {
+                    group: FontGroup::DotFonts,
+                    count: 2
+                },
+                PickerRow::Family("Beta Dot".to_owned()),
+                PickerRow::Family("Dotted Sans".to_owned()),
+                PickerRow::Heading {
+                    group: FontGroup::LocalShare,
+                    count: 1
+                },
+                PickerRow::Family("Alpha Local".to_owned()),
+            ]
+        );
+        assert_eq!(
+            picker_rows(&fonts, "  DOT "),
+            [
+                PickerRow::Heading {
+                    group: FontGroup::DotFonts,
+                    count: 2
+                },
+                PickerRow::Family("Beta Dot".to_owned()),
+                PickerRow::Family("Dotted Sans".to_owned()),
+            ]
+        );
+        assert!(picker_rows(&fonts, "nothing matches").is_empty());
+    }
+
+    #[test]
+    fn pages_hold_at_most_one_slot_run_and_clamp() {
+        let fonts: Vec<InstalledFont> = (0..20)
+            .map(|index| font(&format!("Font {index:02}"), FontGroup::System))
+            .collect();
+        let rows = picker_rows(&fonts, "");
+        assert_eq!(rows.len(), 21, "one heading plus twenty families");
+        assert_eq!(page_count(rows.len()), 3);
+        assert_eq!(page_slice(&rows, 0).len(), FONT_ROW_SLOTS);
+        assert_eq!(page_slice(&rows, 2).len(), 21 - 2 * FONT_ROW_SLOTS);
+        assert_eq!(page_slice(&rows, 99), page_slice(&rows, 2));
+        assert_eq!(page_count(0), 1);
+        assert!(page_slice(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn active_family_falls_back_for_blank_or_missing_choices() {
+        let installed = vec![font("Noto Sans Mono", FontGroup::System)];
+        assert_eq!(
+            resolve_active_family("noto sans mono", &installed),
+            ActiveFamily::Installed("Noto Sans Mono".to_owned())
+        );
+        assert_eq!(
+            resolve_active_family("Gone Font", &installed),
+            ActiveFamily::Fallback {
+                wanted: "Gone Font".to_owned()
+            }
+        );
+        assert_eq!(
+            resolve_active_family("   ", &installed),
+            ActiveFamily::Fallback {
+                wanted: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn status_text_names_the_source_and_any_fallback() {
+        let scan = FontScan {
+            installed: vec![font("A", FontGroup::System)],
+            picker: Vec::new(),
+            source: ScanSource::Directories,
+        };
+        let fallback = status_text(
+            &scan,
+            &ActiveFamily::Fallback {
+                wanted: "Gone".to_owned(),
+            },
+        );
+        assert!(fallback.contains("'Gone' is not installed"), "{fallback}");
+        assert!(fallback.contains("fc-list unavailable"), "{fallback}");
+        let ok = status_text(&scan, &ActiveFamily::Installed("A".to_owned()));
+        assert_eq!(ok, "1 families from font folders (fc-list unavailable)");
     }
 
     #[test]
@@ -279,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_lists_fonts_in_dot_fonts_and_local_share_recursively() {
+    fn scan_groups_fonts_in_dot_fonts_and_local_share_recursively() {
         let root = std::env::temp_dir().join(format!("flamewm-fonts-{}", std::process::id()));
         let dot_fonts = root.join(".fonts");
         let local = root.join(".local/share/fonts/nested/deeper");
@@ -289,13 +651,19 @@ mod tests {
         std::fs::write(local.join("LocalShareFont-Bold.otf"), b"x").unwrap();
         std::fs::write(local.join("notes.txt"), b"x").unwrap();
         let directories = font_directories(Some(&root), None);
-        let families = merge_families(scan_font_directories(&directories), "");
-        assert!(families.contains(&"HomeDotFont".to_owned()), "{families:?}");
-        assert!(
-            families.contains(&"LocalShareFont".to_owned()),
-            "{families:?}"
-        );
-        assert!(!families.iter().any(|name| name == "notes"));
+        let fonts = dedupe(scan_font_directories(&directories, Some(&root), None));
+        let names = family_names(&fonts);
+        assert!(names.contains(&"HomeDotFont".to_owned()), "{names:?}");
+        assert!(names.contains(&"LocalShareFont".to_owned()), "{names:?}");
+        assert!(!names.iter().any(|name| name == "notes"));
+        let group_of = |name: &str| {
+            fonts
+                .iter()
+                .find(|font| font.family == name)
+                .map(|font| font.group)
+        };
+        assert_eq!(group_of("HomeDotFont"), Some(FontGroup::DotFonts));
+        assert_eq!(group_of("LocalShareFont"), Some(FontGroup::LocalShare));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

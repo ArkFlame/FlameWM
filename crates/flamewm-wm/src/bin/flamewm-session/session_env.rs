@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_wm_x11::startup_safety::{KILL_REAP_LIMIT, reap_after_kill};
 
 pub(super) fn add_app_compatibility_environment(
     processes: &mut [ProcessPlan],
@@ -291,15 +292,17 @@ pub(super) fn run_bounded_activation_command(
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => return Err(format!("exited with {status}")),
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                reap_after_kill(&mut child, KILL_REAP_LIMIT);
                 return Err("child status unavailable".to_owned());
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("timed out after 5s".to_owned());
+                let reaped = reap_after_kill(&mut child, KILL_REAP_LIMIT);
+                return Err(if reaped {
+                    "timed out after 5s".to_owned()
+                } else {
+                    "timed out after 5s; child abandoned after SIGKILL".to_owned()
+                });
             }
         }
     }
@@ -315,56 +318,9 @@ pub(super) const PRE_WM_COMMAND_LIMIT: Duration = Duration::from_secs(5);
 /// second after the child exits, because a daemonizing child (gnome-keyring-daemon) can keep the
 /// pipes open; whatever was read by then is returned.
 pub(super) fn output_bounded(command: &mut Command, limit: Duration) -> std::io::Result<Output> {
-    use std::io::Read;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let drain = |stream: Option<Box<dyn Read + Send>>| {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut stream) = stream {
-                let _ = stream.read_to_end(&mut bytes);
-            }
-            let _ = sender.send(bytes);
-        });
-        receiver
-    };
-    let stdout = drain(
-        child
-            .stdout
-            .take()
-            .map(|s| Box::new(s) as Box<dyn Read + Send>),
-    );
-    let stderr = drain(
-        child
-            .stderr
-            .take()
-            .map(|s| Box::new(s) as Box<dyn Read + Send>),
-    );
-    let deadline = Instant::now() + limit;
-    let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(std::io::Error::new(
-                    ErrorKind::TimedOut,
-                    format!("timed out after {}s", limit.as_secs()),
-                ));
-            }
-        }
-    };
-    let grace = Duration::from_secs(1);
-    Ok(Output {
-        status,
-        stdout: stdout.recv_timeout(grace).unwrap_or_default(),
-        stderr: stderr.recv_timeout(grace).unwrap_or_default(),
-    })
+    // The single implementation lives in the shared startup-safety module, used by the session and
+    // by the window manager binary alike.
+    flamewm_wm_x11::startup_safety::output_bounded(command, limit)
 }
 
 impl Drop for ActivationEnvironmentSnapshot {

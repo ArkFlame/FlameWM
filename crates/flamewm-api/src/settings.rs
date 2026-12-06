@@ -257,6 +257,14 @@ impl SettingsTransaction {
 ///
 /// A fixed list rather than free text: a layout name that xkb does not ship would make the seat
 /// compile an empty keymap and leave the session without a keyboard.
+/// `appearanceStyle` presets. `default` keeps the shipped look; `inir` raises the popup and panel
+/// corner radius to the iNiR panel size. A preset only changes token values, so it costs no
+/// runtime work beyond the paint of the surfaces it already draws.
+pub const APPEARANCE_STYLES: &[&str] = &["default", "inir"];
+
+/// Largest `cornerRadiusPx` override. `0` keeps the preset or decoration radius.
+pub const CORNER_RADIUS_MAX_PX: u8 = 32;
+
 pub const KEYBOARD_LAYOUTS: &[&str] = &[
     "us", "gb", "de", "fr", "es", "it", "pt", "br", "nl", "be", "ch", "at", "se", "no", "dk", "fi",
     "pl", "cz", "hu", "ro", "ru", "ua", "tr", "gr", "ca", "jp", "kr",

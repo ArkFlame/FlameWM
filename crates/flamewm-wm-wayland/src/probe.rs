@@ -226,13 +226,27 @@ fn environment(report: &mut Report) {
     }
 }
 
-/// logind session of this process: by `XDG_SESSION_ID` when set, else `GetSessionByPID` (which fails
-/// for processes outside any login1 session, e.g. under some sandboxes). Only `Get`/property reads
-/// are issued: the probe never calls `TakeControl`.
+/// logind session of this process: `GetSessionByPID` first (the process's own session, like the
+/// native backend), then `XDG_SESSION_ID` only as a hint when the PID lookup fails. A stale
+/// `XDG_SESSION_ID` used to make the probe judge a greeter or old session instead. Only `Get`/property
+/// reads are issued: the probe never calls `TakeControl`.
 ///
 /// Returns true when this process resolved its own session, it is class `user` and it is active.
 fn logind(report: &mut Report, native: bool) -> bool {
-    let session = if let Some(id) = env::var("XDG_SESSION_ID").ok().filter(|id| !id.is_empty()) {
+    let pid = std::process::id().to_string();
+    let by_pid = busctl(&[
+        "call",
+        LOGIND,
+        LOGIND_PATH,
+        LOGIND_MANAGER,
+        "GetSessionByPID",
+        "u",
+        &pid,
+    ])
+    .and_then(|out| last_quoted(&out));
+    let hint = env::var("XDG_SESSION_ID").ok().filter(|id| !id.is_empty());
+    let session = by_pid.or_else(|| {
+        let id = hint.as_deref()?;
         busctl(&[
             "call",
             LOGIND,
@@ -240,27 +254,16 @@ fn logind(report: &mut Report, native: bool) -> bool {
             LOGIND_MANAGER,
             "GetSession",
             "s",
-            &id,
+            id,
         ])
-    } else {
-        let pid = std::process::id().to_string();
-        busctl(&[
-            "call",
-            LOGIND,
-            LOGIND_PATH,
-            LOGIND_MANAGER,
-            "GetSessionByPID",
-            "u",
-            &pid,
-        ])
-    }
-    .and_then(|out| last_quoted(&out));
+        .and_then(|out| last_quoted(&out))
+    });
     let Some(path) = session else {
         report.check(
             true,
             false,
             "logind session",
-            "no session found (GetSession by XDG_SESSION_ID or GetSessionByPID; no system bus?)",
+            "no session found (GetSessionByPID, then XDG_SESSION_ID as hint; no system bus?)",
         );
         return false;
     };
@@ -280,7 +283,20 @@ fn logind(report: &mut Report, native: bool) -> bool {
         properties.push(value);
     }
     let class = quoted_value(&properties[2]);
-    let active = bool_value(&properties[3]);
+    let mut active = bool_value(&properties[3]);
+    // A user session that is not Active yet is usually mid-switch (the VT still belongs to the
+    // greeter): re-read a bounded number of times before judging, like the native backend's wait.
+    if class.as_deref() == Some("user") && active == Some(false) {
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(300));
+            active = busctl(&["get-property", LOGIND, &path, LOGIND_SESSION, "Active"])
+                .and_then(|out| bool_value(&out));
+            if active == Some(true) {
+                report.info("logind Active", "true (after bounded wait)");
+                break;
+            }
+        }
+    }
     let usable = class.as_deref() == Some("user") && active == Some(true);
     report.check(
         native,
@@ -300,9 +316,11 @@ fn quoted_value(raw: &str) -> Option<String> {
     last_quoted(raw)
 }
 
-/// The boolean inside a busctl reply such as `b true`.
+/// The boolean inside a busctl reply (`b true`) or inside the value the caller already stripped the
+/// type from (`true`): the last token decides. Reading the second token made every already-stripped
+/// value parse as unknown, so an active session was reported as "not an active user session".
 fn bool_value(raw: &str) -> Option<bool> {
-    match raw.split_whitespace().nth(1)? {
+    match raw.split_whitespace().next_back()? {
         "true" => Some(true),
         "false" => Some(false),
         _ => None,
@@ -569,9 +587,20 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LIBRARIES, Need, last_quoted, list_names, output_bounded, partition_dri_names,
+        LIBRARIES, Need, bool_value, last_quoted, list_names, output_bounded, partition_dri_names,
         required_sonames, runtime_dir_check,
     };
+
+    /// The value reaches `bool_value` with the busctl type letter already stripped.
+    #[test]
+    fn bool_value_reads_stripped_and_typed_replies() {
+        assert_eq!(bool_value("true"), Some(true));
+        assert_eq!(bool_value("b true"), Some(true));
+        assert_eq!(bool_value("b false"), Some(false));
+        assert_eq!(bool_value("false"), Some(false));
+        assert_eq!(bool_value("unreadable"), None);
+        assert_eq!(bool_value(""), None);
+    }
     use crate::Backend;
     use std::path::Path;
     use std::time::{Duration, Instant};

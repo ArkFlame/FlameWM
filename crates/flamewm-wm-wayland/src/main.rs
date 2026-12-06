@@ -179,13 +179,18 @@ fn main() {
         std::process::exit(probe::run());
     }
     match run() {
-        Ok(0) => {}
+        Ok(0) => eprintln!("{}", startup_diag::exit_text(0, "event_loop_ended")),
         Ok(code) => {
+            eprintln!("{}", startup_diag::exit_text(code, "startup_code"));
             abort_startup(&format!("startup aborted: exit code {code}"));
             std::process::exit(code);
         }
         Err(error) => {
             eprintln!("flamewm-wayland: {error}");
+            eprintln!(
+                "{}",
+                startup_diag::exit_text(1, &format!("startup_error {error}"))
+            );
             abort_startup(&format!("startup aborted: {error}"));
             std::process::exit(1);
         }
@@ -399,17 +404,26 @@ fn run() -> Result<i32, Box<dyn Error>> {
                         return Ok(code);
                     }
                     NativeFallbackDecision::KeepNative | NativeFallbackDecision::NestedWinit => {
-                        eprintln!("flamewm-wayland: {error}; falling back to nested");
-                        match next_backend(BackendFallbackOutcome::NativeFailed) {
-                            NextBackend::Nested => start_nested_or_headless(&mut state, &handle),
-                            NextBackend::Keep | NextBackend::Headless => None,
-                        }
+                        // The session wrapper owns the native -> nested -> x11 chain; a second,
+                        // silent chain here could attach to an unrelated display or run headless.
+                        eprintln!(
+                            "flamewm-wayland: {error}; native backend failed, exiting so the wrapper chooses the next backend"
+                        );
+                        return Err(format!("native backend failed: {error}").into());
                     }
                 }
             }
         },
         Backend::Nested => start_nested_or_headless(&mut state, &handle),
     };
+    if backend == Backend::Nested
+        && state.backend.is_none()
+        && std::env::var("FLAMEWM_WAYLAND_HEADLESS").as_deref() != Ok("1")
+    {
+        return Err(
+            "nested backend failed to initialise; headless needs FLAMEWM_WAYLAND_HEADLESS=1".into(),
+        );
+    }
     fill_backend_stages();
     // Debug-only virtual outputs (env-gated); needs the primary size the backend just set.
     let _ = guard_startup("debug-outputs", || {

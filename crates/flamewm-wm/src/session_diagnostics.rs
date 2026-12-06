@@ -15,11 +15,18 @@ use flamewm_session_core::SessionPaths;
 use flamewm_session_core::diagnostics::{
     DirState, Finding, LOG_ROTATE_BYTES, Severity, X_EXTENSIONS, component_finding, config_dir_for,
     dir_finding, display_finding, extension_finding, fallback_log_path, log_line, rotated_log_path,
-    runtime_dir_finding, session_log_path, tool_finding,
+    runtime_dir_finding, session_log_path,
 };
+use flamewm_wm_x11::dependencies::{INVENTORY, Impact, install_hint, log_missing_once};
+use flamewm_wm_x11::startup_safety::run_with_deadline;
 use rustix::fs::{Access, access};
 use rustix::process::getuid;
+use std::time::Duration;
 use x11rb::protocol::xproto::ConnectionExt as _;
+
+/// Upper bound for the preflight X probe. A wedged server that accepts the socket but never
+/// answers the handshake must cost seconds, not the whole login.
+const X_PROBE_LIMIT: Duration = Duration::from_secs(3);
 
 struct SessionLog {
     file: File,
@@ -108,9 +115,20 @@ pub fn is_runnable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-pub fn find_on_path(name: &str) -> bool {
-    env::var_os("PATH")
-        .is_some_and(|path| env::split_paths(&path).any(|dir| is_runnable(&dir.join(name))))
+/// Connects to the X server and asks for every required extension, all inside one worker thread
+/// so the caller can enforce `X_PROBE_LIMIT`. Returns presence in `X_EXTENSIONS` order.
+fn probe_x_extensions() -> Result<Vec<bool>, String> {
+    let (connection, _) = x11rb::connect(None).map_err(|error| error.to_string())?;
+    Ok(X_EXTENSIONS
+        .iter()
+        .map(|requirement| {
+            connection
+                .query_extension(requirement.name.as_bytes())
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|reply| reply.present)
+        })
+        .collect())
 }
 
 pub fn dir_state(path: &Path) -> DirState {
@@ -141,19 +159,21 @@ pub fn preflight(paths: &SessionPaths, home: &Path) -> Vec<Finding> {
     let display = env::var("DISPLAY").ok().filter(|value| !value.is_empty());
     match display.as_deref() {
         None => findings.push(display_finding(None, None)),
-        Some(name) => match x11rb::connect(None) {
-            Ok((connection, _)) => {
+        Some(name) => match run_with_deadline(X_PROBE_LIMIT, probe_x_extensions) {
+            Ok(Ok(presence)) => {
                 findings.push(display_finding(Some(name), None));
-                for requirement in X_EXTENSIONS {
-                    let present = connection
-                        .query_extension(requirement.name.as_bytes())
-                        .ok()
-                        .and_then(|cookie| cookie.reply().ok())
-                        .is_some_and(|reply| reply.present);
+                for (requirement, present) in X_EXTENSIONS.iter().zip(presence) {
                     findings.push(extension_finding(requirement, present));
                 }
             }
-            Err(error) => findings.push(display_finding(Some(name), Some(&error.to_string()))),
+            Ok(Err(error)) => findings.push(display_finding(Some(name), Some(&error))),
+            Err(error) => findings.push(display_finding(
+                Some(name),
+                Some(&format!(
+                    "X server did not answer within {}s ({error})",
+                    X_PROBE_LIMIT.as_secs()
+                )),
+            )),
         },
     }
 
@@ -182,16 +202,32 @@ pub fn preflight(paths: &SessionPaths, home: &Path) -> Vec<Finding> {
         "a plain background replaces the panel and launcher",
     ));
 
-    findings.push(tool_finding(
-        "xsetroot",
-        find_on_path("xsetroot"),
-        "no plain background fallback",
-    ));
-    findings.push(tool_finding(
-        "xmessage",
-        find_on_path("xmessage"),
-        "fallback notices go only to the session log",
-    ));
+    // External programs come from the one inventory shared with the runtime: a missing one is
+    // logged once as `FLAMEWM-DEP` and reported here as OK, WARN (degraded) or FAIL (blocking).
+    for dependency in INVENTORY {
+        if flamewm_wm_x11::dependencies::available(dependency.name) {
+            findings.push(Finding::new(
+                Severity::Ok,
+                format!("dependency {}", dependency.name),
+                format!("found; used by {}", dependency.used_by),
+            ));
+            continue;
+        }
+        log_missing_once(dependency);
+        let severity = match dependency.impact {
+            Impact::Degraded => Severity::Degraded,
+            Impact::Blocking => Severity::Fatal,
+        };
+        findings.push(Finding::new(
+            severity,
+            format!("dependency {}", dependency.name),
+            format!(
+                "missing: {}; install: {}",
+                dependency.effect,
+                install_hint(dependency)
+            ),
+        ));
+    }
 
     let runtime = env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
     let runtime_state = runtime
@@ -242,7 +278,9 @@ pub fn show_failure_dialog(message: &str) {
     if env::var_os("DISPLAY").is_none() {
         return;
     }
-    let _ = Command::new("/bin/sh")
+    // The shell exits at once (xmessage is backgrounded), so this wait is bounded only as a guard
+    // against a wedged shell; a dialog that cannot be shown is logged by the caller already.
+    let spawned = Command::new("/bin/sh")
         .arg("-c")
         .arg("command -v xmessage >/dev/null 2>&1 && xmessage -center \"$1\" >/dev/null 2>&1 &")
         .arg("sh")
@@ -250,5 +288,17 @@ pub fn show_failure_dialog(message: &str) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn();
+    if let Ok(mut child) = spawned {
+        let limit = Duration::from_secs(5);
+        if !matches!(
+            flamewm_wm_x11::startup_safety::wait_bounded(&mut child, limit),
+            Ok(Some(_))
+        ) {
+            flamewm_wm_x11::startup_safety::reap_after_kill(
+                &mut child,
+                flamewm_wm_x11::startup_safety::KILL_REAP_LIMIT,
+            );
+        }
+    }
 }

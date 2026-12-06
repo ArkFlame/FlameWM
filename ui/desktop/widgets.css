@@ -1,0 +1,9 @@
+/* Desktop widget cards: layout that belongs to one card kind. Glass fill, rim, radius and chips come
+   from ui/base/components.css (classes glass-card, chip, circle-button); colours from tokens.css.
+   Loaded after desktop.css, so these rules win on equal specificity. */
+.widget-clock-time { font-weight:300; }
+.widget-weather-hour.chip { padding:3px 8px; }
+.widget-media-button.circle-button { width:38px; height:38px; }
+.widget-media-button.circle-button img { width:18px; height:18px; }
+.widget-card-icons .circle-button { width:26px; height:26px; }
+.widget-card-icons .circle-button img { width:12px; height:12px; }

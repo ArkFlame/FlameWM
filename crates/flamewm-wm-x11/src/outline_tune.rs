@@ -76,8 +76,19 @@ impl State {
             return;
         }
         self.stamp = stamp;
-        self.tune = std::fs::read_to_string(path)
-            .map_or_else(|_| OutlineTune::default(), |text| parse(&text));
+        // Bounded read; a missing file means defaults, any other failure is logged and also means
+        // defaults (the first failure is never masked).
+        self.tune = match flamewm_api::safe_config::read_text(Path::new(path)) {
+            Ok(text) => parse(&text),
+            Err(flamewm_api::safe_config::ReadFailure::NotFound) => OutlineTune::default(),
+            Err(failure) => {
+                eprintln!(
+                    "flamewm: outline tuning file ignored ({})",
+                    flamewm_api::safe_config::failure_reason(failure)
+                );
+                OutlineTune::default()
+            }
+        };
     }
 }
 

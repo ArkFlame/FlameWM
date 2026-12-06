@@ -1,4 +1,13 @@
-## Unreleased — Pick any installed font
+## 0.2.0 — Wayland startup that cannot hang, iNiR styling, font picker
+
+- Wayland startup: DRM EBUSY/EACCES retried every 100 ms for up to 5 s; logind session resolved by PID (fixes the "not an active user session" misparse); CRTC assignment by bounded backtracking; per-format DRM compositor ladder; headless only with `FLAMEWM_WAYLAND_HEADLESS=1`; exit line `FLAMEWM-WAYLAND-EXIT`.
+- Session chain: drm, nested (verified parent only), then the plain-text recovery screen. No X11, Xvfb or safe-mode stage in the Wayland chain; owned-process cleanup by session token; bounded watchdog; env sync only after the first presented frame.
+- Hardening: shared bounded-subprocess helpers, bounded reaps, last-gasp panic log, dependency inventory (`flamewm-session --check` reports each missing program with install hints), no `unreachable!` on the supervisor path.
+- Design: iNiR-style glass cards, chips, pill search and circular buttons shared through `ui/base/components.css`; new Settings option `appearanceStyle` (default | inir) and `cornerRadiusPx` (0-32); thin slider rail; restyled launcher and widgets. The taskbar is unchanged.
+- Fonts: searchable, grouped (system, `~/.fonts`, `~/.local/share/fonts`) font picker; Wayland glyph font name is now escaped for `fc-match`; blank `fontFamily` falls back to the default.
+- Packaging: `xvfb` no longer declared; `fontconfig` and `hicolor-icon-theme` installed by `install.sh`.
+- Known limits: font preview is not drawn in the chosen family; not yet verified on the affected laptop's hardware or a real display manager. See `docs/SESSION-RECOVERY.md`.
+
 
 - Feature: Settings > Fonts > Font family steps through every installed family (`‹` previous, `›` / the name next, wrapping) instead of three built-in names. The list comes from `fc-list` (3 s bound), so `/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts` (honours `XDG_DATA_HOME`), `~/.fonts` and fontconfig-configured directories all count; without fontconfig the font directories are scanned by file name. The current family and the three defaults are always listed. A `fontFamily` written through the control path is accepted as typed.
 - Fix (X11): family names containing `-`, `:`, `,`, `=` or `\` were cut short in the Xft pattern and silently resolved to another font; they are now escaped.

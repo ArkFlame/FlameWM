@@ -34,7 +34,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
             token_revision: std::cell::Cell::new(None),
             scale_drag: None,
             scale_slider_focused: false,
-            font_families: None,
+            font_scan: None,
+            font_query: String::new(),
+            font_search_focused: false,
+            font_page: 0,
             nav_query: String::new(),
             nav_search_focused: false,
             api_key_draft: None,
@@ -67,6 +70,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.file_manager_label = file_manager::current();
         self.sync_cursor_theme();
         self.reconcile_pages();
+        self.prepare_font_scan();
         self.sync(document)
     }
 
@@ -147,6 +151,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.nav_search_focused {
             self.nav_search_text(event.text.as_deref().unwrap_or_default());
+            return self.settle(document);
+        }
+        if event.action == KEYBOARD_INPUT_ACTION && self.font_search_focused {
+            self.font_search_text(event.text.as_deref().unwrap_or_default());
             return self.settle(document);
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.api_key_draft.is_some() {
@@ -351,6 +359,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
     pub(crate) fn keyboard_captured(&self) -> bool {
         self.hotkey_armed
             || self.nav_search_focused
+            || self.font_search_focused
             || self.api_key_draft.is_some()
             || self.startup_command.is_some()
             || self.color_picker.is_some()
@@ -405,6 +414,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
         if event.phase == UiKeyPhase::Release && event.key == "Escape" && self.nav_search_focused {
             self.nav_query.clear();
             self.nav_search_focused = false;
+            return self.settle(document);
+        }
+        if event.phase == UiKeyPhase::Release && event.key == "Escape" && self.font_search_focused {
+            self.font_query.clear();
+            self.font_search_focused = false;
+            self.font_page = 0;
             return self.settle(document);
         }
         let focused = document.focused_action();
@@ -774,6 +789,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.error = None;
         self.sync_cursor_theme();
         self.reconcile_pages();
+        self.prepare_font_scan();
         self.sync(document)
     }
 
@@ -1188,6 +1204,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
             // Size is the global `taskbarHeight` service setting, shared by all outputs.
             SettingsAction::TaskbarSizeCycle => self.set_taskbar_size(1)?,
             SettingsAction::FontFamilyStep(step) => self.step_font_family(step)?,
+            SettingsAction::FontSearchFocus => self.font_search_focused = true,
+            SettingsAction::FontRescan => self.rescan_fonts()?,
+            SettingsAction::FontPage(step) => self.step_font_page(step)?,
+            SettingsAction::FontPick(slot) => self.pick_font_row(slot)?,
             SettingsAction::Hotkey(action, operation) => self.handle_hotkey(action, operation)?,
             SettingsAction::DisplayArrange(side) => self.arrange_display(side)?,
             SettingsAction::DisplayCanvasNode => {}

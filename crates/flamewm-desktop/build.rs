@@ -32,12 +32,18 @@ fn main() {
     let html_path = manifest.join("../../ui/desktop/index.html");
     let css_path = manifest.join("../../ui/desktop/desktop.css");
     let menu_css_path = manifest.join("../../ui/shared/menu.css");
+    let tokens_css_path = manifest.join("../../ui/base/tokens.css");
+    let components_css_path = manifest.join("../../ui/base/components.css");
+    let widgets_css_path = manifest.join("../../ui/desktop/widgets.css");
     let raster = root.join("assets/raster");
     let wallpaper = root.join("assets/wallpapers/fitz-roy-dawn.webp");
     let breeze = root.join("assets/web/breeze");
     println!("cargo:rerun-if-changed={}", html_path.display());
     println!("cargo:rerun-if-changed={}", css_path.display());
     println!("cargo:rerun-if-changed={}", menu_css_path.display());
+    for path in [&tokens_css_path, &components_css_path, &widgets_css_path] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
     rerun_tree(&breeze);
     println!("cargo:rerun-if-changed={}", wallpaper.display());
     assert!(
@@ -100,7 +106,13 @@ fn main() {
 
     let output = compile_file(
         &staged_ui.join("index.html"),
-        &[css_path, menu_css_path],
+        &[
+            tokens_css_path,
+            css_path,
+            menu_css_path,
+            components_css_path,
+            widgets_css_path,
+        ],
         CompileOptions::default(),
     )
     .expect("compile desktop UI");
@@ -244,14 +256,14 @@ fn widget_slots() -> String {
 </div></div>\
 <div id=\"{w}-media-controls\" class=\"widget-media-controls\">\
 <button id=\"{w}-media-prev\" class=\"widget-media-button\" data-action=\"widget.{n}.media.prev\"><img src=\"assets/breeze/media-skip-backward.svg\"></button>\
-<button id=\"{w}-media-play\" class=\"widget-media-button\" data-action=\"widget.{n}.media.play\"><img id=\"{w}-media-play-icon\" src=\"assets/breeze/media-playback-start.svg\"><img id=\"{w}-media-pause-icon\" src=\"assets/breeze/media-playback-pause.svg\"></button>\
+<button id=\"{w}-media-play\" class=\"widget-media-button circle-button\" data-action=\"widget.{n}.media.play\"><img id=\"{w}-media-play-icon\" src=\"assets/breeze/media-playback-start.svg\"><img id=\"{w}-media-pause-icon\" src=\"assets/breeze/media-playback-pause.svg\"></button>\
 <button id=\"{w}-media-next\" class=\"widget-media-button\" data-action=\"widget.{n}.media.next\"><img src=\"assets/breeze/media-skip-forward.svg\"></button>\
 </div></div>"
             );
             let hours: String = (1..=6)
                 .map(|h| {
                     format!(
-                        "<div id=\"{w}-weather-hour-{h}\" class=\"widget-weather-hour\"><div id=\"{w}-weather-hour-{h}-time\" class=\"widget-weather-hour-time\">&#8203;</div><div id=\"{w}-weather-hour-{h}-temp\" class=\"widget-weather-hour-temp\">&#8203;</div></div>"
+                        "<div id=\"{w}-weather-hour-{h}\" class=\"widget-weather-hour chip\"><div id=\"{w}-weather-hour-{h}-time\" class=\"widget-weather-hour-time\">&#8203;</div><div id=\"{w}-weather-hour-{h}-temp\" class=\"widget-weather-hour-temp\">&#8203;</div></div>"
                     )
                 })
                 .collect();
@@ -313,7 +325,7 @@ fn widget_slots() -> String {
                 })
                 .collect();
             format!(
-                "<div id=\"{w}\" class=\"widget\" data-action=\"widget.{n}.move\" hidden>{clock}{analog}{gauge}{history}{network}{media}{weather}{calendar}{custom}{edges}</div>"
+                "<div id=\"{w}\" class=\"widget glass-card\" data-action=\"widget.{n}.move\" hidden>{clock}{analog}{gauge}{history}{network}{media}{weather}{calendar}{custom}{edges}</div>"
             )
         })
         .collect::<Vec<_>>()
@@ -339,7 +351,7 @@ fn widget_card_preview(kind: &str) -> String {
         ),
         "weather" => "<div class=\"widget-card-preview-weather\"><div class=\"widget-card-small\">Weather</div><div class=\"widget-card-big\">--&#176;</div></div>".to_owned(),
         "calendar" => "<div class=\"widget-card-preview-calendar\"><div class=\"widget-card-small\">MONTH</div><div class=\"widget-card-small\">S M T W T F S</div></div>".to_owned(),
-        "media" => "<div class=\"widget-card-preview-media\"><div class=\"widget-card-small\">Now playing</div><div class=\"widget-card-medium\">Song title</div><div class=\"widget-card-icons\"><img src=\"assets/breeze/media-skip-backward.svg\"><img src=\"assets/breeze/media-playback-start.svg\"><img src=\"assets/breeze/media-skip-forward.svg\"></div></div>".to_owned(),
+        "media" => "<div class=\"widget-card-preview-media\"><div class=\"widget-card-small\">Now playing</div><div class=\"widget-card-medium\">Song title</div><div class=\"widget-card-icons\"><img src=\"assets/breeze/media-skip-backward.svg\"><div class=\"circle-button\"><img src=\"assets/breeze/media-playback-start.svg\"></div><img src=\"assets/breeze/media-skip-forward.svg\"></div></div>".to_owned(),
         _ => "<div class=\"widget-card-preview-custom\"><div class=\"widget-card-markup\"><div class=\"widget-card-chip widget-card-chip-red\">Welcome,</div><div class=\"widget-card-chip widget-card-chip-blue\">%username%</div></div><div class=\"widget-card-small\">%date% %time%</div></div>".to_owned(),
     }
 }

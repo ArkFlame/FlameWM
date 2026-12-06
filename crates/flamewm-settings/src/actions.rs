@@ -106,6 +106,14 @@ pub(crate) enum SettingsAction {
     TaskbarEdge(PanelEdge),
     TaskbarSizeCycle,
     FontFamilyStep(i8),
+    /// Focuses the Fonts search field so typed text filters the installed-font list.
+    FontSearchFocus,
+    /// Runs a fresh bounded font scan (fontconfig, then the font folders).
+    FontRescan,
+    /// Pages the installed-font list by one page; -1 = previous, 1 = next.
+    FontPage(i8),
+    /// Applies the family shown in picker row `slot` of the current page.
+    FontPick(usize),
     Hotkey(&'static str, HotkeyOperation),
     /// Output row `slot` on the current output page.
     DisplaySelect(usize),
@@ -586,6 +594,14 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
             .map(|_| SettingsAction::DisplayCanvasNode)
             .map_err(|_| format!("invalid canvas node '{index}'"));
     }
+    if let Some(slot) = action.strip_prefix("settings.font.pick.") {
+        return match slot.parse::<usize>() {
+            Ok(slot) if slot < crate::installed_fonts::FONT_ROW_SLOTS => {
+                Ok(SettingsAction::FontPick(slot))
+            }
+            _ => Err(format!("invalid font row '{slot}'")),
+        };
+    }
     if let Some(slot) = action.strip_prefix("settings.display.select.") {
         return slot
             .parse::<usize>()
@@ -815,6 +831,10 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
         "settings.taskbar.size" => Ok(SettingsAction::TaskbarSizeCycle),
         "settings.font.family" => Ok(SettingsAction::FontFamilyStep(1)),
         "settings.font.family.prev" => Ok(SettingsAction::FontFamilyStep(-1)),
+        "settings.font.search.focus" => Ok(SettingsAction::FontSearchFocus),
+        "settings.font.rescan" => Ok(SettingsAction::FontRescan),
+        "settings.font.page.prev" => Ok(SettingsAction::FontPage(-1)),
+        "settings.font.page.next" => Ok(SettingsAction::FontPage(1)),
         "settings.decoration.rounded" => Ok(SettingsAction::TextSelect {
             key: "decoration",
             value: "rounded",
@@ -830,6 +850,14 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
         "settings.decoration.squared" => Ok(SettingsAction::TextSelect {
             key: "decoration",
             value: "squared",
+        }),
+        "settings.appearance-style.default" => Ok(SettingsAction::TextSelect {
+            key: "appearanceStyle",
+            value: "default",
+        }),
+        "settings.appearance-style.inir" => Ok(SettingsAction::TextSelect {
+            key: "appearanceStyle",
+            value: "inir",
         }),
         "settings.taskbar.material.blur-only" => Ok(SettingsAction::TextSelect {
             key: "taskbarMaterialMode",

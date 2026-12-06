@@ -1028,7 +1028,11 @@ fn render_into(
     lap.mark(stage_timers::Stage::Draw);
     backend.submit(damage.as_deref())?;
     lap.mark(stage_timers::Stage::Submit);
-    FIRST_FRAME_SUBMITTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if !FIRST_FRAME_SUBMITTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let (status, detail) =
+            crate::startup_diag::presented_report(crate::startup_diag::ReadyBackend::Winit);
+        crate::stage_line(crate::Stage::Presented, status, detail);
+    }
     crate::presentation_scale::presented(feedback, &state.output);
     send_frame_callbacks(state);
     lap.mark(stage_timers::Stage::Callbacks);

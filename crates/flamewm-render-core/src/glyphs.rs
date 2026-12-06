@@ -227,7 +227,8 @@ fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut child = Command::new("fc-match")
-        .args(["-f", "%{family}\n%{file}\n", family])
+        .args(["-f", "%{family}\n%{file}\n"])
+        .arg(fc_pattern_family(family))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -268,6 +269,45 @@ fn parse_fc_match(output: &str, wanted: &str) -> Option<std::path::PathBuf> {
     (matches && !file.is_empty()).then(|| std::path::PathBuf::from(file))
 }
 
+/// Escapes a family name for fontconfig's pattern grammar. `-`, `:`, `,`, `=` and `\` are syntax there, so an
+/// unescaped `Foo-Bar` is read as family `Foo` with a size, never matches, and the chosen font is silently ignored.
+pub(crate) fn fc_pattern_family(family: &str) -> String {
+    let mut escaped = String::with_capacity(family.len());
+    for character in family.chars() {
+        if matches!(character, '\\' | '-' | ':' | ',' | '=') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+/// The one-line report for a chosen family that fontconfig cannot resolve: the candidate list is used instead.
+pub(crate) fn family_fallback_notice(family: &str) -> String {
+    format!(
+        "flamewm: font family '{family}' is not installed; using the default interface font; blast_radius=works:ui|degraded:chosen-font"
+    )
+}
+
+/// The last family already reported as missing, so a family is logged once per change, not per glyph load.
+static REPORTED_FALLBACK: Mutex<Option<String>> = Mutex::new(None);
+
+fn log_family_fallback_once(family: &str) {
+    let Ok(mut reported) = REPORTED_FALLBACK.lock() else {
+        return;
+    };
+    if reported.as_deref() == Some(family) {
+        return;
+    }
+    *reported = Some(family.to_owned());
+    eprintln!("{}", family_fallback_notice(family));
+}
+
+fn load_font_file(file: &std::path::Path) -> Option<Font> {
+    let bytes = std::fs::read(file).ok()?;
+    Font::from_bytes(bytes, FontSettings::default()).ok()
+}
+
 /// Caps the cache so a hostile stream of distinct sizes cannot grow memory without bound.
 const CACHE_LIMIT: usize = 1024;
 
@@ -280,11 +320,11 @@ fn bundled_font_failure_notice(cause: &str) -> String {
 
 fn find_font() -> Option<Font> {
     let preferred = PREFERRED_FAMILY.lock().ok().and_then(|guard| guard.clone());
-    if let Some(file) = preferred.as_deref().and_then(preferred_font_file)
-        && let Ok(bytes) = std::fs::read(&file)
-        && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
-    {
-        return Some(font);
+    if let Some(family) = preferred.as_deref() {
+        if let Some(font) = preferred_font_file(family).and_then(|file| load_font_file(&file)) {
+            return Some(font);
+        }
+        log_family_fallback_once(family);
     }
     /// Collects every candidate font file under `dir`, at most `depth` levels deep, in readdir
     /// order. One walk serves all candidates instead of re-reading the same directory tree once
@@ -1053,7 +1093,38 @@ mod tests {
 
 #[cfg(test)]
 mod preferred_family_tests {
-    use super::parse_fc_match;
+    use super::{family_fallback_notice, fc_pattern_family, parse_fc_match};
+
+    #[test]
+    fn pattern_syntax_in_a_family_name_is_escaped_for_fc_match() {
+        assert_eq!(fc_pattern_family("DejaVu Sans"), "DejaVu Sans");
+        assert_eq!(fc_pattern_family("Foo-Bar"), "Foo\\-Bar");
+        assert_eq!(fc_pattern_family("A: B,C=D\\"), "A\\: B\\,C\\=D\\\\");
+    }
+
+    #[test]
+    fn hyphenated_family_resolves_to_its_own_file() {
+        let escaped = fc_pattern_family("Noto Sans-Mono");
+        assert_eq!(escaped, "Noto Sans\\-Mono");
+        assert_eq!(
+            parse_fc_match(
+                "Noto Sans-Mono\n/home/u/.fonts/NotoMono.ttf\n",
+                "Noto Sans-Mono"
+            )
+            .as_deref(),
+            Some(std::path::Path::new("/home/u/.fonts/NotoMono.ttf"))
+        );
+    }
+
+    #[test]
+    fn fallback_notice_names_the_missing_family() {
+        let notice = family_fallback_notice("Missing Face");
+        assert!(
+            notice.contains("'Missing Face' is not installed"),
+            "{notice}"
+        );
+        assert!(notice.contains("default"), "{notice}");
+    }
 
     #[test]
     fn accepts_the_requested_family_and_returns_its_file() {

@@ -22,7 +22,53 @@ pub fn project_menu_background(
 #[must_use]
 pub fn popup_corner_radius(snapshot: &SettingsSnapshot) -> f32 {
     let rounded = text_setting(snapshot, "decoration", "rounded") != "squared";
-    shape_radius(rounded) as f32
+    let inir = text_setting(snapshot, "appearanceStyle", "default") == "inir";
+    let override_px = percent_setting(snapshot, "cornerRadiusPx", 0);
+    resolve_popup_corner_radius(rounded, inir, override_px) as f32
+}
+
+/// Pure resolution behind [`popup_corner_radius`]. An explicit `cornerRadiusPx` wins; otherwise
+/// the `inir` preset uses the iNiR panel radius; otherwise the `decoration` shape decides. With the
+/// defaults (`rounded`, `default`, `0`) this is the shipped 12 px, so existing users see no change.
+#[must_use]
+pub const fn resolve_popup_corner_radius(rounded: bool, inir: bool, override_px: u8) -> i32 {
+    if override_px > 0 {
+        return override_px as i32;
+    }
+    if inir && rounded {
+        return INIR_PANEL_RADIUS_PX;
+    }
+    shape_radius(rounded)
+}
+
+/// iNiR `rounding.verylarge` panel radius, clamped to the 20-28 px band the port uses.
+pub const INIR_PANEL_RADIUS_PX: i32 = 24;
+
+#[cfg(test)]
+mod popup_radius_tests {
+    use super::*;
+
+    #[test]
+    fn shipped_defaults_keep_the_twelve_pixel_radius() {
+        assert_eq!(resolve_popup_corner_radius(true, false, 0), 12);
+        assert_eq!(resolve_popup_corner_radius(false, false, 0), 0);
+    }
+
+    #[test]
+    fn inir_preset_raises_rounded_radius_and_keeps_squared_flat() {
+        assert_eq!(
+            resolve_popup_corner_radius(true, true, 0),
+            INIR_PANEL_RADIUS_PX
+        );
+        assert!((20..=28).contains(&INIR_PANEL_RADIUS_PX));
+        assert_eq!(resolve_popup_corner_radius(false, true, 0), 0);
+    }
+
+    #[test]
+    fn explicit_override_wins_over_preset_and_decoration() {
+        assert_eq!(resolve_popup_corner_radius(false, true, 16), 16);
+        assert_eq!(resolve_popup_corner_radius(true, false, 4), 4);
+    }
 }
 
 /// Start menu background colour: the shared surface pair, same as [`surface_background`].

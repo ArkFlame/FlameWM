@@ -34,6 +34,8 @@ pub(super) struct FakeBus {
     pub(super) active_reads: Cell<usize>,
     pub(super) take_device_paused: Cell<bool>,
     pub(super) seat: RefCell<String>,
+    /// Owner uid reported for every session; `None` means the test process own uid.
+    pub(super) uid: Cell<Option<u32>>,
     pub(super) calls: RefCell<Vec<Call>>,
     pub(super) queue: RefCell<Option<EventQueue>>,
 }
@@ -50,6 +52,7 @@ impl FakeBus {
             active_reads: Cell::new(0),
             take_device_paused: Cell::new(false),
             seat: RefCell::new("seat0".to_owned()),
+            uid: Cell::new(None),
             calls: RefCell::new(Vec::new()),
             queue: RefCell::new(None),
         }
@@ -101,7 +104,7 @@ impl Bus for FakeBus {
         self.session
             .borrow()
             .clone()
-            .ok_or_else(|| LogindError(format!("GetSession({id}) unknown")))
+            .ok_or_else(|| LogindError::plain(format!("GetSession({id}) unknown")))
     }
 
     fn get_session_by_pid(&self, pid: u32) -> Result<String, LogindError> {
@@ -109,11 +112,18 @@ impl Bus for FakeBus {
         self.by_pid
             .borrow()
             .clone()
-            .ok_or_else(|| LogindError(format!("GetSessionByPID({pid}) unknown")))
+            .ok_or_else(|| LogindError::plain(format!("GetSessionByPID({pid}) unknown")))
     }
 
     fn session_seat(&self, _session_path: &str) -> Result<(String, String), LogindError> {
         Ok((self.seat.borrow().clone(), SEAT.to_owned()))
+    }
+
+    fn session_uid(&self, _session_path: &str) -> Result<u32, LogindError> {
+        Ok(self
+            .uid
+            .get()
+            .unwrap_or_else(|| rustix::process::getuid().as_raw()))
     }
 
     fn session_class(&self, _session_path: &str) -> Result<String, LogindError> {
@@ -165,7 +175,7 @@ impl Bus for FakeBus {
         _major: u32,
         _minor: u32,
     ) -> Result<(OwnedFd, bool), LogindError> {
-        let fd = File::open("/dev/null").map_err(|error| LogindError(format!("{error}")))?;
+        let fd = File::open("/dev/null").map_err(|error| LogindError::plain(format!("{error}")))?;
         Ok((OwnedFd::from(fd), self.take_device_paused.get()))
     }
 
@@ -228,23 +238,54 @@ pub(super) fn session_lookup_falls_back_to_get_session_by_pid() {
 }
 
 #[test]
-pub(super) fn session_lookup_uses_xdg_session_id_when_it_resolves() {
+pub(super) fn session_lookup_falls_back_to_the_hint_when_pid_lookup_fails() {
     let fake = Rc::new(FakeBus::new());
+    *fake.by_pid.borrow_mut() = None; // process outside any login1 scope
     let bus: Rc<dyn Bus> = fake.clone();
-    LogindSession::open_with_bus(bus, Some("5"), None).expect("session");
+    let session = LogindSession::open_with_bus(bus, Some("5"), None).expect("hinted session");
+    assert_eq!(session.path(), SESSION);
     let calls = fake.calls();
     assert!(
         calls.contains(&Call::GetSession("5".to_owned())),
         "{calls:?}"
     );
-    assert!(
-        !calls
-            .iter()
-            .any(|call| matches!(call, Call::GetSessionByPid(_))),
-        "{calls:?}"
-    );
 }
 
+/// L01: the process's own session wins over a stale `XDG_SESSION_ID`.
+#[test]
+pub(super) fn own_session_wins_over_stale_session_hint() {
+    let fake = Rc::new(FakeBus::new());
+    *fake.session.borrow_mut() = Some("/org/freedesktop/login1/session/_1".to_owned()); // greeter
+    let bus: Rc<dyn Bus> = fake.clone();
+    let session = LogindSession::open_with_bus(bus, Some("1"), None).expect("session");
+    assert_eq!(session.path(), SESSION);
+}
+
+/// L02: a hint-only session owned by another uid is rejected.
+#[test]
+pub(super) fn hinted_foreign_session_is_rejected() {
+    let fake = Rc::new(FakeBus::new());
+    *fake.by_pid.borrow_mut() = None;
+    fake.uid
+        .set(Some(rustix::process::getuid().as_raw().wrapping_add(1)));
+    let bus: Rc<dyn Bus> = fake.clone();
+    let error = LogindSession::open_with_bus(bus, Some("5"), None)
+        .err()
+        .expect("rejected");
+    assert_eq!(error.reason(), Some("foreign-session"));
+    assert_eq!(fake.count(&Call::TakeControl), 0);
+}
+
+#[test]
+pub(super) fn no_session_at_all_is_reported() {
+    let fake = Rc::new(FakeBus::new());
+    *fake.by_pid.borrow_mut() = None;
+    let bus: Rc<dyn Bus> = fake.clone();
+    let error = LogindSession::open_with_bus(bus, None, None)
+        .err()
+        .expect("rejected");
+    assert_eq!(error.reason(), Some("no-session"));
+}
 #[test]
 pub(super) fn greeter_session_is_rejected_before_take_control() {
     let fake = Rc::new(FakeBus::new());
@@ -260,17 +301,16 @@ pub(super) fn greeter_session_is_rejected_before_take_control() {
 
 #[test]
 pub(super) fn inactive_session_of_another_user_is_rejected() {
+    // Defence in depth: validation itself still refuses an inactive session that GetSessionByPID
+    // says is not ours, even though resolution now only returns our own session.
     let fake = Rc::new(FakeBus::new());
     fake.active.set(false);
-    // GetSessionByPID resolves a different session, so the requested one is somebody else's.
     *fake.by_pid.borrow_mut() = Some("/org/freedesktop/login1/session/_99".to_owned());
-    let bus: Rc<dyn Bus> = fake.clone();
-    let error = LogindSession::open_with_bus(bus, Some("5"), None)
+    let error = validate_session(fake.as_ref(), SESSION, None, ActiveWait::IMMEDIATE)
         .err()
         .expect("rejected");
     assert_eq!(error.reason(), Some("inactive"));
     assert_eq!(fake.count(&Call::TakeControl), 0);
-    assert_eq!(fake.count(&Call::Subscribe), 0);
 }
 
 /// A display manager starts us before the VT is ours: the session has to be activated explicitly
@@ -621,4 +661,113 @@ pub(super) fn pause_kinds_carry_their_ack_requirement() {
     assert!(!PauseKind::from_signal("force").expect("force").needs_ack());
     assert!(!PauseKind::from_signal("gone").expect("gone").needs_ack());
     assert_eq!(PauseKind::Gone.name(), "gone");
+}
+
+/// P2/c: a failed GetSessionByPID is not "ours" by default. An inactive session whose owner is
+/// another uid is rejected with a precise reason, and nothing is taken over.
+#[test]
+pub(super) fn failed_pid_lookup_does_not_make_a_foreign_session_ours() {
+    let fake = Rc::new(FakeBus::new());
+    fake.active.set(false);
+    *fake.by_pid.borrow_mut() = None;
+    fake.uid
+        .set(Some(rustix::process::getuid().as_raw().wrapping_add(1)));
+    let error = validate_session(fake.as_ref(), SESSION, None, ActiveWait::IMMEDIATE)
+        .err()
+        .expect("rejected");
+    assert_eq!(error.reason(), Some("foreign-session"), "{error}");
+    assert_eq!(fake.count(&Call::TakeControl), 0);
+}
+
+/// P2/c: with the PID lookup failing, the hint counts as ours only when the uid matches and the
+/// class is `user` (checked by validation before this point).
+#[test]
+pub(super) fn failed_pid_lookup_accepts_a_verified_user_hint() {
+    let fake = Rc::new(FakeBus::new());
+    fake.active.set(false);
+    *fake.by_pid.borrow_mut() = None;
+    let validated = validate_session(fake.as_ref(), SESSION, None, ActiveWait::IMMEDIATE)
+        .expect("verified hint is ours");
+    assert!(!validated.active, "still inactive: the caller activates it");
+}
+
+/// P2/c: an unknown owner after a failed PID lookup is a precise `no-session`, not "ours".
+#[test]
+pub(super) fn failed_pid_lookup_with_unknown_owner_is_no_session() {
+    struct NoOwner(FakeBus);
+    impl Bus for NoOwner {
+        fn get_session(&self, id: &str) -> Result<String, LogindError> {
+            self.0.get_session(id)
+        }
+        fn get_session_by_pid(&self, pid: u32) -> Result<String, LogindError> {
+            self.0.get_session_by_pid(pid)
+        }
+        fn session_seat(&self, p: &str) -> Result<(String, String), LogindError> {
+            self.0.session_seat(p)
+        }
+        fn session_uid(&self, _: &str) -> Result<u32, LogindError> {
+            Err(LogindError::plain("no owner property".to_owned()))
+        }
+        fn session_class(&self, p: &str) -> Result<String, LogindError> {
+            self.0.session_class(p)
+        }
+        fn session_active(&self, p: &str) -> Result<bool, LogindError> {
+            self.0.session_active(p)
+        }
+        fn take_control(&self, p: &str) -> Result<(), LogindError> {
+            self.0.take_control(p)
+        }
+        fn release_control(&self, p: &str) -> Result<(), LogindError> {
+            self.0.release_control(p)
+        }
+        fn activate_session(&self, p: &str) -> Result<(), LogindError> {
+            self.0.activate_session(p)
+        }
+        fn pause_device_complete(&self, p: &str, a: u32, b: u32) -> Result<(), LogindError> {
+            self.0.pause_device_complete(p, a, b)
+        }
+        fn take_device(&self, p: &str, a: u32, b: u32) -> Result<(OwnedFd, bool), LogindError> {
+            self.0.take_device(p, a, b)
+        }
+        fn release_device(&self, p: &str, a: u32, b: u32) -> Result<(), LogindError> {
+            self.0.release_device(p, a, b)
+        }
+        fn switch_to(&self, p: &str, vt: u32) -> Result<(), LogindError> {
+            self.0.switch_to(p, vt)
+        }
+        fn subscribe(&self, p: &str, queue: EventQueue) -> Result<(), LogindError> {
+            self.0.subscribe(p, queue)
+        }
+        fn pump(&self) {
+            self.0.pump()
+        }
+    }
+    let fake = FakeBus::new();
+    fake.active.set(false);
+    *fake.by_pid.borrow_mut() = None;
+    let error = validate_session(&NoOwner(fake), SESSION, None, ActiveWait::IMMEDIATE)
+        .err()
+        .expect("rejected");
+    assert_eq!(error.reason(), Some("no-session"), "{error}");
+}
+
+/// P3: a D-Bus `AccessDenied` or `System.Error.EBUSY` carries its errno to the classifier, through
+/// `AsErrno` and the `source()` chain; permanent names carry none.
+#[cfg(feature = "drm")]
+#[test]
+pub(super) fn dbus_names_carry_errno_to_the_classifier() {
+    use crate::drm::acquire::{Failure, classify};
+    use smithay::backend::session::AsErrno;
+    let denied = LogindError::from(dbus::Error::new_custom(
+        "org.freedesktop.DBus.Error.AccessDenied",
+        "Not authorized",
+    ));
+    assert_eq!(denied.as_errno(), Some(13));
+    assert_eq!(classify(&denied), Failure::Transient);
+    let busy = LogindError::from(dbus::Error::new_custom("System.Error.EBUSY", "busy"));
+    assert_eq!(busy.as_errno(), Some(16));
+    assert_eq!(classify(&busy), Failure::Transient);
+    let perm = LogindError::from(dbus::Error::new_custom("System.Error.EPERM", "denied"));
+    assert_eq!(perm.as_errno(), None);
+    assert_eq!(classify(&perm), Failure::Permanent);
 }

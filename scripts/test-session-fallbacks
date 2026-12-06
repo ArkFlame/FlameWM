@@ -228,9 +228,6 @@ run_case() { # case-name
                 printf '%s %s\n' "$(date +%s)" 2 >"$XDG_CACHE_HOME/flamewm/session-chain.state"
                 export FLAMEWM_CHAIN_GUARD_MAX=1
                 ;;
-            shell-fail)
-                export FLAMEWM_SAFE_TERMINAL="$STUBS/flamewm-term-fail"
-                ;;
             empty-home)
                 # HOME set but empty; XDG cache and state roots stay valid. Must never write under "/.local".
                 export HOME=""
@@ -243,6 +240,13 @@ run_case() { # case-name
                 # Display-manager start with no parent display: the nested stage must skip, not launch.
                 unset DISPLAY WAYLAND_DISPLAY
                 ;;
+            nested-fail)
+                # A verified parent: a real listening socket named by WAYLAND_DISPLAY (bounded, 30 s).
+                unset DISPLAY
+                export WAYLAND_DISPLAY=wayland-parent
+                timeout 30 socat UNIX-LISTEN:"$XDG_RUNTIME_DIR/wayland-parent",fork /dev/null >/dev/null 2>&1 &
+                for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [[ -S "$XDG_RUNTIME_DIR/wayland-parent" ]] && break; read -r -t 0.1 <> <(:) || :; done
+                ;;
             no-cache-home)
                 # Neither cache root exists: chain records and the durable failure report vanish.
                 unset HOME XDG_CACHE_HOME
@@ -253,48 +257,43 @@ run_case() { # case-name
     CASE_RC=$?
 }
 
+# Production Wayland chain contract: drm, then a nested attempt (only with a verified parent), then the
+# recovery screen, then a NON-ZERO exit so the display manager shows the login screen. Native X11,
+# Xvfb and safe mode are no longer part of it, so none of them may ever be launched or recorded.
 assert_common() { # source-of-truth file
     local record_source="$1"
-    if [[ "$CASE_NAME" == nested-no-parent ]]; then
-        # No visible X display: safe mode must NOT hide in an invisible Xvfb. The chain ends, the bounded
-        # recovery screen runs and the session exits non-zero so the display manager shows the login.
-        check_eq "exit 1 (chain exhausted, session ends instead of hanging)" 1 "$CASE_RC"
-        check_true "safe failure record has stage/cause/blast radius" record_has "$record_source" safe fail
-        check_true "recovery start record" file_has "$record_source" "FLAMEWM-SESSION-CHAIN stage=recovery status=start"
-        check_true "recovery outcome record" file_has "$record_source" "FLAMEWM-RECOVERY outcome="
-    else
-    check_eq "exit 0 (chain reached safe mode, no early stage exit)" 0 "$CASE_RC"
-    fi
-    if [[ "$CASE_NAME" != nested-no-parent ]]; then # no X display in this fixture: Xvfb stub exposes none
-    check_true "safe-mode terminal stub ran" file_exists "$CASE_DIR/safe.marker"
-    check_true "stub record shows safe mode" file_has "$CASE_DIR/stub.log" safe-terminal
-    fi
+    check_true "chain exhausted ends the session non-zero" bash -c '[[ "$1" != 0 ]]' _ "$CASE_RC"
+    check_true "recovery start record" file_has "$record_source" "FLAMEWM-SESSION-CHAIN stage=recovery status=start"
+    check_true "recovery outcome token recorded" file_has "$record_source" "FLAMEWM-RECOVERY outcome="
+    check_true "lifecycle: recovery_start" file_has "$record_source" "cause=recovery_start"
+    check_true "lifecycle: recovery_helper_exit" file_has "$record_source" "cause=recovery_helper_exit"
+    check_true "lifecycle: recovery_outcome" file_has "$record_source" "cause=recovery_outcome"
+    check_true "lifecycle: cleanup_start" file_has "$record_source" "cause=cleanup_start"
+    check_true "lifecycle: cleanup_end" file_has "$record_source" "cause=cleanup_end"
+    check_true "lifecycle: session_exit carries ms" file_has "$record_source" "cause=session_exit"
+    check_true "no x11 stage record" bash -c '! grep -aqE "stage=(x11|safe|minimal) " "$1"' _ "$record_source"
+    check_true "no X11 session or safe terminal was launched" \
+        bash -c '! grep -aqE "x11-session args=|safe-terminal|safe-wm" "$1"' _ "$CASE_DIR/stub.log"
     if [[ "$CASE_NAME" == crash-loop ]]; then
-        # The guard path starts safe mode directly; it does not re-enter chain_supervisor's loop.
         check_true "guard failure record has stage/cause/blast radius" \
             record_has "$record_source" guard fail crash_loop
+        return
+    fi
+    check_true "drm record has stage/cause/blast radius (fail, or skip without logind)" \
+        record_has "$record_source" drm "$(drm_expected_status)" "$(drm_expected_cause '[^[:space:]]+')"
+    if [[ "$CASE_NAME" == nested-fail ]]; then
+        check_true "nested failure record has stage/cause/blast radius" record_has "$record_source" nested fail
     else
-        check_true "drm record has stage/cause/blast radius (fail, or skip without logind)" \
-            record_has "$record_source" drm "$(drm_expected_status)" "$(drm_expected_cause '[^[:space:]]+')"
-        if [[ "$CASE_NAME" == nested-no-parent ]]; then
-            check_true "nested skip record names the missing parent display" \
-                record_has "$record_source" nested skip no_parent_display
-            check_true "stub record shows no nested backend run" \
-                bash -c '! grep -aqF "backend=winit" "$1"' _ "$CASE_DIR/stub.log"
-        else
-            check_true "nested failure record has stage/cause/blast radius" \
-                record_has "$record_source" nested fail
-        fi
-        check_true "x11 failure record has stage/cause/blast radius" \
-            record_has "$record_source" x11 fail
-        if [[ "$CASE_NAME" != nested-no-parent ]]; then
-        check_true "safe success record has stage/cause/blast radius" \
-            record_has "$record_source" safe ok
-        fi
+        check_true "nested skip record names the missing verified parent" \
+            record_has "$record_source" nested skip no_verified_parent
+        check_true "stub record shows no nested backend run" \
+            bash -c '! grep -aqF "backend=winit" "$1"' _ "$CASE_DIR/stub.log"
+    fi
+    # The compositor stub only runs when the drm stage actually launches (logind present). The baseline
+    # assertion used to demand it unconditionally, which is false on a host without logind.
+    if [[ "$(drm_expected_status)" == fail ]]; then
         check_true "stub record shows injected compositor failure" \
             file_has "$CASE_DIR/stub.log" 'compositor args=[--capabilities]'
-        check_true "stub record shows injected X11 failure" \
-            file_has "$CASE_DIR/stub.log" 'x11-session args='
     fi
 }
 
@@ -311,7 +310,7 @@ for wrapper in flamewm-session-wrapper flamewm-wayland-session; do
     fi
 done
 
-for case_name in missing-runtime-dir drm-fail nested-fail x11-fail unwritable-log-dir crash-loop shell-fail empty-home readonly-home no-cache-home nested-no-parent; do
+for case_name in missing-runtime-dir drm-fail nested-fail unwritable-log-dir crash-loop empty-home readonly-home no-cache-home nested-no-parent; do
     run_case "$case_name"
     truth="$CHAIN_LOG"
     if [[ "$case_name" == unwritable-log-dir || "$case_name" == readonly-home || "$case_name" == no-cache-home ]]; then
@@ -335,7 +334,7 @@ for case_name in missing-runtime-dir drm-fail nested-fail x11-fail unwritable-lo
             ;;
         nested-no-parent)
             check_true "nested skip record present with no parent display" \
-                record_has "$truth" nested skip no_parent_display
+                record_has "$truth" nested skip no_verified_parent
             ;;
         nested-fail)
             check_true "nested cause names the failing stage" \
@@ -343,20 +342,12 @@ for case_name in missing-runtime-dir drm-fail nested-fail x11-fail unwritable-lo
             check_true "stub record shows nested backend run" \
                 file_has "$CASE_DIR/stub.log" 'backend=winit'
             ;;
-        x11-fail)
-            check_true "x11 cause names the session failure" \
-                record_has "$truth" x11 fail 'stage_exit(\+[a-z_]+)*'
-            ;;
         unwritable-log-dir)
             check_true "unwritable cache dir created no chain log" file_absent "$CHAIN_LOG"
-            check_true "records still reached stderr" file_has "$truth" 'stage=safe status=ok'
+            check_true "records still reached stderr" file_has "$truth" 'stage=recovery status=start'
             ;;
         crash-loop)
             check_true "stub record has no session launch" no_stage_launch "$CASE_DIR/stub.log"
-            ;;
-        shell-fail)
-            check_true "minimal-mode record proves WM-only fallback ran" \
-                record_has "$truth" minimal ok
             ;;
         no-cache-home)
             check_true "disabled fail-report is noticed on stderr" \
@@ -373,7 +364,7 @@ for case_name in missing-runtime-dir drm-fail nested-fail x11-fail unwritable-lo
             else
                 printf 'note %s: running as root, read-only HOME is not enforced\n' "$CASE_NAME"
             fi
-            check_true "read-only HOME records reached stderr" file_has "$truth" 'stage=safe status=ok'
+            check_true "read-only HOME records reached stderr" file_has "$truth" 'stage=recovery status=start'
             ;;
     esac
 done

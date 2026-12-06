@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_wm_x11::startup_safety::{KILL_REAP_LIMIT, wait_bounded};
 
 /// Recovery action for one supervisor abort path, paired with the typed failure record that
 /// describes it. Keeping both in one value lets the supervisor record and act atomically, and
@@ -391,8 +392,16 @@ pub(super) fn stop_role(child: &mut Running) -> Result<(), String> {
     {
         failures.push(format!("force-kill {:?}: {error}", child.plan.role));
     }
-    match child.child.wait() {
-        Ok(_) => {}
+    // Bounded reap. A child stuck in uninterruptible sleep (a wedged GPU or filesystem call) would
+    // otherwise hold logout forever. It is logged and abandoned instead.
+    match wait_bounded(&mut child.child, KILL_REAP_LIMIT) {
+        Ok(Some(_)) => {}
+        Ok(None) => failures.push(format!(
+            "reap {:?} pid {}: still alive {}ms after SIGKILL; abandoned",
+            child.plan.role,
+            child.child.id(),
+            KILL_REAP_LIMIT.as_millis()
+        )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => failures.push(format!("reap {:?}: {error}", child.plan.role)),
     }

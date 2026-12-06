@@ -4,4 +4,5 @@
 :root { --radius-sm:3px; --radius-md:6px; --radius-lg:9px; --radius-xl:11px; --font-xs:10px; --font-sm:11px; --font-base:12px; --font-md:13px; --font-lg:14px; --font-xl:16px; --space-xs:4px; --space-sm:6px; --space-md:8px; --space-lg:10px; --space-xl:12px;
   --fs-xs:11px; --fs-sm:12px; --fs-md:13px; --fs-lg:15px; --fs-xl:18px; --fs-2xl:22px;
   --sp-1:2px; --sp-2:4px; --sp-3:8px; --sp-4:12px; --sp-5:16px; --sp-6:24px;
-  --r-sm:4px; --r-md:8px; --r-lg:12px; --r-pill:999px; }
+  --r-sm:4px; --r-md:8px; --r-lg:12px; --r-card:18px; --r-panel:20px; --r-pill:999px;
+  --rim-glass:#ffffff26; --chip-fill:#ffffff1f; --chip-fill-strong:#ffffff33; --glass-fill:#1e2030b3; }

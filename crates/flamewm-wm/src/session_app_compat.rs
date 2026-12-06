@@ -558,15 +558,19 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) {
                     return;
                 }
                 Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    flamewm_wm_x11::startup_safety::reap_after_kill(
+                        &mut child,
+                        flamewm_wm_x11::startup_safety::KILL_REAP_LIMIT,
+                    );
                     eprintln!("flamewm-session: PAM KWallet handoff failed; wallet may require manual unlock");
                     return;
                 }
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
                 Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    flamewm_wm_x11::startup_safety::reap_after_kill(
+                        &mut child,
+                        flamewm_wm_x11::startup_safety::KILL_REAP_LIMIT,
+                    );
                     eprintln!("flamewm-session: PAM KWallet handoff timed out; wallet may require manual unlock");
                     return;
                 }

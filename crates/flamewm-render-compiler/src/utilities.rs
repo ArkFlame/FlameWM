@@ -685,6 +685,7 @@ mod tests {
     /// Migrating dock slot classes to utilities must not change the compiled dock document.
     /// Golden recorded from the pre-migration dock (dock slot classes reverted after 2e41bbe4 regressed compile
     /// time). Re-pinned from 284001 bytes once the shared shell styles (a0a0034b) changed the compiled output.
+    /// Re-pinned 284_243 -> 284_327 for the iNiR shared tokens and launcher styling (0.2.0).
     /// Update only for an intended dock change.
     /// Re-pinned 284_218 -> 284_243 for intended shell changes since a0a0034b (64a2c909 urgency tokens,
     /// d162695b media focus ring, b6e0b87b notification centre, 13a66467, 3966bd23, a8c1e394, d42da107).
@@ -693,13 +694,14 @@ mod tests {
         let page = ui_dir().join("shell/dock.html");
         assert_eq!(
             compiled_page_digest(&page, false),
-            (284_243, 0x1c8b_8b26_2599_4905)
+            (284_327, 0x6577_9431_7844_305a)
         );
     }
 
     /// Settings hotkeys section: row and key classes moved to utilities; the compiled page must not change.
     /// Re-pinned from 785_753 bytes: ARK AI branding (b8f6e15f) renamed the Assistant page labels (785_726 bytes),
     /// then the Dock page and sidebar scroll wrapper (58f66676) added its markup and styles (827_242 bytes).
+    /// Re-pinned 860_016 -> 882_067 for the iNiR style preset and font picker rows (0.2.0).
     /// Update only for an intended settings page change.
     /// Re-pinned 0xdf93_9260_dd67_2338 -> 0xc575_3a91_ac46_57f8 for the --muted unification: settings.css
     /// text colour #aeb9cc -> #aeb4bb, now from ui/base/base.css. Byte count unchanged.
@@ -720,7 +722,7 @@ mod tests {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, true),
-            (860_016, 0x3e72_b775_52a6_9d63)
+            (882_067, 0x21d5_d5d5_4e49_3217)
         );
     }
 

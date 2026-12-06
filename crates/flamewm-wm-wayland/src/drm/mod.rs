@@ -160,6 +160,7 @@ use events::*;
 mod resume;
 use resume::*;
 
+pub(crate) mod acquire;
 mod device;
 mod hotplug;
 mod input;
@@ -387,13 +388,11 @@ impl Drm {
         // request be consumed exactly once, and `state.dumped` stops main.rs's re-arming timer.
         if let Some(path) = state.dump.take() {
             let size = state.physical_output_size();
-            match render::dump_offscreen(
-                &mut self.renderer,
-                &self.surfaces[0].output,
-                elements,
-                size,
-                &path,
-            ) {
+            let Some(first) = self.surfaces.first() else {
+                eprintln!("flamewm-wayland: dump skipped: no output surface");
+                return;
+            };
+            match render::dump_offscreen(&mut self.renderer, &first.output, elements, size, &path) {
                 Ok(()) => {
                     state.dumped = true;
                     if state.exit_after_dump {

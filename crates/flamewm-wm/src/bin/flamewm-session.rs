@@ -1,3 +1,30 @@
+// Session output never panics. `eprintln!` and `println!` abort the process when the stream is
+// closed (the display manager went away), so every session module in this crate gets these
+// non-panicking forms. They must stay above the `mod` declarations below to apply to them.
+macro_rules! eprintln {
+    () => {{
+        let _ = ::std::io::Write::write_fmt(&mut ::std::io::stderr().lock(), format_args!("\n"));
+    }};
+    ($($arg:tt)*) => {{
+        let _ = ::std::io::Write::write_fmt(
+            &mut ::std::io::stderr().lock(),
+            format_args!("{}\n", format_args!($($arg)*)),
+        );
+    }};
+}
+
+macro_rules! println {
+    () => {{
+        let _ = ::std::io::Write::write_fmt(&mut ::std::io::stdout().lock(), format_args!("\n"));
+    }};
+    ($($arg:tt)*) => {{
+        let _ = ::std::io::Write::write_fmt(
+            &mut ::std::io::stdout().lock(),
+            format_args!("{}\n", format_args!($($arg)*)),
+        );
+    }};
+}
+
 #[rustfmt::skip]
 #[path = "../session_app_compat.rs"]
 mod session_app_compat;
@@ -71,11 +98,18 @@ const SUPERVISOR_SAFETY_TIMEOUT: Duration = Duration::from_secs(1);
 fn main() {
     let fallback = fallback_log_path(getuid().as_raw());
     let home = env::var_os("HOME").map(PathBuf::from);
-    install_panic_hook(session_log_path(
+    let primary_log = session_log_path(
         env::var_os("XDG_STATE_HOME").as_deref(),
         home.as_deref(),
         &fallback,
-    ));
+    );
+    install_panic_hook(primary_log.clone());
+    // Installed after the typed-record hook, so the plain last-gasp line is written first and the
+    // record is appended after it. Both logs are tried: the state directory may be unusable.
+    flamewm_wm_x11::startup_safety::install_last_gasp_hook(
+        SESSION_LOG_PREFIX,
+        vec![primary_log, fallback.clone()],
+    );
     if env::args().nth(1).as_deref() == Some("--check") {
         std::process::exit(run_check());
     }
@@ -352,6 +386,17 @@ mod home_resolution_tests {
 /// readiness, or a spawn that fails, is recorded as a typed failure; restarts use the supervisor
 /// backoff, and when the budget is exhausted the next backend (the fallback plan) is started so
 /// the desktop and shell can still be launched.
+/// `child_exited` never requests `SpawnNow`, so this arm is a guard rather than a path. If the
+/// policy ever did, the session logs it and retries after the startup grace period instead of
+/// panicking; the supervisor's restart budget still bounds how often this can happen.
+fn unexpected_spawn_now_delay() -> u64 {
+    session_diagnostics::log(
+        "supervisor",
+        "unexpected SpawnNow decision; retrying after the startup grace period",
+    );
+    u64::try_from(STARTUP_GRACE.as_millis()).unwrap_or(500)
+}
+
 fn start_wm_or_fallback(
     running: &mut Vec<Running>,
     role_plans: &mut [ProcessPlan],
@@ -386,7 +431,8 @@ fn start_wm_or_fallback(
                     }
                     SupervisorDecision::StopCleanly => return Err(SHUTDOWN_SIGNAL.to_owned()),
                     SupervisorDecision::SpawnNow => {
-                        unreachable!("child_exited never requests SpawnNow")
+                        wait_backoff(unexpected_spawn_now_delay(), parent, stop_requested)?;
+                        continue;
                     }
                 }
             }
@@ -420,7 +466,7 @@ fn start_wm_or_fallback(
                     }
                     SupervisorDecision::StopCleanly => return Err(SHUTDOWN_SIGNAL.to_owned()),
                     SupervisorDecision::SpawnNow => {
-                        unreachable!("child_exited never requests SpawnNow")
+                        wait_backoff(unexpected_spawn_now_delay(), parent, stop_requested)?;
                     }
                 }
             }
