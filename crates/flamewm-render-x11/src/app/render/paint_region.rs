@@ -9,6 +9,7 @@ impl X11App {
         region: PixelRegion,
         document: &RuntimeDocument,
         scale: f32,
+        flush: bool,
     ) -> Result<u64, String> {
         let _region_guard = flamewm_profiler::start("render.region");
         // Validate before touching the backbuffer: bailing out after the clear below would leave
@@ -79,7 +80,9 @@ impl X11App {
                 region.y,
             )
         };
-        unsafe { XFlush(self.display) };
+        if flush {
+            unsafe { XFlush(self.display) };
+        }
         Ok(visits)
     }
 

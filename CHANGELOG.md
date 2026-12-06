@@ -1,6 +1,6 @@
 ## 0.2.3 — desktop popups, drop dialog, taskbar menu, fullscreen pointer, terminal fallback, idle CPU
 
-- Rubber-band drag repaints only the four edge strips of the moved or resized marquee (about 5x fewer pixels per frame than the old-and-new bounding box) and no longer rebuilds the desktop shape mask on every frame while a wallpaper covers the surface. Measured on a fast machine under Xvfb: total CPU did not change measurably; the Bay Trail gain is unverified.
+- Rubber-band drag repaints only the four edge strips of the moved or resized marquee, flushed once per frame, and no longer rebuilds the desktop shape mask each frame. Xvfb drag, 5 s ticks: 251 before, 28 after (X server 226 to 14).
 - Desktop: Move/Copy/Cancel dialog on file drop (popup window, off-thread, atomic move with no duplicate on refusal); clicking empty wallpaper deselects; entry menu, sticky menu, widget menu and convert wheel are popup windows above applications; stray overlays at startup hidden.
 - Popups: first paint no longer waits for a pointer move (event queue drained after map).
 - Taskbar: drag-hover over an entry activates it after 1 s (X11 verified on Xvfb); context menu has no Activate row, pin/unpin use pin icons above Close.

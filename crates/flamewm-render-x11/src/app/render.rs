@@ -311,8 +311,9 @@ impl X11App {
             }
             let mut total = 0;
             let mut failed = None;
-            for strip in &strips {
-                match unsafe { self.paint_region(*strip, document, scale) } {
+            let last = strips.len() - 1;
+            for (index, strip) in strips.iter().enumerate() {
+                match unsafe { self.paint_region(*strip, document, scale, index == last) } {
                     Ok(visits) => total += visits,
                     Err(error) => {
                         failed = Some(error);
