@@ -334,7 +334,12 @@ fi
 # Keep Plasma/KDE isolation: set FlameWM identity only when SDDM did not.
 if [[ -z "${XDG_CURRENT_DESKTOP:-}" ]]; then export XDG_CURRENT_DESKTOP=FlameWM; fi
 export XDG_MENU_PREFIX=flamewm-
-SESSION="${FLAMEWM_SESSION_BINARY:-/usr/bin/flamewm-session}"
+# Installed at <prefix>/libexec/flamewm/, the session binary at <prefix>/bin: derive it so a --prefix install
+# (e.g. /usr/local, ~/.local) does not point at a missing /usr/bin binary.
+_wrapper_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+SESSION_DEFAULT=/usr/bin/flamewm-session
+[[ -x "$_wrapper_dir/../../bin/flamewm-session" ]] && SESSION_DEFAULT="$(readlink -f "$_wrapper_dir/../../bin/flamewm-session")"
+SESSION="${FLAMEWM_SESSION_BINARY:-$SESSION_DEFAULT}"
 # Missing-library preflight: one failure record per unresolved NEEDED library with its blast
 # radius, then hand the session to the next fallback stage instead of leaving a dead session.
 # UNBUILT: this slice was syntax-checked with bash -n only; no session was started.

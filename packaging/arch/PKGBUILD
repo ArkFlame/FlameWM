@@ -58,6 +58,8 @@ optdepends=(
   'xdg-desktop-portal: desktop portals (OpenURI, FileChooser)'
   'xdg-desktop-portal-gtk: fallback portal backend'
   'xorg-xrandr: display layout settings and restore at login'
+  'xorg-server-xvfb: headless last-resort X display for the safe-mode shell (opt-in)'
+  'xterm: terminal for the safe-mode recovery shell (opt-in)'
   'xorg-xprop: deferred XDG autostart after the window manager is ready'
   'dex: XDG autostart entries'
   'ffmpeg: screen recording'

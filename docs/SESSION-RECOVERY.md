@@ -1,0 +1,47 @@
+# Session startup, recovery and acceptance
+
+## Lifecycle (both sessions)
+startup -> validated ready -> running -> failure/cleanup -> exit to the original login manager.
+
+* **Wayland** (`scripts/flamewm-wayland-session`): chain drm -> nested winit -> x11 -> safe. `stage=ready` is
+  emitted only after the compositor reports a presented frame (code 8) and the socket is reachable. Env sync,
+  Xwayland and probes are optional and never imply readiness. The requested backend flag is de-duplicated and
+  must equal the initialized backend.
+* **X11** (`scripts/flamewm-session-wrapper`): `flamewm-session` writes `$FLAMEWM_SESSION_READY_FILE` after the WM
+  gate and desktop roles. No marker within `FLAMEWM_X11_READY_TIMEOUT_S` (default 90, 0 = off) -> TERM, 5 s grace,
+  KILL on that pid and its direct children, record `no_ready_timeout`, exit 124. Every pre-WM subprocess
+  (keyring, systemctl, busctl, dbus-update-activation-environment, xrandr) has a 5 s limit.
+* **Last screen** (`scripts/flamewm-session-recovery`): plain text on the session terminal, no compositor/X needed:
+  reason, log paths, "Press Enter to return to the login screen". Enter, EOF/hang-up, TERM, or the timeout
+  (`FLAMEWM_RECOVERY_TIMEOUT_S`, default 90) all end only the owned session; the DM shows the login again.
+  Safe mode no longer starts an invisible Xvfb or a shell unless `FLAMEWM_SAFE_ALLOW_XVFB=1` / `FLAMEWM_SAFE_SHELL=1`.
+
+## Evidence
+* Native aborts: the compositor installs SIGABRT/SEGV/BUS/FPE/ILL handlers that append a raw backtrace to
+  `~/.local/state/flamewm/session.log` and re-raise (exit stays 134). Resolve offline:
+  `addr2line -f -C -e <binary> <offset>` for `binary(+0xOFF)` lines.
+* Logs: `~/.cache/flamewm/session-chain.log`, `wayland-session-last-failure.log`, `~/.local/state/flamewm/session.log`.
+* Not proven: the root cause of the SIGABRT on the target PC (probably a native Mesa/gbm/EGL abort) and of the X11
+  black screen. Both need the trace from the fixed build on that machine. A kernel/driver hard lock cannot be
+  guaranteed away by user-space code.
+
+## Tests (no live desktop)
+`scripts/test-session-fallbacks` (113), `scripts/tests/wayland-session-matrix.sh` (148: abort-before-frame, missing
+runtime, false ready, ...), `scripts/tests/session-recovery.sh` (14, Enter/EOF/timeout via PTY),
+`scripts/tests/x11-session-watchdog.sh` (12: hang, TERM-ignoring child, ready, legacy binary),
+`scripts/tests/fatal-signal.sh` (abort trace), `cargo test -p flamewm-wm --bin flamewm-session`.
+Run Cargo with `CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2`. The Python package tests under `tools/` were not run.
+Against the 0de3a2ea wrapper the hung-session case never returns; the fixed wrapper exits 124 in ~3 s.
+
+## Dependency delta
+TigerVNC is not referenced anywhere (nothing to remove). Debian: `xvfb`, `xterm | x-terminal-emulator` added to
+Suggests (opt-in safe mode only); `x11-utils` moved Suggests -> Recommends. Arch: optdepends `xorg-server-xvfb`, `xterm`.
+No new hard dependency.
+
+## Acceptance on the affected machine
+1. Install the build; log in via the FlameWM Wayland entry. Expected: desktop, or within ~30 s the recovery screen.
+2. If it fails: read `wayland-session-last-failure.log` and `grep -A25 FATAL ~/.local/state/flamewm/session.log`;
+   send both. Press Enter: the login screen must return without reboot.
+3. X11 entry: black screen must end by itself within `FLAMEWM_X11_READY_TIMEOUT_S` + ~10 s and show recovery.
+4. Test the abort path: `FLAMEWM_DEBUG_ABORT_AT_START=1 flamewm-wayland` from a TTY: exit 134 and a FATAL trace.
+5. Failure to return to login, or a frozen screen with no keyboard, is a kernel/driver issue: collect `journalctl -b -1`.
