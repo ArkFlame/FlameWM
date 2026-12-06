@@ -49,7 +49,11 @@ extern "C" fn on_fatal(signum: c_int) {
     let mut frames = [std::ptr::null_mut::<c_void>(); 64];
     // SAFETY: plain libc calls on a stack buffer and a descriptor opened at install time.
     unsafe {
-        for part in [&b"\nflamewm-wayland: FATAL "[..], name, b" backtrace (raw, resolve offline):\n"] {
+        for part in [
+            &b"\nflamewm-wayland: FATAL "[..],
+            name,
+            b" backtrace (raw, resolve offline):\n",
+        ] {
             write(target, part.as_ptr().cast(), part.len());
         }
         let count = backtrace(frames.as_mut_ptr(), 64);
@@ -67,7 +71,13 @@ pub fn install(log: &Path) {
     }
     if let Ok(path) = CString::new(log.as_os_str().as_bytes()) {
         // SAFETY: valid NUL-terminated path; the descriptor is kept for the process lifetime.
-        let fd = unsafe { open(path.as_ptr(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o600) };
+        let fd = unsafe {
+            open(
+                path.as_ptr(),
+                O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC,
+                0o600,
+            )
+        };
         LOG_FD.store(fd, Ordering::Relaxed);
     }
     let mut warm = [std::ptr::null_mut::<c_void>(); 4];

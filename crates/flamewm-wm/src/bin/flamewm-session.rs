@@ -546,7 +546,8 @@ fn restore_saved_display_order() {
     let Some(order) = flamewm_session_core::display_order::load_order() else {
         return;
     };
-    let Ok(snapshot) = output_bounded(Command::new("xrandr").arg("--query"), PRE_WM_COMMAND_LIMIT) else {
+    let Ok(snapshot) = output_bounded(Command::new("xrandr").arg("--query"), PRE_WM_COMMAND_LIMIT)
+    else {
         return;
     };
     if !snapshot.status.success() {

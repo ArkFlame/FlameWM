@@ -30,7 +30,8 @@ pub(super) fn add_keyring_environment(
 pub(super) fn start_session_keyring(keyring: Keyring) -> BTreeMap<String, String> {
     start_session_keyring_with(keyring, || {
         output_bounded(
-            Command::new("gnome-keyring-daemon").args(["--start", "--components=pkcs11,secrets,ssh"]),
+            Command::new("gnome-keyring-daemon")
+                .args(["--start", "--components=pkcs11,secrets,ssh"]),
             PRE_WM_COMMAND_LIMIT,
         )
     })
@@ -184,8 +185,11 @@ impl ActivationEnvironmentSnapshot {
     }
 
     pub(super) fn capture(keys: Vec<String>) -> Result<Self, String> {
-        if !output_bounded(Command::new("busctl").arg("--version"), PRE_WM_COMMAND_LIMIT)
-            .is_ok_and(|output| output.status.success())
+        if !output_bounded(
+            Command::new("busctl").arg("--version"),
+            PRE_WM_COMMAND_LIMIT,
+        )
+        .is_ok_and(|output| output.status.success())
         {
             return Err("busctl unavailable".to_owned());
         }
@@ -328,8 +332,18 @@ pub(super) fn output_bounded(command: &mut Command, limit: Duration) -> std::io:
         });
         receiver
     };
-    let stdout = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-    let stderr = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
     let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait()? {

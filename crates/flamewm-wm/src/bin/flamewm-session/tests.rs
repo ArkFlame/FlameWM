@@ -457,7 +457,10 @@ fn output_bounded_kills_a_wedged_command_at_the_deadline() {
     let error = output_bounded(Command::new("sleep").arg("30"), Duration::from_millis(300))
         .expect_err("a command that outlives the limit must time out");
     assert_eq!(error.kind(), ErrorKind::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(5), "bounded, not 30s");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "bounded, not 30s"
+    );
 }
 
 #[test]
