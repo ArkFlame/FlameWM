@@ -273,14 +273,44 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
 /// Callback interval for a window fully covered by one above it (see `send_frame_callbacks`).
 const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Frame-callback throttle for the output's current refresh: nine tenths of one vblank period.
+/// smithay sends when the last callback is strictly more than the throttle old, and timestamps have
+/// millisecond precision, so a full period could skip a vblank; the slack keeps one per vblank.
+fn refresh_throttle(state: &State) -> Duration {
+    let millihertz = state
+        .output
+        .current_mode()
+        .map_or(60_000, |mode| mode.refresh.max(1));
+    let period_ns = 1_000_000_000_000 / u64::try_from(millihertz).unwrap_or(60_000);
+    Duration::from_nanos(period_ns * 9 / 10)
+}
+
+/// Whether two layout rectangles share at least one pixel.
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
 pub(super) fn send_frame_callbacks(state: &State) {
     let time = Duration::from_millis(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64),
     );
-    let refresh = Some(Duration::from_millis(16));
+    let refresh = Some(refresh_throttle(state));
     let output = &state.output;
+    // Visible means overlapping any layout output, not only this one: `send_frames_surface_tree`
+    // is called with the primary output for every surface, so a window on a second output still
+    // needs its callbacks. A window on no output at all is not seen and is skipped like a hidden one.
+    let on_screen = |rect: Rect| {
+        if state.pointer_layout.is_empty() {
+            rects_overlap(rect, state.output_rect())
+        } else {
+            state
+                .pointer_layout
+                .iter()
+                .any(|layout| rects_overlap(rect, *layout))
+        }
+    };
     // A window fully inside one window above it is not seen, so its client gets one callback per
     // `OCCLUDED_FRAME_INTERVAL` instead of one per refresh. An uncovered window keeps the refresh
     // pacing: a window revealed by a raise is never held behind a recent timestamp.
@@ -303,6 +333,9 @@ pub(super) fn send_frame_callbacks(state: &State) {
         if state.model.is_hidden(*id) {
             continue;
         }
+        if state.model.get(*id).is_some_and(|w| !on_screen(w.frame())) {
+            continue;
+        }
         let surface = top.wl_surface();
         let throttle = throttle_for(*id);
         send_frames_surface_tree(surface, output, time, throttle, |_, _| Some(output.clone()));
@@ -316,6 +349,7 @@ pub(super) fn send_frame_callbacks(state: &State) {
         .x11
         .iter()
         .filter(|(id, _)| !state.model.is_hidden(*id))
+        .filter(|(id, _)| state.model.get(*id).is_none_or(|w| on_screen(w.frame())))
         .filter_map(|(id, window)| Some((throttle_for(*id), window.wl_surface()?)));
     let unmanaged_x11 = state
         .unmanaged
@@ -334,7 +368,7 @@ pub(super) fn send_frame_callbacks(state: &State) {
                 layer.layer_surface().wl_surface(),
                 output,
                 time,
-                Some(Duration::from_millis(16)),
+                refresh,
                 |_, _| Some(output.clone()),
             );
         }

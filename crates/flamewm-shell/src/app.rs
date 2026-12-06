@@ -91,6 +91,9 @@ pub(crate) struct ShellLoop {
     pub(crate) clipboard: flamewm_shell::clipboard_list::ClipboardList,
     pub(crate) task_drag: Option<flamewm_shell::taskbar::tasks::drag::TaskDrag>,
     pub(crate) task_press_target: Option<(usize, flamewm_shell::runtime::TaskSlotTarget)>,
+    /// Last task insertion marker written (panel, target, vertical). A drag motion that
+    /// resolves to the same marker skips the redundant document rewrite.
+    pub(crate) task_insert_marker: Option<(flamewm_ui_x11::SurfaceHandle, Option<usize>, bool)>,
     /// File drag held over a taskbar entry: the hold timer, the taskbar output it lives on, and
     /// the instant the armed hold fires (feeds the shared wake).
     pub(crate) drag_hover: flamewm_shell::taskbar::drag_hover::DragHoverTimer<usize>,
@@ -275,6 +278,7 @@ impl ShellLoop {
             drag_hover_surface: None,
             drag_hover_at: None,
             task_press_target: None,
+            task_insert_marker: None,
             start_drag: None,
             start_open: false,
             start_error: None,

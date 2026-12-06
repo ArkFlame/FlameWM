@@ -102,14 +102,68 @@ pub(crate) const CLEAR: [f32; 4] = [0.07, 0.08, 0.11, 1.0];
 /// clears to this tone, so no window behind the lock can show through.
 const LOCK_COVER: [f32; 4] = CLEAR;
 
+/// Which logical solid a stable element stands for. The key decides element identity across scene
+/// builds: the same key keeps the same smithay `Id`, so an unchanged rect is not fully damaged.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SolidKey {
+    /// The frame body painted under one decorated window.
+    Backdrop(WindowId),
+    /// The stand-in lock cover of an output, keyed by its physical size.
+    LockCover(i32, i32),
+    /// The blue-light veil of an output, keyed by its physical size.
+    BlueLight(i32, i32),
+}
+
+/// Identity and commit counter of one stable solid, kept between scene builds.
+struct SolidSlot {
+    id: Id,
+    commit: CommitCounter,
+    geometry: Rectangle<i32, Physical>,
+    color: [f32; 4],
+}
+
+thread_local! {
+    /// Stable solids, one slot per key. The compositor paints on one thread, as `WINIT_SCENE` does.
+    static SOLID_SLOTS: RefCell<HashMap<SolidKey, SolidSlot>> = RefCell::new(HashMap::new());
+}
+
+/// A solid element that keeps its `Id` for as long as its key lives. The commit counter advances only
+/// when the geometry or colour differs from the last build, so an unchanged solid reports no damage;
+/// a changed one reports its whole rect, as a fresh element did before. Pixels are unchanged.
+fn stable_solid(
+    key: SolidKey,
+    geometry: Rectangle<i32, Physical>,
+    color: [f32; 4],
+) -> SolidColorRenderElement {
+    SOLID_SLOTS.with(|slots| {
+        let mut slots = slots.borrow_mut();
+        let slot = slots.entry(key).or_insert_with(|| SolidSlot {
+            id: Id::new(),
+            commit: CommitCounter::default(),
+            geometry,
+            color,
+        });
+        if slot.geometry != geometry || slot.color != color {
+            slot.commit.increment();
+            slot.geometry = geometry;
+            slot.color = color;
+        }
+        SolidColorRenderElement::new(
+            slot.id.clone(),
+            geometry,
+            slot.commit,
+            color,
+            Kind::Unspecified,
+        )
+    })
+}
+
 /// One opaque full-area element. Used for outputs the lock client did not give a surface for.
 fn solid_lock_cover(rect: Rectangle<i32, Physical>) -> Elem {
-    Elem::Solid(SolidColorRenderElement::new(
-        Id::new(),
+    Elem::Solid(stable_solid(
+        SolidKey::LockCover(rect.size.w, rect.size.h),
         rect,
-        CommitCounter::default(),
         LOCK_COVER,
-        Kind::Unspecified,
     ))
 }
 
@@ -299,15 +353,13 @@ fn client_backdrop_rect(rect: Rect, scale: f64) -> Rectangle<i32, Physical> {
 }
 
 /// Solid frame body in the window material, painted under a client that may not fill its rect.
-fn client_backdrop(rect: Rect, scale: f64) -> SolidColorRenderElement {
+fn client_backdrop(id: WindowId, rect: Rect, scale: f64) -> SolidColorRenderElement {
     let rgb = current_titlebar_material() & 0x00ff_ffff;
     let channel = |shift: u32| f32::from(((rgb >> shift) & 0xff) as u8) / 255.0;
-    SolidColorRenderElement::new(
-        Id::new(),
+    stable_solid(
+        SolidKey::Backdrop(id),
         client_backdrop_rect(rect, scale),
-        CommitCounter::default(),
         [channel(16), channel(8), channel(0), 1.0],
-        Kind::Unspecified,
     )
 }
 fn surface_elements(
@@ -318,7 +370,9 @@ fn surface_elements(
     scale: f64,
 ) -> Vec<Elem> {
     let location = physical_point(x, y, scale);
-    render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlowRenderer>>(
+    // Collect straight into `Elem` (smithay's `From<WaylandSurfaceRenderElement>` maps each
+    // element to `Elem::Surface`), so there is one Vec instead of a render Vec plus a mapped copy.
+    render_elements_from_surface_tree::<_, Elem>(
         renderer,
         surface,
         location,
@@ -326,9 +380,6 @@ fn surface_elements(
         1.0,
         Kind::Unspecified,
     )
-    .into_iter()
-    .map(Elem::Surface)
-    .collect()
 }
 
 /// A managed window's client elements. A fullscreen X11 client that keeps its own mode size is
@@ -772,7 +823,7 @@ fn scene_elements_into(
                     // through the gap (KWin and xfwm4 paint a decorated window's body the same way).
                     // Pushed after the surface, so it sits below the client and the titlebar.
                     if !window_backdrop {
-                        out.push(Elem::Solid(client_backdrop(managed.rect, scale)));
+                        out.push(Elem::Solid(client_backdrop(id, managed.rect, scale)));
                     }
                     let focused = state.focused == Some(id);
                     let titlebar = Rect::new(frame.x, frame.y, frame.w, TITLEBAR_HEIGHT);
@@ -829,12 +880,10 @@ fn scene_elements_into(
         // the X11 gamma ramp: Smithay exposes no DRM gamma, and an overlay is the only honest
         // cross-backend option (see `flamewm_api::blue_light::overlay_rgba`).
         let size = state.physical_output_size();
-        out.push(Elem::Solid(SolidColorRenderElement::new(
-            smithay::backend::renderer::element::Id::new(),
+        out.push(Elem::Solid(stable_solid(
+            SolidKey::BlueLight(size.w, size.h),
             Rectangle::new((0, 0).into(), (size.w, size.h).into()),
-            smithay::backend::renderer::utils::CommitCounter::default(),
             flamewm_api::blue_light::overlay_rgba(state.blue_light_intensity),
-            Kind::Unspecified,
         )));
     }
 }

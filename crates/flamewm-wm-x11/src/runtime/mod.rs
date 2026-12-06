@@ -157,6 +157,42 @@ fn run_session(
     let mut power_registration = register(LinuxIntegrationSource::Power);
     let mut power_profiles_registration = register(LinuxIntegrationSource::PowerProfiles);
     let _bluetooth_registration = register(LinuxIntegrationSource::Bluetooth);
+    // Battery, event-driven first: a kernel `power_supply` uevent (battery or AC change) reads
+    // sysfs immediately. With this source live the 60 s fallback poll is disarmed, so an idle
+    // session has no battery wakeups; without netlink the poll stays as the only source.
+    let uevent_socket = flamewm_integrations_linux::device_watch::open_kernel_uevents();
+    let _power_uevent_registration = match uevent_socket {
+        Ok(uevents) => {
+            let integrations_for_uevent = Rc::clone(&integrations);
+            match reactor.borrow_mut().register_fd_with_source_action(
+                uevents,
+                Interest::READ,
+                move |_, source, readiness| {
+                    if readiness.error || readiness.hangup {
+                        if let Some(runtime) = integrations_for_uevent.borrow_mut().as_mut() {
+                            runtime.set_power_event_driven(false);
+                        }
+                        return FdAction::Remove;
+                    }
+                    if flamewm_integrations_linux::device_watch::drain_power_supply(source)
+                        && let Some(runtime) = integrations_for_uevent.borrow_mut().as_mut()
+                    {
+                        runtime.refresh_power_sysfs(Instant::now());
+                    }
+                    FdAction::Continue
+                },
+            ) {
+                Ok(token) => {
+                    if let Some(runtime) = integrations.borrow_mut().as_mut() {
+                        runtime.set_power_event_driven(true);
+                    }
+                    Some(token)
+                }
+                Err(_) => None,
+            }
+        }
+        Err(_) => None,
+    };
     crate::startup_failure::mark_startup_stage("integrations");
     let (audio_sender, audio_receiver) = mpsc::sync_channel::<AudioSnapshot>(32);
     let (audio_reader, mut audio_writer) = UnixStream::pair()

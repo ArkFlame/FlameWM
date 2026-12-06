@@ -77,16 +77,16 @@ impl State {
                 let location = event.position_transformed(self.output_size);
                 let hover_before = self.model.hit(self.pointer.x, self.pointer.y);
                 self.on_motion(location, event.time_msec());
+                // One hit test after the motion serves both checks below: the model is not mutated
+                // between them, only `pressed_hit` is.
+                let hover_after = self.model.hit(self.pointer.x, self.pointer.y);
                 // Leaving the held control cancels its pressed look; re-entering does not restore it.
-                if self.pressed_hit.is_some()
-                    && self.model.hit(self.pointer.x, self.pointer.y) != self.pressed_hit
-                {
+                if self.pressed_hit.is_some() && hover_after != self.pressed_hit {
                     self.pressed_hit = None;
                 }
                 // A hit change can move a titlebar button's hover, which the scene draws.
-                plain_motion = self.grab.is_none()
-                    && !self.focus_follows_mouse
-                    && self.model.hit(self.pointer.x, self.pointer.y) == hover_before;
+                plain_motion =
+                    self.grab.is_none() && !self.focus_follows_mouse && hover_after == hover_before;
             }
             InputEvent::PointerButton { event } => self.on_button::<I>(&event),
             InputEvent::PointerAxis { event } => self.on_axis::<I>(&event),

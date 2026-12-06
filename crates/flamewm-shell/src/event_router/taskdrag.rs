@@ -54,13 +54,15 @@ impl ShellLoop {
                 false
             }
             ActionPhase::Motion => {
-                let count = self.shell.task_slot_count();
+                // Every pointer motion lands here; the slot count (a full visual-state build)
+                // is only needed while a task drag is armed.
                 let Some(drag) = self.task_drag.as_mut() else {
                     return false;
                 };
                 let vertical = drag.is_vertical();
                 let pos = along_strip(vertical, event.action.x, event.action.y);
                 if drag.motion(pos) {
+                    let count = self.shell.task_slot_count();
                     let target = drag.target(pos, count);
                     self.set_task_insert_marker(runtime, event_output, Some(target), vertical);
                 }
@@ -234,6 +236,12 @@ impl ShellLoop {
         vertical: bool,
     ) {
         use flamewm_shell::taskbar::tasks::drag::insertion_marker_left;
+        // Pointer motion repeats the same insertion index many times per drag; the
+        // document write below is only needed when the marker actually moves.
+        let marker = (panel, target, vertical);
+        if self.task_insert_marker == Some(marker) {
+            return;
+        }
         let result = runtime.with_document(panel, |document| match target {
             Some(index) if vertical => {
                 document.position("task-slot-insert", 6.0, insertion_marker_left(index))?;
@@ -245,8 +253,11 @@ impl ShellLoop {
             }
             None => document.size("task-slot-insert", 0.0, 0.0),
         });
-        if let Err(error) = result {
-            eprintln!("flamewm-shell: task insertion marker projection failed: {error:?}");
+        match result {
+            Ok(()) => self.task_insert_marker = Some(marker),
+            Err(error) => {
+                eprintln!("flamewm-shell: task insertion marker projection failed: {error:?}")
+            }
         }
     }
 }

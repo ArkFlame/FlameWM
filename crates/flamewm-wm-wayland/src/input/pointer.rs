@@ -6,6 +6,9 @@ use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_cons
 
 /// Pick the first owner that actually contains the point. The same helper makes front-to-back
 /// semantics explicit in tests using foreground Dock/Desktop, popup, layer, and managed fixtures.
+/// Production hit-testing walks the scene directly (`scene::walk_front_to_back`), so this is
+/// only used by tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn first_hit<I, T>(
     items: impl IntoIterator<Item = I>,
     hit: impl FnMut(I) -> Option<T>,
@@ -614,7 +617,8 @@ impl State {
         // lazily once: re-asking inside every managed entry rescans the window stack per entry,
         // which is quadratic for a point no window covers (the desktop between windows).
         let mut managed: Option<Option<Hit>> = None;
-        first_hit(crate::scene::front_to_back(self), |item| match item {
+        // Allocation-free: the scene walk stops at the first owner that claims the point.
+        crate::scene::walk_front_to_back(self, |item| match item {
             SceneItem::Layer { surface, origin } => {
                 let origin = origin.to_f64();
                 surface

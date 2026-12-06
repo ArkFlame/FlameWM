@@ -49,13 +49,23 @@ pub(crate) fn compose_front_to_back<T>(
         .collect()
 }
 
-/// Walk scene owners in the same front-to-back order used for both drawing and input.
+/// Visit scene owners in the same front-to-back order used for both drawing and input. `visit`
+/// sees each owner in order and the walk ends at the first `Some` it returns, so a pointer hit
+/// neither allocates nor visits the owners below it.
 ///
-/// Appends straight into one buffer: this runs on every painted frame and on every pointer motion,
-/// so the per-owner layers/unmanaged/id vectors the previous version built are gone. A traversal
-/// now allocates exactly the list the caller consumes.
-pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
-    let mut out = Vec::new();
+/// The layer-map guard is held while `visit` runs. `visit` must not call `layer_map_for_output` on
+/// the same output, or it would deadlock on the map lock.
+pub(crate) fn walk_front_to_back<T>(
+    state: &State,
+    mut visit: impl FnMut(SceneItem) -> Option<T>,
+) -> Option<T> {
+    macro_rules! emit {
+        ($item:expr) => {
+            if let Some(found) = visit($item) {
+                return Some(found);
+            }
+        };
+    }
     // A fullscreen window on top covers the whole output, so panels (Top layers) and docks sit
     // beneath it, as in KWin: they do not paint or take pointer input over a game.
     let fullscreen_top = state
@@ -75,7 +85,7 @@ pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
         for group in groups {
             for surface in map.layers().rev().filter(|layer| layer.layer() == *group) {
                 if let Some(geometry) = map.layer_geometry(surface) {
-                    out.push(SceneItem::Layer {
+                    emit!(SceneItem::Layer {
                         surface: surface.clone(),
                         origin: geometry.loc,
                     });
@@ -85,16 +95,17 @@ pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
     }
     // 2. Override-redirect windows drawn above managed ones (docks, menus, tooltips). Docks yield to
     // a fullscreen top window, so only their non-dock siblings (menus, tooltips) stay above it.
-    out.extend(
-        state
-            .unmanaged
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, entry)| !entry.below)
-            .filter(|(_, entry)| !fullscreen_top || entry.kind != Kind::Dock)
-            .map(|(index, _)| SceneItem::Unmanaged(index)),
-    );
+    for item in state
+        .unmanaged
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, entry)| !entry.below)
+        .filter(|(_, entry)| !fullscreen_top || entry.kind != Kind::Dock)
+        .map(|(index, _)| SceneItem::Unmanaged(index))
+    {
+        emit!(item);
+    }
     // 3. Managed windows, each preceded by its popup tree.
     for id in state.model.visible_top_first_iter() {
         let Some(surface) = state.window_wl_surface(id) else {
@@ -104,12 +115,12 @@ pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
             continue;
         };
         for (popup, offset) in PopupManager::popups_for_surface(&surface) {
-            out.push(SceneItem::Popup {
+            emit!(SceneItem::Popup {
                 surface: popup.wl_surface().clone(),
                 origin: Point::from((managed.rect.x + offset.x, managed.rect.y + offset.y)),
             });
         }
-        out.push(SceneItem::Managed(id));
+        emit!(SceneItem::Managed(id));
     }
     // 3b. Under a fullscreen top window, the Top layers and docks that were held back.
     if fullscreen_top {
@@ -121,22 +132,23 @@ pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
                 .filter(|layer| layer.layer() == Layer::Top)
             {
                 if let Some(geometry) = map.layer_geometry(surface) {
-                    out.push(SceneItem::Layer {
+                    emit!(SceneItem::Layer {
                         surface: surface.clone(),
                         origin: geometry.loc,
                     });
                 }
             }
         }
-        out.extend(
-            state
-                .unmanaged
-                .iter()
-                .enumerate()
-                .rev()
-                .filter(|(_, entry)| !entry.below && entry.kind == Kind::Dock)
-                .map(|(index, _)| SceneItem::Unmanaged(index)),
-        );
+        for item in state
+            .unmanaged
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, entry)| !entry.below && entry.kind == Kind::Dock)
+            .map(|(index, _)| SceneItem::Unmanaged(index))
+        {
+            emit!(item);
+        }
     }
     // 4. Background and Bottom layer surfaces, then 5. the desktop and other below windows.
     {
@@ -147,22 +159,34 @@ pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
             .filter(|layer| matches!(layer.layer(), Layer::Bottom | Layer::Background))
         {
             if let Some(geometry) = map.layer_geometry(surface) {
-                out.push(SceneItem::Layer {
+                emit!(SceneItem::Layer {
                     surface: surface.clone(),
                     origin: geometry.loc,
                 });
             }
         }
     }
-    out.extend(
-        state
-            .unmanaged
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, entry)| entry.below)
-            .map(|(index, _)| SceneItem::Unmanaged(index)),
-    );
+    for item in state
+        .unmanaged
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, entry)| entry.below)
+        .map(|(index, _)| SceneItem::Unmanaged(index))
+    {
+        emit!(item);
+    }
+    None
+}
+
+/// Every scene owner in front-to-back order, for painting. Pointer hit-testing uses
+/// `walk_front_to_back` instead, so it never builds this list.
+pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
+    let mut out = Vec::new();
+    walk_front_to_back::<()>(state, |item| {
+        out.push(item);
+        None
+    });
     out
 }
 

@@ -51,8 +51,8 @@ use smithay::wayland::selection::data_device::{
 use smithay::wayland::selection::primary_selection::set_primary_focus;
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::wlr_layer::{
-    Layer, LayerSurface as WlrLayerSurface, LayerSurfaceConfigure, WlrLayerShellHandler,
-    WlrLayerShellState,
+    LAYER_SURFACE_ROLE, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceConfigure,
+    WlrLayerShellHandler, WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
@@ -158,14 +158,21 @@ impl CompositorHandler for State {
             }
         }
 
-        // Layer surfaces: re-arrange exclusive zones and send the first configure once.
-        let out = self.output_handle_of(surface);
-        let layer = {
-            let map = layer_map_for_output(&out);
-            map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
-                .cloned()
+        // Layer surfaces: re-arrange exclusive zones and send the first configure once. The TOPLEVEL
+        // lookup matches only a layer's own `wl_surface`, which always carries the layer role, so every
+        // other commit (toplevel, cursor, subsurface) skips the output and layer-map lookups.
+        let layer = if get_role(surface) == Some(LAYER_SURFACE_ROLE) {
+            let out = self.output_handle_of(surface);
+            let found = {
+                let map = layer_map_for_output(&out);
+                map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                    .cloned()
+            };
+            found.map(|layer| (out, layer))
+        } else {
+            None
         };
-        if let Some(layer) = layer {
+        if let Some((out, layer)) = layer {
             // `arrange` walks every layer surface's tree and popups, so a panel that commits
             // animation frames would pay the whole layout on each commit. The layout depends only
             // on the layer's protocol state (anchor, size, margins, exclusive zone) and on a buffer

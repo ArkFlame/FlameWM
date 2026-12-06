@@ -223,6 +223,16 @@ impl LinuxIntegrationRuntime {
         self.power_sysfs.next_poll_in(now)
     }
 
+    /// Reads sysfs now, for a kernel `power_supply` uevent instead of the timer.
+    pub fn refresh_power_sysfs(&mut self, now: std::time::Instant) -> bool {
+        self.power_sysfs.poll(now)
+    }
+
+    /// Disarms the periodic sysfs fallback while a kernel uevent source is live.
+    pub fn set_power_event_driven(&mut self, event_driven: bool) {
+        self.power_sysfs.set_event_driven(event_driven);
+    }
+
     #[must_use]
     pub fn power_profiles_snapshot(&self) -> flamewm_api::system::PowerProfilesSnapshot {
         self.power_profiles.snapshot()

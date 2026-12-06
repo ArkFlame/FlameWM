@@ -1,6 +1,7 @@
 //! Compositor state: protocol globals, the window model and the glue that keeps smithay
 //! toplevels in step with the pure `model::WindowModel`.
 
+pub(crate) mod build_budget;
 mod focus;
 mod frame_pacing;
 #[cfg(feature = "drm")]
@@ -53,7 +54,7 @@ use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::shell::wlr_layer::LayerSurfaceData;
 use smithay::wayland::shell::wlr_layer::WlrLayerShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
-use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
+use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState, XdgToplevelSurfaceData};
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
@@ -255,6 +256,9 @@ pub struct State {
     /// Set by anything that can change the scene below the cursor (windows, pixels, decorations,
     /// backdrop). A paint that finds it clear reuses the last scene and only swaps the cursor.
     scene_dirty: Cell<bool>,
+    /// Rolling one-second allowance for tty full-scene builds (`drm::BuildBudget`). Read and written
+    /// only by the tty paint, which owns `State` mutably there.
+    pub build_budget: build_budget::BuildBudget,
     /// Last nested-window paint, and whether a paced redraw timer is already armed for it.
     winit_frame_at: Cell<Option<std::time::Instant>>,
     winit_frame_armed: Cell<bool>,
@@ -426,6 +430,7 @@ impl State {
             // The first frame is always painted.
             redraw_dirty: Cell::new(true),
             scene_dirty: Cell::new(true),
+            build_budget: build_budget::BuildBudget::default(),
             winit_frame_at: Cell::new(None),
             winit_frame_armed: Cell::new(false),
             mirror_dirty: Cell::new(true),
@@ -797,9 +802,38 @@ impl State {
             gate.clear();
             self.resize_pacing.set(gate);
         }
-        if let Some(id) = self.pending_configure.take() {
-            self.apply_geometry(id);
+        let Some(id) = self.pending_configure else {
+            return;
+        };
+        if self.resize_configure_held(id) {
+            // The client still owes the ack for its last size: keep the newest geometry queued and
+            // re-check on the next paced tick (at most 60/s), so it goes out once the ack arrives.
+            self.arm_resize_paint_timer(resize_pacing::RESIZE_PAINT_INTERVAL);
+            return;
         }
+        self.pending_configure = None;
+        self.apply_geometry(id);
+    }
+
+    /// True while an interactive resize of `id` must hold its next configure: the client has not yet
+    /// acknowledged a configure we already sent, and a newer size would only queue behind it. A
+    /// release clears `grab` first, so the final size is never held.
+    fn resize_configure_held(&self, id: WindowId) -> bool {
+        if !matches!(self.grab, Some(Grab::Resize { id: grabbed, .. }) if grabbed == id) {
+            return false;
+        }
+        let Some(surface) = self.toplevel(id) else {
+            return false;
+        };
+        with_states(surface.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .is_some_and(|data| {
+                    data.lock()
+                        .is_ok_and(|role| !role.pending_configures().is_empty())
+                })
+        })
     }
 
     /// Pushes the model rectangle, state flags and server-side decoration mode to the client.

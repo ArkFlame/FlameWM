@@ -268,6 +268,37 @@ fn idle_desktop_drops_the_output_sized_capture() {
 }
 
 #[test]
+fn dropping_the_capture_keeps_cached_bars() {
+    let mut cache = Decorations::default();
+    cache.parts.insert(
+        1,
+        ChromeBuffer {
+            origin: (0, 0),
+            width: 10,
+            active: true,
+            maximized: false,
+            rounded: false,
+            feedback: Feedback::default(),
+            title: String::new(),
+            buffer: MemoryRenderBuffer::from_slice(
+                &[0; (10 * 4 * TITLEBAR_HEIGHT) as usize],
+                Fourcc::Argb8888,
+                (10, TITLEBAR_HEIGHT),
+                1,
+                Transform::Normal,
+                None,
+            ),
+            desktop: None,
+        },
+    );
+    cache.drop_desktop();
+    assert!(
+        cache.parts.contains_key(&1),
+        "bar pixels are independent of the capture and must be reused"
+    );
+}
+
+#[test]
 fn desktop_recapture_is_throttled_for_one_interval_then_allowed() {
     let mut cache = Decorations::default();
     let now = Instant::now();

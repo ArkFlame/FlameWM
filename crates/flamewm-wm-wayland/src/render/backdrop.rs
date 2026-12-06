@@ -2,6 +2,10 @@
 
 use super::*;
 
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
+
 /// Masks a straight-RGBA popup tile to the popup's rounded silhouette: every pixel outside the arc
 /// gets alpha 0 and the antialiased ring gets partial alpha, so the live scene beneath (windows
 /// included) shows through the corners. `radius` is in the tile's own pixels. Radius 0 is a no-op.
@@ -226,12 +230,11 @@ pub(super) struct DesktopBackdrop {
     /// Output size the capture stands for; the pixels are stored at [`stored_size`] of it.
     pub(super) width: usize,
     pub(super) height: usize,
-    /// Commit counter of every desktop-layer element the capture saw. A wallpaper repaint is a
-    /// new commit on its surface, so it changes this and triggers a recapture.
+    /// Commit fingerprint of every surface the capture drew (a superset: see
+    /// `collect_desktop_commits`). A wallpaper repaint is a new commit on its surface, so it
+    /// changes this and triggers a recapture.
     pub(super) commits: Vec<CommitCounter>,
     pub(super) pixels: Vec<u8>,
-    /// The same reduced image as opaque little-endian BGRA, the form the GPU titlebar backdrops upload.
-    pub(super) bgra: Vec<u8>,
     /// Bumped by every capture, so a titlebar knows its uploaded copy is stale.
     pub(super) generation: u64,
     pub(super) captured_at: Instant,
@@ -590,6 +593,12 @@ thread_local! {
 /// [`MAX_BLUR_RADIUS_PX`] at 1x, scaled to the reduced image.
 pub(super) fn blur_reduced(stored: Vec<u8>, (sw, sh): (usize, usize), blur_percent: u8) -> Vec<u8> {
     let radius = MAX_BLUR_RADIUS_PX * f32::from(blur_percent) / 100.0 / DESKTOP_SCALE as f32;
+    if radius < 0.5 {
+        // Below the blur's minimum radius the frosted pass is only a full-image copy of the
+        // crop with no tint, which is the stored pixels themselves. Return them without the
+        // extra allocation and copy; the output is byte-identical.
+        return stored;
+    }
     let source = RgbaImage {
         width: sw as u32,
         height: sh as u32,
@@ -718,6 +727,64 @@ pub(super) fn schedule_desktop_wake(state: &State, wait: Duration) {
     }
 }
 
+/// Commit counters of every surface under the desktop layers and below-unmanaged windows,
+/// in scene order, read straight from surface state. A render element reports the same
+/// counter, so this checks the desktop cache without importing textures or building
+/// elements. It is a superset of the captured elements (a surface without a view is
+/// included too): an extra counter only costs one recapture, never a stale capture.
+fn collect_desktop_commits(state: &State, out: &mut Vec<CommitCounter>) {
+    use crate::scene::SceneItem;
+    crate::scene::walk_front_to_back::<()>(state, |item| {
+        match item {
+            SceneItem::Layer { surface, .. }
+                if matches!(surface.layer(), Layer::Bottom | Layer::Background) =>
+            {
+                collect_tree_commits(surface.wl_surface(), out);
+            }
+            SceneItem::Unmanaged(index)
+                if state.unmanaged.get(index).is_some_and(|entry| entry.below) =>
+            {
+                if let Some(surface) = state.unmanaged[index].surface.wl_surface() {
+                    collect_tree_commits(&surface, out);
+                }
+            }
+            _ => {}
+        }
+        None
+    });
+}
+
+/// Appends the current commit counter of every surface in `surface`'s subtree that has
+/// renderer state, parents first: the order `render_elements_from_surface_tree` emits in.
+fn collect_tree_commits(surface: &WlSurface, out: &mut Vec<CommitCounter>) {
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |_, states, _| {
+            if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>()
+                && let Ok(data) = data.lock()
+            {
+                out.push(data.current_commit());
+            }
+        },
+        |_, _, _| true,
+    );
+}
+
+thread_local! {
+    /// Commit fingerprint of the desktop scene, reused by every cache check so a steady frame
+    /// allocates nothing. Only the copy stored in `DesktopBackdrop` outlives the frame.
+    static DESKTOP_COMMITS: std::cell::RefCell<Vec<CommitCounter>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The desktop capture's damage tracker, kept across captures. With age 0 it always
+    /// damages the whole output, so no damage state carries between captures; only its
+    /// buffers are reused. Keyed by output and size so a hotplug or resize starts clean.
+    static DESKTOP_TRACKER: std::cell::RefCell<
+        Option<((usize, usize), smithay::output::Output, OutputDamageTracker)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 /// Captures and blurs the desktop layer when the cached capture is missing, the output changed
 /// size, or any desktop-layer element committed (a wallpaper repaint, a surface added or removed).
 /// Steady-state frames read nothing back; they only compare commit counters. Called by both the
@@ -729,22 +796,30 @@ pub(crate) fn refresh_desktop_backdrop(
 ) -> Result<(), Box<dyn Error>> {
     // The blur only shows under window chrome and override-redirect surfaces. Desktop-kind X11
     // windows are `below` entries that never read it, so an idle desktop (or one with only its own
-    // menus open) must not recapture on every desktop commit: drop the capture instead.
-    let consumer = !state.toplevels.is_empty()
-        || !state.x11.is_empty()
+    // menus open) must not recapture on every desktop commit: drop the capture instead. Only a
+    // window that the scene actually paints consumes it: a minimized window or one on another
+    // workspace has no titlebar on screen.
+    let consumer = state.model.visible_top_first_iter().next().is_some()
         || state.unmanaged.iter().any(|entry| !entry.below);
     // Flat (`reduceTransparency`, the default) no material is translucent: nothing reads the blur,
-    // so the capture, its readback and the blur are skipped entirely.
-    if !consumer || glass_flat() {
+    // so the capture, its readback and the blur are skipped entirely. The lock client owns the
+    // screen, so nothing behind it reads the capture either.
+    if !consumer || state.session_locked || glass_flat() {
         state.decorations.borrow_mut().drop_desktop();
         return Ok(());
     }
     let mut clock = PhaseClock::start();
     let dims = (size.w.max(1) as usize, size.h.max(1) as usize);
-    let elements = desktop_elements(state, renderer);
-    let commits: Vec<CommitCounter> = elements.iter().map(Element::current_commit).collect();
-    clock.split("elements");
-    if state.decorations.borrow().desktop_current(dims, &commits) {
+    // The cache check comes first: building elements imports textures and allocates, and a
+    // steady frame only needs to know whether any desktop surface committed.
+    let cached = DESKTOP_COMMITS.with(|slot| {
+        let mut commits = slot.borrow_mut();
+        commits.clear();
+        collect_desktop_commits(state, &mut commits);
+        state.decorations.borrow().desktop_current(dims, &commits)
+    });
+    clock.split("commits");
+    if cached {
         return Ok(());
     }
     // Throttled: keep the stale capture and wake once the window reopens, so the final state lands.
@@ -756,6 +831,8 @@ pub(crate) fn refresh_desktop_backdrop(
         schedule_desktop_wake(state, wait);
         return Ok(());
     }
+    let elements = desktop_elements(state, renderer);
+    clock.split("elements");
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
     let reused = take_scratch(&mut state.decorations.borrow_mut().scratch, dims);
     let mut texture: GlesTexture = match reused {
@@ -763,7 +840,15 @@ pub(crate) fn refresh_desktop_backdrop(
         None => renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?,
     };
     clock.split("texture");
-    let mut tracker = OutputDamageTracker::from_output(&state.output);
+    let mut tracker = DESKTOP_TRACKER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.take() {
+            Some((tracked, output, tracker)) if tracked == dims && output == state.output => {
+                tracker
+            }
+            _ => OutputDamageTracker::from_output(&state.output),
+        }
+    });
     {
         let mut target = renderer.bind(&mut texture)?;
         let rendered = tracker.render_output(renderer, &mut target, 0, &elements, CLEAR)?;
@@ -778,10 +863,14 @@ pub(crate) fn refresh_desktop_backdrop(
         DESKTOP_BLUR_PERCENT.load(std::sync::atomic::Ordering::Relaxed),
     );
     clock.split("blur");
+    let commits = DESKTOP_COMMITS.with(|slot| slot.borrow().clone());
     state
         .decorations
         .borrow_mut()
         .set_desktop(dims, commits, blurred);
+    DESKTOP_TRACKER.with(|slot| {
+        *slot.borrow_mut() = Some((dims, state.output.clone(), tracker));
+    });
     clock.split("store");
     clock.report(dims.1);
     Ok(())

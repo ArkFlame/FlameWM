@@ -95,6 +95,21 @@ pub(crate) fn premultiplied_argb_bytes(rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A bar's GPU copy of the desktop capture, cropped to just the region the bar samples.
+/// Cropping keeps each bar's element id its own while cutting the per-bar texture from the
+/// whole reduced output to the bar's few stored rows.
+pub(super) struct DesktopUpload {
+    /// Capture generation the pixels came from.
+    generation: u64,
+    /// Bar position, width and scale the crop was made for; a move, resize or scale re-crops.
+    rect: (i32, i32, i32, u64),
+    /// Sampling rect inside the cropped texture, in stored texels (fractional as before).
+    src: Rectangle<f64, Logical>,
+    /// Cropped texture size in stored texels.
+    size: (usize, usize),
+    buffer: MemoryRenderBuffer,
+}
+
 pub(super) struct ChromeBuffer {
     pub(super) origin: (i32, i32),
     pub(super) width: i32,
@@ -108,9 +123,9 @@ pub(super) struct ChromeBuffer {
     /// The bar itself: translucent fill, border and controls, with nothing under it. The blurred
     /// desktop is a separate GPU element, so moving the bar never rebuilds these pixels.
     pub(super) buffer: MemoryRenderBuffer,
-    /// This bar's upload of the reduced desktop capture and the capture generation it holds. Each bar
-    /// owns its buffer because an element id is the buffer's identity.
-    pub(super) desktop: Option<(u64, MemoryRenderBuffer)>,
+    /// This bar's cropped upload of the reduced desktop capture, keyed by capture generation
+    /// and bar rect. Each bar owns its buffer because an element id is the buffer's identity.
+    pub(super) desktop: Option<DesktopUpload>,
 }
 
 impl ChromeBuffer {
@@ -276,6 +291,46 @@ fn repaint_slot(
     );
 }
 
+/// Crops the bar's sampling region out of the stored desktop capture, with one texel of margin
+/// so bilinear sampling and edge clamping see the same texels as the full image. Returns the
+/// sampling rect relative to the crop, the crop size, and its BGRA bytes.
+fn desktop_upload(
+    desktop: &DesktopBackdrop,
+    rect: Rect,
+    scale: f64,
+) -> Option<(Rectangle<f64, Logical>, (usize, usize), Vec<u8>)> {
+    let (sw, sh) = stored_size((desktop.width, desktop.height));
+    let src = super::backing_element::source_rect(
+        (rect.x, rect.y),
+        rect.w.max(1) as usize,
+        TITLEBAR_HEIGHT as usize,
+        scale,
+        DESKTOP_SCALE,
+    );
+    let x0 = (src.loc.x.floor() as i64 - 1).clamp(0, sw as i64) as usize;
+    let y0 = (src.loc.y.floor() as i64 - 1).clamp(0, sh as i64) as usize;
+    let x1 = ((src.loc.x + src.size.w).ceil() as i64 + 1).clamp(0, sw as i64) as usize;
+    let y1 = ((src.loc.y + src.size.h).ceil() as i64 + 1).clamp(0, sh as i64) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let mut bytes = Vec::with_capacity(cw * ch * 4);
+    for y in y0..y1 {
+        let row = (y * sw + x0) * 4;
+        for px in desktop.pixels[row..row + cw * 4].as_chunks::<4>().0 {
+            // Same opaque little-endian BGRA the GPU upload always took, now only for the
+            // bar's crop instead of a second full-output image per capture.
+            bytes.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+    }
+    let local = Rectangle::new(
+        (src.loc.x - x0 as f64, src.loc.y - y0 as f64).into(),
+        src.size,
+    );
+    Some((local, (cw, ch), bytes))
+}
+
 impl Decorations {
     /// Whether the cached desktop capture still matches the output and the desktop layer's commits.
     pub(super) fn desktop_current(&self, size: (usize, usize), commits: &[CommitCounter]) -> bool {
@@ -303,12 +358,6 @@ impl Decorations {
             width: size.0,
             height: size.1,
             commits,
-            bgra: pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|px| [px[2], px[1], px[0], 255])
-                .collect(),
             generation: self.desktop.as_ref().map_or(1, |d| d.generation + 1),
             pixels,
             captured_at: Instant::now(),
@@ -348,8 +397,13 @@ impl Decorations {
     }
 
     /// Frees the output-sized capture and everything baked from it, for an idle desktop.
+    /// Each bar keeps its own pixels and decoration cache: only its upload of the capture
+    /// goes away. Clearing `parts` here re-rasterised every titlebar on every idle frame
+    /// (the default flat glass never captures at all), which was pure repeated CPU work.
     pub(super) fn drop_desktop(&mut self) {
-        self.parts.clear();
+        for part in self.parts.values_mut() {
+            part.desktop = None;
+        }
         self.surfaces.clear();
         self.desktop = None;
     }
@@ -442,41 +496,48 @@ impl Decorations {
         if glass_flat() {
             return None;
         }
+        if rect.w <= 0 {
+            return None;
+        }
         let program = self.clip_program(renderer)?;
         let desktop = self.desktop.as_ref()?;
-        let part = self.parts.get_mut(&window)?;
-        let size = stored_size((desktop.width, desktop.height));
-        if part
-            .desktop
-            .as_ref()
-            .is_none_or(|(generation, _)| *generation != desktop.generation)
-        {
+        let generation = desktop.generation;
+        let key = (rect.x, rect.y, rect.w, scale.to_bits());
+        let stale = self.parts.get(&window).is_none_or(|part| {
+            part.desktop
+                .as_ref()
+                .is_none_or(|upload| upload.generation != generation || upload.rect != key)
+        });
+        if stale {
+            let (src, size, bytes) = desktop_upload(desktop, rect, scale)?;
             let buffer = MemoryRenderBuffer::from_slice(
-                &desktop.bgra,
+                &bytes,
                 Fourcc::Argb8888,
                 (size.0 as i32, size.1 as i32),
                 1,
                 Transform::Normal,
                 None,
             );
-            part.desktop = Some((desktop.generation, buffer));
+            let part = self.parts.get_mut(&window)?;
+            part.desktop = Some(DesktopUpload {
+                generation,
+                rect: key,
+                src,
+                size,
+                buffer,
+            });
         }
-        let (_, buffer) = part.desktop.as_ref()?;
+        let part = self.parts.get(&window)?;
+        let upload = part.desktop.as_ref()?;
         let radius =
             titlebar_corner_radius(part.rounded, rect.w, TITLEBAR_HEIGHT).clamp(0, 255) as u8;
         let radius = super::physical_radius(radius, scale);
         let inner = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             Point::from((f64::from(rect.x) * scale, f64::from(rect.y) * scale)),
-            buffer,
+            &upload.buffer,
             None,
-            Some(super::backing_element::source_rect(
-                (rect.x, rect.y),
-                rect.w.max(1) as usize,
-                TITLEBAR_HEIGHT as usize,
-                scale,
-                DESKTOP_SCALE,
-            )),
+            Some(upload.src),
             Some(Size::from((rect.w.max(1), TITLEBAR_HEIGHT))),
             Kind::Unspecified,
         )
@@ -486,7 +547,7 @@ impl Decorations {
                 inner,
                 &program,
                 [radius, radius, 0, 0],
-                size,
+                upload.size,
             ),
         ))
     }

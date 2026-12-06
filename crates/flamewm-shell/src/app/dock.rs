@@ -677,10 +677,13 @@ impl ShellLoop {
             model.set_pointer(surface, inside, now);
             self.dock_stage.autohide = Some(model);
         }
+        // Not forced: with auto-hide on, `sync_dock` is never idle and applies the hold itself;
+        // with it off, the pointer state does not move the dock, so every motion over the bar
+        // no longer rebuilds the whole dock document (settings, layout, frame, placement).
         self.sync_dock(
             runtime,
             flamewm_shell::runtime::ChangedDomains::default(),
-            true,
+            false,
         );
         self.publish_wake(now);
     }

@@ -174,6 +174,20 @@ pub(crate) struct PaintScratch {
     /// `is_effectively_visible` per node after a build.
     visible: Vec<bool>,
     child_chain: Vec<u32>,
+    /// Clip-chain id per node for the current build.
+    ids: Vec<u32>,
+    /// Clip-chain arena for the current build; entry 0 is the empty root chain.
+    chains: Vec<ClipChain>,
+    /// Visible paint order for the current build.
+    order: Vec<u32>,
+    /// Clip rectangles of the run being emitted, outermost first.
+    clip_rects: Vec<Rect>,
+    /// `clips_descendants` per node from the last build, reused while the
+    /// document revision is unchanged and the node's own interaction state was
+    /// not touched: resolving a style per node on every hover is the cost.
+    clips: Vec<bool>,
+    clips_revision: Option<u64>,
+    clips_interaction: Interaction,
 }
 
 /// Visibility and clip chains in one pass over the visible tree. `ids[node]` indexes `chains`,
@@ -187,50 +201,86 @@ fn clip_chains(
     layout: &LayoutResult,
     interaction: Interaction,
     scratch: &mut PaintScratch,
-) -> (Vec<u32>, Vec<ClipChain>, bool) {
+) -> bool {
     let count = document.document.nodes.len();
+    let revision = document.revision();
     scratch.tree.sync(document);
     scratch.visible.clear();
     scratch.visible.resize(count, false);
     scratch.child_chain.clear();
     scratch.child_chain.resize(count, 0);
-    let mut ids = vec![0u32; count];
-    let mut chains = vec![ClipChain {
+    scratch.ids.clear();
+    scratch.ids.resize(count, 0);
+    scratch.chains.clear();
+    scratch.chains.push(ClipChain {
         parent: 0,
         rect: Rect::default(),
         depth: 0,
-    }];
+    });
+    // Interaction-only frames keep the document revision: only was/is hovered, active or
+    // focused nodes can resolve a different style, so the rest reuse last frame's answer.
+    let reuse_clips = scratch.clips.len() == count && scratch.clips_revision == Some(revision);
+    let before = scratch.clips_interaction;
+    scratch.clips.resize(count, false);
     let mut any_clip = false;
-    let tree = &scratch.tree;
-    let mut position = 0;
-    while position < tree.preorder.len() {
-        let index = tree.preorder[position];
-        if !document.is_visible(index) {
-            position = tree.subtree_end[position] as usize;
-            continue;
+    {
+        let PaintScratch {
+            tree,
+            visible,
+            child_chain,
+            ids,
+            chains,
+            clips,
+            ..
+        } = scratch;
+        let mut position = 0;
+        while position < tree.preorder.len() {
+            let index = tree.preorder[position];
+            if !document.is_visible(index) {
+                position = tree.subtree_end[position] as usize;
+                continue;
+            }
+            position += 1;
+            let slot = index as usize;
+            visible[slot] = true;
+            let parent = tree.parent[slot];
+            let mut id = if parent == u32::MAX {
+                0
+            } else {
+                child_chain[parent as usize]
+            };
+            ids[slot] = id;
+            let clips_here = if reuse_clips && !interaction_touches(index, before, interaction) {
+                clips[slot]
+            } else {
+                clips_descendants(document, index, interaction)
+            };
+            clips[slot] = clips_here;
+            if clips_here {
+                let depth = chains[id as usize].depth + 1;
+                chains.push(ClipChain {
+                    parent: id,
+                    rect: layout.boxes[slot].rect,
+                    depth,
+                });
+                id = (chains.len() - 1) as u32;
+                any_clip = true;
+            }
+            child_chain[slot] = id;
         }
-        position += 1;
-        scratch.visible[index as usize] = true;
-        let parent = tree.parent[index as usize];
-        let mut id = if parent == u32::MAX {
-            0
-        } else {
-            scratch.child_chain[parent as usize]
-        };
-        ids[index as usize] = id;
-        if clips_descendants(document, index, interaction) {
-            let depth = chains[id as usize].depth + 1;
-            chains.push(ClipChain {
-                parent: id,
-                rect: layout.boxes[index as usize].rect,
-                depth,
-            });
-            id = (chains.len() - 1) as u32;
-            any_clip = true;
-        }
-        scratch.child_chain[index as usize] = id;
     }
-    (ids, chains, any_clip)
+    scratch.clips_revision = Some(revision);
+    scratch.clips_interaction = interaction;
+    any_clip
+}
+
+/// Whether moving `before` -> `after` can change the resolved style of `index`: interaction
+/// styles are selected by the node's own hover/active/focus membership, in either state.
+fn interaction_touches(index: u32, before: Interaction, after: Interaction) -> bool {
+    let touched = |state: Interaction| {
+        state.hover == Some(index) || state.active == Some(index) || state.focus == Some(index)
+    };
+    touched(before) || touched(after)
 }
 
 /// Walks the visible part of the paint z-order in runs of equal clip chains (compared by
@@ -244,38 +294,56 @@ fn build_clipped(
     scratch: &mut PaintScratch,
     mut paint_run: impl FnMut(&mut LayoutResult, &[u32], &mut Vec<PaintCommand>),
 ) -> Vec<PaintCommand> {
-    let (ids, chains, any_clip) = clip_chains(document, layout, interaction, scratch);
+    let any_clip = clip_chains(document, layout, interaction, scratch);
     let full_order = std::mem::take(&mut layout.z_order);
-    let visible = &scratch.visible;
-    let order: Vec<u32> = full_order
-        .iter()
-        .copied()
-        .filter(|&index| visible.get(index as usize).copied().unwrap_or(false))
-        .collect();
-    let mut out = Vec::with_capacity(order.len());
-    if !any_clip {
-        paint_run(layout, &order, &mut out);
-    } else {
-        let same = |a: u32, b: u32| a == b || same_chain(&chains, a, b);
-        let mut start = 0;
-        while start < order.len() {
-            let id = ids[order[start] as usize];
-            let mut end = start + 1;
-            while end < order.len() && same(id, ids[order[end] as usize]) {
-                end += 1;
+    let mut out = Vec::with_capacity(full_order.len());
+    {
+        let PaintScratch {
+            visible,
+            order,
+            chains,
+            ids,
+            clip_rects,
+            ..
+        } = scratch;
+        order.clear();
+        order.extend(
+            full_order
+                .iter()
+                .copied()
+                .filter(|&index| visible.get(index as usize).copied().unwrap_or(false)),
+        );
+        if !any_clip {
+            paint_run(layout, order.as_slice(), &mut out);
+        } else {
+            let mut start = 0;
+            while start < order.len() {
+                let id = ids[order[start] as usize];
+                let mut end = start + 1;
+                while end < order.len() {
+                    let other = ids[order[end] as usize];
+                    if other != id && !same_chain(chains.as_slice(), id, other) {
+                        break;
+                    }
+                    end += 1;
+                }
+                chain_rects(chains.as_slice(), id, clip_rects);
+                let mark = out.len();
+                out.extend(
+                    clip_rects
+                        .iter()
+                        .map(|&rect| PaintCommand::PushClip { rect }),
+                );
+                let inner = out.len();
+                paint_run(layout, &order[start..end], &mut out);
+                if out.len() == inner {
+                    // The run painted nothing: drop its clip pairs instead of dispatching them.
+                    out.truncate(mark);
+                } else {
+                    out.extend(clip_rects.iter().map(|_| PaintCommand::PopClip));
+                }
+                start = end;
             }
-            let clips = chain_rects(&chains, id);
-            let mark = out.len();
-            out.extend(clips.iter().map(|&rect| PaintCommand::PushClip { rect }));
-            let inner = out.len();
-            paint_run(layout, &order[start..end], &mut out);
-            if out.len() == inner {
-                // The run painted nothing: drop its clip pairs instead of dispatching them.
-                out.truncate(mark);
-            } else {
-                out.extend(clips.iter().map(|_| PaintCommand::PopClip));
-            }
-            start = end;
         }
     }
     layout.z_order = full_order;
@@ -301,15 +369,14 @@ fn same_chain(chains: &[ClipChain], mut a: u32, mut b: u32) -> bool {
     }
 }
 
-/// The rectangles of a chain, outermost first.
-fn chain_rects(chains: &[ClipChain], mut id: u32) -> Vec<Rect> {
-    let mut rects = Vec::with_capacity(chains[id as usize].depth as usize);
+/// The rectangles of a chain, outermost first, written into `rects` (cleared first).
+fn chain_rects(chains: &[ClipChain], mut id: u32, rects: &mut Vec<Rect>) {
+    rects.clear();
     while chains[id as usize].depth > 0 {
         rects.push(chains[id as usize].rect);
         id = chains[id as usize].parent;
     }
     rects.reverse();
-    rects
 }
 
 /// Paint commands with each scroll container's descendants clipped to its
@@ -348,6 +415,10 @@ pub(crate) struct PaintNodeCache {
     /// Boxed: most nodes of a large pooled document are hidden and keep only an empty slot.
     nodes: Vec<Option<Box<NodeEntry>>>,
     scratch: PaintScratch,
+    /// Document revision of the previous build: while it is unchanged, only was/is hovered,
+    /// active or focused nodes can resolve a different style.
+    revision: Option<u64>,
+    interaction: Interaction,
     #[cfg(test)]
     hits: usize,
     #[cfg(test)]
@@ -430,11 +501,16 @@ fn paint_memo(
     nodes: &[u32],
     out: &mut Vec<PaintCommand>,
 ) {
+    let revision_unchanged = cache.revision == Some(document.revision());
+    let before = cache.interaction;
     for &index in nodes {
+        let style_may_change =
+            !revision_unchanged || interaction_touches(index, before, interaction);
         let slot = &mut cache.nodes[index as usize];
         if let Some(entry) = slot.as_ref().filter(|entry| {
             entry.key.matches(document, layout, interaction, index)
-                && NodeKey::style_matches(document, interaction, index, &entry.style)
+                && (!style_may_change
+                    || NodeKey::style_matches(document, interaction, index, &entry.style))
         }) {
             out.extend_from_slice(&entry.commands);
             #[cfg(test)]
@@ -504,6 +580,8 @@ pub(crate) fn build_scrolled_paint_cached(
         }
     }
     cache.scratch = scratch;
+    cache.revision = Some(document.revision());
+    cache.interaction = interaction;
     out
 }
 

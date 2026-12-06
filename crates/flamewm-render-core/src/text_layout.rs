@@ -200,7 +200,8 @@ pub fn layout_styled(
             push_chunks(&mut lines, &collapsed, size, avail_width, weight);
         } else {
             // Greedy word fill; overlong or degenerate-avail tokens char-split.
-            let mut current = String::new();
+            // Sized once for the whole paragraph: a line never grows past its source text.
+            let mut current = String::with_capacity(collapsed.len());
             let mut current_w = 0.0f32;
             // Candidate lines are measured as whole strings, never summed from per-word widths:
             // a backend's measure rounds per call, so sums drift from the painted line.

@@ -73,6 +73,11 @@ impl Element for RoundedMemoryElement {
 
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
         let regions = self.inner.opaque_regions(scale);
+        if regions.is_empty() {
+            // No opaque area to carve the corner squares out of: the clipped set is empty
+            // too. Skip the geometry query and the two scratch allocations.
+            return regions;
+        }
         clipped_opaque_regions(&regions, self.inner.geometry(scale).size, self.radii)
             .into_iter()
             .collect()

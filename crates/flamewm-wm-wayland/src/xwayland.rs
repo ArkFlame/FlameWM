@@ -64,6 +64,9 @@ pub struct Props {
     net_wm_name: Atom,
     /// Unmapped `InputOnly` window retaining the _`NET_WM_CM_S0` selection for `XWayland`.
     _compositor_owner: Option<X11Window>,
+    /// Set once the Dock property event source is registered. Every Dock strut, corner and band
+    /// change then reaches `refresh_dock_strut_ids` through that source, so input paths need no re-read.
+    event_driven: std::cell::Cell<bool>,
     /// Mapped Dock XIDs selected for property notifications on this connection.
     watched_docks: HashSet<X11Window>,
 }
@@ -88,6 +91,7 @@ impl Props {
             fullscreen: atom("_NET_WM_STATE_FULLSCREEN")?,
             net_wm_name: atom("_NET_WM_NAME")?,
             _compositor_owner: None,
+            event_driven: std::cell::Cell::new(false),
             watched_docks: HashSet::new(),
             conn,
         };
@@ -567,6 +571,8 @@ impl State {
                         eprintln!(
                             "flamewm-wayland: X11 Dock property watcher unavailable: {error}"
                         );
+                    } else {
+                        props.event_driven.set(true);
                     }
                 }
                 Err(error) => {
@@ -676,6 +682,16 @@ impl State {
     /// The cached value stays untouched during pointer motion, so property reads are never on the
     /// drag hot path.
     pub(crate) fn refresh_dock_struts(&mut self) {
+        // With the property event source live, the cached Dock values already reflect every change
+        // (`refresh_dock_strut_ids` runs per event). A re-read here would only return unchanged data
+        // and reflow nothing, so input paths skip the blocking X round trips.
+        if self
+            .props
+            .as_ref()
+            .is_some_and(|props| props.event_driven.get())
+        {
+            return;
+        }
         let docks: Vec<_> = self
             .unmanaged
             .iter()
@@ -700,8 +716,15 @@ impl State {
         let Some(props) = self.props.as_ref() else {
             return;
         };
+        // Property events also name managed windows (material, strut atoms); only a tracked Dock
+        // has reservations to read, so the other ids skip the three blocking X round trips.
         let updates: Vec<_> = docks
             .into_iter()
+            .filter(|xid| {
+                self.unmanaged
+                    .iter()
+                    .any(|entry| entry.kind == Kind::Dock && entry.surface.window_id() == *xid)
+            })
             .map(|xid| {
                 (
                     xid,

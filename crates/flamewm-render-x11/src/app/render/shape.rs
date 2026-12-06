@@ -12,6 +12,11 @@ pub(crate) enum StaticShapeKey {
     Covered {
         size: (u32, u32),
     },
+    /// A retained backdrop masks the surface to one rounded rect: fixed by geometry and radius.
+    Backdrop {
+        size: (u32, u32),
+        radius: u32,
+    },
 }
 
 pub(super) fn fixed_shape_unchanged(
@@ -98,6 +103,18 @@ impl X11App {
             })
     }
 
+    /// A retained backdrop replaces per-command coverage with one rounded rect, so its spans
+    /// depend only on the surface size and corner radius.
+    fn backdrop_shape_key(&self, backdrop_radius: u32) -> Option<StaticShapeKey> {
+        (self.shape_override.is_none()
+            && self.dock_corner_radius == 0
+            && self.surface_backdrop.is_some())
+        .then_some(StaticShapeKey::Backdrop {
+            size: (self.width, self.height),
+            radius: backdrop_radius,
+        })
+    }
+
     /// A fixed ring/dock silhouette depends on geometry and radius, never on paint commands.
     /// Coverage-based shapes and caller-supplied alpha silhouettes deliberately bypass the cache.
     /// A clipped slide invalidates `shape_applied`, which forces the next fixed mask to re-apply.
@@ -106,6 +123,40 @@ impl X11App {
             return None;
         }
         static_shape_key(self.width, self.height, self.dock_corner_radius)
+    }
+
+    /// Whether the coverage-derived mask is unchanged since it was last applied: exact inputs
+    /// (geometry, alpha, clips, surface extent) compare equal and the server still holds them.
+    fn coverage_mask_unchanged(&self, commands: &[PaintCommand], scale: f32) -> bool {
+        if self.shape_override.is_some()
+            || self.dock_corner_radius > 0
+            || self.surface_backdrop.is_some()
+        {
+            return false;
+        }
+        self.coverage_mask.borrow().matches(
+            commands,
+            self.width,
+            self.height,
+            scale,
+            self.shape_applied.get(),
+        )
+    }
+
+    /// Records the inputs of the spans just latched by `shape_needs_apply`.
+    fn store_coverage_mask(&self, commands: &[PaintCommand], scale: f32) {
+        let Some(applied) = self.shape_applied.get() else {
+            return;
+        };
+        if self.shape_override.is_some()
+            || self.dock_corner_radius > 0
+            || self.surface_backdrop.is_some()
+        {
+            return;
+        }
+        self.coverage_mask
+            .borrow_mut()
+            .store(commands, self.width, self.height, scale, applied);
     }
 
     /// Scale-aware shape refresh: coverage matches the paint path for
@@ -122,12 +173,18 @@ impl X11App {
         };
         let static_key = self
             .static_shape_key()
-            .or_else(|| self.covered_shape_key(commands));
+            .or_else(|| self.covered_shape_key(commands))
+            .or_else(|| self.backdrop_shape_key(backdrop_radius));
         if fixed_shape_unchanged(
             self.static_shape_applied.get(),
             static_key,
             self.shape_applied.get().is_some(),
         ) {
+            return;
+        }
+        // Hover rebuilds the command list but rarely its coverage geometry: identical
+        // coverage inputs mean the applied mask is still exact, so skip raster and request.
+        if self.coverage_mask_unchanged(commands, scale) {
             return;
         }
         // A retained backdrop is composited under translucent fills, so the snapshot must stay
@@ -140,6 +197,7 @@ impl X11App {
         // Identical spans leave the server-side bounding region unchanged; skip the XShape request.
         if !shape_needs_apply(&self.shape_applied, self.window, spans.as_ref()) {
             self.static_shape_applied.set(static_key);
+            self.store_coverage_mask(commands, scale);
             return;
         }
         if let Err(error) = unsafe { bridge.apply_rounded_mask(self.window, spans.as_ref()) } {
@@ -151,6 +209,7 @@ impl X11App {
             // the request. Unflushed, the new bounding region waits for the next pointer event.
             unsafe { XFlush(self.display) };
             self.static_shape_applied.set(static_key);
+            self.store_coverage_mask(commands, scale);
         }
     }
 

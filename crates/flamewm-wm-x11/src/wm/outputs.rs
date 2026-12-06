@@ -317,6 +317,11 @@ impl<C: Connection> Wm<'_, C> {
         )
     }
 
+    /// True when a `RandR` topology change is queued, without consuming it.
+    pub(crate) fn display_topology_pending(&self) -> bool {
+        self.display_topology_dirty.is_pending()
+    }
+
     /// Consumes the `RandR` topology-change flag; true when the display snapshot must be refreshed.
     pub(crate) fn take_display_topology_dirty(&mut self) -> bool {
         self.display_topology_dirty.take()

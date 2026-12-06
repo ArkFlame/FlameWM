@@ -417,7 +417,13 @@ pub(crate) fn refresh_dock_backdrops(
     } else {
         Vec::new()
     };
-    let scene_order = crate::scene::front_to_back(state);
+    // Flat material reads no backdrop: the Dock sites and the window loop below both stay empty or
+    // skipped, and the function returns at `glass_flat()`. Skip the per-paint traversal allocation then.
+    let scene_order = if glass_flat() {
+        Vec::new()
+    } else {
+        crate::scene::front_to_back(state)
+    };
     for site in &mut sites {
         if let Some(position) = scene_order.iter().position(
             |item| matches!(item, crate::scene::SceneItem::Unmanaged(index) if *index == site.index),

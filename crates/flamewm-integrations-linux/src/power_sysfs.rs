@@ -230,6 +230,8 @@ pub struct SysfsPower {
     snapshot: PowerSnapshot,
     absent_reads: u8,
     next_poll: Option<Instant>,
+    /// A kernel `power_supply` uevent source is live, so the periodic fallback is disarmed.
+    event_driven: bool,
 }
 
 impl SysfsPower {
@@ -240,6 +242,17 @@ impl SysfsPower {
             snapshot: PowerSnapshot::default(),
             absent_reads: 0,
             next_poll: None,
+            event_driven: false,
+        }
+    }
+
+    /// Disarms the periodic fallback while a kernel uevent source delivers battery
+    /// changes, and re-arms it when that source goes away. Clearing the deadline is
+    /// what keeps an idle reactor from waking every [`POLL_INTERVAL`].
+    pub fn set_event_driven(&mut self, event_driven: bool) {
+        self.event_driven = event_driven;
+        if event_driven {
+            self.next_poll = None;
         }
     }
 
@@ -261,7 +274,7 @@ impl SysfsPower {
             self.absent_reads = ABSENT_READS_TO_HIDE;
             fresh
         };
-        self.next_poll = Some(now + POLL_INTERVAL);
+        self.next_poll = (!self.event_driven).then_some(now + POLL_INTERVAL);
         let changed = next != self.snapshot;
         self.snapshot = next;
         changed
@@ -278,12 +291,13 @@ impl SysfsPower {
         self.next_poll.map(|due| due.saturating_duration_since(now))
     }
 
-    /// True when a poll is due (never polled, or the deadline has passed).
+    /// True when a poll is due (never polled, or the deadline has passed). While
+    /// event-driven there is no deadline, so only an explicit uevent read polls.
     #[must_use]
     pub fn is_due(&self, now: Instant) -> bool {
         match self.next_poll {
             Some(due) => now >= due,
-            None => true,
+            None => !self.event_driven,
         }
     }
 }

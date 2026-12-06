@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use fontdue::{Font, FontSettings};
 
+use crate::hash::FastMap;
+
 /// Font files tried in order, matching the chrome font the X11 path prefers.
 const CANDIDATES: &[&str] = &[
     "IBMPlexSans-Regular.ttf",
@@ -136,15 +138,15 @@ struct FontCache {
     /// Which `faces` entry a file opened as, so one face serves every character it covers.
     face_files: HashMap<std::path::PathBuf, usize>,
     /// The face index that draws each character `font` lacks; `None` when no installed face has it.
-    fallbacks: HashMap<char, Option<usize>>,
-    glyphs: HashMap<(char, u32), GlyphEntry>,
+    fallbacks: FastMap<char, Option<usize>>,
+    glyphs: FastMap<(char, u32), GlyphEntry>,
     /// Coverage bytes held by `glyphs`, kept in sync on insert, eviction and trim.
     glyph_bytes: usize,
     /// Advance widths of characters measured but never painted. Layout measures every word of a
     /// line (and every candidate line) through `advance`; without this table each measure re-scales
     /// the same glyph in `fontdue` and re-rasterizes nothing. Entries are fixed-size and capped by
     /// `CACHE_LIMIT`, so this table is already byte-bounded.
-    advances: HashMap<(char, u32), AdvanceEntry>,
+    advances: FastMap<(char, u32), AdvanceEntry>,
     /// Monotonic use counter shared by both tables; wrapping only costs eviction order.
     uses: u64,
 }
@@ -153,7 +155,7 @@ struct FontCache {
 /// be tested without parsing a font. Callers keep ownership of the table and its byte count; this
 /// function only restores the invariant that `incoming` bytes fit under both caps.
 fn evict_for_glyph(
-    glyphs: &mut HashMap<(char, u32), GlyphEntry>,
+    glyphs: &mut FastMap<(char, u32), GlyphEntry>,
     glyph_bytes: &mut usize,
     incoming: usize,
 ) -> bool {
@@ -182,9 +184,9 @@ impl FontCache {
             font,
             faces: Vec::new(),
             face_files: HashMap::new(),
-            fallbacks: HashMap::new(),
-            glyphs: HashMap::new(),
-            advances: HashMap::new(),
+            fallbacks: FastMap::default(),
+            glyphs: FastMap::default(),
+            advances: FastMap::default(),
             uses: 0,
             glyph_bytes: 0,
         }
@@ -1136,7 +1138,7 @@ mod tests {
 
     #[test]
     fn glyph_cache_evicts_coldest_entry_first() {
-        let mut glyphs = HashMap::new();
+        let mut glyphs = FastMap::default();
         let mut bytes = 0;
         let px = 12.0f32.to_bits();
         for (ch, used) in [('a', 10u64), ('b', 20), ('c', 30)] {
@@ -1156,7 +1158,7 @@ mod tests {
 
     #[test]
     fn glyph_cache_evicts_repeatedly_until_bytes_fit() {
-        let mut glyphs = HashMap::new();
+        let mut glyphs = FastMap::default();
         let mut bytes = 0;
         let px = 14.0f32.to_bits();
         for (index, used) in [('a', 1u64), ('b', 2), ('c', 3), ('d', 4)] {
@@ -1174,7 +1176,7 @@ mod tests {
 
     #[test]
     fn glyph_cache_entry_cap_evicts_coldest() {
-        let mut glyphs = HashMap::new();
+        let mut glyphs = FastMap::default();
         let mut bytes = 0;
         for index in 0..CACHE_LIMIT {
             let entry = fake_glyph(1, index as u64);
@@ -1190,7 +1192,7 @@ mod tests {
 
     #[test]
     fn glyph_cache_keeps_oversized_glyph_uncached() {
-        let mut glyphs = HashMap::new();
+        let mut glyphs = FastMap::default();
         let mut bytes = 0;
         assert!(
             !evict_for_glyph(&mut glyphs, &mut bytes, GLYPH_BYTE_CAP + 1),

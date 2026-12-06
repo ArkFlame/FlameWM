@@ -64,7 +64,7 @@ impl State {
 
     /// Arms one bounded timer so a paced resize request still gets its trailing paint even when no
     /// other event wakes the loop. Idle time never arms a timer (`remaining` is `None` then).
-    fn arm_resize_paint_timer(&self, wait: Duration) {
+    pub(super) fn arm_resize_paint_timer(&self, wait: Duration) {
         if self.resize_paint_timer_armed.replace(true) {
             return;
         }
@@ -92,6 +92,15 @@ impl State {
             self.request_winit_frame();
             self.ping_drm();
         }
+    }
+
+    /// Defers a full-scene build that the tty build budget refused. The scene change stays owed
+    /// (`scene_dirty` is set again, so nothing is dropped) and the paced timer wakes the loop after
+    /// `wait` to try the build again.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn defer_scene_build(&self, wait: Duration) {
+        self.scene_dirty.set(true);
+        self.arm_resize_paint_timer(wait);
     }
 
     /// True when the host window draws the pointer itself: a named theme cursor (or none). Client

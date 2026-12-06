@@ -410,40 +410,67 @@ impl Drm {
         let cached = self.scene.take();
         // Same rule as `scene_build`: a cached scene and no scene change makes this a cursor-only paint.
         let cursor_only = cached.is_some() && !scene_dirty;
-        let scene = if let (SceneBuild::CursorOnly, Some(mut scene)) =
-            (scene_build(cached.is_some(), scene_dirty), cached)
-        {
-            // Pointer motion: the window, decoration and backdrop elements are still valid, so
-            // only the cursor slice of the cached list is swapped.
-            crate::pointer_stats::bump(crate::pointer_stats::Event::PaintCursorOnly);
-            let count = cursor.len();
-            scene
-                .elements
-                .splice(0..scene.cursor_len, cursor)
-                .for_each(drop);
-            scene.cursor_len = count;
-            scene
-        } else {
-            // Same blurred desktop capture as the winit path, so DRM menus and titlebars match.
-            crate::pointer_stats::bump(crate::pointer_stats::Event::PaintFullScene);
-            // The stale-surface sweep walks every tracked surface, so it runs only when the scene is
-            // rebuilt; a cursor-only paint draws the cached list and cannot see a dead key.
-            state.prune_dead_surface_outputs();
-            let output_size = state.physical_output_size();
-            if let Err(error) =
-                render::refresh_desktop_backdrop(state, &mut self.renderer, output_size)
-            {
-                eprintln!("flamewm-wayland: desktop backdrop failed: {error}");
+        let scene = match (scene_build(cached.is_some(), scene_dirty), cached) {
+            (SceneBuild::CursorOnly, Some(mut scene)) => {
+                // Pointer motion: the window, decoration and backdrop elements are still valid, so
+                // only the cursor slice of the cached list is swapped.
+                crate::pointer_stats::bump(crate::pointer_stats::Event::PaintCursorOnly);
+                let count = cursor.len();
+                scene
+                    .elements
+                    .splice(0..scene.cursor_len, cursor)
+                    .for_each(drop);
+                scene.cursor_len = count;
+                scene
             }
-            if let Err(error) = render::refresh_dock_backdrops(state, &mut self.renderer) {
-                eprintln!("flamewm-wayland: dock backdrop failed: {error}");
-            }
-            let cursor_len = cursor.len();
-            let mut elements = cursor;
-            render::build_elements_into(state, &mut self.renderer, &mut elements);
-            SceneCache {
-                elements,
-                cursor_len,
+            (_, stale) => {
+                // The full build is the expensive part of a paint: admit it against the rolling
+                // budget, and time the admitted ones so the next window sees their cost.
+                let started = Instant::now();
+                match state.build_budget.admit(started) {
+                    Ok(()) => {
+                        // Same blurred desktop capture as the winit path, so DRM menus and titlebars match.
+                        crate::pointer_stats::bump(crate::pointer_stats::Event::PaintFullScene);
+                        // The stale-surface sweep walks every tracked surface, so it runs only when the scene is
+                        // rebuilt; a cursor-only paint draws the cached list and cannot see a dead key.
+                        state.prune_dead_surface_outputs();
+                        let output_size = state.physical_output_size();
+                        if let Err(error) =
+                            render::refresh_desktop_backdrop(state, &mut self.renderer, output_size)
+                        {
+                            eprintln!("flamewm-wayland: desktop backdrop failed: {error}");
+                        }
+                        if let Err(error) =
+                            render::refresh_dock_backdrops(state, &mut self.renderer)
+                        {
+                            eprintln!("flamewm-wayland: dock backdrop failed: {error}");
+                        }
+                        let cursor_len = cursor.len();
+                        let mut elements = cursor;
+                        render::build_elements_into(state, &mut self.renderer, &mut elements);
+                        state.build_budget.record(started.elapsed());
+                        SceneCache {
+                            elements,
+                            cursor_len,
+                        }
+                    }
+                    Err(next) => {
+                        // Over budget: the scene change stays owed and the paced timer paints again at
+                        // `next`. Meanwhile the last scene is shown with its cursor, so the frame is
+                        // never blank; with no scene yet there is nothing to show, so the paint waits.
+                        state.defer_scene_build(next.saturating_duration_since(started));
+                        let Some(mut scene) = stale else {
+                            return;
+                        };
+                        let count = cursor.len();
+                        scene
+                            .elements
+                            .splice(0..scene.cursor_len, cursor)
+                            .for_each(drop);
+                        scene.cursor_len = count;
+                        scene
+                    }
+                }
             }
         };
         let elements = &scene.elements;

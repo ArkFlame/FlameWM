@@ -113,6 +113,109 @@ pub(crate) struct CachedPaint {
     pub(crate) scroll_fingerprint: u64,
 }
 
+/// Coverage-relevant projection of one paint command: exactly the fields
+/// `native::coverage` reads, so equal projections produce equal shape spans.
+#[derive(Clone, Copy, PartialEq)]
+enum CoverageItem {
+    Rect { rect: Rect, radius: f32 },
+    Clip(Rect),
+    PopClip,
+}
+
+impl CoverageItem {
+    fn of(command: &PaintCommand) -> Option<Self> {
+        match command {
+            PaintCommand::FillRect {
+                rect,
+                color,
+                radius,
+            }
+            | PaintCommand::StrokeRect {
+                rect,
+                color,
+                radius,
+                ..
+            } => (color.a != 0).then_some(Self::Rect {
+                rect: *rect,
+                radius: *radius,
+            }),
+            PaintCommand::Image { rect, .. }
+            | PaintCommand::ScrollbarTrack { rect, .. }
+            | PaintCommand::ScrollbarThumb { rect, .. } => Some(Self::Rect {
+                rect: *rect,
+                radius: 0.0,
+            }),
+            PaintCommand::PushClip { rect } => Some(Self::Clip(*rect)),
+            PaintCommand::PopClip => Some(Self::PopClip),
+            PaintCommand::Text { .. }
+            | PaintCommand::TextShadow { .. }
+            | PaintCommand::NodeBackdrop { .. } => None,
+        }
+    }
+}
+
+/// Exact inputs of the last coverage-derived bounding mask. `build_coverage_scaled` reads only
+/// the fields kept in `items`, so an equal projection means the spans are unchanged: a hover
+/// that recolours a row skips coverage rasterization and the XShape request. `applied` ties the
+/// entry to the hash latched by `shape_needs_apply`; any other shape writer resets that latch.
+#[derive(Default)]
+pub(crate) struct CoverageMaskCache {
+    items: Vec<CoverageItem>,
+    width: u32,
+    height: u32,
+    scale_bits: u32,
+    applied: u64,
+}
+
+impl CoverageMaskCache {
+    /// Whether `commands` at `width` x `height` x `scale` rasterize to the mask latched as
+    /// `applied`.
+    pub(crate) fn matches(
+        &self,
+        commands: &[PaintCommand],
+        width: u32,
+        height: u32,
+        scale: f32,
+        applied: Option<u64>,
+    ) -> bool {
+        if applied != Some(self.applied)
+            || self.width != width
+            || self.height != height
+            || self.scale_bits != scale.to_bits()
+        {
+            return false;
+        }
+        let mut items = self.items.iter();
+        for command in commands {
+            let Some(item) = CoverageItem::of(command) else {
+                continue;
+            };
+            if items.next() != Some(&item) {
+                return false;
+            }
+        }
+        items.next().is_none()
+    }
+
+    /// Records `commands` as the inputs of the spans latched as `applied`.
+    pub(crate) fn store(
+        &mut self,
+        commands: &[PaintCommand],
+        width: u32,
+        height: u32,
+        scale: f32,
+        applied: u64,
+    ) {
+        self.width = width;
+        self.height = height;
+        self.scale_bits = scale.to_bits();
+        self.applied = applied;
+        self.items.clear();
+        self.items
+            .extend(commands.iter().filter_map(CoverageItem::of));
+    }
+}
+
 unsafe fn free_cached_image(
     display: *mut Display,
     allocator: &mut X11ResourceAllocator,
@@ -257,6 +360,9 @@ pub(crate) struct X11App {
     /// Fixed dock/ring shape applied to this window. A paint does not change its geometry;
     /// avoid rebuilding and sorting thousands of coverage spans on every unrelated repaint.
     pub(crate) static_shape_applied: std::cell::Cell<Option<render::StaticShapeKey>>,
+    /// Exact paint inputs of the last coverage-derived bounding mask: hover rebuilds the
+    /// command list but rarely its geometry, so the spans and XShape request are kept.
+    pub(crate) coverage_mask: RefCell<CoverageMaskCache>,
     pub(crate) pending_damage: SurfaceDamage,
     /// Region painting for the opaque subset. **Opt-in** (`FLAMEWM_RENDER_REGION=1`): the live path
     /// paints Full, plus `RedrawPlan::Skip` when nothing changed. The incremental path is not safe
@@ -743,6 +849,7 @@ impl X11App {
             cached_layout_key: None,
             shape_applied: std::cell::Cell::new(None),
             static_shape_applied: std::cell::Cell::new(None),
+            coverage_mask: RefCell::new(CoverageMaskCache::default()),
             pending_damage: SurfaceDamage::Full,
             // Region paint: opt-in through `FLAMEWM_RENDER_REGION` (see `region_paint_enabled`),
             // and on by default for the desktop (a moving marquee otherwise repaints the whole
@@ -1256,5 +1363,67 @@ mod surface_visual_selection_tests {
             composited_argb_for_surface(X11WindowRole::Normal, false, true, false, Some(())),
             Some(())
         );
+    }
+}
+
+#[cfg(test)]
+mod coverage_mask_tests {
+    use super::*;
+
+    fn fill(x: f32, alpha: u8) -> PaintCommand {
+        PaintCommand::FillRect {
+            rect: Rect::new(x, 0.0, 10.0, 4.0),
+            color: Color {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: alpha,
+            },
+            radius: 2.0,
+        }
+    }
+
+    fn text() -> PaintCommand {
+        PaintCommand::Text {
+            x: 0.0,
+            y: 0.0,
+            color: Color::rgb(0, 0, 0),
+            size: 12.0,
+            weight: 400,
+            text: "hi".into(),
+            family: None,
+        }
+    }
+
+    #[test]
+    fn coverage_projection_ignores_colour_and_text_but_not_geometry() {
+        let mut cache = CoverageMaskCache::default();
+        let commands = vec![
+            fill(0.0, 255),
+            text(),
+            PaintCommand::PushClip {
+                rect: Rect::new(0.0, 0.0, 8.0, 4.0),
+            },
+            PaintCommand::PopClip,
+        ];
+        cache.store(&commands, 20, 10, 1.0, 7);
+        assert!(cache.matches(&commands, 20, 10, 1.0, Some(7)));
+
+        // A recoloured fill still covers the same rows.
+        let mut recoloured = commands.clone();
+        recoloured[0] = fill(0.0, 128);
+        assert!(cache.matches(&recoloured, 20, 10, 1.0, Some(7)));
+
+        // A fully transparent fill drops out of coverage, so the projection differs.
+        let mut transparent = commands.clone();
+        transparent[0] = fill(0.0, 0);
+        assert!(!cache.matches(&transparent, 20, 10, 1.0, Some(7)));
+
+        // Geometry, scale and the applied latch are all part of the key.
+        let mut moved = commands.clone();
+        moved[0] = fill(1.0, 255);
+        assert!(!cache.matches(&moved, 20, 10, 1.0, Some(7)));
+        assert!(!cache.matches(&commands, 20, 10, 1.5, Some(7)));
+        assert!(!cache.matches(&commands, 20, 10, 1.0, Some(8)));
     }
 }

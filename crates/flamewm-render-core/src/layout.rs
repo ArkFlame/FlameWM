@@ -76,10 +76,20 @@ impl LayoutResult {
         for index in self.z_order.iter().copied().rev() {
             let index = index as usize;
             let node = &document.document.nodes[index];
-            if node.action.is_empty() || !document.is_effectively_visible(index as u32) {
+            if node.action.is_empty() {
                 continue;
             }
-            if self.boxes.get(index)?.rect.contains(x, y) {
+            // The rect test is a few compares; visibility walks the ancestors. Hit-test runs on every
+            // pointer motion over every actionable node, so test the rect first and ask visibility
+            // only for the nodes under the pointer. A missing box keeps its old meaning: it ends the
+            // search only for a visible node.
+            let Some(layout_box) = self.boxes.get(index) else {
+                if document.is_effectively_visible(index as u32) {
+                    return None;
+                }
+                continue;
+            };
+            if layout_box.rect.contains(x, y) && document.is_effectively_visible(index as u32) {
                 return Some(index as u32);
             }
         }

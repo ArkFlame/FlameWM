@@ -46,15 +46,15 @@ impl ShellLoop {
         let _project = shell_stage!("shell.start.open.project");
         // This projection re-requests every visible icon under the current theme.
         self.start_icons_stale = false;
-        // Borrowed, not cloned: the model owns every indexed application, so a per-tick clone
-        // allocated O(apps) strings on each wheel step. Disjoint fields keep the borrow legal.
         let category = self.start_category;
-        let query = self.start_query.clone();
         let session = self.shell.snapshot().session;
         self.ensure_loader();
         // Keep the stored offset in range (favorites removal can shrink the list).
         self.start_scroll = self.start_scroll_rows();
         let scroll_rows = self.start_scroll;
+        // Borrowed, not cloned: the query used to be cloned into a fresh String on every
+        // projection. Disjoint fields keep the borrow legal next to the loader.
+        let query = &self.start_query;
         let loader = self.icon_loader.as_mut();
         // ONE unified document on the single Start surface: categories +
         // search + app rows + power rows project in one pass, so one
@@ -65,7 +65,7 @@ impl ShellLoop {
                 document,
                 start_model,
                 category,
-                &query,
+                query,
                 &session,
                 loader,
                 scroll_rows,
@@ -180,13 +180,12 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         delta: isize,
     ) -> Result<bool, UiBackendError> {
-        // One row build per wheel tick: the clamp bound and the current offset share `total`.
-        let total = projection::start_program_rows(
+        // One row count per wheel tick: the clamp bound and the current offset share `total`.
+        let total = projection::start_program_row_count(
             &self.start_model,
             self.start_category,
             &self.start_query,
-        )
-        .len();
+        );
         let max = projection::start_scroll_max(total);
         let current = projection::start_scroll_step(self.start_scroll, 0, max);
         let next = projection::start_scroll_step(current, delta, max);
@@ -225,12 +224,11 @@ impl ShellLoop {
 
     /// Current Start list offset in rows, clamped to the live application count.
     pub(crate) fn start_scroll_rows(&self) -> usize {
-        let total = projection::start_program_rows(
+        let total = projection::start_program_row_count(
             &self.start_model,
             self.start_category,
             &self.start_query,
-        )
-        .len();
+        );
         projection::start_scroll_step(self.start_scroll, 0, projection::start_scroll_max(total))
     }
 
@@ -246,12 +244,33 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         slot: usize,
     ) -> Result<(), UiBackendError> {
+        // One count and one row lookup per pointer motion: no Start row list is built.
+        // Same result as start_selectable_window / start_visible_count / start_scroll_rows.
+        let total = projection::start_program_row_count(
+            &self.start_model,
+            self.start_category,
+            &self.start_query,
+        );
+        let scroll = projection::start_scroll_step(
+            self.start_scroll,
+            0,
+            projection::start_scroll_max(total),
+        );
+        let selectable = slot < async_projection::START_APP_SLOT_COUNT
+            && projection::start_program_row_at(
+                &self.start_model,
+                self.start_category,
+                &self.start_query,
+                scroll + slot,
+            )
+            .is_some_and(|row| row.is_selectable());
+        let count = total
+            .saturating_sub(scroll)
+            .min(async_projection::START_APP_SLOT_COUNT);
         // Pointer over a letter header clears the highlight instead of selecting it.
-        let selectable = self.start_selectable_window();
-        if selectable.get(slot) != Some(&true) {
+        if !selectable {
             return self.reset_start_selection(runtime);
         }
-        let count = self.start_visible_count();
         if self.start_selection.hover(slot, count) {
             self.project_start_selection(runtime)?;
         }
@@ -270,9 +289,18 @@ impl ShellLoop {
     }
 
     pub(super) fn start_visible_count(&self) -> usize {
-        projection::start_program_rows(&self.start_model, self.start_category, &self.start_query)
-            .len()
-            .saturating_sub(self.start_scroll_rows())
+        let total = projection::start_program_row_count(
+            &self.start_model,
+            self.start_category,
+            &self.start_query,
+        );
+        let scroll = projection::start_scroll_step(
+            self.start_scroll,
+            0,
+            projection::start_scroll_max(total),
+        );
+        total
+            .saturating_sub(scroll)
             .min(async_projection::START_APP_SLOT_COUNT)
     }
 
@@ -280,10 +308,25 @@ impl ShellLoop {
         &mut self,
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
+        // One row count serves the visible count (the same value `start_visible_count` derives);
+        // the helper would count the Start list twice on every highlight change.
+        let total = projection::start_program_row_count(
+            &self.start_model,
+            self.start_category,
+            &self.start_query,
+        );
+        let scroll = projection::start_scroll_step(
+            self.start_scroll,
+            0,
+            projection::start_scroll_max(total),
+        );
+        let visible_count = total
+            .saturating_sub(scroll)
+            .min(async_projection::START_APP_SLOT_COUNT);
         let highlighted = self
             .start_selection
             .highlighted()
-            .filter(|index| *index < self.start_visible_count());
+            .filter(|index| *index < visible_count);
         runtime.with_document(self.surfaces.start, |document| {
             async_projection::project_start_highlight(document, highlighted)
         })
