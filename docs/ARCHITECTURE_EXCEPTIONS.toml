@@ -518,3 +518,10 @@ capability = "renderer-dependency"
 reason = "Dev-dependency only: the widget paint-count test reads render-core incremental damage; nothing in the shipped desktop binary links it."
 canonical_target = "crates/flamewm-desktop/Cargo.toml"
 remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-wm-wayland/src/drm/outputs.rs"
+capability = "j11-g08-prefixed-env"
+reason = "Reads the third-party `SMITHAY_USE_LEGACY` switch to know whether the legacy KMS retry already ran; smithay defines this name, FlameWM only re-execs with it once."
+canonical_target = "crates/flamewm-wm-wayland/src/drm/outputs.rs"
+remove_by = "0.3.0"
