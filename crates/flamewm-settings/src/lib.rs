@@ -47,6 +47,7 @@ mod default_apps_page;
 mod dock_page;
 mod hotkeys;
 mod input;
+mod installed_fonts;
 mod labels;
 mod location;
 mod nav;
@@ -125,6 +126,8 @@ pub struct SettingsApplication<T: ControlTransport> {
     scale_drag: Option<(OutputId, u64, u16)>,
     /// Arrow keys affect scale only after the slider is focused by pointer.
     scale_slider_focused: bool,
+    /// Installed font families, listed once per window (fontconfig is slow and the set rarely changes).
+    font_families: Option<Vec<String>>,
     /// Sidebar search text and whether the search field takes typed text.
     nav_query: String,
     nav_search_focused: bool,

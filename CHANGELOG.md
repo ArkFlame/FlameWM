@@ -1,3 +1,10 @@
+## Unreleased — Pick any installed font
+
+- Feature: Settings > Fonts > Font family steps through every installed family (`‹` previous, `›` / the name next, wrapping) instead of three built-in names. The list comes from `fc-list` (3 s bound), so `/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts` (honours `XDG_DATA_HOME`), `~/.fonts` and fontconfig-configured directories all count; without fontconfig the font directories are scanned by file name. The current family and the three defaults are always listed. A `fontFamily` written through the control path is accepted as typed.
+- Fix (X11): family names containing `-`, `:`, `,`, `=` or `\` were cut short in the Xft pattern and silently resolved to another font; they are now escaped.
+- Fix (Wayland software glyph path): the chosen family now reaches the renderer (resolved with `fc-match`, accepted only when fontconfig really has that family); before, the fixed IBM Plex / Noto / DejaVu candidate list was always used. The Wayland titlebar font (`flamewm-wm-wayland/src/font.rs`) still uses its fixed candidates.
+- Tests: `installed_fonts` (parser, de-duplication, wrap-around, `~/.fonts` and `~/.local/share/fonts` scan), Xft pattern escaping, `fc-match` answer parsing.
+
 ## 0.1.9 — Bounded startup failure and recovery
 
 - Session: a failed session now ends at a plain-text recovery screen (`flamewm-session-recovery`, no compositor or X needed): reason, log paths, "Press Enter to return to the login screen". Enter, EOF, hang-up, TERM or the timeout (`FLAMEWM_RECOVERY_TIMEOUT_S`, default 90) return to the display manager. Safe mode no longer starts an invisible Xvfb or an interactive shell unless `FLAMEWM_SAFE_ALLOW_XVFB=1` / `FLAMEWM_SAFE_SHELL=1`.

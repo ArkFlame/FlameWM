@@ -579,11 +579,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
             .map_err(control_error)
     }
 
-    pub(crate) fn cycle_font_family(&mut self) -> Result<(), String> {
-        const FAMILIES: [&str; 3] = ["IBM Plex Sans", "Noto Sans", "DejaVu Sans"];
+    /// Steps `fontFamily` through every installed family (`step` 1 = next, -1 = previous), wrapping.
+    pub(crate) fn step_font_family(&mut self, step: i8) -> Result<(), String> {
         let current = self.text_setting("fontFamily")?;
-        let next = cycle_text(&FAMILIES, &current);
-        self.apply_text("fontFamily", next.to_owned())
+        let families = self
+            .font_families
+            .get_or_insert_with(|| installed_fonts::installed_families(&current));
+        let next = installed_fonts::step_family(families, &current, step)
+            .ok_or_else(|| "no installed font families found".to_owned())?
+            .to_owned();
+        self.apply_text("fontFamily", next)
     }
 
     pub(crate) fn cycle_panel_edge(&mut self) -> Result<(), String> {

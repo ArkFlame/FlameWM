@@ -245,6 +245,7 @@ impl RuntimeDocument {
         if family.trim().is_empty() {
             return Err("UI font family cannot be empty".to_string());
         }
+        crate::glyphs::set_preferred_family(&family);
         self.ui_font_family = family;
         Ok(())
     }

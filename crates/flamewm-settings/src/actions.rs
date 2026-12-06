@@ -105,7 +105,7 @@ pub(crate) enum SettingsAction {
     TaskbarEdgeCycle,
     TaskbarEdge(PanelEdge),
     TaskbarSizeCycle,
-    FontFamilyCycle,
+    FontFamilyStep(i8),
     Hotkey(&'static str, HotkeyOperation),
     /// Output row `slot` on the current output page.
     DisplaySelect(usize),
@@ -813,7 +813,8 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
         "settings.wallpaper.clear" => Ok(SettingsAction::WallpaperClear),
         "settings.taskbar.position" => Ok(SettingsAction::TaskbarEdgeCycle),
         "settings.taskbar.size" => Ok(SettingsAction::TaskbarSizeCycle),
-        "settings.font.family" => Ok(SettingsAction::FontFamilyCycle),
+        "settings.font.family" => Ok(SettingsAction::FontFamilyStep(1)),
+        "settings.font.family.prev" => Ok(SettingsAction::FontFamilyStep(-1)),
         "settings.decoration.rounded" => Ok(SettingsAction::TextSelect {
             key: "decoration",
             value: "rounded",

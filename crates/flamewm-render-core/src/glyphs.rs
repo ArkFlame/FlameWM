@@ -200,6 +200,74 @@ impl FontCache {
 
 static FONT: Mutex<Option<Option<FontCache>>> = Mutex::new(None);
 
+/// The family the user chose (Settings > Fonts). `None` keeps the built-in candidate order.
+static PREFERRED_FAMILY: Mutex<Option<String>> = Mutex::new(None);
+
+/// Selects the UI family for this process's software glyph path. The font file is resolved through
+/// `fc-match` (so `~/.fonts`, `~/.local/share/fonts` and any fontconfig directory work) and only accepted when
+/// fontconfig really has that family, never a substitute. An unknown family keeps the candidate list.
+/// A changed family drops the loaded font so the next text call loads the new one; the same family is a no-op.
+pub fn set_preferred_family(family: &str) {
+    let family = family.trim();
+    let wanted = (!family.is_empty()).then(|| family.to_owned());
+    let Ok(mut preferred) = PREFERRED_FAMILY.lock() else {
+        return;
+    };
+    if *preferred == wanted {
+        return;
+    }
+    *preferred = wanted;
+    drop(preferred);
+    unload();
+}
+
+/// File of an installed family via `fc-match` with a 3 s bound; `None` when fontconfig is missing, times out or
+/// answers with a different (substituted) family.
+fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("fc-match")
+        .args(["-f", "%{family}\n%{file}\n", family])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    parse_fc_match(&reader.join().ok()?, family)
+}
+
+/// `family\nfile\n` from `fc-match`: the file when one of the answered family names equals `wanted`.
+fn parse_fc_match(output: &str, wanted: &str) -> Option<std::path::PathBuf> {
+    let mut lines = output.lines();
+    let families = lines.next()?;
+    let file = lines.next()?.trim();
+    let matches = families
+        .split(',')
+        .any(|name| name.trim().eq_ignore_ascii_case(wanted));
+    (matches && !file.is_empty()).then(|| std::path::PathBuf::from(file))
+}
+
 /// Caps the cache so a hostile stream of distinct sizes cannot grow memory without bound.
 const CACHE_LIMIT: usize = 1024;
 
@@ -211,6 +279,13 @@ fn bundled_font_failure_notice(cause: &str) -> String {
 }
 
 fn find_font() -> Option<Font> {
+    let preferred = PREFERRED_FAMILY.lock().ok().and_then(|guard| guard.clone());
+    if let Some(file) = preferred.as_deref().and_then(preferred_font_file)
+        && let Ok(bytes) = std::fs::read(&file)
+        && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+    {
+        return Some(font);
+    }
     /// Collects every candidate font file under `dir`, at most `depth` levels deep, in readdir
     /// order. One walk serves all candidates instead of re-reading the same directory tree once
     /// per candidate (five system-wide walks on a cold start).
@@ -973,5 +1048,34 @@ mod tests {
         );
         assert!(glyphs.is_empty(), "no entries touched");
         assert_eq!(bytes, 0, "byte count untouched");
+    }
+}
+
+#[cfg(test)]
+mod preferred_family_tests {
+    use super::parse_fc_match;
+
+    #[test]
+    fn accepts_the_requested_family_and_returns_its_file() {
+        let path = parse_fc_match(
+            "DejaVu Serif,DejaVu Serif Condensed\n/home/u/.fonts/DejaVuSerif.ttf\n",
+            "dejavu serif",
+        );
+        assert_eq!(
+            path.as_deref(),
+            Some(std::path::Path::new("/home/u/.fonts/DejaVuSerif.ttf"))
+        );
+    }
+
+    #[test]
+    fn rejects_a_fontconfig_substitute() {
+        assert_eq!(
+            parse_fc_match(
+                "DejaVu Sans\n/usr/share/fonts/DejaVuSans.ttf\n",
+                "Not Installed"
+            ),
+            None
+        );
+        assert_eq!(parse_fc_match("", "X"), None);
     }
 }

@@ -82,7 +82,8 @@ impl XftBackend {
 
         for family in families {
             let pattern = format!(
-                "{family}:pixelsize={}:weight={weight_name}:antialias=true:hinting=true:hintstyle=hintslight:rgba=none",
+                "{}:pixelsize={}:weight={weight_name}:antialias=true:hinting=true:hintstyle=hintslight:rgba=none",
+                escape_pattern_family(family),
                 key.pixels
             );
             let c_pattern =
@@ -171,5 +172,37 @@ impl Drop for XftBackend {
         // SAFETY: teardown only touches backend-owned Xft handles while `display`
         // remains live; draining first guarantees each handle is freed once.
         unsafe { self.release_resources() };
+    }
+}
+
+/// Escapes a family name for an Xft/fontconfig pattern string. The pattern grammar treats `\`, `-`, `:`, `,` and
+/// `=` as syntax, so a family such as `Source Code Pro, Semibold` or `Foo-Bar` must be written with a backslash
+/// before each of them or the name is cut short and silently resolves to another font.
+pub(super) fn escape_pattern_family(family: &str) -> String {
+    let mut escaped = String::with_capacity(family.len());
+    for character in family.chars() {
+        if matches!(character, '\\' | '-' | ':' | ',' | '=') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod pattern_family_tests {
+    use super::escape_pattern_family;
+
+    #[test]
+    fn plain_family_names_are_unchanged() {
+        assert_eq!(escape_pattern_family("DejaVu Serif"), "DejaVu Serif");
+    }
+
+    #[test]
+    fn pattern_syntax_characters_are_escaped() {
+        assert_eq!(
+            escape_pattern_family("Foo-Bar: X,Y=Z\\"),
+            "Foo\\-Bar\\: X\\,Y\\=Z\\\\"
+        );
     }
 }

@@ -34,6 +34,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             token_revision: std::cell::Cell::new(None),
             scale_drag: None,
             scale_slider_focused: false,
+            font_families: None,
             nav_query: String::new(),
             nav_search_focused: false,
             api_key_draft: None,
@@ -1186,7 +1187,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             // Size is the global `taskbarHeight` service setting, shared by all outputs.
             SettingsAction::TaskbarSizeCycle => self.set_taskbar_size(1)?,
-            SettingsAction::FontFamilyCycle => self.cycle_font_family()?,
+            SettingsAction::FontFamilyStep(step) => self.step_font_family(step)?,
             SettingsAction::Hotkey(action, operation) => self.handle_hotkey(action, operation)?,
             SettingsAction::DisplayArrange(side) => self.arrange_display(side)?,
             SettingsAction::DisplayCanvasNode => {}
