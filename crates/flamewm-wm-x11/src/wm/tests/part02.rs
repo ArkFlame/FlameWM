@@ -396,11 +396,11 @@ fn removed_output_rehomes_floating_snapped_and_maximized_clients() {
         2,
     );
     assert_eq!(margined, Rect::new(2, 2, 1916, 1036));
-    // Fullscreen is left to its own owner; reconcile must not move it.
+    // Fullscreen fills the surviving output's work area, so the taskbar stays visible.
     let fullscreen = Rect::new(2000, 0, 1920, 1080);
     assert_eq!(
         rehome_outer(PlacementMode::Fullscreen, fullscreen, &surviving, global, 0),
-        fullscreen
+        Rect::new(0, 0, 1920, 1040)
     );
     // A client already inside the surviving layout is untouched.
     let inside = Rect::new(100, 100, 300, 200);

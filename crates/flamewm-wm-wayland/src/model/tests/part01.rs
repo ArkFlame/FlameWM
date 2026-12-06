@@ -227,6 +227,77 @@ fn top_left_corner_moves_both_origin_axes_and_keeps_the_far_corner() {
 }
 
 #[test]
+fn top_edge_of_a_decorated_frame_resizes_and_the_rest_of_the_titlebar_drags() {
+    let mut model = WindowModel::new(1);
+    model.add(1, Rect::new(100, 100, 300, 300), 0);
+    let window = model.get(1).unwrap();
+    let (frame, rect) = (window.frame(), window.rect);
+    let top_edge = ResizeEdge {
+        left: false,
+        right: false,
+        top: true,
+        bottom: false,
+    };
+    // Top RESIZE_GRIP rows of the frame (the titlebar band) grab the top edge, mid-width.
+    let mid_x = f64::from(frame.x + frame.w / 2);
+    let top_y = f64::from(frame.y) + 2.0;
+    assert_eq!(model.hit(mid_x, top_y), Some(Hit::Resize(1)));
+    assert_eq!(resize_edge_at(frame, rect, mid_x, top_y), top_edge);
+    // Below the grip the titlebar still drags.
+    let below = f64::from(frame.y + RESIZE_GRIP) + 2.0;
+    assert_eq!(model.hit(mid_x, below), Some(Hit::Titlebar(1)));
+    // Buttons keep their clicks inside the top band.
+    let close = button_rect(frame, Button::Close);
+    let close_x = f64::from(close.x + close.w / 2);
+    assert_eq!(
+        model.hit(close_x, top_y),
+        Some(Hit::Button(1, Button::Close))
+    );
+    // Corners keep their two-axis edges.
+    let corner = resize_edge_at(frame, rect, f64::from(frame.x) + 2.0, top_y);
+    assert_eq!(
+        corner,
+        ResizeEdge {
+            left: true,
+            right: false,
+            top: true,
+            bottom: false
+        }
+    );
+    // Titlebars off: the frame is the client rect and the top band is the client's own grip.
+    model.configure(false, 0);
+    let window = model.get(1).unwrap();
+    let (frame, rect) = (window.frame(), window.rect);
+    assert_eq!(frame, rect);
+    let edge = resize_edge_at(frame, rect, mid_x, f64::from(frame.y) + 2.0);
+    assert_eq!(edge, top_edge);
+    assert_eq!(
+        model.hit(mid_x, f64::from(frame.y) + 2.0),
+        Some(Hit::Resize(1))
+    );
+}
+
+#[test]
+fn top_edge_drag_up_grows_down_shrinks_and_clamps_with_the_bottom_fixed() {
+    let start = Rect::new(100, 100, 300, 200);
+    let top = ResizeEdge {
+        left: false,
+        right: false,
+        top: true,
+        bottom: false,
+    };
+    // Drag up: origin moves up, bottom edge (300) stays.
+    assert_eq!(top.resized(start, 0, -30), Rect::new(100, 70, 300, 230));
+    // Drag down: origin moves down, bottom edge stays.
+    assert_eq!(top.resized(start, 0, 50), Rect::new(100, 150, 300, 150));
+    // Past the minimum height the top edge stops at bottom - MIN_CLIENT_H.
+    let clamped = top.resized(start, 0, 500);
+    assert_eq!(clamped.h, MIN_CLIENT_H);
+    assert_eq!(clamped.y + clamped.h, start.y + start.h);
+    assert_eq!(clamped.y, start.y + start.h - MIN_CLIENT_H);
+}
+
+#[test]
 fn quadrant_picks_the_corner_nearest_the_grab() {
     let rect = Rect::new(0, 0, 200, 100);
     let q = ResizeEdge::quadrant(rect, 150.0, 80.0);

@@ -355,7 +355,7 @@ fn every_markup_action_parses_to_a_controller_action() {
 
 #[test]
 fn sync_writes_content_without_unknown_ids_on_every_fixture() {
-    let accents = ["#EF4048", "#3DAEE9"];
+    let accents = ["#EF4048", "#3DAEE9", "#D32F2F"];
     for displays in display_fixtures() {
         for accent in accents {
             let app = application(settings_fixture(accent, "dark"), displays.clone());
@@ -392,7 +392,7 @@ fn outline_rows_follow_the_outlines_and_custom_window_toggles() {
     ];
     let window_body = "custom-window-outline-body";
     for (outlines, custom) in [(true, false), (true, true), (false, true), (false, false)] {
-        let mut snapshot = settings_fixture("#3DAEE9", "dark");
+        let mut snapshot = settings_fixture("#D32F2F", "dark");
         snapshot
             .values
             .insert("outlines".to_owned(), SettingValue::Boolean(outlines));
@@ -504,7 +504,7 @@ fn every_group_member_control_lives_inside_its_body_and_singles_stay_outside() {
 fn progressive_bodies_follow_their_switch_on_every_fixture() {
     for (group, switch, body) in SWITCH_BODIES {
         for on in [false, true] {
-            let mut snapshot = settings_fixture("#3DAEE9", "dark");
+            let mut snapshot = settings_fixture("#D32F2F", "dark");
             snapshot
                 .values
                 .insert("outlines".to_owned(), SettingValue::Boolean(true));
@@ -525,7 +525,7 @@ fn progressive_bodies_follow_their_switch_on_every_fixture() {
 
 #[test]
 fn toggling_a_switch_sends_only_the_switch_and_keeps_member_values() {
-    let mut snapshot = settings_fixture("#3DAEE9", "dark");
+    let mut snapshot = settings_fixture("#D32F2F", "dark");
     snapshot
         .values
         .insert("surfaceCustom".to_owned(), SettingValue::Boolean(false));
@@ -600,7 +600,7 @@ fn compiled_runtime_document_accepts_every_sync_write() {
     // The shipped document: settings.html compiled at build time, loaded by `view::document`.
     let mut document = crate::view::document().expect("compiled settings document");
     for displays in display_fixtures() {
-        let app = application(settings_fixture("#3DAEE9", "light"), displays);
+        let app = application(settings_fixture("#D32F2F", "light"), displays);
         app.sync(&mut document)
             .unwrap_or_else(|error| panic!("runtime document rejected a sync write: {error}"));
     }
@@ -653,7 +653,7 @@ fn every_visible_mode_slot_resolves_on_every_page() {
 
 #[test]
 fn settings_sync_projects_live_font_defaults_and_scale_slider_value() {
-    let mut settings = settings_fixture("#3DAEE9", "dark");
+    let mut settings = settings_fixture("#D32F2F", "dark");
     settings
         .values
         .insert("fontSizeOffset".into(), SettingValue::Integer(2));

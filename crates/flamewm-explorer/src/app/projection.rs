@@ -47,7 +47,7 @@ struct SidebarIds {
 /// Node ids for one list row slot.
 struct SlotIds {
     row:String, name:String, name_dim:String, size:String, modified:String, kind:String,
-    ico_thumb:String, ico:[String; ROW_ICONS.len()],
+    ico_thumb:String, lock:String, ico:[String; ROW_ICONS.len()],
 }
 /// Node ids for one Open With row.
 struct ChooserIds { choice:String, label:String, icon:String }
@@ -57,7 +57,7 @@ struct ChooserIds { choice:String, label:String, icon:String }
 struct IdTables {
     sidebar:Vec<SidebarIds>, rows:Vec<SlotIds>, tabs:Vec<String>, menus:Vec<String>,
     col_sep:[String;3], col_grip:[String;3], sort_asc:[String;4], sort_desc:[String;4],
-    crumbs:Vec<String>, dialog_lines:[String;4], dialog_buttons:[String;4],
+    crumbs:Vec<String>, crumb_seps:Vec<String>, dialog_lines:[String;4], dialog_buttons:[String;4],
     chooser:Vec<ChooserIds>,
 }
 thread_local! {
@@ -87,7 +87,7 @@ impl IdTables {
                 size:format!("size-{slot}"),
                 modified:format!("modified-{slot}"),
                 kind:format!("kind-{slot}"),
-                ico_thumb:format!("ico-{slot}-thumb"),
+                ico_thumb:format!("ico-{slot}-thumb"), lock:format!("lock-{slot}"),
                 ico:ROW_ICONS.map(|kind|format!("ico-{slot}-{kind}")),
             }).collect(),
             tabs:(0..TAB_SLOTS).map(|i|format!("tab-{i}")).collect(),
@@ -97,6 +97,7 @@ impl IdTables {
             sort_asc:["name","mod","size","kind"].map(|key|format!("sort-{key}-asc")),
             sort_desc:["name","mod","size","kind"].map(|key|format!("sort-{key}-desc")),
             crumbs:(0..BREADCRUMB_SLOTS).map(|i|format!("breadcrumb-{i}")).collect(),
+            crumb_seps:(0..BREADCRUMB_SLOTS).map(|i|format!("crumb-sep-{i}")).collect(),
             dialog_lines:std::array::from_fn(|i|format!("dialog-line-{i}")),
             dialog_buttons:std::array::from_fn(|i|format!("dialog-b{}",i+1)),
             chooser:(0..CHOICE_ROWS).map(|slot|ChooserIds{
@@ -220,6 +221,15 @@ thread_local! {
     #[allow(clippy::type_complexity)]
     static CRUMBS:RefCell<Option<(PathBuf,Rc<Vec<(String,PathBuf)>>)>>=const { RefCell::new(None) };
 }
+/// Whether the separator in front of crumb `slot` is shown: a visible crumb that is not the first one
+/// and does not follow the root "/" segment. Pure, so the separator layout is unit-testable.
+#[must_use]
+pub(crate) fn crumb_separator_shown(crumbs:Option<&[(String,PathBuf)]>,slot:usize)->bool {
+    let Some(crumbs)=crumbs else {return false};
+    if slot==0 || slot>=crumbs.len() {return false;}
+    crumbs[slot-1].0!="/"
+}
+
 fn breadcrumbs_cached(path:&Path)->Rc<Vec<(String,PathBuf)>> {
     CRUMBS.with(|cell|{
         let mut cell=cell.borrow_mut();
@@ -406,6 +416,11 @@ impl ExplorerApp {
             let crumb=crumbs.as_ref().and_then(|crumbs|crumbs.get(slot));
             doc.visible(id,crumb.is_some())?;
             if let Some((label,_))=crumb {doc.text_ref(id,label)?;}
+        }
+        // A non-clickable "/" between segments. The root segment already is "/", so no separator follows it.
+        for (slot,id) in ids.crumb_seps.iter().enumerate().take(BREADCRUMB_SLOTS) {
+            let shown=crumb_separator_shown(crumbs.as_ref().map(|crumbs|crumbs.as_slice()),slot);
+            doc.visible(id,shown)?;
         }
         doc.visible("address-text",crumbs.as_ref().is_none_or(|crumbs|crumbs.is_empty()))?;
         doc.background("address-text",if matches!(self.edit,Some(EditMode::Path)) && self.field.has_selection() {self.theme.selection_fill()} else {self.theme.clear()})?;
@@ -825,6 +840,7 @@ impl ExplorerApp {
             }
             RowIcon::Type(icon)=>self.show_type_icon(doc,slot,icon)?,
         }
+        doc.visible(&ids.lock,entry.locked)?;
         Ok(())
     }
 
@@ -915,6 +931,21 @@ impl ExplorerApp {
                     String::new(),
                 ],
                 [Some("Retry"),None,None,Some("Close")],
+            ),
+            Dialog::Access{diagnosis}=>(
+                diagnosis.title.into(),
+                vec![
+                    diagnosis.path.display().to_string(),
+                    format!("Owner: {} · Mode: {}",diagnosis.owner,diagnosis.mode),
+                    diagnosis.message.clone(),
+                    String::new(),
+                ],
+                [
+                    diagnosis.fixes.first().map(|fix|fix.label()),
+                    diagnosis.fixes.get(1).map(|fix|fix.label()),
+                    None,
+                    Some("OK"),
+                ],
             ),
         }
     }

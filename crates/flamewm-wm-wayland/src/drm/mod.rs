@@ -182,6 +182,36 @@ type Compositor = DrmCompositor<
 >;
 
 const CLEAR: [f32; 4] = [0.07, 0.08, 0.11, 1.0];
+
+/// Render flags for a pointer path. Hardware keeps `DEFAULT`, which lets the compositor place
+/// `Kind::Cursor` elements on the cursor plane. Software clears that one bit, so the pointer is
+/// composed into the primary plane with the scene and no plane is taken for it.
+pub(super) fn frame_flags(path: crate::cursor::CursorPath) -> FrameFlags {
+    match path {
+        crate::cursor::CursorPath::Hardware => FrameFlags::DEFAULT,
+        crate::cursor::CursorPath::Software => {
+            FrameFlags::DEFAULT.difference(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT)
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_flag_tests {
+    use super::*;
+    use crate::cursor::CursorPath;
+
+    #[test]
+    fn hardware_allows_the_cursor_plane_and_software_does_not() {
+        assert!(frame_flags(CursorPath::Hardware).contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+        assert!(
+            !frame_flags(CursorPath::Software).contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT)
+        );
+        // Only the cursor bit differs: the primary and overlay scanout permissions stay as they are.
+        let software = frame_flags(CursorPath::Software);
+        assert!(software.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+        assert!(software.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+    }
+}
 /// Delay of the retry armed only for a real sync or buffer error.
 const FRAME_RETRY: Duration = Duration::from_millis(16);
 /// How often one error may be retried before the output is left alone.
@@ -265,6 +295,9 @@ pub struct Drm {
     sync_fail_logged: bool,
     /// Failed libinput seat assignments so far; bounded by [`input_retry_delay`].
     input_failures: u32,
+    /// Relative pointer motion received since the last flush. Applied to the scene once per frame
+    /// (or before any non-motion input), so clients see at most one motion per frame.
+    motion: input::MotionBatch,
     handle: LoopHandle<'static, State>,
 }
 
@@ -357,6 +390,15 @@ impl Drm {
             return;
         }
 
+        // Pointer motion reaches the scene here, once per frame that is drawn. A motion that arrives
+        // while a flip is in flight is not applied by the deferred pass above, so it stays batched for
+        // the vblank that draws. The request the motion itself made is satisfied by this frame, which
+        // already shows the new pointer position, so it is consumed instead of costing a second paint.
+        if let Some(motion) = self.motion.take() {
+            input::apply_motion(state, motion);
+            let _ = state.take_redraw();
+        }
+
         // Cursor first: it is the topmost element and the one the cursor plane can take. It is rebuilt
         // on every paint, since its position is the common reason to paint at all.
         let cursor = state.cursors.elements(
@@ -367,11 +409,14 @@ impl Drm {
         );
         let scene_dirty = state.take_scene_dirty();
         let cached = self.scene.take();
+        // Same rule as `scene_build`: a cached scene and no scene change makes this a cursor-only paint.
+        let cursor_only = cached.is_some() && !scene_dirty;
         let scene = if let (SceneBuild::CursorOnly, Some(mut scene)) =
             (scene_build(cached.is_some(), scene_dirty), cached)
         {
             // Pointer motion: the window, decoration and backdrop elements are still valid, so
             // only the cursor slice of the cached list is swapped.
+            crate::pointer_stats::bump(crate::pointer_stats::Event::PaintCursorOnly);
             let count = cursor.len();
             scene
                 .elements
@@ -381,6 +426,7 @@ impl Drm {
             scene
         } else {
             // Same blurred desktop capture as the winit path, so DRM menus and titlebars match.
+            crate::pointer_stats::bump(crate::pointer_stats::Event::PaintFullScene);
             let output_size = state.physical_output_size();
             if let Err(error) =
                 render::refresh_desktop_backdrop(state, &mut self.renderer, output_size)
@@ -429,7 +475,7 @@ impl Drm {
             }
         }
 
-        if self.draw_pass(state, elements, has_callback) {
+        if self.draw_pass(state, elements, has_callback, cursor_only) {
             // The kernel rejected an atomic state. That is a leftover from whoever owned the CRTCs
             // before us rather than an unusable output, so the device state is reset and the pass
             // is repeated once, exactly like anvil's `render_surface`. It cannot loop: the second
@@ -446,7 +492,7 @@ impl Drm {
                             );
                         }
                     }
-                    self.draw_pass(state, elements, has_callback);
+                    self.draw_pass(state, elements, has_callback, cursor_only);
                 }
                 Err(error) => eprintln!("flamewm-wayland: device reset failed: {error}"),
             }
@@ -522,7 +568,13 @@ impl Drm {
     /// Returns true when the kernel rejected an atomic state for one of them (`DrmError::TestFailed`
     /// inside the render error): that output stays dirty instead of being handed to the retry timer,
     /// because `paint` resets the device state and repeats the pass once.
-    fn draw_pass(&mut self, state: &State, elements: &[Elem], has_callback: bool) -> bool {
+    fn draw_pass(
+        &mut self,
+        state: &State,
+        elements: &[Elem],
+        has_callback: bool,
+        cursor_only: bool,
+    ) -> bool {
         let mut test_failed = false;
         // One entry per flip handed to KMS in this pass: the queue boundary, recorded after the loop
         // so the gate is never mutated while an output is borrowed.
@@ -547,7 +599,7 @@ impl Drm {
                 &mut self.renderer,
                 elements,
                 CLEAR,
-                FrameFlags::DEFAULT,
+                frame_flags(state.cursors.path()),
             ) {
                 Ok(result) if result.is_empty => {
                     // Nothing was drawn, so no vblank follows. A pending state sync is *not* a reason
@@ -574,6 +626,14 @@ impl Drm {
                                 out.frames.queue();
                                 out.flip_queued_at = Some(Instant::now());
                                 queued.push(u32::from(out.crtc));
+                                crate::pointer_stats::bump(
+                                    crate::pointer_stats::Event::FrameQueued,
+                                );
+                                if cursor_only {
+                                    crate::pointer_stats::bump(
+                                        crate::pointer_stats::Event::FrameQueuedCursorOnly,
+                                    );
+                                }
                             }
                             Err(error) => {
                                 out.frames.fail();

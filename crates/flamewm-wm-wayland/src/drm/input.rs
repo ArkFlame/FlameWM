@@ -4,20 +4,130 @@ use super::*;
 use smithay::reexports::input::{AccelProfile, Device, DeviceCapability};
 use std::sync::OnceLock;
 
+/// Relative pointer motion accumulated between frames.
+///
+/// Libinput delivers one event per device report (up to ~1 kHz). Summing them and applying the total
+/// once per frame gives clients at most one `wl_pointer.motion` per frame, which is what a 60 Hz
+/// display can show anyway. The sum is exact: no delta is dropped, only merged.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct MotionBatch {
+    dx: f64,
+    dy: f64,
+    /// Unaccelerated device delta (libinput `delta_*_unaccel`), summed the same way. A relative
+    /// pointer lock needs this: games read the device motion, not the accelerated cursor motion.
+    udx: f64,
+    udy: f64,
+    time: u32,
+    pending: bool,
+}
+
+/// One flushed batch: accelerated cursor delta, unaccelerated device delta and the newest time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Motion {
+    pub dx: f64,
+    pub dy: f64,
+    pub udx: f64,
+    pub udy: f64,
+    pub time: u32,
+}
+
+impl MotionBatch {
+    /// Adds one relative report; `time` is the newest timestamp in the batch.
+    pub fn push(&mut self, dx: f64, dy: f64, udx: f64, udy: f64, time: u32) {
+        self.dx += dx;
+        self.dy += dy;
+        self.udx += udx;
+        self.udy += udy;
+        self.time = time;
+        self.pending = true;
+    }
+
+    /// Takes the accumulated motion if any is pending, leaving the batch empty.
+    pub fn take(&mut self) -> Option<Motion> {
+        if !self.pending {
+            return None;
+        }
+        let taken = Motion {
+            dx: self.dx,
+            dy: self.dy,
+            udx: self.udx,
+            udy: self.udy,
+            time: self.time,
+        };
+        *self = Self::default();
+        Some(taken)
+    }
+}
+
+/// Whether an event must first flush pending motion. Every non-motion event does: a button, key,
+/// axis or device change must reach clients after the motion that preceded it in time.
+pub(super) fn must_flush_before(event_is_motion: bool) -> bool {
+    !event_is_motion
+}
+
+/// Applies the accumulated pointer motion to the scene, once. A no-op when nothing is pending or the
+/// backend is mid-borrow (the batch then waits for the next flush point, never drops).
+pub(super) fn flush_pending_motion(state: &mut State, drm: &Rc<RefCell<Drm>>) {
+    let Ok(mut d) = drm.try_borrow_mut() else {
+        return;
+    };
+    let Some(motion) = d.motion.take() else {
+        return;
+    };
+    drop(d);
+    apply_motion(state, motion);
+}
+
+/// Applies one flushed batch to the pointer, its focus and any relative lock. Called from
+/// `flush_pending_motion` before non-motion input, and from `Drm::paint` once per drawn frame, so
+/// clients get one `wl_pointer.motion` per frame however many libinput reports arrived.
+pub(super) fn apply_motion(state: &mut State, motion: Motion) {
+    crate::pointer_stats::bump(crate::pointer_stats::Event::MotionApplied);
+    // A pointer lock takes the device delta as it is: nothing is clamped to the output, so the
+    // game sees every count, including motion that pushes past an edge.
+    if state.on_relative_motion(
+        (motion.dx, motion.dy).into(),
+        (motion.udx, motion.udy).into(),
+        motion.time,
+    ) {
+        return;
+    }
+    // A lock that just ended may owe the cursor its committed position hint: settle that before the
+    // delta is applied, so this motion starts from the hinted cursor, as the client expects.
+    state.settle_lock_hint();
+    // Same absolute path as before batching: relative to the last applied position, clamped to the
+    // output.
+    let size = state.output_size;
+    let base = state.relative_base();
+    let x = (base.x + motion.dx).clamp(0.0, f64::from((size.w - 1).max(0)));
+    let y = (base.y + motion.dy).clamp(0.0, f64::from((size.h - 1).max(0)));
+    state.on_motion((x, y).into(), motion.time);
+}
+
 pub(super) fn handle_input(
     state: &mut State,
     drm: &Rc<RefCell<Drm>>,
     event: InputEvent<LibinputInputBackend>,
 ) {
+    let is_motion = matches!(event, InputEvent::PointerMotion { .. });
+    if must_flush_before(is_motion) {
+        flush_pending_motion(state, drm);
+    }
     match event {
         InputEvent::PointerMotion { event } => {
-            // Relative motion: the same absolute path the nested backend uses, clamped to the output.
-            let size = state.output_size;
-            let base = state.relative_base();
-            let x = (base.x + event.delta_x()).clamp(0.0, f64::from((size.w - 1).max(0)));
-            let y = (base.y + event.delta_y()).clamp(0.0, f64::from((size.h - 1).max(0)));
-            state.on_motion((x, y).into(), event.time_msec());
-            state.request_redraw();
+            // Accumulate; the paint that draws the cursor applies the batch (`Drm::paint`). Requesting
+            // only a cursor repaint keeps the scene untouched until that paint decides what changed.
+            crate::pointer_stats::bump(crate::pointer_stats::Event::MotionIn);
+            if let Ok(mut d) = drm.try_borrow_mut() {
+                d.motion.push(
+                    event.delta_x(),
+                    event.delta_y(),
+                    event.delta_x_unaccel(),
+                    event.delta_y_unaccel(),
+                    event.time_msec(),
+                );
+            }
+            state.request_cursor_paint();
         }
         InputEvent::Keyboard { event } => {
             // Ctrl+Alt+Fn is consumed here: the session switches and the key never reaches clients.
@@ -181,6 +291,94 @@ fn vt_for_key(state: &State, event: &impl KeyboardKeyEvent<LibinputInputBackend>
         87 => Some(11),
         88 => Some(12),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod motion_batch_tests {
+    use super::*;
+
+    /// Deltas are merged exactly: nothing is lost, only combined into one flush.
+    #[test]
+    fn deltas_sum_exactly_into_one_flush() {
+        let mut batch = MotionBatch::default();
+        batch.push(1.5, -2.0, 3.0, -4.0, 10);
+        batch.push(0.25, 4.0, 0.5, 1.0, 11);
+        batch.push(-0.75, 0.5, -1.0, 0.25, 12);
+        assert_eq!(
+            batch.take(),
+            Some(Motion {
+                dx: 1.0,
+                dy: 2.5,
+                udx: 2.5,
+                udy: -2.75,
+                time: 12,
+            })
+        );
+        assert_eq!(batch.take(), None);
+    }
+
+    /// Simulated second at 1 kHz: 1000 libinput reports become exactly one flush, and the total is
+    /// the sum of all reports.
+    #[test]
+    fn one_second_of_reports_flushes_once_per_frame_not_per_report() {
+        let mut batch = MotionBatch::default();
+        let mut flushes = 0u32;
+        let mut total = (0.0f64, 0.0f64);
+        // Frames at 60 Hz: 16 or 17 reports per frame, flushed once at each frame boundary.
+        for frame in 0..60u32 {
+            let reports = if frame % 3 == 0 { 17 } else { 16 };
+            for step in 0..reports {
+                batch.push(1.0, 0.5, 1.0, 0.5, step);
+            }
+            if let Some(motion) = batch.take() {
+                flushes += 1;
+                total.0 += motion.dx;
+                total.1 += motion.dy;
+            }
+        }
+        assert_eq!(flushes, 60, "one flush per frame");
+        let reports: u32 = (0..60u32)
+            .map(|frame| if frame % 3 == 0 { 17 } else { 16 })
+            .sum();
+        assert_eq!(total, (f64::from(reports), f64::from(reports) * 0.5));
+    }
+
+    /// Ordering: a button (or key, axis, device) event always flushes pending motion first, so the
+    /// motion that preceded it in time is delivered before it. Motion never flushes itself.
+    #[test]
+    fn non_motion_events_flush_pending_motion_first() {
+        assert!(must_flush_before(false), "button/key/axis must flush first");
+        assert!(!must_flush_before(true), "motion accumulates");
+
+        // Replay: motion, motion, button, motion. The button sees a flush of the first two.
+        let mut batch = MotionBatch::default();
+        let mut delivered: Vec<Option<(f64, f64, u32)>> = Vec::new();
+        for event in [
+            Some((2.0, 0.0, 1)),
+            Some((3.0, 0.0, 2)),
+            None,
+            Some((1.0, 0.0, 3)),
+        ] {
+            match event {
+                Some((dx, dy, time)) => batch.push(dx, dy, dx, dy, time),
+                None => {
+                    if must_flush_before(false) {
+                        delivered.push(batch.take().map(|m| (m.dx, m.dy, m.time)));
+                    }
+                    delivered.push(Some((0.0, 0.0, 0)));
+                }
+            }
+        }
+        delivered.push(batch.take().map(|m| (m.dx, m.dy, m.time)));
+        assert_eq!(
+            delivered,
+            vec![
+                Some((5.0, 0.0, 2)),
+                Some((0.0, 0.0, 0)),
+                Some((1.0, 0.0, 3)),
+            ]
+        );
     }
 }
 

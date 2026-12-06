@@ -130,6 +130,97 @@ pub(super) fn cycle_output_index(
 }
 
 #[cfg(test)]
+mod fullscreen_rehome_tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        from_core_rect(flamewm_api::Rect::new(x, y, width, height))
+    }
+
+    fn output(
+        index: usize,
+        geometry: flamewm_api::Rect,
+        work: flamewm_api::Rect,
+    ) -> OutputWorkArea {
+        OutputWorkArea::from_host((
+            flamewm_api::OutputId::new(format!("out{index}")),
+            geometry,
+            work,
+            index == 0,
+        ))
+    }
+
+    #[test]
+    fn fullscreen_rehomes_to_the_work_area_so_a_bottom_taskbar_stays_visible() {
+        // 1280x800 output, 44 px bottom taskbar: the work area is 1280x756.
+        let outputs = [output(
+            0,
+            flamewm_api::Rect::new(0, 0, 1280, 800),
+            flamewm_api::Rect::new(0, 0, 1280, 756),
+        )];
+        let global = rect(0, 0, 1280, 756);
+        // A fullscreen frame that still covers the whole output is pulled back above the taskbar.
+        assert_eq!(
+            rehome_outer(
+                PlacementMode::Fullscreen,
+                rect(0, 0, 1280, 800),
+                &outputs,
+                global,
+                0
+            ),
+            rect(0, 0, 1280, 756)
+        );
+    }
+
+    #[test]
+    fn fullscreen_on_a_second_output_uses_that_outputs_own_work_area() {
+        // Output 0 has a bottom taskbar, output 1 a top one: each keeps its own strip reserved.
+        let outputs = [
+            output(
+                0,
+                flamewm_api::Rect::new(0, 0, 1280, 800),
+                flamewm_api::Rect::new(0, 0, 1280, 756),
+            ),
+            output(
+                1,
+                flamewm_api::Rect::new(1280, 0, 1920, 1080),
+                flamewm_api::Rect::new(1280, 36, 1920, 1044),
+            ),
+        ];
+        let global = rect(0, 0, 3200, 756);
+        assert_eq!(
+            rehome_outer(
+                PlacementMode::Fullscreen,
+                rect(1280, 0, 1920, 1080),
+                &outputs,
+                global,
+                0
+            ),
+            rect(1280, 36, 1920, 1044)
+        );
+    }
+
+    #[test]
+    fn fullscreen_ignores_the_window_margin_like_a_real_fill() {
+        let outputs = [output(
+            0,
+            flamewm_api::Rect::new(0, 0, 1280, 800),
+            flamewm_api::Rect::new(0, 0, 1280, 800),
+        )];
+        assert_eq!(
+            rehome_outer(
+                PlacementMode::Fullscreen,
+                rect(0, 0, 1280, 800),
+                &outputs,
+                rect(0, 0, 1280, 800),
+                12
+            ),
+            rect(0, 0, 1280, 800)
+        );
+    }
+}
+
+#[cfg(test)]
 mod monitor_cycle_tests {
     use super::*;
 

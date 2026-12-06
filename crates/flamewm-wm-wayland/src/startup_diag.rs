@@ -9,7 +9,7 @@
 use std::env;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Instant;
 
 use flamewm_session_core::diagnostics::{fallback_log_path, session_log_path};
@@ -90,7 +90,7 @@ impl StageStatus {
 }
 
 /// Bit per [`Stage`], so each stage reports exactly once even when several modules contribute.
-static REPORTED_STAGES: AtomicU8 = AtomicU8::new(0);
+static REPORTED_STAGES: AtomicU16 = AtomicU16::new(0);
 
 /// Longest `detail` field; longer messages are cut instead of dumping state.
 pub(crate) const MAX_DETAIL: usize = 64;
@@ -331,7 +331,7 @@ pub(crate) fn seat_failure_detail(cause: &dyn std::fmt::Display) -> String {
 /// stage also leaves a typed failure record, so a falling-back compositor is diagnosable even when
 /// the wrapper throws its stderr away.
 pub(crate) fn stage_line(stage: Stage, status: StageStatus, detail: &str) {
-    REPORTED_STAGES.fetch_or(1u8 << stage.code(), Ordering::Relaxed);
+    REPORTED_STAGES.fetch_or(1u16 << stage.code(), Ordering::Relaxed);
     eprintln!("{}", stage_text(stage, status, detail));
     if status == StageStatus::Fail
         && matches!(
@@ -344,7 +344,7 @@ pub(crate) fn stage_line(stage: Stage, status: StageStatus, detail: &str) {
 }
 
 pub(crate) fn stage_reported(stage: Stage) -> bool {
-    REPORTED_STAGES.load(Ordering::Relaxed) & (1u8 << stage.code()) != 0
+    REPORTED_STAGES.load(Ordering::Relaxed) & (1u16 << stage.code()) != 0
 }
 
 /// The stages a successful backend init stands for. `Stage::Libinput` is deliberately absent: the tty

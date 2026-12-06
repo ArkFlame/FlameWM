@@ -372,12 +372,12 @@ fn zero_surface_blur_and_hidden_menu_clear_node_backdrop() {
         .insert("surfaceBlurPercent".into(), SettingValue::Percent(0));
     let mut probe = MenuShapeProbe::default();
     project_menu_surface(&mut probe, "desktop-menu", &snapshot).expect("project menu");
-    clear_menu_backdrop(&mut probe, "sticky-menu").expect("clear");
+    clear_menu_backdrop(&mut probe, "desktop-confirm").expect("clear");
     assert_eq!(
         probe.backdrops,
         vec![
             ("desktop-menu".to_owned(), Some(0)),
-            ("sticky-menu".to_owned(), None),
+            ("desktop-confirm".to_owned(), None),
         ]
     );
 }
@@ -414,9 +414,9 @@ fn document_layers_order_wallpaper_below_item_below_menu_below_modal() {
     let selection = layer_of(&probe, "desktop-selection");
     let sticky_preview = layer_of(&probe, "sticky-move-preview");
     let sticky = layer_of(&probe, "sticky-1");
-    let menu = layer_of(&probe, "desktop-menu");
-    let entry_menu = layer_of(&probe, "desktop-entry-menu");
-    let sticky_menu = layer_of(&probe, "sticky-menu");
+    // The blank, entry, sticky and wheel menus are popup windows now; the desktop-hosted popover
+    // layer is the inline rename editor.
+    let menu = layer_of(&probe, "desktop-rename");
     let modal = layer_of(&probe, "desktop-confirm");
     let rename = layer_of(&probe, "desktop-rename");
     assert_eq!(root, UiLayer::SurfaceBackground.z_index());
@@ -431,8 +431,6 @@ fn document_layers_order_wallpaper_below_item_below_menu_below_modal() {
     assert!(menu < modal);
     assert_eq!(sticky, UiLayer::Floating.z_index());
     assert_eq!(sticky_preview, sticky);
-    assert_eq!(entry_menu, menu);
-    assert_eq!(sticky_menu, menu);
     // Menu hit-test wins: popover layer above content/selection.
     assert!(menu > item && menu > selection);
     // The inline rename editor paints above the items it edits, like the menus.
@@ -604,6 +602,30 @@ fn transient_visibility_hides_all_transient_nodes_before_first_paint() {
 }
 
 #[test]
+fn transient_ids_exist_in_compiled_document_and_every_authored_overlay_is_covered() {
+    let mut document = flamewm_ui_x11::decode_document(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/flamewm-desktop.rwr"
+    )))
+    .expect("decode compiled desktop document");
+    for id in TRANSIENT_HIDDEN_IDS {
+        assert!(
+            document.visible(id, false).is_ok(),
+            "TRANSIENT_HIDDEN_IDS entry {id} is missing from the compiled desktop document"
+        );
+    }
+    // Overlays authored without `hidden` in ui/desktop/index.html or build.rs. Each must be in
+    // the startup guard, or it paints at the origin on the first frame.
+    const AUTHORED_OVERLAYS: [&str; 2] = ["widget-gallery", "widget-config"];
+    for id in AUTHORED_OVERLAYS {
+        assert!(
+            TRANSIENT_HIDDEN_IDS.contains(&id),
+            "authored overlay {id} is not hidden at startup"
+        );
+    }
+}
+
+#[test]
 fn compiled_desktop_document_has_only_canonical_sticky_slots() {
     let mut document = flamewm_ui_x11::decode_document(include_bytes!(concat!(
         env!("OUT_DIR"),
@@ -650,23 +672,28 @@ fn drag_threshold_gates_selection_overlay_show_hide() {
 }
 
 #[test]
-fn entry_menu_is_transient_and_topmost_over_items() {
-    // Menu surfaces start hidden before first paint (no flash).
+fn entry_menu_is_a_popup_window_not_a_desktop_document_layer() {
+    // The entry and sticky menus live in the menu popup window, so the desktop document owns no
+    // layer or first-paint guard for them.
     let mut probe = VisibilityProbe::default();
     initialize_transient_visibility(&mut probe).expect("hide transients");
-    for id in ["desktop-menu", "desktop-entry-menu", "sticky-menu"] {
-        assert!(probe.hidden.contains(&id.to_owned()), "hides {id}");
-    }
-    // Popover/menu layer sits above entry content and selection so the
-    // topmost hit-test lands on the open menu, not the item beneath.
+    assert!(
+        !probe.hidden.contains(&"sticky-menu".to_owned()),
+        "sticky-menu is a popup node"
+    );
+    assert!(
+        !probe.hidden.contains(&"desktop-entry-menu".to_owned()),
+        "entry menu is not a desktop node"
+    );
     let mut layers = LayerProbe { layers: Vec::new() };
     assign_document_layers(&mut layers).expect("assign layers");
-    let item = layer_of(&layers, "desktop-item-0");
-    let selection = layer_of(&layers, "desktop-selection");
-    let menu = layer_of(&layers, "desktop-menu");
-    let entry_menu = layer_of(&layers, "desktop-entry-menu");
-    assert_eq!(entry_menu, menu);
-    assert!(menu > item && menu > selection);
+    assert!(
+        layers
+            .layers
+            .iter()
+            .all(|(entry, _)| entry != "desktop-entry-menu"),
+        "entry menu must not be assigned a desktop layer"
+    );
 }
 
 #[test]

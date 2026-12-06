@@ -61,6 +61,7 @@ impl XftBackend {
                 xft_library.symbol(b"XftDrawSetClipRectangles\0").ok()
             },
             text_extents_utf8: unsafe { xft_library.symbol(b"XftTextExtentsUtf8\0").ok() },
+            char_exists: unsafe { xft_library.symbol(b"XftCharExists\0").ok() },
             font_open_name: unsafe { xft_library.symbol(b"XftFontOpenName\0") }?,
             font_close: unsafe { xft_library.symbol(b"XftFontClose\0") }?,
             color_alloc_value: unsafe { xft_library.symbol(b"XftColorAllocValue\0") }?,
@@ -119,6 +120,8 @@ impl XftBackend {
             _fontconfig_library: fontconfig_library,
             fonts: HashMap::new(),
             named_fonts: HashMap::new(),
+            fallback_faces: Vec::new(),
+            fallback_for: HashMap::new(),
             colors: HashMap::new(),
             preferred_family,
             text_masks: TextMaskCache::default(),
@@ -198,7 +201,8 @@ impl XftBackend {
         // SAFETY: `display` stays live for the backend lifetime; the color cache
         // above holds only valid Xft allocations returned on this display.
         let font = unsafe { self.font_for(size, weight) }?;
-        unsafe { self.draw_glyphs(font, x, baseline_y, color, text) }
+        let key = fallback::font_key(size, weight);
+        unsafe { self.draw_glyphs(font, key, x, baseline_y, color, text) }
     }
 
     /// Draws `text` in `family` (a node-chosen family), without changing the document family.
@@ -219,34 +223,45 @@ impl XftBackend {
             return Ok(());
         }
         let font = unsafe { self.font_for_family(family, size, weight) }?;
-        unsafe { self.draw_glyphs(font, x, baseline_y, color, text) }
+        let key = fallback::font_key(size, weight);
+        unsafe { self.draw_glyphs(font, key, x, baseline_y, color, text) }
     }
 
-    /// Paints `text` with an already-open `font` at the baseline origin.
+    /// Paints `text` with an already-open `font` at the baseline origin. Characters `font` lacks are drawn in a
+    /// fallback face, each run of one face at the pen position the previous runs advanced to.
     unsafe fn draw_glyphs(
         &mut self,
         font: *mut XftFont,
+        key: FontKey,
         x: f32,
         baseline_y: f32,
         color: Color,
         text: &str,
     ) -> Result<(), String> {
         let xft_color = unsafe { self.color_for(color) }?;
-        let bytes = text.as_bytes();
-        let len = bytes.len().min(i32::MAX as usize) as c_int;
-        // SAFETY: `self.draw`/`font` are live Xft handles, `xft_color` is a valid
-        // allocated color, and `bytes` outlives the call for `len` bytes.
-        unsafe {
-            (self.api.draw_string_utf8)(
-                self.draw,
-                &xft_color,
-                font,
-                x.round() as c_int,
-                baseline_y.round() as c_int,
-                bytes.as_ptr(),
-                len,
-            )
-        };
+        let runs = unsafe { self.face_runs(key, font, text) };
+        let mut pen = x;
+        for run in &runs {
+            let bytes = &text.as_bytes()[run.start..run.end];
+            let len = bytes.len().min(i32::MAX as usize) as c_int;
+            // SAFETY: `self.draw` and the run's face are live Xft handles, `xft_color` is a valid
+            // allocated color, and `bytes` outlives the call for `len` bytes.
+            unsafe {
+                (self.api.draw_string_utf8)(
+                    self.draw,
+                    &xft_color,
+                    run.face,
+                    pen.round() as c_int,
+                    baseline_y.round() as c_int,
+                    bytes.as_ptr(),
+                    len,
+                )
+            };
+            if runs.len() > 1 {
+                // SAFETY: the run's face is live and `bytes` is a char-boundary slice of `text`.
+                pen += unsafe { self.run_width(run.face, bytes) };
+            }
+        }
         Ok(())
     }
 

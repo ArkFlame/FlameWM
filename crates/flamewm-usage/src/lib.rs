@@ -212,6 +212,59 @@ pub fn parse_claude_credentials(body: &str) -> Option<String> {
     (!token.is_empty()).then(|| token.to_owned())
 }
 
+/// Whether a provider has a login on disk. Judged from local files only: no request is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialState {
+    /// No token, key or credentials file was found.
+    Missing,
+    /// A usable token or key is present.
+    Present,
+    /// A Claude login is present but its `expiresAt` is in the past. The account is still linked,
+    /// so it counts as configured and the card shows the fetch outcome (e.g. an auth failure).
+    Expired,
+}
+
+/// Widget decision: the AI usage widget shows when at least one enabled provider has any login,
+/// expired or not. Missing providers never count, so a partial set still shows the widget.
+#[must_use]
+pub fn widget_visible(states: &[CredentialState]) -> bool {
+    states
+        .iter()
+        .any(|state| *state != CredentialState::Missing)
+}
+
+/// Login state from the Claude CLI credentials body. `expiresAt` is unix milliseconds; a token
+/// at or past it is `Expired`, and an unparseable or token-less body is `Missing`.
+#[must_use]
+pub fn parse_claude_credential_state(body: &str, now_ms: i64) -> CredentialState {
+    if parse_claude_credentials(body).is_none() {
+        return CredentialState::Missing;
+    }
+    let expires_at = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|root| root.get("claudeAiOauth")?.get("expiresAt")?.as_i64());
+    match expires_at {
+        Some(expires) if expires <= now_ms => CredentialState::Expired,
+        _ => CredentialState::Present,
+    }
+}
+
+/// Claude login state read from `$CLAUDE_CONFIG_DIR/.credentials.json` (or `<home>/.claude`).
+#[must_use]
+pub fn claude_credential_state(
+    home: &Path,
+    config_dir: Option<&str>,
+    now_ms: i64,
+) -> CredentialState {
+    let dir = config_dir
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| home.join(".claude"), Into::into);
+    std::fs::read_to_string(dir.join(".credentials.json"))
+        .map_or(CredentialState::Missing, |body| {
+            parse_claude_credential_state(&body, now_ms)
+        })
+}
+
 /// Command Code billing (`GET https://api.commandcode.ai/alpha/billing/credits`, `Authorization: Bearer <key>`).
 /// Lanes come from `windowLimits.fiveHour` / `windowLimits.weekly` (under `data` or the root), each with
 /// `used`, `cap` and `resetAt`. A lane without a positive `cap` is skipped.
@@ -444,6 +497,93 @@ mod tests {
             None
         );
         assert_eq!(parse_claude_credentials("{bad"), None);
+    }
+
+    #[test]
+    fn widget_hidden_when_no_provider_has_any_login() {
+        assert!(!widget_visible(&[]));
+        assert!(!widget_visible(&[CredentialState::Missing]));
+        assert!(!widget_visible(&[
+            CredentialState::Missing,
+            CredentialState::Missing
+        ]));
+    }
+
+    #[test]
+    fn widget_shown_for_one_present_login_or_a_partial_set() {
+        assert!(widget_visible(&[CredentialState::Present]));
+        assert!(widget_visible(&[
+            CredentialState::Missing,
+            CredentialState::Present
+        ]));
+    }
+
+    #[test]
+    fn widget_shown_for_expired_login_so_the_failure_is_visible() {
+        assert!(widget_visible(&[CredentialState::Expired]));
+        assert!(widget_visible(&[
+            CredentialState::Missing,
+            CredentialState::Expired
+        ]));
+    }
+
+    #[test]
+    fn claude_credential_state_tracks_token_and_expiry() {
+        let now_ms = 1_000_000;
+        let fresh = r#"{"claudeAiOauth":{"accessToken":"t","expiresAt":2000000}}"#;
+        let stale = r#"{"claudeAiOauth":{"accessToken":"t","expiresAt":999999}}"#;
+        let boundary = r#"{"claudeAiOauth":{"accessToken":"t","expiresAt":1000000}}"#;
+        let no_expiry = r#"{"claudeAiOauth":{"accessToken":"t"}}"#;
+        let empty_token = r#"{"claudeAiOauth":{"accessToken":"","expiresAt":2000000}}"#;
+        assert_eq!(
+            parse_claude_credential_state(fresh, now_ms),
+            CredentialState::Present
+        );
+        assert_eq!(
+            parse_claude_credential_state(no_expiry, now_ms),
+            CredentialState::Present
+        );
+        assert_eq!(
+            parse_claude_credential_state(stale, now_ms),
+            CredentialState::Expired
+        );
+        assert_eq!(
+            parse_claude_credential_state(boundary, now_ms),
+            CredentialState::Expired
+        );
+        assert_eq!(
+            parse_claude_credential_state(empty_token, now_ms),
+            CredentialState::Missing
+        );
+        assert_eq!(
+            parse_claude_credential_state("{bad", now_ms),
+            CredentialState::Missing
+        );
+        assert_eq!(
+            parse_claude_credential_state("{}", now_ms),
+            CredentialState::Missing
+        );
+    }
+
+    #[test]
+    fn claude_credential_state_reads_missing_file_as_missing() {
+        let root = std::env::temp_dir().join(format!("flamewm-usage-state-{}", std::process::id()));
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        assert_eq!(
+            claude_credential_state(&home, None, 0),
+            CredentialState::Missing
+        );
+        std::fs::write(
+            home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"t","expiresAt":5}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_credential_state(&home, None, 10),
+            CredentialState::Expired
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

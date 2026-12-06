@@ -5,8 +5,8 @@ use flamewm_ui_core::context_menu::{settings_row, MenuRow, MenuRowKind};
 use flamewm_ui_core::MenuEntry;
 
 pub use flamewm_shell_core::menu_policy::{
-    task_menu_for_entry, TASK_ROW_ACTIVATE, TASK_ROW_CLOSE, TASK_ROW_PIN, TASK_ROW_UNPIN,
-    WORKSPACE_ROW_ACTIVATE, WORKSPACE_ROW_INSERT_AFTER, WORKSPACE_ROW_REMOVE,
+    task_menu_for_entry, TASK_ROW_CLOSE, TASK_ROW_PIN, TASK_ROW_UNPIN, WORKSPACE_ROW_ACTIVATE,
+    WORKSPACE_ROW_INSERT_AFTER, WORKSPACE_ROW_REMOVE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,7 +226,7 @@ mod taskbar_menu_tests {
             .into_iter()
             .filter(|line| !line.contains("data-action=\"task.overflow."))
             .collect();
-        assert_eq!(rows.len(), 11);
+        assert_eq!(rows.len(), 10);
         assert_eq!(tray.len(), crate::tray_host::TRAY_MENU_ROWS);
         for line in rows {
             assert!(
@@ -242,13 +242,9 @@ mod taskbar_menu_tests {
     #[test]
     fn markup_rows_carry_policy_row_ids_and_actions() {
         let expected = [
-            (
-                format!("context-task-{TASK_ROW_ACTIVATE}"),
-                "task.menu.activate",
-            ),
-            (format!("context-task-{TASK_ROW_CLOSE}"), "task.menu.close"),
             (format!("context-task-{TASK_ROW_PIN}"), "task.menu.pin"),
             (format!("context-task-{TASK_ROW_UNPIN}"), "task.menu.unpin"),
+            (format!("context-task-{TASK_ROW_CLOSE}"), "task.menu.close"),
             (
                 format!("context-workspace-{WORKSPACE_ROW_ACTIVATE}"),
                 "workspace.menu.activate",
@@ -363,7 +359,7 @@ mod taskbar_menu_tests {
 
     #[test]
     fn task_and_desktop_menu_rows_share_one_structure() {
-        const DESKTOP_HTML: &str = include_str!("../../../../ui/desktop/index.html");
+        const DESKTOP_HTML: &str = include_str!("../../../../ui/desktop/menu-popup.html");
         for (name, html) in [("task", TASK_MENU_HTML), ("desktop", DESKTOP_HTML)] {
             // `confirm.*`/`downloads.notice.*` rows live in the text-only `.desktop-confirm` notice dialogs, not icon menus.
             // `tray.menu.*` rows are text-only: their labels come from the tray item's dbusmenu layout.
@@ -380,7 +376,8 @@ mod taskbar_menu_tests {
             for line in rows {
                 assert!(line.contains("<img "), "{name}: {line}");
                 assert!(
-                    line.contains("<span>") && line.contains("</span></button>"),
+                    (line.contains("<span>") || line.contains("<span id="))
+                        && line.contains("</span></button>"),
                     "{name}: {line}"
                 );
             }

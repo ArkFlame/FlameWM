@@ -154,10 +154,21 @@ pub fn corner_at(frame: Rect, px: f64, py: f64) -> Option<ResizeEdge> {
     })
 }
 
+/// The frame's top handle: the first `RESIZE_GRIP` rows of the frame, which sit in the titlebar
+/// band above the client rect. The rest of the titlebar drags. Same depth as the left handle.
+pub(super) fn in_top_grip(frame: Rect, px: f64, py: f64) -> bool {
+    frame.contains(px, py) && py < f64::from(frame.y + RESIZE_GRIP)
+}
+
 /// Resize edges for a press on `frame`, whose client rect is `rect`: a frame corner square wins
-/// over the client grip band, so a corner drag from the titlebar resizes both axes.
+/// over the client grip band, so a corner drag from the titlebar resizes both axes. The top
+/// handle lives in the titlebar band, so it is read from the frame, not the client rect.
 pub fn resize_edge_at(frame: Rect, rect: Rect, px: f64, py: f64) -> ResizeEdge {
-    corner_at(frame, px, py).unwrap_or_else(|| ResizeEdge::at(rect, px, py))
+    corner_at(frame, px, py).unwrap_or_else(|| {
+        let mut edge = ResizeEdge::at(rect, px, py);
+        edge.top |= in_top_grip(frame, px, py);
+        edge
+    })
 }
 
 /// Edges a resize grab moves: `left`/`top` move the origin, `right`/`bottom` move the far side.

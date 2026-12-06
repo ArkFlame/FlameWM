@@ -274,6 +274,7 @@ pub const FIXED_TONES: &[FixedTone] = &[
     t("--c-3daee9", ToneRole::Keep, o(0x003d_aee9), o(0x003d_aee9)),
     t("--c-54d56b", ToneRole::Keep, o(0x0054_d56b), o(0x0054_d56b)),
     t("--c-9b59b6", ToneRole::Keep, o(0x009b_59b6), o(0x009b_59b6)),
+    t("--c-d32f2f", ToneRole::Keep, o(0x00d3_2f2f), o(0x00d3_2f2f)),
     t("--c-ef4048", ToneRole::Keep, o(0x00ef_4048), o(0x00ef_4048)),
     t("--c-f39c12", ToneRole::Keep, o(0x00f3_9c12), o(0x00f3_9c12)),
     t("--c-ffffff", ToneRole::Keep, o(0x00ff_ffff), o(0x00ff_ffff)),

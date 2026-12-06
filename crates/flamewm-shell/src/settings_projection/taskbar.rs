@@ -16,14 +16,26 @@ pub fn clock_display(snapshot: &SettingsSnapshot) -> ClockDisplay {
     }
 }
 
+/// Latest AI usage credentials probe (`usage_host::probe_widget_visible`), written by the shell loop.
+/// Starts `false`, so the usage widget stays hidden until a probe finds a login.
+static USAGE_WIDGET_VISIBLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Stores a new probe result; returns `true` when it changed, so the caller reprojects the tray.
+pub fn set_usage_widget_visible(visible: bool) -> bool {
+    USAGE_WIDGET_VISIBLE.swap(visible, std::sync::atomic::Ordering::Relaxed) != visible
+}
+
 /// Taskbar item visibility keys; a missing snapshot or key means its default.
 #[must_use]
 pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
     let defaults = TaskbarItems::default();
+    let usage = USAGE_WIDGET_VISIBLE.load(std::sync::atomic::Ordering::Relaxed);
     let Some(snapshot) = snapshot else {
-        return defaults;
+        return TaskbarItems { usage, ..defaults };
     };
     TaskbarItems {
+        usage,
         weather: bool_setting(snapshot, "taskbarShowWeather", defaults.weather),
         volume: bool_setting(snapshot, "taskbarShowVolume", defaults.volume),
         network: bool_setting(snapshot, "taskbarShowNetwork", defaults.network),

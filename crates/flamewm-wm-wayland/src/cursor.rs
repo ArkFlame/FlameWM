@@ -50,6 +50,60 @@ const FALLBACK_ARROW: [&str; 19] = [
     ".......BB...",
 ];
 
+/// Environment override for the pointer path: `hardware` or `software`. Unset or any other value
+/// lets the output decide (see [`choose_cursor_path`]).
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub const CURSOR_ENV: &str = "FLAMEWM_CURSOR";
+
+/// Which compositor path draws the pointer on an output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorPath {
+    /// Pointer elements are `Kind::Cursor`: the DRM compositor scans them out on the hardware cursor
+    /// plane when the plane accepts the image, and composes them into the primary plane otherwise.
+    Hardware,
+    /// Pointer elements are plain elements (`Kind::Unspecified`) and the hardware plane is not
+    /// offered to them. The cursor is damage-tracked with the scene, so a motion repaints only the old
+    /// and new cursor rectangles.
+    Software,
+}
+
+/// Picks the pointer path for an output, with the reason for the startup log.
+///
+/// `FLAMEWM_CURSOR=software|hardware` wins. Otherwise hardware is the default whenever the output
+/// has a cursor plane (the most responsive path), and software is the fallback for outputs without one.
+pub fn choose_cursor_path(
+    override_value: Option<&str>,
+    cursor_plane: bool,
+) -> (CursorPath, &'static str) {
+    let forced = override_value.map(|value| value.trim().to_ascii_lowercase());
+    match (forced.as_deref(), cursor_plane) {
+        (Some("software"), _) => (CursorPath::Software, "env-override"),
+        (Some("hardware"), true) => (CursorPath::Hardware, "env-override"),
+        (Some("hardware"), false) => (CursorPath::Hardware, "env-override-no-cursor-plane"),
+        (_, true) => (CursorPath::Hardware, "cursor-plane"),
+        (_, false) => (CursorPath::Software, "no-cursor-plane"),
+    }
+}
+
+impl CursorPath {
+    /// The name the startup log and the profiler print.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware",
+            Self::Software => "software",
+        }
+    }
+}
+
+/// The element kind a path gives the pointer. `Kind::Cursor` is the only kind the DRM compositor
+/// will place on a cursor plane.
+pub fn scanout_kind(path: CursorPath) -> Kind {
+    match path {
+        CursorPath::Hardware => Kind::Cursor,
+        CursorPath::Software => Kind::Unspecified,
+    }
+}
+
 /// One decoded cursor image, uploaded once and reused for every frame.
 struct Named {
     buffer: MemoryRenderBuffer,
@@ -63,6 +117,11 @@ pub struct Cursors {
     /// `None` records a name the theme does not have, so it is not searched for again.
     named: HashMap<CursorIcon, Option<Named>>,
     fallback: Named,
+    /// The path chosen for the primary output, and the element kind it implies.
+    path: CursorPath,
+    kind: Kind,
+    /// Set once the first output has decided the path; later outputs keep it.
+    path_decided: bool,
 }
 
 impl Cursors {
@@ -86,7 +145,33 @@ impl Cursors {
             size,
             named: HashMap::new(),
             fallback: fallback_arrow(),
+            path: CursorPath::Hardware,
+            kind: scanout_kind(CursorPath::Hardware),
+            path_decided: false,
         }
+    }
+
+    /// The path currently in use. Hardware until an output decides otherwise.
+    pub fn path(&self) -> CursorPath {
+        self.path
+    }
+
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    /// Decides the pointer path from the first output that asks. Returns the decision the first
+    /// time only, so the caller logs it once; later outputs and reconfigurations keep it.
+    pub fn decide_path(
+        &mut self,
+        override_value: Option<&str>,
+        cursor_plane: bool,
+    ) -> Option<(CursorPath, &'static str)> {
+        if self.path_decided {
+            return None;
+        }
+        self.path_decided = true;
+        let (path, reason) = choose_cursor_path(override_value, cursor_plane);
+        self.path = path;
+        self.kind = scanout_kind(path);
+        Some((path, reason))
     }
 
     /// Render elements for `status` with the hotspot at `pointer`. The client's cursor surface is
@@ -111,12 +196,7 @@ impl Cursors {
                 let logical = pointer.to_i32_round() - hotspot;
                 let origin = crate::render::physical_point(logical.x, logical.y, scale);
                 return render_elements_from_surface_tree(
-                    renderer,
-                    surface,
-                    origin,
-                    scale,
-                    1.0,
-                    Kind::Cursor,
+                    renderer, surface, origin, scale, 1.0, self.kind,
                 )
                 .into_iter()
                 .map(Elem::Surface)
@@ -125,6 +205,7 @@ impl Cursors {
             CursorImageStatus::Surface(_) => CursorIcon::Default,
             CursorImageStatus::Named(icon) => *icon,
         };
+        let kind = self.kind;
         let named = self.named(icon);
         let origin: Point<f64, Physical> = (pointer.to_i32_round() - named.hotspot)
             .to_f64()
@@ -136,7 +217,7 @@ impl Cursors {
             None,
             None,
             None,
-            Kind::Cursor,
+            kind,
         )
         .map(|element| vec![Elem::Memory(element)])
         .unwrap_or_default()
@@ -327,6 +408,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hardware_is_the_default_when_the_output_has_a_cursor_plane() {
+        assert_eq!(
+            choose_cursor_path(None, true),
+            (CursorPath::Hardware, "cursor-plane")
+        );
+        assert_eq!(
+            choose_cursor_path(Some("bogus"), true),
+            (CursorPath::Hardware, "cursor-plane")
+        );
+    }
+
+    #[test]
+    fn software_is_the_fallback_without_a_cursor_plane() {
+        assert_eq!(
+            choose_cursor_path(None, false),
+            (CursorPath::Software, "no-cursor-plane")
+        );
+    }
+
+    #[test]
+    fn env_override_wins_in_both_directions() {
+        assert_eq!(
+            choose_cursor_path(Some(" Software "), true),
+            (CursorPath::Software, "env-override")
+        );
+        assert_eq!(
+            choose_cursor_path(Some("hardware"), true),
+            (CursorPath::Hardware, "env-override")
+        );
+        // Forcing hardware without a plane is reported, because the compositor then composes it.
+        assert_eq!(
+            choose_cursor_path(Some("hardware"), false),
+            (CursorPath::Hardware, "env-override-no-cursor-plane")
+        );
+    }
+
+    #[test]
+    fn only_hardware_offers_the_cursor_plane_kind() {
+        assert_eq!(scanout_kind(CursorPath::Hardware), Kind::Cursor);
+        assert_eq!(scanout_kind(CursorPath::Software), Kind::Unspecified);
+    }
+
+    #[test]
+    fn the_first_output_decides_the_path_once() {
+        let mut cursors = Cursors::from_env();
+        assert_eq!(cursors.path(), CursorPath::Hardware);
+        assert_eq!(
+            cursors.decide_path(None, false),
+            Some((CursorPath::Software, "no-cursor-plane"))
+        );
+        // A later output with a plane does not flip the decision or log again.
+        assert_eq!(cursors.decide_path(None, true), None);
+        assert_eq!(cursors.path(), CursorPath::Software);
+    }
+
+    #[test]
     fn fallback_arrow_is_a_complete_premultiplied_image() {
         let (pixels, width, height) = fallback_pixels();
         assert_eq!(FALLBACK_ARROW.len(), height as usize);
@@ -373,6 +510,9 @@ mod tests {
             size: DEFAULT_SIZE,
             named: HashMap::new(),
             fallback: fallback_arrow(),
+            path: CursorPath::Hardware,
+            kind: scanout_kind(CursorPath::Hardware),
+            path_decided: false,
         };
         let _ = cursors.named(CursorIcon::Pointer);
         assert!(

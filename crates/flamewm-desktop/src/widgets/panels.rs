@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) fn hide_panels(document: &mut impl UiDocumentAccess) -> Result<(), String> {
-    for id in ["widget-menu", "widget-gallery", "widget-config"] {
+    for id in ["widget-gallery", "widget-config"] {
         document.visible(id, false)?;
         projection::clear_menu_backdrop(document, id)?;
     }

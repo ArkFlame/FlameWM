@@ -416,12 +416,12 @@ mod default_accent_tests {
     use super::{DEFAULT_ACCENT, LockSettings};
 
     #[test]
-    fn default_accent_is_the_shared_breeze_blue() {
-        assert_eq!(DEFAULT_ACCENT, "#3DAEE9");
-        assert_eq!(LockSettings::default().accent, "#3DAEE9");
+    fn default_accent_is_the_shared_red() {
+        assert_eq!(DEFAULT_ACCENT, "#D32F2F");
+        assert_eq!(LockSettings::default().accent, "#D32F2F");
         assert_eq!(
             flamewm_api::settings::accent_rgb(&flamewm_api::settings::SettingsSnapshot::new(0)),
-            0x003d_aee9
+            0x00d3_2f2f
         );
     }
 }

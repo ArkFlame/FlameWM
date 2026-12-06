@@ -1,0 +1,46 @@
+<!doctype html>
+<html><head><title>FlameWM Desktop Menu</title></head>
+<body id="desktop-menu-popup">
+  <section id="desktop-menu" class="desktop-menu context-menu" data-action="desktop.menu.surface">
+    <button id="menu-row-terminal" class="menu-row" data-action="menu.terminal"><img src="assets/breeze/utilities-terminal.svg"><span>Open Terminal</span></button>
+    <button id="menu-row-folder" class="menu-row" data-action="menu.folder"><img src="assets/breeze/flamewm-new-folder.svg"><span>Create New Folder</span></button>
+    <button id="menu-row-note" class="menu-row" data-action="menu.note"><img src="assets/breeze/kwrite.svg"><span>New Sticky Note</span></button>
+    <button id="menu-row-widgets" class="menu-row" data-action="menu.widgets"><img src="assets/breeze/list-add.svg"><span>Add Widgets</span></button>
+    <button id="menu-row-desktop" class="menu-row" data-action="menu.desktop"><img src="assets/breeze/flamewm-add-workspace.svg"><span>Add Virtual Desktop</span></button>
+    <button id="menu-row-settings" class="menu-row" data-action="menu.settings"><img src="assets/breeze/preferences-desktop.svg"><span>FlameWM Settings</span></button>
+  </section>
+  <section id="desktop-entry-menu" class="desktop-menu context-menu" data-action="desktop.entry-menu.surface" hidden>
+    <button id="menu-row-rename" class="menu-row" data-action="entry.rename"><img src="assets/breeze/edit-rename.svg"><span>Rename</span></button>
+    <button id="menu-row-shortcut" class="menu-row" data-action="entry.shortcut"><img src="assets/breeze/go-next.svg"><span>Create Shortcut</span></button>
+    <button id="menu-row-convert" class="menu-row" data-action="entry.convert" hidden><img src="assets/breeze/flamewm-convert.svg"><span>Convert</span></button>
+    <button id="menu-row-delete" class="menu-row" data-action="entry.delete"><img src="assets/breeze/edit-delete.svg"><span>Move to Trash</span></button>
+    <button id="menu-row-empty-trash" class="menu-row" data-action="entry.empty-trash" hidden><img src="assets/breeze/user-trash.svg"><span>Empty Trash</span></button>
+  </section>
+  <section id="desktop-convert-wheel" class="context-menu convert-wheel" data-action="desktop.convert.surface" hidden>
+    <img id="convert-wheel-highlight" class="convert-wheel-highlight" src="assets/breeze/folder.svg" hidden>
+    <div id="convert-wheel-hub" class="convert-wheel-hub"><span id="convert-wheel-hub-text">File</span></div>
+    <button id="convert-slot-0" class="convert-wheel-option convert-wheel-pos-0" data-action="convert.slot.0" hidden>FORMAT</button>
+    <button id="convert-slot-1" class="convert-wheel-option convert-wheel-pos-1" data-action="convert.slot.1" hidden>FORMAT</button>
+    <button id="convert-slot-2" class="convert-wheel-option convert-wheel-pos-2" data-action="convert.slot.2" hidden>FORMAT</button>
+    <button id="convert-slot-3" class="convert-wheel-option convert-wheel-pos-3" data-action="convert.slot.3" hidden>FORMAT</button>
+    <button id="convert-slot-4" class="convert-wheel-option convert-wheel-pos-4" data-action="convert.slot.4" hidden>FORMAT</button>
+    <button id="convert-slot-5" class="convert-wheel-option convert-wheel-pos-5" data-action="convert.slot.5" hidden>FORMAT</button>
+    <button id="convert-slot-6" class="convert-wheel-option convert-wheel-pos-6" data-action="convert.slot.6" hidden>FORMAT</button>
+    <button id="convert-slot-7" class="convert-wheel-option convert-wheel-pos-7" data-action="convert.slot.7" hidden>FORMAT</button>
+  </section>
+  <section id="widget-menu" class="sticky-menu context-menu" data-action="widget.menu.surface" hidden>
+    <button id="widget-row-configure" class="menu-row" data-action="widget.menu.configure"><img src="assets/breeze/configure.svg"><span>Configure Widget</span></button>
+    <button id="widget-row-edit" class="menu-row" data-action="widget.menu.edit"><img src="assets/breeze/edit-rename.svg"><span>Edit Text</span></button>
+    <button id="widget-row-lock" class="menu-row" data-action="widget.menu.lock"><img src="assets/breeze/system-lock-screen-visible.svg"><span id="widget-row-lock-label">Lock Position</span></button>
+    <button id="widget-row-gallery" class="menu-row" data-action="widget.menu.gallery"><img src="assets/breeze/list-add.svg"><span>Add Widgets</span></button>
+    <button id="widget-row-remove" class="menu-row" data-action="widget.menu.remove"><img src="assets/breeze/edit-delete.svg"><span>Remove Widget</span></button>
+  </section>
+  <section id="sticky-menu" class="sticky-menu context-menu" data-action="sticky.menu.surface" hidden>
+    <button id="sticky-row-yellow" class="menu-row" data-action="sticky.menu.yellow"><img src="assets/breeze/color-picker.svg"><span>Yellow</span></button>
+    <button id="sticky-row-pink" class="menu-row" data-action="sticky.menu.pink"><img src="assets/breeze/color-picker.svg"><span>Pink</span></button>
+    <button id="sticky-row-blue" class="menu-row" data-action="sticky.menu.blue"><img src="assets/breeze/color-picker.svg"><span>Blue</span></button>
+    <button id="sticky-row-green" class="menu-row" data-action="sticky.menu.green"><img src="assets/breeze/color-picker.svg"><span>Green</span></button>
+    <button id="sticky-row-bold" class="menu-row" data-action="sticky.menu.bold"><img src="assets/breeze/format-text-bold.svg"><span>Bold</span></button>
+    <button id="sticky-row-delete" class="menu-row" data-action="sticky.menu.delete"><img src="assets/breeze/edit-delete.svg"><span>Delete Note</span></button>
+  </section>
+</body></html>

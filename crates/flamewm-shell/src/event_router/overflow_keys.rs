@@ -78,16 +78,21 @@ fn action_ids(
 }
 
 /// Highlighted row after a typed navigation key on the open overflow menu. `None` when the key is
-/// not a menu navigation key or no row exists.
-pub(crate) fn overflow_menu_step(payload: &str, rows: usize, highlight: usize) -> Option<usize> {
+/// not a menu navigation key or no row exists. With no row highlighted yet, Down picks the first
+/// row and Up the last, as the APG menu button does.
+pub(crate) fn overflow_menu_step(
+    payload: &str,
+    rows: usize,
+    highlight: Option<usize>,
+) -> Option<usize> {
     if rows == 0 {
         return None;
     }
     let (_, key) = flamewm_shell::launcher::parse_typed_key(payload)?;
-    let current = highlight.min(rows - 1);
+    let current = highlight.map(|row| row.min(rows - 1));
     match key {
-        "Down" => Some((current + 1) % rows),
-        "Up" => Some((current + rows - 1) % rows),
+        "Down" => Some(current.map_or(0, |row| (row + 1) % rows)),
+        "Up" => Some(current.map_or(rows - 1, |row| (row + rows - 1) % rows)),
         "Home" => Some(0),
         "End" => Some(rows - 1),
         _ => None,
@@ -100,18 +105,18 @@ pub(crate) fn overflow_menu_closes_on(payload: &str, rows: usize) -> bool {
         && flamewm_shell::launcher::parse_typed_key(payload).is_some_and(|(_, key)| key == "Tab")
 }
 
-/// Row index that a typed Enter or Space activates on the open menu. `None` when no row exists or
-/// the text is another key.
+/// Row index that a typed Enter or Space activates on the open menu. `None` when no row exists, no
+/// row is highlighted yet, or the text is another key.
 pub(crate) fn overflow_activation_index(
     text: Option<&str>,
     rows: usize,
-    highlight: usize,
+    highlight: Option<usize>,
 ) -> Option<usize> {
     if rows == 0 {
         return None;
     }
     match text? {
-        "\n" | "\r" | " " => Some(highlight.min(rows - 1)),
+        "\n" | "\r" | " " => highlight.map(|row| row.min(rows - 1)),
         _ => None,
     }
 }
@@ -124,25 +129,27 @@ mod tests {
     fn enter_and_space_activate_the_highlighted_row_while_rows_exist() {
         for text in ["\n", "\r", " "] {
             assert_eq!(
-                overflow_activation_index(Some(text), 3, 0),
+                overflow_activation_index(Some(text), 3, Some(0)),
                 Some(0),
                 "key {text:?}"
             );
             assert_eq!(
-                overflow_activation_index(Some(text), 3, 2),
+                overflow_activation_index(Some(text), 3, Some(2)),
                 Some(2),
                 "key {text:?}"
             );
+            // No keyboard highlight yet: nothing is activated by Enter or Space.
+            assert_eq!(overflow_activation_index(Some(text), 3, None), None);
         }
-        assert_eq!(overflow_activation_index(Some("\n"), 0, 0), None);
-        assert_eq!(overflow_activation_index(Some(" "), 0, 0), None);
+        assert_eq!(overflow_activation_index(Some("\n"), 0, Some(0)), None);
+        assert_eq!(overflow_activation_index(Some(" "), 0, Some(0)), None);
     }
 
     #[test]
     fn other_keys_and_missing_text_do_not_activate() {
-        assert_eq!(overflow_activation_index(Some("\u{1b}"), 3, 0), None);
-        assert_eq!(overflow_activation_index(Some("a"), 3, 0), None);
-        assert_eq!(overflow_activation_index(None, 3, 0), None);
+        assert_eq!(overflow_activation_index(Some("\u{1b}"), 3, Some(0)), None);
+        assert_eq!(overflow_activation_index(Some("a"), 3, Some(0)), None);
+        assert_eq!(overflow_activation_index(None, 3, Some(0)), None);
     }
 
     #[test]
@@ -150,8 +157,8 @@ mod tests {
         use flamewm_ui_core::MenuEntry;
         let rows = vec![
             MenuEntry::Action {
-                id: "activate".to_owned(),
-                label: "A".to_owned(),
+                id: "pin".to_owned(),
+                label: "P".to_owned(),
                 icon: None,
                 enabled: true,
             },
@@ -165,7 +172,7 @@ mod tests {
         ];
         assert_eq!(
             action_ids("task.menu.", rows),
-            ["task.menu.activate", "task.menu.close"]
+            ["task.menu.pin", "task.menu.close"]
         );
     }
 
@@ -176,15 +183,27 @@ mod tests {
 
     #[test]
     fn arrows_move_and_wrap_at_the_ends() {
-        assert_eq!(overflow_menu_step(&key("Down"), 3, 0), Some(1));
-        assert_eq!(overflow_menu_step(&key("Down"), 3, 2), Some(0));
-        assert_eq!(overflow_menu_step(&key("Up"), 3, 0), Some(2));
-        assert_eq!(overflow_menu_step(&key("Up"), 3, 2), Some(1));
-        assert_eq!(overflow_menu_step(&key("End"), 3, 0), Some(2));
-        assert_eq!(overflow_menu_step(&key("Home"), 3, 2), Some(0));
+        assert_eq!(overflow_menu_step(&key("Down"), 3, Some(0)), Some(1));
+        assert_eq!(overflow_menu_step(&key("Down"), 3, Some(2)), Some(0));
+        assert_eq!(overflow_menu_step(&key("Up"), 3, Some(0)), Some(2));
+        assert_eq!(overflow_menu_step(&key("Up"), 3, Some(2)), Some(1));
+        assert_eq!(overflow_menu_step(&key("End"), 3, Some(0)), Some(2));
+        assert_eq!(overflow_menu_step(&key("Home"), 3, Some(2)), Some(0));
         // A single row wraps onto itself; a stale highlight past the end is clamped first.
-        assert_eq!(overflow_menu_step(&key("Down"), 1, 0), Some(0));
-        assert_eq!(overflow_menu_step(&key("Up"), 3, 9), Some(1));
+        assert_eq!(overflow_menu_step(&key("Down"), 1, Some(0)), Some(0));
+        assert_eq!(overflow_menu_step(&key("Up"), 3, Some(9)), Some(1));
+    }
+
+    #[test]
+    fn first_arrow_press_highlights_a_row_when_none_is_highlighted() {
+        // Nothing is highlighted when the menu opens; the first Down picks the first row, the
+        // first Up the last row. Home and End behave as before.
+        assert_eq!(overflow_menu_step(&key("Down"), 3, None), Some(0));
+        assert_eq!(overflow_menu_step(&key("Up"), 3, None), Some(2));
+        assert_eq!(overflow_menu_step(&key("Home"), 3, None), Some(0));
+        assert_eq!(overflow_menu_step(&key("End"), 3, None), Some(2));
+        assert_eq!(overflow_menu_step(&key("Down"), 0, None), None);
+        assert_eq!(overflow_menu_step("a", 3, None), None);
     }
 
     #[test]
@@ -212,9 +231,9 @@ mod tests {
 
     #[test]
     fn navigation_needs_rows_and_a_navigation_key() {
-        assert_eq!(overflow_menu_step(&key("Down"), 0, 0), None);
-        assert_eq!(overflow_menu_step(&key("a"), 3, 0), None);
-        assert_eq!(overflow_menu_step(&key("Escape"), 3, 0), None);
+        assert_eq!(overflow_menu_step(&key("Down"), 0, None), None);
+        assert_eq!(overflow_menu_step(&key("a"), 3, None), None);
+        assert_eq!(overflow_menu_step(&key("Escape"), 3, Some(0)), None);
     }
 
     #[test]

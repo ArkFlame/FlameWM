@@ -34,6 +34,20 @@ pub fn char_width(font_size: f32) -> f32 {
     font_size.max(0.0) * 0.49
 }
 
+/// Sub-pixel slack for every "does this fit the available width" test, in px.
+///
+/// A shrink-wrapped box is sized from a measured run `W` and then re-laid at `(W + padding) -
+/// padding`, which can land an ULP below `W`. Without slack the greedy fill then split a word
+/// that exactly fills its box, so its last glyph dropped onto a new line. 1/64 px is the
+/// sub-pixel unit Blink's layout uses, far above f32 rounding and far below any visible gap.
+pub const FIT_EPSILON_PX: f32 = 1.0 / 64.0;
+
+/// True when a run of `width` px fits in `avail` px, within [`FIT_EPSILON_PX`].
+#[must_use]
+pub fn fits(width: f32, avail: f32) -> bool {
+    width <= avail + FIT_EPSILON_PX
+}
+
 /// Advance measure `(text, size_px, weight) -> px` supplied by the paint backend.
 pub type MeasureFn<'a> = &'a dyn Fn(&str, f32, u16) -> f32;
 
@@ -201,7 +215,7 @@ pub fn layout_styled(
             };
             for word in collapsed.split(' ') {
                 let word_w = text_width(word, size, weight);
-                if !avail_ok || word_w > avail_width {
+                if !avail_ok || !fits(word_w, avail_width) {
                     flush(&mut current, &mut current_w, &mut lines);
                     push_chunks(&mut lines, word, size, avail_width, weight);
                     continue;
@@ -218,7 +232,7 @@ pub fn layout_styled(
                 current.push(' ');
                 current.push_str(word);
                 let candidate = text_width(&current, size, weight);
-                if candidate <= avail_width {
+                if fits(candidate, avail_width) {
                     current_w = candidate;
                 } else {
                     current.truncate(kept);
@@ -247,7 +261,7 @@ pub fn layout_styled(
 /// Pushes `text` whole when it fits, else its longest char-boundary prefix plus `…` whose measured
 /// width (the exact string paint draws) fits `avail`. Nothing fits: pushes an empty line.
 fn push_ellipsized(lines: &mut Vec<TextLine>, text: &str, font_size: f32, avail: f32, weight: u16) {
-    if text_width(text, font_size, weight) <= avail {
+    if fits(text_width(text, font_size, weight), avail) {
         push_measured(lines, text.to_owned(), font_size, weight);
         return;
     }
@@ -266,7 +280,7 @@ fn push_ellipsized(lines: &mut Vec<TextLine>, text: &str, font_size: f32, avail:
         probe.clear();
         probe.push_str(text[..cut].trim_end_matches(' '));
         probe.push(ELLIPSIS);
-        if text_width(&probe, font_size, weight) <= avail {
+        if fits(text_width(&probe, font_size, weight), avail) {
             best_cut = Some(cut);
             lo = mid + 1;
         } else {
@@ -313,12 +327,12 @@ fn push_chunks(
     let chars = cuts.len() - 1;
     let mut start = 0usize;
     for end in 1..=chars {
-        let fits = usable && boundaries[end] - boundaries[start] <= avail_width;
-        if !fits && end - start > 1 {
+        let fit = usable && fits(boundaries[end] - boundaries[start], avail_width);
+        if !fit && end - start > 1 {
             let chunk = text[cuts[start]..cuts[end - 1]].to_owned();
             push_measured(lines, chunk, font_size, weight);
             start = end - 1;
-        } else if !fits {
+        } else if !fit {
             // One char wider than the available width still gets its own line.
             let chunk = text[cuts[start]..cuts[end]].to_owned();
             push_measured(lines, chunk, font_size, weight);
@@ -635,5 +649,62 @@ mod tests {
         let line = &laid.lines[0];
         assert!(line.text.is_empty() || line.text.ends_with(ELLIPSIS));
         assert!(line.width <= avail);
+    }
+
+    #[test]
+    fn text_that_exactly_fills_its_box_stays_on_one_line() {
+        // A shrink-wrapped box is measured at W and re-laid at W (after padding round-trips).
+        // Every string must stay on one line at its own measured width, at any sub-pixel width.
+        let texts = [
+            "hello",
+            "Hi!",
+            "wwwww",
+            "iiii",
+            "a",
+            "ok",
+            "WWW",
+            "mmmm.iii",
+            "readme.txt",
+            "fine, thanks",
+            "Wiring_Diagram.pdf",
+            "ç ü ö",
+        ];
+        for font_size in [12.0_f32, 13.0, 14.0, 15.0, 16.5] {
+            for text in texts {
+                let width = layout_styled(
+                    text,
+                    font_size,
+                    REGULAR_WEIGHT,
+                    10_000.0,
+                    TextWrap::NoWrap,
+                    false,
+                    TextOverflow::Clip,
+                )
+                .lines[0]
+                    .width;
+                for avail in [width, width - 0.001, (width + 26.0) - 26.0] {
+                    for break_anywhere in [false, true] {
+                        let laid =
+                            layout_text(text, font_size, avail, TextWrap::Wrap, break_anywhere);
+                        assert_eq!(
+                            laid.lines.len(),
+                            1,
+                            "{text:?} at {font_size}px avail {avail} split into {:?}",
+                            laid.lines
+                                .iter()
+                                .map(|l| l.text.as_str())
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fit_slack_is_sub_pixel_only() {
+        assert!(fits(10.0, 10.0));
+        assert!(fits(10.0 + FIT_EPSILON_PX / 2.0, 10.0));
+        assert!(!fits(10.0 + 0.5, 10.0));
     }
 }

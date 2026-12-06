@@ -31,11 +31,13 @@ impl<C: Connection> Wm<'_, C> {
                     }
                 };
                 let outcome = match kind {
-                    WindowKind::Popup => self
-                        .conn
-                        .map_window(window)
-                        .map(|_| ())
-                        .map_err(ReplyOrIdError::from),
+                    WindowKind::Popup => {
+                        self.popup_windows.insert(window);
+                        self.conn
+                            .map_window(window)
+                            .map(|_| ())
+                            .map_err(ReplyOrIdError::from)
+                    }
                     WindowKind::Desktop => self
                         .map_unframed(window, StackMode::BELOW)
                         .map_err(ReplyOrIdError::from),
@@ -90,6 +92,11 @@ impl<C: Connection> Wm<'_, C> {
                 && other_state.is_fullscreen()
                 && other_state.visible_on(self.current_workspace)
         });
+        // Popups sit directly above the raised frame and below the docks restacked after them.
+        for popup in &self.popup_windows {
+            self.conn
+                .configure_window(*popup, &dock_above_frame_aux(frame))?;
+        }
         for (dock, strut) in &self.dock_struts {
             // A dock that reserves no space is an auto-hide dock or its reveal strip: it only
             // maps while revealed, so it may rise over a fullscreen client to stay reachable.

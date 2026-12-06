@@ -206,7 +206,7 @@ impl App {
         self.send_paste(text);
     }
 
-    fn send_paste(&mut self, text: String) {
+    pub(crate) fn send_paste(&mut self, text: String) {
         if text.is_empty() {
             return;
         }

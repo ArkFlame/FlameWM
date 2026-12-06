@@ -1,3 +1,4 @@
+use super::menu_popup::with_popup_document;
 use super::*;
 
 pub(crate) fn handle_event(
@@ -31,7 +32,9 @@ pub(crate) fn handle_event(
             match action.text.as_deref() {
                 Some("\t") => {
                     let next = state.wheel_mode.next();
-                    return set_wheel_mode(document, state, next);
+                    return with_popup_document(state, |popup, state| {
+                        set_wheel_mode(popup, state, next)
+                    });
                 }
                 Some(text) => {
                     let index = text
@@ -61,10 +64,12 @@ pub(crate) fn handle_event(
                 WheelMode::from_modifiers(action.shift_down(), action.ctrl_down(), alt)
                 && mode != state.wheel_mode
             {
-                set_wheel_mode(document, state, mode)?;
+                with_popup_document(state, |popup, state| set_wheel_mode(popup, state, mode))?;
             }
             let sector = wheel_hit_at(state, action.x, action.y);
-            update_wheel_hover(document, state, sector)?;
+            with_popup_document(state, |popup, state| {
+                update_wheel_hover(popup, state, sector)
+            })?;
         }
         if action.phase == UiActionPhase::Release
             && pointer_button(action) == PointerButton::Primary
@@ -87,7 +92,9 @@ pub(crate) fn handle_event(
                 && convert_wheel::in_hub(action.x - bounds.x as f32, action.y - bounds.y as f32)
             {
                 let next = state.wheel_mode.next();
-                return set_wheel_mode(document, state, next);
+                return with_popup_document(state, |popup, state| {
+                    set_wheel_mode(popup, state, next)
+                });
             }
             return Ok(());
         }
@@ -114,7 +121,7 @@ pub(crate) fn handle_event(
             if !paths.is_empty() {
                 state.pending_delete = Some(paths);
                 state.menu = None;
-                hide_menus(document, &mut state.menu_rects)?;
+                hide_menus(document, state)?;
                 return show_confirm(document, state);
             }
         }
@@ -220,7 +227,7 @@ pub(crate) fn cancel_transient(
     widgets::cancel_transient(state);
     hide_drag_ghost(document, state)?;
     set_selection_overlay(document, state, None)?;
-    hide_menus(document, &mut state.menu_rects)?;
+    hide_menus(document, state)?;
     hide_confirm(document, &mut state.menu_rects)?;
     sync_selection_visuals(document, state)?;
     sync_rename_editor(document, state)?;
@@ -265,7 +272,7 @@ pub(crate) fn handle_surface(
             // Dismiss both the presentation and its semantic owner. Otherwise
             // a later document re-projection can resurrect an invisible menu.
             state.menu = None;
-            hide_menus(document, &mut state.menu_rects)?;
+            hide_menus(document, state)?;
             hide_confirm(document, &mut state.menu_rects)?;
             state.pending_delete = None;
             state.last_click = None;
@@ -276,7 +283,9 @@ pub(crate) fn handle_surface(
             state.selection_output = Some(output);
             state.selection_start = Some(start);
             selection_begin_counter().increment();
-            state.selection.clear();
+            if blank_press_clears(action.ctrl_down(), action.shift_down()) {
+                state.selection.clear();
+            }
             state
                 .selection
                 .set_rubber(normalized_selection_rect(start, start, bounds));
@@ -297,7 +306,10 @@ pub(crate) fn handle_surface(
                 let point = pointer_point(action, bounds);
                 let rect = normalized_selection_rect(start, point, bounds);
                 state.selection.set_rubber(rect);
-                apply_rubber_hits(document, state, rect)?;
+                let moved = rect.width > 0 || rect.height > 0;
+                if !blank_release_keeps_selection(action.ctrl_down(), action.shift_down(), moved) {
+                    apply_rubber_hits(document, state, rect)?;
+                }
             }
             end_rubber_gesture(state);
             selection_end_counter().increment();
@@ -306,6 +318,14 @@ pub(crate) fn handle_surface(
         UiActionPhase::Hover => {}
     }
     Ok(())
+}
+
+/// Right-click selection rule: a secondary press on an already selected entry keeps the whole
+/// group (the menu acts on it); on an unselected entry it selects that entry alone.
+pub(crate) fn apply_secondary_selection(selection: &mut SelectionModel, item_id: &str) {
+    if !secondary_keeps_group(selection.selected().contains(item_id)) {
+        selection.select_exclusive(item_id.to_owned());
+    }
 }
 
 pub(crate) fn handle_item(
@@ -327,7 +347,7 @@ pub(crate) fn handle_item(
         };
         let item_id = item.id.clone();
         let output = live_output(state, &item.output);
-        state.selection.select_exclusive(item_id.clone());
+        apply_secondary_selection(&mut state.selection, &item_id);
         sticky::commit_edit(state);
         state.item_drag = None;
         state.selection_start = None;
@@ -353,7 +373,7 @@ pub(crate) fn handle_item(
             // Dismiss both the presentation and its semantic owner. Otherwise
             // a later document re-projection can resurrect an invisible menu.
             state.menu = None;
-            hide_menus(document, &mut state.menu_rects)?;
+            hide_menus(document, state)?;
             hide_confirm(document, &mut state.menu_rects)?;
             state.pending_delete = None;
             sticky::commit_edit(state);

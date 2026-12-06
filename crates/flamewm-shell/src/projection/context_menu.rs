@@ -10,7 +10,7 @@ pub fn project_context_menu(
     settings: &SettingsSnapshot,
     state: Option<&crate::ContextMenuState>,
     start_favorites: &[String],
-    overflow_highlight: usize,
+    overflow_highlight: Option<usize>,
 ) -> Result<(), String> {
     // Shared menu surface (radius + fill) from the Surfaces settings, same owner as desktop menus.
     let surface = flamewm_ui_core::context_menu::menu_surface(settings);
@@ -21,7 +21,6 @@ pub fn project_context_menu(
     )?;
     document.corner_radius("task-menu", surface.radius as f32)?;
     for id in [
-        "context-task-activate",
         "context-task-close",
         "context-task-pin",
         "context-task-unpin",
@@ -59,7 +58,7 @@ pub fn project_context_menu(
                 for (row, id) in actions.enumerate() {
                     let element = format!("context-workspace-{id}");
                     document.visible(&element, true)?;
-                    mark_menu_row(document, &element, row == overflow_highlight)?;
+                    mark_menu_row(document, &element, overflow_highlight == Some(row))?;
                 }
             }
         }
@@ -70,7 +69,7 @@ pub fn project_context_menu(
             {
                 let element = format!("context-{}", menu_row.id);
                 document.visible(&element, true)?;
-                mark_menu_row(document, &element, row == overflow_highlight)?;
+                mark_menu_row(document, &element, overflow_highlight == Some(row))?;
             }
         }
         crate::ContextMenuKind::TaskOverflow { entries } => {
@@ -80,7 +79,7 @@ pub fn project_context_menu(
                 document.text(&format!("{id}-label"), label.to_owned())?;
                 document.visible(&id, true)?;
                 // WAI-ARIA APG menu button: one active item, roving tabindex.
-                mark_menu_row(document, &id, index == overflow_highlight)?;
+                mark_menu_row(document, &id, overflow_highlight == Some(index))?;
             }
         }
         crate::ContextMenuKind::TrayItem { rows, .. } => {
@@ -92,7 +91,7 @@ pub fn project_context_menu(
                 document.text(&format!("context-tray-{index}-label"), row.label.clone())?;
                 let element = format!("context-tray-{index}");
                 document.visible(&element, true)?;
-                mark_menu_row(document, &element, index == overflow_highlight)?;
+                mark_menu_row(document, &element, overflow_highlight == Some(index))?;
             }
         }
         crate::ContextMenuKind::StartApp(app) => {

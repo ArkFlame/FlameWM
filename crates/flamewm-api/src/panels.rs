@@ -33,7 +33,11 @@ pub struct PanelSnapshot {
     pub edge: PanelEdge,
     pub logical_size: u16,
     pub visible: bool,
+    /// Bar rect (`OutputPanel::panel_rect`): the painted bar, reserved space and popup anchor.
     pub geometry: Rect,
+    /// Native panel window rect (`OutputPanel::window_rect`): the bar plus the floating margin
+    /// toward the screen edge. Equals `geometry` when classic or the margin is zero.
+    pub window: Rect,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

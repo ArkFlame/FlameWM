@@ -94,6 +94,27 @@ impl SelectionModel {
     }
 }
 
+/// Whether a primary press on blank desktop clears the selection. Ctrl or Shift keeps it, so a
+/// modified click adds to a selection rather than starting over.
+#[must_use]
+pub const fn blank_press_clears(ctrl: bool, shift: bool) -> bool {
+    !(ctrl || shift)
+}
+
+/// Whether a blank-desktop release leaves the selection alone instead of applying the rubber
+/// hits. A modified click that did not move keeps the selection; a drag applies the rubber.
+#[must_use]
+pub const fn blank_release_keeps_selection(ctrl: bool, shift: bool, moved: bool) -> bool {
+    (ctrl || shift) && !moved
+}
+
+/// Secondary press on an entry: an entry already in the selection keeps the group so its menu
+/// acts on all of it; an entry outside the selection becomes the only selected entry.
+#[must_use]
+pub const fn secondary_keeps_group(entry_selected: bool) -> bool {
+    entry_selected
+}
+
 /// Double-click window: second press on the same item within 500ms and 4px.
 pub const DOUBLE_CLICK_TIMEOUT_MS: u64 = 500;
 pub const DOUBLE_CLICK_MAX_DIST_PX: f32 = 4.0;
@@ -171,6 +192,29 @@ mod tests {
     fn rubber_overlay_gated_by_drag_threshold() {
         assert!(!rubber_visible(3.0, 3.9));
         assert!(rubber_visible(3.0, 4.0));
+    }
+
+    #[test]
+    fn blank_press_clears_unless_a_modifier_is_held() {
+        assert!(blank_press_clears(false, false));
+        assert!(!blank_press_clears(true, false));
+        assert!(!blank_press_clears(false, true));
+        assert!(!blank_press_clears(true, true));
+    }
+
+    #[test]
+    fn modified_blank_click_keeps_selection_but_a_drag_applies_the_rubber() {
+        assert!(blank_release_keeps_selection(true, false, false));
+        assert!(blank_release_keeps_selection(false, true, false));
+        assert!(!blank_release_keeps_selection(true, false, true));
+        assert!(!blank_release_keeps_selection(false, false, false));
+        assert!(!blank_release_keeps_selection(false, false, true));
+    }
+
+    #[test]
+    fn secondary_on_a_selected_entry_keeps_the_group() {
+        assert!(secondary_keeps_group(true));
+        assert!(!secondary_keeps_group(false));
     }
 
     #[test]

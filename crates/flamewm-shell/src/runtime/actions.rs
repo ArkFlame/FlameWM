@@ -42,13 +42,16 @@ impl ShellRuntime {
                     .iter()
                     .find(|entry| &entry.id == id)?;
                 if entry.id.is_pinned() {
-                    if row != crate::taskbar::context_menu::TASK_ROW_UNPIN {
+                    if row == crate::taskbar::context_menu::TASK_ROW_UNPIN {
+                        return Some(ControlRequest::UnpinApp {
+                            app: entry.app_id.clone(),
+                            expected_revision: self.snapshot.panels.revision,
+                        });
+                    }
+                    // A running pinned entry also offers Close; anything else is not a row here.
+                    if row != crate::taskbar::context_menu::TASK_ROW_CLOSE {
                         return None;
                     }
-                    return Some(ControlRequest::UnpinApp {
-                        app: entry.app_id.clone(),
-                        expected_revision: self.snapshot.panels.revision,
-                    });
                 }
                 let window = match entry.kind {
                     flamewm_api::panels::TaskEntryKind::PinnedSlot { window } => window,
@@ -63,9 +66,6 @@ impl ShellRuntime {
                     return None;
                 }
                 match row {
-                    crate::taskbar::context_menu::TASK_ROW_ACTIVATE => {
-                        Some(ControlRequest::ActivateWindow(window))
-                    }
                     crate::taskbar::context_menu::TASK_ROW_CLOSE => {
                         Some(ControlRequest::CloseWindow(window))
                     }

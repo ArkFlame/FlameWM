@@ -3,6 +3,7 @@
 mod accel;
 mod lamp;
 mod overlay;
+mod panel_band;
 mod text_mask_cache;
 mod text_shadow_cache;
 mod warp;

@@ -13,6 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
 use rustix::io::Errno;
 
+use flamewm_desktop_core::paste::{check_removable, check_writable_directory};
+
 use crate::{destination_for, duplicate_destination, validate_transfer_destination, BatchReport};
 
 const CHUNK_FALLBACK: usize = 256 * 1024;
@@ -452,26 +454,49 @@ pub fn move_publish(from: &Path, to: &Path, replace: bool, cancel: &Cancellation
     }
 }
 
-/// Cross-device move: copy, verify counts, and only then remove the source.
-/// Any failure or cancellation before the removal leaves the source intact.
+/// Cross-device move. Refused before any copy when the source could not be unlinked afterwards.
+/// Otherwise: copy under a staging name, verify counts, park the source under a hidden name beside
+/// it (the point of no return for the source), publish the verified copy, then delete the parked
+/// original. A failure or cancellation before the publish restores the source and discards the copy.
 pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &CancellationToken,
     sink: &mut impl TransferSink) -> io::Result<()> {
-    // The copy already reports what it wrote, so verification only needs one walk
-    // of the source instead of walking the destination a second time as well.
-    let copied = copy_publish_counting(from, to, replace, cancel, sink)?;
-    let want = match count_tree(from, cancel) {
-        Ok(want) => want,
-        Err(error) => {
-            let _ = remove_entry(to);
-            return Err(error);
-        }
-    };
+    let refused = |message: String| io::Error::new(io::ErrorKind::PermissionDenied, message);
+    if let Some(parent) = to.parent() {
+        check_writable_directory(parent).map_err(refused)?;
+    }
+    check_removable(from).map_err(refused)?;
+    let staging = staging_path(to);
+    let parked = staging_path(from);
+    register_staging(&staging);
+    let committed = copy_and_verify(from, &staging, cancel, sink)
+        .and_then(|()| rename_into(from, &parked, false).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", from.display()))
+        }))
+        .and_then(|()| publish(&staging, to, replace).or_else(|error| {
+            match rename_into(&parked, from, false) {
+                Ok(()) => Err(error),
+                Err(restore) => Err(io::Error::new(error.kind(), format!(
+                    "{error}; original kept at {}: {restore}", parked.display()))),
+            }
+        }));
+    forget_staging(&staging);
+    if let Err(error) = committed {
+        let _ = remove_entry(&staging);
+        return Err(error);
+    }
+    remove_entry(&parked).map_err(|error| io::Error::other(format!(
+        "moved to {}, but the original could not be removed: {error}", to.display())))
+}
+
+/// Copies `from` into `staging` and checks the copy's counts against a fresh walk of the source.
+fn copy_and_verify(from: &Path, staging: &Path, cancel: &CancellationToken,
+    sink: &mut impl TransferSink) -> io::Result<()> {
+    let copied = copy_tree(from, staging, cancel, sink)?;
+    let want = count_tree(from, cancel)?;
     if want.errors != 0 || want != copied {
-        let _ = remove_entry(to);
         return Err(io::Error::other("copy verification failed; source kept"));
     }
-    remove_entry(from).map_err(|e| io::Error::other(
-        format!("copy verified but source removal failed: {e}")))
+    Ok(())
 }
 
 /// Counts items and bytes without following symlinks. Unreadable entries are
@@ -911,6 +936,48 @@ mod tests {
         let _ = fs::remove_dir_all(&src);
         result.unwrap();
         assert_eq!(fs::read(dest.join("sub/f")).unwrap(), b"cross");
+    }
+
+    fn leftover_staging(dir: &Path) -> usize {
+        fs::read_dir(dir).unwrap().filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".flamewm-")).count()
+    }
+
+    #[test]
+    fn cross_device_move_refuses_unremovable_child_before_copying() {
+        if rustix::process::geteuid().as_raw() == 0 { return; }
+        let scratch = Scratch::new("xdev-locked");
+        let src = scratch.path().join("tree");
+        let locked = src.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(src.join("open.txt"), b"open").unwrap();
+        fs::write(locked.join("f.txt"), b"stuck").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let dest_dir = scratch.path().join("dst");
+        fs::create_dir(&dest_dir).unwrap();
+
+        let result = cross_device_move(&src, &dest_dir.join("tree"), false, &CancellationToken::new(), &mut |_| {});
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("locked/f.txt"), "{message}");
+        assert_eq!(fs::read_dir(&dest_dir).unwrap().count(), 0);
+        assert_eq!(fs::read(locked.join("f.txt")).unwrap(), b"stuck");
+        assert_eq!(fs::read(src.join("open.txt")).unwrap(), b"open");
+    }
+
+    #[test]
+    fn cross_device_move_refused_publish_restores_source() {
+        let scratch = Scratch::new("xdev-restore");
+        let src = scratch.path().join("a.txt");
+        fs::write(&src, b"source").unwrap();
+        let dest = scratch.path().join("taken.txt");
+        fs::write(&dest, b"existing").unwrap();
+
+        let result = cross_device_move(&src, &dest, false, &CancellationToken::new(), &mut |_| {});
+        assert!(result.is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"source");
+        assert_eq!(fs::read(&dest).unwrap(), b"existing");
+        assert_eq!(leftover_staging(scratch.path()), 0);
     }
 
     #[test]

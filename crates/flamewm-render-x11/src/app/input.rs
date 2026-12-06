@@ -62,13 +62,15 @@ pub(crate) fn apply_wheel_scroll(
 ) -> Option<u32> {
     let index = wheel_scroll_target(layout, document, interaction, x, y)?;
     let metrics = layout.metrics_for(index, document.scroll_offset(index));
-    document.apply_scroll_delta(
+    // Clip-bounded damage: a wheel tick repaints the container viewport, not the whole document.
+    document.apply_scroll_delta_in_viewport(
         index,
         ScrollDelta {
             dx: delta.0,
             dy: delta.1,
         },
         (metrics.max_x, metrics.max_y),
+        metrics.viewport,
     );
     Some(index)
 }
@@ -185,8 +187,17 @@ mod tests {
                 (0.0, dy),
             )
         };
+        // Fresh documents start with a Full latch; clear it so only the wheel tick's damage is seen.
+        doc.take_damage();
         assert_eq!(wheel(&mut doc, down), Some(0));
         assert_eq!(doc.scroll_offset(0).offset_y, 24.0);
+        // A wheel tick damages the scroll viewport only, never the whole document.
+        assert_eq!(
+            doc.peek_damage(),
+            flamewm_render_core::SurfaceDamage::Region(
+                layout.metrics_for(0, ScrollState::default()).viewport
+            )
+        );
 
         for _ in 0..40 {
             wheel(&mut doc, down);

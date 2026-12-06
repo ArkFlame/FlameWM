@@ -821,6 +821,34 @@ fn ark_ai_svg_rasterises_at_taskbar_sizes() {
     }
 }
 
+/// The AI usage tray button shows `assets/web/breeze/chatgpt.svg` (the OpenAI blossom mark, white).
+/// It must rasterise as a white mark with transparent corners at the tray sizes.
+#[test]
+fn chatgpt_usage_svg_rasterises_as_white_mark_at_tray_sizes() {
+    let path = workspace_root().join("assets/web/breeze/chatgpt.svg");
+    for size in [16_u32, 20, 24] {
+        let raster = rasterize_path(&path, IconSize::new(size, size)).expect("ChatGPT SVG");
+        assert_eq!((raster.width, raster.height), (size, size));
+        let pixels = raster.pixels.as_chunks::<4>().0;
+        // Thin strokes antialias at 16 px, so judge the mark by its solid-enough pixels: each one
+        // must be white, and at least one must exist.
+        let solid: Vec<[u8; 4]> = pixels
+            .iter()
+            .copied()
+            .filter(|pixel| pixel[3] >= 200)
+            .collect();
+        assert!(!solid.is_empty(), "ChatGPT mark is empty at {size}px");
+        assert!(
+            solid
+                .iter()
+                .all(|pixel| pixel[..3].iter().all(|c| *c >= 200)),
+            "ChatGPT mark is not white at {size}px"
+        );
+        let corner_alpha = pixels[0][3];
+        assert_eq!(corner_alpha, 0, "ChatGPT mark fills its corner at {size}px");
+    }
+}
+
 #[test]
 fn missing_packaged_glyph_uses_generated_fallback() {
     let packaged = test_dir("generated-fallback");

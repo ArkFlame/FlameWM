@@ -176,7 +176,8 @@ fn dock_sites(state: &State) -> Vec<DockSite> {
         .filter(|(_, entry)| !entry.below && entry.strut.is_some())
         .filter_map(|(index, entry)| {
             entry.surface.wl_surface()?;
-            let geometry = entry.surface.geometry();
+            // A floating taskbar blurs only under its bar, the same rect the dock tile is drawn in.
+            let geometry = entry.visible_rect();
             Some(DockSite {
                 index,
                 site: BackdropSite::Dock((

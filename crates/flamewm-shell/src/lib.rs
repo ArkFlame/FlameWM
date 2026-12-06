@@ -40,6 +40,9 @@ mod weather_provider;
 pub mod taskbar {
     #[path = "context_menu.rs"]
     pub mod context_menu;
+    #[path = "drag_hover.rs"]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub mod drag_hover;
     #[path = "intent.rs"]
     pub mod intent;
     #[path = "show_desktop.rs"]

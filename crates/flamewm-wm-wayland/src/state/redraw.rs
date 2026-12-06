@@ -97,8 +97,16 @@ impl State {
         if wanted != self.cursor_status {
             self.cursor_status = wanted;
             self.sync_host_cursor();
-            self.request_redraw();
+            // A pointer image change moves no window: the cursor elements are rebuilt on every paint, so
+            // the cursor-only repaint shows the new image without rebuilding the scene.
+            self.request_cursor_paint();
         }
+    }
+
+    /// True when `surface` is the client's current pointer image. Its commits change only the cursor,
+    /// so they take the cursor-only repaint instead of a full scene rebuild.
+    pub fn is_client_cursor_surface(&self, surface: &WlSurface) -> bool {
+        matches!(&self.client_cursor_status, CursorImageStatus::Surface(current) if current == surface)
     }
 
     /// Nested winit only: mirrors the pointer image onto the host window. A surface or hidden
@@ -176,6 +184,17 @@ impl State {
         self.request_full_redraw();
     }
 
+    /// Repaint for a pointer move that changed no scene pixels. Nested with a host-drawn pointer the
+    /// host window moves its own cursor, so the move needs no frame at all; everything else takes
+    /// the cursor repaint (`request_cursor_paint`).
+    pub fn request_pointer_motion_paint(&self) {
+        let host_draws =
+            self.backend.is_some() && Self::host_draws_pointer_status(&self.cursor_status);
+        if pointer_motion_needs_frame(host_draws, matches!(self.grab, Some(Grab::Resize { .. }))) {
+            self.request_cursor_paint();
+        }
+    }
+
     /// Asks the nested window for a frame, at most one per [`WINIT_FRAME_INTERVAL`]. Pointer
     /// motion arrives at input rate and every frame is a full software repaint, so a burst of
     /// requests inside one interval collapses into a single timer-driven redraw.
@@ -216,5 +235,32 @@ impl State {
     /// Records that the nested window has just painted, starting the next pacing interval.
     pub fn note_winit_frame(&self) {
         self.winit_frame_at.set(Some(std::time::Instant::now()));
+    }
+}
+
+/// Whether a pointer move that changes no scene pixels still owes the window a frame. A host-drawn
+/// pointer in the nested window needs none (the host moves its own cursor); a resize grab keeps
+/// its paced repaint.
+pub(crate) const fn pointer_motion_needs_frame(host_draws: bool, resizing: bool) -> bool {
+    resizing || !host_draws
+}
+
+#[cfg(test)]
+mod pointer_motion_frame_tests {
+    use super::pointer_motion_needs_frame;
+
+    #[test]
+    fn host_drawn_pointer_motion_needs_no_frame() {
+        assert!(!pointer_motion_needs_frame(true, false));
+    }
+
+    #[test]
+    fn software_cursor_motion_still_needs_a_frame() {
+        assert!(pointer_motion_needs_frame(false, false));
+    }
+
+    #[test]
+    fn resize_motion_keeps_its_paced_frame_even_with_host_pointer() {
+        assert!(pointer_motion_needs_frame(true, true));
     }
 }

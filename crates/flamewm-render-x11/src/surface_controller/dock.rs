@@ -1,4 +1,5 @@
 use super::*;
+use crate::panel_band::{band_rect, bounding_spans, entry_rects, input_spans};
 
 pub(super) struct SurfaceInstance {
     pub(super) app: X11App,
@@ -63,6 +64,17 @@ pub(crate) fn dock_resize_mask_plan(radius: u32) -> DockMask {
 /// radius is a no-op; a classic dock only touches XShape when a resize has to drop a stale mask
 /// (`Reset`), which publishes the full rectangle at the new size.
 pub(super) fn apply_dock_mask(instance: &SurfaceInstance, w: u32, h: u32, mask: DockMask) {
+    if let Some((edge, thickness)) = instance.app.dock_band {
+        // A floating taskbar is shaped by its band even when the radius is zero: the strip must
+        // be clipped on every resize, not only when the radius changes.
+        let radius = match mask {
+            DockMask::Keep => instance.dock_radius,
+            DockMask::Round(radius) => radius,
+            DockMask::Reset => 0,
+        };
+        apply_panel_shape(instance, edge, thickness, w, h, radius);
+        return;
+    }
     let radius = match mask {
         DockMask::Keep if instance.dock_radius == 0 => return,
         DockMask::Keep => instance.dock_radius,
@@ -74,6 +86,75 @@ pub(super) fn apply_dock_mask(instance: &SurfaceInstance, w: u32, h: u32, mask: 
         && let Err(error) = unsafe { bridge.apply_rounded_mask(instance.app.window, &spans) }
     {
         eprintln!("FLAMEWM_DOCK_SHAPE degraded reason={error}");
+    }
+}
+
+/// Shapes a floating taskbar window: the bounding shape is the rounded bar band, and the input
+/// shape is the band plus every actionable entry column extended through the strip. Window px.
+fn apply_panel_shape(
+    instance: &SurfaceInstance,
+    edge: DockEdge,
+    thickness: u32,
+    w: u32,
+    h: u32,
+    radius: u32,
+) {
+    let Some(bridge) = instance.app.xshape.as_ref() else {
+        return;
+    };
+    let band = band_rect(edge, w, h, thickness);
+    publish_dock_band(instance.app.display, instance.app.window, Some(band));
+    let bounding = bounding_spans(band, radius, crate::xshape::rounded_mask_spans);
+    let entries = entry_rects(instance.app.layout.as_ref(), &instance.document);
+    let input = input_spans(edge, w, h, band, &entries);
+    if let Err(error) = unsafe { bridge.apply_rounded_mask(instance.app.window, &bounding) } {
+        eprintln!("FLAMEWM_DOCK_SHAPE degraded reason={error}");
+    }
+    if let Err(error) = unsafe { bridge.apply_input_mask(instance.app.window, &input) } {
+        eprintln!("FLAMEWM_DOCK_INPUT degraded reason={error}");
+    }
+}
+
+/// Input spans covering the whole `w` x `h` window: the input shape of a window that is no longer
+/// a floating panel.
+fn full_window_input_spans(w: u32, h: u32) -> Vec<(u32, u32, u32)> {
+    (0..h).map(|row| (row, 0, w)).collect()
+}
+
+/// Publishes the floating taskbar band (window px `x, y, w, h`) as `_FLAMEWM_DOCK_BAND`. The Wayland
+/// compositor clips the dock surface and its backdrop to this rect: an XShape bounding mask does not
+/// reach its output. `None` removes the property, which restores a whole-window dock.
+pub(super) fn publish_dock_band(
+    display: *mut Display,
+    window: Window,
+    band: Option<(u32, u32, u32, u32)>,
+) {
+    // SAFETY: the value buffer holds four 32-bit units, matching format 32 with four items.
+    unsafe {
+        let atom = XInternAtom(display, c"_FLAMEWM_DOCK_BAND".as_ptr(), 0);
+        match band {
+            None => {
+                crate::xlib::XDeleteProperty(display, window, atom);
+            }
+            Some((x, y, w, h)) => {
+                let value: [std::os::raw::c_long; 4] = [
+                    x as std::os::raw::c_long,
+                    y as std::os::raw::c_long,
+                    w as std::os::raw::c_long,
+                    h as std::os::raw::c_long,
+                ];
+                XChangeProperty(
+                    display,
+                    window,
+                    atom,
+                    XA_CARDINAL,
+                    32,
+                    PROP_MODE_REPLACE,
+                    value.as_ptr().cast(),
+                    4,
+                );
+            }
+        }
     }
 }
 
@@ -169,6 +250,44 @@ impl SurfaceController {
     /// consulted when no local Dock surface exists, as in quick-control helpers.
     pub fn set_external_dock(&mut self, rect: Option<(i32, i32, u32, u32)>) {
         self.external_dock = rect;
+    }
+
+    /// Publishes the floating taskbar band on a dock window: `Some((edge, thickness))` shapes the
+    /// window to its bar and routes strip pointers to the entries under it (window px). `None`
+    /// restores the whole-window shape.
+    pub fn set_panel_band(
+        &mut self,
+        id: SurfaceId,
+        band: Option<(DockEdge, u32)>,
+    ) -> Result<(), String> {
+        let display = self.display;
+        let instance = self.instance_mut(id)?;
+        if instance.role != SurfaceRole::Dock {
+            return Err("set_panel_band requires a dock surface".to_string());
+        }
+        if instance.app.dock_band == band {
+            return Ok(());
+        }
+        let was_banded = instance.app.dock_band.is_some();
+        instance.app.dock_band = band;
+        let (w, h) = (instance.app.width, instance.app.height);
+        if band.is_some() {
+            let mask = dock_resize_mask_plan(instance.dock_radius);
+            apply_dock_mask(instance, w, h, mask);
+        } else if was_banded {
+            // Back to a whole-window panel: restore the full input region, then the full bounds.
+            publish_dock_band(display, instance.app.window, None);
+            if let Some(bridge) = instance.app.xshape.as_ref() {
+                let spans = full_window_input_spans(w, h);
+                if let Err(error) = unsafe { bridge.apply_input_mask(instance.app.window, &spans) }
+                {
+                    eprintln!("FLAMEWM_DOCK_INPUT degraded reason={error}");
+                }
+            }
+            apply_dock_mask(instance, w, h, dock_resize_mask_plan(instance.dock_radius));
+        }
+        unsafe { XFlush(display) };
+        Ok(())
     }
 }
 

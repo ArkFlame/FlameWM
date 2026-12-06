@@ -89,7 +89,7 @@ pub(crate) fn install_compose_dump(handle: &LoopHandle<'static, State>) {
     let mut ticks = 0_u64;
     let inserted = handle.insert_source(
         Timer::from_duration(Duration::from_secs(1)),
-        move |_, (), _state| {
+        move |_, (), state| {
             ticks = ticks.saturating_add(1);
             let report = report_window();
             if report.is_empty() {
@@ -102,6 +102,16 @@ pub(crate) fn install_compose_dump(handle: &LoopHandle<'static, State>) {
                 eprintln!("FLAMEWM-WAYLAND-COMPOSE tick={ticks} window=1000ms");
                 eprint!("{report}");
             }
+            // Frames painted in this window and their per-stage split (elements, draw, submit,
+            // callbacks), then reset so the next line covers only the next second.
+            eprintln!(
+                "FLAMEWM-WAYLAND-FRAMES tick={ticks} {}",
+                crate::render::stage_timers::report()
+            );
+            crate::render::stage_timers::reset();
+            // The pointer path of the same second: motion coalescing, paint kinds and plane moves.
+            let cursor = state.cursors.path().label();
+            eprintln!("{}", crate::pointer_stats::take().line(ticks, cursor));
             TimeoutAction::ToDuration(Duration::from_secs(1))
         },
     );

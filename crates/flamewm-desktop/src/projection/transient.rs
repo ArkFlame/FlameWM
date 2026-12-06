@@ -3,19 +3,14 @@ use super::*;
 /// Nodes that are hidden before the first paint. The widget panels are authored without a
 /// `hidden` attribute, so without an entry here they paint at the origin (the left edge) as
 /// transparent surfaces on startup. Each one is shown only by its open path.
-pub const TRANSIENT_HIDDEN_IDS: [&str; 14] = [
+pub const TRANSIENT_HIDDEN_IDS: [&str; 9] = [
     "desktop-convert-preview",
     "sticky-move-preview",
     "desktop-drag-ghost",
     "desktop-selection",
     "sticky-1",
-    "desktop-menu",
-    "desktop-entry-menu",
-    "desktop-convert-wheel",
-    "sticky-menu",
     "desktop-confirm",
     "downloads-notice",
-    "widget-menu",
     "widget-gallery",
     "widget-config",
 ];

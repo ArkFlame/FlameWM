@@ -64,6 +64,7 @@ fn real_xft_paint_measures_no_text_unscoped() {
                 initially_visible: false,
                 x: 0,
                 y: 0,
+                file_drop_hover: false,
             },
         )
         .expect("create surface");

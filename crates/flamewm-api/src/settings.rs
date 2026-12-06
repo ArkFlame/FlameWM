@@ -73,10 +73,12 @@ impl SettingsSnapshot {
     }
 }
 
-/// Product default accent shared by every settings consumer. Must equal the picker's blue swatch
-/// (`accent_for_swatch("blue")` in flamewm-settings); a test there enforces it.
-pub const DEFAULT_ACCENT: &str = "#3DAEE9";
-pub const DEFAULT_ACCENT_RGB: u32 = 0x003d_aee9;
+/// Product default accent shared by every settings consumer. Must equal the picker's default red
+/// swatch (`accent_for_swatch("red")` in flamewm-settings); a test there enforces it. The value is
+/// Material red 700: white label ink on it measures 4.98:1 (WCAG AA for normal text is 4.5:1).
+/// Saved accents are never rewritten; only the fallback for an absent setting changed.
+pub const DEFAULT_ACCENT: &str = "#D32F2F";
+pub const DEFAULT_ACCENT_RGB: u32 = 0x00d3_2f2f;
 
 /// Resolve the shared `accent` setting to opaque `0x00RRGGBB`.
 ///
@@ -228,6 +230,13 @@ mod accent_tests {
         assert_eq!(accent_rgb(&snapshot("blue")), 0x003d_aee9);
         assert_eq!(accent_rgb(&snapshot("nonsense")), DEFAULT_ACCENT_RGB);
         assert_eq!(accent_rgb(&snapshot("#GG0000")), DEFAULT_ACCENT_RGB);
+    }
+
+    #[test]
+    fn fresh_snapshot_resolves_to_the_red_default() {
+        assert_eq!(super::DEFAULT_ACCENT, "#D32F2F");
+        assert_eq!(DEFAULT_ACCENT_RGB, 0x00d3_2f2f);
+        assert_eq!(accent_rgb(&SettingsSnapshot::new(0)), 0x00d3_2f2f);
     }
 }
 

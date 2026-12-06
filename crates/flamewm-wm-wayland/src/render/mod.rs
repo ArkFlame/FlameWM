@@ -61,6 +61,7 @@ render_elements! {
     Rounded=RoundedSurfaceElement,
     Memory=MemoryRenderBufferRenderElement<GlowRenderer>,
     Backing=backing_element::RoundedMemoryElement,
+    Translucent=backdrop::TranslucentPopupElement,
 }
 
 /// Monotonic scene generation of the nested winit paint path. Every path that changes the scene
@@ -285,6 +286,12 @@ fn physical_radius(radius: u8, scale: f64) -> u8 {
 }
 
 /// Physical rectangle of a decorated client's body: the logical client rect rounded like surfaces.
+/// A floating taskbar's band `(x, y, w, h)` in window px, as element-local physical pixels at `scale`.
+/// The Dock's element origin is its window origin, so the band needs no offset.
+pub(crate) fn dock_band_physical(band: [u32; 4], scale: f64) -> [i32; 4] {
+    band.map(|value| (f64::from(value) * scale).round() as i32)
+}
+
 fn client_backdrop_rect(rect: Rect, scale: f64) -> Rectangle<i32, Physical> {
     let origin = physical_point(rect.x, rect.y, scale);
     let end = physical_point(rect.x + rect.w, rect.y + rect.h, scale);
@@ -316,6 +323,33 @@ fn surface_elements(
         surface,
         location,
         scale,
+        1.0,
+        Kind::Unspecified,
+    )
+    .into_iter()
+    .map(Elem::Surface)
+    .collect()
+}
+
+/// A managed window's client elements. A fullscreen X11 client that keeps its own mode size is
+/// stretched over the output rect (per axis, `fullscreen_stretch`); every other client is drawn 1:1.
+fn managed_client_elements(
+    state: &State,
+    id: crate::model::WindowId,
+    renderer: &mut GlowRenderer,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    rect: Rect,
+    scale: f64,
+) -> Vec<Elem> {
+    let Some((sx, sy)) = state.window_stretch(id) else {
+        return surface_elements(renderer, surface, rect.x, rect.y, scale);
+    };
+    let location = physical_point(rect.x, rect.y, scale);
+    render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlowRenderer>>(
+        renderer,
+        surface,
+        location,
+        smithay::utils::Scale::from((scale * sx, scale * sy)),
         1.0,
         Kind::Unspecified,
     )
@@ -424,7 +458,10 @@ fn collect_occluders(elements: &[Elem], scale: f64, occluders: &mut Vec<Rectangl
             Elem::Solid(solid) => solid.opaque_regions(scale.into()),
             Elem::Surface(surface) => surface.opaque_regions(scale.into()),
             Elem::Rounded(rounded) => rounded.opaque_regions(scale.into()),
-            Elem::Memory(_) | Elem::Backing(_) | Elem::_GenericCatcher(_) => continue,
+            Elem::Memory(_)
+            | Elem::Backing(_)
+            | Elem::Translucent(_)
+            | Elem::_GenericCatcher(_) => continue,
         };
         // `Element::opaque_regions` is element-local, as the renderer expects: shift each region
         // by this element's placed geometry so the stored rects are in output space.
@@ -543,6 +580,10 @@ fn scene_elements_into(
     // One allocation per painted frame instead of the seven a growing `Vec::new()` needs to
     // reach the cap; the list is rebuilt each frame but never exceeds `MAX_OCCLUDERS`.
     let mut occluders: Vec<Rectangle<i32, Physical>> = Vec::with_capacity(MAX_OCCLUDERS);
+    // Translucent popup tiles are held back and emitted just above the desktop layer, below every
+    // window: a popup's translucent fill then composites over the windows it covers, and the tile
+    // only shows where no window is. Its masked corners reveal the windows beneath too.
+    let mut popup_tiles: Vec<Elem> = Vec::new();
     for item in items {
         match item {
             SceneItem::Layer { surface, .. } => {
@@ -552,6 +593,9 @@ fn scene_elements_into(
                 let Some(entry) = state.unmanaged.get(index) else {
                     continue;
                 };
+                if entry.below && !popup_tiles.is_empty() {
+                    out.append(&mut popup_tiles);
+                }
                 if let Some(surface) = entry.surface.wl_surface() {
                     let geometry = entry.surface.geometry();
                     let elements =
@@ -560,9 +604,15 @@ fn scene_elements_into(
                     // may be XRGB (software XWayland), whose corner pixels carry no alpha and would
                     // otherwise composite as opaque black.
                     let radius = u8::try_from(entry.corner_radius).unwrap_or(u8::MAX);
-                    let program = (radius > 0)
+                    // A floating taskbar draws only its bar: the strip beside it is transparent, so
+                    // the clip band (element-local physical px) is applied through the same program.
+                    let band = entry.dock_band.map(|band| dock_band_physical(band, scale));
+                    let program = (radius > 0 || band.is_some())
                         .then(|| decorations.clip_program(renderer))
                         .flatten();
+                    // A popup (not a Dock, not a desktop surface) is translucent by design: its
+                    // declared opaque region is ignored so the windows beneath it are never culled.
+                    let popup = entry.strut.is_none() && !entry.below;
                     out.extend(
                         elements
                             .into_iter()
@@ -570,43 +620,64 @@ fn scene_elements_into(
                                 (Elem::Surface(inner), Some(program))
                                     if RoundedSurfaceElement::clippable(&inner) =>
                                 {
-                                    Elem::Rounded(RoundedSurfaceElement::new(
-                                        inner,
-                                        program,
-                                        [radius; 4],
-                                    ))
+                                    let rounded =
+                                        RoundedSurfaceElement::new(inner, program, [radius; 4]);
+                                    Elem::Rounded(match band {
+                                        Some(band) => rounded.with_band(band),
+                                        None => rounded,
+                                    })
+                                }
+                                (Elem::Surface(inner), _) if popup => {
+                                    Elem::Translucent(backdrop::TranslucentPopupElement::new(inner))
                                 }
                                 (element, _) => element,
                             }),
                     );
                     // Translucent X11 menus and tooltips blur the desktop beneath them. The tile is
                     // masked to the popup's published corner radius, so its corners are transparent
-                    // and the live scene (windows included) shows through there. A Dock (strut)
-                    // blends over the scene beneath it instead, captured by `dock_backdrop`.
-                    if !entry.below && !capture && !glass_flat() {
-                        let rect = Rect::new(
-                            geometry.loc.x,
-                            geometry.loc.y,
-                            geometry.size.w,
-                            geometry.size.h,
-                        );
-                        let backdrop = if entry.strut.is_some() {
-                            decorations.dock_backdrop(
+                    // and the scene beneath shows through there. A Dock (strut) blends over the
+                    // scene beneath it instead, captured by `dock_backdrop`.
+                    let rect = Rect::new(
+                        geometry.loc.x,
+                        geometry.loc.y,
+                        geometry.size.w,
+                        geometry.size.h,
+                    );
+                    match unmanaged_backdrop_tile(
+                        entry.below,
+                        capture,
+                        glass_flat(),
+                        entry.strut.is_some(),
+                        radius,
+                    ) {
+                        BackdropTile::Dock => {
+                            // The blurred scene is only needed under the bar, not the strip.
+                            let bar = entry.visible_rect();
+                            out.extend(decorations.dock_backdrop(
                                 renderer,
-                                (rect.x, rect.y, rect.w, rect.h),
+                                (bar.loc.x, bar.loc.y, bar.size.w, bar.size.h),
                                 scale,
-                            )
-                        } else {
-                            decorations.surface_backdrop(renderer, rect, scale, u32::from(radius))
-                        };
-                        out.extend(backdrop);
+                            ));
+                        }
+                        BackdropTile::Popup(radius) => popup_tiles.extend(
+                            decorations.surface_backdrop(renderer, rect, scale, u32::from(radius)),
+                        ),
+                        BackdropTile::None => {}
                     }
                 }
             }
             SceneItem::Popup { surface, origin } => {
-                out.extend(surface_elements(
-                    renderer, &surface, origin.x, origin.y, scale,
-                ));
+                // Native xdg_popup: translucent by design, so its declared opaque region is ignored.
+                out.extend(
+                    surface_elements(renderer, &surface, origin.x, origin.y, scale)
+                        .into_iter()
+                        .map(|element| match element {
+                            Elem::Surface(inner) => {
+                                Elem::Translucent(backdrop::TranslucentPopupElement::new(inner))
+                            }
+                            other => other,
+                        }),
+                );
             }
             SceneItem::Managed(id) => {
                 // Borrow, never clone: this runs once per visible window on every painted frame, and
@@ -657,7 +728,7 @@ fn scene_elements_into(
                 // clipped by its parent's rounded edge, not by arcs around its own smaller rect.
                 let root = Id::from_wayland_resource(&surface);
                 out.extend(
-                    surface_elements(renderer, &surface, managed.rect.x, managed.rect.y, scale)
+                    managed_client_elements(state, id, renderer, &surface, managed.rect, scale)
                         .into_iter()
                         .map(|element| match (element, &program) {
                             (Elem::Surface(inner), Some(program))
@@ -739,6 +810,8 @@ fn scene_elements_into(
             }
         }
     }
+    // No desktop item came after the last window: the held popup tiles sit at the bottom.
+    out.append(&mut popup_tiles);
     if state.blue_light_intensity > 0 {
         // The amber veil covers the whole output and sits last, so it warms every layer the
         // compositor draws, including docks and XWayland clients. This is the Wayland stand-in for
@@ -1121,6 +1194,9 @@ pub fn serve_screencopy(
     }
 }
 
+/// Callback interval for a window fully covered by one above it (see `send_frame_callbacks`).
+const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
+
 fn send_frame_callbacks(state: &State) {
     let time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1132,6 +1208,23 @@ fn send_frame_callbacks(state: &State) {
     // Same visible area the frame builder culls against, so a window whose elements are skipped
     // also gets no callback.
     let visible = client_backdrop_rect(state.output_rect(), scale);
+    // A window fully inside one on-output window above it is not seen: its client gets one callback
+    // per second instead of one per refresh. Uncovered windows keep the refresh pacing, so a window
+    // revealed by a raise is never held behind a recent timestamp. Same rule as the DRM path.
+    let order: Vec<(crate::model::WindowId, crate::model::Rect)> = state
+        .model
+        .visible_top_first_iter()
+        .filter_map(|id| state.model.get(id).map(|managed| (id, managed.frame())))
+        .filter(|(_, frame)| frame_reaches_output(*frame, scale, visible))
+        .collect();
+    let covered = crate::model::occlusion::occluded(&order);
+    let throttle_for = |id: crate::model::WindowId| {
+        if covered.contains(&id) {
+            Some(OCCLUDED_FRAME_INTERVAL)
+        } else {
+            throttle
+        }
+    };
     for (id, top) in &state.toplevels {
         // A hidden window (other workspace, minimised) gets no frame callback: the callback is what
         // unblocks the client's next commit, so it would keep rasterising off screen at the refresh
@@ -1149,9 +1242,12 @@ fn send_frame_callbacks(state: &State) {
             continue;
         }
         let surface = top.wl_surface();
-        send_frames_surface_tree(surface, output, time, throttle, |_, _| Some(output.clone()));
+        let window_throttle = throttle_for(*id);
+        send_frames_surface_tree(surface, output, time, window_throttle, |_, _| {
+            Some(output.clone())
+        });
         for (popup, _) in PopupManager::popups_for_surface(surface) {
-            send_frames_surface_tree(popup.wl_surface(), output, time, throttle, |_, _| {
+            send_frames_surface_tree(popup.wl_surface(), output, time, window_throttle, |_, _| {
                 Some(output.clone())
             });
         }
@@ -1160,7 +1256,7 @@ fn send_frame_callbacks(state: &State) {
     // keeps the first (usually blank) buffer on screen. Hidden managed windows are skipped for the
     // same reason as hidden Wayland toplevels above, and an off-output frame is skipped too;
     // unmanaged ones (docks, menus) are always drawn.
-    let x11_surfaces = state
+    let managed_x11 = state
         .x11
         .iter()
         .filter(|(id, _)| {
@@ -1170,10 +1266,13 @@ fn send_frame_callbacks(state: &State) {
                     .get(*id)
                     .is_none_or(|managed| frame_reaches_output(managed.frame(), scale, visible))
         })
-        .map(|(_, window)| window)
-        .chain(state.unmanaged.iter().map(|entry| &entry.surface));
-    for surface in x11_surfaces.filter_map(smithay::xwayland::X11Surface::wl_surface) {
-        send_frames_surface_tree(&surface, output, time, throttle, |_, _| {
+        .filter_map(|(id, window)| Some((throttle_for(*id), window.wl_surface()?)));
+    let unmanaged_x11 = state
+        .unmanaged
+        .iter()
+        .filter_map(|entry| Some((throttle, entry.surface.wl_surface()?)));
+    for (window_throttle, surface) in managed_x11.chain(unmanaged_x11) {
+        send_frames_surface_tree(&surface, output, time, window_throttle, |_, _| {
             Some(output.clone())
         });
     }

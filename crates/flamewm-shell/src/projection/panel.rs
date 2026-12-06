@@ -126,7 +126,7 @@ pub(crate) const TASK_ATTENTION: UiColor = UiColor {
 /// Start section-letter ink (ARGB), fed by the settings projection: the accent in Dark and a
 /// contrast-safe darkened accent in Light. Keeps letters off the accent-only path that fails on light chrome.
 static START_HEADER_ARGB: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0xFF3D_AEE9);
+    std::sync::atomic::AtomicU32::new(0xFFD3_2F2F);
 
 /// Records the Start section-letter ink from the next Start projection on.
 pub(crate) fn set_start_header_ink(color: UiColor) {
@@ -486,7 +486,29 @@ pub(crate) fn project_taskbar_height(
     let scale_percent = view.output.map_or(100, |output| output.shell_scale_percent);
     let (width, height) = taskbar_css_size(panel, scale_percent);
     document.size("taskbar", width, height)?;
+    let (left, top) = taskbar_css_offset(panel, scale_percent);
+    document.position("taskbar", left, top)?;
     project_taskbar_metrics(document, !panel.edge.is_horizontal())
+}
+
+/// Offset of the `#taskbar` node inside the panel window, in CSS px. The window extends the bar by
+/// the floating margin toward the screen edge; the bar sits on the far side of that strip, so it
+/// is offset by the gap on Top and Left and stays at the origin on Bottom and Right. Painted
+/// pixels therefore keep their screen position while the strip stays transparent.
+#[must_use]
+pub fn taskbar_css_offset(
+    panel: &flamewm_api::panels::PanelSnapshot,
+    scale_percent: u16,
+) -> (f32, f32) {
+    let percent = if (100..=200).contains(&scale_percent) && scale_percent % 5 == 0 {
+        scale_percent
+    } else {
+        100
+    };
+    let to_css = |device: i32| device.max(0) as f32 * 100.0 / f32::from(percent);
+    let gap_x = (panel.geometry.x - panel.window.x).max(0);
+    let gap_y = (panel.geometry.y - panel.window.y).max(0);
+    (to_css(gap_x), to_css(gap_y))
 }
 
 /// True when the taskbar runs down a Left/Right edge: its slots, clock and spacer stack on the
@@ -606,6 +628,10 @@ pub struct TaskbarItems {
     pub separate: bool,
     /// `surfaceBlurPercent`: blur applied behind each separate-mode capsule.
     pub blur_percent: u8,
+    /// AI usage tray widget: at least one enabled provider has a login on disk
+    /// (`flamewm_usage::widget_visible`). The projection ANDs it with the bar width, so `false`
+    /// removes the widget at every width.
+    pub usage: bool,
 }
 
 impl Default for TaskbarItems {
@@ -623,6 +649,7 @@ impl Default for TaskbarItems {
             activities: true,
             separate: false,
             blur_percent: 80,
+            usage: true,
         }
     }
 }
@@ -1026,7 +1053,7 @@ pub(crate) fn usage_tray_fits(bar_css_length: f32) -> bool {
 }
 
 /// Whether this panel's bar is long enough for the usage cell (the length along the edge).
-fn panel_usage_fits(view: &PanelView<'_>) -> bool {
+pub(crate) fn panel_usage_fits(view: &PanelView<'_>) -> bool {
     let Some(panel) = view.panel else {
         return false;
     };
@@ -1048,8 +1075,10 @@ pub(crate) fn project_status_tray(
     usage_fits: Option<bool>,
 ) -> Result<(), String> {
     if let Some(fits) = usage_fits {
-        document.visible("tray-usage", fits)?;
-        project_tray_button(document, "tray-usage", fits)?;
+        // The widget needs a login (`items.usage`) and a bar wide enough for it.
+        let shown = fits && items.usage;
+        document.visible("tray-usage", shown)?;
+        project_tray_button(document, "tray-usage", shown)?;
     }
     let status = crate::taskbar::status::views(system);
     let media = status.media.visible

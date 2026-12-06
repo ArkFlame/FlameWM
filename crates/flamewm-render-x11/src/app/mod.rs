@@ -218,6 +218,10 @@ pub(crate) struct X11App {
     /// Floating dock corner radius in window px. Non-zero keeps the coverage refresh from
     /// replacing the rounded dock mask; zero leaves the coverage mask in charge.
     pub(crate) dock_corner_radius: u32,
+    /// Floating taskbar window: the edge its bar touches and the bar thickness in window px. The
+    /// bounding shape, input shape and pointer routing then follow the bar band (see
+    /// `panel_band`). `None` for every other window.
+    pub(crate) dock_band: Option<(crate::config::DockEdge, u32)>,
     /// Opt-in (shell only): a wheel tick also reaches the node under the pointer.
     pub(crate) node_wheel_targets: bool,
     /// Per-pixel alpha silhouette for an XShape-backed overlay without an ARGB compositor.
@@ -609,10 +613,13 @@ impl X11App {
                 XSetWMProtocols(display, window, &mut protocol, 1);
             }
         }
-        let xdnd = config
-            .file_drag
-            .clone()
-            .map(|slot| unsafe { xdnd::XdndState::setup(display, window, slot) });
+        let hover_only = config.file_drag_hover_only;
+        let xdnd = config.file_drag.clone().map(|slot| {
+            // SAFETY: display and window are this app's live resources.
+            let mut state = unsafe { xdnd::XdndState::setup(display, window, slot) };
+            state.set_hover_only(hover_only);
+            state
+        });
 
         let mut cursors = HashMap::new();
         for kind in [
@@ -713,6 +720,7 @@ impl X11App {
             xrender,
             xshape,
             dock_corner_radius: 0,
+            dock_band: None,
             node_wheel_targets: false,
             shape_override: None,
             visual,

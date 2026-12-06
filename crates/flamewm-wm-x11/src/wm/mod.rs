@@ -530,6 +530,9 @@ pub(crate) struct Wm<'a, C: Connection> {
     switcher_damage: HashMap<Window, u32>,
     /// Alt+Tab previews: captured while the switcher is open, dropped when it closes.
     dock_struts: HashMap<Window, [u32; 12]>,
+    /// Mapped override-redirect popups (menus, flyouts). Stack order is desktop < normal <
+    /// popup < dock: each normal raise restacks these directly above the raised frame.
+    popup_windows: HashSet<Window>,
     snap_preview: SnapPreviewSurface,
     chrome_runtimes: HashMap<Window, chrome_runtime::ChromeRuntime>,
     /// Live skin chrome tokens (settings-derived); changes repaint all frames.
@@ -685,7 +688,7 @@ impl<C: Connection> Wm<'_, C> {
 
 /// Target frame rect for a managed client after the output layout changes.
 /// Floating windows keep a quarter visible on the outputs (may overflow the work area);
-/// Snapped and Maximized keep work-area semantics.
+/// Snapped and Maximized keep work-area semantics; Fullscreen fills its output's work area (no margin).
 fn rehome_outer(
     mode: PlacementMode,
     outer: Rect,
@@ -694,7 +697,7 @@ fn rehome_outer(
     window_margin: i32,
 ) -> Rect {
     match mode {
-        PlacementMode::Fullscreen => outer,
+        PlacementMode::Fullscreen => work_area_for_rect_in(outputs, global, outer),
         PlacementMode::Maximized => {
             let work_area = to_core_rect(work_area_for_rect_in(outputs, global, outer));
             from_core_rect(flamewm_window_core::apply_window_margin(

@@ -186,6 +186,23 @@ impl ShellRuntime {
         )
     }
 
+    /// Requests for a file drag held over one task slot: the activation a click on that entry
+    /// sends (a running entry activates or restores its most recent window, groups cycle), minus
+    /// any launch. A pinned entry without a live window yields nothing.
+    #[must_use]
+    pub fn task_hover_activation_requests(
+        &self,
+        slot: usize,
+        output: &flamewm_api::OutputId,
+    ) -> Option<Vec<ControlRequest>> {
+        let target = self.task_target_for_slot_on_output(slot, output)?;
+        if target.window.is_none() {
+            return None;
+        }
+        let requests = self.task_click_requests_for_target(&target)?;
+        Some(without_launches(requests))
+    }
+
     pub(super) fn current_task_for_target(
         &self,
         target: &TaskSlotTarget,
@@ -209,5 +226,35 @@ impl ShellRuntime {
             .tasks
             .iter()
             .find(|entry| entry.id == target.id)
+    }
+}
+
+/// Hover activation never starts an application: launch requests are dropped.
+pub(crate) fn without_launches(requests: Vec<ControlRequest>) -> Vec<ControlRequest> {
+    requests
+        .into_iter()
+        .filter(|request| !matches!(request, ControlRequest::LaunchApplication { .. }))
+        .collect()
+}
+
+#[cfg(test)]
+mod hover_activation_tests {
+    use super::*;
+
+    #[test]
+    fn hover_activation_keeps_activation_and_restore_but_never_launches() {
+        let requests = vec![
+            ControlRequest::LaunchApplication {
+                app: flamewm_api::DesktopAppId::new("org.example.pinned"),
+                options: ApplicationLaunchOptions::default(),
+            },
+            ControlRequest::ActivateWindow(flamewm_api::WindowRef::new(7, 1)),
+            ControlRequest::RestoreWindow(flamewm_api::WindowRef::new(7, 1)),
+        ];
+        let kept = without_launches(requests);
+        assert_eq!(kept.len(), 2);
+        assert!(kept
+            .iter()
+            .all(|request| !matches!(request, ControlRequest::LaunchApplication { .. })));
     }
 }

@@ -14,7 +14,7 @@ use flamewm_ui_x11::WHEEL_SCROLL_STEP;
 use super::paint_test::{VIEW, desktop_state, layout_of};
 use super::*;
 
-const PANELS: [&str; 3] = ["widget-menu", "widget-gallery", "widget-config"];
+const PANELS: [&str; 2] = ["widget-gallery", "widget-config"];
 const LIST: &str = "widget-gallery-list";
 
 fn compiled_desktop() -> RuntimeDocument {

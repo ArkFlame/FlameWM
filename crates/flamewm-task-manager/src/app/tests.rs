@@ -108,7 +108,7 @@ fn memory_progress_is_bounded_in_all_cases() {
 #[test]
 fn default_accent_and_surface_match_flamewm_settings() {
     let snap = SettingsSnapshot::new(0);
-    assert_eq!(accent_color(&snap), 0x003d_aee9);
+    assert_eq!(accent_color(&snap), 0x00d3_2f2f);
     // Translucent default: the surface is 75% alpha.
     assert_eq!(surface_fill(&snap).alpha, 191);
 }

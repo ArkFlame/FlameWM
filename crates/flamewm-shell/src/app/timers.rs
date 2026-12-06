@@ -200,6 +200,7 @@ impl ShellLoop {
         self.tick_osd(runtime, changed, now_instant);
         self.tick_switcher(runtime, now_instant);
         self.tick_dock_bounce(runtime, now_instant);
+        self.tick_drag_hover(now_instant);
         self.publish_wake(now_instant);
         Ok(())
     }
@@ -244,13 +245,14 @@ impl ShellLoop {
     /// with seconds shown; every other owner is deadline-driven and contributes 0/s while idle.
     /// `clock_boundary_delay` reuses the reactor wall-clock boundary rule so the visible "%H:%M"
     /// text changes exactly on the minute (visual-identical alignment).
-    pub(super) fn publish_wake(&self, now: std::time::Instant) {
+    pub(crate) fn publish_wake(&self, now: std::time::Instant) {
         let Some(wake) = &self.wake else { return };
         wake.set(earliest_wake([
             self.osd.deadline(),
             self.switcher.deadline(),
             self.zone_settle_at,
             self.task_progress_deadline,
+            self.drag_hover_at,
             self.clock_next_at,
             self.weather.next_deadline(now),
             self.auto_lookup.next_deadline(),

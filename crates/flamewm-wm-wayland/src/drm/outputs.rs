@@ -452,6 +452,19 @@ pub(super) fn build_output(
         "flamewm-wayland: init phase=compositor format={:?} modifiers={:?} status=ok",
         rung.format, rung.modifiers
     );
+    // The pointer path is decided once, by the first output that comes up: its cursor plane (if any)
+    // decides hardware, `FLAMEWM_CURSOR` overrides. Logged once so the path is visible at startup.
+    let cursor_planes = compositor.surface().planes().cursor.len();
+    if let Some((path, reason)) = state.cursors.decide_path(
+        std::env::var(crate::cursor::CURSOR_ENV).ok().as_deref(),
+        cursor_planes > 0,
+    ) {
+        eprintln!(
+            "flamewm-wayland: cursor output={} path={} reason={reason} cursor_planes={cursor_planes}",
+            output.name(),
+            path.label(),
+        );
+    }
     Ok(OutputSurface {
         connector: conn,
         crtc,

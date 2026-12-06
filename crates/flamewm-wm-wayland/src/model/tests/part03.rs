@@ -79,11 +79,11 @@ fn snapped_maximized_fullscreen_and_refit_keep_the_floating_restore() {
     assert_eq!(model.get(1).unwrap().mode, Mode::Maximized);
     model.set_fullscreen(1, WORK, true);
 
-    let output = Rect::new(0, 0, 1280, 800);
     let work = Rect::new(0, 0, 1280, 760);
-    model.refit_output(1, output, work);
-    assert_eq!(model.get(1).unwrap().rect, output);
-    model.set_fullscreen(1, output, false);
+    model.refit_output(1, work);
+    // Fullscreen owns the output rect (KWin FullScreenArea); refit leaves it to the caller.
+    assert_eq!(model.get(1).unwrap().rect, WORK);
+    model.set_fullscreen(1, work, false);
     assert_eq!(model.get(1).unwrap().mode, Mode::Maximized);
     assert_eq!(model.get(1).unwrap().frame(), Rect::new(2, 2, 1276, 756));
 

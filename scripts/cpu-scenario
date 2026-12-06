@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# One scoped CPU scenario: a nested flamewm-wayland (winit, private socket) with four X clients
+# (xterm, xclock at 1 Hz, xlogo, xeyes), sampled over one bounded window with scripts/cpu-window.
+# Usage: [WM=/path/flamewm-wayland] [WINDOW=5] [SETTLE=4] [MOVE=x0,y0,x1,y1,steps,start_ms,step_ms]
+#        scripts/cpu-scenario
+# MOVE, when set, drives FLAMEWM_WAYLAND_SCRIPT_MOVE (plain pointer motion) for the whole run.
+# Only this scenario's processes are sampled: the host session has its own Xwayland and clients.
+# Everything started here is stopped at exit; host processes are never signalled.
+set -Eeuo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+wm=${WM:-$HOME/.cache/cargo-target/debug/flamewm-wayland}
+window=${WINDOW:-5}
+settle=${SETTLE:-4}
+sock=wayland-cpu-$$
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/cpu-scenario.XXXXXX")
+display=''
+cleanup() {
+  # Clients are matched by the DISPLAY they were started with, so host clients are never touched.
+  if [[ -n $display ]]; then
+    for p in $(pgrep -x 'xterm|xclock|xlogo|xeyes' || true); do
+      tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qx "DISPLAY=:$display" && kill "$p" 2>/dev/null || true
+    done
+  fi
+  [[ -n ${wm_timeout_pid:-} ]] && kill "$wm_timeout_pid" 2>/dev/null || true
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+mkdir -m 700 "$tmp/cfg"
+# Bounded wait without sleep: a read with timeout on a process substitution that never delivers data.
+pause() { read -rt "$1" <> <(:) || true; }
+
+env -u DISPLAY FLAMEWM_CONFIG_DIR="$tmp/cfg" \
+  FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_WAYLAND_SOCKET="$sock" \
+  ${MOVE:+FLAMEWM_WAYLAND_SCRIPT_MOVE="$MOVE"} \
+  timeout --kill-after=2s 300s "$wm" >"$tmp/wm.log" 2>&1 &
+wm_timeout_pid=$!
+
+# Wait for XWayland to report its display (up to ~10 s).
+for _ in $(seq 1 50); do
+  display=$(grep -o 'XWayland ready on DISPLAY=:[0-9]*' "$tmp/wm.log" 2>/dev/null | tail -1 | cut -d: -f2 || true)
+  [[ -n "$display" ]] && break
+  pause 0.2
+done
+[[ -n "$display" ]] || { echo "no XWayland display; see $tmp/wm.log" >&2; tail -5 "$tmp/wm.log" >&2; exit 1; }
+
+export DISPLAY=":$display"
+# NO_CLIENTS=1 leaves the desktop empty (wallpaper only) for the baseline scenario.
+if [[ -z ${NO_CLIENTS:-} ]]; then
+  xterm -e sh -c 'while read -r x; do :; done' >/dev/null 2>&1 &
+  xclock -update 1 >/dev/null 2>&1 &
+  xlogo >/dev/null 2>&1 &
+  xeyes >/dev/null 2>&1 &
+fi
+pause "$settle"
+
+# The compositor is the child of the timeout wrapper; its XWayland and audio helper are its children.
+wm_pid=$(pgrep -P "$wm_timeout_pid" -x flamewm-wayland | head -1)
+selected=("$wm_pid")
+selected+=($(pgrep -P "$wm_pid" -x Xwayland || true) $(pgrep -P "$wm_pid" -x flamewm-audio-h || true))
+for p in $(pgrep -x 'xterm|xclock|xlogo|xeyes' || true); do
+  tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qx "DISPLAY=:$display" && selected+=("$p")
+done
+PIDS="${selected[*]}" "$here/cpu-window" "$window" flamewm-wayland Xwayland flamewm-audio-h xterm xclock xlogo xeyes
+[[ -n ${WMLOG:-} ]] && cp "$tmp/wm.log" "$WMLOG" || true

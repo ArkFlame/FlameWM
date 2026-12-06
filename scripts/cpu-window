@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Scoped CPU composition: utime+stime ticks per process name over one bounded window.
+# Usage: scripts/cpu-window SECONDS COMM [COMM...]
+# COMM is an exact /proc/<pid>/comm name (max 15 chars), e.g. flamewm-wayland Xwayland.
+# Prints one line per name: ticks (100 ticks = 1 s of CPU) and the share of the summed ticks.
+# The window is a blocking read on a FIFO bounded by timeout(1): no sleep loop, no polling.
+set -Eeuo pipefail
+secs=${1:?seconds}; shift
+(($#)) || { echo "usage: $0 SECONDS COMM..." >&2; exit 2; }
+fifo=$(mktemp -u "${TMPDIR:-/tmp}/cpu-window.XXXXXX")
+mkfifo "$fifo"
+trap 'rm -f "$fifo"' EXIT
+
+snapshot() {
+  local p comm line rest f pid
+  local pid
+  for p in /proc/[0-9]*; do
+    pid=${p#/proc/}
+    # PIDS, when set, restricts the sample to those processes (space-separated).
+    if [[ -n ${PIDS:-} && " $PIDS " != *" $pid "* ]]; then continue; fi
+    comm=$(<"$p/comm") 2>/dev/null || continue
+    for want in "$@"; do
+      [[ $comm == "$want" ]] || continue
+      read -r line <"$p/stat" 2>/dev/null || continue
+      rest=${line##*) }
+      read -ra f <<<"$rest"
+      # Fields after ") " start at state (field 3); utime is field 14, stime 15.
+      printf '%s %s %s\n' "$comm" "$pid" "$(( ${f[11]} + ${f[12]} ))"
+    done
+  done
+}
+
+names=("$@")
+before=$(snapshot "${names[@]}")
+timeout "$secs" cat "$fifo" >/dev/null || true
+after=$(snapshot "${names[@]}")
+
+# Sum per name over pids that exist in both samples; a process that exited mid-window is dropped.
+awk -v secs="$secs" '
+  NR==FNR { start[$2]=$3; name[$2]=$1; next }
+  ($2 in start) { ticks[$1]+=$3-start[$2]; total+=$3-start[$2] }
+  END {
+    for (k in ticks) printf "%-18s ticks=%5d share=%5.1f%%\n", k, ticks[k], (total? 100*ticks[k]/total : 0)
+    printf "total ticks=%d over %ss\n", total, secs
+  }' <(printf '%s\n' "$before") <(printf '%s\n' "$after")

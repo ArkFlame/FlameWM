@@ -101,9 +101,7 @@ impl State {
                         .model
                         .get(id)
                         .is_some_and(|window| window.mode != Mode::Fullscreen);
-                    let output = self.output_rect();
-                    self.model.set_fullscreen(id, output, on);
-                    self.apply_geometry(id);
+                    self.set_fullscreen_id(id, on);
                 }
             }
             // Floating fills the work area and back, the X11 `toggle_float`; leaving fullscreen
@@ -145,9 +143,7 @@ impl State {
             }
             ACTION_FULLSCREEN_ESCAPE => {
                 if let Some(id) = self.focused {
-                    let output = self.output_rect();
-                    self.model.set_fullscreen(id, output, false);
-                    self.apply_geometry(id);
+                    self.set_fullscreen_id(id, false);
                 }
             }
             ACTION_OPEN_FINDER | ACTION_OPEN_FINDER_CTRL_ALT => self.spawn("flamewm-finder", &[]),

@@ -121,6 +121,33 @@ impl RuntimeDocument {
         next
     }
 
+    /// Scroll of a container whose content clips to `viewport`: only that rect can change
+    /// pixels, so the damage is the viewport, not the whole document. Port of the
+    /// clip-bounded damage used by Qt Quick Flickable (`QQuickFlickable` clips its contentItem
+    /// to the viewport) and smithay's damage tracker (damage = changed element rect, clipped).
+    /// Same offset math as [`Self::apply_scroll_delta`].
+    pub fn apply_scroll_delta_in_viewport(
+        &mut self,
+        index: u32,
+        delta: ScrollDelta,
+        max: (f32, f32),
+        viewport: Rect,
+    ) -> ScrollState {
+        let cur = self.scroll_offset(index);
+        let next = ScrollState {
+            offset_x: cur.offset_x + delta.dx,
+            offset_y: cur.offset_y + delta.dy,
+        }
+        .clamped(max.0, max.1);
+        if next == cur {
+            return cur;
+        }
+        self.scroll_offsets.insert(index, next);
+        self.touch_light();
+        self.mark_dirty(SurfaceDamage::Region(viewport));
+        next
+    }
+
     pub fn set_scroll_offset(
         &mut self,
         index: u32,

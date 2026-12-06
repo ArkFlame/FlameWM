@@ -697,3 +697,123 @@ fn clipping_canvas_in_a_squeezed_column_loses_its_height() {
     let layout = LayoutEngine::compute(&runtime, 300.0, 540.0, InteractionState::default());
     assert!(layout.boxes[ids[1] as usize].rect.height < 220.0 - 0.01);
 }
+
+/// Chat-bubble shape from `ui/assistant`: a full-width flex row that packs a shrink-wrapped
+/// bubble (`max-width` 340 px border-box, 9/13 px padding) around one wrapping text run.
+fn chat_bubble_doc(text: &str, font_size: f32) -> RuntimeDocument {
+    let element = |parent, first_child, next_sibling, style: Style| CompiledNode {
+        kind: NodeKind::Element,
+        parent,
+        first_child,
+        next_sibling,
+        id: std::borrow::Cow::Borrowed(""),
+        action: std::borrow::Cow::Borrowed(""),
+        text: std::borrow::Cow::Borrowed(""),
+        image: None,
+        style: style.into(),
+        hover_style: None,
+        active_style: None,
+        focus_style: None,
+    };
+    let row = Style {
+        display: Display::Flex,
+        width: Length::Percent(1.0),
+        justify_content: JustifyContent::End,
+        ..Style::default()
+    };
+    let bubble = Style {
+        max_width: Length::Px(340.0),
+        padding: Edges {
+            top: 9.0,
+            right: 13.0,
+            bottom: 9.0,
+            left: 13.0,
+        },
+        font_size,
+        ..Style::default()
+    };
+    let document = CompiledDocument {
+        source_fingerprint: 0,
+        root: 0,
+        variables: Vec::new(),
+        assets: Vec::new(),
+        nodes: vec![
+            element(None, Some(1), None, Style::default()),
+            element(Some(0), Some(2), None, row),
+            element(Some(1), Some(3), None, bubble),
+            CompiledNode {
+                kind: NodeKind::Text,
+                parent: Some(2),
+                first_child: None,
+                next_sibling: None,
+                id: std::borrow::Cow::Borrowed(""),
+                action: std::borrow::Cow::Borrowed(""),
+                text: text.to_string().into(),
+                image: None,
+                style: Style {
+                    text_wrap: crate::model::TextWrap::Wrap,
+                    font_size,
+                    ..Style::default()
+                }
+                .into(),
+                hover_style: None,
+                active_style: None,
+                focus_style: None,
+            },
+        ],
+    };
+    RuntimeDocument::new(document).unwrap()
+}
+
+#[test]
+fn shrink_wrapped_bubble_text_keeps_every_glyph_on_one_line() {
+    // Last-letter cases from the chat overflow report, plus ordinary sentences and CJK-free ASCII.
+    let texts = [
+        "hello",
+        "Hi!",
+        "wwwww",
+        "iiii",
+        "a",
+        "ok",
+        "fine, thanks for asking",
+        "readme.txt and Wiring_Diagram.pdf",
+        "WWW.MMM.iii!!",
+    ];
+    for font_size in [13.0_f32, 14.0, 15.0] {
+        for text in texts {
+            let doc = chat_bubble_doc(text, font_size);
+            let layout = LayoutEngine::compute(&doc, 800.0, 600.0, InteractionState::default());
+            let text_box = layout.boxes[3].rect;
+            let glyphs = crate::glyphs::advance_width(text, font_size)
+                .unwrap_or_else(|| text.chars().count() as f32 * font_size * 0.49);
+            assert!(
+                text_box.width + 0.01 >= glyphs,
+                "{text:?} at {font_size}px: text box {} < glyph run {glyphs}",
+                text_box.width
+            );
+            let line_h = crate::text_layout::line_height(font_size);
+            assert!(
+                (text_box.height - line_h).abs() < 0.01,
+                "{text:?} at {font_size}px wrapped to {} px tall (one line is {line_h})",
+                text_box.height
+            );
+        }
+    }
+}
+
+#[test]
+fn long_chat_text_wraps_inside_the_bubble_and_never_leaks_past_it() {
+    let text = "a sentence that is long enough to need several lines inside the bubble, \
+                plus one-very-long-token-with-no-spaces-that-must-break-anywhere-ok";
+    let doc = chat_bubble_doc(text, 14.0);
+    let layout = LayoutEngine::compute(&doc, 800.0, 600.0, InteractionState::default());
+    let bubble = layout.boxes[2].rect;
+    let text_box = layout.boxes[3].rect;
+    assert!(
+        bubble.width <= 340.0 + 0.01,
+        "bubble {bubble:?} exceeds max-width"
+    );
+    assert!(text_box.height > crate::text_layout::line_height(14.0));
+    assert!(text_box.x + text_box.width <= bubble.x + bubble.width + 0.01);
+    assert!(text_box.width <= 340.0 - 26.0 + 0.01);
+}

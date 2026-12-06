@@ -31,7 +31,7 @@ use smithay::wayland::selection::primary_selection::{
     clear_primary_selection, request_primary_client_selection, set_primary_selection,
 };
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
-use smithay::xwayland::xwm::{Reorder, ResizeEdge, XwmId};
+use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 
 use crate::model::{Rect, ResizeEdge as Edge, WindowId};
@@ -55,7 +55,10 @@ pub struct Props {
     strut_partial: Atom,
     /// Stadium corner radius (device px) the Dock publishes for its own shell-drawn pill.
     corner_radius: Atom,
+    /// `_FLAMEWM_DOCK_BAND`: the floating taskbar's bar rect in window px (x, y, w, h).
+    dock_band: Atom,
     window_material: Atom,
+    gtk_frame_extents: Atom,
     net_wm_state: Atom,
     fullscreen: Atom,
     net_wm_name: Atom,
@@ -78,7 +81,9 @@ impl Props {
             strut: atom("_NET_WM_STRUT")?,
             strut_partial: atom("_NET_WM_STRUT_PARTIAL")?,
             corner_radius: atom("_FLAMEWM_DOCK_CORNER_RADIUS")?,
+            dock_band: atom("_FLAMEWM_DOCK_BAND")?,
             window_material: atom("_FLAMEWM_WINDOW_MATERIAL")?,
+            gtk_frame_extents: atom("_GTK_FRAME_EXTENTS")?,
             net_wm_state: atom("_NET_WM_STATE")?,
             fullscreen: atom("_NET_WM_STATE_FULLSCREEN")?,
             net_wm_name: atom("_NET_WM_NAME")?,
@@ -146,6 +151,7 @@ impl Props {
                 && self.watched_docks.contains(&event.window)
                 && (is_strut_property(event.atom, self.strut, self.strut_partial)
                     || event.atom == self.corner_radius
+                    || event.atom == self.dock_band
                     || event.atom == self.window_material)
             {
                 affected.insert(event.window);
@@ -253,6 +259,24 @@ impl Props {
             .unwrap_or(0)
     }
 
+    /// The floating taskbar band a Dock published as `_FLAMEWM_DOCK_BAND` (window px). `None` when
+    /// unset or malformed: the Dock is then a whole-window surface.
+    pub fn dock_band(&self, window: X11Window) -> Option<[u32; 4]> {
+        let values = self.read32(window, self.dock_band, AtomEnum::CARDINAL);
+        match values.as_slice() {
+            [x, y, w, h, ..] if *w > 0 && *h > 0 => Some([*x, *y, *w, *h]),
+            _ => None,
+        }
+    }
+
+    /// `_GTK_FRAME_EXTENTS` has a non-zero edge: a GTK client draws its own frame (CSD).
+    pub fn gtk_frame_extents_nonzero(&self, window: X11Window) -> bool {
+        self.read32(window, self.gtk_frame_extents, AtomEnum::CARDINAL)
+            .iter()
+            .take(4)
+            .any(|edge| *edge != 0)
+    }
+
     pub fn window_material(&self, window: X11Window) -> (u8, u8) {
         parse_window_material(&self.read32(window, self.window_material, AtomEnum::CARDINAL))
     }
@@ -305,6 +329,26 @@ pub struct Unmanaged {
     pub strut: Option<[i32; 4]>,
     /// Published `_FLAMEWM_DOCK_CORNER_RADIUS` (device px) of a Dock or translucent popup; zero when unset.
     pub corner_radius: u32,
+    /// Floating taskbar band (window px `x, y, w, h`) a Dock published; `None` for a whole-window dock.
+    /// The compositor clips the dock surface and its backdrop to this rect, and strip pointers
+    /// reach the bar through the surface's input region.
+    pub dock_band: Option<[u32; 4]>,
+}
+
+impl Unmanaged {
+    /// The rect this entry is shown in, logical root coordinates. A floating Dock shows only its bar
+    /// (`dock_band`): the strip around it is transparent and carries no backdrop.
+    #[must_use]
+    pub fn visible_rect(&self) -> Rectangle<i32, Logical> {
+        let geometry = self.surface.geometry();
+        match self.dock_band {
+            Some([x, y, w, h]) if self.kind == Kind::Dock => Rectangle::new(
+                (geometry.loc.x + x as i32, geometry.loc.y + y as i32).into(),
+                (w as i32, h as i32).into(),
+            ),
+            _ => geometry,
+        }
+    }
 }
 
 /// Replaces one cached Dock reservation and reports whether layout inputs changed.
@@ -418,6 +462,21 @@ impl State {
             .iter()
             .find(|(wid, _)| *wid == id)
             .map(|(_, window)| window)
+    }
+
+    /// The stretch a fullscreen X11 window needs: its client size (the mode the game set) against
+    /// the output rect it is shown in. `None` for every other window, and for a client that already
+    /// fills the output, so ordinary windows keep the exact 1:1 path.
+    pub fn window_stretch(&self, id: WindowId) -> Option<(f64, f64)> {
+        let managed = self.model.get(id)?;
+        if managed.mode != crate::model::Mode::Fullscreen {
+            return None;
+        }
+        let geometry = self.x11_window(id)?.geometry();
+        crate::fullscreen_stretch::stretch(
+            (geometry.size.w, geometry.size.h),
+            (managed.rect.w, managed.rect.h),
+        )
     }
 
     /// Whether `surface` belongs to a managed or unmanaged X11 window.
@@ -541,6 +600,8 @@ impl State {
                 .is_some_and(|props| props.is_fullscreen(window.window_id()));
         self.model
             .add(id, Rect::new(cascade.x, cascade.y, w, h), workspace);
+        let client_side = self.x11_frame_is_client_side(&window);
+        self.model.set_client_side(id, client_side);
         let watch_result = self
             .props
             .as_mut()
@@ -567,7 +628,7 @@ impl State {
         self.titles.insert(id, title);
         self.x11.push((id, window));
         if wants_fullscreen {
-            let output = self.output_rect();
+            let output = self.output_rect_of(id);
             self.model.set_fullscreen(id, output, true);
         }
         self.set_focus(Some(id));
@@ -590,6 +651,10 @@ impl State {
             Some(props) if kind != Kind::Desktop => props.corner_radius(wid),
             _ => 0,
         };
+        let dock_band = match (kind, self.props.as_ref()) {
+            (Kind::Dock, Some(props)) => props.dock_band(wid),
+            _ => None,
+        };
         self.unmanaged
             .retain(|entry| entry.surface.window_id() != wid);
         self.unmanaged.push(Unmanaged {
@@ -598,6 +663,7 @@ impl State {
             below: kind == Kind::Desktop,
             strut,
             corner_radius,
+            dock_band,
         });
         self.reflow_if_work_area_changed();
         // XWayland routes buttons by X stacking rather than Wayland's pointer focus. Reapply the
@@ -636,11 +702,18 @@ impl State {
         };
         let updates: Vec<_> = docks
             .into_iter()
-            .map(|xid| (xid, props.strut(xid), props.corner_radius(xid)))
+            .map(|xid| {
+                (
+                    xid,
+                    props.strut(xid),
+                    props.corner_radius(xid),
+                    props.dock_band(xid),
+                )
+            })
             .collect();
         let mut changed = false;
         let mut repaint = false;
-        for (xid, strut, corner_radius) in updates {
+        for (xid, strut, corner_radius, dock_band) in updates {
             if let Some(entry) = self
                 .unmanaged
                 .iter_mut()
@@ -649,6 +722,7 @@ impl State {
                 changed |= replace_strut(&mut entry.strut, strut);
                 repaint |=
                     std::mem::replace(&mut entry.corner_radius, corner_radius) != corner_radius;
+                repaint |= std::mem::replace(&mut entry.dock_band, dock_band) != dock_band;
             }
         }
         if changed {
@@ -827,6 +901,30 @@ impl XWaylandShellHandler for State {
 
 delegate_xwayland_shell!(State);
 
+impl State {
+    /// Whether an X11 window draws its own frame. Motif `decorations == 0` comes from smithay's
+    /// `is_decorated()` (true means the client owns the frame); a non-zero `_GTK_FRAME_EXTENTS` is
+    /// read through the properties connection. Same rule as `flamewm-wm-x11` `decoration_policy`.
+    fn x11_frame_is_client_side(&self, window: &X11Surface) -> bool {
+        let gtk_nonzero = self
+            .props
+            .as_ref()
+            .is_some_and(|props| props.gtk_frame_extents_nonzero(window.window_id()));
+        crate::model::x11_client_side(window.is_decorated(), gtk_nonzero)
+    }
+
+    /// Re-reads the X11 decoration hints for a mapped window and re-applies geometry on a change.
+    fn sync_x11_decoration(&mut self, window: &X11Surface) {
+        let Some(id) = self.x11_id(window) else {
+            return;
+        };
+        let client_side = self.x11_frame_is_client_side(window);
+        if self.model.set_client_side(id, client_side) {
+            self.apply_geometry(id);
+        }
+    }
+}
+
 impl XwmHandler for State {
     fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
         self.xwm
@@ -852,6 +950,12 @@ impl XwmHandler for State {
         self.map_unmanaged(window, kind);
     }
 
+    fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        if matches!(property, WmWindowProperty::MotifHints) {
+            self.sync_x11_decoration(&window);
+        }
+    }
+
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
         self.forget_x11(&window);
     }
@@ -873,9 +977,25 @@ impl XwmHandler for State {
         // Managed windows keep the model geometry; unmanaged ones get what they asked for.
         let geometry = if let Some(managed) = self.x11_id(&window).and_then(|id| self.model.get(id))
         {
+            // A fullscreen client keeps the mode it asked for (a game at 800x600): the output rect
+            // still places it, and `window_stretch` scales it to fill the output.
+            let size = if managed.mode == crate::model::Mode::Fullscreen {
+                let current = window.geometry();
+                let asked = (
+                    w.map_or(current.size.w, |value| value as i32),
+                    h.map_or(current.size.h, |value| value as i32),
+                );
+                if asked.0 > 0 && asked.1 > 0 {
+                    asked
+                } else {
+                    (managed.rect.w, managed.rect.h)
+                }
+            } else {
+                (managed.rect.w, managed.rect.h)
+            };
             Rectangle::<i32, Logical>::new(
                 Point::from((managed.rect.x, managed.rect.y)),
-                Size::from((managed.rect.w, managed.rect.h)),
+                Size::from(size),
             )
         } else {
             let current = window.geometry();
@@ -945,17 +1065,13 @@ impl XwmHandler for State {
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(id) = self.x11_id(&window) {
-            let output = self.output_rect();
-            self.model.set_fullscreen(id, output, true);
-            self.apply_geometry(id);
+            self.set_fullscreen_id(id, true);
         }
     }
 
     fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(id) = self.x11_id(&window) {
-            let output = self.output_rect();
-            self.model.set_fullscreen(id, output, false);
-            self.apply_geometry(id);
+            self.set_fullscreen_id(id, false);
         }
     }
 
@@ -1111,14 +1227,13 @@ mod stacking_tests {
         assert!(replace_strut(&mut cached, Some([0, 0, 0, 48])));
         let work = crate::state::reserve_struts(output, cached.into_iter());
         assert_eq!(
-            refit_model_placements(&mut model, output, output, work, |_| true),
+            refit_model_placements(&mut model, output, work, |_| true),
             [1]
         );
         let snapped_area = work;
         let unchanged = model.get(1).unwrap().clone();
         assert!(
-            refit_model_placements(&mut model, output, snapped_area, snapped_area, |_| true)
-                .is_empty()
+            refit_model_placements(&mut model, snapped_area, snapped_area, |_| true).is_empty()
         );
         assert_eq!(model.get(1), Some(&unchanged));
         let snapped = model.get(1).unwrap();
@@ -1130,7 +1245,7 @@ mod stacking_tests {
         let work = crate::state::reserve_struts(output, cached.into_iter());
         assert_eq!(work, output);
         assert_eq!(
-            refit_model_placements(&mut model, output, snapped_area, work, |_| true),
+            refit_model_placements(&mut model, snapped_area, work, |_| true),
             [1]
         );
         let snapped = model.get(1).unwrap();
@@ -1150,7 +1265,7 @@ mod stacking_tests {
         model.snap_to(1, SnapTarget::BottomRightQuarter, output, start);
 
         assert_eq!(
-            refit_model_placements(&mut model, output, output, layer_work, |_| true),
+            refit_model_placements(&mut model, output, layer_work, |_| true),
             [1]
         );
         let placed = model.get(1).unwrap();

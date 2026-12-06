@@ -6,6 +6,7 @@
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// Highest protocol version this implementation speaks.
 pub const XDND_VERSION: u64 = 5;
@@ -278,6 +279,17 @@ pub fn direct_save_uri(dir: &std::path::Path, name: &str) -> Option<String> {
     Some(uri)
 }
 
+/// The action a source requested in `XdndPosition` (its `data[4]` atom). A source that gives no
+/// action, or asks to be told (`XdndActionAsk`), is treated as a move, as file managers do for a
+/// plain drag; a source that offers only copy gets copy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XdndRequest {
+    #[default]
+    Copy,
+    Move,
+    Link,
+}
+
 /// Drop-target events for the window owner. Coordinates are window-relative logical px.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropEvent {
@@ -294,6 +306,7 @@ pub enum DropEvent {
         x: i32,
         y: i32,
         paths: Vec<PathBuf>,
+        request: XdndRequest,
     },
     /// Ark drag-out: the source offered a DBus service and object path to extract into.
     Extract {
@@ -331,16 +344,39 @@ struct Session {
     position: (i32, i32),
     entered: bool,
     stage: Stage,
+    /// When the current `XConvertSelection` was issued. `None` while no conversion is pending.
+    waiting_since: Option<Instant>,
+    /// The action the source requested in its latest `XdndPosition`.
+    request: XdndRequest,
 }
+
+/// Longest a drop may wait for one converted selection before the target gives up and sends
+/// `XdndFinished(false)`. A source that never answers (blocked in its own event loop, or gone)
+/// must not hold the drop session open forever.
+pub const SELECTION_STAGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Drop-target state for one window. A message from a source other than the current session
 /// is ignored, as is a message from a source that advertised a newer protocol version.
 #[derive(Debug, Default)]
 pub struct DropTarget {
     session: Option<Session>,
+    /// Hover-only target (the taskbar): positions and enter/leave still reach the owner, but every
+    /// status reports "no accept" and every drop is refused, as KDE's taskbar does.
+    hover_only: bool,
 }
 
 impl DropTarget {
+    /// Marks the target hover-only. Takes effect for the next `XdndPosition`.
+    pub fn set_hover_only(&mut self, on: bool) {
+        self.hover_only = on;
+    }
+
+    /// Whether this target only previews drags (see [`Self::set_hover_only`]).
+    #[must_use]
+    pub fn hover_only(&self) -> bool {
+        self.hover_only
+    }
+
     #[cfg(test)]
     /// `XdndEnter` with a `text/uri-list`/`text/plain` format (or none). Replies nothing.
     pub fn enter(&mut self, enter: &Enter, format: Option<u64>) {
@@ -359,11 +395,24 @@ impl DropTarget {
             position: (0, 0),
             entered: false,
             stage: Stage::Hover,
+            waiting_since: None,
+            request: XdndRequest::default(),
         });
+    }
+
+    /// Records the action the source requested in its latest `XdndPosition`. Applies to the
+    /// current session only, so a drop reports the action the user released with.
+    pub fn set_request(&mut self, source: u64, request: XdndRequest) {
+        if let Some(session) = self.session.as_mut()
+            && session.source == source
+        {
+            session.request = request;
+        }
     }
 
     /// `XdndPosition` with root-relative packed coordinates already converted to window space.
     pub fn position(&mut self, source: u64, x: i32, y: i32) -> (Vec<DropEvent>, Vec<Reply>) {
+        let hover_only = self.hover_only;
         let Some(session) = self.session.as_mut() else {
             return (Vec::new(), Vec::new());
         };
@@ -379,7 +428,7 @@ impl DropTarget {
         };
         let reply = Reply::Status {
             source,
-            accepted: session.offer.is_some(),
+            accepted: session.offer.is_some() && !hover_only,
         };
         (vec![event], vec![reply])
     }
@@ -395,6 +444,40 @@ impl DropTarget {
         }
     }
 
+    /// When the pending conversion gives up, or `None` while no drop waits on its source.
+    pub fn stall_deadline(&self) -> Option<Instant> {
+        self.session
+            .as_ref()?
+            .waiting_since
+            .map(|since| since + SELECTION_STAGE_TIMEOUT)
+    }
+
+    /// Abandons a drop whose conversion has been pending past [`SELECTION_STAGE_TIMEOUT`]: the
+    /// session ends, the highlight clears, and the source is told the drop failed.
+    pub fn expire_stalled(&mut self, now: Instant) -> (Vec<DropEvent>, Vec<Reply>) {
+        match self.stall_deadline() {
+            Some(deadline) if now >= deadline => self.fail_session(),
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    fn fail_session(&mut self) -> (Vec<DropEvent>, Vec<Reply>) {
+        let Some(session) = self.session.take() else {
+            return (Vec::new(), Vec::new());
+        };
+        let events = match session.stage {
+            Stage::Hover => Vec::new(),
+            _ => vec![DropEvent::Leave],
+        };
+        (
+            events,
+            vec![Reply::Finished {
+                source: session.source,
+                accepted: false,
+            }],
+        )
+    }
+
     /// `XdndDrop`. Accepted drops start the first conversion; the caller continues in
     /// `selection_bytes` until the drop completes or is refused.
     pub fn drop_requested(&mut self, source: u64, time: u64) -> Vec<Reply> {
@@ -404,9 +487,20 @@ impl DropTarget {
         if session.source != source {
             return Vec::new();
         }
+        if self.hover_only {
+            self.session = None;
+            return vec![Reply::Finished {
+                source,
+                accepted: false,
+            }];
+        }
+        let Some(session) = self.session.as_mut() else {
+            return Vec::new();
+        };
         match session.offer {
             Some(Offer::Paths(format)) => {
                 session.stage = Stage::Paths { time };
+                session.waiting_since = Some(Instant::now());
                 vec![Reply::Convert { format, time }]
             }
             Some(Offer::Ark { service, path }) => {
@@ -414,6 +508,7 @@ impl DropTarget {
                     time,
                     path_atom: path,
                 };
+                session.waiting_since = Some(Instant::now());
                 vec![Reply::Convert {
                     format: service,
                     time,
@@ -463,6 +558,7 @@ impl DropTarget {
                     Some(service) => {
                         if let Some(session) = self.session.as_mut() {
                             session.stage = Stage::ArkPath { time, service };
+                            session.waiting_since = Some(Instant::now());
                         }
                         (
                             Vec::new(),
@@ -526,7 +622,16 @@ impl DropTarget {
         match data.filter(|paths| !paths.is_empty()) {
             Some(paths) => {
                 let (x, y) = session.position;
-                (vec![DropEvent::Drop { x, y, paths }], vec![finished(true)])
+                let request = session.request;
+                (
+                    vec![DropEvent::Drop {
+                        x,
+                        y,
+                        paths,
+                        request,
+                    }],
+                    vec![finished(true)],
+                )
             }
             None => (Vec::new(), vec![finished(false)]),
         }
@@ -599,6 +704,32 @@ mod tests {
     }
 
     #[test]
+    fn hover_only_target_keeps_positions_but_never_accepts_or_converts() {
+        let mut target = DropTarget::default();
+        target.set_hover_only(true);
+        target.enter(&enter(7, 5, [URI as i64, 0, 0]), Some(URI));
+        let (events, replies) = target.position(7, 10, 20);
+        assert_eq!(events, vec![DropEvent::Enter { x: 10, y: 20 }]);
+        assert_eq!(
+            replies,
+            vec![Reply::Status {
+                source: 7,
+                accepted: false
+            }]
+        );
+        let (events, _) = target.position(7, 11, 21);
+        assert_eq!(events, vec![DropEvent::Over { x: 11, y: 21 }]);
+        assert_eq!(
+            target.drop_requested(7, 99),
+            vec![Reply::Finished {
+                source: 7,
+                accepted: false
+            }]
+        );
+        assert!(target.stall_deadline().is_none(), "no conversion may start");
+    }
+
+    #[test]
     fn unoffered_format_is_declined_and_drop_finishes_without_conversion() {
         let mut target = DropTarget::default();
         target.enter(&enter(7, 5, [999, 0, 0]), None);
@@ -633,6 +764,25 @@ mod tests {
     }
 
     #[test]
+    fn requested_move_reaches_the_drop_event() {
+        let mut target = DropTarget::default();
+        target.enter(&enter(7, 5, [URI as i64, 0, 0]), Some(URI));
+        target.position(7, 30, 40);
+        target.set_request(7, XdndRequest::Move);
+        target.drop_requested(7, 99);
+        let (events, _) = target.selection(Some(vec![PathBuf::from("/a")]));
+        assert_eq!(
+            events,
+            vec![DropEvent::Drop {
+                x: 30,
+                y: 40,
+                paths: vec![PathBuf::from("/a")],
+                request: XdndRequest::Move,
+            }]
+        );
+    }
+
+    #[test]
     fn drop_converts_then_selection_delivers_paths_and_finishes_accepted() {
         let mut target = DropTarget::default();
         target.enter(&enter(7, 5, [URI as i64, 0, 0]), Some(URI));
@@ -650,7 +800,8 @@ mod tests {
             vec![DropEvent::Drop {
                 x: 30,
                 y: 40,
-                paths: vec![PathBuf::from("/a b")]
+                paths: vec![PathBuf::from("/a b")],
+                request: XdndRequest::Copy,
             }]
         );
         assert_eq!(
@@ -865,6 +1016,48 @@ mod ark_and_guard_tests {
     }
 
     #[test]
+    fn unanswered_conversion_expires_after_the_stage_timeout_not_before() {
+        let mut target = DropTarget::default();
+        target.enter_offer(&enter(7, [2, 0, 0]), Some(Offer::Paths(2)));
+        target.position(7, 1, 1);
+        assert_eq!(target.stall_deadline(), None, "no conversion pending yet");
+        target.drop_requested(7, 4);
+        let deadline = target.stall_deadline().expect("conversion pending");
+        let started = deadline - SELECTION_STAGE_TIMEOUT;
+        let early = started + SELECTION_STAGE_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(target.expire_stalled(early), (Vec::new(), Vec::new()));
+        let (events, replies) = target.expire_stalled(started + SELECTION_STAGE_TIMEOUT);
+        assert_eq!(events, vec![DropEvent::Leave]);
+        assert_eq!(
+            replies,
+            vec![Reply::Finished {
+                source: 7,
+                accepted: false
+            }]
+        );
+        assert_eq!(target.stall_deadline(), None, "session ended");
+        let (events, replies) = target.selection_bytes(Some(b"/late".to_vec()));
+        assert!(
+            events.is_empty() && replies.is_empty(),
+            "late data is ignored"
+        );
+    }
+
+    #[test]
+    fn answered_conversion_clears_the_stall_deadline() {
+        let mut target = DropTarget::default();
+        target.enter_offer(&enter(7, [2, 0, 0]), Some(Offer::Paths(2)));
+        target.position(7, 1, 1);
+        target.drop_requested(7, 4);
+        let (_, replies) = target.selection_bytes(Some(b"file:///tmp/a\r\n".to_vec()));
+        assert!(matches!(
+            replies.as_slice(),
+            [Reply::Finished { accepted: true, .. }]
+        ));
+        assert_eq!(target.stall_deadline(), None);
+    }
+
+    #[test]
     fn ark_invalid_service_or_path_is_refused_without_event() {
         let mut target = DropTarget::default();
         target.enter_offer(
@@ -934,7 +1127,8 @@ mod ark_and_guard_tests {
             vec![DropEvent::Drop {
                 x: 0,
                 y: 0,
-                paths: vec![PathBuf::from("/tmp/a b")]
+                paths: vec![PathBuf::from("/tmp/a b")],
+                request: XdndRequest::Copy,
             }]
         );
     }

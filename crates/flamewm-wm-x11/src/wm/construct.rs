@@ -410,6 +410,7 @@ impl<'a, C: Connection> Wm<'a, C> {
                 switcher::SWITCHER_CAPTURES_PER_TURN,
             ),
             dock_struts: HashMap::new(),
+            popup_windows: HashSet::new(),
             snap_preview: SnapPreviewSurface::new(),
             chrome_runtimes: HashMap::new(),
             decoration_tokens: flamewm_skin::recipes::decoration::ChromeTokens::default(),

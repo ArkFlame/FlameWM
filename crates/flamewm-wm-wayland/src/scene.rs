@@ -8,8 +8,9 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point};
 use smithay::wayland::shell::wlr_layer::Layer;
 
-use crate::model::WindowId;
+use crate::model::{Mode, WindowId};
 use crate::state::State;
+use crate::xwayland::Kind;
 
 #[derive(Clone)]
 pub(crate) enum SceneItem {
@@ -55,11 +56,24 @@ pub(crate) fn compose_front_to_back<T>(
 /// now allocates exactly the list the caller consumes.
 pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
     let mut out = Vec::new();
-    // 1. Overlay, then Top layer surfaces, topmost first within each layer.
+    // A fullscreen window on top covers the whole output, so panels (Top layers) and docks sit
+    // beneath it, as in KWin: they do not paint or take pointer input over a game.
+    let fullscreen_top = state
+        .model
+        .visible_top_first_iter()
+        .next()
+        .and_then(|id| state.model.get(id))
+        .is_some_and(|window| window.mode == Mode::Fullscreen);
+    // 1. Overlay layer surfaces always lead; Top layer surfaces follow unless fullscreen covers them.
     {
         let map = layer_map_for_output(&state.output);
-        for group in [Layer::Overlay, Layer::Top] {
-            for surface in map.layers().rev().filter(|layer| layer.layer() == group) {
+        let groups: &[Layer] = if fullscreen_top {
+            &[Layer::Overlay]
+        } else {
+            &[Layer::Overlay, Layer::Top]
+        };
+        for group in groups {
+            for surface in map.layers().rev().filter(|layer| layer.layer() == *group) {
                 if let Some(geometry) = map.layer_geometry(surface) {
                     out.push(SceneItem::Layer {
                         surface: surface.clone(),
@@ -69,7 +83,8 @@ pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
             }
         }
     }
-    // 2. Override-redirect windows drawn above managed ones (docks, menus, tooltips).
+    // 2. Override-redirect windows drawn above managed ones (docks, menus, tooltips). Docks yield to
+    // a fullscreen top window, so only their non-dock siblings (menus, tooltips) stay above it.
     out.extend(
         state
             .unmanaged
@@ -77,6 +92,7 @@ pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
             .enumerate()
             .rev()
             .filter(|(_, entry)| !entry.below)
+            .filter(|(_, entry)| !fullscreen_top || entry.kind != Kind::Dock)
             .map(|(index, _)| SceneItem::Unmanaged(index)),
     );
     // 3. Managed windows, each preceded by its popup tree.
@@ -94,6 +110,33 @@ pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
             });
         }
         out.push(SceneItem::Managed(id));
+    }
+    // 3b. Under a fullscreen top window, the Top layers and docks that were held back.
+    if fullscreen_top {
+        {
+            let map = layer_map_for_output(&state.output);
+            for surface in map
+                .layers()
+                .rev()
+                .filter(|layer| layer.layer() == Layer::Top)
+            {
+                if let Some(geometry) = map.layer_geometry(surface) {
+                    out.push(SceneItem::Layer {
+                        surface: surface.clone(),
+                        origin: geometry.loc,
+                    });
+                }
+            }
+        }
+        out.extend(
+            state
+                .unmanaged
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, entry)| !entry.below && entry.kind == Kind::Dock)
+                .map(|(index, _)| SceneItem::Unmanaged(index)),
+        );
     }
     // 4. Background and Bottom layer surfaces, then 5. the desktop and other below windows.
     {

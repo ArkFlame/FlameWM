@@ -375,7 +375,10 @@ impl<C: Connection> Wm<'_, C> {
             if live_settings::shake_to_locate_enabled() {
                 self.shake_feed(bytes, opcode);
             }
-            return self.hot_corner_sample();
+            // Defer the pointer sample to this turn's upkeep: one QueryPointer per turn, however many
+            // raw records arrived in it.
+            self.hot_corner.sample_pending = true;
+            return Ok(());
         }
         let Some(raw) = self.raw_keys.as_mut() else {
             return Ok(());

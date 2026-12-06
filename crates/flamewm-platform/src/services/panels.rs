@@ -257,6 +257,7 @@ impl PanelService {
                 logical_size: panel.logical_size,
                 visible: true,
                 geometry: panel.panel_rect(),
+                window: panel.window_rect(),
             })
             .collect();
         let tasks = self

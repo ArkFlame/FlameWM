@@ -52,8 +52,21 @@ impl State {
             .unwrap_or_default();
         let location = self.pointer;
         let pointer_pos = (location.x, location.y);
-        let target = self.pointer_target(location);
-        self.update_pointer_focus(location, target.focus, event.time_msec());
+        // A locked pointer keeps its focus: the press goes to the locked game even though the
+        // cursor (frozen where the lock began) may sit over another window or the dock.
+        // While locked the hit test is skipped entirely: `scene_hit` keeps the press from clearing
+        // focus, and no managed decoration can take it.
+        let target = if self.locked_focus().is_some() {
+            super::pointer::PointerTarget {
+                focus: None,
+                managed_hit: None,
+                scene_hit: true,
+            }
+        } else {
+            let target = self.pointer_target(location);
+            self.update_pointer_focus(location, target.focus.clone(), event.time_msec());
+            target
+        };
         let serial = SERIAL_COUNTER.next_serial();
         if pressed {
             // Any button press cancels a bare-Super tap, as X11 `press_other` does.

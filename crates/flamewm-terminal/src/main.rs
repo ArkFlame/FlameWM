@@ -173,7 +173,8 @@ fn run() -> Result<(), String> {
     };
     app.open_tab(launch)?;
     let mut tier = app.pool_tier;
-    let mut doc = decode_document(UI[tier])?;
+    // Files dragged onto the window are pasted at the prompt (see `drop_target`).
+    let mut doc = decode_document(UI[tier])?.with_file_drop_target();
     if let Some(spec) = backdrop {
         doc = doc.with_window_backdrop(spec);
     }
@@ -259,7 +260,7 @@ fn run() -> Result<(), String> {
                     }
                     true
                 }
-                UiControllerEvent::Drag(_) => false,
+                UiControllerEvent::Drag(drag) => app.drag(drag),
                 UiControllerEvent::Visibility { obscured } => {
                     let shown = !*obscured;
                     let was = event_visible.replace(shown);
@@ -292,13 +293,20 @@ fn run() -> Result<(), String> {
                 ));
             }
             let _wake = flamewm_profiler::start("terminal.wake");
-            wake::drain_and_commit(&mut app, &events, settings_changed, |app| {
-                if !wake_visible.get() {
-                    return Ok(());
-                }
-                let _project = flamewm_profiler::start("terminal.project");
-                app.project(document)
-            })
+            // ARK extractions that finished since the last wake are pasted here, on the UI thread.
+            let drops_changed = app.poll_ark_drops();
+            wake::drain_and_commit(
+                &mut app,
+                &events,
+                settings_changed || drops_changed,
+                |app| {
+                    if !wake_visible.get() {
+                        return Ok(());
+                    }
+                    let _project = flamewm_profiler::start("terminal.project");
+                    app.project(document)
+                },
+            )
         },
     )
 }

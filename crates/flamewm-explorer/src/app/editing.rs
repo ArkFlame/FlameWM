@@ -14,7 +14,7 @@ impl ExplorerApp {
     pub(crate) fn commit_edit(&mut self,edit:EditMode,content:&str) {
         match edit {
             EditMode::Path=>match parse_address(content,&home_dir()) {
-                Ok(AddressTarget::Local(path))=>self.navigate(path),
+                Ok(AddressTarget::Local(path))=>self.commit_local_address(path),
                 Ok(AddressTarget::Remote(url))=>self.navigate(remote::to_path(&url)),
                 Ok(AddressTarget::ExternalUri(uri))=>{
                     match Command::new("xdg-open").arg(&uri).spawn() {
@@ -49,6 +49,7 @@ impl ExplorerApp {
                     }
                 } else {
                     let to=path.with_file_name(name);
+                    self.op_path=path.parent().map(|p|(p.to_path_buf(),flamewm_explorer::access::Operation::Open));
                     if self.tx.send(WorkerJob::Rename{from:path,to}).is_ok() {
                         self.busy=true;self.model.status="Renaming…".into();
                     }else{self.model.status="File worker unavailable".into();}

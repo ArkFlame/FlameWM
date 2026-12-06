@@ -78,8 +78,121 @@ fn project_idle() -> Recorder {
     let mut recorder = Recorder::default();
     let snapshot = ShellSnapshot::default();
     let settings = SettingsSnapshot::new(0);
-    project_context_menu(&mut recorder, &snapshot, &settings, None, &[], 0).expect("projection");
+    project_context_menu(&mut recorder, &snapshot, &settings, None, &[], None).expect("projection");
     recorder
+}
+
+fn task_state(id: &str) -> crate::ContextMenuState {
+    crate::ContextMenuState {
+        kind: crate::ContextMenuKind::Task(flamewm_api::TaskEntryId::new(id)),
+        revision: 1,
+        output: None,
+        interaction: None,
+        anchor: None,
+    }
+}
+
+/// One running unpinned window entry, so the task menu has Pin and Close rows.
+fn running_task_snapshot() -> ShellSnapshot {
+    let window = flamewm_api::WindowRef::new(7, 1);
+    let mut snapshot = ShellSnapshot::default();
+    snapshot.panels = flamewm_api::panels::PanelsSnapshot {
+        revision: 1,
+        panels: Vec::new(),
+        tasks: vec![flamewm_api::panels::TaskEntry {
+            id: flamewm_api::TaskEntryId::window(window),
+            app_id: flamewm_api::DesktopAppId::new("org.example.term"),
+            kind: flamewm_api::panels::TaskEntryKind::Window { window },
+            order_index: 0,
+        }],
+        pinned_apps: Vec::new(),
+    };
+    snapshot.windows = vec![flamewm_api::window::WindowSnapshot {
+        reference: window,
+        title: "term".to_owned(),
+        app_id: flamewm_api::DesktopAppId::new("org.example.term"),
+        outer_geometry: flamewm_api::Rect::default(),
+        restore_geometry: flamewm_api::Rect::default(),
+        state: flamewm_api::window::WindowState::Normal,
+        sticky: false,
+        focused: false,
+        workspace: flamewm_api::WorkspaceRef::default(),
+        output: flamewm_api::OutputId::new("out"),
+        state_generation: 0,
+        unresponsive: false,
+        skip_taskbar: false,
+        attention: false,
+    }];
+    snapshot
+}
+
+#[test]
+fn task_menu_opens_with_no_row_painted_active() {
+    // Open state: no keyboard highlight, so no row gets the active fill or aria-selected=true.
+    let state = task_state("win:7:1");
+    let mut recorder = Recorder::default();
+    project_context_menu(
+        &mut recorder,
+        &running_task_snapshot(),
+        &SettingsSnapshot::new(0),
+        Some(&state),
+        &[],
+        None,
+    )
+    .expect("projection");
+    for row in ["context-task-pin", "context-task-close"] {
+        assert!(
+            recorder
+                .writes
+                .contains(&("background_clear", row.to_owned())),
+            "{row} must be cleared, not painted active"
+        );
+        assert!(!recorder.writes.contains(&("background", row.to_owned())));
+    }
+    // The first row is no longer the default highlight: Pin is not painted.
+    assert!(!recorder
+        .writes
+        .contains(&("background", "context-task-pin".to_owned())));
+}
+
+#[test]
+fn task_menu_paints_only_the_keyboard_row_once_one_is_selected() {
+    let state = task_state("win:7:1");
+    let mut recorder = Recorder::default();
+    project_context_menu(
+        &mut recorder,
+        &running_task_snapshot(),
+        &SettingsSnapshot::new(0),
+        Some(&state),
+        &[],
+        Some(1),
+    )
+    .expect("projection");
+    assert!(recorder
+        .writes
+        .contains(&("background", "context-task-close".to_owned())));
+    assert!(recorder
+        .writes
+        .contains(&("background_clear", "context-task-pin".to_owned())));
+}
+
+#[test]
+fn task_menu_markup_order_puts_pin_directly_above_close_without_activate() {
+    let ids: Vec<&str> = TASK_MENU_HTML
+        .lines()
+        .filter(|line| line.contains("class=\"menu-row\""))
+        .filter_map(|line| line.split("id=\"").nth(1)?.split('"').next())
+        .filter(|id| id.starts_with("context-task-"))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "context-task-pin",
+            "context-task-unpin",
+            "context-task-close"
+        ]
+    );
+    assert!(!TASK_MENU_HTML.contains("context-task-activate"));
 }
 
 #[test]
@@ -123,7 +236,7 @@ fn start_app_menu_shows_the_row_matching_the_favorite_state() {
         &SettingsSnapshot::new(0),
         Some(&state),
         &["org.example.calc".to_owned()],
-        0,
+        None,
     )
     .expect("projection");
     // Favorited app: the remove row is projected, the add row is hidden.

@@ -1,0 +1,363 @@
+//! Scheduling priority of the FlameWM shell, modelled on KWin.
+//!
+//! The shell's main thread (compositor and libinput) asks for, in order: real-time scheduling
+//! through RealtimeKit (`MakeThreadRealtime`), a high-priority nice value through RealtimeKit
+//! (`MakeThreadHighPriority`), then a direct `setpriority` when `RLIMIT_NICE` allows it. Each rung
+//! degrades to the next and the last one is `Denied`: startup never fails for a refused rung, and
+//! the outcome is reported in one line by [`Boost::line`].
+//!
+//! Real-time is granted to the shell's main thread only. RealtimeKit applies `SCHED_RESET_ON_FORK`
+//! and its own `RLIMIT_RTTIME` watchdog, and the priority is low, so a runaway thread cannot starve
+//! the machine. Children are not boosted: [`reset_child_priority`] puts every launched program back
+//! at nice 0 and `oom_score_adj` 0 before `exec`. Only the shell keeps the boost and the OOM shield.
+
+use std::io;
+use std::time::Duration;
+
+use flamewm_dbus_reactor::{BusKind, BusPump, Message};
+use rustix::fs::{Mode, OFlags};
+use rustix::process::{Resource, getrlimit, setpriority_process};
+use rustix::thread::gettid;
+
+const RTKIT_DEST: &str = "org.freedesktop.RealtimeKit1";
+const RTKIT_PATH: &str = "/org/freedesktop/RealtimeKit1";
+const RTKIT_IFACE: &str = "org.freedesktop.RealtimeKit1";
+const RTKIT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// `SCHED_RR` priority asked of RealtimeKit. Deliberately low: it only has to beat ordinary work.
+pub const REALTIME_PRIORITY: u32 = 5;
+/// Nice value asked for when real-time is refused. A boost, not a real-time class.
+pub const SHELL_NICE: i32 = -10;
+/// `oom_score_adj` of the shell: the OOM killer picks launched programs before the desktop.
+pub const SHELL_OOM_SCORE_ADJ: i32 = -900;
+
+/// The rung that was granted. Ordered from strongest to none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rung {
+    Realtime,
+    HighNice,
+    DirectNice,
+    Denied,
+}
+
+/// Pure ladder: which rung the shell gets from what each attempt reported.
+///
+/// `realtime_ok` is RealtimeKit's `MakeThreadRealtime` answer, `high_ok` its
+/// `MakeThreadHighPriority` answer (asked only when real-time was refused), `direct_nice_ok` whether
+/// `RLIMIT_NICE` lets this process set [`SHELL_NICE`] itself.
+pub const fn choose_rung(realtime_ok: bool, high_ok: bool, direct_nice_ok: bool) -> Rung {
+    if realtime_ok {
+        Rung::Realtime
+    } else if high_ok {
+        Rung::HighNice
+    } else if direct_nice_ok {
+        Rung::DirectNice
+    } else {
+        Rung::Denied
+    }
+}
+
+/// Lowest nice value the process may set, from the `RLIMIT_NICE` soft limit (`20 - limit`, the
+/// kernel's encoding). `None` is unlimited.
+pub fn nice_floor(soft_limit: Option<u64>) -> i32 {
+    match soft_limit {
+        None => -20,
+        Some(limit) => {
+            let floor = 20 - i64::try_from(limit).unwrap_or(i64::MAX);
+            floor.clamp(-20, 19) as i32
+        }
+    }
+}
+
+/// Whether a soft `RLIMIT_NICE` lets the process reach `target`.
+pub fn can_reach_nice(target: i32, soft_limit: Option<u64>) -> bool {
+    target >= nice_floor(soft_limit)
+}
+
+/// What the shell's main thread ended up with, for the one-line startup report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Boost {
+    pub rung: Rung,
+    /// Whether the OOM shield was written (lowering `oom_score_adj` needs a capability).
+    pub oom_shield: bool,
+}
+
+impl Boost {
+    /// The single startup line: what was granted, so a sluggish session can be diagnosed from the log.
+    pub fn line(self) -> String {
+        let grant = match self.rung {
+            Rung::Realtime => format!("realtime SCHED_RR prio={REALTIME_PRIORITY}"),
+            Rung::HighNice => format!("nice={SHELL_NICE} via rtkit"),
+            Rung::DirectNice => format!("nice={SHELL_NICE} direct"),
+            Rung::Denied => "default priority (denied)".to_owned(),
+        };
+        let oom = if self.oom_shield {
+            format!("oom_score_adj={SHELL_OOM_SCORE_ADJ}")
+        } else {
+            "oom_score_adj unchanged (denied)".to_owned()
+        };
+        format!("flamewm-wayland: shell scheduling {grant}; {oom}")
+    }
+}
+
+/// Asks RealtimeKit for one thread priority over the system bus. `false` on any refusal or error.
+fn rtkit_grant(pump: &BusPump, method: &str, tid: u64, arg: RtkitArg) -> bool {
+    let Ok(message) = Message::new_method_call(RTKIT_DEST, RTKIT_PATH, RTKIT_IFACE, method) else {
+        return false;
+    };
+    let message = match arg {
+        RtkitArg::Realtime(priority) => message.append2(tid, priority),
+        RtkitArg::Nice(nice) => message.append2(tid, nice),
+    };
+    pump.call(message, RTKIT_TIMEOUT).is_ok()
+}
+
+/// The argument type each RealtimeKit method takes: `t`+`u` for real-time, `t`+`i` for nice.
+enum RtkitArg {
+    Realtime(u32),
+    Nice(i32),
+}
+
+/// Boosts the calling thread along the ladder and sets the OOM shield. Never fails: every refusal
+/// is a rung, not an error. Call once, from the shell's main thread, before the event loop runs.
+pub fn boost_shell_thread() -> Boost {
+    let tid = u64::try_from(gettid().as_raw_nonzero().get()).unwrap_or(0);
+    let pump = BusPump::connect(BusKind::System).ok();
+    let (realtime_ok, high_ok) = match pump.as_ref() {
+        Some(pump) => {
+            let realtime_ok = rtkit_grant(
+                pump,
+                "MakeThreadRealtime",
+                tid,
+                RtkitArg::Realtime(REALTIME_PRIORITY),
+            );
+            let high_ok = !realtime_ok
+                && rtkit_grant(
+                    pump,
+                    "MakeThreadHighPriority",
+                    tid,
+                    RtkitArg::Nice(SHELL_NICE),
+                );
+            (realtime_ok, high_ok)
+        }
+        None => (false, false),
+    };
+    let soft = soft_nice_limit();
+    let direct_ok = !realtime_ok && !high_ok && can_reach_nice(SHELL_NICE, soft);
+    let rung = choose_rung(realtime_ok, high_ok, direct_ok);
+    if rung == Rung::DirectNice {
+        // A refused direct call is the `Denied` rung, reported by the line; nothing else to do.
+        let _ = setpriority_process(Some(gettid()), SHELL_NICE);
+    }
+    let oom_shield = write_oom_score_adj(SHELL_OOM_SCORE_ADJ).is_ok();
+    Boost { rung, oom_shield }
+}
+
+/// Soft `RLIMIT_NICE`, or `None` when the limit is unlimited or unreadable (then the direct rung
+/// is tried and the kernel answers).
+fn soft_nice_limit() -> Option<u64> {
+    getrlimit(Resource::Nice).current
+}
+
+/// Writes `oom_score_adj` for the calling process. Lowering it needs `CAP_SYS_RESOURCE`; a refusal
+/// is returned, never panicked on.
+fn write_oom_score_adj(value: i32) -> io::Result<()> {
+    use rustix::io::write;
+    let fd = rustix::fs::open(
+        "/proc/self/oom_score_adj",
+        OFlags::WRONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let text = format!("{value}\n");
+    write(&fd, text.as_bytes())
+        .map(|_| ())
+        .map_err(io::Error::from)
+}
+
+/// Resets a freshly spawned child to nice 0 and `oom_score_adj` 0. Called by the parent right after
+/// `spawn`, with the child's pid.
+///
+/// Both values are inherited across `fork`, so without this every launched program would run at the
+/// shell's boost and be shielded from the OOM killer. Lowering the priority of a child is always
+/// allowed, and so is raising its OOM score, so no capability is needed. The child may run for a
+/// few microseconds at the boost before `exec`; that is the only window, and real-time children are
+/// already reset by the kernel (`SCHED_RESET_ON_FORK`). Safe code only: the workspace forbids
+/// `unsafe`, which rules out a `pre_exec` hook.
+pub fn reset_child_priority(pid: u32) -> io::Result<()> {
+    let raw = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| io::Error::other("child pid is not valid"))?;
+    // Change only what differs from the default. A child already at nice 0 or OOM 0 needs no call,
+    // and an unprivileged parent cannot lower a value it raised for the child only when it is
+    // refused, so a refusal is reported as the error (`PermissionDenied`) and never panics.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let nice =
+        nice_from_stat(&stat).ok_or_else(|| io::Error::other("child stat has no nice field"))?;
+    let mut refusal = None;
+    if nice != 0 {
+        if let Err(error) = setpriority_process(Some(raw), 0) {
+            refusal = Some(io::Error::from(error));
+        }
+    }
+    let oom = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"))?;
+    if oom.trim() != "0" {
+        if let Err(error) = std::fs::write(format!("/proc/{pid}/oom_score_adj"), "0\n") {
+            refusal.get_or_insert(error);
+        }
+    }
+    refusal.map_or(Ok(()), Err)
+}
+
+/// The `nice` value (field 19) of a `/proc/<pid>/stat` line. The command name may contain spaces
+/// and parentheses, so parsing starts after the last `)`.
+pub fn nice_from_stat(stat: &str) -> Option<i32> {
+    let after_comm = &stat[stat.rfind(')')? + 1..];
+    // Token 0 after `)` is the state (field 3), so `nice` (field 19) is token 16.
+    after_comm.split_whitespace().nth(16)?.parse().ok()
+}
+
+/// Spawns a user-facing program at default priority. Use for apps the user launched from a shell
+/// surface; a shell helper keeps the boost and is spawned directly.
+pub fn spawn_user_program(command: &mut std::process::Command) -> io::Result<std::process::Child> {
+    let child = command.spawn()?;
+    if let Err(error) = reset_child_priority(child.id()) {
+        eprintln!("flamewm-integrations-linux: user program priority not reset: {error}");
+    }
+    Ok(child)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RealtimeKit's real-time answer wins; the nice rung is asked for only when real-time is refused.
+    #[test]
+    fn ladder_prefers_realtime_then_high_nice_then_direct() {
+        assert_eq!(choose_rung(true, false, false), Rung::Realtime);
+        assert_eq!(choose_rung(true, true, true), Rung::Realtime);
+        assert_eq!(choose_rung(false, true, false), Rung::HighNice);
+        assert_eq!(choose_rung(false, false, true), Rung::DirectNice);
+    }
+
+    /// A shell with no bus, no capability and no rlimit runs at default priority and says so.
+    #[test]
+    fn denied_everywhere_degrades_to_default_priority() {
+        assert_eq!(choose_rung(false, false, false), Rung::Denied);
+        let line = Boost {
+            rung: Rung::Denied,
+            oom_shield: false,
+        }
+        .line();
+        assert!(line.contains("default priority (denied)"), "{line}");
+        assert!(line.contains("oom_score_adj unchanged"), "{line}");
+    }
+
+    /// The startup line names the granted rung and the OOM outcome in one line.
+    #[test]
+    fn startup_line_names_the_grant() {
+        let line = Boost {
+            rung: Rung::Realtime,
+            oom_shield: true,
+        }
+        .line();
+        assert_eq!(
+            line,
+            "flamewm-wayland: shell scheduling realtime SCHED_RR prio=5; oom_score_adj=-900"
+        );
+        assert!(!line.contains('\n'));
+    }
+
+    /// The kernel encodes RLIMIT_NICE as `20 - nice`: an unlimited or 40-soft limit reaches -20,
+    /// a zero limit cannot go below 20, and a limit of 20 reaches nice 0 only.
+    #[test]
+    fn nice_floor_follows_rlimit_encoding() {
+        assert_eq!(nice_floor(None), -20);
+        assert_eq!(nice_floor(Some(40)), -20);
+        assert_eq!(nice_floor(Some(20)), 0);
+        assert_eq!(nice_floor(Some(0)), 19);
+        assert!(can_reach_nice(SHELL_NICE, Some(40)));
+        assert!(!can_reach_nice(SHELL_NICE, Some(20)));
+        assert!(can_reach_nice(0, Some(20)));
+    }
+
+    /// Reads `(nice, oom_score_adj)` of a live child.
+    fn child_values(pid: u32) -> (i32, i32) {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("child stat");
+        let nice = nice_from_stat(&stat).expect("nice field");
+        let oom = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"))
+            .expect("child oom")
+            .trim()
+            .parse()
+            .expect("oom integer");
+        (nice, oom)
+    }
+
+    /// Whatever the privilege, a reset ends in one of two states: fully reset to defaults (success),
+    /// or unchanged (refused). It never leaves a child half-lowered, and a refusal is an error.
+    #[test]
+    fn children_get_reset_priority_not_the_shells() {
+        use std::process::Command;
+        let mut child = Command::new("sleep").arg("5").spawn().expect("sleep runs");
+        let before = child_values(child.id());
+        let result = reset_child_priority(child.id());
+        let after = child_values(child.id());
+        child.kill().ok();
+        child.wait().ok();
+        match result {
+            Ok(()) => assert_eq!(after, (0, 0), "success means fully reset"),
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+                assert_eq!(after, before, "a refused reset changes nothing");
+            }
+        }
+    }
+
+    /// A child at default values is already reset: the call succeeds without a privileged write.
+    /// Runs in a fresh thread so the test thread's own nice is not inherited from another test.
+    #[test]
+    fn child_at_default_priority_resets_cleanly() {
+        use std::process::Command;
+        let handle = std::thread::spawn(|| {
+            let _ = setpriority_process(Some(gettid()), 0);
+            let mut child = Command::new("sleep").arg("5").spawn().expect("sleep runs");
+            let before = child_values(child.id());
+            let result = reset_child_priority(child.id());
+            child.kill().ok();
+            child.wait().ok();
+            (before, result)
+        });
+        let (before, result) = handle.join().expect("thread");
+        if before == (0, 0) {
+            assert!(
+                result.is_ok(),
+                "nothing to lower, so the reset must succeed"
+            );
+        }
+    }
+
+    /// Refusing to lower a boost is an error, not a panic: the shell's launch path only logs it.
+    #[test]
+    fn refused_reset_is_an_error_not_a_panic() {
+        use std::process::Command;
+        let handle = std::thread::spawn(|| {
+            setpriority_process(Some(gettid()), 5).expect("raising nice needs no capability");
+            let mut child = Command::new("sleep").arg("5").spawn().expect("sleep runs");
+            let result = reset_child_priority(child.id());
+            child.kill().ok();
+            child.wait().ok();
+            result
+        });
+        if let Err(error) = handle.join().expect("thread") {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        }
+    }
+
+    /// The stat parser takes field 19 even when the command name holds spaces and parentheses.
+    #[test]
+    fn nice_field_parses_past_a_tricky_command_name() {
+        let stat = "123 (my (odd) name) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 7 -10 1 0 0";
+        assert_eq!(nice_from_stat(stat), Some(-10));
+    }
+}

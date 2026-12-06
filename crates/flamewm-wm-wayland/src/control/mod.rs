@@ -163,6 +163,9 @@ pub struct Service {
     network: Rc<RefCell<NetworkManagerSlot>>,
     /// `BlueZ` facade shared with the action handler and the bus drain (same owner as X11).
     bluetooth: Rc<RefCell<BluetoothDeviceControl>>,
+    /// Sysfs battery source for the taskbar indicator. Wayland had no power source before, so the
+    /// battery never appeared in a Wayland session; this polls on the reactor timer in `install`.
+    power_sysfs: RefCell<flamewm_integrations_linux::SysfsPower>,
     /// Monotonic workspace revision. X11 advances one per switch; the shell's pager expects the
     /// same discipline, because the activation it sends is revision-fenced.
     workspace_revision: std::cell::Cell<u64>,
@@ -281,8 +284,40 @@ pub fn install(state: &mut State) -> Result<(), Box<dyn Error>> {
             Ok(PostAction::Continue)
         },
     )?;
+    // Battery, event-driven first: a kernel `power_supply` uevent (battery or AC state change) is the
+    // signal to read sysfs, so the battery costs no wakeup while nothing changes. The poll below stays
+    // as a slow fallback for hosts without netlink, and it is the only source when the socket cannot
+    // be opened.
+    if let Ok(uevents) = flamewm_integrations_linux::device_watch::open_kernel_uevents() {
+        state.loop_handle.insert_source(
+            Generic::new(uevents, Interest::READ, Mode::Level),
+            |_, socket, state| {
+                if flamewm_integrations_linux::device_watch::drain_power_supply(socket)
+                    && let Some(service) = state.control.clone()
+                {
+                    service.drain_power();
+                }
+                Ok(PostAction::Continue)
+            },
+        )?;
+    }
+    // Battery: first read now, then one reactor timer per sysfs poll interval (no thread, no busy turn).
+    state.loop_handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(
+            flamewm_integrations_linux::power_sysfs::POLL_INTERVAL,
+        ),
+        |_, (), state| {
+            if let Some(service) = state.control.clone() {
+                service.drain_power();
+            }
+            smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
+                flamewm_integrations_linux::power_sysfs::POLL_INTERVAL,
+            )
+        },
+    )?;
     // Starts the first reconcile, which publishes the initial network state.
     service.drain_network();
     service.drain_bluetooth();
+    service.drain_power();
     Ok(())
 }

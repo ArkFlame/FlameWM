@@ -490,6 +490,8 @@ fn run_session(
             // without polling; snapshots only refresh on reported change.
             if let Some(integrations) = integrations_for_hook.borrow_mut().as_mut() {
                 let reconciled = integrations.reconcile()?;
+                // Sysfs battery poll, armed as a reactor wake below; a no-op until it is due.
+                integrations.poll_power_sysfs(Instant::now());
                 // Network replies (access points, profiles) land after reconcile
                 // queues its requests, so the network snapshot is compared on every
                 // turn; `update_network` dedupes, so unchanged state emits nothing.
@@ -652,6 +654,14 @@ fn run_session(
                 .as_ref()
                 .and_then(|runtime| runtime.next_retry_in(Instant::now()));
             if let Some(delay) = retry_in {
+                wait = Some(wait.map_or(delay, |current| current.min(delay)));
+            }
+            // The battery re-reads sysfs every 15 s while the session runs; the deadline is the wake.
+            let power_poll_in = integrations_for_hook
+                .borrow()
+                .as_ref()
+                .and_then(|runtime| runtime.next_power_poll_in(Instant::now()));
+            if let Some(delay) = power_poll_in {
                 wait = Some(wait.map_or(delay, |current| current.min(delay)));
             }
             // Armed only by a close request: the one ping deadline, never a periodic timer.

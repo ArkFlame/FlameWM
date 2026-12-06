@@ -353,6 +353,7 @@ fn panel_entry(
         logical_size: 44,
         visible: true,
         geometry,
+        window: geometry,
     }
 }
 
@@ -544,6 +545,11 @@ fn task_slot_snapshot(outputs: &[&str]) -> ShellSnapshot {
         logical_size: 40,
         visible: true,
         geometry: if output == "B" {
+            flamewm_api::Rect::new(-1280, 776, 1280, 44)
+        } else {
+            flamewm_api::Rect::new(0, 1036, 1920, 44)
+        },
+        window: if output == "B" {
             flamewm_api::Rect::new(-1280, 776, 1280, 44)
         } else {
             flamewm_api::Rect::new(0, 1036, 1920, 44)
@@ -1284,5 +1290,46 @@ fn clipboard_history_signal_queues_one_toggle_clipboard_control() {
             output: None,
             interaction: None,
         }]
+    );
+}
+
+#[test]
+fn right_click_opens_the_task_menu_for_pinned_and_running_entries_only_when_listed() {
+    // Pinned + running window on the shown output: the press target resolves and the menu opens.
+    let mut pinned = task_slot_snapshot(&["A"]);
+    pinned.panels.tasks[0].id =
+        flamewm_api::TaskEntryId::pinned(&flamewm_api::DesktopAppId::new("dolphin"));
+    pinned.panels.tasks[0].kind = flamewm_api::panels::TaskEntryKind::PinnedSlot {
+        window: Some(win_ref(1)),
+    };
+    pinned.panels.pinned_apps = vec![flamewm_api::DesktopAppId::new("dolphin")];
+    let mut runtime = ShellRuntime::new(pinned);
+    runtime.select_panel_output(flamewm_api::OutputId::new("A"));
+    let target = runtime.task_target_for_slot(0).expect("pinned slot target");
+    runtime.open_task_context_for_target(&target, None);
+    assert!(
+        matches!(runtime.controls.back(), Some(ShellControl::OpenContextMenu(state)) if state.kind == ContextMenuKind::Task(target.id.clone())),
+        "pinned running right-click must open the task menu"
+    );
+
+    // Pinned but not running: the pinned slot has no window; the Unpin menu still opens.
+    let mut idle = task_slot_snapshot(&["A"]);
+    idle.panels.tasks[0].id =
+        flamewm_api::TaskEntryId::pinned(&flamewm_api::DesktopAppId::new("dolphin"));
+    idle.panels.tasks[0].kind = flamewm_api::panels::TaskEntryKind::PinnedSlot { window: None };
+    idle.panels.pinned_apps = vec![flamewm_api::DesktopAppId::new("dolphin")];
+    idle.windows.clear();
+    let mut runtime = ShellRuntime::new(idle);
+    runtime.select_panel_output(flamewm_api::OutputId::new("A"));
+    let target = runtime
+        .task_target_for_slot(0)
+        .expect("idle pinned slot target");
+    runtime.open_task_context_for_target(&target, None);
+    assert!(
+        matches!(
+            runtime.controls.back(),
+            Some(ShellControl::OpenContextMenu(_))
+        ),
+        "pinned not-running right-click must open the Unpin menu"
     );
 }

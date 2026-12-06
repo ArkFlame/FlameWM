@@ -171,6 +171,7 @@ impl ExplorerApp {
                     self.send_remote(RemoteOp::NewFolder{parent},"Creating folder…");
                 } else {
                     let directory=self.model.tab().path().to_path_buf();
+                    self.op_path=Some((directory.clone(),flamewm_explorer::access::Operation::Open));
                     if self.tx.send(WorkerJob::Create{directory}).is_ok() {
                         self.busy=true;self.model.status="Creating folder…".into();
                     }else{self.model.status="File worker unavailable".into();}

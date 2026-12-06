@@ -109,6 +109,7 @@ type XftColorAllocValueFn = unsafe extern "C" fn(
     *mut XftColor,
 ) -> c_int;
 type XftColorFreeFn = unsafe extern "C" fn(*mut Display, *mut Visual, Colormap, *mut XftColor);
+type XftCharExistsFn = unsafe extern "C" fn(*mut Display, *mut XftFont, u32) -> c_int;
 
 type FcConfigGetCurrentFn = unsafe extern "C" fn() -> *mut FcConfig;
 type FcConfigAppFontAddFileFn = unsafe extern "C" fn(*mut FcConfig, *const c_uchar) -> c_int;
@@ -124,6 +125,7 @@ struct XftApi {
     draw_set_clip: Option<XftDrawSetClipFn>,
     draw_set_clip_rectangles: Option<XftDrawSetClipRectanglesFn>,
     text_extents_utf8: Option<XftTextExtentsUtf8Fn>,
+    char_exists: Option<XftCharExistsFn>,
     font_open_name: XftFontOpenNameFn,
     font_close: XftFontCloseFn,
     color_alloc_value: XftColorAllocValueFn,
@@ -175,6 +177,11 @@ pub struct XftBackend {
     fonts: HashMap<FontKey, *mut XftFont>,
     /// Fonts of node-chosen families (Settings preview), keyed by family name and size/weight.
     named_fonts: HashMap<(String, FontKey), *mut XftFont>,
+    /// Faces opened for characters the primary face lacks, each with the size and weight it was opened at.
+    fallback_faces: Vec<(FontKey, *mut XftFont)>,
+    /// Resolved fallback per (size and weight, codepoint): an index into `fallback_faces`, or `None` when no
+    /// installed face maps the character (it then draws with the primary face, as before).
+    fallback_for: HashMap<(FontKey, char), Option<usize>>,
     colors: HashMap<Color, XftColor>,
     preferred_family: String,
     text_masks: TextMaskCache,
@@ -198,6 +205,8 @@ mod backend;
 mod backend_mask;
 
 mod backend_measure;
+
+mod fallback;
 
 mod fonts;
 use fonts::*;

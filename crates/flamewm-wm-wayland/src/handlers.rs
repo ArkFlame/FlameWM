@@ -181,7 +181,12 @@ impl CompositorHandler for State {
         // A commit that carries no new buffer, no damage and no frame request changes nothing on
         // screen. Repainting for it is the idle wake storm this gate removes.
         if visible {
-            self.request_redraw();
+            // A client's pointer image changes only the cursor: repaint the cursor, not the scene.
+            if self.is_client_cursor_surface(surface) {
+                self.request_cursor_paint();
+            } else {
+                self.request_redraw();
+            }
         }
     }
 }
@@ -305,6 +310,10 @@ impl XdgShellHandler for State {
             name = virtual_name;
         }
         self.model.add(id, rect, workspace);
+        // xdg-decoration objects can only be created after the toplevel exists, so at this point no
+        // object is bound. KWin-style default: the client draws its own frame until it asks otherwise.
+        self.model
+            .set_client_side(id, crate::model::xdg_client_side(false));
         self.set_surface_output(surface.wl_surface(), name);
         self.toplevels.push((id, surface));
         self.foreign_toplevel_open(id, ToplevelFacts::default());
@@ -441,17 +450,13 @@ impl XdgShellHandler for State {
 
     fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
         if let Some(id) = self.window_for_surface(surface.wl_surface()) {
-            let output = self.output_rect();
-            self.model.set_fullscreen(id, output, true);
-            self.apply_geometry(id);
+            self.set_fullscreen_id(id, true);
         }
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
         if let Some(id) = self.window_for_surface(surface.wl_surface()) {
-            let output = self.output_rect();
-            self.model.set_fullscreen(id, output, false);
-            self.apply_geometry(id);
+            self.set_fullscreen_id(id, false);
         }
     }
 
@@ -545,12 +550,23 @@ impl State {
             self.apply_geometry(id);
         }
     }
+
+    /// Fullscreen on or off for `id`. Fullscreen covers the whole output, panels and docks included
+    /// (KWin `FullScreenArea`), so the client's size matches the mode it asked for.
+    pub fn set_fullscreen_id(&mut self, id: crate::model::WindowId, on: bool) {
+        self.refresh_dock_struts();
+        let output = self.output_rect_of(id);
+        self.model.set_fullscreen(id, output, on);
+        self.apply_geometry(id);
+    }
 }
 
 delegate_xdg_shell!(State);
 
 impl XdgDecorationHandler for State {
-    /// Server-side is the advertised preference: a toplevel that never asks gets the Flame titlebar.
+    /// A created decoration object with no request resolves to server-side (KWin `Undefined` ->
+    /// `Server`). A toplevel that never creates one has no object and keeps its own frame (see
+    /// `new_toplevel`).
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
         self.negotiate_decoration(&toplevel, false);
     }
@@ -681,13 +697,15 @@ impl PointerConstraintsHandler for State {
         });
     }
 
+    /// A lock committed a cursor position hint. The warp happens when the lock ends (see
+    /// `State::settle_lock_hint` and `release_constraint`), not here: the pointer is still locked.
     fn cursor_position_hint(
         &mut self,
-        _surface: &WlSurface,
+        surface: &WlSurface,
         _pointer: &PointerHandle<Self>,
-        _location: smithay::utils::Point<f64, smithay::utils::Logical>,
+        location: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) {
-        // Warping the cursor to the hint on unlock is not implemented; the cursor stays put.
+        self.lock_hint = Some((surface.clone(), location));
     }
 }
 

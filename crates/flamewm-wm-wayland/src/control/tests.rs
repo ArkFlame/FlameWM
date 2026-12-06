@@ -83,6 +83,7 @@ fn panel_edge_change_is_announced_without_window_changes() {
             logical_size: 44,
             visible: true,
             geometry: Rect::new(0, 0, 1350, 44),
+            window: Rect::new(0, 0, 1350, 44),
         }],
         tasks: Vec::new(),
         pinned_apps: Vec::new(),

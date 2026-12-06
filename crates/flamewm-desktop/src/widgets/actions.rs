@@ -85,7 +85,7 @@ pub(crate) fn handle_action(
             state.widgets.pending_pointer = None;
             if state.menu.is_some() {
                 state.menu = None;
-                hide_menus(document, &mut state.menu_rects)?;
+                hide_menus(document, state)?;
             }
             if state
                 .widgets
@@ -141,7 +141,7 @@ pub(super) fn handle_menu(
 ) -> Result<(), String> {
     let Some(id) = selected_widget(state) else {
         state.menu = None;
-        return hide_menus(document, &mut state.menu_rects);
+        return hide_menus(document, state);
     };
     match rest {
         "configure" => {
@@ -165,7 +165,7 @@ pub(super) fn handle_menu(
         }
         "gallery" => {
             state.menu = None;
-            hide_menus(document, &mut state.menu_rects)?;
+            hide_menus(document, state)?;
             return open_gallery(
                 document,
                 state,
@@ -186,7 +186,7 @@ pub(super) fn handle_menu(
         _ => return Ok(()),
     }
     state.menu = None;
-    hide_menus(document, &mut state.menu_rects)?;
+    hide_menus(document, state)?;
     refresh_after_change(document, state)
 }
 
@@ -197,7 +197,7 @@ pub(super) fn handle_gallery(
 ) -> Result<(), String> {
     if rest == "close" {
         state.menu = None;
-        return hide_menus(document, &mut state.menu_rects);
+        return hide_menus(document, state);
     }
     let Some(kind) = rest.strip_prefix("add.").and_then(WidgetKind::from_id) else {
         return Ok(());
@@ -229,7 +229,7 @@ pub(super) fn handle_config(
 ) -> Result<(), String> {
     if rest == "close" {
         state.menu = None;
-        return hide_menus(document, &mut state.menu_rects);
+        return hide_menus(document, state);
     }
     let Some((row, direction)) = rest.split_once('.') else {
         return Ok(());

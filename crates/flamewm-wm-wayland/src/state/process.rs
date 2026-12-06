@@ -22,6 +22,12 @@ impl State {
         }
         match command.spawn() {
             Ok(child) => {
+                // Children inherit the shell's nice value and OOM shield; put them back to default.
+                if let Err(error) =
+                    flamewm_integrations_linux::realtime::reset_child_priority(child.id())
+                {
+                    eprintln!("flamewm-wayland: {program} priority not reset: {error}");
+                }
                 self.watch_exit(&child);
                 self.children.borrow_mut().push(child);
             }

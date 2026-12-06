@@ -181,6 +181,10 @@ pub struct State {
     /// Last position a backend reported. Equals `pointer` unless a pointer lock keeps the cursor
     /// still; relative motion is measured from here so locked deltas are not lost or doubled.
     pub raw_pointer: Point<f64, Logical>,
+    /// Cursor position hint a client committed on a pointer lock, in surface-local units. Applied
+    /// once the lock is gone: smithay removes a destroyed lock without a callback, so the hint is
+    /// kept from the commit and settled on the next pointer update (`settle_lock_hint`).
+    pub lock_hint: Option<(WlSurface, Point<f64, Logical>)>,
     /// Logical rects of the DRM outputs in the placed row; empty when only the primary output
     /// exists (nested or single output), so `on_motion` clamps to `output_rect` as before.
     pub pointer_layout: Vec<crate::model::Rect>,
@@ -387,6 +391,7 @@ impl State {
             shortcuts,
             pointer: Point::from((0.0, 0.0)),
             raw_pointer: Point::from((0.0, 0.0)),
+            lock_hint: None,
             pointer_layout: Vec::new(),
             layout_outputs: Vec::new(),
             output_handles: Vec::new(),
@@ -647,6 +652,23 @@ impl State {
         crate::output_layout::zone_in_layout(output, zone)
     }
 
+    /// Full geometry of the output the window's rect sits on, the primary output when none does.
+    ///
+    /// Fullscreen uses this rect, not the work area: KWin's `FullScreenArea` is `output->geometryF()`
+    /// and ignores panels and struts, so a game gets the whole screen and a panel cannot sit over it.
+    pub fn output_rect_of(&self, id: crate::model::WindowId) -> Rect {
+        let Some(rect) = self.model.get(id).map(|w| w.rect) else {
+            return self.output_rect();
+        };
+        let name = crate::output_layout::output_name_for_rect(
+            &self.pointer_layout,
+            &self.layout_outputs,
+            rect,
+            &self.primary_name,
+        );
+        self.output_rect_on(name)
+    }
+
     /// Work area of the output the window's rect sits on, the primary output when none does.
     pub fn work_area_of(&self, id: crate::model::WindowId) -> Rect {
         let Some(rect) = self.model.get(id).map(|w| w.rect) else {
@@ -721,11 +743,24 @@ impl State {
                 .collect();
             fitted.extend(refit_model_placements(
                 &mut self.model,
-                rect,
                 *previous,
                 *work,
                 |window| ids.contains(&window.id),
             ));
+            // Fullscreen follows the whole output, not the work area the refit just laid out.
+            let fullscreen: Vec<WindowId> = self
+                .model
+                .managed()
+                .iter()
+                .filter(|window| window.mode == Mode::Fullscreen && ids.contains(&window.id))
+                .map(|window| window.id)
+                .collect();
+            for id in fullscreen {
+                self.model.set_rect(id, rect);
+                if !fitted.contains(&id) {
+                    fitted.push(id);
+                }
+            }
             fitted.extend(
                 floating
                     .into_iter()
@@ -777,9 +812,21 @@ impl State {
             let _ = window.set_activated(activated);
             let _ = window.set_maximized(managed.mode == Mode::Maximized);
             let _ = window.set_fullscreen(managed.mode == Mode::Fullscreen);
+            // A fullscreen client keeps its own mode size; the output rect only places it and the
+            // stretch fills the output. Every other X11 window takes the managed rect.
+            let size = if managed.mode == Mode::Fullscreen {
+                let current = window.geometry().size;
+                if current.w > 0 && current.h > 0 {
+                    (current.w, current.h)
+                } else {
+                    (managed.rect.w, managed.rect.h)
+                }
+            } else {
+                (managed.rect.w, managed.rect.h)
+            };
             let _ = window.configure(Rectangle::<i32, Logical>::new(
                 Point::from((managed.rect.x, managed.rect.y)),
-                Size::from((managed.rect.w, managed.rect.h)),
+                Size::from(size),
             ));
             return;
         }
@@ -931,6 +978,49 @@ mod dock_work_area_tests {
         assert_eq!(work_area(OUTPUT, &[], None), OUTPUT);
     }
 
+    #[test]
+    fn taskbar_on_each_edge_cuts_only_its_own_side() {
+        assert_eq!(
+            work_area(OUTPUT, &[[0, 0, 44, 0]], None),
+            Rect::new(0, 44, 1280, 756),
+            "top"
+        );
+        assert_eq!(
+            work_area(OUTPUT, &[[0, 0, 0, 44]], None),
+            Rect::new(0, 0, 1280, 756),
+            "bottom"
+        );
+        assert_eq!(
+            work_area(OUTPUT, &[[72, 0, 0, 0]], None),
+            Rect::new(72, 0, 1208, 800),
+            "left"
+        );
+        assert_eq!(
+            work_area(OUTPUT, &[[0, 72, 0, 0]], None),
+            Rect::new(0, 0, 1208, 800),
+            "right"
+        );
+    }
+
+    #[test]
+    fn fullscreen_reflows_above_a_taskbar_that_appears_later() {
+        // Fullscreen starts on the bare output, then a bottom taskbar reserves its strip.
+        let mut model = WindowModel::new(1);
+        model.configure(false, 0);
+        model.add(1, Rect::new(80, 80, 600, 400), 0);
+        model.set_fullscreen(1, OUTPUT, true);
+        assert_eq!(model.get(1).unwrap().rect, OUTPUT);
+
+        let work = work_area(OUTPUT, &[[0, 0, 0, 44]], None);
+        assert_eq!(
+            refit_model_placements(&mut model, OUTPUT, work, |_| true),
+            vec![1]
+        );
+        // Fullscreen covers the whole output: a taskbar appearing later does not shrink the game.
+        assert_eq!(model.get(1).unwrap().rect, OUTPUT);
+        assert_eq!(model.get(1).unwrap().mode, Mode::Fullscreen);
+    }
+
     /// `KWin`'s `Workspace::rearrange` keeps one client area per screen and reports only the
     /// screens whose area changed. A panel on output B must reflow B alone, not output A.
     #[test]
@@ -989,10 +1079,10 @@ fn changed_work_areas(
         .collect()
 }
 
-/// Refit every output-sized placement that `on_output` accepts, only when the work area changes.
+/// Refit every work-area-sized placement (maximized, snapped, fullscreen) that `on_output` accepts,
+/// only when the work area changes.
 pub(crate) fn refit_model_placements(
     model: &mut WindowModel,
-    output: Rect,
     previous_work: Rect,
     work: Rect,
     on_output: impl Fn(&crate::model::Managed) -> bool,
@@ -1007,7 +1097,7 @@ pub(crate) fn refit_model_placements(
         .map(|window| window.id)
         .collect();
     for id in &fitted {
-        model.refit_output(*id, output, work);
+        model.refit_output(*id, work);
     }
     fitted
 }

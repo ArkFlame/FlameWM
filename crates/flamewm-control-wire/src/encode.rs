@@ -624,6 +624,13 @@ pub(crate) fn panel_wire_value(panel: &PanelSnapshot) -> WireValue {
     item.insert("y".to_owned(), WireValue::I32(panel.geometry.y));
     item.insert("width".to_owned(), WireValue::I32(panel.geometry.width));
     item.insert("height".to_owned(), WireValue::I32(panel.geometry.height));
+    item.insert("windowX".to_owned(), WireValue::I32(panel.window.x));
+    item.insert("windowY".to_owned(), WireValue::I32(panel.window.y));
+    item.insert("windowWidth".to_owned(), WireValue::I32(panel.window.width));
+    item.insert(
+        "windowHeight".to_owned(),
+        WireValue::I32(panel.window.height),
+    );
     WireValue::Dict(item)
 }
 

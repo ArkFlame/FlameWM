@@ -131,17 +131,28 @@ impl XftBackend {
                         height: height as u16,
                     };
                     unsafe { set_clip(draw, 0, 0, &clip, 1) };
-                    let bytes = spec.text.as_bytes();
-                    unsafe {
-                        (self.api.draw_string_utf8)(
-                            draw,
-                            &white,
-                            font,
-                            spec.pad as c_int + 4,
-                            band_top as c_int + spec.pad as c_int + spec.size.ceil() as c_int,
-                            bytes.as_ptr(),
-                            bytes.len().min(c_int::MAX as usize) as c_int,
-                        );
+                    // Same per-character face split as `draw_glyphs`, so a fallback character is coverage too.
+                    let key = fallback::font_key(spec.size, spec.weight);
+                    let runs = unsafe { self.face_runs(key, font, spec.text) };
+                    let baseline =
+                        band_top as c_int + spec.pad as c_int + spec.size.ceil() as c_int;
+                    let mut pen = (spec.pad + 4) as f32;
+                    for run in &runs {
+                        let bytes = &spec.text.as_bytes()[run.start..run.end];
+                        unsafe {
+                            (self.api.draw_string_utf8)(
+                                draw,
+                                &white,
+                                run.face,
+                                pen.round() as c_int,
+                                baseline,
+                                bytes.as_ptr(),
+                                bytes.len().min(c_int::MAX as usize) as c_int,
+                            );
+                        }
+                        if runs.len() > 1 {
+                            pen += unsafe { self.run_width(run.face, bytes) };
+                        }
                     }
                     bands.push(band_top);
                     band_top += height;
@@ -268,17 +279,26 @@ impl XftBackend {
                         alpha: 65535,
                     },
                 };
-                let bytes = text.as_bytes();
-                unsafe {
-                    (self.api.draw_string_utf8)(
-                        draw,
-                        &white,
-                        font,
-                        pad as c_int + 4,
-                        pad as c_int + size.ceil() as c_int,
-                        bytes.as_ptr(),
-                        bytes.len().min(c_int::MAX as usize) as c_int,
-                    );
+                let key = fallback::font_key(size, weight);
+                let runs = unsafe { self.face_runs(key, font, text) };
+                let baseline = pad as c_int + size.ceil() as c_int;
+                let mut pen = (pad + 4) as f32;
+                for run in &runs {
+                    let bytes = &text.as_bytes()[run.start..run.end];
+                    unsafe {
+                        (self.api.draw_string_utf8)(
+                            draw,
+                            &white,
+                            run.face,
+                            pen.round() as c_int,
+                            baseline,
+                            bytes.as_ptr(),
+                            bytes.len().min(c_int::MAX as usize) as c_int,
+                        );
+                    }
+                    if runs.len() > 1 {
+                        pen += unsafe { self.run_width(run.face, bytes) };
+                    }
                 }
                 let image =
                     unsafe { XGetImage(self.display, pixmap, 0, 0, width, height, !0, ZPIXMAP) };

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::os::unix::fs::symlink;
 use std::time::SystemTime;
 
+pub mod access;
 pub mod appicon;
 pub mod archive;
 pub mod clipboard;
@@ -55,10 +56,12 @@ pub struct Entry {
     pub symlink: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// A folder the current user cannot list or enter (drawn with a lock badge). Set by the lister.
+    pub locked: bool,
 }
 impl Entry {
     #[must_use] pub fn new(path: PathBuf, name: String, directory: bool, symlink: bool, size: u64, modified: Option<SystemTime>) -> Self {
-        Self { path, name, directory, symlink, size, modified }
+        Self { path, name, directory, symlink, size, modified, locked: false }
     }
     /// Case-insensitive name order with `name.to_lowercase()` semantics, without keeping a
     /// lowercase copy per entry: ASCII names fold bytewise, only the rare non-ASCII pair allocates.
@@ -113,6 +116,7 @@ pub fn list_directory_streamed(dir: &Path, show_hidden: bool, mut emit: impl FnM
 /// Like `list_directory_streamed`, but checks for cancellation even when all entries are hidden.
 pub fn list_directory_streamed_cancellable(dir: &Path, show_hidden: bool, mut emit: impl FnMut(Vec<Entry>) -> bool, mut cancelled: impl FnMut() -> bool) -> io::Result<bool> {
     let mut batch = Vec::with_capacity(FIRST_BATCH);
+    let my_uid = access::current_ids().0;
     let mut total = 0usize;
     for (index, item) in fs::read_dir(dir)?.enumerate() {
         if index % 64 == 0 && cancelled() { return Ok(false); }
@@ -131,7 +135,12 @@ pub fn list_directory_streamed_cancellable(dir: &Path, show_hidden: bool, mut em
         };
         let symlink = meta.file_type().is_symlink();
         let directory = meta.is_dir() || (symlink && path.is_dir());
-        batch.push(Entry::new(path, name, directory, symlink, meta.len(), meta.modified().ok()));
+        let mut entry = Entry::new(path, name, directory, symlink, meta.len(), meta.modified().ok());
+        if directory && !symlink {
+            use std::os::unix::fs::MetadataExt;
+            entry.locked = access::blocks_user(meta.mode(), meta.uid(), my_uid);
+        }
+        batch.push(entry);
         total += 1;
         let limit = if total <= FIRST_BATCH { FIRST_BATCH } else { LATER_BATCH };
         if batch.len() >= limit
@@ -760,6 +769,8 @@ pub struct BatchReport {
     pub skipped: usize,
     pub cancelled: bool,
     pub undo: Vec<jobs::Undo>,
+    /// First failed source whose error was a permission refusal (drives the Permission denied popup).
+    pub first_access_denied: Option<(PathBuf, std::io::ErrorKind)>,
 }
 impl BatchReport {
     pub fn record(&mut self, source:&Path, result:io::Result<()>) {
@@ -769,6 +780,7 @@ impl BatchReport {
                 self.failed+=1;
                 self.failed_sources.push(source.to_path_buf());
                 if self.first_error.is_none() {self.first_error=Some(format!("{}: {error}",source.display()));}
+                if self.first_access_denied.is_none() && access::is_access_error(error.kind()) {self.first_access_denied=Some((source.to_path_buf(),error.kind()));}
             }
         }
     }
@@ -776,6 +788,7 @@ impl BatchReport {
         self.completed+=other.completed;
         self.failed+=other.failed;
         if self.first_error.is_none() {self.first_error=other.first_error;}
+        if self.first_access_denied.is_none() {self.first_access_denied=other.first_access_denied;}
         self.failed_sources.extend(other.failed_sources);
         self.skipped+=other.skipped;
         self.cancelled|=other.cancelled;

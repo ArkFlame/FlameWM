@@ -24,6 +24,123 @@ pub(super) fn round_popup_rgba(rgba: &mut [u8], width: usize, height: usize, rad
     }
 }
 
+/// What the compositor draws beneath one unmanaged (XWayland override-redirect) surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackdropTile {
+    /// Nothing: the surface's own pixels composite over the real scene (windows included).
+    None,
+    /// A Dock: the captured scene beneath its strut, clipped by the dock's pill.
+    Dock,
+    /// A translucent popup's blurred-desktop tile, masked to this corner radius (device px).
+    Popup(u8),
+}
+
+/// Decides the tile under an unmanaged surface. A popup gets a tile only when it publishes a corner
+/// radius, which is the signal that it carries a translucent backdrop. The tile is masked to that
+/// radius, so its corners are transparent and show the scene beneath. A popup without a radius (an
+/// opaque one, or one whose backdrop the shell supplies in its own pixels) gets no tile: an opaque
+/// desktop tile under it would show the wallpaper where the popup's own corners are transparent.
+pub(super) fn unmanaged_backdrop_tile(
+    below: bool,
+    capture: bool,
+    flat: bool,
+    strut: bool,
+    radius: u8,
+) -> BackdropTile {
+    if below || capture || flat {
+        BackdropTile::None
+    } else if strut {
+        BackdropTile::Dock
+    } else if radius > 0 {
+        BackdropTile::Popup(radius)
+    } else {
+        BackdropTile::None
+    }
+}
+
+/// A popup's client surface with its declared opaque region ignored. A client may mark its whole
+/// rectangle opaque while its corners are transparent. The renderer then skips redrawing what lies
+/// beneath that rectangle, and the stale framebuffer shows the desktop through the corners. A popup
+/// is translucent by design, so it promises no opaque area and the windows beneath always composite.
+pub struct TranslucentPopupElement {
+    inner: smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<GlowRenderer>,
+}
+
+impl TranslucentPopupElement {
+    pub fn new(
+        inner: smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+            GlowRenderer,
+        >,
+    ) -> Self {
+        Self { inner }
+    }
+}
+
+impl smithay::backend::renderer::element::Element for TranslucentPopupElement {
+    fn id(&self) -> &smithay::backend::renderer::element::Id {
+        self.inner.id()
+    }
+
+    fn current_commit(&self) -> smithay::backend::renderer::utils::CommitCounter {
+        self.inner.current_commit()
+    }
+
+    fn geometry(&self, scale: smithay::utils::Scale<f64>) -> Rectangle<i32, Physical> {
+        self.inner.geometry(scale)
+    }
+
+    fn src(&self) -> Rectangle<f64, smithay::utils::Buffer> {
+        self.inner.src()
+    }
+
+    fn transform(&self) -> smithay::utils::Transform {
+        self.inner.transform()
+    }
+
+    fn damage_since(
+        &self,
+        scale: smithay::utils::Scale<f64>,
+        commit: Option<smithay::backend::renderer::utils::CommitCounter>,
+    ) -> smithay::backend::renderer::utils::DamageSet<i32, Physical> {
+        self.inner.damage_since(scale, commit)
+    }
+
+    fn opaque_regions(
+        &self,
+        _scale: smithay::utils::Scale<f64>,
+    ) -> smithay::backend::renderer::utils::OpaqueRegions<i32, Physical> {
+        smithay::backend::renderer::utils::OpaqueRegions::default()
+    }
+
+    fn alpha(&self) -> f32 {
+        self.inner.alpha()
+    }
+
+    fn kind(&self) -> smithay::backend::renderer::element::Kind {
+        self.inner.kind()
+    }
+}
+
+impl smithay::backend::renderer::element::RenderElement<GlowRenderer> for TranslucentPopupElement {
+    fn underlying_storage(
+        &self,
+        renderer: &mut GlowRenderer,
+    ) -> Option<smithay::backend::renderer::element::UnderlyingStorage<'_>> {
+        self.inner.underlying_storage(renderer)
+    }
+
+    fn draw(
+        &self,
+        frame: &mut smithay::backend::renderer::glow::GlowFrame<'_, '_>,
+        src: Rectangle<f64, smithay::utils::Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), smithay::backend::renderer::gles::GlesError> {
+        self.inner.draw(frame, src, dst, damage, opaque_regions)
+    }
+}
+
 /// and a rubber-band drag commits the desktop surface on every motion; the trailing wake
 /// ([`schedule_desktop_wake`]) recaptures the final state once the burst settles.
 pub(super) const DESKTOP_RECAPTURE_INTERVAL: Duration = Duration::from_millis(100);

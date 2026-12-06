@@ -307,6 +307,7 @@ impl ExplorerApp {
             (Dialog::HostKey{..},_)=>{},
             (Dialog::AuthFailed{url,..},"primary")=>if self.tab_shows(&url) {self.scan();},
             (Dialog::AuthFailed{..},_)=>{},
+            (Dialog::Access{diagnosis},slot)=>self.run_access_fix(diagnosis,slot),
             (Dialog::Conflicts{sources,directory,move_it,..},"primary")=>self.send_transfer(sources,directory,move_it,Conflict::Skip),
             (Dialog::Conflicts{sources,directory,move_it,..},"secondary")=>self.send_transfer(sources,directory,move_it,Conflict::KeepBoth),
             (Dialog::Conflicts{sources,directory,move_it,count},"tertiary")=>{

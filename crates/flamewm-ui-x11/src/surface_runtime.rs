@@ -88,6 +88,7 @@ impl From<SurfaceConfig> for RenderSurfaceConfig {
             initially_visible: config.initially_visible,
             x: config.x,
             y: config.y,
+            file_drop_hover: false,
         }
     }
 }
@@ -152,6 +153,22 @@ impl SurfaceRuntime {
             .map_err(UiBackendError::Renderer)
     }
 
+    /// Creates a surface that opts in as a hover-only XDND target (the taskbar). Drags over it
+    /// report enter/over/leave with the entry under the pointer, the highlight follows the drag,
+    /// and nothing is ever accepted or converted. Surfaces created without it stay unaffected.
+    pub fn create_surface_with_drop_hover(
+        &mut self,
+        template: UiTemplate,
+        config: SurfaceConfig,
+    ) -> Result<SurfaceHandle, UiBackendError> {
+        let mut render: RenderSurfaceConfig = config.into();
+        render.file_drop_hover = true;
+        self.controller
+            .create_surface(template.into_runtime_document(), render)
+            .map(SurfaceHandle)
+            .map_err(UiBackendError::Renderer)
+    }
+
     /// Declare the root edge a dock surface reserves (strut), the bar thickness on that edge in
     /// window px (`None` reserves the whole window), and its window corner radius.
     /// `None` edge restores classic inference and a rectangular window.
@@ -164,6 +181,19 @@ impl SurfaceRuntime {
     ) -> Result<(), UiBackendError> {
         self.controller
             .set_dock_frame(surface.0, edge, corner_radius, bar)
+            .map_err(UiBackendError::Renderer)
+    }
+
+    /// Declare a floating taskbar's band: the edge its bar touches and the bar thickness in window
+    /// px. The window is then shaped to the bar and strip pointers reach the entries under it.
+    /// `None` restores the whole-window shape.
+    pub fn set_panel_band(
+        &mut self,
+        surface: SurfaceHandle,
+        band: Option<(flamewm_render_x11::DockEdge, u32)>,
+    ) -> Result<(), UiBackendError> {
+        self.controller
+            .set_panel_band(surface.0, band)
             .map_err(UiBackendError::Renderer)
     }
 

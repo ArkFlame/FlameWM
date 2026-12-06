@@ -1,14 +1,8 @@
 use super::*;
 
 /// Desktop context-menu roots whose surface follows the Surfaces settings.
-pub const MENU_SURFACE_IDS: [&str; 6] = [
-    "desktop-menu",
-    "desktop-entry-menu",
-    "desktop-convert-wheel",
-    "sticky-menu",
-    "desktop-confirm",
-    "downloads-notice",
-];
+/// The blank and entry desktop menus are hosted by the menu popup window and are projected there.
+pub const MENU_SURFACE_IDS: [&str; 2] = ["desktop-confirm", "downloads-notice"];
 
 /// Projects `surfaceColor` / `surfaceOpacity` fill and the `decoration` corner radius
 /// (Rounded 12 / Squared 0) onto one desktop menu root. Every menu open, confirm and
@@ -68,10 +62,6 @@ pub fn assign_document_layers(document: &mut impl UiDocumentAccess) -> Result<()
     for slot in 0..STICKY_SLOT_COUNT {
         document.layer(&format!("sticky-{}", slot + 1), UiLayer::Floating)?;
     }
-    document.layer("desktop-menu", UiLayer::Popover)?;
-    document.layer("desktop-entry-menu", UiLayer::Popover)?;
-    document.layer("desktop-convert-wheel", UiLayer::Popover)?;
-    document.layer("sticky-menu", UiLayer::Popover)?;
     document.layer("desktop-rename", UiLayer::Popover)?;
     document.layer("desktop-confirm", UiLayer::Modal)?;
     document.layer("downloads-notice", UiLayer::Modal)?;

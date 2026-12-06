@@ -50,6 +50,7 @@ fn outside_press_closes_menus_and_clears_pending_delete() {
         &mut rects,
         &mut menu,
         &mut pending,
+        &mut None,
     )
     .expect("close");
     assert_eq!(rects, [] as [flamewm_api::Rect; 0]);
@@ -58,7 +59,6 @@ fn outside_press_closes_menus_and_clears_pending_delete() {
         "outside press must release the semantic menu, not just hide it"
     );
     assert!(pending.is_none());
-    assert_eq!(doc.visible.get("desktop-menu"), Some(&false));
     assert_eq!(doc.visible.get("desktop-confirm"), Some(&false));
 }
 
@@ -79,6 +79,7 @@ fn inside_press_leaves_menus_and_pending_delete_untouched() {
         &mut rects,
         &mut menu,
         &mut pending,
+        &mut None,
     )
     .expect("inside");
     assert_eq!(rects, vec![Rect::new(10, 10, 20, 20)]);
@@ -102,6 +103,7 @@ fn press_while_closed_is_a_noop() {
         &mut rects,
         &mut menu,
         &mut pending,
+        &mut None,
     )
     .expect("closed");
     assert!(menu.is_none());

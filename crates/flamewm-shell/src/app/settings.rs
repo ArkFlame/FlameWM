@@ -21,6 +21,11 @@ impl ShellLoop {
             .apply_settings(flamewm_weather::weather::WeatherSettings::from_snapshot(
                 snapshot,
             ));
+        self.weather
+            .set_refresh_minutes(match snapshot.values.get("weatherRefreshMinutes") {
+                Some(flamewm_api::settings::SettingValue::Integer(minutes)) => Some(*minutes),
+                _ => None,
+            });
         self.weather_feed_pending = true;
         let theme = crate::entry::settings_projection::icon_theme_name(Some(snapshot));
         if let Some(loader) = self.icon_loader.as_mut() {

@@ -1,3 +1,4 @@
+use super::menu_popup::with_popup_document;
 use super::*;
 use std::borrow::Cow;
 
@@ -278,12 +279,21 @@ pub(crate) fn refresh_settings_projection(
     for id in projection::MENU_SURFACE_IDS {
         projection::project_menu_surface(document, id, &state.settings)?;
     }
+    // The open sticky menu lives in the popup window: re-show it so its fill and corners follow.
+    if matches!(
+        state.menu.as_ref().map(|menu| menu.kind),
+        Some(MenuKind::Sticky)
+    ) {
+        sync_menu(document, state)?;
+    }
     // Inheriting widget cards read the same global surface fill and blur as the menus above.
     widgets::sync_widgets(document, state)?;
     // Redraw the active radial hover with the current accent after live theme
     // changes; clearing the stamp forces regeneration of the one segment only.
     if let Some(sector) = state.wheel_hover.take() {
-        update_wheel_hover(document, state, Some(sector))?;
+        with_popup_document(state, |popup, state| {
+            update_wheel_hover(popup, state, Some(sector))
+        })?;
     }
     sync_cursor_theme(state);
     flamewm_ui_x11::apply_render_acceleration(&state.settings);
@@ -425,7 +435,7 @@ pub(crate) fn dismiss_workspace_menus(
     state: &mut DesktopState,
 ) -> Result<(), String> {
     clear_workspace_menu_state(&mut state.menu, &mut state.pending_delete);
-    hide_menus(document, &mut state.menu_rects)?;
+    hide_menus(document, state)?;
     hide_confirm(document, &mut state.menu_rects)
 }
 

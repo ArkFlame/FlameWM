@@ -13,6 +13,7 @@ use flamewm_window_core::keyboard_tile::Direction;
 use flamewm_window_core::{SnapTarget, apply_window_margin, snap_geometry};
 
 mod geometry;
+pub mod occlusion;
 mod shortcuts;
 pub(crate) use geometry::clamp_point_into;
 use geometry::*;
@@ -169,6 +170,27 @@ impl Managed {
     pub const fn decorated(&self) -> bool {
         self.titlebars && !self.client_side && !matches!(self.mode, Mode::Fullscreen)
     }
+}
+
+/// Client-side default for an xdg toplevel, by whether it has bound an `xdg-decoration` object.
+///
+/// Mirrors KWin's `ClientPreference` policy (`.vendor/kwin-master` `XdgToplevelWindow::
+/// preferredDecorationMode`): a toplevel that never creates a decoration object draws its own
+/// frame, so Flame adds no band. GTK3 (Firefox) never binds `zxdg_decoration` and draws its own CSD.
+/// A created object with no request resolves to server-side (KWin `Undefined` -> `Server`).
+#[must_use]
+pub(crate) const fn xdg_client_side(decoration_object_bound: bool) -> bool {
+    !decoration_object_bound
+}
+
+/// Client-side decision for an X11 (XWayland) window from its Motif and GTK hints.
+///
+/// Mirrors `flamewm-wm-x11` `decoration_policy` and KWin `X11Window::isClientSideDecorated`:
+/// `_MOTIF_WM_HINTS` with `decorations == 0`, or non-zero `_GTK_FRAME_EXTENTS`, means the client
+/// owns the frame.
+#[must_use]
+pub(crate) const fn x11_client_side(motif_no_frame: bool, gtk_frame_extents_nonzero: bool) -> bool {
+    motif_no_frame || gtk_frame_extents_nonzero
 }
 
 /// Stacking order is `windows` bottom to top; `current` is the visible workspace.
@@ -529,6 +551,8 @@ impl WindowModel {
             if window.decorated() && !window.rect.contains(px, py) {
                 return Some(match button_at(frame, px, py) {
                     Some(button) => Hit::Button(window.id, button),
+                    // The top band of the titlebar resizes; the rest of the bar drags.
+                    None if geometry::in_top_grip(frame, px, py) => Hit::Resize(window.id),
                     None => Hit::Titlebar(window.id),
                 });
             }
@@ -937,8 +961,9 @@ impl WindowModel {
         true
     }
 
-    /// Refit output-sized placements without overwriting a floating window's restore geometry.
-    pub fn refit_output(&mut self, id: WindowId, output: Rect, work: Rect) {
+    /// Refit work-area-sized placements without overwriting a floating window's restore geometry.
+    /// Fullscreen fills the work area like maximize, so the taskbar stays visible.
+    pub fn refit_output(&mut self, id: WindowId, work: Rect) {
         let titlebars = self.titlebars;
         let margin = self.window_margin;
         self.note_work(id, work);
@@ -947,7 +972,9 @@ impl WindowModel {
         };
         match window.mode {
             Mode::Fullscreen => {
-                window.rect = output;
+                // Fullscreen is the whole output, not the work area: its rect is owned by the caller
+                // (`State::refit_work_areas` sets it from the output). Only the restore geometry,
+                // which is laid out inside the work area, follows the work area here.
                 if window.fullscreen_restore_mode == Mode::Maximized {
                     window.maximize_restore_rect = layout_rect(
                         window.maximize_restore_mode,

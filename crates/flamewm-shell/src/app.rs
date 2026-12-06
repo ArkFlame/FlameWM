@@ -91,6 +91,13 @@ pub(crate) struct ShellLoop {
     pub(crate) clipboard: flamewm_shell::clipboard_list::ClipboardList,
     pub(crate) task_drag: Option<flamewm_shell::taskbar::tasks::drag::TaskDrag>,
     pub(crate) task_press_target: Option<(usize, flamewm_shell::runtime::TaskSlotTarget)>,
+    /// File drag held over a taskbar entry: the hold timer, the taskbar output it lives on, and
+    /// the instant the armed hold fires (feeds the shared wake).
+    pub(crate) drag_hover: flamewm_shell::taskbar::drag_hover::DragHoverTimer<usize>,
+    pub(crate) drag_hover_output: Option<flamewm_api::OutputId>,
+    /// Taskbar surface the hold was armed on; the hold cancels once that surface goes away.
+    pub(crate) drag_hover_surface: Option<flamewm_ui_x11::SurfaceHandle>,
+    pub(crate) drag_hover_at: Option<Instant>,
     pub(crate) start_drag: Option<crate::entry::event_router::StartAppDrag>,
     pub(crate) start_open: bool,
     /// Start error line for a failed launch; cleared on success or reopen.
@@ -98,8 +105,9 @@ pub(crate) struct ShellLoop {
     /// Invocation currently owned by the visible Start-menu session.
     pub(crate) active_start_launch: Option<StartLaunchContext>,
     pub(crate) context_menu: Option<flamewm_shell::ContextMenuState>,
-    /// Highlighted row of the open taskbar overflow menu; reset when the menu opens.
-    pub(crate) overflow_row: usize,
+    /// Keyboard-highlighted row of the open row menu. `None` until a navigation key moves it, so no
+    /// row looks active when the menu opens; a pointer hover is styled by the menu's `:hover` rule.
+    pub(crate) overflow_row: Option<usize>,
     pub(crate) network_secret: String,
     pub(crate) network_secret_request_id: Option<u64>,
     /// Polkit prompts in arrival order; the card shows the active one.
@@ -203,6 +211,8 @@ pub(crate) struct ShellLoop {
     pub(crate) usage: flamewm_shell::usage_host::UsageHost,
     /// When the open usage card was last projected; drives the one-minute countdown refresh.
     pub(crate) usage_projected_at: Option<std::time::Instant>,
+    /// Last credentials probe for the tray widget (`app::usage::probe_usage_widget`).
+    pub(crate) usage_probed_at: Option<std::time::Instant>,
     /// Settings revision and whether a snapshot was present when the usage providers were last
     /// configured; only a settings snapshot can change them, so idle turns skip the rebuild.
     pub(crate) usage_settings_key: Option<(u64, bool)>,
@@ -260,6 +270,10 @@ impl ShellLoop {
             launcher: Default::default(),
             clipboard: Default::default(),
             task_drag: None,
+            drag_hover: Default::default(),
+            drag_hover_output: None,
+            drag_hover_surface: None,
+            drag_hover_at: None,
             task_press_target: None,
             start_drag: None,
             start_open: false,
@@ -269,7 +283,7 @@ impl ShellLoop {
             quick_kind_open: None,
             dismiss_latch: None,
             context_menu: None,
-            overflow_row: 0,
+            overflow_row: None,
             network_secret: String::new(),
             network_secret_request_id: None,
             polkit_dialog: Default::default(),
@@ -326,6 +340,7 @@ impl ShellLoop {
             weather_feed_pending: true,
             usage: flamewm_shell::usage_host::UsageHost::default(),
             usage_projected_at: None,
+            usage_probed_at: None,
             usage_settings_key: None,
             usage_focus: None,
             media_focus: None,

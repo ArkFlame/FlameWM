@@ -28,9 +28,9 @@ pub fn launch_args(anchor: flamewm_api::Rect) -> [String; 5] {
 /// Resolves the button rect on the panel and spawns the popover next to it.
 pub fn launch(runtime: &SurfaceRuntime, panel: SurfaceHandle) -> Result<(), String> {
     let anchor = resolve_source_rect(runtime, panel, NODE_ID).map_err(|error| error.to_string())?;
-    std::process::Command::new(PROGRAM)
-        .args(launch_args(anchor))
-        .spawn()
+    let mut command = std::process::Command::new(PROGRAM);
+    command.args(launch_args(anchor));
+    flamewm_integrations_linux::realtime::spawn_user_program(&mut command)
         .map(drop)
         .map_err(|error| format!("could not open ARK AI: {error}"))
 }

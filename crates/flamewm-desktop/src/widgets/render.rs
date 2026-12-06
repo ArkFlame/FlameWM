@@ -79,7 +79,6 @@ pub(crate) fn assign_layers(document: &mut impl UiDocumentAccess) -> Result<(), 
     for index in 0..WIDGET_OVERLAY_CELLS {
         document.layer(&format!("widget-slot-{index}"), UiLayer::Overlay)?;
     }
-    document.layer("widget-menu", UiLayer::Popover)?;
     document.layer("widget-gallery", UiLayer::Popover)?;
     document.layer("widget-config", UiLayer::Popover)
 }

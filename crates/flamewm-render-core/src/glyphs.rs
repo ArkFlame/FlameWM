@@ -129,7 +129,14 @@ struct AdvanceEntry {
 const GLYPH_BYTE_CAP: usize = 8 * 1024 * 1024;
 
 struct FontCache {
+    /// The chosen UI face. Characters it lacks are drawn from `faces` (see [`FontCache::face_index`]).
     font: Font,
+    /// Installed faces opened for characters `font` lacks, in the order they were first needed.
+    faces: Vec<Font>,
+    /// Which `faces` entry a file opened as, so one face serves every character it covers.
+    face_files: HashMap<std::path::PathBuf, usize>,
+    /// The face index that draws each character `font` lacks; `None` when no installed face has it.
+    fallbacks: HashMap<char, Option<usize>>,
     glyphs: HashMap<(char, u32), GlyphEntry>,
     /// Coverage bytes held by `glyphs`, kept in sync on insert, eviction and trim.
     glyph_bytes: usize,
@@ -169,6 +176,58 @@ fn evict_for_glyph(
 }
 
 impl FontCache {
+    /// Empty per-character fallback state around the chosen face.
+    fn new(font: Font) -> Self {
+        Self {
+            font,
+            faces: Vec::new(),
+            face_files: HashMap::new(),
+            fallbacks: HashMap::new(),
+            glyphs: HashMap::new(),
+            advances: HashMap::new(),
+            uses: 0,
+            glyph_bytes: 0,
+        }
+    }
+
+    /// The face that draws `c`: `None` is the chosen font, `Some(i)` is `faces[i]`. A character the chosen font
+    /// maps to glyph 0 (.notdef, drawn as an empty box) is looked up once among the installed fonts; a character
+    /// no installed font maps stays on the chosen font and draws as before.
+    fn face_index(&mut self, c: char) -> Option<usize> {
+        if self.font.lookup_glyph_index(c) != 0 {
+            return None;
+        }
+        if let Some(found) = self.fallbacks.get(&c) {
+            return *found;
+        }
+        let found = self.load_fallback(c);
+        if self.fallbacks.len() >= CACHE_LIMIT {
+            self.fallbacks.clear();
+        }
+        self.fallbacks.insert(c, found);
+        found
+    }
+
+    /// Opens the installed face fontconfig names for `c` (once per file) and reports its index when it really maps `c`.
+    fn load_fallback(&mut self, c: char) -> Option<usize> {
+        let file = fallback_font_file(c)?;
+        let index = match self.face_files.get(&file) {
+            Some(index) => *index,
+            None => {
+                let font = load_font_file(&file)?;
+                self.faces.push(font);
+                self.face_files.insert(file, self.faces.len() - 1);
+                self.faces.len() - 1
+            }
+        };
+        (self.faces[index].lookup_glyph_index(c) != 0).then_some(index)
+    }
+
+    /// The font that draws the face chosen by [`FontCache::face_index`].
+    fn face(&self, index: Option<usize>) -> &Font {
+        index.map_or(&self.font, |index| &self.faces[index])
+    }
+
     fn tick(&mut self) -> u64 {
         self.uses = self.uses.wrapping_add(1);
         self.uses
@@ -221,14 +280,13 @@ pub fn set_preferred_family(family: &str) {
     unload();
 }
 
-/// File of an installed family via `fc-match` with a 3 s bound; `None` when fontconfig is missing, times out or
-/// answers with a different (substituted) family.
-pub fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
+/// Output of `fc-match -f <format> <pattern>` with a 3 s bound; `None` when fontconfig is missing, fails or times out.
+fn fc_match_output(format: &str, pattern: &str) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut child = Command::new("fc-match")
-        .args(["-f", "%{family}\n%{file}\n"])
-        .arg(fc_pattern_family(family))
+        .args(["-f", format])
+        .arg(pattern)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -255,7 +313,22 @@ pub fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
             }
         }
     }
-    parse_fc_match(&reader.join().ok()?, family)
+    reader.join().ok()
+}
+
+/// File of an installed family via `fc-match` with a 3 s bound; `None` when fontconfig is missing, times out or
+/// answers with a different (substituted) family.
+pub fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
+    let answer = fc_match_output("%{family}\n%{file}\n", &fc_pattern_family(family))?;
+    parse_fc_match(&answer, family)
+}
+
+/// File of an installed monospace face that has `c`, asked from fontconfig as a charset pattern. The answer is the
+/// closest face fontconfig can find; the caller still checks that the face really maps `c`.
+fn fallback_font_file(c: char) -> Option<std::path::PathBuf> {
+    let answer = fc_match_output("%{file}\n", &format!("monospace:charset={:x}", c as u32))?;
+    let file = answer.lines().next()?.trim();
+    (!file.is_empty()).then(|| std::path::PathBuf::from(file))
 }
 
 /// A font family chosen for one element (the Settings Fonts preview). [`FamilyId::resolve`] asks
@@ -458,7 +531,8 @@ impl Run<'_> {
             entry.used = tick;
             return Arc::clone(&entry.mask);
         }
-        let (metrics, coverage) = self.cache.font.rasterize(c, self.px);
+        let face = self.cache.face_index(c);
+        let (metrics, coverage) = self.cache.face(face).rasterize(c, self.px);
         let glyph = Arc::new(GlyphMask {
             advance: metrics.advance_width,
             left: metrics.xmin,
@@ -504,7 +578,8 @@ impl Run<'_> {
             entry.used = tick;
             return entry.width;
         }
-        let width = self.cache.font.metrics(c, self.px).advance_width;
+        let face = self.cache.face_index(c);
+        let width = self.cache.face(face).metrics(c, self.px).advance_width;
         self.cache.make_room_for_advance();
         self.cache
             .advances
@@ -518,13 +593,7 @@ fn with_run<R>(px: f32, f: impl FnOnce(&mut Run<'_>) -> R) -> Option<R> {
     let mut guard = FONT.lock().ok()?;
     if guard.is_none() {
         let font = find_font();
-        *guard = Some(font.map(|font| FontCache {
-            font,
-            glyphs: HashMap::new(),
-            advances: HashMap::new(),
-            uses: 0,
-            glyph_bytes: 0,
-        }));
+        *guard = Some(font.map(FontCache::new));
     }
     let cache = guard.as_mut()?.as_mut()?;
     Some(f(&mut Run { cache, px }))
@@ -873,17 +942,28 @@ mod tests {
             .collect()
     }
 
-    /// Unrounded advance plus kerning, summed straight from the font file, as an independent
-    /// reference for the shared pen model.
+    /// Unrounded advance plus kerning, summed from the font files, as a reference for the shared pen model.
+    /// Each character's advance comes from the face that draws it (the chosen face, or the installed fallback for a
+    /// character it lacks), so the reference matches what paint places.
     fn reference_advance(text: &str, px: f32) -> f32 {
-        let font = test_font().expect("font");
+        // One shared table, so each fallback character is resolved once for the whole test, as in paint.
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<super::FontCache>> =
+            std::sync::OnceLock::new();
+        let cell = CACHE.get_or_init(|| {
+            std::sync::Mutex::new(super::FontCache::new(test_font().expect("font").clone()))
+        });
+        let mut cache = cell.lock().expect("reference cache");
         let chars: Vec<char> = text.chars().collect();
         let mut sum = 0.0f32;
         for (i, &c) in chars.iter().enumerate() {
             if i > 0 {
-                sum += font.horizontal_kern(chars[i - 1], c, px).unwrap_or(0.0);
+                sum += cache
+                    .font
+                    .horizontal_kern(chars[i - 1], c, px)
+                    .unwrap_or(0.0);
             }
-            sum += font.metrics(c, px).advance_width;
+            let face = cache.face_index(c);
+            sum += cache.face(face).metrics(c, px).advance_width;
         }
         sum
     }
@@ -1178,5 +1258,42 @@ mod preferred_family_tests {
             None
         );
         assert_eq!(parse_fc_match("", "X"), None);
+    }
+
+    /// Repro for the terminal's missing glyphs: the bundled monospace face maps no braille, so a spinner frame
+    /// drew glyph 0 (an empty box). A character the chosen face lacks must come from an installed face that maps it.
+    #[test]
+    fn characters_the_chosen_face_lacks_resolve_to_an_installed_face() {
+        use fontdue::{Font, FontSettings};
+        let bundled = include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf");
+        let primary =
+            Font::from_bytes(&bundled[..], FontSettings::default()).expect("bundled font");
+        let mut cache = super::FontCache::new(primary);
+        assert_eq!(
+            cache.font.lookup_glyph_index('\u{2801}'),
+            0,
+            "premise: the bundled face has no braille"
+        );
+        assert_eq!(
+            cache.face_index('a'),
+            None,
+            "mapped text stays on the chosen face"
+        );
+        // No installed face maps a plane-16 private codepoint, so it keeps the chosen face and draws as before.
+        assert_eq!(cache.face_index('\u{10fffd}'), None);
+        let found = cache.face_index('\u{2801}');
+        assert_eq!(found, cache.face_index('\u{2801}'), "the answer is cached");
+        match found {
+            Some(index) => {
+                let face = cache.face(Some(index));
+                assert_ne!(face.lookup_glyph_index('\u{2801}'), 0);
+                let (metrics, coverage) = face.rasterize('\u{2801}', 16.0);
+                assert!(
+                    coverage.iter().any(|&byte| byte > 0),
+                    "braille dot has ink: {metrics:?}"
+                );
+            }
+            None => eprintln!("skipped: no installed fontconfig face maps U+2801 on this machine"),
+        }
     }
 }

@@ -214,7 +214,7 @@ impl ExplorerApp {
             "explorer.hidden"=>self.toggle_hidden(),
             "explorer.search"=>{if !matches!(self.edit,Some(EditMode::Search)){let text=self.model.tab().search.clone();self.begin_edit(EditMode::Search,text,None);}},
             "explorer.search.clear"=>{self.edit=None;self.clear_search();self.search_text.clear();self.model.status="Search cleared".into();},
-            "explorer.address"=>{if !matches!(self.edit,Some(EditMode::Path)){let text=self.model.tab().path().to_string_lossy().into_owned();self.begin_edit(EditMode::Path,text,None);}},
+            "explorer.address"=>self.begin_path_edit(),
             "explorer.tab.new"=>{if self.model.tabs.len()<5 {self.model.new_tab();self.scan();}},
             "explorer.tab.close"=>{self.model.close_tab();self.scan();},
             "explorer.sort.name"=>self.sort_by(Column::Name),
@@ -334,7 +334,8 @@ impl ExplorerApp {
             "return"|"enter"=>if let Some(path)=self.selected(){self.open(&path)},
             "left" if alt=>self.history_navigation(flamewm_explorer::Tab::back),
             "right" if alt=>self.history_navigation(flamewm_explorer::Tab::forward),
-            "l" if ctrl=>{let text=self.model.tab().path().to_string_lossy().into_owned();self.begin_edit(EditMode::Path,text,None);},
+            "l" if ctrl=>self.begin_path_edit(),
+            "f6"=>self.begin_path_edit(),
             "f" if ctrl=>{let text=self.model.tab().search.clone();self.begin_edit(EditMode::Search,text,None);},
             "t" if ctrl=>{if self.model.tabs.len()<5{self.model.new_tab();self.scan();}},
             "w" if ctrl=>{self.model.close_tab();self.scan();},
@@ -424,17 +425,26 @@ impl ExplorerApp {
                             self.model.tab_mut().loading=false;
                             if self.pending_directory_dirty {self.request_listing();}
                             self.model.status=format!("Cannot read directory: {error}");
+                            // Double-click, Enter, breadcrumbs and the sidebar all land here: explain the refusal.
+                            if flamewm_explorer::access::is_access_error(error.kind()) {
+                                self.open_access_dialog(&path,error.kind(),flamewm_explorer::access::Operation::Open);
+                            }
                         },
                     }
                     return;
                 }
                 let vanished=entries.as_ref().is_err_and(|error|error.kind()==std::io::ErrorKind::NotFound);
+                // A refused first load (startup into a locked folder, or a refresh that finds it locked) explains itself too.
+                let refused=entries.as_ref().err().map(std::io::Error::kind).filter(|kind|flamewm_explorer::access::is_access_error(*kind));
                 let applied=self.model.apply_listing(generation,&path,entries,self.column_sort);
                 if applied {
                     // The worker sorted in the display column order; re-sort here only when the user
                     // changed the column while this listing was being read.
                     let tab=self.model.tab_mut();
                     if !view::is_sorted_by(&tab.entries,self.column_sort) {view::sort_entries(&mut tab.entries,self.column_sort);}
+                }
+                if let Some(kind)=refused && applied && path==*self.model.tab().path() && self.dialog.is_none() {
+                    self.open_access_dialog(&path,kind,flamewm_explorer::access::Operation::Open);
                 }
                 // A removed device or folder falls back to Home with a visible notice.
                 if applied && vanished && path==*self.model.tab().path() && path!=home_dir() {
@@ -544,6 +554,7 @@ impl ExplorerApp {
                 let summary=report.message(action);
                 self.activity=Some(summary.clone());
                 self.model.status=summary;
+                self.access_from_batch(&report,action);
                 if report.completed>0 {
                     let title=if report.failed>0 {"File operation partially completed"}else{"File operation completed"};
                     let _=Command::new("notify-send").arg("--app-name=FlameWM Explorer")

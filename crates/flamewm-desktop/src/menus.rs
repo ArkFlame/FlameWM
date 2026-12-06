@@ -1,21 +1,55 @@
+use super::menu_popup::{MenuPopup, popup_backdrop, with_popup_document};
 use super::*;
 
 pub(crate) fn hide_menus(
     document: &mut impl UiDocumentAccess,
+    state: &mut DesktopState,
+) -> Result<(), String> {
+    hide_menu_parts(document, &mut state.menu_rects, &mut state.menu_popup)
+}
+
+/// `hide_menus` over its parts. The blank menu lives in its own popup window, so hiding it is a
+/// window operation; the rest are nodes of the desktop document.
+pub(crate) fn hide_menu_parts(
+    document: &mut impl UiDocumentAccess,
     menu_rects: &mut Vec<Rect>,
+    popup: &mut Option<MenuPopup>,
 ) -> Result<(), String> {
     menu_rects.clear();
-    document.visible("desktop-menu", false)?;
-    document.visible("desktop-entry-menu", false)?;
-    document.visible("desktop-convert-wheel", false)?;
-    document.visible("convert-wheel-highlight", false)?;
-    document.visible("sticky-menu", false)?;
-    widgets::hide_panels(document)?;
-    projection::clear_menu_backdrop(document, "desktop-menu")?;
-    projection::clear_menu_backdrop(document, "desktop-entry-menu")?;
-    projection::clear_menu_backdrop(document, "desktop-convert-wheel")?;
-    projection::clear_menu_backdrop(document, "sticky-menu")
+    if let Some(popup) = popup.as_mut() {
+        popup.hide()?;
+    }
+    widgets::hide_panels(document)
 }
+
+/// The menu popup window is shared by the blank, entry and sticky menus, so each one shows its own
+/// root and hides the other roots. Stale rows never survive a switch between menu kinds.
+pub(crate) fn hide_other_popup_roots(
+    popup_document: &mut impl UiDocumentAccess,
+    keep: &str,
+) -> Result<(), String> {
+    for root in POPUP_MENU_ROOTS {
+        if root != keep {
+            popup_document.visible(root, false)?;
+        }
+    }
+    // The popup window is shaped to its root's corner radius (`popup_backdrop_radius_px`). Only the
+    // wheel rounds it; every other menu keeps the window rectangular.
+    popup_document.corner_radius(POPUP_ROOT_ID, 0.0)?;
+    Ok(())
+}
+
+/// Body of the menu popup document. Its corner radius shapes the popup window and its backdrop.
+const POPUP_ROOT_ID: &str = "desktop-menu-popup";
+
+/// Roots of the menus hosted by the menu popup window (`ui/desktop/menu-popup.html`).
+const POPUP_MENU_ROOTS: [&str; 5] = [
+    "desktop-menu",
+    "desktop-entry-menu",
+    "sticky-menu",
+    "desktop-convert-wheel",
+    "widget-menu",
+];
 
 /// Whether any menu or the delete confirm is shown. Gates the root press observer.
 pub(crate) fn menus_open(menu_rects: &[Rect]) -> bool {
@@ -38,6 +72,7 @@ pub(crate) fn close_menus_on_outside_press(
     menu_rects: &mut Vec<Rect>,
     menu: &mut Option<MenuState>,
     pending_delete: &mut Option<Vec<PathBuf>>,
+    popup: &mut Option<MenuPopup>,
 ) -> Result<(), String> {
     if !menus_open(menu_rects) || !press_outside_menus(menu_rects, press.x, press.y) {
         return Ok(());
@@ -46,7 +81,7 @@ pub(crate) fn close_menus_on_outside_press(
     // rebuild must not resurrect a menu dismissed on the previous frame.
     *menu = None;
     *pending_delete = None;
-    hide_menus(document, menu_rects)?;
+    hide_menu_parts(document, menu_rects, popup)?;
     hide_confirm(document, menu_rects)
 }
 
@@ -134,11 +169,26 @@ pub(crate) fn sync_menu(
         if state.pending_delete.is_some() || state.menu_rects.is_empty() {
             return Ok(());
         }
-        return hide_menus(document, &mut state.menu_rects);
+        return hide_menus(document, state);
     }
     {
         let _close = context_open_close_point().start();
-        hide_menus(document, &mut state.menu_rects)?;
+        // An open blank or entry menu is re-projected and re-shown in place below; hiding its popup
+        // first would unmap and remap the window on every sync (visible flicker).
+        if matches!(
+            state.menu.as_ref().map(|menu| menu.kind),
+            Some(
+                MenuKind::Blank
+                    | MenuKind::Entry
+                    | MenuKind::Sticky
+                    | MenuKind::ConvertWheel
+                    | MenuKind::Widget
+            )
+        ) {
+            hide_menu_parts(document, &mut state.menu_rects, &mut None)?;
+        } else {
+            hide_menus(document, state)?;
+        }
     }
     let Some(menu) = state.menu.as_ref() else {
         return Ok(());
@@ -155,17 +205,48 @@ pub(crate) fn sync_menu(
                 blank_context_menu(state.sticky.store.enabled())
             };
             let visible: BTreeSet<&str> = rows.iter().map(|action| blank_row_id(*action)).collect();
-            for id in BLANK_ROW_IDS {
-                document.visible(id, visible.contains(id))?;
-            }
-            place_menu_parts(
-                document,
-                state,
-                "desktop-menu",
-                &menu_output,
+            // The blank menu is a DropdownMenu popup window: it stacks above normal windows, which
+            // the desktop window (kept below them) cannot do. Same desktop-px rect as before, so
+            // `menu_rects` and outside-press dismissal are unchanged.
+            let parts = blank_menu_parts(rows.len());
+            let placed = parts_menu_rect(
+                grid_for_output(state, &menu_output).work_area,
                 menu_anchor,
-                &blank_menu_parts(rows.len()),
+                &parts,
+            );
+            let settings = &state.settings;
+            let scale = grid_for_output(state, &menu_output).visual_scale_percent() as f32 / 100.0;
+            let backdrop = popup_backdrop(settings);
+            let popup = state
+                .menu_popup
+                .as_mut()
+                .ok_or_else(|| "desktop menu popup unavailable".to_owned())?;
+            popup.show(
+                (
+                    placed.x,
+                    placed.y,
+                    placed.width as u32,
+                    placed.height as u32,
+                ),
+                scale,
+                backdrop,
+                |popup_document| {
+                    hide_other_popup_roots(popup_document, "desktop-menu")?;
+                    for id in BLANK_ROW_IDS {
+                        popup_document.visible(id, visible.contains(id))?;
+                    }
+                    popup_document.position("desktop-menu", 0.0, 0.0)?;
+                    popup_document.size(
+                        "desktop-menu",
+                        placed.width as f32,
+                        placed.height as f32,
+                    )?;
+                    projection::project_menu_surface(popup_document, "desktop-menu", settings)?;
+                    popup_document.visible("desktop-menu", true)
+                },
             )?;
+            state.menu_rects.push(placed);
+            context_open_counter().increment();
         }
         MenuKind::Entry => {
             let selected_kind = selected_id
@@ -179,76 +260,167 @@ pub(crate) fn sync_menu(
                 .is_some_and(|item| {
                     item.kind == DesktopItemKind::File && !offered_formats(&item.path).is_empty()
                 });
-            let rows = {
+            // The entry menu is a DropdownMenu popup like the blank menu, so it stacks above
+            // applications; the desktop window cannot do that. Same rect rules as before.
+            let plan = {
                 let _project = context_open_project_point().start();
-                entry_context_menu(is_trash, convertible)
+                let work_area = grid_for_output(state, &menu_output).work_area;
+                plan_entry_menu(work_area, menu_anchor, is_trash, convertible)
             };
-            let visible: BTreeSet<&str> = rows.iter().map(|action| entry_row_id(*action)).collect();
-            for id in ENTRY_ROW_IDS {
-                document.visible(id, visible.contains(id))?;
-            }
-            place_menu_parts(
-                document,
-                state,
-                "desktop-entry-menu",
-                &menu_output,
-                menu_anchor,
-                &entry_menu_parts(rows.len()),
+            let visible: BTreeSet<&str> = plan
+                .rows
+                .iter()
+                .map(|action| entry_row_id(*action))
+                .collect();
+            let placed = plan.rect;
+            let scale = grid_for_output(state, &menu_output).visual_scale_percent() as f32 / 100.0;
+            let settings = &state.settings;
+            let backdrop = popup_backdrop(settings);
+            let popup = state
+                .menu_popup
+                .as_mut()
+                .ok_or_else(|| "desktop menu popup unavailable".to_owned())?;
+            popup.show(
+                (
+                    placed.x,
+                    placed.y,
+                    placed.width as u32,
+                    placed.height as u32,
+                ),
+                scale,
+                backdrop,
+                |popup_document| {
+                    hide_other_popup_roots(popup_document, "desktop-entry-menu")?;
+                    for id in ENTRY_ROW_IDS {
+                        popup_document.visible(id, visible.contains(id))?;
+                    }
+                    popup_document.position("desktop-entry-menu", 0.0, 0.0)?;
+                    popup_document.size(
+                        "desktop-entry-menu",
+                        placed.width as f32,
+                        placed.height as f32,
+                    )?;
+                    projection::project_menu_surface(
+                        popup_document,
+                        "desktop-entry-menu",
+                        settings,
+                    )?;
+                    popup_document.visible("desktop-entry-menu", true)
+                },
             )?;
+            state.menu_rects.push(placed);
+            context_open_counter().increment();
         }
         MenuKind::ConvertWheel => {
-            // Recreate hover state on the next movement; never carry a sector
-            // from an earlier file or workspace into this wheel.
+            // The wheel is a DropdownMenu popup like the other desktop menus, so it stacks above
+            // applications. Its nodes, labels and hover highlight live in the popup document.
+            // Recreate hover state on the next movement; never carry a sector from an earlier
+            // file or workspace into this wheel.
             state.wheel_hover = None;
-            document.visible("convert-wheel-highlight", false)?;
             let path = selected_id
                 .as_ref()
                 .and_then(|id| state.model.items().find(|item| &item.id == id))
-                .map(|item| &item.path);
-            set_wheel_slot_labels(document, state.wheel_mode, path.map(PathBuf::as_path))?;
-            document.text_ref("convert-wheel-hub-text", state.wheel_mode.label())?;
+                .map(|item| item.path.clone());
+            let mode = state.wheel_mode;
             let size = (328, 328);
             let placed = clamp_menu_anchor(
                 menu_bounds,
                 Rect::new(menu_anchor.x, menu_anchor.y, size.0, size.1),
                 size,
             );
-            document.position("desktop-convert-wheel", placed.x as f32, placed.y as f32)?;
-            document.size("desktop-convert-wheel", size.0 as f32, size.1 as f32)?;
-            // Same Surfaces palette/transparency/blur as Start and other menus;
-            // force a round mask because this control is a radial wheel.
-            projection::project_menu_surface(document, "desktop-convert-wheel", &state.settings)?;
-            document.corner_radius("desktop-convert-wheel", 164.0)?;
-            let accent = accent_color(&state.settings);
-            document.background("convert-wheel-hub", UiColor { a: 64, ..accent })?;
-            for slot in 0..8 {
-                document.foreground(
-                    &format!("convert-slot-{slot}"),
-                    UiColor {
-                        r: 244,
-                        g: 246,
-                        b: 251,
-                        a: 255,
-                    },
-                )?;
-            }
+            let scale = grid_for_output(state, &menu_output).visual_scale_percent() as f32 / 100.0;
+            let settings = &state.settings;
+            let accent = accent_color(settings);
+            let backdrop = popup_backdrop(settings);
+            let popup = state
+                .menu_popup
+                .as_mut()
+                .ok_or_else(|| "desktop menu popup unavailable".to_owned())?;
+            popup.show(
+                (
+                    placed.x,
+                    placed.y,
+                    placed.width as u32,
+                    placed.height as u32,
+                ),
+                scale,
+                backdrop,
+                |popup_document| {
+                    hide_other_popup_roots(popup_document, "desktop-convert-wheel")?;
+                    popup_document.visible("convert-wheel-highlight", false)?;
+                    set_wheel_slot_labels(popup_document, mode, path.as_deref())?;
+                    popup_document.text_ref("convert-wheel-hub-text", mode.label())?;
+                    popup_document.position("desktop-convert-wheel", 0.0, 0.0)?;
+                    popup_document.size("desktop-convert-wheel", size.0 as f32, size.1 as f32)?;
+                    // Same Surfaces palette/transparency/blur as Start and other menus;
+                    // force a round mask because this control is a radial wheel.
+                    projection::project_menu_surface(
+                        popup_document,
+                        "desktop-convert-wheel",
+                        settings,
+                    )?;
+                    popup_document.corner_radius("desktop-convert-wheel", 164.0)?;
+                    // Round the window itself so its backdrop is masked to the circle.
+                    popup_document.corner_radius(POPUP_ROOT_ID, 164.0)?;
+                    popup_document.background("convert-wheel-hub", UiColor { a: 64, ..accent })?;
+                    for slot in 0..8 {
+                        popup_document.foreground(
+                            &format!("convert-slot-{slot}"),
+                            UiColor {
+                                r: 244,
+                                g: 246,
+                                b: 251,
+                                a: 255,
+                            },
+                        )?;
+                    }
+                    popup_document.visible("desktop-convert-wheel", true)
+                },
+            )?;
             state.menu_rects.push(placed);
-            document.visible("desktop-convert-wheel", true)?;
         }
         MenuKind::Widget => {
-            let rows = widgets::widget_menu_rows(document, state)?;
+            // The widget menu is a DropdownMenu popup like the sticky menu. Its rows are written to the
+            // popup document, so the window stacks above applications.
+            let rows = with_popup_document(state, |popup_document, state| {
+                widgets::widget_menu_rows(popup_document, state)
+            })?;
             if rows == 0 {
                 state.menu = None;
                 return Ok(());
             }
-            place_menu_parts(
-                document,
-                state,
-                "widget-menu",
-                &menu_output,
-                menu_anchor,
-                &blank_menu_parts(rows),
+            let parts = blank_menu_parts(rows);
+            let work_area = grid_for_output(state, &menu_output).work_area;
+            let placed = parts_menu_rect(work_area, menu_anchor, &parts);
+            let scale = grid_for_output(state, &menu_output).visual_scale_percent() as f32 / 100.0;
+            let settings = &state.settings;
+            let backdrop = popup_backdrop(settings);
+            let popup = state
+                .menu_popup
+                .as_mut()
+                .ok_or_else(|| "desktop menu popup unavailable".to_owned())?;
+            popup.show(
+                (
+                    placed.x,
+                    placed.y,
+                    placed.width as u32,
+                    placed.height as u32,
+                ),
+                scale,
+                backdrop,
+                |popup_document| {
+                    hide_other_popup_roots(popup_document, "widget-menu")?;
+                    popup_document.position("widget-menu", 0.0, 0.0)?;
+                    popup_document.size(
+                        "widget-menu",
+                        placed.width as f32,
+                        placed.height as f32,
+                    )?;
+                    projection::project_menu_surface(popup_document, "widget-menu", settings)?;
+                    popup_document.visible("widget-menu", true)
+                },
             )?;
+            state.menu_rects.push(placed);
         }
         MenuKind::WidgetGallery => {
             widgets::place_gallery(document, state, menu_bounds)?;
@@ -257,21 +429,66 @@ pub(crate) fn sync_menu(
             widgets::place_config(document, state, menu_bounds)?;
         }
         MenuKind::Sticky => {
+            // The sticky menu is a DropdownMenu popup like the blank and entry menus, so it stacks
+            // above applications. Same desktop-px rect rules as the menu it replaces.
             let parts = {
                 let _project = context_open_project_point().start();
                 sticky_menu_parts()
             };
-            place_menu_parts(
-                document,
-                state,
-                "sticky-menu",
-                &menu_output,
-                menu_anchor,
-                &parts,
+            let work_area = grid_for_output(state, &menu_output).work_area;
+            let placed = parts_menu_rect(work_area, menu_anchor, &parts);
+            let scale = grid_for_output(state, &menu_output).visual_scale_percent() as f32 / 100.0;
+            let settings = &state.settings;
+            let backdrop = popup_backdrop(settings);
+            let popup = state
+                .menu_popup
+                .as_mut()
+                .ok_or_else(|| "desktop menu popup unavailable".to_owned())?;
+            popup.show(
+                (
+                    placed.x,
+                    placed.y,
+                    placed.width as u32,
+                    placed.height as u32,
+                ),
+                scale,
+                backdrop,
+                |popup_document| {
+                    hide_other_popup_roots(popup_document, "sticky-menu")?;
+                    popup_document.position("sticky-menu", 0.0, 0.0)?;
+                    popup_document.size(
+                        "sticky-menu",
+                        placed.width as f32,
+                        placed.height as f32,
+                    )?;
+                    projection::project_menu_surface(popup_document, "sticky-menu", settings)?;
+                    popup_document.visible("sticky-menu", true)
+                },
             )?;
+            state.menu_rects.push(placed);
+            context_open_counter().increment();
         }
     }
     Ok(())
+}
+
+/// What one entry-menu open shows, computed without a window: the rows (`entry_context_menu`)
+/// and the desktop-px rect, clamped into the output's work area by the shared menu rule.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EntryMenuPlan {
+    pub(crate) rows: Vec<EntryMenuAction>,
+    pub(crate) rect: Rect,
+}
+
+pub(crate) fn plan_entry_menu(
+    work_area: Rect,
+    anchor: Point,
+    is_trash: bool,
+    convertible: bool,
+) -> EntryMenuPlan {
+    let rows = entry_context_menu(is_trash, convertible);
+    let rect = parts_menu_rect(work_area, anchor, &entry_menu_parts(rows.len()));
+    EntryMenuPlan { rows, rect }
 }
 
 pub(crate) fn place_menu_parts(

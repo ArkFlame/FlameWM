@@ -276,19 +276,20 @@ fn screensaver_preview_action_is_distinct_from_lock_preview() {
 }
 
 #[test]
-fn red_swatch_selects_red_not_the_default_blue() {
-    // Regression: the red swatch once mapped to DEFAULT_ACCENT, so clicking red saved the blue default.
+fn red_swatch_selects_the_default_red_not_the_blue() {
+    // Regression: the swatch row must not map the default red to the blue value, nor the blue swatch to DEFAULT_ACCENT.
     assert_action!(
         "settings.accent.red",
-        Ok(SettingsAction::AccentSwatch(value)) if value == "#EF4048"
+        Ok(SettingsAction::AccentSwatch(value)) if value == "#D32F2F"
     );
-    assert_ne!(accent_for_swatch("red"), Some(DEFAULT_ACCENT));
+    assert_eq!(accent_for_swatch("red"), Some(DEFAULT_ACCENT));
+    assert_ne!(accent_for_swatch("blue"), Some(DEFAULT_ACCENT));
 }
 
 #[test]
-fn default_accent_is_the_picker_blue_swatch() {
-    // Regression: DEFAULT_ACCENT (stored default), the accent blue and the picker's preset row must agree.
-    assert_eq!(accent_for_swatch("blue"), Some(DEFAULT_ACCENT));
+fn default_accent_is_the_picker_red_swatch() {
+    // Regression: DEFAULT_ACCENT (stored default), the default red swatch and the picker's preset row must agree.
+    assert_eq!(accent_for_swatch("red"), Some(DEFAULT_ACCENT));
     assert!(tables::SURFACE_PRESETS.contains(&DEFAULT_ACCENT));
 }
 

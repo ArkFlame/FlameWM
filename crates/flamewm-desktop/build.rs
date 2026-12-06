@@ -135,6 +135,82 @@ fn main() {
         .collect::<Vec<_>>();
     validate_compiled_desktop_nodes(&decoded_ids);
     fs::write(out.join("flamewm-desktop.rwr"), bytes).expect("write validated desktop UI");
+    compile_menu_popup(&manifest, &staged_ui, &out);
+    compile_drop_confirm(&manifest, &staged_ui, &out);
+}
+
+/// Drop confirmation popup (`ui/desktop/drop-confirm.html`): the Move/Copy/Cancel dialog, the
+/// progress line and the acknowledge page. Shares the desktop menu styling.
+fn compile_drop_confirm(manifest: &Path, staged_ui: &Path, out: &Path) {
+    let drop_html = manifest.join("../../ui/desktop/drop-confirm.html");
+    println!("cargo:rerun-if-changed={}", drop_html.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest.join("../../ui/desktop/drop-confirm.css").display()
+    );
+    fs::copy(&drop_html, staged_ui.join("drop-confirm.html")).expect("stage drop confirmation");
+    let css = |relative: &str| manifest.join(relative);
+    let output = compile_file(
+        &staged_ui.join("drop-confirm.html"),
+        &[
+            css("../../ui/base/tokens.css"),
+            css("../../ui/desktop/desktop.css"),
+            css("../../ui/shared/menu.css"),
+            css("../../ui/base/components.css"),
+            css("../../ui/desktop/drop-confirm.css"),
+        ],
+        CompileOptions::default(),
+    )
+    .expect("compile drop confirmation UI");
+    let ids = output
+        .document
+        .nodes
+        .iter()
+        .map(|node| &*node.id)
+        .collect::<Vec<_>>();
+    ui_contract::require_drop_confirm_nodes(|id| ids.contains(&id)).unwrap_or_else(|error| {
+        panic!("{error}; verify ui/desktop/drop-confirm.html and rebuild flamewm-desktop")
+    });
+    let bytes = encode(&output.document).expect("encode drop confirmation UI");
+    fs::write(out.join("flamewm-desktop-drop-confirm.rwr"), bytes)
+        .expect("write drop confirmation UI");
+}
+
+/// Second template: the desktop menu popup window (`ui/desktop/menu-popup.html`). It shares the
+/// desktop stylesheets and assets, so its menus look identical to the desktop-hosted originals.
+fn compile_menu_popup(manifest: &Path, staged_ui: &Path, out: &Path) {
+    let popup_html = manifest.join("../../ui/desktop/menu-popup.html");
+    println!("cargo:rerun-if-changed={}", popup_html.display());
+    fs::copy(&popup_html, staged_ui.join("menu-popup.html")).expect("stage desktop menu popup");
+    let css = |relative: &str| manifest.join(relative);
+    let output = compile_file(
+        &staged_ui.join("menu-popup.html"),
+        &[
+            css("../../ui/base/tokens.css"),
+            css("../../ui/desktop/desktop.css"),
+            css("../../ui/shared/menu.css"),
+            css("../../ui/base/components.css"),
+            css("../../ui/desktop/widgets.css"),
+        ],
+        CompileOptions::default(),
+    )
+    .expect("compile desktop menu popup UI");
+    let ids = output
+        .document
+        .nodes
+        .iter()
+        .map(|node| &*node.id)
+        .collect::<Vec<_>>();
+    ui_contract::require_menu_popup_nodes(|id| ids.contains(&id)).unwrap_or_else(|error| {
+        panic!("{error}; verify ui/desktop/menu-popup.html and rebuild flamewm-desktop")
+    });
+    // The wheel's hub and slot labels are written at run time, so each needs one text child.
+    assert_dynamic_text_target(&output, "convert-wheel-hub-text");
+    for slot in 0..8 {
+        assert_dynamic_text_target(&output, &format!("convert-slot-{slot}"));
+    }
+    let bytes = encode(&output.document).expect("encode desktop menu popup UI");
+    fs::write(out.join("flamewm-desktop-menu.rwr"), bytes).expect("write desktop menu popup UI");
 }
 
 const WIDGET_SLOTS: usize = 8;
@@ -381,14 +457,7 @@ fn widget_panels() -> String {
         })
         .collect::<String>();
     format!(
-        "<section id=\"widget-menu\" class=\"sticky-menu context-menu\" data-action=\"widget.menu.surface\">\
-<button id=\"widget-row-configure\" class=\"menu-row\" data-action=\"widget.menu.configure\"><img src=\"assets/breeze/configure.svg\"><span>Configure Widget</span></button>\
-<button id=\"widget-row-edit\" class=\"menu-row\" data-action=\"widget.menu.edit\"><img src=\"assets/breeze/edit-rename.svg\"><span>Edit Text</span></button>\
-<button id=\"widget-row-lock\" class=\"menu-row\" data-action=\"widget.menu.lock\"><img src=\"assets/breeze/system-lock-screen-visible.svg\"><span id=\"widget-row-lock-label\">Lock Position</span></button>\
-<button id=\"widget-row-gallery\" class=\"menu-row\" data-action=\"widget.menu.gallery\"><img src=\"assets/breeze/list-add.svg\"><span>Add Widgets</span></button>\
-<button id=\"widget-row-remove\" class=\"menu-row\" data-action=\"widget.menu.remove\"><img src=\"assets/breeze/edit-delete.svg\"><span>Remove Widget</span></button>\
-</section>\n  \
-<section id=\"widget-gallery\" class=\"widget-gallery context-menu\" data-action=\"widget.gallery.surface\">\
+        "<section id=\"widget-gallery\" class=\"widget-gallery context-menu\" data-action=\"widget.gallery.surface\">\
 <div class=\"widget-panel-header\"><div class=\"widget-panel-heading\"><div class=\"widget-panel-title\">Widgets</div><div id=\"widget-gallery-count\" class=\"widget-panel-subtitle\">&#8203;</div></div>\
 <button id=\"widget-gallery-close\" class=\"widget-panel-close\" data-action=\"widget.gallery.close\">Done</button></div>\
 <div id=\"widget-gallery-list\" class=\"widget-gallery-list\">{cards}</div></section>\n  \
@@ -420,11 +489,6 @@ fn validate_text_targets(output: &CompileOutput) {
         ids.push(format!("desktop-label-{index}-line-1"));
         ids.push(format!("desktop-label-{index}-line-2"));
     }
-    for slot in 0..8 {
-        let id = format!("convert-slot-{slot}");
-        assert_dynamic_text_target(output, &id);
-    }
-    assert_dynamic_text_target(output, "convert-wheel-hub-text");
     assert_dynamic_text_target(output, "confirm-text");
     for id in &ids {
         let position = output

@@ -1,5 +1,6 @@
+use super::drop_confirm;
 use super::*;
-use flamewm_ui_x11::{DropPayload, UiDragEvent};
+use flamewm_ui_x11::{DropPayload, UiDragAction, UiDragEvent};
 
 /// Desktop keyboard actions are delivered as typed key events, not `keyboard.input`
 /// action strings. Suppress Delete in rename/sticky editors and modifier chords.
@@ -34,6 +35,18 @@ pub(crate) fn handle_desktop_key(
             None => Ok(()),
         };
     }
+    // Escape clears the desktop selection when nothing else is editing.
+    if key.phase == UiKeyPhase::Press
+        && key.key == "Escape"
+        && key.modifiers.is_empty()
+        && state.rename.is_none()
+        && !sticky::is_editing(state)
+        && !state.widgets.is_editing()
+        && !state.selection.selected().is_empty()
+    {
+        state.selection.clear();
+        return sync_selection_visuals(document, state);
+    }
     if key.phase != UiKeyPhase::Press
         || key.key != "Delete"
         || !key.modifiers.is_empty()
@@ -49,7 +62,7 @@ pub(crate) fn handle_desktop_key(
     }
     state.pending_delete = Some(paths);
     state.menu = None;
-    hide_menus(document, &mut state.menu_rects)?;
+    hide_menus(document, state)?;
     show_confirm(document, state)
 }
 
@@ -86,27 +99,30 @@ fn paste_paths_now(directory: &Path, paths: &[PathBuf], cut: bool) {
     }
 }
 
-/// Files dropped from another application (XDND) are copied into the Desktop folder. The drop
-/// protocol offers only copy, so no move is applied here.
-pub(crate) fn handle_desktop_drag(drag: &UiDragEvent, state: &DesktopState) -> Result<(), String> {
+/// Files dropped from another application (XDND) land in the Desktop folder. A move request
+/// (`DropAction::Move`) opens the Move/Copy/Cancel dialog and touches nothing until it is
+/// answered; a copy runs at once on a worker; a link request is ignored.
+pub(crate) fn handle_desktop_drag(
+    drag: &UiDragEvent,
+    state: &mut DesktopState,
+) -> Result<(), String> {
     if let UiDragEvent::Drop {
         paths,
+        action,
         payload: DropPayload::Uris,
-        ..
+        x,
+        y,
     } = drag
         && !paths.is_empty()
     {
-        let directory = state.directory.clone();
-        let paths = paths.clone();
-        let spawned = std::thread::Builder::new()
-            .name("flamewm-drop".to_owned())
-            .spawn(move || {
-                let _ = flamewm_session_core::diagnostics::guard("desktop-drop", move || {
-                    paste_paths_now(&directory, &paths, false)
-                });
-            });
-        if let Err(error) = spawned {
-            report_action_failure("start drop", error.to_string());
+        let action = match action {
+            UiDragAction::Copy => drop_confirm::DropAction::Copy,
+            UiDragAction::Move => drop_confirm::DropAction::Move,
+            UiDragAction::Link => drop_confirm::DropAction::Link,
+        };
+        let anchor = flamewm_api::Point::new(x.round() as i32, y.round() as i32);
+        if let Err(error) = drop_dialog::on_drop(state, action, paths.clone(), anchor) {
+            report_action_failure("start drop", error);
         }
     }
     Ok(())

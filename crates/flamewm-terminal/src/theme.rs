@@ -10,8 +10,8 @@ use flamewm_ui_x11::backdrop::WindowBackdrop;
 use crate::store::FOLLOW_FLAMEWM;
 use crate::themes::{DEFAULT_PALETTE, Palette, Theme};
 
-/// `FlameWM` default accent, the same value as flamewm-settings `DEFAULT_ACCENT`.
-pub const DEFAULT_ACCENT: u32 = 0x003D_AEE9;
+/// `FlameWM` default accent, the same value as flamewm-api `DEFAULT_ACCENT` (red).
+pub const DEFAULT_ACCENT: u32 = 0x00D3_2F2F;
 /// Shared default for the surface blur (shell/desktop `surfaceBlurPercent`).
 pub const DEFAULT_BLUR_PERCENT: u8 = 80;
 

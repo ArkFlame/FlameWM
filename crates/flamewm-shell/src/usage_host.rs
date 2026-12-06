@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use flamewm_usage::{
-    claude_token, codex_credentials, commandcode_token, fetch_snapshot, ProviderSnapshot,
-    ProviderState, UsageProvider, CLAUDE_BASE, CODEX_BASE, COMMANDCODE_BASE,
+    claude_credential_state, claude_token, codex_credentials, commandcode_token, fetch_snapshot,
+    widget_visible, CredentialState, ProviderSnapshot, ProviderState, UsageProvider, CLAUDE_BASE,
+    CODEX_BASE, COMMANDCODE_BASE,
 };
 
 use crate::weather_host::spawn_worker;
@@ -209,6 +210,60 @@ pub fn spawn_usage_fetch(
             })
             .collect()
     })
+}
+
+/// Whether the AI usage tray widget should show: a credentials-only probe, no network request and no
+/// fetch, so it runs on the shell loop without the popup open. Only `providers` (the enabled ones)
+/// count. The fixture seam reads the same fixture file as the fetch, so the widget is provable.
+#[must_use]
+pub fn probe_widget_visible(providers: &[UsageProvider]) -> bool {
+    let now = chrono::Utc::now();
+    if let Some(path) = std::env::var_os("FLAMEWM_USAGE_FIXTURE") {
+        return std::fs::read_to_string(path)
+            .ok()
+            .and_then(|body| flamewm_usage::parse_fixture(&body, now.timestamp()).ok())
+            .is_some_and(|snapshots| {
+                let states: Vec<CredentialState> = snapshots
+                    .iter()
+                    .filter(|s| providers.contains(&s.provider))
+                    .map(|s| match s.state {
+                        ProviderState::NotConfigured => CredentialState::Missing,
+                        _ => CredentialState::Present,
+                    })
+                    .collect();
+                widget_visible(&states)
+            });
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let codex_home = std::env::var("CODEX_HOME").ok();
+    let states: Vec<CredentialState> = providers
+        .iter()
+        .map(|provider| match provider {
+            UsageProvider::Codex => {
+                if codex_credentials(&home, codex_home.as_deref()).is_some() {
+                    CredentialState::Present
+                } else {
+                    CredentialState::Missing
+                }
+            }
+            UsageProvider::Claude => {
+                claude_credential_state(&home, config_dir.as_deref(), now.timestamp_millis())
+            }
+            UsageProvider::CommandCode => {
+                if commandcode_token(std::env::var("COMMAND_CODE_API_KEY").ok().as_deref())
+                    .is_some()
+                {
+                    CredentialState::Present
+                } else {
+                    CredentialState::Missing
+                }
+            }
+            // No fetch source: never configured here.
+            UsageProvider::OpenCodeGo | UsageProvider::OpenDesign => CredentialState::Missing,
+        })
+        .collect();
+    widget_visible(&states)
 }
 
 #[cfg(test)]

@@ -641,18 +641,18 @@ fn create_panel_surface(
     } else {
         PANEL_VERTICAL_ARTIFACT
     };
-    let panel = create_surface(
+    let panel = create_drop_hover_surface(
         runtime,
         artifact,
         SurfaceConfig {
-            width: checked_size(panel_snapshot.geometry.width)?,
-            height: checked_size(panel_snapshot.geometry.height)?,
+            width: checked_size(panel_snapshot.window.width)?,
+            height: checked_size(panel_snapshot.window.height)?,
             title: "FlameWM panel".to_owned(),
             role: SurfaceRole::Dock,
             input: SurfaceInputMode::Interactive,
             initially_visible: panel_snapshot.visible,
-            x: panel_snapshot.geometry.x,
-            y: panel_snapshot.geometry.y,
+            x: panel_snapshot.window.x,
+            y: panel_snapshot.window.y,
         },
     )?;
     // The window is `logical * scale` device pixels tall while the bar is
@@ -787,6 +787,18 @@ fn create_surface(
     let document = decode_document(bytes)?;
     runtime
         .create_surface(UiTemplate::new(document), config)
+        .map_err(ui_error)
+}
+
+/// The taskbar panel: a hover-only XDND target, so a file drag held over an entry reports it.
+fn create_drop_hover_surface(
+    runtime: &mut SurfaceRuntime,
+    bytes: &'static [u8],
+    config: SurfaceConfig,
+) -> Result<SurfaceHandle, String> {
+    let document = decode_document(bytes)?;
+    runtime
+        .create_surface_with_drop_hover(UiTemplate::new(document), config)
         .map_err(ui_error)
 }
 

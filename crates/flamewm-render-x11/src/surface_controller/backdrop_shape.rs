@@ -203,11 +203,24 @@ impl SurfaceController {
         opacity: u8,
         blur: u8,
     ) -> Option<Vec<u32>> {
-        let live = self.live_backdrop(id, rect, blur).ok().flatten();
-        let capture = if matches!(live, Some(LiveSurfaceFrame::Pixels(_))) {
-            None
-        } else {
+        let mut live = self.live_backdrop(id, rect, blur).ok().flatten();
+        if matches!(live, Some(LiveSurfaceFrame::Unchanged)) {
+            // `Unchanged` means "the surface keeps its snapshot", and this popup has none yet. Taking
+            // the desktop layer here would paint the wallpaper over the windows beneath it, so
+            // compose again from scratch and use the window-inclusive pixels.
+            self.forget_live_composition();
+            live = self.live_backdrop(id, rect, blur).ok().flatten();
+        }
+        if matches!(live, Some(LiveSurfaceFrame::Unchanged)) {
+            return None;
+        }
+        // The root capture is window-inclusive only when nothing is redirected: then the windows
+        // beneath are painted on the root. With redirected frames the live composition above is used,
+        // so a capture never stands in for the real stack.
+        let capture = if live.is_none() {
             self.capture_popup_rect(rect)
+        } else {
+            None
         };
         popup_backdrop_words(
             live,
@@ -346,6 +359,32 @@ mod popup_corner_tests {
         let live = Some(LiveSurfaceFrame::Pixels(vec![7]));
         let words = popup_backdrop_words(live, None, || Some(vec![9]), 50, 20);
         assert_eq!(words, Some(vec![7]));
+    }
+
+    /// A popup over a window: the live composition holds the window's red, the desktop layer holds
+    /// wallpaper green. After rounding, the corners must be transparent so the real stack beneath
+    /// shows through, and the interior must be the window-inclusive red, never the wallpaper.
+    #[test]
+    fn a_popup_over_a_window_keeps_corners_transparent_and_interior_window_coloured() {
+        let (w, h, r) = (40_u32, 30_u32, 8_u32);
+        let red = 0xffff_0000_u32;
+        let green = 0xff00_ff00_u32;
+        let live = Some(LiveSurfaceFrame::Pixels(vec![red; (w * h) as usize]));
+        let mut words =
+            popup_backdrop_words(live, None, || Some(vec![green; (w * h) as usize]), 50, 20)
+                .expect("live pixels");
+        round_backdrop_words(&mut words, w, h, r);
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            let word = words[(y * w + x) as usize];
+            assert_eq!(word >> 24, 0, "corner ({x},{y}) is transparent");
+            assert_ne!(
+                word & 0x00ff_ffff,
+                0x00ff_00,
+                "corner ({x},{y}) never takes wallpaper"
+            );
+        }
+        let centre = words[((h / 2) * w + w / 2) as usize];
+        assert_eq!(centre, red, "interior uses the window-inclusive source");
     }
 
     #[test]

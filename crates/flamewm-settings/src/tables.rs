@@ -184,7 +184,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 19] = [
 
 /// Preset circles offered beside each surface color row; `preset.<index>` selects one.
 pub(crate) const SURFACE_PRESETS: [&str; 6] = [
-    "#191B1D", "#FFFFFF", "#3DAEE9", "#1ABC9C", "#EF4048", "#9B59B6",
+    "#191B1D", "#FFFFFF", "#3DAEE9", "#1ABC9C", "#D32F2F", "#9B59B6",
 ];
 
 /// Colour picker palette: hue columns by shade rows, then one row of greys.

@@ -132,6 +132,10 @@ pub struct App {
     pub clipboard: Option<flamewm_clipboard::Clipboard>,
     pub events: Sender<SessionEvent>,
     pub wake: UnixStream,
+    /// A file drag hovers the window (between enter/over and leave or drop).
+    pub drop_hover: bool,
+    /// ARK extractions started by drops, collected on the wake socket by `poll_ark_drops`.
+    pub ark_drops: Vec<std::sync::mpsc::Receiver<crate::drop_target::ArkDropDone>>,
     pub first_launch: Option<Launch>,
     pub packaged_root: PathBuf,
     /// Last projected rows and font, so only changed rows reach the UI.
@@ -201,6 +205,8 @@ impl App {
             clipboard: None,
             events,
             wake,
+            drop_hover: false,
+            ark_drops: Vec::new(),
             first_launch,
             packaged_root,
             ui: crate::ui::UiCache::default(),

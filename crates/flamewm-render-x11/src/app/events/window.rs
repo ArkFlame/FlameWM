@@ -27,10 +27,15 @@ impl X11App {
             let backdrop_wait = self
                 .backdrop_deadline
                 .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
+            // A drop waiting on a silent source wakes at its stage timeout, so it cannot stay open.
+            let stall_wait = self.xdnd_stall_wait();
             let timeout = reactor_wait_timeout(
                 unsafe { XEventsQueued(self.display, 0) } > 0,
                 !self.pending_damage.is_empty() || self.pending_window_resize.is_some(),
-                backdrop_wait,
+                match (backdrop_wait, stall_wait) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                },
             );
             reactor
                 .dispatch(timeout)
@@ -42,6 +47,8 @@ impl X11App {
                 self.backdrop_deadline = None;
                 self.mark_full();
             }
+            // SAFETY: the display is live and owned by this app.
+            unsafe { self.expire_stalled_drop(document, on_action)? };
             on_reactor(document)?;
             // A backdrop requested in this reactor turn is installed before the paint gate below.
             self.apply_window_backdrop_request(document);
@@ -84,7 +91,45 @@ impl X11App {
         unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) > 0 }
     }
 
+    /// Re-derives a floating taskbar's input shape from its current entry rects. Called on every
+    /// shape refresh so the entry columns that reach through the strip follow the layout.
+    fn refresh_panel_input(
+        &self,
+        document: &RuntimeDocument,
+        edge: crate::config::DockEdge,
+        thickness: u32,
+    ) {
+        let Some(bridge) = self.xshape.as_ref() else {
+            return;
+        };
+        let band = crate::panel_band::band_rect(edge, self.width, self.height, thickness);
+        let entries = crate::panel_band::entry_rects(self.layout.as_ref(), document);
+        let spans = crate::panel_band::input_spans(edge, self.width, self.height, band, &entries);
+        // SAFETY: the window is live on the bridge's display for the app's lifetime.
+        if let Err(error) = unsafe { bridge.apply_input_mask(self.window, &spans) } {
+            eprintln!("FLAMEWM_DOCK_INPUT degraded reason={error}");
+        }
+    }
+
     pub(crate) fn hit_test(&self, document: &RuntimeDocument, x: f32, y: f32) -> Option<u32> {
+        // A floating taskbar window: the strip between its bar and the screen edge routes to the
+        // entry under it. Window pixels are the device pixels the pointer reports.
+        if let Some((edge, thickness)) = self.dock_band {
+            let layout = self.layout.as_ref()?;
+            let scale = document.ui_scale();
+            let band = crate::panel_band::band_rect(edge, self.width, self.height, thickness);
+            let hit = |px: i32, py: i32| {
+                let (sx, sy) = pointer_sample_point(px as f32, py as f32, scale);
+                layout.hit_test_action(document, sx, sy)
+            };
+            return crate::panel_band::hit_in_panel(
+                edge,
+                band,
+                x.floor() as i32,
+                y.floor() as i32,
+                hit,
+            );
+        }
         // A pointer pixel is painted when its center is covered, so sample the
         // center: a fractional layout edge (e.g. y=451.3) must not hide the
         // top pixel row that the retained paint already shows as the control.
@@ -95,6 +140,10 @@ impl X11App {
     }
 
     pub(crate) unsafe fn refresh_shape_mask(&self, document: &RuntimeDocument) {
+        // A floating taskbar's input shape follows its entries, which move with every relayout.
+        if let Some((edge, thickness)) = self.dock_band {
+            self.refresh_panel_input(document, edge, thickness);
+        }
         // Retained path: derive VisualCoverage from the cached paint vector.
         // No layout clone, no command rebuild, no second coverage per frame.
         let Some(cached) = self.cached_paint.as_ref() else {

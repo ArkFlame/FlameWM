@@ -1,0 +1,13 @@
+/* Drop confirmation dialog (`ui/desktop/drop-confirm.html`). Sizes are set by the host; these rules
+   give the rows and buttons their spacing and colour. */
+.drop-confirm { display:flex; flex-direction:column; gap:8px; padding:16px 18px; box-sizing:border-box; }
+.drop-confirm .menu-header { min-width:0px; min-height:24px; padding-left:0px; font-size:15px; font-weight:600; }
+.drop-confirm-line { min-height:18px; font-size:13px; color:var(--text); overflow:hidden; white-space:nowrap; }
+.drop-confirm-muted { color:var(--muted); font-size:12px; }
+.drop-confirm-route { white-space:normal; min-height:54px; }
+.drop-confirm-error { color:var(--text); }
+.drop-confirm-buttons { display:flex; flex-direction:row; justify-content:flex-end; gap:8px; }
+.drop-button { height:32px; min-width:88px; padding:0px 14px; box-sizing:border-box; display:flex; align-items:center; justify-content:center; border-width:0px; border-radius:8px; background:transparent; color:var(--text); font-size:13px; }
+.drop-button:hover { background:var(--accent-soft); }
+.drop-button:active { background:var(--pressed-fill); }
+.drop-button-primary { background:var(--accent-soft); color:var(--accent); font-weight:600; }

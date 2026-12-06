@@ -23,6 +23,7 @@ impl<C: Connection> Wm<'_, C> {
             Event::MapRequest(event) => self.handle_map_request(event)?,
             Event::ConfigureRequest(event) => self.handle_configure_request(event)?,
             Event::DestroyNotify(event) => {
+                self.popup_windows.remove(&event.window);
                 if self.dock_struts.remove(&event.window).is_some() {
                     self.changes.panels = true;
                     self.mark_work_area();
@@ -424,6 +425,7 @@ impl<C: Connection> Wm<'_, C> {
         )?;
         match kind {
             WindowKind::Popup => {
+                self.popup_windows.insert(event.window);
                 self.centre_splash(event.window)?;
                 self.map_unframed(event.window, StackMode::ABOVE)?;
                 return Ok(());
@@ -470,6 +472,11 @@ impl<C: Connection> Wm<'_, C> {
             .and_then(|cookie| cookie.reply().ok())
             .is_none_or(|attrs| attrs.override_redirect)
         {
+            // Override-redirect popups map without a MapRequest: track them here so later normal
+            // raises keep them above the frame.
+            if self.window_kind(window, true).ok() == Some(WindowKind::Popup) {
+                self.popup_windows.insert(window);
+            }
             return Ok(());
         }
         let kind = self.window_kind(window, false)?;
@@ -483,6 +490,7 @@ impl<C: Connection> Wm<'_, C> {
     pub(super) fn handle_unmap(&mut self, window: Window) -> Result<(), ReplyError> {
         // A Dock strut reserves space only while its window is mapped (EWMH). `map_dock` re-reads
         // it when the window maps again.
+        self.popup_windows.remove(&window);
         if self.dock_struts.remove(&window).is_some() {
             self.changes.panels = true;
             self.mark_work_area();

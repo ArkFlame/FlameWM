@@ -15,10 +15,10 @@ use flamewm_render_core::{ActionEvent, ActionPhase, RuntimeDocument};
 
 use super::*;
 use crate::config::{
-    FILE_DRAG_DROP_ACTION, FILE_DRAG_ENTER_ACTION, FILE_DRAG_EXTRACT_ACTION,
-    FILE_DRAG_LEAVE_ACTION, FILE_DRAG_OVER_ACTION, FileDragSlot,
+    FILE_DRAG_DROP_ACTION, FILE_DRAG_DROP_MOVE_ACTION, FILE_DRAG_ENTER_ACTION,
+    FILE_DRAG_EXTRACT_ACTION, FILE_DRAG_LEAVE_ACTION, FILE_DRAG_OVER_ACTION, FileDragSlot,
 };
-use crate::xdnd::{self as protocol, DropEvent, DropTarget, FormatAtoms, Reply};
+use crate::xdnd::{self as protocol, DropEvent, DropTarget, FormatAtoms, Reply, XdndRequest};
 use crate::xlib_ext::{
     XConvertSelection, XGetSelectionOwner, XGetWindowProperty, XSendEvent, XSetSelectionOwner,
     XTranslateCoordinates,
@@ -47,6 +47,9 @@ pub(crate) struct XdndAtoms {
     finished: Atom,
     pub(crate) selection: Atom,
     action_copy: Atom,
+    action_move: Atom,
+    action_link: Atom,
+    action_ask: Atom,
     type_list: Atom,
     uri_list: Atom,
     text_plain: Atom,
@@ -69,6 +72,9 @@ impl XdndAtoms {
             finished: get("XdndFinished"),
             selection: get("XdndSelection"),
             action_copy: get("XdndActionCopy"),
+            action_move: get("XdndActionMove"),
+            action_link: get("XdndActionLink"),
+            action_ask: get("XdndActionAsk"),
             type_list: get("XdndTypeList"),
             uri_list: get(protocol::URI_LIST),
             text_plain: get(protocol::TEXT_PLAIN),
@@ -147,6 +153,15 @@ impl XdndState {
             file_drag,
             target: DropTarget::default(),
         }
+    }
+
+    /// Hover-only targets preview drags without accepting them (see `DropTarget::set_hover_only`).
+    pub(crate) fn set_hover_only(&mut self, on: bool) {
+        self.target.set_hover_only(on);
+    }
+
+    pub(crate) fn hover_only(&self) -> bool {
+        self.target.hover_only()
     }
 }
 
@@ -300,10 +315,24 @@ unsafe fn send_selection_notify(
     }
 }
 
-fn drag_action_event(event: DropEvent) -> ActionEvent {
+/// Maps the action atom of an `XdndPosition` to the requested drop action. Zero (no action) and
+/// `XdndActionAsk` count as a move: the desktop confirms before it touches anything.
+fn request_for_action(action: u64, atoms: &XdndAtoms) -> XdndRequest {
+    if action == 0 || action == atoms.action_move as u64 || action == atoms.action_ask as u64 {
+        XdndRequest::Move
+    } else if action == atoms.action_link as u64 {
+        XdndRequest::Link
+    } else {
+        XdndRequest::Copy
+    }
+}
+
+/// `hover` is the action name of the node under the pointer, carried in the text of enter/over
+/// events for hover-only targets (the taskbar's drag hover); other events never carry text here.
+fn drag_action_event(event: DropEvent, hover: Option<&str>) -> ActionEvent {
     let (action, x, y, text) = match event {
-        DropEvent::Enter { x, y } => (FILE_DRAG_ENTER_ACTION, x, y, None),
-        DropEvent::Over { x, y } => (FILE_DRAG_OVER_ACTION, x, y, None),
+        DropEvent::Enter { x, y } => (FILE_DRAG_ENTER_ACTION, x, y, hover.map(str::to_string)),
+        DropEvent::Over { x, y } => (FILE_DRAG_OVER_ACTION, x, y, hover.map(str::to_string)),
         DropEvent::Leave => (FILE_DRAG_LEAVE_ACTION, 0, 0, None),
         DropEvent::Extract {
             x,
@@ -316,8 +345,16 @@ fn drag_action_event(event: DropEvent) -> ActionEvent {
             y,
             Some(format!("{service}\u{1f}{path}")),
         ),
-        DropEvent::Drop { x, y, paths } => (
-            FILE_DRAG_DROP_ACTION,
+        DropEvent::Drop {
+            x,
+            y,
+            paths,
+            request,
+        } => (
+            match request {
+                XdndRequest::Move => FILE_DRAG_DROP_MOVE_ACTION,
+                XdndRequest::Copy | XdndRequest::Link => FILE_DRAG_DROP_ACTION,
+            },
             x,
             y,
             Some(String::from_utf8_lossy(&protocol::encode_uri_list(&paths)).into_owned()),
@@ -340,17 +377,28 @@ fn emit_drag_events<F>(
     events: Vec<DropEvent>,
     document: &mut RuntimeDocument,
     on_action: &mut F,
+    hover: Option<&str>,
 ) -> Result<(), String>
 where
     F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
 {
     for event in events {
-        on_action(&drag_action_event(event), document)?;
+        on_action(&drag_action_event(event, hover), document)?;
     }
     Ok(())
 }
 
 impl X11App {
+    /// Ends the drag highlight of a hover-only target when the drag leaves, drops or stops.
+    fn clear_drag_hover(&mut self) {
+        if self.xdnd.as_ref().is_some_and(|state| state.hover_only())
+            && self.interaction.hover.is_some()
+        {
+            self.interaction.hover = None;
+            self.mark_input_repaint();
+        }
+    }
+
     /// Takes an outgoing file-drag request left by the UI. Errors are logged, never fatal.
     ///
     /// # Safety
@@ -417,10 +465,27 @@ impl X11App {
             let Some(state) = self.xdnd.as_mut() else {
                 return Ok(true);
             };
+            state
+                .target
+                .set_request(source, request_for_action(data[4] as u64, &atoms));
             let (events, replies) = state.target.position(source, x, y);
+            let hover_only = state.hover_only();
             // SAFETY: replies reference this window's live display.
             unsafe { self.send_replies(&replies, atoms) };
-            emit_drag_events(events, document, on_action)?;
+            if hover_only {
+                // Hover-only target: the entry under the pointer (strip included) is highlighted
+                // and named in the enter/over event, so the owner can activate it after a hold.
+                let hit = self.hit_test(document, x as f32, y as f32);
+                let target = hit
+                    .and_then(|index| document.document.nodes.get(index as usize))
+                    .map(|node| node.action.to_string())
+                    .filter(|action| !action.is_empty());
+                self.interaction.hover = hit;
+                self.mark_input_repaint();
+                emit_drag_events(events, document, on_action, target.as_deref())?;
+            } else {
+                emit_drag_events(events, document, on_action, None)?;
+            }
             Ok(true)
         } else if kind == atoms.leave {
             let events = self
@@ -428,7 +493,8 @@ impl X11App {
                 .as_mut()
                 .map(|state| state.target.leave(source))
                 .unwrap_or_default();
-            emit_drag_events(events, document, on_action)?;
+            self.clear_drag_hover();
+            emit_drag_events(events, document, on_action, None)?;
             Ok(true)
         } else if kind == atoms.drop_ {
             let time = data[2] as u64;
@@ -438,11 +504,49 @@ impl X11App {
             };
             // SAFETY: replies reference this window's live display.
             unsafe { self.send_replies(&replies, atoms) };
+            if self.xdnd.as_ref().is_some_and(|state| state.hover_only()) {
+                // A hover-only target never converts, so no drop event follows: end the hover here.
+                self.clear_drag_hover();
+                emit_drag_events(vec![DropEvent::Leave], document, on_action, None)?;
+            }
             Ok(true)
         } else {
             // Stray status/finished replies belong to a drag this window is not sourcing.
             Ok(kind == atoms.status || kind == atoms.finished)
         }
+    }
+
+    /// Abandons a drop whose source never answered its conversion within the stage timeout, and
+    /// clears the hover highlight. Runs from the reactor wake that [`Self::xdnd_stall_wait`] armed.
+    ///
+    /// # Safety
+    ///
+    /// Must run on the thread that owns the live display.
+    pub(crate) unsafe fn expire_stalled_drop<F>(
+        &mut self,
+        document: &mut RuntimeDocument,
+        on_action: &mut F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
+    {
+        let Some(atoms) = self.xdnd.as_ref().map(|state| state.atoms) else {
+            return Ok(());
+        };
+        let Some(state) = self.xdnd.as_mut() else {
+            return Ok(());
+        };
+        let (events, replies) = state.target.expire_stalled(std::time::Instant::now());
+        // SAFETY: replies and events reference this window's live display.
+        unsafe { self.send_replies(&replies, atoms) };
+        emit_drag_events(events, document, on_action, None)
+    }
+
+    /// Time left before a drop waiting on its source must be abandoned, or `None` when no drop is
+    /// waiting. The reactor wake uses it as a timeout, so a silent source cannot hold the drop open.
+    pub(crate) fn xdnd_stall_wait(&self) -> Option<std::time::Duration> {
+        let deadline = self.xdnd.as_ref()?.target.stall_deadline()?;
+        Some(deadline.saturating_duration_since(std::time::Instant::now()))
     }
 
     /// Completes a pending drop when the converted `XdndSelection` arrives.
@@ -480,7 +584,7 @@ impl X11App {
         let (events, replies) = state.target.selection_bytes(bytes);
         // SAFETY: replies reference this window's live display.
         unsafe { self.send_replies(&replies, atoms) };
-        emit_drag_events(events, document, on_action)?;
+        emit_drag_events(events, document, on_action, None)?;
         Ok(true)
     }
 
@@ -761,6 +865,13 @@ impl X11App {
                 );
             }
         }
+        // The root pointer grab is released only by this loop. A release that never arrives (lost
+        // while the grab was being set up, or delivered to another grab) would leave every client
+        // without pointer input, so the button state is re-read periodically and the drag ends
+        // when no button is down anymore.
+        // SAFETY: display is live.
+        let root_window = unsafe { XRootWindow(display, self.screen) };
+        let mut next_button_check = Instant::now() + BUTTON_CHECK_INTERVAL;
         loop {
             if let Some((_, deadline)) = dropped
                 && Instant::now() >= deadline
@@ -769,6 +880,17 @@ impl X11App {
             }
             // SAFETY: display is live; QUEUED_AFTER_FLUSH reads the socket without blocking.
             if unsafe { XEventsQueued(display, QUEUED_AFTER_FLUSH) } == 0 {
+                if dropped.is_none() && Instant::now() >= next_button_check {
+                    next_button_check = Instant::now() + BUTTON_CHECK_INTERVAL;
+                    // SAFETY: display and root are live; out-pointers reference locals.
+                    if !unsafe { buttons_still_down(display, root_window) } {
+                        if let Some((w, _)) = target {
+                            // SAFETY: display is live; the message carries only longs.
+                            unsafe { send_client(display, w, atoms.leave, window, [0; 4]) };
+                        }
+                        return Ok(());
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
@@ -868,6 +990,34 @@ impl X11App {
     }
 }
 
+/// How often a file drag re-reads the pointer's button state while no X event is queued.
+const BUTTON_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// X11 `Button1Mask | Button2Mask | Button3Mask`: a drag may start with any of the three buttons.
+const DRAG_BUTTON_MASK: c_uint = (1 << 8) | (1 << 9) | (1 << 10);
+
+/// Whether a pointer modifier-state mask still reports a drag button held.
+pub(crate) const fn mask_has_drag_button(mask: c_uint) -> bool {
+    mask & DRAG_BUTTON_MASK != 0
+}
+
+/// Reads the server's pointer state. A failed query counts as held, so an unanswered query never
+/// ends a drag by itself; only a reply showing every button up does.
+///
+/// # Safety
+///
+/// `display` must be live and `root` a window of its screen.
+unsafe fn buttons_still_down(display: *mut Display, root: Window) -> bool {
+    let (mut r, mut c, mut rx, mut ry, mut wx, mut wy, mut mask) =
+        (0 as Window, 0 as Window, 0, 0, 0, 0, 0 as c_uint);
+    // SAFETY: out-pointers reference locals; the display is live per the caller.
+    let same_screen = unsafe {
+        crate::xinput::XQueryPointer(
+            display, root, &mut r, &mut c, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask,
+        )
+    };
+    same_screen == 0 || mask_has_drag_button(mask)
+}
+
 /// Serves `XdndSelection` as `TARGETS` or `text/uri-list`, refusing anything else.
 ///
 /// # Safety
@@ -923,6 +1073,32 @@ unsafe fn answer_selection_request(
             request.target,
             served,
             request.time,
+        );
+    }
+}
+
+#[cfg(test)]
+mod button_watchdog_tests {
+    use super::mask_has_drag_button;
+
+    #[test]
+    fn any_drag_button_keeps_the_drag_alive() {
+        assert!(mask_has_drag_button(1 << 8), "button 1");
+        assert!(mask_has_drag_button(1 << 9), "button 2");
+        assert!(mask_has_drag_button(1 << 10), "button 3");
+        assert!(
+            mask_has_drag_button((1 << 8) | (1 << 0)),
+            "shift held with button 1"
+        );
+    }
+
+    #[test]
+    fn no_drag_button_releases_the_grab() {
+        assert!(!mask_has_drag_button(0));
+        assert!(!mask_has_drag_button(1 << 0), "modifier without a button");
+        assert!(
+            !mask_has_drag_button((1 << 11) | (1 << 12)),
+            "wheel and extra buttons only"
         );
     }
 }

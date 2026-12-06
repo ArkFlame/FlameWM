@@ -60,19 +60,19 @@ mod tests {
 
     #[test]
     fn default_accent_rgba_is_unchanged_for_every_alpha_step() {
-        // Pixel contract: the product default must produce exactly the channels the token
-        // projections used before this accessor existed (#3DAEE9 with the stylesheet alpha steps).
+        // Pixel contract: the product default must produce the channels of the default accent
+        // (#D32F2F) with the stylesheet alpha steps.
         let default = SettingsSnapshot::new(0);
-        assert_eq!(accent(&default), Color(0x003d_aee9));
+        assert_eq!(accent(&default), Color(0x00d3_2f2f));
         for (alpha, expected) in [
-            (0xff, (0x3d, 0xae, 0xe9, 0xff)),
-            (0x38, (0x3d, 0xae, 0xe9, 0x38)),
-            (0xdd, (0x3d, 0xae, 0xe9, 0xdd)),
-            (0x26, (0x3d, 0xae, 0xe9, 0x26)),
-            (0x4d, (0x3d, 0xae, 0xe9, 0x4d)),
-            (0x47, (0x3d, 0xae, 0xe9, 0x47)),
-            (0xa6, (0x3d, 0xae, 0xe9, 0xa6)),
-            (0x33, (0x3d, 0xae, 0xe9, 0x33)),
+            (0xff, (0xd3, 0x2f, 0x2f, 0xff)),
+            (0x38, (0xd3, 0x2f, 0x2f, 0x38)),
+            (0xdd, (0xd3, 0x2f, 0x2f, 0xdd)),
+            (0x26, (0xd3, 0x2f, 0x2f, 0x26)),
+            (0x4d, (0xd3, 0x2f, 0x2f, 0x4d)),
+            (0x47, (0xd3, 0x2f, 0x2f, 0x47)),
+            (0xa6, (0xd3, 0x2f, 0x2f, 0xa6)),
+            (0x33, (0xd3, 0x2f, 0x2f, 0x33)),
         ] {
             assert_eq!(accent_rgba(&default, alpha), expected, "alpha {alpha:#x}");
         }
@@ -85,7 +85,9 @@ mod tests {
             (0xef, 0x40, 0x48, 0x38)
         );
         assert_eq!(accent(&with_accent("teal")), Color(0x001a_bc9c));
-        assert_eq!(accent(&with_accent("nonsense")), Color(0x003d_aee9));
+        assert_eq!(accent(&with_accent("nonsense")), Color(0x00d3_2f2f));
+        // Saved blue stays blue: only the absent-setting default moved.
+        assert_eq!(accent(&with_accent("blue")), Color(0x003d_aee9));
     }
 
     #[test]

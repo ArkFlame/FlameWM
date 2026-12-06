@@ -24,6 +24,16 @@ pub(crate) const ENTRY_ROW_IDS: [&str; 5] = [
     "menu-row-delete",
 ];
 
+/// Rows of the sticky-note menu. Its root `sticky-menu` is hosted by the menu popup window too.
+pub(crate) const STICKY_ROW_IDS: [&str; 6] = [
+    "sticky-row-yellow",
+    "sticky-row-pink",
+    "sticky-row-blue",
+    "sticky-row-green",
+    "sticky-row-bold",
+    "sticky-row-delete",
+];
+
 pub(crate) struct LauncherMeta {
     pub(crate) icon: String,
     pub(crate) name: String,
@@ -110,6 +120,8 @@ pub(crate) struct DesktopState {
     pub(crate) menu: Option<MenuState>,
     /// Rects of the menus and confirm currently shown (logical px); empty when none is open.
     pub(crate) menu_rects: Vec<Rect>,
+    /// Popup window hosting the blank desktop menu; `None` only in headless tests.
+    pub(crate) menu_popup: Option<super::menu_popup::MenuPopup>,
     pub(crate) wheel_hover: Option<usize>,
     /// Sector and accent of the highlight raster already uploaded; an equal pair reuses it.
     pub(crate) wheel_highlight: Option<(usize, [u8; 3])>,
@@ -136,6 +148,10 @@ pub(crate) struct DesktopState {
     pub(crate) downloads: downloads::Organizer,
     /// Off-turn trash moves and emptying; completion arrives on the reactor wake fd.
     pub(crate) trash: TrashJobs,
+    /// Move/Copy confirmation for files dropped on the wallpaper, and its progress line.
+    pub(crate) drop_dialog: super::drop_dialog::DropDialog,
+    /// Off-turn drop runs; completion arrives on the reactor wake fd.
+    pub(crate) drop_jobs: super::drop_dialog::DropJobs,
     /// Resolved cursor theme last loaded into the live cursor owners.
     pub(crate) applied_cursor_theme: Option<String>,
     /// Pending backoff for a failed cursor theme reload; `None` after a success.

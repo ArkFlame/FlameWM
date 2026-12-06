@@ -120,6 +120,7 @@ impl State {
     }
 
     pub(crate) fn on_motion(&mut self, location: Point<f64, Logical>, time: u32) {
+        self.settle_lock_hint();
         // Backends report the host or device position in `raw_pointer`; the cursor (`pointer`) may
         // stay put while a lock is active, so the relative delta is taken from the raw position.
         let delta = relative_delta(self.raw_pointer, location);
@@ -128,7 +129,7 @@ impl State {
         // surface and never apply together, so a second query would only repeat the same data.
         let constrained = self.motion_constraint();
         if let Some((surface, MotionConstraint::Locked)) = constrained.as_ref() {
-            self.send_relative_motion(surface, delta, time);
+            self.send_relative_motion(surface, delta, delta, time);
             return;
         }
         let confined = constrained
@@ -287,6 +288,20 @@ impl State {
         {
             self.focus_hover(id);
         }
+        // The cursor moved, so every motion owes a frame. Only a grab (which moves windows) or a
+        // titlebar button hover change alters the scene's pixels; any other motion repaints the
+        // cursor alone and reuses the cached scene (`drm::paint`, `scene_build`). Hit tests run only
+        // outside a grab, where the target is resolved anyway.
+        let scene_changed = self.grab.is_some()
+            || motion_needs_scene(
+                self.model.hit(previous.x, previous.y),
+                self.model.hit(location.x, location.y),
+            );
+        if scene_changed {
+            self.request_paint();
+        } else {
+            self.request_pointer_motion_paint();
+        }
         self.update_pointer_focus(location, target.focus, time);
     }
 
@@ -302,6 +317,9 @@ impl State {
         if let Some(pointer) = self.seat.get_pointer() {
             let previous = pointer.current_focus();
             let next = focus.clone();
+            // A stretched client is addressed in its own coordinates, so the event carries the
+            // client-space point that `tree_focus_at` hit-tested against.
+            let location = self.client_space_location(next.as_ref(), location);
             pointer.motion(
                 self,
                 focus,
@@ -314,6 +332,28 @@ impl State {
             self.sync_pointer_constraints(&pointer, previous, next.as_ref(), location);
             pointer.frame(self);
         }
+    }
+
+    /// The point a client receives for an output-space pointer `location`: the client's own
+    /// coordinates when its window is stretched over the output, otherwise `location` unchanged.
+    fn client_space_location(
+        &self,
+        focus: Option<&(WlSurface, Point<f64, Logical>)>,
+        location: Point<f64, Logical>,
+    ) -> Point<f64, Logical> {
+        let Some((surface, _)) = focus else {
+            return location;
+        };
+        let Some(id) = self.window_for_surface(surface) else {
+            return location;
+        };
+        let (Some(stretch), Some(rect)) = (self.window_stretch(id), self.model.get(id)) else {
+            return location;
+        };
+        let origin = (f64::from(rect.rect.x), f64::from(rect.rect.y));
+        let (x, y) =
+            crate::fullscreen_stretch::to_client_space((location.x, location.y), origin, stretch);
+        Point::from((x, y))
     }
 
     /// The focused surface when its pointer lock is active: motion then stays relative only.
@@ -342,12 +382,38 @@ impl State {
         Some((surface, motion))
     }
 
-    fn locked_focus(&self) -> Option<WlSurface> {
+    /// The surface holding an active pointer lock, if any. While it holds, pointer focus stays on it
+    /// and is not re-hit-tested: the cursor position is not the game's position and must not decide focus.
+    pub(super) fn locked_focus(&self) -> Option<WlSurface> {
         self.motion_constraint()
             .and_then(|(surface, motion)| (motion == MotionConstraint::Locked).then_some(surface))
     }
 
-    fn send_relative_motion(&mut self, surface: &WlSurface, delta: Point<f64, Logical>, time: u32) {
+    /// Relative motion while the focused surface holds a pointer lock. Returns `false` when no lock
+    /// is active, so the caller runs the absolute path. The device delta is applied to the raw
+    /// position without clamping to the output: the locked cursor stays put, and a game reading
+    /// relative motion must see every count, including motion past an output edge.
+    pub(crate) fn on_relative_motion(
+        &mut self,
+        delta: Point<f64, Logical>,
+        unaccel: Point<f64, Logical>,
+        time: u32,
+    ) -> bool {
+        let Some((surface, MotionConstraint::Locked)) = self.motion_constraint() else {
+            return false;
+        };
+        self.raw_pointer = locked_raw_step(self.raw_pointer, delta);
+        self.send_relative_motion(&surface, delta, unaccel, time);
+        true
+    }
+
+    fn send_relative_motion(
+        &mut self,
+        surface: &WlSurface,
+        delta: Point<f64, Logical>,
+        unaccel: Point<f64, Logical>,
+        time: u32,
+    ) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -355,8 +421,8 @@ impl State {
         let focus = Some((surface.clone(), self.pointer));
         let event = RelativeMotionEvent {
             delta,
-            // No pointer acceleration is applied on this path, so both vectors are the same delta.
-            delta_unaccel: delta,
+            // The unaccelerated device delta, as zwp_relative_pointer_v1 defines `dx_unaccel`.
+            delta_unaccel: unaccel,
             utime: u64::from(time) * 1000,
         };
         pointer.relative_motion(self, focus, &event);
@@ -418,18 +484,14 @@ impl State {
     /// Activates or deactivates the pointer constraints of the surfaces the pointer left or entered.
     /// Smithay sends `locked`/`confined` only when asked, so the compositor owns this policy.
     fn sync_pointer_constraints(
-        &self,
+        &mut self,
         pointer: &PointerHandle<Self>,
         previous: Option<WlSurface>,
         next: Option<&(WlSurface, Point<f64, Logical>)>,
         location: Point<f64, Logical>,
     ) {
         if let Some(old) = previous.filter(|old| next.is_none_or(|(new, _)| new != old)) {
-            with_pointer_constraint(&old, pointer, |c| {
-                if let Some(c) = c.filter(|c| c.is_active()) {
-                    c.deactivate();
-                }
-            });
+            self.release_constraint(&old, pointer);
         }
         let Some((surface, origin)) = next else {
             return;
@@ -446,13 +508,67 @@ impl State {
                     c.activate();
                 }
             }),
-            Some(false) => with_pointer_constraint(surface, pointer, |c| {
-                if let Some(c) = c {
-                    c.deactivate();
-                }
-            }),
+            Some(false) => self.release_constraint(surface, pointer),
             None => {}
         }
+    }
+
+    /// Deactivates an active constraint on `surface`. A lock that carries a cursor position hint
+    /// (zwp_locked_pointer_v1 `set_cursor_position_hint`, which Xwayland's warp emulation sends) warps
+    /// the compositor cursor to that hint on unlock, as the protocol specifies. The hint is read before
+    /// `deactivate`, because a oneshot lock is destroyed by it.
+    fn release_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        let hint = with_pointer_constraint(surface, pointer, |c| {
+            let c = c.filter(|c| c.is_active())?;
+            let hint = match &*c {
+                PointerConstraint::Locked(locked) => locked.cursor_position_hint(),
+                PointerConstraint::Confined(_) => None,
+            };
+            c.deactivate();
+            hint
+        });
+        if let Some(hint) = hint {
+            self.lock_hint = None;
+            self.warp_to_lock_hint(surface, hint);
+        }
+    }
+
+    /// Applies a committed lock hint once its lock no longer exists. A lock that is merely inactive
+    /// (pointer elsewhere) still exists and keeps the hint; a destroyed one (Xwayland's warp
+    /// emulation drops its oneshot lock this way) has no callback, so the next pointer update
+    /// finds it gone and warps there.
+    pub(crate) fn settle_lock_hint(&mut self) {
+        let Some((surface, hint)) = self.lock_hint.clone() else {
+            return;
+        };
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let exists = with_pointer_constraint(&surface, &pointer, |c| c.is_some());
+        if exists {
+            return;
+        }
+        self.lock_hint = None;
+        self.warp_to_lock_hint(&surface, hint);
+    }
+
+    /// Moves the compositor cursor to a lock's position hint. The hint is surface-local in the
+    /// client's own units, so a stretched window maps it back through the stretch first.
+    fn warp_to_lock_hint(&mut self, surface: &WlSurface, hint: Point<f64, Logical>) {
+        let Some(id) = self.window_for_surface(surface) else {
+            return;
+        };
+        let Some(rect) = self.model.get(id).map(|window| window.rect) else {
+            return;
+        };
+        let origin = (f64::from(rect.x), f64::from(rect.y));
+        let stretch = self.window_stretch(id).unwrap_or((1.0, 1.0));
+        let (x, y) = crate::fullscreen_stretch::to_output_space((hint.x, hint.y), origin, stretch);
+        let (px, py) = crate::model::clamp_point_into(x, y, self.output_rect());
+        let location = Point::from((px, py));
+        self.pointer = location;
+        self.raw_pointer = location;
+        self.request_cursor_paint();
     }
 
     /// Resolve the first front-to-back scene owner under the pointer. It supplies both the
@@ -529,7 +645,19 @@ impl State {
                         let rect = self.model.get(id)?.rect;
                         let origin = Point::from((f64::from(rect.x), f64::from(rect.y)));
                         let surface = self.window_wl_surface(id)?;
-                        let focus = tree_focus_at(&surface, location, origin)?;
+                        // A stretched client is hit-tested in its own coordinates: the output point
+                        // maps back through the stretch before the surface tree is searched.
+                        let focus = match self.window_stretch(id) {
+                            Some(stretch) => {
+                                let (x, y) = crate::fullscreen_stretch::to_client_space(
+                                    (location.x, location.y),
+                                    (origin.x, origin.y),
+                                    stretch,
+                                );
+                                tree_focus_at(&surface, Point::from((x, y)), origin)?
+                            }
+                            None => tree_focus_at(&surface, location, origin)?,
+                        };
                         Some(PointerTarget {
                             focus: Some(focus),
                             managed_hit: Some(hit),
@@ -566,8 +694,10 @@ impl State {
             }
         }
         let location = self.pointer;
-        let target = self.pointer_target(location);
-        self.update_pointer_focus(location, target.focus, event.time_msec());
+        if self.locked_focus().is_none() {
+            let target = self.pointer_target(location);
+            self.update_pointer_focus(location, target.focus, event.time_msec());
+        }
         pointer.axis(self, frame);
         pointer.frame(self);
     }
@@ -621,6 +751,15 @@ pub(super) fn relative_delta(
     raw_next - raw_previous
 }
 
+/// The raw device position after one locked relative step. Deliberately unclamped: clamping it to
+/// the output would swallow the overshoot past an edge and make the game's motion stop short.
+pub(super) fn locked_raw_step(
+    raw: Point<f64, Logical>,
+    delta: Point<f64, Logical>,
+) -> Point<f64, Logical> {
+    raw + delta
+}
+
 /// Integer key of a grab position. Everything a grab derives from the pointer rounds it either as
 /// an offset from the grab anchor (the move/resize rect) or as an absolute point (snap target and
 /// restore geometry). A motion that changes none of these four values cannot change the ring, the
@@ -655,6 +794,21 @@ pub(super) fn grab_anchor(grab: Grab) -> (f64, f64) {
     }
 }
 
+/// The titlebar button a hit names: the only pointer-dependent pixels the scene draws (hover
+/// feedback). Resize, titlebar and client hits change the cursor image, not the scene.
+pub(super) fn hover_button(hit: Option<Hit>) -> Option<(WindowId, Button)> {
+    match hit {
+        Some(Hit::Button(id, button)) => Some((id, button)),
+        _ => None,
+    }
+}
+
+/// Whether a pointer move from one hit to another changes the scene's pixels. Motion inside one
+/// hit region (or across regions that draw nothing) needs only a cursor repaint.
+pub(super) fn motion_needs_scene(before: Option<Hit>, after: Option<Hit>) -> bool {
+    hover_button(before) != hover_button(after)
+}
+
 /// Surface-local region test; the protocol region is in integer surface coordinates.
 fn region_hit(
     region: &smithay::wayland::compositor::RegionAttributes,
@@ -664,6 +818,79 @@ fn region_hit(
         local.x.round() as i32,
         local.y.round() as i32,
     )))
+}
+
+#[cfg(test)]
+mod motion_repaint_tests {
+    use super::*;
+
+    /// Plain desktop motion (no hit before or after) never needs the scene: a cursor paint only.
+    #[test]
+    fn motion_over_empty_desktop_is_cursor_only() {
+        assert!(!motion_needs_scene(None, None));
+    }
+
+    /// Moving inside one window's client area or across its titlebar leaves the pixels unchanged.
+    #[test]
+    fn motion_between_non_button_hits_is_cursor_only() {
+        assert!(!motion_needs_scene(
+            Some(Hit::Client(7)),
+            Some(Hit::Client(7))
+        ));
+        assert!(!motion_needs_scene(
+            Some(Hit::Client(7)),
+            Some(Hit::Titlebar(7))
+        ));
+        assert!(!motion_needs_scene(
+            Some(Hit::Titlebar(7)),
+            Some(Hit::Resize(7))
+        ));
+        assert!(!motion_needs_scene(None, Some(Hit::Client(7))));
+    }
+
+    /// Entering, leaving or moving between titlebar buttons changes the hover feedback in the scene.
+    #[test]
+    fn titlebar_button_hover_changes_need_the_scene() {
+        let min = Hit::Button(7, Button::Minimize);
+        let close = Hit::Button(7, Button::Close);
+        assert!(motion_needs_scene(None, Some(min)));
+        assert!(motion_needs_scene(Some(min), None));
+        assert!(motion_needs_scene(Some(min), Some(close)));
+        assert!(!motion_needs_scene(Some(min), Some(min)));
+    }
+
+    /// Scene-building count over one simulated second of desktop motion at 1 kHz with a titlebar
+    /// crossing: the pure decision gives one scene rebuild per button-hover transition, and every
+    /// other event is a cursor paint on the cached scene.
+    #[cfg(feature = "drm")]
+    #[test]
+    fn one_second_of_motion_rebuilds_the_scene_only_on_hover_transitions() {
+        use crate::state::{SceneBuild, scene_build};
+        let mut hits = Vec::with_capacity(1000);
+        for step in 0..1000u32 {
+            // Pointer walks across the desktop, then over a button for 10 events and off again.
+            let hit = match step {
+                400..=409 => Some(Hit::Button(7, Button::Close)),
+                _ => None,
+            };
+            hits.push(hit);
+        }
+        let mut previous = None;
+        let (mut rebuilds, mut cursor_only) = (0u32, 0u32);
+        let mut cached = false;
+        for hit in hits {
+            let scene_dirty = motion_needs_scene(previous, hit);
+            match scene_build(cached, scene_dirty) {
+                SceneBuild::Full => rebuilds += 1,
+                SceneBuild::CursorOnly => cursor_only += 1,
+            }
+            cached = true;
+            previous = hit;
+        }
+        // Two transitions (enter and leave) and the first event that builds the cache.
+        assert_eq!(rebuilds, 3);
+        assert_eq!(cursor_only, 997);
+    }
 }
 
 #[cfg(test)]
@@ -714,6 +941,51 @@ mod pointer_constraint_tests {
         let b = Point::<f64, Logical>::from((103.5, 37.0));
         assert_eq!(relative_delta(a, b), Point::from((3.5, -3.0)));
         assert_eq!(relative_delta(b, b), Point::from((0.0, 0.0)));
+    }
+
+    /// A locked step moves the raw position by the whole delta, even past the output edge. Clamping
+    /// it there (the absolute path) swallowed the overshoot: the game saw motion stop at the edge.
+    #[test]
+    fn locked_step_is_not_clamped_to_the_output() {
+        let edge = Point::<f64, Logical>::from((1919.0, 5.0));
+        let stepped = locked_raw_step(edge, Point::from((40.0, -12.0)));
+        assert_eq!(stepped, Point::from((1959.0, -7.0)));
+        // Coming back is measured from the unclamped position, so no count is lost on the way.
+        let back = locked_raw_step(stepped, Point::from((-40.0, 12.0)));
+        assert_eq!(back, edge);
+    }
+
+    /// Travel across several locked steps accumulates every delta: the sum of the raw steps equals
+    /// the raw distance, even with the raw position far outside a 1920x1080 output.
+    #[test]
+    fn locked_steps_accumulate_past_every_edge() {
+        let deltas = [
+            (700.0, 0.0),
+            (700.0, 0.0),
+            (700.0, 0.0),
+            (0.0, -900.0),
+            (0.0, -900.0),
+        ];
+        let mut raw = Point::<f64, Logical>::from((960.0, 540.0));
+        for d in deltas {
+            raw = locked_raw_step(raw, Point::from(d));
+        }
+        assert_eq!(raw, Point::from((960.0 + 2100.0, 540.0 - 1800.0)));
+        assert!(
+            raw.x > 1920.0 && raw.y < 0.0,
+            "travel must not stop at the output edge"
+        );
+    }
+
+    /// Unlocked motion is clamped to the output: the absolute path keeps the cursor on screen.
+    #[test]
+    fn unlocked_motion_is_clamped_to_the_output() {
+        let output = [crate::model::Rect::new(0, 0, 1920, 1080)];
+        let (x, y) = crate::output_layout::clamp_point_to_layout(2500.0, -40.0, &output);
+        assert!(
+            x < 1920.0 && x >= 0.0 && y >= 0.0 && y < 1080.0,
+            "got ({x}, {y})"
+        );
     }
 
     #[test]

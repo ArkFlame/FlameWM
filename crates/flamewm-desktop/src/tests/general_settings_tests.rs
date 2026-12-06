@@ -10,7 +10,8 @@ fn general_settings_intent_has_no_page_deep_link() {
 
 #[test]
 fn desktop_menu_settings_row_is_flamewm_settings_only() {
-    let html = include_str!("../../../../ui/desktop/index.html");
+    // The blank desktop menu is hosted by the menu popup window (ui/desktop/menu-popup.html).
+    let html = include_str!("../../../../ui/desktop/menu-popup.html");
     assert_eq!(html.matches("id=\"menu-row-settings\"").count(), 1);
     assert!(html.contains("<span>FlameWM Settings</span>"));
     assert!(

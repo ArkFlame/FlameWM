@@ -357,13 +357,15 @@ pub(super) fn toggle_max(state: ControllerState) -> (ControllerState, Vec<FrameE
 }
 
 pub(super) fn toggle_fullscreen(mut state: ControllerState) -> (ControllerState, Vec<FrameEffect>) {
-    let screen_rect = state.screen_rect;
+    // Fullscreen covers the whole output, panels and docks included, as KWin's FullScreenArea does:
+    // a game gets the full screen and no dock is left over it. The output rect is `screen_rect`.
+    let output = state.screen_rect;
     // Entering fullscreen drops the chrome inset the caller computed for the old mode, so the
-    // client covers the whole output. Leaving keeps the caller's decoration extents.
+    // client covers its whole output. Leaving keeps the caller's decoration extents.
     if state.placement.mode != PlacementMode::Fullscreen {
         state.extents = FrameExtents::new(0, 0);
     }
-    toggle_placement(state, PlacementMode::Fullscreen, screen_rect)
+    toggle_placement(state, PlacementMode::Fullscreen, output)
 }
 
 #[cfg(test)]

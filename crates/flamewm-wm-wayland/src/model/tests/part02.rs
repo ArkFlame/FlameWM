@@ -164,20 +164,19 @@ fn refit_output_reapplies_the_margin_after_an_output_change() {
 
     let resized = Rect::new(0, 0, 1280, 720);
     let usable = Rect::new(0, 0, 1280, 688);
-    model.refit_output(1, resized, usable);
+    model.refit_output(1, usable);
     assert_eq!(model.get(1).unwrap().frame(), Rect::new(2, 2, 1276, 684));
 
     // Fullscreen over the maximized layout: the saved maximize rect tracks the new margin too.
     model.set_fullscreen(1, resized, true);
-    let bigger = Rect::new(0, 0, 1600, 900);
     let bigger_work = Rect::new(0, 0, 1600, 868);
-    model.refit_output(1, bigger, bigger_work);
+    model.refit_output(1, bigger_work);
     assert_eq!(
         model.get(1).unwrap().rect,
-        bigger,
-        "fullscreen keeps the output rect"
+        resized,
+        "fullscreen keeps the whole output rect: the refit leaves it to the caller"
     );
-    model.set_fullscreen(1, bigger, false);
+    model.set_fullscreen(1, bigger_work, false);
     assert_eq!(model.get(1).unwrap().mode, Mode::Maximized);
     assert_eq!(model.get(1).unwrap().frame(), Rect::new(2, 2, 1596, 864));
 }
@@ -265,9 +264,10 @@ fn output_resize_refits_fullscreen_maximized_and_inactive_windows() {
     let resized = Rect::new(0, 0, 1280, 720);
     let usable = Rect::new(0, 0, 1280, 688);
     for id in [1, 2, 3] {
-        model.refit_output(id, resized, usable);
+        model.refit_output(id, usable);
     }
-    assert_eq!(model.get(1).unwrap().rect, resized);
+    // Window 1 is fullscreen: its rect is the output, which the refit leaves to the caller.
+    assert_eq!(model.get(1).unwrap().rect, WORK);
     assert_eq!(model.get(2).unwrap().frame(), usable);
     assert_eq!(model.get(3).unwrap().mode, Mode::Normal);
     model.set_fullscreen(1, resized, false);

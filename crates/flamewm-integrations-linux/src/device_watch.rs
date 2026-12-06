@@ -25,6 +25,33 @@ pub fn is_block_uevent(datagram: &[u8]) -> bool {
         .any(|field| field == b"SUBSYSTEM=block")
 }
 
+/// True when a kernel uevent datagram belongs to the power-supply class: a battery or AC adapter
+/// changed state. Each such uevent is the signal to read sysfs again, instead of polling for it.
+#[must_use]
+pub fn is_power_supply_uevent(datagram: &[u8]) -> bool {
+    datagram
+        .split(|byte| *byte == 0)
+        .any(|field| field == b"SUBSYSTEM=power_supply")
+}
+
+/// Opens the kernel uevent multicast socket, non-blocking, for a calloop readiness source. The caller
+/// owns it and drains it with [`drain_power_supply`]. Fails in a sandbox without netlink, where the
+/// caller falls back to its timer.
+pub fn open_kernel_uevents() -> io::Result<OwnedFd> {
+    uevent_socket()
+}
+
+/// Reads every queued uevent from a socket from [`open_kernel_uevents`]; returns true when one of them
+/// concerns the power-supply class. Stops at the first would-block, so it never waits.
+pub fn drain_power_supply(socket: &OwnedFd) -> bool {
+    let mut buffer = [0_u8; 8192];
+    let mut power = false;
+    while let Ok((_, len)) = recv(socket, &mut buffer[..], RecvFlags::empty()) {
+        power |= is_power_supply_uevent(&buffer[..len]);
+    }
+    power
+}
+
 fn uevent_socket() -> io::Result<OwnedFd> {
     let fd = socket_with(
         AddressFamily::NETLINK,
@@ -129,6 +156,15 @@ impl Drop for DeviceWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_power_supply_uevents_refresh_the_battery() {
+        let battery = b"change@/devices/platform/x/power_supply/BAT0\0ACTION=change\0SUBSYSTEM=power_supply\0";
+        let block = b"add@/devices/x/block/sdb\0ACTION=add\0SUBSYSTEM=block\0";
+        assert!(is_power_supply_uevent(battery));
+        assert!(!is_power_supply_uevent(block));
+        assert!(!is_power_supply_uevent(b"SUBSYSTEM=power_supplyx\0"));
+    }
 
     #[test]
     fn only_block_subsystem_uevents_wake_the_sidebar() {

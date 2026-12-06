@@ -141,9 +141,13 @@ pub enum DropPayload {
     ArkExtract { service: String, path: String },
 }
 
+/// The action the drag source requested for a drop. A move is only a request: the owner decides
+/// whether to perform it (the desktop asks for confirmation first).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiDragAction {
     Copy,
+    Move,
+    Link,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -179,6 +183,15 @@ fn drag_event(event: &flamewm_render_core::ActionEvent) -> Option<UiDragEvent> {
                 event.text.as_deref().unwrap_or("").as_bytes(),
             ),
             action: UiDragAction::Copy,
+            payload: DropPayload::Uris,
+        },
+        flamewm_render_x11::FILE_DRAG_DROP_MOVE_ACTION => UiDragEvent::Drop {
+            x,
+            y,
+            paths: flamewm_render_x11::parse_uri_list(
+                event.text.as_deref().unwrap_or("").as_bytes(),
+            ),
+            action: UiDragAction::Move,
             payload: DropPayload::Uris,
         },
         flamewm_render_x11::FILE_DRAG_EXTRACT_ACTION => {
@@ -250,6 +263,39 @@ fn controller_event(event: &flamewm_render_core::ActionEvent) -> UiControllerEve
     UiControllerEvent::Action(action_event(event))
 }
 
+/// Drag event carried by a surface's action stream (file drag over a hover-only surface), or `None`
+/// for ordinary actions. Coordinates are surface-window px, so the strip offset is already applied.
+#[must_use]
+pub fn surface_drag_event(event: &SurfaceEvent) -> Option<UiDragEvent> {
+    drag_event(&event.action)
+}
+
+/// Name of the entry node under the pointer, carried by a drag enter/over event of a hover-only
+/// surface (for example `task.slot.2`). `None` over no entry and for every other event.
+#[must_use]
+pub fn surface_drag_target(event: &SurfaceEvent) -> Option<&str> {
+    drag_hover_target(&event.action)
+}
+
+fn drag_hover_target(action: &flamewm_render_core::ActionEvent) -> Option<&str> {
+    match action.action.as_str() {
+        flamewm_render_x11::FILE_DRAG_ENTER_ACTION | flamewm_render_x11::FILE_DRAG_OVER_ACTION => {
+            action.text.as_deref().filter(|text| !text.is_empty())
+        }
+        _ => None,
+    }
+}
+
+/// Action from a popup surface hosted beside the desktop window. Coordinates are popup-local;
+/// `origin` is the popup's root position, added so the host sees desktop-space coordinates.
+#[must_use]
+pub fn surface_action_event(event: &SurfaceEvent, origin: (f32, f32)) -> UiActionEvent {
+    let mut action = action_event(&event.action);
+    action.x += origin.0;
+    action.y += origin.1;
+    action
+}
+
 fn action_event(action: &flamewm_render_core::ActionEvent) -> UiActionEvent {
     UiActionEvent {
         action: action.action.clone(),
@@ -297,6 +343,7 @@ fn x11_config(config: UiWindowConfig, role: UiWindowRole) -> flamewm_render_x11:
         identity: config.identity,
         backdrop: None,
         file_drag: None,
+        file_drag_hover_only: false,
         role: match role {
             UiWindowRole::Normal => flamewm_render_x11::X11WindowRole::Normal,
             UiWindowRole::Desktop => flamewm_render_x11::X11WindowRole::Desktop,
@@ -476,6 +523,74 @@ where
         on_event,
         on_wake,
     )
+}
+
+#[cfg(test)]
+mod drag_hover_tests {
+    use super::*;
+
+    fn drag(action: &str, x: f32, y: f32, text: Option<&str>) -> flamewm_render_core::ActionEvent {
+        flamewm_render_core::ActionEvent {
+            action: action.to_string(),
+            phase: flamewm_render_core::ActionPhase::Release,
+            button: 0,
+            modifiers: 0,
+            x,
+            y,
+            inside: true,
+            time_ms: 0,
+            text: text.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn enter_and_over_carry_the_entry_under_the_pointer() {
+        let over = drag(
+            flamewm_render_x11::FILE_DRAG_OVER_ACTION,
+            12.0,
+            30.0,
+            Some("task.slot.2"),
+        );
+        assert_eq!(drag_hover_target(&over), Some("task.slot.2"));
+        assert_eq!(
+            drag_event(&over),
+            Some(UiDragEvent::Over { x: 12.0, y: 30.0 })
+        );
+        let enter = drag(
+            flamewm_render_x11::FILE_DRAG_ENTER_ACTION,
+            1.0,
+            2.0,
+            Some("task.slot.0"),
+        );
+        assert_eq!(drag_hover_target(&enter), Some("task.slot.0"));
+        assert_eq!(
+            drag_event(&enter),
+            Some(UiDragEvent::Enter { x: 1.0, y: 2.0 })
+        );
+    }
+
+    #[test]
+    fn strip_gap_and_other_events_have_no_target() {
+        let gap = drag(flamewm_render_x11::FILE_DRAG_OVER_ACTION, 5.0, 5.0, None);
+        assert_eq!(drag_hover_target(&gap), None);
+        let empty = drag(
+            flamewm_render_x11::FILE_DRAG_OVER_ACTION,
+            5.0,
+            5.0,
+            Some(""),
+        );
+        assert_eq!(drag_hover_target(&empty), None);
+        let leave = drag(flamewm_render_x11::FILE_DRAG_LEAVE_ACTION, 0.0, 0.0, None);
+        assert_eq!(drag_hover_target(&leave), None);
+        assert_eq!(drag_event(&leave), Some(UiDragEvent::Leave));
+    }
+
+    #[test]
+    fn ordinary_actions_are_not_drag_events() {
+        let click = drag("task.slot.1", 3.0, 3.0, None);
+        assert_eq!(drag_event(&click), None);
+        assert_eq!(drag_hover_target(&click), None);
+    }
 }
 
 #[cfg(test)]

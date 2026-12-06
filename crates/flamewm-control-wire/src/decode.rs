@@ -256,17 +256,30 @@ pub(crate) fn panels_snapshot(dict: &WireDict) -> Result<PanelsSnapshot, Control
 pub(crate) fn panel_snapshot(value: &WireValue) -> Result<PanelSnapshot, ControlError> {
     let dict = required_dict(value, "panel")?;
     let size = dict_u32(dict, "size")?;
+    let geometry = Rect::new(
+        dict_i32(dict, "x")?,
+        dict_i32(dict, "y")?,
+        dict_i32(dict, "width")?,
+        dict_i32(dict, "height")?,
+    );
+    // Older producers omit the native window rect: it then equals the bar.
+    let window = if dict.contains_key("windowX") {
+        Rect::new(
+            dict_i32(dict, "windowX")?,
+            dict_i32(dict, "windowY")?,
+            dict_i32(dict, "windowWidth")?,
+            dict_i32(dict, "windowHeight")?,
+        )
+    } else {
+        geometry
+    };
     Ok(PanelSnapshot {
         output: OutputId::new(dict_string(dict, "output")?),
         edge: parse_edge(dict_string(dict, "edge")?)?,
         logical_size: u16::try_from(size).map_err(|_| invalid("panel size exceeds u16"))?,
         visible: dict_bool(dict, "visible")?,
-        geometry: Rect::new(
-            dict_i32(dict, "x")?,
-            dict_i32(dict, "y")?,
-            dict_i32(dict, "width")?,
-            dict_i32(dict, "height")?,
-        ),
+        geometry,
+        window,
     })
 }
 

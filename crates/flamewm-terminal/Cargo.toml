@@ -14,6 +14,7 @@ flamewm-api = { path = "../flamewm-api" }
 flamewm-clipboard = { path = "../flamewm-clipboard" }
 flamewm-control-core = { path = "../flamewm-control-core" }
 flamewm-control-dbus = { path = "../flamewm-control-dbus" }
+flamewm-explorer = { path = "../flamewm-explorer" }
 flamewm-dbus-reactor = { path = "../flamewm-dbus-reactor" }
 flamewm-image-core = { path = "../flamewm-image-core" }
 flamewm-profiler = { path = "../flamewm-profiler" }

@@ -45,6 +45,79 @@ fn popup_tile_mask_clears_corner_alpha_and_keeps_the_interior() {
     assert_eq!(&argb[0..4], &[0, 0, 0, 0]);
 }
 
+/// Every popup kind (taskbar menu, weather, volume, wifi, start menu, notification) reaches the
+/// compositor as an unmanaged surface with a published radius or none. Only a published radius
+/// earns the masked desktop tile; no radius, no tile, so the popup's own corners show the scene.
+#[test]
+fn popup_without_published_radius_gets_no_desktop_tile() {
+    assert_eq!(
+        unmanaged_backdrop_tile(false, false, false, false, 0),
+        BackdropTile::None,
+        "an opaque popup must not sit on an unmasked wallpaper tile"
+    );
+}
+
+#[test]
+fn popup_with_published_radius_gets_a_masked_tile() {
+    assert_eq!(
+        unmanaged_backdrop_tile(false, false, false, false, 28),
+        BackdropTile::Popup(28)
+    );
+}
+
+#[test]
+fn desktop_capture_flat_glass_and_desktop_layer_never_get_a_tile() {
+    assert_eq!(
+        unmanaged_backdrop_tile(true, false, false, false, 28),
+        BackdropTile::None
+    );
+    assert_eq!(
+        unmanaged_backdrop_tile(false, true, false, false, 28),
+        BackdropTile::None
+    );
+    assert_eq!(
+        unmanaged_backdrop_tile(false, false, true, false, 28),
+        BackdropTile::None
+    );
+}
+
+#[test]
+fn dock_keeps_its_own_tile_whatever_its_radius() {
+    assert_eq!(
+        unmanaged_backdrop_tile(false, false, false, true, 0),
+        BackdropTile::Dock
+    );
+    assert_eq!(
+        unmanaged_backdrop_tile(false, false, false, true, 24),
+        BackdropTile::Dock
+    );
+}
+
+/// The masked tile's transparent corner, composited ("over", premultiplied) onto an opaque window
+/// pixel, must leave that window's colour. The wallpaper green the tile was captured from must not
+/// reach the corner.
+#[test]
+fn masked_popup_corner_composites_over_the_window_beneath() {
+    let (w, h) = (40_usize, 30_usize);
+    let mut rgba: Vec<u8> = (0..w * h).flat_map(|_| [0x00, 0xff, 0x00, 255]).collect();
+    super::backdrop::round_popup_rgba(&mut rgba, w, h, 8);
+    let argb = premultiplied_argb_bytes(&rgba);
+    // Opaque red window pixel, in the same little-endian BGRA byte order as the tile.
+    let window = [0x00_u32, 0x00, 0xff];
+    for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+        let px = &argb[(y * w + x) * 4..(y * w + x) * 4 + 4];
+        let inverse = 255 - u32::from(px[3]);
+        let out: Vec<u32> = (0..3)
+            .map(|c| u32::from(px[c]) + window[c] * inverse / 255)
+            .collect();
+        assert_eq!(
+            out,
+            vec![0x00, 0x00, 0xff],
+            "corner ({x},{y}) shows the window"
+        );
+    }
+}
+
 #[test]
 fn popup_tile_mask_with_radius_zero_is_a_no_op() {
     let mut rgba = vec![0x11, 0x22, 0x33, 255, 1, 2, 3, 255];

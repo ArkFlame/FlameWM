@@ -18,8 +18,8 @@ use flamewm_weather::weather::{
 
 use crate::weather_provider::{CurlFetcher, OpenMeteo};
 
-/// Minimum spacing between periodic weather fetches (opening the popup always fetches).
-pub const WEATHER_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// Default spacing between periodic weather fetches (opening the popup always fetches). Configurable through the `weatherRefreshMinutes` setting, 1 to 60.
+pub const WEATHER_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// First retry delay after a failed fetch. Each consecutive failure doubles it, up to
 /// [`WEATHER_REFRESH_INTERVAL`]. Mirrors the shared reconnect schedule in
@@ -29,11 +29,9 @@ const WEATHER_RETRY_BASE: Duration = Duration::from_secs(30);
 /// Caps the shift so `1 << shift` stays small; the delay itself is capped separately.
 const WEATHER_RETRY_MAX_SHIFT: u32 = 6;
 
-fn weather_retry_delay(consecutive_failures: u8) -> Duration {
+fn weather_retry_delay(consecutive_failures: u8, cap: Duration) -> Duration {
     let shift = u32::from(consecutive_failures.saturating_sub(1)).min(WEATHER_RETRY_MAX_SHIFT);
-    WEATHER_RETRY_BASE
-        .saturating_mul(1_u32 << shift)
-        .min(WEATHER_REFRESH_INTERVAL)
+    WEATHER_RETRY_BASE.saturating_mul(1_u32 << shift).min(cap)
 }
 
 /// Write end handed to worker threads. Shared, so one pipe serves every worker of a loop.
@@ -141,6 +139,8 @@ pub struct WeatherHost {
     retry_at: Option<Instant>,
     /// Shared so the scheduler stays `Clone`; only the owning thread polls it.
     inflight: Option<Arc<Mutex<mpsc::Receiver<WeatherResult>>>>,
+    /// Periodic refresh spacing; set from the `weatherRefreshMinutes` setting.
+    refresh_interval: Duration,
 }
 
 impl WeatherHost {
@@ -154,6 +154,7 @@ impl WeatherHost {
             consecutive_failures: 0,
             retry_at: None,
             inflight: None,
+            refresh_interval: WEATHER_REFRESH_INTERVAL,
         }
     }
 
@@ -193,6 +194,14 @@ impl WeatherHost {
         self.state = state.begin_refresh(&self.settings);
     }
 
+    /// Sets the periodic refresh spacing from the `weatherRefreshMinutes` setting (clamped to
+    /// 1..=60 minutes; `None` or unset keeps the 5 minute default).
+    pub fn set_refresh_minutes(&mut self, minutes: Option<i64>) {
+        self.refresh_interval = minutes.map_or(WEATHER_REFRESH_INTERVAL, |m| {
+            Duration::from_secs(u64::try_from(m.clamp(1, 60)).unwrap_or(5) * 60)
+        });
+    }
+
     /// Called when the weather popup opens: fetch on the next tick.
     pub fn request_open_fetch(&mut self) {
         self.fetch_on_open = true;
@@ -210,7 +219,7 @@ impl WeatherHost {
                 Some(retry_at) => now >= retry_at,
                 None => self
                     .last_started
-                    .is_some_and(|started| now.duration_since(started) >= WEATHER_REFRESH_INTERVAL),
+                    .is_some_and(|started| now.duration_since(started) >= self.refresh_interval),
             }
     }
 
@@ -228,7 +237,7 @@ impl WeatherHost {
         }
         self.retry_at.or_else(|| {
             self.last_started
-                .map(|started| started + WEATHER_REFRESH_INTERVAL)
+                .map(|started| started + self.refresh_interval)
         })
     }
 
@@ -257,7 +266,9 @@ impl WeatherHost {
             self.state = state.finish_refresh(result);
             if failed {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                self.retry_at = Some(now + weather_retry_delay(self.consecutive_failures));
+                self.retry_at = Some(
+                    now + weather_retry_delay(self.consecutive_failures, self.refresh_interval),
+                );
             } else {
                 self.consecutive_failures = 0;
                 self.retry_at = None;
@@ -523,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn enabled_with_location_fetches_on_open_then_every_thirty_minutes() {
+    fn enabled_with_location_fetches_on_open_then_every_five_minutes() {
         let mut host = WeatherHost::new();
         host.apply_settings(settings(true, true));
         assert_eq!(host.state, WeatherState::Loading);
@@ -549,10 +560,24 @@ mod tests {
         host.tick(start, fetch);
         assert_eq!(calls.get(), 2);
 
-        host.tick(start + Duration::from_secs(29 * 60), fetch);
-        assert_eq!(calls.get(), 2, "still inside the 30 minute window");
+        host.tick(start + Duration::from_secs(299), fetch);
+        assert_eq!(calls.get(), 2, "still inside the five minute window");
         host.tick(start + WEATHER_REFRESH_INTERVAL, fetch);
         assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn refresh_minutes_setting_is_clamped_and_defaults_to_five() {
+        let mut host = WeatherHost::new();
+        assert_eq!(host.refresh_interval, Duration::from_secs(300));
+        host.set_refresh_minutes(Some(1));
+        assert_eq!(host.refresh_interval, Duration::from_secs(60));
+        host.set_refresh_minutes(Some(500));
+        assert_eq!(host.refresh_interval, Duration::from_secs(3600));
+        host.set_refresh_minutes(Some(-3));
+        assert_eq!(host.refresh_interval, Duration::from_secs(60));
+        host.set_refresh_minutes(None);
+        assert_eq!(host.refresh_interval, Duration::from_secs(300));
     }
 
     #[test]

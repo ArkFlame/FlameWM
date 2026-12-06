@@ -1,3 +1,17 @@
+## 0.2.3 — desktop popups, drop dialog, taskbar menu, fullscreen pointer, terminal fallback, idle CPU
+
+- Desktop: Move/Copy/Cancel dialog on file drop (popup window, off-thread, atomic move with no duplicate on refusal); clicking empty wallpaper deselects; entry menu, sticky menu, widget menu and convert wheel are popup windows above applications; stray overlays at startup hidden.
+- Popups: first paint no longer waits for a pointer move (event queue drained after map).
+- Taskbar: drag-hover over an entry activates it after 1 s (X11 verified on Xvfb); context menu has no Activate row, pin/unpin use pin icons above Close.
+- Explorer: editable path bar, lock badge, permission popup, atomic move.
+- Fullscreen games: pointer lock hint warp, relative-motion routing, click mapping through fullscreen stretch; hardware cursor preferred on DRM with software fallback (`FLAMEWM_CURSOR`), motion paced per frame.
+- Terminal: per-character Xft fallback, braille and Powerline glyphs, drop paste.
+- AI usage widget hidden when no login is configured; white ChatGPT logo.
+- Weather: the taskbar icon refreshes on its own every 5 minutes (setting `weatherRefreshMinutes`, 1 to 60).
+- Idle CPU: occlusion and damage work, composition measurements in docs/perf.
+- Not verified live: Wayland drag over the dock strip, pointer lock in a real game, hardware cursor on the Coradir machine, Firefox download/weather popups, Firefox snap titlebar, Bay Trail battery, DRM exit 134 root cause (panic forensics exist; no capture), widget gallery and config panel remain in the desktop document (not yet popups), architecture guard not run from the agent session.
+- Decision: no systemd user unit shipped (docs/PACKAGING-PRIORITY-DECISION.md).
+
 ## 0.2.2 — titlebar buttons, popup corners, widget menu, Firefox, terminal
 
 - Terminal: text no longer carries the default drop shadow (`--text-shadow:none` in the terminal document); test asserts no shadow in the paint tree.

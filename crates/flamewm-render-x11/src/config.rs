@@ -14,6 +14,9 @@ pub struct X11Config {
     /// XDND opt-in. `Some` advertises XdndAware and enables file drop-target and drag-source
     /// handling; the slot carries an outgoing drag request from the UI to the event loop.
     pub file_drag: Option<FileDragSlot>,
+    /// With `file_drag`: the window is a hover-only drop target (the taskbar). It reports
+    /// drag enter/over/leave with the entry under the pointer, never accepts, never converts.
+    pub file_drag_hover_only: bool,
 }
 
 /// Reserved action name for a settled window size. The event carries the size in `x` (width)
@@ -28,6 +31,9 @@ pub const FILE_DRAG_ENTER_ACTION: &str = "__flamewm.window.drag.enter";
 pub const FILE_DRAG_OVER_ACTION: &str = "__flamewm.window.drag.over";
 pub const FILE_DRAG_LEAVE_ACTION: &str = "__flamewm.window.drag.leave";
 pub const FILE_DRAG_DROP_ACTION: &str = "__flamewm.window.drag.drop";
+/// A drop the source requested as a move (`XdndActionMove`, or no action); same payload as
+/// `FILE_DRAG_DROP_ACTION`.
+pub const FILE_DRAG_DROP_MOVE_ACTION: &str = "__flamewm.window.drag.drop.move";
 /// Ark drag-out drop; `text` is `service` + U+001F + `object path`.
 pub const FILE_DRAG_EXTRACT_ACTION: &str = "__flamewm.window.drag.extract";
 
@@ -105,6 +111,9 @@ pub struct SurfaceConfig {
     pub initially_visible: bool,
     pub x: i32,
     pub y: i32,
+    /// Opt-in hover-only XDND target: drags over the surface report the entry under the pointer
+    /// (`text` of the enter/over events) so the shell can activate it after a hold.
+    pub file_drop_hover: bool,
 }
 
 /// Pure policy: overlay surfaces are never WM-managed, never in the
@@ -153,6 +162,7 @@ impl Default for SurfaceConfig {
             initially_visible: true,
             x: 0,
             y: 0,
+            file_drop_hover: false,
         }
     }
 }
@@ -395,6 +405,7 @@ impl Default for X11Config {
             identity: None,
             backdrop: None,
             file_drag: None,
+            file_drag_hover_only: false,
         }
     }
 }
@@ -410,8 +421,28 @@ impl From<SurfaceConfig> for X11Config {
             role: config.role.into(),
             identity: None,
             backdrop: None,
-            file_drag: None,
+            file_drag: config.file_drop_hover.then(FileDragSlot::default),
+            file_drag_hover_only: config.file_drop_hover,
         }
+    }
+}
+
+#[cfg(test)]
+mod drop_hover_config_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_opted_in_surface_becomes_a_hover_only_drop_target() {
+        let plain = X11Config::from(SurfaceConfig::default());
+        assert!(plain.file_drag.is_none());
+        assert!(!plain.file_drag_hover_only);
+
+        let hover = X11Config::from(SurfaceConfig {
+            file_drop_hover: true,
+            ..SurfaceConfig::default()
+        });
+        assert!(hover.file_drag.is_some(), "XdndAware and drop events");
+        assert!(hover.file_drag_hover_only, "never accepts or converts");
     }
 }
 

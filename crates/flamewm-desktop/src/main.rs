@@ -36,7 +36,10 @@ use flamewm_desktop_core::presentation::{
     BlankDesktopAction, blank_context_menu, blank_menu_parts, clamp_menu_anchor,
     confirm_menu_parts, context_menu_size, entry_menu_parts, parts_menu_rect, sticky_menu_parts,
 };
-use flamewm_desktop_core::selection::{SelectionModel, double_click_opens, rubber_visible};
+use flamewm_desktop_core::selection::{
+    SelectionModel, blank_press_clears, blank_release_keeps_selection, double_click_opens,
+    rubber_visible, secondary_keeps_group,
+};
 use flamewm_desktop_core::sticky_persistence;
 use flamewm_desktop_core::trash::{Trash, TrashLocation, TrashScope};
 use flamewm_integrations_linux::icons::IconKey;
@@ -70,6 +73,8 @@ mod convert_wheel;
 use convert_wheel::{WheelAction, WheelMode};
 mod downloads;
 mod drag;
+mod drop_confirm;
+mod drop_dialog;
 mod icon_names;
 mod icon_raster;
 use flamewm_debug::log_limit;
@@ -218,6 +223,7 @@ pub fn main() -> Result<(), String> {
         )
         .map_err(|error| format!("watch desktop directory: {error}"))?;
     let workspace = query_workspaces();
+    let drop_destination = directory.clone();
     let state_cell = std::rc::Rc::new(std::cell::RefCell::new({
         let mut state = DesktopState {
             directory,
@@ -253,6 +259,7 @@ pub fn main() -> Result<(), String> {
             launchers: BTreeMap::new(),
             menu: None,
             menu_rects: Vec::new(),
+            menu_popup: Some(menu_popup::MenuPopup::new()?),
             wheel_hover: None,
             wheel_highlight: None,
             wheel_mode: WheelMode::default(),
@@ -274,6 +281,12 @@ pub fn main() -> Result<(), String> {
             weather_visual_dirty: true,
             downloads,
             trash: TrashJobs::new()?,
+            drop_dialog: drop_dialog::DropDialog::new(
+                drop_destination,
+                home.clone(),
+                Some(drop_dialog::DropWindow::new()?),
+            ),
+            drop_jobs: drop_dialog::DropJobs::new()?,
             applied_cursor_theme: None,
             cursor_theme_failure: None,
             icon_theme: String::new(),
@@ -355,7 +368,9 @@ pub fn main() -> Result<(), String> {
     register_inotify(&mut reactor, inotify, dirty, changed)?;
     register_downloads(&mut reactor, &state_cell)?;
     register_icon_and_wallpaper_wakes(&mut reactor, &state_cell, &icons_pending);
+    register_menu_popup_wake(&mut reactor, &state_cell);
     register_trash_wake(&mut reactor, &state_cell);
+    register_drop_dialog_wakes(&mut reactor, &state_cell);
     let geometry_slot = WindowGeometrySlot::default();
     // Armed while a menu or the delete confirm is open: root presses reach the close path.
     let press_watch = RawPressWatch::default();
@@ -378,12 +393,16 @@ pub fn main() -> Result<(), String> {
             move |press: &RawPress, document| {
                 let mut guard = press_cell.borrow_mut();
                 let state = &mut *guard;
+                if let Err(error) = drop_dialog::on_outside_press(state, press.x, press.y) {
+                    eprintln!("desktop: drop dialog dismiss failed (continuing): {error}");
+                }
                 close_menus_on_outside_press(
                     press,
                     document,
                     &mut state.menu_rects,
                     &mut state.menu,
                     &mut state.pending_delete,
+                    &mut state.menu_popup,
                 )
             }
         },
@@ -426,7 +445,7 @@ pub fn main() -> Result<(), String> {
                     }
                     UiControllerEvent::Key(key) => handle_desktop_key(key, document, &mut state),
                     UiControllerEvent::Resized { .. } => Ok(()),
-                    UiControllerEvent::Drag(drag) => handle_desktop_drag(drag, &state),
+                    UiControllerEvent::Drag(drag) => handle_desktop_drag(drag, &mut state),
                     UiControllerEvent::Visibility { obscured } => {
                         widgets::set_obscured(document, &mut state, *obscured)
                     }
@@ -443,6 +462,7 @@ pub fn main() -> Result<(), String> {
             let flush_cell = std::rc::Rc::clone(&state_cell);
             let panels_flag = std::rc::Rc::clone(&panels_dirty);
             let reactor_watch = std::rc::Rc::clone(&press_watch);
+            let popup_dispatcher = workspace_mutations.clone();
             move |document| {
                 if panels_flag.replace(false) {
                     let mut state = flush_cell.borrow_mut();
@@ -487,6 +507,27 @@ pub fn main() -> Result<(), String> {
                 }
                 let state_cell = &flush_cell;
                 let mut state = state_cell.borrow_mut();
+                // Menu-popup actions arrive from their own connection; run them like window events.
+                let popup_actions = state
+                    .menu_popup
+                    .as_mut()
+                    .map(menu_popup::MenuPopup::take_actions)
+                    .unwrap_or_default();
+                if !popup_actions.is_empty()
+                    && let Err(error) = refresh_all(document, &mut state)
+                {
+                    eprintln!("desktop: refresh failed (continuing): {error}");
+                }
+                for action in &popup_actions {
+                    if let Err(error) =
+                        handle_event(action, document, &mut state, popup_dispatcher.as_ref())
+                    {
+                        eprintln!("desktop: menu popup action failed (continuing): {error}");
+                    }
+                }
+                if let Err(error) = drop_dialog::poll(&mut state) {
+                    eprintln!("desktop: drop dialog progress failed (continuing): {error}");
+                }
                 if let Err(error) = apply_pending_rubber(document, &mut state) {
                     eprintln!("desktop: rubber update failed (continuing): {error}");
                 }
@@ -771,6 +812,41 @@ fn register_trash_wake(
     warn_degraded("trash completion", registration);
 }
 
+/// Drop dialog: its popup connection (button presses and keyboard text), the worker completion
+/// fd, and the reactor slot that wakes the loop when the progress delay is due.
+fn register_drop_dialog_wakes(
+    reactor: &mut Reactor,
+    state_cell: &std::rc::Rc<std::cell::RefCell<DesktopState>>,
+) {
+    let (window_fd, jobs_fd) = {
+        let mut state = state_cell.borrow_mut();
+        state.drop_dialog.wake = reactor.owned_wake_deadline();
+        (state.drop_dialog.window_fd(), state.drop_jobs.wake_fd())
+    };
+    if let Some(fd) = window_fd {
+        let window_cell = std::rc::Rc::clone(state_cell);
+        let registration =
+            reactor.register_raw_fd_with_action(fd, calloop::Interest::READ, move |_, _| {
+                let mut state = window_cell.borrow_mut();
+                if let Err(error) = drop_dialog::on_window_event(&mut state) {
+                    eprintln!("desktop: drop dialog event failed (continuing): {error}");
+                }
+                FdAction::Continue
+            });
+        warn_degraded("drop dialog", registration);
+    }
+    let jobs_cell = std::rc::Rc::clone(state_cell);
+    let registration =
+        reactor.register_raw_fd_with_action(jobs_fd, calloop::Interest::READ, move |_, _| {
+            let mut state = jobs_cell.borrow_mut();
+            if let Err(error) = drop_dialog::on_jobs_done(&mut state) {
+                eprintln!("desktop: drop completion failed (continuing): {error}");
+            }
+            FdAction::Continue
+        });
+    warn_degraded("drop completion", registration);
+}
+
 fn register_downloads(
     reactor: &mut Reactor,
     state_cell: &std::rc::Rc<std::cell::RefCell<DesktopState>>,
@@ -792,6 +868,34 @@ fn register_downloads(
             .map_err(|error| format!("register downloads organizer: {error}"))?;
     }
     Ok(())
+}
+
+/// The menu popup has its own X connection. Its events are pumped here and queued; the desktop
+/// flush turn (which owns the desktop document) runs the queued actions.
+fn register_menu_popup_wake(
+    reactor: &mut Reactor,
+    state_cell: &std::rc::Rc<std::cell::RefCell<DesktopState>>,
+) {
+    let Some(fd) = state_cell
+        .borrow()
+        .menu_popup
+        .as_ref()
+        .map(menu_popup::MenuPopup::fd)
+    else {
+        return;
+    };
+    let popup_cell = std::rc::Rc::clone(state_cell);
+    let registration =
+        reactor.register_raw_fd_with_action(fd, calloop::Interest::READ, move |_, _| {
+            let mut state = popup_cell.borrow_mut();
+            if let Some(popup) = state.menu_popup.as_mut()
+                && let Err(error) = popup.pump()
+            {
+                eprintln!("desktop: menu popup pump failed (continuing): {error}");
+            }
+            FdAction::Continue
+        });
+    warn_degraded("menu popup", registration);
 }
 
 fn register_icon_and_wallpaper_wakes(
@@ -894,6 +998,7 @@ mod files;
 use files::*;
 mod menus;
 use menus::*;
+mod menu_popup;
 #[cfg(test)]
 #[path = "tests/work_area_tests.rs"]
 mod work_area_tests;
@@ -907,8 +1012,20 @@ mod general_settings_tests;
 mod icon_theme_tests;
 
 #[cfg(test)]
+#[path = "tests/convert_wheel_popup_tests.rs"]
+mod convert_wheel_popup_tests;
+#[cfg(test)]
+#[path = "tests/entry_menu_tests.rs"]
+mod entry_menu_tests;
+#[cfg(test)]
 #[path = "tests/outside_press_tests.rs"]
 mod outside_press_tests;
+#[cfg(test)]
+#[path = "tests/sticky_menu_tests.rs"]
+mod sticky_menu_tests;
+#[cfg(test)]
+#[path = "tests/widget_menu_popup_tests.rs"]
+mod widget_menu_popup_tests;
 
 #[cfg(test)]
 #[path = "tests/rename_button_tests.rs"]

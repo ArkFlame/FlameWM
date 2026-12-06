@@ -268,6 +268,7 @@ fn panel_clock_pager_tray_lay_out_inside_scaled_window() {
             logical_size: 72,
             visible: true,
             geometry: flamewm_api::Rect::new(0, 551, 1350, 90),
+            window: flamewm_api::Rect::new(0, 551, 1350, 90),
         });
     project_taskbar_height(&mut document, PanelView::first(&snapshot))
         .expect("taskbar size projects from the panel snapshot");
@@ -758,6 +759,47 @@ fn full_panel_projection_succeeds_on_real_artifact() {
 
 // TRIGGER: taskbar_css_size edge branches or project_taskbar_height sizing.
 #[test]
+fn floating_taskbar_bar_sits_on_the_far_side_of_its_margin_strip() {
+    use flamewm_api::panels::PanelSnapshot;
+    use flamewm_api::PanelEdge;
+    // Bar and window rects as `OutputPanel::panel_rect` / `window_rect` produce them at 100%
+    // with an 8 px margin on a 1920x1080 output.
+    let panel = |edge, bar: (i32, i32, i32, i32), window: (i32, i32, i32, i32)| PanelSnapshot {
+        output: flamewm_api::OutputId::new("default"),
+        edge,
+        logical_size: 44,
+        visible: true,
+        geometry: flamewm_api::Rect::new(bar.0, bar.1, bar.2, bar.3),
+        window: flamewm_api::Rect::new(window.0, window.1, window.2, window.3),
+    };
+    // Bottom: the window reaches the screen bottom and the bar is at its top, so no offset.
+    let bottom = panel(PanelEdge::Bottom, (8, 1028, 1904, 44), (8, 1028, 1904, 52));
+    assert_eq!(taskbar_css_offset(&bottom, 100), (0.0, 0.0));
+    // Top: the window starts at the screen top and the bar sits below the strip.
+    let top = panel(PanelEdge::Top, (8, 8, 1904, 44), (8, 0, 1904, 52));
+    assert_eq!(taskbar_css_offset(&top, 100), (0.0, 8.0));
+    // Left: the bar sits right of the strip.
+    let left = panel(PanelEdge::Left, (8, 8, 44, 1064), (0, 8, 52, 1064));
+    assert_eq!(taskbar_css_offset(&left, 100), (8.0, 0.0));
+    // Right: the window ends at the screen right edge and the bar is at its left.
+    let right = panel(PanelEdge::Right, (1868, 8, 44, 1064), (1868, 8, 52, 1064));
+    assert_eq!(taskbar_css_offset(&right, 100), (0.0, 0.0));
+    // Classic: window equals the bar, so there is nothing to offset.
+    let classic = panel(PanelEdge::Top, (0, 0, 1920, 44), (0, 0, 1920, 44));
+    assert_eq!(taskbar_css_offset(&classic, 100), (0.0, 0.0));
+    // The bar keeps its own size: the size comes from the bar rect, not the taller window.
+    assert_eq!(taskbar_css_size(&top, 100), (1904.0, 44.0));
+    // 125%: the 8 px margin is 10 device px and the offset converts to CSS px.
+    let scaled = panel(PanelEdge::Top, (10, 10, 1900, 55), (10, 0, 1900, 65));
+    let (x, y) = taskbar_css_offset(&scaled, 125);
+    assert_eq!(x, 0.0);
+    assert!(
+        (y - 8.0).abs() < 1e-4,
+        "10 device px at 125% is 8 CSS px, got {y}"
+    );
+}
+
+#[test]
 fn taskbar_size_fills_panel_window_on_every_edge() {
     use flamewm_api::panels::PanelSnapshot;
     use flamewm_api::PanelEdge;
@@ -767,6 +809,7 @@ fn taskbar_size_fills_panel_window_on_every_edge() {
         logical_size: 44,
         visible: true,
         geometry: flamewm_api::Rect::new(0, 0, width, height),
+        window: flamewm_api::Rect::new(0, 0, width, height),
     };
     // Bottom/Top: width spans the window, height is the bar thickness.
     assert_eq!(
@@ -819,4 +862,30 @@ fn vertical_taskbar_stacks_task_slots_on_the_vertical_axis() {
 fn usage_tray_cell_hides_below_the_clock_fit_threshold() {
     assert!(!super::usage_tray_fits(1080.0), "1080 px clips the clock");
     assert!(super::usage_tray_fits(1120.0));
+}
+
+/// The AI usage cell needs both a login (`TaskbarItems::usage`) and a bar wide enough for it.
+#[test]
+fn usage_cell_needs_a_login_and_a_wide_bar() {
+    let system = flamewm_api::system::SystemSnapshot::default();
+    let viewport = (1200.0, 72.0);
+    for (usage, fits, expected) in [
+        (true, true, true),
+        (false, true, false),
+        (true, false, false),
+        (false, false, false),
+    ] {
+        let mut document = decode_panel();
+        let items = TaskbarItems {
+            usage,
+            ..TaskbarItems::default()
+        };
+        project_status_tray(&mut document, &system, items, Some(fits))
+            .expect("status tray projects");
+        assert_eq!(
+            box_width(&document, "tray-usage", viewport) > 0.0,
+            expected,
+            "usage={usage} fits={fits}"
+        );
+    }
 }

@@ -20,6 +20,7 @@ macro_rules! shell_stage {
 
 mod dismiss;
 mod drag;
+mod file_drag_hover;
 mod helpers;
 mod media_keys;
 mod overflow_keys;

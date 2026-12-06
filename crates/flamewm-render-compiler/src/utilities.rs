@@ -689,12 +689,14 @@ mod tests {
     /// Update only for an intended dock change.
     /// Re-pinned 284_218 -> 284_243 for intended shell changes since a0a0034b (64a2c909 urgency tokens,
     /// d162695b media focus ring, b6e0b87b notification centre, 13a66467, 3966bd23, a8c1e394, d42da107).
+    /// Re-pinned 284_327 / 0x6577_9431_7844_305a -> 284_345 / 0x8700_f670_70f2_b502 on 2026-12-06: the default
+    /// accent is now red #D32F2F (ui/shell/flamewm.css gained the `--c-d32f2f` tone token, +18 bytes).
     #[test]
     fn dock_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("shell/dock.html");
         assert_eq!(
             compiled_page_digest(&page, false),
-            (284_327, 0x6577_9431_7844_305a)
+            (284_345, 0x8700_f670_70f2_b502)
         );
     }
 
@@ -725,12 +727,14 @@ mod tests {
     /// Re-pinned 889_084 / 0x159d_b574_68ca_77fc -> 889_077 / 0x68e4_7573_9c21_e599 on 2026-12-06 for the sidebar
     /// search: the nav-search button takes the shared `.pill-search` class (base/components.css is linked), and the
     /// empty state text reads "No results" (-7 bytes). Intended settings.html change.
+    /// Re-pinned 0x68e4_7573_9c21_e599 -> 0x9fee_7365_6b8e_e179 on 2026-12-06 at the same 889_077 bytes: the
+    /// default accent is now red #D32F2F (ui/settings.css `--accent`, `--on-accent` #ffffff, `.swatch-red`).
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, true),
-            (889_077, 0x68e4_7573_9c21_e599)
+            (889_077, 0x9fee_7365_6b8e_e179)
         );
     }
 

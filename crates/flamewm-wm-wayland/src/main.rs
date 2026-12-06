@@ -96,12 +96,14 @@ mod zoom;
 mod clipboard;
 #[path = "protocols/compat.rs"]
 mod compat;
+mod fullscreen_stretch;
 mod lock_cover;
 mod lock_global;
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 mod logind;
 mod model;
 mod output_layout;
+mod pointer_stats;
 mod presentation_scale;
 mod probe;
 mod profile;
@@ -310,6 +312,13 @@ fn run() -> Result<i32, Box<dyn Error>> {
         );
     }
 
+    // Shell priority, KWin-style: this thread runs the compositor and libinput, so it asks for
+    // real-time through RealtimeKit and degrades rung by rung. Children reset their own priority
+    // in `State::spawn`. A refusal is reported in this one line and never fails startup.
+    eprintln!(
+        "{}",
+        flamewm_integrations_linux::realtime::boost_shell_thread().line()
+    );
     let socket_name =
         std::env::var("FLAMEWM_WAYLAND_SOCKET").unwrap_or_else(|_| "wayland-flame".to_owned());
     let mut event_loop: EventLoop<State> = EventLoop::try_new().map_err(|error| {
@@ -583,6 +592,38 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     return TimeoutAction::Drop;
                 }
                 TimeoutAction::ToDuration(Duration::from_millis((total / u64::from(steps)).max(1)))
+            },
+        )?;
+    }
+
+    // Nested measurement: `FLAMEWM_WAYLAND_SCRIPT_MOVE=x0,y0,x1,y1,steps,start_ms,step_ms` moves the
+    // pointer back and forth between (x0,y0) and (x1,y1), one motion event every `step_ms`, after
+    // `start_ms`. No button and no grab, so it exercises the plain motion path (hover and static
+    // content). Inert when unset; read only here, so the tty backend never runs it.
+    if let Some(spec) = std::env::var("FLAMEWM_WAYLAND_SCRIPT_MOVE")
+        .ok()
+        .and_then(|value| {
+            let n: Vec<f64> = value
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            (n.len() == 7).then_some(n)
+        })
+    {
+        let (x0, y0, x1, y1) = (spec[0], spec[1], spec[2], spec[3]);
+        let steps = spec[4].max(1.0) as u32;
+        let (start, step_ms) = (spec[5] as u64, (spec[6] as u64).max(1));
+        let mut tick = 0_u32;
+        handle.insert_source(
+            Timer::from_duration(Duration::from_millis(start)),
+            move |_, (), state| {
+                let leg = tick / steps;
+                let t = f64::from(tick % steps) / f64::from(steps);
+                let (a, b) = if leg % 2 == 0 { (0.0, 1.0) } else { (1.0, 0.0) };
+                let k = a + (b - a) * t;
+                state.on_motion((x0 + (x1 - x0) * k, y0 + (y1 - y0) * k).into(), tick);
+                tick = tick.wrapping_add(1);
+                TimeoutAction::ToDuration(Duration::from_millis(step_ms))
             },
         )?;
     }

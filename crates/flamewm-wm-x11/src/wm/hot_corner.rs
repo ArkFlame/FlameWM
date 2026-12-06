@@ -26,6 +26,9 @@ pub(super) struct HotCornerState {
     pub(super) root_motion: bool,
     /// Whether hot corners are configured, so raw motion samples the pointer for dwell.
     pub(super) corners: bool,
+    /// A raw motion record arrived since the last sample. Samples are taken once per loop turn, not
+    /// per record: each sample is a blocking `QueryPointer` round trip to the X server.
+    pub(super) sample_pending: bool,
 }
 
 impl HotCornerState {
@@ -36,8 +39,15 @@ impl HotCornerState {
             deadline: None,
             root_motion: false,
             corners: false,
+            sample_pending: false,
         }
     }
+}
+
+/// Whether this loop turn owes a pointer sample: a raw motion record since the last one, or a dwell
+/// that came due. Many records in one turn share one round trip.
+pub(super) fn sample_owed(pending: bool, due: bool) -> bool {
+    pending || due
 }
 
 /// Corner containing the point, if it is within `CORNER_PX` of two edges of `output`.
@@ -78,6 +88,13 @@ pub(super) fn raw_motion_selected(corners: bool, shake: bool) -> bool {
     corners || shake
 }
 
+/// Corners fire only while no fullscreen client is active: a game (or video) that owns the screen
+/// must not have its edge pixels or a dwell turned into a shell action. Panels and docks are
+/// covered by a fullscreen window, so their corner would also be unreachable.
+pub(super) fn corner_sampling_allowed(fullscreen_active: bool) -> bool {
+    !fullscreen_active
+}
+
 /// Root event mask. Pointer motion is not in it: hot corners read raw motion instead.
 pub(super) fn root_event_mask() -> EventMask {
     EventMask::SUBSTRUCTURE_REDIRECT
@@ -93,6 +110,15 @@ impl<C: Connection> Wm<'_, C> {
     pub(super) fn hot_corner_sample(&mut self) -> Result<(), ReplyError> {
         if !self.hot_corner.corners {
             return Ok(());
+        }
+        let fullscreen_active = self
+            .active
+            .and_then(|client| self.clients.get(&client))
+            .is_some_and(|state| {
+                state.placement.mode == crate::frame::model::PlacementMode::Fullscreen
+            });
+        if !corner_sampling_allowed(fullscreen_active) {
+            return self.hot_corner_update(None);
         }
         let reply = self.conn.query_pointer(self.screen().root)?.reply()?;
         let corner = if reply.same_screen {
@@ -126,7 +152,8 @@ impl<C: Connection> Wm<'_, C> {
             .hot_corner
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline);
-        if due {
+        let pending = std::mem::take(&mut self.hot_corner.sample_pending);
+        if sample_owed(pending, due) {
             self.hot_corner_sample()?;
         }
         Ok(())
@@ -212,6 +239,27 @@ mod tests {
             hot_corner_wait(Some(now + ten), now, Some(hundred)),
             Some(ten)
         );
+    }
+
+    #[test]
+    fn a_turn_with_many_raw_records_owes_one_sample() {
+        // 1000 raw motion records in one turn set the flag; the turn's upkeep takes it once.
+        let mut pending = false;
+        let mut samples = 0u32;
+        for _ in 0..1000 {
+            pending = true;
+        }
+        let taken = std::mem::take(&mut pending);
+        if sample_owed(taken, false) {
+            samples += 1;
+        }
+        assert_eq!(samples, 1, "one QueryPointer per turn, not per record");
+        assert!(!pending, "the flag is consumed by the turn");
+        assert!(
+            !sample_owed(false, false),
+            "no record and no dwell: no round trip"
+        );
+        assert!(sample_owed(false, true), "a due dwell still samples");
     }
 
     #[test]

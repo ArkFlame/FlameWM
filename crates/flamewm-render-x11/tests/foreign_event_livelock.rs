@@ -98,6 +98,7 @@ fn events_for_other_windows_never_stall_the_event_loop() {
             identity: None,
             backdrop: None,
             file_drag: None,
+            file_drag_hover_only: false,
         };
         let result = Reactor::new()
             .map_err(|error| error.to_string())

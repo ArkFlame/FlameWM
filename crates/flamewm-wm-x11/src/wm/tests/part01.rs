@@ -41,6 +41,23 @@ fn non_desktop_configure_keeps_stack_intent() {
     }
 }
 
+/// Desktop menus live in a DropdownMenu popup window (`WindowKind::Popup`) beside the desktop
+/// window. The desktop stays forced below every normal window; the popup keeps its raise above the
+/// normal window it sits over, so the menu paints above that window.
+#[test]
+fn desktop_menu_popup_raise_is_kept_while_the_desktop_stays_below() {
+    let normal_window = 0x0040_0001;
+    let raise_over_window = ConfigureWindowAux::new()
+        .sibling(normal_window)
+        .stack_mode(StackMode::ABOVE);
+    let popup = desktop_stack_policy(raise_over_window, WindowKind::Popup);
+    assert_eq!(popup.stack_mode, Some(StackMode::ABOVE));
+    assert_eq!(popup.sibling, Some(normal_window));
+    let desktop = desktop_stack_policy(raise_over_window, WindowKind::Desktop);
+    assert_eq!(desktop.stack_mode, Some(StackMode::BELOW));
+    assert_eq!(desktop.sibling, None);
+}
+
 #[test]
 fn destroyed_window_races_are_not_fatal_but_other_errors_are() {
     use x11rb::x11_utils::X11Error;

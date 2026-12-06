@@ -277,6 +277,8 @@ enum Dialog {
     /// Unknown host key: `prompt` is `None` while the key is being fetched.
     HostKey {url:RemoteUrl, prompt:Option<HostKeyPrompt>},
     AuthFailed {url:RemoteUrl, password_possible:bool},
+    /// "Permission denied" acknowledge popup: the diagnosis names the owner, mode and fixes.
+    Access {diagnosis:flamewm_explorer::access::Diagnosis},
 }
 #[derive(Clone,Copy)]
 enum EditMode { Path, Search, Rename, PlaceName, Mode }
@@ -292,7 +294,8 @@ struct ExplorerApp {
     chooser_loading:bool, chooser_request:u64, places:Vec<Place>,
     /// Source file of the open "Convert to" picker; `None` when the picker is closed.
     convert_picker:Option<PathBuf>,
-    context:Option<(f32,f32)>, edit:Option<EditMode>, field:flamewm_explorer::TextField, rename_target:Option<PathBuf>, theme:ExplorerTheme, window:(f32,f32),
+    context:Option<(f32,f32)>, edit:Option<EditMode>, field:flamewm_explorer::TextField, rename_target:Option<PathBuf>, /// Folder or file of the last local create/rename, so a refusal can open its popup.
+    op_path:Option<(PathBuf,flamewm_explorer::access::Operation)>, theme:ExplorerTheme, window:(f32,f32),
     last_click:Option<(PathBuf,Instant)>, progress:Option<progress::Snapshot>,
     context_on_entry:bool, rubber:Option<((f32,f32),(f32,f32))>, activity:Option<String>, busy:bool,
     row_drag:Option<RowDrag>, drop_folder:Option<PathBuf>, file_drag_out:Option<Vec<PathBuf>>,
@@ -343,7 +346,9 @@ mod app {
     mod convert;
     mod scroll;
     mod input;
-    mod projection;
+    pub(crate) mod projection;
+    mod access_ui;
+    mod address_bar;
 }
 
 
@@ -601,6 +606,14 @@ mod input_focus_tests;
 #[cfg(test)]
 #[path = "tests/navigation_worker_tests.rs"]
 mod navigation_worker_tests;
+
+#[cfg(test)]
+#[path = "tests/address_bar_tests.rs"]
+mod address_bar_tests;
+
+#[cfg(test)]
+#[path = "tests/access_dialog_tests.rs"]
+mod access_dialog_tests;
 
 /// Which image fills a row's icon slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

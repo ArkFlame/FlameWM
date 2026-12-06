@@ -103,8 +103,9 @@ pub fn project_status_tray_async(
     document: &mut impl UiDocumentAccess,
     snapshot: &ShellSnapshot,
     items: TaskbarItems,
+    usage_fits: bool,
 ) -> Result<(), String> {
-    crate::projection::project_status_tray(document, &snapshot.system, items, None)
+    crate::projection::project_status_tray(document, &snapshot.system, items, Some(usage_fits))
 }
 
 /// `PanelsChanged` -> geometry/layout ownership counts only (slot/pager
@@ -167,7 +168,8 @@ pub(super) fn project_panel_scoped(
         )?;
     }
     if scope.tray {
-        project_status_tray_async(document, view.snapshot, view.items)?;
+        let usage_fits = crate::projection::panel_usage_fits(&view);
+        project_status_tray_async(document, view.snapshot, view.items, usage_fits)?;
     }
     if scope.task_slots && scope.pager && scope.tray && scope.geometry {
         crate::projection::project_clock(document)?;

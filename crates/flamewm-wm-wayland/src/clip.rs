@@ -62,6 +62,9 @@ uniform vec2 src_size;
 uniform vec2 geo_size;
 uniform vec4 corner_radius;
 uniform float y_flip;
+// Clip band in element-local pixels as (x0, y0, x1, y1). The whole element for ordinary surfaces;
+// a floating taskbar's bar for a Dock. Outside it the fragment is transparent.
+uniform vec4 band;
 
 // One corner's coverage, chosen by the quadrant the fragment is in: 1 everywhere except outside
 // that corner's arc, where it ramps to 0 over one pixel. Only the fragment's own corner may clip
@@ -101,7 +104,11 @@ void main() {
     vec2 uv = vec2(v_coords.x, mix(v_coords.y, 1.0 - v_coords.y, y_flip));
     vec2 geo_px = (uv * buf_size - src_origin) * (geo_size / src_size);
 
-    float coverage = corner_coverage(geo_px, geo_size, corner_radius);
+    // Corners are rounded inside the band, so a bar that does not start at the element's corners
+    // (a floating taskbar's strip) still gets its own rounded silhouette.
+    float coverage = 0.0;
+    if (geo_px.x >= band.x && geo_px.y >= band.y && geo_px.x <= band.z && geo_px.y <= band.w)
+        coverage = corner_coverage(geo_px - band.xy, band.zw - band.xy, corner_radius);
 
     color *= alpha * coverage;
 
@@ -118,13 +125,14 @@ void main() {
 ///
 /// The names, order and types are asserted against [`SHADER`] by the tests: a uniform Smithay does
 /// not know is a render error, and a mistyped GLSL type is silently ignored by `glUniform*`.
-const UNIFORMS: [(&str, UniformType); 6] = [
+const UNIFORMS: [(&str, UniformType); 7] = [
     ("buf_size", UniformType::_2f),
     ("src_origin", UniformType::_2f),
     ("src_size", UniformType::_2f),
     ("geo_size", UniformType::_2f),
     ("corner_radius", UniformType::_4f),
     ("y_flip", UniformType::_1f),
+    ("band", UniformType::_4f),
 ];
 
 /// Compiles the clip program. The caller caches it: compiling per frame would be a shader build
@@ -198,9 +206,22 @@ impl Geometry {
         ]
     }
 
-    /// The uniforms the shader reads, ready for the frame's program override.
+    /// The uniforms the shader reads, ready for the frame's program override. The clip band is the
+    /// whole element: every program user that is not a banded Dock gets an unclipped silhouette.
     #[must_use]
     pub fn uniforms(&self, radii: [u8; 4]) -> Vec<Uniform<'static>> {
+        self.uniforms_banded(radii, None)
+    }
+
+    /// [`Self::uniforms`] with the clip band `(x, y, w, h)` in element-local pixels. `None` is the
+    /// whole element.
+    #[must_use]
+    pub fn uniforms_banded(&self, radii: [u8; 4], band: Option<[i32; 4]>) -> Vec<Uniform<'static>> {
+        let (w, h) = self.geo_size;
+        let band = match band {
+            Some([x, y, bw, bh]) => [x as f32, y as f32, (x + bw) as f32, (y + bh) as f32],
+            None => [0.0, 0.0, w, h],
+        };
         vec![
             Uniform::new("buf_size", self.buf_size),
             Uniform::new("src_origin", self.src_origin),
@@ -208,6 +229,7 @@ impl Geometry {
             Uniform::new("geo_size", self.geo_size),
             Uniform::new("corner_radius", radii.map(f32::from)),
             Uniform::new("y_flip", if self.y_inverted { 1.0 } else { 0.0 }),
+            Uniform::new("band", band),
         ]
     }
 }
@@ -222,6 +244,8 @@ pub struct RoundedSurfaceElement {
     /// Physical pixels per corner, `corner_radius` uniform order. The caller converts the logical
     /// radii with the output scale before building the element, the same scale its geometry uses.
     radii: [u8; 4],
+    /// Element-local clip band `(x, y, w, h)` in physical pixels; `None` clips to the whole element.
+    band: Option<[i32; 4]>,
 }
 
 impl RoundedSurfaceElement {
@@ -247,7 +271,16 @@ impl RoundedSurfaceElement {
             inner,
             program: program.clone(),
             radii,
+            band: None,
         }
+    }
+
+    /// Clips the element to `band` (`x, y, w, h`, element-local physical px) instead of its whole
+    /// geometry. Pixels outside it are transparent and the corner radii round the band.
+    #[must_use]
+    pub fn with_band(mut self, band: [i32; 4]) -> Self {
+        self.band = Some(band);
+        self
     }
 
     /// The src/dst mapping for one draw, or `None` if this texture cannot be clipped after all.
@@ -300,7 +333,11 @@ impl Element for RoundedSurfaceElement {
 
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
         let regions = self.inner.opaque_regions(scale);
-        clipped_opaque_regions(&regions, self.inner.geometry(scale).size, self.radii)
+        let clip = match self.band {
+            Some([x, y, w, h]) => Rectangle::new((x, y).into(), (w, h).into()),
+            None => Rectangle::from_size(self.inner.geometry(scale).size),
+        };
+        clipped_opaque_regions_within(&regions, clip, self.radii)
             .into_iter()
             .collect()
     }
@@ -332,7 +369,10 @@ impl RenderElement<GlowRenderer> for RoundedSurfaceElement {
         };
         {
             let gles: &mut GlesFrame<'_, '_> = frame.borrow_mut();
-            gles.override_default_tex_program(self.program.clone(), geometry.uniforms(self.radii));
+            gles.override_default_tex_program(
+                self.program.clone(),
+                geometry.uniforms_banded(self.radii, self.band),
+            );
         }
         let drawn = self.inner.draw(frame, src, dst, damage, opaque_regions);
         // The override is frame state, not element state: leaving it set would clip every later
@@ -353,12 +393,25 @@ pub fn clipped_opaque_regions(
     geo: Size<i32, Physical>,
     radii: [u8; 4],
 ) -> Vec<Rectangle<i32, Physical>> {
-    let element = Rectangle::from_size(geo);
+    clipped_opaque_regions_within(regions, Rectangle::from_size(geo), radii)
+}
+
+/// [`clipped_opaque_regions`] for a clip band inside the element: `regions` are cut to `clip`
+/// (element-local), and the corner squares are those of `clip`'s own rounded corners.
+#[must_use]
+pub fn clipped_opaque_regions_within(
+    regions: &[Rectangle<i32, Physical>],
+    clip: Rectangle<i32, Physical>,
+    radii: [u8; 4],
+) -> Vec<Rectangle<i32, Physical>> {
     let local: Vec<Rectangle<i32, Physical>> = regions
         .iter()
-        .filter_map(|region| element.intersection(*region))
+        .filter_map(|region| clip.intersection(*region))
         .collect();
-    let corners = corner_squares(geo, radii);
+    let corners: Vec<Rectangle<i32, Physical>> = corner_squares(clip.size, radii)
+        .into_iter()
+        .map(|square| Rectangle::new(square.loc + clip.loc, square.size))
+        .collect();
     if corners.is_empty() {
         return local;
     }
@@ -496,13 +549,51 @@ mod tests {
             "one definition, one call"
         );
         assert!(SHADER.contains("float corner_coverage(vec2 p, vec2 size, vec4 radius)"));
-        assert!(
-            SHADER.contains("float coverage = corner_coverage(geo_px, geo_size, corner_radius);")
-        );
+        assert!(SHADER.contains(
+            "coverage = corner_coverage(geo_px - band.xy, band.zw - band.xy, corner_radius);"
+        ));
         assert!(SHADER.contains("} else {\n        return 1.0;\n    }"));
         assert!(
             !SHADER.contains("corner_coverage(geo_px, vec2("),
             "no per-corner product"
+        );
+    }
+
+    /// A floating taskbar's band is clipped out of the strip: the shader declares the band, and
+    /// fragments outside it get no coverage at all.
+    #[test]
+    fn shader_clips_to_the_band_and_is_transparent_outside_it() {
+        assert!(SHADER.contains("uniform vec4 band;"));
+        assert!(SHADER.contains("if (geo_px.x >= band.x && geo_px.y >= band.y"));
+        assert!(SHADER.contains("float coverage = 0.0;"));
+        assert!(UNIFORMS.iter().any(|(name, _)| *name == "band"));
+    }
+
+    /// Opaque regions of a banded dock stay inside the bar, and the bar's own corners are cut.
+    #[test]
+    fn banded_opaque_regions_stay_inside_the_bar_and_round_its_corners() {
+        // A 100x40 surface whose bar is the top 20 rows, with the strip below it.
+        let full = [Rectangle::new((0, 0).into(), (100, 40).into())];
+        let bar = Rectangle::new((0, 0).into(), (100, 20).into());
+        let clipped = clipped_opaque_regions_within(&full, bar, [6, 6, 6, 6]);
+        assert!(!clipped.is_empty());
+        assert!(
+            clipped.iter().all(|rect| rect.loc.y + rect.size.h <= 20),
+            "no opaque claim in the strip: {clipped:?}"
+        );
+        for corner in corner_squares(bar.size, [6, 6, 6, 6]) {
+            let shifted = Rectangle::new(corner.loc, corner.size);
+            assert!(
+                clipped
+                    .iter()
+                    .all(|rect| rect.intersection(shifted).is_none()),
+                "a rounded corner of the bar is not opaque"
+            );
+        }
+        // An unbanded clip is the whole element, exactly as before.
+        assert_eq!(
+            clipped_opaque_regions_within(&full, Rectangle::from_size((100, 40).into()), [0; 4]),
+            full.to_vec()
         );
     }
 

@@ -144,6 +144,7 @@ pub(super) fn init_backend(
         sync_defer_logged: false,
         sync_fail_logged: false,
         input_failures: 0,
+        motion: Default::default(),
         handle: handle.clone(),
     }));
     {

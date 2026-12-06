@@ -120,6 +120,12 @@ impl ShellSurfaces {
             runtime
                 .set_dock_frame(record.panel, edge, radius, None)
                 .map_err(|error| format!("panel dock frame: {error:?}"))?;
+            // Floating: the window is the bar plus the margin strip, so shape it to the bar band and
+            // route strip pointers to the entries. Classic: the whole window is the bar.
+            let band = edge.map(|edge| (edge, u32::try_from(panel.thickness()).unwrap_or(0)));
+            runtime
+                .set_panel_band(record.panel, band)
+                .map_err(|error| format!("panel band: {error:?}"))?;
         }
         Ok(())
     }
@@ -567,11 +573,12 @@ impl ShellSurfaces {
     }
 
     /// F10: `move_resize` every panel native surface to its synced snapshot
-    /// geometry. Returns `true` when at least one `move_resize` was issued.
+    /// window rect (the bar plus any floating margin). Returns `true` when at least one
+    /// `move_resize` was issued.
     pub fn move_panel_to_synced(&self, runtime: &mut SurfaceRuntime) -> Result<bool, String> {
         let mut moved = false;
         for record in &self.panels {
-            let target = record.placement.panel.geometry;
+            let target = record.placement.panel.window;
             let current = runtime
                 .surface_device_rect(record.panel)
                 .map_or(target, |rect| {

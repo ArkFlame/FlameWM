@@ -1,4 +1,6 @@
 use super::*;
+use crate::model::occlusion;
+use crate::model::{Rect, WindowId};
 use crate::startup::{
     MAX_PAGEFLIP_RECOVERIES, PAGEFLIP_STALL, PAGEFLIP_STALL_WINDOW, StallAction, stall_action,
     stall_detail,
@@ -11,6 +13,9 @@ use crate::startup::{
 /// `state`'s dirty flag so that in-flight pass or the next vblank picks it up.
 pub(super) fn render_all(state: &mut State, drm: &Rc<RefCell<Drm>>) {
     let _span = crate::profile::render();
+    // Pending pointer motion is applied inside `Drm::paint`, only when that paint draws a frame. A
+    // motion that arrives while a flip is in flight stays batched for the vblank that draws, so
+    // this entry point never sends clients a motion per libinput report.
     let Ok(mut d) = drm.try_borrow_mut() else {
         return;
     };
@@ -265,14 +270,33 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
 /// `ControlDevice::set_master` on `DrmDevice` (E0599), so `activate` on the existing fd is the
 /// operation that fails on a revoked descriptor — and that failure is what routes the resume to
 /// Frame callbacks for every surface that can be on screen; same set as the nested backend.
+/// Callback interval for a window fully covered by one above it (see `send_frame_callbacks`).
+const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
+
 pub(super) fn send_frame_callbacks(state: &State) {
     let time = Duration::from_millis(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64),
     );
-    let throttle = Some(Duration::from_millis(16));
+    let refresh = Some(Duration::from_millis(16));
     let output = &state.output;
+    // A window fully inside one window above it is not seen, so its client gets one callback per
+    // `OCCLUDED_FRAME_INTERVAL` instead of one per refresh. An uncovered window keeps the refresh
+    // pacing: a window revealed by a raise is never held behind a recent timestamp.
+    let order: Vec<(WindowId, Rect)> = state
+        .model
+        .visible_top_first_iter()
+        .filter_map(|id| state.model.get(id).map(|window| (id, window.frame())))
+        .collect();
+    let covered = occlusion::occluded(&order);
+    let throttle_for = |id: WindowId| {
+        if covered.contains(&id) {
+            Some(OCCLUDED_FRAME_INTERVAL)
+        } else {
+            refresh
+        }
+    };
     for (id, top) in &state.toplevels {
         // Hidden windows are skipped: a frame callback unblocks the client's next commit, so a
         // window on another workspace or minimised would keep rasterising off screen every refresh.
@@ -280,6 +304,7 @@ pub(super) fn send_frame_callbacks(state: &State) {
             continue;
         }
         let surface = top.wl_surface();
+        let throttle = throttle_for(*id);
         send_frames_surface_tree(surface, output, time, throttle, |_, _| Some(output.clone()));
         for (popup, _) in PopupManager::popups_for_surface(surface) {
             send_frames_surface_tree(popup.wl_surface(), output, time, throttle, |_, _| {
@@ -287,13 +312,16 @@ pub(super) fn send_frame_callbacks(state: &State) {
             });
         }
     }
-    let x11 = state
+    let managed_x11 = state
         .x11
         .iter()
         .filter(|(id, _)| !state.model.is_hidden(*id))
-        .map(|(_, window)| window)
-        .chain(state.unmanaged.iter().map(|entry| &entry.surface));
-    for surface in x11.filter_map(smithay::xwayland::X11Surface::wl_surface) {
+        .filter_map(|(id, window)| Some((throttle_for(*id), window.wl_surface()?)));
+    let unmanaged_x11 = state
+        .unmanaged
+        .iter()
+        .filter_map(|entry| Some((refresh, entry.surface.wl_surface()?)));
+    for (throttle, surface) in managed_x11.chain(unmanaged_x11) {
         send_frames_surface_tree(&surface, output, time, throttle, |_, _| {
             Some(output.clone())
         });
@@ -306,7 +334,7 @@ pub(super) fn send_frame_callbacks(state: &State) {
                 layer.layer_surface().wl_surface(),
                 output,
                 time,
-                throttle,
+                Some(Duration::from_millis(16)),
                 |_, _| Some(output.clone()),
             );
         }

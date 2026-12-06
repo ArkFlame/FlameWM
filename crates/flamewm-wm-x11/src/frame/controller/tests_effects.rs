@@ -286,7 +286,7 @@ fn resize_right_and_bottom_right_local_origin_constant() {
 }
 
 #[test]
-fn fullscreen_uses_screen_rect_and_restores_exact_snapshot() {
+fn fullscreen_covers_the_whole_output_over_docks_and_restores_exact_snapshot() {
     let mut s0 = floating_state();
     s0.work_area = RootRect::new(0, 24, 1920, 1056);
     s0.screen_rect = RootRect::new(0, 0, 1920, 1080);
@@ -305,6 +305,7 @@ fn fullscreen_uses_screen_rect_and_restores_exact_snapshot() {
 fn fullscreen_entry_drops_chrome_extents_and_exit_keeps_decoration_extents() {
     let mut s0 = floating_state();
     s0.extents = FrameExtents::new(31, 1);
+    s0.work_area = RootRect::new(0, 24, 1366, 736);
     s0.screen_rect = RootRect::new(0, 0, 1366, 760);
     let (s1, e1) = reduce(&s0, FrameEvent::ToggleFullscreen);
     assert_eq!(s1.extents, FrameExtents::new(0, 0));

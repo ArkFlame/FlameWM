@@ -28,6 +28,10 @@ impl ShellLoop {
         event: SurfaceEvent,
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
+        // File drags over a hover-only taskbar: never a click, never the dock.
+        if self.route_file_drag_hover(&event, Instant::now()) {
+            return Ok(());
+        }
         if Some(event.surface) == self.dock_surface {
             return self.route_dock_event(runtime, &event);
         }
@@ -224,7 +228,7 @@ impl ShellLoop {
                 return self.close_transients(runtime);
             }
             if let Some(next) = overflow_menu_step(payload, overflow_rows, self.overflow_row) {
-                self.overflow_row = next;
+                self.overflow_row = Some(next);
                 return self.project_overflow_menu(runtime);
             }
         }
@@ -601,7 +605,10 @@ impl ShellLoop {
         action: &str,
     ) -> Result<bool, UiBackendError> {
         if let Some(program) = general_settings_launch(action) {
-            if let Err(error) = std::process::Command::new(program).spawn() {
+            let mut command = std::process::Command::new(program);
+            if let Err(error) =
+                flamewm_integrations_linux::realtime::spawn_user_program(&mut command)
+            {
                 eprintln!("flamewm-shell: spawn {program}: {error}");
             }
             self.shell.dispatch("popover.close");

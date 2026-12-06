@@ -9,7 +9,7 @@
   --c-555a5f:#555a5f; --c-569cd6:#569cd6; --c-62686d:#62686d; --c-7f878e26:#7f878e26; --c-87919b:#87919b; --c-8f969c:#8f969c;
   --c-949ca3:#949ca3; --c-9b59b6:#9b59b6; --c-9ca3a9:#9ca3a9; --c-9fa6ac:#9fa6ac; --c-abb2b8:#abb2b8; --c-aeb4ba:#aeb4ba;
   --c-aeb9cc:#aeb9cc; --c-c9cdd1:#c9cdd1; --c-ce9178:#ce9178; --c-d2d6da:#d2d6da; --c-d4d4d4:#d4d4d4; --c-d5d8da:#d5d8da;
-  --c-df703e:#df703e; --c-dfe2e4:#dfe2e4; --c-e7eaed:#e7eaed; --c-ef4048:#ef4048; --c-f0f2f3:#f0f2f3; --c-f39c12:#f39c12;
+  --c-df703e:#df703e; --c-dfe2e4:#dfe2e4; --c-e7eaed:#e7eaed; --c-d32f2f:#d32f2f; --c-ef4048:#ef4048; --c-f0f2f3:#f0f2f3; --c-f39c12:#f39c12;
   --c-ff9c9f:#ff9c9f;
   --c-ffffff:#ffffff; --c-000000:#000000;
   --weather-pill:#00000066;
@@ -72,7 +72,7 @@ input { cursor:text; }
 .accent-palette { height:54px; padding:var(--space-lg) 13px; display:flex; align-items:center; gap:9px; }
 .accent-swatch { width:31px; height:31px; border:2px solid var(--rim); border-radius:15px; }
 .accent-swatch:hover { border-color:var(--strong); }
-.swatch-red { background:var(--c-ef4048); }.swatch-blue { background:var(--c-3daee9); }.swatch-purple { background:var(--c-9b59b6); }.swatch-teal { background:var(--c-1abc9c); }.swatch-green { background:var(--c-54d56b); }.swatch-amber { background:var(--c-f39c12); }
+.swatch-red { background:var(--c-d32f2f); }.swatch-blue { background:var(--c-3daee9); }.swatch-purple { background:var(--c-9b59b6); }.swatch-teal { background:var(--c-1abc9c); }.swatch-green { background:var(--c-54d56b); }.swatch-amber { background:var(--c-f39c12); }
 .toggle-on { width:40px; height:22px; padding:var(--sp-1); background:var(--accent); border-radius:var(--radius-xl); display:flex; align-items:center; justify-content:flex-end; }
 .toggle-on div, .toggle-off div { width:18px; height:18px; background:var(--c-ffffff); border-radius:var(--radius-lg); }
 .toggle-off { width:40px; height:22px; padding:var(--sp-1); background:var(--c-555a5f); border-radius:var(--radius-xl); display:flex; align-items:center; }.display-layout { width:100%; height:146px; padding:var(--sp-4); display:flex; align-items:flex-end; gap:var(--sp-4); background:var(--c-181a1c); border:1px solid var(--rim); border-radius:var(--radius-md); }

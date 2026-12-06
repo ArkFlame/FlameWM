@@ -80,6 +80,8 @@ fn test_app() -> App {
         clipboard: None,
         events,
         wake,
+        drop_hover: false,
+        ark_drops: Vec::new(),
         first_launch: None,
         packaged_root: PathBuf::from("/"),
         ui: crate::ui::UiCache::default(),

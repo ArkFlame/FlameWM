@@ -153,6 +153,7 @@ fn drop_scenario(display: &str) {
             identity: None,
             backdrop: None,
             file_drag: Some(FileDragSlot::default()),
+            file_drag_hover_only: false,
         };
         let mut reactor = Reactor::new().map_err(|error| error.to_string())?;
         run_with_controller_events_with_reactor_geometry(
@@ -329,6 +330,7 @@ fn drag_scenario(display: &str) {
             identity: None,
             backdrop: None,
             file_drag: Some(FileDragSlot::default()),
+            file_drag_hover_only: false,
         };
         let slot = config.file_drag.clone().expect("drag slot");
         let mut reactor = Reactor::new().map_err(|error| error.to_string())?;

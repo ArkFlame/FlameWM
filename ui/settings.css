@@ -1,4 +1,4 @@
-:root { --rim:#ffffff7f; --hover-fill:#ffffff40; --pressed-fill:#ffffff26; --nav-hover:#ffffff12; --nav-pressed:#ffffff1f; --accent:#3daee9; --on-accent:#181b1e; --accent-soft:#3daee938; --card:#00000033; --line:#ffffff1a; --line-soft:#ffffff14; --control:#ffffff14; --control-edge:#00000000; --track:#ffffff47; --text:#f7f9ff; --text-secondary:#f7f9ffd9; --quiet:#8492aa; }
+:root { --rim:#ffffff7f; --hover-fill:#ffffff40; --pressed-fill:#ffffff26; --nav-hover:#ffffff12; --nav-pressed:#ffffff1f; --accent:#d32f2f; --on-accent:#ffffff; --accent-soft:#d32f2f38; --card:#00000033; --line:#ffffff1a; --line-soft:#ffffff14; --control:#ffffff14; --control-edge:#00000000; --track:#ffffff47; --text:#f7f9ff; --text-secondary:#f7f9ffd9; --quiet:#8492aa; }
 body { width:100%; height:100%; margin:0; display:flex; overflow:hidden; color:var(--text); font-size:var(--font-md); }
 button { padding:0; border-width:0; border-color:transparent; background:transparent; color:var(--text); font-size:var(--font-md); cursor:default; }
 .settings-nav { width:187px; height:100%; flex-grow:0; display:flex; flex-direction:column; position:relative; padding:0; overflow:hidden; }
@@ -63,7 +63,7 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 .accent-swatch { width:28px; height:28px; border:2px solid var(--rim); border-radius:14px; display:flex; align-items:center; justify-content:center; }
 .swatch-dot { width:9px; height:9px; border-radius:5px; background:#f7f9ff; }
 .accent-swatch:hover { border-color:white; }
-.swatch-black { background:#191b1d; }.swatch-white { background:#ffffff; }.swatch-red { background:#ef4048; }.swatch-blue { background:#3daee9; }.swatch-purple { background:#9b59b6; }.swatch-teal { background:#1abc9c; }
+.swatch-black { background:#191b1d; }.swatch-white { background:#ffffff; }.swatch-red { background:#d32f2f; }.swatch-blue { background:#3daee9; }.swatch-purple { background:#9b59b6; }.swatch-teal { background:#1abc9c; }
 .toggle-slots { width:36px; height:22px; position:relative; flex-grow:0; }
 .toggle { width:36px; height:22px; padding:2px; position:absolute; left:0; top:0; display:flex; align-items:center; border-radius:var(--radius-xl); }
 .toggle-on { justify-content:flex-end; background:var(--accent); }.toggle-off { justify-content:flex-start; background:var(--track); }

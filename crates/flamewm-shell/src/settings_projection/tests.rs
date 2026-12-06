@@ -785,6 +785,22 @@ fn opacity_percent_maps_to_alpha_bounds() {
 }
 
 #[test]
+fn fresh_settings_snapshot_projects_the_red_default_accent() {
+    // A snapshot with no saved accent must paint the shell with the red product default.
+    let mut doc = RecordingUiDoc::default();
+    project(&mut doc, &SettingsSnapshot::new(1), SurfaceKind::Start).expect("start projection");
+    assert_eq!(
+        doc.variables["--accent"],
+        UiColor {
+            r: 0xd3,
+            g: 0x2f,
+            b: 0x2f,
+            a: 0xff,
+        }
+    );
+}
+
+#[test]
 fn accent_change_reprojects_every_accent_derived_token() {
     const TOKEN_ALPHAS: [(&str, u8); 8] = [
         ("--accent", 0xff),

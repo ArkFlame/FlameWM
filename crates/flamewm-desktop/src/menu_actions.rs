@@ -47,7 +47,7 @@ pub(crate) fn handle_menu_action(
                 |menu| menu.anchor,
             );
             state.menu = None;
-            hide_menus(document, &mut state.menu_rects)?;
+            hide_menus(document, state)?;
             widgets::open_gallery(document, state, anchor)?;
         }
         "menu.desktop" => {
@@ -172,7 +172,7 @@ pub(crate) fn handle_menu_action(
             let Some(path) = path else {
                 return sync_menu(document, state);
             };
-            hide_menus(document, &mut state.menu_rects)?;
+            hide_menus(document, state)?;
             state.pending_delete = Some(vec![path]);
             show_confirm(document, state)?;
         }

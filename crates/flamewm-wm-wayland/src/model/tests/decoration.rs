@@ -74,3 +74,49 @@ fn client_side_negotiation_keeps_the_client_rect_and_reports_only_changes() {
         "unknown window is ignored"
     );
 }
+
+/// xdg default by decoration-object presence: no object means the client draws its own frame
+/// (KWin `ClientPreference`); a bound object with no request resolves to server-side.
+#[test]
+fn xdg_default_follows_decoration_object_presence() {
+    use crate::model::xdg_client_side;
+    assert!(
+        xdg_client_side(false),
+        "no xdg-decoration object: client draws its frame"
+    );
+    assert!(
+        !xdg_client_side(true),
+        "bound object defaults to server-side"
+    );
+}
+
+/// A toplevel with no decoration object (GTK3/Firefox CSD) gets no Flame band, and the client rect is
+/// the frame. This is the state `new_toplevel` leaves behind.
+#[test]
+fn toplevel_without_decoration_object_gets_no_band() {
+    let mut model = model_with_titlebars(true);
+    model.set_client_side(1, crate::model::xdg_client_side(false));
+    let window = model.get(1).expect("managed window");
+    assert!(!window.decorated());
+    assert_eq!(window.frame(), window.rect);
+}
+
+/// X11 client-side table: Motif `decorations == 0` or non-zero GTK extents are client-owned.
+#[test]
+fn x11_client_side_table() {
+    use crate::model::x11_client_side;
+    let rows = [
+        (false, false, false, "no hints: Flame frame"),
+        (true, false, true, "motif decorations=0: client frame"),
+        (
+            false,
+            true,
+            true,
+            "gtk extents nonzero: client frame (Firefox CSD)",
+        ),
+        (true, true, true, "both: client frame"),
+    ];
+    for (motif, gtk, want, name) in rows {
+        assert_eq!(x11_client_side(motif, gtk), want, "{name}");
+    }
+}

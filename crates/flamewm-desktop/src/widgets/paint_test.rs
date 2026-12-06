@@ -72,6 +72,7 @@ pub(super) fn desktop_state(cards: &[(Rect, &str)]) -> DesktopState {
         launchers: BTreeMap::new(),
         menu: None,
         menu_rects: Vec::new(),
+        menu_popup: None,
         wheel_hover: None,
         wheel_highlight: None,
         wheel_mode: Default::default(),
@@ -99,6 +100,8 @@ pub(super) fn desktop_state(cards: &[(Rect, &str)]) -> DesktopState {
         )
         .expect("downloads organizer"),
         trash: crate::entry::files::TrashJobs::new().expect("trash jobs"),
+        drop_dialog: crate::entry::drop_dialog::DropDialog::new(root.clone(), root.clone(), None),
+        drop_jobs: crate::entry::drop_dialog::DropJobs::new().expect("drop jobs"),
         applied_cursor_theme: None,
         cursor_theme_failure: None,
         icon_theme: String::new(),

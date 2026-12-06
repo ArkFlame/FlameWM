@@ -41,8 +41,10 @@ pub mod polkit_helper;
 pub mod portal_file_chooser;
 pub mod power;
 pub mod power_profiles;
+pub mod power_sysfs;
 #[cfg(feature = "pulse-audio")]
 pub mod pulse;
+pub mod realtime;
 pub mod removable_mounts;
 pub mod themes;
 
@@ -62,6 +64,7 @@ pub use network_slot::NetworkManagerSlot;
 pub use portal_file_chooser::PortalFileChooser;
 pub use power::PowerProvider;
 pub use power_profiles::{PowerProfile, PowerProfilesProvider, PowerProfilesSnapshot};
+pub use power_sysfs::{SysfsPower, merge_power};
 
 use bluetooth::BluetoothDeviceControl;
 use flamewm_api::FlameResult;
@@ -87,6 +90,8 @@ pub struct LinuxIntegrationRuntime {
     network_manager: NetworkManagerSlot,
     mpris: MprisProvider,
     power: PowerProvider,
+    /// Sysfs battery source: first-class, needs no `UPower` or bus. Polled from the reactor.
+    power_sysfs: SysfsPower,
     power_profiles: PowerProfilesProvider,
     bluetooth: BluetoothDeviceControl,
     brightness: BacklightProvider,
@@ -101,6 +106,7 @@ impl LinuxIntegrationRuntime {
             network_manager: NetworkManagerSlot::connect()?,
             mpris: MprisProvider::connect()?,
             power: PowerProvider::connect()?,
+            power_sysfs: SysfsPower::new(power_sysfs::POWER_SUPPLY_ROOT),
             power_profiles: PowerProfilesProvider::connect()?,
             bluetooth: BluetoothDeviceControl::connect()?,
             brightness: BacklightProvider::connect(),
@@ -117,6 +123,7 @@ impl LinuxIntegrationRuntime {
         self.network_manager.start()?;
         self.mpris.start()?;
         self.power.start();
+        self.power_sysfs.poll(std::time::Instant::now());
         self.power_profiles.start();
         self.brightness.start();
         self.removable_mounts = Some(RemovableMountWorker::start());
@@ -196,9 +203,24 @@ impl LinuxIntegrationRuntime {
         self.mpris.snapshot()
     }
 
+    /// Battery indicator snapshot: sysfs first, `UPower` when sysfs has no battery.
     #[must_use]
     pub fn power_snapshot(&self) -> PowerSnapshot {
-        self.power.snapshot()
+        merge_power(self.power_sysfs.snapshot(), self.power.snapshot())
+    }
+
+    /// Reads sysfs when its poll deadline has passed. Returns true when the battery changed.
+    pub fn poll_power_sysfs(&mut self, now: std::time::Instant) -> bool {
+        if !self.power_sysfs.is_due(now) {
+            return false;
+        }
+        self.power_sysfs.poll(now)
+    }
+
+    /// Time until the next sysfs battery poll; the WM arms it as a reactor wake (no timer thread).
+    #[must_use]
+    pub fn next_power_poll_in(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.power_sysfs.next_poll_in(now)
     }
 
     #[must_use]

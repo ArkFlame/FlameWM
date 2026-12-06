@@ -52,11 +52,6 @@ fn bubble_px(text: impl AsRef<str>) -> usize {
     layout.height.ceil() as usize + BUBBLE_PAD_PX
 }
 
-/// True when the text needs more than one line in a bubble.
-pub fn wraps(text: &str) -> bool {
-    bubble_px(text) > bubble_px("x")
-}
-
 /// Composer input font size, and the one-line input box height the pill is designed around.
 const INPUT_PX: f32 = 14.0;
 const INPUT_BOX_PX: f32 = 38.0;

@@ -57,14 +57,12 @@ impl Assistant {
             let row = rows.get(slot);
             let user = row.filter(|row| row.role == Role::User);
             let other = row.filter(|row| row.role != Role::User);
-            // A wrapping message gets the fixed-width bubble so painted wrap matches measured height.
-            let wide = user.is_some_and(|row| model::wraps(row.text));
-            doc.visible(&format!("u-{slot}"), user.is_some() && !wide)?;
-            doc.visible(&format!("uw-{slot}"), wide)?;
+            // Every bubble shrink-wraps to its text (max-width in CSS). Greedy wrap inside a box as
+            // wide as its longest line yields the same lines the height estimate measured.
+            doc.visible(&format!("u-{slot}"), user.is_some())?;
             doc.visible(&format!("a-{slot}"), other.is_some())?;
             if let Some(row) = user {
                 doc.text_ref(&format!("ut-{slot}"), row.text)?;
-                doc.text_ref(&format!("utw-{slot}"), row.text)?;
             }
             if let Some(row) = other {
                 doc.text_ref(&format!("at-{slot}"), row.text)?;

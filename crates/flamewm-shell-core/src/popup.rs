@@ -803,6 +803,7 @@ mod panel_popup_edge_tests {
                 logical_size: 44,
                 visible: true,
                 geometry,
+                window: geometry,
             };
             let rect = panel_popup_rect(
                 &panel,

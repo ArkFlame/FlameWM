@@ -232,7 +232,12 @@ pub(crate) fn worker(rx:Receiver<WorkerJob>, result:Sender<WorkerResult>, mut wa
                 let mut report=BatchReport::default();
                 for path in &paths {
                     let meta=fs::symlink_metadata(path);
-                    let removed=meta.and_then(|m|if m.is_dir() {fs::remove_dir_all(path)} else {fs::remove_file(path)});
+                    // A folder the user owns but has blocked (mode 000 etc.) is unlocked first, so the
+                    // recursive removal can list it; entries owned by others are left untouched.
+                    let removed=meta.and_then(|m|if m.is_dir() {
+                        let _=flamewm_explorer::access::unlock_owned_tree(path);
+                        fs::remove_dir_all(path)
+                    } else {fs::remove_file(path)});
                     report.record(path,removed);
                 }
                 send_wake(&mut wake,&result,WorkerResult::BatchCompleted{report,action:"Deleted",cut_sources:None});

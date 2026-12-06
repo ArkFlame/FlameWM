@@ -30,7 +30,7 @@ pub(crate) fn open_rename_item(
         return sync_menu(document, state);
     };
     state.menu = None;
-    hide_menus(document, &mut state.menu_rects)?;
+    hide_menus(document, state)?;
     rename_open_counter().increment();
     state.rename = Some(RenameState {
         item_id,

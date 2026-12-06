@@ -1,0 +1,598 @@
+//! Sysfs `power_supply` source for the taskbar battery indicator.
+//!
+//! This is the first-class battery source. It reads plain attribute files under
+//! `/sys/class/power_supply` and needs neither `UPower` nor a system bus, so a minimal
+//! install (or a `UPower` that is absent or down) still shows the battery. Only `type=Battery`
+//! entries count, and `scope=Device` entries (HID mice, keyboards) are skipped.
+//!
+//! Percentage comes from the first field that exists: `capacity`, then `energy_now/energy_full`
+//! (uWh), then `charge_now/charge_full` (uAh, common on Bay Trail ACPI batteries), then the coarse
+//! `capacity_level` word. Each field is optional; nothing is fabricated when none is readable.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use flamewm_api::system::{PowerSnapshot, PowerState, ServiceAvailability};
+
+use crate::power::power_rate_mw;
+
+/// Kernel power-supply class root.
+pub const POWER_SUPPLY_ROOT: &str = "/sys/class/power_supply";
+
+/// Fallback sysfs cadence. The compositor reads sysfs on each kernel `power_supply` uevent
+/// (`device_watch::drain_power_supply`), so this timer only matters on hosts without netlink.
+/// One minute keeps that fallback at one wakeup per minute. Never shorter than 30 s.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A battery that reads as absent is held for one poll before the indicator hides, so a transient
+/// `present=0` during an ACPI re-probe does not flicker the tray.
+const ABSENT_READS_TO_HIDE: u8 = 2;
+
+/// One system battery as read from its attribute files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Battery {
+    percent: Option<u8>,
+    state: PowerState,
+    /// Instantaneous drain or charge in microwatts (`power_now`), when the kernel reports it.
+    power_uw: Option<u64>,
+}
+
+/// Reads the snapshot under `root`. A missing or unreadable root is `Unavailable`; a readable root
+/// with no system battery is `Available` and not present (AC-only desktop).
+#[must_use]
+pub fn read_power_supply(root: &Path) -> PowerSnapshot {
+    let Ok(entries) = fs::read_dir(root) else {
+        return PowerSnapshot {
+            available: ServiceAvailability::Unavailable,
+            ..PowerSnapshot::default()
+        };
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    // Deterministic order: BAT0 before BAT1 regardless of readdir order.
+    paths.sort();
+    let batteries: Vec<Battery> = paths
+        .iter()
+        .filter(|path| path.is_dir() && is_system_battery(path))
+        .filter_map(|path| read_battery(path))
+        .collect();
+    aggregate(&batteries)
+}
+
+/// True for a battery that feeds the system indicator. Peripheral batteries (`scope=Device`) are
+/// excluded. A missing `type` falls back to the usual battery directory names.
+#[must_use]
+pub fn is_system_battery(dir: &Path) -> bool {
+    if read_attr(dir, "scope").is_some_and(|scope| scope.eq_ignore_ascii_case("Device")) {
+        return false;
+    }
+    match read_attr(dir, "type") {
+        Some(kind) => kind.eq_ignore_ascii_case("Battery"),
+        None => {
+            let name = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            name.starts_with("bat") || name.starts_with("cmb") || name.contains("battery")
+        }
+    }
+}
+
+/// Reads one battery directory. `present=0` means the slot is empty, so it yields `None`.
+fn read_battery(dir: &Path) -> Option<Battery> {
+    if read_u64(dir, "present") == Some(0) {
+        return None;
+    }
+    Some(Battery {
+        percent: percent_of(dir),
+        state: state_of(read_attr(dir, "status").as_deref()),
+        power_uw: read_u64(dir, "power_now").filter(|value| *value > 0),
+    })
+}
+
+/// Percentage from the first readable field: `capacity`, energy, charge, then `capacity_level`.
+#[must_use]
+pub fn percent_of(dir: &Path) -> Option<u8> {
+    if let Some(capacity) = read_u64(dir, "capacity") {
+        return Some(clamp_percent(capacity));
+    }
+    ratio_percent(dir, "energy_now", "energy_full")
+        .or_else(|| ratio_percent(dir, "charge_now", "charge_full"))
+        .or_else(|| {
+            read_attr(dir, "capacity_level")
+                .as_deref()
+                .and_then(level_percent)
+        })
+}
+
+/// `now * 100 / full`, rounded, when `full` is a positive capacity.
+fn ratio_percent(dir: &Path, now: &str, full: &str) -> Option<u8> {
+    let now = read_u64(dir, now)?;
+    let full = read_u64(dir, full).filter(|value| *value > 0)?;
+    let percent = now.saturating_mul(100).saturating_add(full / 2) / full;
+    Some(clamp_percent(percent))
+}
+
+/// Coarse `capacity_level` words. These are approximations for firmware that reports no number.
+#[must_use]
+pub fn level_percent(level: &str) -> Option<u8> {
+    match level.trim() {
+        "Full" => Some(100),
+        "High" => Some(75),
+        "Normal" => Some(50),
+        "Low" => Some(20),
+        "Critical" => Some(5),
+        _ => None,
+    }
+}
+
+/// Maps the sysfs `status` word. Unrecognised or `Not charging` values are `Unknown`, which the
+/// tray still shows unless the "only when relevant" option is on.
+#[must_use]
+pub fn state_of(status: Option<&str>) -> PowerState {
+    match status.map(str::trim) {
+        Some("Charging") => PowerState::Charging,
+        Some("Discharging") => PowerState::Discharging,
+        Some("Full") => PowerState::Full,
+        Some("Empty") => PowerState::Empty,
+        _ => PowerState::Unknown,
+    }
+}
+
+/// Combines the system batteries into one indicator. Percent is the rounded mean of the readable
+/// batteries; state prefers an active flow, then Full, then Unknown.
+fn aggregate(batteries: &[Battery]) -> PowerSnapshot {
+    if batteries.is_empty() {
+        return PowerSnapshot {
+            available: ServiceAvailability::Available,
+            ..PowerSnapshot::default()
+        };
+    }
+    let readings: Vec<u32> = batteries
+        .iter()
+        .filter_map(|battery| battery.percent.map(u32::from))
+        .collect();
+    let percent = match readings.len() {
+        0 => 0,
+        count => {
+            let count = u32::try_from(count).unwrap_or(u32::MAX);
+            let sum: u32 = readings.iter().sum();
+            u8::try_from((sum + count / 2) / count)
+                .unwrap_or(100)
+                .min(100)
+        }
+    };
+    let state = if batteries
+        .iter()
+        .any(|battery| battery.state == PowerState::Discharging)
+    {
+        PowerState::Discharging
+    } else if batteries
+        .iter()
+        .any(|battery| battery.state == PowerState::Charging)
+    {
+        PowerState::Charging
+    } else if batteries
+        .iter()
+        .all(|battery| battery.state == PowerState::Full)
+    {
+        PowerState::Full
+    } else if batteries
+        .iter()
+        .any(|battery| battery.state == PowerState::Empty)
+    {
+        PowerState::Empty
+    } else {
+        PowerState::Unknown
+    };
+    let power_rate = if matches!(state, PowerState::Charging | PowerState::Discharging) {
+        let total: u64 = batteries
+            .iter()
+            .filter_map(|battery| battery.power_uw)
+            .sum();
+        // Microwatts to watts; `power_rate_mw` keeps only a finite positive flow.
+        power_rate_mw(state, total as f64 / 1_000_000.0)
+    } else {
+        None
+    };
+    PowerSnapshot {
+        available: ServiceAvailability::Available,
+        present: true,
+        percent,
+        state,
+        cpu_percent: None,
+        power_rate_mw: power_rate,
+    }
+}
+
+fn clamp_percent(value: u64) -> u8 {
+    u8::try_from(value.min(100)).unwrap_or(100)
+}
+
+fn read_attr(dir: &Path, name: &str) -> Option<String> {
+    fs::read_to_string(dir.join(name))
+        .ok()
+        .map(|text| text.trim().to_owned())
+}
+
+fn read_u64(dir: &Path, name: &str) -> Option<u64> {
+    read_attr(dir, name)?.parse().ok()
+}
+
+/// Stateful sysfs poller. Owns the last published snapshot and the next poll deadline; the
+/// caller decides when to call [`SysfsPower::poll`], normally at [`SysfsPower::next_poll_in`].
+#[derive(Debug, Clone)]
+pub struct SysfsPower {
+    root: PathBuf,
+    snapshot: PowerSnapshot,
+    absent_reads: u8,
+    next_poll: Option<Instant>,
+}
+
+impl SysfsPower {
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            snapshot: PowerSnapshot::default(),
+            absent_reads: 0,
+            next_poll: None,
+        }
+    }
+
+    /// Reads the root now and schedules the next poll `POLL_INTERVAL` later. Returns whether the
+    /// published snapshot changed.
+    pub fn poll(&mut self, now: Instant) -> bool {
+        let fresh = read_power_supply(&self.root);
+        let next = if fresh.present {
+            self.absent_reads = 0;
+            fresh
+        } else if self.snapshot.present
+            && fresh.available == ServiceAvailability::Available
+            && self.absent_reads + 1 < ABSENT_READS_TO_HIDE
+        {
+            // Transient absence: keep the last battery for one more poll.
+            self.absent_reads += 1;
+            self.snapshot
+        } else {
+            self.absent_reads = ABSENT_READS_TO_HIDE;
+            fresh
+        };
+        self.next_poll = Some(now + POLL_INTERVAL);
+        let changed = next != self.snapshot;
+        self.snapshot = next;
+        changed
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> PowerSnapshot {
+        self.snapshot
+    }
+
+    /// Time until the next poll is due; `None` before the first poll.
+    #[must_use]
+    pub fn next_poll_in(&self, now: Instant) -> Option<Duration> {
+        self.next_poll.map(|due| due.saturating_duration_since(now))
+    }
+
+    /// True when a poll is due (never polled, or the deadline has passed).
+    #[must_use]
+    pub fn is_due(&self, now: Instant) -> bool {
+        match self.next_poll {
+            Some(due) => now >= due,
+            None => true,
+        }
+    }
+}
+
+/// Picks the battery source for the indicator. A system battery found in sysfs wins; otherwise a
+/// present `UPower` display device; otherwise sysfs (available, no battery) or `UPower` as-is.
+/// The `UPower` battery menu CPU sample is carried over whichever source wins.
+#[must_use]
+pub fn merge_power(sysfs: PowerSnapshot, upower: PowerSnapshot) -> PowerSnapshot {
+    let chosen = if sysfs.present {
+        sysfs
+    } else if upower.present {
+        upower
+    } else if sysfs.available == ServiceAvailability::Available {
+        sysfs
+    } else {
+        upower
+    };
+    PowerSnapshot {
+        cpu_percent: upower.cpu_percent,
+        ..chosen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Fake `/sys/class/power_supply` in a unique temp directory, removed on drop.
+    struct FakeSysfs {
+        root: PathBuf,
+    }
+
+    impl FakeSysfs {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let root = std::env::temp_dir().join(format!(
+                "flamewm-power-{label}-{}-{nanos}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&root).expect("fake sysfs root");
+            Self { root }
+        }
+
+        fn device(&self, name: &str, attrs: &[(&str, &str)]) {
+            let dir = self.root.join(name);
+            fs::create_dir_all(&dir).expect("device dir");
+            for (file, value) in attrs {
+                fs::write(dir.join(file), format!("{value}\n")).expect("attr");
+            }
+        }
+
+        fn remove(&self, name: &str) {
+            fs::remove_dir_all(self.root.join(name)).expect("remove device");
+        }
+    }
+
+    impl Drop for FakeSysfs {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn bat0_energy_based_reports_percent_state_and_rate() {
+        let sysfs = FakeSysfs::new("energy");
+        sysfs.device(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("present", "1"),
+                ("status", "Discharging"),
+                ("energy_now", "30000000"),
+                ("energy_full", "40000000"),
+                ("power_now", "8000000"),
+            ],
+        );
+        let snapshot = read_power_supply(&sysfs.root);
+        assert_eq!(snapshot.available, ServiceAvailability::Available);
+        assert!(snapshot.present);
+        assert_eq!(snapshot.percent, 75);
+        assert_eq!(snapshot.state, PowerState::Discharging);
+        assert_eq!(snapshot.power_rate_mw, Some(8000));
+    }
+
+    #[test]
+    fn bat1_charge_based_without_energy_or_capacity_files() {
+        // Bay Trail ACPI batteries often expose only uAh charge counters and no `capacity`.
+        let sysfs = FakeSysfs::new("charge");
+        sysfs.device(
+            "BAT1",
+            &[
+                ("type", "Battery"),
+                ("status", "Charging"),
+                ("charge_now", "2000000"),
+                ("charge_full", "4000000"),
+            ],
+        );
+        let snapshot = read_power_supply(&sysfs.root);
+        assert!(snapshot.present);
+        assert_eq!(snapshot.percent, 50);
+        assert_eq!(snapshot.state, PowerState::Charging);
+        assert_eq!(snapshot.power_rate_mw, None);
+    }
+
+    #[test]
+    fn capacity_level_only_battery_falls_back_to_level_word() {
+        let sysfs = FakeSysfs::new("level");
+        sysfs.device(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("capacity_level", "Normal"),
+            ],
+        );
+        let snapshot = read_power_supply(&sysfs.root);
+        assert!(snapshot.present);
+        assert_eq!(snapshot.percent, 50);
+        assert_eq!(snapshot.state, PowerState::Discharging);
+    }
+
+    #[test]
+    fn unknown_level_word_gives_no_fabricated_percent() {
+        assert_eq!(level_percent("Unknown"), None);
+        assert_eq!(level_percent("High"), Some(75));
+    }
+
+    #[test]
+    fn not_charging_status_is_present_and_unknown_state() {
+        let sysfs = FakeSysfs::new("notcharging");
+        sysfs.device(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Not charging"),
+                ("capacity", "100"),
+            ],
+        );
+        let snapshot = read_power_supply(&sysfs.root);
+        assert!(snapshot.present);
+        assert_eq!(snapshot.percent, 100);
+        assert_eq!(snapshot.state, PowerState::Unknown);
+    }
+
+    #[test]
+    fn capacity_file_wins_over_energy_and_charge() {
+        let sysfs = FakeSysfs::new("capacity");
+        sysfs.device(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Full"),
+                ("capacity", "97"),
+                ("energy_now", "1"),
+                ("energy_full", "100"),
+            ],
+        );
+        let snapshot = read_power_supply(&sysfs.root);
+        assert_eq!(snapshot.percent, 97);
+        assert_eq!(snapshot.state, PowerState::Full);
+    }
+
+    #[test]
+    fn ac_only_desktop_has_no_battery_and_stays_hidden() {
+        let sysfs = FakeSysfs::new("ac");
+        sysfs.device("AC", &[("type", "Mains"), ("online", "1")]);
+        let snapshot = read_power_supply(&sysfs.root);
+        assert_eq!(snapshot.available, ServiceAvailability::Available);
+        assert!(!snapshot.present);
+    }
+
+    #[test]
+    fn missing_root_is_unavailable_not_absent() {
+        let snapshot = read_power_supply(Path::new("/nonexistent/flamewm-power-root"));
+        assert_eq!(snapshot.available, ServiceAvailability::Unavailable);
+        assert!(!snapshot.present);
+    }
+
+    #[test]
+    fn scope_device_peripheral_battery_is_ignored() {
+        let sysfs = FakeSysfs::new("peripheral");
+        sysfs.device(
+            "hidpp_battery_0",
+            &[
+                ("type", "Battery"),
+                ("scope", "Device"),
+                ("status", "Discharging"),
+                ("capacity", "20"),
+            ],
+        );
+        let alone = read_power_supply(&sysfs.root);
+        assert!(
+            !alone.present,
+            "a mouse battery must not show as the system battery"
+        );
+
+        sysfs.device(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Charging"),
+                ("capacity", "64"),
+            ],
+        );
+        let with_system = read_power_supply(&sysfs.root);
+        assert!(with_system.present);
+        assert_eq!(with_system.percent, 64, "only the system battery counts");
+    }
+
+    #[test]
+    fn bat0_and_cmb0_by_name_are_averaged() {
+        let sysfs = FakeSysfs::new("two");
+        sysfs.device("BAT0", &[("type", "Battery"), ("capacity", "40")]);
+        sysfs.device("CMB0", &[("capacity", "60")]);
+        let snapshot = read_power_supply(&sysfs.root);
+        assert!(snapshot.present);
+        assert_eq!(snapshot.percent, 50);
+    }
+
+    #[test]
+    fn present_zero_slot_is_not_a_battery() {
+        let sysfs = FakeSysfs::new("slot");
+        sysfs.device(
+            "BAT0",
+            &[("type", "Battery"), ("present", "0"), ("capacity", "10")],
+        );
+        assert!(!read_power_supply(&sysfs.root).present);
+    }
+
+    #[test]
+    fn transient_absence_holds_then_hides() {
+        let sysfs = FakeSysfs::new("transient");
+        sysfs.device("BAT0", &[("type", "Battery"), ("capacity", "80")]);
+        let mut poller = SysfsPower::new(sysfs.root.clone());
+        let t0 = Instant::now();
+        assert!(poller.is_due(t0));
+        assert!(poller.poll(t0));
+        assert!(poller.snapshot().present);
+        assert_eq!(poller.next_poll_in(t0), Some(POLL_INTERVAL));
+
+        // The battery vanishes for one read: still shown.
+        sysfs.remove("BAT0");
+        let t1 = t0 + POLL_INTERVAL;
+        poller.poll(t1);
+        assert!(poller.snapshot().present, "one absent read is held");
+
+        // Second consecutive absent read: hidden.
+        let t2 = t1 + POLL_INTERVAL;
+        assert!(poller.poll(t2));
+        assert!(!poller.snapshot().present);
+        assert_eq!(poller.snapshot().available, ServiceAvailability::Available);
+    }
+
+    /// Idle wakeup budget: the battery poll is the only periodic source of an otherwise idle
+    /// compositor, so its cadence is pinned to the minute band (never under 30 s).
+    #[test]
+    fn battery_poll_is_minute_scale() {
+        assert!(
+            POLL_INTERVAL >= Duration::from_secs(30),
+            "{POLL_INTERVAL:?}"
+        );
+        assert!(
+            POLL_INTERVAL <= Duration::from_secs(120),
+            "{POLL_INTERVAL:?}"
+        );
+    }
+
+    #[test]
+    fn merge_prefers_sysfs_battery_then_upower_then_sysfs_absent() {
+        let sysfs_battery = PowerSnapshot {
+            available: ServiceAvailability::Available,
+            present: true,
+            percent: 40,
+            state: PowerState::Charging,
+            cpu_percent: None,
+            power_rate_mw: None,
+        };
+        let upower_battery = PowerSnapshot {
+            percent: 41,
+            cpu_percent: Some(12),
+            ..sysfs_battery
+        };
+        let merged = merge_power(sysfs_battery, upower_battery);
+        assert_eq!(merged.percent, 40);
+        assert_eq!(merged.cpu_percent, Some(12));
+
+        let no_sysfs_battery = PowerSnapshot {
+            present: false,
+            ..sysfs_battery
+        };
+        assert_eq!(merge_power(no_sysfs_battery, upower_battery).percent, 41);
+
+        let none = PowerSnapshot {
+            available: ServiceAvailability::Available,
+            ..PowerSnapshot::default()
+        };
+        let upower_absent = PowerSnapshot {
+            available: ServiceAvailability::Unavailable,
+            ..PowerSnapshot::default()
+        };
+        assert_eq!(
+            merge_power(none, upower_absent).available,
+            ServiceAvailability::Available
+        );
+    }
+}

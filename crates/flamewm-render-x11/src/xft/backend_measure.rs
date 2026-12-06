@@ -24,24 +24,13 @@ impl XftBackend {
         let Ok(font) = (unsafe { self.font_for(size, weight) }) else {
             return estimate;
         };
-        let Some(extents_fn) = self.api.text_extents_utf8 else {
+        if self.api.text_extents_utf8.is_none() {
             return estimate;
-        };
-        let bytes = text.as_bytes();
-        let len = bytes.len().min(c_int::MAX as usize) as c_int;
-        let mut info = XGlyphInfo::default();
-        // SAFETY: `font` is a live Xft handle from `font_for`, `bytes`
-        // outlives the call for `len` bytes, `info` is a valid out-pointer.
-        unsafe {
-            extents_fn(
-                self.display,
-                font,
-                bytes.as_ptr(),
-                len,
-                &mut info as *mut XGlyphInfo,
-            )
-        };
-        let width = (info.x_off as f32).max(0.0);
+        }
+        // Same face split as `draw_glyphs`, so a fallback character measures in the face that draws it.
+        let key = fallback::font_key(size, weight);
+        let runs = unsafe { self.face_runs(key, font, text) };
+        let width = unsafe { self.runs_width(&runs, text) };
         if cacheable {
             if self.measures.len() >= MAX_MEASURE_ENTRIES {
                 self.measures.clear();
@@ -184,6 +173,11 @@ impl XftBackend {
     }
 
     pub(super) unsafe fn release_resources(&mut self) {
+        self.fallback_for.clear();
+        for (_, face) in self.fallback_faces.drain(..) {
+            // SAFETY: drained fallback faces were opened on `self.display` and are owned only here.
+            unsafe { (self.api.font_close)(self.display, face) };
+        }
         for (_, mut color) in self.colors.drain() {
             // SAFETY: the display, visual, and colormap remain live; drained colors are backend-owned.
             unsafe { (self.api.color_free)(self.display, self.visual, self.colormap, &mut color) };

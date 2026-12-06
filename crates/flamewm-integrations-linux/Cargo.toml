@@ -18,7 +18,7 @@ flamewm-reactor = { path = "../flamewm-reactor" }
 flamewm-profiler = { path = "../flamewm-profiler" }
 flamewm-ui-document = { path = "../flamewm-ui-document" }
 pulse = { package = "libpulse-binding", version = "=2.30.1", default-features = true, optional = true }
-rustix = { workspace = true, features = ["event", "net", "pipe", "process", "thread"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "pipe", "process", "thread"] }
 
 [features]
 default = []

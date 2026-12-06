@@ -393,14 +393,14 @@ impl ShellLoop {
                                 &settings,
                                 Some(&state),
                                 self.start_model.favorites(),
-                                0,
+                                None,
                             )
                         })?;
                     }
                     let backdrop =
                         crate::entry::settings_projection::start_backdrop_percents(&settings);
                     self.context_menu = Some(state.clone());
-                    self.overflow_row = 0;
+                    self.overflow_row = None;
                     self.set_overflow_expanded(runtime, true)?;
                     let _measure = shell_stage!("shell.context.open.measure");
                     let _place = shell_stage!("shell.context.open.place");

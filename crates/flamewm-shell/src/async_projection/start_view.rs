@@ -76,7 +76,7 @@ pub fn project_start_unified(
     category: StartCategory,
     query: &str,
     session: &SessionCapabilities,
-    mut loader: Option<&mut IconLoader>,
+    loader: Option<&mut IconLoader>,
     scroll_rows: usize,
 ) -> Result<(), String> {
     // Canonical indexed path: borrowed query view from the precomputed index, then the single
@@ -88,6 +88,33 @@ pub fn project_start_unified(
     // One query pass supplies both the row slots and the rail/count results.
     let (rows, results) = crate::projection::start_program_rows_and_results(model, category, query);
     document.visible("start-applications", !rows.is_empty())?;
+    project_app_window(document, model, &rows, scroll_rows, loader)?;
+    project_start_chrome(document, model, category, query, session, &results)
+}
+
+/// Wheel-tick projection: reads the row list once, then rewrites only the visible window through
+/// the same helper the full projection uses. No icon-epoch bump and no rail rewrite.
+pub fn project_start_scroll(
+    document: &mut impl UiDocumentAccess,
+    model: &StartModel,
+    category: StartCategory,
+    query: &str,
+    scroll_rows: usize,
+    loader: Option<&mut IconLoader>,
+) -> Result<usize, String> {
+    let rows = crate::projection::start_program_rows(model, category, query);
+    project_app_window(document, model, &rows, scroll_rows, loader)
+}
+
+/// Visible Start window: pane frame, app rows with their icons, and the scroll thumb. Returns the
+/// clamped offset in rows.
+fn project_app_window(
+    document: &mut impl UiDocumentAccess,
+    model: &StartModel,
+    rows: &[ProgramRow<'_>],
+    scroll_rows: usize,
+    mut loader: Option<&mut IconLoader>,
+) -> Result<usize, String> {
     // Clamp here so the rows painted always match `start_scroll_rows` for slot mapping.
     let scroll_rows = crate::projection::start_scroll_step(
         scroll_rows,
@@ -190,6 +217,18 @@ pub fn project_start_unified(
         }
         None => document.visible(START_SCROLL_THUMB, false)?,
     }
+    Ok(scroll_rows)
+}
+
+/// Session block and the category rail / search label, which a scroll never changes.
+fn project_start_chrome(
+    document: &mut impl UiDocumentAccess,
+    model: &StartModel,
+    category: StartCategory,
+    query: &str,
+    session: &SessionCapabilities,
+    results: &[&flamewm_api::applications::DesktopApplication],
+) -> Result<(), String> {
     let show_session = query.trim().is_empty()
         && category == StartCategory::Power
         && model.view != flamewm_shell_core::start_menu::StartView::AllPrograms
@@ -203,7 +242,7 @@ pub fn project_start_unified(
     // Category rail + search label live in the same unified document, so
     // one intrinsic union covers the whole Start surface.
     crate::projection::project_start_with_results(
-        document, model, category, query, session, &results,
+        document, model, category, query, session, results,
     )?;
     Ok(())
 }

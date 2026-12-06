@@ -1,0 +1,189 @@
+//! Per-character coverage fallback for the Xft text path.
+//!
+//! Xft draws a whole UTF-8 string with one face, and a character that face lacks becomes glyph 0 (the empty
+//! outlined box). Here each character is checked with `XftCharExists` on the chosen face. A missing character
+//! takes the first installed face that maps it, asked from fontconfig with a `charset=` pattern. Each codepoint is
+//! resolved once per size and weight and remembered, so painting and measuring never call fontconfig per frame.
+//! Runs of one face are drawn and measured separately, so the same split gives the same advance in both.
+
+use super::*;
+
+/// Fallback faces kept open per backend. Each is a full font at one size and weight.
+const MAX_FALLBACK_FACES: usize = 32;
+
+/// Resolved (size, weight, codepoint) answers kept before the table is cleared.
+const MAX_FALLBACK_RESOLUTIONS: usize = 4096;
+
+/// A contiguous run of one face inside a text string, as byte offsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FaceRun {
+    pub face: *mut XftFont,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Combining marks, zero-width joiners and variation selectors: they take the face of the character before them.
+fn zero_width(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036f | 0x200b..=0x200d | 0xfe00..=0xfe0f | 0x20d0..=0x20ff
+    )
+}
+
+/// Xft weight names, as `open_font` uses them.
+fn weight_name(weight: u16) -> &'static str {
+    match weight {
+        0..=400 => "regular",
+        401..=500 => "medium",
+        501..=600 => "semibold",
+        _ => "bold",
+    }
+}
+
+impl XftBackend {
+    /// Whether `face` maps `c`. Without `XftCharExists` the primary is trusted, which keeps the old single-face path.
+    unsafe fn covers(&self, face: *mut XftFont, c: char) -> bool {
+        match self.api.char_exists {
+            // SAFETY: `face` is a live font this backend opened on `self.display`.
+            Some(exists) => unsafe { exists(self.display, face, c as u32) != 0 },
+            None => true,
+        }
+    }
+
+    /// The face that draws `c` at `key`: `primary` when it maps `c`, else the remembered or newly resolved fallback.
+    unsafe fn face_for_char(
+        &mut self,
+        key: FontKey,
+        primary: *mut XftFont,
+        c: char,
+    ) -> *mut XftFont {
+        // SAFETY: `primary` is a live font from `font_for` or `font_for_family` on this display.
+        if unsafe { self.covers(primary, c) } {
+            return primary;
+        }
+        if let Some(found) = self.fallback_for.get(&(key, c)).copied() {
+            return found.map_or(primary, |index| self.fallback_faces[index].1);
+        }
+        // SAFETY: as above; the resolved face is owned by `fallback_faces` from here on.
+        let found = unsafe { self.resolve_fallback(key, c) };
+        if self.fallback_for.len() >= MAX_FALLBACK_RESOLUTIONS {
+            self.fallback_for.clear();
+        }
+        self.fallback_for.insert((key, c), found);
+        found.map_or(primary, |index| self.fallback_faces[index].1)
+    }
+
+    /// Index into `fallback_faces` of a face at `key` that maps `c`, opening one from fontconfig if none is open yet.
+    unsafe fn resolve_fallback(&mut self, key: FontKey, c: char) -> Option<usize> {
+        for index in 0..self.fallback_faces.len() {
+            let (face_key, face) = self.fallback_faces[index];
+            // SAFETY: every entry is a live font opened by this backend.
+            if face_key == key && unsafe { self.covers(face, c) } {
+                return Some(index);
+            }
+        }
+        if self.fallback_faces.len() >= MAX_FALLBACK_FACES {
+            return None;
+        }
+        let pattern = format!(
+            "monospace:pixelsize={}:weight={}:antialias=true:hinting=true:hintstyle=hintslight:rgba=none:charset={:x}",
+            key.pixels,
+            weight_name(key.weight),
+            c as u32
+        );
+        let c_pattern = CString::new(pattern).ok()?;
+        // SAFETY: `display` is live for the backend lifetime and `c_pattern` outlives the call.
+        let face =
+            unsafe { (self.api.font_open_name)(self.display, self.screen, c_pattern.as_ptr()) };
+        if face.is_null() {
+            return None;
+        }
+        // SAFETY: `face` was just opened and is not yet owned anywhere else.
+        if unsafe { self.covers(face, c) } {
+            self.fallback_faces.push((key, face));
+            return Some(self.fallback_faces.len() - 1);
+        }
+        // SAFETY: the face does not map `c`, so nothing refers to it; close it now.
+        unsafe { (self.api.font_close)(self.display, face) };
+        None
+    }
+
+    /// Splits `text` into runs of one face each, in order. Text the primary face maps is a single run.
+    pub(super) unsafe fn face_runs(
+        &mut self,
+        key: FontKey,
+        primary: *mut XftFont,
+        text: &str,
+    ) -> Vec<FaceRun> {
+        let mut runs: Vec<FaceRun> = Vec::new();
+        for (start, c) in text.char_indices() {
+            let end = start + c.len_utf8();
+            let face = match runs.last() {
+                Some(last) if zero_width(c) => last.face,
+                _ => unsafe { self.face_for_char(key, primary, c) },
+            };
+            match runs.last_mut() {
+                Some(last) if last.face == face => last.end = end,
+                _ => runs.push(FaceRun { face, start, end }),
+            }
+        }
+        runs
+    }
+
+    /// Advance of one run in px, from `XftTextExtentsUtf8` on its face. Zero when the extents call is unavailable.
+    pub(super) unsafe fn run_width(&self, face: *mut XftFont, bytes: &[u8]) -> f32 {
+        let Some(extents_fn) = self.api.text_extents_utf8 else {
+            return 0.0;
+        };
+        let len = bytes.len().min(c_int::MAX as usize) as c_int;
+        let mut info = XGlyphInfo::default();
+        // SAFETY: `face` is live, `bytes` outlives the call for `len` bytes, `info` is a valid out-pointer.
+        unsafe {
+            extents_fn(
+                self.display,
+                face,
+                bytes.as_ptr(),
+                len,
+                &mut info as *mut XGlyphInfo,
+            )
+        };
+        (info.x_off as f32).max(0.0)
+    }
+
+    /// Advance of `text` split into `runs`: the sum of each run's width in its own face.
+    pub(super) unsafe fn runs_width(&self, runs: &[FaceRun], text: &str) -> f32 {
+        runs.iter()
+            // SAFETY: each run's face is live and the byte range came from `char_indices` on `text`.
+            .map(|run| unsafe { self.run_width(run.face, &text.as_bytes()[run.start..run.end]) })
+            .sum()
+    }
+}
+
+/// Pixel and weight key of the font `font_for` opens for `size` and `weight`.
+pub(super) fn font_key(size: f32, weight: u16) -> FontKey {
+    FontKey {
+        pixels: size.round().clamp(6.0, 96.0) as u16,
+        weight: normalize_weight(weight),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_width_marks_and_joiners_are_recognised() {
+        assert!(zero_width('\u{fe0f}'));
+        assert!(zero_width('\u{200d}'));
+        assert!(zero_width('\u{301}'));
+        assert!(!zero_width('a'));
+        assert!(!zero_width('\u{2800}'));
+    }
+
+    #[test]
+    fn weight_names_match_the_primary_opener() {
+        assert_eq!(weight_name(400), "regular");
+        assert_eq!(weight_name(500), "medium");
+        assert_eq!(weight_name(700), "bold");
+    }
+}

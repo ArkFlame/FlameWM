@@ -111,6 +111,18 @@ impl Service {
         }
     }
 
+    /// Reads the sysfs battery when its poll is due and publishes the indicator snapshot on change.
+    pub(super) fn drain_power(&self) {
+        let snapshot = {
+            let mut sysfs = self.power_sysfs.borrow_mut();
+            sysfs.poll(std::time::Instant::now());
+            sysfs.snapshot()
+        };
+        if self.host.borrow_mut().system_mut().update_power(snapshot) {
+            self.publish_system();
+        }
+    }
+
     /// Dispatches `BlueZ` replies and signals, then publishes the Bluetooth snapshot when it changed.
     /// Same drain order as the X11 runtime: reply consumption, then snapshot.
     pub(super) fn drain_bluetooth(&self) {

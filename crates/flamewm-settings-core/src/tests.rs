@@ -77,6 +77,7 @@ fn panels_snapshot(revision: u64, edge: PanelEdge, logical_size: u16) -> PanelsS
             logical_size,
             visible: true,
             geometry: Rect::new(0, 1036, 1920, i32::from(logical_size)),
+            window: Rect::new(0, 1036, 1920, i32::from(logical_size)),
         }],
         tasks: Vec::new(),
         pinned_apps: Vec::new(),

@@ -308,7 +308,7 @@ fn contrast_from_luminance(la: f64, b: Rgb) -> f64 {
 }
 
 /// Label ink for text drawn on an accent fill: white or the Light text ink, whichever has the higher
-/// WCAG contrast against `accent`. Dark text wins on light accents such as the shipped `#3DAEE9`.
+/// WCAG contrast against `accent`. Dark text wins on light accents such as the picker blue `#3DAEE9`; white wins on the red default.
 ///
 /// The WCAG solve runs `powf` per contrast. Accent-fill labels repaint every frame from a handful of
 /// distinct accents, so a small cache keyed by the accent removes the solve from the per-frame path.
@@ -643,10 +643,12 @@ mod overlay_tests {
 
     #[test]
     fn on_accent_picks_the_higher_contrast_ink() {
-        // Shipped default accent: white is 2.5:1, dark ink is well above AA.
-        let default_accent = Rgb(0x003d_aee9);
-        assert_eq!(on_accent(default_accent), LIGHT_TEXT);
+        // Shipped default accent (Material red 700): white is 4.98:1, dark ink is 3.5:1, so white wins.
+        let default_accent = Rgb(0x00d3_2f2f);
+        assert_eq!(on_accent(default_accent), Rgb(0x00ff_ffff));
         assert!(contrast_ratio(on_accent(default_accent), default_accent) >= 4.5);
+        // The previous blue default (white 2.5:1) takes dark ink; the rule still picks it per accent.
+        assert_eq!(on_accent(Rgb(0x003d_aee9)), LIGHT_TEXT);
         assert_eq!(on_accent(Rgb(0)), Rgb(0x00ff_ffff));
         assert_eq!(on_accent(Rgb(0x00ff_ffff)), LIGHT_TEXT);
         for accent in [Rgb(0x00ef_4048), Rgb(0x0021_7bc0), Rgb(0x0090_ee40)] {

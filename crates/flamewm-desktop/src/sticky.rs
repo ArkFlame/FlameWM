@@ -782,7 +782,7 @@ fn handle_slot(
         }
         match action.phase {
             UiActionPhase::Press => {
-                hide_menus(document, &mut state.menu_rects)?;
+                hide_menus(document, state)?;
                 state.menu = None;
                 state.sticky.edit = Some(StickyEdit {
                     note_id: note_id.clone(),

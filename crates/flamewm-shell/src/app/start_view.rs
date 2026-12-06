@@ -46,7 +46,8 @@ impl ShellLoop {
         let _project = shell_stage!("shell.start.open.project");
         // This projection re-requests every visible icon under the current theme.
         self.start_icons_stale = false;
-        let start_model = self.start_model.clone();
+        // Borrowed, not cloned: the model owns every indexed application, so a per-tick clone
+        // allocated O(apps) strings on each wheel step. Disjoint fields keep the borrow legal.
         let category = self.start_category;
         let query = self.start_query.clone();
         let session = self.shell.snapshot().session;
@@ -58,10 +59,11 @@ impl ShellLoop {
         // ONE unified document on the single Start surface: categories +
         // search + app rows + power rows project in one pass, so one
         // intrinsic union, one move_resize, one show/present follow.
+        let start_model = &self.start_model;
         runtime.with_document(self.surfaces.start, |document| {
             async_projection::project_start_unified(
                 document,
-                &start_model,
+                start_model,
                 category,
                 &query,
                 &session,
@@ -178,21 +180,47 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         delta: isize,
     ) -> Result<bool, UiBackendError> {
-        let current = self.start_scroll_rows();
+        // One row build per wheel tick: the clamp bound and the current offset share `total`.
         let total = projection::start_program_rows(
             &self.start_model,
             self.start_category,
             &self.start_query,
         )
         .len();
-        let next =
-            projection::start_scroll_step(current, delta, projection::start_scroll_max(total));
+        let max = projection::start_scroll_max(total);
+        let current = projection::start_scroll_step(self.start_scroll, 0, max);
+        let next = projection::start_scroll_step(current, delta, max);
         if next == current {
             return Ok(false);
         }
         self.start_scroll = next;
-        self.project_start(runtime)?;
+        self.project_start_window(runtime)?;
         Ok(true)
+    }
+
+    /// Wheel-tick reprojection of the visible window only. Falls back to the full projection when
+    /// icon bindings are stale, because only that path re-requests icons for a new theme.
+    fn project_start_window(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), UiBackendError> {
+        if self.start_icons_stale {
+            return self.project_start(runtime);
+        }
+        self.ensure_loader();
+        let scroll_rows = self.start_scroll;
+        let loader = self.icon_loader.as_mut();
+        let model = &self.start_model;
+        let (category, query) = (self.start_category, &self.start_query);
+        let clamped = runtime.with_document(self.surfaces.start, |document| {
+            async_projection::project_start_scroll(
+                document,
+                model,
+                category,
+                query,
+                scroll_rows,
+                loader,
+            )
+        })?;
+        self.start_scroll = clamped;
+        self.project_start_selection(runtime)
     }
 
     /// Current Start list offset in rows, clamped to the live application count.

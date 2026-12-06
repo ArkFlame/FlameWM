@@ -158,6 +158,9 @@ impl Service {
             backlight,
             network,
             bluetooth,
+            power_sysfs: RefCell::new(flamewm_integrations_linux::SysfsPower::new(
+                flamewm_integrations_linux::power_sysfs::POWER_SUPPLY_ROOT,
+            )),
             workspace_revision: std::cell::Cell::new(1),
             popup_focus: RefCell::new(None),
             switcher: RefCell::new(None),

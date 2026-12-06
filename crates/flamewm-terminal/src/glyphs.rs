@@ -1,6 +1,8 @@
-//! Box-drawing (U+2500 to U+257F) and block (U+2580 to U+259F) glyphs as filled rectangles instead of font glyphs.
-//! Font glyphs for these do not reach the cell edges on every line metric, so stacked borders and bars show gaps;
-//! rectangles meet exactly. Geometry is in cell fractions: x runs 0..=1 across the cell, y 0..=1 down it.
+//! Box-drawing (U+2500 to U+257F), block (U+2580 to U+259F), braille (U+2800 to U+28FF) and Powerline separators
+//! (U+E0B0 to U+E0B3) as filled rectangles instead of font glyphs. Font glyphs for these do not reach the cell edges
+//! on every line metric, and most fonts lack braille and Powerline entirely, so the cell would show a missing-glyph
+//! box. Rectangles meet exactly and never depend on the installed font. Geometry is in cell fractions: x runs 0..=1
+//! across the cell, y 0..=1 down it.
 
 /// A filled rectangle inside a cell span. `x` is in cells relative to the run's first column, so a merged
 /// full-width band spans several cells; `y` is a fraction of the row height.
@@ -66,8 +68,9 @@ fn box_weights(ch: char) -> Option<[u8; 4]> {
     })
 }
 
-/// Most rectangles any supported glyph needs (a double junction).
-const MAX_RECTS: usize = 4;
+/// Most rectangles any supported glyph needs: a double junction, eight braille dots, or one slice per row of a
+/// Powerline separator (sixteen rows per cell).
+const MAX_RECTS: usize = 16;
 
 /// Up to four filled rectangles for one glyph, enough for a double junction. Fixed size on the stack, so a screen
 /// of borders and bars costs no heap allocation per cell.
@@ -162,6 +165,61 @@ fn box_arms([left, right, up, down]: [u8; 4], colour: u32) -> Rects {
     rects
 }
 
+/// Braille dot bits (U+2800 + bits) with their grid column (0 left, 1 right) and row (0 top to 3 bottom): dots 1-3
+/// run down the left column, dots 4-6 down the right, dots 7 and 8 are the bottom row of the two columns.
+const BRAILLE_DOTS: [(u32, u8, u8); 8] = [
+    (0x01, 0, 0),
+    (0x02, 0, 1),
+    (0x04, 0, 2),
+    (0x08, 1, 0),
+    (0x10, 0, 3),
+    (0x20, 1, 1),
+    (0x40, 1, 2),
+    (0x80, 1, 3),
+];
+
+/// Braille pattern: each set dot is a square centred on its grid point, a quarter of the cell wide and a fifth of it
+/// tall. Rows are a quarter of the cell apart, so the dots of a spinner frame never touch the cell edge.
+fn braille(code: u32, fg: u32) -> Rects {
+    let bits = code - 0x2800;
+    let mut rects = Rects::new();
+    for (bit, col, row) in BRAILLE_DOTS {
+        if bits & bit != 0 {
+            let cx = if col == 0 { 0.25 } else { 0.75 };
+            let cy = (f32::from(row) + 0.5) / 4.0;
+            rects.push(Arm::new(cx - 0.125, cx + 0.125, cy - 0.1, cy + 0.1), fg);
+        }
+    }
+    rects
+}
+
+/// Half-width of a Powerline chevron stroke, as a fraction of the cell width.
+const CHEVRON_WIDTH: f32 = 0.125;
+
+/// Powerline separators U+E0B0 to U+E0B3 as horizontal slices, sixteen per cell. Each slice takes the profile
+/// at its mid height: a solid triangle (E0B0 right, E0B2 left) or a thin chevron (E0B1 right, E0B3 left).
+fn powerline(code: u32, fg: u32) -> Rects {
+    const ROWS: usize = 16;
+    let mut rects = Rects::new();
+    for row in 0..ROWS {
+        let y0 = row as f32 / ROWS as f32;
+        let y1 = (row + 1) as f32 / ROWS as f32;
+        let mid = (y0 + y1) / 2.0;
+        // 0 at the top and bottom edges, 1 at mid height: where a right-pointing edge reaches.
+        let apex = 1.0 - (2.0 * mid - 1.0).abs();
+        let (x0, x1) = match code {
+            0xe0b0 => (0.0, apex),
+            0xe0b2 => (1.0 - apex, 1.0),
+            0xe0b1 => ((apex - CHEVRON_WIDTH).max(0.0), apex),
+            _ => (1.0 - apex, (1.0 - apex + CHEVRON_WIDTH).min(1.0)),
+        };
+        if x1 > x0 {
+            rects.push(Arm::new(x0, x1, y0, y1), fg);
+        }
+    }
+    rects
+}
+
 /// `from` blended toward `to` by `num / den` per channel.
 #[must_use]
 pub fn blend(from: u32, to: u32, num: u32, den: u32) -> u32 {
@@ -177,14 +235,20 @@ pub fn blend(from: u32, to: u32, num: u32, den: u32) -> u32 {
 #[must_use]
 pub fn glyph_rects(ch: char, fg: u32, bg: u32) -> Option<Rects> {
     // Ordinary text never reaches the table: one range test instead of the whole match per cell.
-    if !('\u{2500}'..='\u{259f}').contains(&ch) {
+    let code = ch as u32;
+    if !matches!(code, 0x2500..=0x259f | 0x2800..=0x28ff | 0xe0b0..=0xe0b3) {
         return None;
+    }
+    if (0x2800..=0x28ff).contains(&code) {
+        return Some(braille(code, fg));
+    }
+    if (0xe0b0..=0xe0b3).contains(&code) {
+        return Some(powerline(code, fg));
     }
     if let Some(weights) = box_weights(ch) {
         return Some(box_arms(weights, fg));
     }
     let full = Arm::new(0.0, 1.0, 0.0, 1.0);
-    let code = ch as u32;
     let mut rects = Rects::new();
     let arm = match code {
         0x2580 => Arm::new(0.0, 1.0, 0.0, 0.5),
@@ -273,12 +337,75 @@ mod tests {
     }
 
     #[test]
+    fn braille_dots_sit_on_the_two_by_four_grid() {
+        // Blank pattern draws nothing; a full pattern is eight dots.
+        assert!(glyph_rects('\u{2800}', 1, 0).expect("braille").is_empty());
+        assert_eq!(glyph_rects('\u{28ff}', 1, 0).expect("braille").len(), 8);
+        // U+2801 is dot 1: top-left of the 2 by 4 grid.
+        let dot = glyph_rects('\u{2801}', 1, 0).expect("braille");
+        assert_eq!(dot.len(), 1);
+        let (arm, _) = dot.as_slice()[0];
+        assert_close(arm.x0, 0.125);
+        assert_close(arm.x1, 0.375);
+        assert_close(arm.y0, 0.025);
+        assert_close(arm.y1, 0.225);
+        // U+2880 is dot 8: bottom-right of the grid.
+        let (arm, _) = glyph_rects('\u{2880}', 1, 0).expect("braille").as_slice()[0];
+        assert_close(arm.x0, 0.625);
+        assert_close(arm.y0, 0.775);
+    }
+
+    #[test]
+    fn powerline_triangles_fill_half_the_cell() {
+        for ch in ['\u{e0b0}', '\u{e0b2}'] {
+            let rects = glyph_rects(ch, 1, 0).expect("powerline");
+            let area: f32 = rects
+                .as_slice()
+                .iter()
+                .map(|(arm, _)| (arm.x1 - arm.x0) * (arm.y1 - arm.y0))
+                .sum();
+            assert!((area - 0.5).abs() < 0.04, "{ch:?} covers {area}");
+        }
+        // The right triangle touches the left edge at every row and reaches the right edge only at mid height.
+        let rects = glyph_rects('\u{e0b0}', 1, 0).expect("powerline");
+        let first = rects.as_slice()[0].0;
+        assert_close(first.x0, 0.0);
+        assert!(
+            first.x1 < 0.1,
+            "top row stays near the left edge: {first:?}"
+        );
+    }
+
+    #[test]
+    fn powerline_chevrons_are_thin_and_not_filled() {
+        for ch in ['\u{e0b1}', '\u{e0b3}'] {
+            let rects = glyph_rects(ch, 1, 0).expect("powerline");
+            let area: f32 = rects
+                .as_slice()
+                .iter()
+                .map(|(arm, _)| (arm.x1 - arm.x0) * (arm.y1 - arm.y0))
+                .sum();
+            assert!(area > 0.05 && area < 0.2, "{ch:?} covers {area}");
+        }
+    }
+
+    #[test]
     fn other_characters_stay_text() {
         assert!(glyph_rects('a', 1, 0).is_none());
         assert!(glyph_rects('中', 1, 0).is_none());
+        // Nerd Font icons and emoji are not builtin: they need a face that has them.
+        assert!(glyph_rects('\u{f013}', 1, 0).is_none());
+        assert!(glyph_rects('\u{1f680}', 1, 0).is_none());
         assert!(
             glyph_rects('┄', 1, 0).is_none(),
             "dashed lines are not in the table"
+        );
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "{actual} is not {expected}"
         );
     }
 }

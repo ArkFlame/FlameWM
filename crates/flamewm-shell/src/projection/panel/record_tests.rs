@@ -33,6 +33,7 @@ fn panel(id: &str, x: i32) -> flamewm_api::panels::PanelSnapshot {
         logical_size: 44,
         visible: true,
         geometry: Rect::new(x, 1036, 1920, 44),
+        window: Rect::new(x, 1036, 1920, 44),
     }
 }
 

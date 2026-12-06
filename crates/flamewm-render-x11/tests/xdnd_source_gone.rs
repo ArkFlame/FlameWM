@@ -122,6 +122,7 @@ fn xdnd_target_survives_source_destroyed_mid_drag() {
             identity: None,
             backdrop: None,
             file_drag: Some(FileDragSlot::default()),
+            file_drag_hover_only: false,
         };
         let mut reactor = Reactor::new().map_err(|error| error.to_string())?;
         run_with_controller_events_with_reactor_geometry(
