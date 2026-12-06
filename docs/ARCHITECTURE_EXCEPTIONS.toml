@@ -532,3 +532,10 @@ capability = "renderer-symbol"
 reason = "Test-only: asserts the widget gallery clip, scrollbar and wheel-scroll clamping by reading render-core paint output on the real compiled desktop document."
 canonical_target = "crates/flamewm-desktop/src/widgets/gallery_test.rs"
 remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-desktop/src/drop_dialog.rs"
+capability = "renderer-symbol"
+reason = "The drop dialog is a popup window with its own document; it moves keyboard focus between its buttons with `document.set_focus_node`, the same call the other desktop popups route through the document."
+canonical_target = "crates/flamewm-desktop/src/drop_dialog.rs"
+remove_by = "0.3.0"
