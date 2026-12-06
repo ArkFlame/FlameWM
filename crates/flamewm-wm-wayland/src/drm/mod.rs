@@ -366,7 +366,6 @@ impl Drm {
         // `.vendor/smithay-master/src/desktop/space/mod.rs:427` and
         // `.vendor/cosmic-epoch/cosmic-comp/src/shell/mod.rs:1675,2763` retain only live surfaces
         // on each refresh.
-        state.prune_dead_surface_outputs();
         // A paint answers the frame callbacks, and a client that wants another frame commits a
         // buffer, which calls `State::request_redraw` (see `handlers::commit`). The dirty flag is
         // therefore this compositor's "a client frame callback is outstanding" signal, read before
@@ -427,6 +426,9 @@ impl Drm {
         } else {
             // Same blurred desktop capture as the winit path, so DRM menus and titlebars match.
             crate::pointer_stats::bump(crate::pointer_stats::Event::PaintFullScene);
+            // The stale-surface sweep walks every tracked surface, so it runs only when the scene is
+            // rebuilt; a cursor-only paint draws the cached list and cannot see a dead key.
+            state.prune_dead_surface_outputs();
             let output_size = state.physical_output_size();
             if let Err(error) =
                 render::refresh_desktop_backdrop(state, &mut self.renderer, output_size)
