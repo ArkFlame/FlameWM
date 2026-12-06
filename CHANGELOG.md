@@ -1,3 +1,11 @@
+## 0.1.9 — Bounded startup failure and recovery
+
+- Session: a failed session now ends at a plain-text recovery screen (`flamewm-session-recovery`, no compositor or X needed): reason, log paths, "Press Enter to return to the login screen". Enter, EOF, hang-up, TERM or the timeout (`FLAMEWM_RECOVERY_TIMEOUT_S`, default 90) return to the display manager. Safe mode no longer starts an invisible Xvfb or an interactive shell unless `FLAMEWM_SAFE_ALLOW_XVFB=1` / `FLAMEWM_SAFE_SHELL=1`.
+- Wayland: `stage=ready` only after a presented frame with a reachable socket (env sync is its own `stage=envsync`); the duplicated `--backend=drm` is gone; the failure report keeps the compositor's raw last output; fatal signals (SIGABRT/SEGV/BUS/FPE/ILL) write a raw backtrace to the session log and keep the exit status (exit 134 is now diagnosable).
+- X11: a session that never writes its ready marker is stopped after `FLAMEWM_X11_READY_TIMEOUT_S` (default 90, 0 disables): TERM, grace, KILL on that pid and its children, exit 124, then safe mode and the recovery screen. Keyring, systemctl, busctl, dbus-update-activation-environment and xrandr calls before the window manager are limited to 5 s.
+- Packaging: `xvfb` and `xterm | x-terminal-emulator` are Suggests (opt-in safe mode); `x11-utils` moved to Recommends; Arch optdepends match; the wrapper derives the session binary path from its install prefix.
+- Tests: `session-recovery.sh`, `x11-session-watchdog.sh`, `fatal-signal.sh`, abort-before-frame matrix case. See `docs/SESSION-RECOVERY.md` (includes the target-machine acceptance procedure). Not hardware-verified: the causes of the Kubuntu 26.04 SIGABRT and X11 black screen are still undiagnosed.
+
 ## 0.1.8 — Install and startup reliability (Ubuntu, Lubuntu, Kubuntu, antiX, MX)
 
 - Packaging: new `postinst`/`prerm`/`postrm` (x-session-manager alternative, cache refresh, clean purge); `Installed-Size` and `md5sums`; normalised file modes; glibc floor 2.35 (Ubuntu 22.04 builder) so 22.04 installs; `libpam-modules`, `xkb-data` in Depends; elogind/xinit/xorg/seat fallbacks and fonts/polkit/`dbus-daemon` in Recommends; mimeapps shipped via alternatives; arch-aware package scripts; portal backend fallbacks.
