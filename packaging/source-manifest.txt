@@ -28,6 +28,10 @@ ui/
 @exec scripts/version
 @exec scripts/build-deb
 @exec scripts/tests/install-dry-run.sh
+@exec scripts/tests/wayland-session-matrix.sh
+@exec scripts/tests/session-recovery.sh
+@exec scripts/tests/fatal-signal.sh
+@exec scripts/tests/x11-session-watchdog.sh
 @exec scripts/break/alt_hold.py
 @exec scripts/break/alttab-thumb.sh
 @exec scripts/break/clipboard_history_proof.sh
