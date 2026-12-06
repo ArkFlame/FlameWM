@@ -868,11 +868,10 @@ impl WindowModel {
             for (wid, tile) in [(ids.0, a), (ids.1, b)] {
                 if let Some(window) = self.get_mut(wid) {
                     window.snap_frame = tile;
-                    window.rect =
-                        client_from_frame(
-                            apply_window_margin(tile, work, margin),
-                            window.band_drawn(),
-                        );
+                    window.rect = client_from_frame(
+                        apply_window_margin(tile, work, margin),
+                        window.band_drawn(),
+                    );
                 }
             }
             return Some(other);
