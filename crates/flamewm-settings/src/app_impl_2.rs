@@ -729,6 +729,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
         };
         document.text("font-preview-name", format!("Selected: {selected}"))?;
+        // The preview line is drawn in the chosen family only when it is installed; a fallback keeps
+        // the document family so the sample never shows a face the user did not pick.
+        let preview_family = match &active {
+            installed_fonts::ActiveFamily::Installed(name) => Some(name.as_str()),
+            installed_fonts::ActiveFamily::Fallback { .. } => None,
+        };
+        document.text_family("font-preview", preview_family)?;
         Ok(())
     }
 

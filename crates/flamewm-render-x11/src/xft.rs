@@ -173,6 +173,8 @@ pub struct XftBackend {
     _xft_library: Option<DynamicLibrary>,
     _fontconfig_library: Option<DynamicLibrary>,
     fonts: HashMap<FontKey, *mut XftFont>,
+    /// Fonts of node-chosen families (Settings preview), keyed by family name and size/weight.
+    named_fonts: HashMap<(String, FontKey), *mut XftFont>,
     colors: HashMap<Color, XftColor>,
     preferred_family: String,
     text_masks: TextMaskCache,

@@ -118,6 +118,7 @@ impl XftBackend {
             _xft_library: Some(xft_library),
             _fontconfig_library: fontconfig_library,
             fonts: HashMap::new(),
+            named_fonts: HashMap::new(),
             colors: HashMap::new(),
             preferred_family,
             text_masks: TextMaskCache::default(),
@@ -197,6 +198,39 @@ impl XftBackend {
         // SAFETY: `display` stays live for the backend lifetime; the color cache
         // above holds only valid Xft allocations returned on this display.
         let font = unsafe { self.font_for(size, weight) }?;
+        unsafe { self.draw_glyphs(font, x, baseline_y, color, text) }
+    }
+
+    /// Draws `text` in `family` (a node-chosen family), without changing the document family.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::draw_text`].
+    pub unsafe fn draw_text_in(
+        &mut self,
+        family: &str,
+        x: f32,
+        baseline_y: f32,
+        color: Color,
+        size: f32,
+        weight: u16,
+        text: &str,
+    ) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let font = unsafe { self.font_for_family(family, size, weight) }?;
+        unsafe { self.draw_glyphs(font, x, baseline_y, color, text) }
+    }
+
+    /// Paints `text` with an already-open `font` at the baseline origin.
+    unsafe fn draw_glyphs(
+        &mut self,
+        font: *mut XftFont,
+        x: f32,
+        baseline_y: f32,
+        color: Color,
+        text: &str,
+    ) -> Result<(), String> {
         let xft_color = unsafe { self.color_for(color) }?;
         let bytes = text.as_bytes();
         let len = bytes.len().min(i32::MAX as usize) as c_int;

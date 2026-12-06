@@ -453,6 +453,7 @@ pub fn snap_commands(commands: &[PaintCommand], scale: f32) -> Vec<PaintCommand>
                 size,
                 weight,
                 ref text,
+                ref family,
             } => PaintCommand::Text {
                 x: snap(x, scale),
                 y: snap(y, scale),
@@ -460,6 +461,7 @@ pub fn snap_commands(commands: &[PaintCommand], scale: f32) -> Vec<PaintCommand>
                 size,
                 weight,
                 text: text.clone(),
+                family: family.clone(),
             },
             PaintCommand::TextShadow {
                 x,
@@ -601,6 +603,7 @@ mod tests {
             size: 12.0,
             weight: 400,
             text: "hi".into(),
+            family: None,
         }];
         assert_eq!(
             lower_commands(&commands, 1.0, &[], (10, 10), None).unwrap_err(),
@@ -633,6 +636,7 @@ mod tests {
             size: 12.0,
             weight: 400,
             text: "hi".into(),
+            family: None,
         }];
         let alpha = [128u8];
         let mask = FrameSource::Mask {

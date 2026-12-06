@@ -66,7 +66,41 @@ impl XftBackend {
         if let Some(font) = self.fonts.get(&key).copied() {
             return Ok(font);
         }
+        let family = self.preferred_family.clone();
+        // SAFETY: `open_font` only reads the live display and screen this backend owns.
+        let font = unsafe { self.open_font(&family, key) }?;
+        self.fonts.insert(key, font);
+        Ok(font)
+    }
 
+    /// Font for `family` at `size`/`weight`. The document family goes through [`Self::font_for`]; any
+    /// other family gets its own cached face, opened once and closed with the backend.
+    pub(super) unsafe fn font_for_family(
+        &mut self,
+        family: &str,
+        size: f32,
+        weight: u16,
+    ) -> Result<*mut XftFont, String> {
+        if family == self.preferred_family {
+            return unsafe { self.font_for(size, weight) };
+        }
+        let key = FontKey {
+            pixels: size.round().clamp(6.0, 96.0) as u16,
+            weight: normalize_weight(weight),
+        };
+        let named = (family.to_string(), key);
+        if let Some(font) = self.named_fonts.get(&named).copied() {
+            return Ok(font);
+        }
+        // SAFETY: as for `font_for`; the new face is owned by `named_fonts` from here on.
+        let font = unsafe { self.open_font(family, key) }?;
+        self.named_fonts.insert(named, font);
+        Ok(font)
+    }
+
+    /// Opens `family` at `key`, trying the family first and the shared UI fallbacks after it. A
+    /// family fontconfig does not know falls back exactly like the document family does.
+    unsafe fn open_font(&self, family: &str, key: FontKey) -> Result<*mut XftFont, String> {
         let weight_name = match key.weight {
             0..=400 => "regular",
             401..=500 => "medium",
@@ -74,8 +108,8 @@ impl XftBackend {
             _ => "bold",
         };
         let mut families = Vec::with_capacity(4);
-        families.push(self.preferred_family.as_str());
-        if self.preferred_family != "IBM Plex Sans" {
+        families.push(family);
+        if family != "IBM Plex Sans" {
             families.push("IBM Plex Sans");
         }
         families.extend(["Noto Sans", "DejaVu Sans", "sans-serif"]);
@@ -93,7 +127,6 @@ impl XftBackend {
             let font =
                 unsafe { (self.api.font_open_name)(self.display, self.screen, c_pattern.as_ptr()) };
             if !font.is_null() {
-                self.fonts.insert(key, font);
                 return Ok(font);
             }
         }
@@ -156,6 +189,10 @@ impl XftBackend {
             unsafe { (self.api.color_free)(self.display, self.visual, self.colormap, &mut color) };
         }
         for (_, font) in self.fonts.drain() {
+            // SAFETY: the display remains live and the drained font is closed exactly once.
+            unsafe { (self.api.font_close)(self.display, font) };
+        }
+        for (_, font) in self.named_fonts.drain() {
             // SAFETY: the display remains live and the drained font is closed exactly once.
             unsafe { (self.api.font_close)(self.display, font) };
         }

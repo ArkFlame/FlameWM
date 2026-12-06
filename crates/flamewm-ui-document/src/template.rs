@@ -257,6 +257,16 @@ pub trait UiDocumentAccess {
     fn corner_radius(&mut self, _id: &str, _radius_px: f32) -> Result<(), String> {
         Ok(())
     }
+    /// Inner padding in px on all edges of a surface root; `None` restores the style padding.
+    /// Documents without padding support ignore it.
+    fn surface_padding(&mut self, _id: &str, _padding_px: Option<f32>) -> Result<(), String> {
+        Ok(())
+    }
+    /// Font family for one element's text, for example a Fonts preview in the chosen family. `None`
+    /// keeps the document family. Documents without per-node families ignore it.
+    fn text_family(&mut self, _id: &str, _family: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
     /// Blurred root backdrop under a translucent node (`Some(0)` or `None` clears). Documents
     /// without node backdrop support ignore it.
     fn node_backdrop(&mut self, _id: &str, _blur_percent: Option<u8>) -> Result<(), String> {
@@ -532,6 +542,14 @@ macro_rules! document_access_methods {
 
         fn corner_radius(&mut self, id: &str, radius_px: f32) -> Result<(), String> {
             self.document.set_border_radius(id, radius_px)
+        }
+
+        fn surface_padding(&mut self, id: &str, padding_px: Option<f32>) -> Result<(), String> {
+            self.document.set_padding_px(id, padding_px)
+        }
+
+        fn text_family(&mut self, id: &str, family: Option<&str>) -> Result<(), String> {
+            self.document.set_text_family(id, family)
         }
 
         fn node_backdrop(&mut self, id: &str, blur_percent: Option<u8>) -> Result<(), String> {

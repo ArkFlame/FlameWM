@@ -99,6 +99,83 @@ impl RuntimeDocument {
         Ok(())
     }
 
+    /// Per-node padding override in px on all four edges. `None` clears it, so the compiled style
+    /// padding applies again; `Some(0.0)` is an explicit zero. Changes layout, so it touches the
+    /// whole tree like the corner radius does. Equal values keep the revision.
+    pub fn set_padding_px(&mut self, id: &str, padding: Option<f32>) -> Result<(), String> {
+        if let Some(px) = padding {
+            if !px.is_finite() || px < 0.0 {
+                return Err("runtime padding must be finite and non-negative".to_string());
+            }
+        }
+        let index = self.require_node(id)?;
+        let value = padding.map(|px| Edges {
+            top: px,
+            right: px,
+            bottom: px,
+            left: px,
+        });
+        let changed = match value {
+            Some(edges) => {
+                let entry = self.style_overrides.entry(index).or_default();
+                set_slot(&mut entry.padding, Some(edges))
+            }
+            None => self
+                .style_overrides
+                .get_mut(&index)
+                .is_some_and(|style| style.padding.take().is_some()),
+        };
+        if changed {
+            self.touch();
+        }
+        Ok(())
+    }
+
+    /// Font family for the text of element `id` (the Settings Fonts preview). `None`, an empty name
+    /// or a name fontconfig does not resolve keeps the document family. A repeat of the same request
+    /// is a no-op and never runs `fc-match` again.
+    pub fn set_text_family(&mut self, id: &str, family: Option<&str>) -> Result<(), String> {
+        let index = self.require_node(id)?;
+        let requested = family.map_or("", str::trim).to_string();
+        if self
+            .text_families
+            .get(&index)
+            .is_some_and(|slot| slot.requested == requested)
+        {
+            return Ok(());
+        }
+        let resolved = crate::glyphs::FamilyId::resolve(&requested);
+        let had_family = self
+            .text_families
+            .get(&index)
+            .is_some_and(|slot| slot.family.is_some());
+        let changed = had_family || resolved.is_some();
+        self.text_families.insert(
+            index,
+            TextFamilySlot {
+                requested,
+                family: resolved,
+            },
+        );
+        if changed {
+            self.touch_paint();
+        }
+        Ok(())
+    }
+
+    /// Chosen family for the text under node `index`: the node's own slot, else its parent's, since
+    /// the preview sets the family on the element that holds the text node.
+    pub fn text_family_for(&self, index: u32) -> Option<&crate::glyphs::FamilyId> {
+        if self.text_families.is_empty() {
+            return None;
+        }
+        let slot = self.text_families.get(&index).or_else(|| {
+            let parent = self.document.nodes[index as usize].parent?;
+            self.text_families.get(&parent)
+        });
+        slot.and_then(|slot| slot.family.as_ref())
+    }
+
     pub fn set_border_color(&mut self, id: &str, color: Color) -> Result<(), String> {
         self.set_literal_color(id, |style| &mut style.border_color, color)
     }
@@ -394,7 +471,14 @@ impl RuntimeDocument {
                     })+
                 };
             }
-            apply!(background, color, border_color, border_radius, opacity);
+            apply!(
+                background,
+                color,
+                border_color,
+                border_radius,
+                padding,
+                opacity
+            );
             apply!(flex_direction, font_size, font_weight);
             apply!(overflow_x, overflow_y);
         }

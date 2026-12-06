@@ -279,6 +279,14 @@ pub fn surface_padding_px(snapshot: &SettingsSnapshot) -> u8 {
     setting_percent(snapshot, "surfacePaddingPx", 0).min(SURFACE_PADDING_MAX_PX)
 }
 
+/// Per-node padding override for popup, widget-card and launcher roots, in px on all edges.
+/// `None` for the shipped 0 keeps the style padding; otherwise the clamped value.
+#[must_use]
+pub fn surface_padding_override(snapshot: &SettingsSnapshot) -> Option<f32> {
+    let px = surface_padding_px(snapshot);
+    (px > 0).then(|| f32::from(px))
+}
+
 /// Effective `widgetOpacityPercent`, clamped into its bounds. Missing values mean the shipped 100.
 #[must_use]
 pub fn widget_opacity_percent(snapshot: &SettingsSnapshot) -> u8 {
@@ -289,8 +297,8 @@ pub fn widget_opacity_percent(snapshot: &SettingsSnapshot) -> u8 {
 #[cfg(test)]
 mod surface_option_tests {
     use super::{
-        SURFACE_PADDING_MAX_PX, SettingValue, SettingsSnapshot, surface_padding_px,
-        widget_opacity_percent,
+        SURFACE_PADDING_MAX_PX, SettingValue, SettingsSnapshot, surface_padding_override,
+        surface_padding_px, widget_opacity_percent,
     };
 
     fn with(key: &str, value: SettingValue) -> SettingsSnapshot {
@@ -322,6 +330,22 @@ mod surface_option_tests {
         assert_eq!(widget_opacity_percent(&low), 20);
         let high = with("widgetOpacityPercent", SettingValue::Percent(250));
         assert_eq!(widget_opacity_percent(&high), 100);
+    }
+
+    #[test]
+    fn zero_padding_means_no_override_and_nonzero_overrides_every_edge() {
+        assert_eq!(surface_padding_override(&SettingsSnapshot::new(0)), None);
+        let twelve = with("surfacePaddingPx", SettingValue::Percent(12));
+        assert_eq!(surface_padding_override(&twelve), Some(12.0));
+    }
+
+    #[test]
+    fn padding_override_clamps_to_the_maximum() {
+        let huge = with("surfacePaddingPx", SettingValue::Percent(255));
+        assert_eq!(
+            surface_padding_override(&huge),
+            Some(f32::from(SURFACE_PADDING_MAX_PX))
+        );
     }
 }
 

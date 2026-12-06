@@ -58,6 +58,7 @@ fn a_text_mask_from_a_source_is_blended_without_xft() {
         size: 12.0,
         weight: 400,
         text: "A".into(),
+        family: None,
     }];
     let alpha = [255u8];
     let sources = [FrameSource::Mask {
@@ -116,6 +117,7 @@ fn a_software_glyph_run_paints_real_text() {
         size: 32.0,
         weight: 400,
         text: "Hi".into(),
+        family: None,
     }];
     let sources = [FrameSource::Mask {
         x: mask.x,

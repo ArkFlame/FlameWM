@@ -137,12 +137,23 @@ pub struct RuntimeStyleOverride {
     pub color: Option<ColorValue>,
     pub border_color: Option<ColorValue>,
     pub border_radius: Option<f32>,
+    /// Per-node padding override (all four edges), replacing the compiled style padding.
+    pub padding: Option<Edges>,
     pub opacity: Option<f32>,
     pub flex_direction: Option<FlexDirection>,
     pub font_size: Option<f32>,
     pub font_weight: Option<u16>,
     pub overflow_x: Option<Overflow>,
     pub overflow_y: Option<Overflow>,
+}
+
+/// Family chosen for one element's text. `requested` is what the caller last asked for, so a repeat
+/// request is a no-op and never runs `fc-match` again; `family` is `None` when fontconfig did not
+/// resolve the request, and the text then keeps the document family.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextFamilySlot {
+    pub requested: String,
+    pub family: Option<crate::glyphs::FamilyId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -176,6 +187,8 @@ pub struct RuntimeDocument {
     /// Subtree alpha per node (see `set_group_opacity`); absent means 1.0.
     pub(super) group_opacity: FastMap<u32, f32>,
     pub(super) node_backdrops: FastMap<u32, u8>,
+    /// Per-element font family (Settings preview). Keyed by the element node index.
+    pub(super) text_families: FastMap<u32, TextFamilySlot>,
     pub(super) z_index_overrides: FastMap<u32, i32>,
     pub(super) scroll_offsets: FastMap<u32, ScrollState>,
     pub(super) pending_damage: SurfaceDamage,
@@ -256,6 +269,7 @@ impl RuntimeDocument {
             style_overrides: FastMap::default(),
             group_opacity: FastMap::default(),
             node_backdrops: FastMap::default(),
+            text_families: FastMap::default(),
             z_index_overrides: FastMap::default(),
             scroll_offsets: FastMap::default(),
             pending_damage: SurfaceDamage::Full,

@@ -45,13 +45,20 @@ pub(crate) struct IntegerStepper {
     pub(crate) maximum: i64,
 }
 
-pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 18] = [
+pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 19] = [
     IntegerStepper {
         slug: "corner-radius",
         key: "cornerRadiusPx",
         step: 2,
         minimum: 0,
         maximum: 32,
+    },
+    IntegerStepper {
+        slug: "surface-padding",
+        key: "surfacePaddingPx",
+        step: 2,
+        minimum: 0,
+        maximum: 24,
     },
     IntegerStepper {
         slug: "widget-opacity",

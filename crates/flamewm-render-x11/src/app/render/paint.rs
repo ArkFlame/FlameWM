@@ -342,6 +342,7 @@ impl X11App {
                         size: size / scale,
                         weight: *weight,
                         text: text.clone(),
+                        family: None,
                     };
                     unsafe { self.paint(&fallback, document, scale)? };
                 }
@@ -353,6 +354,7 @@ impl X11App {
                 size,
                 weight,
                 text,
+                family,
             } => {
                 let x = *x * scale;
                 let y = *y * scale;
@@ -386,12 +388,26 @@ impl X11App {
                 };
                 self.ensure_xft();
                 if let Some(xft) = self.xft.as_mut() {
-                    // SAFETY: same initialized backbuffer/display contract as `paint`.
-                    unsafe { xft.set_preferred_family(document.ui_font_family()) };
-                    // SAFETY: same initialized backbuffer/display contract as `paint`.
-                    unsafe { xft.set_clip(text_clip) };
-                    // SAFETY: same initialized backbuffer/display contract as `paint`.
-                    let drawn = unsafe { xft.draw_text(x, y, *color, size, *weight, text) };
+                    // A node family is drawn through its own named font, so the document family
+                    // (and its cached masks) stay untouched for every other run.
+                    let drawn = match family {
+                        Some(family) => {
+                            // SAFETY: same initialized backbuffer/display contract as `paint`.
+                            unsafe { xft.set_clip(text_clip) };
+                            // SAFETY: same initialized backbuffer/display contract as `paint`.
+                            unsafe {
+                                xft.draw_text_in(family.name(), x, y, *color, size, *weight, text)
+                            }
+                        }
+                        None => {
+                            // SAFETY: same initialized backbuffer/display contract as `paint`.
+                            unsafe { xft.set_preferred_family(document.ui_font_family()) };
+                            // SAFETY: same initialized backbuffer/display contract as `paint`.
+                            unsafe { xft.set_clip(text_clip) };
+                            // SAFETY: same initialized backbuffer/display contract as `paint`.
+                            unsafe { xft.draw_text(x, y, *color, size, *weight, text) }
+                        }
+                    };
                     // SAFETY: same initialized backbuffer/display contract as `paint`.
                     unsafe { xft.set_clip(None) };
                     drawn?;

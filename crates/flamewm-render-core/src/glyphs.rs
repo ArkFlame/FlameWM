@@ -258,6 +258,36 @@ pub fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
     parse_fc_match(&reader.join().ok()?, family)
 }
 
+/// A font family chosen for one element (the Settings Fonts preview). [`FamilyId::resolve`] asks
+/// fontconfig once; paint only clones the validated name and never runs `fc-match` again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilyId(Arc<str>);
+
+impl FamilyId {
+    /// `Some` only when fontconfig resolves `family` to that same family, never to a substitute.
+    #[must_use]
+    pub fn resolve(family: &str) -> Option<Self> {
+        let family = family.trim();
+        if family.is_empty() {
+            return None;
+        }
+        preferred_font_file(family)?;
+        Some(Self(Arc::from(family)))
+    }
+
+    /// The validated family name, as passed to the X11 font opener.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+
+    /// A family name without the fontconfig check, for tests of the lookup rules only.
+    #[cfg(test)]
+    pub(crate) fn unchecked(family: &str) -> Self {
+        Self(Arc::from(family))
+    }
+}
+
 /// `family\nfile\n` from `fc-match`: the file when one of the answered family names equals `wanted`.
 fn parse_fc_match(output: &str, wanted: &str) -> Option<std::path::PathBuf> {
     let mut lines = output.lines();

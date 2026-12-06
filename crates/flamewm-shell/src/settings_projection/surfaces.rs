@@ -12,6 +12,10 @@ pub fn project_menu_background(
     document.background(root, surface_background(snapshot))?;
     project_surface_outline(document, root, snapshot)?;
     document.corner_radius(root, popup_corner_radius(snapshot))?;
+    document.surface_padding(
+        root,
+        flamewm_api::settings::surface_padding_override(snapshot),
+    )?;
     // Popups own their accent too: the `--accent` token drives the battery bar, and the
     // Wi-Fi/audio track override reads the global task accent, which must match this snapshot.
     crate::projection::set_task_accent(accent_color(snapshot));

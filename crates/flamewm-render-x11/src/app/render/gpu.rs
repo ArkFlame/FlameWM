@@ -202,6 +202,7 @@ impl X11App {
                 size,
                 weight,
                 text,
+                ..
             } => {
                 let (x, y, size) = (*x * scale, *y * scale, *size * scale);
                 self.ensure_xft();

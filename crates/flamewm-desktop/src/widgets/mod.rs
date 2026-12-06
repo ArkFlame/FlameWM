@@ -155,6 +155,8 @@ struct SurfaceKey {
     fill: UiColor,
     /// `widgetOpacityPercent`: the card's subtree opacity, 100 is the shipped look.
     opacity: u8,
+    /// `surfacePaddingPx` as a card padding override; `None` keeps the style padding.
+    padding: Option<f32>,
 }
 
 /// Every input `sync_widgets` reads. An equal key means the document already shows this state,

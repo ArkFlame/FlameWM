@@ -5,6 +5,7 @@
 use super::*;
 use flamewm_shell::launcher::{launcher_move, parse_typed_key, LauncherMove};
 use flamewm_shell_core::popup_session::PopupKind;
+use flamewm_ui_document::UiDocumentAccess;
 
 impl ShellLoop {
     /// Super+Space toggle. A second request while open closes it.
@@ -212,7 +213,13 @@ impl ShellLoop {
         let loader = self.icon_loader.as_mut();
         let launcher = &self.launcher;
         let model = &self.start_model;
+        // `surfacePaddingPx` is applied here, before the measured open, so the placed size matches.
+        let padding = self
+            .settings_cache
+            .as_ref()
+            .and_then(flamewm_api::settings::surface_padding_override);
         runtime.with_document(self.surfaces.launcher, |document| {
+            document.surface_padding("launcher-popup", padding)?;
             launcher.project(document, model, loader)
         })?;
         Ok(())

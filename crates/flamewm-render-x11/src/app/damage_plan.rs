@@ -684,6 +684,7 @@ mod region_tests {
             size: 12.0,
             weight: 400,
             text: "ab".into(),
+            family: None,
         };
         assert!(region_eligible(&[text(255)], 1.0, false));
         assert!(!region_eligible(&[text(128)], 1.0, false));
@@ -703,6 +704,7 @@ mod region_tests {
             size: 10.0,
             weight: 400,
             text: "xyz".into(),
+            family: None,
         };
         let bounds = command_bounds(&run, VIEW).expect("opaque text is bounded");
         assert_eq!((bounds.x, bounds.y), (0, 40));
@@ -810,6 +812,7 @@ mod region_tests {
             },
             size: 12.0,
             weight: 400,
+            family: None,
             text: "ab".into(),
         };
         assert!(!region_eligible(&[run(128)], 1.0, false));

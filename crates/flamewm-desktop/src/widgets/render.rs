@@ -33,6 +33,7 @@ fn surface_key(settings: &SettingsSnapshot) -> SurfaceKey {
             a: fill.alpha,
         },
         opacity: flamewm_api::settings::widget_opacity_percent(settings),
+        padding: flamewm_api::settings::surface_padding_override(settings),
     }
 }
 
@@ -286,6 +287,7 @@ fn sync_card_chrome(
     // `widgetOpacityPercent` fades the whole card subtree, content included. 100 writes no group
     // opacity, so the default look is unchanged.
     let card_opacity = f32::from(surface.opacity) / 100.0;
+    let padding = surface.padding;
     let surface = widget_surface_from(widget, &surface);
     // Cards without a surface leave the background to the shared `glass-card` class
     // (ui/base/components.css). Writing a transparent inline fill here would override it.
@@ -293,6 +295,7 @@ fn sync_card_chrome(
         document.background(id, surface.fill)?;
     }
     document.corner_radius(id, surface.radius)?;
+    document.surface_padding(id, padding)?;
     document.node_backdrop(id, surface.blur)?;
     document.opacity(id, card_opacity)?;
     for edge in WIDGET_EDGES {

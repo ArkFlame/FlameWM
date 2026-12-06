@@ -183,6 +183,7 @@ mod tests {
             size: 12.0,
             weight: 400,
             text: "x".into(),
+            family: None,
         }
     }
 

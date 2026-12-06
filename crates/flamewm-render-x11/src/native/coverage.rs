@@ -210,6 +210,7 @@ mod tests {
             size: 13.0,
             weight: 400,
             text: "hi".into(),
+            family: None,
         }
     }
 

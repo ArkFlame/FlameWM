@@ -695,6 +695,106 @@ mod idempotent_mutation_tests {
     }
 
     #[test]
+    fn padding_override_reaches_runtime_style_and_clears_back_to_style_padding() {
+        let mut doc = fixture();
+        let index = doc.node_by_id("label").expect("label");
+        let base = doc
+            .runtime_style(index, InteractionState::default())
+            .padding;
+        let _ = doc.take_damage();
+        let revision = doc.revision();
+
+        doc.set_padding_px("label", Some(12.0)).expect("set");
+        assert_eq!(doc.revision(), revision.wrapping_add(1));
+        let padded = doc
+            .runtime_style(index, InteractionState::default())
+            .padding;
+        assert_eq!(
+            padded,
+            Edges {
+                top: 12.0,
+                right: 12.0,
+                bottom: 12.0,
+                left: 12.0
+            }
+        );
+
+        doc.set_padding_px("label", Some(12.0)).expect("same");
+        assert_eq!(doc.revision(), revision.wrapping_add(1));
+
+        doc.set_padding_px("label", None).expect("clear");
+        assert_eq!(doc.revision(), revision.wrapping_add(2));
+        assert_eq!(
+            doc.runtime_style(index, InteractionState::default())
+                .padding,
+            base
+        );
+        doc.set_padding_px("label", None).expect("already clear");
+        assert_eq!(doc.revision(), revision.wrapping_add(2));
+    }
+
+    #[test]
+    fn text_family_unresolved_names_keep_the_document_family_and_repeat_requests_are_free() {
+        let mut doc = fixture();
+        let _ = doc.take_damage();
+        let revision = doc.revision();
+        // A name fontconfig substitutes (or has no fc-match for) never becomes a family.
+        doc.set_text_family("label", Some("Definitely Not An Installed Font Zq"))
+            .expect("unresolved");
+        let element = doc.node_by_id("label").expect("label");
+        let text = doc.document.nodes[element as usize]
+            .first_child
+            .expect("text child");
+        assert!(doc.text_family_for(text).is_none());
+        assert_eq!(doc.revision(), revision, "no visible change, no repaint");
+        doc.set_text_family("label", Some("Definitely Not An Installed Font Zq"))
+            .expect("repeat");
+        doc.set_text_family("label", None).expect("clear");
+        assert_eq!(doc.revision(), revision);
+        assert_eq!(doc.peek_damage(), SurfaceDamage::None);
+        assert!(doc.set_text_family("missing", None).is_err());
+    }
+
+    #[test]
+    fn text_family_applies_to_the_element_text_and_clears_on_none() {
+        let mut doc = fixture();
+        let element = doc.node_by_id("label").expect("label");
+        let text = doc.document.nodes[element as usize]
+            .first_child
+            .expect("text child");
+        // The fixture's text node has no parent link; the compiler always writes one.
+        doc.document.nodes[text as usize].parent = Some(element);
+        doc.text_families.insert(
+            element,
+            crate::model::TextFamilySlot {
+                requested: "Fixture Sans".to_string(),
+                family: Some(crate::glyphs::FamilyId::unchecked("Fixture Sans")),
+            },
+        );
+        let _ = doc.take_damage();
+        let revision = doc.revision();
+        assert_eq!(
+            doc.text_family_for(text).map(crate::glyphs::FamilyId::name),
+            Some("Fixture Sans"),
+            "the text child inherits its element's family"
+        );
+        assert_eq!(doc.text_family_for(element), doc.text_family_for(text));
+        doc.set_text_family("label", None).expect("clear");
+        assert!(doc.text_family_for(text).is_none());
+        assert_eq!(doc.revision(), revision.wrapping_add(1));
+    }
+
+    #[test]
+    fn padding_override_rejects_negative_non_finite_and_unknown_targets() {
+        let mut doc = fixture();
+        let revision = doc.revision();
+        assert!(doc.set_padding_px("label", Some(-1.0)).is_err());
+        assert!(doc.set_padding_px("label", Some(f32::NAN)).is_err());
+        assert!(doc.set_padding_px("missing", Some(4.0)).is_err());
+        assert_eq!(doc.revision(), revision);
+    }
+
+    #[test]
     fn text_style_setters_bump_revision_only_on_change() {
         let mut doc = fixture();
         let _ = doc.take_damage();

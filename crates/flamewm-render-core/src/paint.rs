@@ -41,6 +41,8 @@ pub enum PaintCommand {
         size: f32,
         weight: u16,
         text: Arc<str>,
+        /// Element family override (Settings preview). `None` keeps the document family.
+        family: Option<crate::glyphs::FamilyId>,
     },
     TextShadow {
         x: f32,
@@ -191,6 +193,7 @@ pub fn build_paint_commands_with_scroll(
                 let color = apply_opacity(document.resolve_color(style.color), style.opacity);
                 if color.a != 0 {
                     let text = document.text_for(index as u32);
+                    let family = document.text_family_for(index as u32).cloned();
                     if !text.is_empty() {
                         let laid = crate::text_layout::layout_styled(
                             text,
@@ -233,6 +236,7 @@ pub fn build_paint_commands_with_scroll(
                                             size: style.font_size,
                                             weight: style.font_weight,
                                             text: Arc::clone(&text),
+                                            family: family.clone(),
                                         });
                                     }
                                 }
@@ -244,6 +248,7 @@ pub fn build_paint_commands_with_scroll(
                                 size: style.font_size,
                                 weight: style.font_weight,
                                 text,
+                                family: family.clone(),
                             });
                         }
                     }
