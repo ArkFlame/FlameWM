@@ -546,7 +546,10 @@ pub fn main() -> Result<(), String> {
                 state.downloads.set_enabled(organize_wanted);
                 // Only an enabled organizer can act; its own early return also needs a clock read,
                 // so the common disabled flush (the default) pays neither.
-                if state.downloads.is_enabled() {
+                // Pointer first: while a marquee drag is live, background work (downloads organizer,
+                // widget refresh) waits so every cycle goes to the drag; it resumes on release.
+                let pointer_busy = state.selection_start.is_some();
+                if !pointer_busy && state.downloads.is_enabled() {
                     state.downloads.tick(std::time::Instant::now());
                 }
                 if state.downloads.take_notice()
@@ -566,7 +569,7 @@ pub fn main() -> Result<(), String> {
                 } else if let Err(error) = refresh_all(document, &mut state) {
                     eprintln!("desktop: refresh failed (continuing): {error}");
                 }
-                if let Err(error) = widgets::poll(document, &mut state) {
+                if !pointer_busy && let Err(error) = widgets::poll(document, &mut state) {
                     eprintln!("desktop: widget refresh failed: {error}");
                 }
                 let result = sticky::flush_persist_if_due(document, &mut state);

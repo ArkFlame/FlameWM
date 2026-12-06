@@ -1,5 +1,6 @@
 ## 0.2.3 — desktop popups, drop dialog, taskbar menu, fullscreen pointer, terminal fallback, idle CPU
 
+- Desktop: while a marquee drag is live the downloads organizer and widget refresh wait, so the pointer path gets the cycles; they resume on release.
 - Rubber-band drag repaints only the four edge strips of the moved or resized marquee, flushed once per frame, and no longer rebuilds the desktop shape mask each frame. Xvfb drag, 5 s ticks: 251 before, 28 after (X server 226 to 14).
 - Desktop: Move/Copy/Cancel dialog on file drop (popup window, off-thread, atomic move with no duplicate on refusal); clicking empty wallpaper deselects; entry menu, sticky menu, widget menu and convert wheel are popup windows above applications; stray overlays at startup hidden.
 - Popups: first paint no longer waits for a pointer move (event queue drained after map).
