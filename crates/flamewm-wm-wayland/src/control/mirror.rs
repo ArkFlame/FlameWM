@@ -139,6 +139,11 @@ impl Service {
         let (edge_snap, edge_px) = edge_snap_settings(&snapshot);
         state.show_content_while_dragging = show_content_while_dragging(&snapshot);
         state.snap_preview_enabled = snap_preview_enabled(&snapshot);
+        // The titlebar font re-resolves only when `fontFamily` actually changes, so this stays cheap per sync.
+        if crate::font::set_family(font_family(&snapshot).as_deref()) {
+            crate::font::warm();
+            state.request_redraw();
+        }
         state.colour_filter = colour_filter(&snapshot);
         state.zoom_level = zoom_level(&snapshot);
         state.zoom_follow = zoom_follow_mode(&snapshot);

@@ -375,6 +375,9 @@ fn run() -> Result<i32, Box<dyn Error>> {
         );
     }
 
+    // Titlebar font resolved once before the first frame (`fc-match` runs here, never per frame).
+    font::warm();
+
     // Backend first: the seat is taken here, and a failure must not leave a half-started
     // compositor holding the session. The guard owns the backend handle and finishes it on drop,
     // which also covers the error paths below.

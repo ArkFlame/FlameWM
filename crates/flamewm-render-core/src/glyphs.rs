@@ -223,7 +223,7 @@ pub fn set_preferred_family(family: &str) {
 
 /// File of an installed family via `fc-match` with a 3 s bound; `None` when fontconfig is missing, times out or
 /// answers with a different (substituted) family.
-fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
+pub fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut child = Command::new("fc-match")
@@ -283,7 +283,7 @@ pub(crate) fn fc_pattern_family(family: &str) -> String {
 }
 
 /// The one-line report for a chosen family that fontconfig cannot resolve: the candidate list is used instead.
-pub(crate) fn family_fallback_notice(family: &str) -> String {
+pub fn family_fallback_notice(family: &str) -> String {
     format!(
         "flamewm: font family '{family}' is not installed; using the default interface font; blast_radius=works:ui|degraded:chosen-font"
     )

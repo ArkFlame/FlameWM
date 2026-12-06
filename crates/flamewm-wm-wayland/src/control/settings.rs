@@ -80,6 +80,48 @@ pub(super) fn colour_filter(
     }
 }
 
+/// `fontFamily`: the titlebar font the user picked. A missing, non-text or blank value is `None`, which
+/// keeps the built-in candidate order, the same as the X11 `ui_font_family` default path.
+pub(super) fn font_family(snapshot: &flamewm_api::settings::SettingsSnapshot) -> Option<String> {
+    use flamewm_api::settings::SettingValue;
+    match snapshot.values.get("fontFamily") {
+        Some(SettingValue::Text(value)) => Some(value.trim().to_owned()).filter(|v| !v.is_empty()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod font_family_tests {
+    use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+    use std::collections::BTreeMap;
+
+    fn read(value: Option<SettingValue>) -> Option<String> {
+        let mut values = BTreeMap::new();
+        if let Some(value) = value {
+            values.insert("fontFamily".to_owned(), value);
+        }
+        super::font_family(&SettingsSnapshot {
+            revision: 1,
+            values,
+        })
+    }
+
+    #[test]
+    fn text_value_is_the_chosen_family() {
+        assert_eq!(
+            read(Some(SettingValue::Text("  Noto Sans ".into()))),
+            Some("Noto Sans".to_owned())
+        );
+    }
+
+    #[test]
+    fn missing_blank_or_ill_typed_value_keeps_the_default_order() {
+        assert_eq!(read(None), None);
+        assert_eq!(read(Some(SettingValue::Text("   ".into()))), None);
+        assert_eq!(read(Some(SettingValue::Boolean(true))), None);
+    }
+}
+
 #[cfg(test)]
 mod zoom_follow_tests {
     use crate::zoom::FollowMode;

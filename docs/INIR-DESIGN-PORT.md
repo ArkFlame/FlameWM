@@ -198,3 +198,12 @@ Reasoned from the code. Nothing below was timed in this change.
 - Open: no paint-count or timing test was added for the card path. The repo's scoped-perf
   pattern (`.agents/skills/scoped-perf-tests/SKILL.md`) is the place for one, if the owner
   wants a measured composition.
+
+## 8. Open: changed widget card damages the full surface (found 0.2.0)
+
+A deterministic paint-count test (unchanged state -> `SurfaceDamage::None`) passes, but changing one text card
+yields `Full` instead of a region: `sync_custom` calls `document.size()` on text spans, which goes through
+`set_size_px` -> `touch_geometry` -> `touch()` and latches `dirty.full`. Gauge cards hit the same path via
+`replace_image_for_node_shared`. Fix belongs in render-core: record non-isolated geometry and same-size image
+changes as tracked node damage so `resolve_node_damage` validates moved boxes. Needs render-core damage tests
+(it changes damage semantics for every window). Test not committed because it fails by design until then.
