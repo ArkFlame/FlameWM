@@ -52,3 +52,13 @@ No new hard dependency.
   (`drm_feature_missing`, exit 2): the requested backend is never silently replaced.
 * Wayland `--backend=nested` on Xvfb (no usable GL): real compositor produced no first frame; the wrapper stopped
   it at 25.1 s (`no_first_frame_timeout`, `no_frame_queued`, TERM), wrote the durable report, left no process.
+
+## Last-good vs fixed (wrapper scripts, same 26-case matrix)
+Wrapper from 0de3a2ea: 145/148 (fails `abort-before-frame` raw-output and not-ready-after-env-sync, and the `envsync`
+stage). Fixed wrapper: 148/148. The compositor binary itself was not rebuilt at the old commit.
+
+## Hardware-only blockers (cannot be closed in this environment)
+* Root cause of the SIGABRT (exit 134) and of the X11 black screen on the Kubuntu 26.04 secondary PC: needs the fixed
+  build run there; the FATAL backtrace in `session.log` is the evidence to collect.
+* Kernel/driver hard locks: not preventable from user space.
+* Arch package build (`makepkg` absent here) and the PKGBUILD optdepends edit are untested.
