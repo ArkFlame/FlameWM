@@ -27,6 +27,32 @@ fn premultiplied_argb_bytes_scale_channels_by_alpha() {
     );
 }
 
+/// The popup tile mask: corners of the rounded silhouette lose their alpha, the interior and the
+/// straight edges keep it, and radius 0 changes nothing.
+#[test]
+fn popup_tile_mask_clears_corner_alpha_and_keeps_the_interior() {
+    let (w, h) = (40_usize, 30_usize);
+    let mut rgba: Vec<u8> = (0..w * h).flat_map(|_| [0x33, 0x66, 0x99, 255]).collect();
+    super::backdrop::round_popup_rgba(&mut rgba, w, h, 8);
+    let alpha = |x: usize, y: usize| rgba[(y * w + x) * 4 + 3];
+    for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+        assert_eq!(alpha(x, y), 0, "corner ({x},{y}) is transparent");
+    }
+    assert_eq!(alpha(w / 2, 0), 255, "top edge midpoint stays opaque");
+    assert_eq!(alpha(w / 2, h / 2), 255, "centre stays opaque");
+    // Premultiplied zero: a transparent corner contributes nothing when composited over the scene.
+    let argb = premultiplied_argb_bytes(&rgba);
+    assert_eq!(&argb[0..4], &[0, 0, 0, 0]);
+}
+
+#[test]
+fn popup_tile_mask_with_radius_zero_is_a_no_op() {
+    let mut rgba = vec![0x11, 0x22, 0x33, 255, 1, 2, 3, 255];
+    let before = rgba.clone();
+    super::backdrop::round_popup_rgba(&mut rgba, 2, 1, 0);
+    assert_eq!(rgba, before);
+}
+
 #[test]
 fn crop_clamps_to_the_output_and_samples_the_reduced_capture() {
     // Output 8x8 stored at 2x2: stored pixel (x, y) has R = 10 * (2y + x) + 1.

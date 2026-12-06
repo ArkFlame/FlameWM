@@ -1031,13 +1031,13 @@ mod popup_backdrop_selection_tests {
             height: 1,
             pixels: vec![0x11, 0x22, 0x33, 0xff],
         };
-        let words = popup_backdrop_words(Some(capture), || Some(vec![0xffaa_bbcc]), 100, 0);
+        let words = popup_backdrop_words(None, Some(capture), || Some(vec![0xffaa_bbcc]), 100, 0);
         assert_eq!(words, Some(vec![0xff11_2233]));
     }
 
     #[test]
     fn popup_backdrop_falls_back_to_the_desktop_layer_on_capture_failure() {
-        let words = popup_backdrop_words(None, || Some(vec![0xffaa_bbcc]), 100, 0);
+        let words = popup_backdrop_words(None, None, || Some(vec![0xffaa_bbcc]), 100, 0);
         assert_eq!(words, Some(vec![0xffaa_bbcc]));
     }
 

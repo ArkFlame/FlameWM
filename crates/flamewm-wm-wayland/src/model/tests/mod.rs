@@ -18,6 +18,7 @@ mod part01;
 
 mod part02;
 
+mod decoration;
 mod part03;
 
 mod part04;

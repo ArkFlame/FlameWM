@@ -1,10 +1,16 @@
 //! Pure decoration-policy decision (no X calls, no rendering).
 //!
-//! J12 ruling: no verified GTK CSD atom exists in source/reference, so no
-//! CSD indicator is invented here. `ClientDecorated` is reserved and
-//! currently unreachable; it exists so a future verified hint can map to
-//! "managed without Flame frame" without a redesign. `_GTK_FRAME_EXTENTS`
-//! alone is never a decoration signal, and `WM_CLASS` is never consulted.
+//! Signals, in precedence order (mirrors KWin's X11 path, `.vendor/kwin-master`
+//! `X11Window::getMotifHints` and `isClientSideDecorated`):
+//! 1. override-redirect, or a menu/tooltip/desktop/dock kind: no Flame frame.
+//! 2. `_MOTIF_WM_HINTS` with the decorations flag and `decorations == 0`: no
+//!    Flame frame (the client asked for no decoration at all).
+//! 3. `_GTK_FRAME_EXTENTS` with a nonzero edge: the client draws its own frame
+//!    (GTK3/4 CSD). Flame adds no titlebar, border or resize handles.
+//! 4. Anything else keeps the Flame server frame.
+//!
+//! `WM_CLASS` is never consulted: a per-application list would be a hack, and
+//! the protocol hints above already describe who draws the frame.
 //!
 
 /// Who draws window borders/titlebar for a managed client.
@@ -259,6 +265,83 @@ mod csd_tests {
         h.motif_decorations = Some(0);
         h.gtk_frame_extents = Some([8, 8, 8, 8]);
         assert_eq!(decoration_policy(&h), Decoration::None);
+    }
+
+    /// Decision table over the already-read hints. Firefox, Chromium and xterm are all
+    /// `WindowKind::Normal` here: `WM_CLASS` is not an input, so the rows express the
+    /// protocol state each application presents, not its name.
+    #[test]
+    fn decision_table() {
+        use WindowKind::{Normal, Popup};
+        let cases: [(&str, DecorationHints, Decoration); 9] = [
+            (
+                "plain xterm: no hints keeps server frame",
+                hints(Normal),
+                Decoration::Server,
+            ),
+            (
+                "motif decorations=1 (ALL) keeps server frame",
+                motif_hints(&[MOTIF_HINTS_DECORATIONS, 0, 1, 0, 0]),
+                Decoration::Server,
+            ),
+            (
+                "motif decorations=0 removes frame (Chromium custom frame)",
+                motif_hints(&[MOTIF_HINTS_DECORATIONS, 0, 0, 0, 0]),
+                Decoration::None,
+            ),
+            (
+                "gtk csd extents nonzero: client-side (Firefox/GNOME CSD)",
+                gtk_hints([8, 8, 8, 8]),
+                Decoration::ClientSide,
+            ),
+            (
+                "gtk csd extents all zero: no CSD signal, server frame",
+                gtk_hints([0, 0, 0, 0]),
+                Decoration::Server,
+            ),
+            (
+                "gtk csd extents plus motif decorations=0: motif wins",
+                DecorationHints {
+                    motif_decorations: Some(0),
+                    ..gtk_hints([8, 8, 8, 8])
+                },
+                Decoration::None,
+            ),
+            (
+                "popup kind with gtk extents: no frame",
+                DecorationHints {
+                    kind: Popup,
+                    ..gtk_hints([8, 8, 8, 8])
+                },
+                Decoration::None,
+            ),
+            (
+                "override-redirect with gtk extents: no frame",
+                DecorationHints {
+                    override_redirect: true,
+                    ..gtk_hints([8, 8, 8, 8])
+                },
+                Decoration::None,
+            ),
+            (
+                "motif flag without decorations field: ignored",
+                DecorationHints {
+                    motif_decorations: motif_decorations_field(&[0, 0, 0, 0, 0]),
+                    ..hints(Normal)
+                },
+                Decoration::Server,
+            ),
+        ];
+        for (name, input, want) in cases {
+            assert_eq!(decoration_policy(&input), want, "{name}");
+        }
+    }
+
+    fn gtk_hints(extents: [u32; 4]) -> DecorationHints {
+        DecorationHints {
+            gtk_frame_extents: gtk_frame_extents(&extents),
+            ..hints(WindowKind::Normal)
+        }
     }
 
     #[test]

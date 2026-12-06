@@ -12,7 +12,7 @@ fn put(snapshot: &mut SettingsSnapshot, key: &str, value: SettingValue) {
 fn circle_hover_has_fractional_edge_alpha_and_preserves_centre() {
     let mut glyph = flamewm_image_core::RgbaImage::from_rgba8(16, 16, vec![0_u8; 16 * 16 * 4])
         .expect("valid glyph buffer");
-    paint_fill_behind(&mut glyph, [241, 242, 243, 255], FillMask::Circle);
+    paint_fill_behind(&mut glyph, [241, 242, 243, 255]);
     assert_eq!(glyph.pixels[(8 * 16 + 8) * 4 + 3], 255);
     assert_eq!(glyph.pixels[3], 0);
     assert!(
@@ -24,6 +24,56 @@ fn circle_hover_has_fractional_edge_alpha_and_preserves_centre() {
             .any(|p| p[3] > 0 && p[3] < 255),
         "the hover disk must anti-alias its circumference"
     );
+}
+
+/// Alpha-weighted centroid of a square RGBA raster, in pixel-corner coordinates.
+fn alpha_centroid(raster: &flamewm_image_core::RgbaImage) -> (f64, f64) {
+    let (mut sum, mut sx, mut sy) = (0.0f64, 0.0f64, 0.0f64);
+    for (index, p) in raster.pixels.as_chunks::<4>().0.iter().enumerate() {
+        let a = f64::from(p[3]);
+        let (x, y) = (index as u32 % raster.width, index as u32 / raster.width);
+        sum += a;
+        sx += a * (f64::from(x) + 0.5);
+        sy += a * (f64::from(y) + 0.5);
+    }
+    (sx / sum, sy / sum)
+}
+
+#[test]
+fn hover_disk_centre_is_the_glyph_centre_for_odd_and_even_edges() {
+    for edge in [13u32, 14, 15, 16, 17] {
+        let n = (edge * edge) as usize;
+        let mut glyph =
+            flamewm_image_core::RgbaImage::from_rgba8(edge, edge, vec![0_u8; n * 4]).unwrap();
+        paint_fill_behind(&mut glyph, [241, 242, 243, 255]);
+        let (cx, cy) = alpha_centroid(&glyph);
+        let mid = f64::from(edge) / 2.0;
+        assert!((cx - mid).abs() < 1e-6, "edge {edge}: disk centre x {cx}");
+        assert!((cy - mid).abs() < 1e-6, "edge {edge}: disk centre y {cy}");
+        // Nothing clipped: the outermost rows and columns carry the rim, not a hard cut.
+        let last = edge as usize - 1;
+        let row_mid = (edge as usize / 2) * edge as usize;
+        assert!(glyph.pixels[row_mid * 4 + 3] > 0, "left rim lit");
+        assert!(glyph.pixels[(row_mid + last) * 4 + 3] > 0, "right rim lit");
+    }
+}
+
+#[test]
+fn control_blits_land_on_whole_pixels_centred_in_their_cells() {
+    let tokens = ChromeTokens::default();
+    let blits = control_blits_for_height(400, 31, false, false, None, None, &tokens);
+    assert_eq!(blits.len(), 3);
+    for blit in &blits {
+        assert_eq!(blit.dest_x.fract(), 0.0, "x lands on a whole pixel");
+        assert_eq!(blit.dest_y.fract(), 0.0, "y lands on a whole pixel");
+        let edge = blit.raster.width as f32;
+        assert_eq!(blit.dest_w, edge);
+        assert_eq!(blit.dest_h, edge);
+        assert!(
+            blit.dest_y >= 0.0 && blit.dest_y + edge <= 31.0,
+            "inside the bar"
+        );
+    }
 }
 
 #[test]
@@ -454,57 +504,17 @@ fn narrow_frame_backplates_tile_without_leaking_beyond_frame() {
 }
 
 #[test]
-fn circle_style_rests_on_round_plates_of_glyph_edge_size() {
+fn circle_style_rests_bare_and_hover_disk_is_concentric_with_glyph() {
     use crate::frame::model::FrameControl;
     let mut tokens = ChromeTokens::default();
     for button in &mut tokens.buttons {
         button.shape = ButtonShape::Circle;
     }
-    let cells = crate::frame::layout::layout_frame_children(
-        600,
-        31 + crate::frame::layout::resize_thickness_for_titlebar(31),
-        31,
-        crate::frame::layout::controls_width_for_titlebar(31),
-        crate::frame::layout::resize_thickness_for_titlebar(31),
-    )
-    .controls;
-    let edge = control_glyph_edge(31, cells[0].w);
-    for (index, control) in [
-        FrameControl::Minimize,
-        FrameControl::MaximizeRestore,
-        FrameControl::Close,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let plates = control_backplates_for(600, 31, 12, None, None, &tokens);
-        let plate = &plates[index];
-        assert_eq!(plate.control, control);
-        assert_eq!(u32::from(plate.width), edge);
-        assert_eq!(u32::from(plate.height), edge);
-        assert_eq!(
-            plate.x + i32::from(plate.width) / 2,
-            cells[index].x + cells[index].w / 2,
-            "disk centred in its cell"
-        );
-        let w = usize::from(plate.width);
-        let at = |x: usize, y: usize| plate.coverage[y * w + x];
-        assert_eq!(
-            at(w / 2, w / 2),
-            REST_PLATE_ALPHA,
-            "disk centre at rest alpha"
-        );
-        assert_eq!(at(0, 0), 0, "round: corners are outside the disk");
-        assert_eq!(at(w - 1, w - 1), 0, "round: corners are outside the disk");
-        let ink = flamewm_skin::recipes::window_control::rest_plate(
-            flamewm_skin::palette::ink_palette_on(tokens.titlebar_bg),
-        )
-        .0;
-        assert_eq!(
-            plate.rgb,
-            [(ink.0 >> 16) as u8, (ink.0 >> 8) as u8, ink.0 as u8]
-        );
-    }
+    // No resting plate for any circle button: the glyph alone shows at rest.
+    assert!(
+        control_backplates_for(600, 31, 12, None, None, &tokens).is_empty(),
+        "circle rests without a backplate"
+    );
     // Hover/pressed circles keep the glyph-baked disk: no backplate.
     let hovered = control_backplates_for(600, 31, 12, Some(FrameControl::Minimize), None, &tokens);
     assert!(
@@ -513,11 +523,7 @@ fn circle_style_rests_on_round_plates_of_glyph_edge_size() {
             .all(|plate| plate.control != FrameControl::Minimize),
         "hovered circle has no backplate: its disk is in the glyph"
     );
-    assert_eq!(
-        hovered.len(),
-        2,
-        "the other controls keep their resting plates"
-    );
+    assert!(hovered.is_empty(), "no circle backplate at hover either");
 }
 
 #[test]

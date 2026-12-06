@@ -24,6 +24,9 @@ rustix = { workspace = true, features = ["event", "pty", "termios"] }
 [build-dependencies]
 flamewm-render-compiler = { path = "../flamewm-render-compiler" }
 
+[dev-dependencies]
+flamewm-render-compiler = { path = "../flamewm-render-compiler" }
+
 [lints]
 workspace = true
 

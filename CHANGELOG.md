@@ -1,3 +1,13 @@
+## 0.2.2 — titlebar buttons, popup corners, widget menu, Firefox, terminal
+
+- Terminal: text no longer carries the default drop shadow (`--text-shadow:none` in the terminal document); test asserts no shadow in the paint tree.
+- Startup: the add-widget menu, gallery and config panels are hidden at launch (they painted at the left edge as transparent surfaces) and open only on demand.
+- Widget gallery: entries sit in a clipped scroll list with a scrollbar and clamped wheel scrolling instead of overflowing the panel.
+- Titlebar: no circle behind close/minimize/maximize at rest, only the icon; the hover circle is antialiased (4x4 supersampling) and concentric with the icon, with the missing left/top rim fixed and whole-pixel glyph origin on X11. Wayland control glyph is now 16 px (was 13), matching X11.
+- Popups: transparent rounded corners of context menus, volume, wifi, start menu and other popups reveal the windows behind (Wayland: popup backdrop tile masked by the published corner radius; X11: live-first backdrop like the dock).
+- Firefox and other CSD clients: Wayland xdg-decoration now honours a client-side request (it always answered server-side), so no FlameWM titlebar; X11 policy unchanged (Motif hints, GTK frame extents) and documented/tested.
+- Not verified on hardware or in a live session: any of the visual items above, Firefox runtime behaviour, and the 0.2.1 D-Bus fix on the affected laptop.
+
 ## 0.2.1 — fix compositor abort (exit 134) on login; reliability safeguards
 
 - Fix: the logind system bus used `Channel::watch()` without enabling watch tracking, so native Wayland aborted with SIGABRT right after output init on real logins. `SystemBus` now enables and verifies the watch descriptor; a connection without one is a startup error. Regression test talks to an isolated `dbus-daemon`. `BusPump` verifies the descriptor too; applications/polkit connections moved onto it; a lint forbids new raw D-Bus channels outside `flamewm-dbus-reactor`. A bounded-turn backlog stall in the pump is fixed.

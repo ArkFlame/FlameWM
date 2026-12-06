@@ -827,4 +827,33 @@ mod bench {
             per(frames)
         );
     }
+
+    /// The shipped terminal document (tier 0, staged by build.rs with its real stylesheets) must paint no text
+    /// shadow: no run may inherit the root `--text-shadow` default, which would paint a blurred offset copy under
+    /// every glyph, whatever the desktop `textShadow` setting says.
+    #[test]
+    fn terminal_text_paints_no_shadow() {
+        let page = std::path::Path::new(env!("OUT_DIR")).join("terminal/terminal-0.html");
+        let compiled = flamewm_render_compiler::compile_file(
+            &page,
+            &[],
+            flamewm_render_compiler::CompileOptions::default(),
+        )
+        .expect("compile staged terminal page");
+        let texts: Vec<_> = compiled
+            .document
+            .nodes
+            .iter()
+            .filter(|node| !node.text.is_empty())
+            .collect();
+        assert!(!texts.is_empty(), "terminal page has no text runs");
+        for node in texts {
+            assert!(
+                node.style.text_shadow.is_none(),
+                "terminal text node {:?} inherits a text shadow: {:?}",
+                node.id,
+                node.style.text_shadow
+            );
+        }
+    }
 }

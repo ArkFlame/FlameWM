@@ -136,6 +136,9 @@ pub struct Managed {
     pub material: (u8, u8),
     /// `titlebars` as last applied by [`WindowModel::configure`]; false removes the band.
     pub titlebars: bool,
+    /// The client negotiated client-side decoration (`xdg-decoration` `client_side`). Such a
+    /// window draws its own frame, so no Flame band is added above the client rectangle.
+    pub client_side: bool,
     /// Un-margined tile frame of a snapped window; edge-tile resize moves this, then re-applies margin.
     pub snap_frame: flamewm_api::Rect,
     /// Floating client rectangle retained across snapped/maximized/fullscreen placements.
@@ -161,9 +164,10 @@ impl Managed {
         }
     }
 
-    /// Server-side titlebar band present: `titlebars` is on and the window is not fullscreen.
+    /// Server-side titlebar band present: `titlebars` is on, the client did not negotiate its own
+    /// decoration, and the window is not fullscreen. Single predicate for every frame consumer.
     pub const fn decorated(&self) -> bool {
-        self.titlebars && !matches!(self.mode, Mode::Fullscreen)
+        self.titlebars && !self.client_side && !matches!(self.mode, Mode::Fullscreen)
     }
 }
 
@@ -425,6 +429,7 @@ impl WindowModel {
             mode: Mode::Normal,
             material: (100, 0),
             titlebars: self.titlebars,
+            client_side: false,
             snap_frame: flamewm_api::Rect::new(rect.x, rect.y, rect.w, rect.h),
             restore: rect,
             maximize_restore_mode: Mode::Normal,
@@ -433,6 +438,19 @@ impl WindowModel {
             fullscreen_restore_rect: rect,
             work: None,
         });
+    }
+
+    /// Records the client's decoration negotiation. Returns true when the frame changed, so the
+    /// caller re-applies geometry. The client rectangle is untouched: only the band appears or goes.
+    pub fn set_client_side(&mut self, id: WindowId, client_side: bool) -> bool {
+        let Some(window) = self.get_mut(id) else {
+            return false;
+        };
+        if window.client_side == client_side {
+            return false;
+        }
+        window.client_side = client_side;
+        true
     }
 
     pub fn remove(&mut self, id: WindowId) -> Option<Managed> {

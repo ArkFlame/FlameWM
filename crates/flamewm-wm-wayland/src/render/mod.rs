@@ -579,7 +579,9 @@ fn scene_elements_into(
                                 (element, _) => element,
                             }),
                     );
-                    // Translucent X11 menus and tooltips blur the desktop beneath them. A Dock (strut)
+                    // Translucent X11 menus and tooltips blur the desktop beneath them. The tile is
+                    // masked to the popup's published corner radius, so its corners are transparent
+                    // and the live scene (windows included) shows through there. A Dock (strut)
                     // blends over the scene beneath it instead, captured by `dock_backdrop`.
                     if !entry.below && !capture && !glass_flat() {
                         let rect = Rect::new(
@@ -595,7 +597,7 @@ fn scene_elements_into(
                                 scale,
                             )
                         } else {
-                            decorations.surface_backdrop(renderer, rect, scale)
+                            decorations.surface_backdrop(renderer, rect, scale, u32::from(radius))
                         };
                         out.extend(backdrop);
                     }

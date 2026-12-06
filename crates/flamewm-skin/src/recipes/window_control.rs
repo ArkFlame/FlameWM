@@ -18,10 +18,46 @@ pub const CLOSE_PRESSED_FILL: Rgb = Rgb(0x00c4_2b1c);
 /// about 9%, so the shape reads at rest without a new colour. Both backends paint it.
 pub const REST_PLATE_ALPHA: u8 = 24;
 
-/// Resting plate for the circle and square button styles: `(rgb, straight alpha)`.
+/// Resting plate for the square button style: `(rgb, straight alpha)`. The circle style has no
+/// resting plate; its disk appears only on hover or press.
 #[must_use]
 pub const fn rest_plate(ink: Palette) -> (Rgb, u8) {
     (ink.text, REST_PLATE_ALPHA)
+}
+
+/// Top-left origin of an `edge`-square control box centred in a cell (`cell_start`, `cell_len`).
+/// Whole-pixel floor, shared by both backends so the glyph and its hover disk land on one grid.
+#[must_use]
+pub const fn glyph_origin(cell_start: i32, cell_len: i32, edge: u32) -> i32 {
+    cell_start + (cell_len - edge as i32).div_euclid(2)
+}
+
+/// Straight coverage (0..=255) of the hover disk over an `edge`-square box, row-major.
+///
+/// The disk is inscribed in the box: centre `(edge/2, edge/2)`, radius `edge/2`, so it is
+/// symmetric about the box centre and no pixel outside the box can be covered. Each pixel is
+/// 4x4 supersampled, which gives the rim intermediate alpha.
+#[must_use]
+pub fn hover_disk_coverage(edge: u32) -> Vec<u8> {
+    const SAMPLES: u32 = 4;
+    let radius = edge as f32 / 2.0;
+    let mut coverage = Vec::with_capacity((edge * edge) as usize);
+    for y in 0..edge {
+        for x in 0..edge {
+            let mut inside = 0;
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let px = x as f32 + (sx as f32 + 0.5) / SAMPLES as f32 - radius;
+                    let py = y as f32 + (sy as f32 + 0.5) / SAMPLES as f32 - radius;
+                    if px * px + py * py <= radius * radius {
+                        inside += 1;
+                    }
+                }
+            }
+            coverage.push(((inside * 255 + SAMPLES * SAMPLES / 2) / (SAMPLES * SAMPLES)) as u8);
+        }
+    }
+    coverage
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -173,6 +209,62 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// Coverage-weighted centroid of a square coverage mask, in box coordinates.
+    fn centroid(mask: &[u8], edge: u32) -> (f64, f64) {
+        let (mut sum, mut sx, mut sy) = (0.0f64, 0.0f64, 0.0f64);
+        for (index, &c) in mask.iter().enumerate() {
+            let (x, y) = (index as u32 % edge, index as u32 / edge);
+            let w = f64::from(c);
+            sum += w;
+            sx += w * (f64::from(x) + 0.5);
+            sy += w * (f64::from(y) + 0.5);
+        }
+        (sx / sum, sy / sum)
+    }
+
+    #[test]
+    fn hover_disk_centre_is_the_box_centre_for_odd_and_even_edges() {
+        for edge in [4, 5, 13, 14, 15, 16, 17] {
+            let mask = hover_disk_coverage(edge);
+            let (cx, cy) = centroid(&mask, edge);
+            let mid = f64::from(edge) / 2.0;
+            assert!(
+                (cx - mid).abs() < 1e-9,
+                "edge {edge}: centre x {cx} != {mid}"
+            );
+            assert!(
+                (cy - mid).abs() < 1e-9,
+                "edge {edge}: centre y {cy} != {mid}"
+            );
+        }
+    }
+
+    #[test]
+    fn hover_disk_is_symmetric_and_antialiased_at_the_rim() {
+        for edge in [13, 16] {
+            let mask = hover_disk_coverage(edge);
+            let e = edge as usize;
+            for y in 0..e {
+                for x in 0..e {
+                    assert_eq!(mask[y * e + x], mask[y * e + (e - 1 - x)], "mirror x");
+                    assert_eq!(mask[y * e + x], mask[(e - 1 - y) * e + x], "mirror y");
+                }
+            }
+            let partial = mask.iter().filter(|&&c| c > 0 && c < 255).count();
+            assert!(partial > 0, "edge {edge}: rim has no intermediate alpha");
+            assert_eq!(mask[(e / 2) * e + e / 2], 255, "interior is fully covered");
+        }
+    }
+
+    #[test]
+    fn glyph_origin_centres_the_box_in_its_cell() {
+        assert_eq!(glyph_origin(0, 38, 16), 11);
+        assert_eq!(glyph_origin(100, 38, 16), 111);
+        assert_eq!(glyph_origin(0, 31, 16), 7);
+        // Odd edge in an even cell rounds down to a whole pixel.
+        assert_eq!(glyph_origin(0, 38, 13), 12);
     }
 
     #[test]

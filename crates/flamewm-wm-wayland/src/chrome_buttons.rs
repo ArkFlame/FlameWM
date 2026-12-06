@@ -5,9 +5,9 @@
 //! hover disk and glyph into the titlebar bitmap.
 
 use flamewm_skin::recipes::decoration::ButtonShape;
-use flamewm_skin::recipes::window_chrome::WindowControlRole;
+use flamewm_skin::recipes::window_chrome::{WINDOW_CHROME, WindowControlRole};
 use flamewm_skin::recipes::window_control::{
-    ControlKind, ControlState, control_colors, rest_plate,
+    ControlKind, ControlState, control_colors, glyph_origin, hover_disk_coverage, rest_plate,
 };
 
 use crate::model::Button;
@@ -29,24 +29,29 @@ pub(crate) const fn control_kind(button: Button) -> ControlKind {
     }
 }
 
+/// Glyph edge of a titlebar control, shared with the X11 frame (`control_glyph_edge` metric).
+pub(crate) fn glyph_edge() -> u32 {
+    u32::from(WINDOW_CHROME.metrics.control_glyph_edge).clamp(4, 128)
+}
+
 /// Paint one control over the titlebar pixels: its plate, then the glyph in the state's colour.
 ///
-/// `shape` is the `titlebarButtonStyle` owner's choice. Circle plates are disks of the glyph edge,
-/// resting in the titlebar ink at a low alpha and filled at hover/press. Square plates are
-/// rounded tiles inset in the control's cell `cell = (x0, x1)`, the same resting/filled split.
+/// `cell = (x0, x1)` is the control's full, unclipped horizontal span. The glyph box and its hover
+/// disk are both `edge` squares at `glyph_origin` inside that span and the bar height, so the
+/// disk centre is the glyph centre by construction. Circle styles rest bare and draw the disk
+/// only at hover/press. Square plates are rounded tiles inset in the cell, resting at a low alpha
+/// and filled at hover/press.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_control(
     pixels: &mut [u8],
     width: usize,
     height: usize,
-    center: i32,
-    cy: i32,
+    cell: (i32, i32),
     edge: u32,
     role: WindowControlRole,
     button: Button,
     feedback: Feedback,
     shape: ButtonShape,
-    cell: (i32, i32),
 ) {
     let state = ControlState::from_pointer(
         feedback.hover == Some(button),
@@ -55,8 +60,9 @@ pub(crate) fn paint_control(
     let ink = titlebar_ink();
     let colors = control_colors(control_kind(button), state, ink);
     let (rest_rgb, rest_alpha) = rest_plate(ink);
-    let half = edge as i32 / 2;
     let h = height as i32;
+    let origin_x = glyph_origin(cell.0, cell.1 - cell.0, edge);
+    let origin_y = glyph_origin(0, h, edge);
     if let (ButtonShape::Square, _) = (shape, state) {
         let fill = match state {
             ControlState::Rest => Some((rest_rgb.0, rest_alpha)),
@@ -80,53 +86,55 @@ pub(crate) fn paint_control(
             );
         }
     } else {
+        // Circle styles rest bare: no disk until the pointer hovers or presses the control.
         let disk = match (shape, state) {
-            (ButtonShape::Circle, ControlState::Rest) => Some((rest_rgb.0, rest_alpha)),
+            (ButtonShape::Circle, ControlState::Rest) => None,
             _ => colors.background.map(|fill| (fill.0, 255)),
         };
         if let Some((rgb, alpha)) = disk {
-            paint_disk(pixels, width, height, center, cy, edge, rgb, alpha);
+            paint_disk(
+                pixels,
+                width,
+                height,
+                (origin_x, origin_y),
+                edge,
+                rgb,
+                alpha,
+            );
         }
     }
     if let Some(glyph) = glyph_pixels(role, edge, colors.glyph.0) {
-        let start_x = center - half;
-        let start_y = cy - half;
         for (index, rgba) in glyph.as_chunks::<4>().0.iter().enumerate() {
             let alpha = rgba[3];
             if alpha > 0 {
-                let x = start_x + (index % edge as usize) as i32;
-                let y = start_y + (index / edge as usize) as i32;
+                let x = origin_x + (index % edge as usize) as i32;
+                let y = origin_y + (index / edge as usize) as i32;
                 put(pixels, width, height, x, y, colors.glyph.0, alpha);
             }
         }
     }
 }
 
-/// Anti-aliased disk of diameter `edge` centred on `(center, cy)`, straight `alpha` at full cover.
-#[allow(clippy::too_many_arguments)]
+/// Hover disk inscribed in the `edge` box at `origin`, from the shared antialiased coverage mask.
+/// Straight `alpha` scales the mask; every painted pixel lies inside the box.
 fn paint_disk(
     pixels: &mut [u8],
     width: usize,
     height: usize,
-    center: i32,
-    cy: i32,
+    origin: (i32, i32),
     edge: u32,
     rgb: u32,
     alpha: u8,
 ) {
-    let half = edge as i32 / 2;
-    let radius = edge as f32 / 2.0;
-    let (w, h) = (width as i32, height as i32);
-    for y in (cy - half).max(0)..(cy + half + 1).min(h) {
-        for x in (center - half).max(0)..(center + half + 1).min(w) {
-            let dx = x as f32 + 0.5 - center as f32;
-            let dy = y as f32 + 0.5 - cy as f32;
-            let coverage = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
-            if coverage > 0.0 {
-                let a = (coverage * f32::from(alpha)).round() as u8;
-                put(pixels, width, height, x, y, rgb, a);
-            }
+    let e = edge as usize;
+    for (index, coverage) in hover_disk_coverage(edge).into_iter().enumerate() {
+        if coverage == 0 {
+            continue;
         }
+        let a = ((u32::from(coverage) * u32::from(alpha) + 127) / 255) as u8;
+        let x = origin.0 + (index % e) as i32;
+        let y = origin.1 + (index / e) as i32;
+        put(pixels, width, height, x, y, rgb, a);
     }
 }
 
@@ -221,8 +229,7 @@ mod tests {
             &mut pixels,
             W,
             H,
-            40,
-            20,
+            (0, W as i32),
             16,
             WindowControlRole::Minimize,
             Button::Minimize,
@@ -231,7 +238,6 @@ mod tests {
                 pressed: None,
             },
             ButtonShape::Circle,
-            (0, W as i32),
         );
         // Top-centre of the disk sits above the glyph strokes.
         let disk = px(&pixels, 40, 13);
@@ -258,14 +264,12 @@ mod tests {
             &mut pixels,
             W,
             H,
-            40,
-            20,
+            (0, W as i32),
             16,
             role,
             button,
             feedback,
             ButtonShape::Circle,
-            (0, W as i32),
         );
         pixels
     }
@@ -323,8 +327,7 @@ mod tests {
             &mut pixels,
             W,
             H,
-            40,
-            20,
+            (0, W as i32),
             16,
             WindowControlRole::Close,
             Button::Close,
@@ -333,7 +336,6 @@ mod tests {
                 pressed: None,
             },
             ButtonShape::Circle,
-            (0, W as i32),
         );
         let disk = px(&pixels, 40, 13);
         // #e81123 stored as BGRA [0x23, 0x11, 0xe8].
@@ -346,14 +348,12 @@ mod tests {
             &mut pixels,
             W,
             H,
-            40,
-            20,
+            (20, 60),
             16,
             WindowControlRole::Minimize,
             Button::Minimize,
             Feedback::default(),
             shape,
-            (20, 60),
         );
         pixels
     }
@@ -366,16 +366,114 @@ mod tests {
     }
 
     #[test]
-    fn circle_rests_on_a_faint_round_plate() {
-        let pixels = rest_at(ButtonShape::Circle);
-        // Centre of the disk carries the rest alpha in the titlebar ink.
-        let centre = px(&pixels, 40, 13);
-        assert_eq!(
-            centre[3],
-            flamewm_skin::recipes::window_control::REST_PLATE_ALPHA
+    fn circle_rests_bare_with_no_hover_circle_painted() {
+        // At rest the circle style paints exactly what the bare default style paints: the glyph
+        // only. The old resting disk (alpha REST_PLATE_ALPHA) is gone.
+        let circle = rest_at(ButtonShape::Circle);
+        assert_eq!(circle, rest_at(ButtonShape::Default));
+        // Pixel inside the would-be disk, above the minimize bar, is untouched.
+        assert_eq!(px(&circle, 40, 13), [0, 0, 0, 0]);
+        // Corner of the glyph box lies outside any disk.
+        assert_eq!(px(&circle, 40 - 8, 20 - 8), [0, 0, 0, 0]);
+    }
+
+    /// Paints only the hover disk (no glyph) for an `edge` box centred in a `(x0, x1)` cell over
+    /// a `h`-tall bar, returning the buffer.
+    fn disk_only(cell: (i32, i32), h: usize, edge: u32) -> Vec<u8> {
+        let mut pixels = vec![0u8; W * h * 4];
+        let origin = (
+            glyph_origin(cell.0, cell.1 - cell.0, edge),
+            glyph_origin(0, h as i32, edge),
         );
-        // Corners of the glyph box lie outside the round plate.
-        assert_eq!(px(&pixels, 40 - 8, 20 - 8), [0, 0, 0, 0]);
+        paint_disk(&mut pixels, W, h, origin, edge, 0xffffff, 255);
+        pixels
+    }
+
+    #[test]
+    fn hover_disk_centre_equals_glyph_box_centre_for_odd_and_even_edges() {
+        const H: usize = 31;
+        for edge in [13u32, 14, 15, 16] {
+            let cell = (10, 48);
+            let pixels = disk_only(cell, H, edge);
+            // Alpha-weighted centroid of the painted disk, in absolute pixel-corner coordinates.
+            let (mut sum, mut sx, mut sy) = (0.0f64, 0.0f64, 0.0f64);
+            for y in 0..H {
+                for x in 0..W {
+                    let a = f64::from(px(&pixels, x, y)[3]);
+                    sum += a;
+                    sx += a * (x as f64 + 0.5);
+                    sy += a * (y as f64 + 0.5);
+                }
+            }
+            let origin_x = glyph_origin(cell.0, cell.1 - cell.0, edge);
+            let origin_y = glyph_origin(0, H as i32, edge);
+            let icon_cx = f64::from(origin_x) + f64::from(edge) / 2.0;
+            let icon_cy = f64::from(origin_y) + f64::from(edge) / 2.0;
+            assert!(
+                (sx / sum - icon_cx).abs() < 1e-6,
+                "edge {edge}: disk centre x {} != icon centre x {icon_cx}",
+                sx / sum
+            );
+            assert!(
+                (sy / sum - icon_cy).abs() < 1e-6,
+                "edge {edge}: disk centre y {} != icon centre y {icon_cy}",
+                sy / sum
+            );
+        }
+    }
+
+    #[test]
+    fn hover_disk_is_fully_inside_its_button_rect() {
+        const H: usize = 31;
+        for edge in [13u32, 16] {
+            let cell = (10, 48);
+            let pixels = disk_only(cell, H, edge);
+            let (ox, oy) = (
+                glyph_origin(cell.0, cell.1 - cell.0, edge),
+                glyph_origin(0, H as i32, edge),
+            );
+            let mut lit = 0;
+            for y in 0..H {
+                for x in 0..W {
+                    if px(&pixels, x, y)[3] == 0 {
+                        continue;
+                    }
+                    lit += 1;
+                    let (xi, yi) = (x as i32, y as i32);
+                    assert!(
+                        xi >= cell.0 && xi < cell.1 && xi >= ox && xi < ox + edge as i32,
+                        "edge {edge}: disk pixel x={x} clipped outside its box"
+                    );
+                    assert!(
+                        yi >= oy && yi < oy + edge as i32,
+                        "edge {edge}: disk pixel y={y} clipped outside its box"
+                    );
+                }
+            }
+            assert!(lit > 0);
+        }
+    }
+
+    #[test]
+    fn hover_disk_rim_is_antialiased_not_hard_edged() {
+        const H: usize = 31;
+        let edge = 16u32;
+        let cell = (10, 48);
+        let pixels = disk_only(cell, H, edge);
+        let ox = glyph_origin(cell.0, cell.1 - cell.0, edge);
+        let oy = glyph_origin(0, H as i32, edge);
+        // The rim carries intermediate alpha somewhere, and the centre is fully opaque.
+        let partial = (oy..oy + edge as i32)
+            .flat_map(|y| (ox..ox + edge as i32).map(move |x| (x as usize, y as usize)))
+            .map(|(x, y)| px(&pixels, x, y)[3])
+            .filter(|&a| a > 0 && a < 255)
+            .count();
+        assert!(partial > 0, "disk rim has no intermediate alpha");
+        assert_eq!(
+            px(&pixels, (ox + 8) as usize, (oy + 8) as usize)[3],
+            255,
+            "interior opaque"
+        );
     }
 
     #[test]

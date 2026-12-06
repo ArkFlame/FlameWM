@@ -7,7 +7,7 @@ use flamewm_skin::palette::Rgb;
 use flamewm_skin::recipes::decoration::{ButtonShape, ButtonTokens, ChromeTokens, DecorationStyle};
 use flamewm_skin::recipes::window_chrome::{self as recipe, WINDOW_CHROME, WindowControlRole};
 use flamewm_skin::recipes::window_control::{
-    ControlKind, ControlState, control_colors, rest_plate,
+    ControlKind, ControlState, control_colors, glyph_origin, hover_disk_coverage, rest_plate,
 };
 
 /// Skin-owned titlebar height (flamewm-skin RWR 0.0.9 chrome titlebar).
@@ -221,7 +221,7 @@ pub fn control_glyph_raster_shared(
             // Default: every control gets its hover/pressed disk (red for close, light for min/max,
             // whose glyph turns dark and would otherwise vanish on the dark titlebar).
             ButtonShape::Default | ButtonShape::Circle => {
-                paint_fill_behind(&mut raster, scheme.background, FillMask::Circle);
+                paint_fill_behind(&mut raster, scheme.background);
             }
             ButtonShape::Flat => {}
             // Square style fills the whole titlebar cell in the frame paint owner.
@@ -290,47 +290,21 @@ fn fallback_control_glyph(
     }
     flamewm_image_core::RgbaImage::from_rgba8(edge, edge, pixels)
 }
-/// Backing mask behind a control glyph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FillMask {
-    Circle,
-}
-
-impl FillMask {
-    /// Whether the pixel center `(px, py)` lies inside the mask over a `size`-square glyph edge.
-    fn contains(self, px: f32, py: f32, size: f32) -> bool {
-        match self {
-            Self::Circle => {
-                let radius = size / 2.0;
-                let dx = px - radius;
-                let dy = py - radius;
-                dx * dx + dy * dy <= radius * radius
-            }
-        }
-    }
-}
-
-/// Fills the glyph-edge mask with `fill` (opaque) and composites the
-/// straight-alpha glyph over it. Pixels outside the mask are untouched.
-fn paint_fill_behind(raster: &mut flamewm_image_core::RgbaImage, fill: [u8; 4], mask: FillMask) {
-    const SAMPLES: u32 = 4;
-    let size = raster.width as f32;
+/// Fills the glyph-edge hover disk with `fill` (opaque) and composites the straight-alpha glyph
+/// over it. The disk is the shared [`hover_disk_coverage`] mask, the same one the Wayland chrome
+/// paints. Pixels outside the disk are untouched.
+fn paint_fill_behind(raster: &mut flamewm_image_core::RgbaImage, fill: [u8; 4]) {
+    debug_assert_eq!(
+        raster.width, raster.height,
+        "control glyph rasters are square"
+    );
+    let disk = hover_disk_coverage(raster.width);
     for y in 0..raster.height {
         for x in 0..raster.width {
-            let coverage = (0..SAMPLES)
-                .flat_map(|sy| (0..SAMPLES).map(move |sx| (sx, sy)))
-                .filter(|&(sx, sy)| {
-                    mask.contains(
-                        x as f32 + (sx as f32 + 0.5) / SAMPLES as f32,
-                        y as f32 + (sy as f32 + 0.5) / SAMPLES as f32,
-                        size,
-                    )
-                })
-                .count() as u16;
-            if coverage == 0 {
+            let disk_coverage = u16::from(disk[(y * raster.width + x) as usize]);
+            if disk_coverage == 0 {
                 continue;
             }
-            let disk_coverage = (coverage * 255 + 8) / 16;
             let offset = ((y * raster.width + x) * 4) as usize;
             let pixel = &mut raster.pixels[offset..offset + 4];
             let glyph_alpha = u16::from(pixel[3]);
@@ -523,18 +497,20 @@ pub fn control_blits_for_height(
         ) else {
             continue;
         };
+        // Whole-pixel origin from the shared geometry, so the blit never resamples the glyph and
+        // its hover disk (baked into the same raster) stays concentric with the icon.
         let bounds = geometries[index];
-        let edge = raster.width as f32;
-        let dest_x = bounds.x as f32 + (bounds.w as f32 - edge) / 2.0;
-        let dest_y = (f32::from(titlebar_height) - edge) / 2.0;
+        let edge = raster.width;
+        let dest_x = glyph_origin(bounds.x, bounds.w, edge);
+        let dest_y = glyph_origin(0, titlebar_h, edge);
         blits.push(ControlBlit {
             control: *control,
             role,
             raster,
-            dest_x,
-            dest_y,
-            dest_w: edge,
-            dest_h: edge,
+            dest_x: dest_x as f32,
+            dest_y: dest_y as f32,
+            dest_w: edge as f32,
+            dest_h: edge as f32,
         });
     }
     blits
@@ -702,23 +678,7 @@ pub fn control_backplates_for(
         // Circle/square at rest: a subtle resting plate. Square hover/pressed: the full cell.
         // Circle hover/pressed: the disk is baked into the glyph raster (`paint_fill_behind`).
         let (x, y, width, height, corners, rgb, alpha) = match (button.shape, material) {
-            (ButtonShape::Circle, ControlMaterial::Rest) => {
-                let edge = control_glyph_edge(titlebar_height, rect.w);
-                let Ok(edge) = u16::try_from(edge) else {
-                    continue;
-                };
-                let radius = edge / 2;
-                let corners = ControlCorners {
-                    top_left: radius,
-                    top_right: radius,
-                    bottom_right: radius,
-                    bottom_left: radius,
-                };
-                let (rgb, alpha) = rest_plate_bytes(ink);
-                let x = rect.x + (i32::from(cell_w) - i32::from(edge)) / 2;
-                let y = (i32::from(titlebar_height) - i32::from(edge)) / 2;
-                (x, y, edge, edge, corners, rgb, alpha)
-            }
+            // Circle rests bare: no backplate until the hover disk, which is baked into the glyph.
             (ButtonShape::Square, ControlMaterial::Rest) => {
                 let inset = (titlebar_height / 8).max(1);
                 let Some(width) = cell_w.checked_sub(inset * 2).filter(|w| *w > 0) else {

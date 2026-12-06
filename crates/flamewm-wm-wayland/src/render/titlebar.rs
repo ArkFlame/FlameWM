@@ -15,7 +15,8 @@ pub struct Decorations {
     pub(super) scratch: Option<((usize, usize), GlesTexture)>,
     /// Blurred desktop under override-redirect `XWayland` surfaces, keyed by their rect. Cleared
     /// with the desktop capture it was cropped from.
-    pub(super) surfaces: HashMap<(i32, i32, i32, i32), MemoryRenderBuffer>,
+    /// Popup tiles keyed by rect and corner radius (a radius change re-masks the same rect).
+    pub(super) surfaces: HashMap<(i32, i32, i32, i32, u32), MemoryRenderBuffer>,
     /// Scene beneath translucent Docks and managed windows, keyed by site identity.
     pub(super) docks: HashMap<BackdropSite, DockBacking>,
     /// Dock-sized GL texture the dock scene is rendered into; reused while the size matches.
@@ -141,6 +142,8 @@ impl ChromeBuffer {
             let Some(mut slot) = slots.iter().find(|slot| slot.button == button).copied() else {
                 continue;
             };
+            // The glyph and disk stay on the unclipped cell, so a narrow bar never shifts them.
+            let cell = (slot.x0, slot.x1);
             // Narrow bars place controls past their right edge; damage and clear only the columns
             // the buffer owns, or the GL upload exceeds the texture.
             let Some((x0, x1)) = owned_span(slot.x0, slot.x1, w as i32) else {
@@ -151,7 +154,7 @@ impl ChromeBuffer {
             let rect =
                 Rectangle::<i32, Buffer>::new((x0, 0).into(), ((x1 - x0), TITLEBAR_HEIGHT).into());
             let _ = ctx.draw(|mem| {
-                repaint_slot(mem, w, h, rounded, None, &slot, feedback);
+                repaint_slot(mem, w, h, rounded, None, &slot, cell, feedback);
                 Ok::<_, std::convert::Infallible>(vec![rect])
             });
         }
@@ -173,8 +176,6 @@ pub(super) struct ControlSlot {
     role: WindowControlRole,
     x0: i32,
     x1: i32,
-    center: i32,
-    cy: i32,
 }
 
 pub(super) fn control_slots(width: i32, maximized: bool) -> Vec<ControlSlot> {
@@ -195,8 +196,6 @@ pub(super) fn control_slots(width: i32, maximized: bool) -> Vec<ControlSlot> {
                 role,
                 x0: geometry.bounds.x,
                 x1: geometry.bounds.x + geometry.bounds.width,
-                center: geometry.bounds.x + geometry.bounds.width / 2,
-                cy: geometry.bounds.height / 2,
             }
         })
         .collect()
@@ -256,6 +255,7 @@ fn repaint_slot(
     rounded: bool,
     backdrop: Option<&[u8]>,
     slot: &ControlSlot,
+    cell: (i32, i32),
     feedback: Feedback,
 ) {
     for y in 0..h {
@@ -263,19 +263,16 @@ fn repaint_slot(
         out[row + slot.x0 as usize * 4..row + slot.x1 as usize * 4].fill(0);
     }
     paint_background(out, w, h, rounded, backdrop, slot.x0, slot.x1);
-    let glyph_edge = u32::from(chrome::WINDOW_CHROME.metrics.icon).clamp(4, 128);
     chrome_buttons::paint_control(
         out,
         w,
         h,
-        slot.center,
-        slot.cy,
-        glyph_edge,
+        cell,
+        chrome_buttons::glyph_edge(),
         slot.role,
         slot.button,
         feedback,
         crate::render::titlebar_button_shape(),
-        (slot.x0, slot.x1),
     );
 }
 
@@ -495,25 +492,40 @@ impl Decorations {
     }
 
     /// Blurred desktop under an override-redirect surface at `rect`. Placed beneath the surface,
-    /// so only its translucent pixels show it; opaque pixels cover it.
+    /// so only its translucent pixels show it; opaque pixels cover it. `radius` (device px) is the
+    /// popup's published corner radius: the tile is masked to that silhouette, so its corners are
+    /// transparent and the live scene beneath (windows included) shows through. Radius 0 is opaque.
     pub(super) fn surface_backdrop(
         &mut self,
         renderer: &mut GlowRenderer,
         rect: Rect,
         scale: f64,
+        radius: u32,
     ) -> Option<Elem> {
         if rect.w <= 0 || rect.h <= 0 || rect.w > 32_767 || rect.h > 32_767 {
             return None;
         }
-        let key = (rect.x, rect.y, rect.w, rect.h);
+        let key = (rect.x, rect.y, rect.w, rect.h, radius);
         if !self.surfaces.contains_key(&key) {
             // Bounded: a menu moved around leaves stale rects behind, so start over when full.
             if self.surfaces.len() >= 32 {
                 self.surfaces.clear();
             }
-            let pixels = self.crop((rect.x, rect.y), rect.w as usize, rect.h as usize, scale)?;
+            let mut pixels =
+                self.crop((rect.x, rect.y), rect.w as usize, rect.h as usize, scale)?;
+            let bytes = if radius > 0 {
+                super::backdrop::round_popup_rgba(
+                    &mut pixels,
+                    rect.w as usize,
+                    rect.h as usize,
+                    radius,
+                );
+                premultiplied_argb_bytes(&pixels)
+            } else {
+                opaque_argb_bytes(&pixels)
+            };
             let buffer = MemoryRenderBuffer::from_slice(
-                &opaque_argb_bytes(&pixels),
+                &bytes,
                 Fourcc::Argb8888,
                 (rect.w, rect.h),
                 1,
@@ -880,20 +892,17 @@ pub(super) fn chrome_pixels_over(
     let h = TITLEBAR_HEIGHT as usize;
     let mut out = vec![0u8; w * h * 4];
     paint_background(&mut out, w, h, rounded, backdrop, 0, w as i32);
-    let glyph_edge = u32::from(chrome::WINDOW_CHROME.metrics.icon).clamp(4, 128);
     for slot in control_slots(width, maximized) {
         chrome_buttons::paint_control(
             &mut out,
             w,
             h,
-            slot.center,
-            slot.cy,
-            glyph_edge,
+            (slot.x0, slot.x1),
+            chrome_buttons::glyph_edge(),
             slot.role,
             slot.button,
             feedback,
             crate::render::titlebar_button_shape(),
-            (slot.x0, slot.x1),
         );
     }
     // Stable, centered title, ellipsized before reaching the controls. Rasterised only when
@@ -984,7 +993,16 @@ mod hover_repaint_tests {
         };
 
         let mut partial = rest.clone();
-        repaint_slot(&mut partial, W as usize, H, false, None, &slot, hover);
+        repaint_slot(
+            &mut partial,
+            W as usize,
+            H,
+            false,
+            None,
+            &slot,
+            (slot.x0, slot.x1),
+            hover,
+        );
 
         // Same result as a full rebuild with the hover state...
         assert_eq!(partial, bar(hover));
@@ -1014,7 +1032,16 @@ mod hover_repaint_tests {
         let step = |pixels: &mut Vec<u8>, from: Feedback, to: Feedback| {
             for slot in &slots {
                 if [from.hover, from.pressed, to.hover, to.pressed].contains(&Some(slot.button)) {
-                    repaint_slot(pixels, W as usize, H, false, None, slot, to);
+                    repaint_slot(
+                        pixels,
+                        W as usize,
+                        H,
+                        false,
+                        None,
+                        slot,
+                        (slot.x0, slot.x1),
+                        to,
+                    );
                 }
             }
         };

@@ -65,14 +65,20 @@ pub(super) fn rect_inside_root(rect: (i32, i32, u32, u32), root: (u32, u32)) -> 
         && i64::from(y) + i64::from(height) <= i64::from(root.1)
 }
 
-/// Choose the popup backdrop source: the captured screen under the popup wins; only a failed or
-/// empty capture falls back to the desktop layer. Pure so the selection is testable without X.
+/// Choose the popup backdrop source. The live composition of the redirected frames beneath the
+/// popup wins: it holds the windows the popup covers, as the Dock's backdrop does. A root capture
+/// holds only what the server paints on the root, so it is the second choice; the desktop layer is
+/// the last resort. Pure so the selection is testable without X.
 pub(super) fn popup_backdrop_words(
+    live: Option<LiveSurfaceFrame>,
     capture: Option<crate::backdrop::BackdropCapture>,
     fallback: impl FnOnce() -> Option<Vec<u32>>,
     opacity: u8,
     blur: u8,
 ) -> Option<Vec<u32>> {
+    if let Some(LiveSurfaceFrame::Pixels(words)) = live {
+        return Some(words);
+    }
     match capture {
         Some(capture) => Some(crate::backdrop::blurred_argb_words(
             capture.width,
@@ -187,16 +193,24 @@ impl SurfaceController {
         crate::backdrop::capture_drawable_rect(self.display, self.root_window(), rect).ok()
     }
 
-    /// Real screen under the popup, blurred like the desktop layer. A failed capture falls back
-    /// to the cached desktop layer unchanged.
+    /// Scene under the popup, blurred like the desktop layer: the live composition of the redirected
+    /// frames first (windows included, as the Dock uses), then a root capture, then the desktop layer.
+    /// The live path takes the blur percent only, the same as the Dock's call.
     fn popup_backdrop_for(
         &mut self,
+        id: SurfaceId,
         rect: (i32, i32, u32, u32),
         opacity: u8,
         blur: u8,
     ) -> Option<Vec<u32>> {
-        let capture = self.capture_popup_rect(rect);
+        let live = self.live_backdrop(id, rect, blur).ok().flatten();
+        let capture = if matches!(live, Some(LiveSurfaceFrame::Pixels(_))) {
+            None
+        } else {
+            self.capture_popup_rect(rect)
+        };
         popup_backdrop_words(
+            live,
             capture,
             || self.desktop_backdrop(rect, opacity, blur),
             opacity,
@@ -215,16 +229,26 @@ impl SurfaceController {
         let rect = self.surface_device_rect(id)?;
         let (width, height) = (rect.width as u32, rect.height as u32);
         let words = if opacity < 100 && width > 0 && height > 0 {
-            self.popup_backdrop_for((rect.x as i32, rect.y as i32, width, height), opacity, blur)
+            self.popup_backdrop_for(
+                id,
+                (rect.x as i32, rect.y as i32, width, height),
+                opacity,
+                blur,
+            )
         } else {
             None
         };
         let instance = self.instance_mut(id)?;
         let Some(mut words) = words else {
             instance.app.clear_surface_backdrop();
+            // No tile: the popup publishes no corner radius, so the compositor masks nothing.
+            super::dock::publish_dock_corner_radius(instance.app.display, instance.app.window, 0);
             return Ok(());
         };
         let radius = popup_backdrop_radius_px(&instance.document, width, height);
+        // Published before the first map, so the compositor masks the tile to the same silhouette
+        // the popup's own corners use (see XWayland's corner-radius read).
+        super::dock::publish_dock_corner_radius(instance.app.display, instance.app.window, radius);
         round_backdrop_words(&mut words, width, height, radius);
         // SAFETY: the popup's display and backbuffer are live and the window is still unmapped.
         let installed =
@@ -264,6 +288,76 @@ impl SurfaceController {
             }
         }
         self.redraw(id)
+    }
+}
+
+#[cfg(test)]
+mod popup_corner_tests {
+    use super::*;
+
+    const TILE: u32 = 0xff33_6699;
+
+    #[test]
+    fn rounded_corners_are_transparent_while_the_interior_and_edges_are_untouched() {
+        let (w, h, r) = (40_u32, 30_u32, 8_u32);
+        let mut words = vec![TILE; (w * h) as usize];
+        round_backdrop_words(&mut words, w, h, r);
+        let last = words.len() - 1;
+        for corner in [0, (w - 1) as usize, (w * (h - 1)) as usize, last] {
+            assert_eq!(words[corner] >> 24, 0, "corner {corner} has alpha 0");
+            assert_eq!(words[corner], 0, "corner {corner} is premultiplied zero");
+        }
+        assert_eq!(words[(w / 2) as usize], TILE, "top edge midpoint is opaque");
+        assert_eq!(
+            words[((h / 2) * w + w / 2) as usize],
+            TILE,
+            "centre is untouched"
+        );
+    }
+
+    #[test]
+    fn zero_radius_leaves_the_tile_unchanged() {
+        let mut words = vec![TILE; 12 * 9];
+        let before = words.clone();
+        round_backdrop_words(&mut words, 12, 9, 0);
+        assert_eq!(words, before);
+    }
+
+    #[test]
+    fn a_masked_corner_is_a_no_op_under_premultiplied_over() {
+        // Premultiplied "over": out = src + dst * (255 - src_alpha) / 255. A zero corner leaves the
+        // scene beneath (the window) exactly as it was.
+        let mut words = vec![TILE; 16 * 16];
+        round_backdrop_words(&mut words, 16, 16, 6);
+        let window = 0xff10_2030_u32;
+        let src = words[0];
+        let src_a = src >> 24;
+        let over = |shift: u32| {
+            let s = (src >> shift) & 0xff;
+            let d = (window >> shift) & 0xff;
+            s + d * (255 - src_a) / 255
+        };
+        let out = (over(24) << 24) | (over(16) << 16) | (over(8) << 8) | over(0);
+        assert_eq!(out, window, "the window pixel shows through the corner");
+    }
+
+    #[test]
+    fn a_live_frame_wins_over_the_capture_and_the_desktop() {
+        let live = Some(LiveSurfaceFrame::Pixels(vec![7]));
+        let words = popup_backdrop_words(live, None, || Some(vec![9]), 50, 20);
+        assert_eq!(words, Some(vec![7]));
+    }
+
+    #[test]
+    fn an_unchanged_live_frame_falls_back_to_the_desktop_layer() {
+        let words = popup_backdrop_words(
+            Some(LiveSurfaceFrame::Unchanged),
+            None,
+            || Some(vec![9]),
+            50,
+            20,
+        );
+        assert_eq!(words, Some(vec![9]));
     }
 }
 

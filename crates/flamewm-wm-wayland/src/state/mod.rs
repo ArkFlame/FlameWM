@@ -788,12 +788,18 @@ impl State {
         };
         surface.with_pending_state(|state| {
             state.size = Some(Size::from((managed.rect.w, managed.rect.h)));
-            state.decoration_mode = Some(
-                smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ServerSide,
-            );
+            state.decoration_mode = Some(decoration_mode_for(managed.client_side));
             set_state(&mut state.states, xdg_toplevel::State::Activated, activated);
-            set_state(&mut state.states, xdg_toplevel::State::Maximized, managed.mode == Mode::Maximized);
-            set_state(&mut state.states, xdg_toplevel::State::Fullscreen, managed.mode == Mode::Fullscreen);
+            set_state(
+                &mut state.states,
+                xdg_toplevel::State::Maximized,
+                managed.mode == Mode::Maximized,
+            );
+            set_state(
+                &mut state.states,
+                xdg_toplevel::State::Fullscreen,
+                managed.mode == Mode::Fullscreen,
+            );
         });
         surface.send_pending_configure();
     }
@@ -816,6 +822,19 @@ impl State {
             return &data.compositor_state;
         }
         missing_client_compositor_state()
+    }
+}
+
+type DecorationMode = smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+
+/// The `xdg-decoration` mode FlameWM grants. Server-side is the preference every toplevel gets; the
+/// client-side mode is granted only when the client asked for it (see `XdgDecorationHandler`).
+#[must_use]
+pub(crate) const fn decoration_mode_for(client_side: bool) -> DecorationMode {
+    if client_side {
+        DecorationMode::ClientSide
+    } else {
+        DecorationMode::ServerSide
     }
 }
 

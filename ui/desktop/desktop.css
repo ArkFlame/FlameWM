@@ -136,6 +136,9 @@ body { position:relative; background:var(--c-000000); color:var(--text); font-si
 .widget-edge-sw { position:absolute; left:-15px; bottom:-11px; width:12px; height:12px; cursor:nesw-resize; }
 
 .widget-gallery { width:560px; padding:14px; gap:8px; }
+/* Scroll list for the gallery cards: shrinks to the panel's free height and scrolls the rest.
+   Same column + overflow-y:auto pattern as .audio-list and .start-list in ui/shell. */
+.widget-gallery-list { display:flex; flex-direction:column; gap:8px; padding-right:10px; overflow-x:hidden; overflow-y:auto; }
 .widget-config { width:420px; padding:14px; gap:4px; }
 .widget-panel-header { display:flex; flex-direction:row; align-items:center; justify-content:space-between; padding-bottom:6px; }
 .widget-panel-heading { display:flex; flex-direction:column; gap:2px; }

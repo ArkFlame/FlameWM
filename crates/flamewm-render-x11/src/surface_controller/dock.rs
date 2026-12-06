@@ -80,7 +80,7 @@ pub(super) fn apply_dock_mask(instance: &SurfaceInstance, w: u32, h: u32, mask: 
 /// Publishes the stadium corner radius (device px) as `_FLAMEWM_DOCK_CORNER_RADIUS` on the window.
 /// The compositor clips the pill with it: an XShape mask does not reach the composited output, and
 /// the client's XRGB buffer has no alpha for the corners.
-fn publish_dock_corner_radius(display: *mut Display, window: Window, radius: u32) {
+pub(super) fn publish_dock_corner_radius(display: *mut Display, window: Window, radius: u32) {
     // SAFETY: the buffer holds one 32-bit property unit, matching format 32 (c_long items).
     unsafe {
         let atom = XInternAtom(display, c"_FLAMEWM_DOCK_CORNER_RADIUS".as_ptr(), 0);

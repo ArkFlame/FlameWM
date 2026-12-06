@@ -550,24 +550,38 @@ impl State {
 delegate_xdg_shell!(State);
 
 impl XdgDecorationHandler for State {
+    /// Server-side is the advertised preference: a toplevel that never asks gets the Flame titlebar.
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        self.negotiate_decoration(&toplevel, false);
+    }
+
+    /// Honours the client. A client that asks for client-side decoration (GTK/Firefox CSD, Chromium
+    /// custom frame) is granted it and loses the Flame band; a client that asks for server-side keeps it.
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: zxdg_toplevel_decoration_v1::Mode) {
+        let client_side = mode == zxdg_toplevel_decoration_v1::Mode::ClientSide;
+        self.negotiate_decoration(&toplevel, client_side);
+    }
+
+    /// The client gave the choice back: return to the server-side preference.
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        self.negotiate_decoration(&toplevel, false);
+    }
+}
+
+impl State {
+    /// Records the granted decoration owner for a toplevel and pushes it to the client. The model
+    /// owns the band; `apply_geometry` sends the matching `xdg-decoration` mode in the configure.
+    fn negotiate_decoration(&mut self, toplevel: &ToplevelSurface, client_side: bool) {
+        if let Some(id) = self.window_for_surface(toplevel.wl_surface()) {
+            self.model.set_client_side(id, client_side);
+            self.apply_geometry(id);
+            return;
+        }
+        // Not yet managed (decoration bound before the toplevel was mapped in the model).
         toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            state.decoration_mode = Some(crate::state::decoration_mode_for(client_side));
         });
         toplevel.send_configure();
-    }
-
-    fn request_mode(
-        &mut self,
-        toplevel: ToplevelSurface,
-        _mode: zxdg_toplevel_decoration_v1::Mode,
-    ) {
-        // Server-side decorations are the only mode FlameWM draws.
-        self.new_decoration(toplevel);
-    }
-
-    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        self.new_decoration(toplevel);
     }
 }
 

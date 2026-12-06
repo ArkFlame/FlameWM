@@ -303,7 +303,7 @@ pub struct Unmanaged {
     /// Drawn beneath managed windows (desktop background) instead of above them.
     pub below: bool,
     pub strut: Option<[i32; 4]>,
-    /// Published `_FLAMEWM_DOCK_CORNER_RADIUS` (device px) of a Dock; zero for every other window.
+    /// Published `_FLAMEWM_DOCK_CORNER_RADIUS` (device px) of a Dock or translucent popup; zero when unset.
     pub corner_radius: u32,
 }
 
@@ -584,8 +584,10 @@ impl State {
         let strut = (kind == Kind::Dock)
             .then(|| self.props.as_ref().and_then(|props| props.strut(wid)))
             .flatten();
+        // Docks and translucent popups publish a corner radius; the compositor masks their backdrop
+        // tile with it. Desktop surfaces never carry a backdrop, so they are not read.
         let corner_radius = match self.props.as_ref() {
-            Some(props) if kind == Kind::Dock => props.corner_radius(wid),
+            Some(props) if kind != Kind::Desktop => props.corner_radius(wid),
             _ => 0,
         };
         self.unmanaged

@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// Masks a straight-RGBA popup tile to the popup's rounded silhouette: every pixel outside the arc
+/// gets alpha 0 and the antialiased ring gets partial alpha, so the live scene beneath (windows
+/// included) shows through the corners. `radius` is in the tile's own pixels. Radius 0 is a no-op.
+pub(super) fn round_popup_rgba(rgba: &mut [u8], width: usize, height: usize, radius: u32) {
+    if radius == 0 || width == 0 || height == 0 {
+        return;
+    }
+    let (w, h) = (width as f32, height as f32);
+    let r = (radius as f32).min(w / 2.0).min(h / 2.0);
+    for (index, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (index % width, index / width);
+        let (lx, ly) = (x as f32 + 0.5, y as f32 + 0.5);
+        let cx = lx.clamp(r, w - r);
+        let cy = ly.clamp(r, h - r);
+        let dist = ((lx - cx).powi(2) + (ly - cy).powi(2)).sqrt();
+        let coverage = (r + 0.5 - dist).clamp(0.0, 1.0);
+        if coverage < 1.0 {
+            px[3] = (px[3] as f32 * coverage).round() as u8;
+        }
+    }
+}
+
 /// and a rubber-band drag commits the desktop surface on every motion; the trailing wake
 /// ([`schedule_desktop_wake`]) recaptures the final state once the burst settles.
 pub(super) const DESKTOP_RECAPTURE_INTERVAL: Duration = Duration::from_millis(100);

@@ -390,7 +390,8 @@ fn widget_panels() -> String {
 </section>\n  \
 <section id=\"widget-gallery\" class=\"widget-gallery context-menu\" data-action=\"widget.gallery.surface\">\
 <div class=\"widget-panel-header\"><div class=\"widget-panel-heading\"><div class=\"widget-panel-title\">Widgets</div><div id=\"widget-gallery-count\" class=\"widget-panel-subtitle\">&#8203;</div></div>\
-<button id=\"widget-gallery-close\" class=\"widget-panel-close\" data-action=\"widget.gallery.close\">Done</button></div>{cards}</section>\n  \
+<button id=\"widget-gallery-close\" class=\"widget-panel-close\" data-action=\"widget.gallery.close\">Done</button></div>\
+<div id=\"widget-gallery-list\" class=\"widget-gallery-list\">{cards}</div></section>\n  \
 <section id=\"widget-config\" class=\"widget-config context-menu\" data-action=\"widget.config.surface\">\
 <div class=\"widget-panel-header\"><div class=\"widget-panel-heading\"><div id=\"widget-config-title\" class=\"widget-panel-title\">&#8203;</div><div class=\"widget-panel-subtitle\">Changes apply immediately</div></div>\
 <button id=\"widget-config-close\" class=\"widget-panel-close\" data-action=\"widget.config.close\">Done</button></div>{rows}</section>"

@@ -18,10 +18,10 @@ use super::*;
 use crate::entry::state::DesktopState;
 
 /// Viewport the compiled desktop document is laid out at.
-const VIEW: (f32, f32) = (1920.0, 1080.0);
+pub(super) const VIEW: (f32, f32) = (1920.0, 1080.0);
 
 /// A desktop with one custom text card per `(bounds, template)` pair.
-fn desktop_state(cards: &[(Rect, &str)]) -> DesktopState {
+pub(super) fn desktop_state(cards: &[(Rect, &str)]) -> DesktopState {
     let root = std::env::temp_dir().join(format!("flamewm-widget-paint-{}", std::process::id()));
     let work_area = Rect::new(0, 0, VIEW.0 as i32, VIEW.1 as i32);
     let (output_geometries, output_grids, default_output) =
@@ -124,7 +124,7 @@ fn viewport() -> PaintRect {
     }
 }
 
-fn layout_of(runtime: &RuntimeDocument) -> LayoutResult {
+pub(super) fn layout_of(runtime: &RuntimeDocument) -> LayoutResult {
     LayoutEngine::compute(runtime, VIEW.0, VIEW.1, InteractionState::default())
 }
 
