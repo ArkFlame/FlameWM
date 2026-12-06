@@ -12,7 +12,7 @@ path = "crates/flamewm-api/src/graphics.rs"
 capability = "renderer-symbol"
 reason = "The provider-negotiation enum spells its X11 backend labels `XRender`/`XCore` and repeats them in error strings, so the renderer regex matches a name, not a renderer API or a native handle."
 canonical_target = "crates/flamewm-api/src/graphics.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-applications/Cargo.toml"
@@ -33,7 +33,7 @@ path = "crates/flamewm-applications/src/desktop_entry.rs"
 capability = "j11-g08-prefixed-env"
 reason = "Desktop-entry decoding reads `LC_MESSAGES` and `LANG` to pick a localized Name/Comment, which are standard POSIX locale variables rather than FlameWM settings."
 canonical_target = "crates/flamewm-applications/src/desktop_entry.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-assistant/Cargo.toml"
@@ -82,14 +82,14 @@ path = "crates/flamewm-desktop/src/widgets/sampling.rs"
 capability = "j11-g08-prefixed-env"
 reason = "The task-manager widget shows the login name taken from `USER`."
 canonical_target = "crates/flamewm-desktop/src/widgets/sampling.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-desktop/src/widgets/panels.rs"
 capability = "j12-g12-wallpaper-not-cpu"
 reason = "The widget gallery previews the CPU and memory gauge kinds (`WidgetKind::Cpu`, `WidgetKind::Memory`); no wallpaper code is involved."
 canonical_target = "crates/flamewm-desktop/src/widgets/panels.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-lock/Cargo.toml"
@@ -103,7 +103,7 @@ path = "crates/flamewm-lock/src/main.rs"
 capability = "j11-g08-prefixed-env"
 reason = "`main` picks the Wayland or X11 grab path from `WAYLAND_DISPLAY`."
 canonical_target = "crates/flamewm-lock/src/main.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-lock/src/native_time.rs"
@@ -152,7 +152,7 @@ path = "crates/flamewm-remote-fs/src/client.rs"
 capability = "j11-g08-prefixed-env"
 reason = "The remote filesystem client names its per-user fallback runtime directory from USER, the standard login name; the guard only admits FLAMEWM_, XDG_ and similar prefixes."
 canonical_target = "crates/flamewm-remote-fs/src/client.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-screenshot/Cargo.toml"
@@ -194,28 +194,28 @@ path = "crates/flamewm-session-core/src/diagnostics.rs"
 capability = "renderer-symbol"
 reason = "The preflight text says 'XRender-based text and image drawing falls back to core X'; the regex matches that diagnostic string, not renderer use."
 canonical_target = "crates/flamewm-session-core/src/diagnostics.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-shell/src/runtime.rs"
 capability = "j12h-g06-anchored-popover"
 reason = "`open_status_anchored_id` moved to `runtime/start_status.rs` when the shell runtime was split, but j12h-g06 still reads `runtime.rs`, which now only declares the module."
 canonical_target = "crates/flamewm-shell/src/runtime/start_status.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-terminal/src/fetch.rs"
 capability = "j11-g08-prefixed-env"
 reason = "`flamefetch` reproduces the user's shell environment and reads `SHELL`, `USER`, `COLUMNS`, `DISPLAY` and `NO_COLOR` to do it."
 canonical_target = "crates/flamewm-terminal/src/fetch.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-terminal/src/pty.rs"
 capability = "j11-g08-prefixed-env"
 reason = "FlameWM Terminal starts the user's login shell, which is defined by the SHELL variable; the guard only admits FLAMEWM_, XDG_ and similar prefixes."
 canonical_target = "crates/flamewm-terminal/src/pty.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-ui-document/Cargo.toml"
@@ -257,7 +257,7 @@ path = "crates/flamewm-wm/src/bin/flamewm-session/readiness.rs"
 capability = "j11-g08-prefixed-env"
 reason = "The no-bus fast path reads `DBUS_SESSION_BUS_ADDRESS`, the standard D-Bus session-address variable, to decide whether a session bus can exist before waiting on it; it is not a FlameWM setting."
 canonical_target = "crates/flamewm-wm/src/bin/flamewm-session/readiness.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-wm/src/bin/flamewm-session/readiness.rs"
@@ -271,14 +271,14 @@ path = "crates/flamewm-wm/src/session_app_compat.rs"
 capability = "j11-g08-prefixed-env"
 reason = "KWallet autologin sockets are named by `PAM_KWALLET5_LOGIN`/`PAM_KWALLET_LOGIN`, variables PAM exports into the session."
 canonical_target = "crates/flamewm-wm/src/session_app_compat.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-wm/src/session_diagnostics.rs"
 capability = "j11-g08-prefixed-env"
 reason = "`DISPLAY` is read to report which display a failed session tried; that is the X connection name, not a FlameWM setting."
 canonical_target = "crates/flamewm-wm/src/session_diagnostics.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-wm/src/session_diagnostics.rs"
@@ -383,7 +383,7 @@ path = "crates/flamewm-x11-canary/src/scenarios/reactor_presentation.rs"
 capability = "unsafe-fn-safety-contract"
 reason = "This scenario is a source-boundary canary: it `include_str!`s render-x11 sources and searches for the literal 'pub(crate) unsafe fn event_loop_with_reactor', so the safety-contract regex matches a quoted string, not a declaration."
 canonical_target = "crates/flamewm-x11-canary/src/scenarios/reactor_presentation.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-x11-canary/src/scenarios/snap_border.rs"
@@ -453,21 +453,21 @@ path = "crates/flamewm-xsettings/src/blob.rs"
 capability = "renderer-symbol"
 reason = "`blob.rs` matches `Xft/` only inside XSettings property keys such as `Xft/DPI`, which are data names, not renderer calls."
 canonical_target = "crates/flamewm-xsettings/src/blob.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-xsettings/src/lib.rs"
 capability = "renderer-symbol"
 reason = "`lib.rs` builds the XSettings key map containing `Xft/Antialias`, `Xft/Hinting`, `Xft/DPI` and friends; the regex matches those key strings."
 canonical_target = "crates/flamewm-xsettings/src/lib.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-xsettings/src/manager.rs"
 capability = "renderer-symbol"
 reason = "`manager.rs` builds XSettings maps with `Xft/Antialias` keys, including in its publication tests, so only key strings match."
 canonical_target = "crates/flamewm-xsettings/src/manager.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-xsettings/src/x11.rs"
@@ -481,21 +481,21 @@ path = "ui/desktop/desktop.css"
 capability = "j12-g03-no-display-none-transient"
 reason = "`.sticky-title { display:none; }` hides the sticky note's title bar, and this stylesheet also carries the desktop `.context-menu` rules, so the per-file 'hidden transient selector' pair fires on two unrelated rules."
 canonical_target = "ui/desktop/desktop.css"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-render-x11/src/outline_overlay.rs"
 capability = "j11-g01-move-resize-commits-geometry"
 reason = "The window-outline ring is an override-redirect ARGB child that must track its frame's rect and is not a presenter surface, so it repositions itself instead of going through the J11 move_resize owner that keeps presenter geometry and its commit in step."
 canonical_target = "crates/flamewm-render-x11/src/surface_controller.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 [[exception]]
 path = "crates/flamewm-shell/src/usage_host.rs"
 capability = "j11-g08-prefixed-env"
 reason = "The AI usage worker reads the provider-documented `CLAUDE_CONFIG_DIR` (Claude CLI config root) and `COMMAND_CODE_API_KEY` (Command Code API key) to locate the user's own credentials, and the proof-only `FLAMEWM_USAGE_FIXTURE` path (a JSON snapshot file that replaces network and credential reads); they are third-party variables, not FlameWM settings, and are never logged or rendered."
 canonical_target = "crates/flamewm-shell/src/usage_host.rs"
-remove_by = "0.2.0"
+remove_by = "0.3.0"
 
 
 [[exception]]
