@@ -72,3 +72,13 @@ session process exits, which is why the wrappers exit non-zero instead of restar
 `kwin-master` run their session/keyring helpers as children with their own lifetimes, matching the bounded-child
 approach. These are behavioural observations, not ported code, so no licence obligations were incurred. No
 audit of every `.vendor` project's licence was done.
+
+## Reading exit=134 on the affected machine
+The release profile uses `panic=abort`, so a plain Rust panic also ends as SIGABRT / 134 (the only explicit `abort()`
+in the compositor tree is the inert `FLAMEWM_DEBUG_ABORT_AT_START` test hook). Check in this order:
+1. `~/.local/state/flamewm/session.log` for a `panic` line from the existing panic hook: a Rust panic, the message
+   and location name the failing initialization step.
+2. No panic line but a `FATAL SIGABRT backtrace`: native abort (Mesa/gbm/EGL/glibc). Resolve frames with
+   `addr2line -f -C -e /usr/bin/flamewm-wayland <offset>` (release builds are stripped; use the matching
+   unstripped build or the module+offset of the libraries).
+3. Neither: the process was killed from outside (OOM, sandbox); look at `journalctl -b`.
