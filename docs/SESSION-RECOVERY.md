@@ -62,3 +62,13 @@ stage). Fixed wrapper: 148/148. The compositor binary itself was not rebuilt at 
   build run there; the FATAL backtrace in `session.log` is the evidence to collect.
 * Kernel/driver hard locks: not preventable from user space.
 * Arch package build (`makepkg` absent here) and the PKGBUILD optdepends edit are untested.
+
+## `.vendor` and licensing audit (this work)
+`.vendor/**` is git-ignored reference only. Nothing in this change copies or links vendor code: the diff adds
+zero references to `.vendor` and no new crate dependency (the abort handler declares glibc `signal`, `open`,
+`backtrace`, `backtrace_symbols_fd` itself, the same way the existing `mallopt` declaration does). Design
+precedents consulted conceptually: display managers (`lightdm-main`, `sddm-develop`) end a session when the
+session process exits, which is why the wrappers exit non-zero instead of restarting the DM; `cosmic-epoch` and
+`kwin-master` run their session/keyring helpers as children with their own lifetimes, matching the bounded-child
+approach. These are behavioural observations, not ported code, so no licence obligations were incurred. No
+audit of every `.vendor` project's licence was done.
