@@ -28,6 +28,7 @@ ui/
 @exec scripts/version
 @exec scripts/build-deb
 @exec scripts/tests/install-dry-run.sh
+@exec scripts/tests/measure-idle-steady-state.sh
 @exec scripts/tests/wayland-session-matrix.sh
 @exec scripts/tests/session-recovery.sh
 @exec scripts/tests/fatal-signal.sh

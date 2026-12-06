@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 unsafe extern "C" {
     fn signal(signum: c_int, handler: usize) -> usize;
     fn raise(signum: c_int) -> c_int;
-    fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_int;
+    fn open(path: *const c_char, flags: c_int, ...) -> c_int;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int;
     fn backtrace_symbols_fd(buffer: *const *mut c_void, size: c_int, fd: c_int);
