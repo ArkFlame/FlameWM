@@ -85,6 +85,7 @@ mod dmabuf;
 #[allow(unsafe_code)]
 // EGL display and renderer creation are unsafe in smithay; no other module may.
 mod drm;
+mod fatal_signal;
 mod font;
 mod handlers;
 mod input;
@@ -152,11 +153,13 @@ use state::{ClientState, State};
 fn main() {
     let fallback = fallback_log_path(getuid().as_raw());
     let home = env::var_os("HOME").map(PathBuf::from);
-    install_panic_hook(session_log_path(
-        env::var_os("XDG_STATE_HOME").as_deref(),
-        home.as_deref(),
-        &fallback,
-    ));
+    let log_path = session_log_path(env::var_os("XDG_STATE_HOME").as_deref(), home.as_deref(), &fallback);
+    fatal_signal::install(&log_path);
+    // Regression hook: proves the abort-forensics path end to end (scripts/tests). Inert unless set.
+    if env::var_os("FLAMEWM_DEBUG_ABORT_AT_START").is_some() {
+        std::process::abort();
+    }
+    install_panic_hook(log_path);
     // The `t=` field of every stage line is measured from here, so the timer covers argument
     // parsing, the seat, DRM init and the socket, not just the event loop.
     let _ = START.set(Instant::now());
