@@ -101,6 +101,7 @@ ui/
 @exec .vendor/RustWebRender-0.0.9/reference/flamewm-html-css-js-v8/assets/paypal.svg
 @exec scripts/flamewm-session-wrapper
 @exec scripts/flamewm-wayland-session
+@exec scripts/flamewm-session-recovery
 @exec scripts/flamewm-doctor
 @exec scripts/flamewm-startx
 @exec scripts/x11-resize-cpu

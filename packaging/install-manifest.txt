@@ -57,6 +57,7 @@ docs/PACKAGING.md                        usr/share/doc/flamewm/PACKAGING.md
 packaging/debian/copyright               usr/share/doc/flamewm/copyright
 scripts/flamewm-session-wrapper    usr/libexec/flamewm/flamewm-session-wrapper
 scripts/flamewm-wayland-session    usr/libexec/flamewm/flamewm-wayland-session
+scripts/flamewm-session-recovery    usr/libexec/flamewm/flamewm-session-recovery
 scripts/flamewm-doctor             usr/bin/flamewm-doctor
 scripts/flamewm-startx               usr/bin/flamewm-startx
 tools/flamewm_desktop_services.py    usr/libexec/flamewm/flamewm-desktop-services

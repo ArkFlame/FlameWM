@@ -284,6 +284,29 @@ flamewm_foreign_drm_master_active() {
     return 1
 }
 
+
+# Last resort, reached only when every stage failed: show a bounded, GUI-independent "press Enter"
+# screen (flamewm-session-recovery) and return, so the caller exits non-zero and the display manager
+# shows the login screen again. Never starts a shell, never kills anything outside this session, and
+# is bounded twice (the helper's own budget plus an outer timeout). A missing helper (stale install)
+# only logs: ending the session automatically is still the right outcome.
+chain_recover() { # last-rc
+    local helper budget="${FLAMEWM_RECOVERY_TIMEOUT_S:-90}"
+    local -a args=(--reason chain_exhausted --detail "exit=$1")
+    helper="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-recovery"
+    [[ "$budget" =~ ^[0-9]+$ ]] || budget=90
+    chain_record recovery start chain_exhausted "$1" "login_screen+diagnostics" "gui+desktop" "timeout_s=$budget"
+    [[ -n "${CHAIN_LOG:-}" ]] && args+=(--log "$CHAIN_LOG")
+    if [[ -x "$helper" ]]; then
+        if command -v timeout >/dev/null 2>&1; then
+            timeout --foreground -k 2 "$(( budget + 10 ))" "$helper" "${args[@]}" || :
+        else
+            "$helper" "${args[@]}" || :
+        fi
+    else
+        chain_record recovery skip helper_missing 0 "login_screen+diagnostics" "recovery_screen" "path=$helper"
+    fi
+}
 chain_supervisor() {
     local stage rc cause
     trap 'chain_forward TERM' TERM
@@ -297,6 +320,7 @@ chain_supervisor() {
         CHAIN_CHILD=""
         # Keep counting while safe mode fails too; only a stage that actually came up clears the loop.
         if (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )); then chain_clear_guard; fi
+        (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )) || chain_recover "$rc"
         return "$rc"
     fi
     # A crashed run can leave a regular file at our private socket name; the bounded wait in each
@@ -309,6 +333,15 @@ chain_supervisor() {
             "$(date '+%F %T' 2>/dev/null)" "$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}" >&2
         rm -f "$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}" 2>/dev/null || :
     fi
+    # The session entry already carries --backend=<x>: strip it so each stage gets exactly one flag.
+    local -a base_args=()
+    while (( $# > 0 )); do
+        case "$1" in
+            --backend=*) shift ;;
+            --backend) shift; if (( $# > 0 )) && [[ "$1" != -* ]]; then shift; fi ;;
+            *) base_args+=("$1"); shift ;;
+        esac
+    done
     for stage in drm nested x11 safe; do
         # The drm stage takes its seat and devices from logind. Without systemd-logind or elogind
         # (sysvinit/runit, bare startx, SLiM without pam_elogind) it can only fail after its
@@ -330,7 +363,7 @@ chain_supervisor() {
             continue
         fi
         case "$stage" in
-            drm|nested) env FLAMEWM_SESSION_ATTEMPT="$stage" "$0" "$@" --backend="$stage" & CHAIN_CHILD=$! ;;
+            drm|nested) env FLAMEWM_SESSION_ATTEMPT="$stage" "$0" ${base_args[@]+"${base_args[@]}"} --backend="$stage" & CHAIN_CHILD=$! ;;
             x11|safe) env FLAMEWM_SESSION_ATTEMPT="$stage" "$CHAIN_BINDIR/flamewm-session-wrapper" & CHAIN_CHILD=$! ;;
         esac
         chain_wait "$CHAIN_CHILD"; rc=$?
@@ -349,6 +382,7 @@ chain_supervisor() {
         chain_record "$stage" fail "$cause" "$rc" "$(chain_works "$stage")" \
             "$(chain_degraded "$stage")" "next=$stage"
     done
+    (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )) || chain_recover "$rc"
     return "$rc"
 }
 
@@ -473,6 +507,14 @@ report_failure() { # reason exit-code [signal] [detail]
     while IFS= read -r message; do block+=("  $message"); done < <(compositor_messages 2)
     message="$(compositor_failed_stage)"
     if [[ -n "$message" ]]; then block+=("  $message"); fi
+    # A native abort (Mesa/libgbm/EGL/glibc assertion) prints no `flamewm-wayland:` line: its words
+    # are unprefixed lines like `free(): invalid pointer` or `ERROR: ... failed`. Keep the last raw
+    # lines the compositor wrote so the report names the crash, not only that one happened.
+    if [[ -n "$LOG_FILE" ]]; then
+        block+=("  last raw compositor output:")
+        while IFS= read -r message; do block+=("    ${message:0:200}"); done < <(
+            grep -av -e '^[0-9]\{4\}-[0-9][0-9]-[0-9][0-9] ' -e '^FLAMEWM-WAYLAND-STARTUP ' "$LOG_FILE" 2>/dev/null | tail -n 8)
+    fi
     if (( ${#STARTUP_RING[@]} > 0 )); then
         for line in "${STARTUP_RING[@]}"; do block+=("  $line"); done
     else
@@ -1065,17 +1107,20 @@ restore_activation_environment_on_exit() {
     exit "$exit_status"
 }
 
+# Activation-environment sync is bookkeeping, not readiness: it is reported as `stage=envsync` and is
+# restored on exit like every other key this wrapper touches.
+# `stage=ready` is emitted only after the presentation gate below validated the session.
 if ! command -v dbus-update-activation-environment >/dev/null 2>&1; then
-    stage ready skip 0 "dbus_update_activation_environment_missing"
+    stage envsync skip 0 "dbus_update_activation_environment_missing"
 elif activation_snapshot "${activation_keys[@]}"; then
     trap restore_activation_environment_on_exit EXIT
     if dbus-update-activation-environment --systemd "${activation_vars[@]}" >/dev/null 2>&1; then
-        stage ready ok 0 "activation_environment=synced,vars=${activation_vars[*]// /+},wayland_display=${WAYLAND_DISPLAY:-none},display=${DISPLAY:-none}"
+        stage envsync ok 0 "activation_environment=synced,vars=${activation_vars[*]// /+},wayland_display=${WAYLAND_DISPLAY:-none},display=${DISPLAY:-none}"
     else
-        stage ready fail 0 "activation_environment=failed,continuing"
+        stage envsync fail 0 "activation_environment=failed,continuing"
     fi
 else
-    stage ready skip 0 "activation_environment=snapshot_unavailable,continuing"
+    stage envsync skip 0 "activation_environment=snapshot_unavailable,continuing"
 fi
 
 # Presentation gate. The compositor must report `stage=presented status=ok code=8`: a flip it queued
@@ -1136,6 +1181,11 @@ else
         failure_reported=1
     elif compositor_presented; then
         stage presented ok 0 "presented,ready_ms=${compositor_ready_ms:-0},firstframe_ms=${compositor_firstframe_ms:-0},presented_ms=${compositor_presented_ms:-0},elapsed_ms=$(now_ms)"
+        if (( socket_ok )); then
+            stage ready ok 0 "validated,socket=$SOCKET_NAME,presented"
+        else
+            stage ready fail 0 "presented_without_socket,continuing"
+        fi
     else
         # The compositor is already gone without ever presenting: the exit watchdog below names it.
         stage presented skip 0 "compositor_exited_before_presented_frame,continuing"
@@ -1144,6 +1194,7 @@ fi
 
 # Advisory probe, off the critical path: the compositor is already running or gone, so this can no
 # longer delay startup. Its result is recorded before the failure report reads it.
+# The probe still runs after a compositor death: its [FAIL] lines (no seat, no GPU) explain the crash.
 probe_out="$(run_bounded "$PROBE_TIMEOUT_S" "$SESSION" --probe 2>&1)"; probe_rc=$?
 log "probe exit=$probe_rc (advisory; does not change the session exit code)"
 if [[ -n "$probe_out" ]]; then

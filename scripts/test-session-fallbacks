@@ -28,7 +28,8 @@ CASES="$BASE/cases"
 mkdir -p "$BIN" "$STUBS" "$CASES"
 cp "$ROOT/scripts/flamewm-session-wrapper" "$BIN/" || exit 1
 cp "$ROOT/scripts/flamewm-wayland-session" "$BIN/" || exit 1
-chmod 700 "$BIN"/flamewm-session-wrapper "$BIN"/flamewm-wayland-session
+cp "$ROOT/scripts/flamewm-session-recovery" "$BIN/" || exit 1
+chmod 700 "$BIN"/flamewm-session-wrapper "$BIN"/flamewm-wayland-session "$BIN"/flamewm-session-recovery
 
 # The only external command whose identity affects a fault case: force /run/user/<uid> to be absent
 # so an unset XDG_RUNTIME_DIR cannot silently recover on the test host.
@@ -209,6 +210,8 @@ run_case() { # case-name
         export FLAMEWM_WAYLAND_STARTUP_TIMEOUT_MS=200
         export FLAMEWM_WAYLAND_SHUTDOWN_TIMEOUT_MS=200
         export FLAMEWM_WAYLAND_READY_TIMEOUT_MS=200
+        # Recovery screen: no wait in fixtures (a real pty is exercised by scripts/tests/session-recovery.sh).
+        export FLAMEWM_RECOVERY_TIMEOUT_S=0
         export STUB_RECORD="$CASE_DIR/stub.log"
         export STUB_SAFE_MARKER="$CASE_DIR/safe.marker"
         case "$CASE_NAME" in
@@ -252,7 +255,16 @@ run_case() { # case-name
 
 assert_common() { # source-of-truth file
     local record_source="$1"
+    if [[ "$CASE_NAME" == nested-no-parent ]]; then
+        # No visible X display: safe mode must NOT hide in an invisible Xvfb. The chain ends, the bounded
+        # recovery screen runs and the session exits non-zero so the display manager shows the login.
+        check_eq "exit 1 (chain exhausted, session ends instead of hanging)" 1 "$CASE_RC"
+        check_true "safe failure record has stage/cause/blast radius" record_has "$record_source" safe fail
+        check_true "recovery start record" file_has "$record_source" "FLAMEWM-SESSION-CHAIN stage=recovery status=start"
+        check_true "recovery outcome record" file_has "$record_source" "FLAMEWM-RECOVERY outcome="
+    else
     check_eq "exit 0 (chain reached safe mode, no early stage exit)" 0 "$CASE_RC"
+    fi
     if [[ "$CASE_NAME" != nested-no-parent ]]; then # no X display in this fixture: Xvfb stub exposes none
     check_true "safe-mode terminal stub ran" file_exists "$CASE_DIR/safe.marker"
     check_true "stub record shows safe mode" file_has "$CASE_DIR/stub.log" safe-terminal
@@ -275,8 +287,10 @@ assert_common() { # source-of-truth file
         fi
         check_true "x11 failure record has stage/cause/blast radius" \
             record_has "$record_source" x11 fail
+        if [[ "$CASE_NAME" != nested-no-parent ]]; then
         check_true "safe success record has stage/cause/blast radius" \
             record_has "$record_source" safe ok
+        fi
         check_true "stub record shows injected compositor failure" \
             file_has "$CASE_DIR/stub.log" 'compositor args=[--capabilities]'
         check_true "stub record shows injected X11 failure" \

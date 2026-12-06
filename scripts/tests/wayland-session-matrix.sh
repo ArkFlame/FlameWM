@@ -108,6 +108,15 @@ case "${STUB_RUN:-exit0}" in
         sleep "${STUB_RUN_SLEEP:-0.4}"
         exit "${STUB_RUN_RC:-0}"
         ;;
+    abort-early)
+        # The Kubuntu incident: the compositor prints its init lines, a native library writes an unprefixed
+        # line, then it dies with SIGABRT (134) before it queued or presented any frame.
+        printf "flamewm-wayland: init phase=compositor\n"
+        printf "flamewm-wayland: output flamewm-winit 1366x768\n"
+        printf "free(): invalid pointer\n"
+        kill -ABRT \$\$
+        exit 134
+        ;;
     queued)
         # The reported hardware case: a flip was queued to KMS and never presented, so the panel is
         # black while the compositor holds DRM master. Readiness must never be reached.
@@ -365,7 +374,16 @@ check_file_has "probe-stage" "$LOG" "stage=probe status=fail code=3 detail=advis
 
 # --- 8. A missing XDG_RUNTIME_DIR warns with an actionable line and the session continues.
 start_case runtime-missing
+# Since 0.1.8 a missing runtime dir is replaced by a private 0700 dir under TMPDIR (recovered, not failed).
 add_env XDG_RUNTIME_DIR "$CASE/absent-runtime"
+run_wrapper
+check_eq "exit" 0 "$RUN_RC"
+check_file_has "runtime-recovered" "$LOG" "stage=runtime status=ok code=0 detail=replaced_missing_dir,recovered="
+
+# ...and when not even a private dir can be made the stage still fails loudly and continues.
+start_case runtime-missing-unrecoverable
+add_env XDG_RUNTIME_DIR "$CASE/absent-runtime"
+add_env TMPDIR "$CASE/no-such-tmp"
 run_wrapper
 check_eq "exit" 0 "$RUN_RC"
 check_file_has "runtime-stage" "$LOG" "stage=runtime status=fail code=0"
@@ -446,7 +464,7 @@ run_wrapper
 check_eq "exit" 0 "$RUN_RC"
 check_file_has "socket-stage" "$LOG" "stage=socket status=ok"
 check_file_has "xwayland-stage" "$LOG" "stage=xwayland status=ok"
-check_file_has "ready-stage" "$LOG" "stage=ready status=ok"
+check_file_has "envsync-stage" "$LOG" "stage=envsync status=ok"
 check_file_has "activation-wayland-display" "$RECORD" "dbus-update wayland_display=wayland-flame"
 check_file_has "activation-xwayland-display" "$RECORD" "display=:97"
 check_file_has "activation-var-list" "$RECORD" "args=[--systemd XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_MENU_PREFIX WAYLAND_DISPLAY DISPLAY]"
@@ -559,6 +577,24 @@ check_file_has "dbus-restore-failed" "$LOG" "D-Bus activation environment restor
 check_file_has "systemd-restore-failed" "$LOG" "systemd activation environment restore failed"
 check_file_has "failure-report" "$LOG" "reason=activation_environment_restore_failed"
 check_file_has "exit-stage" "$LOG" "stage=exit status=fail code=1"
+
+# --- 23. The incident: SIGABRT before any frame. The wrapper must never claim readiness (activation-env
+#        sync is `stage=envsync`, not `ready`), must name died_before_ready with the signal, must keep the
+#        compositor's raw last words in the durable report and must finish quickly (no retry loop).
+start_case abort-before-frame
+add_env STUB_RUN "abort-early"
+add_env FLAMEWM_WAYLAND_READY_TIMEOUT_MS "5000"
+run_wrapper
+check_eq "exit" 134 "$RUN_RC"
+check_file_has "died-before-ready" "$LOG" "reason=died_before_ready detail=no_frame_queued"
+check_file_has "signal-named" "$LOG" "signal=ABRT"
+check_file_has "raw-last-words" "$LOG" "free(): invalid pointer"
+check_file_has "durable-report-raw-words" "$HOME_DIR/.cache/flamewm/wayland-session-last-failure.log" "free(): invalid pointer"
+check_file_lacks "env-sync-not-called-ready" "$LOG" "stage=ready status=ok code=0"
+check_file_lacks "no-validated-ready" "$LOG" "stage=ready status=ok code=0 detail=validated"
+check_file_has "exit-stage-fail" "$LOG" "stage=exit status=fail code=134"
+run_count="$(grep -c "^run$" "$RECORD" 2>/dev/null || true)"
+check_eq "compositor-started-once-no-retry-loop" 1 "${run_count:-0}"
 
 printf '\nSUMMARY cases=%d passed=%d failed=%d\n' "$CASES" "$PASSES" "$FAILS"
 if (( FAILS > 0 )); then

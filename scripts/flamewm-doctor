@@ -186,7 +186,7 @@ for entry in "$SHARE_DIR/xsessions/flamewm.desktop" "$SHARE_DIR/wayland-sessions
         fi
     done
 done
-for helper in flamewm-session-wrapper flamewm-wayland-session flamewm-desktop-services; do
+for helper in flamewm-session-wrapper flamewm-wayland-session flamewm-session-recovery flamewm-desktop-services; do
     if [ -x "$LIBEXEC_DIR/$helper" ]; then
         ok "$LIBEXEC_DIR/$helper executable"
     else

@@ -169,7 +169,7 @@ run_minimal_mode() { # [existing-wm-pid]
         if [[ -z "${DISPLAY:-}" ]]; then
             if _flamewm_display="$(find_own_x_display)"; then export DISPLAY="$_flamewm_display"; fi
         fi
-        if [[ -z "${DISPLAY:-}" ]] && command -v Xvfb >/dev/null 2>&1; then
+        if [[ -z "${DISPLAY:-}" ]] && [[ "${FLAMEWM_SAFE_ALLOW_XVFB:-0}" == 1 ]] && command -v Xvfb >/dev/null 2>&1; then
             Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &
             children+=($!)
             export DISPLAY=:99
@@ -204,7 +204,7 @@ run_safe_mode() {
     if [[ -z "${DISPLAY:-}" ]]; then
         if _flamewm_display="$(find_own_x_display)"; then export DISPLAY="$_flamewm_display"; fi
     fi
-    if [[ -z "${DISPLAY:-}" ]] && command -v Xvfb >/dev/null 2>&1; then
+    if [[ -z "${DISPLAY:-}" ]] && [[ "${FLAMEWM_SAFE_ALLOW_XVFB:-0}" == 1 ]] && command -v Xvfb >/dev/null 2>&1; then
         Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &
         children+=($!)
     fi
@@ -236,7 +236,8 @@ run_safe_mode() {
             printf 'FlameWM safe mode: no usable X display; starting a recovery shell.\n' >&2
             printf 'FlameWM safe mode: no usable X display; see ~/.cache/flamewm/session-chain.log\n' \
                 >/dev/tty 2>/dev/null || :
-            if [[ -t 0 ]]; then /bin/sh -i; rc=0; fi
+            # An interactive shell is opt-in: by default the chain ends and the recovery screen returns to login.
+            if [[ "${FLAMEWM_SAFE_SHELL:-0}" == 1 && -t 0 ]]; then /bin/sh -i; rc=0; fi
         fi
     fi
     if (( ${#children[@]} > 0 )); then
@@ -245,6 +246,29 @@ run_safe_mode() {
     return "$rc"
 }
 
+
+# Last resort, reached only when every stage failed: show a bounded, GUI-independent "press Enter"
+# screen (flamewm-session-recovery) and return, so the caller exits non-zero and the display manager
+# shows the login screen again. Never starts a shell, never kills anything outside this session, and
+# is bounded twice (the helper's own budget plus an outer timeout). A missing helper (stale install)
+# only logs: ending the session automatically is still the right outcome.
+chain_recover() { # last-rc
+    local helper budget="${FLAMEWM_RECOVERY_TIMEOUT_S:-90}"
+    local -a args=(--reason chain_exhausted --detail "exit=$1")
+    helper="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-recovery"
+    [[ "$budget" =~ ^[0-9]+$ ]] || budget=90
+    chain_record recovery start chain_exhausted "$1" "login_screen+diagnostics" "gui+desktop" "timeout_s=$budget"
+    [[ -n "${CHAIN_LOG:-}" ]] && args+=(--log "$CHAIN_LOG")
+    if [[ -x "$helper" ]]; then
+        if command -v timeout >/dev/null 2>&1; then
+            timeout --foreground -k 2 "$(( budget + 10 ))" "$helper" "${args[@]}" || :
+        else
+            "$helper" "${args[@]}" || :
+        fi
+    else
+        chain_record recovery skip helper_missing 0 "login_screen+diagnostics" "recovery_screen" "path=$helper"
+    fi
+}
 chain_supervisor() {
     local stage rc cause
     trap 'chain_forward TERM' TERM
@@ -257,6 +281,7 @@ chain_supervisor() {
         run_safe_mode; rc=$?
         # Keep counting while safe mode fails too; only a stage that actually came up clears the loop.
         if (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )); then chain_clear_guard; fi
+        (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )) || chain_recover "$rc"
         return "$rc"
     fi
     for stage in x11 safe; do
@@ -282,6 +307,7 @@ chain_supervisor() {
         chain_record "$stage" fail "$cause" "$rc" "$(chain_works "$stage")" \
             "$(chain_degraded "$stage")" "next=$stage"
     done
+    (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )) || chain_recover "$rc"
     return "$rc"
 }
 
