@@ -41,6 +41,52 @@ pub const NO_FIRST_QUEUE: &str = "no_first_queue";
 /// [`FirstFrameGate::failure`]: a flip was queued and never completed — the black-panel case.
 pub const PAGEFLIP_TIMEOUT: &str = "pageflip_timeout";
 
+/// Steady-state reason: a flip queued after the first presented frame was still in flight after
+/// [`PAGEFLIP_STALL_WINDOW`] on every recovery the watchdog is allowed to try. Named in the failure
+/// report, like the startup reasons, so the session wrapper can tell a stalled GPU from a bad start.
+pub const PAGEFLIP_STALL: &str = "pageflip_stall";
+
+/// How long a queued flip may stay in flight once the session is presenting before it counts as a
+/// stall. KWin's commit thread uses the same one second (`s_pageflipTimeout`, `drm_gpu.h:77`).
+pub const PAGEFLIP_STALL_WINDOW: Duration = Duration::from_secs(1);
+
+/// Device resets tried for one output's stall before the compositor stops with [`PAGEFLIP_STALL`].
+/// A flip that completes after a reset clears the count, so only a run of stalls is bounded.
+pub const MAX_PAGEFLIP_RECOVERIES: u32 = 2;
+
+/// What the steady-state watchdog does when its timer fires for one output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StallAction {
+    /// The flip completed (or was never queued): nothing to do.
+    Ignore,
+    /// Still in flight: log it, reset the device state and repaint, which is the bounded rebuild.
+    Recover,
+    /// Still in flight after the recoveries were spent: stop the compositor with [`PAGEFLIP_STALL`].
+    GiveUp,
+}
+
+/// The watchdog decision. Pure, so the bound and the late-flip rule are tested without a GPU.
+///
+/// `still_in_flight` is the output's queued flag when the window elapsed; a late vblank clears it
+/// before the timer fires, and then nothing is recovered.
+pub fn stall_action(still_in_flight: bool, recoveries_so_far: u32) -> StallAction {
+    if !still_in_flight {
+        StallAction::Ignore
+    } else if recoveries_so_far < MAX_PAGEFLIP_RECOVERIES {
+        StallAction::Recover
+    } else {
+        StallAction::GiveUp
+    }
+}
+
+/// The `detail` of the stall log line: the driver first, so a log reader can blame the right stack.
+pub fn stall_detail(driver: &str, crtc: u32, elapsed: Duration) -> String {
+    format!(
+        "pageflip stall detail=driver={driver} crtc={crtc} elapsed={}ms",
+        elapsed.as_millis()
+    )
+}
+
 /// Tracks the two boundaries of the first frame: what was queued and what was actually presented.
 ///
 /// A CRTC is recorded when one of its flips is queued and dropped again when that flip completes, so
@@ -382,5 +428,45 @@ mod tests {
         );
         // Without an error the token is simply absent, never an empty `last_render_error=`.
         assert!(!detail.contains("last_render_error"));
+    }
+
+    /// Steady-state watchdog: a flip still in flight after the window is recovered, and the recovery
+    /// budget is spent after exactly [`MAX_PAGEFLIP_RECOVERIES`] attempts, then the session stops.
+    #[test]
+    fn stalled_flip_is_recovered_a_bounded_number_of_times() {
+        use super::{MAX_PAGEFLIP_RECOVERIES, StallAction, stall_action};
+        for spent in 0..MAX_PAGEFLIP_RECOVERIES {
+            assert_eq!(
+                stall_action(true, spent),
+                StallAction::Recover,
+                "spent={spent}"
+            );
+        }
+        assert_eq!(
+            stall_action(true, MAX_PAGEFLIP_RECOVERIES),
+            StallAction::GiveUp
+        );
+        assert_eq!(stall_action(true, u32::MAX), StallAction::GiveUp);
+    }
+
+    /// A late vblank clears the queued flag before the timer fires, so a flip that completed after
+    /// the window is never recovered, whatever the budget says.
+    #[test]
+    fn late_flip_clears_the_stall() {
+        use super::{StallAction, stall_action};
+        assert_eq!(stall_action(false, 0), StallAction::Ignore);
+        assert_eq!(stall_action(false, 2), StallAction::Ignore);
+    }
+
+    /// The window is the one second KWin uses, and the stall line names the driver first.
+    #[test]
+    fn stall_line_names_the_driver_and_the_window_is_one_second() {
+        use super::{PAGEFLIP_STALL, PAGEFLIP_STALL_WINDOW, stall_detail};
+        assert_eq!(PAGEFLIP_STALL_WINDOW, Duration::from_secs(1));
+        assert_eq!(PAGEFLIP_STALL, "pageflip_stall");
+        assert_eq!(
+            stall_detail("i915", 63, Duration::from_millis(1002)),
+            "pageflip stall detail=driver=i915 crtc=63 elapsed=1002ms"
+        );
     }
 }

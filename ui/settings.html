@@ -4,13 +4,14 @@
   <meta charset="utf-8">
   <title>System Settings</title>
   <link rel="stylesheet" href="base/base.css">
+  <link rel="stylesheet" href="base/components.css">
   <link rel="stylesheet" href="settings.css">
   <link rel="stylesheet" href="settings-accessibility.css">
 </head>
 <body id="settings-root">
   <nav class="settings-nav"><div class="nav-scroll">
     <div class="settings-brand"><img src="assets/branding/flamewm-wordmark.png"></div>
-    <button id="nav-search" class="nav-search" data-action="settings.search.focus"><div id="nav-search-text" class="nav-search-text">Search</div></button>
+    <button id="nav-search" class="nav-search pill-search" data-action="settings.search.focus"><div id="nav-search-text" class="nav-search-text">Search</div></button>
     <div id="nav-selection" class="nav-selection"><div id="nav-selection-accent" class="nav-selection-accent"></div></div>
     <button id="nav-theme" class="nav-row" data-action="settings.page.theme"><img src="assets/breeze/settings-appearance.svg"><div>Theme</div></button>
     <button id="nav-start-menu" class="nav-row" data-action="settings.page.start-menu"><img src="assets/breeze/application-menu.svg"><div>Start Menu</div></button>
@@ -29,7 +30,7 @@
     <button id="nav-assistant" class="nav-row" data-action="settings.page.assistant"><img src="assets/breeze/ark-ai.svg"><div>ARK AI</div></button>
     <button id="nav-usage" class="nav-row" data-action="settings.page.usage"><img src="assets/breeze/battery-060.svg"><div>AI usage</div></button>
     <button id="nav-about" class="nav-row" data-action="settings.page.about"><img src="assets/breeze/help-about.svg"><div>About</div></button>
-    <div id="nav-empty" class="nav-empty" role="status">No settings match</div>
+    <div id="nav-empty" class="nav-empty" role="status">No results</div>
   </div>
   </nav>
   <main class="settings-main">

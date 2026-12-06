@@ -118,24 +118,57 @@ pub enum Event {
     ActivateSession,
 }
 
+/// `PrepareForSleep` from logind's manager: the machine is about to suspend, or it has woken up.
+///
+/// logind takes no reply for this signal (no delay inhibitor is held), so it has no ack counterpart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepEvent {
+    /// Logind is about to suspend. Scanout should be quiesced before the machine sleeps.
+    Prepare,
+    /// The machine resumed. Devices may need the same rebuild a VT return needs.
+    Resumed,
+}
+
+impl SleepEvent {
+    /// Maps the boolean argument of `PrepareForSleep` (`true` before suspend, `false` after resume).
+    fn from_signal(starting: bool) -> Self {
+        if starting {
+            Self::Prepare
+        } else {
+            Self::Resumed
+        }
+    }
+}
+
 /// Signal sink shared between the bus callbacks and the [`LogindSession`]; only ever appended to or
 /// drained, never borrowed across a bus call.
-#[derive(Clone)]
-pub(crate) struct EventQueue(Arc<Mutex<VecDeque<Event>>>);
+pub(crate) struct Queue<T>(Arc<Mutex<VecDeque<T>>>);
 
-impl EventQueue {
+// Hand-written so that cloning shares the queue for any `T`, not only `Clone` payloads.
+impl<T> Clone for Queue<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+/// Device and session events, delivered in logind order.
+pub(crate) type EventQueue = Queue<Event>;
+/// Sleep notifications, kept apart from device events so neither queue changes the other's shape.
+pub(crate) type SleepQueue = Queue<SleepEvent>;
+
+impl<T> Queue<T> {
     fn new() -> Self {
         Self(Arc::new(Mutex::new(VecDeque::new())))
     }
 
-    fn push(&self, event: Event) {
+    fn push(&self, item: T) {
         match self.0.lock() {
-            Ok(mut queue) => queue.push_back(event),
+            Ok(mut queue) => queue.push_back(item),
             Err(_) => eprintln!("flamewm-wayland: logind event queue poisoned"),
         }
     }
 
-    fn drain(&self) -> Vec<Event> {
+    fn drain(&self) -> Vec<T> {
         self.0
             .lock()
             .map(|mut queue| queue.drain(..).collect())
@@ -217,7 +250,15 @@ pub(crate) trait Bus {
     fn switch_to(&self, seat_path: &str, vt: u32) -> Result<(), LogindError>;
     /// Starts `PauseDevice`, `ResumeDevice` and `Activate` delivery into `queue`.
     fn subscribe(&self, session_path: &str, queue: EventQueue) -> Result<(), LogindError>;
-    fn pump(&self);
+    /// Starts `PrepareForSleep` delivery into `queue`.
+    fn subscribe_sleep(&self, queue: SleepQueue) -> Result<(), LogindError>;
+    /// Dispatches buffered messages without blocking. An `Err` means the connection is unusable:
+    /// the caller must stop using it, not retry it in a loop.
+    fn pump(&self) -> Result<(), LogindError>;
+    /// Whether outgoing data is still queued, so the caller should also watch for writability.
+    fn wants_write(&self) -> bool {
+        false
+    }
     /// Readable whenever bus data waits; `None` when the bus has no descriptor (tests).
     fn watch_fd(&self) -> Option<RawFd> {
         None
@@ -244,6 +285,9 @@ struct Inner {
     /// resume path (a resume for a device that was never paused is logged) and by the tests.
     #[cfg_attr(not(test), allow(dead_code))]
     paused_devices: BTreeSet<(u32, u32)>,
+    /// Set once the bus failed. Pumping stops, the descriptor is no longer offered, and the reason
+    /// stays available through [`LogindSession::bus_error`].
+    bus_error: Option<LogindError>,
 }
 
 impl Inner {
@@ -272,6 +316,7 @@ impl Drop for Inner {
 pub struct LogindSession {
     inner: Rc<RefCell<Inner>>,
     events: EventQueue,
+    sleep: SleepQueue,
 }
 
 fn device_numbers(path: &Path) -> Result<(u32, u32), LogindError> {
@@ -610,11 +655,14 @@ impl LogindSession {
             controlled: true,
             pending: Vec::new(),
             paused_devices: BTreeSet::new(),
+            bus_error: None,
         }));
         let events = EventQueue::new();
+        let sleep = SleepQueue::new();
         // Subscribed before the activation below, so an `Activate` signal that arrives while we wait
         // is queued and still flips `is_active()` later.
         bus.subscribe(&session_path, events.clone())?;
+        bus.subscribe_sleep(sleep.clone())?;
         if let Some(note) = validated.note {
             eprintln!("flamewm-wayland: logind session {session_path} detail={note}");
         }
@@ -639,18 +687,77 @@ impl LogindSession {
             }
             inner.borrow_mut().active = true;
         }
-        Ok(Self { inner, events })
+        Ok(Self {
+            inner,
+            events,
+            sleep,
+        })
     }
 
     /// Dispatches pending bus messages without blocking. Callbacks only enqueue.
+    ///
+    /// A bus failure is recorded once, as a typed error (see [`Self::bus_error`]). From then on this
+    /// is a no-op and [`Self::bus_fd`] returns `None`, so the caller drops its watch instead of
+    /// spinning on a dead descriptor. Events queued before the failure are still delivered by
+    /// [`Self::take_events`].
     pub fn pump(&self) {
-        let bus = Rc::clone(&self.inner.borrow().bus);
-        bus.pump();
+        let bus = {
+            let inner = self.inner.borrow();
+            if inner.bus_error.is_some() {
+                return;
+            }
+            Rc::clone(&inner.bus)
+        };
+        if let Err(error) = bus.pump() {
+            eprintln!("flamewm-wayland: logind bus lost: {error} detail=bus_lost");
+            self.inner.borrow_mut().bus_error = Some(error);
+        }
     }
 
-    /// The bus descriptor, so the caller can sleep until logind has something to say.
+    /// The failure that ended the bus connection, as text, or `None` while it is healthy.
+    pub fn bus_error(&self) -> Option<String> {
+        self.inner
+            .borrow()
+            .bus_error
+            .as_ref()
+            .map(ToString::to_string)
+    }
+
+    /// The bus descriptor, so the caller can sleep until logind has something to say. `None` once the
+    /// bus has failed: the caller must remove its source rather than wait on it.
     pub fn bus_fd(&self) -> Option<RawFd> {
-        self.inner.borrow().bus.watch_fd()
+        let inner = self.inner.borrow();
+        if inner.bus_error.is_some() {
+            return None;
+        }
+        inner.bus.watch_fd()
+    }
+
+    /// Whether the bus holds queued outgoing data, so the caller should also watch for writability.
+    /// Always `false` once the bus has failed.
+    pub fn bus_wants_write(&self) -> bool {
+        let inner = self.inner.borrow();
+        inner.bus_error.is_none() && inner.bus.wants_write()
+    }
+
+    /// Drains the `PrepareForSleep` notifications seen since the last call, in order. Sleep is not a
+    /// device pause: nothing here needs an acknowledgement.
+    pub fn take_sleep_events(&self) -> Vec<SleepEvent> {
+        self.sleep.drain()
+    }
+
+    /// Gives one device back to logind (`ReleaseDevice`), by its `dev_t`.
+    ///
+    /// Used for a card that was opened but will not be driven, and for one whose `DrmDevice` failed
+    /// to build. logind refuses a second `TakeDevice` for a device that is still marked taken, so
+    /// without this a retry fails with "Device already taken". The caller closes its descriptor
+    /// first: after this call the device belongs to logind again.
+    pub fn release_device(&self, rdev: u64) -> Result<(), LogindError> {
+        let (bus, session_path) = {
+            let inner = self.inner.borrow();
+            (Rc::clone(&inner.bus), inner.session_path.clone())
+        };
+        bus.release_device(&session_path, major(rdev), minor(rdev))
     }
 
     /// Drains the pause, resume and activation events seen since the last call, in delivery order.

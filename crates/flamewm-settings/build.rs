@@ -30,6 +30,10 @@ fn main() {
         "cargo:rerun-if-changed={}",
         root.join("ui/base/base.css").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("ui/base/components.css").display()
+    );
     rerun_tree(&breeze);
     rerun_tree(&branding);
     for name in [
@@ -64,6 +68,12 @@ fn main() {
         staged_ui.join("base/tokens.css"),
     )
     .expect("stage token CSS");
+    // The sidebar search uses the shared .pill-search class from components.css.
+    fs::copy(
+        root.join("ui/base/components.css"),
+        staged_ui.join("base/components.css"),
+    )
+    .expect("stage shared component CSS");
     stage_tree(&breeze, &staged_assets.join("breeze"));
     stage_tree(&branding, &staged_assets.join("branding"));
     let staged_web = staged_assets.join("web");

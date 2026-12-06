@@ -4,9 +4,10 @@ use std::time::Duration;
 use dbus::arg::OwnedFd as DbusFd;
 use dbus::blocking::Connection;
 use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
+use dbus::channel::{BusType, Channel};
 use dbus::message::MatchRule;
 
-use super::{Bus, Event, EventQueue, LogindError, PauseKind};
+use super::{Bus, Event, EventQueue, LogindError, PauseKind, SleepEvent, SleepQueue};
 
 pub(super) const LOGIN: &str = "org.freedesktop.login1";
 pub(super) const MANAGER_PATH: &str = "/org/freedesktop/login1";
@@ -27,9 +28,30 @@ pub(super) fn object_path(path: &str) -> Result<dbus::Path<'static>, LogindError
 }
 
 impl SystemBus {
+    /// Opens the private system-bus connection with watch tracking enabled.
+    ///
+    /// `Channel::watch` (used by `watch_fd`) unwraps state that exists only after
+    /// `set_watch_enabled(true)`; `Connection::new_system` never enables it, so the first `watch_fd`
+    /// call aborted the compositor (exit 134) on a real login. The descriptor is verified here, so a
+    /// connection without one is a startup error, never a later panic.
     pub(super) fn connect() -> Result<Self, LogindError> {
+        Self::from_channel(Channel::get_private(BusType::System)?)
+    }
+
+    /// Wraps an already registered channel. Split out so tests can drive a private `dbus-daemon`.
+    pub(super) fn from_channel(mut channel: Channel) -> Result<Self, LogindError> {
+        channel.set_watch_enabled(true);
+        #[allow(deprecated)]
+        let watches = channel
+            .watch_fds()
+            .map_err(|()| LogindError::plain("logind bus watch list unavailable".to_owned()))?;
+        if watches.is_empty() {
+            return Err(LogindError::plain(
+                "logind bus connection has no file descriptor to watch".to_owned(),
+            ));
+        }
         Ok(Self {
-            conn: Connection::new_system()?,
+            conn: Connection::from(channel),
         })
     }
 
@@ -195,18 +217,38 @@ impl Bus for SystemBus {
         Ok(())
     }
 
-    fn pump(&self) {
+    fn subscribe_sleep(&self, queue: SleepQueue) -> Result<(), LogindError> {
+        // `PrepareForSleep` is a manager signal, not a session one, so it has its own path and rule.
+        let rule = MatchRule::new_signal(MANAGER_IF, "PrepareForSleep")
+            .with_sender(LOGIN)
+            .with_path(object_path(MANAGER_PATH)?);
+        self.conn
+            .add_match(rule, move |(starting,): (bool,), _, _| {
+                let event = SleepEvent::from_signal(starting);
+                eprintln!("flamewm-wayland: logind PrepareForSleep detail={event:?}");
+                queue.push(event);
+                true
+            })?;
+        Ok(())
+    }
+
+    fn pump(&self) -> Result<(), LogindError> {
         // Drain everything libdbus already buffered: the fd only reports data the kernel holds.
-        loop {
-            match self.conn.process(Duration::ZERO) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => {
-                    eprintln!("flamewm-wayland: logind bus error: {error}");
-                    break;
-                }
-            }
+        while self.conn.process(Duration::ZERO)? {}
+        // A closed socket reads as "nothing to dispatch" on some libdbus builds, so a dead
+        // connection is also detected here and not left to spin on a readable descriptor.
+        if !self.conn.channel().is_connected() {
+            return Err(LogindError::plain(
+                "logind system bus connection closed".to_owned(),
+            ));
         }
+        // Flush anything queued for sending; blocking calls flush themselves, this covers the rest.
+        self.conn.channel().flush();
+        Ok(())
+    }
+
+    fn wants_write(&self) -> bool {
+        self.conn.channel().has_messages_to_send()
     }
 
     fn watch_fd(&self) -> Option<std::os::fd::RawFd> {

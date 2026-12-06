@@ -539,18 +539,19 @@ impl<W: LogindWire> SessionLookup for LogindLookup<W> {
     }
 }
 
-/// Blocking system-bus logind client, bounded by `LOGIN_TIMEOUT`. Owned by the caller that needs
-/// a session id; this module adds no event source for it.
+/// System-bus logind client, bounded by `LOGIN_TIMEOUT`. Owned by the caller that needs a session id;
+/// this module adds no event source for it. The connection comes from the reactor constructor, so it
+/// shares the watch-tracking and connect-time checks of every other bus connection.
 pub struct SystemLogind {
-    conn: dbus::blocking::Connection,
+    bus: BusPump,
 }
 
 impl SystemLogind {
     /// # Errors
     /// Returns `Unavailable` when the system bus cannot be reached.
     pub fn connect() -> FlameResult<Self> {
-        dbus::blocking::Connection::new_system()
-            .map(|conn| Self { conn })
+        BusPump::connect(BusKind::System)
+            .map(|bus| Self { bus })
             .map_err(|error| {
                 FlameError::new(
                     ErrorCode::Unavailable,
@@ -562,24 +563,34 @@ impl SystemLogind {
 
 impl LogindWire for SystemLogind {
     fn session_path_for_pid(&self, pid: u32) -> FlameResult<String> {
-        let manager = self
-            .conn
-            .with_proxy(LOGIN_DEST, LOGIN_MANAGER_PATH, LOGIN_TIMEOUT);
-        let (path,): (dbus::Path<'static>,) = manager
-            .method_call(LOGIN_MANAGER_IFACE, "GetSessionByPID", (pid,))
-            .map_err(logind_error)?;
+        let call = Message::new_method_call(
+            LOGIN_DEST,
+            LOGIN_MANAGER_PATH,
+            LOGIN_MANAGER_IFACE,
+            "GetSessionByPID",
+        )
+        .map_err(|error| invalid(&format!("GetSessionByPID call: {error}")))?
+        .append1(pid);
+        let reply = self.bus.call(call, LOGIN_TIMEOUT).map_err(logind_error)?;
+        let path: dbus::Path<'_> = reply
+            .read1()
+            .map_err(|error| invalid(&format!("GetSessionByPID reply: {error}")))?;
         Ok(path.to_string())
     }
 
     fn session_id_of(&self, session_path: &str) -> FlameResult<String> {
-        use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
+        use dbus::arg::Variant;
         let path = dbus::Path::new(session_path)
-            .map(dbus::Path::into_static)
             .map_err(|error| invalid(&format!("session path {session_path}: {error}")))?;
-        let session = self.conn.with_proxy(LOGIN_DEST, path, LOGIN_TIMEOUT);
-        session
-            .get::<String>(LOGIN_SESSION_IFACE, "Id")
-            .map_err(logind_error)
+        let call =
+            Message::new_method_call(LOGIN_DEST, path, "org.freedesktop.DBus.Properties", "Get")
+                .map_err(|error| invalid(&format!("Properties.Get call: {error}")))?
+                .append2(LOGIN_SESSION_IFACE, "Id");
+        let reply = self.bus.call(call, LOGIN_TIMEOUT).map_err(logind_error)?;
+        let id: Variant<String> = reply
+            .read1()
+            .map_err(|error| invalid(&format!("session Id reply: {error}")))?;
+        Ok(id.0)
     }
 }
 

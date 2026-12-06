@@ -61,18 +61,24 @@ pub(super) fn wallet_names() -> Vec<String> {
 /// wallet is open. No secret material is read. `isOpen` is a standard,
 /// non-destructive `KWallet` D-Bus method.
 pub(super) fn wallet_ready(version: &str) -> Result<(), String> {
-    let connection = dbus::blocking::Connection::new_session()
+    use flamewm_dbus_reactor::{BusKind, BusPump, Message};
+    let bus = BusPump::connect(BusKind::Session)
         .map_err(|error| format!("session bus unavailable: {error}"))?;
     let (service, path) = if version == "6" {
         ("org.kde.kwalletd6", "/modules/kwalletd6")
     } else {
         ("org.kde.kwalletd5", "/modules/kwalletd5")
     };
-    let proxy = connection.with_proxy(service, path, WALLET_PROBE_TIMEOUT);
     for wallet in wallet_names() {
-        let (open,): (bool,) = proxy
-            .method_call("org.kde.KWallet", "isOpen", (wallet.as_str(),))
+        let call = Message::new_method_call(service, path, "org.kde.KWallet", "isOpen")
+            .map_err(|error| format!("{service} call invalid: {error}"))?
+            .append1(wallet.as_str());
+        let reply = bus
+            .send_with_reply(call, WALLET_PROBE_TIMEOUT)
             .map_err(|error| format!("{service} is not reachable: {error}"))?;
+        let open: bool = reply
+            .read1()
+            .map_err(|error| format!("{service} reply invalid: {error}"))?;
         if !open {
             return Err(format!(
                 "KWallet {version} is locked (wallet {wallet}); unlock it and retry"

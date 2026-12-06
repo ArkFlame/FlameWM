@@ -54,6 +54,12 @@ pub fn saved_xkb_config() -> XkbConfig<'static> {
     xkb_config(&saved_keyboard_layout())
 }
 
+/// The keymap for [`DEFAULT_KEYBOARD_LAYOUT`]. Startup falls back to it when xkbcommon refuses the
+/// saved layout, so a bad keymap costs the custom layout and never the whole compositor.
+pub fn default_xkb_config() -> XkbConfig<'static> {
+    xkb_config(DEFAULT_KEYBOARD_LAYOUT)
+}
+
 impl State {
     pub fn process_input<I: InputBackend>(&mut self, event: InputEvent<I>) {
         // Plain motion (no grab, no focus-follows-mouse) only moves the cursor: it needs a paint but
@@ -182,5 +188,30 @@ impl State {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::{default_xkb_config, xkb_config};
+    use flamewm_api::settings::{DEFAULT_KEYBOARD_LAYOUT, KEYBOARD_LAYOUTS};
+
+    /// The fallback keymap is a layout the list supports, so an unsupported saved value always
+    /// resolves to a keymap that exists in the supported set.
+    #[test]
+    fn default_keymap_is_a_supported_layout() {
+        assert!(KEYBOARD_LAYOUTS.contains(&DEFAULT_KEYBOARD_LAYOUT));
+        assert_eq!(default_xkb_config().layout, DEFAULT_KEYBOARD_LAYOUT);
+    }
+
+    /// A saved value outside the list never reaches xkbcommon as an empty field: it becomes the
+    /// default keymap, so the startup fallback has the same layout as a missing setting.
+    #[test]
+    fn unsupported_saved_layout_resolves_to_the_default_keymap() {
+        assert_eq!(
+            xkb_config("not-a-layout").layout,
+            default_xkb_config().layout
+        );
+        assert_eq!(xkb_config("").layout, DEFAULT_KEYBOARD_LAYOUT);
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::process::CommandExt;
 
 /// The error type is `Box<dyn Error>` because this crate has no `anyhow` dependency; `main` only
 /// needs `Display` for its stage line.
@@ -41,16 +42,21 @@ pub(super) fn init_backend(
         StageStatus::Ok,
         &format!("logind_control elapsed_{}ms", timing.session_ms),
     );
-    // Belt and braces after the fail-closed activation in `LogindSession::new`: taking DRM master on
-    // an inactive session blanks a VT that belongs to the greeter, no frame is ever presented and the
-    // console cannot be reached. Refuse before any GPU is opened.
+    // Taking DRM master on an inactive session blanks a VT that belongs to the greeter, so no GPU is
+    // opened until the session is active. The session is ours (`LogindSession::new` refuses foreign
+    // sessions while inactive), and activation reaches us as a logind signal, so the wait is bounded and
+    // pumps the bus. The events drained while waiting are kept and replayed once the bus source exists.
+    let mut early_events = Vec::new();
     if !session.is_active() {
-        stage_line(
-            Stage::Seat,
-            StageStatus::Fail,
-            "inactive_refusing_drm_master",
-        );
-        return Err("logind session is not active; refusing to take DRM master".into());
+        stage_line(Stage::Seat, StageStatus::Ok, "waiting_for_active");
+        if !await_active(&session, &mut early_events) {
+            stage_line(Stage::Seat, StageStatus::Fail, "inactive_after_wait");
+            return Err(
+                "logind session is still not active after waiting; refusing to take DRM master"
+                    .into(),
+            );
+        }
+        eprintln!("flamewm-wayland: logind session detail=waited_for_active_at_init");
     }
     let seat = session.seat();
 
@@ -137,6 +143,7 @@ pub(super) fn init_backend(
         timing: *timing,
         sync_defer_logged: false,
         sync_fail_logged: false,
+        input_failures: 0,
         handle: handle.clone(),
     }));
     {
@@ -146,6 +153,12 @@ pub(super) fn init_backend(
         // Only a device-level failure is fatal here: a single connector that cannot be set up is
         // logged and skipped, like anvil does.
         if let Err(error) = scan_connectors(&mut d, state) {
+            if error.is::<LegacyRetryRequired>() {
+                drop(d);
+                let retry = retry_on_legacy_interface(&drm, error);
+                stage_line(Stage::Outputs, StageStatus::Fail, &format!("{retry}"));
+                return Err(retry);
+            }
             stage_line(Stage::Outputs, StageStatus::Fail, &format!("{error}"));
             return Err(error);
         }
@@ -195,9 +208,26 @@ pub(super) fn init_backend(
             for event in events {
                 on_logind_event(state, &session_drm, event);
             }
+            // Sleep signals are only recorded: logind pauses and resumes the devices itself, and
+            // quiescing here without a matching ResumeDevice could leave scanout stopped.
+            for sleep in session_drm.borrow().session.take_sleep_events() {
+                eprintln!("flamewm-wayland: logind sleep signal {sleep:?}");
+            }
+            // A dead bus is reported once and the watch dropped, never spun on (level-triggered).
+            if let Some(error) = session_drm.borrow().session.bus_error() {
+                eprintln!("flamewm-wayland: logind bus lost: {error}");
+                return Ok(PostAction::Remove);
+            }
             Ok(PostAction::Continue)
         },
     )?;
+    // Pauses and resumes drained while waiting for activation are answered now, in delivery order. An
+    // activation is not replayed: `is_active` already reflects it and the device is live.
+    for event in early_events {
+        if !matches!(event, LogindEvent::ActivateSession) {
+            on_logind_event(state, &drm, event);
+        }
+    }
 
     // A hotplug is a burst of uevents: the first one arms a single settle timer, and the rescan
     // runs once when the burst has been quiet for `HOTPLUG_SETTLE`. Events inside the burst cost
@@ -206,33 +236,53 @@ pub(super) fn init_backend(
     let udev_handle = handle.clone();
     let burst = Rc::new(RefCell::new(hotplug::HotplugDebounce::default()));
     handle.insert_source(udev_backend, move |event, (), _state| {
-        if let UdevEvent::Changed { device_id } = event {
-            let primary = udev_drm.borrow().primary_dev;
-            if device_id == primary && burst.borrow_mut().event() {
-                let settle_burst = Rc::clone(&burst);
-                let settle_drm = Rc::clone(&udev_drm);
-                let armed = udev_handle.insert_source(
-                    Timer::from_duration(hotplug::HOTPLUG_SETTLE),
-                    move |_, (), state| {
-                        settle_burst.borrow_mut().fire();
-                        if let Ok(mut d) = settle_drm.try_borrow_mut()
-                            && let Err(error) = scan_connectors(&mut d, state)
-                        {
-                            eprintln!("flamewm-wayland: connector rescan failed: {error}");
-                        }
-                        // An unplugged or resized output changes the usable area: pull windows that
-                        // now sit off-screen back in, the same way a nested host resize does.
-                        state.reflow_if_work_area_changed();
-                        state.request_full_redraw();
-                        render_all(state, &settle_drm);
-                        TimeoutAction::Drop
-                    },
-                );
-                if let Err(error) = armed {
-                    eprintln!("flamewm-wayland: hotplug settle timer failed: {error}");
-                    burst.borrow_mut().fire();
+        // Only the primary card matters here: a change, add or removal of any other device is not ours.
+        let (device_id, kind) = match event {
+            UdevEvent::Added { device_id, .. } => (device_id, hotplug::UdevKind::Added),
+            UdevEvent::Changed { device_id } => (device_id, hotplug::UdevKind::Changed),
+            UdevEvent::Removed { device_id } => (device_id, hotplug::UdevKind::Removed),
+        };
+        let primary = udev_drm.borrow().primary_dev;
+        if hotplug::primary_action(kind, device_id == primary) == hotplug::PrimaryAction::Ignore {
+            return;
+        }
+        // A removal marks the burst as lost and a re-add inside the same burst clears it again, so only a
+        // card that is still gone when the settle window closes stops the session.
+        match kind {
+            hotplug::UdevKind::Added => burst.borrow_mut().restored(),
+            hotplug::UdevKind::Removed => burst.borrow_mut().lost(),
+            hotplug::UdevKind::Changed => {}
+        }
+        if !burst.borrow_mut().event() {
+            return;
+        }
+        let settle_burst = Rc::clone(&burst);
+        let settle_drm = Rc::clone(&udev_drm);
+        let armed = udev_handle.insert_source(
+            Timer::from_duration(hotplug::HOTPLUG_SETTLE),
+            move |_, (), state| {
+                let lost = settle_burst.borrow_mut().take_lost();
+                settle_burst.borrow_mut().fire();
+                if lost {
+                    on_primary_lost(state, &settle_drm);
+                    return TimeoutAction::Drop;
                 }
-            }
+                if let Ok(mut d) = settle_drm.try_borrow_mut()
+                    && let Err(error) = scan_connectors(&mut d, state)
+                {
+                    eprintln!("flamewm-wayland: connector rescan failed: {error}");
+                }
+                // An unplugged or resized output changes the usable area: pull windows that
+                // now sit off-screen back in, the same way a nested host resize does.
+                state.reflow_if_work_area_changed();
+                state.request_full_redraw();
+                render_all(state, &settle_drm);
+                TimeoutAction::Drop
+            },
+        );
+        if let Err(error) = armed {
+            eprintln!("flamewm-wayland: hotplug settle timer failed: {error}");
+            burst.borrow_mut().fire();
         }
     })?;
 
@@ -287,5 +337,119 @@ pub fn finish(handle: &DrmHandle) {
     d.quiesce();
     if let Err(error) = d.session.release_control() {
         eprintln!("flamewm-wayland: logind ReleaseControl failed: {error}");
+    }
+}
+
+/// How long init waits for an inactive own session before it refuses to take DRM master. The logind
+/// validation has already waited about five seconds by the time this runs, so this only covers the
+/// window in which the activation signal is still on its way.
+const ACTIVE_WAIT: Duration = Duration::from_secs(3);
+/// Pause between two bus pumps while waiting for activation.
+const ACTIVE_POLL: Duration = Duration::from_millis(50);
+
+/// One decision of the activation wait.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ActiveStep {
+    /// The session is active: open the devices.
+    Ready,
+    /// Not yet active inside the budget: pump the bus again after this pause.
+    Poll(Duration),
+    /// Still inactive when the budget is spent: refuse, fail closed.
+    GiveUp,
+}
+
+/// The activation wait decision. Pure, so the budget is tested without a bus.
+pub(super) fn active_wait_step(active: bool, elapsed: Duration) -> ActiveStep {
+    if active {
+        ActiveStep::Ready
+    } else if elapsed >= ACTIVE_WAIT {
+        ActiveStep::GiveUp
+    } else {
+        ActiveStep::Poll(ACTIVE_POLL.min(ACTIVE_WAIT - elapsed))
+    }
+}
+
+/// Waits, bounded, for an inactive own session to become active. Every drained logind event is kept in
+/// `early` (activation included, as it flips `is_active`), so nothing a pause needs is lost.
+fn await_active(session: &LogindSession, early: &mut Vec<LogindEvent>) -> bool {
+    let started = Instant::now();
+    loop {
+        session.pump();
+        early.extend(session.take_events());
+        match active_wait_step(session.is_active(), started.elapsed()) {
+            ActiveStep::Ready => return true,
+            ActiveStep::GiveUp => return false,
+            ActiveStep::Poll(pause) => std::thread::sleep(pause),
+        }
+    }
+}
+
+/// Hands the process over to a fresh one that drives the same card through the legacy KMS interface.
+///
+/// The session is released first, so the replacement can take DRM master and control on its own. The
+/// replacement starts with `SMITHAY_USE_LEGACY=1`, which smithay reads in `DrmDevice::new`; the legacy
+/// process never asks for this again. Only returns when the exec itself failed, in which case the
+/// error names both causes.
+fn retry_on_legacy_interface(drm: &Rc<RefCell<Drm>>, cause: Box<dyn Error>) -> Box<dyn Error> {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            return format!("{cause}; legacy retry needs the executable path: {error}").into();
+        }
+    };
+    {
+        let mut d = drm.borrow_mut();
+        d.quiesce();
+        if let Err(error) = d.session.release_control() {
+            eprintln!("flamewm-wayland: logind ReleaseControl failed: {error}");
+        }
+    }
+    eprintln!(
+        "flamewm-wayland: init detail=legacy_modeset_retry cause=\"{cause}\" re-exec with SMITHAY_USE_LEGACY=1"
+    );
+    let error = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env("SMITHAY_USE_LEGACY", "1")
+        .exec();
+    format!("{cause}; legacy retry exec failed: {error}").into()
+}
+
+#[cfg(test)]
+mod active_wait_tests {
+    use super::{ACTIVE_POLL, ACTIVE_WAIT, ActiveStep, active_wait_step};
+    use std::time::Duration;
+
+    /// The case the refusal used to kill: the session becomes active after one poll, and the wait ends
+    /// at once, before any device is opened.
+    #[test]
+    fn an_activation_seen_on_the_first_poll_is_ready() {
+        assert_eq!(active_wait_step(true, Duration::ZERO), ActiveStep::Ready);
+        assert_eq!(
+            active_wait_step(true, ACTIVE_WAIT),
+            ActiveStep::Ready,
+            "activation wins even at the budget"
+        );
+    }
+
+    /// While inactive inside the budget the wait keeps polling, in steps no longer than the poll.
+    #[test]
+    fn inactive_inside_the_budget_polls() {
+        assert_eq!(
+            active_wait_step(false, Duration::ZERO),
+            ActiveStep::Poll(ACTIVE_POLL)
+        );
+        let near_end = ACTIVE_WAIT - Duration::from_millis(10);
+        assert_eq!(
+            active_wait_step(false, near_end),
+            ActiveStep::Poll(Duration::from_millis(10)),
+            "the last pause never overshoots the budget"
+        );
+    }
+
+    /// Still inactive when the budget is spent: refuse, fail closed, never open the devices.
+    #[test]
+    fn inactive_at_the_budget_gives_up() {
+        assert_eq!(active_wait_step(false, ACTIVE_WAIT), ActiveStep::GiveUp);
+        assert_eq!(active_wait_step(false, ACTIVE_WAIT * 2), ActiveStep::GiveUp);
     }
 }

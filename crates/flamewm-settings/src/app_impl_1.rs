@@ -150,7 +150,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return Ok(());
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.nav_search_focused {
-            self.nav_search_text(event.text.as_deref().unwrap_or_default());
+            self.nav_search_text(event.text.as_deref().unwrap_or_default())?;
             return self.settle(document);
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.font_search_focused {
@@ -845,7 +845,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         };
         if let Some(ink) = accent.map(flamewm_ui_x11::on_accent_color) {
             let selected = NAV_PAGES[index].0;
-            for (slug, _) in NAV_PAGES {
+            for (slug, _, _) in NAV_PAGES {
                 let id = format!("nav-{slug}");
                 if slug == selected && !filtering {
                     document.foreground(&id, ink)?;

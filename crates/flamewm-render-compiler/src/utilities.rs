@@ -722,12 +722,15 @@ mod tests {
     /// Re-pinned 849_574 -> 860_016 for the settings AI usage page added by eba95409 (settings.html).
     /// Re-pinned 853_259 -> 849_574 / 0xbbbe_c96d_4717_3e3b for removing nine redundant `setting-note`
     /// descriptions that only restated their row titles (settings.html; see the commit message for the list).
+    /// Re-pinned 889_084 / 0x159d_b574_68ca_77fc -> 889_077 / 0x68e4_7573_9c21_e599 on 2026-12-06 for the sidebar
+    /// search: the nav-search button takes the shared `.pill-search` class (base/components.css is linked), and the
+    /// empty state text reads "No results" (-7 bytes). Intended settings.html change.
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, true),
-            (889_084, 0x159d_b574_68ca_77fc)
+            (889_077, 0x68e4_7573_9c21_e599)
         );
     }
 

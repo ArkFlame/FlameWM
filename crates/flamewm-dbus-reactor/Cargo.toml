@@ -11,5 +11,11 @@ dbus.workspace = true
 flamewm-api = { path = "../flamewm-api" }
 flamewm-integrations-core = { path = "../flamewm-integrations-core" }
 
+[dev-dependencies]
+# Real-IPC tests poll the bus fd with `rustix::event::poll` through `flamewm_reactor::BorrowedRawFd`
+# (the project's safe AsFd wrapper), so the test proves the fd is pollable and needs no `unsafe`.
+flamewm-reactor = { path = "../flamewm-reactor" }
+rustix = { workspace = true, features = ["event", "time"] }
+
 [lints]
 workspace = true

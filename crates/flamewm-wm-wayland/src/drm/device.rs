@@ -2,6 +2,8 @@
 
 use super::*;
 
+use crate::logind::LogindSession;
+
 /// One seat GPU that opened, with the descriptor kept for GBM.
 pub(super) struct OpenedGpu {
     pub(super) name: String,
@@ -10,6 +12,31 @@ pub(super) struct OpenedGpu {
     pub(super) device: DrmDevice,
     pub(super) fd: DrmDeviceFd,
     pub(super) notifier: DrmDeviceNotifier,
+}
+
+/// Driver-specific behaviour the compositor must not ignore, from KWin's handling of virtual GPUs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DriverQuirks {
+    /// A virtual GPU. KWin disables atomic KMS when the cursor-hotspot property is refused on a VM
+    /// (`drm_gpu.cpp` 194-201), because cursor offsets are then wrong and frames arrive late.
+    pub(crate) virtual_gpu: bool,
+    /// `vmwgfx` skips the implicit buffer wait (`drm_buffer.cpp` 53-56): its fences signal early.
+    pub(crate) skip_buffer_wait: bool,
+}
+
+/// Maps a DRM driver name to its quirks. Pure, so the table is tested without a GPU.
+pub(crate) fn driver_quirks(driver: &str) -> DriverQuirks {
+    match driver {
+        "vmwgfx" => DriverQuirks {
+            virtual_gpu: true,
+            skip_buffer_wait: true,
+        },
+        "virtio_gpu" => DriverQuirks {
+            virtual_gpu: true,
+            skip_buffer_wait: false,
+        },
+        _ => DriverQuirks::default(),
+    }
 }
 
 /// Opens the seat's GPUs and picks the one to drive, plus a short detail token for the stage line.
@@ -24,13 +51,27 @@ pub(super) fn open_scanout_gpu(
     session: &LogindSession,
     seat: &str,
 ) -> Result<(OpenedGpu, String), Box<dyn Error>> {
-    let boot = udev::primary_gpu(seat)?;
-    let mut paths: Vec<PathBuf> = boot.iter().cloned().collect();
-    for path in udev::all_gpus(seat)? {
-        if !paths.contains(&path) {
-            paths.push(path);
+    // A udev enumeration failure degrades to whatever the other lookup found (at worst, no card and
+    // the "no DRM device" error below); it must not abort a seat that still has a usable GPU.
+    let boot = match udev::primary_gpu(seat) {
+        Ok(boot) => boot,
+        Err(error) => {
+            eprintln!(
+                "flamewm-wayland: primary GPU lookup failed ({error}); probing every seat GPU"
+            );
+            None
         }
-    }
+    };
+    let all = match udev::all_gpus(seat) {
+        Ok(all) => all,
+        Err(error) => {
+            eprintln!(
+                "flamewm-wayland: seat GPU enumeration failed ({error}); using the primary GPU only"
+            );
+            Vec::new()
+        }
+    };
+    let paths = merge_gpu_paths(boot.clone(), all);
     if paths.is_empty() {
         return Err("no DRM device on seat".into());
     }
@@ -81,7 +122,10 @@ pub(super) fn open_scanout_gpu(
         return Err(crate::backend::DRM_MASTER_BUSY.into());
     }
     let probes: Vec<GpuProbe> = opened.iter().map(|(_, probe)| *probe).collect();
-    let chosen = pick_gpu(&probes).ok_or("no DRM device on seat")?;
+    let Some(chosen) = pick_gpu(&probes) else {
+        release_discarded(session, opened);
+        return Err("no DRM device on seat".into());
+    };
     let detail = if probes[chosen].internal {
         "detail=panel"
     } else if probes[chosen].connected {
@@ -90,9 +134,75 @@ pub(super) fn open_scanout_gpu(
         "detail=none-connected"
     };
     let (gpu, _) = opened.swap_remove(chosen);
-    // The cards that did not win are dropped here: their descriptors close and their master is
-    // released before the compositor starts.
+    // The cards that did not win are closed and then given back to logind, so a later
+    // `TakeDevice` for them is not refused as "already taken".
+    release_discarded(session, opened);
     Ok((gpu, detail.to_owned()))
+}
+
+/// Closes the cards that were opened but will not be driven, then gives each one back to logind.
+///
+/// The descriptors drop first: logind takes a device back only once this process no longer holds it
+/// open. A failed `ReleaseDevice` is logged and not fatal; the seat keeps working without that card.
+fn release_discarded(session: &LogindSession, discarded: Vec<(OpenedGpu, GpuProbe)>) {
+    let released: Vec<(String, u64)> = discarded
+        .iter()
+        .map(|(gpu, _)| (gpu.name.clone(), gpu.dev))
+        .collect();
+    drop(discarded);
+    for (name, dev) in released {
+        release_taken(session, dev, &name);
+    }
+}
+
+/// Gives one taken device back to logind and reports a failure, without propagating it.
+fn release_taken(session: &LogindSession, dev: u64, name: &str) {
+    if let Err(error) = session.release_device(dev) {
+        eprintln!("flamewm-wayland: gpu {name} ReleaseDevice failed: {error}");
+    }
+}
+
+#[cfg(test)]
+mod driver_quirk_tests {
+    use super::{DriverQuirks, driver_quirks};
+
+    /// Virtual GPUs are recognised by driver name; physical drivers get no quirks.
+    #[test]
+    fn virtual_drivers_are_classified_and_physical_ones_are_not() {
+        assert_eq!(
+            driver_quirks("vmwgfx"),
+            DriverQuirks {
+                virtual_gpu: true,
+                skip_buffer_wait: true,
+            }
+        );
+        assert_eq!(
+            driver_quirks("virtio_gpu"),
+            DriverQuirks {
+                virtual_gpu: true,
+                skip_buffer_wait: false,
+            }
+        );
+        for physical in ["i915", "amdgpu", "nvidia-drm", "xe", "simpledrm", ""] {
+            assert_eq!(
+                driver_quirks(physical),
+                DriverQuirks::default(),
+                "{physical}"
+            );
+        }
+    }
+}
+
+/// The probe order: the boot GPU first, then every other seat GPU once. Pure, so the degrade rules are
+/// tested without udev.
+pub(super) fn merge_gpu_paths(boot: Option<PathBuf>, all: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = boot.into_iter().collect();
+    for path in all {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
 /// True when a DRM open failed because the device is already mastered elsewhere (`EBUSY`, errno
@@ -109,12 +219,33 @@ fn open_gpu(session: &LogindSession, path: &Path) -> Result<OpenedGpu, Box<dyn E
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let dev = std::fs::metadata(path)?.rdev();
-    let fd = session.clone().open(
+    let mut logind = session.clone();
+    let fd = logind.open(
         path,
         OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
     )?;
     let fd = DrmDeviceFd::new(DeviceFd::from(fd));
-    let (device, notifier) = DrmDevice::new(fd.clone(), true)?;
+    let driver = fd
+        .get_driver()
+        .map(|driver| driver.name().to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let quirks = driver_quirks(&driver);
+    if quirks.virtual_gpu {
+        eprintln!(
+            "flamewm-wayland: gpu {name} driver={driver} detail=virtual_gpu skip_buffer_wait={}",
+            quirks.skip_buffer_wait
+        );
+    }
+    let (device, notifier) = match DrmDevice::new(fd.clone(), true) {
+        Ok(built) => built,
+        Err(error) => {
+            // The device is taken but unusable: close it, then give it back. Without the release a
+            // retry asks `TakeDevice` again and logind answers "Device already taken".
+            drop(fd);
+            release_taken(session, dev, &name);
+            return Err(error.into());
+        }
+    };
     Ok(OpenedGpu {
         name,
         dev,
@@ -156,4 +287,46 @@ fn probe_gpu(device: &DrmDevice) -> GpuProbe {
 pub(super) fn device_rdev(fd: &OwnedFd) -> std::io::Result<u64> {
     let probe = fd.try_clone()?;
     Ok(std::fs::File::from(probe).metadata()?.rdev())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_gpu_paths;
+    use std::path::PathBuf;
+
+    #[test]
+    fn boot_gpu_leads_and_is_not_probed_twice() {
+        let boot = PathBuf::from("/dev/dri/card1");
+        let all = vec![
+            PathBuf::from("/dev/dri/card0"),
+            PathBuf::from("/dev/dri/card1"),
+        ];
+        assert_eq!(
+            merge_gpu_paths(Some(boot.clone()), all),
+            vec![boot, PathBuf::from("/dev/dri/card0")]
+        );
+    }
+
+    /// The degrade path: udev could not enumerate the seat, so the boot GPU alone still drives the
+    /// panel instead of the whole startup failing.
+    #[test]
+    fn failed_enumeration_keeps_the_boot_gpu() {
+        let boot = PathBuf::from("/dev/dri/card0");
+        assert_eq!(merge_gpu_paths(Some(boot.clone()), Vec::new()), vec![boot]);
+    }
+
+    /// Both lookups empty is the only way to end with no candidate, and the caller reports it.
+    #[test]
+    fn no_lookup_result_means_no_candidate() {
+        assert!(merge_gpu_paths(None, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn enumeration_without_boot_gpu_keeps_seat_order() {
+        let all = vec![
+            PathBuf::from("/dev/dri/card2"),
+            PathBuf::from("/dev/dri/card0"),
+        ];
+        assert_eq!(merge_gpu_paths(None, all.clone()), all);
+    }
 }

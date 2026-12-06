@@ -285,23 +285,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     /// Applies typed keys to the picker: Escape closes, Enter applies, Backspace
     /// edits and hex digits append only while the field is focused.
-    /// Edits the sidebar search query from typed text: printable characters append, backspace
-    /// deletes, Escape clears and leaves the field, Enter leaves it with the filter kept.
-    pub(crate) fn nav_search_text(&mut self, text: &str) {
-        for ch in text.chars() {
-            match ch {
-                '\u{1b}' => {
-                    self.nav_query.clear();
-                    self.nav_search_focused = false;
-                }
-                '\n' | '\r' => self.nav_search_focused = false,
-                '\u{8}' => {
-                    self.nav_query.pop();
-                }
-                ch if !ch.is_control() => self.nav_query.push(ch),
-                _ => {}
-            }
+    /// Edits the sidebar search from typed text. Enter opens the first matching page and clears the
+    /// filter, so the selection indicator returns; Escape clears the filter and leaves the field.
+    pub(crate) fn nav_search_text(&mut self, text: &str) -> Result<(), String> {
+        if apply_search_keys(&mut self.nav_query, &mut self.nav_search_focused, text)
+            && let Some(slug) = nav_first_match(&self.nav_query)
+        {
+            self.nav_query.clear();
+            self.execute(parse_action(&format!("settings.page.{slug}"))?)?;
         }
+        Ok(())
     }
 
     pub(crate) fn color_picker_text(&mut self, text: &str) -> Result<(), String> {
@@ -602,20 +595,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// Edits the installed-font filter from typed text: printable characters append, backspace deletes, Escape
     /// clears and leaves the field, Enter leaves it with the filter kept. Any edit returns to the first page.
     pub(crate) fn font_search_text(&mut self, text: &str) {
-        for ch in text.chars() {
-            match ch {
-                '\u{1b}' => {
-                    self.font_query.clear();
-                    self.font_search_focused = false;
-                }
-                '\n' | '\r' => self.font_search_focused = false,
-                '\u{8}' => {
-                    self.font_query.pop();
-                }
-                ch if !ch.is_control() => self.font_query.push(ch),
-                _ => {}
-            }
-        }
+        apply_search_keys(&mut self.font_query, &mut self.font_search_focused, text);
         self.font_page = 0;
     }
 
@@ -864,9 +844,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
             None => None,
         };
         let nav_ink = accent_color.map(flamewm_ui_x11::on_accent_color);
-        for (slug, label) in NAV_PAGES {
+        for (slug, title, keywords) in NAV_PAGES {
             let id = format!("nav-{slug}");
-            document.visible(&id, nav_matches(label, &self.nav_query))?;
+            document.visible(&id, nav_page_matches(title, keywords, &self.nav_query))?;
             if let Some(ink) = nav_ink {
                 if slug == selected_slug && !filtering {
                     document.foreground(&id, ink)?;

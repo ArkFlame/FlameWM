@@ -1,3 +1,11 @@
+## 0.2.1 — fix compositor abort (exit 134) on login; reliability safeguards
+
+- Fix: the logind system bus used `Channel::watch()` without enabling watch tracking, so native Wayland aborted with SIGABRT right after output init on real logins. `SystemBus` now enables and verifies the watch descriptor; a connection without one is a startup error. Regression test talks to an isolated `dbus-daemon`. `BusPump` verifies the descriptor too; applications/polkit connections moved onto it; a lint forbids new raw D-Bus channels outside `flamewm-dbus-reactor`. A bounded-turn backlog stall in the pump is fixed.
+- Wayland safeguards: steady-state pageflip watchdog (1 s stall log, bounded recovery); legacy-KMS retry when every format rung is rejected; linear scanout rung; primary GPU removal/re-add hotplug; bounded wait for an inactive own session; devices released on failed open; typed logind bus failure (watch dropped, no spin); PrepareForSleep recorded; udev GPU-list and bad-keymap/seat-input degrades; session lock global created on demand.
+- Settings: sidebar search keywords, Enter opens first match; surface padding and widget opacity painted; font preview in the chosen family.
+- Docs: `RELIABILITY-PARITY.md`, `RELIABILITY-AUDIT-WAYLAND.md`, `RELIABILITY-AUDIT-DBUS.md`.
+- Not done / unverified: robust EGL context and reset-status check, dumb-buffer rung, VM quirk degrade (detection only), PrepareForSleep quiesce, XWayland `xwm_state` expect. Nothing here is verified on the affected laptop's hardware.
+
 ## 0.2.0 — Wayland startup that cannot hang, iNiR styling, font picker
 
 - Wayland startup: DRM EBUSY/EACCES retried every 100 ms for up to 5 s; logind session resolved by PID (fixes the "not an active user session" misparse); CRTC assignment by bounded backtracking; per-format DRM compositor ladder; headless only with `FLAMEWM_WAYLAND_HEADLESS=1`; exit line `FLAMEWM-WAYLAND-EXIT`.

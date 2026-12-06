@@ -135,10 +135,15 @@ pub fn newest_live_for<'a, S>(
 
 impl SessionLockHandler for State {
     fn lock_state(&mut self) -> &mut SessionLockManagerState {
-        // `init_session_lock` runs during startup, before any client can send a request.
+        // `init_session_lock` runs during startup, before any client can send a request, so the
+        // global exists in practice. If a request ever arrives without it, the global is created
+        // here instead of aborting the compositor (the release profile is `panic = "abort"`).
+        if self.session_lock.is_none() {
+            eprintln!("flamewm-wayland: session lock global missing; creating it on demand");
+        }
+        let display = self.display.clone();
         self.session_lock
-            .as_mut()
-            .expect("session lock global is created at startup")
+            .get_or_insert_with(|| crate::lock_global::install::<State>(&display))
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {

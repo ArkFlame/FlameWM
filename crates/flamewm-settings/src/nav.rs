@@ -6,36 +6,148 @@ pub(crate) const NAV_BRAND_HEIGHT_PX: f32 = 72.0;
 pub(crate) const NAV_ROW_PITCH_PX: f32 = 30.0;
 /// Search field block (30 px field plus 6 px bottom margin) between the brand and the rows.
 pub(crate) const NAV_SEARCH_BLOCK_PX: f32 = 36.0;
-/// Sidebar pages in row order, with the labels the search filters on.
-pub(crate) const NAV_PAGES: [(&str, &str); 18] = [
-    ("theme", "Theme"),
-    ("start-menu", "Start Menu"),
-    ("surfaces", "Surfaces"),
-    ("animations", "Animations"),
-    ("lock-screen", "Lock Screen"),
-    ("screensaver", "Screensaver"),
-    ("desktop", "Desktop"),
-    ("taskbar", "Taskbar"),
-    ("dock", "Dock"),
-    ("displays", "Displays"),
-    ("fonts", "Fonts"),
-    ("accessibility", "Accessibility"),
-    ("hotkeys", "Hotkeys"),
-    ("startup", "Startup Applications"),
-    ("defaults", "Default Applications"),
-    ("assistant", "ARK AI"),
-    ("usage", "AI usage"),
-    ("about", "About"),
+/// Sidebar pages in row order: slug, the title the search matches, and per-page keywords it also matches.
+/// Each keyword is matched on its own, so a query never matches across two keywords.
+pub(crate) const NAV_PAGES: [(&str, &str, &[&str]); 18] = [
+    (
+        "theme",
+        "Theme",
+        &[
+            "appearance",
+            "colors",
+            "color scheme",
+            "dark",
+            "light",
+            "look",
+        ],
+    ),
+    (
+        "start-menu",
+        "Start Menu",
+        &["launcher", "apps", "menu", "icon"],
+    ),
+    (
+        "surfaces",
+        "Surfaces",
+        &[
+            "glass", "opacity", "radius", "corners", "padding", "windows", "blur", "panels",
+        ],
+    ),
+    (
+        "animations",
+        "Animations",
+        &["motion", "speed", "transitions", "effects"],
+    ),
+    (
+        "lock-screen",
+        "Lock Screen",
+        &["lock", "login", "password", "locking"],
+    ),
+    (
+        "screensaver",
+        "Screensaver",
+        &["idle", "sleep", "timeout", "screen saver", "blank"],
+    ),
+    ("desktop", "Desktop", &["wallpaper", "background", "icons"]),
+    (
+        "taskbar",
+        "Taskbar",
+        &["panel", "bar", "tray", "clock", "task"],
+    ),
+    ("dock", "Dock", &["pinned", "launcher", "bottom", "icons"]),
+    (
+        "displays",
+        "Displays",
+        &[
+            "monitor",
+            "screen",
+            "resolution",
+            "scale",
+            "rotation",
+            "output",
+            "layout",
+        ],
+    ),
+    (
+        "fonts",
+        "Fonts",
+        &["typography", "font family", "text", "size"],
+    ),
+    (
+        "accessibility",
+        "Accessibility",
+        &[
+            "access",
+            "contrast",
+            "reduce motion",
+            "zoom",
+            "screen reader",
+        ],
+    ),
+    (
+        "hotkeys",
+        "Hotkeys",
+        &["shortcuts", "keyboard", "keys", "bindings"],
+    ),
+    (
+        "startup",
+        "Startup Applications",
+        &["autostart", "login", "launch", "session", "boot"],
+    ),
+    (
+        "defaults",
+        "Default Applications",
+        &[
+            "default apps",
+            "browser",
+            "terminal",
+            "file manager",
+            "mime",
+        ],
+    ),
+    (
+        "assistant",
+        "ARK AI",
+        &["ai", "assistant", "api key", "model", "chat"],
+    ),
+    (
+        "usage",
+        "AI usage",
+        &["ai", "tokens", "quota", "cost", "limits"],
+    ),
+    ("about", "About", &["version", "info", "system", "hardware"]),
 ];
 
-/// Case-insensitive contains match; an empty query shows every page.
-pub(crate) fn nav_matches(label: &str, query: &str) -> bool {
-    query.is_empty() || label.to_lowercase().contains(&query.to_lowercase())
+/// True when `query` is a case-insensitive substring of `title` or of one of `keywords`.
+/// An empty query matches every page.
+pub(crate) fn nav_page_matches(title: &str, keywords: &[&str], query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let needle = query.to_lowercase();
+    title.to_lowercase().contains(&needle)
+        || keywords
+            .iter()
+            .any(|keyword| keyword.to_lowercase().contains(&needle))
 }
 
-/// True when at least one sidebar page label matches `query`; an empty query matches every page.
+/// True when at least one sidebar page matches `query`; an empty query matches every page.
 pub(crate) fn nav_has_matches(query: &str) -> bool {
-    NAV_PAGES.iter().any(|(_, label)| nav_matches(label, query))
+    NAV_PAGES
+        .iter()
+        .any(|(_, title, keywords)| nav_page_matches(title, keywords, query))
+}
+
+/// Slug of the first sidebar page, in row order, that matches a non-empty `query`.
+/// An empty query has no first match, so Enter on an idle field opens nothing.
+pub(crate) fn nav_first_match(query: &str) -> Option<&'static str> {
+    if query.is_empty() {
+        return None;
+    }
+    NAV_PAGES
+        .iter()
+        .find(|(_, title, keywords)| nav_page_matches(title, keywords, query))
+        .map(|(slug, _, _)| *slug)
 }
 
 /// Top of the active-row indicator for sidebar index `index`, from the same layout as the CSS rows.
@@ -45,14 +157,72 @@ pub(crate) fn nav_top(index: usize) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::NAV_PAGES;
+    use super::{NAV_PAGES, nav_first_match, nav_has_matches, nav_page_matches};
+
+    fn slugs_matching(query: &str) -> Vec<&'static str> {
+        NAV_PAGES
+            .iter()
+            .filter(|(_, title, keywords)| nav_page_matches(title, keywords, query))
+            .map(|(slug, _, _)| *slug)
+            .collect()
+    }
 
     #[test]
     fn assistant_sidebar_label_is_ark_ai() {
         let label = NAV_PAGES
             .iter()
-            .find(|(id, _)| *id == "assistant")
-            .map(|(_, label)| *label);
+            .find(|(id, _, _)| *id == "assistant")
+            .map(|(_, label, _)| *label);
         assert_eq!(label, Some("ARK AI"));
+    }
+
+    #[test]
+    fn empty_query_matches_every_page() {
+        assert_eq!(slugs_matching("").len(), NAV_PAGES.len());
+        assert!(nav_has_matches(""));
+    }
+
+    #[test]
+    fn title_match_is_case_insensitive_substring() {
+        assert_eq!(slugs_matching("DISP"), vec!["displays"]);
+        assert_eq!(slugs_matching("lock screen"), vec!["lock-screen"]);
+    }
+
+    #[test]
+    fn keyword_match_finds_a_page_by_its_keywords() {
+        assert_eq!(slugs_matching("monitor"), vec!["displays"]);
+        assert_eq!(slugs_matching("Wallpaper"), vec!["desktop"]);
+        assert_eq!(slugs_matching("mime"), vec!["defaults"]);
+    }
+
+    #[test]
+    fn a_query_never_spans_two_keywords() {
+        assert_eq!(slugs_matching("screen saver"), vec!["screensaver"]);
+        assert_eq!(slugs_matching("font family"), vec!["fonts"]);
+        assert!(slugs_matching("saver blank").is_empty());
+    }
+
+    #[test]
+    fn several_pages_can_match_one_query() {
+        assert_eq!(slugs_matching("ai"), vec!["assistant", "usage"]);
+    }
+
+    #[test]
+    fn query_with_no_match_hides_every_page() {
+        assert!(slugs_matching("zzz").is_empty());
+        assert!(!nav_has_matches("zzz"));
+    }
+
+    #[test]
+    fn first_match_follows_row_order_not_keyword_order() {
+        assert_eq!(nav_first_match("start"), Some("start-menu"));
+        assert_eq!(nav_first_match("ai"), Some("assistant"));
+        assert_eq!(nav_first_match("monitor"), Some("displays"));
+    }
+
+    #[test]
+    fn empty_or_unmatched_query_has_no_first_match() {
+        assert_eq!(nav_first_match(""), None);
+        assert_eq!(nav_first_match("zzz"), None);
     }
 }

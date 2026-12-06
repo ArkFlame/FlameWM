@@ -54,6 +54,7 @@ mod nav;
 mod nodes;
 mod pager;
 mod render_backend_row;
+mod search_field;
 mod sliders;
 mod startup_extras;
 mod startup_page;
@@ -69,6 +70,7 @@ use location::*;
 use nav::*;
 use nodes::*;
 use pager::*;
+use search_field::*;
 use sliders::*;
 use tables::*;
 

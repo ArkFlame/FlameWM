@@ -167,7 +167,7 @@ mod input;
 
 use crate::render::{self, Elem};
 use crate::stage_line;
-use crate::startup::{FIRST_FRAME_DEADLINE, FirstFrameGate, NO_FAILURE};
+use crate::startup::{FIRST_FRAME_DEADLINE, FirstFrameGate, NO_FAILURE, PAGEFLIP_STALL_WINDOW};
 use crate::state::{
     FrameDecision, GpuProbe, OutputFrames, SYNC_WAIT_BUDGET, SceneBuild, State, SyncWait, pick_gpu,
     retry_owed, scan_failed, scene_build, sync_wait_decision,
@@ -186,6 +186,18 @@ const CLEAR: [f32; 4] = [0.07, 0.08, 0.11, 1.0];
 const FRAME_RETRY: Duration = Duration::from_millis(16);
 /// How often one error may be retried before the output is left alone.
 const MAX_RETRIES: u32 = 3;
+/// Failed libinput seat assignments that are retried before input is given up for the session.
+const INPUT_RETRY_ATTEMPTS: u32 = 5;
+
+/// Delay before the next libinput seat assignment after `failures` failed ones: 250 ms, doubling,
+/// for [`INPUT_RETRY_ATTEMPTS`] failures; `None` once the budget is spent. Pure, so the bound is
+/// tested without a seat.
+pub(super) fn input_retry_delay(failures: u32) -> Option<Duration> {
+    if failures == 0 || failures > INPUT_RETRY_ATTEMPTS {
+        return None;
+    }
+    Some(Duration::from_millis(250 << (failures - 1)))
+}
 
 /// One scanned-out connector. `global` is `None` for the output that is `State::output`.
 struct OutputSurface {
@@ -196,6 +208,13 @@ struct OutputSurface {
     compositor: Compositor,
     /// Frame scheduling state: in flight, stale, retry owed.
     frames: OutputFrames,
+    /// When the flip now in flight was queued. `Some` only while a flip is outstanding; the steady-state
+    /// watchdog measures its stall from here.
+    flip_queued_at: Option<Instant>,
+    /// The armed watchdog timer for the flip in flight. Removed by its vblank, taken by its firing.
+    stall_token: Option<RegistrationToken>,
+    /// Device resets spent on the current stall run; a presented flip starts the count again.
+    recoveries: u32,
 }
 
 /// The scene element list of the last full paint. Its first `cursor_len` entries are the cursor.
@@ -244,6 +263,8 @@ pub struct Drm {
     /// A deferred GPU fence and a wedged one are each reported once, not per paint.
     sync_defer_logged: bool,
     sync_fail_logged: bool,
+    /// Failed libinput seat assignments so far; bounded by [`input_retry_delay`].
+    input_failures: u32,
     handle: LoopHandle<'static, State>,
 }
 
@@ -269,6 +290,11 @@ impl Drm {
         self.scene = None;
         for out in &mut self.surfaces {
             out.frames.park();
+            // The flip is gone with the session, so its stall is not ours to report any more.
+            out.flip_queued_at = None;
+            if let Some(token) = out.stall_token.take() {
+                self.handle.remove(token);
+            }
         }
         // A flip that was in flight is gone with the session, so the first-frame gate forgets it: a
         // vblank of the new owner of this CRTC must not be read as our presented frame.
@@ -426,6 +452,26 @@ impl Drm {
             }
         }
 
+        // Steady-state pageflip watchdog: each flip queued after the first presented frame gets one stall
+        // timer. Before that the first-frame deadline is the bound, so nothing is armed here.
+        if self.first_frame.ready() {
+            for out in &mut self.surfaces {
+                if out.flip_queued_at.is_none() || out.stall_token.is_some() {
+                    continue;
+                }
+                let crtc = u32::from(out.crtc);
+                let again = Rc::clone(drm);
+                match self.handle.insert_source(
+                    Timer::from_duration(PAGEFLIP_STALL_WINDOW),
+                    move |_, (), state| on_pageflip_stall(state, &again, crtc),
+                ) {
+                    Ok(token) => out.stall_token = Some(token),
+                    Err(error) => {
+                        eprintln!("flamewm-wayland: pageflip watchdog could not be armed: {error}");
+                    }
+                }
+            }
+        }
         // A deferred GPU fence owes the bounded retry too: the output is still dirty, so the retry
         // pass is what paints it again once the fence has had time to signal. That timer is a
         // *retry*, never a substitute for synchronizing: no frame is ever queued over an unfinished
@@ -526,6 +572,7 @@ impl Drm {
                         )) {
                             Ok(()) => {
                                 out.frames.queue();
+                                out.flip_queued_at = Some(Instant::now());
                                 queued.push(u32::from(out.crtc));
                             }
                             Err(error) => {
@@ -676,8 +723,11 @@ impl Drm {
             self.session.clone().into(),
         );
         if libinput.udev_assign_seat(&self.seat).is_err() {
-            // No device is grabbed: libinput only takes the ones it could open.
+            // No device is grabbed: libinput only takes the ones it could open. The VT keyboard is
+            // already off (`TakeControl`), so without input nothing reaches the session at all; the
+            // assignment is retried on a bounded backoff instead of being given up at the first error.
             stage_line(Stage::Libinput, StageStatus::Fail, "seat_assign");
+            self.schedule_input_retry(drm);
             return;
         }
         let elapsed = step.elapsed().as_millis();
@@ -705,6 +755,34 @@ impl Drm {
             StageStatus::Ok,
             &format!("{seat} devices elapsed_{elapsed}ms"),
         );
+    }
+
+    /// Arms the next libinput seat assignment on the [`input_retry_delay`] backoff. Past the budget
+    /// the failure stays logged and input is off for the session, which is the reported state.
+    fn schedule_input_retry(&mut self, drm: &Rc<RefCell<Drm>>) {
+        self.input_failures += 1;
+        let Some(delay) = input_retry_delay(self.input_failures) else {
+            eprintln!(
+                "flamewm-wayland: libinput seat assignment failed {} times; input stays off for this session",
+                self.input_failures
+            );
+            return;
+        };
+        let again = Rc::clone(drm);
+        if let Err(error) =
+            self.handle
+                .insert_source(Timer::from_duration(delay), move |_, (), _state| {
+                    // A paint or input handler never holds the borrow across a timer, so this only waits
+                    // for the current callback; if it is busy the retry is skipped and reported.
+                    match again.try_borrow_mut() {
+                        Ok(mut d) => d.start_input(&again),
+                        Err(_) => eprintln!("flamewm-wayland: input retry skipped: drm busy"),
+                    }
+                    TimeoutAction::Drop
+                })
+        {
+            eprintln!("flamewm-wayland: input retry could not be armed: {error}");
+        }
     }
 
     /// Reopens the input devices logind handed back after a pause.
@@ -753,6 +831,14 @@ impl Drm {
             }
         };
         if presented {
+            // The flip completed, late or not: nothing is in flight, so the watchdog is disarmed and the
+            // recovery count of this stall run starts again.
+            let out = &mut self.surfaces[index];
+            out.flip_queued_at = None;
+            out.recoveries = 0;
+            if let Some(token) = out.stall_token.take() {
+                self.handle.remove(token);
+            }
             if let Some(feedback) = feedback {
                 let time = match vblank.map(|m| m.time) {
                     Some(DrmEventTime::Monotonic(time)) => Some(time),
@@ -822,5 +908,34 @@ mod tests {
             paint.contains("state.prune_dead_surface_outputs();"),
             "the DRM paint path must sweep dead surface homes like render_into does"
         );
+    }
+}
+
+#[cfg(test)]
+mod input_retry_tests {
+    use super::{INPUT_RETRY_ATTEMPTS, input_retry_delay};
+    use std::time::Duration;
+
+    /// Failures before the first assignment are not a delay: the first try is immediate in `start_input`.
+    #[test]
+    fn no_delay_without_a_failure() {
+        assert_eq!(input_retry_delay(0), None);
+    }
+
+    /// The backoff doubles from 250 ms and stays inside the budget, so a flaky seat recovers within a
+    /// few seconds and a dead one stops retrying instead of looping forever.
+    #[test]
+    fn backoff_doubles_then_stops_at_the_budget() {
+        let delays: Vec<Duration> = (1..=INPUT_RETRY_ATTEMPTS)
+            .map(|failure| input_retry_delay(failure).expect("inside the budget"))
+            .collect();
+        assert_eq!(
+            delays,
+            [250, 500, 1000, 2000, 4000]
+                .map(Duration::from_millis)
+                .to_vec()
+        );
+        assert_eq!(input_retry_delay(INPUT_RETRY_ATTEMPTS + 1), None);
+        assert_eq!(input_retry_delay(u32::MAX), None);
     }
 }

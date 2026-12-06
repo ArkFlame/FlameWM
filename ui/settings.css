@@ -10,7 +10,8 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 .settings-brand img { width:146px; height:48px; }
 .nav-selection { position:absolute; left:8px; width:171px; height:30px; border-radius:var(--radius-xl); }
 .nav-selection-accent { position:absolute; left:0; top:0; width:0px; height:30px; }
-.nav-search { width:171px; height:30px; margin:0 8px 6px 8px; padding:0 10px; display:flex; align-items:center; border-radius:var(--radius-xl); background:var(--control); }
+/* Pill shape and box model come from .pill-search (ui/base/components.css); the sidebar keeps its 30 px height, borderless fill. */
+.nav-search { width:171px; height:30px; margin:0 8px 6px 8px; padding:0 10px; display:flex; align-items:center; border-width:0; border-radius:var(--radius-xl); background:var(--control); }
 .nav-search-text { color:var(--text-secondary); font-size:var(--font-base); white-space:nowrap; }
 .hairline { height:1px; margin:0 14px; background:var(--line-soft); }
 .nav-row { width:187px; height:30px; display:flex; align-items:center; gap:var(--space-lg); padding-left:16px; background:transparent; border-radius:var(--radius-xl); }

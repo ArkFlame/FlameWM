@@ -463,7 +463,7 @@ mod tests {
             .and_then(|(_, rest)| rest.split_once("</div>"))
             .map(|(body, _)| body)
             .expect("nav-empty node");
-        assert!(node.contains("No settings match"), "{node}");
+        assert!(node.contains("No results"), "{node}");
         assert!(node.contains("role=\"status\""), "{node}");
         let about = HTML.find("id=\"nav-about\"").expect("about row");
         assert!(HTML.find("id=\"nav-empty\"").expect("empty node") > about);

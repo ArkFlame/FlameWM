@@ -327,7 +327,15 @@ impl State {
         let output_global = Some(output.create_global::<State>(&display));
 
         let mut seat = seat_state.new_wl_seat(&display, "seat0");
-        seat.add_keyboard(crate::input::saved_xkb_config(), 200, 25)?;
+        // xkbcommon can refuse a keymap (missing xkeyboard-config data, a layout it cannot compile).
+        // Without a keyboard the compositor cannot start, so the saved layout degrades to the default
+        // one and only a failure of the default itself is fatal.
+        if let Err(error) = seat.add_keyboard(crate::input::saved_xkb_config(), 200, 25) {
+            eprintln!(
+                "flamewm-wayland: keymap for the saved layout failed ({error}); using the default layout"
+            );
+            seat.add_keyboard(crate::input::default_xkb_config(), 200, 25)?;
+        }
         seat.add_pointer();
 
         let shortcuts = Shortcuts::from_bindings(ShortcutRegistry::default().bindings());

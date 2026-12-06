@@ -1,4 +1,5 @@
 use super::*;
+use smithay::backend::allocator::Modifier;
 
 /// Reports one connector that was left out, as `stage=outputs status=skip detail=<connector> <why>`.
 ///
@@ -87,7 +88,11 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                 preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
             })
             .collect();
-        let Some(mode) = select_mode(&candidates).map(|index| info.modes()[index]) else {
+        // `get` instead of indexing: a chooser that ever answers outside its candidates skips this
+        // connector rather than aborting the whole session (release builds are panic=abort).
+        let Some(mode) =
+            select_mode(&candidates).and_then(|index| info.modes().get(index).copied())
+        else {
             skip_connector(&d.device, conn, "no-mode");
             continue;
         };
@@ -130,6 +135,11 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                     break;
                 }
                 Err(error) => {
+                    // The atomic interface was rejected on every rung. A device reset does not change
+                    // that, so the signal goes up unchanged and `init` decides on the legacy retry.
+                    if error.downcast_ref::<LegacyRetryRequired>().is_some() {
+                        return Err(error);
+                    }
                     if attempt > 0 {
                         skip_connector(&d.device, conn, &format!("setup {error}"));
                         break;
@@ -354,7 +364,7 @@ pub(super) fn build_output(
     // One format per `DrmCompositor::new`, so each failure is visible and its resources are gone before
     // the next format. The first surface is reused for the first format, so a format that works first
     // costs nothing extra; later formats get a fresh surface.
-    let order = scanout_format_order(
+    let order = scanout_ladder(
         surface
             .plane_info()
             .formats
@@ -364,13 +374,13 @@ pub(super) fn build_output(
     let mut first_surface = Some(surface);
     let picked = first_working(
         &order,
-        |format| -> Result<_, String> {
+        |rung| -> Result<_, RungFailure> {
             let surface = match first_surface.take() {
                 Some(surface) => surface,
                 None => d
                     .device
                     .create_surface(crtc, drm_mode, &[conn])
-                    .map_err(|error| error.to_string())?,
+                    .map_err(|error| RungFailure::other(error.to_string()))?,
             };
             let mut planes = surface.planes().clone();
             if nvidia {
@@ -381,26 +391,38 @@ pub(super) fn build_output(
                 GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
             );
             let exporter = GbmFramebufferExporter::new(d.gbm.clone(), None);
+            // The render formats of this rung: every modifier for the first two, linear only for the
+            // last one, so a driver that scans out linear buffers alone can still start.
+            let render_formats: Vec<Format> = d
+                .formats
+                .iter()
+                .copied()
+                .filter(|format| rung.allows(format.modifier))
+                .collect();
             DrmCompositor::new(
                 &output,
                 surface,
                 Some(planes),
                 allocator,
                 exporter,
-                [format],
-                d.formats.iter().copied(),
+                [rung.format],
+                render_formats,
                 d.device.cursor_size(),
                 Some(d.gbm.clone()),
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| RungFailure {
+                test_rejected: is_test_rejection(&error),
+                reason: error.to_string(),
+            })
         },
-        |format, reason| {
+        |rung, failure| {
             eprintln!(
-                "flamewm-wayland: init phase=compositor format={format:?} status=fail detail={reason}"
+                "flamewm-wayland: init phase=compositor format={:?} modifiers={:?} status=fail detail={failure}",
+                rung.format, rung.modifiers
             );
         },
     );
-    let (format, compositor) = match picked {
+    let (rung, compositor) = match picked {
         Ok(found) => found,
         Err(failures) => {
             // The global belongs to an output that will never appear: withdraw it before the
@@ -408,15 +430,28 @@ pub(super) fn build_output(
             if let Some(global) = global {
                 state.display.remove_global::<State>(global);
             }
+            let rejections: Vec<bool> = failures
+                .iter()
+                .map(|(_, failure)| failure.test_rejected)
+                .collect();
+            if after_failed_ladder(&rejections, legacy_forced()) == AfterLadder::RetryLegacy {
+                return Err(LegacyRetryRequired {
+                    connector: output.name(),
+                }
+                .into());
+            }
             let detail = failures
                 .iter()
-                .map(|(format, reason)| format!("{format:?}: {reason}"))
+                .map(|(rung, failure)| format!("{:?}/{:?}: {failure}", rung.format, rung.modifiers))
                 .collect::<Vec<_>>()
                 .join("; ");
             return Err(format!("no scanout format works on the primary plane ({detail})").into());
         }
     };
-    eprintln!("flamewm-wayland: init phase=compositor format={format:?} status=ok");
+    eprintln!(
+        "flamewm-wayland: init phase=compositor format={:?} modifiers={:?} status=ok",
+        rung.format, rung.modifiers
+    );
     Ok(OutputSurface {
         connector: conn,
         crtc,
@@ -428,6 +463,9 @@ pub(super) fn build_output(
             dirty: true,
             ..OutputFrames::default()
         },
+        flip_queued_at: None,
+        stall_token: None,
+        recoveries: 0,
     })
 }
 
@@ -509,24 +547,160 @@ pub(super) fn scanout_format_order(plane_has_argb: bool) -> [Fourcc; 2] {
     }
 }
 
+/// Which modifiers a scanout rung may hand to the compositor as render formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Modifiers {
+    /// Every modifier the renderer and the plane agree on: the path modern hardware always took.
+    Any,
+    /// `DRM_FORMAT_MOD_LINEAR` only, for drivers whose primary plane scans out linear buffers alone
+    /// (old Intel, Bay Trail, some old AMD), where every tiled or compressed modifier is rejected.
+    LinearOnly,
+}
+
+/// One rung of the primary-plane scanout ladder: a fourcc and the modifiers it may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ScanoutRung {
+    pub(super) format: Fourcc,
+    pub(super) modifiers: Modifiers,
+}
+
+impl ScanoutRung {
+    /// Whether a renderer format with this modifier belongs to the rung.
+    pub(super) fn allows(self, modifier: Modifier) -> bool {
+        match self.modifiers {
+            Modifiers::Any => true,
+            Modifiers::LinearOnly => modifier == Modifier::Linear,
+        }
+    }
+}
+
+/// The ladder [`build_output`] walks: the two formats of [`scanout_format_order`] with every modifier,
+/// then `Xrgb8888` with the linear modifier only. The first two rungs are unchanged, so a plane that
+/// works today never reaches the third one; the third is tried only after both fail.
+pub(super) fn scanout_ladder(plane_has_argb: bool) -> [ScanoutRung; 3] {
+    let [first, second] = scanout_format_order(plane_has_argb);
+    [
+        ScanoutRung {
+            format: first,
+            modifiers: Modifiers::Any,
+        },
+        ScanoutRung {
+            format: second,
+            modifiers: Modifiers::Any,
+        },
+        ScanoutRung {
+            format: Fourcc::Xrgb8888,
+            modifiers: Modifiers::LinearOnly,
+        },
+    ]
+}
+
+/// Why one rung failed. `test_rejected` is true when the kernel refused the atomic state in its test
+/// commit (`DrmError::TestFailed`), which is the signature of a driver that accepts the atomic cap and
+/// then cannot take the state; any other failure is a different problem and never triggers the retry.
+#[derive(Debug)]
+pub(super) struct RungFailure {
+    pub(super) test_rejected: bool,
+    pub(super) reason: String,
+}
+
+impl RungFailure {
+    pub(super) fn other(reason: String) -> Self {
+        Self {
+            test_rejected: false,
+            reason,
+        }
+    }
+}
+
+impl std::fmt::Display for RungFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+/// True for the error that smithay raises when the kernel's test commit rejects the atomic state.
+fn is_test_rejection<A, B, F>(error: &FrameError<A, B, F>) -> bool
+where
+    A: std::error::Error + Send + Sync + 'static,
+    B: std::error::Error + Send + Sync + 'static,
+    F: std::error::Error + Send + Sync + 'static,
+{
+    matches!(error, FrameError::DrmError(DrmError::TestFailed(_)))
+}
+
+/// Whether the process was started with the legacy KMS interface forced (`SMITHAY_USE_LEGACY`, the
+/// same spellings smithay accepts). Read once per decision; smithay itself reads it in `DrmDevice::new`.
+pub(super) fn legacy_forced() -> bool {
+    std::env::var("SMITHAY_USE_LEGACY").is_ok_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "y"
+        )
+    })
+}
+
+/// Marker returned when an atomic device rejected every rung of the ladder for one connector. `init`
+/// answers it with one re-exec under `SMITHAY_USE_LEGACY=1`; the legacy process never asks again.
+#[derive(Debug)]
+pub struct LegacyRetryRequired {
+    pub(super) connector: String,
+}
+
+impl std::fmt::Display for LegacyRetryRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "atomic KMS rejected every scanout rung on {}; retrying with the legacy interface",
+            self.connector
+        )
+    }
+}
+
+impl std::error::Error for LegacyRetryRequired {}
+
+/// The next step after every rung of the ladder failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AfterLadder {
+    /// Report the failures and skip the connector, as before.
+    GiveUp,
+    /// Re-probe the device on the legacy interface, once.
+    RetryLegacy,
+}
+
+/// Decides after a failed ladder from the sequence of rejections. Pure, so the rule is tested without
+/// a device. The legacy retry needs every rung to be a kernel test rejection (one rung rejected for
+/// another reason says nothing about the interface) and it is never asked for twice.
+pub(super) fn after_failed_ladder(
+    test_rejections: &[bool],
+    legacy_already_forced: bool,
+) -> AfterLadder {
+    let all_rejected =
+        !test_rejections.is_empty() && test_rejections.iter().all(|rejected| *rejected);
+    if all_rejected && !legacy_already_forced {
+        AfterLadder::RetryLegacy
+    } else {
+        AfterLadder::GiveUp
+    }
+}
+
 /// Runs `attempt` on each candidate in order and returns the first success with its candidate.
 ///
 /// Every failure is handed to `on_fail` with its reason, and then the next candidate is tried. The
 /// attempt owns what it builds, so a failed attempt has already dropped its resources when it returns.
-/// When all candidates fail, every failure comes back in order.
+/// When all candidates fail, every typed failure comes back in order.
 pub(super) fn first_working<F: Copy, T, E: std::fmt::Display>(
     candidates: &[F],
     mut attempt: impl FnMut(F) -> Result<T, E>,
     mut on_fail: impl FnMut(F, &str),
-) -> Result<(F, T), Vec<(F, String)>> {
+) -> Result<(F, T), Vec<(F, E)>> {
     let mut failures = Vec::new();
     for &candidate in candidates {
         match attempt(candidate) {
             Ok(value) => return Ok((candidate, value)),
             Err(error) => {
-                let reason = error.to_string();
-                on_fail(candidate, &reason);
-                failures.push((candidate, reason));
+                on_fail(candidate, &error.to_string());
+                failures.push((candidate, error));
             }
         }
     }
@@ -679,5 +853,105 @@ mod tests {
                 (Fourcc::Argb8888, "reject 2".to_owned()),
             ]
         );
+    }
+
+    fn rung(format: Fourcc, modifiers: Modifiers) -> ScanoutRung {
+        ScanoutRung { format, modifiers }
+    }
+
+    /// #6: modern planes (Argb8888 advertised) keep their two rungs in the original order and get the
+    /// linear rung last. Nothing before the third rung changed.
+    #[test]
+    fn ladder_keeps_the_modern_path_and_adds_a_linear_rung_last() {
+        assert_eq!(
+            scanout_ladder(true),
+            [
+                rung(Fourcc::Argb8888, Modifiers::Any),
+                rung(Fourcc::Xrgb8888, Modifiers::Any),
+                rung(Fourcc::Xrgb8888, Modifiers::LinearOnly),
+            ]
+        );
+        assert_eq!(
+            scanout_ladder(false),
+            [
+                rung(Fourcc::Xrgb8888, Modifiers::Any),
+                rung(Fourcc::Argb8888, Modifiers::Any),
+                rung(Fourcc::Xrgb8888, Modifiers::LinearOnly),
+            ]
+        );
+    }
+
+    /// #6: the linear rung keeps only the linear modifier; the others keep every modifier.
+    #[test]
+    fn linear_rung_admits_only_the_linear_modifier() {
+        let linear = rung(Fourcc::Xrgb8888, Modifiers::LinearOnly);
+        assert!(linear.allows(Modifier::Linear));
+        assert!(!linear.allows(Modifier::I915_y_tiled));
+        assert!(rung(Fourcc::Xrgb8888, Modifiers::Any).allows(Modifier::I915_y_tiled));
+    }
+
+    /// #6: a plane where only the linear rung succeeds is started by the ladder, and the earlier rungs
+    /// are each tried and logged first.
+    #[test]
+    fn ladder_starts_on_the_linear_rung_when_only_linear_scans_out() {
+        let ladder = scanout_ladder(true);
+        let attempted = RefCell::new(Vec::new());
+        let picked = first_working(
+            &ladder,
+            |candidate| {
+                attempted.borrow_mut().push(candidate);
+                if candidate.modifiers == Modifiers::LinearOnly {
+                    Ok(11)
+                } else {
+                    Err(RungFailure::other("plane rejects tiled".to_owned()))
+                }
+            },
+            |_, _| {},
+        );
+        let (won, value) = picked.expect("the linear rung starts the output");
+        assert_eq!(won, rung(Fourcc::Xrgb8888, Modifiers::LinearOnly));
+        assert_eq!(value, 11);
+        assert_eq!(attempted.borrow().len(), 3, "every earlier rung was tried");
+    }
+
+    /// #5: the legacy retry is asked for only when the kernel rejected every rung and the legacy
+    /// interface is not already forced. One non-rejection, or a forced legacy run, gives up.
+    #[test]
+    fn legacy_retry_only_after_every_rung_is_rejected_by_the_kernel() {
+        assert_eq!(
+            after_failed_ladder(&[true, true, true], false),
+            AfterLadder::RetryLegacy
+        );
+        assert_eq!(
+            after_failed_ladder(&[true, false, true], false),
+            AfterLadder::GiveUp,
+            "a rung that failed for another reason says nothing about the interface"
+        );
+        assert_eq!(
+            after_failed_ladder(&[true, true, true], true),
+            AfterLadder::GiveUp,
+            "a legacy process never asks for the retry again"
+        );
+        assert_eq!(after_failed_ladder(&[], false), AfterLadder::GiveUp);
+    }
+
+    /// #5: the rejection flag survives `first_working`, so the decision sees the kernel's answer per rung.
+    #[test]
+    fn rejections_reach_the_decision_per_rung() {
+        let ladder = scanout_ladder(false);
+        let failures = first_working(
+            &ladder,
+            |candidate| -> Result<(), RungFailure> {
+                Err(RungFailure {
+                    test_rejected: candidate.modifiers == Modifiers::Any,
+                    reason: "state".to_owned(),
+                })
+            },
+            |_, _| {},
+        )
+        .expect_err("every rung fails");
+        let flags: Vec<bool> = failures.iter().map(|(_, f)| f.test_rejected).collect();
+        assert_eq!(flags, vec![true, true, false]);
+        assert_eq!(after_failed_ladder(&flags, false), AfterLadder::GiveUp);
     }
 }

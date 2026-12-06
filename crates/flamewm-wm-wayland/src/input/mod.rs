@@ -95,7 +95,7 @@ mod snap;
 #[cfg(test)]
 mod tests;
 pub use self::buttons::TitleClick;
-pub use self::keyboard::saved_xkb_config;
+pub use self::keyboard::{default_xkb_config, saved_xkb_config};
 use self::move_feedback::*;
 pub use self::settings::{saved_drag_feedback, saved_focus_follows_mouse, saved_model_settings};
 use self::snap::*;

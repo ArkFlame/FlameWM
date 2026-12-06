@@ -18,10 +18,20 @@ pub(super) enum Call {
     SwitchTo(u32),
     PauseDeviceComplete(u32, u32),
     Subscribe,
+    SubscribeSleep,
+    ReleaseDevice(u32, u32),
 }
 
 /// Records every call and can inject the signals logind would send.
 pub(super) struct FakeBus {
+    /// Message returned by the next `pump` call (then cleared). Models a bus that fails mid-session.
+    pub(super) pump_fault: RefCell<Option<String>>,
+    pub(super) pump_calls: Cell<usize>,
+    /// Makes `ReleaseDevice` fail, to check that a failed release is logged and not fatal.
+    pub(super) release_fails: Cell<bool>,
+    pub(super) sleep_queue: RefCell<Option<SleepQueue>>,
+    /// Descriptor reported by `watch_fd`; `None` models a bus without one.
+    pub(super) watch_fd_value: Cell<Option<RawFd>>,
     pub(super) session: RefCell<Option<String>>,
     pub(super) by_pid: RefCell<Option<String>>,
     pub(super) class: RefCell<String>,
@@ -43,6 +53,11 @@ pub(super) struct FakeBus {
 impl FakeBus {
     pub(super) fn new() -> Self {
         Self {
+            pump_fault: RefCell::new(None),
+            pump_calls: Cell::new(0),
+            release_fails: Cell::new(false),
+            sleep_queue: RefCell::new(None),
+            watch_fd_value: Cell::new(None),
             session: RefCell::new(Some(SESSION.to_owned())),
             by_pid: RefCell::new(Some(SESSION.to_owned())),
             class: RefCell::new("user".to_owned()),
@@ -95,6 +110,15 @@ impl FakeBus {
 
     pub(super) fn signal_pause(&self, major: u32, minor: u32, kind: PauseKind) {
         self.signal(Event::Pause { major, minor, kind });
+    }
+
+    /// Delivers `PrepareForSleep(starting)` as logind would.
+    pub(super) fn signal_sleep(&self, starting: bool) {
+        self.sleep_queue
+            .borrow()
+            .as_ref()
+            .expect("sleep subscribed first")
+            .push(SleepEvent::from_signal(starting));
     }
 }
 
@@ -182,9 +206,13 @@ impl Bus for FakeBus {
     fn release_device(
         &self,
         _session_path: &str,
-        _major: u32,
-        _minor: u32,
+        major: u32,
+        minor: u32,
     ) -> Result<(), LogindError> {
+        self.record(Call::ReleaseDevice(major, minor));
+        if self.release_fails.get() {
+            return Err(LogindError::plain("ReleaseDevice refused".to_owned()));
+        }
         Ok(())
     }
 
@@ -199,7 +227,23 @@ impl Bus for FakeBus {
         Ok(())
     }
 
-    fn pump(&self) {}
+    fn subscribe_sleep(&self, queue: SleepQueue) -> Result<(), LogindError> {
+        self.record(Call::SubscribeSleep);
+        *self.sleep_queue.borrow_mut() = Some(queue);
+        Ok(())
+    }
+
+    fn pump(&self) -> Result<(), LogindError> {
+        self.pump_calls.set(self.pump_calls.get() + 1);
+        match self.pump_fault.borrow_mut().take() {
+            Some(message) => Err(LogindError::plain(message)),
+            None => Ok(()),
+        }
+    }
+
+    fn watch_fd(&self) -> Option<RawFd> {
+        self.watch_fd_value.get()
+    }
 }
 
 pub(super) fn session() -> (LogindSession, Rc<FakeBus>) {
@@ -738,7 +782,10 @@ pub(super) fn failed_pid_lookup_with_unknown_owner_is_no_session() {
         fn subscribe(&self, p: &str, queue: EventQueue) -> Result<(), LogindError> {
             self.0.subscribe(p, queue)
         }
-        fn pump(&self) {
+        fn subscribe_sleep(&self, queue: SleepQueue) -> Result<(), LogindError> {
+            self.0.subscribe_sleep(queue)
+        }
+        fn pump(&self) -> Result<(), LogindError> {
             self.0.pump()
         }
     }
@@ -770,4 +817,210 @@ pub(super) fn dbus_names_carry_errno_to_the_classifier() {
     let perm = LogindError::from(dbus::Error::new_custom("System.Error.EPERM", "denied"));
     assert_eq!(perm.as_errno(), None);
     assert_eq!(classify(&perm), Failure::Permanent);
+}
+
+/// `dev_t` for a device number pair, in the Linux encoding for small numbers (`226:0` is card0).
+fn rdev(major: u64, minor: u64) -> u64 {
+    (major << 8) | minor
+}
+
+/// A bus failure is typed, kept, and ends pumping: the descriptor is withdrawn so the caller stops
+/// waiting on it, and the bus is not pumped again (no spin on a dead connection).
+#[test]
+pub(super) fn bus_failure_is_recorded_once_and_stops_pumping() {
+    let (session, fake) = session();
+    fake.watch_fd_value.set(Some(7));
+    session.pump();
+    assert_eq!(fake.pump_calls.get(), 1);
+    assert_eq!(session.bus_fd(), Some(7));
+    assert!(session.bus_error().is_none());
+
+    *fake.pump_fault.borrow_mut() = Some("connection closed".to_owned());
+    session.pump();
+    assert_eq!(session.bus_error().as_deref(), Some("connection closed"));
+    assert_eq!(session.bus_fd(), None, "a failed bus offers no descriptor");
+    assert!(!session.bus_wants_write());
+
+    session.pump();
+    session.pump();
+    assert_eq!(fake.pump_calls.get(), 2, "a failed bus is not pumped again");
+}
+
+/// Events logind delivered before the failure are still handed out, in order.
+#[test]
+pub(super) fn events_queued_before_a_bus_failure_are_still_delivered() {
+    let (session, fake) = session();
+    fake.signal_pause(226, 0, PauseKind::Pause);
+    *fake.pump_fault.borrow_mut() = Some("lost".to_owned());
+    session.pump();
+    let events = session.take_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(
+        events[0],
+        Event::Pause {
+            major: 226,
+            minor: 0,
+            kind: PauseKind::Pause
+        }
+    ));
+    assert_eq!(session.pending_devices(), vec![(226, 0)]);
+}
+
+/// `PrepareForSleep` arrives as its own queue, in order, and leaves device pauses and the active
+/// flag untouched; the pause handshake still acks exactly once afterwards.
+#[test]
+pub(super) fn prepare_for_sleep_is_queued_apart_from_device_events() {
+    let (session, fake) = session();
+    assert_eq!(fake.count(&Call::SubscribeSleep), 1);
+    fake.signal_sleep(true);
+    fake.signal_sleep(false);
+    assert_eq!(
+        session.take_sleep_events(),
+        vec![SleepEvent::Prepare, SleepEvent::Resumed]
+    );
+    assert!(session.take_sleep_events().is_empty());
+    assert!(session.take_events().is_empty());
+    assert!(session.is_active_flag());
+    assert!(fake.pause_acks().is_empty());
+
+    fake.signal_pause(1, 2, PauseKind::Pause);
+    session.take_events();
+    session.ack_pause(1, 2).expect("ack");
+    assert_eq!(fake.pause_acks(), vec![(1, 2)]);
+}
+
+/// A discarded or failed card is handed back to logind by its `dev_t`.
+#[test]
+pub(super) fn released_device_is_handed_back_to_logind_by_dev_t() {
+    let (session, fake) = session();
+    session.release_device(rdev(226, 0)).expect("release card0");
+    assert_eq!(fake.count(&Call::ReleaseDevice(226, 0)), 1);
+    assert_eq!(fake.count(&Call::ReleaseControl), 0);
+}
+
+/// A refused `ReleaseDevice` is an error the caller can log; the session keeps its control.
+#[test]
+pub(super) fn refused_release_is_reported_and_keeps_the_session() {
+    let (session, fake) = session();
+    fake.release_fails.set(true);
+    let error = session.release_device(rdev(226, 128)).expect_err("refused");
+    assert!(error.to_string().contains("refused"), "{error}");
+    assert_eq!(fake.count(&Call::ReleaseDevice(226, 128)), 1);
+    assert!(session.is_active_flag());
+}
+
+/// Real-IPC regression for the 0.2.0 abort (exit 134): `SystemBus` must hand out a usable bus
+/// descriptor. Before the fix `watch_fd` unwrapped watch state that was never enabled and aborted the
+/// compositor right after output init. This talks to an isolated `dbus-daemon`, not a mock.
+#[cfg(feature = "drm")]
+mod real_bus {
+    use super::super::system::SystemBus;
+    use dbus::channel::Channel;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct Daemon(Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn daemon() -> Option<(Daemon, String)> {
+        let mut child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut address = String::new();
+        BufReader::new(child.stdout.take()?)
+            .read_line(&mut address)
+            .ok()?;
+        Some((Daemon(child), address.trim().to_owned()))
+    }
+
+    #[test]
+    fn system_bus_exposes_a_watch_descriptor_on_a_real_daemon() {
+        let Some((_daemon, address)) = daemon() else {
+            eprintln!("dbus-daemon unavailable: real-bus regression skipped");
+            return;
+        };
+        let mut channel = Channel::open_private(&address).expect("open private bus");
+        channel.register().expect("register on bus");
+        let bus = SystemBus::from_channel(channel).expect("watchable bus");
+        let fd = super::super::Bus::watch_fd(&bus).expect("watch descriptor");
+        assert!(fd >= 0, "descriptor must be a real fd, got {fd}");
+    }
+
+    fn private_channel(address: &str) -> Channel {
+        let mut channel = Channel::open_private(address).expect("open private bus");
+        channel.register().expect("register on bus");
+        channel
+    }
+
+    /// A second connection that owns the logind name on the private daemon. Its signals match the
+    /// same sender rule the system bus uses, so the real `subscribe` path is exercised end to end.
+    fn logind_stand_in(address: &str) -> dbus::blocking::Connection {
+        let conn = dbus::blocking::Connection::from(private_channel(address));
+        conn.request_name(super::super::system::LOGIN, false, false, true)
+            .expect("own the logind name on the private daemon");
+        conn
+    }
+
+    /// `PrepareForSleep` from a real connection reaches the sleep queue, in order.
+    #[test]
+    fn prepare_for_sleep_reaches_the_queue_on_a_real_daemon() {
+        use super::super::system::{MANAGER_IF, MANAGER_PATH};
+        use dbus::Message;
+        use std::time::Duration;
+
+        let Some((_daemon, address)) = daemon() else {
+            eprintln!("dbus-daemon unavailable: real-bus regression skipped");
+            return;
+        };
+        let bus = SystemBus::from_channel(private_channel(&address)).expect("watchable bus");
+        let queue: super::super::SleepQueue = super::super::Queue::new();
+        super::super::Bus::subscribe_sleep(&bus, queue.clone()).expect("subscribe");
+        let stand_in = logind_stand_in(&address);
+        for starting in [true, false] {
+            let message = Message::new_signal(MANAGER_PATH, MANAGER_IF, "PrepareForSleep")
+                .expect("signal")
+                .append1(starting);
+            stand_in.channel().send(message).expect("send signal");
+            stand_in.channel().flush();
+        }
+        let mut seen = Vec::new();
+        for _ in 0..16 {
+            bus.conn
+                .process(Duration::from_secs(2))
+                .expect("dispatch on the live daemon");
+            seen.extend(queue.drain());
+            if seen.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                super::super::SleepEvent::Prepare,
+                super::super::SleepEvent::Resumed
+            ]
+        );
+    }
+
+    /// A daemon that dies is a typed failure of the next pump, not a silent break and not a spin.
+    #[test]
+    fn dead_daemon_is_a_typed_bus_failure() {
+        let Some((daemon, address)) = daemon() else {
+            eprintln!("dbus-daemon unavailable: real-bus regression skipped");
+            return;
+        };
+        let bus = SystemBus::from_channel(private_channel(&address)).expect("watchable bus");
+        super::super::Bus::pump(&bus).expect("a healthy bus pumps");
+        drop(daemon);
+        let error = super::super::Bus::pump(&bus).expect_err("a dead daemon fails the pump");
+        assert!(!error.to_string().is_empty());
+    }
 }

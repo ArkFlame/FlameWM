@@ -31,6 +31,23 @@ impl BusKind {
     }
 }
 
+const WAKE_PATH: &str = "/org/flamewm/DbusReactor";
+const WAKE_INTERFACE: &str = "org.flamewm.DbusReactor";
+const WAKE_MEMBER: &str = "Wake";
+
+/// True for the backlog wake sent by [`BusPump::wake_for_backlog`]. Only the pump's own unique name
+/// can deliver it in practice; the match is on the object, interface and member.
+fn is_own_wake(message: &Message) -> bool {
+    message.msg_type() == MessageType::MethodCall
+        && message.path().is_some_and(|path| &*path == WAKE_PATH)
+        && message
+            .interface()
+            .is_some_and(|interface| &*interface == WAKE_INTERFACE)
+        && message
+            .member()
+            .is_some_and(|member| &*member == WAKE_MEMBER)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BusWatch {
     pub fd: i32,
@@ -54,6 +71,7 @@ impl BusPump {
     pub fn connect(kind: BusKind) -> FlameResult<Self> {
         let mut channel = Channel::get_private(kind.native()).map_err(map_dbus_error)?;
         channel.set_watch_enabled(true);
+        ensure_watchable(&mut channel)?;
         Ok(Self { channel })
     }
 
@@ -68,6 +86,7 @@ impl BusPump {
         let mut channel = Channel::open_private(address).map_err(map_dbus_error)?;
         channel.register().map_err(map_dbus_error)?;
         channel.set_watch_enabled(true);
+        ensure_watchable(&mut channel)?;
         Ok(Self { channel })
     }
 
@@ -92,6 +111,9 @@ impl BusPump {
                 break;
             };
             visited += 1;
+            if is_own_wake(&message) {
+                continue;
+            }
             match handler(&message) {
                 MessageDisposition::Handled => {}
                 MessageDisposition::Reply(reply) => {
@@ -106,7 +128,28 @@ impl BusPump {
                 }
             }
         }
+        if visited == MAX_DISPATCH_PER_TURN {
+            self.wake_for_backlog()?;
+        }
         Ok(visited)
+    }
+
+    /// A turn that hits the visit bound may leave messages inside libdbus's own queue. Those are
+    /// no longer in the socket, so the fd goes quiet and the engine would never call `on_ready`
+    /// again until unrelated traffic arrived. Sending ourselves a no-reply wake makes the socket
+    /// readable again; the wake is consumed without reaching the handler. The chain ends on the
+    /// first turn that visits fewer than the bound, which is when the queue is empty.
+    fn wake_for_backlog(&self) -> FlameResult<()> {
+        let Some(unique) = self.unique_name() else {
+            return Ok(());
+        };
+        let mut wake = Message::new_method_call(unique, WAKE_PATH, WAKE_INTERFACE, WAKE_MEMBER)
+            .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?;
+        wake.set_no_reply(true);
+        self.channel
+            .send(wake)
+            .map(|_| ())
+            .map_err(|()| FlameError::new(ErrorCode::IoFailure, "D-Bus wake send failed"))
     }
 
     /// Blocks the calling thread until the bus fd is ready for read/write or `timeout` elapses. It
@@ -145,9 +188,21 @@ impl BusPump {
     }
 
     pub fn send_with_reply(&self, message: Message, timeout: Duration) -> FlameResult<Message> {
-        self.channel
-            .send_with_reply_and_block(message, timeout)
+        self.call(message, timeout)
             .map_err(|error| FlameError::unavailable(format!("D-Bus reply failed: {error}")))
+    }
+
+    /// Blocking method call that keeps the remote error name (`dbus::Error::name`), for callers that
+    /// map specific service errors (for example logind's `NoSessionForPID`). Prefer
+    /// [`BusPump::send_with_reply`] when any error will do.
+    pub fn call(&self, message: Message, timeout: Duration) -> Result<Message, dbus::Error> {
+        self.channel.send_with_reply_and_block(message, timeout)
+    }
+
+    /// False once libdbus has seen the peer close the connection (daemon killed, socket EOF).
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.channel.is_connected()
     }
 
     /// Claim one well-known name before exposing the server object.
@@ -178,7 +233,27 @@ impl BusPump {
     }
 }
 
-#[must_use]
+/// The `dbus` crate records the connection's file descriptor once, when watch tracking is switched on,
+/// and `Channel::watch` unwraps it. A connection that already dropped (or never registered a watch) at
+/// that moment leaves it unset, so the first `watch()` panics, which aborts a `panic=abort` process (exit
+/// 134 in the compositor on a login). Refuse such a connection here, as an ordinary error the caller
+/// can degrade on, instead of handing out a pump whose `watch()` cannot work.
+///
+/// Call only directly after `set_watch_enabled(true)` with no libdbus I/O in between: the fd recorded
+/// by the dbus crate is the one present at that moment, and `watch_fds` reads the same list.
+fn ensure_watchable(channel: &mut Channel) -> FlameResult<()> {
+    #[allow(deprecated)]
+    let watches = channel
+        .watch_fds()
+        .map_err(|()| FlameError::unavailable("D-Bus watch list unavailable"))?;
+    if watches.is_empty() || !channel.is_connected() {
+        return Err(FlameError::unavailable(
+            "D-Bus connection has no file descriptor to watch (bus closed the connection)",
+        ));
+    }
+    Ok(())
+}
+
 pub fn watch_contract(watch: Watch) -> BusWatch {
     let mut events = FdEvents::empty();
     if watch.read {
@@ -232,6 +307,15 @@ impl DormantWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bus that is not there must be an error at connect time, never a pump whose `watch()` unwraps a
+    /// missing descriptor (the compositor abort, exit 134, seen on a real laptop login).
+    #[test]
+    fn unreachable_bus_is_an_error_not_a_pump_that_panics_in_watch() {
+        let missing = std::env::temp_dir().join("flamewm-no-such-bus-socket");
+        let address = format!("unix:path={}", missing.display());
+        assert!(BusPump::connect_address(&address).is_err());
+    }
 
     #[test]
     fn dormant_watch_polls_a_quiet_readable_fd_without_a_pump() {

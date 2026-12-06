@@ -1,4 +1,8 @@
 use super::*;
+use crate::startup::{
+    MAX_PAGEFLIP_RECOVERIES, PAGEFLIP_STALL, PAGEFLIP_STALL_WINDOW, StallAction, stall_action,
+    stall_detail,
+};
 
 /// Paints through the shared compositor if it is not already in use.
 ///
@@ -70,6 +74,115 @@ pub(super) fn on_first_frame_deadline(state: &mut State, drm: &Rc<RefCell<Drm>>)
     state.report_startup_failure(reason);
     state.loop_signal.stop();
     TimeoutAction::Drop
+}
+
+/// The steady-state pageflip watchdog fired for the output on `crtc`.
+///
+/// A flip is queued at most once per output and its timer is armed at the first paint after the queue,
+/// so a timer can outlive the flip it was armed for. The elapsed time is therefore checked against the
+/// window before anything is decided: a younger flip re-arms for the rest of its own window. What is
+/// decided is [`stall_action`]: a late vblank clears the flag and nothing happens, a flip still in flight
+/// gets a bounded device reset and repaint (logged with the driver), and a run of stalls that survives
+/// the budget stops the compositor with [`PAGEFLIP_STALL`] so the session wrapper can fall back.
+pub(super) fn on_pageflip_stall(
+    state: &mut State,
+    drm: &Rc<RefCell<Drm>>,
+    crtc: u32,
+) -> TimeoutAction {
+    let Ok(mut d) = drm.try_borrow_mut() else {
+        // A paint is running on this thread: look again once the window of this flip has passed.
+        return TimeoutAction::ToDuration(PAGEFLIP_STALL_WINDOW);
+    };
+    let Some(index) = d
+        .surfaces
+        .iter()
+        .position(|out| u32::from(out.crtc) == crtc)
+    else {
+        return TimeoutAction::Drop;
+    };
+    let Some(queued_at) = d.surfaces[index].flip_queued_at else {
+        d.surfaces[index].stall_token = None;
+        return TimeoutAction::Drop;
+    };
+    let elapsed = queued_at.elapsed();
+    if elapsed < PAGEFLIP_STALL_WINDOW {
+        // A younger flip shares this timer's CRTC: keep the token and wait out the rest of its window.
+        return TimeoutAction::ToDuration(PAGEFLIP_STALL_WINDOW - elapsed);
+    }
+    d.surfaces[index].stall_token = None;
+    let in_flight = d.surfaces[index].frames.queued;
+    let recoveries = d.surfaces[index].recoveries;
+    let action = stall_action(in_flight, recoveries);
+    if action == StallAction::Ignore {
+        return TimeoutAction::Drop;
+    }
+    let driver = driver_name(&d.device);
+    eprintln!("flamewm-wayland: {}", stall_detail(&driver, crtc, elapsed));
+    match action {
+        StallAction::Ignore => TimeoutAction::Drop,
+        StallAction::GiveUp => {
+            eprintln!(
+                "flamewm-wayland: pageflip still stalled after {MAX_PAGEFLIP_RECOVERIES} recoveries; stopping"
+            );
+            stage_line(
+                Stage::Drm,
+                StageStatus::Fail,
+                &format!("{PAGEFLIP_STALL} driver={driver} crtc={crtc}"),
+            );
+            state.report_startup_failure(PAGEFLIP_STALL);
+            state.loop_signal.stop();
+            TimeoutAction::Drop
+        }
+        StallAction::Recover => {
+            d.surfaces[index].recoveries = recoveries + 1;
+            eprintln!(
+                "flamewm-wayland: pageflip recovery {}/{MAX_PAGEFLIP_RECOVERIES} detail=reset_state",
+                recoveries + 1
+            );
+            if let Err(error) = d.device.reset_state() {
+                eprintln!("flamewm-wayland: pageflip recovery reset failed: {error}");
+            }
+            for out in &mut d.surfaces {
+                // The reset took the planes with it, so nothing is in flight; the output is repainted in full.
+                out.frames.park();
+                out.frames.wake();
+                out.flip_queued_at = None;
+                if let Err(error) = out.compositor.reset_state() {
+                    eprintln!(
+                        "flamewm-wayland: reset failed on {}: {error}",
+                        out.output.name()
+                    );
+                }
+            }
+            drop(d);
+            render_all(state, drm);
+            TimeoutAction::Drop
+        }
+    }
+}
+
+/// The primary card was removed and is still gone when its settle window closes (#9).
+///
+/// The outputs it drove cannot be scanned out any more, so they are dropped, the failure is a stage
+/// line, and the loop stops with the wrapper's usual fallback. A card that comes back inside the window
+/// never gets here: its `Added` clears the lost mark first.
+pub(super) fn on_primary_lost(state: &mut State, drm: &Rc<RefCell<Drm>>) {
+    if let Ok(mut d) = drm.try_borrow_mut() {
+        drop_outputs(&mut d, state);
+    }
+    eprintln!(
+        "flamewm-wayland: primary GPU removed and not back after the settle window; stopping"
+    );
+    stage_line(Stage::Drm, StageStatus::Fail, "primary_removed");
+    state.loop_signal.stop();
+}
+
+/// The kernel driver name of the scanout card, for the stall line. Unknown when the query fails.
+fn driver_name(device: &DrmDevice) -> String {
+    match device.get_driver() {
+        Ok(driver) => driver.name().to_string_lossy().into_owned(),
+        Err(_) => "unknown".to_owned(),
+    }
 }
 
 pub(super) fn on_drm_event(
