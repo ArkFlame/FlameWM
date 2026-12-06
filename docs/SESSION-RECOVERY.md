@@ -45,3 +45,10 @@ No new hard dependency.
 3. X11 entry: black screen must end by itself within `FLAMEWM_X11_READY_TIMEOUT_S` + ~10 s and show recovery.
 4. Test the abort path: `FLAMEWM_DEBUG_ABORT_AT_START=1 flamewm-wayland` from a TTY: exit 134 and a FATAL trace.
 5. Failure to return to login, or a frozen screen with no keyboard, is a kernel/driver issue: collect `journalctl -b -1`.
+
+## Real-binary runs on this dev machine (Xvfb, debug build; not hardware proof)
+* X11: real `flamewm-session` through the wrapper on Xvfb: ready marker written, no watchdog action, nothing left running.
+* Wayland `--backend=drm` with a build lacking the `drm` feature: refused at the capability gate in ~250 ms
+  (`drm_feature_missing`, exit 2): the requested backend is never silently replaced.
+* Wayland `--backend=nested` on Xvfb (no usable GL): real compositor produced no first frame; the wrapper stopped
+  it at 25.1 s (`no_first_frame_timeout`, `no_frame_queued`, TERM), wrote the durable report, left no process.
