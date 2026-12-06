@@ -82,3 +82,17 @@ in the compositor tree is the inert `FLAMEWM_DEBUG_ABORT_AT_START` test hook). C
    `addr2line -f -C -e /usr/bin/flamewm-wayland <offset>` (release builds are stripped; use the matching
    unstripped build or the module+offset of the libraries).
 3. Neither: the process was killed from outside (OOM, sandbox); look at `journalctl -b`.
+
+## Hardware-blocked acceptance items (0.2.0)
+
+Closed by deterministic tests (stub compositors, PTY, session matrix): L/G/W/R/X/S cases in `scripts/tests/`.
+Cannot be closed without the affected machine; each needs a run there and the matching log:
+
+| Item | Needs | Evidence to collect |
+| --- | --- | --- |
+| Native Wayland starts on the Conectar Igualdad laptop | the laptop, 0.2.0 deb | `~/.cache/flamewm/session-chain.log`, `FLAMEWM-WAYLAND-STARTUP` / `FLAMEWM-WAYLAND-EXIT` lines |
+| Root cause of the silent compositor exit (`compositor_exited_before_presented_frame`) | same run; exit code and `FATAL` backtrace in `session.log` | see "Reading exit=134" above |
+| Enter/OK returns to the real DM greeter | a real display manager (SDDM/LightDM/GDM) | session-chain.log `session_exit` and the greeter appearing |
+| Older-GPU format/modifier ladder | the laptop GPU | `drm` stage detail lines |
+| Arch package build | a host with `makepkg` | `scripts/build-arch` output |
+| X11 system freeze | reproduction on hardware | `docs/X11-FREEZE-INVESTIGATION.md` procedure |
