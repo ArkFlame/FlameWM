@@ -8,6 +8,7 @@ use std::fmt;
 use flamewm_integrations_linux::polkit_agent::{
     BeginRequest, Identity, PolkitEvent, MAX_QUEUED_EVENTS,
 };
+use flamewm_integrations_linux::polkit_helper::user_name_for_uid;
 
 /// Upper bound on password bytes the field accepts.
 pub const MAX_PASSWORD_BYTES: usize = 1024;
@@ -226,13 +227,20 @@ impl DialogModel {
 }
 
 fn identity_choice(identity: &Identity) -> IdentityChoice {
-    let label = match identity.uid {
-        Some(uid) => format!("uid {uid}"),
-        None => identity.kind.clone(),
-    };
+    let name = identity.uid.and_then(user_name_for_uid);
     IdentityChoice {
-        label,
+        label: identity_label(identity.uid, &identity.kind, name),
         uid: identity.uid,
+    }
+}
+
+/// KDE's agent resolves the authority's uid to a login name before showing it
+/// (`.vendor/polkit-kde-agent-1/IdentitiesModel.cpp`). A numeric uid is only the
+/// last-resort label, never the default: users recognise `linsaftw`, not `1000`.
+fn identity_label(uid: Option<u32>, kind: &str, name: Option<String>) -> String {
+    match name {
+        Some(name) if !name.is_empty() => name,
+        Some(_) | None => uid.map_or_else(|| kind.to_owned(), |uid| format!("uid {uid}")),
     }
 }
 
@@ -420,10 +428,20 @@ mod tests {
     }
 
     #[test]
-    fn identity_without_name_shows_uid_and_never_blocks() {
+    fn identity_label_prefers_the_login_name_and_falls_back_to_uid() {
+        assert_eq!(
+            identity_label(Some(1000), "unix-user", Some("enana".into())),
+            "enana"
+        );
+        assert_eq!(identity_label(Some(0), "unix-user", None), "uid 0");
+        assert_eq!(identity_label(None, "unix-user", None), "unix-user");
+    }
+
+    #[test]
+    fn resolved_identity_never_blocks() {
         let model = DialogModel::from_request(request("a", &[Some(1000), None]));
-        assert_eq!(model.identities[0].label, "uid 1000");
         assert_eq!(model.identities[0].uid, Some(1000));
+        assert_ne!(model.identities[0].label, "uid 1000");
         assert!(model.error.is_none());
     }
 

@@ -27,6 +27,7 @@ ui/
 @exec scripts/prepare-ibm-plex
 @exec scripts/version
 @exec scripts/build-deb
+@exec scripts/check-package-matrix
 @exec scripts/tests/install-dry-run.sh
 @exec scripts/tests/measure-idle-steady-state.sh
 @exec scripts/tests/wayland-session-matrix.sh

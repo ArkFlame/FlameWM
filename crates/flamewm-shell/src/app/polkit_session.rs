@@ -86,6 +86,19 @@ impl ShellLoop {
                 }
                 self.sync_polkit(runtime)
             }
+            action if action.starts_with("polkit.identity.") => {
+                // Identity buttons carry their index in the action name: the UI text is the
+                // account label, so it must never be parsed as a number.
+                if let Some(index) = action
+                    .strip_prefix("polkit.identity.")
+                    .and_then(|value| value.parse::<usize>().ok())
+                {
+                    self.edit_polkit(|model| {
+                        model.select(index);
+                    });
+                }
+                self.sync_polkit(runtime)
+            }
             "polkit.input" => self.route_polkit_text(runtime, text.unwrap_or_default()),
             _ => Ok(()),
         }

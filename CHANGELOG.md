@@ -1,3 +1,10 @@
+## 0.2.9 — polished polkit prompt with real account names
+
+- Authentication prompt: identity rows are real, selectable buttons instead of a label-only `<select>`. Polkit's uid is resolved through `/etc/passwd`, so the prompt shows `linsaftw` / `enana` rather than `uid 1000`; the numeric uid is only a fallback when no account exists. Selection actions carry the index in the action name, so choosing another offered account works.
+- Look: the card now uses the shared `glass-card` surface, tokens and accent components like the rest of the desktop, with proper rim, rounded chip identities and a primary Authenticate button. Surface colour, opacity and blur still come from the shared popup glass path.
+- Prompt text explains that only the accounts offered by the system can authorise the request; "Error executing command as another user: Not authorized" comes from `pkexec` when a different account's password is used, not from the FlameWM agent. Precedent: `.vendor/polkit-kde-agent-1/IdentitiesModel.cpp` resolves uid to login name, `.vendor/polkit/src/programs/pkexec.c` for the error text.
+- Verified: full Cargo check and 182 test suites pass, including the updated layout golden and new identity tests. Live graphical prompt and Steam authentication still require an authorised FlameWM graphical session.
+
 ## 0.2.8 — installable on current Ubuntu releases
 
 - Packaging: `policykit-1` is no longer a hard dependency. It was only a transitional package, removed from Ubuntu 25.04 onward, which made the 0.2.7 .deb uninstallable on Ubuntu 26.10 and 26.04. The deb now Recommends `polkitd | policykit-1`: polkitd is present on Ubuntu 22.04 through 26.10 and is the actual authorization backend; the old name remains an alternative for older repositories. Without it the session still starts and only privileged prompts degrade.
