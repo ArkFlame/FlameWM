@@ -105,6 +105,17 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 | libxkbcommon-x11-0 | libxkbcommon-x11 | Suggests | Nested X11 keyboard support in flamewm-wayland (dlopen) | Nested X11 backend keyboard fails |
 | fonts-ibm-plex | ttf-ibm-plex | Suggests | Default interface font | Falls back to Noto Sans or DejaVu Sans |
 
+## apt-intel verification (2026-12-07)
+
+`apt-intel_compare_packages` against signed archive indexes (amd64, fetched
+2026-12-07T17:10:49Z, `trust=signed-apt-index`, `status=verified`) reports:
+`policykit-1` is `present` on Ubuntu 24.04 noble and `source_only` on 26.04
+resolute, 26.10 stonking and Debian 13 trixie; `polkitd` is `present` on all
+four. This is why the deb Recommends `polkitd | policykit-1` instead of
+depending on the transitional binary. The repeatable native-APT matrix
+(`scripts/check-package-matrix`) independently passed on Ubuntu
+22.04/24.04/24.10/25.04/25.10/26.04/26.10 and Debian 12/13.
+
 ## Deliberately not declared
 
 - **Display manager**: the package does not depend on one. `xinit` and
