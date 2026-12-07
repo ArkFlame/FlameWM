@@ -1,3 +1,9 @@
+## 0.2.11 — claim the XWayland compositor selection on every start
+
+- `Props::claim_compositor` no longer gives up when `_NET_WM_CM_S0` has an owner. A stale selection from an earlier compositor could survive into the new session ("XWayland compositor selection already owned") and suppress the backdrop/ARGB handshake. The claim is now unconditional like wlroots, then verified. A real-binary nested logout now logs `XWayland ARGB compositor selection active`, consumes the marker and exits 0.
+- `(EE) failed to read Wayland events: Connection reset by peer` is XWayland observing the compositor socket close during logout, not a session failure; it is reproduced in the nested test.
+- See docs/SESSION-LOGOUT.md.
+
 ## 0.2.10 — logout returns to SDDM from nested fallback
 
 - Wayland logout: a session that fell back from DRM to the nested/winit backend no longer skips `loginctl terminate-session`. The compositor could exit 0 and consume the deliberate-logout marker while logind and SDDM kept waiting, so the greeter never came back. Only genuinely non-graphical runs are left alone.

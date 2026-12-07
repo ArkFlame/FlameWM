@@ -57,6 +57,20 @@ cleanup, with the hard watchdog already disarmed):
 3. The owned-descendant cleanup (`chain_cleanup` in the Wayland wrapper, the session
    supervisor's `stop_all` for X11) is the fallback for systems without logind.
 
+## Stale XWayland compositor selection (0.2.11)
+
+`Props::claim_compositor` used to refuse to claim `_NET_WM_CM_S0` whenever any
+owner was recorded. A selection left by an earlier compositor on the same X
+server therefore survived into the next session, and the log read "XWayland
+compositor selection already owned"; the backdrop/ARGB handshake then could not
+be published. The claim is now unconditional, matching wlroots
+(`.vendor/wlroots/xwayland/xwm.c`: `set_selection_owner` for `WM_S0` and
+`NET_WM_CM_S0`), and the resulting owner is still verified. A real-binary nested
+logout now logs `XWayland ARGB compositor selection active` instead of
+"already owned", consumes the logout marker and exits the wrapper with 0.
+`(EE) failed to read Wayland events: Connection reset by peer` is XWayland
+observing the compositor socket closing and is expected teardown, not a failure.
+
 ## Nested fallback regression (0.2.10)
 
 A display-manager session that falls back from DRM to the nested/winit backend

@@ -223,9 +223,12 @@ impl Props {
             .intern_atom(false, b"_NET_WM_CM_S0")?
             .reply()?
             .atom;
-        if self.conn.get_selection_owner(selection)?.reply()?.owner != 0 {
-            return Ok(false);
-        }
+        // Claim even when a previous owner is still recorded. A stale owner from an earlier
+        // compositor on the same X server must not silence the backdrop/ARGB handshake; wlroots
+        // does the same unconditionally in xwm.c (set_selection_owner for WM_S0 and NET_WM_CM_S0).
+        // Setting the owner sends SelectionClear to the old owner, so a live foreign compositor is
+        // notified rather than silently overlapped. The verification below still reports failure if
+        // the X server refuses the claim.
         let root = self.conn.setup().roots[0].root;
         let owner = self.conn.generate_id()?;
         self.conn
