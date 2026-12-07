@@ -770,11 +770,12 @@ impl LogindSession {
     /// `ActivateSession` alone, so a keyboard or touchpad pause can no longer mark the session
     /// inactive for the rest of its life.
     pub fn take_events(&self) -> Vec<Event> {
-        let raw = self.events.drain();
-        let mut delivered = Vec::with_capacity(raw.len());
+        let events = self.events.drain();
         let mut inner = self.inner.borrow_mut();
-        for event in raw {
-            match &event {
+        // Bookkeeping reads the drained events by reference, so the same Vec is returned instead
+        // of being rebuilt event by event.
+        for event in &events {
+            match event {
                 Event::Pause { major, minor, kind } => {
                     // `gone` means the device left the seat, so it is neither paused nor resumable.
                     if *kind != PauseKind::Gone {
@@ -793,9 +794,8 @@ impl LogindSession {
                 }
                 Event::ActivateSession => inner.active = true,
             }
-            delivered.push(event);
         }
-        delivered
+        events
     }
 
     /// Completes one paused device. This is the only place `PauseDeviceComplete` is sent.

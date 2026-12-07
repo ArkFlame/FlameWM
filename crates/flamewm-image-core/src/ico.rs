@@ -217,13 +217,13 @@ fn decode_dib(payload: &[u8]) -> Result<RgbaImage, String> {
             .and_then(|n| n.checked_mul(4))
             .ok_or("icon entry overflows memory")?
     ];
+    let palette_last = palette.len().saturating_sub(4);
     let mut any_alpha = false;
     for row in 0..height_usize {
         // DIB rows are stored bottom-up.
         let source_row = (height_usize - 1 - row) * row_bytes;
-        let target_row = row * width_usize * 4;
+        let mut target = row * width_usize * 4;
         for column in 0..width_usize {
-            let target = target_row + column * 4;
             let (red, green, blue, alpha) = match bits_per_pixel {
                 32 => {
                     let at = source_row + column * 4;
@@ -235,7 +235,7 @@ fn decode_dib(payload: &[u8]) -> Result<RgbaImage, String> {
                 }
                 depth => {
                     let index = bit_index(body, source_row, column, depth).unwrap_or(0) as usize;
-                    let at = (index * 4).min(palette.len().saturating_sub(4));
+                    let at = (index * 4).min(palette_last);
                     let entry = palette.get(at..at + 4).unwrap_or(&[0, 0, 0, 255]);
                     (entry[2], entry[1], entry[0], 255)
                 }
@@ -245,6 +245,7 @@ fn decode_dib(payload: &[u8]) -> Result<RgbaImage, String> {
             pixels[target + 1] = green;
             pixels[target + 2] = blue;
             pixels[target + 3] = alpha;
+            target += 4;
         }
     }
     // A 32-bit entry whose alpha channel is entirely zero (what some editors write) still carries
@@ -252,9 +253,11 @@ fn decode_dib(payload: &[u8]) -> Result<RgbaImage, String> {
     if let Some(mask) = mask.filter(|_| bits_per_pixel != 32 || !any_alpha) {
         for row in 0..height_usize {
             let source_row = (height_usize - 1 - row) * mask_row_bytes;
+            let mut target = row * width_usize * 4 + 3;
             for column in 0..width_usize {
                 let transparent = (mask[source_row + column / 8] >> (7 - column % 8)) & 1 == 1;
-                pixels[(row * width_usize + column) * 4 + 3] = if transparent { 0 } else { 255 };
+                pixels[target] = if transparent { 0 } else { 255 };
+                target += 4;
             }
         }
     }

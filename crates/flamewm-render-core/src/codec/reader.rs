@@ -1,7 +1,7 @@
 use super::wire::Wire;
+use crate::hash::FastMap;
 use crate::model::*;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) struct Reader<'a> {
@@ -85,7 +85,7 @@ impl<'a> Reader<'a> {
     pub(super) fn shared_style(
         &mut self,
         version: u16,
-        styles: &mut HashMap<&'a [u8], Arc<Style>>,
+        styles: &mut FastMap<&'a [u8], Arc<Style>>,
     ) -> Result<Arc<Style>, String> {
         let start = self.cursor;
         let style = self.style_versioned(version)?;
@@ -98,7 +98,7 @@ impl<'a> Reader<'a> {
     pub(super) fn opt_shared_style(
         &mut self,
         version: u16,
-        styles: &mut HashMap<&'a [u8], Arc<Style>>,
+        styles: &mut FastMap<&'a [u8], Arc<Style>>,
     ) -> Result<Option<Arc<Style>>, String> {
         if self.u8()? != 0 {
             self.shared_style(version, styles).map(Some)

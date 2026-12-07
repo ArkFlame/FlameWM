@@ -109,14 +109,9 @@ fn scale_bilinear(source: &RgbaImage, width: u32, height: u32, output: &mut [u8]
 }
 
 /// Appends the coverage weights of one destination index to `weights` and returns the first
-/// covered source index. `TapTable` uses this to build every tap of an axis in one pass.
-fn push_area_tap(
-    src_len: usize,
-    dst_len: usize,
-    destination: usize,
-    weights: &mut Vec<f32>,
-) -> usize {
-    let ratio = src_len as f64 / dst_len as f64;
+/// covered source index. `TapTable` uses this to build every tap of an axis in one pass; the
+/// source/destination ratio is solved once per axis and passed in, not divided per tap.
+fn push_area_tap(ratio: f64, src_len: usize, destination: usize, weights: &mut Vec<f32>) -> usize {
     let start = destination as f64 * ratio;
     let end = (destination + 1) as f64 * ratio;
     let first = start.floor() as usize;
@@ -150,9 +145,10 @@ impl TapTable {
         let mut first = Vec::with_capacity(dst_len);
         let mut offsets = Vec::with_capacity(dst_len + 1);
         let mut weights = Vec::with_capacity(dst_len * 2);
+        let ratio = src_len as f64 / dst_len as f64;
         offsets.push(0);
         for destination in 0..dst_len {
-            first.push(push_area_tap(src_len, dst_len, destination, &mut weights));
+            first.push(push_area_tap(ratio, src_len, destination, &mut weights));
             offsets.push(weights.len() as u32);
         }
         Self {
@@ -174,24 +170,38 @@ fn scale_area(source: &RgbaImage, width: u32, height: u32, output: &mut [u8]) {
     let src_w = source.width as usize;
     let x_taps = TapTable::new(src_w, target_w);
     let y_taps = TapTable::new(source.height as usize, height as usize);
+    // Every row reads the same column taps: resolve each destination x once, not per row.
+    let columns: Vec<(usize, usize, usize)> = (0..target_w)
+        .map(|x| {
+            (
+                x_taps.first[x],
+                x_taps.offsets[x] as usize,
+                x_taps.offsets[x + 1] as usize,
+            )
+        })
+        .collect();
     for y in 0..height as usize {
         let (first_row, row_weights) = y_taps.tap(y);
-        for x in 0..target_w {
-            let (first_col, col_weights) = x_taps.tap(x);
+        let out_row = &mut output[y * target_w * 4..(y + 1) * target_w * 4];
+        for (out, &(first_col, col_start, col_end)) in
+            out_row.as_chunks_mut::<4>().0.iter_mut().zip(&columns)
+        {
+            let col_weights = &x_taps.weights[col_start..col_end];
             let mut acc = [0f32; 4];
-            for (row_offset, row_weight) in row_weights.iter().enumerate() {
-                let row = (first_row + row_offset) * src_w;
-                for (col_offset, col_weight) in col_weights.iter().enumerate() {
+            let mut row_base = (first_row * src_w + first_col) * 4;
+            for row_weight in row_weights {
+                let mut index = row_base;
+                for col_weight in col_weights {
                     let weight = row_weight * col_weight;
-                    let index = (row + first_col + col_offset) * 4;
                     for (sum, &value) in acc.iter_mut().zip(&source.pixels[index..index + 4]) {
                         *sum += weight * f32::from(value);
                     }
+                    index += 4;
                 }
+                row_base += src_w * 4;
             }
-            let output_index = (y * target_w + x) * 4;
             for channel in 0..4 {
-                output[output_index + channel] = acc[channel].round().clamp(0.0, 255.0) as u8;
+                out[channel] = acc[channel].round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -204,7 +214,8 @@ mod tests {
     /// One destination index's taps, for the coverage-weight contract tests below.
     fn area_tap(src_len: usize, dst_len: usize, destination: usize) -> (usize, Vec<f32>) {
         let mut weights = Vec::new();
-        let first = push_area_tap(src_len, dst_len, destination, &mut weights);
+        let ratio = src_len as f64 / dst_len as f64;
+        let first = push_area_tap(ratio, src_len, destination, &mut weights);
         (first, weights)
     }
 

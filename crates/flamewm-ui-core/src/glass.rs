@@ -18,7 +18,7 @@ use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_api::settings_groups::is_group_custom;
 use flamewm_skin::palette::{
     BODY_MIN_CONTRAST, LIGHT_PANEL, LIGHT_SURFACE, Overlays, Palette, Rgb, contrast_ratio,
-    effective_backdrop, glass_ink, scrim_alpha_floor_with,
+    effective_backdrop, ink_palette_on, scrim_alpha_floor_with,
 };
 
 mod presets {
@@ -333,7 +333,9 @@ fn ink_for_uncached(key: InkKey) -> Option<Palette> {
         key.tint_rgb
     });
     let alpha = permille_to_alpha(u16::from(key.glass_opacity_percent) * 10);
-    Some(glass_ink(tint, alpha, backdrop, BODY_MIN_CONTRAST).palette)
+    // Only the palette is cached; the two scrim binary searches `glass_ink` also runs would be
+    // discarded here.
+    Some(ink_palette_on(effective_backdrop(tint, alpha, backdrop)))
 }
 
 /// Window backdrop `(opacity_percent, blur_percent)` for an app whose surfaces follow
@@ -345,7 +347,9 @@ pub fn window_backdrop_material(
     opacity_percent: u8,
     blur_percent: u8,
 ) -> (u8, u8) {
-    if appearance_from_settings(snapshot).reduce_transparency {
+    // One flag, already the exact rule `appearance_from_settings` folds in; skip the full
+    // appearance parse (tint, blur, taskbar, backdrop) for it.
+    if reduce_transparency_from_settings(snapshot) {
         (100, 0)
     } else {
         (opacity_percent, blur_percent)
@@ -547,7 +551,13 @@ pub fn resolve(
         }
     };
     let blur_px = if caps.backdrop_blur {
-        scale_px(logical_blur, output_scale_percent)
+        // At the default 100% output scale `scale_px` is the identity (the rounding term never
+        // carries), so skip the multiply/divide.
+        if output_scale_percent == 100 {
+            logical_blur
+        } else {
+            scale_px(logical_blur, output_scale_percent)
+        }
     } else {
         0
     };

@@ -135,9 +135,10 @@ impl<C: Connection> Wm<'_, C> {
             );
         }
         if let Some(action) = matched.as_deref().filter(|action| is_escape_chord(action)) {
-            let action = action.to_owned();
+            // `action` borrows the local `matched` string, so no clone is needed across the
+            // &mut self calls below.
             self.claim_escape_chord(event.time, event.detail);
-            return self.dispatch_escape_chord(&action);
+            return self.dispatch_escape_chord(action);
         }
         // The bare Start-bound Super tap is driven by the raw feed, so no passive press reaches
         // here as a tap. Any passive press completes or cancels a pending tap.
@@ -320,14 +321,15 @@ impl<C: Connection> Wm<'_, C> {
 
     /// Takes every fullscreen client out of fullscreen and iconifies it, so the desktop is
     /// reachable. When another client still owns the keyboard, it is also asked to close.
-    pub(super) fn break_fullscreen_trap(&mut self) -> Result<(), ReplyError> {
-        let targets = self.fullscreen_clients();
-        for &client in &targets {
+    /// The caller passes the targets it already collected: the escape path used to walk the
+    /// client map a second time for the same list.
+    fn break_fullscreen_trap(&mut self, targets: &[Window]) -> Result<(), ReplyError> {
+        for &client in targets {
             self.set_fullscreen(client, false)?;
             self.minimize(client)?;
         }
         if !targets.is_empty() && self.keyboard_grabbed_by_other()? {
-            for &client in &targets {
+            for &client in targets {
                 self.close(client)?;
             }
         }
@@ -345,29 +347,31 @@ impl<C: Connection> Wm<'_, C> {
             self.conn.kill_client(client)?;
             return Ok(());
         }
-        let Some(&client) = self.fullscreen_clients().first() else {
+        let targets = self.fullscreen_clients();
+        let Some(&client) = targets.first() else {
             return Ok(());
         };
         self.escape_pending = Some((client, std::time::Instant::now()));
-        self.break_fullscreen_trap()
+        self.break_fullscreen_trap(&targets)
     }
 
     /// Alt+Tab: focuses the topmost visible normal client other than the active one. Focus
     /// raises the target, so the next press returns to the previous window.
     fn switch_window(&mut self) -> Result<(), ReplyError> {
         let tree = self.conn.query_tree(self.screen().root)?.reply()?;
-        // `children` is bottom-to-top; walk it topmost-first.
-        let stack: Vec<Window> = tree
-            .children
-            .iter()
-            .rev()
-            .filter_map(|frame| self.frame_to_client.get(frame).copied())
-            .collect();
-        let target = switch_target(&stack, self.active, |client| {
-            self.clients.get(&client).is_some_and(|state| {
-                state.kind == WindowKind::Normal && state.visible_on(self.current_workspace)
-            })
-        });
+        // `children` is bottom-to-top; walk it topmost-first without materialising the stack.
+        let target = switch_target(
+            tree.children
+                .iter()
+                .rev()
+                .filter_map(|frame| self.frame_to_client.get(frame).copied()),
+            self.active,
+            |client| {
+                self.clients.get(&client).is_some_and(|state| {
+                    state.kind == WindowKind::Normal && state.visible_on(self.current_workspace)
+                })
+            },
+        );
         match target {
             Some(client) => self.focus(client),
             None => Ok(()),
@@ -518,7 +522,13 @@ impl<C: Connection> Wm<'_, C> {
         if self.dock_struts.contains_key(&window)
             && (atom == self.atoms.net_wm_strut || atom == self.atoms.net_wm_strut_partial)
         {
-            self.dock_struts.insert(window, self.read_strut(window)?);
+            let strut = self.read_strut(window)?;
+            // A client rewriting an identical strut changes nothing: skip the full work-area
+            // reconcile and EWMH metadata republish.
+            if self.dock_struts.get(&window) == Some(&strut) {
+                return Ok(());
+            }
+            self.dock_struts.insert(window, strut);
             self.changes.panels = true;
             self.mark_work_area();
             self.reconcile_work_area()?;
@@ -630,6 +640,15 @@ impl<C: Connection> Wm<'_, C> {
         };
         if atom == self.atoms.net_wm_name || atom == AtomEnum::WM_NAME.into() {
             if let Ok(title) = self.read_title(client_id) {
+                // Clients rewrite the same title on focus changes; skip the text measurement
+                // and the chrome repaint when the value did not change.
+                if self
+                    .clients
+                    .get(&client_id)
+                    .is_some_and(|client| client.title.as_ref() == title.as_str())
+                {
+                    return Ok(());
+                }
                 let width = flamewm_render_x11::external_text_measure(&title, 12.0)
                     .0
                     .round() as i32;
@@ -924,13 +943,12 @@ fn net_wm_state_enable(action: u32, currently: bool) -> bool {
 
 /// First client in `topmost_first` that is not `active` and passes `eligible`.
 fn switch_target(
-    topmost_first: &[Window],
+    topmost_first: impl IntoIterator<Item = Window>,
     active: Option<Window>,
     eligible: impl Fn(Window) -> bool,
 ) -> Option<Window> {
     topmost_first
-        .iter()
-        .copied()
+        .into_iter()
         .find(|&client| Some(client) != active && eligible(client))
 }
 
@@ -941,16 +959,25 @@ mod window_switch_tests {
     #[test]
     fn switch_target_skips_active_and_ineligible_windows() {
         let stack = [30, 20, 10];
-        assert_eq!(switch_target(&stack, Some(30), |_| true), Some(20));
-        assert_eq!(switch_target(&stack, Some(30), |w| w != 20), Some(10));
-        assert_eq!(switch_target(&stack, None, |_| true), Some(30));
+        assert_eq!(
+            switch_target(stack.iter().copied(), Some(30), |_| true),
+            Some(20)
+        );
+        assert_eq!(
+            switch_target(stack.iter().copied(), Some(30), |w| w != 20),
+            Some(10)
+        );
+        assert_eq!(
+            switch_target(stack.iter().copied(), None, |_| true),
+            Some(30)
+        );
     }
 
     #[test]
     fn switch_target_is_none_without_another_eligible_window() {
-        assert_eq!(switch_target(&[30], Some(30), |_| true), None);
-        assert_eq!(switch_target(&[], None, |_| true), None);
-        assert_eq!(switch_target(&[30, 20], Some(30), |_| false), None);
+        assert_eq!(switch_target([30], Some(30), |_| true), None);
+        assert_eq!(switch_target([], None, |_| true), None);
+        assert_eq!(switch_target([30, 20], Some(30), |_| false), None);
     }
 }
 

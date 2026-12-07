@@ -193,11 +193,13 @@ pub(crate) fn sync_menu(
     let Some(menu) = state.menu.as_ref() else {
         return Ok(());
     };
-    let menu_output = menu.output.clone();
     let menu_kind = menu.kind;
     let menu_anchor = menu.anchor;
     let selected_id = menu.selected_id.clone();
-    let menu_bounds = grid_for_output(state, &menu_output).work_area;
+    // One grid resolution per open: every branch below reads the same output's work area and
+    // scale, and the old code walked the output map again for each read.
+    let menu_grid = grid_for_output(state, &menu.output);
+    let menu_bounds = menu_grid.work_area;
     match menu_kind {
         MenuKind::Blank => {
             let rows = {
@@ -209,13 +211,9 @@ pub(crate) fn sync_menu(
             // the desktop window (kept below them) cannot do. Same desktop-px rect as before, so
             // `menu_rects` and outside-press dismissal are unchanged.
             let parts = blank_menu_parts(rows.len());
-            let placed = parts_menu_rect(
-                grid_for_output(state, &menu_output).work_area,
-                menu_anchor,
-                &parts,
-            );
+            let placed = parts_menu_rect(menu_bounds, menu_anchor, &parts);
             let settings = &state.settings;
-            let scale = grid_for_output(state, &menu_output).visual_scale_percent() as f32 / 100.0;
+            let scale = menu_grid.visual_scale_percent() as f32 / 100.0;
             let backdrop = popup_backdrop(settings);
             let popup = state
                 .menu_popup
@@ -249,23 +247,21 @@ pub(crate) fn sync_menu(
             context_open_counter().increment();
         }
         MenuKind::Entry => {
-            let selected_kind = selected_id
+            // One model scan feeds both rows: the kind test and the convert probe read the
+            // same selected item and used to walk the item list twice.
+            let selected_item = selected_id
                 .as_ref()
-                .and_then(|id| state.model.items().find(|item| &item.id == id))
-                .map(|item| item.kind);
-            let is_trash = selected_kind == Some(DesktopItemKind::TrashPseudo);
-            let convertible = selected_id
-                .as_ref()
-                .and_then(|id| state.model.items().find(|item| &item.id == id))
-                .is_some_and(|item| {
-                    item.kind == DesktopItemKind::File && !offered_formats(&item.path).is_empty()
-                });
+                .and_then(|id| state.model.items().find(|item| &item.id == id));
+            let is_trash =
+                selected_item.is_some_and(|item| item.kind == DesktopItemKind::TrashPseudo);
+            let convertible = selected_item.is_some_and(|item| {
+                item.kind == DesktopItemKind::File && !offered_formats(&item.path).is_empty()
+            });
             // The entry menu is a DropdownMenu popup like the blank menu, so it stacks above
             // applications; the desktop window cannot do that. Same rect rules as before.
             let plan = {
                 let _project = context_open_project_point().start();
-                let work_area = grid_for_output(state, &menu_output).work_area;
-                plan_entry_menu(work_area, menu_anchor, is_trash, convertible)
+                plan_entry_menu(menu_bounds, menu_anchor, is_trash, convertible)
             };
             let visible: BTreeSet<&str> = plan
                 .rows
@@ -273,7 +269,7 @@ pub(crate) fn sync_menu(
                 .map(|action| entry_row_id(*action))
                 .collect();
             let placed = plan.rect;
-            let scale = grid_for_output(state, &menu_output).visual_scale_percent() as f32 / 100.0;
+            let scale = menu_grid.visual_scale_percent() as f32 / 100.0;
             let settings = &state.settings;
             let backdrop = popup_backdrop(settings);
             let popup = state
@@ -328,7 +324,7 @@ pub(crate) fn sync_menu(
                 Rect::new(menu_anchor.x, menu_anchor.y, size.0, size.1),
                 size,
             );
-            let scale = grid_for_output(state, &menu_output).visual_scale_percent() as f32 / 100.0;
+            let scale = menu_grid.visual_scale_percent() as f32 / 100.0;
             let settings = &state.settings;
             let accent = accent_color(settings);
             let backdrop = popup_backdrop(settings);
@@ -363,9 +359,9 @@ pub(crate) fn sync_menu(
                     // Round the window itself so its backdrop is masked to the circle.
                     popup_document.corner_radius(POPUP_ROOT_ID, 164.0)?;
                     popup_document.background("convert-wheel-hub", UiColor { a: 64, ..accent })?;
-                    for slot in 0..8 {
+                    for id in convert_wheel::SLOT_IDS {
                         popup_document.foreground(
-                            &format!("convert-slot-{slot}"),
+                            id,
                             UiColor {
                                 r: 244,
                                 g: 246,
@@ -390,9 +386,8 @@ pub(crate) fn sync_menu(
                 return Ok(());
             }
             let parts = blank_menu_parts(rows);
-            let work_area = grid_for_output(state, &menu_output).work_area;
-            let placed = parts_menu_rect(work_area, menu_anchor, &parts);
-            let scale = grid_for_output(state, &menu_output).visual_scale_percent() as f32 / 100.0;
+            let placed = parts_menu_rect(menu_bounds, menu_anchor, &parts);
+            let scale = menu_grid.visual_scale_percent() as f32 / 100.0;
             let settings = &state.settings;
             let backdrop = popup_backdrop(settings);
             let popup = state
@@ -435,9 +430,8 @@ pub(crate) fn sync_menu(
                 let _project = context_open_project_point().start();
                 sticky_menu_parts()
             };
-            let work_area = grid_for_output(state, &menu_output).work_area;
-            let placed = parts_menu_rect(work_area, menu_anchor, &parts);
-            let scale = grid_for_output(state, &menu_output).visual_scale_percent() as f32 / 100.0;
+            let placed = parts_menu_rect(menu_bounds, menu_anchor, &parts);
+            let scale = menu_grid.visual_scale_percent() as f32 / 100.0;
             let settings = &state.settings;
             let backdrop = popup_backdrop(settings);
             let popup = state

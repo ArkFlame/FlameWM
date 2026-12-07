@@ -100,10 +100,17 @@ pub(super) fn blur_emit(
 ) {
     if factor == 1 {
         for j in 0..win.h {
-            for i in 0..win.w {
-                let si = ((win.y + j) * w + win.x + i) * 4;
-                let di = (j * win.w + i) * 4;
-                unpremultiply_pixel(&scratch.work[si..si + 4], &mut dst[di..di + 4]);
+            let si = ((win.y + j) * w + win.x) * 4;
+            let source = &scratch.work[si..si + win.w * 4];
+            let di = j * win.w * 4;
+            let target = &mut dst[di..di + win.w * 4];
+            for (src, out) in source
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(target.as_chunks_mut::<4>().0)
+            {
+                unpremultiply_pixel(src, out);
             }
         }
         return;
@@ -172,12 +179,6 @@ pub(super) fn box_radii(sigma: f32) -> [usize; 3] {
     radii
 }
 
-/// Reads straight RGBA8 pixel at byte index `i`.
-#[inline]
-pub(super) fn rgba_at(px: &[u8], i: usize) -> [u8; 4] {
-    [px[i], px[i + 1], px[i + 2], px[i + 3]]
-}
-
 /// Reads one premultiplied float pixel at pixel index `x` of a row.
 #[cfg(test)]
 #[inline]
@@ -220,12 +221,16 @@ pub(super) fn box_horizontal(buf: &mut [f32], line: &mut Vec<f32>, w: usize, r: 
                 sum[c] += line[j * 4 + c];
             }
         }
-        for x in 0..w {
-            let (out, add, sub) = ((x * 4), (x + 2 * r + 1) * 4, x * 4);
+        // Sliding indices: `add` is `out` shifted one window right, so both advance by a pixel.
+        let mut out = 0;
+        let mut add = (2 * r + 1) * 4;
+        for _ in 0..w {
             for c in 0..4 {
                 row[out + c] = sum[c] * inv;
-                sum[c] += line[add + c] - line[sub + c];
+                sum[c] += line[add + c] - line[out + c];
             }
+            out += 4;
+            add += 4;
         }
     }
 }
@@ -254,38 +259,29 @@ pub(super) fn box_vertical(buf: &mut [f32], band: &mut Vec<f32>, w: usize, h: us
     for y in 0..h {
         let slot = (y % slots) * stride;
         saved[slot..slot + stride].copy_from_slice(&buf[y * stride..(y + 1) * stride]);
-        scale_row(&mut buf[y * stride..(y + 1) * stride], acc, inv);
         let add_row = clamp_index(y as isize + ri + 1, last);
         let sub_row = clamp_index(y as isize - ri, last);
         // The last row is already overwritten in `buf`, so take a row `<= y` from the ring.
         let s = (sub_row % slots) * stride;
         let sub = &saved[s..s + stride];
-        if add_row > y {
-            slide_row(acc, &buf[add_row * stride..(add_row + 1) * stride], sub);
+        // Split the row being written from the still-original rows after it, so the add row
+        // can be read from `buf` while the output row is written.
+        let (_, tail) = buf.split_at_mut(y * stride);
+        let (row, tail) = tail.split_at_mut(stride);
+        let add = if add_row > y {
+            let at = (add_row - y - 1) * stride;
+            &tail[at..at + stride]
         } else {
-            let s = (add_row % slots) * stride;
-            slide_row(acc, &saved[s..s + stride], sub);
+            let at = (add_row % slots) * stride;
+            &saved[at..at + stride]
+        };
+        // One pass: scale the accumulator into the row and slide the window with the same reads.
+        // Per element this is exactly `row[i] = acc[i] * inv` then `acc[i] += add[i] - sub[i]`.
+        for i in 0..stride {
+            let sum = acc[i];
+            row[i] = sum * inv;
+            acc[i] = sum + (add[i] - sub[i]);
         }
-    }
-}
-
-/// `dst[i] = src[i] * k` over one row. Indexed so the loop needs no iterator calls at opt-level 1.
-#[inline]
-fn scale_row(dst: &mut [f32], src: &[f32], k: f32) {
-    let n = dst.len();
-    let src = &src[..n];
-    for i in 0..n {
-        dst[i] = src[i] * k;
-    }
-}
-
-/// `acc[i] += add[i] - sub[i]` over one row.
-#[inline]
-fn slide_row(acc: &mut [f32], add: &[f32], sub: &[f32]) {
-    let n = acc.len();
-    let (add, sub) = (&add[..n], &sub[..n]);
-    for i in 0..n {
-        acc[i] += add[i] - sub[i];
     }
 }
 
@@ -306,21 +302,29 @@ pub(super) fn box_downsample_rows(
         fill_row(y, &mut line[..w * 4]);
         let drow = &mut dst[(y / factor) * dw * 4..(y / factor + 1) * dw * 4];
         // Walk whole blocks: a per-pixel `x / factor` is an integer division in the hot loop.
-        for dx in 0..dw {
-            let cell = &mut drow[dx * 4..dx * 4 + 4];
-            for x in dx * factor..(dx * factor + factor).min(w) {
-                let src = &line[x * 4..x * 4 + 4];
+        let mut x = 0;
+        for cell in drow.as_chunks_mut::<4>().0.iter_mut().take(dw) {
+            let end = (x + factor).min(w);
+            for src in line[x * 4..end * 4].as_chunks::<4>().0 {
                 for c in 0..4 {
                     cell[c] += src[c];
                 }
             }
+            x = end;
         }
     }
     for dy in 0..dh {
         let rows = (dy * factor + factor).min(h) - dy * factor;
+        // A cell spanning `factor` columns divides by `rows * factor` whatever the row height,
+        // so that reciprocal is solved once per row instead of once per cell.
+        let inv_row = 1.0 / (rows * factor) as f32;
         for dx in 0..dw {
             let cols = (dx * factor + factor).min(w) - dx * factor;
-            let inv = 1.0 / (rows * cols) as f32;
+            let inv = if cols == factor {
+                inv_row
+            } else {
+                1.0 / (rows * cols) as f32
+            };
             for c in &mut dst[(dy * dw + dx) * 4..(dy * dw + dx) * 4 + 4] {
                 *c *= inv;
             }
@@ -344,13 +348,20 @@ pub(super) fn bilinear_upscale_straight(
 ) {
     let f = factor as f32;
     taps.clear();
+    // Byte span the taps actually read: only these columns need the vertical lerp, which matters
+    // when the emitted window is narrower than the downsampled grid.
+    let mut first = usize::MAX;
+    let mut last = 0;
     for x in win.x..win.x + win.w {
         let sx = (((x as f32 + 0.5) / f) - 0.5).clamp(0.0, (sw - 1) as f32);
         let x0 = sx.floor() as usize;
-        taps.push((x0 * 4, ((x0 + 1).min(sw - 1)) * 4, sx - x0 as f32));
+        let (a0, a1) = (x0 * 4, ((x0 + 1).min(sw - 1)) * 4);
+        first = first.min(a0);
+        last = last.max(a1 + 4);
+        taps.push((a0, a1, sx - x0 as f32));
     }
     let stride = sw * 4;
-    fit_f32(vrow, stride);
+    fit_f32(vrow, last);
     for j in 0..win.h {
         let y = win.y + j;
         let sy = (((y as f32 + 0.5) / f) - 0.5).clamp(0.0, (sh - 1) as f32);
@@ -359,8 +370,9 @@ pub(super) fn bilinear_upscale_straight(
         let ty = sy - y0 as f32;
         let row0 = &src[y0 * stride..(y0 + 1) * stride];
         let row1 = &src[y1 * stride..(y1 + 1) * stride];
-        for ((v, &a), &b) in vrow.iter_mut().zip(row0).zip(row1) {
-            *v = a + (b - a) * ty;
+        for i in first..last {
+            let a = row0[i];
+            vrow[i] = a + (row1[i] - a) * ty;
         }
         let out = &mut dst[j * win.w * 4..(j + 1) * win.w * 4];
         for (k, &(a0, a1, tx)) in taps.iter().enumerate() {

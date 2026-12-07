@@ -298,8 +298,11 @@ impl ParallelIconService {
             DESKTOP_TILE_WIDTH * factor,
             DESKTOP_TILE_HEIGHT * factor,
         )?;
-        // Keep all click/drag children on the same output-local physical scale as the grid.
-        for id in &ids.glyphs {
+        // Only the selected glyph is ever visible (`apply_raster` shows exactly that one), so
+        // it is the only glyph that needs geometry; the four hidden ones used to get two
+        // writes each per projected tile.
+        if let Some(position) = icon_kind_position(icon_semantic(kind)) {
+            let id = ids.glyphs[position].as_str();
             document.position(id, 18.0 * factor, 5.0 * factor)?;
             document.size(id, 44.0 * factor, 44.0 * factor)?;
         }
@@ -404,11 +407,9 @@ fn set_glyph_visibility(
     index: usize,
     selected: Option<&str>,
 ) -> Result<(), String> {
+    let ids = slot_ids(index);
     for (position, icon_kind) in ICON_KINDS.iter().enumerate() {
-        document.visible(
-            &slot_ids(index).glyphs[position],
-            Some(*icon_kind) == selected,
-        )?;
+        document.visible(&ids.glyphs[position], Some(*icon_kind) == selected)?;
     }
     Ok(())
 }

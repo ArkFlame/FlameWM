@@ -104,12 +104,27 @@ pub(crate) fn paint_control(
         }
     }
     if let Some(glyph) = glyph_pixels(role, edge, colors.glyph.0) {
-        for (index, rgba) in glyph.as_chunks::<4>().0.iter().enumerate() {
-            let alpha = rgba[3];
-            if alpha > 0 {
-                let x = origin_x + (index % edge as usize) as i32;
-                let y = origin_y + (index / edge as usize) as i32;
-                put(pixels, width, height, x, y, colors.glyph.0, alpha);
+        let glyph: &[u8] = &glyph;
+        let e = edge as usize;
+        if e == 0 {
+            return;
+        }
+        // Row-major chunks give the column and row directly; the old index walk divided and took
+        // the remainder by the edge length for every painted pixel.
+        for (row, line) in glyph.chunks(e * 4).enumerate() {
+            for (col, rgba) in line.as_chunks::<4>().0.iter().enumerate() {
+                let alpha = rgba[3];
+                if alpha > 0 {
+                    put(
+                        pixels,
+                        width,
+                        height,
+                        origin_x + col as i32,
+                        origin_y + row as i32,
+                        colors.glyph.0,
+                        alpha,
+                    );
+                }
             }
         }
     }
@@ -127,7 +142,7 @@ fn paint_disk(
     alpha: u8,
 ) {
     let e = edge as usize;
-    for (index, coverage) in hover_disk_coverage(edge).into_iter().enumerate() {
+    for (index, coverage) in disk_coverage(edge).iter().copied().enumerate() {
         if coverage == 0 {
             continue;
         }
@@ -136,6 +151,24 @@ fn paint_disk(
         let y = origin.1 + (index / e) as i32;
         put(pixels, width, height, x, y, rgb, a);
     }
+}
+
+/// Antialiased hover-disk mask for `edge`, shared after the first computation: the mask depends
+/// only on the edge length, and every repaint of a hovered control asks for the same one again.
+fn disk_coverage(edge: u32) -> std::sync::Arc<[u8]> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(u32, Arc<[u8]>)>>> = OnceLock::new();
+    let Ok(mut cache) = CACHE.get_or_init(Default::default).lock() else {
+        return Arc::from(hover_disk_coverage(edge));
+    };
+    if let Some((cached_edge, coverage)) = cache.as_ref()
+        && *cached_edge == edge
+    {
+        return Arc::clone(coverage);
+    }
+    let coverage: Arc<[u8]> = Arc::from(hover_disk_coverage(edge));
+    *cache = Some((edge, coverage.clone()));
+    coverage
 }
 
 /// Anti-aliased rounded rectangle `(x0, y0, x1, y1)` with corner radii
@@ -177,10 +210,10 @@ fn paint_rounded_rect(
 }
 
 /// Breeze control glyph rasterised in `rgb` (cached per role, edge and colour).
-fn glyph_pixels(role: WindowControlRole, edge: u32, rgb: u32) -> Option<Vec<u8>> {
+fn glyph_pixels(role: WindowControlRole, edge: u32, rgb: u32) -> Option<std::sync::Arc<[u8]>> {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Cache = Mutex<HashMap<(u8, u32, u32), Option<Vec<u8>>>>;
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Cache = Mutex<HashMap<(u8, u32, u32), Option<Arc<[u8]>>>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     // Ink colours arrive from settings, so the key space is not fixed: evict before it grows without bound.
     const CACHE_LIMIT: usize = 128;
@@ -198,7 +231,7 @@ fn glyph_pixels(role: WindowControlRole, edge: u32, rgb: u32) -> Option<Vec<u8>>
             scheme.text = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255];
             flamewm_image_core::svg::render_with_color_scheme(&bytes, edge, edge, &scheme)
                 .ok()
-                .map(|image| image.pixels)
+                .map(|image| Arc::from(image.pixels))
         })
         .clone()
 }

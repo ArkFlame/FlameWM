@@ -197,10 +197,7 @@ impl Finder {
                     .get(index)
                     .map(|&entry| Item::Entry(entry))
             }
-            Mode::Commands(filter) => palette::command_matches(&filter)
-                .into_iter()
-                .nth(position)
-                .map(Item::Command),
+            Mode::Commands(filter) => palette::command_at(&filter, position).map(Item::Command),
             Mode::Scopes(filter) => palette::scope_choices(&self.home, &filter)
                 .into_iter()
                 .nth(position)

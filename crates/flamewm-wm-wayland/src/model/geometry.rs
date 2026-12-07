@@ -139,6 +139,11 @@ pub fn corner_at(frame: Rect, px: f64, py: f64) -> Option<ResizeEdge> {
     if !handle_reach(frame).contains(px, py) {
         return None;
     }
+    corner_at_reached(frame, px, py)
+}
+
+/// [`corner_at`] for a point the caller already proved lies inside [`handle_reach`].
+pub(super) fn corner_at_reached(frame: Rect, px: f64, py: f64) -> Option<ResizeEdge> {
     let grip = f64::from(CORNER_GRIP);
     let edge = f64::from(RESIZE_EDGE_RB);
     let bottom = py >= f64::from(frame.y + frame.h) - edge;

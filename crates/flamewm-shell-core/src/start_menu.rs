@@ -396,6 +396,38 @@ impl StartModel {
             .collect()
     }
 
+    /// Number of rows [`filter_view`] would list, without collecting the view. Pointer
+    /// motion over the Start list reads only the count, so it skips the result Vec.
+    #[must_use]
+    pub fn filtered_count(&self, category: StartCategory, query: &str) -> usize {
+        let mut needle = String::new();
+        normalize_into(&mut needle, query);
+        self.sorted
+            .iter()
+            .filter(|&&index| self.admits(category, index))
+            .filter(|&&index| self.entries[index].matches(&needle))
+            .count()
+    }
+
+    /// Row `n` of [`filter_view`], stopping at the match instead of collecting every
+    /// earlier row. One slot lookup must not build the whole result list.
+    #[must_use]
+    pub fn filtered_nth(
+        &self,
+        category: StartCategory,
+        query: &str,
+        n: usize,
+    ) -> Option<&DesktopApplication> {
+        let mut needle = String::new();
+        normalize_into(&mut needle, query);
+        self.sorted
+            .iter()
+            .filter(|&&index| self.admits(category, index))
+            .filter(|&&index| self.entries[index].matches(&needle))
+            .nth(n)
+            .map(|&index| &self.applications[index])
+    }
+
     /// Borrowed generation view: category plus ad-hoc query, windowed.
     #[must_use]
     pub fn slot_view(

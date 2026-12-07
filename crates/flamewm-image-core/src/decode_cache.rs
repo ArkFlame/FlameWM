@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -184,19 +184,24 @@ fn cache_dir() -> Option<PathBuf> {
 }
 
 fn read_entry(entry: &Path) -> Option<RgbaImage> {
-    let mut bytes = fs::read(entry).ok()?;
-    if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
+    let mut file = fs::File::open(entry).ok()?;
+    let mut header = [0u8; HEADER_LEN];
+    file.read_exact(&mut header).ok()?;
+    if &header[..8] != MAGIC {
         return None;
     }
-    let width = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-    let height = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+    let width = u32::from_le_bytes(header[8..12].try_into().ok()?);
+    let height = u32::from_le_bytes(header[12..16].try_into().ok()?);
     let expected = usize::try_from(u64::from(width) * u64::from(height) * 4).ok()?;
-    if bytes.len() != HEADER_LEN + expected {
+    // Read the raster directly into its final allocation: reading the whole file and then
+    // draining the header shifted every pixel once.
+    let mut bytes = vec![0u8; expected];
+    file.read_exact(&mut bytes).ok()?;
+    // Any trailing byte means a corrupt length, as the old exact-length check rejected.
+    let mut trailing = [0u8; 1];
+    if file.read(&mut trailing).ok()? != 0 {
         return None;
     }
-    // Drop the header inside the same allocation: `split_off` would allocate and copy the whole
-    // raster a second time before the read buffer is freed.
-    bytes.drain(..HEADER_LEN);
     let image = RgbaImage::from_rgba8(width, height, bytes)?;
     touch(entry);
     Some(image)

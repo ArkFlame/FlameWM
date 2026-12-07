@@ -86,9 +86,11 @@ impl SurfaceController {
     pub fn redraw_dirty(&mut self) -> Result<(), String> {
         let _guard = flamewm_profiler::start("render.present");
         let ids: Vec<SurfaceId> = self.surfaces.keys().copied().collect();
+        // The dock rect is a scan over every surface and cannot change while a redraw runs
+        // (redraw never resizes a surface), so resolve it once for the whole batch.
+        let dock = self.dock_rect();
         for id in ids {
             let flight = self.slides.kind(id.get());
-            let dock = self.dock_rect();
             let instance = self.instance_mut(id)?;
             // SAFETY: instance owns a live display + app resources.
             let painted = unsafe {

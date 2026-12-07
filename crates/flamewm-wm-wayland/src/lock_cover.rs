@@ -66,9 +66,11 @@ impl LockCover {
     /// placeholder, so no output can show the desktop while the lock is held.
     pub fn cover_all_uncovered(&mut self) {
         for output in &self.outputs {
-            self.covers
-                .entry(output.clone())
-                .or_insert(CoverKind::Placeholder);
+            // `entry` needs an owned key; most outputs are already covered, so check first and
+            // clone only when a placeholder is actually inserted.
+            if !self.covers.contains_key(output) {
+                self.covers.insert(output.clone(), CoverKind::Placeholder);
+            }
         }
     }
 

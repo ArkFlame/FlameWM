@@ -603,6 +603,11 @@ pub(crate) fn on_jobs_done(state: &mut DesktopState) -> Result<(), String> {
 
 /// Flush-turn check for the progress delay.
 pub(crate) fn poll(state: &mut DesktopState) -> Result<(), String> {
+    // With no pending progress line `tick` never acts, so the clock read is skipped entirely:
+    // this runs on every flush turn of the desktop.
+    if state.drop_dialog.model.progress_due().is_none() {
+        return Ok(());
+    }
     if state.drop_dialog.model.tick(Instant::now()) {
         sync(state)
     } else {

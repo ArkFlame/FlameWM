@@ -34,6 +34,8 @@ impl ShellLoop {
                     PointerButton::from_raw_x(event.action.button),
                     PointerButton::Primary
                 );
+                // A new gesture never inherits the previous drag's cached slot count.
+                self.task_drag_slot_count = None;
                 self.task_drag = slot
                     .filter(|slot| {
                         primary
@@ -55,15 +57,28 @@ impl ShellLoop {
             }
             ActionPhase::Motion => {
                 // Every pointer motion lands here; the slot count (a full visual-state build)
-                // is only needed while a task drag is armed.
-                let Some(drag) = self.task_drag.as_mut() else {
-                    return false;
+                // is resolved once per drag and reused by every later motion.
+                let (vertical, pos, dragging) = match self.task_drag.as_mut() {
+                    Some(drag) => {
+                        let vertical = drag.is_vertical();
+                        let pos = along_strip(vertical, event.action.x, event.action.y);
+                        (vertical, pos, drag.motion(pos))
+                    }
+                    None => return false,
                 };
-                let vertical = drag.is_vertical();
-                let pos = along_strip(vertical, event.action.x, event.action.y);
-                if drag.motion(pos) {
-                    let count = self.shell.task_slot_count();
-                    let target = drag.target(pos, count);
+                if dragging {
+                    let count = match self.task_drag_slot_count {
+                        Some(count) => count,
+                        None => {
+                            let count = self.shell.task_slot_count();
+                            self.task_drag_slot_count = Some(count);
+                            count
+                        }
+                    };
+                    let target = self
+                        .task_drag
+                        .as_ref()
+                        .map_or(0, |drag| drag.target(pos, count));
                     self.set_task_insert_marker(runtime, event_output, Some(target), vertical);
                 }
                 true
@@ -72,8 +87,17 @@ impl ShellLoop {
                 let Some(drag) = self.task_drag.take() else {
                     return false;
                 };
+                let cached = self.task_drag_slot_count.take();
                 self.set_task_insert_marker(runtime, event_output, None, drag.is_vertical());
-                let count = self.shell.task_slot_count();
+                // A short press releases as a click before the count is read, so only a real
+                // drag resolves it (normally already cached by a motion).
+                let count = cached.unwrap_or_else(|| {
+                    if drag.is_dragging() {
+                        self.shell.task_slot_count()
+                    } else {
+                        0
+                    }
+                });
                 match drag.release_on_strip(event.action.x, event.action.y, count) {
                     TaskDragRelease::Click => false,
                     TaskDragRelease::Noop => {
@@ -222,6 +246,7 @@ impl ShellLoop {
             .and_then(|(_, target)| task_drag_cleanup_output(Some(target)))
             .and_then(|output| self.surfaces.panel_for_output(output));
         self.task_drag = None;
+        self.task_drag_slot_count = None;
         self.task_press_target = None;
         if let Some(panel) = panel {
             self.set_task_insert_marker_on_panel(runtime, panel, None, false);

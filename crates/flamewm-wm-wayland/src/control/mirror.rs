@@ -108,15 +108,21 @@ impl Service {
     /// workspaces is an announcement the pager must receive, so the revision is part of the mirror
     /// comparison instead of a value a reader derives on demand.
     pub(super) fn sync(&self, state: &State) -> bool {
-        let previous = self.mirror.borrow().clone();
-        let next = build_mirror(state, self.workspace_revision.get());
-        let workspace_moved = previous.workspace_count != next.workspace_count
-            || previous.active_workspace != next.active_workspace;
+        // Compare the two workspace fields the revision tracks without cloning every window
+        // snapshot, and patch the revision into the one built mirror instead of building twice.
+        let mut next = build_mirror(state, self.workspace_revision.get());
+        let workspace_moved = {
+            let previous = self.mirror.borrow();
+            previous.workspace_count != next.workspace_count
+                || previous.active_workspace != next.active_workspace
+        };
         if workspace_moved {
-            self.workspace_revision
-                .set(self.workspace_revision.get() + 1);
+            let revision = self.workspace_revision.get() + 1;
+            self.workspace_revision.set(revision);
+            // `workspace_revision` is the only mirror field derived from the previous mirror;
+            // everything else was built from the same state above.
+            next.workspace_revision = revision;
         }
-        let next = build_mirror(state, self.workspace_revision.get());
         let changed = *self.mirror.borrow() != next;
         if changed {
             *self.mirror.borrow_mut() = next;

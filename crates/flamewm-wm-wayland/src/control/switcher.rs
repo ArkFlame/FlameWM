@@ -220,6 +220,11 @@ impl Service {
 
     /// Alt released: commits the highlighted window and closes the switcher overlay.
     pub(super) fn finish_switcher_if_released(&self, state: &mut State) {
+        // Runs after every loop dispatch, input at 1 kHz included: with no switcher open there
+        // is nothing to finish, so skip the xkb modifier-state lock entirely.
+        if self.switcher.borrow().is_none() {
+            return;
+        }
         if state
             .seat
             .get_keyboard()

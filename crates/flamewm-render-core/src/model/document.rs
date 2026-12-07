@@ -542,24 +542,23 @@ impl RuntimeDocument {
                 rgba8.len()
             ));
         }
-        let same_box = self
-            .node_image_overrides
-            .get(&index)
-            .is_some_and(|entry| entry.width == width && entry.height == height);
-        if let Some(entry) = self.node_image_overrides.get_mut(&index)
-            && entry.width == width
-            && entry.height == height
-            && entry.source == source
-            && (Arc::ptr_eq(&entry.rgba8, &rgba8) || entry.rgba8 == rgba8)
-        {
-            entry.rgba8 = rgba8;
+        // One lookup serves the unchanged check and the next revision; the old code walked the
+        // override table three times per replaced image.
+        let existing = self.node_image_overrides.get(&index);
+        let same_box = existing.is_some_and(|entry| entry.width == width && entry.height == height);
+        let unchanged = existing.is_some_and(|entry| {
+            entry.width == width
+                && entry.height == height
+                && entry.source == source
+                && (Arc::ptr_eq(&entry.rgba8, &rgba8) || entry.rgba8 == rgba8)
+        });
+        let revision = existing.map_or(0, |entry| entry.revision).wrapping_add(1);
+        if unchanged {
+            if let Some(entry) = self.node_image_overrides.get_mut(&index) {
+                entry.rgba8 = rgba8;
+            }
             return Ok(());
         }
-        let revision = self
-            .node_image_overrides
-            .get(&index)
-            .map_or(0, |entry| entry.revision)
-            .wrapping_add(1);
         self.node_image_overrides.insert(
             index,
             RuntimeImageOverride {

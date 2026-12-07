@@ -9,7 +9,9 @@ pub(super) fn log_gpu_fallback(reason: &str) {
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let Ok(mut seen) = SEEN.lock() else { return };
     if !seen.iter().any(|known| known == reason) {
-        eprintln!("FLAMEWM_RENDER_GPU_FRAME xrender fallback {reason}");
+        // Format only on the first sighting: a repeated fallback must not allocate a
+        // message string on every frame.
+        eprintln!("FLAMEWM_RENDER_GPU_FRAME xrender fallback reason={reason}");
         seen.push(reason.to_string());
     }
 }
@@ -109,7 +111,7 @@ impl X11App {
     ) -> Option<Vec<u8>> {
         let Some(sources) = self.gpu_frame_sources(commands, document, scale) else {
             gpu_frame::count_fallback("source-failed");
-            log_gpu_fallback("reason=source-failed");
+            log_gpu_fallback("source-failed");
             return None;
         };
         // Taken before the backdrop borrow starts; a failed frame drops it and the next one reallocates.
@@ -118,7 +120,7 @@ impl X11App {
             Ok(backdrop) => backdrop,
             Err(reason) => {
                 gpu_frame::count_fallback(reason);
-                log_gpu_fallback(&format!("reason={reason}"));
+                log_gpu_fallback(reason);
                 return None;
             }
         };
@@ -127,7 +129,7 @@ impl X11App {
             Ok(ops) => ops,
             Err(reason) => {
                 gpu_frame::count_fallback(reason);
-                log_gpu_fallback(&format!("reason={reason}"));
+                log_gpu_fallback(reason);
                 return None;
             }
         };

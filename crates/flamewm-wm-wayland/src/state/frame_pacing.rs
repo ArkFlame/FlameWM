@@ -159,11 +159,18 @@ pub struct GpuProbe {
 /// reports `stage=outputs status=fail detail=no_connector` — a clearer failure than "no GPU".
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub fn pick_gpu(probes: &[GpuProbe]) -> Option<usize> {
-    probes
-        .iter()
-        .position(|probe| probe.internal)
-        .or_else(|| probes.iter().position(|probe| probe.connected))
-        .or((!probes.is_empty()).then_some(0))
+    // One pass: the first internal panel wins, otherwise the first connected card, otherwise the
+    // first card that opened at all. The previous form scanned the slice twice.
+    let mut first_connected = None;
+    for (index, probe) in probes.iter().enumerate() {
+        if probe.internal {
+            return Some(index);
+        }
+        if probe.connected && first_connected.is_none() {
+            first_connected = Some(index);
+        }
+    }
+    first_connected.or((!probes.is_empty()).then_some(0))
 }
 
 /// Per-output frame scheduling state. The tty backend keeps one of these per connector; the

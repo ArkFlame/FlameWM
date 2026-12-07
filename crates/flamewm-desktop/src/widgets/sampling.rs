@@ -37,38 +37,41 @@ impl WidgetState {
         self.arm(Instant::now());
     }
 
-    pub(super) fn tick_rate(&self) -> Option<TickRate> {
-        let widgets = self.store.widgets();
-        if widgets.iter().any(|widget| {
-            widget.kind == WidgetKind::Custom
-                || (widget.kind == WidgetKind::Clock
-                    && (widget.flag("showSeconds") || is_analog(widget)))
-        }) {
+    pub(super) fn arm(&mut self, now: Instant) {
+        // One pass decides both the sampling need and the tick rate; the old code walked the
+        // widget list twice for the same kinds.
+        let (mut sampling, mut second, mut minute) = (false, false, false);
+        for widget in self.store.widgets() {
+            match widget.kind {
+                WidgetKind::Cpu
+                | WidgetKind::Memory
+                | WidgetKind::Ring
+                | WidgetKind::History
+                | WidgetKind::Network => sampling = true,
+                WidgetKind::Custom => {
+                    sampling = true;
+                    second = true;
+                }
+                WidgetKind::Clock => {
+                    if widget.flag("showSeconds") || is_analog(widget) {
+                        second = true;
+                    } else {
+                        minute = true;
+                    }
+                }
+                WidgetKind::Calendar => minute = true,
+                _ => {}
+            }
+        }
+        self.sample_due = sampling.then(|| self.sample_due.unwrap_or(now));
+        let rate = if second {
             Some(TickRate::Second)
-        } else if widgets
-            .iter()
-            .any(|widget| matches!(widget.kind, WidgetKind::Clock | WidgetKind::Calendar))
-        {
+        } else if minute {
             Some(TickRate::Minute)
         } else {
             None
-        }
-    }
-
-    pub(super) fn arm(&mut self, now: Instant) {
-        let sampling = self.store.widgets().iter().any(|widget| {
-            matches!(
-                widget.kind,
-                WidgetKind::Cpu
-                    | WidgetKind::Memory
-                    | WidgetKind::Ring
-                    | WidgetKind::History
-                    | WidgetKind::Network
-                    | WidgetKind::Custom
-            )
-        });
-        self.sample_due = sampling.then(|| self.sample_due.unwrap_or(now));
-        self.due = self.tick_rate().map(|rate| {
+        };
+        self.due = rate.map(|rate| {
             let epoch_ms = (flamewm_api::clock::unix_nanos() / 1_000_000) as u64;
             // Anchor the monotonic deadline after the wall-clock read. Reading it first can put
             // the deadline a few microseconds before the displayed boundary, so the tick paints
@@ -84,28 +87,24 @@ impl WidgetState {
     }
 
     pub(super) fn sample(&mut self) {
-        let widgets = self.store.widgets();
-        let custom = widgets
-            .iter()
-            .any(|widget| widget.kind == WidgetKind::Custom);
-        let network = widgets
-            .iter()
-            .any(|widget| widget.kind == WidgetKind::Network);
-        let cpu = custom
-            || widgets.iter().any(|widget| {
-                matches!(
-                    widget.kind,
-                    WidgetKind::Cpu | WidgetKind::History | WidgetKind::Ring
-                )
-            });
-        let memory = custom
-            || widgets.iter().any(|widget| {
-                matches!(
-                    widget.kind,
-                    WidgetKind::Memory | WidgetKind::History | WidgetKind::Ring
-                )
-            });
-        self.samples.refresh(cpu, memory, network, custom);
+        // One pass decides every metric: four separate scans walked the same widget list and
+        // re-matched the same kinds for each flag.
+        let (mut cpu, mut memory, mut network, mut custom) = (false, false, false, false);
+        for widget in self.store.widgets() {
+            match widget.kind {
+                WidgetKind::Custom => custom = true,
+                WidgetKind::Network => network = true,
+                WidgetKind::Cpu => cpu = true,
+                WidgetKind::Memory => memory = true,
+                WidgetKind::History | WidgetKind::Ring => {
+                    cpu = true;
+                    memory = true;
+                }
+                _ => {}
+            }
+        }
+        self.samples
+            .refresh(cpu || custom, memory || custom, network, custom);
         self.sample_due = Some(Instant::now() + SAMPLE_INTERVAL);
     }
 

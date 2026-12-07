@@ -139,12 +139,13 @@ pub fn compose_region(
     let length = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)?;
-    let mut pixels = vec![0u8; length];
-    let mut cursor = 0;
+    // The emit callback writes every pixel exactly once: grow into an exact-capacity buffer
+    // instead of zero-filling the whole raster only to overwrite it.
+    let mut pixels = Vec::with_capacity(length);
     emit_region(natural, root_w, root_h, fit, rect, |_, _, pixel| {
-        pixels[cursor..cursor + 4].copy_from_slice(pixel);
-        cursor += 4;
+        pixels.extend_from_slice(pixel);
     })?;
+    debug_assert_eq!(pixels.len(), length);
     Some(RgbaImage {
         width,
         height,
@@ -221,9 +222,16 @@ fn emit_region(
     match layer(natural, root_w, root_h, fit)? {
         Layer::Tiled => {
             for (j, y) in (y0..y0 + height).enumerate() {
-                for (i, x) in (x0..x0 + width).enumerate() {
-                    let source = (((u64::from(y) % nh) * nw + u64::from(x) % nw) * 4) as usize;
+                // The row wraps once; the column then advances and wraps without a per-pixel `%`.
+                let row_base = (u64::from(y) % nh) * nw;
+                let mut sx = u64::from(x0) % nw;
+                for i in 0..width as usize {
+                    let source = ((row_base + sx) * 4) as usize;
                     emit(i, j, &natural.pixels[source..source + 4]);
+                    sx += 1;
+                    if sx == nw {
+                        sx = 0;
+                    }
                 }
             }
         }
@@ -238,10 +246,15 @@ fn emit_region(
             // index: a full-HD wallpaper used to allocate ~4000 vectors per compose.
             let columns = TapTable::new(nw as usize, sw as usize);
             let rows = TapTable::new(nh as usize, sh as usize);
+            // Column taps depend only on x, so resolve the region's columns once instead of
+            // repeating the lookup for every output row.
+            let column_taps: Vec<Option<(usize, &[f32])>> = (x0..x0 + width)
+                .map(|x| tap_at(&columns, i64::from(x) - origin_x, sw as usize))
+                .collect();
             for (j, y) in (y0..y0 + height).enumerate() {
                 let row = tap_at(&rows, i64::from(y) - origin_y, sh as usize);
-                for (i, x) in (x0..x0 + width).enumerate() {
-                    match (row, tap_at(&columns, i64::from(x) - origin_x, sw as usize)) {
+                for (i, column) in column_taps.iter().copied().enumerate() {
+                    match (row, column) {
                         (Some(row), Some(column)) => emit(i, j, &area_pixel(natural, column, row)),
                         _ => emit(i, j, &BACKGROUND),
                     }
@@ -361,15 +374,18 @@ fn tap_at(taps: &TapTable, destination: i64, dst_len: usize) -> Option<(usize, &
 fn area_pixel(natural: &RgbaImage, column: (usize, &[f32]), row: (usize, &[f32])) -> [u8; 4] {
     let src_w = natural.width as usize;
     let mut acc = [0f32; 4];
-    for (row_offset, row_weight) in row.1.iter().enumerate() {
-        let base = (row.0 + row_offset) * src_w;
-        for (col_offset, col_weight) in column.1.iter().enumerate() {
+    // Walk the source index: one row step and one pixel step per tap instead of a multiply.
+    let mut row_base = (row.0 * src_w + column.0) * 4;
+    for row_weight in row.1 {
+        let mut index = row_base;
+        for col_weight in column.1 {
             let weight = row_weight * col_weight;
-            let index = (base + column.0 + col_offset) * 4;
             for (sum, &value) in acc.iter_mut().zip(&natural.pixels[index..index + 4]) {
                 *sum += weight * f32::from(value);
             }
+            index += 4;
         }
+        row_base += src_w * 4;
     }
     acc.map(|value| value.round().clamp(0.0, 255.0) as u8)
 }

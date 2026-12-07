@@ -138,6 +138,7 @@ pub(super) fn init_backend(
         retry_scheduled: false,
         retry_attempts: 0,
         scene: None,
+        occluded: None,
         first_frame: FirstFrameGate::new(),
         first_frame_deadline: None,
         timing: *timing,

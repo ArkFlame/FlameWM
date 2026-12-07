@@ -29,7 +29,7 @@ pub(super) struct PointerTarget {
 /// Lock and confine are recorded on the focused surface and mutually exclusive, so a single read
 /// of that surface's constraint decides both; the motion path used to query it once per question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MotionConstraint {
+pub(crate) enum MotionConstraint {
     Locked,
     Confined,
 }
@@ -110,30 +110,48 @@ impl State {
     /// Nested measurement only (`FLAMEWM_WAYLAND_SCRIPT_DRAG`): starts a titlebar move at `(x, y)`
     /// as a left press there would. Returns whether a titlebar was under the point.
     pub(crate) fn script_drag_begin(&mut self, x: f64, y: f64) -> bool {
-        self.on_motion((x, y).into(), 0);
-        let Some(Hit::Titlebar(id)) = self.pointer_target((x, y).into()).managed_hit else {
+        // The motion path already resolved the owner under the point: walking the scene again for
+        // the same hit was a second full hit test.
+        let Some(Hit::Titlebar(id)) = self.on_motion((x, y).into(), 0) else {
             return false;
         };
-        let Some(managed) = self.model.get(id).cloned() else {
+        // Build the grab from the borrowed window first: `set_focus` takes `&mut self`, so the
+        // whole managed window was cloned only to end the model borrow before it.
+        let Some(grab) = self
+            .model
+            .get(id)
+            .map(|managed| Grab::move_window(id, (x, y), managed, true))
+        else {
             return false;
         };
         self.set_focus(Some(id));
-        self.grab = Some(Grab::move_window(id, (x, y), &managed, true));
+        self.grab = Some(grab);
         true
     }
 
-    pub(crate) fn on_motion(&mut self, location: Point<f64, Logical>, time: u32) {
+    pub(crate) fn on_motion(&mut self, location: Point<f64, Logical>, time: u32) -> Option<Hit> {
         self.settle_lock_hint();
+        // One constraint lookup answers both lock and confine: both are recorded on the focused
+        // surface and never apply together, so a second query would only repeat the same data.
+        let constrained = self.motion_constraint();
+        self.on_motion_resolved(location, time, constrained)
+    }
+
+    /// Motion with the pointer constraint already read by the caller: the DRM input path reads it
+    /// once for the relative-lock decision and the absolute path that follows.
+    pub(crate) fn on_motion_resolved(
+        &mut self,
+        location: Point<f64, Logical>,
+        time: u32,
+        constrained: Option<(WlSurface, MotionConstraint)>,
+    ) -> Option<Hit> {
         // Backends report the host or device position in `raw_pointer`; the cursor (`pointer`) may
         // stay put while a lock is active, so the relative delta is taken from the raw position.
         let delta = relative_delta(self.raw_pointer, location);
         self.raw_pointer = location;
-        // One constraint lookup answers both lock and confine: both are recorded on the focused
-        // surface and never apply together, so a second query would only repeat the same data.
-        let constrained = self.motion_constraint();
         if let Some((surface, MotionConstraint::Locked)) = constrained.as_ref() {
             self.send_relative_motion(surface, delta, delta, time);
-            return;
+            return None;
         }
         let confined = constrained
             .filter(|(_, motion)| *motion == MotionConstraint::Confined)
@@ -155,6 +173,9 @@ impl State {
         // Set when a live resize grab changed the rect, the one grab outcome that still needs the
         // generic scene repaint below; a move grab requests its own paint only when something moved.
         let mut resize_scene = false;
+        // Set when a grab branch already asked for the scene paint, so the common tail below does
+        // not ask again: a second request repeats the resize-pacing computation for nothing.
+        let mut painted = false;
         if let Some(grab) = self.grab
             && grab_motion_needs_work(grab_anchor(grab), previous, location)
         {
@@ -172,11 +193,13 @@ impl State {
                 } => {
                     let (dx, dy) = grab_delta(pointer, (location.x, location.y));
                     let activated = move_activated(dx, dy);
-                    // A client-side window draws its own bar: no band in its drag geometry.
-                    let titlebars = self
-                        .model
-                        .get(id)
-                        .map_or_else(|| self.model.titlebars(), crate::model::Managed::band_drawn);
+                    // A client-side window draws its own bar: no band in its drag geometry. One
+                    // lookup also keeps the pre-move rect for the live-rect guard below; each
+                    // `get` walks the managed stack.
+                    let (titlebars, previous_rect) = self.model.get(id).map_or_else(
+                        || (self.model.titlebars(), None),
+                        |window| (window.band_drawn(), Some(window.rect)),
+                    );
                     let floating = clamp_move_candidate(
                         move_candidate(
                             start, start_mode, restore, pointer, location, anchor_num, anchor_den,
@@ -190,10 +213,10 @@ impl State {
                     // zone is the only consumer of the target here, so the output, work-area and
                     // threshold lookups are skipped while the ring is off.
                     let zone = if self.snap_preview_enabled {
-                        let target = snap_target_at(self, location, activated);
+                        let (target, work) = snap_target_and_work(self, location, activated);
                         (target != SnapTarget::None).then(|| {
                             self.model
-                                .snap_client_geometry(id, target, self.pointer_work_area())
+                                .snap_client_geometry(id, target, work)
                                 .map_or(floating_frame, |client| {
                                     frame_for_client(client, titlebars)
                                 })
@@ -210,7 +233,6 @@ impl State {
                     // Content mode moves the real window; outline mode leaves it until release.
                     let mut rect_changed = false;
                     if let Some(rect) = feedback.live {
-                        let previous_rect = self.model.get(id).map(|window| window.rect);
                         self.model.set_rect(id, rect);
                         rect_changed = previous_rect != Some(rect);
                         // Only a cross-output step can change this window's home output (and with
@@ -233,6 +255,7 @@ impl State {
                     };
                     if needs_scene_rebuild(ring_changed, rect_changed) {
                         self.request_paint();
+                        painted = true;
                     }
                 }
                 Grab::Resize {
@@ -248,6 +271,7 @@ impl State {
                         // from the previous mode on screen; the live path never draws one.
                         if self.snap_preview.hide() {
                             self.request_paint();
+                            painted = true;
                         }
                         // Live mode: sub-step pointer motion leaves the rectangle unchanged (no
                         // configure); a real change is flushed once on the next paint.
@@ -267,6 +291,7 @@ impl State {
                         let ring = frame_for_client(rect, band);
                         if self.snap_preview.show(ring) {
                             self.request_paint();
+                            painted = true;
                         }
                     }
                 }
@@ -311,17 +336,31 @@ impl State {
             // A move grab requests its own paint when the rect or the snap ring changed.
             Some(Grab::Move { .. }) => false,
             Some(Grab::Resize { .. }) => resize_scene,
-            None => motion_needs_scene(
-                self.model.hit(previous.x, previous.y),
-                self.model.hit(location.x, location.y),
-            ),
+            // A repeated event at the same point cannot change hover: the previous event at this
+            // point already requested whatever the hit change needed, so the second full
+            // window-stack hit test is skipped.
+            None => {
+                previous != location
+                    && motion_needs_scene(
+                        self.model.hit(previous.x, previous.y),
+                        // The walk above already resolved the owner at this point; asking the
+                        // model again rescans the whole window stack for the same answer.
+                        target.managed_hit,
+                    )
+            }
         };
-        if scene_changed {
-            self.request_paint();
-        } else {
-            self.request_pointer_motion_paint();
+        // A grab branch that already requested the scene paint must not repeat the request, and
+        // an event at the same point moves no cursor: there is nothing for the frame to show.
+        if !painted {
+            if scene_changed {
+                self.request_paint();
+            } else if previous != location {
+                self.request_pointer_motion_paint();
+            }
         }
+        let managed_hit = target.managed_hit;
         self.update_pointer_focus(location, target.focus, time);
+        managed_hit
     }
 
     /// Synchronize Smithay's pointer focus before routing any pointer event. Calling motion while
@@ -335,10 +374,21 @@ impl State {
     ) {
         if let Some(pointer) = self.seat.get_pointer() {
             let previous = pointer.current_focus();
-            let next = focus.clone();
             // A stretched client is addressed in its own coordinates, so the event carries the
             // client-space point that `tree_focus_at` hit-tested against.
-            let location = self.client_space_location(next.as_ref(), location);
+            let location = self.client_space_location(focus.as_ref(), location);
+            // The same surface at the same client-space point is what the pointer already
+            // delivered: a repeated axis or clamped motion would only resend identical
+            // coordinates and an empty frame.
+            let unchanged = pointer.current_location() == location
+                && previous.as_ref() == focus.as_ref().map(|(surface, _)| surface);
+            // Constraint sync reads only the surfaces it is given, never the pointer's current
+            // focus, so it runs before motion takes ownership of `focus`: no second copy of the
+            // focused-surface tuple per event.
+            self.sync_pointer_constraints(&pointer, previous, focus.as_ref(), location);
+            if unchanged {
+                return;
+            }
             pointer.motion(
                 self,
                 focus,
@@ -348,7 +398,6 @@ impl State {
                     time,
                 },
             );
-            self.sync_pointer_constraints(&pointer, previous, next.as_ref(), location);
             pointer.frame(self);
         }
     }
@@ -366,7 +415,12 @@ impl State {
         let Some(id) = self.window_for_surface(surface) else {
             return location;
         };
-        let (Some(stretch), Some(rect)) = (self.window_stretch(id), self.model.get(id)) else {
+        // Only a stretched window is addressed in client space. Checking the stretch first keeps
+        // the window-stack lookup for its rect off the common, unstretched path.
+        let Some(stretch) = self.window_stretch(id) else {
+            return location;
+        };
+        let Some(rect) = self.model.get(id) else {
             return location;
         };
         let origin = (f64::from(rect.rect.x), f64::from(rect.rect.y));
@@ -375,20 +429,8 @@ impl State {
         Point::from((x, y))
     }
 
-    /// The focused surface when its pointer lock is active: motion then stays relative only.
-    /// Origin for the next device-relative move. Only a lock keeps the cursor still while the device
-    /// keeps moving, so only then is the raw device position the base; otherwise the cursor is.
-    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
-    pub(crate) fn relative_base(&self) -> Point<f64, Logical> {
-        pick_relative_base(
-            self.locked_focus().is_some(),
-            self.pointer,
-            self.raw_pointer,
-        )
-    }
-
     /// The constraint in force for this motion event, read once from the focused surface's data.
-    fn motion_constraint(&self) -> Option<(WlSurface, MotionConstraint)> {
+    pub(crate) fn motion_constraint(&self) -> Option<(WlSurface, MotionConstraint)> {
         let pointer = self.seat.get_pointer()?;
         let surface = pointer.current_focus()?;
         let motion = with_pointer_constraint(&surface, &pointer, |constraint| {
@@ -408,21 +450,23 @@ impl State {
             .and_then(|(surface, motion)| (motion == MotionConstraint::Locked).then_some(surface))
     }
 
-    /// Relative motion while the focused surface holds a pointer lock. Returns `false` when no lock
-    /// is active, so the caller runs the absolute path. The device delta is applied to the raw
-    /// position without clamping to the output: the locked cursor stays put, and a game reading
-    /// relative motion must see every count, including motion past an output edge.
+    /// Relative motion while the focused surface holds a pointer lock. The caller passes the
+    /// constraint it already read; `false` means no lock is active, so it runs the absolute path
+    /// with the same value. The device delta is applied to the raw position without clamping to
+    /// the output: the locked cursor stays put, and a game reading relative motion must see every
+    /// count, including motion past an output edge.
     pub(crate) fn on_relative_motion(
         &mut self,
         delta: Point<f64, Logical>,
         unaccel: Point<f64, Logical>,
         time: u32,
+        constrained: Option<&(WlSurface, MotionConstraint)>,
     ) -> bool {
-        let Some((surface, MotionConstraint::Locked)) = self.motion_constraint() else {
+        let Some((surface, MotionConstraint::Locked)) = constrained else {
             return false;
         };
         self.raw_pointer = locked_raw_step(self.raw_pointer, delta);
-        self.send_relative_motion(&surface, delta, unaccel, time);
+        self.send_relative_motion(surface, delta, unaccel, time);
         true
     }
 
@@ -557,17 +601,20 @@ impl State {
     /// emulation drops its oneshot lock this way) has no callback, so the next pointer update
     /// finds it gone and warps there.
     pub(crate) fn settle_lock_hint(&mut self) {
-        let Some((surface, hint)) = self.lock_hint.clone() else {
+        let Some((surface, _)) = self.lock_hint.as_ref() else {
             return;
         };
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-        let exists = with_pointer_constraint(&surface, &pointer, |c| c.is_some());
-        if exists {
+        // While the lock still exists the hint stays queued; probing by reference keeps that
+        // common case free of a focused-surface clone.
+        if with_pointer_constraint(surface, &pointer, |c| c.is_some()) {
             return;
         }
-        self.lock_hint = None;
+        let Some((surface, hint)) = self.lock_hint.take() else {
+            return;
+        };
         self.warp_to_lock_hint(&surface, hint);
     }
 
@@ -702,12 +749,15 @@ impl State {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-        let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
+        // One read each: the source is consulted once per axis and the time twice per event.
+        let time = event.time_msec();
+        let source = event.source();
+        let mut frame = AxisFrame::new(time).source(source);
         for axis in [Axis::Horizontal, Axis::Vertical] {
             if let Some(amount) = event.amount(axis) {
                 frame = frame.value(axis, amount);
             }
-            if event.source() == AxisSource::Wheel
+            if source == AxisSource::Wheel
                 && let Some(steps) = event.amount_v120(axis)
             {
                 frame = frame.v120(axis, steps as i32);
@@ -716,7 +766,7 @@ impl State {
         let location = self.pointer;
         if self.locked_focus().is_none() {
             let target = self.pointer_target(location);
-            self.update_pointer_focus(location, target.focus, event.time_msec());
+            self.update_pointer_focus(location, target.focus, time);
         }
         pointer.axis(self, frame);
         pointer.frame(self);
@@ -754,7 +804,9 @@ pub(super) fn confined_step(
 }
 
 /// The base of a device-relative move: the raw position when locked, the cursor otherwise.
-#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+/// The motion path now reads the base from the state it already established (see
+/// `drm::input::apply_motion`), so only the unit tests still exercise this pure rule.
+#[cfg(test)]
 pub(super) fn pick_relative_base(
     locked: bool,
     pointer: Point<f64, Logical>,

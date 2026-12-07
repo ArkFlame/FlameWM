@@ -264,12 +264,9 @@ pub fn with_bundled_icon_themes(mut icon: Vec<ThemeItem>) -> Vec<ThemeItem> {
         },
     };
     BUNDLED_ICON_THEMES[0].clone_into(&mut pinned.name);
-    icon.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
-    });
+    // Cached keys: the comparator ran `to_ascii_lowercase` twice per comparison, allocating on
+    // every swap of the sort, while each item needs its folded key only once.
+    icon.sort_by_cached_key(|item| (item.name.to_ascii_lowercase(), item.id.to_ascii_lowercase()));
     let mut chosen = vec![pinned];
     chosen.extend(icon);
     chosen
@@ -292,11 +289,9 @@ pub fn with_installed_cursor_themes(cursor: Vec<ThemeItem>) -> Vec<ThemeItem> {
             Some(item)
         })
         .collect();
-    themes.sort_by(|a, b| {
-        cursor_picker_rank(&a.id)
-            .cmp(&cursor_picker_rank(&b.id))
-            .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
-    });
+    // Cached keys: the rank and the folded id were recomputed (and the id folded into a new
+    // String) on both sides of every comparison.
+    themes.sort_by_cached_key(|item| (cursor_picker_rank(&item.id), item.id.to_ascii_lowercase()));
     themes
 }
 

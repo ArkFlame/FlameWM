@@ -27,6 +27,15 @@ const DEFAULT_SURFACE_RIM_PERCENT: u8 = crate::glass::DARK.rim_percent;
 /// `settings_projection::surface_background`; invalid colours fall back to the default.
 #[must_use]
 pub fn surface_fill(snapshot: &SettingsSnapshot) -> SurfaceFill {
+    // highContrast is the opaque palette surface whatever the glass keys say; check it before the
+    // full appearance build it would discard (the same order `dock_fill` uses).
+    if crate::glass::high_contrast_from_settings(snapshot) {
+        return SurfaceFill {
+            rgb: crate::glass::palette_from_settings(snapshot).surface.0,
+            alpha: 255,
+            width: 1,
+        };
+    }
     surface_fill_with(snapshot, crate::glass::appearance_from_settings(snapshot))
 }
 
@@ -576,6 +585,24 @@ pub fn inner_contour_coverage(w: u32, h: u32, radius: u32, x: u32, y: u32) -> u8
 /// `(r+2)^2` top-left corner coverage for radius `r`, sampled on a reference surface large
 /// enough that no far edge reaches it. Built once per radius; later calls only index it.
 fn corner_tile(r: u32) -> Arc<[u8]> {
+    thread_local! {
+        /// Radius most recently sampled on this thread. `inner_contour_coverage` runs per
+        /// pixel and one radius repeats for a whole contour, so this hit skips the global
+        /// map lock and lookup.
+        static LAST_TILE: std::cell::RefCell<Option<(u32, Arc<[u8]>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    if let Some((radius, tile)) = LAST_TILE.with(|last| last.borrow().clone()) {
+        if radius == r {
+            return tile;
+        }
+    }
+    let tile = corner_tile_uncached(r);
+    LAST_TILE.with(|last| *last.borrow_mut() = Some((r, Arc::clone(&tile))));
+    tile
+}
+
+fn corner_tile_uncached(r: u32) -> Arc<[u8]> {
     static TILES: OnceLock<Mutex<HashMap<u32, Arc<[u8]>>>> = OnceLock::new();
     let cache = TILES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache

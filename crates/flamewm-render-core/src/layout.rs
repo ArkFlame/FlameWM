@@ -213,11 +213,13 @@ impl LayoutEngine {
         // Content extent: intrinsic measure unconstrained on the scroll axis.
         let mut contents = vec![Rect::default(); document.document.nodes.len()];
         for (index, entry) in boxes.iter().enumerate() {
-            if !document.is_visible(index as u32) {
+            let style = document.runtime_style_cow(index as u32, interaction);
+            // `runtime_style_cow` forces `display: none` for a hidden node, so this covers both a
+            // hidden node and a compiled `display: none` without a second visibility lookup.
+            if style.display == Display::None {
                 contents[index] = entry.rect;
                 continue;
             }
-            let style = document.runtime_style_cow(index as u32, interaction);
             let scrolls_x = matches!(
                 style.overflow_x,
                 Overflow::Auto | Overflow::Scroll | Overflow::Hidden

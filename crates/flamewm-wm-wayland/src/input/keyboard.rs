@@ -131,12 +131,14 @@ impl State {
             |state, mods, handle| {
                 // Unshifted symbol first: `Ctrl+Alt` is level 3 on several layouts, where
                 // `modified_sym` names a different keysym than the chord (or no single keysym).
-                let raw = handle
+                // Lowercase in place: `to_ascii_lowercase` allocated a second `String` per
+                // keysym on every key event, only for the shortcut-name lookup.
+                let mut raw = handle
                     .raw_latin_sym_or_raw_current_sym()
-                    .map_or_else(String::new, |sym| {
-                        xkb::keysym_get_name(sym).to_ascii_lowercase()
-                    });
-                let modified = xkb::keysym_get_name(handle.modified_sym()).to_ascii_lowercase();
+                    .map_or_else(String::new, xkb::keysym_get_name);
+                raw.make_ascii_lowercase();
+                let mut modified = xkb::keysym_get_name(handle.modified_sym());
+                modified.make_ascii_lowercase();
                 let is_super = is_super_key(&raw) || is_super_key(&modified);
                 if key_state == KeyState::Pressed {
                     if is_super {

@@ -260,7 +260,16 @@ fn range_drag_text(track_x: f32, track_w: f32, min: f32, max: f32, x: f32) -> St
 unsafe fn key_symbols(key: &XKeyEvent) -> (u64, u64) {
     let unshifted = key.state & !(SHIFT_MASK | LOCK_MASK);
     // SAFETY: key is an initialized XKeyEvent copied from a key XEvent.
-    unsafe { (lookup_keysym(key, unshifted), lookup_keysym(key, key.state)) }
+    let typed = unsafe { lookup_keysym(key, key.state) };
+    // Without Shift or CapsLock the two states are identical: reuse the one lookup instead
+    // of asking the server keymap a second time for the same answer.
+    let shortcut = if unshifted == key.state {
+        typed
+    } else {
+        // SAFETY: same initialized key event, only the modifier state differs.
+        unsafe { lookup_keysym(key, unshifted) }
+    };
+    (shortcut, typed)
 }
 
 /// Keysym for `key` under `state`. XLookupString ignores Ctrl/Alt/Super for level selection.
@@ -364,6 +373,10 @@ impl X11App {
     where
         F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
     {
+        // Nothing to deliver: skip the queue probe, which can read the socket.
+        if self.pending_window_resize.is_none() {
+            return Ok(());
+        }
         if unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) } > 0 {
             return Ok(());
         }

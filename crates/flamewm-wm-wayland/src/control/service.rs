@@ -261,10 +261,15 @@ impl Service {
                 ClipboardRequest::Clear => state.clear_clipboard_history(),
             }
         }
-        let queued: Vec<Command> = self.commands.borrow_mut().drain(..).collect();
-        busy |= !queued.is_empty();
-        for command in queued {
-            apply_command(state, command);
+        // Drain in place: collecting the queue into a fresh `Vec` allocated on every bus turn
+        // only to iterate it once. `apply_command` never queues new commands, so the borrow can
+        // stay for the loop.
+        {
+            let mut commands = self.commands.borrow_mut();
+            busy |= !commands.is_empty();
+            for command in commands.drain(..) {
+                apply_command(state, command);
+            }
         }
         // Settings transactions land in the host above, so the model's copies are refreshed here:
         // this is the Wayland equivalent of the X11 settings sync point. It costs one map lookup on

@@ -51,6 +51,38 @@ pub fn task_visual_states_on_output(
     task_visual_states_on_output_and_workspace(panels, windows, applications, output, None)
 }
 
+/// One task entry as listed on `output`/`workspace`: its slot window (`None` for an
+/// inert pinned launcher) and that window's snapshot. `None` when the entry is not
+/// listed there. Single owner of the listing rule for states, counts and windows.
+fn listed_task<'a>(
+    entry: &TaskEntry,
+    windows: &'a [WindowSnapshot],
+    output: Option<&OutputId>,
+    workspace: Option<usize>,
+) -> Option<(Option<WindowRef>, Option<&'a WindowSnapshot>)> {
+    let mut window = entry_window(entry);
+    let mut snapshot =
+        window.and_then(|reference| windows.iter().find(|item| item.reference == reference));
+    let elsewhere = snapshot.is_some_and(|item| {
+        output.is_some_and(|output| &item.output != output)
+            || workspace.is_some_and(|index| {
+                !item.sticky && usize::try_from(item.workspace.index) != Ok(index)
+            })
+    });
+    // A skip-taskbar window is never a task; a pinned launcher stays, without its window.
+    let skipped = snapshot.is_some_and(|item| item.skip_taskbar);
+    if elsewhere || skipped {
+        if matches!(entry.kind, TaskEntryKind::PinnedSlot { .. }) {
+            // A pinned item stays in every workspace as an inert launcher.
+            window = None;
+            snapshot = None;
+        } else {
+            return None;
+        }
+    }
+    Some((window, snapshot))
+}
+
 /// The visible taskbar on one monitor and one workspace. Running windows from
 /// other workspaces disappear; sticky windows remain visible. Pinned launchers
 /// remain available everywhere, but do not activate a window on a hidden
@@ -67,26 +99,7 @@ pub fn task_visual_states_on_output_and_workspace(
         .tasks
         .iter()
         .filter_map(|entry| {
-            let mut window = entry_window(entry);
-            let mut snapshot = window
-                .and_then(|reference| windows.iter().find(|item| item.reference == reference));
-            let elsewhere = snapshot.is_some_and(|item| {
-                output.is_some_and(|output| &item.output != output)
-                    || workspace.is_some_and(|index| {
-                        !item.sticky && usize::try_from(item.workspace.index) != Ok(index)
-                    })
-            });
-            // A skip-taskbar window is never a task; a pinned launcher stays, without its window.
-            let skipped = snapshot.is_some_and(|item| item.skip_taskbar);
-            if elsewhere || skipped {
-                if matches!(entry.kind, TaskEntryKind::PinnedSlot { .. }) {
-                    // A pinned item stays in every workspace as an inert launcher.
-                    window = None;
-                    snapshot = None;
-                } else {
-                    return None;
-                }
-            }
+            let (window, snapshot) = listed_task(entry, windows, output, workspace)?;
             let icon_name = applications
                 .iter()
                 .find(|app| app.id == entry.app_id)
@@ -104,6 +117,42 @@ pub fn task_visual_states_on_output_and_workspace(
                 unresponsive: snapshot.is_some_and(|item| item.unresponsive),
                 attention: snapshot.is_some_and(|item| item.attention),
             })
+        })
+        .collect()
+}
+
+/// Number of task slots [`task_visual_states_on_output_and_workspace`] would list,
+/// without building the visual states. Slot counts run on every task-drag motion and
+/// panel geometry pass, which read only the length, so this skips the per-entry
+/// `TaskEntryId`/`DesktopAppId`/icon clones and the application lookup.
+#[must_use]
+pub fn task_slot_count_on_output_and_workspace(
+    panels: &PanelsSnapshot,
+    windows: &[WindowSnapshot],
+    output: Option<&OutputId>,
+    workspace: Option<usize>,
+) -> usize {
+    panels
+        .tasks
+        .iter()
+        .filter(|entry| listed_task(entry, windows, output, workspace).is_some())
+        .count()
+}
+
+/// Slot windows listed on `output`/`workspace`, in slot order: the icon-geometry
+/// publisher reads no visual state, so it no longer clones ids and icon names.
+#[must_use]
+pub fn task_slot_windows_on_output_and_workspace(
+    panels: &PanelsSnapshot,
+    windows: &[WindowSnapshot],
+    output: Option<&OutputId>,
+    workspace: Option<usize>,
+) -> Vec<Option<WindowRef>> {
+    panels
+        .tasks
+        .iter()
+        .filter_map(|entry| {
+            listed_task(entry, windows, output, workspace).map(|(window, _)| window)
         })
         .collect()
 }

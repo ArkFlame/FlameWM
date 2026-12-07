@@ -183,19 +183,17 @@ impl ShellLoop {
             .workspaces
             .as_ref()
             .map(|workspaces| workspaces.active_index);
+        // Slot windows only: the publisher reads no visual state, so this skips the
+        // per-entry id/icon clones and the application lookup.
         let output_slots: Vec<_> = panels
             .iter()
             .map(|(_, output)| {
-                let slots = flamewm_shell_core::task_visual_states_on_output_and_workspace(
+                let slots = flamewm_shell_core::task_slot_windows_on_output_and_workspace(
                     &snapshot.panels,
                     &snapshot.windows,
-                    &snapshot.applications,
                     Some(output),
                     workspace,
-                )
-                .iter()
-                .map(|state| state.window)
-                .collect();
+                );
                 (output.clone(), slots)
             })
             .collect();

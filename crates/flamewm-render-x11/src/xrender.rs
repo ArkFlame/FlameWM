@@ -96,6 +96,9 @@ pub struct XRenderBackend {
     /// ARGB32 source pictures keyed by pixmap XID. Entries are dropped when the
     /// pixmap is freed through `free_pixmap_raw` (drained before every lookup).
     pixmap_pictures: HashMap<Pixmap, Picture>,
+    /// Destination picture clip last sent to the server, as `(x, y, width, height)`.
+    /// `None` after a drawable change, whose fresh Picture has no clip yet.
+    destination_clip: Option<(i16, i16, u16, u16)>,
 }
 
 impl XRenderBackend {
@@ -139,6 +142,7 @@ impl XRenderBackend {
             _library: Some(library),
             solids: HashMap::new(),
             pixmap_pictures: HashMap::new(),
+            destination_clip: None,
         })
     }
 
@@ -237,6 +241,8 @@ impl XRenderBackend {
             unsafe { (self.api.free_picture)(self.display, self.destination) };
         }
         self.destination = replacement;
+        // The replacement Picture starts without a clip; forget the old one's.
+        self.destination_clip = None;
         Ok(())
     }
 
@@ -250,9 +256,14 @@ impl XRenderBackend {
         let Some(set_clip) = self.api.set_picture_clip else {
             return Err("XRenderSetPictureClipRectangles unavailable".to_string());
         };
+        let key = (rect.x, rect.y, rect.width, rect.height);
+        if self.destination_clip == Some(key) {
+            return Ok(());
+        }
         // SAFETY: `display`/`destination` are live for this backend; `rect` is one
         // element that outlives the call.
         unsafe { set_clip(self.display, self.destination, 0, 0, &rect, 1) };
+        self.destination_clip = Some(key);
         Ok(())
     }
 
@@ -280,10 +291,13 @@ impl XRenderBackend {
         // strips. Keep the large middle band as one request, then rasterize only the
         // rounded corner rows. This also avoids one XRender request per pixel row on
         // large selection/snap rectangles during pointer motion.
+        // Resolve the solid source once: every row composites the same colour, so the
+        // per-row cache lookup `fill_rect` would repeat is pure churn.
+        let source = unsafe { self.solid(color) }?;
         let middle_height = height.saturating_sub(radius * 2);
         if middle_height > 0 {
             // SAFETY: same validated inputs as `fill_rounded_rect`.
-            unsafe { self.fill_rect(x, y + radius as i32, width, middle_height, color)? };
+            unsafe { self.composite_fill(source, x, y + radius as i32, width, middle_height) };
         }
         for row in 0..radius {
             let inset = rounded_row_inset(width, height, radius, row);
@@ -292,11 +306,13 @@ impl XRenderBackend {
                 continue;
             }
             // SAFETY: same validated inputs as `fill_rounded_rect`.
-            unsafe { self.fill_rect(x + inset as i32, y + row as i32, span, 1, color)? };
+            unsafe { self.composite_fill(source, x + inset as i32, y + row as i32, span, 1) };
             let bottom_row = height - 1 - row;
             if bottom_row != row {
                 // SAFETY: same validated inputs as `fill_rounded_rect`.
-                unsafe { self.fill_rect(x + inset as i32, y + bottom_row as i32, span, 1, color)? };
+                unsafe {
+                    self.composite_fill(source, x + inset as i32, y + bottom_row as i32, span, 1)
+                };
             }
         }
         Ok(())
@@ -311,6 +327,18 @@ impl XRenderBackend {
         color: Color,
     ) -> Result<(), String> {
         let source = unsafe { self.solid(color) }?;
+        // SAFETY: `source`/`destination` are live pictures owned by this backend
+        // and `display` stays live for the whole backend lifetime.
+        unsafe { self.composite_fill(source, x, y, width, height) };
+        Ok(())
+    }
+
+    /// Composites one already-resolved solid `source` into the destination.
+    ///
+    /// # Safety
+    ///
+    /// `source` must be a live solid-fill picture on this backend's display.
+    unsafe fn composite_fill(&mut self, source: Picture, x: i32, y: i32, width: u32, height: u32) {
         // SAFETY: `source`/`destination` are live pictures owned by this backend
         // and `display` stays live for the whole backend lifetime.
         unsafe {
@@ -330,7 +358,6 @@ impl XRenderBackend {
                 height,
             )
         };
-        Ok(())
     }
 
     /// ARGB32 premultiplied source blit with true alpha through PictOpOver.

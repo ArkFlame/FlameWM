@@ -65,7 +65,27 @@ impl Finder {
     }
 
     pub(super) fn paint_items(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let count = self.item_count();
+        let mode = palette::mode(&self.query);
+        // One row list for the whole paint: `item_at` used to rebuild (and, for scopes, re-stat
+        // every folder of) the matching list for each of the eight rows.
+        let mode_items = match &mode {
+            Mode::Commands(filter) => Some(
+                palette::command_matches(filter)
+                    .into_iter()
+                    .map(Item::Command)
+                    .collect::<Vec<_>>(),
+            ),
+            Mode::Scopes(filter) => Some(
+                palette::scope_choices(&self.home, filter)
+                    .into_iter()
+                    .map(Item::Scope)
+                    .collect::<Vec<_>>(),
+            ),
+            Mode::Files => None,
+        };
+        let count = mode_items
+            .as_ref()
+            .map_or_else(|| self.item_count(), |items| items.len());
         let tiles = self.tiles_shown();
         doc.visible("grid", tiles)?;
         doc.visible("list", !tiles)?;
@@ -73,7 +93,7 @@ impl Finder {
         // One read guard for the whole row paint: the worker takes the write lock for every
         // watcher batch, so re-locking once per row widened the window a repaint could stall in.
         let view = self.view();
-        let empty_text = match palette::mode(&self.query) {
+        let empty_text = match &mode {
             _ if self.walking && view.is_empty() => "Indexing files...",
             Mode::Commands(_) => "No commands match",
             Mode::Scopes(_) => "No folders match",
@@ -84,7 +104,10 @@ impl Finder {
         let now = now_secs();
         for slot in 0..ROW_SLOTS {
             let position = self.first + slot;
-            let item = self.item_at(position);
+            let item = match &mode_items {
+                Some(items) => items.get(position).cloned(),
+                None => self.item_at(position),
+            };
             let selected = position == self.selected;
             if tiles {
                 self.paint_tile(doc, slot, item.as_ref(), selected, now, &view)?;
@@ -193,21 +216,30 @@ impl Finder {
         now: i64,
         view: &Index,
     ) -> Result<(), String> {
-        let tile = format!("tile-{slot}");
+        // One reused buffer for the four ids of this tile instead of a fresh `format!` per id.
+        let mut id = String::with_capacity(20);
+        id.push_str("tile-");
+        write_slot(&mut id, slot, None);
+        let base = id.len();
         let Some(Item::Entry(position)) = item else {
-            return doc.visible(&tile, false);
+            return doc.visible(&id, false);
         };
         let Some(entry) = view.entries.get(*position) else {
-            return doc.visible(&tile, false);
+            return doc.visible(&id, false);
         };
-        doc.visible(&tile, true)?;
+        doc.visible(&id, true)?;
         doc.background(
-            &tile,
+            &id,
             UiColor::from_rgb(0x00ff_ffff, if selected { 36 } else { 0 }),
         )?;
-        self.paint_icon(doc, &format!("tile-{slot}-ico"), Kind::of(entry))?;
-        doc.text_ref(&format!("tile-name-{slot}"), entry.name())?;
-        doc.text(&format!("tile-meta-{slot}"), meta_line(entry, now))
+        id.push_str("-ico");
+        self.paint_icon(doc, &id, Kind::of(entry))?;
+        id.truncate(base);
+        id.push_str("-name");
+        doc.text_ref(&id, entry.name())?;
+        id.truncate(base);
+        id.push_str("-meta");
+        doc.text(&id, meta_line(entry, now))
     }
 
     /// Shows the glyph for `kind` under `prefix` and hides the others.
@@ -299,27 +331,35 @@ impl Finder {
             _ => &[],
         };
         doc.visible("preview-empty", lines.is_empty())?;
+        // One reused buffer: the preview has 24 line ids, formatted fresh on every repaint before.
+        let mut id = String::with_capacity(18);
         for slot in 0..PREVIEW_SLOTS {
-            doc.text_ref(
-                &format!("preview-line-{slot}"),
-                lines.get(slot).map_or("", String::as_str),
-            )?;
+            id.clear();
+            id.push_str("preview-line-");
+            write_slot(&mut id, slot, None);
+            doc.text_ref(&id, lines.get(slot).map_or("", String::as_str))?;
         }
         Ok(())
     }
 
     pub(super) fn paint_details(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let Some(entry) = self.selected_entry() else {
+        // Borrow the selected entry under one read guard: cloning it per repaint copied both of
+        // its strings just to hand them straight back to the document.
+        let view = self.view();
+        let Some(Item::Entry(position)) = self.selected_item() else {
             return Ok(());
         };
-        doc.text("details-name", entry.name().to_owned())?;
-        doc.text("details-path", entry.path.clone())?;
+        let Some(entry) = view.entries.get(position) else {
+            return Ok(());
+        };
+        doc.text_ref("details-name", entry.name())?;
+        doc.text_ref("details-path", &entry.path)?;
         doc.text(
             "details-type",
             if entry.is_dir {
                 "Folder".to_owned()
             } else {
-                mark_for(&entry)
+                mark_for(entry)
             },
         )?;
         doc.text(
@@ -344,16 +384,20 @@ impl Finder {
                 .map_or_else(|| "Actions".to_owned(), |entry| entry.name().to_owned()),
         };
         doc.text_ref("verbs-title", &title)?;
+        // One reused buffer for the row and name ids of every slot.
+        let mut id = String::with_capacity(16);
         for slot in 0..verbs::SLOTS {
             let verb = self.verbs.get(slot);
-            let row = format!("verb-{slot}");
-            doc.visible(&row, verb.is_some())?;
-            doc.text_ref(
-                &format!("verb-name-{slot}"),
-                verb.map_or("", |verb| verbs::label(*verb)),
-            )?;
+            id.clear();
+            id.push_str("verb-");
+            write_slot(&mut id, slot, None);
+            let base = id.len();
+            doc.visible(&id, verb.is_some())?;
+            id.push_str("-name");
+            doc.text_ref(&id, verb.map_or("", |verb| verbs::label(*verb)))?;
+            id.truncate(base);
             let alpha = if slot == self.verb { 36 } else { 0 };
-            doc.background(&row, UiColor::from_rgb(0x00ff_ffff, alpha))?;
+            doc.background(&id, UiColor::from_rgb(0x00ff_ffff, alpha))?;
         }
         Ok(())
     }
@@ -369,23 +413,31 @@ impl Finder {
         // One read guard for the whole sheet: the old path re-locked and cloned an `Entry`
         // (two strings) per row and again per parent line.
         let view = self.view();
+        // One reused buffer for the four ids of every group row.
+        let mut id = String::with_capacity(16);
         for slot in 0..DUPLICATE_SLOTS {
-            let row = format!("dup-{slot}");
+            id.clear();
+            id.push_str("dup-");
+            write_slot(&mut id, slot, None);
+            let base = id.len();
             let Some(group) = self.groups.get(slot) else {
-                doc.visible(&row, false)?;
+                doc.visible(&id, false)?;
                 continue;
             };
             let Some(first) = group
                 .first()
                 .and_then(|position| view.entries.get(*position))
             else {
-                doc.visible(&row, false)?;
+                doc.visible(&id, false)?;
                 continue;
             };
-            doc.visible(&row, true)?;
-            doc.text_ref(&format!("dup-name-{slot}"), first.name())?;
+            doc.visible(&id, true)?;
+            id.push_str("-name");
+            doc.text_ref(&id, first.name())?;
+            id.truncate(base);
+            id.push_str("-meta");
             doc.text(
-                &format!("dup-meta-{slot}"),
+                &id,
                 format!("{} copies · {}", group.len(), format::bytes(first.size)),
             )?;
             let places: Vec<String> = group
@@ -394,7 +446,9 @@ impl Finder {
                 .filter_map(|position| view.entries.get(*position))
                 .map(|entry| format::parent_for_display(&entry.path, &self.home))
                 .collect();
-            doc.text(&format!("dup-path-{slot}"), places.join("  ·  "))?;
+            id.truncate(base);
+            id.push_str("-path");
+            doc.text(&id, places.join("  ·  "))?;
         }
         Ok(())
     }

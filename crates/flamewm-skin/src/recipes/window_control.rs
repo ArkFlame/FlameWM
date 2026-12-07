@@ -40,16 +40,20 @@ pub const fn glyph_origin(cell_start: i32, cell_len: i32, edge: u32) -> i32 {
 #[must_use]
 pub fn hover_disk_coverage(edge: u32) -> Vec<u8> {
     const SAMPLES: u32 = 4;
+    // `(sample + 0.5) / SAMPLES` per subsample, exact in f32; constant per call.
+    const SAMPLE_OFFSETS: [f32; SAMPLES as usize] = [0.125, 0.375, 0.625, 0.875];
     let radius = edge as f32 / 2.0;
+    let radius_sq = radius * radius;
     let mut coverage = Vec::with_capacity((edge * edge) as usize);
     for y in 0..edge {
         for x in 0..edge {
             let mut inside = 0;
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let px = x as f32 + (sx as f32 + 0.5) / SAMPLES as f32 - radius;
-                    let py = y as f32 + (sy as f32 + 0.5) / SAMPLES as f32 - radius;
-                    if px * px + py * py <= radius * radius {
+            for sy in SAMPLE_OFFSETS {
+                let py = y as f32 + sy - radius;
+                let py_sq = py * py;
+                for sx in SAMPLE_OFFSETS {
+                    let px = x as f32 + sx - radius;
+                    if px * px + py_sq <= radius_sq {
                         inside += 1;
                     }
                 }

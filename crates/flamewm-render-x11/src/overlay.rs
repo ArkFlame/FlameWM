@@ -226,6 +226,8 @@ pub struct WarpOverlay {
     /// warped content; every pixel outside the current outline shows the live root.
     shape: Option<XShapeBridge>,
     corner_radius: u32,
+    /// Row silhouette scratch for [`Self::mask_for_bands`], reused by every animated frame.
+    mask_rows: Vec<Option<(u32, u32)>>,
 }
 
 /// Smallest integer rect covering both `source` and `target` in root coordinates.
@@ -283,6 +285,7 @@ impl WarpOverlay {
             mapped: false,
             shape: None,
             corner_radius: 0,
+            mask_rows: Vec::new(),
         }
     }
 
@@ -524,21 +527,24 @@ impl WarpOverlay {
     /// Combine all lamp bands into a single row-major silhouette. Bending
     /// narrows individual rows; a fixed full-window mask would leave a frozen
     /// rectangle of background behind the lamp, especially at the corners.
-    fn mask_for_bands(&self, bands: &[LampBand]) -> Vec<(u32, u32, u32)> {
-        let mut rows = vec![None::<(u32, u32)>; self.size.1 as usize];
+    fn mask_for_bands(&mut self, bands: &[LampBand]) -> Vec<(u32, u32, u32)> {
+        let (size_w, size_h) = self.size;
+        // One row scratch per overlay: an animated lamp repaints every frame, so a fresh
+        // full-window Vec per frame is pure churn.
+        let rows = &mut self.mask_rows;
+        rows.clear();
+        rows.resize(size_h as usize, None);
         let origin = (f64::from(self.origin.0), f64::from(self.origin.1));
         for band in bands {
             let Some(((x, y, w, h), _)) = warp::band_transform(band, origin) else {
                 continue;
             };
-            let left = x.max(0).min(self.size.0 as i32) as u32;
-            let right = (i64::from(x) + i64::from(w))
-                .max(0)
-                .min(i64::from(self.size.0)) as u32;
+            let left = x.max(0).min(size_w as i32) as u32;
+            let right = (i64::from(x) + i64::from(w)).max(0).min(i64::from(size_w)) as u32;
             if right <= left {
                 continue;
             }
-            for yy in y.max(0)..(i64::from(y) + i64::from(h)).min(i64::from(self.size.1)) as i32 {
+            for yy in y.max(0)..(i64::from(y) + i64::from(h)).min(i64::from(size_h)) as i32 {
                 let row = &mut rows[yy as usize];
                 *row = Some(row.map_or((left, right), |(a, b)| (a.min(left), b.max(right))));
             }
@@ -563,8 +569,8 @@ impl WarpOverlay {
         let corners = rounded_mask_spans(width, height, radius);
         // At most one span per corner row, so the bound is exact enough to avoid regrowth.
         let mut spans = Vec::with_capacity(corners.len());
-        spans.extend(rows.into_iter().enumerate().filter_map(|(y, row)| {
-            let (left, right) = row?;
+        spans.extend(rows.iter().enumerate().filter_map(|(y, row)| {
+            let (left, right) = (*row)?;
             let local_row = y.checked_sub(top)?;
             let (_, clip_start, clip_end) = *corners.get(local_row)?;
             let a = left.max(min_x + clip_start);
@@ -633,7 +639,8 @@ impl WarpOverlay {
             extent,
         )?;
         self.paint_bands(&bands)?;
-        self.apply_content_mask(&self.mask_for_bands(&bands));
+        let spans = self.mask_for_bands(&bands);
+        self.apply_content_mask(&spans);
         Ok(())
     }
 

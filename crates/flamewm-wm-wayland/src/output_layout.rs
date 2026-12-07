@@ -3,8 +3,8 @@
 //! every rule is unit-tested without hardware.
 //!
 //! The mode policy, row placement, and pointer crossing are all called from the live paths: mode
-//! selection from DRM connector setup, `origin_after` (built on `arrange_row`) from output creation,
-//! and `clamp_point_to_layout`/`output_at` from input and hit testing.
+//! selection from DRM connector setup, `origin_after` from output creation, and
+//! `clamp_point_to_layout`/`output_at` from input and hit testing.
 
 use crate::model::Rect;
 use std::collections::{BTreeMap, HashMap};
@@ -107,6 +107,7 @@ pub(crate) fn physical_size(logical: (i32, i32), percent: u16) -> (i32, i32) {
 }
 
 /// Places outputs in one row, left to right in the given order, all at `y = 0`.
+#[cfg_attr(not(test), allow(dead_code))] // row origins now come from `origin_after`'s running sum
 pub(crate) fn arrange_row(logical_sizes: &[(i32, i32)]) -> Vec<Rect> {
     let mut x = 0;
     logical_sizes
@@ -121,12 +122,10 @@ pub(crate) fn arrange_row(logical_sizes: &[(i32, i32)]) -> Vec<Rect> {
 
 /// Origin of an output added after `placed` (logical sizes, in row order): the end of the row, as
 /// `arrange_row` would place it. With nothing placed this is the origin `(0, 0)`.
-pub(crate) fn origin_after(placed: &[(i32, i32)], next: (i32, i32)) -> (i32, i32) {
-    let mut sizes = placed.to_vec();
-    sizes.push(next);
-    arrange_row(&sizes)
-        .last()
-        .map_or((0, 0), |rect| (rect.x, rect.y))
+pub(crate) fn origin_after(placed: &[(i32, i32)], _next: (i32, i32)) -> (i32, i32) {
+    // The row starts at x = 0 and each output advances it by its width, so the next origin is the
+    // sum of the placed widths; building the whole row of `Rect`s for its last element was waste.
+    (placed.iter().map(|&(width, _)| width).sum(), 0)
 }
 
 /// Outputs the pointer is clamped to: the placed row when the backend drives several outputs, else
@@ -289,22 +288,27 @@ fn overlap_area(a: Rect, b: Rect) -> i64 {
 /// outer edge moves to the nearest pixel of the nearest output, so the pointer never disappears.
 /// An empty layout leaves the point unchanged.
 pub(crate) fn clamp_point_to_layout(x: f64, y: f64, outputs: &[Rect]) -> (f64, f64) {
-    if output_at(outputs, x, y).is_some() {
-        return (x, y);
+    // One pass: a point on an output stays put, and everything else keeps the nearest pixel seen
+    // so far, so the containment test and the nearest search no longer walk the row twice.
+    let mut nearest: Option<((f64, f64), f64)> = None;
+    for rect in outputs {
+        if rect.contains(x, y) {
+            return (x, y);
+        }
+        if rect.w <= 0 || rect.h <= 0 {
+            continue;
+        }
+        let min_x = f64::from(rect.x);
+        let min_y = f64::from(rect.y);
+        let max_x = f64::from(rect.x + rect.w - 1);
+        let max_y = f64::from(rect.y + rect.h - 1);
+        let cx = x.clamp(min_x, max_x);
+        let cy = y.clamp(min_y, max_y);
+        let distance = (cx - x).powi(2) + (cy - y).powi(2);
+        if nearest.is_none_or(|(_, best)| distance < best) {
+            nearest = Some(((cx, cy), distance));
+        }
     }
-    let nearest = outputs
-        .iter()
-        .filter(|rect| rect.w > 0 && rect.h > 0)
-        .map(|rect| {
-            let min_x = f64::from(rect.x);
-            let min_y = f64::from(rect.y);
-            let max_x = f64::from(rect.x + rect.w - 1);
-            let max_y = f64::from(rect.y + rect.h - 1);
-            let cx = x.clamp(min_x, max_x);
-            let cy = y.clamp(min_y, max_y);
-            ((cx, cy), (cx - x).powi(2) + (cy - y).powi(2))
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1));
     nearest.map_or((x, y), |(point, _)| point)
 }
 

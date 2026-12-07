@@ -34,6 +34,7 @@ pub use runtime::{
 };
 pub use wm::WmConfig;
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -182,6 +183,14 @@ impl X11Desktop {
             .fetch_property(window, name)?
             .value32()
             .map_or_else(Vec::new, Iterator::collect))
+    }
+    /// First 32-bit card of a property: scalar EWMH values (`_NET_ACTIVE_WINDOW`,
+    /// desktop count/index) read without collecting the whole reply into a `Vec`.
+    fn property32_first(&self, window: Window, name: &str) -> FlameResult<Option<u32>> {
+        Ok(self
+            .fetch_property(window, name)?
+            .value32()
+            .and_then(|mut values| values.next()))
     }
     fn property_bytes(&self, window: Window, name: &str) -> FlameResult<Vec<u8>> {
         Ok(self.fetch_property(window, name)?.value)
@@ -346,12 +355,23 @@ fn window_application_id(
 /// Split a raw `WM_CLASS` property (two NUL-separated tokens: instance first,
 /// class second) into whitespace-trimmed `(instance, class)`. Missing tokens
 /// map to empty strings; excess trailing bytes are ignored.
-fn parse_wm_class(raw: &[u8]) -> (String, String) {
-    let text = String::from_utf8_lossy(raw);
-    let mut parts = text.split('\0');
-    let instance = parts.next().unwrap_or_default().trim().to_owned();
-    let class = parts.next().unwrap_or_default().trim().to_owned();
-    (instance, class)
+///
+/// Borrowed when the token is valid UTF-8 (the common case), so a window
+/// snapshot does not allocate two `String`s just to look up an app id. A NUL
+/// byte can never be part of an invalid UTF-8 sequence, so splitting the raw
+/// bytes and decoding each token is lossy-equivalent to decoding then splitting.
+fn parse_wm_class(raw: &[u8]) -> (Cow<'_, str>, Cow<'_, str>) {
+    fn token(part: Option<&[u8]>) -> Cow<'_, str> {
+        match part {
+            Some(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => Cow::Borrowed(text.trim()),
+                Err(_) => Cow::Owned(String::from_utf8_lossy(bytes).trim().to_owned()),
+            },
+            None => Cow::Borrowed(""),
+        }
+    }
+    let mut parts = raw.split(|byte| *byte == b'\0');
+    (token(parts.next()), token(parts.next()))
 }
 
 /// Output owning a window rect: centre containment, else largest overlap, else

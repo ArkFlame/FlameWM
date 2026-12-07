@@ -91,25 +91,33 @@ pub(super) fn frame_for_client(client: Rect, titlebar: bool) -> Rect {
     if titlebar { client.frame() } else { client }
 }
 
-pub(super) fn snap_target_at(
+/// Snap target and the work area it was decided against.
+///
+/// The caller needs that same work area to place the snapped client, so returning it avoids a
+/// second layer-map/strut walk per motion. The output name is borrowed from the layout instead of
+/// cloned into a `String`, and both rects come from one pointer-layout lookup.
+pub(super) fn snap_target_and_work(
     state: &State,
     pointer: Point<f64, Logical>,
     activated: bool,
-) -> SnapTarget {
-    let name = state.output_name_under_pointer();
-    let output = state.output_rect_on(&name);
-    let work = state.work_area_on(&name);
+) -> (SnapTarget, Rect) {
+    let name = crate::output_layout::output_at(&state.pointer_layout, pointer.x, pointer.y)
+        .and_then(|index| state.layout_outputs.get(index));
+    let output = name.map_or_else(|| state.output_rect(), |name| state.output_rect_on(name));
+    // Same work area the caller would ask for separately to place the snapped client.
+    let work = state.pointer_work_area();
     let (edge_snap, edge_px) = state.model.edge_snap();
     if !edge_snap {
-        return SnapTarget::None;
+        return (SnapTarget::None, work);
     }
-    snap_target_for_move_with(
+    let target = snap_target_for_move_with(
         activated,
         flamewm_api::Point::new(pointer.x.round() as i32, pointer.y.round() as i32),
         flamewm_api::Rect::new(output.x, output.y, output.w, output.h),
         flamewm_api::Rect::new(work.x, work.y, work.w, work.h),
         edge_px,
-    )
+    );
+    (target, work)
 }
 
 /// Default-threshold fixture used by the snap tests; the live path passes `edgeSnap.thresholdPx`.

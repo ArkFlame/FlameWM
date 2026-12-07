@@ -28,12 +28,17 @@ impl<C: Connection> Wm<'_, C> {
             values.push(self.atoms.net_wm_state_fullscreen);
         }
         // Client-owned flags the WM reads back (`skip_taskbar`, `attention`) survive this rewrite.
-        for atom in self.read_net_wm_state(client)? {
+        let current = self.read_net_wm_state(client)?;
+        for atom in current.iter().copied() {
             let kept = atom == self.atoms.net_wm_state_skip_taskbar
                 || atom == self.atoms.net_wm_state_demands_attention;
             if kept && !values.contains(&atom) {
                 values.push(atom);
             }
+        }
+        // Same content already on the window: skip the write and its PropertyNotify.
+        if values == current {
+            return Ok(());
         }
         self.conn.change_property32(
             PropMode::REPLACE,
@@ -109,7 +114,6 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn send_configure_notify(&self, client: Window) -> Result<(), ReplyError> {
-        configure_bump!(synthetic, synthetic_total);
         let Some(state) = self.clients.get(&client) else {
             return Ok(());
         };
@@ -122,13 +126,22 @@ impl<C: Connection> Wm<'_, C> {
             state.outer.height.max(1) as i32,
             self.extents_for(client),
         );
-        self.send_notify_event(
-            client,
+        let payload = (
             clamp_i16(notify.x),
             clamp_i16(notify.y),
             clamp_u16(notify.w),
             clamp_u16(notify.h),
-        )
+        );
+        // The client already holds exactly this geometry: a second identical event only
+        // costs a server round trip and a client wakeup.
+        if state.notified.get() == Some(payload) {
+            return Ok(());
+        }
+        configure_bump!(synthetic, synthetic_total);
+        self.send_notify_event(client, payload.0, payload.1, payload.2, payload.3)?;
+        // Recorded only after the event was accepted, so a failed send is retried.
+        state.notified.set(Some(payload));
+        Ok(())
     }
 
     pub(super) fn send_notify_event(
@@ -181,7 +194,10 @@ impl<C: Connection> Wm<'_, C> {
             floating,
             tokens,
         };
-        let owner = self.clients.values().find(|c| c.frame == frame);
+        let owner = self
+            .frame_to_client
+            .get(&frame)
+            .and_then(|client| self.clients.get(client));
         if owner.is_some_and(|c| c.shaped == Some(key)) {
             return Ok(());
         }
@@ -304,7 +320,9 @@ impl<C: Connection> Wm<'_, C> {
             )?;
             applied = self.client_bounding_region(client);
         }
-        if let Some(state) = self.clients.values_mut().find(|c| c.frame == frame) {
+        if let Some(client) = self.frame_to_client.get(&frame).copied()
+            && let Some(state) = self.clients.get_mut(&client)
+        {
             // Record the region the server actually stored: a `ShapeNotify` carrying it came from
             // this write, so `handle_client_shape` ignores it instead of re-applying in a loop.
             if applied.is_some() {
@@ -408,7 +426,8 @@ impl<C: Connection> Wm<'_, C> {
             .and_then(|cookie| cookie.reply().ok())
             .map(|reply| reply.value)
             .unwrap_or_default();
-        parse_wm_class(&raw)
+        let (instance, class) = parse_wm_class(&raw);
+        (instance.into_owned(), class.into_owned())
     }
 
     pub(super) fn read_title(&self, client: Window) -> Result<String, ReplyError> {

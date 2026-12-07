@@ -741,7 +741,9 @@ fn scene_elements_into(
                 };
                 let frame = managed.frame();
                 let frame_rect = client_backdrop_rect(frame, scale);
-                if !frame_reaches_output(frame, scale, visible)
+                // `frame_rect` is exactly `client_backdrop_rect(frame, scale)`: reuse it instead
+                // of letting `frame_reaches_output` recompute the same mapping.
+                if !frame_rect.overlaps(visible)
                     || occluders.iter().any(|outer| covers(*outer, frame_rect))
                 {
                     continue;
@@ -750,13 +752,14 @@ fn scene_elements_into(
                 let mut dl = stage_timers::Lap::detail(!capture);
                 // Front-to-back list: the outline comes first in this window's group, so the ring
                 // sits above the client and the titlebar and above every window behind it.
-                out.extend(decorations.outline_elements(
+                decorations.outline_elements_into(
                     renderer,
                     id,
                     frame,
                     outline_radius(managed),
                     scale,
-                ));
+                    out,
+                );
                 dl.mark(stage_timers::Stage::Outline);
                 let window_backdrop = !capture
                     && window_needs_backdrop(
@@ -1278,6 +1281,10 @@ fn send_frame_callbacks(state: &State) {
         .filter(|(_, frame)| frame_reaches_output(*frame, scale, visible))
         .collect();
     let covered = crate::model::occlusion::occluded(&order);
+    // Every non-hidden toplevel that reaches the output is already in `order`: reuse that set
+    // instead of re-projecting each window's frame through `frame_reaches_output` below.
+    let on_output: std::collections::HashSet<crate::model::WindowId> =
+        order.iter().map(|(id, _)| *id).collect();
     let throttle_for = |id: crate::model::WindowId| {
         if covered.contains(&id) {
             Some(OCCLUDED_FRAME_INTERVAL)
@@ -1297,7 +1304,7 @@ fn send_frame_callbacks(state: &State) {
         if state
             .model
             .get(*id)
-            .is_some_and(|managed| !frame_reaches_output(managed.frame(), scale, visible))
+            .is_some_and(|_| !on_output.contains(id))
         {
             continue;
         }
@@ -1321,10 +1328,7 @@ fn send_frame_callbacks(state: &State) {
         .iter()
         .filter(|(id, _)| {
             !state.model.is_hidden(*id)
-                && state
-                    .model
-                    .get(*id)
-                    .is_none_or(|managed| frame_reaches_output(managed.frame(), scale, visible))
+                && state.model.get(*id).is_none_or(|_| on_output.contains(id))
         })
         .filter_map(|(id, window)| Some((throttle_for(*id), window.wl_surface()?)));
     let unmanaged_x11 = state

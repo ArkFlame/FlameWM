@@ -121,14 +121,14 @@ where
         wm.tick_shake_locate();
         // Drain once per reactor turn: semantic owners marked facets above;
         // the hook flushes them to snapshots/signals exactly once.
-        wm.expire_pings(std::time::Instant::now());
+        // One clock read serves the whole post-drain block.
+        let turn_now = std::time::Instant::now();
+        wm.expire_pings(turn_now);
         let changes = wm.take_changes();
-        wm.pump_transitions(std::time::Instant::now())?;
-        wm.flush_deferred_chrome(std::time::Instant::now())?;
-        wm.flush_deferred_resize(std::time::Instant::now())?;
-        wm.window_config
-            .borrow_mut()
-            .flush_due(std::time::Instant::now());
+        wm.pump_transitions(turn_now)?;
+        wm.flush_deferred_chrome(turn_now)?;
+        wm.flush_deferred_resize(turn_now)?;
+        wm.window_config.borrow_mut().flush_due(turn_now);
         // INTERNAL: dev-only live outline tuning; remove or keep behind the env gate.
         wm.poll_outline_tune()?;
         let wait = hook(&mut wm, &conn, screen_num, changes)?;
@@ -139,23 +139,12 @@ where
         let wait = wm.transition_wait(wait);
         let wait = wm.deferred_chrome_wait(wait);
         let wait = wm.resize_deferred_wait(wait);
-        let wait =
-            hot_corner::hot_corner_wait(wm.hot_corner.deadline, std::time::Instant::now(), wait);
-        let wait = hot_corner::hot_corner_wait(
-            wm.shake_locate.deadline(),
-            std::time::Instant::now(),
-            wait,
-        );
-        let wait = drag_edge_wait(
-            wm.edge_drag,
-            wm.mouse_workspace_cooldowns,
-            std::time::Instant::now(),
-            wait,
-        );
-        let wait = wm
-            .window_config
-            .borrow()
-            .cap_wait(std::time::Instant::now(), wait);
+        // One clock read for every deadline cap below instead of one per owner.
+        let now = std::time::Instant::now();
+        let wait = hot_corner::hot_corner_wait(wm.hot_corner.deadline, now, wait);
+        let wait = hot_corner::hot_corner_wait(wm.shake_locate.deadline(), now, wait);
+        let wait = drag_edge_wait(wm.edge_drag, wm.mouse_workspace_cooldowns, now, wait);
+        let wait = wm.window_config.borrow().cap_wait(now, wait);
         emit_resize_summary();
         emit_move_summary();
         // Flush once per reactor turn.

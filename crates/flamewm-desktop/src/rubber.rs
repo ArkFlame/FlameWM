@@ -12,21 +12,28 @@ pub(super) struct RubberItem {
 /// Projects every item once; the rubber gesture then tests against these frozen rects.
 pub(super) fn rubber_snapshot(state: &DesktopState) -> Vec<RubberItem> {
     let cells = projected_cells(state);
-    state
-        .model
-        .items()
-        .zip(&cells)
-        .enumerate()
-        .map(|(index, (item, (output, cell)))| {
+    let mut items = Vec::with_capacity(cells.len());
+    // Items are laid out output by output; resolve the grid once per run instead of once
+    // per item.
+    let mut last_output: Option<OutputId> = None;
+    let mut last_grid = state.grid;
+    for (index, (item, (output, cell))) in state.model.items().zip(&cells).enumerate() {
+        let grid = if last_output.as_ref() == Some(output) {
+            last_grid
+        } else {
             let grid = grid_for_output(state, output);
-            let point = grid.cell_to_pixel(*cell);
-            RubberItem {
-                slot: projection::item_slot_id(index),
-                id: item.id.clone(),
-                rect: Rect::new(point.x, point.y, grid.cell_width, grid.cell_height),
-            }
-        })
-        .collect()
+            last_output = Some(output.clone());
+            last_grid = grid;
+            grid
+        };
+        let point = grid.cell_to_pixel(*cell);
+        items.push(RubberItem {
+            slot: projection::item_slot_id(index),
+            id: item.id.clone(),
+            rect: Rect::new(point.x, point.y, grid.cell_width, grid.cell_height),
+        });
+    }
+    items
 }
 
 pub(super) fn rubber_bounds(state: &DesktopState) -> Rect {

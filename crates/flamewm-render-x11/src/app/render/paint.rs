@@ -265,9 +265,11 @@ impl X11App {
                 if cached.mask != 0 {
                     // SAFETY: display and GC are valid X11 resources owned by this app.
                     unsafe { XSetClipMask(self.display, self.gc, 0) };
-                    self.gc_clip = None;
                     // SAFETY: display and GC are valid X11 resources owned by this app.
                     unsafe { XSetClipOrigin(self.display, self.gc, 0, 0) };
+                    // The mask is cleared and the origin is back at zero: record that known
+                    // state so later copies can skip re-issuing both requests.
+                    self.gc_clip = Some(None);
                 }
             }
             PaintCommand::PushClip { rect } => {
@@ -361,15 +363,18 @@ impl X11App {
                 let size = *size * scale;
                 // Xft keeps its own draw clip, so the GC clip stack never reaches glyphs.
                 // Cut to the stack bounds; a stack with no common area draws nothing.
-                let stack_clip = match super::clip::stack_bounds(&self.clip_stack) {
-                    _ if self.clip_stack.is_empty() => None,
-                    None => return Ok(()),
-                    Some(b) => Some((
-                        b.x.round() as i32,
-                        b.y.round() as i32,
-                        b.width.round().max(0.0) as u32,
-                        b.height.round().max(0.0) as u32,
-                    )),
+                let stack_clip = if self.clip_stack.is_empty() {
+                    None
+                } else {
+                    match super::clip::stack_bounds(&self.clip_stack) {
+                        None => return Ok(()),
+                        Some(b) => Some((
+                            b.x.round() as i32,
+                            b.y.round() as i32,
+                            b.width.round().max(0.0) as u32,
+                            b.height.round().max(0.0) as u32,
+                        )),
+                    }
                 };
                 // Region repaint: glyphs outside the region are left to the rest of the frame.
                 let text_clip = match (stack_clip, self.region_text_clip) {
@@ -388,12 +393,17 @@ impl X11App {
                 };
                 self.ensure_xft();
                 if let Some(xft) = self.xft.as_mut() {
+                    // Only talk to the server when there is a clip to set: an unclipped run
+                    // would otherwise issue a redundant set and clear per text command.
+                    let clipped = text_clip.is_some();
+                    if clipped {
+                        // SAFETY: same initialized backbuffer/display contract as `paint`.
+                        unsafe { xft.set_clip(text_clip) };
+                    }
                     // A node family is drawn through its own named font, so the document family
                     // (and its cached masks) stay untouched for every other run.
                     let drawn = match family {
                         Some(family) => {
-                            // SAFETY: same initialized backbuffer/display contract as `paint`.
-                            unsafe { xft.set_clip(text_clip) };
                             // SAFETY: same initialized backbuffer/display contract as `paint`.
                             unsafe {
                                 xft.draw_text_in(family.name(), x, y, *color, size, *weight, text)
@@ -403,13 +413,13 @@ impl X11App {
                             // SAFETY: same initialized backbuffer/display contract as `paint`.
                             unsafe { xft.set_preferred_family(document.ui_font_family()) };
                             // SAFETY: same initialized backbuffer/display contract as `paint`.
-                            unsafe { xft.set_clip(text_clip) };
-                            // SAFETY: same initialized backbuffer/display contract as `paint`.
                             unsafe { xft.draw_text(x, y, *color, size, *weight, text) }
                         }
                     };
-                    // SAFETY: same initialized backbuffer/display contract as `paint`.
-                    unsafe { xft.set_clip(None) };
+                    if clipped {
+                        // SAFETY: same initialized backbuffer/display contract as `paint`.
+                        unsafe { xft.set_clip(None) };
+                    }
                     drawn?;
                 } else {
                     // SAFETY: the app's display and colormap are initialized for this draw.

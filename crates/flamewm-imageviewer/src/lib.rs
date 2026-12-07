@@ -199,9 +199,10 @@ impl App {
     }
 
     /// Adopts the folder listing only while the window still holds just the opened file.
-    fn adopt_siblings(&mut self, path: PathBuf, mut images: Vec<PathBuf>) {
+    /// Returns whether it changed the shown image list.
+    fn adopt_siblings(&mut self, path: PathBuf, mut images: Vec<PathBuf>) -> bool {
         if self.images.len() != 1 || self.images[0] != path {
-            return;
+            return false;
         }
         if !images.contains(&path) {
             images.insert(0, path.clone());
@@ -209,6 +210,7 @@ impl App {
         self.index = images.iter().position(|image| *image == path).unwrap_or(0);
         self.images = images;
         self.prefetch_neighbours();
+        true
     }
 
     fn navigate(&mut self, forward: bool, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
@@ -284,12 +286,15 @@ impl App {
     }
 
     fn reply(&mut self, reply: Reply, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        match reply {
+        // A prefetch, a superseded load or a frame for an older viewport changes nothing on screen;
+        // repainting it rewrote every label and re-formatted the metadata text for no visible gain.
+        let changed = match reply {
             Reply::Loaded { generation, size } if generation == self.generation => {
                 self.size = Some(size);
                 self.message.clear();
                 self.refit();
                 self.request_view()?;
+                true
             }
             Reply::Failed {
                 generation,
@@ -298,18 +303,20 @@ impl App {
                 self.size = None;
                 self.framed = false;
                 self.message = message;
+                true
             }
             Reply::ViewFailed { seq, message }
                 if self.shown.is_some_and(|(shown, _, _)| shown == seq) =>
             {
                 self.message = message;
+                true
             }
             Reply::Frame { seq, size, pixels } => {
                 let Some((shown, at, _)) = self.shown else {
-                    return self.paint(doc);
+                    return Ok(());
                 };
                 if shown != seq {
-                    return self.paint(doc);
+                    return Ok(());
                 }
                 // Pixels, box position and box size go in one step: a frame is never drawn into
                 // another frame's box, so the image cannot show a stretched intermediate.
@@ -327,11 +334,12 @@ impl App {
                 doc.visible(PHOTO, true)?;
                 self.framed = true;
                 self.message.clear();
+                true
             }
             Reply::Siblings { path, images } => self.adopt_siblings(path, images),
-            _ => {}
-        }
-        self.paint(doc)
+            _ => false,
+        };
+        if changed { self.paint(doc) } else { Ok(()) }
     }
 
     fn action(

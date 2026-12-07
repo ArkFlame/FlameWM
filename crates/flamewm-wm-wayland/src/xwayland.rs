@@ -7,7 +7,7 @@
 //! strut from the work area. smithay 0.7 does not expose `_NET_WM_WINDOW_TYPE` or
 //! `_NET_WM_STRUT*`, so they are read through a second X connection to the `XWayland` display.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::os::fd::{AsFd, OwnedFd};
 
@@ -69,30 +69,76 @@ pub struct Props {
     event_driven: std::cell::Cell<bool>,
     /// Mapped Dock XIDs selected for property notifications on this connection.
     watched_docks: HashSet<X11Window>,
+    /// Last complete X11 bottom-to-top stack sent by `sync_xwayland_stacking`. An unchanged order
+    /// then re-issues no `ConfigureWindow` per window. `None` until a full pass succeeds.
+    last_stack: std::cell::RefCell<Option<Vec<X11Window>>>,
+}
+
+/// Interns every name in one pipeline: all requests are queued, then the replies are collected.
+fn intern_atoms<const N: usize>(
+    conn: &RustConnection,
+    names: [&str; N],
+) -> Result<[Atom; N], Box<dyn Error>> {
+    let cookies = names.map(|name| conn.intern_atom(false, name.as_bytes()));
+    let mut atoms = [0; N];
+    for (atom, cookie) in atoms.iter_mut().zip(cookies) {
+        *atom = cookie?.reply()?.atom;
+    }
+    Ok(atoms)
 }
 
 impl Props {
     pub fn connect(display: u32) -> Result<Self, Box<dyn Error>> {
         let (conn, _) = RustConnection::connect(Some(&format!(":{display}")))?;
-        let atom = |name: &str| -> Result<Atom, Box<dyn Error>> {
-            Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
-        };
+        // Queue every atom request before reading any reply: one round trip for all names
+        // instead of one blocking round trip per atom at startup.
+        let [
+            window_type,
+            dock,
+            desktop,
+            strut,
+            strut_partial,
+            corner_radius,
+            dock_band,
+            window_material,
+            gtk_frame_extents,
+            net_wm_state,
+            fullscreen,
+            net_wm_name,
+        ] = intern_atoms(
+            &conn,
+            [
+                "_NET_WM_WINDOW_TYPE",
+                "_NET_WM_WINDOW_TYPE_DOCK",
+                "_NET_WM_WINDOW_TYPE_DESKTOP",
+                "_NET_WM_STRUT",
+                "_NET_WM_STRUT_PARTIAL",
+                "_FLAMEWM_DOCK_CORNER_RADIUS",
+                "_FLAMEWM_DOCK_BAND",
+                "_FLAMEWM_WINDOW_MATERIAL",
+                "_GTK_FRAME_EXTENTS",
+                "_NET_WM_STATE",
+                "_NET_WM_STATE_FULLSCREEN",
+                "_NET_WM_NAME",
+            ],
+        )?;
         let props = Self {
-            window_type: atom("_NET_WM_WINDOW_TYPE")?,
-            dock: atom("_NET_WM_WINDOW_TYPE_DOCK")?,
-            desktop: atom("_NET_WM_WINDOW_TYPE_DESKTOP")?,
-            strut: atom("_NET_WM_STRUT")?,
-            strut_partial: atom("_NET_WM_STRUT_PARTIAL")?,
-            corner_radius: atom("_FLAMEWM_DOCK_CORNER_RADIUS")?,
-            dock_band: atom("_FLAMEWM_DOCK_BAND")?,
-            window_material: atom("_FLAMEWM_WINDOW_MATERIAL")?,
-            gtk_frame_extents: atom("_GTK_FRAME_EXTENTS")?,
-            net_wm_state: atom("_NET_WM_STATE")?,
-            fullscreen: atom("_NET_WM_STATE_FULLSCREEN")?,
-            net_wm_name: atom("_NET_WM_NAME")?,
+            window_type,
+            dock,
+            desktop,
+            strut,
+            strut_partial,
+            corner_radius,
+            dock_band,
+            window_material,
+            gtk_frame_extents,
+            net_wm_state,
+            fullscreen,
+            net_wm_name,
             _compositor_owner: None,
             event_driven: std::cell::Cell::new(false),
             watched_docks: HashSet::new(),
+            last_stack: std::cell::RefCell::new(None),
             conn,
         };
         Ok(props)
@@ -149,7 +195,9 @@ impl Props {
 
     /// Drain queued watched X11 property events; values are fetched by the compositor callback.
     fn drain_strut_events(&mut self) -> Result<HashSet<X11Window>, Box<dyn Error>> {
-        let mut affected = HashSet::new();
+        // Most drains see only managed-window property events, so the set is allocated on the
+        // first relevant event instead of on every call.
+        let mut affected = None;
         while let Some(event) = self.conn.poll_for_event()? {
             if let X11Event::PropertyNotify(event) = event
                 && self.watched_docks.contains(&event.window)
@@ -158,10 +206,12 @@ impl Props {
                     || event.atom == self.dock_band
                     || event.atom == self.window_material)
             {
-                affected.insert(event.window);
+                affected
+                    .get_or_insert_with(HashSet::new)
+                    .insert(event.window);
             }
         }
-        Ok(affected)
+        Ok(affected.unwrap_or_default())
     }
 
     /// Smithay really composites the `XWayland` client buffers, including their alpha. Advertise
@@ -227,6 +277,28 @@ impl Props {
             .unwrap_or_default()
     }
 
+    /// Reads several 32-bit properties in one pipelined batch. Every request is queued before
+    /// the first reply is awaited, so N properties cost one round trip instead of N.
+    fn read32_many(&self, requests: &[(X11Window, Atom, AtomEnum)]) -> Vec<Vec<u32>> {
+        let cookies: Vec<_> = requests
+            .iter()
+            .map(|&(window, property, ty)| {
+                self.conn
+                    .get_property(false, window, property, ty, 0, 64)
+                    .ok()
+            })
+            .collect();
+        cookies
+            .into_iter()
+            .map(|cookie| {
+                cookie
+                    .and_then(|cookie| cookie.reply().ok())
+                    .and_then(|reply| reply.value32().map(std::iter::Iterator::collect))
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
     /// One-time title read when mapping the window. X11 title strings are not in Wayland
     /// buffer pixels; the compositor needs the `WM_NAME` to paint its native titlebar.
     pub fn title(&self, window: X11Window) -> Option<String> {
@@ -285,6 +357,20 @@ impl Props {
         parse_window_material(&self.read32(window, self.window_material, AtomEnum::CARDINAL))
     }
 
+    /// Fullscreen state, GTK frame extents and window material of a mapped window in one
+    /// pipelined batch: three property requests, one round trip instead of three.
+    fn window_map_properties(&self, window: X11Window) -> (bool, bool, (u8, u8)) {
+        let values = self.read32_many(&[
+            (window, self.net_wm_state, AtomEnum::ATOM),
+            (window, self.gtk_frame_extents, AtomEnum::CARDINAL),
+            (window, self.window_material, AtomEnum::CARDINAL),
+        ]);
+        let fullscreen = values[0].contains(&self.fullscreen);
+        let gtk_nonzero = values[1].iter().take(4).any(|edge| *edge != 0);
+        let material = parse_window_material(&values[2]);
+        (fullscreen, gtk_nonzero, material)
+    }
+
     pub fn kind(&self, window: X11Window) -> Kind {
         let types = self.read32(window, self.window_type, AtomEnum::ATOM);
         if types.contains(&self.dock) {
@@ -296,24 +382,47 @@ impl Props {
         }
     }
 
-    /// Screen-edge reservation as `[left, right, top, bottom]`.
-    pub fn strut(&self, window: X11Window) -> Option<[i32; 4]> {
-        let partial = self.read32(window, self.strut_partial, AtomEnum::CARDINAL);
-        let values = if partial.len() >= 4 {
-            partial
-        } else {
-            self.read32(window, self.strut, AtomEnum::CARDINAL)
-        };
-        if values.len() < 4 || values[..4].iter().all(|value| *value == 0) {
-            return None;
+    /// Strut, corner radius and floating band of every Dock, in one pipelined batch: four
+    /// property requests per dock but a single round trip for all of them.
+    fn dock_properties(
+        &self,
+        docks: &[X11Window],
+    ) -> Vec<(Option<[i32; 4]>, u32, Option<[u32; 4]>)> {
+        let mut requests = Vec::with_capacity(docks.len() * 4);
+        for &xid in docks {
+            requests.push((xid, self.strut_partial, AtomEnum::CARDINAL));
+            requests.push((xid, self.strut, AtomEnum::CARDINAL));
+            requests.push((xid, self.corner_radius, AtomEnum::CARDINAL));
+            requests.push((xid, self.dock_band, AtomEnum::CARDINAL));
         }
-        Some([
-            values[0] as i32,
-            values[1] as i32,
-            values[2] as i32,
-            values[3] as i32,
-        ])
+        self.read32_many(&requests)
+            .chunks_exact(4)
+            .map(|values| {
+                let strut = strut_from_values(&values[0], &values[1]);
+                let corner_radius = values[2].first().copied().unwrap_or(0);
+                let dock_band = match values[3].as_slice() {
+                    [x, y, w, h, ..] if *w > 0 && *h > 0 => Some([*x, *y, *w, *h]),
+                    _ => None,
+                };
+                (strut, corner_radius, dock_band)
+            })
+            .collect()
     }
+}
+
+/// Reservation from the `_NET_WM_STRUT_PARTIAL` and `_NET_WM_STRUT` values: the partial list wins
+/// when it carries the four edges, else the legacy list.
+fn strut_from_values(partial: &[u32], strut: &[u32]) -> Option<[i32; 4]> {
+    let values = if partial.len() >= 4 { partial } else { strut };
+    if values.len() < 4 || values[..4].iter().all(|value| *value == 0) {
+        return None;
+    }
+    Some([
+        values[0] as i32,
+        values[1] as i32,
+        values[2] as i32,
+        values[3] as i32,
+    ])
 }
 
 fn parse_window_material(values: &[u32]) -> (u8, u8) {
@@ -583,8 +692,8 @@ impl State {
         self.xwm = Some(wm);
         self.display_number = Some(display);
         eprintln!("flamewm-wayland: XWayland ready on DISPLAY=:{display}");
-        for program in self.autostart.clone() {
-            self.spawn(&program, &[]);
+        for program in &self.autostart {
+            self.spawn(program, &[]);
         }
     }
 
@@ -598,24 +707,26 @@ impl State {
         } else {
             (cascade.w, cascade.h)
         };
+        // One pipelined property read for the map facts; the title stays a separate read.
+        let properties = self
+            .props
+            .as_ref()
+            .map(|props| props.window_map_properties(window.window_id()));
         // Fullscreen set before the map arrives as state, not as a later request.
-        let wants_fullscreen = window.is_fullscreen()
-            || self
-                .props
-                .as_ref()
-                .is_some_and(|props| props.is_fullscreen(window.window_id()));
+        let wants_fullscreen =
+            window.is_fullscreen() || properties.is_some_and(|(fullscreen, _, _)| fullscreen);
         self.model
             .add(id, Rect::new(cascade.x, cascade.y, w, h), workspace);
-        let client_side = self.x11_frame_is_client_side(&window);
+        let client_side = crate::model::x11_client_side(
+            window.is_decorated(),
+            properties.is_some_and(|(_, gtk_nonzero, _)| gtk_nonzero),
+        );
         self.model.set_client_side(id, client_side);
         let watch_result = self
             .props
             .as_mut()
             .map(|props| props.watch_window(window.window_id()));
-        if let Some(material) = self
-            .props
-            .as_ref()
-            .map(|props| props.window_material(window.window_id()))
+        if let Some((_, _, material)) = properties
             && let Some(managed) = self.model.get_mut(id)
         {
             managed.material = material;
@@ -648,18 +759,16 @@ impl State {
         {
             eprintln!("flamewm-wayland: cannot watch Dock properties for 0x{wid:x}: {error}");
         }
-        let strut = (kind == Kind::Dock)
-            .then(|| self.props.as_ref().and_then(|props| props.strut(wid)))
-            .flatten();
-        // Docks and translucent popups publish a corner radius; the compositor masks their backdrop
-        // tile with it. Desktop surfaces never carry a backdrop, so they are not read.
-        let corner_radius = match self.props.as_ref() {
-            Some(props) if kind != Kind::Desktop => props.corner_radius(wid),
-            _ => 0,
-        };
-        let dock_band = match (kind, self.props.as_ref()) {
-            (Kind::Dock, Some(props)) => props.dock_band(wid),
-            _ => None,
+        // One pipelined batch for a Dock's strut, corner radius and band; other kinds only need
+        // the corner radius (desktop surfaces carry no backdrop at all).
+        let (strut, corner_radius, dock_band) = match (kind, self.props.as_ref()) {
+            (Kind::Dock, Some(props)) => props
+                .dock_properties(&[wid])
+                .pop()
+                .unwrap_or((None, 0, None)),
+            (Kind::Desktop, _) => (None, 0, None),
+            (_, Some(props)) => (None, props.corner_radius(wid), None),
+            _ => (None, 0, None),
         };
         self.unmanaged
             .retain(|entry| entry.surface.window_id() != wid);
@@ -671,7 +780,9 @@ impl State {
             corner_radius,
             dock_band,
         });
-        self.reflow_if_work_area_changed();
+        if kind == Kind::Dock {
+            self.reflow_if_work_area_changed();
+        }
         // XWayland routes buttons by X stacking rather than Wayland's pointer focus. Reapply the
         // compositor's complete relative X11 order after each map, including desktop surfaces.
         self.sync_xwayland_stacking();
@@ -702,51 +813,37 @@ impl State {
     }
 
     fn refresh_dock_strut(&mut self, window: &X11Surface) {
-        let xid = window.window_id();
-        if self
-            .unmanaged
-            .iter()
-            .any(|entry| entry.kind == Kind::Dock && entry.surface.window_id() == xid)
-        {
-            self.refresh_dock_strut_ids([xid]);
-        }
+        // `refresh_dock_strut_ids` drops ids that are not a tracked Dock, so no pre-scan here.
+        self.refresh_dock_strut_ids([window.window_id()]);
     }
 
     fn refresh_dock_strut_ids(&mut self, docks: impl IntoIterator<Item = X11Window>) {
+        // Property events also name managed windows (material, strut atoms); only a tracked Dock
+        // has reservations to read, so the other ids are dropped before any X request. Each id is
+        // resolved to its list index once; the update pass writes through that index instead of
+        // scanning the whole unmanaged list again per dock.
+        let tracked: Vec<(usize, X11Window)> = docks
+            .into_iter()
+            .filter_map(|xid| {
+                self.unmanaged
+                    .iter()
+                    .position(|entry| entry.kind == Kind::Dock && entry.surface.window_id() == xid)
+                    .map(|index| (index, xid))
+            })
+            .collect();
         let Some(props) = self.props.as_ref() else {
             return;
         };
-        // Property events also name managed windows (material, strut atoms); only a tracked Dock
-        // has reservations to read, so the other ids skip the three blocking X round trips.
-        let updates: Vec<_> = docks
-            .into_iter()
-            .filter(|xid| {
-                self.unmanaged
-                    .iter()
-                    .any(|entry| entry.kind == Kind::Dock && entry.surface.window_id() == *xid)
-            })
-            .map(|xid| {
-                (
-                    xid,
-                    props.strut(xid),
-                    props.corner_radius(xid),
-                    props.dock_band(xid),
-                )
-            })
-            .collect();
+        let xids: Vec<X11Window> = tracked.iter().map(|(_, xid)| *xid).collect();
+        // One pipelined batch for every dock: four requests each, one round trip in total.
+        let updates = props.dock_properties(&xids);
         let mut changed = false;
         let mut repaint = false;
-        for (xid, strut, corner_radius, dock_band) in updates {
-            if let Some(entry) = self
-                .unmanaged
-                .iter_mut()
-                .find(|entry| entry.kind == Kind::Dock && entry.surface.window_id() == xid)
-            {
-                changed |= replace_strut(&mut entry.strut, strut);
-                repaint |=
-                    std::mem::replace(&mut entry.corner_radius, corner_radius) != corner_radius;
-                repaint |= std::mem::replace(&mut entry.dock_band, dock_band) != dock_band;
-            }
+        for ((index, _), (strut, corner_radius, dock_band)) in tracked.into_iter().zip(updates) {
+            let entry = &mut self.unmanaged[index];
+            changed |= replace_strut(&mut entry.strut, strut);
+            repaint |= std::mem::replace(&mut entry.corner_radius, corner_radius) != corner_radius;
+            repaint |= std::mem::replace(&mut entry.dock_band, dock_band) != dock_band;
         }
         if changed {
             self.reflow_if_work_area_changed();
@@ -757,20 +854,26 @@ impl State {
     }
 
     fn refresh_window_material_ids(&mut self, windows: impl IntoIterator<Item = X11Window>) {
+        // One pass over the managed list against the requested ids, instead of searching the
+        // whole list once per id.
+        let requested: HashSet<X11Window> = windows.into_iter().collect();
+        let updates: Vec<(WindowId, X11Window)> = self
+            .x11
+            .iter()
+            .filter(|(_, window)| requested.contains(&window.window_id()))
+            .map(|(id, window)| (*id, window.window_id()))
+            .collect();
         let Some(props) = self.props.as_ref() else {
             return;
         };
-        let updates: Vec<_> = windows
-            .into_iter()
-            .filter_map(|xid| {
-                self.x11
-                    .iter()
-                    .find(|(_, window)| window.window_id() == xid)
-                    .map(|(id, _)| (*id, props.window_material(xid)))
-            })
+        // One pipelined batch for every changed window instead of one round trip each.
+        let requests: Vec<_> = updates
+            .iter()
+            .map(|(_, xid)| (*xid, props.window_material, AtomEnum::CARDINAL))
             .collect();
         let mut changed = false;
-        for (id, material) in updates {
+        for ((id, _), values) in updates.into_iter().zip(props.read32_many(&requests)) {
+            let material = parse_window_material(&values);
             if let Some(managed) = self.model.get_mut(id) {
                 changed |= std::mem::replace(&mut managed.material, material) != material;
             }
@@ -788,83 +891,98 @@ impl State {
         let Some(xwm) = self.xwm.as_mut() else {
             return;
         };
-        let visible_top_first = self.model.visible_top_first();
+        let visible: HashSet<WindowId> = self.model.visible_top_first_iter().collect();
+        let xid_by_id: HashMap<WindowId, X11Window> = self
+            .x11
+            .iter()
+            .map(|(id, window)| (*id, window.window_id()))
+            .collect();
         let order = x11_stacking_order(
             self.x11
                 .iter()
-                .filter(|(id, _)| !visible_top_first.contains(id))
+                .filter(|(id, _)| !visible.contains(id))
                 .map(|(_, window)| window.window_id()),
             self.unmanaged
                 .iter()
                 .filter(|entry| entry.below)
                 .map(|entry| entry.surface.window_id()),
-            visible_top_first.iter().rev().copied().filter_map(|id| {
-                self.x11
-                    .iter()
-                    .find(|(window_id, _)| *window_id == id)
-                    .map(|(_, window)| window.window_id())
-            }),
+            self.model
+                .visible_top_first_iter()
+                .rev()
+                .filter_map(|id| xid_by_id.get(&id).copied()),
             self.unmanaged
                 .iter()
                 .filter(|entry| !entry.below)
                 .map(|entry| entry.surface.window_id()),
         );
-        for xid in order {
-            let surface = self
-                .unmanaged
-                .iter()
-                .map(|entry| &entry.surface)
-                .chain(self.x11.iter().map(|(_, window)| window))
-                .find(|surface| surface.window_id() == xid);
-            let Some(surface) = surface else {
+        if let Some(props) = self.props.as_ref()
+            && props.last_stack.borrow().as_deref() == Some(order.as_slice())
+        {
+            return;
+        }
+        let surfaces: HashMap<X11Window, &X11Surface> = self
+            .unmanaged
+            .iter()
+            .map(|entry| &entry.surface)
+            .chain(self.x11.iter().map(|(_, window)| window))
+            .map(|surface| (surface.window_id(), surface))
+            .collect();
+        let mut synced = true;
+        for xid in order.iter().copied() {
+            let Some(surface) = surfaces.get(&xid) else {
                 continue;
             };
-            if let Err(error) = xwm.raise_window(surface) {
+            if let Err(error) = xwm.raise_window(*surface) {
+                synced = false;
                 eprintln!("flamewm-wayland: failed to restack XWayland window 0x{xid:x}: {error}");
             }
+        }
+        if synced && let Some(props) = self.props.as_ref() {
+            *props.last_stack.borrow_mut() = Some(order);
         }
     }
 
     /// Removes an X11 window from every list it may sit in and refocuses if it was focused.
     fn forget_x11(&mut self, window: &X11Surface) {
         let wid = window.window_id();
-        let was_dock = self
+        let unmanaged_index = self
             .unmanaged
             .iter()
-            .any(|entry| entry.kind == Kind::Dock && entry.surface.window_id() == wid);
-        let was_managed = self
+            .position(|entry| entry.surface.window_id() == wid);
+        let managed_index = self
             .x11
             .iter()
-            .any(|(_, managed)| managed.window_id() == wid);
-        if (was_dock || was_managed)
+            .position(|(_, managed)| managed.window_id() == wid);
+        let was_dock =
+            unmanaged_index.is_some_and(|index| self.unmanaged[index].kind == Kind::Dock);
+        if (was_dock || managed_index.is_some())
             && let Some(props) = self.props.as_mut()
         {
             props.unwatch_window(wid);
         }
-        self.unmanaged
-            .retain(|entry| entry.surface.window_id() != wid);
-        self.reflow_if_work_area_changed();
-        let Some(index) = self
-            .x11
-            .iter()
-            .position(|(_, managed)| managed.window_id() == wid)
-        else {
-            self.sync_xwayland_stacking();
-            self.request_redraw();
-            return;
-        };
-        let (id, _) = self.x11.remove(index);
-        self.model.remove(id);
-        self.titles.remove(&id);
-        if self.grab.is_some_and(
-            |grab| matches!(grab, Grab::Move { id: g, .. } | Grab::Resize { id: g, .. } if g == id),
-        ) {
-            self.grab = None;
+        if let Some(index) = unmanaged_index {
+            self.unmanaged.remove(index);
+            // Only a Dock carries a strut; other unmanaged kinds and managed windows leave the
+            // work area unchanged, so the reflow would be a no-op.
+            if was_dock {
+                self.reflow_if_work_area_changed();
+            }
         }
-        if self.focused == Some(id) {
-            self.focused = None;
-            self.refocus();
+        if let Some(index) = managed_index {
+            let (id, _) = self.x11.remove(index);
+            self.model.remove(id);
+            self.titles.remove(&id);
+            if self.grab.is_some_and(
+                |grab| matches!(grab, Grab::Move { id: g, .. } | Grab::Resize { id: g, .. } if g == id),
+            ) {
+                self.grab = None;
+            }
+            if self.focused == Some(id) {
+                self.focused = None;
+                self.refocus();
+            }
         }
+        // One restack and one repaint for either removal path; the early return repeated both.
         self.sync_xwayland_stacking();
         self.request_redraw();
     }

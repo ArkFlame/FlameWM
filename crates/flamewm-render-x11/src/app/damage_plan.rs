@@ -324,15 +324,20 @@ pub(crate) fn plan_region_paint(input: RegionInput<'_>) -> RedrawPlan {
     // reproduce the same pixels. This is only safe when interaction was the sole reason for the
     // redraw: if the document changed or damage was latched, an identical command list is not proof
     // that the pixels are current (a retained asset can change without its command fields changing).
-    let Some(region) = diff_region(old, input.new, input.viewport) else {
-        // `None` also means a changed command count (a hover style that adds a border or
-        // shadow emits one more command). Only equal lists may skip.
-        if input.interaction_only && old == input.new {
+    // Compare once up front: `diff_region` walks the same pair list, so an identical list would
+    // otherwise be compared twice.
+    if old == input.new {
+        if input.interaction_only {
             if plan_debug_enabled() {
                 eprintln!("FLAMEWM_PLAN skip reason=identical_commands");
             }
             return RedrawPlan::Skip;
         }
+        return full("no_local_diff");
+    }
+    let Some(region) = diff_region(old, input.new, input.viewport) else {
+        // `None` also means a changed command count (a hover style that adds a border or
+        // shadow emits one more command). Only equal lists may skip.
         return full("no_local_diff");
     };
     // Region painting is opt-in; the live default is a Full repaint of a real diff.
@@ -431,7 +436,8 @@ pub(crate) fn diff_strips(
     if old.len() != new.len() {
         return None;
     }
-    let mut strips = Vec::new();
+    // At most one strip per changed command; size once instead of regrowing per push.
+    let mut strips = Vec::with_capacity(old.len());
     for (before, after) in old.iter().zip(new) {
         if before == after {
             continue;

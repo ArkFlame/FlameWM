@@ -844,9 +844,17 @@ impl<T: ControlTransport> SettingsApplication<T> {
             None => None,
         };
         let nav_ink = accent_color.map(flamewm_ui_x11::on_accent_color);
-        for (slug, title, keywords) in NAV_PAGES {
+        // Fold the query once per projection and reuse the process-wide folded labels: the row loop
+        // used to lowercase every page title and keyword again for every row.
+        let nav_needle = (!self.nav_query.is_empty()).then(|| self.nav_query.to_lowercase());
+        for (index, (slug, _title, _keywords)) in NAV_PAGES.into_iter().enumerate() {
             let id = format!("nav-{slug}");
-            document.visible(&id, nav_page_matches(title, keywords, &self.nav_query))?;
+            document.visible(
+                &id,
+                nav_needle
+                    .as_deref()
+                    .is_none_or(|needle| nav_page_matches_at(index, needle)),
+            )?;
             if let Some(ink) = nav_ink {
                 if slug == selected_slug && !filtering {
                     document.foreground(&id, ink)?;

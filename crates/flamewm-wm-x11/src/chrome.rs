@@ -148,16 +148,19 @@ fn control_glyph_cache() -> &'static ControlGlyphCache {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Bounded cache insert: a full cache is cleared before the new entry lands.
-fn bounded_insert<K: Eq + std::hash::Hash, V>(
+/// Bounded cache insert: a full cache evicts one entry instead of clearing every cached glyph,
+/// which used to force a re-raster of all still-needed controls after each overflow.
+fn bounded_insert<K: Eq + std::hash::Hash + Clone, V>(
     cache: &Mutex<HashMap<K, V>>,
     capacity: usize,
     key: K,
     value: V,
 ) {
     if let Ok(mut cache) = cache.lock() {
-        if cache.len() >= capacity {
-            cache.clear();
+        if cache.len() >= capacity
+            && let Some(oldest) = cache.keys().next().cloned()
+        {
+            cache.remove(&oldest);
         }
         cache.insert(key, value);
     }

@@ -290,7 +290,19 @@ fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
-pub(super) fn send_frame_callbacks(state: &State) {
+/// A window fully inside one window above it is not seen, so its client gets one callback per
+/// `OCCLUDED_FRAME_INTERVAL` instead of one per refresh. Computed only when the scene was rebuilt;
+/// a cursor-only paint reuses the answer (`Drm::paint`), since the window stack did not change.
+pub(super) fn occluded_windows(state: &State) -> Vec<WindowId> {
+    let order: Vec<(WindowId, Rect)> = state
+        .model
+        .visible_top_first_iter()
+        .filter_map(|id| state.model.get(id).map(|window| (id, window.frame())))
+        .collect();
+    occlusion::occluded(&order)
+}
+
+pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId]) {
     let time = Duration::from_millis(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -311,15 +323,8 @@ pub(super) fn send_frame_callbacks(state: &State) {
                 .any(|layout| rects_overlap(rect, *layout))
         }
     };
-    // A window fully inside one window above it is not seen, so its client gets one callback per
-    // `OCCLUDED_FRAME_INTERVAL` instead of one per refresh. An uncovered window keeps the refresh
-    // pacing: a window revealed by a raise is never held behind a recent timestamp.
-    let order: Vec<(WindowId, Rect)> = state
-        .model
-        .visible_top_first_iter()
-        .filter_map(|id| state.model.get(id).map(|window| (id, window.frame())))
-        .collect();
-    let covered = occlusion::occluded(&order);
+    // An uncovered window keeps the refresh pacing: a window revealed by a raise is never held
+    // behind a recent timestamp.
     let throttle_for = |id: WindowId| {
         if covered.contains(&id) {
             Some(OCCLUDED_FRAME_INTERVAL)
@@ -327,13 +332,17 @@ pub(super) fn send_frame_callbacks(state: &State) {
             refresh
         }
     };
+    // One model lookup per id answers both hidden and on-screen; `is_hidden` re-found the same
+    // window in the stack, and the loop ran on every paint.
+    let current = state.model.current_workspace();
     for (id, top) in &state.toplevels {
         // Hidden windows are skipped: a frame callback unblocks the client's next commit, so a
         // window on another workspace or minimised would keep rasterising off screen every refresh.
-        if state.model.is_hidden(*id) {
+        let window = state.model.get(*id);
+        if window.is_some_and(|w| w.minimized || w.workspace != current) {
             continue;
         }
-        if state.model.get(*id).is_some_and(|w| !on_screen(w.frame())) {
+        if window.is_some_and(|w| !on_screen(w.frame())) {
             continue;
         }
         let surface = top.wl_surface();
@@ -348,8 +357,12 @@ pub(super) fn send_frame_callbacks(state: &State) {
     let managed_x11 = state
         .x11
         .iter()
-        .filter(|(id, _)| !state.model.is_hidden(*id))
-        .filter(|(id, _)| state.model.get(*id).is_none_or(|w| on_screen(w.frame())))
+        .filter(|(id, _)| {
+            state
+                .model
+                .get(*id)
+                .is_none_or(|w| !w.minimized && w.workspace == current && on_screen(w.frame()))
+        })
         .filter_map(|(id, window)| Some((throttle_for(*id), window.wl_surface()?)));
     let unmanaged_x11 = state
         .unmanaged

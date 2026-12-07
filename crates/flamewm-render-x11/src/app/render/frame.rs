@@ -105,8 +105,7 @@ impl X11App {
         // Depth-24 has no alpha: 0x00000000 would be opaque black under the panel corners.
         let clear = scene_clear_pixel(self.depth);
         unsafe { XSetForeground(self.display, self.gc, clear) };
-        unsafe { XSetClipMask(self.display, self.gc, 0) };
-        self.gc_clip = None;
+        self.reset_gc_clip();
         unsafe {
             XFillRectangle(
                 self.display,

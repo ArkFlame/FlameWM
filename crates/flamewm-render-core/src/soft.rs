@@ -186,11 +186,16 @@ pub fn fill_rounded_rect_cpu(
     // A fully opaque fill writes the colour directly; only a translucent one needs blending, so
     // the lookup tables are built for that case alone.
     let luts = (color[3] != 255).then(|| blend_luts(color, f32::from(color[3]) / 255.0));
-    for row in 0..outer.height {
+    // Rows outside the frame can neither be seen nor written: visit only the intersection, so a
+    // fill mostly off-screen costs its visible rows instead of all of them.
+    let row_start = u32::try_from((-i64::from(outer.y)).max(0))
+        .unwrap_or(u32::MAX)
+        .min(outer.height);
+    let row_end = u32::try_from((i64::from(height) - i64::from(outer.y)).max(0))
+        .unwrap_or(u32::MAX)
+        .min(outer.height);
+    for row in row_start..row_end {
         let y = outer.y + row as i32;
-        if !(0..height as i32).contains(&y) {
-            continue;
-        }
         let inset = row_inset(outer.width, outer.height, outer.radius, row) as i32;
         let start = (outer.x + inset).max(0);
         let end = (outer.x + outer.width as i32 - inset).min(width as i32);

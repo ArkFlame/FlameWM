@@ -471,13 +471,15 @@ fn decode_custom(
 }
 
 fn is_supported_wallpaper(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("png" | "svg" | "ppm" | "webp" | "jpg" | "jpeg" | "gif")
-    )
+    const SUPPORTED: [&str; 7] = ["png", "svg", "ppm", "webp", "jpg", "jpeg", "gif"];
+    // Case-insensitive compare without lowercasing the extension into a fresh String.
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            SUPPORTED
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
+        })
 }
 
 /// Decodes once at output size and drops the full-resolution source: full-root placement

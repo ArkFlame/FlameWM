@@ -35,6 +35,11 @@ impl<C: Connection> Wm<'_, C> {
         client: Window,
         layer: Option<StackLayer>,
     ) -> Result<(), ReplyError> {
+        let current = self.stack_layers.get(&client).copied();
+        if current == layer {
+            // Identical layer: no restack and no client-list republish.
+            return Ok(());
+        }
         match layer {
             Some(layer) => self.stack_layers.insert(client, layer),
             None => self.stack_layers.remove(&client),

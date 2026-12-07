@@ -268,6 +268,34 @@ pub fn project_start_highlight(
     Ok(())
 }
 
+/// Repaints only the rows whose highlight changed: the previous row is cleared and
+/// the next one painted. Pointer hover used to rewrite all eight backgrounds per move.
+pub fn project_start_highlight_delta(
+    document: &mut impl UiDocumentAccess,
+    previous: Option<usize>,
+    next: Option<usize>,
+) -> Result<(), String> {
+    if previous == next {
+        return Ok(());
+    }
+    if previous.is_none() {
+        // Nothing is painted yet: the full pass is the same eight clears plus the paint.
+        return project_start_highlight(document, next);
+    }
+    let accent = crate::projection::task_accent();
+    let mut slot_id = String::with_capacity("start-app-slot-".len() + 2);
+    for (index, color) in [
+        (previous, UiColor { a: 0, ..accent }),
+        (next, UiColor { a: 0x38, ..accent }),
+    ] {
+        let Some(index) = index else { continue };
+        slot_id.clear();
+        let _ = write!(&mut slot_id, "start-app-slot-{}", index + 1);
+        document.background(&slot_id, color)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

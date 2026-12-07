@@ -30,6 +30,65 @@ pub fn start_visible_results<'a>(
     }
 }
 
+/// Number of applications [`start_visible_results`] would list, without collecting
+/// them. Pointer motion and keyboard steps read only the count.
+#[must_use]
+fn start_visible_count(model: &StartModel, category: StartCategory, query: &str) -> usize {
+    if !query.trim().is_empty() {
+        return model.filtered_count(flamewm_shell_core::start_menu::StartCategory::All, query);
+    }
+    match category {
+        StartCategory::All => model.applications().len(),
+        StartCategory::Power => 0,
+        StartCategory::Favorites => {
+            model.filtered_count(flamewm_shell_core::start_menu::StartCategory::Favorites, "")
+        }
+        _ => model
+            .applications()
+            .iter()
+            .filter(|application| application_matches_category(application, category))
+            .count(),
+    }
+}
+
+/// Application at `index` of [`start_visible_results`], stopping at the match instead
+/// of collecting the whole list.
+#[must_use]
+fn start_visible_nth<'a>(
+    model: &'a StartModel,
+    category: StartCategory,
+    query: &str,
+    index: usize,
+) -> Option<&'a DesktopApplication> {
+    if !query.trim().is_empty() {
+        return model.filtered_nth(
+            flamewm_shell_core::start_menu::StartCategory::All,
+            query,
+            index,
+        );
+    }
+    match category {
+        StartCategory::All => model
+            .sorted_order()
+            .get(index)
+            .map(|&sorted| &model.applications()[sorted]),
+        StartCategory::Power => None,
+        StartCategory::Favorites => model.filtered_nth(
+            flamewm_shell_core::start_menu::StartCategory::Favorites,
+            "",
+            index,
+        ),
+        _ => model
+            .sorted_order()
+            .iter()
+            .filter_map(|&sorted| {
+                let application = &model.applications()[sorted];
+                application_matches_category(application, category).then_some(application)
+            })
+            .nth(index),
+    }
+}
+
 pub fn project_start(
     document: &mut impl UiDocumentAccess,
     model: &StartModel,
@@ -270,7 +329,7 @@ pub fn start_program_row_count(model: &StartModel, category: StartCategory, quer
     if model.view == StartView::AllPrograms && query.trim().is_empty() {
         return model.applications().len() + program_bucket_count(model) + SESSION_ROW_COUNT;
     }
-    start_visible_results(model, category, query).len()
+    start_visible_count(model, category, query)
 }
 
 /// Row at `index` of the Start list, without building the whole list.
@@ -284,59 +343,47 @@ pub fn start_program_row_at<'a>(
     if model.view == StartView::AllPrograms && query.trim().is_empty() {
         return all_programs_row_at(model, index);
     }
-    start_visible_results(model, category, query)
-        .into_iter()
-        .nth(index)
-        .map(ProgramRow::App)
+    start_visible_nth(model, category, query, index).map(ProgramRow::App)
 }
 
-/// Smallest heading after `after` (`None`: the smallest heading), or `None` at the end.
-/// One walk of the sorted application order serves both the count and the indexed row.
-fn next_program_bucket(model: &StartModel, after: Option<char>) -> Option<char> {
-    let applications = model.applications();
-    let mut next: Option<char> = None;
-    for &index in model.sorted_order() {
-        let bucket = program_bucket(&applications[index].name);
-        if after.is_some_and(|after| bucket <= after) {
-            continue;
-        }
-        next = Some(next.map_or(bucket, |best| best.min(bucket)));
-    }
-    next
-}
-
-/// Distinct letter headings of the All Programs list.
+/// Distinct letter headings of the All Programs list, in one pass over the sorted
+/// order instead of one minimum scan per heading. A `BTreeSet` keeps the heading
+/// order of [`all_programs_rows`] for any bucket char, not just ASCII.
 fn program_bucket_count(model: &StartModel) -> usize {
-    let mut count = 0;
-    let mut after = None;
-    while let Some(bucket) = next_program_bucket(model, after) {
-        count += 1;
-        after = Some(bucket);
+    let applications = model.applications();
+    let mut present = std::collections::BTreeSet::new();
+    for &index in model.sorted_order() {
+        present.insert(program_bucket(&applications[index].name));
     }
-    count
+    present.len()
 }
 
 /// Row `index` of the All Programs list: headings in letter order, each bucket in (name, id)
-/// order, then the session rows. Mirrors [`all_programs_rows`] without its key Vec and sort.
+/// order, then the session rows. Mirrors [`all_programs_rows`] without its key Vec and sort;
+/// the per-heading sizes are counted once, so a row lookup is one pass, not one scan per heading.
 fn all_programs_row_at(model: &StartModel, index: usize) -> Option<ProgramRow<'_>> {
     let applications = model.applications();
+    let order = model.sorted_order();
+    let mut counts: std::collections::BTreeMap<char, usize> = std::collections::BTreeMap::new();
+    for &i in order {
+        *counts
+            .entry(program_bucket(&applications[i].name))
+            .or_insert(0) += 1;
+    }
     let mut row = 0;
-    let mut after = None;
-    while let Some(bucket) = next_program_bucket(model, after) {
+    for (&bucket, &count) in &counts {
         if row == index {
             return Some(ProgramRow::Header(bucket));
         }
         row += 1;
-        for &i in model.sorted_order() {
-            let application = &applications[i];
-            if program_bucket(&application.name) == bucket {
-                if row == index {
-                    return Some(ProgramRow::App(application));
-                }
-                row += 1;
-            }
+        if index < row + count {
+            return order
+                .iter()
+                .filter(|&&i| program_bucket(&applications[i].name) == bucket)
+                .nth(index - row)
+                .map(|&i| ProgramRow::App(&applications[i]));
         }
-        after = Some(bucket);
+        row += count;
     }
     let session = index.checked_sub(row)?;
     [

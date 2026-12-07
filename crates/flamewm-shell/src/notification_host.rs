@@ -877,11 +877,10 @@ impl NotificationHost {
 }
 
 pub(super) fn display_text(value: &str, max_chars: usize) -> String {
-    let mut chars = value.chars();
-    let text: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{text}…")
-    } else {
-        text
+    // Find the cut on the byte index of the first dropped char: the old shape
+    // collected every kept char into a String even when nothing was dropped.
+    match value.char_indices().nth(max_chars) {
+        None => value.to_owned(),
+        Some((end, _)) => format!("{}…", &value[..end]),
     }
 }

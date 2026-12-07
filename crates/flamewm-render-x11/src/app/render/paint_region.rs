@@ -30,8 +30,7 @@ impl X11App {
         // Same depth-aware clear as `clear_scene`: a depth-24 backbuffer has no alpha, so 0 would
         // be opaque black in the repainted corners.
         unsafe { XSetForeground(self.display, self.gc, scene_clear_pixel(self.depth)) };
-        unsafe { XSetClipMask(self.display, self.gc, 0) };
-        self.gc_clip = None;
+        self.reset_gc_clip();
         unsafe {
             XFillRectangle(
                 self.display,
@@ -63,9 +62,7 @@ impl X11App {
         let reset = self.reset_destination_clip();
         let visits = painted?;
         reset?;
-        unsafe { XSetClipMask(self.display, self.gc, 0) };
-        self.gc_clip = None;
-        unsafe { XSetClipOrigin(self.display, self.gc, 0, 0) };
+        self.reset_gc_clip();
         unsafe {
             XCopyArea(
                 self.display,
@@ -96,14 +93,14 @@ impl X11App {
             return Err("paint_region has no cached paint".to_owned());
         };
         let count = cached.commands.len();
+        // One base pointer for the whole loop: `retained_command` re-opened the cache for every
+        // command, and `paint` never replaces it.
+        let commands = cached.commands.as_ptr();
         let viewport = (self.width, self.height);
         let mut visits = 0u64;
         for index in 0..count {
-            let Some(command) = self.retained_command(index) else {
-                continue;
-            };
             // SAFETY: index is below the cached count; `paint` does not replace the cache.
-            let command = unsafe { &*command };
+            let command = unsafe { &*commands.add(index) };
             // Commands that write no pixels (clips, the scrollbar track) always replay so the clip
             // stack and ordering match the Full path.
             let always = super::damage_plan::no_pixel_command(command);

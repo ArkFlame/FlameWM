@@ -84,6 +84,8 @@ pub(crate) struct ShellLoop {
     pub(crate) start_category: StartCategory,
     pub(crate) start_query: String,
     pub(crate) start_selection: flamewm_shell_core::selection::ListSelection,
+    /// Highlighted Start row last painted, so a hover repaints only the two changed rows.
+    pub(crate) start_highlight: Option<usize>,
     /// First visible Start application row (rows, not pixels); clamped at use.
     pub(crate) start_scroll: usize,
     pub(crate) desktop_hidden: Vec<flamewm_api::WindowRef>,
@@ -94,6 +96,9 @@ pub(crate) struct ShellLoop {
     /// Last task insertion marker written (panel, target, vertical). A drag motion that
     /// resolves to the same marker skips the redundant document rewrite.
     pub(crate) task_insert_marker: Option<(flamewm_ui_x11::SurfaceHandle, Option<usize>, bool)>,
+    /// Slot count of the armed task drag, resolved once on the first dragging motion.
+    /// Every later motion and the release reuse it instead of rebuilding the task states.
+    pub(crate) task_drag_slot_count: Option<usize>,
     /// File drag held over a taskbar entry: the hold timer, the taskbar output it lives on, and
     /// the instant the armed hold fires (feeds the shared wake).
     pub(crate) drag_hover: flamewm_shell::taskbar::drag_hover::DragHoverTimer<usize>,
@@ -268,6 +273,7 @@ impl ShellLoop {
             start_category: StartCategory::All,
             start_query: String::new(),
             start_selection: flamewm_shell_core::selection::ListSelection::default(),
+            start_highlight: None,
             start_scroll: 0,
             desktop_hidden: Vec::new(),
             launcher: Default::default(),
@@ -279,6 +285,7 @@ impl ShellLoop {
             drag_hover_at: None,
             task_press_target: None,
             task_insert_marker: None,
+            task_drag_slot_count: None,
             start_drag: None,
             start_open: false,
             start_error: None,

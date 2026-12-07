@@ -8,16 +8,22 @@ impl ShellLoop {
         &mut self,
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
-        let settings = self
-            .settings_cache
-            .clone()
-            .unwrap_or_else(|| flamewm_api::settings::SettingsSnapshot::new(0));
+        // Borrow the cached snapshot (or one stack default) instead of cloning the
+        // whole settings map for a read-only projection.
+        let fallback;
+        let settings = match self.settings_cache.as_ref() {
+            Some(settings) => settings,
+            None => {
+                fallback = flamewm_api::settings::SettingsSnapshot::new(0);
+                &fallback
+            }
+        };
         let highlight = self.overflow_row;
         runtime.with_document(self.surfaces.task_menu, |document| {
             projection::project_context_menu(
                 document,
                 self.shell.snapshot(),
-                &settings,
+                settings,
                 self.context_menu.as_ref(),
                 self.start_model.favorites(),
                 highlight,
@@ -380,25 +386,32 @@ impl ShellLoop {
                     ) else {
                         continue;
                     };
-                    let settings = self
-                        .settings_cache
-                        .clone()
-                        .unwrap_or_else(|| flamewm_api::settings::SettingsSnapshot::new(0));
-                    {
-                        let _project = shell_stage!("shell.context.open.project");
-                        runtime.with_document(self.surfaces.task_menu, |document| {
-                            projection::project_context_menu(
-                                document,
-                                self.shell.snapshot(),
-                                &settings,
-                                Some(&state),
-                                self.start_model.favorites(),
-                                None,
-                            )
-                        })?;
-                    }
-                    let backdrop =
-                        crate::entry::settings_projection::start_backdrop_percents(&settings);
+                    // Borrow the cached snapshot for this open only: the arm then
+                    // mutates other shell fields without cloning the settings map.
+                    let backdrop = {
+                        let fallback;
+                        let settings = match self.settings_cache.as_ref() {
+                            Some(settings) => settings,
+                            None => {
+                                fallback = flamewm_api::settings::SettingsSnapshot::new(0);
+                                &fallback
+                            }
+                        };
+                        {
+                            let _project = shell_stage!("shell.context.open.project");
+                            runtime.with_document(self.surfaces.task_menu, |document| {
+                                projection::project_context_menu(
+                                    document,
+                                    self.shell.snapshot(),
+                                    settings,
+                                    Some(&state),
+                                    self.start_model.favorites(),
+                                    None,
+                                )
+                            })?;
+                        }
+                        crate::entry::settings_projection::start_backdrop_percents(settings)
+                    };
                     self.context_menu = Some(state.clone());
                     self.overflow_row = None;
                     self.set_overflow_expanded(runtime, true)?;

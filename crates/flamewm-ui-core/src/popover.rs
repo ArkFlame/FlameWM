@@ -63,8 +63,14 @@ impl PopoverGeometry {
             PopoverEdge::Below,
             PopoverEdge::Above,
         ];
+        // `edge` is the first candidate, so remember its origin for the no-fit fallback instead
+        // of recomputing it after the loop.
+        let mut preferred = None;
         for candidate in candidates {
             let origin = Self::origin_for(source_rect, size, candidate, align, offset, work_area);
+            if preferred.is_none() {
+                preferred = Some(origin);
+            }
             if Self::fits(origin, size, work_area) {
                 return Self {
                     origin: Self::clamp_to_work_area(origin, size, work_area),
@@ -74,7 +80,9 @@ impl PopoverGeometry {
         }
         // Nothing fits: clamp preferred origin into the work area.
         let origin = Self::clamp_to_work_area(
-            Self::origin_for(source_rect, size, edge, align, offset, work_area),
+            preferred.unwrap_or_else(|| {
+                Self::origin_for(source_rect, size, edge, align, offset, work_area)
+            }),
             size,
             work_area,
         );

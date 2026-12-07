@@ -163,6 +163,14 @@ pub struct State {
     primary_name: String,
     /// Last work area per output, used to place snapped/maximized/fullscreen windows.
     cached_work_areas: Vec<(String, Rect)>,
+    /// A layer surface mapped, unmapped or changed its protocol state: the layer maps need one
+    /// `arrange` before the next work-area read. Work-area reads happen on every pointer motion of
+    /// a grab and every maximize, while layer changes are rare, so arranging on read only when this
+    /// is set removes the per-read whole-tree walk.
+    layer_layout_dirty: Cell<bool>,
+    /// Logical primary output size the layer maps were last arranged for. A backend resize or a
+    /// control-service scale change re-anchors layers even without a layer event.
+    arranged_output_size: Cell<(i32, i32)>,
     /// Dock cut from the work area, from `dock.*` settings; `None` while the dock is hidden.
     pub(crate) dock_reserve: Option<(ReserveEdge, i32)>,
     pub damage: OutputDamageTracker,
@@ -383,6 +391,8 @@ impl State {
             output_size: Size::from((1280, 800)),
             primary_name,
             cached_work_areas: Vec::new(),
+            layer_layout_dirty: Cell::new(true),
+            arranged_output_size: Cell::new((0, 0)),
             dock_reserve: None,
             damage,
             model,
@@ -491,6 +501,9 @@ impl State {
         self.output_global = Some(output.create_global::<State>(&self.display));
         self.damage = OutputDamageTracker::from_output(&output);
         self.output = output;
+        // The cache is documented as the primary output's name: a backend rename must refresh it,
+        // or every primary-name comparison falls back to a full handle scan.
+        name.clone_into(&mut self.primary_name);
     }
 
     /// Output resized by the nested host window: update the mode and re-fit fullscreen windows.
@@ -588,10 +601,12 @@ impl State {
     /// Usable area: the output minus layer-shell exclusive zones (panels).
     /// Layer-shell zones and X11 docks (`_NET_WM_STRUT*`) both shrink the usable area.
     pub fn work_area(&self) -> Rect {
-        // The zone stays empty until arrange() runs, which layer-shell events alone trigger; without
-        // a layer surface every maximize would get a 0x0 work area.
-        let mut map = layer_map_for_output(&self.output);
-        map.arrange();
+        // The zone stays empty until arrange() runs; a layer event marks the map dirty and this
+        // read pays for the one arrange. Repeated reads (pointer motion of a grab, maximize,
+        // fullscreen) then only query the already-arranged zone instead of walking every layer
+        // surface tree again.
+        self.arrange_layers_if_dirty();
+        let map = layer_map_for_output(&self.output);
         let zone: Rectangle<i32, Logical> = map.non_exclusive_zone();
         let size = (self.output_size.w, self.output_size.h);
         let struts = self.struts_on(&self.primary_name, size);
@@ -602,8 +617,33 @@ impl State {
         )
     }
 
+    /// Marks the layer maps as needing one `arrange` before the next work-area read.
+    pub(crate) fn mark_layer_layout_dirty(&self) {
+        self.layer_layout_dirty.set(true);
+    }
+
+    /// Arranges every layer map once after a layer change. `arrange` walks each layer surface tree
+    /// and its popups, so it must not run per work-area read: only a layer event or an output size
+    /// change makes it stale.
+    fn arrange_layers_if_dirty(&self) {
+        let size = (self.output_size.w, self.output_size.h);
+        if !self.layer_layout_dirty.replace(false) && self.arranged_output_size.get() == size {
+            return;
+        }
+        self.arranged_output_size.set(size);
+        layer_map_for_output(&self.output).arrange();
+        for out in &self.output_handles {
+            layer_map_for_output(out).arrange();
+        }
+    }
+
     /// Sanitized unmanaged struts that reserve space on output `name`, in its local coordinates.
     fn struts_on(&self, name: &str, size: (i32, i32)) -> Vec<[i32; 4]> {
+        // Most sessions have no strut at all (or the dock publishes none): building the owned
+        // list, the per-output Vec and the sanitized copy for nothing is the common-case waste.
+        if self.unmanaged.iter().all(|entry| entry.strut.is_none()) {
+            return Vec::new();
+        }
         let owned: Vec<(Rect, [i32; 4])> = self
             .unmanaged
             .iter()
@@ -647,8 +687,8 @@ impl State {
             return self.work_area();
         }
         let out = self.output_handle(name);
-        let mut map = layer_map_for_output(&out);
-        map.arrange();
+        self.arrange_layers_if_dirty();
+        let map = layer_map_for_output(&out);
         let zone = map.non_exclusive_zone();
         let zone = Rect::new(zone.loc.x, zone.loc.y, zone.size.w, zone.size.h);
         let output = self.output_rect_on(name);
@@ -730,36 +770,31 @@ impl State {
         let mut fitted = Vec::new();
         for (name, previous, work) in &changed {
             let rect = self.output_rect_on(name);
-            let ids: Vec<WindowId> = self
-                .model
-                .managed()
-                .iter()
-                .filter(|window| self.rect_on_output(window.rect, name))
-                .map(|window| window.id)
-                .collect();
-            // Floating windows only need pulling back when this output's usable area itself changed
-            // (resize, unplug or panel); otherwise they keep the spot the user put them.
-            let floating: Vec<WindowId> = self
-                .model
-                .managed()
-                .iter()
-                .filter(|window| window.mode == Mode::Normal && ids.contains(&window.id))
-                .map(|window| window.id)
-                .collect();
+            // One pass classifies the managed stack for this output. The previous code walked the
+            // whole stack three times and tested membership with `Vec::contains`, which made each
+            // output's reflow O(windows²).
+            let mut ids: Vec<WindowId> = Vec::new();
+            let mut floating: Vec<WindowId> = Vec::new();
+            let mut fullscreen: Vec<WindowId> = Vec::new();
+            for window in self.model.managed() {
+                if !self.rect_on_output(window.rect, name) {
+                    continue;
+                }
+                ids.push(window.id);
+                match window.mode {
+                    Mode::Normal => floating.push(window.id),
+                    Mode::Fullscreen => fullscreen.push(window.id),
+                    Mode::Snapped(_) | Mode::Maximized => {}
+                }
+            }
+            ids.sort_unstable();
             fitted.extend(refit_model_placements(
                 &mut self.model,
                 *previous,
                 *work,
-                |window| ids.contains(&window.id),
+                |window| ids.binary_search(&window.id).is_ok(),
             ));
             // Fullscreen follows the whole output, not the work area the refit just laid out.
-            let fullscreen: Vec<WindowId> = self
-                .model
-                .managed()
-                .iter()
-                .filter(|window| window.mode == Mode::Fullscreen && ids.contains(&window.id))
-                .map(|window| window.id)
-                .collect();
             for id in fullscreen {
                 self.model.set_rect(id, rect);
                 if !fitted.contains(&id) {
@@ -844,24 +879,35 @@ impl State {
         let activated = self.focused == Some(id);
         if let Some(window) = self.x11_window(id).cloned() {
             let _ = window.set_activated(activated);
-            let _ = window.set_maximized(managed.mode == Mode::Maximized);
-            let _ = window.set_fullscreen(managed.mode == Mode::Fullscreen);
+            let maximized = managed.mode == Mode::Maximized;
+            if window.is_maximized() != maximized {
+                let _ = window.set_maximized(maximized);
+            }
+            let fullscreen = managed.mode == Mode::Fullscreen;
+            if window.is_fullscreen() != fullscreen {
+                let _ = window.set_fullscreen(fullscreen);
+            }
+            let current = window.geometry();
             // A fullscreen client keeps its own mode size; the output rect only places it and the
             // stretch fills the output. Every other X11 window takes the managed rect.
-            let size = if managed.mode == Mode::Fullscreen {
-                let current = window.geometry().size;
-                if current.w > 0 && current.h > 0 {
-                    (current.w, current.h)
+            let size = if fullscreen {
+                if current.size.w > 0 && current.size.h > 0 {
+                    (current.size.w, current.size.h)
                 } else {
                     (managed.rect.w, managed.rect.h)
                 }
             } else {
                 (managed.rect.w, managed.rect.h)
             };
-            let _ = window.configure(Rectangle::<i32, Logical>::new(
+            let target = Rectangle::<i32, Logical>::new(
                 Point::from((managed.rect.x, managed.rect.y)),
                 Size::from(size),
-            ));
+            );
+            // ConfigureWindow is an X round trip: a focus-only update (activated) leaves the
+            // geometry untouched and must not send it again.
+            if current != target {
+                let _ = window.configure(target);
+            }
             return;
         }
         let Some(surface) = self.toplevel(id).cloned() else {
@@ -940,13 +986,17 @@ impl std::fmt::Debug for State {
 
 /// Shrinks `area` by the largest reservation on each edge.
 pub fn reserve_struts(area: Rect, struts: impl Iterator<Item = [i32; 4]>) -> Rect {
-    let (mut left, mut right, mut top, mut bottom) = (0, 0, 0, 0);
-    for [l, r, t, b] in struts {
-        left = left.max(l);
-        right = right.max(r);
-        top = top.max(t);
-        bottom = bottom.max(b);
-    }
+    let folded = struts.fold([0_i32; 4], |mut folded, strut| {
+        for (slot, value) in folded.iter_mut().zip(strut) {
+            *slot = (*slot).max(value);
+        }
+        folded
+    });
+    reserve_struts_max(area, folded)
+}
+
+/// [`reserve_struts`] for the already-folded per-edge maximum.
+fn reserve_struts_max(area: Rect, [left, right, top, bottom]: [i32; 4]) -> Rect {
     let x0 = area.x + left;
     let y0 = area.y + top;
     let x1 = (area.x + area.w - right).max(x0);
@@ -1078,13 +1128,15 @@ mod dock_work_area_tests {
 /// own strut is already in `struts` when it touches its edge, so the same rule X11 applies skips
 /// that edge instead of reserving it twice.
 fn work_area_with_dock(zone: Rect, struts: &[[i32; 4]], dock: Option<(ReserveEdge, i32)>) -> Rect {
-    let work = reserve_struts(zone, struts.iter().copied());
+    // One fold feeds both the edge reservation and the Dock's uncovered-edge check; this used to
+    // walk the strut list twice for the same per-edge maximum.
     let folded = struts.iter().fold([0_i64; 4], |mut folded, strut| {
         for (slot, value) in folded.iter_mut().zip(strut) {
             *slot = (*slot).max(i64::from(*value));
         }
         folded
     });
+    let work = reserve_struts_max(zone, folded.map(|value| value as i32));
     cut_dock(
         work,
         dock_reserve::dock_reserve_uncovered_by_struts(folded, dock),

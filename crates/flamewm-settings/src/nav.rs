@@ -131,11 +131,39 @@ pub(crate) fn nav_page_matches(title: &str, keywords: &[&str], query: &str) -> b
             .any(|keyword| keyword.to_lowercase().contains(&needle))
 }
 
+/// Lowercased title and keywords of `NAV_PAGES`, folded once. The nav search re-runs on every
+/// keystroke (once per row and again for the empty state), and each check used to fold every label
+/// and keyword into fresh strings.
+static NAV_FOLDED: std::sync::LazyLock<Vec<(String, Vec<String>)>> =
+    std::sync::LazyLock::new(|| {
+        NAV_PAGES
+            .iter()
+            .map(|(_, title, keywords)| {
+                (
+                    title.to_lowercase(),
+                    keywords
+                        .iter()
+                        .map(|keyword| keyword.to_lowercase())
+                        .collect(),
+                )
+            })
+            .collect()
+    });
+
+/// `nav_page_matches` for `NAV_PAGES[index]`, against an already lowercased `needle`.
+pub(crate) fn nav_page_matches_at(index: usize, needle: &str) -> bool {
+    NAV_FOLDED.get(index).is_some_and(|(title, keywords)| {
+        title.contains(needle) || keywords.iter().any(|keyword| keyword.contains(needle))
+    })
+}
+
 /// True when at least one sidebar page matches `query`; an empty query matches every page.
 pub(crate) fn nav_has_matches(query: &str) -> bool {
-    NAV_PAGES
-        .iter()
-        .any(|(_, title, keywords)| nav_page_matches(title, keywords, query))
+    if query.is_empty() {
+        return true;
+    }
+    let needle = query.to_lowercase();
+    (0..NAV_PAGES.len()).any(|index| nav_page_matches_at(index, &needle))
 }
 
 /// Slug of the first sidebar page, in row order, that matches a non-empty `query`.
@@ -144,10 +172,10 @@ pub(crate) fn nav_first_match(query: &str) -> Option<&'static str> {
     if query.is_empty() {
         return None;
     }
-    NAV_PAGES
-        .iter()
-        .find(|(_, title, keywords)| nav_page_matches(title, keywords, query))
-        .map(|(slug, _, _)| *slug)
+    let needle = query.to_lowercase();
+    (0..NAV_PAGES.len())
+        .find(|&index| nav_page_matches_at(index, &needle))
+        .map(|index| NAV_PAGES[index].0)
 }
 
 /// Top of the active-row indicator for sidebar index `index`, from the same layout as the CSS rows.

@@ -350,7 +350,19 @@ fn pager_cells(
         .collect()
 }
 
-/// Pager columns, box and cell visibility for `cells`; no labels or fills.
+/// Mark the pager cell each projected workspace occupies. One pass over the
+/// workspaces replaces an `any` scan of the same list for every cell.
+fn shown_cells(cells: &[(usize, WorkspaceView)]) -> [bool; PAGER_CELLS + 1] {
+    let mut shown = [false; PAGER_CELLS + 1];
+    for (cell, _) in cells {
+        if let Some(slot) = shown.get_mut(*cell) {
+            *slot = true;
+        }
+    }
+    shown
+}
+
+/// Pager columns, box and cell visibility for `shown`; no labels or fills.
 ///
 /// `workspace-column-j` is an absolutely positioned child of the pager, so
 /// hidden columns consume no space and the visible ones keep the screen
@@ -359,7 +371,7 @@ fn pager_cells(
 fn project_pager_layout(
     document: &mut impl UiDocumentAccess,
     snapshot: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
-    cells: &[(usize, WorkspaceView)],
+    shown: &[bool],
 ) -> Result<(), String> {
     let columns = pager_columns(snapshot.map_or(0, |snapshot| snapshot.count));
     document.size(
@@ -388,7 +400,7 @@ fn project_pager_layout(
     for cell in 1..=PAGER_CELLS {
         id.clear();
         let _ = write!(id, "workspace-{cell}");
-        document.visible(&id, cells.iter().any(|(occupied, _)| *occupied == cell))?;
+        document.visible(&id, shown.get(cell).copied().unwrap_or(false))?;
     }
     Ok(())
 }
@@ -410,8 +422,19 @@ pub(crate) fn project_pager_visibility(
     document: &mut impl UiDocumentAccess,
     snapshot: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
 ) -> Result<(), String> {
-    let cells = pager_cells(snapshot);
-    project_pager_layout(document, snapshot, &cells)
+    // Geometry only needs the occupied cells: derive them from the workspace
+    // indices instead of building every `WorkspaceView` (labels and names).
+    let mut shown = [false; PAGER_CELLS + 1];
+    if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.count >= 2) {
+        for index in 0..snapshot.count {
+            if let Some(cell) = pager_cell(index, snapshot.count) {
+                if let Some(slot) = shown.get_mut(cell) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    project_pager_layout(document, snapshot, &shown)
 }
 
 /// Pager pass: columns, box, cell visibility, labels and fills.
@@ -423,7 +446,8 @@ pub(crate) fn project_pager(
     snapshot: Option<&flamewm_api::workspace::WorkspaceSnapshot>,
 ) -> Result<(), String> {
     let cells = pager_cells(snapshot);
-    project_pager_layout(document, snapshot, &cells)?;
+    let shown = shown_cells(&cells);
+    project_pager_layout(document, snapshot, &shown)?;
     let mut cell_id = String::with_capacity(16);
     for (cell, workspace) in cells {
         cell_id.clear();
@@ -567,14 +591,21 @@ fn project_taskbar_metrics(
     document.font_size("clock-time", scaled(CLOCK_TIME_FONT))?;
     document.font_size("clock-date", scaled(CLOCK_DATE_FONT))?;
     document.font_size("tray-weather-temp", scaled(TRAY_WEATHER_FONT))?;
+    let slot_size = if vertical {
+        (inner, scaled(TASK_SLOT_WIDTH))
+    } else {
+        (scaled(TASK_SLOT_WIDTH), inner)
+    };
+    // Two reused id buffers: the eight slots no longer format sixteen fresh strings.
+    let mut slot_id = String::with_capacity("task-slot-".len() + 2);
+    let mut icon_id = String::with_capacity("task-slot-".len() + "-icon".len() + 2);
     for slot in 1..=TASK_SLOT_COUNT {
-        let slot_size = if vertical {
-            (inner, scaled(TASK_SLOT_WIDTH))
-        } else {
-            (scaled(TASK_SLOT_WIDTH), inner)
-        };
-        document.size(&format!("task-slot-{slot}"), slot_size.0, slot_size.1)?;
-        document.size(&format!("task-slot-{slot}-icon"), icon, icon)?;
+        slot_id.clear();
+        let _ = write!(slot_id, "task-slot-{slot}");
+        icon_id.clear();
+        let _ = write!(icon_id, "task-slot-{slot}-icon");
+        document.size(&slot_id, slot_size.0, slot_size.1)?;
+        document.size(&icon_id, icon, icon)?;
     }
     let glyph = scaled(TRAY_ICON_LOGICAL_PX);
     for id in TRAY_GLYPH_IDS {

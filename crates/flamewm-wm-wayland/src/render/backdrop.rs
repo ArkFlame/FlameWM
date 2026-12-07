@@ -275,8 +275,14 @@ pub(super) fn crop_capture(
         })
         .collect();
     let mut out = vec![0_u8; w * h * 4];
-    // The two source rows of an output row blended vertically, one value per stored sample.
-    let mut blended = vec![0_u32; sw * 4];
+    // Only the stored columns the output samples are blended: a narrow bar on a wide output
+    // otherwise blended the whole stored row per row. Column offsets are monotonic in x.
+    let base = columns.first().map_or(0, |column| column.0.min(column.1));
+    let end = columns
+        .last()
+        .map_or(base, |column| column.0.max(column.1) + 4);
+    // The two source rows of an output row blended vertically, one value per sampled column.
+    let mut blended = vec![0_u32; end - base];
     for (y, out_row) in out.chunks_exact_mut(w * 4).enumerate() {
         // Output pixel centre mapped into stored space, clamped to the output edges.
         let oy = ((origin.1 + y as i32) as f32 * scale).clamp(0.0, (src.1 as i32 - 1) as f32);
@@ -288,13 +294,17 @@ pub(super) fn crop_capture(
         let bottom_row = &pixels[y1 * sw * 4..(y1 + 1) * sw * 4];
         // 10-bit fixed point: a blended sample is at most 255 << 10, so the horizontal blend
         // (<= 255 << 20) fits u32 and one shift rounds it.
-        for ((value, &top), &bottom) in blended.iter_mut().zip(top_row).zip(bottom_row) {
+        for ((value, &top), &bottom) in blended
+            .iter_mut()
+            .zip(&top_row[base..end])
+            .zip(&bottom_row[base..end])
+        {
             *value = u32::from(top) * (1024 - ty) + u32::from(bottom) * ty;
         }
         let (pixels4, _) = out_row.as_chunks_mut::<4>();
         for (pixel, &(i0, i1, tx)) in pixels4.iter_mut().zip(&columns) {
             for (c, value) in pixel.iter_mut().enumerate() {
-                let sample = blended[i0 + c] * (1024 - tx) + blended[i1 + c] * tx;
+                let sample = blended[i0 - base + c] * (1024 - tx) + blended[i1 - base + c] * tx;
                 *value = ((sample + (1 << 19)) >> 20) as u8;
             }
         }
@@ -622,6 +632,13 @@ pub(super) fn blur_reduced(stored: Vec<u8>, (sw, sh): (usize, usize), blur_perce
         .pixels
 }
 
+thread_local! {
+    /// Accumulator row reused by every strip downscale on the render thread, so a capture's
+    /// strips do not allocate one `sw * 4` buffer each.
+    static DOWNSCALE_SUMS: std::cell::RefCell<Vec<u32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Box-averages `rows` full-width readback rows starting at output row `y0` into the stored image.
 /// `y0` and the strip height are multiples of `DESKTOP_SCALE` except at the output bottom.
 pub(super) fn downscale_strip(
@@ -633,7 +650,8 @@ pub(super) fn downscale_strip(
     let end = y0 + rows;
     // One accumulator row per stored row: each source row is read once, front to back, and the
     // division happens once per stored pixel instead of once per channel of a nested block walk.
-    let mut sums = vec![0u32; sw * 4];
+    let mut sums = DOWNSCALE_SUMS.with_borrow_mut(std::mem::take);
+    sums.resize(sw * 4, 0);
     for sy in (y0 / DESKTOP_SCALE)..end.div_ceil(DESKTOP_SCALE).min(sh) {
         sums.fill(0);
         let source_rows = (sy * DESKTOP_SCALE).max(y0)..((sy + 1) * DESKTOP_SCALE).min(end);
@@ -658,6 +676,7 @@ pub(super) fn downscale_strip(
             }
         }
     }
+    DOWNSCALE_SUMS.with_borrow_mut(|slot| *slot = sums);
 }
 
 pub(super) fn desktop_elements(state: &State, renderer: &mut GlowRenderer) -> Vec<Elem> {
@@ -863,7 +882,9 @@ pub(crate) fn refresh_desktop_backdrop(
         DESKTOP_BLUR_PERCENT.load(std::sync::atomic::Ordering::Relaxed),
     );
     clock.split("blur");
-    let commits = DESKTOP_COMMITS.with(|slot| slot.borrow().clone());
+    // Move the fingerprint into the capture: the next cache check clears and refills the
+    // thread-local, so copying it here was a wasted allocation and memcpy per capture.
+    let commits = DESKTOP_COMMITS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
     state
         .decorations
         .borrow_mut()

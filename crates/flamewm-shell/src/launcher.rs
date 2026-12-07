@@ -245,6 +245,7 @@ impl LauncherState {
         // The node ids are fixed per slot; reuse three buffers instead of building three
         // `String`s per row on every projection (typing projects once per keystroke).
         let (mut row_id, mut label_id, mut icon_id) = (String::new(), String::new(), String::new());
+        let selected_index = self.selected();
         for slot in 0..LAUNCHER_ROWS {
             let row = slot + 1;
             row_id.clear();
@@ -254,7 +255,7 @@ impl LauncherState {
             icon_id.clear();
             let _ = write!(icon_id, "launcher-row-{row}-icon");
             let index = window.start + slot;
-            let selected = index < window.end && index == self.selected();
+            let selected = index < window.end && index == selected_index;
             document.attribute(&row_id, "role", "option")?;
             document.attribute(
                 &row_id,
@@ -262,9 +263,9 @@ impl LauncherState {
                 if selected { "true" } else { "false" },
             )?;
             if let Some(application) = apps
-                .get(window.start + slot)
-                .filter(|_| window.start + slot < window.end)
-                .map(|&index| &applications[index])
+                .get(index)
+                .filter(|_| index < window.end)
+                .map(|&app_index| &applications[app_index])
             {
                 document.text_ref(&label_id, &application.name)?;
                 document.visible(&row_id, true)?;
@@ -296,19 +297,23 @@ fn ordered_indices(model: &StartModel, query: &str, recent: &[DesktopAppId]) -> 
     }
     let applications = model.applications();
     let all = model.sorted_order();
-    let mut ordered: Vec<usize> = recent
-        .iter()
-        .filter_map(|id| {
-            all.iter()
-                .copied()
-                .find(|&index| &applications[index].id == id)
-        })
-        .collect();
-    ordered.extend(
-        all.iter()
-            .copied()
-            .filter(|&index| !recent.contains(&applications[index].id)),
-    );
+    // One pass over the sorted order: remember the first index of each recent app and
+    // collect everything else. The old shape scanned the whole list once per recent id
+    // and then scanned it again to drop those ids.
+    let mut recent_slots: Vec<Option<usize>> = vec![None; recent.len()];
+    let mut rest = Vec::with_capacity(all.len());
+    for index in all.iter().copied() {
+        match recent.iter().position(|id| &applications[index].id == id) {
+            Some(slot) => {
+                if recent_slots[slot].is_none() {
+                    recent_slots[slot] = Some(index);
+                }
+            }
+            None => rest.push(index),
+        }
+    }
+    let mut ordered: Vec<usize> = recent_slots.into_iter().flatten().collect();
+    ordered.extend(rest);
     ordered
 }
 

@@ -55,9 +55,9 @@ impl ShellLoop {
                 };
                 let items =
                     crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref());
-                let panel_outputs = self.surfaces.panel_outputs();
+                let panel_handles = self.surfaces.panel_handles();
                 let mut projection_ok = true;
-                for (handle, _) in panel_outputs {
+                for handle in panel_handles {
                     let result = runtime.with_document(handle, |document| {
                         async_projection::project_panel_for_changed(
                             document,
@@ -154,7 +154,7 @@ impl ShellLoop {
                     // configured date visibility; every other tick writes only the time, so
                     // seconds mode does not format the unchanged date string once per second.
                     let write_date = date_changed || clock_forced;
-                    for (handle, _) in self.surfaces.panel_outputs() {
+                    for handle in self.surfaces.panel_handles() {
                         runtime.with_document(handle, |document| {
                             if write_date {
                                 projection::project_clock_at(document, now, clock)

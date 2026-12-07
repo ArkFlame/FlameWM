@@ -273,10 +273,14 @@ impl SwitcherController {
             return Ok(());
         }
         self.dirty = false;
-        let Some(frame) = self.frame.clone() else {
+        // Take the frame for the paint instead of cloning every entry and preview:
+        // nothing below reads it, so it is put back afterwards.
+        let Some(frame) = self.frame.take() else {
             return Ok(());
         };
-        self.paint_and_show(runtime, &frame, target, settings)
+        let result = self.paint_and_show(runtime, &frame, target, settings);
+        self.frame = Some(frame);
+        result
     }
 
     /// Records one snapshot. Returns true when the card must hide now.

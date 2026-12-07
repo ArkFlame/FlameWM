@@ -75,25 +75,22 @@ pub(crate) fn sync_rename_editor(
         return Ok(());
     };
     let cells = projected_cells(state);
-    let anchor = state
+    // One model scan for both the anchor cell and the work area; each keystroke used to walk
+    // the item list twice.
+    let (mut anchor, mut bounds) = (state.grid.work_area.origin(), state.grid.work_area);
+    if let Some((slot, item)) = state
         .model
         .items()
         .enumerate()
         .find(|(_, item)| item.id == rename.item_id)
-        .map_or(state.grid.work_area.origin(), |(slot, _)| {
-            let (output, cell) = &cells[slot];
-            grid_for_output(state, output).cell_to_pixel(*cell)
-        });
+    {
+        let (output, cell) = &cells[slot];
+        anchor = grid_for_output(state, output).cell_to_pixel(*cell);
+        bounds = grid_for_output(state, &item.output).work_area;
+    }
     // Value plus OK/Cancel on one row.
     let width = 300;
     let height = 44;
-    let bounds = state
-        .model
-        .items()
-        .find(|item| item.id == rename.item_id)
-        .map_or(state.grid.work_area, |item| {
-            grid_for_output(state, &item.output).work_area
-        });
     let placed = clamp_menu_anchor(
         bounds,
         Rect::new(anchor.x, anchor.y + 84, width, height),

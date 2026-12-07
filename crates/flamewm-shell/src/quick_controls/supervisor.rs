@@ -172,8 +172,12 @@ impl QuickControlSupervisor {
         use std::io::Write;
         let child = self.child.as_mut().ok_or(SupervisorError::NotRunning)?;
         let stdin = child.stdin.as_mut().ok_or(SupervisorError::NotRunning)?;
+        // Encode once: `format!("{line}\n")` copied the encoded line into a
+        // second allocation just to append one byte.
+        let mut line = encode_command(cmd);
+        line.push('\n');
         stdin
-            .write_all(format!("{}\n", encode_command(cmd)).as_bytes())
+            .write_all(line.as_bytes())
             .map_err(classify_write_error)
     }
 
@@ -249,14 +253,17 @@ impl QuickControlSupervisor {
                     self.response_bytes.extend_from_slice(&buffer[..n]);
                     while let Some(end) = self.response_bytes.iter().position(|byte| *byte == b'\n')
                     {
-                        let line = self.response_bytes.drain(..=end).collect::<Vec<_>>();
-                        if let Ok(line) = std::str::from_utf8(&line[..line.len() - 1]) {
-                            if let Ok(result) = OpenResult::decode(line.trim()) {
-                                if let Some(sequence) = open_result_sequence(result) {
-                                    self.awaiting.remove(&sequence);
-                                }
-                                self.open_results.push_back(result);
+                        // Parse the line in place: draining it into a fresh Vec first
+                        // allocated once per helper reply.
+                        let decoded = std::str::from_utf8(&self.response_bytes[..end])
+                            .ok()
+                            .and_then(|line| OpenResult::decode(line.trim()).ok());
+                        self.response_bytes.drain(..=end);
+                        if let Some(result) = decoded {
+                            if let Some(sequence) = open_result_sequence(result) {
+                                self.awaiting.remove(&sequence);
                             }
+                            self.open_results.push_back(result);
                         }
                     }
                     if self.response_bytes.len() > super::protocol::MAX_LINE_LEN {
@@ -324,7 +331,9 @@ impl QuickControlSupervisor {
         use std::io::Write;
         // Best-effort shutdown path: never block, never fail.
         if let Some(stdin) = child.stdin.as_mut() {
-            let _ = stdin.write_all(format!("{}\n", encode_command(cmd)).as_bytes());
+            let mut line = encode_command(cmd);
+            line.push('\n');
+            let _ = stdin.write_all(line.as_bytes());
         }
         Ok(())
     }

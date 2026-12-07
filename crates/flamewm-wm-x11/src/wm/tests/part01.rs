@@ -113,24 +113,24 @@ fn focus_reverts_to_pointer_root_so_root_shortcut_grabs_survive_focus_loss() {
 #[test]
 fn wm_class_parse_characterization_trims_and_keeps_empty_tokens() {
     assert_eq!(
-        parse_wm_class(b"firefox\0Firefox\0"),
+        wm_class_owned(b"firefox\0Firefox\0"),
         ("firefox".to_owned(), "Firefox".to_owned())
     );
     assert_eq!(
-        parse_wm_class(b" app \0class\0"),
+        wm_class_owned(b" app \0class\0"),
         ("app".to_owned(), "class".to_owned())
     );
     assert_eq!(
-        parse_wm_class(b"firefox\0Firefox\0\0\0"),
+        wm_class_owned(b"firefox\0Firefox\0\0\0"),
         ("firefox".to_owned(), "Firefox".to_owned())
     );
     assert_eq!(
-        parse_wm_class(b"firefox"),
+        wm_class_owned(b"firefox"),
         ("firefox".to_owned(), String::new())
     );
-    assert_eq!(parse_wm_class(b""), (String::new(), String::new()));
+    assert_eq!(wm_class_owned(b""), (String::new(), String::new()));
     assert_eq!(
-        parse_wm_class(b"\xffapp\0Cl\xe9ss\0"),
+        wm_class_owned(b"\xffapp\0Cl\xe9ss\0"),
         ("\u{FFFD}app".to_owned(), "Cl\u{FFFD}ss".to_owned())
     );
 }
@@ -444,4 +444,9 @@ fn resize_enforces_minimum_size() {
     let resized = ResizeEdges::resized_rect(original, edges, 1_000, 1_000);
     assert_eq!(resized.width, 160);
     assert_eq!(resized.height, 96);
+}
+
+fn wm_class_owned(raw: &[u8]) -> (String, String) {
+    let (instance, class) = crate::parse_wm_class(raw);
+    (instance.into_owned(), class.into_owned())
 }

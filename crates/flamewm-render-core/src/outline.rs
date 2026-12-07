@@ -156,22 +156,17 @@ pub fn outline_rgba(
     alpha: u8,
 ) -> Vec<u8> {
     let mut out = vec![0_u8; width as usize * height as usize * 4];
-    if alpha == 0 || thickness == 0 {
+    if alpha == 0 || thickness == 0 || width == 0 || height == 0 {
         return out;
     }
-    for y in 0..height {
-        for x in 0..width {
-            let coverage = ring_coverage(width, height, radius, thickness, x, y);
-            if coverage == 0 {
-                continue;
-            }
-            let at = ((y as usize * width as usize) + x as usize) * 4;
-            out[at..at + 4].copy_from_slice(&[
-                (rgb >> 16) as u8,
-                (rgb >> 8) as u8,
-                rgb as u8,
-                ring_alpha(alpha, coverage),
-            ]);
+    // The ring only reaches the perimeter strips: rasterize those and blit them into the image
+    // instead of supersampling every interior pixel.
+    for (x, y, w, h, rgba) in outline_strips(width, height, radius, thickness, rgb, alpha) {
+        let row_bytes = w as usize * 4;
+        for row in 0..h as usize {
+            let dst = ((y as usize + row) * width as usize + x as usize) * 4;
+            let src = row * row_bytes;
+            out[dst..dst + row_bytes].copy_from_slice(&rgba[src..src + row_bytes]);
         }
     }
     out

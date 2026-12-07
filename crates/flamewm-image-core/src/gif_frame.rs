@@ -22,13 +22,19 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
     let columns = frame_width.min(screen_width.saturating_sub(left));
     let rows = usize::from(frame.height).min(screen_height.saturating_sub(top));
     let mut pixels = vec![0; screen_width * screen_height * 4];
-    for row in 0..rows {
+    let row_bytes = columns * 4;
+    let source_stride = frame_width * 4;
+    let target_stride = screen_width * 4;
+    let mut source_start = 0;
+    let mut target_start = (top * screen_width + left) * 4;
+    for _ in 0..rows {
         let source = frame
             .buffer
-            .get(row * frame_width * 4..row * frame_width * 4 + columns * 4)
+            .get(source_start..source_start + row_bytes)
             .ok_or_else(|| "GIF frame buffer is shorter than its dimensions".to_string())?;
-        let start = ((top + row) * screen_width + left) * 4;
-        pixels[start..start + columns * 4].copy_from_slice(source);
+        pixels[target_start..target_start + row_bytes].copy_from_slice(source);
+        source_start += source_stride;
+        target_start += target_stride;
     }
     RgbaImage::from_rgba8(screen_width as u32, screen_height as u32, pixels)
         .ok_or_else(|| "GIF dimensions overflow".to_string())

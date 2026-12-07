@@ -129,8 +129,11 @@ fn set_source_tiles_visible<'a>(
     source_ids: &[String],
     visible: bool,
 ) -> Result<(), String> {
+    // One set lookup per item instead of a linear scan of the source ids for every slot; this
+    // runs on each flush while a dragged icon is unresolved.
+    let sources: BTreeSet<&str> = source_ids.iter().map(String::as_str).collect();
     for (index, item) in items.take(SLOT_COUNT).enumerate() {
-        if source_ids.contains(&item.id) {
+        if sources.contains(item.id.as_str()) {
             document.visible(projection::item_slot_id(index), visible)?;
         }
     }
@@ -178,17 +181,26 @@ pub(super) fn commit_item_drag(
     );
     let mut updates = BTreeMap::new();
     let projected = projected_cells(state);
-    let drag_outputs = drag
+    // Resolve each item's live output once. The old loops re-resolved (and cloned) it for
+    // every original per output and for every model item per output.
+    let original_outputs = drag
         .originals
         .iter()
         .map(|item| live_output(state, &item.output))
-        .collect::<BTreeSet<_>>();
+        .collect::<Vec<_>>();
+    let item_outputs = state
+        .model
+        .items()
+        .map(|item| live_output(state, &item.output))
+        .collect::<Vec<_>>();
+    let drag_outputs = original_outputs.iter().cloned().collect::<BTreeSet<_>>();
     for output in drag_outputs {
         let selected = drag
             .originals
             .iter()
-            .filter(|item| live_output(state, &item.output) == output)
-            .map(|item| DragItem {
+            .zip(&original_outputs)
+            .filter(|(_, item_output)| **item_output == output)
+            .map(|(item, _)| DragItem {
                 id: item.id.clone(),
                 cell: item.drag_cell,
             })
@@ -198,7 +210,7 @@ pub(super) fn commit_item_drag(
             .items()
             .enumerate()
             .filter(|(_, item)| !selected_ids.contains(item.id.as_str()))
-            .filter(|(_, item)| live_output(state, &item.output) == output)
+            .filter(|(slot, _)| item_outputs[*slot] == output)
             .map(|(slot, _)| projected[slot].1)
             .collect::<BTreeSet<_>>();
         if let Ok(output_updates) =

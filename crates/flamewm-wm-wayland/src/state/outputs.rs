@@ -50,12 +50,15 @@ impl State {
     /// Records the output a surface sits on. Sends `wl_surface.leave` on the output it left and
     /// `wl_surface.enter` on the new one; smithay tracks each output's surfaces, so repeats are no-ops.
     pub fn set_surface_output(&mut self, surface: &WlSurface, name: String) {
-        let previous = self.output_handle_of(surface);
-        if crate::output_layout::changes_output(&previous.name(), &name) {
-            previous.leave(surface);
+        let key = smithay::reexports::wayland_server::Resource::id(surface);
+        match self.surface_outputs.output_of(&key) {
+            // Already homed here: smithay's enter/leave tracking is a set, so the repeated enter
+            // and the unchanged assignment are no-ops.
+            Some(previous) if previous == name.as_str() => return,
+            Some(previous) => self.output_handle(previous).leave(surface),
+            None => {}
         }
         self.output_handle(&name).enter(surface);
-        let key = smithay::reexports::wayland_server::Resource::id(surface);
         self.surface_outputs.assign(key, name);
     }
 
@@ -152,6 +155,8 @@ impl State {
             let _ = layer_map_for_output(&primary).map_layer(&layer);
             self.set_surface_output(layer.wl_surface(), primary_name.clone());
         }
+        // The layer maps changed owner; the next work-area read arranges them once.
+        self.mark_layer_layout_dirty();
     }
 
     /// Homes every toplevel on the output holding most of its rect, then re-sends the scale to the
@@ -176,6 +181,8 @@ impl State {
             self.set_surface_output(&surface, name);
         }
         crate::presentation_scale::notify_scale_change(self, &before);
+        // The output row or its scales may have changed; re-anchor layer surfaces once.
+        self.mark_layer_layout_dirty();
     }
 
     /// Scale of the output a surface sits on, or the primary output's scale when unmapped.

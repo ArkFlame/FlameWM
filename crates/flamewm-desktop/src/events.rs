@@ -424,13 +424,18 @@ pub(crate) fn handle_item(
             sync_selection_visuals(document, state)?;
         }
         UiActionPhase::Motion => {
-            let Some(item) = state.model.items().nth(index) else {
-                return Ok(());
-            };
+            // The drag anchors are checked before touching the model: a plain hover over an
+            // item walked the item list up to `index` with no drag to apply.
             let Some(drag) = state.item_drag.as_ref() else {
                 return Ok(());
             };
-            if drag.anchor_index != index || drag.anchor_id != item.id {
+            if drag.anchor_index != index {
+                return Ok(());
+            }
+            let Some(item) = state.model.items().nth(index) else {
+                return Ok(());
+            };
+            if drag.anchor_id != item.id {
                 return Ok(());
             }
             if !drag.moved && !threshold_passed(action.x - drag.start_x, action.y - drag.start_y) {

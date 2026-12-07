@@ -49,15 +49,15 @@ impl X11App {
             return Err("paint_full has no cached paint".to_owned());
         };
         let count = cached.commands.len();
+        // One base pointer for the whole loop: `retained_command` re-opened the cache for every
+        // command, and `paint` never replaces it.
+        let commands = cached.commands.as_ptr();
         {
             let _draw_guard = flamewm_profiler::start("render.draw");
             unsafe { self.prefetch_text_shadow_masks(count, document, scale) };
             for index in 0..count {
-                let Some(command) = self.retained_command(index) else {
-                    continue;
-                };
                 // SAFETY: index is below the cached count; `paint` does not replace the cache.
-                let command = unsafe { &*command };
+                let command = unsafe { &*commands.add(index) };
                 // SAFETY: redraw is entered only with the app's initialized X11 resources.
                 unsafe { self.paint(command, document, scale)? };
             }

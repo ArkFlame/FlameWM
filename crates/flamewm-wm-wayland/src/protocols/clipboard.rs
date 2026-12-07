@@ -59,7 +59,8 @@ pub fn preview(text: &str) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("");
-    if line.chars().count() <= PREVIEW_CHARS {
+    // Count only past the cap: a long single-line selection is not scanned to its end.
+    if line.chars().take(PREVIEW_CHARS + 1).count() <= PREVIEW_CHARS {
         return line.to_owned();
     }
     flamewm_api::format::truncate_chars(line, PREVIEW_CHARS - 1)
@@ -340,10 +341,12 @@ impl State {
         timer_token.set(Some(timer));
 
         let mut bytes = Vec::new();
+        // One buffer for the whole transfer: reused by every readiness event instead of a fresh
+        // zeroed 16 KiB array per read.
+        let mut chunk = [0_u8; 16 * 1024];
         let read = handle.insert_source(
             Generic::new(reader, Interest::READ, Mode::Level),
             move |_, reader, state: &mut State| {
-                let mut chunk = [0_u8; 16 * 1024];
                 // One read per readiness event: the fd is readable, so this returns without blocking.
                 let outcome = match rustix::io::read(&**reader, &mut chunk) {
                     Ok(0) => Some(Some(std::mem::take(&mut bytes))),

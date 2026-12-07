@@ -1,0 +1,26 @@
+# wm-x11 pass 2 efficiency ledger
+
+Area: `crates/flamewm-wm-x11/src/**` (frame, events, drag/resize, decorations, struts,
+outputs), plus `flamewm-session-core`, `flamewm-platform`, `flamewm-integrations-linux`,
+`flamewm-dbus-reactor` where a real edit applies.
+Behaviour is unchanged by every entry; the orchestrator compiles and tests after the
+batch lands. Earlier work on `wm/hot_corner.rs` and `atoms.rs` is not repeated here.
+
+1. work-area-cache | wm/outputs.rs:263 | `work_area()` re-folded every dock strut and re-ran `sanitize_strut` per dock on every call (per motion, per controller build, per client rehome) | memoise the result in a `Cell` keyed by screen rect and dock reserve; `mark_work_area` clears it | low: every `dock_struts` mutation site already calls `mark_work_area`, and the screen rect is part of the key
+2. frame-owner-lookup | wm/client_state.rs:195 | `clear_frame_shape` scanned every managed client to find the owner of `frame` on every shape apply, including cache hits | use the existing `frame_to_client` map (O(1)) | low: the map is inserted and removed together with `clients`
+3. frame-owner-writeback | wm/client_state.rs:320 | a second full scan recorded the applied region on the owner after shaping | same O(1) map lookup | low
+4. current-desktop-publish-cache | wm/publish.rs:120 | `_NET_CURRENT_DESKTOP` was rewritten on every publish even when the desktop did not change | remember the last value and skip identical writes | low: an external rewrite is only re-asserted on the next real change, the same contract as the existing extents/client-list caches
+5. workspace-metadata-publish-cache | wm/publish.rs:137 | four `_NET_*` properties (number, geometry, viewport, workarea, names) were rebuilt and rewritten on every metadata publish, including each `DestroyNotify` | cache the inputs (count, screen, work area, dock reserve) and return before building payloads | low: payloads are pure functions of the cached inputs
+6. active-window-publish-cache | wm/publish.rs:265 | `_NET_ACTIVE_WINDOW` was rewritten on every focus/publish path | remember the last window and skip identical writes | low: same external-rewrite caveat as entry 4
+7. duplicate-strut-reconcile | wm/events.rs:521 | a client rewriting an identical `_NET_WM_STRUT(_PARTIAL)` triggered a full work-area reconcile and EWMH metadata republish | compare the newly read strut with the cached one first | low: the cached array is the only input to the work area
+8. duplicate-title-measure | wm/events.rs:641 | a `_NET_WM_NAME`/`WM_NAME` notify carrying the same text re-measured the title and repainted chrome | compare with the cached `Arc<str>` and return | low: the title text is the only input to the skipped work
+9. root-configure-size-guard | wm/configure_handlers.rs:13 | a root `ConfigureNotify` with an unchanged extent re-reconciled every window, republished metadata or restacked fullscreen clients | return early when width and height equal `screen_rect` | low: the branch only acts on a screen extent change
+10. duplicate-stack-layer | wm/stack_layer.rs:33 | re-setting the same `_NET_WM_STATE_ABOVE/BELOW` layer ran a `QueryTree`, a restack walk and a client-list publish | compare with the current layer and return | low: every raise path already calls `enforce_stack_layers`
+11. leave-repaint-guard | wm/pointer.rs:29 | every `LeaveNotify` repainted the chrome even when no control was hovered | repaint only when `clear_hover()` reports a change | low
+12. net-wm-state-identical-write | wm/client_state.rs:15 | `_NET_WM_STATE` was rewritten even when the resulting atom list equalled the window's current list | compare before `change_property32` | low: drops one redundant PropertyNotify
+13. elide-title-char-alloc | frame/chrome.rs:116 | title elision measured each character through `char::to_string()`, one heap `String` per measured char | encode into a stack `[u8; 4]` with `encode_utf8` | low
+14. override-redirect-kind-shortcut | wm/configure_handlers.rs:153 | an unmanaged `ConfigureRequest` read `GetWindowAttributes` and `_NET_WM_WINDOW_TYPE` even for tracked popups, and read the type property even when `classify` short-circuits override-redirect windows to `Popup` | tracked popup set, then the override-redirect branch, skip the type read | low: `classify` returns `Popup` for every override-redirect window regardless of types
+15. close-protocol-single-read | wm/window_ops.rs:115 | one close request read `WM_PROTOCOLS` three times (close, delete check, ping check) | read once and share the list with the close/ping decision | low
+16. output-area-steady-turn | wm/outputs.rs:338 | `set_output_work_areas` mapped and collected the host area list into a fresh `Vec` on every reactor turn just to discover nothing changed | compare the host areas against the applied ones in place and return early | low: the comparison applies the same primary dock reserve
+17. icon-geometry-no-vec | wm/overlay.rs:267 | `_NET_WM_ICON_GEOMETRY` was collected into a `Vec` only to index four values | pull four values from the iterator | low
+18. switch-window-no-vec | wm/events.rs:360 | Alt+Tab collected the whole frame stack into a `Vec` before selecting one window | pass the top-to-bottom iterator to `switch_target` | low

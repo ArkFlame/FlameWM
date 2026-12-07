@@ -1,0 +1,569 @@
+# FlameWM 0.2.0 — D-Bus Watch Panic: Root Cause and Engineering Evidence
+
+**Date:** 2026-12-06
+**Priority:** P0 — Critical startup failure
+**Status:** Immediate abort mechanism identified; implementation and physical verification pending.
+
+## 1. Evidence files
+
+Read the original diagnostic files located at:
+
+`/run/media/linsaftw/KINGSTON/`
+
+- `wayland-session.log`
+- `wayland-session-last-failure.log`
+- `session-chain.log`
+- `session-chain.state`
+
+The full `wayland-session.log` contains the actual Rust panic, which was omitted from the abbreviated failure report and recovery screen.
+
+## 2. Current status
+
+| Component | Status |
+|---|---|
+| KDE Plasma Wayland | Working |
+| FlameWM recovery and logout | Working |
+| logind session acquisition | Successful |
+| GPU discovery | Successful |
+| GBM initialization | Successful |
+| EGL initialization | Successful |
+| GLES initialization | Successful |
+| DRM compositor construction | Successful |
+| Physical display discovery | Successful |
+| D-Bus watch initialization | Defective |
+| Wayland socket | Not reached |
+| First-frame presentation | Not reached |
+
+The previous assumption that the crash originated in graphics initialization is superseded by stronger evidence identifying a D-Bus initialization defect.
+
+## 3. Hardware and environment
+
+- FlameWM version: 0.2.0
+- GPU: Mesa Intel(R) HD Graphics (BYT)
+- GPU architecture: Intel Bay Trail
+- DRM device: card1
+- Physical connector: eDP-1
+- Resolution: 1366x768
+- DRM format: AR24 (ARGB8888)
+- Session type: Wayland
+- Session class: user
+- Seat: seat0
+- VT: 3
+- Session ID: 7
+- Renderer: Hardware-accelerated GLES
+
+KDE Plasma Wayland works on this exact computer.
+
+Native X11 remains unusable across multiple desktop environments, including LXQt and FlameWM. Do not use native X11 as a recovery dependency.
+
+## 4. Exact crash evidence
+
+From `wayland-session.log`:
+
+```text
+FLAMEWM-WAYLAND-STARTUP stage=seat status=ok
+detail=logind_control_elapsed_29ms t=195ms
+
+FLAMEWM-WAYLAND-STARTUP stage=drm status=ok
+detail=card1_master_detail_panel_elapsed_566ms t=761ms
+
+FLAMEWM-WAYLAND-STARTUP stage=drm status=ok
+detail=gbm_elapsed_69ms t=831ms
+
+flamewm-wayland: init phase=egl_display
+flamewm-wayland: init phase=egl_context
+
+FLAMEWM-WAYLAND-STARTUP stage=drm status=ok
+detail=egl_display_context_elapsed_15ms t=847ms
+
+FLAMEWM_GL_RENDERER backend=drm
+renderer="Mesa Intel(R) HD Graphics (BYT)"
+class=hardware
+
+flamewm-wayland: dmabuf global
+zwp_linux_dmabuf_v1 formats=28
+
+FLAMEWM-WAYLAND-STARTUP stage=drm status=ok
+detail=renderer_elapsed_48ms t=896ms
+
+flamewm-wayland: init phase=create_surface
+flamewm-wayland: init phase=compositor
+flamewm-wayland: init phase=compositor format=DrmFourcc(AR24) status=ok
+flamewm-wayland: output eDP-1 1366x768
+
+FLAMEWM-WAYLAND-STARTUP stage=outputs status=ok
+code=2 detail=1_out_1366x768_elapsed_200ms t=1106ms
+
+thread 'main' (7563) panicked at
+/opt/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/dbus-0.9.12/src/channel/ffichannel.rs:316:41:
+
+called `Option::unwrap()` on a `None` value
+
+note: run with `RUST_BACKTRACE=1` environment variable
+to display a backtrace
+```
+
+Final outcome:
+
+```text
+reason=died_before_ready
+detail=no_frame_queued
+backend=drm
+exit=134
+signal=ABRT
+elapsed=3380ms
+```
+
+## 5. Root cause
+
+Reviewed FlameWM source revision:
+
+```text
+324330344aec24125fa2e0cacacdbd8c1db7f323
+```
+
+The exact installed commit should still be verified.
+
+### Affected file
+
+`crates/flamewm-wm-wayland/src/logind/system.rs`
+
+Current constructor:
+
+```rust
+impl SystemBus {
+    pub(super) fn connect() -> Result<Self, LogindError> {
+        Ok(Self {
+            conn: Connection::new_system()?,
+        })
+    }
+}
+```
+
+Current watch implementation:
+
+```rust
+fn watch_fd(&self) -> Option<std::os::fd::RawFd> {
+    Some(self.conn.channel().watch().fd)
+}
+```
+
+The connection is constructed without enabling D-Bus watch tracking.
+
+The `dbus` crate version 0.9.12 explicitly documents that calling `Channel::watch()` without first enabling watch tracking causes a panic.
+
+Required prerequisite:
+
+```rust
+channel.set_watch_enabled(true);
+```
+
+This prerequisite is missing from `SystemBus::connect()`.
+
+### Failure propagation
+
+```text
+SystemBus::connect()
+    |
+    v
+Connection::new_system()
+    |
+    v
+Watch tracking remains disabled
+    |
+    v
+Native DRM initialization succeeds
+    |
+    v
+Physical output initialization succeeds
+    |
+    v
+LogindSession::bus_fd()
+    |
+    v
+SystemBus::watch_fd()
+    |
+    v
+Channel::watch()
+    |
+    v
+Option::unwrap() on None
+    |
+    v
+Rust panic
+    |
+    v
+SIGABRT / exit 134
+    |
+    v
+Socket and first-frame initialization never complete
+```
+
+The missing socket is a downstream consequence of the crash, not the primary defect.
+
+## 6. Recommended minimal implementation
+
+Create a private system D-Bus channel, enable watch tracking, and construct the blocking connection from that channel.
+
+Candidate implementation:
+
+```rust
+use dbus::blocking::Connection;
+use dbus::channel::{BusType, Channel};
+
+impl SystemBus {
+    pub(super) fn connect() -> Result<Self, LogindError> {
+        let mut channel = Channel::get_private(BusType::System)?;
+
+        channel.set_watch_enabled(true);
+
+        Ok(Self {
+            conn: Connection::from(channel),
+        })
+    }
+}
+```
+
+The pinned `dbus` 0.9.12 API supports `From<Channel>` for `blocking::Connection`.
+
+Validate this implementation against the actual checkout, imports, error conversion and build configuration.
+
+### Existing FlameWM reference
+
+The project already implements the correct initialization pattern in:
+
+`crates/flamewm-dbus-reactor/src/lib.rs`
+
+```rust
+let mut channel = Channel::get_private(kind.native())?;
+
+channel.set_watch_enabled(true);
+```
+
+Reuse this established pattern rather than introducing a new dependency, reactor architecture or unnecessary abstraction.
+
+## 7. Related code paths
+
+Audit:
+
+```text
+crates/flamewm-wm-wayland/src/logind/system.rs
+crates/flamewm-wm-wayland/src/logind.rs
+crates/flamewm-wm-wayland/src/drm/init.rs
+crates/flamewm-wm-wayland/src/drm/events.rs
+crates/flamewm-wm-wayland/src/main.rs
+crates/flamewm-dbus-reactor/src/lib.rs
+```
+
+### DRM initialization
+
+The current DRM initialization calls:
+
+```rust
+let session_fd = drm
+    .borrow()
+    .session
+    .bus_fd()
+    .ok_or("logind bus has no descriptor")?;
+```
+
+This happens immediately after successful output initialization and before input initialization and initial rendering.
+
+The subsequent calloop source registers the session's D-Bus descriptor.
+
+Verify:
+
+- Descriptor lifetime.
+- Correct read/write readiness interests.
+- Buffered message dispatch.
+- Connection ownership.
+- PauseDevice processing.
+- ResumeDevice processing.
+- Session activation changes.
+- VT switching.
+- Disconnect handling.
+- Bounded processing time.
+
+Do not simply remove the D-Bus event source to suppress the crash.
+
+The compositor must continue receiving and correctly processing logind events.
+
+## 8. Why the application aborts
+
+The workspace release configuration contains:
+
+```toml
+[profile.release]
+panic = "abort"
+strip = "symbols"
+```
+
+Consequently, this Rust panic terminates the compositor with SIGABRT.
+
+Wrapping the call in `catch_unwind()` is not a solution under the production abort profile.
+
+Do not change the release panic strategy merely to hide this defect.
+
+Fix the missing initialization.
+
+## 9. Other warnings
+
+### 9.1 DRM master warning
+
+The logs also contain:
+
+```text
+smithay::backend::drm::device::fd:
+Unable to become drm master, assuming unprivileged mode
+```
+
+This deserves investigation if it persists after the D-Bus fix.
+
+However, it is not the immediate cause of the observed Rust panic.
+
+Verify actual DRM ownership and device acquisition before attempting presentation.
+
+Never force ownership of another compositor's DRM device or bypass logind.
+
+### 9.2 Missing EGL extension
+
+```text
+EGL_WL_bind_wayland_display
+```
+
+The missing legacy extension does not establish that the GPU cannot render.
+
+The renderer initialized successfully and advertised 28 DMA-BUF formats.
+
+Do not disable hardware acceleration or force software rendering merely because this warning appears.
+
+Investigate actual import and presentation capabilities if a subsequent failure implicates them.
+
+## 10. Confirmed successful recovery
+
+The latest `session-chain.log` demonstrates:
+
+```text
+stage=recovery status=start
+cause=chain_exhausted code=134
+
+FLAMEWM-RECOVERY outcome=enter
+
+cause=recovery_helper_exit
+detail=rc=0
+
+cause=recovery_outcome
+detail=outcome=enter
+
+cause=cleanup_start
+detail=descendants=6,grace_s=3
+
+cause=cleanup_end
+detail=termed=1,killed=1,took_ms=3160
+
+cause=session_exit
+detail=rc=134
+```
+
+The user independently confirmed that the original login screen returned.
+
+Preserve this behavior.
+
+Do not regress recovery while correcting the startup failure.
+
+## 11. Regression tests
+
+### T01 — Production D-Bus connection initialization
+
+Use an isolated real `dbus-daemon` instance.
+
+Exercise the same connection and watch initialization code used by production.
+
+Verify:
+
+- Before the fix: missing watch initialization reproduces the panic.
+- After the fix: descriptor retrieval succeeds.
+- No real logind or GPU access is required.
+
+A fake Bus implementation alone cannot reproduce this defect.
+
+### T02 — Event-loop integration
+
+Register the initialized D-Bus descriptor with calloop.
+
+Verify that:
+
+- Incoming signals trigger the event source.
+- Buffered messages are dispatched.
+- Required write readiness is handled.
+- Disconnects fail safely.
+- No continuous polling or busy loop is introduced.
+
+### T03 — Session lifecycle
+
+Verify:
+
+- PauseDevice handling.
+- ResumeDevice handling.
+- Session activation and deactivation.
+- VT switching.
+- Device ownership.
+- Session cleanup after partial initialization.
+- Normal logout.
+
+### T04 — Release-equivalent regression
+
+Run the regression using production-equivalent `panic=abort` behavior.
+
+Verify the compositor no longer exits with code 134 due to missing watch initialization.
+
+### T05 — Existing test suites
+
+Run:
+
+```bash
+bash scripts/tests/fatal-signal.sh
+bash scripts/tests/session-handoff.sh
+bash scripts/tests/wayland-session-matrix.sh
+bash scripts/tests/session-recovery.sh
+bash scripts/tests/x11-session-watchdog.sh
+```
+
+Also execute the repository's complete build, test and packaging checks.
+
+Do not mark skipped tests as passing.
+
+### T06 — Hardware validation
+
+Install the corrected package on the affected Intel Bay Trail computer.
+
+Verify:
+
+1. Native FlameWM Wayland starts.
+2. The Wayland socket is reachable.
+3. The first frame is queued.
+4. The matching pageflip completes.
+5. The physical display shows the desktop.
+6. Keyboard and pointer work.
+7. Applications launch.
+8. Logout returns to the login screen.
+9. Subsequent login succeeds.
+10. Controlled failures still recover safely.
+
+## 12. If another failure appears
+
+Once the D-Bus panic is fixed, investigate any subsequent failure independently.
+
+If first-frame presentation fails:
+
+1. Test minimal solid-color rendering.
+2. Verify buffer allocation and import.
+3. Verify KMS submission.
+4. Verify matching pageflip.
+5. Enable cursor rendering.
+6. Enable wallpaper and backdrop rendering.
+7. Enable blur and scene composition.
+8. Enable optional services.
+
+Compare against the actual KWin implementation that works on the same hardware.
+
+Adapt applicable workarounds for:
+
+- DRM session acquisition.
+- Atomic and legacy modesetting.
+- ARGB8888 and XRGB8888.
+- Buffer modifiers.
+- Scanout formats.
+- GPU and render-node selection.
+- Conservative composition.
+- Hardware-specific driver limitations.
+
+Do not introduce speculative graphics changes before fixing the demonstrated D-Bus defect.
+
+## 13. Improve crash reporting
+
+The durable failure report omitted the most important evidence:
+
+```text
+dbus-0.9.12/src/channel/ffichannel.rs:316:41
+called Option::unwrap() on a None value
+```
+
+Fix the diagnostic pipeline so that future reports preserve:
+
+- Original panic message.
+- File and line number.
+- Last successful initialization stage.
+- Exit code.
+- Fatal signal.
+- Native backtrace where available.
+- Actual renderer and GPU.
+- Session ownership information.
+
+Do not report a prerequisite failure when the prerequisite probe returned PASS.
+
+Inspect existing persistent crash diagnostics:
+
+```text
+~/.local/state/flamewm/session.log
+~/.local/state/flamewm/session.log.1
+```
+
+Alternative state directories must respect `XDG_STATE_HOME`.
+
+Use matching debug symbols to resolve backtraces.
+
+```bash
+coredumpctl info /usr/bin/flamewm-wayland
+```
+
+Do not publish unrestricted raw core dumps.
+
+## 14. References
+
+### FlameWM source
+
+https://github.com/ArkFlame/FlameWM
+
+Reviewed revision:
+
+https://github.com/ArkFlame/FlameWM/tree/324330344aec24125fa2e0cacacdbd8c1db7f323
+
+### D-Bus API documentation
+
+https://docs.rs/dbus/0.9.12/dbus/channel/struct.Channel.html
+
+https://docs.rs/dbus/0.9.12/dbus/blocking/struct.Connection.html
+
+The Channel API documents the requirement to enable watch tracking before retrieving the watch descriptor.
+
+### Reference implementations
+
+https://github.com/KDE/kwin
+
+https://github.com/Smithay/smithay
+
+## 15. Final implementation requirements
+
+- [ ] Enable D-Bus watch tracking before retrieving the descriptor.
+- [ ] Audit other raw Channel::watch() callers.
+- [ ] Preserve event-loop integration.
+- [ ] Add real D-Bus regression coverage.
+- [ ] Eliminate the observed SIGABRT.
+- [ ] Preserve successful Enter/OK recovery.
+- [ ] Improve durable crash reports.
+- [ ] Verify first-frame presentation.
+- [ ] Verify physical hardware compatibility.
+- [ ] Preserve compatibility with currently working computers.
+- [ ] Run all applicable tests.
+- [ ] Produce a verified installation package.
+
+## Conclusion
+
+The immediate demonstrated failure is a missing D-Bus watch initialization prerequisite in FlameWM's logind implementation.
+
+The source-level correction should be small and does not require replacing the renderer, changing graphics drivers or introducing broad compatibility workarounds.
+
+Fix it first, prove the regression, rebuild, and continue investigating only if subsequent hardware failures emerge.
+
+The immediate crash mechanism is identified. Successful native startup remains unverified until the corrected implementation is tested on the affected computer.

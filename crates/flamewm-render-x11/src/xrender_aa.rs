@@ -15,6 +15,12 @@ const EDGE_SAMPLES: u32 = 4;
 /// Horizontal run `(start_x, len, coverage)` within one row; coverage in (0, 1].
 type Run = (u32, u32, f32);
 
+thread_local! {
+    /// One row's run list, reused by every rounded fill on the display thread instead of
+    /// allocating a fresh `Vec` per fill.
+    static ROW_RUNS: std::cell::RefCell<Vec<Run>> = std::cell::RefCell::new(Vec::new());
+}
+
 /// Fills a device-pixel rect with a solid color through the pinned backend.
 ///
 /// # Safety
@@ -92,9 +98,10 @@ fn corner_edges(height: u32, radius: u32, row: u32) -> Option<[f64; EDGE_SAMPLES
     Some(edges)
 }
 
-/// Analytic-by-sample coverage of left-side pixel column `col` on `row`.
-fn left_alpha(height: u32, radius: u32, row: u32, col: u32) -> f32 {
-    match corner_edges(height, radius, row) {
+/// Analytic-by-sample coverage of left-side pixel column `col` on a row whose
+/// corner boundaries are already resolved as `edges` (`None` for a straight row).
+fn left_alpha(edges: Option<[f64; EDGE_SAMPLES as usize]>, col: u32) -> f32 {
+    match edges {
         None => 1.0,
         Some(edges) => {
             let sum: f64 = edges
@@ -108,8 +115,8 @@ fn left_alpha(height: u32, radius: u32, row: u32, col: u32) -> f32 {
 
 /// `(lo, full)`: columns `lo..full` on the left are partially covered; columns
 /// `>= full` are fully covered. Both are `(0, 0)` for non-corner rows.
-fn left_run(height: u32, radius: u32, row: u32) -> (u32, u32) {
-    match corner_edges(height, radius, row) {
+fn left_run(edges: Option<[f64; EDGE_SAMPLES as usize]>, radius: u32) -> (u32, u32) {
+    match edges {
         None => (0, 0),
         Some(edges) => {
             let min = edges.iter().copied().fold(f64::INFINITY, f64::min);
@@ -158,22 +165,18 @@ pub(crate) fn fill_row_runs_into(
     row: u32,
 ) {
     runs.clear();
-    if corner_edges(height, radius, row).is_none() {
+    let edges = corner_edges(height, radius, row);
+    if edges.is_none() {
         push_run(runs, 0, width, 1.0);
         return;
     }
-    let (lo, full) = left_run(height, radius, row);
+    let (lo, full) = left_run(edges, radius);
     for col in lo..full {
-        push_run(runs, col, 1, left_alpha(height, radius, row, col));
+        push_run(runs, col, 1, left_alpha(edges, col));
     }
     push_run(runs, full, width.saturating_sub(full * 2), 1.0);
     for col in (lo..full).rev() {
-        push_run(
-            runs,
-            width - 1 - col,
-            1,
-            left_alpha(height, radius, row, col),
-        );
+        push_run(runs, width - 1 - col, 1, left_alpha(edges, col));
     }
 }
 
@@ -213,15 +216,17 @@ pub(crate) fn stroke_row_runs_into(
     let inner_h = height - thickness * 2;
     let inner_r = radius.saturating_sub(thickness);
     let inner_row = row - thickness;
-    let (_, full) = left_run(height, radius, row);
-    let (_, inner_full) = left_run(inner_h, inner_r, inner_row);
+    let outer_edges = corner_edges(height, radius, row);
+    let inner_edges = corner_edges(inner_h, inner_r, inner_row);
+    let (_, full) = left_run(outer_edges, radius);
+    let (_, inner_full) = left_run(inner_edges, inner_r);
     let ring_hi = full.max(thickness + inner_full);
     let ring_alpha = |col: u32| {
-        let outer = left_alpha(height, radius, row, col);
+        let outer = left_alpha(outer_edges, col);
         let inner = if col < thickness {
             0.0
         } else {
-            left_alpha(inner_h, inner_r, inner_row, col - thickness)
+            left_alpha(inner_edges, col - thickness)
         };
         (outer - inner).clamp(0.0, 1.0)
     };
@@ -273,20 +278,23 @@ pub(crate) unsafe fn fill_rounded_rect(
         // SAFETY: validated inputs above.
         unsafe { fill_box(backend, x, y + radius as i32, width, middle_height, color)? };
     }
-    // One scratch vector for both corner rows of this rect instead of one `Vec` per row.
-    let mut runs = Vec::new();
-    for row in 0..radius {
-        let bottom_row = height - 1 - row;
-        fill_row_runs_into(&mut runs, width, height, radius, row);
-        // SAFETY: validated inputs above.
-        unsafe { paint_runs(backend, (x, y), row, &runs, color)? };
-        if bottom_row != row {
-            fill_row_runs_into(&mut runs, width, height, radius, bottom_row);
+    // One scratch vector reused by every corner row of every fill instead of a fresh `Vec`
+    // per fill.
+    ROW_RUNS.with(|scratch| {
+        let mut runs = scratch.borrow_mut();
+        for row in 0..radius {
+            let bottom_row = height - 1 - row;
+            fill_row_runs_into(&mut *runs, width, height, radius, row);
             // SAFETY: validated inputs above.
-            unsafe { paint_runs(backend, (x, y), bottom_row, &runs, color)? };
+            unsafe { paint_runs(backend, (x, y), row, runs.as_slice(), color)? };
+            if bottom_row != row {
+                fill_row_runs_into(&mut *runs, width, height, radius, bottom_row);
+                // SAFETY: validated inputs above.
+                unsafe { paint_runs(backend, (x, y), bottom_row, runs.as_slice(), color)? };
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Paints one run list repeated over `height` consecutive rows starting at `row`: one rect per
@@ -476,7 +484,7 @@ mod tests {
         for col in 0..9 {
             let mut previous = 0.0_f32;
             for row in 0..9 {
-                let alpha = left_alpha(22, 9, row, col);
+                let alpha = left_alpha(corner_edges(22, 9, row), col);
                 assert!(alpha + 1e-6 >= previous, "col {col} row {row}");
                 previous = alpha;
             }

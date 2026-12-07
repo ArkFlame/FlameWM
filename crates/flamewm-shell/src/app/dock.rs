@@ -261,21 +261,24 @@ impl ShellLoop {
             .dock_stage
             .autohide
             .unwrap_or_else(|| AutoHide::new(settings.auto_hide, now));
-        // Covered mode (`dock.autoHideCovered`): hide only while a visible window on this output overlaps the dock.
-        let covered = snapshot.windows.iter().any(|window| {
-            window.is_visible()
-                && !window.skip_taskbar
-                && window.output == panel.output
-                && flamewm_shell_core::dock::rect_overlaps(
-                    (
-                        window.outer_geometry.x,
-                        window.outer_geometry.y,
-                        window.outer_geometry.width,
-                        window.outer_geometry.height,
-                    ),
-                    placed,
-                )
-        });
+        // Covered mode (`dock.autoHideCovered`): hide only while a visible window on this
+        // output overlaps the dock. The scan is skipped unless both flags can use it.
+        let covered = settings.auto_hide
+            && settings.auto_hide_covered
+            && snapshot.windows.iter().any(|window| {
+                window.is_visible()
+                    && !window.skip_taskbar
+                    && window.output == panel.output
+                    && flamewm_shell_core::dock::rect_overlaps(
+                        (
+                            window.outer_geometry.x,
+                            window.outer_geometry.y,
+                            window.outer_geometry.width,
+                            window.outer_geometry.height,
+                        ),
+                        placed,
+                    )
+            });
         let hide = settings.auto_hide && (!settings.auto_hide_covered || covered);
         if let Some(motion) = self.settings_cache.as_ref() {
             model.set_motion(flamewm_api::motion::motion_scale(motion));
@@ -330,15 +333,22 @@ impl ShellLoop {
                 }
             }
         };
+        // One catalog/snapshot lookup per entry, shared by the name, icon and label
+        // passes; each entry used to scan both lists three times per rebuild.
+        let resolved: Vec<Option<(&str, &str)>> = layout
+            .entries
+            .iter()
+            .map(|entry| lookup(&entry.app_id))
+            .collect();
         let names: Vec<String> = layout
             .entries
             .iter()
-            .map(|entry| {
+            .zip(&resolved)
+            .map(|(entry, resolved)| {
                 if entry.app_id == TRASH_SLOT_ID {
                     return "Trash".to_owned();
                 }
-                lookup(&entry.app_id)
-                    .map_or_else(|| entry.app_id.clone(), |(name, _)| name.to_owned())
+                (*resolved).map_or_else(|| entry.app_id.clone(), |(name, _)| name.to_owned())
             })
             .collect();
         // Compare against the last published dock frame by reference, so an idle tick does not
@@ -356,19 +366,21 @@ impl ShellLoop {
             let icon_names: Vec<String> = layout
                 .entries
                 .iter()
-                .map(|entry| {
+                .zip(&resolved)
+                .map(|(entry, resolved)| {
                     if entry.app_id == TRASH_SLOT_ID {
                         return flamewm_shell_core::dock::trash_icon_name(self.dock_trash_full)
                             .to_owned();
                     }
-                    lookup(&entry.app_id).map_or_else(String::new, |(_, icon)| icon.to_owned())
+                    (*resolved).map_or_else(String::new, |(_, icon)| icon.to_owned())
                 })
                 .collect();
             let app_labels: Vec<String> = layout
                 .entries
                 .iter()
-                .map(|entry| {
-                    let app_name = lookup(&entry.app_id).map(|(name, _)| name);
+                .zip(&resolved)
+                .map(|(entry, resolved)| {
+                    let app_name = (*resolved).map(|(name, _)| name);
                     dock_slot_label(app_name, &entry.app_id, entry.app_id == TRASH_SLOT_ID)
                 })
                 .collect();

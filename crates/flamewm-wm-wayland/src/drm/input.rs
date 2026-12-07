@@ -42,6 +42,12 @@ impl MotionBatch {
         self.pending = true;
     }
 
+    /// Whether reports are waiting for the next flush, so a caller can tell the first report of a
+    /// batch from the rest.
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
+
     /// Takes the accumulated motion if any is pending, leaving the batch empty.
     pub fn take(&mut self) -> Option<Motion> {
         if !self.pending {
@@ -83,25 +89,32 @@ pub(super) fn flush_pending_motion(state: &mut State, drm: &Rc<RefCell<Drm>>) {
 /// clients get one `wl_pointer.motion` per frame however many libinput reports arrived.
 pub(super) fn apply_motion(state: &mut State, motion: Motion) {
     crate::pointer_stats::bump(crate::pointer_stats::Event::MotionApplied);
+    // One constraint read answers the lock question below and the lock/confine decision of the
+    // absolute path: the motion path used to probe the focused surface twice.
+    let constrained = state.motion_constraint();
     // A pointer lock takes the device delta as it is: nothing is clamped to the output, so the
     // game sees every count, including motion that pushes past an edge.
     if state.on_relative_motion(
         (motion.dx, motion.dy).into(),
         (motion.udx, motion.udy).into(),
         motion.time,
+        constrained.as_ref(),
     ) {
         return;
     }
     // A lock that just ended may owe the cursor its committed position hint: settle that before the
-    // delta is applied, so this motion starts from the hinted cursor, as the client expects.
+    // delta is applied, so this motion starts from the hinted cursor, as the client expects. The
+    // motion path below no longer settles it a second time.
     state.settle_lock_hint();
     // Same absolute path as before batching: relative to the last applied position, clamped to the
-    // output.
+    // output. `on_relative_motion` above already read the pointer constraint and returned false, so
+    // no lock is active and the cursor is the relative base; asking `relative_base` again repeated
+    // that constraint lookup on every motion.
     let size = state.output_size;
-    let base = state.relative_base();
+    let base = state.pointer;
     let x = (base.x + motion.dx).clamp(0.0, f64::from((size.w - 1).max(0)));
     let y = (base.y + motion.dy).clamp(0.0, f64::from((size.h - 1).max(0)));
-    state.on_motion((x, y).into(), motion.time);
+    state.on_motion_resolved((x, y).into(), motion.time, constrained);
 }
 
 pub(super) fn handle_input(
@@ -119,6 +132,11 @@ pub(super) fn handle_input(
             // only a cursor repaint keeps the scene untouched until that paint decides what changed.
             crate::pointer_stats::bump(crate::pointer_stats::Event::MotionIn);
             if let Ok(mut d) = drm.try_borrow_mut() {
+                // Reports arrive at device rate but the batch is applied once per frame: only the
+                // first report of a batch needs to wake the loop (the ping is a syscall). A paint
+                // that consumed the redraw without applying the batch (a deferred output) leaves
+                // the batch pending with no wake, so that case pings again.
+                let idle = !d.motion.is_pending();
                 d.motion.push(
                     event.delta_x(),
                     event.delta_y(),
@@ -126,8 +144,11 @@ pub(super) fn handle_input(
                     event.delta_y_unaccel(),
                     event.time_msec(),
                 );
+                drop(d);
+                if idle || !state.redraw_pending() {
+                    state.request_cursor_paint();
+                }
             }
-            state.request_cursor_paint();
         }
         InputEvent::Keyboard { event } => {
             // Ctrl+Alt+Fn is consumed here: the session switches and the key never reaches clients.
@@ -279,19 +300,18 @@ fn vt_for_key(state: &State, event: &impl KeyboardKeyEvent<LibinputInputBackend>
     if event.state() != KeyState::Pressed {
         return None;
     }
+    // xkb keycodes are evdev codes plus 8. The keycode decides first: most presses are not a VT
+    // chord, so their keyboard and modifier state are never read.
+    let code = event.key_code().raw().checked_sub(8)?;
+    let vt = match code {
+        59..=68 => (code - 58) as i32,
+        87 => 11,
+        88 => 12,
+        _ => return None,
+    };
     let keyboard = state.seat.get_keyboard()?;
     let mods = keyboard.modifier_state();
-    if !(mods.ctrl && mods.alt) {
-        return None;
-    }
-    // xkb keycodes are evdev codes plus 8.
-    let code = event.key_code().raw().checked_sub(8)?;
-    match code {
-        59..=68 => Some((code - 58) as i32),
-        87 => Some(11),
-        88 => Some(12),
-        _ => None,
-    }
+    (mods.ctrl && mods.alt).then_some(vt)
 }
 
 #[cfg(test)]

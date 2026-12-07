@@ -436,8 +436,11 @@ impl RuntimeDocument {
     ) -> std::borrow::Cow<'_, Style> {
         let node = &self.document.nodes[index as usize];
         let base_style = interaction.style_for(index, node);
-        let has_geometry = self.geometry_overrides.contains_key(&index);
-        let has_style = self.style_overrides.contains_key(&index);
+        // One lookup per override table: this runs for every node of every layout and paint pass.
+        let geometry = self.geometry_overrides.get(&index);
+        let style_override = self.style_overrides.get(&index);
+        let has_geometry = geometry.is_some();
+        let has_style = style_override.is_some();
         let is_visible = self.is_visible(index);
         let needs_font_adjust =
             self.ui_font_size_offset != 0.0 || (self.ui_font_bold && base_style.font_weight < 600);
@@ -449,7 +452,7 @@ impl RuntimeDocument {
         if !is_visible {
             style.display = Display::None;
         }
-        if let Some(geometry) = self.geometry_override(index) {
+        if let Some(geometry) = geometry {
             if let Some(left) = geometry.left {
                 style.left = Length::Px(left);
             }
@@ -463,7 +466,7 @@ impl RuntimeDocument {
                 style.height = Length::Px(height);
             }
         }
-        if let Some(override_style) = self.style_overrides.get(&index) {
+        if let Some(override_style) = style_override {
             macro_rules! apply {
                 ($($field:ident),+) => {
                     $(if let Some(value) = override_style.$field {

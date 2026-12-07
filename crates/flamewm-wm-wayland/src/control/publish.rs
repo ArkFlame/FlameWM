@@ -43,24 +43,28 @@ impl Service {
         else {
             return;
         };
+        // The revision is read before the snapshot moves into its signal: cloning it only to
+        // keep the revision alive duplicated the whole system snapshot on every change.
+        let revision = snapshot.revision;
         if let Err(error) = self
             .server
-            .emit_signal(&ControlSignal::SystemSnapshotChanged {
-                snapshot: snapshot.clone(),
-            })
+            .emit_signal(&ControlSignal::SystemSnapshotChanged { snapshot })
         {
             eprintln!("flamewm-wayland: system signal failed: {error}");
         }
-        if let Err(error) = self.server.emit_signal(&ControlSignal::SystemChanged {
-            revision: snapshot.revision,
-        }) {
+        if let Err(error) = self
+            .server
+            .emit_signal(&ControlSignal::SystemChanged { revision })
+        {
             eprintln!("flamewm-wayland: system revision signal failed: {error}");
         }
     }
 
     pub(super) fn publish_changes(&self) {
-        let windows = self.mirror.borrow().windows.clone();
-        if *self.published.borrow() != windows {
+        // Compare through the mirror first: cloning every window snapshot on each quiet turn was
+        // pure allocation, and the published copy is only needed once a change is known.
+        if *self.published.borrow() != self.mirror.borrow().windows {
+            let windows = self.mirror.borrow().windows.clone();
             let revision = windows
                 .iter()
                 .map(|window| window.state_generation)
@@ -96,6 +100,22 @@ impl Service {
                 mirror.workspace_occupancy(),
             )
         };
+        // The names are derived from the count, and `last_index` is always `None` here, so the
+        // cheap fields decide equality: a quiet turn no longer allocates one `String` per
+        // workspace just to compare against the last published snapshot.
+        let unchanged = self
+            .published_workspaces
+            .borrow()
+            .as_ref()
+            .is_some_and(|last| {
+                last.revision == revision
+                    && last.count == count
+                    && last.active_index == active_index
+                    && last.occupancy == occupancy
+            });
+        if unchanged {
+            return;
+        }
         let snapshot = WorkspaceSnapshot {
             revision,
             count,
@@ -104,19 +124,20 @@ impl Service {
             names: (1..=count).map(|index| index.to_string()).collect(),
             occupancy,
         };
-        if self.published_workspaces.borrow().as_ref() == Some(&snapshot) {
-            return;
-        }
         *self.published_workspaces.borrow_mut() = Some(snapshot.clone());
-        for signal in [
-            ControlSignal::WorkspacesSnapshotChanged {
-                snapshot: snapshot.clone(),
-            },
-            ControlSignal::WorkspacesChanged { revision },
-        ] {
-            if let Err(error) = self.server.emit_signal(&signal) {
-                eprintln!("flamewm-wayland: workspace signal failed: {error}");
-            }
+        // Move the snapshot into its signal instead of cloning it a second time: the published
+        // copy above is the only duplicate the comparison needs.
+        if let Err(error) = self
+            .server
+            .emit_signal(&ControlSignal::WorkspacesSnapshotChanged { snapshot })
+        {
+            eprintln!("flamewm-wayland: workspace signal failed: {error}");
+        }
+        if let Err(error) = self
+            .server
+            .emit_signal(&ControlSignal::WorkspacesChanged { revision })
+        {
+            eprintln!("flamewm-wayland: workspace signal failed: {error}");
         }
         // The task strip shows the active workspace's windows, so it moves with the pager.
         self.publish_panels();

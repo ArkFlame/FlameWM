@@ -176,7 +176,8 @@ pub struct XftBackend {
     _fontconfig_library: Option<DynamicLibrary>,
     fonts: HashMap<FontKey, *mut XftFont>,
     /// Fonts of node-chosen families (Settings preview), keyed by family name and size/weight.
-    named_fonts: HashMap<(String, FontKey), *mut XftFont>,
+    /// The outer map is keyed by the borrowed family `&str` at lookup, so a paint never clones it.
+    named_fonts: HashMap<String, HashMap<FontKey, *mut XftFont>>,
     /// Faces opened for characters the primary face lacks, each with the size and weight it was opened at.
     fallback_faces: Vec<(FontKey, *mut XftFont)>,
     /// Resolved fallback per (size and weight, codepoint): an index into `fallback_faces`, or `None` when no

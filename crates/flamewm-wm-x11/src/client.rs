@@ -66,6 +66,12 @@ pub struct ManagedClient {
     pub client_shape: Option<Vec<Rectangle>>,
     /// Input-child placements last configured; `None` until first laid out.
     pub input_layout: Option<[crate::wm::lifecycle::ChildPlacement; 12]>,
+    /// Last synthetic `ConfigureNotify` payload sent to the client. A repeat with the
+    /// same geometry is dropped, so an unchanged configure is not re-sent.
+    pub notified: std::cell::Cell<Option<(i16, i16, u16, u16)>>,
+    /// Frame and client configure payloads last sent by `apply_frame_geometry`; an
+    /// unchanged pair skips both `ConfigureWindow` requests.
+    pub frame_configured: Option<((i32, i32, u32, u32, u32), (i32, i32, u32, u32))>,
 }
 
 /// Everything the frame shape depends on besides the window itself.
@@ -208,6 +214,8 @@ mod tests {
             shaped: None,
             client_shape: None,
             input_layout: None,
+            notified: std::cell::Cell::new(None),
+            frame_configured: None,
         };
         assert!(!client.is_maximized());
         assert!(!client.is_fullscreen());

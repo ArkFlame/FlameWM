@@ -247,8 +247,14 @@ impl SurfaceController {
             // root has no windows), which is what showed through the rounded corners. Publish the
             // corner radius so the compositor masks its own tile, and keep the buffer transparent.
             let instance = self.instance_mut(id)?;
-            let radius = popup_backdrop_radius_px(&instance.document, width, height);
+            // A non-zero radius is also the compositor's "this popup has a blurred tile" signal
+            // (`unmanaged_backdrop_tile`), so a popup whose root is square still publishes 1.
+            let radius = popup_backdrop_radius_px(&instance.document, width, height).max(1);
             instance.app.clear_surface_backdrop();
+            // Without a retained backdrop the X shape mask would fall back to paint coverage, which
+            // leaves the corners to whatever the fills cover (black on some servers). The exact
+            // rounded rect is the one silhouette every popup shares with the compositor's tile.
+            instance.app.dock_corner_radius = radius;
             super::dock::publish_dock_corner_radius(
                 instance.app.display,
                 instance.app.window,

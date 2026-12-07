@@ -59,14 +59,15 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
     if quoted.len() < needed {
         return Err("XPM is missing rows".to_string());
     }
-    let mut palette: std::collections::HashMap<String, [u8; 4]> = std::collections::HashMap::new();
+    // Keys are raw bytes: the per-pixel path then needs no UTF-8 validation and no String key.
+    let mut palette: std::collections::HashMap<&[u8], [u8; 4]> = std::collections::HashMap::new();
     for entry in &quoted[1..=(color_count as usize)] {
         if entry.len() < cpp_len {
             return Err("XPM color entry is too short".to_string());
         }
         let (key, rest) = entry.split_at(cpp_len);
         let color = parse_color_entry(rest)?;
-        if palette.insert(key.to_string(), color).is_some() {
+        if palette.insert(key.as_bytes(), color).is_some() {
             return Err("XPM has a duplicate color key".to_string());
         }
     }
@@ -76,9 +77,7 @@ pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
             return Err("XPM row has an unexpected length".to_string());
         }
         for chunk in row.as_bytes().chunks_exact(cpp_len) {
-            let key =
-                std::str::from_utf8(chunk).map_err(|_| "XPM pixel key is invalid".to_string())?;
-            match palette.get(key) {
+            match palette.get(chunk) {
                 Some(color) => pixels.extend_from_slice(color),
                 None => return Err("XPM pixel references an unknown color".to_string()),
             }

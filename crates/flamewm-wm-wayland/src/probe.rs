@@ -457,12 +457,16 @@ fn input_devices(report: &mut Report, native: bool) {
 }
 
 fn libraries(report: &mut Report, backend: Backend) {
+    use std::collections::HashSet;
     let cache = ldconfig_cache();
+    // One parse of the loader cache: the loop below used to re-split every line for each soname.
+    let cached: HashSet<&str> = cache.as_deref().map_or_else(HashSet::new, |text| {
+        text.lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect()
+    });
     for library in LIBRARIES {
-        let ok = cache.as_ref().is_some_and(|text| {
-            text.lines()
-                .any(|line| line.split_whitespace().next() == Some(library.soname))
-        });
+        let ok = cached.contains(library.soname);
         if library.need == Need::Informational {
             report.info(
                 library.soname,
@@ -577,9 +581,8 @@ fn read_trimmed(path: &Path) -> Option<String> {
 }
 
 fn find_in_path(program: &str) -> Option<PathBuf> {
-    env::var_os("PATH")
-        .into_iter()
-        .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
+    let paths = env::var_os("PATH")?;
+    env::split_paths(&paths)
         .map(|dir| dir.join(program))
         .find(|candidate| candidate.is_file())
 }

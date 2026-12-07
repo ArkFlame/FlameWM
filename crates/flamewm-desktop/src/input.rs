@@ -188,12 +188,11 @@ pub(crate) fn set_wheel_slot_labels(
     path: Option<&Path>,
 ) -> Result<(), String> {
     let labels = wheel_slot_labels(mode, path);
-    for slot in 0..8 {
-        let id = format!("convert-slot-{slot}");
+    for (slot, id) in convert_wheel::SLOT_IDS.iter().enumerate() {
         let label = labels.get(slot);
-        document.visible(&id, label.is_some())?;
+        document.visible(*id, label.is_some())?;
         if let Some(label) = label {
-            document.text_ref(&id, label)?;
+            document.text_ref(*id, label)?;
         }
     }
     Ok(())

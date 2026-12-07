@@ -44,9 +44,10 @@ pub fn project_media(
             Some(flamewm_ui_core::IconRole::MediaPause)
         ),
     )?;
+    // Only the media model: the shared popover projection would also build the
+    // audio model and every network access-point row for three flags.
     let (can_previous, can_play_pause, can_next) =
-        flamewm_shell_core::StatusPopovers::from_snapshot(&snapshot.system)
-            .media
+        flamewm_shell_core::MediaPopoverModel::from_snapshot(&snapshot.system)
             .map_or((false, false, false), |media| {
                 (media.can_previous, media.can_play_pause, media.can_next)
             });

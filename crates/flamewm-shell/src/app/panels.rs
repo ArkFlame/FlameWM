@@ -17,6 +17,12 @@ impl ShellLoop {
             .workspaces
             .as_ref()
             .map_or(0, |workspaces| workspaces.count);
+        // The pager topology is the same for every panel: resolve each workspace's
+        // cell id once instead of once per panel, and reuse the id strings.
+        let cell_ids: Vec<String> = (0..count)
+            .filter_map(|index| flamewm_shell_core::workspaces::pager_cell(index, count))
+            .map(|cell| format!("workspace-{cell}"))
+            .collect();
         let mut all_published = true;
         for panel in self.surfaces.panel_handles() {
             let Ok(origin) = runtime.surface_device_rect(panel) else {
@@ -24,14 +30,10 @@ impl ShellLoop {
                 all_published = false;
                 continue;
             };
-            let mut cells: Vec<[u64; 4]> = Vec::with_capacity(count);
+            let mut cells: Vec<[u64; 4]> = Vec::with_capacity(cell_ids.len());
             let mut complete = true;
-            for index in 0..count {
-                let Some(cell) = flamewm_shell_core::workspaces::pager_cell(index, count) else {
-                    continue;
-                };
-                let id = format!("workspace-{cell}");
-                let Some(rect) = runtime.node_device_rect_by_id(panel, &id) else {
+            for id in &cell_ids {
+                let Some(rect) = runtime.node_device_rect_by_id(panel, id) else {
                     eprintln!("flamewm-shell: pager cells skipped (stage=layout, node={id})");
                     complete = false;
                     break;
@@ -200,8 +202,11 @@ impl ShellLoop {
         let icon_cache = &mut self.task_icon_cache;
         let items = crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref());
         let panel_outputs = self.surfaces.panel_outputs();
+        // Redraw only needs the handles; keep them instead of cloning the whole
+        // (handle, output id) list so the projection can consume the original.
+        let redraw_handles: Vec<_> = panel_outputs.iter().map(|(handle, _)| *handle).collect();
         let projected =
-            projection::for_each_panel_record(snapshot, panel_outputs.clone(), |handle, view| {
+            projection::for_each_panel_record(snapshot, panel_outputs, |handle, view| {
                 runtime.with_document(handle, |document| {
                     async_projection::project_panel_for_changed(
                         document,
@@ -224,7 +229,7 @@ impl ShellLoop {
                 flamewm_shell::runtime::ProjectionKind::Partial,
             )
             .increment();
-            for (handle, _) in &panel_outputs {
+            for handle in &redraw_handles {
                 let _ = runtime.redraw(*handle);
             }
             // Pager cell rects move only with panel geometry and the workspace

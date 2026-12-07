@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::{Instant, SystemTime};
 
 use flamewm_downloads_core::{
-    MAX_MOVES_PER_TICK, NoticeLatch, POLL, STABLE_AFTER, classify, is_candidate_name, load_notice,
+    MAX_MOVES_PER_TICK, NoticeLatch, STABLE_AFTER, classify, is_candidate_name, load_notice,
     move_into_category, persist_notice,
 };
 use flamewm_reactor::WakeDeadline;
@@ -155,14 +155,17 @@ impl Organizer {
         if !self.enabled {
             return;
         }
-        // Idle turns are free: without new notes, run the settle stat only once the poll is due.
-        // This keeps pointer motion and key events from touching every pending file.
+        // Idle turns are free: without new notes, run the settle stat only once the armed
+        // settle deadline is due. This keeps pointer motion and key events from touching every
+        // pending file.
         let pending_notes = !self.queue.borrow().is_empty();
         if !pending_notes && self.armed.is_some_and(|due| now < due) {
             return;
         }
-        let notes: Vec<_> = self.queue.borrow_mut().drain(..).collect();
-        for (name, finished, gone) in notes {
+        // Take the queue without dropping its capacity: the same Vec is handed back below, so a
+        // busy download directory does not allocate a fresh note buffer on every settle tick.
+        let mut notes = std::mem::take(&mut *self.queue.borrow_mut());
+        for (name, finished, gone) in notes.drain(..) {
             if gone {
                 self.tracked.remove(&name);
                 self.ignored.remove(&name);
@@ -181,6 +184,7 @@ impl Organizer {
             });
             entry.finished |= finished;
         }
+        *self.queue.borrow_mut() = notes;
 
         // Stat each pending file in place; only names that need a move or a removal are copied
         // out, so a settle poll allocates nothing for downloads that are still arriving.
@@ -261,12 +265,26 @@ impl Organizer {
 
     /// Publishes the next settle check to this organizer's own reactor wake slot while files are
     /// pending. The slot is private, so it is simply replaced or cleared without reading back.
+    /// The deadline is the earliest point a file can settle (immediate for a finished file,
+    /// otherwise `changed_at + STABLE_AFTER`), not a fixed poll: a pending download woke 15 times
+    /// per second of stability for the same stat result. A file already past its deadline arms an
+    /// immediate wake, which drains the capped move batch without a timer round trip.
     fn arm(&mut self, now: Instant) {
-        if self.tracked.is_empty() {
+        let Some(due) = self
+            .tracked
+            .values()
+            .map(|entry| {
+                if entry.finished {
+                    now
+                } else {
+                    entry.changed_at + STABLE_AFTER
+                }
+            })
+            .min()
+        else {
             self.disarm();
             return;
-        }
-        let due = now + POLL;
+        };
         self.wake.set(Some(due));
         self.armed = Some(due);
     }
@@ -310,6 +328,7 @@ pub fn read_events(source: &mut Inotify, queue: &Queue) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flamewm_downloads_core::POLL;
     use std::path::Path;
     use std::time::Duration;
 

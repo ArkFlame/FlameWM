@@ -136,7 +136,7 @@ impl X11Desktop {
         Ok(flamewm_api::window::WindowSnapshot {
             reference: WindowRef::new(u64::from(window), self.ensure_generation(window)),
             title,
-            app_id: window_application_id(&self.catalog, &wm_instance, &wm_class),
+            app_id: window_application_id(&self.catalog, wm_instance.as_ref(), wm_class.as_ref()),
             outer_geometry: outer,
             restore_geometry: outer,
             state,
@@ -157,10 +157,7 @@ impl WindowPort for X11Desktop {
         let window = self.check_window(reference)?;
         let display = self.display_snapshot()?;
         let workspace = self.workspace_snapshot()?;
-        let active = self
-            .property32(self.root, "_NET_ACTIVE_WINDOW")?
-            .first()
-            .copied();
+        let active = self.property32_first(self.root, "_NET_ACTIVE_WINDOW")?;
         self.snapshot_window(window, &display, &workspace, active)
     }
     fn snapshot(&self) -> FlameResult<Vec<flamewm_api::window::WindowSnapshot>> {
@@ -170,11 +167,10 @@ impl WindowPort for X11Desktop {
         let (Ok(display), Ok(workspace), Ok(active)) = (
             self.display_snapshot(),
             self.workspace_snapshot(),
-            self.property32(self.root, "_NET_ACTIVE_WINDOW"),
+            self.property32_first(self.root, "_NET_ACTIVE_WINDOW"),
         ) else {
             return Ok(Vec::new());
         };
-        let active = active.first().copied();
         Ok(windows
             .into_iter()
             .filter_map(|window| {
@@ -265,14 +261,10 @@ impl WindowPort for X11Desktop {
 impl WorkspacePort for X11Desktop {
     fn workspace_snapshot(&self) -> FlameResult<WorkspaceSnapshot> {
         let count = self
-            .property32(self.root, "_NET_NUMBER_OF_DESKTOPS")?
-            .first()
-            .copied()
+            .property32_first(self.root, "_NET_NUMBER_OF_DESKTOPS")?
             .unwrap_or(1) as usize;
         let active_index = self
-            .property32(self.root, "_NET_CURRENT_DESKTOP")?
-            .first()
-            .copied()
+            .property32_first(self.root, "_NET_CURRENT_DESKTOP")?
             .unwrap_or(0) as usize;
         let bytes = self.property_bytes(self.root, "_NET_DESKTOP_NAMES")?;
         Ok(shared::workspace_snapshot(
@@ -287,9 +279,7 @@ impl WorkspacePort for X11Desktop {
         // costs three blocking GetProperty round trips. The revision is checked
         // against the workspace generation counter, not a second snapshot fetch.
         let count = self
-            .property32(self.root, "_NET_NUMBER_OF_DESKTOPS")?
-            .first()
-            .copied()
+            .property32_first(self.root, "_NET_NUMBER_OF_DESKTOPS")?
             .unwrap_or(1)
             .max(1) as usize;
         if expected_revision != workspace_generation() {
@@ -306,8 +296,12 @@ impl WorkspacePort for X11Desktop {
         Ok(())
     }
     fn move_window_to_workspace(&mut self, w: WindowRef, target: usize) -> FlameResult<()> {
-        let current = self.workspace_snapshot()?;
-        if target >= current.count {
+        // Only the count is needed; the full snapshot also read the active index and names.
+        let count = self
+            .property32_first(self.root, "_NET_NUMBER_OF_DESKTOPS")?
+            .unwrap_or(1)
+            .max(1) as usize;
+        if target >= count {
             return Err(FlameError::invalid("workspace index is outside topology"));
         }
         let window = self.check_window(w)?;

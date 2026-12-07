@@ -461,6 +461,20 @@ pub(crate) struct Wm<'a, C: Connection> {
     client_list_published: Option<(Vec<Window>, Vec<Window>)>,
     /// Last wallpaper layout published on the root; skips identical re-publishes.
     wallpaper_layout_published: Option<Vec<u32>>,
+    /// Last `_NET_CURRENT_DESKTOP` value published; skips identical re-publishes.
+    current_desktop_published: std::cell::Cell<Option<u32>>,
+    /// Last `_NET_ACTIVE_WINDOW` value published; skips identical re-publishes.
+    active_window_published: std::cell::Cell<Option<Window>>,
+    /// Inputs of the last `_NET_*` workspace metadata publish (count, screen, work area, dock
+    /// reserve); skips rebuilding and rewriting identical payloads.
+    workspace_metadata_published: std::cell::Cell<
+        Option<(
+            usize,
+            Rect,
+            Rect,
+            Option<(flamewm_window_core::dock_reserve::ReserveEdge, i32)>,
+        )>,
+    >,
     /// Frames are redirected automatically through Composite (no compositing manager runs), so
     /// their contents stay valid off screen for translucent windows above them.
     redirect_frames: bool,
@@ -496,6 +510,15 @@ pub(crate) struct Wm<'a, C: Connection> {
     /// Dock reserve the work area was last reconciled with; a change re-lays out windows even when
     /// no host output area moved.
     applied_dock: Option<(flamewm_window_core::dock_reserve::ReserveEdge, i32)>,
+    /// Last `work_area()` result keyed by the screen rect and dock reserve it was derived from;
+    /// `mark_work_area` clears it when a strut changes.
+    work_area_cache: std::cell::Cell<
+        Option<(
+            Rect,
+            Option<(flamewm_window_core::dock_reserve::ReserveEdge, i32)>,
+            Rect,
+        )>,
+    >,
     /// Region map and output bounds for the last controller build; see `ControllerGeometryCache`.
     controller_geometry: ControllerGeometryCache,
     /// Set by `RandR` notifications; the runtime refreshes the display snapshot on the next turn.
@@ -682,6 +705,8 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     fn mark_work_area(&mut self) {
+        // Strut or output geometry changed: the cached work area is no longer valid.
+        self.work_area_cache.set(None);
         self.changes.work_area = true;
     }
 }

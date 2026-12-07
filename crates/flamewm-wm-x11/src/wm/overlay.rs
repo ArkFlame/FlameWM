@@ -278,15 +278,21 @@ impl<C: Connection> Wm<'_, C> {
             .ok()?
             .reply()
             .ok()?;
-        let values: Vec<u32> = reply.value32()?.collect();
-        if values.len() != 4 {
+        let mut values = reply.value32()?;
+        let (x, y, width, height) = (
+            values.next()?,
+            values.next()?,
+            values.next()?,
+            values.next()?,
+        );
+        if values.next().is_some() {
             return None;
         }
         Some(animation::Rect {
-            x: values[0] as i32,
-            y: values[1] as i32,
-            width: values[2] as i32,
-            height: values[3] as i32,
+            x: x as i32,
+            y: y as i32,
+            width: width as i32,
+            height: height as i32,
         })
     }
 }

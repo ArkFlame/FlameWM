@@ -8,7 +8,7 @@ pub(super) fn sync_analog(
     time: WallTime,
     accent: Rgb,
 ) -> Result<(), String> {
-    let id = format!("widget-{}", slot + 1);
+    let id = widget_id(slot);
     let side = (widget.rect.width.min(widget.rect.height) as f32 - WIDGET_PADDING * 2.0)
         .max(48.0)
         .floor();
@@ -78,8 +78,14 @@ pub(super) fn sync_clock(
     let date_color = color(widget.color_or_accent("accentColor", accent), 255);
     let weight = if widget.flag("bold") { 700 } else { 400 };
     let align = widget.align();
-    document.visible(&format!("{id}-clock-stack"), !side_by_side)?;
-    document.visible(&format!("{id}-clock-row"), side_by_side)?;
+    // Node ids that appear twice below are formatted once; a seconds clock paid these
+    // allocations on every tick.
+    let stack_id = format!("{id}-clock-stack");
+    let row_id = format!("{id}-clock-row");
+    let time_line_id = format!("{id}-clock-time-line");
+    let date_line_id = format!("{id}-clock-date-line");
+    document.visible(&stack_id, !side_by_side)?;
+    document.visible(&row_id, side_by_side)?;
     for (time_id, date_id) in [
         (format!("{id}-clock-time"), format!("{id}-clock-date")),
         (
@@ -99,14 +105,14 @@ pub(super) fn sync_clock(
         document.visible(&time_id, show_time)?;
         document.visible(&date_id, show_date)?;
     }
-    document.visible(&format!("{id}-clock-time-line"), show_time)?;
-    document.visible(&format!("{id}-clock-date-line"), show_date)?;
+    document.visible(&time_line_id, show_time)?;
+    document.visible(&date_line_id, show_date)?;
     for line in [
-        format!("{id}-clock-time-line"),
-        format!("{id}-clock-date-line"),
-        format!("{id}-clock-row"),
+        time_line_id.as_str(),
+        date_line_id.as_str(),
+        row_id.as_str(),
     ] {
-        set_alignment(document, &line, align)?;
+        set_alignment(document, line, align)?;
     }
     Ok(())
 }
@@ -118,7 +124,7 @@ pub(super) fn sync_gauge(
     widget: &Widget,
     accent: Rgb,
 ) -> Result<(), String> {
-    let id = format!("widget-{}", slot + 1);
+    let id = widget_id(slot);
     let samples = &state.widgets.samples;
     // A ring picks its metric from the widget option; the CPU and RAM gauges fix theirs.
     let metric = match widget.kind {
@@ -175,7 +181,6 @@ pub(super) fn sync_gauge(
     }
     .max(24.0)
     .floor();
-    document.size(&format!("{id}-gauge-ring"), ring_size, ring_size)?;
     document.visible(&format!("{id}-gauge-copy"), side_by_side)?;
     document.visible(&format!("{id}-gauge-caption"), !side_by_side && show_title)?;
     document.visible(&format!("{id}-gauge-center"), !side_by_side && show_percent)?;
@@ -205,6 +210,9 @@ pub(super) fn sync_gauge(
         track: widget.color("trackColor"),
     };
     if state.widgets.rings[slot] != Some(key) {
+        // The ring node's size is part of the key, so an unchanged ring would only rewrite
+        // the same width/height on every sample.
+        document.size(&format!("{id}-gauge-ring"), ring_size, ring_size)?;
         document.image_rgba8(
             &format!("{id}-gauge-image"),
             RuntimeImage {
@@ -350,17 +358,19 @@ fn sync_graph(
     prefix: &'static str,
     series: &[(&VecDeque<u8>, Rgb)],
 ) -> Result<(), String> {
-    let id = format!("widget-{}-{prefix}-image", slot + 1);
     let width = (widget.rect.width as f32 - WIDGET_PADDING * 2.0)
         .max(2.0)
         .floor() as u32;
     let height = (widget.rect.height as f32 - WIDGET_PADDING * 2.0)
         .max(2.0)
         .floor() as u32;
-    document.size(&id, width as f32, height as f32)?;
+    // The key stores the size the image was written at, so a matching graph implies the node
+    // already has this size; only a rebuilt image needs the id and the size write.
     if graph_matches(graph, prefix, width, height, series) {
         return Ok(());
     }
+    let id = format!("widget-{}-{prefix}-image", slot + 1);
+    document.size(&id, width as f32, height as f32)?;
     let key = GraphKey {
         prefix,
         width,
@@ -539,12 +549,15 @@ pub(super) fn ellipsize(text: &str, size: f32, bold: bool, max_width: f32) -> St
     if estimate_text_width(text, size, bold) <= max_width {
         return text.to_owned();
     }
-    let mut kept: Vec<char> = text.chars().collect();
-    while kept.pop().is_some() {
-        let candidate: String = kept.iter().collect::<String>() + "…";
+    // Truncate the candidate in place: the old loop re-collected every kept char into a new
+    // String for each dropped char, which is quadratic on long labels.
+    let mut candidate = text.to_owned();
+    while candidate.pop().is_some() {
+        candidate.push('…');
         if estimate_text_width(&candidate, size, bold) <= max_width {
             return candidate;
         }
+        candidate.pop();
     }
     "…".to_owned()
 }
@@ -564,16 +577,26 @@ pub(super) fn sync_custom(
     let lines = fit_lines(parse_markup(&widget.template, base));
     let inner_width = widget.rect.width as f32 - WIDGET_PADDING * 2.0;
     let configured = widget.value("textSize") as f32;
-    // Shrink the text when the widest line would overflow the card, down to 9 px.
-    let widest = lines
+    // Expand every span once: the width probe below and the draw pass both read the same
+    // text, and the old code ran the placeholder expansion twice per span.
+    let expanded: Vec<Vec<String>> = lines
         .iter()
         .map(|spans| {
             spans
                 .iter()
-                .map(|span| {
-                    let text = expand_placeholders(&span.text, placeholders);
-                    estimate_text_width(&text, configured, span.style.bold)
-                })
+                .map(|span| expand_placeholders(&span.text, placeholders))
+                .collect()
+        })
+        .collect();
+    // Shrink the text when the widest line would overflow the card, down to 9 px.
+    let widest = lines
+        .iter()
+        .zip(&expanded)
+        .map(|(spans, texts)| {
+            spans
+                .iter()
+                .zip(texts)
+                .map(|(span, text)| estimate_text_width(text, configured, span.style.bold))
                 .sum::<f32>()
         })
         .fold(0.0_f32, f32::max);
@@ -597,7 +620,10 @@ pub(super) fn sync_custom(
                 continue;
             };
             let text = ellipsize(
-                &expand_placeholders(&span.text, placeholders),
+                expanded
+                    .get(line_index)
+                    .and_then(|texts| texts.get(span_index))
+                    .map_or("", String::as_str),
                 size,
                 span.style.bold,
                 inner_width,

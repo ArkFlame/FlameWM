@@ -117,7 +117,11 @@ pub fn plan_scene_with_titlebar(
         title,
         available.saturating_mul(i32::from(WINDOW_CHROME.metrics.titlebar))
             / i32::from(titlebar_height.max(1)),
-        |ch| crate::chrome::title_text_width(&ch.to_string()),
+        // Encode into a stack buffer: a `to_string()` here allocates once per measured char.
+        |ch| {
+            let mut utf8 = [0_u8; 4];
+            crate::chrome::title_text_width(&*ch.encode_utf8(&mut utf8))
+        },
     );
     let title_width = i32::try_from(scaled(crate::chrome::title_text_width(&title).max(0) as u32))
         .unwrap_or(i32::MAX);

@@ -204,19 +204,21 @@ pub fn frosted_backdrop_with(
     let src_w = src.width as usize;
     let max_x = i64::from(src.width) - 1;
     let max_y = i64::from(src.height) - 1;
-    // Padded-grid sample: crop origin shifted by `pad`, clamped to the source.
-    let sample = |px: usize, py: usize| -> [u8; 4] {
-        let sx = (i64::from(crop.x) + px as i64 - pad as i64).clamp(0, max_x) as usize;
-        let sy = (i64::from(crop.y) + py as i64 - pad as i64).clamp(0, max_y) as usize;
-        rgba_at(&src.pixels, (sy * src_w + sx) * 4)
-    };
+    // Padded-grid sample: crop origin shifted by `pad`, clamped to the source. The row clamp is
+    // constant for a whole row, so it runs once per row and only the column is clamped per pixel.
+    let x_origin = i64::from(crop.x) - pad as i64;
+    let y_origin = i64::from(crop.y) - pad as i64;
+    let column = |px: usize| -> usize { (x_origin + px as i64).clamp(0, max_x) as usize };
     let mut out = vec![0u8; cw * ch * 4];
     if blur {
         let factor = blur_stage(
             scratch,
             |y, row| {
+                let sy = (y_origin + y as i64).clamp(0, max_y) as usize;
+                let source = &src.pixels[sy * src_w * 4..(sy + 1) * src_w * 4];
                 for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    premultiply_pixel(&sample(x, y), px);
+                    let sx = column(x);
+                    premultiply_pixel(&source[sx * 4..sx * 4 + 4], px);
                 }
             },
             pw,
@@ -232,8 +234,12 @@ pub fn frosted_backdrop_with(
         blur_emit(scratch, factor, pw, ph, win, &mut out);
     } else {
         for y in 0..ch {
-            for x in 0..cw {
-                out[(y * cw + x) * 4..][..4].copy_from_slice(&sample(x, y));
+            let sy = (y_origin + y as i64).clamp(0, max_y) as usize;
+            let source = &src.pixels[sy * src_w * 4..(sy + 1) * src_w * 4];
+            let out_row = &mut out[y * cw * 4..(y + 1) * cw * 4];
+            for (x, pixel) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let sx = column(x);
+                pixel.copy_from_slice(&source[sx * 4..sx * 4 + 4]);
             }
         }
     }

@@ -48,14 +48,18 @@ const BREADCRUMB_SLOTS:usize=6;
 // Keep the deepest ancestors when the fixed template cannot show the whole path.
 fn breadcrumbs(path:&Path)->Vec<(String,PathBuf)> {
     if remote::is_remote(path) {return Vec::new();}
-    let mut result=Vec::new();
+    // Drop the leading components while walking instead of building a label and an ancestor path
+    // for every component only to drain all but the last `BREADCRUMB_SLOTS`.
+    let total=path.components().count();
+    let skip=total.saturating_sub(BREADCRUMB_SLOTS);
+    let mut result=Vec::with_capacity(total-skip);
     let mut ancestor=PathBuf::new();
-    for component in path.components() {
+    for (index,component) in path.components().enumerate() {
         ancestor.push(component.as_os_str());
-        result.push((component.as_os_str().to_string_lossy().into_owned(),ancestor.clone()));
+        if index>=skip {
+            result.push((component.as_os_str().to_string_lossy().into_owned(),ancestor.clone()));
+        }
     }
-    let skip=result.len().saturating_sub(BREADCRUMB_SLOTS);
-    result.drain(..skip);
     result
 }
 // Canonical geometry: paint (project) and hit-testing (cell_rect, folder_at, select bands) all derive from these.

@@ -51,7 +51,7 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
 
     // Pass 1 reads each new connector and picks its mode; pass 2 gives all of them their CRTCs at once.
     let mut pending: Vec<PendingConnector> = Vec::new();
-    for conn in resources.connectors().to_vec() {
+    for &conn in resources.connectors() {
         if d.surfaces.iter().any(|out| out.connector == conn) {
             continue;
         }
@@ -172,10 +172,21 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
 /// because using them breaks the atomic commit and the first frame never reaches the panel.
 pub(super) fn is_nvidia(device: &DrmDevice) -> bool {
     device.get_driver().is_ok_and(|driver| {
-        let name = driver.name().to_string_lossy().to_lowercase();
-        let description = driver.description().to_string_lossy().to_lowercase();
-        name.contains("nvidia") || description.contains("nvidia")
+        mentions_nvidia(&driver.name().to_string_lossy())
+            || mentions_nvidia(&driver.description().to_string_lossy())
     })
+}
+
+/// Case-insensitive `nvidia` match, so the common ASCII driver strings are compared where they
+/// are instead of being lowercased into fresh `String`s; non-ASCII keeps the Unicode lowering.
+fn mentions_nvidia(text: &str) -> bool {
+    if text.is_ascii() {
+        text.as_bytes()
+            .windows("nvidia".len())
+            .any(|window| window.eq_ignore_ascii_case(b"nvidia"))
+    } else {
+        text.to_lowercase().contains("nvidia")
+    }
 }
 
 /// A connector that passed its checks and waits for a CRTC in [`scan_connectors`].
@@ -501,13 +512,16 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     let before = presentation_scale::scale_snapshot(state);
     let handles: Vec<smithay::output::Output> =
         d.surfaces.iter().map(|out| out.output.clone()).collect();
+    // One name per driven output: the removal filter compares every old output against them, and
+    // `Output::name` builds a fresh `String` each call.
+    let handle_names: Vec<String> = handles.iter().map(|out| out.name()).collect();
     let primary = state.output.name();
     let gone: Vec<smithay::output::Output> = state
         .output_handles
         .iter()
         .filter(|old| {
             let name = old.name();
-            name != primary && !handles.iter().any(|new| new.name() == name)
+            name != primary && !handle_names.contains(&name)
         })
         .cloned()
         .collect();
@@ -515,28 +529,26 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     for out in &gone {
         state.retire_output(out);
     }
-    state.layout_outputs = d.surfaces.iter().map(|out| out.output.name()).collect();
-    state.output_scales = d
-        .surfaces
-        .iter()
-        .map(|out| {
-            (
-                out.output.name(),
-                out.output.current_scale().fractional_scale(),
-            )
-        })
-        .collect();
-    state.pointer_layout = d
-        .surfaces
-        .iter()
-        .filter_map(|out| {
-            let mode = out.output.current_mode()?;
-            let percent = (out.output.current_scale().fractional_scale() * 100.0).round() as u16;
+    // One pass over the driven outputs fills the name list, the scale table and the pointer row;
+    // three separate walks called `name()` twice and `current_scale()` twice per output.
+    let mut layout_outputs: Vec<String> = Vec::with_capacity(d.surfaces.len());
+    let mut output_scales: Vec<(String, f64)> = Vec::with_capacity(d.surfaces.len());
+    let mut pointer_layout: Vec<crate::model::Rect> = Vec::with_capacity(d.surfaces.len());
+    for out in &d.surfaces {
+        let name = out.output.name();
+        let scale = out.output.current_scale().fractional_scale();
+        if let Some(mode) = out.output.current_mode() {
+            let percent = (scale * 100.0).round() as u16;
             let (w, h) = crate::output_layout::logical_size((mode.size.w, mode.size.h), percent);
             let origin = out.output.current_location();
-            Some(crate::model::Rect::new(origin.x, origin.y, w, h))
-        })
-        .collect();
+            pointer_layout.push(crate::model::Rect::new(origin.x, origin.y, w, h));
+        }
+        output_scales.push((name.clone(), scale));
+        layout_outputs.push(name);
+    }
+    state.layout_outputs = layout_outputs;
+    state.output_scales = output_scales;
+    state.pointer_layout = pointer_layout;
     // An output that went away takes its surface entries with it; they fall back to the primary.
     let mut live = state.layout_outputs.clone();
     live.push(state.output.name());

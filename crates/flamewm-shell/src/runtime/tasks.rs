@@ -29,7 +29,18 @@ impl ShellRuntime {
 
     #[must_use]
     pub fn task_slot_count(&self) -> usize {
-        self.task_visual_states().len()
+        let Some(output) = self.shown_panel_output() else {
+            return 0;
+        };
+        flamewm_shell_core::task_slot_count_on_output_and_workspace(
+            &self.snapshot.panels,
+            &self.snapshot.windows,
+            Some(output),
+            self.snapshot
+                .workspaces
+                .as_ref()
+                .map(|workspaces| workspaces.active_index),
+        )
     }
 
     /// `from`/`to` are task-slot indices on the shown output; the request carries the

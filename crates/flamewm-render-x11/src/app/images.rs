@@ -365,8 +365,11 @@ impl X11App {
             let display = self.display;
             unsafe { free_cached_image(display, &mut self.allocator, evicted) };
         }
+        let total = cache_bytes.saturating_add(cached.bytes);
         self.images.insert(key, cached);
-        self.refresh_image_cache_gauges();
+        // `cache_bytes` already tracks every surviving entry, so the gauge needs no second
+        // full scan of the cache after the insert.
+        refresh_image_gauge(total as u64);
         Ok(())
     }
 
@@ -555,10 +558,21 @@ impl X11App {
             )?
         };
         let head = unsafe { &*(ximage as *const XImageHead) };
+        // The source and destination extents usually match an icon's own size: skip two u64
+        // divisions per pixel then, since the scaled index is exactly the identity.
+        let same_size = width == src_width && height == src_height;
         for y in 0..height {
-            let sy = ((y as u64 * src_height as u64) / height as u64) as u32;
+            let sy = if same_size {
+                y
+            } else {
+                ((y as u64 * src_height as u64) / height as u64) as u32
+            };
             for x in 0..width {
-                let sx = ((x as u64 * src_width as u64) / width as u64) as u32;
+                let sx = if same_size {
+                    x
+                } else {
+                    ((x as u64 * src_width as u64) / width as u64) as u32
+                };
                 let offset = ((sy as usize * src_width as usize) + sx as usize) * 4;
                 let pixel = rgb_to_pixel(
                     pixels[offset],
@@ -599,10 +613,21 @@ impl X11App {
         asset_id: u16,
     ) -> Result<Pixmap, String> {
         let mut transparent = vec![false; (width as usize) * (height as usize)];
+        // Same-extent images need no resampling: the scaled index is the identity, so the
+        // per-pixel u64 divisions can be skipped.
+        let same_size = width == src_width && height == src_height;
         for y in 0..height {
-            let sy = ((y as u64 * src_height as u64) / height as u64) as u32;
+            let sy = if same_size {
+                y
+            } else {
+                ((y as u64 * src_height as u64) / height as u64) as u32
+            };
             for x in 0..width {
-                let sx = ((x as u64 * src_width as u64) / width as u64) as u32;
+                let sx = if same_size {
+                    x
+                } else {
+                    ((x as u64 * src_width as u64) / width as u64) as u32
+                };
                 let a = pixels[((sy as usize * src_width as usize) + sx as usize) * 4 + 3];
                 transparent[(y as usize) * (width as usize) + x as usize] = a < 128;
             }

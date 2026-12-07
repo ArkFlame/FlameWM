@@ -66,13 +66,14 @@ impl Drop for SpanGuard {
             end_cpu.saturating_sub(self.start_cpu)
         };
         if self.on_stack {
-            let (child_wall, child_cpu) = registry::pop()
-                .map(|(_, _, _, cw, cc)| (cw, cc))
-                .unwrap_or((0, 0));
+            // Pop and attribute in one thread-local borrow instead of two.
+            let (child_wall, child_cpu) =
+                registry::pop_and_attribute(wall_inclusive, cpu_inclusive)
+                    .map(|(_, _, _, cw, cc)| (cw, cc))
+                    .unwrap_or((0, 0));
             let wall_self = wall_inclusive.saturating_sub(child_wall);
             let cpu_self = cpu_inclusive.saturating_sub(child_cpu);
             registry::record(self.idx, wall_inclusive, wall_self, cpu_inclusive, cpu_self);
-            registry::add_child_time(wall_inclusive, cpu_inclusive);
         } else {
             registry::record(
                 self.idx,
@@ -150,7 +151,30 @@ static COUNTERS: [CounterSlot; MAX_COUNTERS] = counter_slots!(
     117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127
 );
 
+thread_local! {
+    /// Resolved counter label -> slot pairs for this thread, so rebinding a
+    /// counter skips the 128-slot registry scan.
+    static COUNTER_SLOTS: std::cell::RefCell<Vec<(&'static str, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn counter_slot(label: &'static str) -> usize {
+    let cached = COUNTER_SLOTS.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(cached, _)| cached.as_ptr() == label.as_ptr() && cached.len() == label.len())
+            .map(|(_, idx)| *idx)
+    });
+    if let Some(idx) = cached {
+        return idx;
+    }
+    let idx = resolve_counter_slot(label);
+    COUNTER_SLOTS.with(|cache| cache.borrow_mut().push((label, idx)));
+    idx
+}
+
+fn resolve_counter_slot(label: &'static str) -> usize {
     for (i, slot) in COUNTERS.iter().enumerate() {
         if slot.label.read().map(|g| *g).unwrap_or(None) == Some(label) {
             return i;

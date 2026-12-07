@@ -82,7 +82,11 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         delta: isize,
     ) -> Result<(), UiBackendError> {
-        let count = self.start_visible_count();
+        // Headers are never selectable: step past them in the same direction. The window's
+        // length is the visible count (both derive from the same scroll clamp), so one row
+        // list serves both the edge test and the header map.
+        let selectable = self.start_selectable_window();
+        let count = selectable.len();
         if let Some(cursor) = self.start_selection.highlighted() {
             let at_edge = if delta > 0 {
                 cursor + 1 >= count
@@ -93,8 +97,6 @@ impl ShellLoop {
                 return Ok(());
             }
         }
-        // Headers are never selectable: step past them in the same direction.
-        let selectable = self.start_selectable_window();
         let mut changed = false;
         for _ in 0..count {
             if !self.start_selection.step(delta, count) {
@@ -245,7 +247,7 @@ impl ShellLoop {
         slot: usize,
     ) -> Result<(), UiBackendError> {
         // One count and one row lookup per pointer motion: no Start row list is built.
-        // Same result as start_selectable_window / start_visible_count / start_scroll_rows.
+        // Same result as start_selectable_window / start_scroll_rows.
         let total = projection::start_program_row_count(
             &self.start_model,
             self.start_category,
@@ -288,22 +290,6 @@ impl ShellLoop {
         Ok(())
     }
 
-    pub(super) fn start_visible_count(&self) -> usize {
-        let total = projection::start_program_row_count(
-            &self.start_model,
-            self.start_category,
-            &self.start_query,
-        );
-        let scroll = projection::start_scroll_step(
-            self.start_scroll,
-            0,
-            projection::start_scroll_max(total),
-        );
-        total
-            .saturating_sub(scroll)
-            .min(async_projection::START_APP_SLOT_COUNT)
-    }
-
     pub(super) fn project_start_selection(
         &mut self,
         runtime: &mut SurfaceRuntime,
@@ -327,9 +313,12 @@ impl ShellLoop {
             .start_selection
             .highlighted()
             .filter(|index| *index < visible_count);
+        let previous = self.start_highlight;
         runtime.with_document(self.surfaces.start, |document| {
-            async_projection::project_start_highlight(document, highlighted)
-        })
+            async_projection::project_start_highlight_delta(document, previous, highlighted)
+        })?;
+        self.start_highlight = highlighted;
+        Ok(())
     }
 
     pub(crate) fn launch_start_slot(
@@ -338,34 +327,25 @@ impl ShellLoop {
         slot: usize,
     ) -> Result<(), UiBackendError> {
         let index = self.start_index_for_slot(slot);
-        if let Some(projection::ProgramRow::Session(action)) = projection::start_program_rows(
+        // One row lookup serves the session check, the application id and its name; the
+        // three full row-list builds it replaces ran the O(apps) projection three times.
+        let row = projection::start_program_row_at(
             &self.start_model,
             self.start_category,
             &self.start_query,
-        )
-        .get(index)
-        {
-            let action = *action;
+            index,
+        );
+        if let Some(projection::ProgramRow::Session(action)) = row {
             self.submit(ControlRequest::SessionAction(action));
             self.close_transients(runtime)?;
             self.end_start_session();
             return Ok(());
         }
-        let Some(app_id) = projection::start_application_for_slot(
-            &self.start_model,
-            self.start_category,
-            &self.start_query,
-            index,
-        ) else {
+        let Some(projection::ProgramRow::App(application)) = row else {
             return Ok(());
         };
-        let app_name = projection::start_application_name_for_slot(
-            &self.start_model,
-            self.start_category,
-            &self.start_query,
-            index,
-        )
-        .unwrap_or_else(|| "application".to_owned());
+        let app_id = application.id.clone();
+        let app_name = application.name.clone();
         self.start_error = None;
         self.project_start_error_line(runtime);
         let Some(lease) = self

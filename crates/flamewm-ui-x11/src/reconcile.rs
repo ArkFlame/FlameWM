@@ -10,7 +10,12 @@ pub fn reconcile<F>(
 where
     F: FnOnce(&mut RuntimeDocument) -> Result<(), String>,
 {
-    mutation(runtime.document_mut(surface)?).map_err(UiBackendError::Document)?;
+    let document = runtime.document_mut(surface)?;
+    mutation(document).map_err(UiBackendError::Document)?;
+    // A no-op mutation leaves no damage: repainting the surface would be a wasted frame.
+    if document.peek_damage().is_empty() {
+        return Ok(());
+    }
     runtime.redraw(surface)
 }
 
@@ -22,6 +27,10 @@ pub fn update<F>(
 where
     F: FnOnce(&mut RuntimeDocument),
 {
-    mutation(runtime.document_mut(surface)?);
+    let document = runtime.document_mut(surface)?;
+    mutation(document);
+    if document.peek_damage().is_empty() {
+        return Ok(());
+    }
     runtime.redraw(surface)
 }

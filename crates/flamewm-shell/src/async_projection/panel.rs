@@ -119,10 +119,19 @@ pub fn project_panel_geometry(
 ) -> Result<(), String> {
     let snapshot = view.snapshot;
     crate::projection::project_taskbar_height(document, view)?;
-    let states = task_states(view);
+    // Only the slot count is read here: skip building the full visual-state list.
+    let slot_count = flamewm_shell_core::task_slot_count_on_output_and_workspace(
+        &snapshot.panels,
+        &snapshot.windows,
+        view.panel.map(|panel| &panel.output),
+        snapshot
+            .workspaces
+            .as_ref()
+            .map(|workspaces| workspaces.active_index),
+    );
     let capacity = crate::projection::task_slot_capacity_for_view(&view);
     let (rendered, overflow) =
-        crate::projection::task_slot_split(states.len(), view.items.activities, capacity);
+        crate::projection::task_slot_split(slot_count, view.items.activities, capacity);
     for index in 0..TASK_SLOT_COUNT {
         document.visible(&format!("task-slot-{}", index + 1), index < rendered)?;
     }

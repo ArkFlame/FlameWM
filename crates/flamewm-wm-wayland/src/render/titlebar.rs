@@ -233,12 +233,16 @@ fn paint_background(
     // Flat glass takes no blurred desktop under the fill: the opaque solid covers it anyway.
     let backdrop = if glass_flat() { None } else { backdrop };
     let (_, fill_alpha) = titlebar_fill();
+    // One atomic material load and two loop bounds for the whole bar, not per pixel.
+    let material = current_titlebar_material();
+    let width = w as i32;
+    let (first, last) = (x0.max(0), x1.min(width));
     for y in 0..h as i32 {
-        for x in x0.max(0)..x1.min(w as i32) {
+        for x in first..last {
             let corner = if y < radius && x < radius {
                 Some((radius - 1 - x, radius - 1 - y))
-            } else if y < radius && x >= w as i32 - radius {
-                Some((x - (w as i32 - radius), radius - 1 - y))
+            } else if y < radius && x >= width - radius {
+                Some((x - (width - radius), radius - 1 - y))
             } else {
                 None
             };
@@ -252,8 +256,8 @@ fn paint_background(
                 put(out, w, h, x, y, rgb, (255.0 * coverage).round() as u8);
             }
             let alpha = (f32::from(fill_alpha) * coverage).round() as u8;
-            put(out, w, h, x, y, current_titlebar_material(), alpha);
-            if y == 0 || x == 0 || x == w as i32 - 1 {
+            put(out, w, h, x, y, material, alpha);
+            if y == 0 || x == 0 || x == width - 1 {
                 put(out, w, h, x, y, BORDER, (63.0 * coverage).round() as u8);
             }
         }
@@ -315,13 +319,19 @@ fn desktop_upload(
         return None;
     }
     let (cw, ch) = (x1 - x0, y1 - y0);
-    let mut bytes = Vec::with_capacity(cw * ch * 4);
-    for y in y0..y1 {
-        let row = (y * sw + x0) * 4;
-        for px in desktop.pixels[row..row + cw * 4].as_chunks::<4>().0 {
-            // Same opaque little-endian BGRA the GPU upload always took, now only for the
-            // bar's crop instead of a second full-output image per capture.
-            bytes.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    let mut bytes = vec![0_u8; cw * ch * 4];
+    for (y, out_row) in bytes.chunks_exact_mut(cw * 4).enumerate() {
+        let row = ((y0 + y) * sw + x0) * 4;
+        // Same opaque little-endian BGRA the GPU upload always took, now only for the
+        // bar's crop instead of a second full-output image per capture. Writing whole
+        // pixels into the preallocated buffer avoids a capacity check per pixel.
+        for (out, px) in out_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(desktop.pixels[row..row + cw * 4].as_chunks::<4>().0)
+        {
+            *out = [px[2], px[1], px[0], 255];
         }
     }
     let local = Rectangle::new(
@@ -401,11 +411,16 @@ impl Decorations {
     /// goes away. Clearing `parts` here re-rasterised every titlebar on every idle frame
     /// (the default flat glass never captures at all), which was pure repeated CPU work.
     pub(super) fn drop_desktop(&mut self) {
-        for part in self.parts.values_mut() {
-            part.desktop = None;
+        // A bar's desktop upload only exists while a capture does, so the common flat-glass
+        // frame (no capture) skips the per-window walk entirely.
+        if self.desktop.take().is_some() {
+            for part in self.parts.values_mut() {
+                part.desktop = None;
+            }
         }
-        self.surfaces.clear();
-        self.desktop = None;
+        if !self.surfaces.is_empty() {
+            self.surfaces.clear();
+        }
     }
 
     #[allow(
@@ -453,21 +468,34 @@ impl Decorations {
                 Transform::Normal,
                 None,
             );
-            let desktop = self.parts.remove(&window).and_then(|part| part.desktop);
-            self.parts.insert(
-                window,
-                ChromeBuffer {
-                    origin,
-                    width: rect.w,
-                    active,
-                    maximized,
-                    rounded,
-                    feedback,
-                    title: title.to_owned(),
-                    buffer,
-                    desktop,
-                },
-            );
+            // Update the existing entry in place: one hash lookup instead of remove + insert, and
+            // the desktop upload plus the title String's capacity survive a resize/retitle.
+            if let Some(part) = self.parts.get_mut(&window) {
+                part.origin = origin;
+                part.width = rect.w;
+                part.active = active;
+                part.maximized = maximized;
+                part.rounded = rounded;
+                part.feedback = feedback;
+                part.title.clear();
+                part.title.push_str(title);
+                part.buffer = buffer;
+            } else {
+                self.parts.insert(
+                    window,
+                    ChromeBuffer {
+                        origin,
+                        width: rect.w,
+                        active,
+                        maximized,
+                        rounded,
+                        feedback,
+                        title: title.to_owned(),
+                        buffer,
+                        desktop: None,
+                    },
+                );
+            }
         }
         MemoryRenderBufferRenderElement::from_buffer(
             renderer,
@@ -497,6 +525,10 @@ impl Decorations {
             return None;
         }
         if rect.w <= 0 {
+            return None;
+        }
+        // No capture means no backdrop to draw: check before compiling/cloning the clip program.
+        if self.desktop.is_none() {
             return None;
         }
         let program = self.clip_program(renderer)?;
@@ -702,44 +734,42 @@ impl Decorations {
     }
 
     /// The 1px window outline as overlay elements positioned at `frame`: the shared rasteriser's
-    /// perimeter strips, rounded to the same physical radius as the client clip. Empty when the
-    /// outline is off, so a disabled `outlines` setting costs no elements at all.
-    pub(super) fn outline_elements(
+    /// perimeter strips, rounded to the same physical radius as the client clip. Appends straight
+    /// into `out` so a per-window `Vec` is not allocated and moved on every painted frame.
+    pub(super) fn outline_elements_into(
         &mut self,
         renderer: &mut GlowRenderer,
         window: WindowId,
         frame: Rect,
         radius: u8,
         scale: f64,
-    ) -> Vec<Elem> {
+        out: &mut Vec<Elem>,
+    ) {
         let Some(ring) = self.ring_strips(window, frame, radius) else {
-            return Vec::new();
+            return;
         };
-        ring.strips
-            .iter()
-            .filter_map(|strip| {
-                MemoryRenderBufferRenderElement::from_buffer(
-                    renderer,
-                    {
-                        // Same physical rounding as surfaces (`physical_point`), so a strip
-                        // never lands 1px off its window at fractional scales.
-                        let at = super::physical_point(
-                            frame.x.saturating_add(strip.offset.0),
-                            frame.y.saturating_add(strip.offset.1),
-                            scale,
-                        );
-                        Point::from((f64::from(at.x), f64::from(at.y)))
-                    },
-                    &strip.buffer,
-                    None,
-                    None,
-                    Some(Size::from(strip.size)),
-                    Kind::Unspecified,
-                )
-                .ok()
-                .map(Elem::Memory)
-            })
-            .collect()
+        out.extend(ring.strips.iter().filter_map(|strip| {
+            MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                {
+                    // Same physical rounding as surfaces (`physical_point`), so a strip
+                    // never lands 1px off its window at fractional scales.
+                    let at = super::physical_point(
+                        frame.x.saturating_add(strip.offset.0),
+                        frame.y.saturating_add(strip.offset.1),
+                        scale,
+                    );
+                    Point::from((f64::from(at.x), f64::from(at.y)))
+                },
+                &strip.buffer,
+                None,
+                None,
+                Some(Size::from(strip.size)),
+                Kind::Unspecified,
+            )
+            .ok()
+            .map(Elem::Memory)
+        }));
     }
 
     /// The rounded-client clip program, compiled on first use.
@@ -758,6 +788,14 @@ impl Decorations {
 
 /// Straight alpha composition into little-endian, premultiplied BGRA (DRM Argb8888).
 pub(super) fn blend(px: &mut [u8], rgb: u32, alpha: u8) {
+    if alpha == 255 {
+        // Opaque paint replaces the pixel; the blend below computes exactly these bytes.
+        px[0] = rgb as u8;
+        px[1] = (rgb >> 8) as u8;
+        px[2] = (rgb >> 16) as u8;
+        px[3] = 255;
+        return;
+    }
     let a = u32::from(alpha);
     let inv = 255 - a;
     let r = (rgb >> 16) & 255;

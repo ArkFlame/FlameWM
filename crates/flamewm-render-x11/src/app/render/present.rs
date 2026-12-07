@@ -160,10 +160,20 @@ pub(crate) fn background_bind_plan(
 }
 
 impl X11App {
-    pub(crate) unsafe fn present_scene(&mut self) -> Result<(), String> {
+    /// Clears the GC clip only when the tracked state is unknown or still set, instead of
+    /// re-issuing the two requests before every copy. `Some(None)` is exactly the state where
+    /// the clip mask is empty and the clip origin is `(0, 0)`.
+    pub(crate) fn reset_gc_clip(&mut self) {
+        if self.gc_clip == Some(None) {
+            return;
+        }
         unsafe { XSetClipMask(self.display, self.gc, 0) };
-        self.gc_clip = None;
         unsafe { XSetClipOrigin(self.display, self.gc, 0, 0) };
+        self.gc_clip = Some(None);
+    }
+
+    pub(crate) unsafe fn present_scene(&mut self) -> Result<(), String> {
+        self.reset_gc_clip();
         {
             let _copy_guard = flamewm_profiler::start("render.copy");
             unsafe {

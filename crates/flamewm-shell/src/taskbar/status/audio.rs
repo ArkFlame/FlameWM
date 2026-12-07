@@ -151,7 +151,9 @@ pub fn popover(snapshot: &SystemSnapshot) -> Option<AudioPopoverModel> {
     if !audio_available(snapshot) {
         return None;
     }
-    flamewm_shell_core::StatusPopovers::from_snapshot(snapshot).audio
+    // Only the audio model: the shared popover projection would also build the
+    // media details and every network access-point row.
+    AudioPopoverModel::from_snapshot(snapshot)
 }
 
 #[must_use]
@@ -209,17 +211,45 @@ pub fn visible_rows(
     tab: flamewm_shell_core::status::AudioTab,
     scroll_offset: u32,
 ) -> Vec<RowSource> {
-    let all = tab_rows(snapshot, tab);
+    use flamewm_api::system::AudioEndpointKind;
+    use flamewm_shell_core::status::AudioTab;
+    // The window is computed from the row count, so only the visible rows build
+    // their owned ids and labels; the full tab list used to be materialized first.
+    let total = match tab {
+        AudioTab::Applications => snapshot.streams().len(),
+        AudioTab::Devices => snapshot.endpoints().len(),
+    };
     let (first, last) = flamewm_shell_core::status::visible_window(
-        all.len(),
+        total,
         AUDIO_ROW_HEIGHT,
         AUDIO_LIST_VIEWPORT,
         scroll_offset,
     );
-    all.into_iter()
-        .skip(first)
-        .take(last.saturating_sub(first).min(AUDIO_POPUP_ROWS))
-        .collect()
+    let shown = last.saturating_sub(first).min(AUDIO_POPUP_ROWS);
+    match tab {
+        AudioTab::Applications => snapshot
+            .streams()
+            .iter()
+            .skip(first)
+            .take(shown)
+            .map(RowSource::from_stream)
+            .collect(),
+        AudioTab::Devices => {
+            // Same ordering as `tab_rows`: default output, other outputs, then inputs.
+            let mut endpoints: Vec<_> = snapshot.endpoints().iter().collect();
+            endpoints.sort_by_key(|endpoint| match (endpoint.kind, endpoint.is_default) {
+                (AudioEndpointKind::Sink, true) => 0,
+                (AudioEndpointKind::Sink, false) => 1,
+                (AudioEndpointKind::Source, _) => 2,
+            });
+            endpoints
+                .into_iter()
+                .skip(first)
+                .take(shown)
+                .map(RowSource::from_endpoint)
+                .collect()
+        }
+    }
 }
 
 #[must_use]
@@ -307,6 +337,16 @@ pub fn system_action_for_row(
             .find(|stream| stream.id == id)?;
         AudioTarget::Stream { id }
     };
+    volume_action(snapshot, target, percent, muted)
+}
+
+/// Revision- and generation-fenced volume/mute request for a resolved target.
+fn volume_action(
+    snapshot: &SystemSnapshot,
+    target: AudioTarget,
+    percent: Option<u8>,
+    muted: Option<bool>,
+) -> Option<ControlRequest> {
     let action = match (percent, muted) {
         (Some(percent), None) if percent <= MAX_VOLUME_PERCENT => {
             SystemAction::SetVolume(AudioVolumeAction {
@@ -339,13 +379,26 @@ pub fn wheel_volume_request(
     cap: u8,
     up: bool,
 ) -> Option<ControlRequest> {
-    let row = default_endpoint_row(&snapshot.audio)?;
-    let current = row.volume_percent;
+    if !audio_available(snapshot) {
+        return None;
+    }
+    // Resolve the endpoint directly: building the row's owned id/label only to parse
+    // the id back into the same target was two allocations per wheel tick.
+    let endpoint = default_endpoint_of_kind(&snapshot.audio, AudioEndpointKind::Sink)?;
+    let current = endpoint.volume_percent;
     let percent = flamewm_platform::system::stepped_volume(current, up, cap);
     if percent == current {
         return None;
     }
-    system_action_for_row(snapshot, &row.id, Some(percent), None)
+    volume_action(
+        snapshot,
+        AudioTarget::Endpoint {
+            id: endpoint.id,
+            kind: endpoint.kind,
+        },
+        Some(percent),
+        None,
+    )
 }
 
 /// Trimmed candidate text, or `None` when absent or blank.

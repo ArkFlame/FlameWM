@@ -6,6 +6,45 @@
 
 use super::*;
 
+/// Element ids of the chat slots, formatted once. A streaming reply repaints the window per
+/// token, and every slot used to build four ids with `format!` on every one of those paints.
+struct ChatIds {
+    user: String,
+    assistant: String,
+    user_text: String,
+    assistant_text: String,
+}
+static CHAT_IDS: std::sync::LazyLock<Vec<ChatIds>> = std::sync::LazyLock::new(|| {
+    (0..SLOTS)
+        .map(|slot| ChatIds {
+            user: format!("u-{slot}"),
+            assistant: format!("a-{slot}"),
+            user_text: format!("ut-{slot}"),
+            assistant_text: format!("at-{slot}"),
+        })
+        .collect()
+});
+
+/// Element ids of the model-picker slots, formatted once for the same reason.
+struct ModelIds {
+    head: String,
+    head_text: String,
+    row: String,
+    text: String,
+    check: String,
+}
+static MODEL_IDS: std::sync::LazyLock<Vec<ModelIds>> = std::sync::LazyLock::new(|| {
+    (0..MODEL_ROWS)
+        .map(|slot| ModelIds {
+            head: format!("mhead-{slot}"),
+            head_text: format!("mhead-text-{slot}"),
+            row: format!("mrow-{slot}"),
+            text: format!("mtext-{slot}"),
+            check: format!("mcheck-{slot}"),
+        })
+        .collect()
+});
+
 impl Assistant {
     pub(crate) fn paint(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         let surface = surface_fill(&self.theme);
@@ -24,28 +63,29 @@ impl Assistant {
         let rows = if open { self.menu_rows() } else { Vec::new() };
         doc.visible("model-empty", open && rows.is_empty())?;
         doc.visible("model-hint", open && self.model_query.is_empty())?;
-        doc.text("model-query", self.model_query.clone())?;
+        doc.text_ref("model-query", &self.model_query)?;
         let pages = rows.len().div_ceil(MODEL_ROWS).max(1);
         doc.text("model-page", format!("{} / {}", self.model_page + 1, pages))?;
+        let ids = &*MODEL_IDS;
         for slot in 0..MODEL_ROWS {
             let row = rows.get(self.model_page * MODEL_ROWS + slot);
             let header = match row {
                 Some(MenuRow::Header(provider)) => Some(*provider),
                 _ => None,
             };
-            doc.visible(&format!("mhead-{slot}"), open && header.is_some())?;
+            doc.visible(&ids[slot].head, open && header.is_some())?;
             if let Some(provider) = header {
-                doc.text_ref(&format!("mhead-text-{slot}"), provider.title())?;
+                doc.text_ref(&ids[slot].head_text, provider.title())?;
             }
             let model_row = match row {
                 Some(MenuRow::Model { provider, id }) => Some((*provider, id)),
                 _ => None,
             };
-            doc.visible(&format!("mrow-{slot}"), open && model_row.is_some())?;
+            doc.visible(&ids[slot].row, open && model_row.is_some())?;
             if let Some((provider, id)) = model_row {
                 let current = provider == self.selection.provider && *id == self.selection.model;
-                doc.text(&format!("mtext-{slot}"), pretty_model(id))?;
-                doc.visible(&format!("mcheck-{slot}"), current)?;
+                doc.text(&ids[slot].text, pretty_model(id))?;
+                doc.visible(&ids[slot].check, current)?;
             }
         }
         Ok(())
@@ -53,19 +93,20 @@ impl Assistant {
 
     fn paint_chat(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         let rows: Vec<Row<'_>> = self.history.rows();
+        let ids = &*CHAT_IDS;
         for slot in 0..SLOTS {
             let row = rows.get(slot);
             let user = row.filter(|row| row.role == Role::User);
             let other = row.filter(|row| row.role != Role::User);
             // Every bubble shrink-wraps to its text (max-width in CSS). Greedy wrap inside a box as
             // wide as its longest line yields the same lines the height estimate measured.
-            doc.visible(&format!("u-{slot}"), user.is_some())?;
-            doc.visible(&format!("a-{slot}"), other.is_some())?;
+            doc.visible(&ids[slot].user, user.is_some())?;
+            doc.visible(&ids[slot].assistant, other.is_some())?;
             if let Some(row) = user {
-                doc.text_ref(&format!("ut-{slot}"), row.text)?;
+                doc.text_ref(&ids[slot].user_text, row.text)?;
             }
             if let Some(row) = other {
-                doc.text_ref(&format!("at-{slot}"), row.text)?;
+                doc.text_ref(&ids[slot].assistant_text, row.text)?;
             }
         }
         let empty = self.input.is_empty();
@@ -102,7 +143,8 @@ impl Assistant {
         };
         doc.background("tts", tts)?;
         self.paint_composer(doc)?;
-        doc.text("notice", or_blank(self.notice.clone()))
+        // Borrowed: a streaming repaint cloned the whole notice string only to hand it back.
+        doc.text_ref("notice", or_blank(&self.notice))
     }
 
     /// Sizes the composer box to its wrapped text and places the text and caret on the last line.
@@ -127,12 +169,8 @@ impl Assistant {
     }
 }
 
-fn or_blank(text: String) -> String {
-    if text.is_empty() {
-        "\u{200b}".to_owned()
-    } else {
-        text
-    }
+fn or_blank(text: &str) -> &str {
+    if text.is_empty() { "\u{200b}" } else { text }
 }
 
 /// Display name for a model id: `solar-pro` -> `Solar Pro`.
@@ -184,8 +222,8 @@ mod tests {
 
     #[test]
     fn blank_text_keeps_a_line_box() {
-        assert_eq!(or_blank(String::new()), "\u{200b}");
-        assert_eq!(or_blank("x".into()), "x");
+        assert_eq!(or_blank(""), "\u{200b}");
+        assert_eq!(or_blank("x"), "x");
     }
 
     #[test]

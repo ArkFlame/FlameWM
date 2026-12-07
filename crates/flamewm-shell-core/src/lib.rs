@@ -194,39 +194,64 @@ pub struct StatusPopovers {
     pub network: Option<NetworkPopoverModel>,
 }
 
-impl StatusPopovers {
+impl AudioPopoverModel {
+    /// The audio popup alone. Opening only this popup used to allocate the media
+    /// details string and the network access-point rows as well.
     #[must_use]
-    pub fn from_snapshot(system: &SystemSnapshot) -> Self {
-        let views = StatusViews::from_snapshot(system);
-        let audio = views.audio.visible.then(|| AudioPopoverModel {
+    pub fn from_snapshot(system: &SystemSnapshot) -> Option<Self> {
+        (system.audio.availability != ServiceAvailability::Unavailable).then(|| Self {
             size: AUDIO_POPOVER_SIZE,
             volume_percent: system.audio.volume_percent.min(100),
             muted: system.audio.muted,
-        });
-        let media = views.media.visible.then(|| {
-            let details = [
-                system.media.identity.as_str(),
-                system.media.title.as_str(),
-                system.media.artist.as_str(),
-            ]
-            .into_iter()
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>()
-            .join(" - ");
-            MediaPopoverModel {
-                size: MEDIA_POPOVER_SIZE,
-                details: if details.is_empty() {
-                    "No media player".to_owned()
-                } else {
-                    details
-                },
-                play_pause_icon: views.media.play_pause_icon,
-                can_play_pause: system.media.can_play || system.media.can_pause,
-                can_previous: system.media.can_previous,
-                can_next: system.media.can_next,
-            }
-        });
-        let network = views.network.visible.then(|| NetworkPopoverModel {
+        })
+    }
+}
+
+impl MediaPopoverModel {
+    /// The media popup alone, without the audio or network models.
+    #[must_use]
+    pub fn from_snapshot(system: &SystemSnapshot) -> Option<Self> {
+        if system.media.availability == ServiceAvailability::Unavailable {
+            return None;
+        }
+        let details = [
+            system.media.identity.as_str(),
+            system.media.title.as_str(),
+            system.media.artist.as_str(),
+        ]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(" - ");
+        Some(Self {
+            size: MEDIA_POPOVER_SIZE,
+            details: if details.is_empty() {
+                "No media player".to_owned()
+            } else {
+                details
+            },
+            // Shows the action the control performs: Playing -> Pause glyph, Paused -> Play glyph.
+            play_pause_icon: match system.media.playback {
+                PlaybackState::Playing => Some(IconRole::MediaPause),
+                PlaybackState::Paused => Some(IconRole::MediaPlay),
+                PlaybackState::Stopped | PlaybackState::Unavailable => None,
+            },
+            can_play_pause: system.media.can_play || system.media.can_pause,
+            can_previous: system.media.can_previous,
+            can_next: system.media.can_next,
+        })
+    }
+}
+
+impl NetworkPopoverModel {
+    /// The network popup alone, without the audio or media models.
+    #[must_use]
+    pub fn from_snapshot(system: &SystemSnapshot) -> Option<Self> {
+        if system.network.availability == ServiceAvailability::Unavailable {
+            return None;
+        }
+        let enabled = system.network.availability == ServiceAvailability::Available;
+        Some(Self {
             size: NETWORK_POPOVER_SIZE,
             details: if system.network.label.is_empty() {
                 "Network unavailable".to_owned()
@@ -234,20 +259,25 @@ impl StatusPopovers {
                 system.network.label.clone()
             },
             wifi_enabled: system.network.wifi_enabled,
-            can_disconnect: views.network.enabled
-                && system.network.kind != NetworkKind::Disconnected,
-            can_scan: views.network.enabled,
+            can_disconnect: enabled && system.network.kind != NetworkKind::Disconnected,
+            can_scan: enabled,
             access_points: system
                 .network
                 .access_points
                 .iter()
                 .map(network_access_point_row)
                 .collect(),
-        });
+        })
+    }
+}
+
+impl StatusPopovers {
+    #[must_use]
+    pub fn from_snapshot(system: &SystemSnapshot) -> Self {
         Self {
-            audio,
-            media,
-            network,
+            audio: AudioPopoverModel::from_snapshot(system),
+            media: MediaPopoverModel::from_snapshot(system),
+            network: NetworkPopoverModel::from_snapshot(system),
         }
     }
 }

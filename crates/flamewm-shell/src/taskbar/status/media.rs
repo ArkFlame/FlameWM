@@ -33,7 +33,9 @@ pub fn popover(snapshot: &SystemSnapshot) -> Option<MediaPopoverModel> {
     {
         return None;
     }
-    flamewm_shell_core::StatusPopovers::from_snapshot(snapshot).media
+    // Only the media model: the shared popover projection would also build the
+    // audio model and every network access-point row.
+    MediaPopoverModel::from_snapshot(snapshot)
 }
 
 #[must_use]

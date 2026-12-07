@@ -196,7 +196,9 @@ pub fn popover(snapshot: &SystemSnapshot) -> Option<NetworkPopoverModel> {
     if snapshot.network.availability != ServiceAvailability::Available {
         return None;
     }
-    flamewm_shell_core::StatusPopovers::from_snapshot(snapshot).network
+    // Only the network model: the shared popover projection would also build the
+    // audio and media models.
+    NetworkPopoverModel::from_snapshot(snapshot)
 }
 
 #[must_use]

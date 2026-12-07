@@ -98,6 +98,15 @@ impl DeviceWatch {
             .spawn(move || {
                 let mut buffer = [0_u8; 8192];
                 let mut pending: Option<Instant> = None;
+                // The watched descriptors never change: build the poll set once instead of a
+                // fresh `Vec` on every wakeup of this blocking thread.
+                let mut fds = vec![
+                    PollFd::new(&stop_rx, PollFlags::IN),
+                    PollFd::new(&mounts, PollFlags::PRI),
+                ];
+                if let Some(socket) = &uevents {
+                    fds.push(PollFd::new(socket, PollFlags::IN));
+                }
                 loop {
                     let timeout = pending.map(|since| {
                         let left = QUIET.saturating_sub(since.elapsed());
@@ -106,13 +115,6 @@ impl DeviceWatch {
                             tv_nsec: left.subsec_nanos().into(),
                         }
                     });
-                    let mut fds = vec![
-                        PollFd::new(&stop_rx, PollFlags::IN),
-                        PollFd::new(&mounts, PollFlags::PRI),
-                    ];
-                    if let Some(socket) = &uevents {
-                        fds.push(PollFd::new(socket, PollFlags::IN));
-                    }
                     match poll(&mut fds, timeout.as_ref()) {
                         Ok(_) => {}
                         Err(Errno::INTR) => continue,

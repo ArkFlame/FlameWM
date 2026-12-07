@@ -53,16 +53,16 @@ pub(super) fn show_slot_overlay(
     metrics: GridMetrics,
 ) -> Result<(), String> {
     for index in 0..WIDGET_OVERLAY_CELLS {
-        let id = format!("widget-slot-{index}");
+        let id = overlay_slot_id(index);
         let col = (index % WIDGET_OVERLAY_COLS) as i32;
         let row = (index / WIDGET_OVERLAY_COLS) as i32;
         if col < metrics.cols && row < metrics.rows {
             let rect = metrics.rect_of(Placement::left(col, row, Span::SINGLE));
-            document.position(&id, rect.x as f32, rect.y as f32)?;
-            document.size(&id, rect.width as f32, rect.height as f32)?;
-            document.visible(&id, true)?;
+            document.position(id, rect.x as f32, rect.y as f32)?;
+            document.size(id, rect.width as f32, rect.height as f32)?;
+            document.visible(id, true)?;
         } else {
-            document.visible(&id, false)?;
+            document.visible(id, false)?;
         }
     }
     Ok(())
@@ -101,7 +101,7 @@ pub(super) fn gesture_ghost(
 
 pub(super) fn hide_slot_overlay(document: &mut impl UiDocumentAccess) -> Result<(), String> {
     for index in 0..WIDGET_OVERLAY_CELLS {
-        document.visible(&format!("widget-slot-{index}"), false)?;
+        document.visible(overlay_slot_id(index), false)?;
     }
     Ok(())
 }
@@ -218,9 +218,9 @@ pub(super) fn drag_to(
         .position(|w| w.id == id)
         && (!was_moved || release)
     {
-        let node = format!("widget-{}", slot + 1);
-        document.opacity(&node, if release { 1.0 } else { DRAG_OPACITY })?;
-        document.layer(&node, dragged_layer(release))?;
+        let node = widget_id(slot);
+        document.opacity(node, if release { 1.0 } else { DRAG_OPACITY })?;
+        document.layer(node, dragged_layer(release))?;
     }
     // Slot content is unchanged until release, so motion does not rebuild it.
     if release {

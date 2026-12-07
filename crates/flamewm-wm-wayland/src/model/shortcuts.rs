@@ -70,13 +70,12 @@ impl Shortcuts {
     /// on a single printable key also needs Ctrl, Alt or Super, so a stray `d` binding left in a
     /// registry can never fire while the user types.
     pub fn action_for(&self, mods: Mods, key: &str) -> Option<&str> {
-        let key = key.to_ascii_lowercase();
-        if !chord_can_fire(mods, &key) {
+        if !chord_can_fire(mods, key) {
             return None;
         }
         self.entries
             .iter()
-            .find(|(_, chord)| chord.mods == mods && chord.key == key)
+            .find(|(_, chord)| chord.mods == mods && chord.key.eq_ignore_ascii_case(key))
             .map(|(action, _)| action.as_str())
     }
 }

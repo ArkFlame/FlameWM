@@ -537,6 +537,8 @@ impl<C: Connection> Wm<'_, C> {
             shaped: None,
             client_shape: None,
             input_layout: None,
+            notified: std::cell::Cell::new(None),
+            frame_configured: None,
         };
         self.frame_to_client.insert(frame, window);
         for xid in resources.children() {

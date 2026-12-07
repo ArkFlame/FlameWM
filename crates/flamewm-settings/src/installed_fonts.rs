@@ -356,14 +356,22 @@ pub(crate) fn status_text(scan: &FontScan, active: &ActiveFamily) -> String {
 /// System, `~/.fonts`, `~/.local/share/fonts`; a group with no matches is left out.
 pub(crate) fn picker_rows(fonts: &[InstalledFont], query: &str) -> Vec<PickerRow> {
     let needle = query.trim().to_lowercase();
+    // Bucket in one pass: the per-group scan lowercased every family once per group, so each
+    // keystroke allocated three folded copies of every font name.
+    let mut grouped: Vec<(FontGroup, Vec<&str>)> = FontGroup::ALL
+        .into_iter()
+        .map(|group| (group, Vec::new()))
+        .collect();
+    for font in fonts {
+        let Some((_, members)) = grouped.iter_mut().find(|(group, _)| *group == font.group) else {
+            continue;
+        };
+        if needle.is_empty() || font.family.to_lowercase().contains(&needle) {
+            members.push(font.family.as_str());
+        }
+    }
     let mut rows = Vec::new();
-    for group in FontGroup::ALL {
-        let members: Vec<&str> = fonts
-            .iter()
-            .filter(|font| font.group == group)
-            .filter(|font| needle.is_empty() || font.family.to_lowercase().contains(&needle))
-            .map(|font| font.family.as_str())
-            .collect();
+    for (group, members) in grouped {
         if members.is_empty() {
             continue;
         }

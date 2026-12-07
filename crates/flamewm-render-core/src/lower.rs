@@ -108,10 +108,16 @@ pub fn stack_bounds(stack: &[Rect]) -> Option<Rect> {
 
 /// Classifies `rect` against the clip stack. An empty stack leaves it whole.
 pub fn visible_under(rect: Rect, stack: &[Rect]) -> Visible {
-    if stack.is_empty() {
+    visible_under_bounds(rect, stack.is_empty(), stack_bounds(stack))
+}
+
+/// [`visible_under`] with the stack's intersection (`bounds`) already known, so a caller that
+/// maintains it incrementally never re-walks the stack per primitive.
+fn visible_under_bounds(rect: Rect, stack_empty: bool, bounds: Option<Rect>) -> Visible {
+    if stack_empty {
         return Visible::Whole;
     }
-    let Some(bounds) = stack_bounds(stack) else {
+    let Some(bounds) = bounds else {
         return Visible::Hidden;
     };
     match intersect(rect, bounds) {
@@ -157,7 +163,17 @@ fn rgba(color: Color) -> [u8; 4] {
 /// and the visible part with a square corner when cut.
 #[must_use]
 pub fn visible_fill(rect: Rect, radius: f32, stack: &[Rect]) -> Option<(Rect, f32)> {
-    match visible_under(rect, stack) {
+    visible_fill_bounds(rect, radius, stack.is_empty(), stack_bounds(stack))
+}
+
+/// [`visible_fill`] with the stack's intersection already known.
+fn visible_fill_bounds(
+    rect: Rect,
+    radius: f32,
+    stack_empty: bool,
+    bounds: Option<Rect>,
+) -> Option<(Rect, f32)> {
+    match visible_under_bounds(rect, stack_empty, bounds) {
         Visible::Hidden => None,
         Visible::Whole => Some((rect, radius)),
         Visible::Part(part) => Some((part, 0.0)),
@@ -170,10 +186,11 @@ fn stroke_op(
     width: f32,
     color: Color,
     scale: f32,
-    stack: &[Rect],
+    stack_empty: bool,
+    bounds: Option<Rect>,
 ) -> Result<Option<PixelOp<'static>>, LowerError> {
     let device = scale_rect(rect, scale);
-    let visible = match visible_under(device, stack) {
+    let visible = match visible_under_bounds(device, stack_empty, bounds) {
         Visible::Hidden => return Ok(None),
         Visible::Whole => None,
         Visible::Part(part) => Some(part),
@@ -259,21 +276,36 @@ pub fn lower_commands<'a>(
         });
     }
     let mut stack: Vec<Rect> = Vec::new();
+    // Running intersection of `stack`, maintained on push/pop: primitives no longer re-walk the
+    // whole stack for every rect.
+    let mut bounds_stack: Vec<Option<Rect>> = Vec::new();
+    let mut bounds: Option<Rect> = None;
     let mut sources = sources.iter().copied();
     for command in commands {
         match *command {
-            PaintCommand::PushClip { rect } => stack.push(scale_rect(rect, scale)),
+            PaintCommand::PushClip { rect } => {
+                let rect = scale_rect(rect, scale);
+                stack.push(rect);
+                bounds_stack.push(bounds);
+                bounds = Some(
+                    bounds.map_or(rect, |current| intersect(current, rect).unwrap_or_default()),
+                );
+            }
             PaintCommand::PopClip => {
                 stack.pop();
+                bounds = bounds_stack.pop().flatten();
             }
             PaintCommand::FillRect {
                 rect,
                 color,
                 radius,
             } => {
-                let Some((rect, radius)) =
-                    visible_fill(scale_rect(rect, scale), radius * scale, &stack)
-                else {
+                let Some((rect, radius)) = visible_fill_bounds(
+                    scale_rect(rect, scale),
+                    radius * scale,
+                    stack.is_empty(),
+                    bounds,
+                ) else {
                     continue;
                 };
                 ops.push(PixelOp::FillRoundedRect {
@@ -288,7 +320,9 @@ pub fn lower_commands<'a>(
                 width,
                 radius,
             } => {
-                if let Some(op) = stroke_op(rect, radius, width, color, scale, &stack)? {
+                if let Some(op) =
+                    stroke_op(rect, radius, width, color, scale, stack.is_empty(), bounds)?
+                {
                     ops.push(op);
                 }
             }
@@ -303,9 +337,12 @@ pub fn lower_commands<'a>(
                     thumb.x += thumb.width - 8.0;
                     thumb.width = 6.0;
                 }
-                let Some((rect, radius)) =
-                    visible_fill(scale_rect(thumb, scale), 3.0 * scale, &stack)
-                else {
+                let Some((rect, radius)) = visible_fill_bounds(
+                    scale_rect(thumb, scale),
+                    3.0 * scale,
+                    stack.is_empty(),
+                    bounds,
+                ) else {
                     continue;
                 };
                 ops.push(PixelOp::FillRoundedRect {

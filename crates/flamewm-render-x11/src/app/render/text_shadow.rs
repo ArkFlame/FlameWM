@@ -15,7 +15,8 @@ pub(super) struct ShadowScratch {
 /// Whether `text` has any glyph that could draw ink. Whitespace draws none, so its shadow is
 /// transparent: the blur, upload and blit for it are skipped, and the output is unchanged.
 fn has_ink(text: &str) -> bool {
-    !text.chars().all(char::is_whitespace)
+    // `any` stops at the first ink glyph; `all` had to scan the whole run to answer.
+    text.chars().any(|ch| !ch.is_whitespace())
 }
 
 /// Margin around the glyph coverage that holds the blur's reach. Depends only on the radius.
@@ -57,18 +58,22 @@ fn clip_words_into(
 ) {
     let (min_x, min_y, max_x, max_y) = clip;
     out.clear();
-    out.reserve(w as usize * h as usize);
-    for yy in 0..h {
+    if w == 0 || h == 0 {
+        return;
+    }
+    out.resize(w as usize * h as usize, 0);
+    let row = w as usize;
+    for (yy, dst) in out.chunks_exact_mut(row).enumerate() {
         let gy = dy + yy as i32;
-        let row_open = gy >= min_y && gy < max_y;
-        for xx in 0..w {
+        if gy < min_y || gy >= max_y {
+            continue;
+        }
+        let src_row = &src[yy * row..yy * row + row];
+        for (xx, pixel) in dst.iter_mut().enumerate() {
             let gx = dx + xx as i32;
-            let i = yy as usize * w as usize + xx as usize;
-            out.push(if row_open && gx >= min_x && gx < max_x {
-                src[i]
-            } else {
-                0
-            });
+            if gx >= min_x && gx < max_x {
+                *pixel = src_row[xx];
+            }
         }
     }
 }

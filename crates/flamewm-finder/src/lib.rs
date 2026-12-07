@@ -265,13 +265,15 @@ fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::Win
         _ => 50,
     };
     let fit = text("wallpaperFit");
+    // One call: the pair was resolved twice, once per field, re-reading the appearance settings.
+    let (opacity_percent, blur_percent) =
+        flamewm_ui_core::glass::window_backdrop_material(snapshot, opacity, blur);
     flamewm_ui_x11::backdrop::WindowBackdrop {
         wallpaper: text("wallpaper"),
         fit: if fit.is_empty() { "fill".into() } else { fit },
         packaged_root: flamewm_api::paths::workspace_packaged_root(),
-        opacity_percent: flamewm_ui_core::glass::window_backdrop_material(snapshot, opacity, blur)
-            .0,
-        blur_percent: flamewm_ui_core::glass::window_backdrop_material(snapshot, opacity, blur).1,
+        opacity_percent,
+        blur_percent,
     }
 }
 

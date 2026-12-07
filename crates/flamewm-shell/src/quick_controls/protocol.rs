@@ -4,6 +4,8 @@
 //! appear in [`Command`]. This is enforced by type design: [`Command`] has no
 //! secret field, and unit tests assert encoded lines never echo a secret token.
 
+use std::fmt::Write as _;
+
 use flamewm_api::{OutputId, PanelEdge, Rect};
 use flamewm_weather::weather::WeatherFeed;
 
@@ -167,10 +169,6 @@ fn edge_str(edge: PanelEdge) -> &'static str {
     }
 }
 
-fn rect_str(r: Rect) -> String {
-    format!("{} {} {} {}", r.x, r.y, r.width, r.height)
-}
-
 /// Strict i32 parsing: no floats, no empty, no overflow, no shell expansion.
 fn parse_int(s: &str) -> Result<i32, ProtocolError> {
     if s.is_empty() {
@@ -210,21 +208,38 @@ pub fn encode_command(cmd: &Command) -> String {
         Command::Open(req) => {
             // A missing dock encodes as a zero-width rect, which decodes back to `None`.
             let dock = req.dock.unwrap_or(Rect::new(0, 0, 0, 0));
-            let geometry = format!(
-                "{} {} {} {} {}",
-                req.kind.as_str(),
-                rect_str(req.anchor),
-                rect_str(req.work_area),
-                edge_str(req.panel_edge),
-                rect_str(dock)
-            );
+            // One buffer for the whole line: the old chain formatted each rect, a
+            // geometry string and the final line again (five allocations per OPEN).
+            let mut line = String::with_capacity(96);
             match &req.scope {
-                Some(scope) => format!(
-                    "OPEN2 {} {} {} {geometry}",
-                    scope.output, scope.topology_generation, scope.sequence
-                ),
-                None => format!("OPEN {geometry}"),
+                Some(scope) => {
+                    let _ = write!(
+                        line,
+                        "OPEN2 {} {} {} ",
+                        scope.output, scope.topology_generation, scope.sequence
+                    );
+                }
+                None => line.push_str("OPEN "),
             }
+            let _ = write!(
+                line,
+                "{} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                req.kind.as_str(),
+                req.anchor.x,
+                req.anchor.y,
+                req.anchor.width,
+                req.anchor.height,
+                req.work_area.x,
+                req.work_area.y,
+                req.work_area.width,
+                req.work_area.height,
+                edge_str(req.panel_edge),
+                dock.x,
+                dock.y,
+                dock.width,
+                dock.height,
+            );
+            line
         }
     }
 }

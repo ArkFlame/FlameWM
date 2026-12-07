@@ -105,6 +105,17 @@ pub fn command_matches(filter: &str) -> Vec<&'static CommandSpec> {
         .collect()
 }
 
+/// The `position`-th command matching `filter`, without collecting every match. The command
+/// palette asks for one row at a time while painting, so building the whole list per row was
+/// repeat work and an allocation per row.
+#[must_use]
+pub fn command_at(filter: &str, position: usize) -> Option<&'static CommandSpec> {
+    COMMANDS
+        .iter()
+        .filter(|command| matches_all(command.label, filter))
+        .nth(position)
+}
+
 /// Scope choices for `home` whose label contains every word of `filter`.
 #[must_use]
 pub fn scope_choices(home: &str, filter: &str) -> Vec<Choice> {

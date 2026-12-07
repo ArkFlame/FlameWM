@@ -284,24 +284,23 @@ pub fn drop_output_locks<S>(
 /// anything was removed.
 pub fn prune_dead_locks(state: &mut State) -> bool {
     let before = state.locked_outputs.len();
-    let dead_outputs: Vec<String> = state
+    let mut dead_outputs: Vec<String> = state
         .locked_outputs
         .iter()
         .filter(|l| !l.surface.alive())
         .map(|l| l.output_name.clone())
         .collect();
+    // One placeholder per output, however many dead surfaces it had.
+    dead_outputs.sort_unstable();
+    dead_outputs.dedup();
     for output in &dead_outputs {
         cover_dead_locker(&mut state.lock_cover, output);
     }
     state.locked_outputs.retain(|locked| locked.surface.alive());
-    // A newer live surface on the same output wins over a dead one's placeholder.
-    for output in &dead_outputs {
-        if let Some(locked) = newest_live_for(
-            &state.locked_outputs,
-            |l| l.output_name.as_str(),
-            |l| l.surface.alive(),
-            output,
-        ) {
+    // A newer live surface on the same output wins over a dead one's placeholder. One pass over
+    // the survivors instead of a newest-live scan per dead output.
+    for locked in &state.locked_outputs {
+        if dead_outputs.binary_search(&locked.output_name).is_ok() {
             state.lock_cover.cover(&locked.output_name);
         }
     }

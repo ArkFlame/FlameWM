@@ -5,6 +5,18 @@ use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
 
 pub const WHEEL_SIZE: u32 = 328;
+/// Node ids of the eight wheel segments, in wheel order. Formatted at compile time so a wheel
+/// open or mode switch never allocates eight id strings.
+pub const SLOT_IDS: [&str; 8] = [
+    "convert-slot-0",
+    "convert-slot-1",
+    "convert-slot-2",
+    "convert-slot-3",
+    "convert-slot-4",
+    "convert-slot-5",
+    "convert-slot-6",
+    "convert-slot-7",
+];
 const CENTER: f32 = 164.0;
 const INNER_RADIUS: f32 = 54.0;
 const OUTER_RADIUS: f32 = 160.0;

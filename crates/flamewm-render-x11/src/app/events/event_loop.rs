@@ -188,7 +188,11 @@ impl X11App {
                     let hover = self.hit_test(document, motion.x as f32, motion.y as f32);
                     let changed = hover != self.interaction.hover;
                     self.interaction.hover = hover;
-                    self.update_cursor(document, hover);
+                    // The cursor shape is a pure function of the hovered node: re-resolving it
+                    // on every motion event is wasted work when the hover target did not move.
+                    if changed {
+                        self.update_cursor(document, hover);
+                    }
                     // Range drag: active node is a slider track; emit semantic
                     // delta via existing ActionEvent path (Motion, text=value).
                     if let Some((drag_index, track_x, track_w, min, max)) = self.range_drag {
@@ -374,7 +378,9 @@ impl X11App {
                     )?;
                     // A release can change the app's state (Escape clears a search) without any
                     // paint path marking damage; repaint through the planner so the screen follows.
-                    self.mark_full();
+                    // The planner bounds the repaint to the changed commands; a Full latch here
+                    // would repaint the whole window for every key release.
+                    self.mark_input_repaint();
                     if symbol == XK_SUPER_L || symbol == XK_SUPER_R {
                         if !self.super_chord_used {
                             let mut event = action_event(
@@ -570,6 +576,8 @@ impl X11App {
                         );
                         fire_node(on_action, document, &mut buffers, drag_index, &mut event)?;
                     }
+                    let had_active = self.interaction.active;
+                    let hover_before = self.interaction.hover;
                     let hit = self.hit_test(document, button.x as f32, button.y as f32);
                     let dispatch = if button.button == 1 {
                         self.pointer_button = None;
@@ -592,8 +600,13 @@ impl X11App {
                         );
                         fire_node(on_action, document, &mut buffers, index, &mut event)?;
                     }
-                    self.mark_input_repaint();
                     let hover = self.hit_test(document, button.x as f32, button.y as f32);
+                    // A release that dispatched nothing, ended no press and kept the same hover
+                    // cannot change a pixel; marking input would rebuild the whole scene for a
+                    // frame the planner then skips.
+                    if dispatch.is_some() || had_active.is_some() || hover != hover_before {
+                        self.mark_input_repaint();
+                    }
                     self.interaction.hover = hover;
                     self.update_cursor(document, hover);
                 }
@@ -619,12 +632,11 @@ impl X11App {
             }
             // Coalesce: paint only once the X queue is drained, so a burst of input shares one frame.
             // Damage marks above merge (max coverage); Expose presented directly. The reactor turn
-            // paints any damage left by an early return once the queue is empty.
-            if unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) } <= 0 {
+            // paints any damage left by an early return once the queue is empty. One probe feeds
+            // both the paint and the settled-size flush: painting cannot add X input events.
+            let queue_empty = unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) } <= 0;
+            if queue_empty {
                 unsafe { self.redraw_if_dirty(document)? };
-            }
-            // Size reports coalesce: the latest settled size is delivered once the queue is empty.
-            if unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) } <= 0 {
                 unsafe { self.flush_pending_window_resize(document, on_action)? };
             }
             if let Some(obscured) = self.pending_visibility.take() {

@@ -90,6 +90,12 @@ impl TaskDrag {
         self.vertical
     }
 
+    /// True once the press travelled past the threshold: a release then reorders.
+    #[must_use]
+    pub const fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
     #[must_use]
     pub fn release(self, pos: f32, slot_count: usize) -> TaskDragRelease {
         if !self.dragging {

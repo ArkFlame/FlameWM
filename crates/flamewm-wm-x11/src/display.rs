@@ -113,23 +113,26 @@ impl DisplayPort for X11Desktop {
         );
         // Stable physical output identity: never infer primary from RandR
         // resource enumeration order (it can change after hotplug/rotation).
-        let primary_output = self
-            .conn
-            .randr_get_output_primary(self.root)
-            .ok()
+        // Send the primary query and every output query before awaiting any reply: the
+        // per-output GetOutputInfo requests then share one round trip instead of one each.
+        let primary_cookie = self.conn.randr_get_output_primary(self.root).ok();
+        let output_cookies = output_ids
+            .iter()
+            .map(|&output| {
+                self.conn
+                    .randr_get_output_info(output, config_timestamp)
+                    .map_err(FlameError::io)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let primary_output = primary_cookie
             .and_then(|cookie| cookie.reply().ok())
             .map_or(0, |reply| reply.output);
         // A multi-output server can have connected but disabled CRTCs. Only a
         // genuinely single RandR output may use Xephyr's CRTC=0 fallback.
         let single_randr_output = output_ids.len() == 1;
         let mut outputs = Vec::new();
-        for output in output_ids {
-            let info = self
-                .conn
-                .randr_get_output_info(output, config_timestamp)
-                .map_err(FlameError::io)?
-                .reply()
-                .map_err(FlameError::io)?;
+        for (output, cookie) in output_ids.into_iter().zip(output_cookies) {
+            let info = cookie.reply().map_err(FlameError::io)?;
             // X lists any output scanning out from a CRTC as a monitor, even when the
             // driver cannot sense a sink (virtual heads, some docks). Follow that rule.
             if u8::from(info.connection) != u8::from(randr::Connection::CONNECTED) && info.crtc == 0

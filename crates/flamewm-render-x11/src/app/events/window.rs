@@ -160,6 +160,11 @@ impl X11App {
     /// still fits the existing capacity reuses the pixmap and its XRender picture, so a
     /// resize step costs no allocation. Shrinking happens only on settle (see below).
     pub(crate) unsafe fn recreate_backbuffer(&mut self) -> Result<(), String> {
+        // The window already fits the retained capacity: no pixmap can change, so skip the
+        // XGetGeometry round trip `root_extent` costs on every resize step.
+        if self.width <= self.backbuffer_cap.0 && self.height <= self.backbuffer_cap.1 {
+            return Ok(());
+        }
         let root = self.root_extent();
         let target = super::backbuffer_pool::grown_capacity(
             self.backbuffer_cap,

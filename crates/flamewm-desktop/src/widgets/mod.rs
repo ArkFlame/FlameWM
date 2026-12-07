@@ -231,6 +231,30 @@ fn memory_text_eq(
 const WIDGET_OVERLAY_COLS: usize = 32;
 const WIDGET_OVERLAY_CELLS: usize = WIDGET_OVERLAY_COLS * 18;
 
+/// Node id of one widget card (`widget-{slot+1}`), formatted once per process. Every sample
+/// tick and full sync reads it, so rebuilding the string per widget was pure churn.
+pub(super) fn widget_id(slot: usize) -> &'static str {
+    static IDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        (1..=MAX_WIDGETS)
+            .map(|slot| format!("widget-{slot}"))
+            .collect()
+    })[slot]
+        .as_str()
+}
+
+/// Node id of one widget-slot overlay cell, formatted once per process. A drag start and end
+/// each walk all 576 cells, which used to allocate 576 strings per transition.
+pub(super) fn overlay_slot_id(index: usize) -> &'static str {
+    static IDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        (0..WIDGET_OVERLAY_CELLS)
+            .map(|index| format!("widget-slot-{index}"))
+            .collect()
+    })[index]
+        .as_str()
+}
+
 pub(crate) struct WidgetState {
     pub(crate) store: WidgetStore,
     path: PathBuf,

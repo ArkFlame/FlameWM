@@ -6,6 +6,8 @@
 //! the list. Clicks forward to the item: primary = `Activate`, middle = `SecondaryActivate`,
 //! secondary = `ContextMenu`.
 
+use std::fmt::Write as _;
+
 use flamewm_api::Point;
 use flamewm_dbus_reactor::BusWatch;
 use flamewm_tray::{
@@ -438,14 +440,23 @@ impl TrayHost {
     ) -> Result<(), String> {
         let mut loader = loader;
         let edge = icon_device_px();
-        SNI_SHOWN.store(
-            self.window().shown > 0,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        // One window for the whole projection: the slots, the chevron flag and the
+        // capsule visibility all read the same paging state.
+        let window = self.window();
+        SNI_SHOWN.store(window.shown > 0, std::sync::atomic::Ordering::Relaxed);
+        // Fixed node ids per slot: reuse two buffers instead of allocating a fresh
+        // `String` pair for every slot on every tray projection.
+        let mut slot_id = String::with_capacity(16);
+        let mut icon_id = String::with_capacity(21);
         for slot in 0..SLOT_COUNT {
-            let slot_id = format!("tray-sni-{}", slot + 1);
-            let icon_id = format!("{slot_id}-icon");
-            let Some((_, props)) = self.item_for_slot(slot) else {
+            slot_id.clear();
+            let _ = write!(slot_id, "tray-sni-{}", slot + 1);
+            icon_id.clear();
+            let _ = write!(icon_id, "{slot_id}-icon");
+            let Some((_, props)) = (slot < window.shown)
+                .then(|| self.entries.get(window.first + slot))
+                .flatten()
+            else {
                 document.visible(&slot_id, false)?;
                 project_tray_button(document, &slot_id, false)?;
                 continue;
@@ -475,7 +486,7 @@ impl TrayHost {
                 edge,
             )?;
         }
-        let chevron = self.window().chevron;
+        let chevron = window.chevron;
         document.visible("tray-sni-overflow", chevron)?;
         project_tray_button(document, "tray-sni-overflow", chevron)?;
         Ok(())

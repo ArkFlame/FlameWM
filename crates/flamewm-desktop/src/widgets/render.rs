@@ -166,10 +166,10 @@ pub(crate) fn sync_widgets(
             // date-derived cells can only change on a day boundary, not on each seconds tick.
             let previous_time = key.time;
             for slot in 0..MAX_WIDGETS {
-                let Some(widget) = state.widgets.store.widgets().get(slot).cloned() else {
+                let Some(widget) = state.widgets.store.widgets().get(slot) else {
                     continue;
                 };
-                if !uses_wall_time(&widget) {
+                if !uses_wall_time(widget) {
                     continue;
                 }
                 if widget.kind == WidgetKind::Calendar
@@ -179,13 +179,16 @@ pub(crate) fn sync_widgets(
                 {
                     continue;
                 }
-                let id = format!("widget-{}", slot + 1);
+                // Clone only the slot that is actually redrawn; the old loop cloned every
+                // widget on each seconds tick just to inspect its kind.
+                let widget = widget.clone();
+                let id = widget_id(slot);
                 let editing = editing_buffer(state, &widget);
                 sync_card_content(
                     document,
                     state,
                     slot,
-                    &id,
+                    id,
                     &widget,
                     time,
                     accent,
@@ -222,9 +225,9 @@ pub(crate) fn sync_widgets(
     // second time. Full syncs run on every sample tick, so the duplicate allocations were idle
     // cost on a desktop with sampling widgets.
     for slot in 0..MAX_WIDGETS {
-        let id = format!("widget-{}", slot + 1);
+        let id = widget_id(slot);
         let Some(widget) = key.widgets.get(slot) else {
-            document.visible(&id, false)?;
+            document.visible(id, false)?;
             state.widgets.rings[slot] = None;
             state.widgets.graphs[slot] = None;
             state.widgets.faces[slot] = None;
@@ -232,19 +235,19 @@ pub(crate) fn sync_widgets(
             continue;
         };
         let editing = editing_buffer(state, widget);
-        sync_card_chrome(document, &id, widget, surface, editing.as_deref())?;
+        sync_card_chrome(document, id, widget, surface, editing.as_deref())?;
         sync_card_content(
             document,
             state,
             slot,
-            &id,
+            id,
             widget,
             time,
             accent,
             placeholders.as_ref(),
             editing.as_deref(),
         )?;
-        document.visible(&id, true)?;
+        document.visible(id, true)?;
     }
     state.widgets.sync_key = Some(key);
     Ok(())

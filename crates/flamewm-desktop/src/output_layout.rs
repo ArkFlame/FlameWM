@@ -239,12 +239,23 @@ pub(super) fn projected_cells(state: &DesktopState) -> Vec<(OutputId, Cell)> {
     let items: Vec<_> = state.model.items().collect();
     let mut result: Vec<Option<(OutputId, Cell)>> = vec![None; items.len()];
     let mut occupied = BTreeMap::<OutputId, BTreeSet<Cell>>::new();
+    // Items are laid out output by output; resolve the grid once per run instead of once
+    // per item.
+    let mut last_output: Option<OutputId> = None;
+    let mut last_grid = state.grid;
     for (slot, item) in items
         .iter()
         .enumerate()
         .filter(|(_, item)| state.output_grids.contains_key(&item.output))
     {
-        let grid = grid_for_output(state, &item.output);
+        let grid = if last_output.as_ref() == Some(&item.output) {
+            last_grid
+        } else {
+            let grid = grid_for_output(state, &item.output);
+            last_output = Some(item.output.clone());
+            last_grid = grid;
+            grid
+        };
         let cell = grid.clamp_cell(item.cell);
         occupied
             .entry(item.output.clone())
@@ -253,12 +264,14 @@ pub(super) fn projected_cells(state: &DesktopState) -> Vec<(OutputId, Cell)> {
         result[slot] = Some((item.output.clone(), cell));
     }
     let fallback = state.default_output.clone();
-    let grid = grid_for_output(state, &fallback);
+    // Only resolve the fallback grid when an item actually needs it.
+    let mut fallback_grid: Option<GridConfig> = None;
     for (slot, _) in items
         .iter()
         .enumerate()
         .filter(|(_, item)| !state.output_grids.contains_key(&item.output))
     {
+        let grid = *fallback_grid.get_or_insert_with(|| grid_for_output(state, &fallback));
         let cells = occupied.entry(fallback.clone()).or_default();
         let cell = flamewm_desktop_core::model::first_free(cells, grid);
         cells.insert(cell);

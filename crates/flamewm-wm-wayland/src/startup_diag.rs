@@ -375,11 +375,18 @@ pub(crate) fn detail_tokens(detail: &str) -> String {
             tokens.push('_');
         }
     }
-    let trimmed = tokens.trim_matches('_');
-    if trimmed.is_empty() {
+    // Trim in place: the token string is already owned, and the trimmed copy was a second
+    // allocation of the same bytes for every stage, failure and exit line.
+    let start = tokens.find(|ch| ch != '_').unwrap_or(tokens.len());
+    let end = tokens
+        .rfind(|ch| ch != '_')
+        .map_or(start, |index| index + 1);
+    tokens.truncate(end);
+    let _ = tokens.drain(..start);
+    if tokens.is_empty() {
         "none".to_owned()
     } else {
-        trimmed.to_owned()
+        tokens
     }
 }
 

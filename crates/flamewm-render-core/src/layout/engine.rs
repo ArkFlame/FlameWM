@@ -34,11 +34,24 @@ impl<'a> Engine<'a> {
     }
 
     pub(super) fn measure_node(&self, index: u32, avail_w: f32, avail_h: f32) -> (f32, f32) {
+        let style = self.style(index);
+        self.measure_node_styled(index, avail_w, avail_h, &style)
+    }
+
+    /// [`measure_node`] with the caller's already-resolved style for `index`: the layout branch
+    /// that just read it must not resolve the same style a second time.
+    pub(super) fn measure_node_styled(
+        &self,
+        index: u32,
+        avail_w: f32,
+        avail_h: f32,
+        style: &Style,
+    ) -> (f32, f32) {
         let key = (index, avail_w.to_bits(), avail_h.to_bits());
         if let Some(&size) = self.measures.borrow().get(&key) {
             return size;
         }
-        let size = self.measure_node_uncached(index, avail_w, avail_h);
+        let size = self.measure_node_uncached(index, avail_w, avail_h, style);
         self.measures.borrow_mut().insert(key, size);
         size
     }
@@ -48,9 +61,9 @@ impl<'a> Engine<'a> {
         index: u32,
         avail_w: f32,
         avail_h: f32,
+        style: &Style,
     ) -> (f32, f32) {
         let node = &self.document.document.nodes[index as usize];
-        let style = self.style(index);
         if style.display == Display::None {
             return (0.0, 0.0);
         }
@@ -122,7 +135,7 @@ impl<'a> Engine<'a> {
                     {
                         continue;
                     }
-                    let (cw, ch) = self.measure_node(child, inner_w, inner_h);
+                    let (cw, ch) = self.measure_node_styled(child, inner_w, inner_h, &child_style);
                     content_w += cw + child_style.margin.horizontal();
                     content_h = content_h.max(ch + child_style.margin.vertical());
                     if flow_count > 0 {
@@ -140,7 +153,7 @@ impl<'a> Engine<'a> {
                     {
                         continue;
                     }
-                    let (cw, ch) = self.measure_node(child, inner_w, inner_h);
+                    let (cw, ch) = self.measure_node_styled(child, inner_w, inner_h, &child_style);
                     content_w = content_w.max(cw + child_style.margin.horizontal());
                     content_h += ch + child_style.margin.vertical();
                     if flow_count > 0 {
@@ -185,7 +198,8 @@ impl<'a> Engine<'a> {
         }
 
         if kind == NodeKind::Text || kind == NodeKind::Image {
-            let (measured_w, measured_h) = self.measure_node(index, avail_w, avail_h);
+            let (measured_w, measured_h) =
+                self.measure_node_styled(index, avail_w, avail_h, &style);
             let width =
                 forced_w.unwrap_or_else(|| style.width.resolve(avail_w).unwrap_or(measured_w));
             let height =
@@ -206,7 +220,7 @@ impl<'a> Engine<'a> {
         let measured = if explicit_width.is_some() && height.is_some() {
             (0.0, 0.0)
         } else {
-            self.measure_node(index, avail_w, avail_h)
+            self.measure_node_styled(index, avail_w, avail_h, &style)
         };
         let mut width = explicit_width.unwrap_or(measured.0.min(avail_w));
         width = clamp_length(width, style.min_width, style.max_width, avail_w);
@@ -298,68 +312,61 @@ impl<'a> Engine<'a> {
         height: f32,
         style: &Style,
     ) -> (f32, f32) {
-        // Collected: `flow.len()` and two ordered passes need the set up front.
-        let flow: Vec<u32> = children
-            .filter(|child| {
-                let child_style = self.style(*child);
-                child_style.position == Position::Flow && child_style.display != Display::None
-            })
-            .collect();
-        if flow.is_empty() {
-            return (0.0, 0.0);
-        }
-
         let is_row = style.flex_direction == FlexDirection::Row;
         let main_available = if is_row { width } else { height };
         let cross_available = if is_row { height } else { width };
-        let gap_total = style.gap * flow.len().saturating_sub(1) as f32;
-        let mut bases = Vec::with_capacity(flow.len());
-        for &child in &flow {
+        // One walk: each flow child is styled once and its main-axis facts are kept with its base
+        // size, instead of re-resolving the same style in every later pass.
+        let mut bases = Vec::new();
+        for child in children {
             let child_style = self.style(child);
-            let measured = self.measure_node(child, width, height);
+            if child_style.position != Position::Flow || child_style.display == Display::None {
+                continue;
+            }
+            let margin_main = if is_row {
+                child_style.margin.horizontal()
+            } else {
+                child_style.margin.vertical()
+            };
+            let measured = self.measure_node_styled(child, width, height, &child_style);
             let main = if is_row {
                 child_style.width.resolve(width).unwrap_or(measured.0)
             } else {
                 child_style.height.resolve(height).unwrap_or(measured.1)
             };
-            bases.push((child, main, measured));
+            let scrolls_on_main = if is_row {
+                child_style.overflow_x
+            } else {
+                child_style.overflow_y
+            } != Overflow::Visible;
+            bases.push((
+                child,
+                main,
+                measured,
+                margin_main,
+                scrolls_on_main,
+                child_style.flex_grow.max(0.0),
+            ));
         }
+        if bases.is_empty() {
+            return (0.0, 0.0);
+        }
+        let gap_total = style.gap * bases.len().saturating_sub(1) as f32;
 
         // Flex shrink (CSS default 1): when the items overflow the line, scroll containers give up
         // size down to their automatic minimum of 0 (CSS Flexbox 4.5), in proportion to their size.
         // Other items keep their content size as the minimum.
-        let margin_main_of = |child: u32| {
-            let child_style = self.style(child);
-            if is_row {
-                child_style.margin.horizontal()
-            } else {
-                child_style.margin.vertical()
-            }
-        };
-        let scrolls_on_main = |child: u32| {
-            let child_style = self.style(child);
-            let overflow = if is_row {
-                child_style.overflow_x
-            } else {
-                child_style.overflow_y
-            };
-            overflow != Overflow::Visible
-        };
-        let margins_total: f32 = flow.iter().map(|&child| margin_main_of(child)).sum();
+        let margins_total: f32 = bases.iter().map(|base| base.3).sum();
         let content_total: f32 =
-            bases.iter().map(|(_, main, _)| main).sum::<f32>() + margins_total + gap_total;
+            bases.iter().map(|base| base.1).sum::<f32>() + margins_total + gap_total;
         let deficit = content_total - main_available;
         if deficit > 0.0 {
-            let shrinkable: f32 = bases
-                .iter()
-                .filter(|(child, _, _)| scrolls_on_main(*child))
-                .map(|(_, main, _)| *main)
-                .sum();
+            let shrinkable: f32 = bases.iter().filter(|base| base.4).map(|base| base.1).sum();
             if shrinkable > 0.0 {
                 let take = deficit.min(shrinkable);
-                for (child, main, _) in bases.iter_mut() {
-                    if scrolls_on_main(*child) {
-                        *main -= take * *main / shrinkable;
+                for base in bases.iter_mut() {
+                    if base.4 {
+                        base.1 -= take * base.1 / shrinkable;
                     }
                 }
             }
@@ -367,9 +374,9 @@ impl<'a> Engine<'a> {
 
         let mut total_base = gap_total;
         let mut total_grow = 0.0f32;
-        for (child, main, _) in &bases {
-            total_base += main + margin_main_of(*child);
-            total_grow += self.style(*child).flex_grow.max(0.0);
+        for base in &bases {
+            total_base += base.1 + base.3;
+            total_grow += base.5;
         }
 
         let remaining = (main_available - total_base).max(0.0);
@@ -379,20 +386,20 @@ impl<'a> Engine<'a> {
             JustifyContent::Start => (0.0, style.gap),
             JustifyContent::Center => (slack / 2.0, style.gap),
             JustifyContent::End => (slack, style.gap),
-            JustifyContent::SpaceBetween if flow.len() > 1 => {
-                (0.0, style.gap + slack / (flow.len() - 1) as f32)
+            JustifyContent::SpaceBetween if bases.len() > 1 => {
+                (0.0, style.gap + slack / (bases.len() - 1) as f32)
             }
             JustifyContent::SpaceBetween => (slack / 2.0, style.gap),
         };
 
         let mut max_cross: f32 = 0.0;
-        for (slot, (child, base_main, measured)) in bases.into_iter().enumerate() {
+        for (slot, (child, base_main, measured, _, _, flex_grow)) in bases.into_iter().enumerate() {
             let child_style = self.style(child);
             if slot > 0 {
                 cursor += distributed_gap;
             }
             let grow = if total_grow > 0.0 {
-                remaining * (child_style.flex_grow.max(0.0) / total_grow)
+                remaining * (flex_grow / total_grow)
             } else {
                 0.0
             };
@@ -502,7 +509,7 @@ impl<'a> Engine<'a> {
                     (Some(top), Some(bottom)) => Some((height - top - bottom).max(0.0)),
                     _ => None,
                 });
-            let measured = self.measure_node(child, width, height);
+            let measured = self.measure_node_styled(child, width, height, &style);
             let child_w = forced_w.unwrap_or(measured.0);
             let child_h = forced_h.unwrap_or(measured.1);
             let child_x = x + left

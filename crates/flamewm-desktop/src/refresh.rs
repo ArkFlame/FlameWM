@@ -316,6 +316,13 @@ pub(crate) struct CursorThemeFailure {
     delay: std::time::Duration,
 }
 
+/// `XCURSOR_PATH` cannot change after exec, so it is read once for the process instead of on
+/// every settings sync.
+fn cursor_search_path() -> &'static str {
+    static SEARCH_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SEARCH_PATH.get_or_init(|| std::env::var("XCURSOR_PATH").unwrap_or_default())
+}
+
 /// `None` while the failed theme is inside its backoff window; otherwise the delay to apply if
 /// this attempt fails again (doubling per consecutive failure of the same theme, capped).
 fn cursor_retry_delay(
@@ -350,12 +357,12 @@ fn sync_cursor_theme_at(state: &mut DesktopState, now: std::time::Instant) {
     if !state.settings.values.contains_key("cursorTheme") {
         return;
     }
-    let search_path = std::env::var("XCURSOR_PATH").unwrap_or_default();
+    let search_path = cursor_search_path();
     let requested = setting_text(&state.settings, "cursorTheme");
     let Some(theme) = flamewm_session_core::cursor_theme_reload(
         state.applied_cursor_theme.as_deref(),
         &requested,
-        &search_path,
+        search_path,
     ) else {
         state.cursor_theme_failure = None;
         return;

@@ -91,6 +91,11 @@ impl<C: Connection> Wm<'_, C> {
         client: Window,
         protocol: Atom,
     ) -> Result<bool, ReplyError> {
+        Ok(self.read_protocols(client)?.contains(&protocol))
+    }
+
+    /// `WM_PROTOCOLS` in one round trip; callers checking several protocols read it once.
+    fn read_protocols(&self, client: Window) -> Result<Vec<Atom>, ReplyError> {
         let reply = self
             .conn
             .get_property(
@@ -102,9 +107,7 @@ impl<C: Connection> Wm<'_, C> {
                 32,
             )?
             .reply()?;
-        Ok(reply
-            .value32()
-            .is_some_and(|mut values| values.any(|atom| atom == protocol)))
+        Ok(reply.value32().map_or_else(Vec::new, Iterator::collect))
     }
 
     /// Client close request from the keyboard, frame button or `_NET_CLOSE_WINDOW`. The afterimage
@@ -117,9 +120,11 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         }
         self.begin_close_overlay(client);
-        self.close(client)?;
-        if self.supports_protocol(client, self.atoms.wm_delete_window)?
-            && self.supports_protocol(client, self.atoms.net_wm_ping)?
+        // One WM_PROTOCOLS read serves both the close and the ping decision.
+        let protocols = self.read_protocols(client)?;
+        self.close_with_protocols(client, &protocols)?;
+        if protocols.contains(&self.atoms.wm_delete_window)
+            && protocols.contains(&self.atoms.net_wm_ping)
         {
             self.send_ping(client)?;
         }
@@ -148,7 +153,13 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn close(&self, client: Window) -> Result<(), ReplyError> {
-        if self.supports_protocol(client, self.atoms.wm_delete_window)? {
+        let protocols = self.read_protocols(client)?;
+        self.close_with_protocols(client, &protocols)
+    }
+
+    /// Close policy over an already-read `WM_PROTOCOLS` list.
+    fn close_with_protocols(&self, client: Window, protocols: &[Atom]) -> Result<(), ReplyError> {
+        if protocols.contains(&self.atoms.wm_delete_window) {
             self.send_protocol(client, self.atoms.wm_delete_window)?;
         } else {
             self.conn.kill_client(client)?;
@@ -577,32 +588,54 @@ impl<C: Connection> Wm<'_, C> {
             let _guard = flamewm_profiler::start("wm.resize.shape");
             self.clear_frame_shape(frame, outer, floating)?;
         }
-        {
-            let _guard = flamewm_profiler::start("wm.resize.frame_configure");
-            let titlebar = u32::try_from(extents.titlebar_h).unwrap_or(0);
-            self.conn.configure_window(
-                frame,
-                &ConfigureWindowAux::new()
-                    .x(outer.x)
-                    .y(outer.y)
-                    .border_width(u32::from(self.effective_frame_border(client)))
-                    .width(outer.width.max(1))
-                    .height(outer.height.max(titlebar + 1)),
-            )?;
-            self.set_frame_extents(client)?;
+        let titlebar = u32::try_from(extents.titlebar_h).unwrap_or(0);
+        let frame_payload = (
+            outer.x,
+            outer.y,
+            outer.width.max(1),
+            outer.height.max(titlebar + 1),
+            u32::from(self.effective_frame_border(client)),
+        );
+        let (x, y, width, height) =
+            lifecycle::client_configure(crate::client::rect_to_root(outer), extents);
+        let client_payload = (x, y, width, height);
+        // Configure is idempotent: an unchanged pair only repeats the same two requests (and the
+        // ConfigureNotify churn they sustain). Extents still publish below because they can
+        // change independently of the geometry.
+        let unchanged = self
+            .clients
+            .get(&client)
+            .is_some_and(|state| state.frame_configured == Some((frame_payload, client_payload)));
+        if !unchanged {
+            {
+                let _guard = flamewm_profiler::start("wm.resize.frame_configure");
+                self.conn.configure_window(
+                    frame,
+                    &ConfigureWindowAux::new()
+                        .x(frame_payload.0)
+                        .y(frame_payload.1)
+                        .border_width(frame_payload.4)
+                        .width(frame_payload.2)
+                        .height(frame_payload.3),
+                )?;
+            }
         }
-        {
-            let _guard = flamewm_profiler::start("wm.resize.client_configure");
-            let (x, y, width, height) =
-                lifecycle::client_configure(crate::client::rect_to_root(outer), extents);
-            self.conn.configure_window(
-                client,
-                &ConfigureWindowAux::new()
-                    .x(x)
-                    .y(y)
-                    .width(width)
-                    .height(height),
-            )?;
+        self.set_frame_extents(client)?;
+        if !unchanged {
+            {
+                let _guard = flamewm_profiler::start("wm.resize.client_configure");
+                self.conn.configure_window(
+                    client,
+                    &ConfigureWindowAux::new()
+                        .x(x)
+                        .y(y)
+                        .width(width)
+                        .height(height),
+                )?;
+            }
+            if let Some(state) = self.clients.get_mut(&client) {
+                state.frame_configured = Some((frame_payload, client_payload));
+            }
         }
         // Geometry commit only: child layout is idempotent for an unchanged
         // outer rect, and reconfiguring 12 children per commit sustains

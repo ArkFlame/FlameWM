@@ -35,12 +35,16 @@ pub fn edge_extend_rgba(
     if src.len() < (sw * sh * 4) as usize {
         return out;
     }
+    // The x clamp depends only on the column, not on the row: resolve each column's source
+    // byte offset once instead of per pixel.
+    let cols: Vec<usize> = (0..win.0 as i64)
+        .map(|i| (i + shift.0).clamp(0, sw - 1) as usize * 4)
+        .collect();
     for (j, row) in out.chunks_exact_mut(win.0 as usize * 4).enumerate() {
         let sy = (j as i64 + shift.1).clamp(0, sh - 1) as usize;
         let src_row = &src[sy * sw as usize * 4..(sy + 1) * sw as usize * 4];
-        for (i, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let sx = (i as i64 + shift.0).clamp(0, sw - 1) as usize;
-            px.copy_from_slice(&src_row[sx * 4..sx * 4 + 4]);
+        for (px, &off) in row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+            px.copy_from_slice(&src_row[off..off + 4]);
         }
     }
     out
@@ -92,11 +96,16 @@ pub fn mirror_extend_argb_rect(
     if sw == 0 || sh == 0 || w == 0 || h == 0 || src.len() < (sw * sh) as usize {
         return out;
     }
+    // Every row maps the same destination columns, so resolve them once instead of running
+    // the mirror arithmetic per pixel per row.
+    let cols: Vec<usize> = (0..w as i64)
+        .map(|i| mirror_index(x0 as i64 + i, origin.0, sw))
+        .collect();
     for (j, row) in out.chunks_exact_mut(w as usize).enumerate() {
         let sy = mirror_index(y0 as i64 + j as i64, origin.1, sh);
         let src_row = &src[sy * sw as usize..(sy + 1) * sw as usize];
-        for (i, px) in row.iter_mut().enumerate() {
-            *px = src_row[mirror_index(x0 as i64 + i as i64, origin.0, sw)];
+        for (px, &sx) in row.iter_mut().zip(&cols) {
+            *px = src_row[sx];
         }
     }
     out

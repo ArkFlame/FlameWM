@@ -130,12 +130,14 @@ fn render_inner(
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     let raw = pixmap.take();
     let mut pixels = if factor == 2 {
-        let mut out = vec![0u8; width as usize * height as usize * 4];
+        let dst_stride = width as usize * 4;
         let src_stride = render_width as usize * 4;
+        let mut out = vec![0u8; dst_stride * height as usize];
         for y in 0..height as usize {
-            for x in 0..width as usize {
-                let dst = (y * width as usize + x) * 4;
-                let top = (2 * y) * src_stride + (2 * x) * 4;
+            // Walk both rows with fixed steps: the 2x mapping never changes inside a row.
+            let mut dst = y * dst_stride;
+            let mut top = 2 * y * src_stride;
+            for _ in 0..width as usize {
                 for channel in 0..4 {
                     let sum = u32::from(raw[top + channel])
                         + u32::from(raw[top + 4 + channel])
@@ -143,6 +145,8 @@ fn render_inner(
                         + u32::from(raw[top + src_stride + 4 + channel]);
                     out[dst + channel] = ((sum + 2) / 4) as u8;
                 }
+                dst += 4;
+                top += 8;
             }
         }
         out

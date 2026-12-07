@@ -155,16 +155,19 @@ impl ShellSurfaces {
 
     /// Set the output that owns the next popup transaction.
     pub fn select_panel_output(&mut self, output: &flamewm_api::OutputId) -> bool {
-        if self
+        if !self
             .panels
             .iter()
             .any(|record| &record.placement.output.id == output)
         {
-            self.selected_output = Some(output.clone());
-            true
-        } else {
-            false
+            return false;
         }
+        // Every routed event selects its origin; re-selecting the same output would
+        // clone the id into the slot for nothing.
+        if self.selected_output.as_ref() != Some(output) {
+            self.selected_output = Some(output.clone());
+        }
+        true
     }
 
     /// Resolve panel input to its output. Events from the one shared transient

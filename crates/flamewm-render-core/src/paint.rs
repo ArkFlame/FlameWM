@@ -193,8 +193,8 @@ pub fn build_paint_commands_with_scroll(
                 let color = apply_opacity(document.resolve_color(style.color), style.opacity);
                 if color.a != 0 {
                     let text = document.text_for(index as u32);
-                    let family = document.text_family_for(index as u32).cloned();
                     if !text.is_empty() {
+                        let family = document.text_family_for(index as u32).cloned();
                         let laid = crate::text_layout::layout_styled(
                             text,
                             style.font_size,
@@ -204,6 +204,12 @@ pub fn build_paint_commands_with_scroll(
                             style.break_anywhere,
                             style.text_overflow,
                         );
+                        // Per-node state, not per line: the shadow gate and its tint are the same
+                        // for every line of this run.
+                        let shadow = style.text_shadow.filter(|_| document.ui_text_shadow());
+                        let shade = shadow.map(|shadow| {
+                            apply_opacity(document.resolve_color(shadow.color), style.opacity)
+                        });
                         for (line_index, line) in laid.lines.into_iter().enumerate() {
                             if line.text.is_empty() {
                                 continue;
@@ -211,12 +217,7 @@ pub fn build_paint_commands_with_scroll(
                             let y = rect.y + laid.line_height * line_index as f32 + style.font_size;
                             // One allocation per laid-out line; every emitted command shares it by refcount.
                             let text: Arc<str> = Arc::from(line.text);
-                            let shadow = style.text_shadow.filter(|_| document.ui_text_shadow());
-                            if let Some(shadow) = shadow {
-                                let shade = apply_opacity(
-                                    document.resolve_color(shadow.color),
-                                    style.opacity,
-                                );
+                            if let (Some(shadow), Some(shade)) = (shadow, shade) {
                                 if shade.a != 0 {
                                     if shadow.blur_radius > 0.0 {
                                         commands.push(PaintCommand::TextShadow {

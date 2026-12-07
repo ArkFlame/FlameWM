@@ -261,6 +261,15 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn work_area(&self) -> Rect {
+        // The strut fold and per-dock sanitising below are pure: reuse the last result while the
+        // screen rect and dock reserve are unchanged. `mark_work_area` clears it on strut edits.
+        let dock = crate::live_settings::dock_reserve();
+        if let Some((screen, cached_dock, work)) = self.work_area_cache.get()
+            && screen == self.screen_rect
+            && cached_dock == dock
+        {
+            return work;
+        }
         let (height, width) = (self.screen_rect.height, self.screen_rect.width);
         // (extent, start, end, limit) per edge: left, top, right, bottom.
         let edges = [
@@ -299,7 +308,7 @@ impl<C: Connection> Wm<'_, C> {
         let right = strut[1].min(self.screen_rect.width.saturating_sub(left + 1));
         let top = strut[2].min(self.screen_rect.height.saturating_sub(1));
         let bottom = strut[3].min(self.screen_rect.height.saturating_sub(top + 1));
-        with_dock_reserve(
+        let work = with_dock_reserve(
             Rect::new(
                 self.screen_rect
                     .x
@@ -310,11 +319,11 @@ impl<C: Connection> Wm<'_, C> {
                 self.screen_rect.width.saturating_sub(left + right).max(1),
                 self.screen_rect.height.saturating_sub(top + bottom).max(1),
             ),
-            dock_reserve_uncovered_by_struts(
-                strut.map(i64::from),
-                crate::live_settings::dock_reserve(),
-            ),
-        )
+            dock_reserve_uncovered_by_struts(strut.map(i64::from), dock),
+        );
+        self.work_area_cache
+            .set(Some((self.screen_rect, dock, work)));
+        work
     }
 
     /// True when a `RandR` topology change is queued, without consuming it.
@@ -337,6 +346,31 @@ impl<C: Connection> Wm<'_, C> {
         )>,
     ) -> Result<(), ReplyError> {
         let dock = crate::live_settings::dock_reserve();
+        let dock_changed = self.applied_dock != dock;
+        // Compare the host areas against the applied ones without materialising `next` on the
+        // steady-state turn (this runs every reactor turn).
+        let unchanged = !dock_changed
+            && self.output_work_areas.len() == areas.len()
+            && self
+                .output_work_areas
+                .iter()
+                .zip(areas.iter())
+                .all(|(applied, host)| {
+                    let (output, geometry, work_area, primary) = host;
+                    let work_area = if *primary {
+                        with_dock_reserve(from_core_rect(*work_area), dock)
+                    } else {
+                        from_core_rect(*work_area)
+                    };
+                    applied.output == *output
+                        && applied.geometry == from_core_rect(*geometry)
+                        && applied.work_area == work_area
+                        && applied.primary == *primary
+                });
+        if unchanged {
+            return Ok(());
+        }
+        self.applied_dock = dock;
         let next = areas
             .into_iter()
             .map(OutputWorkArea::from_host)
@@ -347,8 +381,7 @@ impl<C: Connection> Wm<'_, C> {
                 output
             })
             .collect::<Vec<_>>();
-        let dock_changed = std::mem::replace(&mut self.applied_dock, dock) != dock;
-        if self.output_work_areas != next || dock_changed {
+        {
             self.finish_all_transitions()?;
             self.output_work_areas = next;
             // The wallpaper behind titlebars is laid out per output, as the desktop draws it.

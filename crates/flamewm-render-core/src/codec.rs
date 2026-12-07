@@ -1,6 +1,5 @@
 use crate::model::*;
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 mod reader;
 #[cfg(test)]
@@ -162,7 +161,7 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
         });
     }
 
-    let mut styles = HashMap::new();
+    let mut styles = crate::hash::FastMap::default();
     let mut nodes = Vec::with_capacity(node_count);
     for _ in 0..node_count {
         let kind = reader.tag()?;

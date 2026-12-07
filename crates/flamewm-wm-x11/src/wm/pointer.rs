@@ -35,10 +35,15 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         }
         let _ = self.reduce_and_execute(client_id, FrameEvent::Leave);
-        if let Some(state) = self.clients.get_mut(&client_id) {
-            state.clear_hover();
+        let cleared = self
+            .clients
+            .get_mut(&client_id)
+            .is_some_and(ManagedClient::clear_hover);
+        // Repaint only when a control was actually highlighted: leave fires on every child
+        // crossing, and an unpainted leave keeps the chrome pixels unchanged.
+        if cleared {
+            self.paint_chrome(client_id)?;
         }
-        self.paint_chrome(client_id)?;
         Ok(())
     }
 
@@ -66,7 +71,8 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         }
         self.edge_drag = None;
-        let source = resolve_frame_event_source(&self.registry, event.event, event.child);
+        // Same event window as `target` above; the registry walk resolved it once already.
+        let source = target;
         let Some(client_id) = self.client_for(source) else {
             return Ok(());
         };

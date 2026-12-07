@@ -153,6 +153,20 @@ use smithay::wayland::socket::ListeningSocketSource;
 use state::{ClientState, State};
 
 fn main() {
+    // One pass over argv: `args()` allocates every argument, and two separate `any` scans read
+    // the same list twice.
+    let mut capabilities = false;
+    let mut probe = false;
+    for arg in std::env::args() {
+        capabilities |= arg == "--capabilities";
+        probe |= arg == "--probe";
+    }
+    // A flag-only run exits 0 and needs none of the session log, signal handlers, panic hook,
+    // allocator tuning or logger below.
+    if capabilities {
+        print!("{}", capabilities_text());
+        return;
+    }
     let fallback = fallback_log_path(getuid().as_raw());
     let home = env::var_os("HOME").map(PathBuf::from);
     let log_path = session_log_path(
@@ -171,13 +185,8 @@ fn main() {
     let _ = START.set(Instant::now());
     tune_malloc();
     install_smithay_logger();
-    // Parsed before anything else and exits 0: no event loop, no socket, no seat, no bus, no PATH.
-    if std::env::args().any(|arg| arg == "--capabilities") {
-        print!("{}", capabilities_text());
-        return;
-    }
     // Diagnostics only: `--probe` reports prerequisites and exits without starting a compositor.
-    if std::env::args().any(|arg| arg == "--probe") {
+    if probe {
         std::process::exit(probe::run());
     }
     match run() {
@@ -294,11 +303,13 @@ fn run() -> Result<i32, Box<dyn Error>> {
         cursor::export_session_theme(theme.as_deref(), size);
     });
     let explicit = std::env::var("FLAMEWM_WAYLAND_BACKEND").ok();
-    let backend = select_backend(explicit.as_deref());
-    if let Some(requested) = explicit
+    // Trim once: the selection and the warning below used to classify the same value twice.
+    let requested = explicit
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty());
+    let backend = select_backend(requested);
+    if let Some(requested) = requested
         && !matches!(requested, "drm" | "native" | "winit" | "nested")
     {
         eprintln!(

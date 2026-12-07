@@ -118,20 +118,35 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn publish_current_workspace(&self) -> Result<(), ReplyError> {
+        let current = self.current_workspace as u32;
+        if self.current_desktop_published.get() == Some(current) {
+            return Ok(());
+        }
         let _guard = flamewm_profiler::start("wm.workspace.switch.ewmh_current");
         workspace_counters().ewmh_current.increment();
         self.set_property32(
             self.screen().root,
             self.atoms.net_current_desktop,
             AtomEnum::CARDINAL,
-            &[self.current_workspace as u32],
-        )
+            &[current],
+        )?;
+        self.current_desktop_published.set(Some(current));
+        Ok(())
     }
 
     pub(super) fn publish_workspace_metadata(&self) -> Result<(), ReplyError> {
         let root = self.screen().root;
         // EWMH _NET_WORKAREA excludes docks, the same cut snap and maximise use per output.
         let work = published_work_area(self.work_area(), self.applied_dock);
+        let key = (
+            self.workspace_count,
+            self.screen_rect,
+            work,
+            self.applied_dock,
+        );
+        if self.workspace_metadata_published.get() == Some(key) {
+            return Ok(());
+        }
         self.set_property32(
             root,
             self.atoms.net_number_of_desktops,
@@ -172,6 +187,7 @@ impl<C: Connection> Wm<'_, C> {
             self.atoms.utf8_string,
             &names,
         )?;
+        self.workspace_metadata_published.set(Some(key));
         Ok(())
     }
 
@@ -247,13 +263,19 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn publish_active(&self) -> Result<(), ReplyError> {
+        let active = self.active.unwrap_or(0);
+        if self.active_window_published.get() == Some(active) {
+            return Ok(());
+        }
         let root = self.screen().root;
         self.set_property32(
             root,
             self.atoms.net_active_window,
             AtomEnum::WINDOW,
-            &[self.active.unwrap_or(0)],
-        )
+            &[active],
+        )?;
+        self.active_window_published.set(Some(active));
+        Ok(())
     }
 }
 

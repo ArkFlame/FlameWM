@@ -314,6 +314,23 @@ fn contrast_from_luminance(la: f64, b: Rgb) -> f64 {
 /// distinct accents, so a small cache keyed by the accent removes the solve from the per-frame path.
 #[must_use]
 pub fn on_accent(accent: Rgb) -> Rgb {
+    thread_local! {
+        /// One-entry cache in front of the shared map: one accent repeats for every
+        /// widget of a surface, and this hit takes no mutex.
+        static LAST_ON_ACCENT: std::cell::Cell<Option<(Rgb, Rgb)>> =
+            const { std::cell::Cell::new(None) };
+    }
+    if let Some((cached, ink)) = LAST_ON_ACCENT.with(|last| last.get()) {
+        if cached == accent {
+            return ink;
+        }
+    }
+    let resolved = on_accent_cached(accent);
+    LAST_ON_ACCENT.with(|last| last.set(Some((accent, resolved))));
+    resolved
+}
+
+fn on_accent_cached(accent: Rgb) -> Rgb {
     let cache = on_accent_cache();
     {
         let cache = cache
@@ -431,20 +448,26 @@ pub fn effective_backdrop(tint: Rgb, alpha: u8, backdrop: Rgb) -> Rgb {
 /// already meets `target`; `None` when even a full scrim cannot.
 #[must_use]
 pub fn scrim_alpha_floor(ink: Rgb, base: Rgb, target: f64) -> Option<u8> {
-    let scrim = if relative_luminance(ink) > relative_luminance(base) {
+    // Solve the ink luminance once: the scrim choice and the search both use it.
+    let ink_luminance = relative_luminance(ink);
+    let scrim = if ink_luminance > relative_luminance(base) {
         Rgb(0)
     } else {
         Rgb(0x00ff_ffff)
     };
-    scrim_alpha_floor_with(ink, base, scrim, target)
+    scrim_floor(ink_luminance, base, scrim, target)
 }
 
 /// [`scrim_alpha_floor`] with the scrim colour fixed by the caller, so several inks share one scrim.
 #[must_use]
 pub fn scrim_alpha_floor_with(ink: Rgb, base: Rgb, scrim: Rgb, target: f64) -> Option<u8> {
+    scrim_floor(relative_luminance(ink), base, scrim, target)
+}
+
+/// Binary search shared by both floor entry points, with the ink luminance already solved.
+fn scrim_floor(ink_luminance: f64, base: Rgb, scrim: Rgb, target: f64) -> Option<u8> {
     // `ink` is fixed across the whole search, so solve its luminance once instead of once per
     // probe (the binary search runs about eight composites, and two floors run per glass surface).
-    let ink_luminance = relative_luminance(ink);
     let meets = |alpha: u8| {
         contrast_from_luminance(
             ink_luminance,

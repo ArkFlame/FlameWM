@@ -56,16 +56,14 @@ impl State {
         // cursor (frozen where the lock began) may sit over another window or the dock.
         // While locked the hit test is skipped entirely: `scene_hit` keeps the press from clearing
         // focus, and no managed decoration can take it.
-        let target = if self.locked_focus().is_some() {
-            super::pointer::PointerTarget {
-                focus: None,
-                managed_hit: None,
-                scene_hit: true,
-            }
+        // The focus tuple is handed to the seat by value; only the hit classification is kept
+        // for the button logic below, so the target is not cloned to keep it alive.
+        let (managed_hit, scene_hit) = if self.locked_focus().is_some() {
+            (None, true)
         } else {
             let target = self.pointer_target(location);
-            self.update_pointer_focus(location, target.focus.clone(), event.time_msec());
-            target
+            self.update_pointer_focus(location, target.focus, event.time_msec());
+            (target.managed_hit, target.scene_hit)
         };
         let serial = SERIAL_COUNTER.next_serial();
         if pressed {
@@ -110,11 +108,10 @@ impl State {
                     // A Dock may have changed its strut while this drag was active. Refresh only
                     // at commit, after the motion hot path has kept its cached work area.
                     self.refresh_dock_struts();
-                    let target = snap_target_at(self, location, true);
+                    let (target, work) = snap_target_and_work(self, location, true);
                     if target == SnapTarget::None {
                         self.model.commit_move(id, candidate);
                     } else {
-                        let work = self.pointer_work_area();
                         commit_move_snap(&mut self.model, id, target, work, candidate);
                     }
                     self.apply_geometry(id);
@@ -168,7 +165,7 @@ impl State {
         // Super+left moves and Ctrl+Super+right resizes from anywhere on the frame or client, the
         // X11 pointer.rs rules. The press is consumed so the client does not see the drag.
         if pressed && mods.logo && (button == BTN_LEFT || (button == BTN_RIGHT && mods.ctrl)) {
-            let target_window = match target.managed_hit {
+            let target_window = match managed_hit {
                 Some(Hit::Client(id) | Hit::Titlebar(id) | Hit::Resize(id)) => Some(id),
                 _ => None,
             };
@@ -197,7 +194,7 @@ impl State {
             self.pressed_hit = None;
         }
         if pressed && !consumed && button == BTN_LEFT {
-            match target.managed_hit {
+            match managed_hit {
                 Some(Hit::Button(id, action)) => {
                     self.pressed_hit = Some(Hit::Button(id, action));
                     self.set_focus(Some(id));
@@ -230,7 +227,7 @@ impl State {
                     }
                 }
                 Some(Hit::Client(id)) => self.set_focus(Some(id)),
-                None if !target.scene_hit => self.set_focus(None),
+                None if !scene_hit => self.set_focus(None),
                 None => {}
             }
         }

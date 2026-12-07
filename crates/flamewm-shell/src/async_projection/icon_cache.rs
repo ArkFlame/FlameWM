@@ -116,11 +116,15 @@ impl IconCache {
     }
 
     fn get(&mut self, name: &str, size: SizeKey) -> Option<IconRaster> {
-        let stamp = self.next_stamp();
+        // Look the entry up before touching the LRU clock or cloning the name key:
+        // a miss (the common startup case) must cost nothing but the lookup.
+        let (raster, stamp) = {
+            let entry = self.entries.get_mut(name)?.get_mut(&size)?;
+            self.clock += 1;
+            entry.stamp = self.clock;
+            (entry.raster.clone(), self.clock)
+        };
         let key = self.entries.get_key_value(name)?.0.clone();
-        let entry = self.entries.get_mut(name)?.get_mut(&size)?;
-        entry.stamp = stamp;
-        let raster = entry.raster.clone();
         self.order.push_back((key, size, stamp));
         self.compact_order();
         Some(raster)

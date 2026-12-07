@@ -155,6 +155,11 @@ impl RuntimeDocument {
         max: (f32, f32),
     ) -> ScrollState {
         let next = offset.clamped(max.0, max.1);
+        if self.scroll_offset(index) == next {
+            // A thumb drag re-reports the clamped offset every motion event; an unchanged offset
+            // must not invalidate the frame.
+            return next;
+        }
         self.scroll_offsets.insert(index, next);
         self.touch_light();
         self.mark_dirty(SurfaceDamage::Full);

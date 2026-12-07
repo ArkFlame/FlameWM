@@ -184,6 +184,11 @@ fn fill_clipped_cpu<B: PixelBackend + ?Sized>(
     {
         return Err("fill clip leaves the frame".to_owned());
     }
+    if x == 0 && y == 0 && w == width && h == height {
+        // The clip is the whole frame: the region copy in and back out would be two full-frame
+        // passes for nothing.
+        return backend.fill_rounded_rect(pixels, width, height, outer, hole, color);
+    }
     let stride = width as usize * 4;
     let row_bytes = w as usize * 4;
     region.clear();
@@ -302,13 +307,15 @@ fn backdrop_blur_into<B: PixelBackend + ?Sized>(
         let Some((first, last)) = node_row_span(x, y + row, w, node, corner) else {
             continue;
         };
-        for col in first..last {
-            let (px, py) = (x + col as i32, y + row);
-            let source = (row as usize * w as usize + col as usize) * 4;
-            let dest = py as usize * stride + px as usize * 4;
-            // One 4-byte copy, then force the node shape opaque.
-            pixels[dest..dest + 4].copy_from_slice(&region[source..source + 4]);
-            pixels[dest + 3] = 255;
+        // The span is one interval, so the row is a single contiguous copy; only the alpha bytes
+        // are then forced opaque.
+        let src = row as usize * w as usize + first as usize;
+        let src_end = row as usize * w as usize + last as usize;
+        let dest = (y + row) as usize * stride + (x as usize + first as usize) * 4;
+        let dest_end = dest + (last - first) as usize * 4;
+        pixels[dest..dest_end].copy_from_slice(&region[src * 4..src_end * 4]);
+        for alpha in pixels[dest + 3..dest_end].iter_mut().step_by(4) {
+            *alpha = 255;
         }
     }
     Ok(())
@@ -1215,3 +1222,4 @@ mod node_row_span_ab {
         }
     }
 }
+

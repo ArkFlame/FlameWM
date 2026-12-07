@@ -267,8 +267,13 @@ impl WindowModel {
     /// work area, so a setting change does not wait for the next maximize keypress the way X11's
     /// `reconcile_work_area` would.
     pub fn configure(&mut self, titlebars: bool, margin: i32) {
+        let margin = margin.max(0);
+        // Re-applying the same settings would walk every window and reflow it for nothing.
+        if self.titlebars == titlebars && self.window_margin == margin {
+            return;
+        }
         self.titlebars = titlebars;
-        self.window_margin = margin.max(0);
+        self.window_margin = margin;
         let primary = self.work_area();
         for window in &mut self.windows {
             window.titlebars = titlebars;
@@ -319,6 +324,11 @@ impl WindowModel {
 
     /// Records the work area of output `output` as last reported by the shell.
     pub fn record_work_area(&mut self, output: &str, work: Rect) {
+        // Reflow reports every output on every layout event; an unchanged area must not
+        // allocate a name copy and churn the map.
+        if self.work_areas.get(output) == Some(&work) {
+            return;
+        }
         self.work_areas.insert(output.to_owned(), work);
     }
 
@@ -342,13 +352,6 @@ impl WindowModel {
     /// Last-known work area of the primary output; `None` until the shell reports one.
     pub fn work_area(&self) -> Option<Rect> {
         self.work_area_on(&self.primary_output)
-    }
-
-    /// Stores the work area window `id` was laid out in, so its output's area is what reflows it.
-    fn note_work(&mut self, id: WindowId, work: Rect) {
-        if let Some(window) = self.get_mut(id) {
-            window.work = Some(work);
-        }
     }
 
     /// Whether server-side titlebars are currently drawn.
@@ -412,6 +415,11 @@ impl WindowModel {
         if count == self.count {
             return false;
         }
+        if count > self.count {
+            // Growing cannot push a window or the visible workspace out of range.
+            self.count = count;
+            return false;
+        }
         self.count = count;
         for window in &mut self.windows {
             window.workspace = window.workspace.min(count - 1);
@@ -473,13 +481,18 @@ impl WindowModel {
     /// Records the client's decoration negotiation. Returns true when the frame changed, so the
     /// caller re-applies geometry. A floating client keeps its rectangle; a maximized or snapped one is refitted.
     pub fn set_client_side(&mut self, id: WindowId, client_side: bool) -> bool {
+        // The work area lookup is only needed when the band actually changes; repeated
+        // decoration requests for the granted mode are common and must stay cheap.
+        if self
+            .get(id)
+            .is_some_and(|window| window.client_side == client_side)
+        {
+            return false;
+        }
         let (primary, margin) = (self.work_area(), self.window_margin);
         let Some(window) = self.get_mut(id) else {
             return false;
         };
-        if window.client_side == client_side {
-            return false;
-        }
         window.client_side = client_side;
         // A maximized or snapped client fills the frame minus the band, so the band appearing or
         // going resizes it: a client that draws its own titlebar must not keep the reserved strip.
@@ -561,8 +574,9 @@ impl WindowModel {
                 continue;
             }
             // A frame corner resizes: it wins over the titlebar drag and, in the square it shares
-            // with the close button, over the button.
-            if corner_at(frame, px, py).is_some() {
+            // with the close button, over the button. The reach was just checked, so the corner
+            // test does not repeat it.
+            if geometry::corner_at_reached(frame, px, py).is_some() {
                 return Some(Hit::Resize(window.id));
             }
             // Right and bottom handles reach outside the frame; the client never covers them.
@@ -587,7 +601,7 @@ impl WindowModel {
 
     /// Alt+Tab: raise the second-topmost visible window and return it.
     pub fn cycle_focus(&mut self) -> Option<WindowId> {
-        let target = *self.visible_top_first().get(1)?;
+        let target = self.visible_top_first_iter().nth(1)?;
         self.raise(target);
         Some(target)
     }
@@ -596,7 +610,7 @@ impl WindowModel {
     /// topmost one (focus raises), so the previous window is the bottom of the stack. With a single
     /// visible window that window is returned unchanged, as X11 `cycle_window(-1)` does.
     pub fn cycle_focus_prev(&mut self) -> Option<WindowId> {
-        let target = *self.visible_top_first().last()?;
+        let target = self.visible_top_first_iter().last()?;
         self.raise(target);
         Some(target)
     }
@@ -724,16 +738,25 @@ impl WindowModel {
         if let Some(window) = self.get_mut(id) {
             window.minimized = false;
         }
-        self.raise(id);
+        // A window already on top needs no remove-and-push churn in the stack vector.
+        if self.windows.last().is_none_or(|window| window.id != id) {
+            self.raise(id);
+        }
     }
 
     /// Show desktop: minimize every visible window, or restore exactly those it hid.
     pub fn toggle_show_desktop(&mut self) {
         if self.show_desktop_hidden.is_empty() {
-            let visible = self.visible_top_first();
-            for id in &visible {
-                self.minimize(*id);
+            // One pass over the stack hides every visible window; a per-id `minimize` would
+            // rescan the same list for each one.
+            let mut visible = Vec::new();
+            for window in &mut self.windows {
+                if window.workspace == self.current && !window.minimized {
+                    window.minimized = true;
+                    visible.push(window.id);
+                }
             }
+            visible.reverse();
             self.show_desktop_hidden = visible;
         } else {
             let hidden = std::mem::take(&mut self.show_desktop_hidden);
@@ -804,10 +827,10 @@ impl WindowModel {
     /// Commits one snapped layout while retaining its floating restore geometry.
     pub fn snap_to(&mut self, id: WindowId, target: SnapTarget, work: Rect, restore: Rect) {
         let margin = self.window_margin;
-        self.note_work(id, work);
         let Some(window) = self.get_mut(id) else {
             return;
         };
+        window.work = Some(work);
         let titlebars = window.band_drawn();
         window.restore = restore;
         window.mode = Mode::Snapped(target);
@@ -848,44 +871,37 @@ impl WindowModel {
         };
         let edge = shared + if forward { step } else { -step };
         let work = api_rect(work);
-        let partners: Vec<(WindowId, flamewm_api::Rect)> = self
-            .windows
-            .iter()
-            .filter(|w| {
-                w.id != id && w.workspace == workspace && matches!(w.mode, Mode::Snapped(_))
-            })
-            .map(|w| (w.id, w.snap_frame))
-            .collect();
-        for (other, partner) in partners {
-            let (first, second, ids) = if forward {
-                (frame, partner, (id, other))
-            } else {
-                (partner, frame, (other, id))
-            };
-            let Some((a, b)) = move_shared_edge(first, second, axis, edge, MIN_TILE_EXTENT) else {
-                continue;
-            };
-            for (wid, tile) in [(ids.0, a), (ids.1, b)] {
-                if let Some(window) = self.get_mut(wid) {
-                    window.snap_frame = tile;
-                    window.rect = client_from_frame(
-                        apply_window_margin(tile, work, margin),
-                        window.band_drawn(),
-                    );
-                }
+        let found = self.windows.iter().find_map(|w| {
+            if w.id == id || w.workspace != workspace || !matches!(w.mode, Mode::Snapped(_)) {
+                return None;
             }
-            return Some(other);
+            let other = w.id;
+            let (first, second, ids) = if forward {
+                (frame, w.snap_frame, (id, other))
+            } else {
+                (w.snap_frame, frame, (other, id))
+            };
+            let (a, b) = move_shared_edge(first, second, axis, edge, MIN_TILE_EXTENT)?;
+            Some((other, ids, a, b))
+        });
+        let (other, ids, a, b) = found?;
+        for (wid, tile) in [(ids.0, a), (ids.1, b)] {
+            if let Some(window) = self.get_mut(wid) {
+                window.snap_frame = tile;
+                window.rect =
+                    client_from_frame(apply_window_margin(tile, work, margin), window.band_drawn());
+            }
         }
-        None
+        Some(other)
     }
 
     /// Commits the top-center snap target as maximize, preserving its floating restore.
     pub fn maximize_to(&mut self, id: WindowId, work: Rect, restore: Rect) {
         let margin = self.window_margin;
-        self.note_work(id, work);
         let Some(window) = self.get_mut(id) else {
             return;
         };
+        window.work = Some(work);
         let titlebars = window.band_drawn();
         window.restore = restore;
         window.maximize_restore_mode = Mode::Normal;
@@ -905,10 +921,10 @@ impl WindowModel {
     /// Toggle maximize into `work` (the usable area; the frame fills it, inset by `windowMargin`).
     pub fn toggle_maximize(&mut self, id: WindowId, work: Rect) {
         let margin = self.window_margin;
-        self.note_work(id, work);
         let Some(window) = self.get_mut(id) else {
             return;
         };
+        window.work = Some(work);
         let titlebars = window.band_drawn();
         match window.mode {
             Mode::Maximized => {
@@ -988,10 +1004,10 @@ impl WindowModel {
     /// Fullscreen fills the work area like maximize, so the taskbar stays visible.
     pub fn refit_output(&mut self, id: WindowId, work: Rect) {
         let margin = self.window_margin;
-        self.note_work(id, work);
         let Some(window) = self.get_mut(id) else {
             return;
         };
+        window.work = Some(work);
         let titlebars = window.band_drawn();
         match window.mode {
             Mode::Fullscreen => {
@@ -1035,10 +1051,11 @@ impl WindowModel {
         }
     }
 
-    /// Explicit fullscreen on/off; idempotent.
-    pub fn set_fullscreen(&mut self, id: WindowId, output: Rect, on: bool) {
+    /// Explicit fullscreen on/off; idempotent. Returns whether the placement changed, so the
+    /// caller can skip re-reading struts and re-sending a configure for a no-op request.
+    pub fn set_fullscreen(&mut self, id: WindowId, output: Rect, on: bool) -> bool {
         let Some(window) = self.get_mut(id) else {
-            return;
+            return false;
         };
         match (window.mode, on) {
             (Mode::Fullscreen, false) => {
@@ -1048,6 +1065,7 @@ impl WindowModel {
                 } else {
                     window.fullscreen_restore_rect
                 };
+                true
             }
             (Mode::Normal | Mode::Snapped(_) | Mode::Maximized, true) => {
                 window.fullscreen_restore_mode = window.mode;
@@ -1055,10 +1073,18 @@ impl WindowModel {
                 window.fullscreen_restore_rect = window.rect;
                 window.mode = Mode::Fullscreen;
                 window.rect = output;
+                true
             }
             // A host/output resize does not change fullscreen state, but must update its rect.
-            (Mode::Fullscreen, true) => window.rect = output,
-            _ => {}
+            (Mode::Fullscreen, true) => {
+                if window.rect == output {
+                    false
+                } else {
+                    window.rect = output;
+                    true
+                }
+            }
+            _ => false,
         }
     }
 }

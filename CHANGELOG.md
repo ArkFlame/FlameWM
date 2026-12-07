@@ -1,3 +1,10 @@
+## 0.2.4 — popup translucency path, efficiency pass (~300 redundant updates removed)
+
+- Popups: every translucent popup (taskbar and desktop context menus, volume mixer, start menu, quick controls) goes through one compositor-owned path: transparent buffer, exact rounded X shape (no black corners) and a non-zero corner radius so the compositor always draws the blurred tile. Not verified live on hardware.
+- Efficiency: second and third read-only audit passes over wayland (state, input, drm, xwayland, protocols, render), render-core, render-x11, shell, desktop, wm-x11, ui runtime and libraries. About 300 ledger entries in docs/perf/LEDGER-*.md; technique names in docs/PERF_TECHNIQUES_2026-12-06.md. Not measured on hardware.
+- Fixed in review: a binary-search row span that broke on oversized corner radii (reverted), an audio wheel guard for unavailable audio, a cursor lookup borrow.
+- Not yet fixed or verified: Ark AI blur, Firefox CSD corner transparency, titlebar pass-through.
+
 ## 0.2.3 — desktop popups, drop dialog, taskbar menu, fullscreen pointer, terminal fallback, idle CPU
 
 - Desktop: while a marquee drag is live the downloads organizer and widget refresh wait, so the pointer path gets the cycles; they resume on release.

@@ -8,18 +8,19 @@ impl XftBackend {
     /// # Safety
     /// `display` stays live for the backend lifetime (same as `draw_text`).
     pub unsafe fn measure_text(&mut self, size: f32, weight: u16, text: &str) -> (f32, f32) {
-        let estimate = xft_measure_estimate(text, size);
-        if text.is_empty() {
-            return estimate;
-        }
         // Wrapping measures every growing prefix of a paragraph, so the same advances are asked
-        // for many times per layout. A hit skips the XftTextExtentsUtf8 server round trip.
+        // for many times per layout. A hit skips the XftTextExtentsUtf8 server round trip and the
+        // estimate's character scan: only the cached width and the height formula are needed.
         let cacheable = text.len() <= MAX_MEASURE_TEXT_BYTES;
         if cacheable {
             let key = TextMaskRef::new(&self.preferred_family, text, size, weight, 0);
             if let Some(width) = self.measures.get(&key as &dyn MaskKeyView).copied() {
-                return (width, estimate.1);
+                return (width, (size.max(1.0) * 1.30).round());
             }
+        }
+        let estimate = xft_measure_estimate(text, size);
+        if text.is_empty() {
+            return estimate;
         }
         let Ok(font) = (unsafe { self.font_for(size, weight) }) else {
             return estimate;
@@ -77,13 +78,20 @@ impl XftBackend {
             pixels: size.round().clamp(6.0, 96.0) as u16,
             weight: normalize_weight(weight),
         };
-        let named = (family.to_string(), key);
-        if let Some(font) = self.named_fonts.get(&named).copied() {
+        if let Some(font) = self
+            .named_fonts
+            .get(family)
+            .and_then(|fonts| fonts.get(&key))
+            .copied()
+        {
             return Ok(font);
         }
         // SAFETY: as for `font_for`; the new face is owned by `named_fonts` from here on.
         let font = unsafe { self.open_font(family, key) }?;
-        self.named_fonts.insert(named, font);
+        self.named_fonts
+            .entry(family.to_string())
+            .or_default()
+            .insert(key, font);
         Ok(font)
     }
 
@@ -186,9 +194,11 @@ impl XftBackend {
             // SAFETY: the display remains live and the drained font is closed exactly once.
             unsafe { (self.api.font_close)(self.display, font) };
         }
-        for (_, font) in self.named_fonts.drain() {
-            // SAFETY: the display remains live and the drained font is closed exactly once.
-            unsafe { (self.api.font_close)(self.display, font) };
+        for (_, fonts) in self.named_fonts.drain() {
+            for (_, font) in fonts {
+                // SAFETY: the display remains live and the drained font is closed exactly once.
+                unsafe { (self.api.font_close)(self.display, font) };
+            }
         }
         if !self.draw.is_null() {
             // SAFETY: `draw` is a live backend-owned handle and its library remains loaded.

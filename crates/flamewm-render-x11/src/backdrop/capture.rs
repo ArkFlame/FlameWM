@@ -23,6 +23,37 @@ pub struct BackdropCapture {
     pub pixels: Vec<u8>,
 }
 
+/// Precomputed shift/width of one channel mask. A capture decodes every pixel with the same
+/// masks, so deriving the bit geometry once per channel keeps it out of the pixel loop.
+#[derive(Clone, Copy)]
+struct ChannelGeometry {
+    mask: u64,
+    shift: u32,
+    width: u32,
+}
+
+impl ChannelGeometry {
+    fn new(mask: u64) -> Self {
+        Self {
+            mask,
+            shift: super::decode::mask_shift(mask),
+            width: super::decode::mask_width(mask),
+        }
+    }
+
+    fn scale(self, value: u64) -> u8 {
+        if self.width == 0 {
+            return 0;
+        }
+        let field = (value & self.mask) >> self.shift;
+        if self.width >= 8 {
+            (field >> (self.width - 8)) as u8
+        } else {
+            ((field * 255) / ((1u64 << self.width) - 1)) as u8
+        }
+    }
+}
+
 /// XGetImage of any window or pixmap drawable (`rect` is drawable-local),
 /// decoded to straight RGBA8 with the live server masks.
 pub(crate) fn capture_drawable_rect(
@@ -100,6 +131,13 @@ pub(crate) fn capture_drawable_rect(
         head.green_mask as u64,
         head.blue_mask as u64,
     );
+    // The masks are constant for the whole image: derive each channel's shift and width once
+    // instead of inside every pixel's decode.
+    let (red, green, blue) = (
+        ChannelGeometry::new(red_mask),
+        ChannelGeometry::new(green_mask),
+        ChannelGeometry::new(blue_mask),
+    );
     let byte_order = head.byte_order as u32;
     let bits_per_pixel = head.bits_per_pixel as u32;
     let bytes_per_line = head.bytes_per_line as usize;
@@ -176,8 +214,7 @@ pub(crate) fn capture_drawable_rect(
                 }
                 _ => 0,
             };
-            let (r, g, b) = decode_pixel(word, red_mask, green_mask, blue_mask);
-            out.copy_from_slice(&[r, g, b, 255]);
+            out.copy_from_slice(&[red.scale(word), green.scale(word), blue.scale(word), 255]);
         }
     }
     unsafe { XDestroyImage(image) };

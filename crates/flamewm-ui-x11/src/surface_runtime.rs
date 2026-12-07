@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::os::fd::RawFd;
 
 use flamewm_render_core::RuntimeDocument;
@@ -120,6 +121,9 @@ pub struct SurfaceRuntime {
     /// Retained scroll offsets keyed by (surface, node identity). Survives
     /// relayout; pruned when nodes disappear.
     scroll_offsets: HashMap<(u64, u32), flamewm_render_core::ScrollState>,
+    /// Last geometry forwarded per surface, so an unchanged move/resize request
+    /// is not re-sent to the native owner.
+    requested_geometry: HashMap<u64, (i32, i32, u32, u32)>,
 }
 
 impl SurfaceRuntime {
@@ -133,6 +137,7 @@ impl SurfaceRuntime {
         Ok(Self {
             controller: SurfaceController::new().map_err(UiBackendError::Renderer)?,
             scroll_offsets: HashMap::new(),
+            requested_geometry: HashMap::new(),
         })
     }
     /// Opt-in for surfaces created afterwards: wheel ticks also reach the node under the
@@ -326,6 +331,13 @@ impl SurfaceRuntime {
         height: u32,
         trace: Option<GeometryTrace>,
     ) -> Result<(), UiBackendError> {
+        let request = (x, y, width, height);
+        // A repeat of the last forwarded geometry is a native no-op, so skip the
+        // dispatch. Traced requests still go through so the log keeps the
+        // caller's correlated stages.
+        if trace.is_none() && self.requested_geometry.get(&surface.0.get()) == Some(&request) {
+            return Ok(());
+        }
         let role_label = self
             .controller
             .surface_role(surface.0)
@@ -338,10 +350,15 @@ impl SurfaceRuntime {
                 role: role_label,
             },
         );
-        span.ui_request((x, y, width.max(1) as i32, height.max(1) as i32));
+        // Without a caller txn the ui-request stage correlates with nothing;
+        // the controller still records its own native stages.
+        if trace.is_some() {
+            span.ui_request((x, y, width.max(1) as i32, height.max(1) as i32));
+        }
         self.controller
-            .move_resize_traced(surface.0, x, y, width, height, Some(span))
-            .map_err(Into::into)
+            .move_resize_traced(surface.0, x, y, width, height, Some(span))?;
+        self.requested_geometry.insert(surface.0.get(), request);
+        Ok(())
     }
 
     /// Debug-only observed-rect probe (retained read, no X sync). Off the
@@ -381,9 +398,12 @@ impl SurfaceRuntime {
     }
 
     pub fn destroy(&mut self, surface: SurfaceHandle) -> Result<(), UiBackendError> {
-        self.controller
-            .destroy_surface(surface.0)
-            .map_err(Into::into)
+        self.controller.destroy_surface(surface.0)?;
+        // The id is never queried again: drop its runtime mirrors.
+        self.scroll_offsets
+            .retain(|(id, _), _| *id != surface.0.get());
+        self.requested_geometry.remove(&surface.0.get());
+        Ok(())
     }
 
     pub fn redraw(&mut self, surface: SurfaceHandle) -> Result<(), UiBackendError> {
@@ -572,11 +592,25 @@ impl SurfaceRuntime {
             },
             |document| document.apply_scroll_delta(node, delta, (max_x, max_y)),
         );
-        let key = (surface.0.get(), node);
-        if self.scroll_offsets.get(&key).copied().unwrap_or_default() != next {
-            self.scroll_offsets.insert(key, next);
-        }
+        self.remember_scroll_offset((surface.0.get(), node), next);
         next
+    }
+
+    /// One hash lookup instead of a get followed by an insert: an occupied
+    /// entry updates in place, and a vacant default offset stays unallocated.
+    fn remember_scroll_offset(&mut self, key: (u64, u32), next: flamewm_render_core::ScrollState) {
+        match self.scroll_offsets.entry(key) {
+            Entry::Occupied(mut slot) => {
+                if *slot.get() != next {
+                    slot.insert(next);
+                }
+            }
+            Entry::Vacant(slot) => {
+                if next != flamewm_render_core::ScrollState::default() {
+                    slot.insert(next);
+                }
+            }
+        }
     }
 
     /// Set a retained offset directly (thumb drag target). Render-owned.
@@ -592,7 +626,7 @@ impl SurfaceRuntime {
             |_| offset.clamped(max_x, max_y),
             |document| document.set_scroll_offset(node, offset, (max_x, max_y)),
         );
-        self.scroll_offsets.insert((surface.0.get(), node), next);
+        self.remember_scroll_offset((surface.0.get(), node), next);
         next
     }
 
@@ -847,7 +881,7 @@ fn document_space_extent(document: &RuntimeDocument) -> (f32, f32) {
     if let Some(extent) = document.live_viewport() {
         return extent;
     }
-    let style = document.runtime_style(
+    let style = document.runtime_style_cow(
         document.document.root,
         flamewm_render_core::InteractionState::default(),
     );

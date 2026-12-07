@@ -1,0 +1,39 @@
+# desktop / x11 wm / services efficiency ledger
+
+Area: `crates/flamewm-desktop/src/**` (excluding `menus.rs` and `main.rs`),
+`crates/flamewm-wm-x11/src/**`, `crates/flamewm-session-core/**`,
+`crates/flamewm-integrations-linux/**`, `crates/flamewm-platform/**`, and the
+other non-excluded crates touched below. Behaviour is unchanged by every entry;
+the orchestrator compiles and tests after the batch lands. Line numbers are the
+edited location at the time of the edit.
+
+1. downloads-note-buffer-reuse | crates/flamewm-desktop/src/downloads.rs:165 | every settle tick collected the drained inotify queue into a fresh `Vec`, dropping the queue's capacity | take the queue with `mem::take`, drain it, hand the same buffer back | low: the queue is empty again when it is restored, and the reader runs on the same thread
+2. downloads-settle-deadline | crates/flamewm-desktop/src/downloads.rs:272 | `Organizer::arm` woke every `POLL` (100 ms) per pending file while 1.5 s of stability is required, i.e. 15 stats per settled second | arm at the earliest `changed_at + STABLE_AFTER` (immediate for a finished file), so the wake lands exactly when a file can settle | low: a stat change inside a tick still resets `changed_at`; a past deadline is an immediate wake, not a spin
+3. widget-sample-single-pass | crates/flamewm-desktop/src/widgets/sampling.rs:86 | four separate scans of the widget list re-matched the same kinds for cpu/memory/network/custom | one pass sets every flag | low: same flags, same `refresh` gating of /proc reads
+4. drop-dialog-clock-gate | crates/flamewm-desktop/src/drop_dialog.rs:608 | `Instant::now()` on every desktop flush turn even with no progress line pending | return before the clock read when `progress_due()` is `None` (tick would return false) | low: `tick` only acts on an unshown progress line
+5. drag-motion-anchor-first | crates/flamewm-desktop/src/events.rs:427 | item-drag `Motion` walked the model up to `index` before checking that a drag existed | check `item_drag` and `anchor_index` first, look up the item only after | low: the model lookup is only used for the anchor-id compare
+6. cursor-search-path-once | crates/flamewm-desktop/src/refresh.rs:323 | `XCURSOR_PATH` read from the environment on every cursor-theme sync | `OnceLock` caches it for the process (the environment cannot change after exec) | low: same value every read
+7. scalar-property-first-card | crates/flamewm-wm-x11/src/lib.rs:189 | scalar EWMH properties were collected into a `Vec` just to read the first card | `property32_first` reads one value from the reply iterator | low: pure helper
+8. active-window-no-vec | crates/flamewm-wm-x11/src/ports.rs:160 | `_NET_ACTIVE_WINDOW` allocated a one-element `Vec` in `get` and `snapshot` | use `property32_first` | low: same first value
+9. workspace-property-no-vec | crates/flamewm-wm-x11/src/ports.rs:264 | desktop count / current desktop allocated `Vec`s in `workspace_snapshot` and `activate_workspace` | use `property32_first` | low: same first value
+10. move-workspace-count-only | crates/flamewm-wm-x11/src/ports.rs:301 | `move_window_to_workspace` read the full snapshot (count, active index, names: three round trips) for the count alone | read only `_NET_NUMBER_OF_DESKTOPS` | low: same validation; mirrors the existing `activate_workspace` shortcut
+11. wm-class-borrowed-cow | crates/flamewm-wm-x11/src/lib.rs:363 | `parse_wm_class` decoded the whole property and allocated two `String`s per window snapshot | split the raw bytes on NUL and borrow each valid UTF-8 token as `Cow`, decoding only invalid tokens | low: NUL is never part of a UTF-8 sequence, so per-token lossy decoding equals decoding the whole; call sites take `&str` or `into_owned`
+12. pointer-source-reuse | crates/flamewm-wm-x11/src/wm/pointer.rs:74 | `resolve_frame_event_source` ran twice on the same press event | reuse the already resolved `target` | low: pure registry lookup, no registry change in between
+13. escape-chord-no-clone | crates/flamewm-wm-x11/src/wm/events.rs:138 | the matched escape-chord action was cloned to `String` before dispatch | pass the `&str` borrowed from the local `matched` | low: no `self` borrow is held by the action
+14. fullscreen-targets-reuse | crates/flamewm-wm-x11/src/wm/events.rs:326 | `fullscreen_escape` collected the fullscreen clients, then `break_fullscreen_trap` walked the client map again for the same list | pass the collected slice | low: the list is taken before any client is touched, as before
+15. randr-output-info-pipelined | crates/flamewm-wm-x11/src/display.rs:116 | one blocking `GetOutputInfo` round trip per RandR output, plus a separate primary query awaited first | send the primary query and every output query, then await the replies | low: replies are independent; error propagation for output info is unchanged
+16. configure-notify-dedupe | crates/flamewm-wm-x11/src/wm/client_state.rs:116 | an identical synthetic `ConfigureNotify` (same client-root rect) was re-sent on every refused/unchanged configure | remember the last payload per client and drop an exact repeat | medium: a client that blocks waiting for an ack of a request whose result equals its last notified geometry would not get a second identical event; its cached geometry is already correct
+17. frame-configure-dedupe | crates/flamewm-wm-x11/src/wm/window_ops.rs:602 | `apply_frame_geometry` re-sent the same frame and client `ConfigureWindow` pair (and the ConfigureNotify churn) when the rect was unchanged | compare the frame and client payloads with the last applied pair and skip both requests; extents still publish | low: Configure is idempotent and every other frame configure is stack-mode only or updates the geometry
+18. control-cache-evict-one | crates/flamewm-wm-x11/src/chrome.rs:151 | a full control glyph/mask cache was cleared, re-rasterising every still-needed control | evict one entry (same policy as the icon result cache) | low: the cache stays bounded and entries are pure rasters of their key
+19. poll-fd-set-reuse | crates/flamewm-integrations-linux/src/device_watch.rs:101 | the blocking watch thread built a fresh `PollFd` `Vec` on every wakeup | build the poll set once; `poll` rewrites `revents` in place | low: the watched descriptors never change for the thread's lifetime
+20. event-loop-clock-hoist | crates/flamewm-wm-x11/src/wm/event_loop.rs:124 | eight `Instant::now()` reads per WM turn | one read for the post-drain owners and one for the deadline caps | low: later consumers see a slightly earlier instant, so waits are a few microseconds longer, never shorter
+21. x11-desktop-workspace-count-only | crates/flamewm-x11-desktop/src/ports.rs:143 | the second X11 desktop adapter read the full workspace snapshot for the count in `move_window_to_workspace` | read only `_NET_NUMBER_OF_DESKTOPS` | low: same validation; the snapshot's names/active reads had no side effects
+
+Skipped (considered, not changed):
+
+- `downloads.rs` ignored-set prune: kept unconditional (a test requires pruning vanished names with no notes); the arm deadline above already bounds how often a settle tick runs it.
+- `downloads.rs` stat of every tracked file on a settle tick: inherent to polling without `MODIFY` in the watch mask; the arm deadline above is the safe part.
+- `managed_windows` / `check_window` full client-list scan per control command: dropping the dock-type and liveness reads would change error behaviour for a dead window, so it was left alone.
+- `icon_theme` index.theme read twice (`read_theme_inherits` then `read_theme_index`): the test counter `INDEX_THEME_READS` pins the number of reads.
+- `action_for_key` linear scan over grabs: an index would change public-ish types for a microsecond-scale win.
+- `reconcile_workspace_visibility` map/unmap of every client: it is a force-reconcile on rare paths (workspace count change, external desktop rewrite).

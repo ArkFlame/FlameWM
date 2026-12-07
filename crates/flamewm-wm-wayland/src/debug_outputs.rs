@@ -136,12 +136,15 @@ fn add(state: &mut State, ordinal: usize, spec: Spec) {
 /// Removes the newest virtual output when the flag file exists; the file is consumed. Runs every
 /// loop turn, but costs nothing unless `FLAMEWM_DEBUG_REMOVE_OUTPUT_FLAG` was set at startup.
 pub(crate) fn poll_removal(state: &mut State) {
-    let Some(flag) = state.debug_outputs.flag.clone() else {
+    // Borrow the flag for the existence check: this runs on every loop turn, and cloning the
+    // `PathBuf` there allocated once per dispatch. Only an actual removal needs an owned path.
+    let Some(flag) = state.debug_outputs.flag.as_ref() else {
         return;
     };
     if !flag.exists() {
         return;
     }
+    let flag = flag.clone();
     let _ = std::fs::remove_file(&flag);
     let Some((out, global)) = state.debug_outputs.entries.pop() else {
         eprintln!("flamewm-wayland: debug remove requested with no virtual output");

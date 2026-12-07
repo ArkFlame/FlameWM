@@ -308,6 +308,10 @@ pub fn unpremultiply_swapped_in_place(pixels: &mut [u8]) {
             rgba.copy_from_slice(&[0, 0, 0, 0]);
             continue;
         }
+        if a == 255 {
+            // At full alpha premultiplied bytes are already straight: skip three divisions.
+            continue;
+        }
         let straight = |c: u8| ((u16::from(c) * 255 + a / 2) / a).min(255) as u8;
         rgba[0] = straight(rgba[0]);
         rgba[1] = straight(rgba[1]);

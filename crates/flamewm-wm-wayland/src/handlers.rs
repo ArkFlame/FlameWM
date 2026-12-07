@@ -126,10 +126,23 @@ impl CompositorHandler for State {
     fn commit(&mut self, surface: &WlSurface) {
         // Read before `on_commit_buffer_handler`, which takes the buffer and damage out of the state.
         let visible = commit_changes_pixels(surface);
-        let before = buffer_geometry(surface);
+        // One role lookup serves the popup and layer branches below. The geometry reads are only
+        // needed by the nested eager re-import and by layer re-layout, so the tty backend's
+        // ordinary toplevel/cursor commits skip both surface-state reads.
+        let role = get_role(surface);
+        let tracks_geometry = self.backend.is_some() || role == Some(LAYER_SURFACE_ROLE);
+        let before = if tracks_geometry {
+            buffer_geometry(surface)
+        } else {
+            None
+        };
         on_commit_buffer_handler::<Self>(surface);
         // One read for both the resize reimport and the layer re-layout below.
-        let after = buffer_geometry(surface);
+        let after = if tracks_geometry {
+            buffer_geometry(surface)
+        } else {
+            None
+        };
         // A repaint of a window the open switcher lists refreshes its preview (throttled there).
         // The switcher is closed almost always, so its check comes before the surface-to-window
         // lookup: that scan is O(toplevels + X11 windows) and commits are the hottest client path.
@@ -148,7 +161,7 @@ impl CompositorHandler for State {
         // Popup bookkeeping only applies to a surface that has the popup role. Both lookups scan
         // every known popup tree, and the common commit (toplevel, cursor, subsurface) is never a
         // popup, so the role gate keeps that path free of the scans.
-        if get_role(surface) == Some(XDG_POPUP_ROLE) {
+        if role == Some(XDG_POPUP_ROLE) {
             self.popups.commit(surface);
 
             if let Some(PopupKind::Xdg(xdg)) = self.popups.find_popup(surface)
@@ -161,24 +174,25 @@ impl CompositorHandler for State {
         // Layer surfaces: re-arrange exclusive zones and send the first configure once. The TOPLEVEL
         // lookup matches only a layer's own `wl_surface`, which always carries the layer role, so every
         // other commit (toplevel, cursor, subsurface) skips the output and layer-map lookups.
-        let layer = if get_role(surface) == Some(LAYER_SURFACE_ROLE) {
+        let layer = if role == Some(LAYER_SURFACE_ROLE) {
             let out = self.output_handle_of(surface);
             let found = {
                 let map = layer_map_for_output(&out);
                 map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
                     .cloned()
             };
-            found.map(|layer| (out, layer))
+            found
         } else {
             None
         };
-        if let Some((out, layer)) = layer {
+        if let Some(layer) = layer {
             // `arrange` walks every layer surface's tree and popups, so a panel that commits
             // animation frames would pay the whole layout on each commit. The layout depends only
             // on the layer's protocol state (anchor, size, margins, exclusive zone) and on a buffer
             // geometry change, never on damage alone, so a buffer-only commit skips it.
             if resized || layer.layer_surface().has_pending_changes() {
-                layer_map_for_output(&out).arrange();
+                // The reflow below reads the work area, which arranges once when dirty.
+                self.mark_layer_layout_dirty();
                 self.reflow_if_work_area_changed();
             }
             if !State::layer_initial_configure_sent(surface) {
@@ -191,7 +205,9 @@ impl CompositorHandler for State {
             // A client's pointer image changes only the cursor: repaint the cursor, not the scene.
             if self.is_client_cursor_surface(surface) {
                 self.request_cursor_paint();
-            } else {
+            } else if !self.surface_is_hidden(surface) {
+                // A minimised or other-workspace window is not drawn: its commits (video,
+                // animation) must not rebuild the visible scene.
                 self.request_redraw();
             }
         }
@@ -209,6 +225,13 @@ impl State {
         if let Err(error) = with_states(surface, |states| import_surface(renderer, states)) {
             eprintln!("flamewm-wayland: eager import of resized buffer failed: {error}");
         }
+    }
+
+    /// Whether the surface belongs to a window the model does not show (minimised or on another
+    /// workspace). Commits from such a window change no on-screen pixels, so they owe no repaint.
+    fn surface_is_hidden(&self, surface: &WlSurface) -> bool {
+        self.window_for_surface(surface)
+            .is_some_and(|id| self.model.is_hidden(id))
     }
 }
 
@@ -545,25 +568,32 @@ impl State {
     }
 
     pub fn set_maximized_id(&mut self, id: crate::model::WindowId, on: bool) {
-        self.refresh_dock_struts();
         let Some(current) = self.model.get(id).map(|w| w.mode) else {
             return;
         };
         let want_max = on;
         let is_max = current == Mode::Maximized;
-        if want_max != is_max && current != Mode::Fullscreen {
-            let work = self.work_area_of(id);
-            self.model.toggle_maximize(id, work);
-            self.apply_geometry(id);
+        if want_max == is_max || current == Mode::Fullscreen {
+            return;
         }
+        // Only a request that will move the window needs the current Dock reservations; the
+        // event-driven cache keeps them fresh for every other request.
+        self.refresh_dock_struts();
+        let work = self.work_area_of(id);
+        self.model.toggle_maximize(id, work);
+        self.apply_geometry(id);
     }
 
     /// Fullscreen on or off for `id`. Fullscreen covers the whole output, panels and docks included
     /// (KWin `FullScreenArea`), so the client's size matches the mode it asked for.
     pub fn set_fullscreen_id(&mut self, id: crate::model::WindowId, on: bool) {
-        self.refresh_dock_struts();
         let output = self.output_rect_of(id);
-        self.model.set_fullscreen(id, output, on);
+        // An idempotent request (already fullscreen at this output size) changes nothing, so it
+        // must not re-read Dock struts or send another configure.
+        if !self.model.set_fullscreen(id, output, on) {
+            return;
+        }
+        self.refresh_dock_struts();
         self.apply_geometry(id);
     }
 }
@@ -596,8 +626,10 @@ impl State {
     /// owns the band; `apply_geometry` sends the matching `xdg-decoration` mode in the configure.
     fn negotiate_decoration(&mut self, toplevel: &ToplevelSurface, client_side: bool) {
         if let Some(id) = self.window_for_surface(toplevel.wl_surface()) {
-            self.model.set_client_side(id, client_side);
-            self.apply_geometry(id);
+            // A repeated request for the granted mode changes neither the band nor the layout.
+            if self.model.set_client_side(id, client_side) {
+                self.apply_geometry(id);
+            }
             return;
         }
         // Not yet managed (decoration bound before the toplevel was mapped in the model).
@@ -626,12 +658,17 @@ impl WlrLayerShellHandler for State {
             .as_ref()
             .and_then(smithay::output::Output::from_resource)
             .map(|out| out.name());
-        let live: Vec<String> = self
-            .output_handles
-            .iter()
-            .map(smithay::output::Output::name)
-            .chain([self.output.name()])
-            .collect();
+        let live: Vec<String> = if requested.is_some() {
+            self.output_handles
+                .iter()
+                .map(smithay::output::Output::name)
+                .chain([self.output.name()])
+                .collect()
+        } else {
+            // With no requested output the layout rule always returns the pointer's output, so
+            // the full name list (one String per output) is not built at all.
+            Vec::new()
+        };
         let pointer = self.output_name_under_pointer();
         let name = crate::output_layout::choose_layer_output(requested.as_deref(), &live, &pointer)
             .to_owned();
@@ -640,8 +677,8 @@ impl WlrLayerShellHandler for State {
         let desktop = DesktopLayer::new(surface, namespace);
         let mut map = layer_map_for_output(&out);
         let _ = map.map_layer(&desktop);
-        map.arrange();
         drop(map);
+        self.mark_layer_layout_dirty();
         self.reflow_if_work_area_changed();
     }
 
@@ -658,8 +695,8 @@ impl WlrLayerShellHandler for State {
         if let Some(target) = target {
             map.unmap_layer(&target);
         }
-        map.arrange();
         drop(map);
+        self.mark_layer_layout_dirty();
         self.reflow_if_work_area_changed();
         self.request_redraw();
     }

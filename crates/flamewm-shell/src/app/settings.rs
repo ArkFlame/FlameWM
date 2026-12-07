@@ -125,26 +125,35 @@ impl ShellLoop {
 
     pub(super) fn apply_auto_fix(&mut self, fix: flamewm_shell::weather_auto::IpFix) {
         use flamewm_shell::weather_auto as auto;
-        let Some(snapshot) = self.settings_cache.clone() else {
-            return;
-        };
-        // Re-check: a manual city pick may have turned automatic location off meanwhile.
-        if !auto::flag(&snapshot, auto::AUTO_LOCATION_KEY) {
-            return;
-        }
-        let current = flamewm_weather::weather::WeatherSettings::from_snapshot(&snapshot);
-        let mut changes: Vec<flamewm_api::settings::SettingsChange> =
-            auto::location_change(&current, &fix).into_iter().collect();
-        if let Some(zone) = fix.time_zone.as_ref() {
-            if snapshot.values.get(auto::AUTO_TIME_ZONE_KEY)
-                != Some(&SettingValue::Text(zone.clone()))
-            {
-                changes.push(flamewm_api::settings::SettingsChange {
-                    key: auto::AUTO_TIME_ZONE_KEY.to_owned(),
-                    value: Some(SettingValue::Text(zone.clone())),
-                });
+        // Borrow the cache: cloning the whole settings snapshot just to read two flags
+        // and the current weather settings is pure waste. The borrow ends before the
+        // submit/zone calls that need `&mut self`.
+        let (changes, zone_to_apply) = {
+            let Some(snapshot) = self.settings_cache.as_ref() else {
+                return;
+            };
+            // Re-check: a manual city pick may have turned automatic location off meanwhile.
+            if !auto::flag(snapshot, auto::AUTO_LOCATION_KEY) {
+                return;
             }
-        }
+            let current = flamewm_weather::weather::WeatherSettings::from_snapshot(snapshot);
+            let mut changes: Vec<flamewm_api::settings::SettingsChange> =
+                auto::location_change(&current, &fix).into_iter().collect();
+            if let Some(zone) = fix.time_zone.as_ref() {
+                if snapshot.values.get(auto::AUTO_TIME_ZONE_KEY)
+                    != Some(&SettingValue::Text(zone.clone()))
+                {
+                    changes.push(flamewm_api::settings::SettingsChange {
+                        key: auto::AUTO_TIME_ZONE_KEY.to_owned(),
+                        value: Some(SettingValue::Text(zone.clone())),
+                    });
+                }
+            }
+            let zone_to_apply = fix
+                .time_zone
+                .filter(|_| auto::flag(snapshot, auto::AUTO_TIME_ZONE_ENABLED_KEY));
+            (changes, zone_to_apply)
+        };
         if !changes.is_empty() {
             self.submit(ControlRequest::ApplySettings(SettingsTransaction {
                 expected_revision: self.settings_revision,
@@ -152,10 +161,7 @@ impl ShellLoop {
                 reset_section: None,
             }));
         }
-        if let Some(zone) = fix
-            .time_zone
-            .filter(|_| auto::flag(&snapshot, auto::AUTO_TIME_ZONE_ENABLED_KEY))
-        {
+        if let Some(zone) = zone_to_apply {
             self.set_auto_time_zone(Some(zone));
         }
     }

@@ -15,6 +15,7 @@ use super::*;
 use crate::state::Grab;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::utils::Scale;
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Instant;
@@ -166,6 +167,8 @@ struct DockSite {
     site: BackdropSite,
     rect: RectKey,
     radius: u32,
+    /// Client corner radii for a window site, computed once and reused by `site_parameters`.
+    window_radii: [u8; 4],
 }
 
 fn dock_sites(state: &State) -> Vec<DockSite> {
@@ -193,6 +196,7 @@ fn dock_sites(state: &State) -> Vec<DockSite> {
                     geometry.size.h,
                 ),
                 radius: entry.corner_radius,
+                window_radii: [0; 4],
             })
         })
         .collect()
@@ -342,15 +346,12 @@ fn capture_dock(
     // The blurred capture stays at its reduced size: the GPU upscales it to the element size and the
     // `clip` program rounds the silhouette (see `backing_element`), so no full-size copy is written.
     let (sw, sh) = stored_size(dims);
-    let mut reduced = vec![0_u8; sw * sh * 4];
-    for (out, px) in reduced
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(blurred.as_chunks::<4>().0)
-    {
+    // Recolour in place: the blur output is already exactly the reduced image, so a second
+    // same-size buffer plus a full copy was pure waste.
+    let mut reduced = blurred;
+    for px in reduced.as_chunks_mut::<4>().0 {
         // Straight RGBA in, little-endian BGRA with an opaque alpha out.
-        *out = [px[2], px[1], px[0], 255];
+        *px = [px[2], px[1], px[0], 255];
     }
     let buffer = MemoryRenderBuffer::from_slice(
         &reduced,
@@ -373,11 +374,13 @@ fn capture_dock(
 }
 
 /// Corner radii and material a site is captured under: a Dock uses the shared Dock material, a
-/// managed window its own published material.
+/// managed window its own published material. `window_radii` is the window's radii already
+/// resolved by the caller, so this does not recompute them per site.
 fn site_parameters(
     state: &State,
     site: BackdropSite,
     dock: DockMaterial,
+    window_radii: [u8; 4],
 ) -> ([u8; 4], DockMaterial) {
     match site {
         BackdropSite::Dock(_) => ([0; 4], dock),
@@ -391,7 +394,7 @@ fn site_parameters(
             ),
             |m| {
                 (
-                    client_corner_radii(m, m.titlebars),
+                    window_radii,
                     DockMaterial {
                         opacity: m.material.0,
                         blur: m.material.1,
@@ -424,16 +427,30 @@ pub(crate) fn refresh_dock_backdrops(
     } else {
         crate::scene::front_to_back(state)
     };
+    // Position of each scene item, built on first use: the scans below otherwise walked the
+    // whole scene once per site and once per translucent window (O(sites * scene)).
+    let mut unmanaged_positions: Option<HashMap<usize, usize>> = None;
     for site in &mut sites {
-        if let Some(position) = scene_order.iter().position(
-            |item| matches!(item, crate::scene::SceneItem::Unmanaged(index) if *index == site.index),
-        ) {
-            site.index = position;
+        let positions = unmanaged_positions.get_or_insert_with(|| {
+            scene_order
+                .iter()
+                .enumerate()
+                .filter_map(|(position, item)| match item {
+                    crate::scene::SceneItem::Unmanaged(index) => Some((*index, position)),
+                    _ => None,
+                })
+                .collect()
+        });
+        if let Some(position) = positions.get(&site.index) {
+            site.index = *position;
         }
     }
     if !glass_flat() {
         let scale = state.output_scale();
         let visible = client_backdrop_rect(state.output_rect(), scale);
+        let mut managed_positions: Option<HashMap<WindowId, usize>> = None;
+        // Reused by every window: only one window's occluders are examined at a time.
+        let mut occluders = Vec::with_capacity(MAX_OCCLUDERS);
         for id in state.model.visible_top_first_iter() {
             let Some(managed) = state.model.get(id) else {
                 continue;
@@ -451,9 +468,17 @@ pub(crate) fn refresh_dock_backdrops(
             {
                 continue;
             }
-            let Some(index) = scene_order.iter().position(
-                |item| matches!(item, crate::scene::SceneItem::Managed(window) if *window == id),
-            ) else {
+            let positions = managed_positions.get_or_insert_with(|| {
+                scene_order
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, item)| match item {
+                        crate::scene::SceneItem::Managed(id) => Some((*id, position)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            let Some(index) = positions.get(&id).copied() else {
                 continue;
             };
             let front = scene_elements(
@@ -463,7 +488,7 @@ pub(crate) fn refresh_dock_backdrops(
                 scene_order[..index].iter().cloned(),
                 true,
             );
-            let mut occluders = Vec::with_capacity(MAX_OCCLUDERS);
+            occluders.clear();
             collect_occluders(&front, scale, &mut occluders);
             let client = client_backdrop_rect(managed.rect, scale);
             if occluders.iter().any(|outer| covers(*outer, client)) {
@@ -471,16 +496,15 @@ pub(crate) fn refresh_dock_backdrops(
             }
             let rect = managed.rect;
             let rect = (rect.x, rect.y, rect.w, rect.h);
+            // Resolve the four corner radii once: the key needs their maximum and the capture
+            // needs the array itself.
+            let window_radii = client_corner_radii(managed, managed.titlebars);
             sites.push(DockSite {
                 index,
                 site: BackdropSite::Window(id),
                 rect,
-                radius: u32::from(
-                    client_corner_radii(managed, managed.titlebars)[0]
-                        .max(client_corner_radii(managed, managed.titlebars)[1])
-                        .max(client_corner_radii(managed, managed.titlebars)[2])
-                        .max(client_corner_radii(managed, managed.titlebars)[3]),
-                ),
+                radius: u32::from(window_radii.iter().copied().max().unwrap_or(0)),
+                window_radii,
             });
         }
     }
@@ -495,7 +519,8 @@ pub(crate) fn refresh_dock_backdrops(
     for site in sites {
         let region = physical_rect(site.rect, scale);
         let elements = scene_beneath(state, renderer, &mut decorations, site.index, region, scale);
-        let (window_radii, site_material) = site_parameters(state, site.site, material);
+        let (window_radii, site_material) =
+            site_parameters(state, site.site, material, site.window_radii);
         let cached = decorations.docks.get(&site.site);
         // Check the static exact-key path first, preserving one allocation-free stamp comparison
         // per unchanged frame. A moving window may use its prior capture briefly if the scene
@@ -516,6 +541,8 @@ pub(crate) fn refresh_dock_backdrops(
                 live.push(site.site);
                 continue;
             }
+            // The reuse checks below compare fields only, never the scene stamp: leave it empty
+            // instead of cloning the cached Vec on every moving frame.
             let wanted = BackdropKey {
                 site: site.site,
                 rect: site.rect,
@@ -523,7 +550,7 @@ pub(crate) fn refresh_dock_backdrops(
                 window_radii,
                 scale_milli,
                 material: site_material,
-                scene: backing.key.scene.clone(),
+                scene: Vec::new(),
             };
             // Bounded staleness (50 ms or MAX_STALE_FRAMES) replaces the scene check here: a sliding
             // window crosses new element edges every frame, which would defeat the reuse. An

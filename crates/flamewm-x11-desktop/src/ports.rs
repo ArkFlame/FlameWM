@@ -141,8 +141,14 @@ impl WorkspacePort for X11Desktop {
         )
     }
     fn move_window_to_workspace(&mut self, w: WindowRef, target: usize) -> FlameResult<()> {
-        let current = self.workspace_snapshot()?;
-        if target >= current.count {
+        // Only the count is needed; the full snapshot also read the active index and names.
+        let count = self
+            .property32(self.root, "_NET_NUMBER_OF_DESKTOPS")?
+            .first()
+            .copied()
+            .unwrap_or(1)
+            .max(1) as usize;
+        if target >= count {
             return Err(FlameError::invalid("workspace index is outside topology"));
         }
         self.client_message(

@@ -282,6 +282,9 @@ pub struct Drm {
     /// Last full scene (cursor first), reused by cursor-only paints. `None` until the first paint and
     /// after a session pause, when its textures can no longer be trusted.
     scene: Option<SceneCache>,
+    /// Occluded windows of the last full scene, reused by cursor-only paints: the window stack is
+    /// part of the scene, so a paint that reuses the scene can reuse this answer too.
+    occluded: Option<Vec<crate::model::WindowId>>,
     /// The queue/present boundary of this session: what reached KMS and what came back from it. It is
     /// also what the bounded startup deadline asks, and the only source of its counters.
     first_frame: FirstFrameGate,
@@ -321,6 +324,7 @@ impl Drm {
         self.retry_scheduled = false;
         self.retry_attempts = 0;
         self.scene = None;
+        self.occluded = None;
         for out in &mut self.surfaces {
             out.frames.park();
             // The flip is gone with the session, so its stall is not ours to report any more.
@@ -410,6 +414,8 @@ impl Drm {
         let cached = self.scene.take();
         // Same rule as `scene_build`: a cached scene and no scene change makes this a cursor-only paint.
         let cursor_only = cached.is_some() && !scene_dirty;
+        // One output-mode lookup serves both the backdrop capture and the screencopy readback.
+        let output_size = state.physical_output_size();
         let scene = match (scene_build(cached.is_some(), scene_dirty), cached) {
             (SceneBuild::CursorOnly, Some(mut scene)) => {
                 // Pointer motion: the window, decoration and backdrop elements are still valid, so
@@ -434,7 +440,6 @@ impl Drm {
                         // The stale-surface sweep walks every tracked surface, so it runs only when the scene is
                         // rebuilt; a cursor-only paint draws the cached list and cannot see a dead key.
                         state.prune_dead_surface_outputs();
-                        let output_size = state.physical_output_size();
                         if let Err(error) =
                             render::refresh_desktop_backdrop(state, &mut self.renderer, output_size)
                         {
@@ -477,12 +482,7 @@ impl Drm {
 
         // Screencopy readback shares the frame's elements; it runs before the dump so a dump
         // request and a capture of the same frame see identical pixels.
-        render::serve_screencopy(
-            state,
-            &mut self.renderer,
-            elements,
-            state.physical_output_size(),
-        );
+        render::serve_screencopy(state, &mut self.renderer, elements, output_size);
         render::serve_switcher_thumbs(state, &mut self.renderer);
 
         // `FLAMEWM_WAYLAND_DUMP`: one readback of the primary output. Taking the path makes a set
@@ -577,7 +577,12 @@ impl Drm {
             self.retry_attempts = 0;
         }
         self.scene = Some(scene);
-        send_frame_callbacks(state);
+        // The occlusion cover test is O(windows²); the window stack only changes when the scene is
+        // rebuilt, so a cursor-only paint reuses the answer computed for the scene it reuses.
+        if !cursor_only || self.occluded.is_none() {
+            self.occluded = Some(occluded_windows(state));
+        }
+        send_frame_callbacks(state, self.occluded.as_deref().unwrap_or_default());
     }
 
     /// Reports the render gate exactly once per transition.
@@ -611,6 +616,9 @@ impl Drm {
         let mut last_error: Option<String> = None;
         let mut deferred = 0u32;
         let mut wedged = 0u32;
+        // The cursor path is fixed once the first output decides it; every output in this pass
+        // gets the same flags, so resolve them once instead of per output.
+        let flags = frame_flags(state.cursors.path());
         for out in &mut self.surfaces {
             // `Deferred` is not a reason to paint: a frame is still in flight, so this output is
             // re-planned by the vblank that clears `queued`, and painting now would queue over it.
@@ -624,12 +632,10 @@ impl Drm {
                 .then(|| render::output_lock_elements(state, &out.output, &mut self.renderer));
             let elements = lock_frame.as_deref().unwrap_or(elements);
             let already_waited = out.frames.sync_waited_ms;
-            match out.compositor.render_frame(
-                &mut self.renderer,
-                elements,
-                CLEAR,
-                frame_flags(state.cursors.path()),
-            ) {
+            match out
+                .compositor
+                .render_frame(&mut self.renderer, elements, CLEAR, flags)
+            {
                 Ok(result) if result.is_empty => {
                     // Nothing was drawn, so no vblank follows. A pending state sync is *not* a reason
                     // to arm a timer here: this pass owns no unfinished frame, so re-rendering after

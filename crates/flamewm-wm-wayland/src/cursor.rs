@@ -227,34 +227,42 @@ impl Cursors {
     fn named(&mut self, icon: CursorIcon) -> &Named {
         let mut found = None;
         for wanted in [icon, CursorIcon::Default] {
-            if !self.named.contains_key(&wanted) {
-                let loaded = self
-                    .themes
-                    .iter()
-                    .find_map(|theme| load(theme, wanted, self.size));
-                if loaded.is_none() {
-                    eprintln!(
-                        "flamewm-wayland: cursor '{}' not in the cursor themes; using a fallback",
-                        wanted.name()
-                    );
+            // A recorded miss (None) is not loaded again.
+            match self.named.get(&wanted) {
+                Some(Some(_)) => {
+                    found = Some(wanted);
+                    break;
                 }
-                self.named.insert(wanted, loaded);
+                Some(None) => continue,
+                None => {}
             }
-            if self.named.get(&wanted).and_then(Option::as_ref).is_some() {
-                found = Some(wanted);
-                break;
+            let loaded = self
+                .themes
+                .iter()
+                .find_map(|theme| load(theme, wanted, self.size));
+            if loaded.is_none() {
+                eprintln!(
+                    "flamewm-wayland: cursor '{}' not in the cursor themes; using a fallback",
+                    wanted.name()
+                );
             }
-            // Report the degraded outcome; the theme lookup failure itself is logged above.
-            eprintln!(
-                "flamewm-wayland: cursor '{}' fell through to the builtin arrow",
-                wanted.name()
-            );
+            let hit = loaded.is_some();
+            self.named.insert(wanted, loaded);
+            if !hit {
+                // Report the degraded outcome once, when the load actually missed; a cached
+                // miss used to repeat this stderr format and write on every frame and output.
+                eprintln!(
+                    "flamewm-wayland: cursor '{}' fell through to the builtin arrow",
+                    wanted.name()
+                );
+                continue;
+            }
+            found = Some(wanted);
+            break;
         }
-        // One borrow after the loop: returning a borrow from inside it conflicts with the insert.
-        match found.and_then(|wanted| self.named.get(&wanted).and_then(Option::as_ref)) {
-            Some(named) => named,
-            None => &self.fallback,
-        }
+        found
+            .and_then(|key| self.named.get(&key).and_then(Option::as_ref))
+            .unwrap_or(&self.fallback)
     }
 }
 
@@ -288,11 +296,16 @@ struct Frame {
 
 /// Frame 0 of the image nearest `size` in an xcursor file.
 fn decode_frame(data: &[u8], size: u32) -> Option<Frame> {
-    let images = xcursor::parser::parse_xcursor(data)?;
+    let mut images = xcursor::parser::parse_xcursor(data)?;
     // Frames of one size are contiguous and in playback order: the first nearest image is frame 0.
-    let image = images
+    let index = images
         .iter()
-        .min_by_key(|image| image.size.abs_diff(size))?;
+        .enumerate()
+        .min_by_key(|(_, image)| image.size.abs_diff(size))
+        .map(|(index, _)| index)?;
+    // Take the chosen image's pixel buffer instead of copying it: the parser already allocated
+    // exactly the Vec this frame needs.
+    let image = images.swap_remove(index);
     let (width, height) = (
         i32::try_from(image.width).ok()?,
         i32::try_from(image.height).ok()?,
@@ -301,14 +314,17 @@ fn decode_frame(data: &[u8], size: u32) -> Option<Frame> {
     if width == 0 || height == 0 || image.pixels_rgba.len() < bytes {
         return None;
     }
+    let hotspot = Point::from((
+        i32::try_from(image.xhot).unwrap_or(0),
+        i32::try_from(image.yhot).unwrap_or(0),
+    ));
+    let mut pixels = image.pixels_rgba;
+    pixels.truncate(bytes);
     Some(Frame {
         width,
         height,
-        hotspot: Point::from((
-            i32::try_from(image.xhot).unwrap_or(0),
-            i32::try_from(image.yhot).unwrap_or(0),
-        )),
-        pixels: image.pixels_rgba[..bytes].to_vec(),
+        hotspot,
+        pixels,
     })
 }
 

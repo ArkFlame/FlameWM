@@ -12,8 +12,15 @@ impl<C: Connection> Wm<'_, C> {
         }
         if event.window == self.screen().root {
             configure_bump!(notify_root, notify_root_total);
-            self.screen_rect.width = u32::from(event.width).max(1);
-            self.screen_rect.height = u32::from(event.height).max(1);
+            let width = u32::from(event.width).max(1);
+            let height = u32::from(event.height).max(1);
+            // Same root extent: no work area, window or EWMH metadata changes. Root configures
+            // also arrive for restacks and from clients configuring the root.
+            if self.screen_rect.width == width && self.screen_rect.height == height {
+                return Ok(());
+            }
+            self.screen_rect.width = width;
+            self.screen_rect.height = height;
             // An exclusive game may temporarily resize the root framebuffer. Keep normal
             // windows and taskbar reservations at the saved desktop layout; only the game
             // framebuffer follows the temporary screen extent. The normal reflow resumes after
@@ -149,12 +156,23 @@ impl<C: Connection> Wm<'_, C> {
     ) -> Result<(), ReplyError> {
         let _guard = flamewm_profiler::start("wm.configure.request.total");
         let Some(client_id) = self.client_for(event.window) else {
-            let override_redirect = self
-                .conn
-                .get_window_attributes(event.window)?
-                .reply()?
-                .override_redirect;
-            let kind = self.window_kind(event.window, override_redirect)?;
+            // A tracked popup is override-redirect by construction. For the rest, `classify`
+            // short-circuits every override-redirect window to Popup before reading types, so
+            // the type-property round trip is only needed for a non-override-redirect window.
+            let kind = if self.popup_windows.contains(&event.window) {
+                WindowKind::Popup
+            } else {
+                let override_redirect = self
+                    .conn
+                    .get_window_attributes(event.window)?
+                    .reply()?
+                    .override_redirect;
+                if override_redirect {
+                    WindowKind::Popup
+                } else {
+                    self.window_kind(event.window, false)?
+                }
+            };
             self.conn.configure_window(
                 event.window,
                 &desktop_stack_policy(ConfigureWindowAux::from_configure_request(&event), kind),

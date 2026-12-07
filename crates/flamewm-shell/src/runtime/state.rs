@@ -161,6 +161,11 @@ impl ShellRuntime {
     /// Select the panel output that originated the current taskbar input.
     /// Stale outputs are ignored; callers must resolve global actions separately.
     pub fn select_panel_output(&mut self, output: flamewm_api::OutputId) {
+        // Every routed event mirrors its origin here; re-selecting the same output
+        // would clone the id into the slot for nothing.
+        if self.selected_panel_output.as_ref() == Some(&output) {
+            return;
+        }
         if self
             .snapshot
             .panels

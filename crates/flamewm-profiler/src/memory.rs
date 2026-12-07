@@ -32,7 +32,30 @@ static GAUGES: [GaugeSlot; MAX_GAUGES] = gauge_slots!(
     26, 27, 28, 29, 30, 31
 );
 
+thread_local! {
+    /// Resolved gauge label -> slot pairs for this thread. Gauges are rebound
+    /// from allocation-heavy paths, so the registry scan must not repeat.
+    static GAUGE_SLOTS: std::cell::RefCell<Vec<(&'static str, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn gauge_slot(label: &'static str) -> usize {
+    let cached = GAUGE_SLOTS.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(cached, _)| cached.as_ptr() == label.as_ptr() && cached.len() == label.len())
+            .map(|(_, idx)| *idx)
+    });
+    if let Some(idx) = cached {
+        return idx;
+    }
+    let idx = resolve_gauge_slot(label);
+    GAUGE_SLOTS.with(|cache| cache.borrow_mut().push((label, idx)));
+    idx
+}
+
+fn resolve_gauge_slot(label: &'static str) -> usize {
     for (i, slot) in GAUGES.iter().enumerate() {
         if slot.label.read().map(|g| *g).unwrap_or(None) == Some(label) {
             return i;
@@ -66,8 +89,13 @@ impl MemoryGauge {
 
     /// Set the current value; peak tracks the maximum.
     pub fn set(&self, bytes: u64) {
-        GAUGES[self.idx].current.store(bytes, Ordering::Relaxed);
-        let _ = GAUGES[self.idx].peak.fetch_max(bytes, Ordering::Relaxed);
+        let slot = &GAUGES[self.idx];
+        slot.current.store(bytes, Ordering::Relaxed);
+        // Peak only grows: skip the locked read-modify-write unless this value
+        // can raise it (a racing maximum is still atomic).
+        if bytes > slot.peak.load(Ordering::Relaxed) {
+            let _ = slot.peak.fetch_max(bytes, Ordering::Relaxed);
+        }
     }
 
     /// Read the current value.

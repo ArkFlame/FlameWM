@@ -79,8 +79,32 @@ static SLOTS: [SpanSlot; MAX_SPANS] = span_slots!(
     117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127
 );
 
+thread_local! {
+    /// Resolved label -> slot pairs for this thread. The registry scan below is
+    /// 128 lock reads and spans start many times per frame, so each label
+    /// resolves once per thread and every later start compares one pointer.
+    static LABEL_SLOTS: std::cell::RefCell<Vec<(&'static str, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Resolve a static label to a registry slot, claiming an empty slot once.
 pub(crate) fn slot_for(label: &'static str) -> usize {
+    let cached = LABEL_SLOTS.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(cached, _)| cached.as_ptr() == label.as_ptr() && cached.len() == label.len())
+            .map(|(_, idx)| *idx)
+    });
+    if let Some(idx) = cached {
+        return idx;
+    }
+    let idx = resolve_slot(label);
+    LABEL_SLOTS.with(|cache| cache.borrow_mut().push((label, idx)));
+    idx
+}
+
+fn resolve_slot(label: &'static str) -> usize {
     for (i, slot) in SLOTS.iter().enumerate() {
         if slot.label.read().map(|g| *g).unwrap_or(None) == Some(label) {
             return i;
@@ -122,13 +146,20 @@ pub(crate) fn record(
     slot.total_wall
         .fetch_add(wall_inclusive_ns, Ordering::Relaxed);
     slot.self_wall.fetch_add(wall_self_ns, Ordering::Relaxed);
-    let _ = slot
-        .max_wall
-        .fetch_max(wall_inclusive_ns, Ordering::Relaxed);
+    // A relaxed load is far cheaper than the locked read-modify-write behind
+    // `fetch_max`; the maximum only ever grows, so a value that is not above
+    // the loaded maximum cannot change it (a racing max is still atomic).
+    if wall_inclusive_ns > slot.max_wall.load(Ordering::Relaxed) {
+        let _ = slot
+            .max_wall
+            .fetch_max(wall_inclusive_ns, Ordering::Relaxed);
+    }
     slot.total_cpu
         .fetch_add(cpu_inclusive_ns, Ordering::Relaxed);
     slot.self_cpu.fetch_add(cpu_self_ns, Ordering::Relaxed);
-    let _ = slot.max_cpu.fetch_max(cpu_inclusive_ns, Ordering::Relaxed);
+    if cpu_inclusive_ns > slot.max_cpu.load(Ordering::Relaxed) {
+        let _ = slot.max_cpu.fetch_max(cpu_inclusive_ns, Ordering::Relaxed);
+    }
     if wall_inclusive_ns > SLOW_WALL_NS {
         slot.over_16ms.fetch_add(1, Ordering::Relaxed);
     }
@@ -302,7 +333,9 @@ pub(crate) fn push(idx: usize, start_wall: u64, start_cpu: u64) -> bool {
     })
 }
 
-/// Pop the top frame, returning it.
+/// Pop the top frame, returning it. Test-only now that the guard uses
+/// [`pop_and_attribute`].
+#[cfg(test)]
 pub(crate) fn pop() -> Option<(usize, u64, u64, u64, u64)> {
     STACK.with(|cell| {
         let (frames, depth) = &mut *cell.borrow_mut();
@@ -315,7 +348,31 @@ pub(crate) fn pop() -> Option<(usize, u64, u64, u64, u64)> {
     })
 }
 
-/// Attribute nested time to the parent frame (wall and CPU separately).
+/// Pop the top frame and attribute the completed span's inclusive time to its
+/// parent in the same thread-local borrow that pops it.
+pub(crate) fn pop_and_attribute(
+    wall_inclusive_ns: u64,
+    cpu_inclusive_ns: u64,
+) -> Option<(usize, u64, u64, u64, u64)> {
+    STACK.with(|cell| {
+        let (frames, depth) = &mut *cell.borrow_mut();
+        if *depth == 0 {
+            return None;
+        }
+        *depth -= 1;
+        let f = frames[*depth];
+        if *depth > 0 {
+            let parent = &mut frames[*depth - 1];
+            parent.child_wall = parent.child_wall.saturating_add(wall_inclusive_ns);
+            parent.child_cpu = parent.child_cpu.saturating_add(cpu_inclusive_ns);
+        }
+        Some((f.idx, f.start_wall, f.start_cpu, f.child_wall, f.child_cpu))
+    })
+}
+
+/// Attribute nested time to the parent frame (wall and CPU separately). Test-only now that the
+/// guard attributes while popping.
+#[cfg(test)]
 pub(crate) fn add_child_time(wall_inclusive_ns: u64, cpu_inclusive_ns: u64) {
     STACK.with(|cell| {
         let (frames, depth) = &mut *cell.borrow_mut();
