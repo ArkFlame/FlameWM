@@ -1,3 +1,13 @@
+## 0.2.7 — real popup glass, Firefox corners, Steam/polkit, screenshots, explorer progress
+
+- Popup glass: compositor-backed X11 popups no longer blur their own empty transparent buffer into an opaque black tile over the compositor's backdrop. Start menu, weather, Ark AI, usage, volume mixer, Wi-Fi, notifications, battery and calendar now show the configured surface colour, opacity and blur like the titlebar. The exact rounded silhouette is still published to the compositor, so corners stay clean.
+- Firefox: CSD windows with a larger corner radius than the compositor no longer report a full opaque region; the transparent arc between the two radii shows the window behind instead of black pixels.
+- Steam/polkit: the authentication agent registers its object path as a string (polkit's D-Bus signature), so registration succeeds, Steam's authorisation prompt works and the "no session for cookie" helper warning is gone. The deb depends on policykit-1 and recommends dbus-user-session and xdg-desktop-portal; polkit agent autostart and per-user directories are handled.
+- Screenshot: captures use the compositor's screencopy instead of the XWayland root, so native Wayland windows are no longer black. The rectangle selector keeps its selection un-dimmed and labelled during the drag, with Esc/right-click cancel; window and recording paths prefer screencopy when the window can be mapped to an output.
+- Explorer: folders, mounted places (including removable drives) and breadcrumbs accept file drops, with spring-loaded hover-to-open (700 ms). Transfer progress fills element backgrounds during a job and is published to the shell taskbar through KIO JobView.
+- Permissions: unsearchable folders no longer abort a directory listing; entries stay visible and locked. Root-owned entries under FlameWM XDG directories are detected at startup with the chown fix, and the installer refuses to place a sudo prefix inside a home directory.
+- Not verified live on hardware: popup blur, Firefox corners, Steam authentication, the selector overlay and drag interactions (nested/stand-in evidence only where noted).
+
 ## 0.2.6 — logout, session icons, glass, start menu search
 
 - Logout: leaving the session from the Start menu returns to SDDM without the "could not start desktop session" recovery dialog (a deliberate logout is no longer treated as a crashed chain), and the recovery dialog's return-to-login action terminates the session instead of hanging. See docs/SESSION-LOGOUT.md.

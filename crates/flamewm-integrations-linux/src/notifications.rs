@@ -12,6 +12,7 @@ use dbus::{Message, MessageType};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
 
+use crate::name_policy::{request_name_owned, session_name_request_policy};
 use crate::notification_history::{NotificationHistory, PopupDecision};
 
 pub const NOTIFICATIONS_SERVICE: &str = "org.freedesktop.Notifications";
@@ -21,6 +22,7 @@ pub const NOTIFICATIONS_INTERFACE: &str = "org.freedesktop.Notifications";
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
+const NAME_OWNER_CHANGED: &str = "NameOwnerChanged";
 const MAX_NOTIFICATIONS: usize = 64;
 const MAX_UI_UPDATES: usize = 256;
 const MAX_TEXT_BYTES: usize = 8192;
@@ -131,10 +133,12 @@ enum ProviderState {
 }
 
 /// A nonblocking freedesktop notification owner. It declines the well-known name when another
-/// desktop owns it. UI consumers drain typed updates and drive `expire` from `next_deadline`.
+/// desktop owns it, but replaces a stale owner on a FlameWM session. UI consumers drain typed
+/// updates and drive `expire` from `next_deadline`.
 pub struct NotificationProvider {
     pump: BusPump,
     state: ProviderState,
+    owner_match_added: bool,
     notifications: BTreeMap<u32, Notification>,
     updates: VecDeque<NotificationUiUpdate>,
     next_id: u32,
@@ -164,6 +168,7 @@ impl NotificationProvider {
         Ok(Self {
             pump: BusPump::connect_address(address)?,
             state: ProviderState::Stopped,
+            owner_match_added: false,
             notifications: BTreeMap::new(),
             updates: VecDeque::new(),
             next_id: 1,
@@ -183,6 +188,7 @@ impl NotificationProvider {
         Ok(Self {
             pump: BusPump::connect(BusKind::Session)?,
             state: ProviderState::Stopped,
+            owner_match_added: false,
             notifications: BTreeMap::new(),
             updates: VecDeque::new(),
             next_id: 1,
@@ -239,14 +245,20 @@ impl NotificationProvider {
         }
     }
 
-    /// Owns the name only if no existing notification server is present.
+    /// Owns the name only if no existing server owns it, or a stale owner can be replaced on a
+    /// FlameWM session. The name-owner watch retries an unavailable provider once that owner exits.
     pub fn start(&mut self) -> FlameResult<bool> {
         if self.state == ProviderState::Owned {
             return Ok(true);
         }
+        if !self.owner_match_added {
+            self.add_owner_match()?;
+            self.owner_match_added = true;
+        }
+        let flags = session_name_request_policy().flags();
         let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "RequestName")
             .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-            .append2(NOTIFICATIONS_SERVICE.to_owned(), 0x4_u32);
+            .append2(NOTIFICATIONS_SERVICE.to_owned(), flags);
         let reply = self.pump.send_with_reply(call, Duration::from_secs(2))?;
         if reply.msg_type() == MessageType::Error {
             return Err(FlameError::unavailable(
@@ -254,7 +266,7 @@ impl NotificationProvider {
             ));
         }
         match reply.read1::<u32>() {
-            Ok(1) => {
+            Ok(reply) if request_name_owned(reply) => {
                 self.state = ProviderState::Owned;
                 Ok(true)
             }
@@ -266,6 +278,18 @@ impl NotificationProvider {
                 "notification D-Bus name reply is invalid: {error}"
             ))),
         }
+    }
+
+    fn add_owner_match(&self) -> FlameResult<()> {
+        let rule = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
+        let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "AddMatch")
+            .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
+            .append1(rule.to_owned());
+        let reply = self.pump.send_with_reply(call, Duration::from_secs(2))?;
+        if reply.msg_type() == MessageType::Error {
+            return Err(FlameError::unavailable("cannot watch D-Bus owner changes"));
+        }
+        Ok(())
     }
 
     pub fn stop(&mut self) -> FlameResult<()> {
@@ -303,6 +327,7 @@ impl NotificationProvider {
     pub fn on_ready(&mut self) -> FlameResult<usize> {
         self.expire(Instant::now())?;
         let mut signals = Vec::new();
+        let mut name_freed = false;
         let state = &mut self.state;
         let notifications = &mut self.notifications;
         let updates = &mut self.updates;
@@ -317,6 +342,7 @@ impl NotificationProvider {
                 next_id,
                 history,
                 &mut signals,
+                &mut name_freed,
                 Instant::now(),
             )
         })?;
@@ -324,6 +350,13 @@ impl NotificationProvider {
             self.pump.send(signal)?;
         }
         self.persist_history();
+        if name_freed && self.state == ProviderState::Unavailable {
+            // The previous owner released the notification name; try again instead of leaving the
+            // shell without notifications for the rest of the session.
+            if let Err(error) = self.start() {
+                eprintln!("flamewm-integrations: notification name retry failed: {error}");
+            }
+        }
         Ok(count)
     }
 
@@ -432,8 +465,26 @@ fn handle_message(
     next_id: &mut u32,
     history: &mut NotificationHistory,
     signals: &mut Vec<Message>,
+    name_freed: &mut bool,
     now: Instant,
 ) -> MessageDisposition {
+    if message.msg_type() == MessageType::Signal
+        && message.interface().is_some_and(|v| v == DBUS_INTERFACE)
+        && message.path().is_some_and(|v| v == DBUS_PATH)
+        && message.member().is_some_and(|v| v == NAME_OWNER_CHANGED)
+    {
+        if let [
+            MessageItem::Str(name),
+            MessageItem::Str(_old_owner),
+            MessageItem::Str(new_owner),
+        ] = message.get_items().as_slice()
+        {
+            if name == NOTIFICATIONS_SERVICE && new_owner.is_empty() {
+                *name_freed = true;
+            }
+        }
+        return MessageDisposition::Handled;
+    }
     if message.msg_type() != MessageType::MethodCall
         || message.path().is_none_or(|path| path != NOTIFICATIONS_PATH)
         || message

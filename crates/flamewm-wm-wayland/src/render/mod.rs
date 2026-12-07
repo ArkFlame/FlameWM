@@ -814,8 +814,16 @@ fn scene_elements_into(
                         glass_flat(),
                     );
                 let radii = if managed.client_side {
-                    // The client draws its own rounded frame; clipping it again would cut it.
-                    [0; 4]
+                    // The client draws its own rounded frame, but its backdrop must still leave
+                    // those corner squares transparent for the scene behind it to show through.
+                    client_corner_radii_for(
+                        managed.mode,
+                        false,
+                        managed.rect.w,
+                        managed.rect.h,
+                        DecorationStyle::Rounded,
+                    )
+                    .map(|radius| physical_radius(radius, scale))
                 } else {
                     client_corner_radii(managed, managed.titlebars)
                         .map(|radius| physical_radius(radius, scale))

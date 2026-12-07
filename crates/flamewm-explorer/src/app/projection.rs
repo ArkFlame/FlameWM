@@ -415,7 +415,12 @@ impl ExplorerApp {
         for (slot,id) in ids.crumbs.iter().enumerate().take(BREADCRUMB_SLOTS) {
             let crumb=crumbs.as_ref().and_then(|crumbs|crumbs.get(slot));
             doc.visible(id,crumb.is_some())?;
-            if let Some((label,_))=crumb {doc.text_ref(id,label)?;}
+            if let Some((label,path))=crumb {
+                doc.text_ref(id,label)?;
+                // A breadcrumb under an internal drag shows the drop-target fill, like a sidebar place.
+                let drop_here=self.drop_folder.as_deref()==Some(path.as_path());
+                doc.background(id,if drop_here {self.theme.selected()} else {self.theme.clear()})?;
+            }
         }
         // A non-clickable "/" between segments. The root segment already is "/", so no separator follows it.
         for (slot,id) in ids.crumb_seps.iter().enumerate().take(BREADCRUMB_SLOTS) {
@@ -496,7 +501,9 @@ impl ExplorerApp {
                         doc.text_ref(&slot_ids.place_label,&place.name)?;
                     }
                     doc.foreground(&slot_ids.place_label,if unmounted && place.device.is_some() {self.theme.muted()} else {self.theme.text()})?;
-                    doc.background(&slot_ids.place,if selected {self.theme.selected()} else {self.theme.clear()})?;
+                    // The place under an internal drag wears the same fill as a selected row: the drop target.
+                    let drop_here=self.drop_folder.as_deref()==Some(place.path.as_path());
+                    doc.background(&slot_ids.place,if selected || drop_here {self.theme.selected()} else {self.theme.clear()})?;
                     // Device rows get a Dolphin-style button: eject while mounted, mount while not.
                     let device=place.device.is_some();
                     doc.visible(&slot_ids.pact,device)?;
@@ -588,8 +595,10 @@ impl ExplorerApp {
         let snapshot=self.progress.as_ref();
         let job=cached_progress(snapshot);
         doc.text_ref("job-progress",&job.label)?;
-        doc.visible("progress-popup",snapshot.is_some())?;
         let fraction=snapshot.map_or(0.0,|s|f32::from(s.percent())/100.0);
+        // The status label is the job's row: its own background fills left to right with the transfer.
+        doc.progress_fill("job-progress",snapshot.map(|_|flamewm_ui_x11::UiProgress{fraction,color:self.theme.selection_fill()}))?;
+        doc.visible("progress-popup",snapshot.is_some())?;
         doc.text_ref("progress-percent",&job.percent)?;
         doc.text_ref("progress-current",&job.current)?;
         doc.text_ref("progress-bytes",&job.bytes)?;

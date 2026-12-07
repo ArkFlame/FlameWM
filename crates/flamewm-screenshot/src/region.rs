@@ -47,9 +47,136 @@ pub fn confirm(anchor: (i32, i32), cursor: (i32, i32), bounds: Rect) -> Option<R
     (r.w >= MIN_SIDE && r.h >= MIN_SIDE).then_some(r)
 }
 
+/// Inputs mapped from the overlay's X11 events. Keeping them display-free lets the drag,
+/// cancel and redraw decisions be tested without a server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionEvent {
+    Press((i32, i32)),
+    Motion((i32, i32)),
+    Release((i32, i32)),
+    Cancel,
+    Expose,
+}
+
+/// The caller's next action after one selection event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionStep {
+    Ignore,
+    Redraw,
+    Done(Option<Rect>),
+}
+
+/// Drag state owned by the overlay. A cancel clears the anchor and finishes with `None`, so a
+/// stray release afterwards cannot confirm a stale rectangle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectionState {
+    anchor: Option<(i32, i32)>,
+    pointer: (i32, i32),
+}
+
+impl SelectionState {
+    /// The rectangle currently highlighted, or `None` before a usable press/drag.
+    #[must_use]
+    pub fn live(&self, bounds: Rect) -> Option<Rect> {
+        self.anchor
+            .and_then(|start| confirm(start, self.pointer, bounds))
+    }
+
+    /// Applies one event, returning whether the caller must repaint or the selection ended.
+    pub fn apply(&mut self, event: SelectionEvent, bounds: Rect) -> SelectionStep {
+        match event {
+            SelectionEvent::Press(point) => {
+                let point = clamp_point(point, bounds);
+                self.anchor = Some(point);
+                self.pointer = point;
+                SelectionStep::Redraw
+            }
+            SelectionEvent::Motion(point) if self.anchor.is_some() => {
+                self.pointer = clamp_point(point, bounds);
+                SelectionStep::Redraw
+            }
+            SelectionEvent::Release(point) => match self.anchor.take() {
+                Some(start) => {
+                    SelectionStep::Done(confirm(start, clamp_point(point, bounds), bounds))
+                }
+                None => SelectionStep::Ignore,
+            },
+            SelectionEvent::Cancel => {
+                self.anchor = None;
+                SelectionStep::Done(None)
+            }
+            SelectionEvent::Expose => SelectionStep::Redraw,
+            SelectionEvent::Motion(_) => SelectionStep::Ignore,
+        }
+    }
+}
+
+/// Maps `r` from a `from` pixel grid onto a `to` grid of another density (the X11 root onto a
+/// scaled screencopy frame). Edges round outward, so the mapped rectangle covers every selected
+/// pixel.
+#[must_use]
+pub fn scale_rect(r: Rect, from: (u32, u32), to: (u32, u32)) -> Rect {
+    if from == to || from.0 == 0 || from.1 == 0 {
+        return r;
+    }
+    let (fw, fh) = (i64::from(from.0), i64::from(from.1));
+    let (tw, th) = (i64::from(to.0), i64::from(to.1));
+    let (x0, y0) = (i64::from(r.x), i64::from(r.y));
+    let (x1, y1) = (x0 + i64::from(r.w), y0 + i64::from(r.h));
+    let left = x0 * tw / fw;
+    let top = y0 * th / fh;
+    let right = (x1 * tw + fw - 1) / fw;
+    let bottom = (y1 * th + fh - 1) / fh;
+    Rect {
+        x: left as i32,
+        y: top as i32,
+        w: (right - left) as u32,
+        h: (bottom - top) as u32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_rect_maps_between_densities_and_rounds_outward() {
+        let r = Rect {
+            x: 10,
+            y: 5,
+            w: 3,
+            h: 3,
+        };
+        assert_eq!(scale_rect(r, (100, 100), (100, 100)), r);
+        assert_eq!(
+            scale_rect(r, (100, 100), (200, 200)),
+            Rect {
+                x: 20,
+                y: 10,
+                w: 6,
+                h: 6
+            }
+        );
+        // 1.5x: [1, 4) maps to [1.5, 6), so the mapped edges are 1 and 6.
+        assert_eq!(
+            scale_rect(
+                Rect {
+                    x: 1,
+                    y: 1,
+                    w: 3,
+                    h: 3
+                },
+                (2, 2),
+                (3, 3)
+            ),
+            Rect {
+                x: 1,
+                y: 1,
+                w: 5,
+                h: 5
+            }
+        );
+    }
 
     const SCREEN: Rect = Rect {
         x: 0,
@@ -97,5 +224,95 @@ mod tests {
             h: 0,
         };
         assert_eq!(clamp_point((5, 500), empty), (10, 10));
+    }
+
+    #[test]
+    fn drag_state_tracks_the_live_highlight_and_confirms_on_release() {
+        let mut state = SelectionState::default();
+        assert_eq!(state.live(SCREEN), None);
+        assert_eq!(
+            state.apply(SelectionEvent::Press((10, 10)), SCREEN),
+            SelectionStep::Redraw
+        );
+        assert_eq!(
+            state.live(SCREEN),
+            None,
+            "zero-sized press is not a highlight"
+        );
+        assert_eq!(
+            state.apply(SelectionEvent::Motion((40, 30)), SCREEN),
+            SelectionStep::Redraw
+        );
+        assert_eq!(
+            state.live(SCREEN),
+            Some(Rect {
+                x: 10,
+                y: 10,
+                w: 31,
+                h: 21
+            })
+        );
+        let expected = state.live(SCREEN);
+        assert_eq!(
+            state.apply(SelectionEvent::Release((40, 30)), SCREEN),
+            SelectionStep::Done(expected)
+        );
+    }
+
+    #[test]
+    fn cancel_ends_the_selection_and_clears_the_anchor() {
+        let mut state = SelectionState::default();
+        state.apply(SelectionEvent::Press((10, 10)), SCREEN);
+        state.apply(SelectionEvent::Motion((30, 30)), SCREEN);
+        assert_eq!(
+            state.apply(SelectionEvent::Cancel, SCREEN),
+            SelectionStep::Done(None)
+        );
+        assert_eq!(state.live(SCREEN), None);
+        assert_eq!(
+            state.apply(SelectionEvent::Release((30, 30)), SCREEN),
+            SelectionStep::Ignore,
+            "a late release cannot confirm after cancel"
+        );
+    }
+
+    #[test]
+    fn release_without_a_press_and_motion_without_a_press_are_ignored() {
+        let mut state = SelectionState::default();
+        assert_eq!(
+            state.apply(SelectionEvent::Release((5, 5)), SCREEN),
+            SelectionStep::Ignore
+        );
+        assert_eq!(
+            state.apply(SelectionEvent::Motion((20, 20)), SCREEN),
+            SelectionStep::Ignore
+        );
+        assert_eq!(state.live(SCREEN), None);
+    }
+
+    #[test]
+    fn press_and_motion_clamp_to_the_output_and_expose_redraws() {
+        let mut state = SelectionState::default();
+        state.apply(SelectionEvent::Press((-10, -10)), SCREEN);
+        state.apply(SelectionEvent::Motion((500, 500)), SCREEN);
+        assert_eq!(state.live(SCREEN), Some(SCREEN));
+        assert_eq!(
+            state.apply(SelectionEvent::Expose, SCREEN),
+            SelectionStep::Redraw
+        );
+        assert_eq!(
+            state.apply(SelectionEvent::Release((500, 500)), SCREEN),
+            SelectionStep::Done(Some(SCREEN))
+        );
+    }
+
+    #[test]
+    fn an_undersized_drag_cancles_on_release() {
+        let mut state = SelectionState::default();
+        state.apply(SelectionEvent::Press((5, 5)), SCREEN);
+        assert_eq!(
+            state.apply(SelectionEvent::Release((6, 5)), SCREEN),
+            SelectionStep::Done(None)
+        );
     }
 }

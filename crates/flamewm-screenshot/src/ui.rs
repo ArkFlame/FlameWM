@@ -191,7 +191,11 @@ fn put_image<C: Connection>(
 struct Overlay<'a, C: Connection> {
     conn: &'a C,
     win: u32,
+    /// Undimmed captured frame; copied into the live selection.
     original: u32,
+    /// Dimmed frame, restored behind a selection as the drag moves or cancels.
+    backdrop: u32,
+    /// What is displayed: backdrop with the current bright selection composited in.
     work: u32,
     gc: u32,
     width: u16,
@@ -200,15 +204,18 @@ struct Overlay<'a, C: Connection> {
 }
 
 impl<'a, C: Connection> Overlay<'a, C> {
-    fn new(conn: &'a C, screen: usize, image: &Image, center: bool) -> Result<Self> {
+    fn new(conn: &'a C, screen: usize, image: &Image, center: bool, dim: bool) -> Result<Self> {
         let root = &conn.setup().roots[screen];
         let width = u16::try_from(image.width).map_err(|_| "image too wide")?;
         let height = u16::try_from(image.height).map_err(|_| "image too tall")?;
         let original = conn.generate_id().map_err(err)?;
+        let backdrop = conn.generate_id().map_err(err)?;
         let work = conn.generate_id().map_err(err)?;
         let gc = conn.generate_id().map_err(err)?;
         let win = conn.generate_id().map_err(err)?;
         conn.create_pixmap(root.root_depth, original, root.root, width, height)
+            .map_err(err)?;
+        conn.create_pixmap(root.root_depth, backdrop, root.root, width, height)
             .map_err(err)?;
         conn.create_pixmap(root.root_depth, work, root.root, width, height)
             .map_err(err)?;
@@ -221,7 +228,14 @@ impl<'a, C: Connection> Overlay<'a, C> {
         )
         .map_err(err)?;
         put_image(conn, screen, original, gc, image)?;
-        conn.copy_area(original, work, gc, 0, 0, 0, 0, width, height)
+        if dim {
+            // `backdrop` is always the dim frame; `original` always keeps the bright frame.
+            put_image(conn, screen, backdrop, gc, &shade(image))?;
+        } else {
+            conn.copy_area(original, backdrop, gc, 0, 0, 0, 0, width, height)
+                .map_err(err)?;
+        }
+        conn.copy_area(backdrop, work, gc, 0, 0, 0, 0, width, height)
             .map_err(err)?;
         let x = if center {
             ((i32::from(root.width_in_pixels) - i32::from(width)) / 2).max(0) as i16
@@ -268,6 +282,7 @@ impl<'a, C: Connection> Overlay<'a, C> {
             conn,
             win,
             original,
+            backdrop,
             work,
             gc,
             width,
@@ -311,6 +326,27 @@ impl<'a, C: Connection> Overlay<'a, C> {
             wait = (wait * 2).min(std::time::Duration::from_millis(10));
         }
         Err("cannot select region: X11 keyboard grab unavailable".into())
+    }
+    /// Composites the live selection into `work` before repainting the window. Restoring the
+    /// previous rectangle from `backdrop` first means a shrinking or cancelled drag never leaves
+    /// a stale bright patch, and an Expose repaint cannot show a dimmed selection.
+    fn paint_selection(&self, previous: Option<Rect>, selection: Option<Rect>) -> Result<()> {
+        let restore = |r: Rect, source: u32| -> Result<()> {
+            self.conn
+                .copy_area(
+                    source, self.work, self.gc, r.x as i16, r.y as i16, r.x as i16, r.y as i16,
+                    r.w as u16, r.h as u16,
+                )
+                .map_err(err)
+                .map(|_| ())
+        };
+        if let Some(r) = previous {
+            restore(r, self.backdrop)?;
+        }
+        if let Some(r) = selection {
+            restore(r, self.original)?;
+        }
+        self.repaint()
     }
     fn repaint(&self) -> Result<()> {
         self.conn
@@ -361,6 +397,7 @@ impl<C: Connection> Drop for Overlay<'_, C> {
         let _ = self.conn.destroy_window(self.win);
         let _ = self.conn.free_gc(self.gc);
         let _ = self.conn.free_pixmap(self.work);
+        let _ = self.conn.free_pixmap(self.backdrop);
         let _ = self.conn.free_pixmap(self.original);
         let _ = self.conn.flush();
     }
@@ -374,99 +411,261 @@ fn sym<C: Connection>(conn: &C, keycode: u8) -> u32 {
         .unwrap_or(0)
 }
 
-pub fn select_region<C: Connection>(conn: &C, screen: usize, full: &Image) -> Result<Option<Rect>> {
-    let o = Overlay::new(conn, screen, full, false)?;
-    let border_gc = conn.generate_id().map_err(err)?;
-    // XOR draws a readable temporary selection border without resending a full screen image.
+/// Height of the `W x H` label box, and the core `fixed` font's advance per glyph.
+const LABEL_H: i32 = 18;
+const GLYPH_W: u32 = 6;
+
+/// Pixel-wise 50% shade of a frame: the backdrop that makes the selected rectangle stand out.
+#[must_use]
+pub fn shade(image: &Image) -> Image {
+    let rgba = image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|px| [px[0] / 2, px[1] / 2, px[2] / 2, px[3]])
+        .collect();
+    Image {
+        width: image.width,
+        height: image.height,
+        rgba,
+    }
+}
+
+/// Nearest-neighbour resample to `width` x `height`, or `None` when the frame already has that
+/// size or its bytes do not match its geometry. The overlay is root-sized, so a denser output is
+/// shown resampled while the selection still maps back onto the original pixels.
+#[must_use]
+pub fn fit(image: &Image, width: u32, height: u32) -> Option<Image> {
+    if (image.width, image.height) == (width, height) || width == 0 || height == 0 {
+        return None;
+    }
+    let (sw, sh) = (image.width as usize, image.height as usize);
+    if sw == 0 || sh == 0 || image.rgba.len() != sw * sh * 4 {
+        return None;
+    }
+    let (dw, dh) = (width as usize, height as usize);
+    let mut rgba = Vec::with_capacity(dw * dh * 4);
+    for y in 0..dh {
+        let row = (y * sh / dh) * sw * 4;
+        for x in 0..dw {
+            let at = row + (x * sw / dw) * 4;
+            rgba.extend_from_slice(&image.rgba[at..at + 4]);
+        }
+    }
+    Some(Image {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// Graphics contexts for the selection: frame border, label background and label text.
+struct Pens {
+    border: u32,
+    label: u32,
+    /// Zero when the core `fixed` font cannot be opened; the label is then left out.
+    text: u32,
+}
+
+fn make_pens<C: Connection>(conn: &C, screen: usize, win: u32) -> Result<Pens> {
+    let white = native_color(conn, screen, 0x00ff_ffff)?;
+    let ink = native_color(conn, screen, 0x0018_1818)?;
+    let border = conn.generate_id().map_err(err)?;
     conn.create_gc(
-        border_gc,
-        o.win,
+        border,
+        win,
         &CreateGCAux::new()
-            .foreground(0x00ff_ffff)
-            .function(x11rb::protocol::xproto::GX::XOR)
-            .subwindow_mode(x11rb::protocol::xproto::SubwindowMode::INCLUDE_INFERIORS),
+            .foreground(white)
+            .line_width(2)
+            .graphics_exposures(0),
     )
     .map_err(err)?;
-    let mut start: Option<(i32, i32)> = None;
-    let mut last: Option<Rect> = None;
+    let label = conn.generate_id().map_err(err)?;
+    conn.create_gc(
+        label,
+        win,
+        &CreateGCAux::new().foreground(ink).graphics_exposures(0),
+    )
+    .map_err(err)?;
+    let font = conn.generate_id().map_err(err)?;
+    let has_font = conn.open_font(font, b"fixed").map_err(err)?.check().is_ok();
+    let text = if has_font {
+        let text = conn.generate_id().map_err(err)?;
+        conn.create_gc(
+            text,
+            win,
+            &CreateGCAux::new()
+                .foreground(white)
+                .font(font)
+                .graphics_exposures(0),
+        )
+        .map_err(err)?;
+        conn.close_font(font).map_err(err)?;
+        text
+    } else {
+        0
+    };
+    Ok(Pens {
+        border,
+        label,
+        text,
+    })
+}
+
+/// Text shown on the live selection. Kept separate from drawing so the reported size can be
+/// checked without an X server.
+#[must_use]
+fn label_text(r: Rect) -> String {
+    format!("{} x {}", r.w, r.h)
+}
+
+/// Box width for `text`, including the 5 px padding on each side.
+#[must_use]
+fn label_width(text: &str) -> u32 {
+    text.len() as u32 * GLYPH_W + 10
+}
+
+/// Top-left of the label box: above the selection when there is room, otherwise just inside its
+/// top edge, and kept on screen horizontally.
+fn label_origin(r: Rect, label_width: u32, screen_w: u32) -> (i16, i16) {
+    let x = i64::from(r.x)
+        .min(i64::from(screen_w) - i64::from(label_width))
+        .max(0);
+    let y = if r.y >= LABEL_H + 4 {
+        r.y - LABEL_H - 4
+    } else {
+        r.y + 4
+    };
+    (x as i16, y as i16)
+}
+
+/// Border geometry for a selection: the X11 rectangle is inclusive, so the last row and column
+/// stay inside the selected pixels even for a one-pixel drag.
+#[must_use]
+fn border_rect(r: Rect) -> Rectangle {
+    Rectangle {
+        x: r.x as i16,
+        y: r.y as i16,
+        width: r.w.saturating_sub(1) as u16,
+        height: r.h.saturating_sub(1) as u16,
+    }
+}
+
+/// Draws the shaded backdrop, the bright selection, its border and the `W x H` label.
+fn draw_selection<C: Connection>(
+    conn: &C,
+    o: &Overlay<'_, C>,
+    pens: &Pens,
+    previous: Option<Rect>,
+    selection: Option<Rect>,
+) -> Result<()> {
+    o.paint_selection(previous, selection)?;
+    if let Some(r) = selection {
+        conn.poly_rectangle(o.win, pens.border, &[border_rect(r)])
+            .map_err(err)?;
+        if pens.text != 0 {
+            let text = label_text(r);
+            let width = label_width(&text);
+            let (x, y) = label_origin(r, width, u32::from(o.width));
+            conn.poly_fill_rectangle(
+                o.win,
+                pens.label,
+                &[Rectangle {
+                    x,
+                    y,
+                    width: width as u16,
+                    height: LABEL_H as u16,
+                }],
+            )
+            .map_err(err)?;
+            conn.image_text8(o.win, pens.text, x + 5, y + 13, text.as_bytes())
+                .map_err(err)?;
+        }
+    }
+    conn.flush().map_err(err)
+}
+
+/// Drag-to-select over the frozen frame. The backdrop is shaded; the dragged rectangle shows the
+/// bright frame with a white border and a `W x H` label. Release confirms; Esc or a right click
+/// cancels. `full` is the whole output in its own pixels, and the returned rectangle is in those
+/// same pixels, so the caller crops the original frame even when the overlay is resampled.
+pub fn select_region<C: Connection>(conn: &C, screen: usize, full: &Image) -> Result<Option<Rect>> {
+    let root = &conn.setup().roots[screen];
+    let (root_w, root_h) = (
+        u32::from(root.width_in_pixels),
+        u32::from(root.height_in_pixels),
+    );
+    let fitted = fit(full, root_w, root_h);
+    let shown = fitted.as_ref().unwrap_or(full);
+    let o = Overlay::new(conn, screen, shown, false, true)?;
+    let pens = make_pens(conn, screen, o.win)?;
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        w: shown.width,
+        h: shown.height,
+    };
+    let mut state = region::SelectionState::default();
+    let mut shown_selection: Option<Rect> = None;
+    let mut dirty = true;
     let mut ready = false;
-    let result = loop {
-        match conn.wait_for_event().map_err(err)? {
-            Event::ButtonPress(e) if e.event == o.win && e.detail == 1 => {
-                start = Some((i32::from(e.event_x), i32::from(e.event_y)));
+    let mut next: Option<Event> = None;
+    let outcome = loop {
+        let event = match next.take() {
+            Some(event) => event,
+            None => conn.wait_for_event().map_err(err)?,
+        };
+        let step = match event {
+            Event::ButtonPress(e) if e.event == o.win && e.detail == 1 => state.apply(
+                region::SelectionEvent::Press((i32::from(e.event_x), i32::from(e.event_y))),
+                bounds,
+            ),
+            Event::ButtonPress(e) if e.event == o.win && e.detail == 3 => {
+                state.apply(region::SelectionEvent::Cancel, bounds)
             }
-            Event::MotionNotify(e) if e.event == o.win => {
-                if let Some((sx, sy)) = start {
-                    if let Some(r) = last.take() {
-                        conn.poly_rectangle(
-                            o.win,
-                            border_gc,
-                            &[Rectangle {
-                                x: r.x as i16,
-                                y: r.y as i16,
-                                width: r.w as u16,
-                                height: r.h as u16,
-                            }],
-                        )
-                        .map_err(err)?;
-                    }
-                    let r = Rect::from_points(sx, sy, i32::from(e.event_x), i32::from(e.event_y));
-                    conn.poly_rectangle(
-                        o.win,
-                        border_gc,
-                        &[Rectangle {
-                            x: r.x as i16,
-                            y: r.y as i16,
-                            width: r.w as u16,
-                            height: r.h as u16,
-                        }],
-                    )
-                    .map_err(err)?;
-                    last = Some(r);
-                    conn.flush().map_err(err)?;
-                }
+            Event::MotionNotify(e) if e.event == o.win => state.apply(
+                region::SelectionEvent::Motion((i32::from(e.event_x), i32::from(e.event_y))),
+                bounds,
+            ),
+            Event::ButtonRelease(e) if e.event == o.win && e.detail == 1 => state.apply(
+                region::SelectionEvent::Release((i32::from(e.event_x), i32::from(e.event_y))),
+                bounds,
+            ),
+            Event::KeyPress(e) if sym(conn, e.detail) == 0xff1b => {
+                state.apply(region::SelectionEvent::Cancel, bounds)
             }
-            // A release whose press was not seen (for example a press that raced the map) is
-            // ignored, so it cannot end the selection as a silent cancel.
-            Event::ButtonRelease(e) if e.event == o.win && e.detail == 1 && start.is_some() => {
-                let screen = Rect {
-                    x: 0,
-                    y: 0,
-                    w: full.width,
-                    h: full.height,
-                };
-                break start.and_then(|s| {
-                    region::confirm(s, (i32::from(e.event_x), i32::from(e.event_y)), screen)
-                });
-            }
-            Event::KeyPress(e) if sym(conn, e.detail) == 0xff1b => break None,
             Event::Expose(e) if e.window == o.win && e.count == 0 => {
                 if !ready {
                     // Readiness signal for drivers: the overlay is mapped and can receive input.
                     ready = true;
                     eprintln!("FlameWM: region overlay ready");
                 }
-                o.repaint()?;
-                if let Some(r) = last {
-                    conn.poly_rectangle(
-                        o.win,
-                        border_gc,
-                        &[Rectangle {
-                            x: r.x as i16,
-                            y: r.y as i16,
-                            width: r.w as u16,
-                            height: r.h as u16,
-                        }],
-                    )
-                    .map_err(err)?;
-                }
-                conn.flush().map_err(err)?;
+                region::SelectionStep::Redraw
             }
-            _ => {}
+            _ => region::SelectionStep::Ignore,
+        };
+        match step {
+            region::SelectionStep::Ignore => {}
+            region::SelectionStep::Redraw => dirty = true,
+            region::SelectionStep::Done(result) => break result,
+        }
+        // Coalesce pointer motion: repaint once when the queued events are drained.
+        next = conn.poll_for_event().map_err(err)?;
+        if next.is_none() && dirty {
+            let selection = state.live(bounds);
+            draw_selection(conn, &o, &pens, shown_selection, selection)?;
+            shown_selection = selection;
+            dirty = false;
         }
     };
-    let _ = conn.free_gc(border_gc);
-    Ok(result)
+    let _ = conn.free_gc(pens.border);
+    let _ = conn.free_gc(pens.label);
+    if pens.text != 0 {
+        let _ = conn.free_gc(pens.text);
+    }
+    Ok(outcome
+        .map(|r| region::scale_rect(r, (shown.width, shown.height), (full.width, full.height))))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,7 +808,7 @@ fn draw_bar<C: Connection>(conn: &C, window: u32, gc: u32, tool: Tool, color: u3
 /// Edit directly on the server pixmap; the final PNG reads that same pixmap.
 /// Arrow/rectangle/ellipse/pen/redaction all use one retained stroke history.
 pub fn annotate<C: Connection>(conn: &C, screen: usize, image: Image) -> Result<Option<Image>> {
-    let o = Overlay::new(conn, screen, &image, true)?;
+    let o = Overlay::new(conn, screen, &image, true, false)?;
     let mut strokes: Vec<Stroke> = Vec::new();
     let mut current: Option<Stroke> = None;
     let mut tool = Tool::Pen;
@@ -712,6 +911,108 @@ pub fn annotate<C: Connection>(conn: &C, screen: usize, image: Image) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn shade_halves_colour_and_keeps_alpha() {
+        let image = Image {
+            width: 1,
+            height: 1,
+            rgba: vec![200, 100, 51, 255],
+        };
+        assert_eq!(shade(&image).rgba, vec![100, 50, 25, 255]);
+    }
+
+    #[test]
+    fn fit_resamples_only_when_the_size_differs() {
+        let image = Image {
+            width: 2,
+            height: 1,
+            rgba: vec![1, 1, 1, 255, 9, 9, 9, 255],
+        };
+        assert!(fit(&image, 2, 1).is_none());
+        let up = fit(&image, 4, 1).expect("resampled");
+        assert_eq!(up.rgba.len(), 4 * 4);
+        assert_eq!(&up.rgba[..4], &[1, 1, 1, 255]);
+        assert_eq!(&up.rgba[12..], &[9, 9, 9, 255]);
+    }
+
+    #[test]
+    fn selection_label_reports_live_size_and_fits_the_output() {
+        let r = Rect {
+            x: 80,
+            y: 10,
+            w: 9,
+            h: 1200,
+        };
+        let text = label_text(r);
+        assert_eq!(text, "9 x 1200");
+        assert_eq!(label_width(&text), text.len() as u32 * GLYPH_W + 10);
+        // Near the top edge the label moves inside; a right-edge selection is clamped horizontally.
+        assert_eq!(label_origin(r, 40, 100), (60, 14));
+        let below = Rect {
+            x: 5,
+            y: 40,
+            w: 9,
+            h: 10,
+        };
+        assert_eq!(label_origin(below, 40, 100), (5, 18));
+    }
+
+    #[test]
+    fn selection_border_stays_inside_the_highlighted_pixels() {
+        let r = Rect {
+            x: 10,
+            y: 20,
+            w: 30,
+            h: 40,
+        };
+        let border = border_rect(r);
+        assert_eq!(
+            (border.x, border.y, border.width, border.height),
+            (10, 20, 29, 39)
+        );
+        let tiny = border_rect(Rect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        });
+        assert_eq!((tiny.width, tiny.height), (0, 0));
+    }
+
+    #[test]
+    fn a_live_selection_restores_undimmed_pixels() {
+        let full = Image {
+            width: 4,
+            height: 4,
+            rgba: vec![200u8, 100, 50, 255].repeat(16),
+        };
+        let dimmed = shade(&full);
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4,
+        };
+        let selection = region::confirm((1, 1), (3, 3), bounds).expect("usable drag");
+        // Mirrors `Overlay::paint_selection`: restore the bright frame inside the selection.
+        let mut shown = dimmed;
+        for y in selection.y..selection.y + selection.h as i32 {
+            for x in selection.x..selection.x + selection.w as i32 {
+                let at = (y as usize * 4 + x as usize) * 4;
+                shown.rgba[at..at + 4].copy_from_slice(&full.rgba[at..at + 4]);
+            }
+        }
+        let inside = (1 * 4 + 1) * 4;
+        let outside = 0;
+        assert_eq!(
+            &shown.rgba[inside..inside + 4],
+            &full.rgba[inside..inside + 4]
+        );
+        assert_ne!(shown.rgba[outside], full.rgba[outside]);
+    }
+
     #[test]
     fn tools_are_stable_for_undo() {
         assert_eq!(super::Tool::Pen, super::Tool::Pen);

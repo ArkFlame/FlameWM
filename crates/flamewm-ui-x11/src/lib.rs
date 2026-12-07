@@ -30,7 +30,7 @@ pub use flamewm_ui_document::appearance_tokens::{
     on_accent_color, project_appearance_tokens, project_nav_row_tokens, project_on_accent_token,
 };
 pub use flamewm_ui_document::{
-    RuntimeImage, UiColor, UiDocument, UiDocumentAccess, UiDocumentView, UiTemplate,
+    RuntimeImage, UiColor, UiDocument, UiDocumentAccess, UiDocumentView, UiProgress, UiTemplate,
     decode_document,
 };
 pub use input::{

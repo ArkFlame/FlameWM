@@ -11,5 +11,5 @@ pub use flamewm_render_core::{
 };
 pub use template::{
     KeyboardCapture, RuntimeImage, UiColor, UiDocument, UiDocumentAccess, UiDocumentView,
-    UiTemplate, decode_document,
+    UiProgress, UiTemplate, decode_document,
 };

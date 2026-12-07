@@ -38,6 +38,7 @@ pub mod shell_bootstrap;
 pub mod shortcuts;
 pub mod switcher;
 pub mod system;
+pub mod user_dirs;
 pub mod weather;
 pub mod window;
 pub mod wm_features;

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use dbus::arg::messageitem::{MessageItem, MessageItemDict};
 use dbus::strings::ErrorName;
-use dbus::{Message, MessageType, Path};
+use dbus::{Message, MessageType};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
 
@@ -269,6 +269,11 @@ impl AgentSessions {
 
 /// Builds `RegisterAuthenticationAgent(subject, locale, object_path)` for a `unix-session` subject.
 ///
+/// The wire signature is `(sa{sv})ss`: polkitd declares `object_path` as a plain string `s`, not
+/// `o` (see `polkitbackendauthority.c`, and polkit's own client sends a `g_variant` string). An
+/// `o` argument is rejected with "Type of message ((sa{sv})so) does not match expected ((sa{sv})ss)"
+/// and the agent never registers.
+///
 /// # Errors
 /// Returns an error when the subject dictionary cannot be encoded.
 pub fn register_message(session_id: &str, locale: &str) -> FlameResult<Message> {
@@ -277,12 +282,13 @@ pub fn register_message(session_id: &str, locale: &str) -> FlameResult<Message> 
     call.append_items(&[
         subject,
         MessageItem::Str(locale.to_owned()),
-        MessageItem::ObjectPath(Path::from(AGENT_PATH)),
+        MessageItem::Str(AGENT_PATH.to_owned()),
     ]);
     Ok(call)
 }
 
-/// Builds `UnregisterAuthenticationAgent(subject, object_path)`.
+/// Builds `UnregisterAuthenticationAgent(subject, object_path)`. The object path is `s` on the
+/// wire for the same reason as `register_message`.
 ///
 /// # Errors
 /// Returns an error when the subject dictionary cannot be encoded.
@@ -290,7 +296,7 @@ pub fn unregister_message(session_id: &str) -> FlameResult<Message> {
     let mut call = authority_call(UNREGISTER)?;
     call.append_items(&[
         session_subject(session_id)?,
-        MessageItem::ObjectPath(Path::from(AGENT_PATH)),
+        MessageItem::Str(AGENT_PATH.to_owned()),
     ]);
     Ok(call)
 }
@@ -937,10 +943,17 @@ mod tests {
         let items = msg.get_items();
         assert_eq!(items.len(), 3);
         assert_eq!(items[1], MessageItem::Str("en_US.UTF-8".to_owned()));
-        let MessageItem::ObjectPath(path) = &items[2] else {
-            panic!("third argument must be an object path");
-        };
-        assert_eq!(path.to_string(), AGENT_PATH);
+        // polkitd declares object_path as `s`, so the third argument is a string, never `o`.
+        assert_eq!(items[2], MessageItem::Str(AGENT_PATH.to_owned()));
+    }
+
+    #[test]
+    fn unregister_message_uses_string_object_path() {
+        let msg = unregister_message("c1").expect("unregister");
+        assert_eq!(msg.member().expect("member").to_string(), UNREGISTER);
+        let items = msg.get_items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1], MessageItem::Str(AGENT_PATH.to_owned()));
     }
 
     #[test]

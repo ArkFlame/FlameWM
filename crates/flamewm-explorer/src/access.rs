@@ -471,4 +471,41 @@ mod tests {
         unlock_owned_tree(&root).unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn a_folder_that_cannot_be_searched_still_lists_every_name() {
+        // Root ignores mode bits, so the refusal this test needs cannot happen there.
+        if current_ids().0 == 0 {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("flamewm-access-list-{}", std::process::id()));
+        let outer = root.join("outer");
+        fs::create_dir_all(outer.join("sub")).unwrap();
+        fs::write(outer.join("a.txt"), b"x").unwrap();
+        // Read without search: readdir works, but stat of each child is refused.
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o400)).unwrap();
+        let mut names = Vec::new();
+        let result = crate::list_directory_streamed(&outer, true, |batch| {
+            names.extend(
+                batch
+                    .into_iter()
+                    .map(|entry| (entry.name, entry.directory, entry.locked)),
+            );
+            true
+        });
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            result.is_ok(),
+            "listing must not fail on one unsearchable folder: {result:?}"
+        );
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                ("a.txt".to_owned(), false, false),
+                ("sub".to_owned(), true, true),
+            ]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

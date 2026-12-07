@@ -510,6 +510,7 @@ impl Inbox {
             &mut self.next_id,
             &mut self.history,
             &mut Vec::new(),
+            &mut false,
             Instant::now(),
         )
     }
@@ -600,6 +601,7 @@ fn transient_skips_history_and_markup_is_stripped_on_notify() {
             &mut inbox.next_id,
             &mut inbox.history,
             &mut Vec::new(),
+            &mut false,
             Instant::now(),
         ),
         MessageDisposition::Reply(_)

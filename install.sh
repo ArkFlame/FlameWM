@@ -226,9 +226,29 @@ main() {
     # Without a terminal there is nobody to ask, so run as --yes.
     if ! (: </dev/tty) 2>/dev/null; then YES=1; fi
 
+    # Files written by sudo under a home folder are root-owned, and the desktop then cannot read its own
+    # config. Refuse that layout instead: install as the user, or to a system prefix.
+    user_home=$HOME
+    if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        # sudo keeps HOME pointing at the invoking user on most systems, but not all; read the
+        # account's real home instead of assuming /home/<name>.
+        sudo_home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6) || sudo_home=
+        if [ -n "$sudo_home" ]; then user_home=$sudo_home; fi
+    fi
+    case $PREFIX in
+        "$user_home"|"$user_home"/*)
+            if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+                die "refusing to install as root into $PREFIX (the home of $SUDO_USER): files would be root-owned. Run ./install.sh as $SUDO_USER, or use a system --prefix such as /usr/local." ;
+            fi ;;
+    esac
+
     probe=$PREFIX
     while [ ! -d "$probe" ]; do probe=$(dirname "$probe"); done
     if [ ! -w "$probe" ]; then
+        case $PREFIX in
+            "$HOME"|"$HOME"/*)
+                die "$PREFIX is not writable by $(id -un), and it is inside your home folder. Sudo would leave root-owned files there. Fix its owner (sudo chown -R \"\$USER\" \"$HOME/.local\") or use --prefix." ;;
+        esac
         NEED_SUDO=1
         say "sudo will be used to write under $PREFIX"
     fi

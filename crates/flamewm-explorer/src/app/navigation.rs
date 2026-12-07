@@ -125,6 +125,7 @@ impl ExplorerApp {
     pub(crate) fn scan(&mut self) {
         self.row_drag=None;
         self.drop_folder=None;
+        self.spring.reset();
         self.activity=None;
         self.request_listing();
     }

@@ -25,6 +25,7 @@ use flamewm_explorer::{archive,properties,refresh::DirWatch,search::{SearchEvent
 use std::sync::atomic::{AtomicBool,Ordering};
 use std::sync::Arc;
 use flamewm_integrations_linux::device_watch::DeviceWatch;
+use flamewm_integrations_linux::job_view::KioJobClient;
 use flamewm_explorer::jobs::{self,CancellationToken,Conflict,JobId,JobState,TransferSink,Undo};
 use flamewm_explorer::progress::{self,Snapshot};
 use flamewm_explorer::remote::{self,CopyEvent};
@@ -130,9 +131,12 @@ struct RowDrag {
     /// Latest pointer position; the drag ghost follows it.
     pointer:(f32,f32),
     dragging:bool,
+    /// Files the drag carries, frozen the first time a spring-loaded folder opens: the selection of
+    /// the folder being left must still decide the drop after the list has changed.
+    sources:Option<Vec<PathBuf>>,
 }
 impl RowDrag {
-    fn new(source:PathBuf,x:f32,y:f32)->Self { Self{source,origin:(x,y),pointer:(x,y),dragging:false} }
+    fn new(source:PathBuf,x:f32,y:f32)->Self { Self{source,origin:(x,y),pointer:(x,y),dragging:false,sources:None} }
     fn motion(&mut self,x:f32,y:f32)->bool {
         self.pointer=(x,y);
         if (x-self.origin.0).hypot(y-self.origin.1)>=DRAG_THRESHOLD_PX {self.dragging=true;}
@@ -221,6 +225,8 @@ enum WorkerResult {
     ResizeFlush,
     /// The hidden-window grace elapsed: drop this window's decoded thumbnails and queued decodes.
     HiddenCacheDue,
+    /// A spring-loaded folder timer fired; stale generations are ignored by the app.
+    SpringLoadDue{generation:u64},
     /// Streamed remote listing chunk, converted off the UI thread.
     RemoteRows {generation:u64,path:PathBuf,rows:Vec<Entry>},
     /// End of a remote listing; `failure` is worded for the status strip.
@@ -295,12 +301,20 @@ struct ExplorerApp {
     thumbs:RefCell<Thumbnails>, thumb_queue:Option<Arc<thumbs::ThumbQueue>>, thumb_bound:RefCell<[Option<u64>;ROW_SLOTS]>,
     /// Hidden-window policy and the one long-lived timer lane that arms its single deadline wake.
     hidden:thumbs::HiddenCache, hidden_timer:Option<std::sync::mpsc::Sender<()>>,
+    /// Internal drag targets outside the file list (sidebar places, breadcrumbs), as layout boxes read during the drag.
+    drop_zones:Vec<flamewm_explorer::dropzone::DropZone>,
+    /// Spring-loaded folders: the folder under an internal drag and its open timer generation.
+    spring:flamewm_explorer::dropzone::SpringLoad,
     chooser_loading:bool, chooser_request:u64, places:Vec<Place>,
     /// Source file of the open "Convert to" picker; `None` when the picker is closed.
     convert_picker:Option<PathBuf>,
     context:Option<(f32,f32)>, edit:Option<EditMode>, field:flamewm_explorer::TextField, rename_target:Option<PathBuf>, /// Folder or file of the last local create/rename, so a refusal can open its popup.
     op_path:Option<(PathBuf,flamewm_explorer::access::Operation)>, theme:ExplorerTheme, window:(f32,f32),
     last_click:Option<(PathBuf,Instant)>, progress:Option<progress::Snapshot>,
+    /// KIO JobView client and the path of the job currently published to the shell taskbar.
+    /// `None` when the session bus/provider is unavailable; progress still fills the explorer's
+    /// own status strip in that case.
+    job_view:Option<KioJobClient>, job_path:Option<String>,
     context_on_entry:bool, rubber:Option<((f32,f32),(f32,f32))>, activity:Option<String>, busy:bool,
     row_drag:Option<RowDrag>, drop_folder:Option<PathBuf>, file_drag_out:Option<Vec<PathBuf>>,
     /// Ark drag-out extractions in flight; polled from the event loop.
@@ -350,6 +364,7 @@ mod app {
     mod convert;
     mod scroll;
     mod input;
+    mod drop_targets;
     pub(crate) mod projection;
     mod access_ui;
     mod address_bar;
@@ -481,6 +496,8 @@ fn run()->Result<(),String>{
             match event {
                 UiControllerEvent::Action(action)=>{
                     let rubber_before=app.rubber;
+                    // Sidebar and breadcrumb boxes come from the layout engine; read them once per pointer event of a row drag.
+                    if app.row_drag.is_some() && matches!(action.phase,UiActionPhase::Motion|UiActionPhase::Release) {app.refresh_drop_zones(&*document);}
                     app.event(action);
                     // Before the early returns below: the drag must start while the button is still down.
                     if let Some(paths)=app.file_drag_out.take()

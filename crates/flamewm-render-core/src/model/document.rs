@@ -165,6 +165,15 @@ pub struct RuntimeImageOverride {
     pub revision: u64,
 }
 
+/// Determinate progress painted over a node's own background: a bar of `color` covering the
+/// left `fraction` of the node's box, drawn after the background and before the node's children.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProgressFill {
+    /// Filled share of the node width, `0.0..=1.0`.
+    pub fraction: f32,
+    pub color: Color,
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeDocument {
     pub document: CompiledDocument,
@@ -187,6 +196,8 @@ pub struct RuntimeDocument {
     /// Subtree alpha per node (see `set_group_opacity`); absent means 1.0.
     pub(super) group_opacity: FastMap<u32, f32>,
     pub(super) node_backdrops: FastMap<u32, u8>,
+    /// Runtime progress fill per node (see `set_progress_fill`).
+    pub(super) progress_fills: FastMap<u32, ProgressFill>,
     /// Per-element font family (Settings preview). Keyed by the element node index.
     pub(super) text_families: FastMap<u32, TextFamilySlot>,
     pub(super) z_index_overrides: FastMap<u32, i32>,
@@ -269,6 +280,7 @@ impl RuntimeDocument {
             style_overrides: FastMap::default(),
             group_opacity: FastMap::default(),
             node_backdrops: FastMap::default(),
+            progress_fills: FastMap::default(),
             text_families: FastMap::default(),
             z_index_overrides: FastMap::default(),
             scroll_offsets: FastMap::default(),

@@ -32,6 +32,7 @@ pub mod job_view;
 pub mod launcher_entry;
 pub mod media_store;
 pub mod mpris;
+pub mod name_policy;
 pub mod network_manager;
 pub mod network_slot;
 pub mod notification_history;

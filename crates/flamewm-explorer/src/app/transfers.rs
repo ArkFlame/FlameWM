@@ -80,14 +80,15 @@ impl ExplorerApp {
     pub(crate) fn finish_row_drag(&mut self,e:&UiActionEvent)->bool {
         let Some(drag)=self.row_drag.take() else {return false;};
         self.drop_folder=None;
+        self.spring.reset();
         if !drag.dragging {return false;}
-        if remote::is_remote(&drag.source) || remote::is_remote(self.model.tab().path()) || self.folder_at(e.x,e.y).is_some_and(|folder|remote::is_remote(&folder)) {
+        if remote::is_remote(&drag.source) || remote::is_remote(self.model.tab().path()) || self.drop_target_at(e.x,e.y).is_some_and(|folder|remote::is_remote(&folder)) {
             // Remote drags copy (no moves); the drop folder may be local or remote.
-            let Some(destination)=self.folder_at(e.x,e.y) else {
+            let Some(destination)=self.drop_target_at(e.x,e.y) else {
                 self.model.status="Drop cancelled (choose a folder)".into();
                 return true;
             };
-            let sources:Vec<PathBuf>=self.dragged_sources(&drag.source).into_iter().filter(|s|s.parent()!=Some(destination.as_path())).collect();
+            let sources:Vec<PathBuf>=self.drag_files(&drag).into_iter().filter(|s|s.parent()!=Some(destination.as_path())).collect();
             self.last_click=None;
             self.context=None;
             self.confirm_remote_copy(sources,destination);
@@ -95,11 +96,11 @@ impl ExplorerApp {
         }
         self.last_click=None;
         self.context=None;
-        let Some(destination)=self.folder_at(e.x,e.y) else {
+        let Some(destination)=self.drop_target_at(e.x,e.y) else {
             self.model.status="Drop cancelled (choose a folder)".into();
             return true;
         };
-        let sources=self.dragged_sources(&drag.source);
+        let sources=self.drag_files(&drag);
         // Control modifies the operation at release time, exactly like file managers.
         self.confirm_drop(sources,destination,e.ctrl_down());
         true

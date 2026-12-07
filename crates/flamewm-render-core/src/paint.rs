@@ -147,6 +147,24 @@ pub fn build_paint_commands_with_scroll(
                     radius: style.border_radius.max(0.0),
                 });
             }
+            // Progress sits on the node's own background: a left-anchored bar with the node's corner
+            // radius, shrunk to the bar width so a short fill keeps its ends round instead of spilling.
+            if let Some(progress) = document.progress_fill(index as u32) {
+                let width = rect.width * progress.fraction;
+                let color = apply_opacity(progress.color, style.opacity);
+                if width > 0.0 && color.a != 0 {
+                    let radius = style
+                        .border_radius
+                        .max(0.0)
+                        .min(width * 0.5)
+                        .min(rect.height * 0.5);
+                    commands.push(PaintCommand::FillRect {
+                        rect: Rect { width, ..rect },
+                        color,
+                        radius,
+                    });
+                }
+            }
             let border = apply_opacity(document.resolve_color(style.border_color), style.opacity);
             // Every outline is the same uniform AA ring.
             if style.border_width > 0.0 && border.a != 0 {
@@ -481,6 +499,121 @@ mod node_backdrop_tests {
             })
             .collect();
         assert_eq!(radii, vec![12.0]);
+    }
+
+    #[test]
+    fn progress_fill_paints_a_left_bar_of_the_node_box_with_its_radius() {
+        let tint = Color::rgb(0, 120, 215);
+        let mut document = RuntimeDocument::new(CompiledDocument {
+            source_fingerprint: 0,
+            root: 0,
+            variables: Vec::new(),
+            assets: Vec::new(),
+            nodes: vec![
+                node("desktop", 0.0, None, Some(1), None),
+                node("row", 12.0, Some(0), None, None),
+            ],
+        })
+        .expect("fixture validates");
+        document.set_size_px("row", 200.0, 40.0).expect("size");
+        let fills = |document: &RuntimeDocument| -> Vec<(Rect, f32)> {
+            let layout = LayoutEngine::compute(document, 800.0, 600.0, InteractionState::default());
+            build_paint_commands(document, &layout, InteractionState::default())
+                .iter()
+                .filter_map(|command| match command {
+                    PaintCommand::FillRect {
+                        rect,
+                        color,
+                        radius,
+                    } if *color == tint => Some((*rect, *radius)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert!(fills(&document).is_empty(), "no progress, no bar");
+        document
+            .set_progress_fill(
+                "row",
+                Some(ProgressFill {
+                    fraction: 0.25,
+                    color: tint,
+                }),
+            )
+            .expect("progress");
+        let bars = fills(&document);
+        assert_eq!(bars.len(), 1);
+        let (rect, radius) = bars[0];
+        assert_eq!(rect.height, 40.0, "bar spans the node height");
+        assert_eq!(rect.width, 50.0, "25% of the 200 px box");
+        assert_eq!(radius, 12.0, "keeps the node radius when the bar is wide");
+
+        document
+            .set_progress_fill(
+                "row",
+                Some(ProgressFill {
+                    fraction: 0.01,
+                    color: tint,
+                }),
+            )
+            .expect("short progress");
+        let (short, short_radius) = fills(&document)[0];
+        assert_eq!(short.width, 2.0);
+        assert_eq!(short_radius, 1.0, "radius shrinks to the bar width");
+
+        document
+            .set_progress_fill("row", None)
+            .expect("clear progress");
+        assert!(fills(&document).is_empty());
+    }
+
+    #[test]
+    fn progress_fill_setter_validates_and_ignores_repeats() {
+        let tint = Color::rgb(1, 2, 3);
+        let mut document = RuntimeDocument::new(CompiledDocument {
+            source_fingerprint: 0,
+            root: 0,
+            variables: Vec::new(),
+            assets: Vec::new(),
+            nodes: vec![
+                node("desktop", 0.0, None, Some(1), None),
+                node("row", 0.0, Some(0), None, None),
+            ],
+        })
+        .expect("fixture validates");
+        let fill = ProgressFill {
+            fraction: 0.5,
+            color: tint,
+        };
+        assert!(
+            document
+                .set_progress_fill(
+                    "row",
+                    Some(ProgressFill {
+                        fraction: f32::NAN,
+                        color: tint
+                    })
+                )
+                .is_err()
+        );
+        assert!(document.set_progress_fill("missing", Some(fill)).is_err());
+        document
+            .set_progress_fill("row", Some(fill))
+            .expect("first");
+        let _ = document.take_damage();
+        let revision = document.revision();
+        document.set_progress_fill("row", Some(fill)).expect("same");
+        assert_eq!(document.revision(), revision);
+        document
+            .set_progress_fill(
+                "row",
+                Some(ProgressFill {
+                    fraction: 7.0,
+                    color: tint,
+                }),
+            )
+            .expect("clamped");
+        assert_eq!(document.progress_fill(1).map(|f| f.fraction), Some(1.0));
     }
 
     #[test]

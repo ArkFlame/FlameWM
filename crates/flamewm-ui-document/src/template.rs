@@ -151,6 +151,13 @@ pub struct UiColor {
     pub a: u8,
 }
 
+/// A determinate progress bar: `fraction` of the node width (`0.0..=1.0`) painted in `color`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiProgress {
+    pub fraction: f32,
+    pub color: UiColor,
+}
+
 impl UiColor {
     /// Colour from `0xRRGGBB` with the given alpha.
     #[must_use]
@@ -270,6 +277,11 @@ pub trait UiDocumentAccess {
     /// Blurred root backdrop under a translucent node (`Some(0)` or `None` clears). Documents
     /// without node backdrop support ignore it.
     fn node_backdrop(&mut self, _id: &str, _blur_percent: Option<u8>) -> Result<(), String> {
+        Ok(())
+    }
+    /// Determinate progress bar painted over node `id`'s own background, left to right, clipped to
+    /// its corner radius. `None` removes it. Documents without progress support ignore it.
+    fn progress_fill(&mut self, _id: &str, _fill: Option<UiProgress>) -> Result<(), String> {
         Ok(())
     }
     fn foreground(&mut self, id: &str, color: UiColor) -> Result<(), String>;
@@ -554,6 +566,16 @@ macro_rules! document_access_methods {
 
         fn node_backdrop(&mut self, id: &str, blur_percent: Option<u8>) -> Result<(), String> {
             self.document.set_node_backdrop(id, blur_percent)
+        }
+
+        fn progress_fill(&mut self, id: &str, fill: Option<UiProgress>) -> Result<(), String> {
+            self.document.set_progress_fill(
+                id,
+                fill.map(|fill| flamewm_render_core::ProgressFill {
+                    fraction: fill.fraction,
+                    color: fill.color.into(),
+                }),
+            )
         }
 
         fn foreground(&mut self, id: &str, color: UiColor) -> Result<(), String> {

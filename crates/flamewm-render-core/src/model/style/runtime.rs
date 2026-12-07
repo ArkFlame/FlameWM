@@ -79,6 +79,36 @@ impl RuntimeDocument {
         Ok(())
     }
 
+    /// Paints `fill` as a left-to-right bar over node `id`'s own background, clipped to the node's
+    /// corner radius at paint time. `None` removes it. The fraction is clamped to `0..=1`.
+    pub fn set_progress_fill(
+        &mut self,
+        id: &str,
+        fill: Option<ProgressFill>,
+    ) -> Result<(), String> {
+        if fill.is_some_and(|fill| !fill.fraction.is_finite()) {
+            return Err("progress fraction must be finite".to_string());
+        }
+        let index = self.require_node(id)?;
+        let fill = fill.map(|fill| ProgressFill {
+            fraction: fill.fraction.clamp(0.0, 1.0),
+            color: fill.color,
+        });
+        let changed = match fill {
+            Some(fill) => self.progress_fills.insert(index, fill) != Some(fill),
+            None => self.progress_fills.remove(&index).is_some(),
+        };
+        if changed {
+            self.touch_node(index, DirtyReason::Paint, false);
+        }
+        Ok(())
+    }
+
+    /// Runtime progress fill of a node, if any.
+    pub fn progress_fill(&self, index: u32) -> Option<ProgressFill> {
+        self.progress_fills.get(&index).copied()
+    }
+
     /// Blur percent requested for a node's backdrop, if any.
     pub fn node_backdrop_blur(&self, index: u32) -> Option<u8> {
         self.node_backdrops.get(&index).copied()

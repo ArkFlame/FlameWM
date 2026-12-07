@@ -83,7 +83,40 @@ pub fn start_view_on_open(
 
 #[must_use]
 pub fn state(applications: Vec<DesktopApplication>) -> StartState {
+    let mut applications = applications;
+    // One FlameWM Settings row: a real installed entry is reused (and filed under System when it
+    // declares no System category); the built-in entry is added only when none is installed.
+    match applications.iter().position(is_settings_application) {
+        Some(index) => {
+            // `StartCategory::from_categories` takes the first known category, so System must lead
+            // or a Settings;System entry would file under the Settings rail row instead.
+            let categories = &mut applications[index].categories;
+            categories.retain(|category| category != "System");
+            categories.insert(0, "System".to_owned());
+        }
+        None => applications.push(synthetic_settings_application()),
+    }
     StartModel::new(applications)
+}
+
+fn is_settings_application(application: &DesktopApplication) -> bool {
+    application.name == "FlameWM Settings" || application.id.as_str() == "flamewm-settings.desktop"
+}
+
+/// Built-in launch entry, identical in name, command and icon to the desktop context-menu row
+/// (`flamewm_ui_core::context_menu::settings_row`).
+fn synthetic_settings_application() -> DesktopApplication {
+    DesktopApplication {
+        id: flamewm_api::DesktopAppId::new("flamewm-settings.desktop"),
+        name: "FlameWM Settings".to_owned(),
+        generic_name: String::new(),
+        comment: String::new(),
+        startup_wm_class: String::new(),
+        argv: vec!["flamewm-settings".to_owned()],
+        keywords: Vec::new(),
+        icon_name: "preferences-desktop".to_owned(),
+        categories: vec!["System".to_owned()],
+    }
 }
 
 #[cfg(test)]
@@ -113,5 +146,87 @@ mod category_fallback_tests {
             category_after_favorites(StartCategory::Games, true),
             StartCategory::Games
         );
+    }
+}
+
+#[cfg(test)]
+mod settings_entry_tests {
+    use super::state;
+    use flamewm_api::applications::DesktopApplication;
+    use flamewm_shell_core::start_menu::{StartCategory, StartModel};
+
+    fn app(id: &str, name: &str, categories: &[&str]) -> DesktopApplication {
+        DesktopApplication {
+            id: flamewm_api::DesktopAppId::new(id),
+            name: name.to_owned(),
+            generic_name: String::new(),
+            comment: String::new(),
+            startup_wm_class: String::new(),
+            argv: vec![id.trim_end_matches(".desktop").to_owned()],
+            keywords: Vec::new(),
+            icon_name: "app".to_owned(),
+            categories: categories.iter().map(|c| (*c).to_owned()).collect(),
+        }
+    }
+
+    fn settings_count(model: &StartModel) -> usize {
+        model
+            .applications()
+            .iter()
+            .filter(|a| a.name == "FlameWM Settings" || a.id.as_str() == "flamewm-settings.desktop")
+            .count()
+    }
+
+    #[test]
+    fn empty_catalog_gets_synthetic_settings_in_system() {
+        let model = state(Vec::new());
+        assert_eq!(settings_count(&model), 1);
+        let entry = model
+            .applications()
+            .iter()
+            .find(|a| a.name == "FlameWM Settings")
+            .expect("synthetic entry");
+        assert_eq!(entry.argv, vec!["flamewm-settings".to_owned()]);
+        assert_eq!(entry.icon_name, "preferences-desktop");
+        assert_eq!(
+            StartCategory::from_application(entry),
+            StartCategory::System
+        );
+        assert_eq!(model.category_view(StartCategory::System).len(), 1);
+    }
+
+    #[test]
+    fn installed_entry_without_system_is_deduplicated_and_moved_to_system() {
+        let model = state(vec![
+            app(
+                "flamewm-settings.desktop",
+                "FlameWM Settings",
+                &["Settings"],
+            ),
+            app("other.desktop", "Other", &["Utility"]),
+        ]);
+        assert_eq!(settings_count(&model), 1);
+        let entry = model
+            .applications()
+            .iter()
+            .find(|a| a.id.as_str() == "flamewm-settings.desktop")
+            .expect("installed entry");
+        assert!(entry.categories.iter().any(|c| c == "System"));
+        assert_eq!(model.category_view(StartCategory::System).len(), 1);
+    }
+
+    #[test]
+    fn installed_entry_already_in_system_is_kept_once_and_leads_with_system() {
+        let model = state(vec![app(
+            "flamewm-settings.desktop",
+            "FlameWM Settings",
+            &["Settings", "System"],
+        )]);
+        assert_eq!(settings_count(&model), 1);
+        assert_eq!(
+            model.applications()[0].categories,
+            vec!["System", "Settings"]
+        );
+        assert_eq!(model.category_view(StartCategory::System).len(), 1);
     }
 }

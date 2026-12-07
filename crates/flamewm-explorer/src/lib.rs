@@ -16,6 +16,7 @@ pub mod appicon;
 pub mod archive;
 pub mod clipboard;
 pub mod dndext;
+pub mod dropzone;
 pub mod columns;
 pub mod ops;
 pub mod places;
@@ -120,7 +121,8 @@ pub fn list_directory_streamed_cancellable(dir: &Path, show_hidden: bool, mut em
     let mut total = 0usize;
     for (index, item) in fs::read_dir(dir)?.enumerate() {
         if index % 64 == 0 && cancelled() { return Ok(false); }
-        let item = item?;
+        // One unreadable entry must not hide its siblings: a failed readdir step is skipped.
+        let Ok(item) = item else { continue };
         // Reuse the `OsString` name for both the hidden check and the path; `item.path()` would
         // re-read and re-allocate the same name. The owned `String` is only built for kept rows.
         let os_name = item.file_name();
@@ -128,18 +130,27 @@ pub fn list_directory_streamed_cancellable(dir: &Path, show_hidden: bool, mut em
         if !show_hidden && name.starts_with('.') { continue; }
         let name = name.into_owned();
         let path = dir.join(&os_name);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
+        let entry = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                let symlink = meta.file_type().is_symlink();
+                let directory = meta.is_dir() || (symlink && path.is_dir());
+                let mut entry = Entry::new(path, name, directory, symlink, meta.len(), meta.modified().ok());
+                if directory && !symlink {
+                    use std::os::unix::fs::MetadataExt;
+                    entry.locked = access::blocks_user(meta.mode(), meta.uid(), my_uid);
+                }
+                entry
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+            // The directory can be listed but not searched (no x bit), so its children cannot be
+            // stat'ed. Keep the row, typed from readdir, and mark it locked instead of failing the listing.
+            Err(_) => {
+                let directory = item.file_type().is_ok_and(|kind| kind.is_dir());
+                let mut entry = Entry::new(path, name, directory, false, 0, None);
+                entry.locked = directory;
+                entry
+            }
         };
-        let symlink = meta.file_type().is_symlink();
-        let directory = meta.is_dir() || (symlink && path.is_dir());
-        let mut entry = Entry::new(path, name, directory, symlink, meta.len(), meta.modified().ok());
-        if directory && !symlink {
-            use std::os::unix::fs::MetadataExt;
-            entry.locked = access::blocks_user(meta.mode(), meta.uid(), my_uid);
-        }
         batch.push(entry);
         total += 1;
         let limit = if total <= FIRST_BATCH { FIRST_BATCH } else { LATER_BATCH };

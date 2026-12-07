@@ -27,8 +27,12 @@ impl ShellLoop {
                 Some(watch)
             }
             Ok(false) => {
-                eprintln!("flamewm-shell: KIO job progress owned by another desktop");
-                None
+                // Keep the provider and its NameOwnerChanged watch: job_view retries takeover
+                // when the current owner leaves, so a stale desktop is displaced on a FlameWM
+                // session instead of leaving taskbar progress permanently empty.
+                let watch = provider.watch();
+                self.job_view_provider = Some(provider);
+                Some(watch)
             }
             Err(error) => {
                 eprintln!("flamewm-shell: KIO job progress start failed: {error}");

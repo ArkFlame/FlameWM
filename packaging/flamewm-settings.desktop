@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=FlameWM Settings
+Comment=Configure FlameWM appearance, desktop, panels and behaviour
+Exec=flamewm-settings
+TryExec=flamewm-settings
+Icon=preferences-desktop
+Terminal=false
+StartupNotify=true
+StartupWMClass=FlameWM Settings
+Categories=Settings;System;
+Keywords=settings;preferences;configure;appearance;desktop;

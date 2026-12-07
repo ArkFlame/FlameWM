@@ -155,6 +155,7 @@ install -m 0644 "$ROOT/packaging/flamewm-screenshot.desktop" "$STAGE/usr/share/a
 install -m 0644 "$ROOT/packaging/flamewm-explorer.desktop" "$STAGE/usr/share/applications/flamewm-explorer.desktop"
 install -m 0644 "$ROOT/packaging/flamewm-terminal.desktop" "$STAGE/usr/share/applications/flamewm-terminal.desktop"
 install -m 0644 "$ROOT/packaging/flamewm-task-manager.desktop" "$STAGE/usr/share/applications/flamewm-task-manager.desktop"
+install -m 0644 "$ROOT/packaging/flamewm-settings.desktop" "$STAGE/usr/share/applications/flamewm-settings.desktop"
 install -m 0644 "$ROOT/packaging/flamewm-finder.desktop" "$STAGE/usr/share/applications/flamewm-finder.desktop"
 install -m 0644 "$ROOT/packaging/flamewm-imageviewer.desktop" "$STAGE/usr/share/applications/flamewm-imageviewer.desktop"
 install -m 0644 "$ROOT/packaging/flamewm-archiver.desktop" "$STAGE/usr/share/applications/flamewm-archiver.desktop"

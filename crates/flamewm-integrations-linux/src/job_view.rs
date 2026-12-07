@@ -12,6 +12,8 @@ use flamewm_api::panels::{PanelsSnapshot, TaskProgress, TaskProgressEntry};
 use flamewm_api::{DesktopAppId, ErrorCode, FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
 
+use crate::name_policy::{request_name_owned, session_name_request_policy};
+
 pub const JOB_VIEW_SERVICE: &str = "org.kde.JobViewServer";
 pub const KUISERVER_SERVICE: &str = "org.kde.kuiserver";
 pub const JOB_VIEW_PATH: &str = "/JobViewServer";
@@ -49,12 +51,14 @@ struct JobView {
 }
 
 /// Event-driven implementation of KDE's `JobView` server side. It declines ownership when another
-/// desktop already provides either well-known name, and never replaces or queues behind it.
+/// desktop already provides either well-known name, and never queues behind it. When FlameWM is the
+/// session desktop it replaces a stale owner instead of giving up.
 pub struct KioJobViewProvider {
     pump: BusPump,
     jobs: BTreeMap<String, JobView>,
     next_job_id: u64,
     state: JobViewProviderState,
+    owner_match_added: bool,
     changed: bool,
 }
 
@@ -65,21 +69,28 @@ impl KioJobViewProvider {
             jobs: BTreeMap::new(),
             next_job_id: 1,
             state: JobViewProviderState::Disconnected,
+            owner_match_added: false,
             changed: false,
         })
     }
 
-    /// Returns `false` when another desktop owns either KDE job-view name.
+    /// Returns `false` when another desktop owns either KDE job-view name and cannot be replaced.
+    /// On a FlameWM session a stale owner is replaced; the name-owner watch then retries an
+    /// unavailable provider when that owner disappears.
     pub fn start(&mut self) -> FlameResult<bool> {
         if self.state == JobViewProviderState::Started {
             return Ok(true);
         }
-        self.add_owner_match()?;
-        if !request_name(&self.pump, JOB_VIEW_SERVICE)? {
+        if !self.owner_match_added {
+            self.add_owner_match()?;
+            self.owner_match_added = true;
+        }
+        let flags = session_name_request_policy().flags();
+        if !request_name(&self.pump, JOB_VIEW_SERVICE, flags)? {
             self.state = JobViewProviderState::Unavailable;
             return Ok(false);
         }
-        if !request_name(&self.pump, KUISERVER_SERVICE)? {
+        if !request_name(&self.pump, KUISERVER_SERVICE, flags)? {
             release_name(&self.pump, JOB_VIEW_SERVICE)?;
             self.state = JobViewProviderState::Unavailable;
             return Ok(false);
@@ -115,14 +126,29 @@ impl KioJobViewProvider {
     /// connection that requested the corresponding object path.
     pub fn on_ready(&mut self) -> FlameResult<usize> {
         let mut changed = false;
+        let mut name_freed = false;
         let started = self.state == JobViewProviderState::Started;
         let pump = &self.pump;
         let jobs = &mut self.jobs;
         let next_job_id = &mut self.next_job_id;
         let count = pump.on_ready(|message| {
-            handle_message(message, started, jobs, next_job_id, &mut changed)
+            handle_message(
+                message,
+                started,
+                jobs,
+                next_job_id,
+                &mut changed,
+                &mut name_freed,
+            )
         })?;
         self.changed |= changed;
+        if name_freed && self.state == JobViewProviderState::Unavailable {
+            // A stale owner released one of our names. Retrying keeps the shell useful without
+            // stealing a name from a desktop that still owns it (the name request may reply 3).
+            if let Err(error) = self.start() {
+                eprintln!("flamewm-integrations: KIO job view retry failed: {error}");
+            }
+        }
         Ok(count)
     }
 
@@ -149,6 +175,166 @@ impl KioJobViewProvider {
         }
         Ok(())
     }
+}
+
+/// KIO job client for FlameWM apps that publish transfer progress to the shell's provider.
+///
+/// Calls block on `BusPump::call`; do not use this from a reactor callback.
+/// A missing provider is reported as a typed [`FlameError`], never a panic.
+pub struct KioJobClient {
+    /// The reactor-owned connection: blocking calls go through `BusPump::call`, never through a
+    /// raw `dbus::blocking::Connection`, so every bus connection stays watch-tracked.
+    pump: BusPump,
+}
+
+impl KioJobClient {
+    /// Opens a private session-bus connection.
+    ///
+    /// # Errors
+    /// Returns `Unavailable` when the session bus cannot be reached.
+    pub fn connect() -> FlameResult<Self> {
+        let pump = BusPump::connect(BusKind::Session)?;
+        Ok(Self { pump })
+    }
+
+    /// Requests a job object path from `org.kde.JobViewServer.requestView(s)`.
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` for a bad desktop-entry id, `NotFound` when the provider is not
+    /// running, or a bus/protocol error.
+    pub fn request_view(&self, desktop_entry: &str) -> FlameResult<String> {
+        let entry = validate_desktop_entry(desktop_entry)?;
+        let call = Message::new_method_call(
+            JOB_VIEW_SERVICE,
+            JOB_VIEW_PATH,
+            JOB_VIEW_SERVER_INTERFACE,
+            "requestView",
+        )
+        .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
+        .append1(entry.to_owned());
+        let reply = self
+            .raw_call(call)
+            .map_err(|error| map_bus_error("KIO requestView", error))?;
+        let path: dbus::Path<'_> = reply
+            .read1()
+            .map_err(|error| FlameError::invalid(format!("KIO requestView reply: {error}")))?;
+        Ok(path.to_string())
+    }
+
+    /// Sets a job's percentage, clamped to KIO's 0..=100 range. Tries `JobViewV3` first and falls
+    /// back to `JobViewV2` when the installed provider does not implement the newer interface.
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` for a bad job path, or a bus/protocol error.
+    pub fn set_percent(&self, path: &str, percent: u8) -> FlameResult<()> {
+        let path = validate_job_path(path)?;
+        let percent = clamp_percent(percent);
+        let call = job_call(
+            path,
+            JOB_VIEW_V3_INTERFACE,
+            "setPercent",
+            Some(u32::from(percent)),
+        )?;
+        match self.raw_call(call) {
+            Ok(_) => Ok(()),
+            Err(error) if is_missing_method(&error) => {
+                let call = job_call(
+                    path,
+                    JOB_VIEW_V2_INTERFACE,
+                    "setPercent",
+                    Some(u32::from(percent)),
+                )?;
+                self.raw_call(call)
+                    .map(|_| ())
+                    .map_err(|error| map_bus_error("KIO JobViewV2.setPercent", error))
+            }
+            Err(error) => Err(map_bus_error("KIO JobViewV3.setPercent", error)),
+        }
+    }
+
+    /// Terminates a job on `JobViewV3`, falling back to `JobViewV2`.
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` for a bad job path, or a bus/protocol error.
+    pub fn terminate(&self, path: &str) -> FlameResult<()> {
+        let path = validate_job_path(path)?;
+        let call = job_call(path, JOB_VIEW_V3_INTERFACE, "terminate", None)?;
+        match self.raw_call(call) {
+            Ok(_) => Ok(()),
+            Err(error) if is_missing_method(&error) => {
+                let call = job_call(path, JOB_VIEW_V2_INTERFACE, "terminate", None)?;
+                self.raw_call(call)
+                    .map(|_| ())
+                    .map_err(|error| map_bus_error("KIO JobViewV2.terminate", error))
+            }
+            Err(error) => Err(map_bus_error("KIO JobViewV3.terminate", error)),
+        }
+    }
+
+    fn raw_call(&self, call: Message) -> Result<Message, dbus::Error> {
+        self.pump.call(call, Duration::from_secs(2))
+    }
+}
+
+/// Clamps a percentage into KIO's `0..=100` range instead of sending a value the provider rejects.
+#[must_use]
+pub const fn clamp_percent(percent: u8) -> u8 {
+    if percent > 100 { 100 } else { percent }
+}
+
+fn validate_desktop_entry(value: &str) -> FlameResult<&str> {
+    if value.is_empty() {
+        return Err(FlameError::invalid("KIO desktop entry is empty"));
+    }
+    if value.len() > MAX_DESKTOP_ENTRY_BYTES {
+        return Err(FlameError::invalid(format!(
+            "KIO desktop entry exceeds {MAX_DESKTOP_ENTRY_BYTES} bytes"
+        )));
+    }
+    if value.chars().any(char::is_control) || value.contains('/') {
+        return Err(FlameError::invalid(
+            "KIO desktop entry must be a plain desktop-file id",
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_job_path(path: &str) -> FlameResult<&str> {
+    dbus::Path::new(path)
+        .map_err(|error| FlameError::invalid(format!("KIO job object path: {error}")))?;
+    Ok(path)
+}
+
+fn job_call(path: &str, interface: &str, member: &str, arg: Option<u32>) -> FlameResult<Message> {
+    let call = Message::new_method_call(JOB_VIEW_SERVICE, path, interface, member)
+        .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?;
+    Ok(match arg {
+        Some(percent) => call.append1(percent),
+        None => call,
+    })
+}
+
+fn is_missing_method(error: &dbus::Error) -> bool {
+    matches!(
+        error.name(),
+        Some("org.freedesktop.DBus.Error.UnknownMethod")
+            | Some("org.freedesktop.DBus.Error.UnknownObject")
+            | Some("org.freedesktop.DBus.Error.UnknownInterface")
+    )
+}
+
+fn map_bus_error(context: &str, error: dbus::Error) -> FlameError {
+    let code = match error.name() {
+        Some("org.freedesktop.DBus.Error.ServiceUnknown") => ErrorCode::NotFound,
+        Some("org.freedesktop.DBus.Error.UnknownMethod")
+        | Some("org.freedesktop.DBus.Error.UnknownObject")
+        | Some("org.freedesktop.DBus.Error.UnknownInterface") => ErrorCode::Unsupported,
+        Some("org.freedesktop.DBus.Error.Timeout") | Some("org.freedesktop.DBus.Error.NoReply") => {
+            ErrorCode::Timeout
+        }
+        _ => ErrorCode::Unavailable,
+    };
+    FlameError::new(code, format!("{context}: {error}"))
 }
 
 fn task_progress_for_jobs(
@@ -195,6 +381,7 @@ fn handle_message(
     jobs: &mut BTreeMap<String, JobView>,
     next_job_id: &mut u64,
     changed: &mut bool,
+    name_freed: &mut bool,
 ) -> MessageDisposition {
     if message.msg_type() == MessageType::Signal
         && message.interface().is_some_and(|v| v == DBUS_INTERFACE)
@@ -216,6 +403,7 @@ fn handle_message(
                 let before = jobs.len();
                 jobs.clear();
                 *changed |= before != 0;
+                *name_freed = true;
             }
         }
         return MessageDisposition::Handled;
@@ -606,17 +794,16 @@ fn error_reply(message: &Message, name: &str, text: &str) -> MessageDisposition 
     MessageDisposition::Reply(message.error(&name, &text))
 }
 
-fn request_name(pump: &BusPump, name: &str) -> FlameResult<bool> {
+fn request_name(pump: &BusPump, name: &str, flags: u32) -> FlameResult<bool> {
     let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "RequestName")
         .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-        .append2(name.to_owned(), 0x4_u32);
+        .append2(name.to_owned(), flags);
     let reply = pump.send_with_reply(call, Duration::from_secs(2))?;
     if reply.msg_type() == MessageType::Error {
         return Err(FlameError::unavailable("D-Bus name request failed"));
     }
     match reply.read1::<u32>() {
-        Ok(1 | 4) => Ok(true),
-        Ok(_) => Ok(false),
+        Ok(reply) => Ok(request_name_owned(reply)),
         Err(error) => Err(FlameError::invalid(format!(
             "D-Bus name request reply is invalid: {error}"
         ))),
@@ -783,6 +970,73 @@ mod tests {
             Ok(JobUpdate::Changed)
         );
         assert!(!job.suspended);
+    }
+
+    #[test]
+    fn client_validates_the_desktop_entry_without_a_bus() {
+        assert_eq!(
+            validate_desktop_entry("org.kde.dolphin.desktop"),
+            Ok("org.kde.dolphin.desktop")
+        );
+        assert_eq!(
+            validate_desktop_entry("").err().map(|error| error.code),
+            Some(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            validate_desktop_entry(&"x".repeat(MAX_DESKTOP_ENTRY_BYTES + 1))
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::InvalidArgument)
+        );
+        for bad in ["a/b.desktop", "a\nb.desktop", "a\0b.desktop"] {
+            assert!(
+                validate_desktop_entry(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn client_clamps_percent_and_validates_job_paths() {
+        assert_eq!(clamp_percent(0), 0);
+        assert_eq!(clamp_percent(42), 42);
+        assert_eq!(clamp_percent(100), 100);
+        assert_eq!(clamp_percent(101), 100);
+        assert_eq!(clamp_percent(u8::MAX), 100);
+        assert_eq!(
+            validate_job_path("/org/kde/notificationmanager/jobs/JobView_1"),
+            Ok("/org/kde/notificationmanager/jobs/JobView_1")
+        );
+        assert!(validate_job_path("not/a/path").is_err());
+    }
+
+    #[test]
+    fn client_builds_job_calls_with_the_right_interface_and_argument() {
+        let percent = job_call(
+            "/JobViewServer/1",
+            JOB_VIEW_V3_INTERFACE,
+            "setPercent",
+            Some(42),
+        )
+        .expect("call");
+        assert_eq!(
+            percent.member().map(|v| v.to_string()).as_deref(),
+            Some("setPercent")
+        );
+        assert_eq!(
+            percent.interface().map(|v| v.to_string()).as_deref(),
+            Some(JOB_VIEW_V3_INTERFACE)
+        );
+        let percent_items = percent.get_items();
+        assert_eq!(percent_items.len(), 1);
+        assert_eq!(percent_items[0], MessageItem::UInt32(42));
+        let terminate =
+            job_call("/JobViewServer/1", JOB_VIEW_V2_INTERFACE, "terminate", None).expect("call");
+        assert!(terminate.get_items().is_empty());
+        assert_eq!(
+            terminate.interface().map(|v| v.to_string()).as_deref(),
+            Some(JOB_VIEW_V2_INTERFACE)
+        );
     }
 
     #[test]

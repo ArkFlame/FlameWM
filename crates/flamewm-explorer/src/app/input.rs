@@ -91,10 +91,13 @@ impl ExplorerApp {
                         // Leaving the window turns the row drag into an XDND drag of the same files.
                         if let Some(drag)=self.row_drag.take() {
                             self.drop_folder=None;
-                            self.file_drag_out=Some(self.dragged_sources(&drag.source));
+                            self.spring.reset();
+                            self.file_drag_out=Some(self.drag_files(&drag));
                         }
                     } else if active {
-                        self.drop_folder=self.folder_at(e.x,e.y);
+                        let target=self.drop_target_at(e.x,e.y);
+                        self.drop_folder=target.clone();
+                        self.spring_hover(target);
                     }
                     return;
                 },
@@ -231,11 +234,42 @@ impl ExplorerApp {
         }
     }
 
+    /// Publish determinate transfer progress to the shell taskbar through KIO JobView.
+    /// A missing provider is nonfatal: the explorer's own status strip still fills with progress.
+    pub(crate) fn publish_task_progress(&mut self,snapshot:&Snapshot) {
+        if !snapshot.is_determinate() || snapshot.is_finished() {return;}
+        let Some(client)=self.job_view.take() else {return;};
+        if self.job_path.is_none() {
+            match client.request_view("flamewm-explorer") {
+                Ok(path)=>self.job_path=Some(path),
+                Err(error)=>{eprintln!("flamewm-explorer: task progress unavailable: {error}");return;}
+            }
+        }
+        if let Some(path)=self.job_path.clone()
+            && let Err(error)=client.set_percent(&path,snapshot.percent()) {
+            eprintln!("flamewm-explorer: task progress update failed: {error}");
+            self.job_path=None;
+            return;
+        }
+        self.job_view=Some(client);
+    }
+
+    /// Terminate the published KIO job on cancel/completion so no stale 0% bar is left behind.
+    pub(crate) fn finish_task_progress(&mut self) {
+        let client=self.job_view.take();
+        let Some(path)=self.job_path.take() else {self.job_view=client;return;};
+        if let Some(client)=client
+            && let Err(error)=client.terminate(&path) {
+            eprintln!("flamewm-explorer: task progress terminate failed: {error}");
+        }
+    }
+
     /// The one cancel intent: the Cancel button, Escape, and closing the window all
     /// go through here. The UI only flips the token; the worker stops at its next
     /// chunk check and removes its staging output.
     pub(crate) fn cancel_job(&mut self) {
         if !self.busy {return;}
+        self.finish_task_progress();
         self.cancel.cancel();
         self.model.status="Cancelling…".into();
         if let Some(snapshot)=self.progress.as_mut() {
@@ -330,7 +364,7 @@ impl ExplorerApp {
             "return"|"enter" if alt=>if let Some(path)=self.selected(){self.open_properties(path)},
             "backspace"=>self.history_navigation(flamewm_explorer::Tab::up),
             "escape"=>{if self.busy {self.cancel_job();return;}
-            if self.search_rows.is_some() {self.clear_search();self.model.status="Search cleared".into();return;}self.context=None;self.rubber=None;self.row_drag=None;self.drop_folder=None;self.last_click=None;self.model.tab_mut().clear_selection();},
+            if self.search_rows.is_some() {self.clear_search();self.model.status="Search cleared".into();return;}self.context=None;self.rubber=None;self.row_drag=None;self.drop_folder=None;self.spring.reset();self.last_click=None;self.model.tab_mut().clear_selection();},
             "return"|"enter"=>if let Some(path)=self.selected(){self.open(&path)},
             "left" if alt=>self.history_navigation(flamewm_explorer::Tab::back),
             "right" if alt=>self.history_navigation(flamewm_explorer::Tab::forward),
@@ -504,6 +538,7 @@ impl ExplorerApp {
             },
             WorkerResult::ScrollTick=>self.step_scroll(),
             WorkerResult::ResizeFlush=>self.flush_resize(),
+            WorkerResult::SpringLoadDue{generation}=>self.spring_due(generation),
             WorkerResult::HiddenCacheDue=>{
                 let Some(queue)=self.thumb_queue.as_ref() else {return};
                 let _=self.hidden.check(Instant::now(),&mut self.thumbs.borrow_mut(),queue);
@@ -539,9 +574,11 @@ impl ExplorerApp {
                 if self.cancel.is_cancelled() && !snapshot.is_finished() {
                     snapshot.state=JobState::Cancelling;
                 }
+                self.publish_task_progress(&snapshot);
                 self.progress=Some(snapshot);
             },
             WorkerResult::BatchCompleted{report,action,cut_sources}=>{
+                self.finish_task_progress();
                 self.busy=false;
                 self.cancel=CancellationToken::new();
                 if let Some(sources)=cut_sources.as_ref() {
@@ -572,6 +609,7 @@ impl ExplorerApp {
                 }
             },
             WorkerResult::Completed(result)=>{
+                self.finish_task_progress();
                 self.busy=false;
                 let good=result.is_ok();
                 let message=result.unwrap_or_else(|e|e);

@@ -122,6 +122,86 @@ pub fn x11_frames(rect: Rect) -> impl FnOnce() -> Result<X11Frames, String> + Se
     }
 }
 
+/// Backend for a recording. Chosen once from a probe frame so every frame of one recording uses
+/// the same geometry and no per-frame fallback can mix two coordinate systems.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    X11,
+    Screencopy,
+}
+
+/// A screencopy frame fits the requested rectangle only when the rectangle lies inside the
+/// probed output. Otherwise the X11 root stays the source (with its documented Wayland limit).
+#[must_use]
+pub fn choose_source(probe: Option<&Image>, rect: Rect) -> SourceKind {
+    let fits = probe.is_some_and(|image| {
+        rect.w > 0
+            && rect.h > 0
+            && rect.x >= 0
+            && rect.y >= 0
+            && i64::from(rect.x) + i64::from(rect.w) <= i64::from(image.width)
+            && i64::from(rect.y) + i64::from(rect.h) <= i64::from(image.height)
+    });
+    if fits {
+        SourceKind::Screencopy
+    } else {
+        SourceKind::X11
+    }
+}
+
+/// Crops one compositor frame to the recording rectangle, rejecting geometry drift so frames
+/// from two different outputs are never fed to one encoder.
+fn crop_frame(image: Image, size: (u32, u32), rect: Rect) -> Result<Image, String> {
+    if (image.width, image.height) != size {
+        return Err("screencopy output geometry changed during recording".into());
+    }
+    image.crop(rect)
+}
+
+/// Repeated full-output screencopy for a recording. Each `next_frame` opens a short-lived
+/// Wayland connection, so no compositor state is shared across threads.
+pub struct ScreencopyFrames {
+    rect: Rect,
+    size: (u32, u32),
+}
+
+impl FrameSource for ScreencopyFrames {
+    fn next_frame(&mut self) -> Result<Image, String> {
+        let image = crate::wayland::capture_output()?
+            .ok_or("Wayland screencopy became unavailable during recording")?;
+        crop_frame(image, self.size, self.rect)
+    }
+}
+
+/// Either backend, resolved on the capture worker.
+pub enum Source {
+    X11(X11Frames),
+    Screencopy(ScreencopyFrames),
+}
+
+impl FrameSource for Source {
+    fn next_frame(&mut self) -> Result<Image, String> {
+        match self {
+            Self::X11(source) => source.next_frame(),
+            Self::Screencopy(source) => source.next_frame(),
+        }
+    }
+}
+
+/// Builds the chosen source on the worker thread.
+pub fn frames(
+    kind: SourceKind,
+    rect: Rect,
+    size: (u32, u32),
+) -> impl FnOnce() -> Result<Source, String> + Send {
+    move || {
+        Ok(match kind {
+            SourceKind::X11 => Source::X11(x11_frames(rect)()?),
+            SourceKind::Screencopy => Source::Screencopy(ScreencopyFrames { rect, size }),
+        })
+    }
+}
+
 /// Optional encoder check. Recording degrades with a message; screenshots never need it.
 pub fn ffmpeg_available() -> bool {
     std::process::Command::new("ffmpeg")
@@ -248,6 +328,82 @@ mod tests {
     fn frame_period_is_fixed_and_never_zero() {
         assert_eq!(frame_period(30), Duration::from_nanos(33_333_333));
         assert_eq!(frame_period(0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn recording_uses_screencopy_only_for_a_rect_inside_the_probed_output() {
+        let probe = Image {
+            width: 100,
+            height: 50,
+            rgba: Vec::new(),
+        };
+        let inside = Rect {
+            x: 10,
+            y: 5,
+            w: 20,
+            h: 10,
+        };
+        assert_eq!(choose_source(Some(&probe), inside), SourceKind::Screencopy);
+        assert_eq!(choose_source(None, inside), SourceKind::X11);
+        assert_eq!(
+            choose_source(
+                Some(&probe),
+                Rect {
+                    x: 90,
+                    y: 5,
+                    w: 20,
+                    h: 10
+                }
+            ),
+            SourceKind::X11
+        );
+        assert_eq!(
+            choose_source(
+                Some(&probe),
+                Rect {
+                    x: -1,
+                    y: 5,
+                    w: 2,
+                    h: 2
+                }
+            ),
+            SourceKind::X11
+        );
+        assert_eq!(
+            choose_source(
+                Some(&probe),
+                Rect {
+                    x: 1,
+                    y: 1,
+                    w: 0,
+                    h: 2
+                }
+            ),
+            SourceKind::X11
+        );
+    }
+
+    #[test]
+    fn screencopy_frames_crop_the_probe_geometry_and_reject_drift() {
+        let frame = Image {
+            width: 3,
+            height: 3,
+            rgba: (0..9u8).flat_map(|v| [v, v, v, 255]).collect(),
+        };
+        let rect = Rect {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 2,
+        };
+        let cropped = crop_frame(frame.clone(), (3, 3), rect).expect("crop");
+        assert_eq!((cropped.width, cropped.height), (2, 2));
+        assert_eq!(&cropped.rgba[..4], &[4, 4, 4, 255]);
+        let error = match crop_frame(frame, (4, 3), rect) {
+            Ok(_) => panic!("geometry drift must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("geometry changed"), "{error}");
     }
 
     #[test]

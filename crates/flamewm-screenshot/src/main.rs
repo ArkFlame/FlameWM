@@ -78,7 +78,8 @@ impl Default for Options {
 
 const HELP: &str = "FlameWM Screenshot — lightweight native Rust/X11 capture\n\
 Usage: flamewm-screenshot [--region|--full|--screen|--active|--window] [OPTIONS]\n\
-  --region         Drag to select a rectangular region (default; Esc cancels)\n\
+  --region         Drag to select a rectangle (default); release captures, Esc or\n\
+                   right click cancels\n\
   --full           Capture all X11 monitors as one canvas\n\
   --screen         Monitor containing the mouse pointer\n\
   --active         Active window, including FlameWM decorations\n\
@@ -98,7 +99,11 @@ Usage: flamewm-screenshot [--region|--full|--screen|--active|--window] [OPTIONS]
   --audio-source SOURCE  Optional PulseAudio monitor source (off by default)\n\
   --portal         Serve org.freedesktop.impl.portal.Screenshot on the session bus\n\
   -h, --help       Show this help\n\
-Notes: X11 only. Window capture records visible pixels, not obscured surfaces.\n";
+Notes: Full, screen and region captures use compositor screencopy when available,\n\
+so native Wayland windows are visible. --window/--active select X11\n\
+windows only: on a native Wayland session use --region or --screen.\n\
+Recording uses screencopy for the probed output when the selected rect fits\n\
+it, otherwise the X11 root (where native Wayland windows are black).\n";
 
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut o = Options::default();
@@ -300,10 +305,23 @@ fn selection<C: Connection>(
             let rect = capture::window_rect(conn, root, window)?
                 .intersect(full)
                 .ok_or("window is offscreen")?;
+            // An XWayland window rect maps onto the composited output. Cropping screencopy
+            // captures the pixels the user sees; native Wayland windows have no X11 handle and
+            // remain unaddressable here (see --help).
+            if let Some(image) = wayland::capture_output()? {
+                let mapped =
+                    region::scale_rect(rect, (full.w, full.h), (image.width, image.height));
+                return Ok((mapped, Some(image)));
+            }
             Ok((rect, None))
         }
         Mode::Region => {
-            let full_image = backend.capture(full)?;
+            // The X11 root never holds native Wayland windows, so on a Wayland session the frozen
+            // frame comes from screencopy. A screencopy failure is reported, not replaced by black.
+            let full_image = match wayland::capture_output()? {
+                Some(image) => image,
+                None => backend.capture(full)?,
+            };
             let Some(rect) = ui::select_region(conn, screen, &full_image)? else {
                 return Err("cancelled".into());
             };
@@ -318,6 +336,8 @@ fn record_video(
     fps: u32,
     path: &Path,
     audio_source: Option<&str>,
+    source_kind: record::SourceKind,
+    output_size: (u32, u32),
 ) -> Result<record::Stats, String> {
     if !record::ffmpeg_available() {
         return Err(
@@ -348,7 +368,7 @@ fn record_video(
         eprintln!("FlameWM: stop indicator unavailable; recording ends after {duration} s");
     }
     let recorded = record::run(
-        record::x11_frames(rect),
+        record::frames(source_kind, rect, output_size),
         &mut stdin,
         fps,
         Duration::from_secs(duration),
@@ -425,8 +445,9 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let o = parse(args)?;
-    // Full-output captures on a native Wayland session go through screencopy: the X11 root never
-    // holds native Wayland windows. Anything else (region, window, recording) stays on X11.
+    // Full-output, region and window-mode captures use screencopy when available: the X11 root
+    // never holds native Wayland windows. Recording probes once and crops screencopy frames when
+    // the selection fits; otherwise it falls back to the X11 root (see --help).
     if o.record.is_none() && !o.annotate && matches!(o.mode, Mode::Full | Mode::Screen) {
         if o.delay > Duration::ZERO {
             std::thread::sleep(o.delay);
@@ -458,7 +479,28 @@ fn run(args: &[String]) -> Result<(), String> {
         let path = o
             .output
             .map_or_else(|| default_output("mp4", &o.name_template, o.mode, rect), Ok)?;
-        let stats = record_video(rect, duration, o.fps, &path, o.audio_source.as_deref())?;
+        // One probe fixes the output geometry for the whole recording; a compositor failure is
+        // reported once and falls back to X11 instead of failing every frame.
+        let probe = match wayland::capture_output() {
+            Ok(image) => image,
+            Err(error) => {
+                eprintln!("FlameWM: screencopy probe failed ({error}); using X11 root");
+                None
+            }
+        };
+        let source_kind = record::choose_source(probe.as_ref(), rect);
+        let output_size = probe
+            .as_ref()
+            .map_or((0, 0), |image| (image.width, image.height));
+        let stats = record_video(
+            rect,
+            duration,
+            o.fps,
+            &path,
+            o.audio_source.as_deref(),
+            source_kind,
+            output_size,
+        )?;
         eprintln!(
             "FlameWM: {} frames written, {} captured, {} dropped",
             stats.written, stats.captured, stats.dropped

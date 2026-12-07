@@ -22,7 +22,7 @@ use smithay::backend::renderer::gles::{
 };
 use smithay::backend::renderer::glow::{GlowFrame, GlowRenderer};
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
-use smithay::utils::{Buffer, Physical, Rectangle, Scale, Size, Transform};
+use smithay::utils::{Buffer, Physical, Rectangle, Scale, Transform};
 
 /// Fragment program that keeps only the rounded silhouette of the texture it samples.
 ///
@@ -302,6 +302,16 @@ impl RoundedSurfaceElement {
     }
 }
 
+/// Drops the client's declared opaque region for a rounded surface. Pure seam so the policy is
+/// testable without a GPU: Firefox paints its own, larger corner radius and still reports the full
+/// rectangle opaque; honoring that region writes transparent black over the windows beneath in the
+/// band between the client's arc and the compositor's smaller arc.
+fn suppress_client_opaque_region(
+    _client: &OpaqueRegions<i32, Physical>,
+) -> OpaqueRegions<i32, Physical> {
+    OpaqueRegions::default()
+}
+
 impl Element for RoundedSurfaceElement {
     fn id(&self) -> &Id {
         self.inner.id()
@@ -331,15 +341,17 @@ impl Element for RoundedSurfaceElement {
         self.inner.damage_since(scale, commit)
     }
 
+    /// A rounded silhouette promises no opaque area.
+    ///
+    /// The client's declared opaque region covers its whole rectangle, but the client draws its own
+    /// corners (Firefox and GTK draw a larger radius than the compositor's skin radius). Every pixel
+    /// the client leaves transparent inside the declared region, including the band between the
+    /// client's arc and the compositor's smaller arc, would be drawn with blending disabled and written
+    /// as transparent black over the windows beneath. Clipping the region to the compositor's corner
+    /// squares cannot see those pixels, so the element reports no opaque region and every pixel
+    /// blends, as a translucent popup does.
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        let regions = self.inner.opaque_regions(scale);
-        let clip = match self.band {
-            Some([x, y, w, h]) => Rectangle::new((x, y).into(), (w, h).into()),
-            None => Rectangle::from_size(self.inner.geometry(scale).size),
-        };
-        clipped_opaque_regions_within(&regions, clip, self.radii)
-            .into_iter()
-            .collect()
+        suppress_client_opaque_region(&self.inner.opaque_regions(scale))
     }
 
     fn alpha(&self) -> f32 {
@@ -381,65 +393,6 @@ impl RenderElement<GlowRenderer> for RoundedSurfaceElement {
         gles.clear_tex_program_override();
         drawn
     }
-}
-
-/// `regions` clipped to `geo`, minus the square around every rounded corner.
-///
-/// The shader turns each corner square's outer half transparent, so claiming it opaque would let
-/// the damage tracker draw that square with blending disabled and write the discarded pixels back.
-#[must_use]
-pub fn clipped_opaque_regions(
-    regions: &[Rectangle<i32, Physical>],
-    geo: Size<i32, Physical>,
-    radii: [u8; 4],
-) -> Vec<Rectangle<i32, Physical>> {
-    clipped_opaque_regions_within(regions, Rectangle::from_size(geo), radii)
-}
-
-/// [`clipped_opaque_regions`] for a clip band inside the element: `regions` are cut to `clip`
-/// (element-local), and the corner squares are those of `clip`'s own rounded corners.
-#[must_use]
-pub fn clipped_opaque_regions_within(
-    regions: &[Rectangle<i32, Physical>],
-    clip: Rectangle<i32, Physical>,
-    radii: [u8; 4],
-) -> Vec<Rectangle<i32, Physical>> {
-    let local: Vec<Rectangle<i32, Physical>> = regions
-        .iter()
-        .filter_map(|region| clip.intersection(*region))
-        .collect();
-    let corners: Vec<Rectangle<i32, Physical>> = corner_squares(clip.size, radii)
-        .into_iter()
-        .map(|square| Rectangle::new(square.loc + clip.loc, square.size))
-        .collect();
-    if corners.is_empty() {
-        return local;
-    }
-    Rectangle::subtract_rects_many_in_place(local, corners)
-}
-
-/// The square around each rounded corner of a `geo` element, in element-local pixels.
-#[must_use]
-pub fn corner_squares(geo: Size<i32, Physical>, radii: [u8; 4]) -> Vec<Rectangle<i32, Physical>> {
-    let (w, h) = (geo.w, geo.h);
-    let limit = w.min(h).max(0);
-    radii
-        .iter()
-        .enumerate()
-        .filter_map(|(corner, radius)| {
-            let radius = i32::from(*radius).min(limit);
-            if radius <= 0 {
-                return None;
-            }
-            let (x, y) = match corner {
-                0 => (0, 0),
-                1 => (w - radius, 0),
-                3 => (0, h - radius),
-                _ => (w - radius, h - radius),
-            };
-            Some(Rectangle::new((x, y).into(), (radius, radius).into()))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -537,6 +490,25 @@ mod tests {
         assert!(SHADER.contains("uniform float tint;"));
     }
 
+    /// Firefox (and GTK CSD) draw their own rounded corners with a radius that need not match the
+    /// compositor's skin radius. Whatever the client declares, the clipped element must blend every
+    /// pixel; a full-rectangle opaque region would punch transparent holes in the windows below.
+    #[test]
+    fn rounded_surface_drops_the_clients_full_rectangle_opaque_region() {
+        let full = Rectangle::new((0, 0).into(), (1200, 800).into());
+        let client = OpaqueRegions::from_slice(&[full]);
+        assert_eq!(
+            client.len(),
+            1,
+            "the client did declare an opaque rectangle"
+        );
+        let effective = suppress_client_opaque_region(&client);
+        assert!(
+            effective.is_empty(),
+            "every pixel must blend through the client's own corners"
+        );
+    }
+
     #[test]
     fn corner_coverage_clips_only_the_fragments_own_corner() {
         // Regression: multiplying four per-corner coverages erased every fragment outside all four
@@ -567,77 +539,5 @@ mod tests {
         assert!(SHADER.contains("if (geo_px.x >= band.x && geo_px.y >= band.y"));
         assert!(SHADER.contains("float coverage = 0.0;"));
         assert!(UNIFORMS.iter().any(|(name, _)| *name == "band"));
-    }
-
-    /// Opaque regions of a banded dock stay inside the bar, and the bar's own corners are cut.
-    #[test]
-    fn banded_opaque_regions_stay_inside_the_bar_and_round_its_corners() {
-        // A 100x40 surface whose bar is the top 20 rows, with the strip below it.
-        let full = [Rectangle::new((0, 0).into(), (100, 40).into())];
-        let bar = Rectangle::new((0, 0).into(), (100, 20).into());
-        let clipped = clipped_opaque_regions_within(&full, bar, [6, 6, 6, 6]);
-        assert!(!clipped.is_empty());
-        assert!(
-            clipped.iter().all(|rect| rect.loc.y + rect.size.h <= 20),
-            "no opaque claim in the strip: {clipped:?}"
-        );
-        for corner in corner_squares(bar.size, [6, 6, 6, 6]) {
-            let shifted = Rectangle::new(corner.loc, corner.size);
-            assert!(
-                clipped
-                    .iter()
-                    .all(|rect| rect.intersection(shifted).is_none()),
-                "a rounded corner of the bar is not opaque"
-            );
-        }
-        // An unbanded clip is the whole element, exactly as before.
-        assert_eq!(
-            clipped_opaque_regions_within(&full, Rectangle::from_size((100, 40).into()), [0; 4]),
-            full.to_vec()
-        );
-    }
-
-    #[test]
-    fn corner_squares_cover_only_rounded_corners() {
-        let geo = Size::from((100, 80));
-        assert_eq!(corner_squares(geo, [0, 0, 0, 0]).len(), 0);
-        assert_eq!(
-            corner_squares(geo, [0, 24, 0, 24]),
-            vec![
-                Rectangle::new((76, 0).into(), (24, 24).into()),
-                Rectangle::new((0, 56).into(), (24, 24).into()),
-            ]
-        );
-        // A radius larger than the element is clamped, never a rectangle outside it.
-        for square in corner_squares(Size::from((10, 4)), [9, 9, 9, 9]) {
-            assert!(square.size.w <= 4 && square.size.h <= 4, "{square:?}");
-        }
-    }
-
-    #[test]
-    #[allow(clippy::assert_is_empty)]
-    fn clipped_opaque_regions_drop_the_corner_squares() {
-        let geo = Size::from((100, 80));
-        let full = [Rectangle::from_size(geo)];
-        let clipped = clipped_opaque_regions(&full, geo, [24, 24, 24, 24]);
-        let covers = |x: i32, y: i32| {
-            clipped.iter().any(|rect| {
-                x >= rect.loc.x
-                    && x < rect.loc.x + rect.size.w
-                    && y >= rect.loc.y
-                    && y < rect.loc.y + rect.size.h
-            })
-        };
-        for (x, y) in [(0, 0), (99, 0), (0, 79), (99, 79), (23, 23)] {
-            assert!(!covers(x, y), "corner pixel ({x},{y}) must not be opaque");
-        }
-        for (x, y) in [(50, 40), (24, 0), (0, 24), (75, 55)] {
-            assert!(covers(x, y), "interior pixel ({x},{y}) stays opaque");
-        }
-        // A square silhouette keeps the client's regions untouched.
-        assert_eq!(clipped_opaque_regions(&full, geo, [0; 4]), full.to_vec());
-        // Regions outside the element are dropped instead of clipping the arc incorrectly.
-        let outside = [Rectangle::new((200, 200).into(), (10, 10).into())];
-        assert!(clipped_opaque_regions(&outside, geo, [24; 4]).is_empty());
     }
 }

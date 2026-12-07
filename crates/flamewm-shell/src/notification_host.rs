@@ -149,14 +149,13 @@ enum NotificationStartup {
 }
 
 /// The one startup decision: `None` keeps the host; `Some(cause)` is the single notice to record
-/// before degrading to `None`. Only an owned name continues; every other outcome degrades, so a
-/// missing session bus or a taken name never aborts the shell, WM, panel or dock.
+/// before degrading to `None`. A taken name is not a degradation: the provider keeps its
+/// `NameOwnerChanged` watch and retries takeover when the current owner leaves, which is how a
+/// stale daemon is displaced when FlameWM is the session desktop. Only a missing bus or a failed
+/// request degrades, so either never aborts the shell, WM, panel or dock.
 fn notification_degrade_cause(startup: &NotificationStartup) -> Option<String> {
     match startup {
-        NotificationStartup::Owned => None,
-        NotificationStartup::NameAlreadyOwned => {
-            Some("org.freedesktop.Notifications is already owned by another daemon".to_owned())
-        }
+        NotificationStartup::Owned | NotificationStartup::NameAlreadyOwned => None,
         NotificationStartup::NameRequestFailed(message) => {
             Some(format!("notification D-Bus name request failed: {message}"))
         }
@@ -171,19 +170,18 @@ mod notification_startup_tests {
     use super::*;
 
     #[test]
-    fn only_owned_name_keeps_the_host_and_each_failure_degrades_with_one_notice() {
-        // The success path emits no notice and keeps the host.
-        assert_eq!(
-            notification_degrade_cause(&NotificationStartup::Owned),
-            None
-        );
+    fn owned_or_taken_name_keeps_the_host_and_each_failure_degrades_with_one_notice() {
+        // Both the owned and taken paths keep the host: a taken name is retried when its owner
+        // leaves, via the registered NameOwnerChanged watch.
+        for startup in [
+            NotificationStartup::Owned,
+            NotificationStartup::NameAlreadyOwned,
+        ] {
+            assert_eq!(notification_degrade_cause(&startup), None);
+        }
 
         // Each failure degrades with exactly one notice and never an abort path.
         let failures = [
-            (
-                NotificationStartup::NameAlreadyOwned,
-                "org.freedesktop.Notifications is already owned by another daemon",
-            ),
             (
                 NotificationStartup::NameRequestFailed("request failed".to_owned()),
                 "notification D-Bus name request failed: request failed",

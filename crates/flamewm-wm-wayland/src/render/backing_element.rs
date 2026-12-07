@@ -13,7 +13,7 @@ use smithay::backend::renderer::glow::{GlowFrame, GlowRenderer};
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
 use smithay::utils::{Buffer, Physical, Rectangle, Scale, Transform};
 
-use crate::clip::{Geometry, clipped_opaque_regions};
+use crate::clip::Geometry;
 
 /// Memory buffer scaled by the GPU to its element size and clipped to rounded corners.
 pub struct RoundedMemoryElement {
@@ -71,16 +71,11 @@ impl Element for RoundedMemoryElement {
         self.inner.damage_since(scale, commit)
     }
 
-    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        let regions = self.inner.opaque_regions(scale);
-        if regions.is_empty() {
-            // No opaque area to carve the corner squares out of: the clipped set is empty
-            // too. Skip the geometry query and the two scratch allocations.
-            return regions;
-        }
-        clipped_opaque_regions(&regions, self.inner.geometry(scale).size, self.radii)
-            .into_iter()
-            .collect()
+    /// The blurred backdrop is translucent by design and promises no opaque area, so the corner
+    /// squares it would otherwise have to carve out never need to be known. See
+    /// `RoundedSurfaceElement::opaque_regions` for why a rounded silhouette reports none.
+    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        OpaqueRegions::default()
     }
 
     fn alpha(&self) -> f32 {

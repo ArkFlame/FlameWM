@@ -571,3 +571,32 @@ fn color_variable_projection_reaches_runtime_document() {
         .is_err()
     );
 }
+
+#[test]
+fn progress_fill_reaches_the_node_through_the_access_trait() {
+    let mut doc = make_doc(
+        Vec::new(),
+        Vec::new(),
+        vec![el_color(
+            "row",
+            None,
+            flamewm_render_core::Color::rgb(10, 20, 30),
+        )],
+    );
+    let index = doc.document.node_by_id("row").expect("row index");
+    let tint = UiColor::from_rgb(0x0078d7, 0x80);
+    doc.progress_fill(
+        "row",
+        Some(UiProgress {
+            fraction: 0.4,
+            color: tint,
+        }),
+    )
+    .expect("progress");
+    let fill = doc.document.progress_fill(index).expect("fill stored");
+    assert!((fill.fraction - 0.4).abs() < f32::EPSILON);
+    assert_eq!(fill.color, flamewm_render_core::Color::from(tint));
+    doc.progress_fill("row", None).expect("clear");
+    assert!(doc.document.progress_fill(index).is_none());
+    assert!(doc.progress_fill("missing", None).is_err());
+}

@@ -30,7 +30,37 @@ use super::damage_plan::{
     region_translucent,
 };
 
-use flamewm_render_core::ImageTreatment;
+use flamewm_render_core::{ImageTreatment, PaintCommand};
+
+/// Commands for one surface when its blurred backdrop belongs to the compositor.
+///
+/// A translucent X11 popup publishes a corner radius and clears its own backdrop so the compositor
+/// draws the blurred scene beneath it (`backdrop_shape::install_popup_backdrop`). Its backbuffer is
+/// then transparent apart from the translucent fills. A `NodeBackdrop` would blur that empty buffer
+/// into an opaque black tile (`backdrop::blurred_argb_words` always returns 0xFF alpha) and paint it
+/// OVER the surface, hiding the compositor's tile: the popup looks solid while only its masked
+/// corners show the real scene. Drop those commands for that mode; the compositor tile is already the
+/// popup's backdrop, and a surface with its own snapshot still blurs that snapshot as before.
+fn paint_commands_for_surface(
+    commands: Vec<PaintCommand>,
+    role: X11WindowRole,
+    compositor_backdrop: bool,
+    has_local_backdrop: bool,
+) -> Vec<PaintCommand> {
+    let compositor_owns = compositor_backdrop
+        && !has_local_backdrop
+        && matches!(
+            role,
+            X11WindowRole::PopupMenu | X11WindowRole::DropdownMenu | X11WindowRole::Overlay
+        );
+    if !compositor_owns {
+        return commands;
+    }
+    commands
+        .into_iter()
+        .filter(|command| !matches!(command, PaintCommand::NodeBackdrop { .. }))
+        .collect()
+}
 
 use super::gpu_frame::{self, FrameSource};
 
@@ -248,6 +278,12 @@ impl X11App {
                     paint_nodes,
                 )
             });
+            let fresh = paint_commands_for_surface(
+                fresh,
+                self.role,
+                self.compositor_backdrop,
+                self.surface_backdrop.is_some() || self.window_backdrop_pixmap.is_some(),
+            );
             let previous = self.cached_paint.take();
             plan = plan_region_paint(RegionInput {
                 old: previous.as_ref().map(|cached| cached.commands.as_slice()),
@@ -437,8 +473,43 @@ pub(crate) fn surface_clear_pixel(role: X11WindowRole, depth: i32) -> std::os::r
 
 #[cfg(test)]
 mod tests {
-    use super::{background_bind_plan, popup_mask_spans};
+    use super::{background_bind_plan, paint_commands_for_surface, popup_mask_spans};
+    use crate::X11WindowRole;
     use crate::xshape::{clip_spans, rounded_mask_spans};
+    use flamewm_render_core::{Color, PaintCommand, Rect};
+
+    fn node_backdrop() -> PaintCommand {
+        PaintCommand::NodeBackdrop {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 50.0,
+            },
+            radius: 12.0,
+            blur_percent: 40,
+            opacity: 191,
+            node: 1,
+        }
+    }
+
+    fn translucent_fill() -> PaintCommand {
+        PaintCommand::FillRect {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 50.0,
+            },
+            color: Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 191,
+            },
+            radius: 12.0,
+        }
+    }
 
     fn row_span(spans: &[(u32, u32, u32)], row: u32) -> (u32, u32) {
         let &(_, start, end) = spans
@@ -511,6 +582,37 @@ mod tests {
             10,
             "clamped to half min side"
         );
+    }
+
+    #[test]
+    fn compositor_backdrop_popup_drops_the_opaque_node_blur_but_keeps_its_fill() {
+        let commands = vec![node_backdrop(), translucent_fill()];
+        let kept = paint_commands_for_surface(commands, X11WindowRole::PopupMenu, true, false);
+        assert_eq!(kept.len(), 1, "only the translucent fill may remain");
+        assert!(
+            matches!(kept[0], PaintCommand::FillRect { color, .. } if color.a == 191),
+            "the popup fill must stay translucent so the compositor tile shows through"
+        );
+    }
+
+    #[test]
+    fn local_snapshot_and_normal_surfaces_keep_node_backdrops() {
+        // A panel with its own ARGB snapshot still blurs that snapshot in its own buffer.
+        let with_snapshot = paint_commands_for_surface(
+            vec![node_backdrop(), translucent_fill()],
+            X11WindowRole::Dock,
+            true,
+            true,
+        );
+        assert_eq!(with_snapshot.len(), 2);
+        // A normal window has no compositor tile under it, so its node blur is its glass.
+        let normal =
+            paint_commands_for_surface(vec![node_backdrop()], X11WindowRole::Normal, true, false);
+        assert_eq!(normal.len(), 1);
+        // Without the compositor contract nothing changes for a popup either.
+        let without_compositor =
+            paint_commands_for_surface(vec![node_backdrop()], X11WindowRole::Overlay, false, false);
+        assert_eq!(without_compositor.len(), 1);
     }
 
     #[test]
