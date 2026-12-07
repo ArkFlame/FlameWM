@@ -57,8 +57,12 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 | python3 | python | Depends | packaging/libexec flamewm-desktop-services (autostart, polkit, notifications bridge) | Session starts without the services bridge (degraded) |
 | xwayland | xorg-xwayland | Depends | flamewm-wayland spawns Xwayland for X11 clients (probe requires it) | Wayland session fails its probe; X11 session unaffected |
 | xkb-data | xkeyboard-config | Depends | XKB rules, symbols and models read by libxkbcommon keymap compile (Wayland DRM and nested keyboard) | No keymap: keyboard input is dead on the Wayland path |
+| hicolor-icon-theme | hicolor-icon-theme | Depends | Fallback icon theme required by the icon loader when no theme supplies an icon | Icons render as missing glyphs |
 | fonts-dejavu-core | ttf-dejavu | Recommends | Default sans UI font when no other font is installed (fontconfig fallback) | Only the bundled DejaVuSansMono is available; sans text may fall back to nothing |
-| policykit-1 | polkit | Recommends | polkitd, the authorization backend the FlameWM polkit authentication agent registers with | Agent cannot register; privileged actions get no prompt |
+| polkitd | polkit | Recommends | Authorization backend the FlameWM polkit agent registers with. Soft dependency: `policykit-1` is only a transitional name on older Ubuntu and is no longer published on 25.04+, so it is an alternative, never a hard Depends | Agent cannot register; privileged actions get no prompt (session still starts) |
+| dbus-user-session | dbus | Recommends | Per-session `dbus-daemon --user` so the polkit agent and portals share the login session bus | No session bus; polkit agent and portals degrade |
+| fonts-noto-core | - | Recommends | Noto Sans fallback for the UI when DejaVu is unavailable (Arch users install `noto-fonts`) | Font falls back to DejaVu |
+| fonts-noto-color-emoji | - | Recommends | Colour emoji glyphs in chat and notifications (Arch users install `noto-fonts-emoji`) | Emoji render as missing glyphs |
 | dbus-daemon | dbus | Recommends | Owns `dbus-run-session`, which the Wayland session wrapper uses to start a private bus when none exists (Arch `dbus` ships it too) | Wrapper runs `dbus-launch` if present, else no bus: portals, notifications and D-Bus activation degrade |
 | xdg-utils | xdg-utils | Depends | xdg-open and xdg-mime (Explorer `mime.rs` shells out to xdg-mime; portal file and URL opening) | Explorer MIME lookup and file/URL opening fail |
 | shared-mime-info | shared-mime-info | Depends | MIME type database read by xdg-mime (Explorer `mime.rs`) | MIME types unknown; default-app lookup fails |
@@ -84,6 +88,7 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 | xdg-desktop-portal-gtk | xdg-desktop-portal-gtk | Recommends | Default portal backend (`default=gtk`) | No GTK portal backend |
 | x11-xserver-utils | xorg-xrandr | Suggests | xrandr layout query and restore at login (flamewm-x11-desktop, flamewm-wm) | Display layout not restored |
 | x11-utils | xorg-xprop | Suggests | xprop readiness gate for deferred autostart (tools/flamewm_desktop_services.py) | Autostart gate degrades |
+| xterm | xterm | Suggests | Terminal for the safe-mode recovery shell (alternative: x-terminal-emulator) | Recovery shell falls back to another terminal |
 | dex | dex | Suggests | `dex --autostart` for XDG autostart entries | XDG autostart entries do not run |
 | ffmpeg | ffmpeg | Suggests | Screen recording (flamewm-screenshot, flamewm-explorer) | Recording disabled |
 | imagemagick | imagemagick | Suggests | `convert` and `import` (Convert wheel, screenshot tools) | Convert wheel disabled |

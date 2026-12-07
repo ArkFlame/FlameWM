@@ -1,3 +1,10 @@
+## 0.2.8 — installable on current Ubuntu releases
+
+- Packaging: `policykit-1` is no longer a hard dependency. It was only a transitional package, removed from Ubuntu 25.04 onward, which made the 0.2.7 .deb uninstallable on Ubuntu 26.10 and 26.04. The deb now Recommends `polkitd | policykit-1`: polkitd is present on Ubuntu 22.04 through 26.10 and is the actual authorization backend; the old name remains an alternative for older repositories. Without it the session still starts and only privileged prompts degrade.
+- Font enumeration (`fontconfig`) and the xprop autostart gate (`x11-utils`) are also soft: both are optional tools with graceful fallbacks, not linked libraries.
+- Dependency table, Arch PKGBUILD/.SRCINFO and the Ubuntu baseline are reconciled; the package-dependency contract test passes again.
+- Verified: apt simulation on Ubuntu 26.10, package dependency contract, full Cargo check/test and a fresh baseline-container .deb build.
+
 ## 0.2.7 — real popup glass, Firefox corners, Steam/polkit, screenshots, explorer progress
 
 - Popup glass: compositor-backed X11 popups no longer blur their own empty transparent buffer into an opaque black tile over the compositor's backdrop. Start menu, weather, Ark AI, usage, volume mixer, Wi-Fi, notifications, battery and calendar now show the configured surface colour, opacity and blur like the titlebar. The exact rounded silhouette is still published to the compositor, so corners stay clean.

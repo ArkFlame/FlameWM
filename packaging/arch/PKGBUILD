@@ -10,6 +10,7 @@ depends=(
   'bash'
   'dbus'
   'fontconfig'
+  'hicolor-icon-theme'
   'glibc'
   'libdrm'
   'libgcc'
