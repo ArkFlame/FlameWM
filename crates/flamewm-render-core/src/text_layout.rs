@@ -88,15 +88,19 @@ pub fn set_default_measure(measure: &'static (dyn Fn(&str, f32, u16) -> f32 + Sy
     DEFAULT_MEASURE.set(measure).is_ok()
 }
 
-/// Layout width of `text` at `font_size`, measured by the scoped hook, else the process-wide
-/// default, else by the render-core fontdue model, else by the per-char estimate.
-fn text_width(text: &str, font_size: f32, weight: u16) -> f32 {
-    let hook = MEASURE_HOOK.with(std::cell::Cell::get).or_else(|| {
+/// The measure installed for this thread (scoped hook) or process (default), if any.
+fn measure_hook() -> Option<MeasureFn<'static>> {
+    MEASURE_HOOK.with(std::cell::Cell::get).or_else(|| {
         DEFAULT_MEASURE
             .get()
             .map(|measure| *measure as MeasureFn<'static>)
-    });
-    if let Some(measure) = hook {
+    })
+}
+
+/// Layout width of `text` at `font_size`, measured by the scoped hook, else the process-wide
+/// default, else by the render-core fontdue model, else by the per-char estimate.
+fn text_width(text: &str, font_size: f32, weight: u16) -> f32 {
+    if let Some(measure) = measure_hook() {
         return measure(text, font_size, weight);
     }
     UNSCOPED_MEASURES.with(|count| count.set(count.get() + 1));
@@ -319,16 +323,28 @@ fn push_chunks(
     // Byte offset of every char boundary plus the end: `cuts[k]` is char `k`'s first byte.
     let mut cuts: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
     cuts.push(text.len());
-    let boundaries = glyphs::caret_positions(text, font_size).unwrap_or_else(|| {
-        (0..cuts.len())
-            .map(|i| i as f32 * char_width(font_size))
-            .collect()
+    // Without a backend measure the caret model and the line measure are the same render-core
+    // shaping, so one O(n) caret walk decides every split. A backend measure (Xft) rounds each
+    // whole-string call and need not agree with that model by a fraction of a pixel: a
+    // shrink-wrapped box is re-laid at exactly the width it was measured with, so a caret that
+    // claims the last glyph does not fit would drop it onto a second line even though the
+    // measured line fits. With a backend installed, measure the exact candidate string instead.
+    let boundaries = measure_hook().is_none().then(|| {
+        glyphs::caret_positions(text, font_size).unwrap_or_else(|| {
+            (0..cuts.len())
+                .map(|i| i as f32 * char_width(font_size))
+                .collect()
+        })
     });
     let usable = avail_width.is_finite() && avail_width > 0.0;
     let chars = cuts.len() - 1;
     let mut start = 0usize;
     for end in 1..=chars {
-        let fit = usable && fits(boundaries[end] - boundaries[start], avail_width);
+        let width = match &boundaries {
+            Some(boundaries) => boundaries[end] - boundaries[start],
+            None => text_width(&text[cuts[start]..cuts[end]], font_size, weight),
+        };
+        let fit = usable && fits(width, avail_width);
         if !fit && end - start > 1 {
             let chunk = text[cuts[start]..cuts[end - 1]].to_owned();
             push_measured(lines, chunk, font_size, weight);
@@ -578,6 +594,19 @@ mod tests {
         let joined: String = layout.lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(joined, "aa bb");
         assert!(layout.lines.len() > 1);
+    }
+
+    #[test]
+    fn break_anywhere_fits_candidates_with_the_installed_measure() {
+        // Xft reports whole-string advances rounded to whole px, while the render-core caret
+        // model is fractional. A shrink-wrapped box re-lays the text at exactly its measured
+        // width, so deciding the split from the caret model can drop the last glyph even
+        // though the measured line fits.
+        let fake = |text: &str, _: f32, _: u16| text.chars().count() as f32 * 5.0;
+        let laid = with_measure(&fake, || {
+            layout_text("Hola", 14.0, 20.0, TextWrap::Wrap, true)
+        });
+        assert_eq!(texts(&laid), vec!["Hola"]);
     }
 
     #[test]

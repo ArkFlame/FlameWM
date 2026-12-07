@@ -113,6 +113,14 @@ pub enum StartView {
     AllPrograms,
 }
 
+/// Height of `row_count` rows at `row_height` px, capped at `cap` px. Start columns use this so a
+/// long list scrolls inside the work area instead of growing the popup past it.
+#[must_use]
+pub fn start_menu_height(row_count: usize, row_height: u32, cap: u32) -> u32 {
+    let rows = row_count.saturating_mul(row_height as usize);
+    u32::try_from(rows).unwrap_or(u32::MAX).min(cap)
+}
+
 /// Separator for the persisted `startFavorites` value: desktop ids never contain `;`.
 const FAVORITES_SEPARATOR: char = ';';
 
@@ -755,6 +763,18 @@ mod tests {
         let model = StartModel::new(Vec::new());
         assert_eq!(model.view, StartView::Categories);
         assert!(!model.show_all_by_default);
+    }
+
+    #[test]
+    fn start_menu_height_is_rows_times_row_height_until_the_cap() {
+        assert_eq!(start_menu_height(0, 36, 1000), 0);
+        assert_eq!(start_menu_height(3, 36, 1000), 108);
+        assert_eq!(
+            start_menu_height(30, 36, 288),
+            288,
+            "capped to the work area"
+        );
+        assert_eq!(start_menu_height(usize::MAX, 36, 288), 288);
     }
 
     #[test]

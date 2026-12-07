@@ -9,6 +9,15 @@ pub enum SettingValue {
     Text(String),
 }
 
+/// Start menu layout keys. The schema defaults live in `flamewm-platform`; these names keep the
+/// shell projection and the settings UI on the same spelling.
+pub const START_SHOW_ALL_PROGRAMS_BUTTON_KEY: &str = "start.showAllProgramsButton";
+pub const START_START_IN_ALL_PROGRAMS_KEY: &str = "start.startInAllPrograms";
+pub const START_SHOW_SEARCH_BOX_KEY: &str = "start.showSearchBox";
+pub const START_SHOW_ALL_PROGRAMS_BUTTON_DEFAULT: bool = false;
+pub const START_START_IN_ALL_PROGRAMS_DEFAULT: bool = false;
+pub const START_SHOW_SEARCH_BOX_DEFAULT: bool = false;
+
 /// `zoomLevel` bounds: the magnifier factor. 1.0 is off.
 pub const ZOOM_LEVEL_MIN: f64 = 1.0;
 pub const ZOOM_LEVEL_MAX: f64 = 8.0;

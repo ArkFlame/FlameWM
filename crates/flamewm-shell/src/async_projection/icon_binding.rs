@@ -415,7 +415,7 @@ mod tests {
             icon_name: "missing-icon".to_owned(),
             categories: Vec::new(),
         }]);
-        let doc = project_start_doc(&model, StartCategory::All, "");
+        let doc = project_start_doc(&model, StartCategory::Utilities, "");
         assert!(
             doc.images.contains(&"start-app-slot-1-icon".to_owned()),
             "miss applies Flame fallback now, never retains old icon"

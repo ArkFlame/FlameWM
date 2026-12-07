@@ -1218,6 +1218,36 @@ fn show_all_programs_by_default_is_off_and_round_trips() {
 }
 
 #[test]
+fn start_menu_layout_settings_are_off_and_round_trip() {
+    let defaults = ProductSettings::default();
+    assert!(!defaults.start_show_all_programs_button);
+    assert!(!defaults.start_in_all_programs);
+    assert!(!defaults.start_show_search_box);
+    let serialized = ConfigStore::serialize(&defaults);
+    for key in [
+        "start.showAllProgramsButton",
+        "start.startInAllPrograms",
+        "start.showSearchBox",
+    ] {
+        assert!(
+            !serialized.contains(key),
+            "{key} must not be written at its default"
+        );
+    }
+    let parsed = load(
+        "revision=2\nstart.showAllProgramsButton=true\nstart.startInAllPrograms=true\nstart.showSearchBox=true\n",
+    )
+    .expect("valid start menu settings");
+    assert!(parsed.start_show_all_programs_button);
+    assert!(parsed.start_in_all_programs);
+    assert!(parsed.start_show_search_box);
+    let text = assert_round_trip(&parsed);
+    assert!(text.contains("start.showAllProgramsButton=true\n"));
+    assert!(text.contains("start.startInAllPrograms=true\n"));
+    assert!(text.contains("start.showSearchBox=true\n"));
+}
+
+#[test]
 fn shared_wallpaper_toggle_round_trips_and_reads_legacy_spelling() {
     let enabled = load("revision=2\nshareWallpaper=true\n").expect("canonical setting");
     assert!(enabled.share_wallpaper);

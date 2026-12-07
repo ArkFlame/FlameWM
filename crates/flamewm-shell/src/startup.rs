@@ -780,6 +780,8 @@ fn project_panel_critical(
                 start::StartCategory::All,
                 "",
                 &snapshot.session,
+                false,
+                false,
                 None,
                 0,
             )

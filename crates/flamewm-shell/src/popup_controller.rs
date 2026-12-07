@@ -286,8 +286,8 @@ mod tests {
         );
     }
 
-    // REGRESSION (A12-2): a 320x240 or 520x420 work area is smaller than the
-    // real Start intrinsic (550x420), so `content_was_capped` must reach the
+    // REGRESSION (A12-2): a 320x240 or 520x420 work area is smaller than a
+    // large Start intrinsic (550x420), so `content_was_capped` must reach the
     // caller instead of being discarded, and the surface must stay on output
     // with the bottom-pinned action row reachable.
     #[test]

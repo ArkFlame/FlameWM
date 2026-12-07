@@ -28,6 +28,42 @@ pub fn start_show_all_by_default(snapshot: Option<&SettingsSnapshot>) -> bool {
     snapshot.is_some_and(|snapshot| bool_setting(snapshot, "showAllProgramsByDefault", false))
 }
 
+/// `start.showAllProgramsButton`: show the All Programs / Back to categories row.
+#[must_use]
+pub fn start_show_all_programs_button(snapshot: Option<&SettingsSnapshot>) -> bool {
+    snapshot.is_some_and(|snapshot| {
+        bool_setting(
+            snapshot,
+            flamewm_api::settings::START_SHOW_ALL_PROGRAMS_BUTTON_KEY,
+            flamewm_api::settings::START_SHOW_ALL_PROGRAMS_BUTTON_DEFAULT,
+        )
+    })
+}
+
+/// `start.startInAllPrograms`: Start opens directly in the flat All Programs list.
+#[must_use]
+pub fn start_in_all_programs(snapshot: Option<&SettingsSnapshot>) -> bool {
+    snapshot.is_some_and(|snapshot| {
+        bool_setting(
+            snapshot,
+            flamewm_api::settings::START_START_IN_ALL_PROGRAMS_KEY,
+            flamewm_api::settings::START_START_IN_ALL_PROGRAMS_DEFAULT,
+        )
+    })
+}
+
+/// `start.showSearchBox`: keep the search field visible before the first keystroke.
+#[must_use]
+pub fn start_show_search_box(snapshot: Option<&SettingsSnapshot>) -> bool {
+    snapshot.is_some_and(|snapshot| {
+        bool_setting(
+            snapshot,
+            flamewm_api::settings::START_SHOW_SEARCH_BOX_KEY,
+            flamewm_api::settings::START_SHOW_SEARCH_BOX_DEFAULT,
+        )
+    })
+}
+
 /// Configured Start icon path (`customStartIcon`). `None` keeps the default `FlameWM` glyph.
 #[must_use]
 pub fn custom_start_icon(snapshot: &SettingsSnapshot) -> Option<String> {

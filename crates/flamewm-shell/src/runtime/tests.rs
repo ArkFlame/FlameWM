@@ -37,7 +37,7 @@ fn floating_bottom_bar_inset_is_consistent_and_start_popover_stays_above_it() {
     let anchor = Rect::new(16, 597, 32, 28);
     let placed = crate::popup_controller::fit_start(
         anchor,
-        flamewm_api::Size::new(550, 349),
+        flamewm_api::Size::new(255, 234),
         PanelEdge::Bottom,
         work,
         8,

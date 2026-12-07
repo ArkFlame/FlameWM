@@ -114,6 +114,12 @@ pub struct ProductSettings {
     pub taskbar_show_desktop_button: bool,
     /// `showAllProgramsByDefault`: Start opens in the alphabetical All Programs list.
     pub show_all_programs_by_default: bool,
+    /// `start.showAllProgramsButton`: show the All Programs / Back to categories row.
+    pub start_show_all_programs_button: bool,
+    /// `start.startInAllPrograms`: Start opens directly in the flat All Programs list.
+    pub start_in_all_programs: bool,
+    /// `start.showSearchBox`: keep the search field visible before the first keystroke.
+    pub start_show_search_box: bool,
     pub taskbar_battery_only_when_relevant: bool,
     /// `taskbarActivities`: show the running-window area; off also forbids minimizing.
     pub taskbar_activities: bool,
@@ -369,6 +375,9 @@ impl Default for ProductSettings {
             taskbar_show_workspaces: true,
             taskbar_show_desktop_button: true,
             show_all_programs_by_default: false,
+            start_show_all_programs_button: false,
+            start_in_all_programs: false,
+            start_show_search_box: false,
             taskbar_battery_only_when_relevant: false,
             taskbar_activities: true,
             taskbar_separate: false,

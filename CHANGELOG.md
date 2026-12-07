@@ -1,3 +1,9 @@
+## 0.2.5 — KDE-style start menu, Ark AI bubble wrap fix
+
+- Start menu: one category column plus a flyout column that opens on hover, sized to its content (capped to the work area), Plasma-style rows and search field. New settings: `showAllProgramsButton` (off), `startInAllPrograms` (off), `showSearchBox` (off; the field appears when you type and hides again when emptied). Same compositor-owned translucent popup path as the other menus.
+- Ark AI: short user bubbles no longer push their last glyph onto a second line; break-anywhere text now fits with the installed (paint) measure.
+- Not verified live: popup and window corner transparency, Firefox CSD corners, titlebar pass-through, Ark AI blur.
+
 ## 0.2.4 — popup translucency path, efficiency pass (~300 redundant updates removed)
 
 - Popups: every translucent popup (taskbar and desktop context menus, volume mixer, start menu, quick controls) goes through one compositor-owned path: transparent buffer, exact rounded X shape (no black corners) and a non-zero corner radius so the compositor always draws the blurred tile. Not verified live on hardware.

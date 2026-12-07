@@ -4,8 +4,8 @@ use super::*;
 use flamewm_shell_core::start_menu::StartView;
 
 /// The single Start result owner: every projection and click path reads this.
-/// A non-empty query searches ALL categories (the category rail is hidden);
-/// an empty query shows the selected presentation category.
+/// A non-empty query searches ALL categories; an empty query shows the selected
+/// presentation category, or the flat All Programs list in that view.
 #[must_use]
 pub fn start_visible_results<'a>(
     model: &'a StartModel,
@@ -15,15 +15,19 @@ pub fn start_visible_results<'a>(
     if !query.trim().is_empty() {
         return model.query_view(query);
     }
-    let mut base = model.results_view();
+    if model.view == StartView::AllPrograms {
+        return model.results_view();
+    }
     match category {
-        StartCategory::All => base,
+        // No flyout until a category is chosen: All is the closed state in the KDE-style rail.
+        StartCategory::All => Vec::new(),
         StartCategory::Power => Vec::new(),
         StartCategory::Favorites => {
             model.category_view(flamewm_shell_core::start_menu::StartCategory::Favorites)
         }
         _ => {
-            // Retain in place: the filtered view used to be a second Vec over `base`.
+            // Retain in place: the filtered view must not be a second Vec over the first.
+            let mut base = model.results_view();
             base.retain(|application| application_matches_category(application, category));
             base
         }
@@ -37,8 +41,11 @@ fn start_visible_count(model: &StartModel, category: StartCategory, query: &str)
     if !query.trim().is_empty() {
         return model.filtered_count(flamewm_shell_core::start_menu::StartCategory::All, query);
     }
+    if model.view == StartView::AllPrograms {
+        return model.applications().len();
+    }
     match category {
-        StartCategory::All => model.applications().len(),
+        StartCategory::All => 0,
         StartCategory::Power => 0,
         StartCategory::Favorites => {
             model.filtered_count(flamewm_shell_core::start_menu::StartCategory::Favorites, "")
@@ -67,11 +74,14 @@ fn start_visible_nth<'a>(
             index,
         );
     }
-    match category {
-        StartCategory::All => model
+    if model.view == StartView::AllPrograms {
+        return model
             .sorted_order()
             .get(index)
-            .map(|&sorted| &model.applications()[sorted]),
+            .map(|&sorted| &model.applications()[sorted]);
+    }
+    match category {
+        StartCategory::All => None,
         StartCategory::Power => None,
         StartCategory::Favorites => model.filtered_nth(
             flamewm_shell_core::start_menu::StartCategory::Favorites,
@@ -89,76 +99,70 @@ fn start_visible_nth<'a>(
     }
 }
 
+/// Rail, search field and flyout chrome. Runs after the app window, so it never filters the
+/// application list a second time.
+#[allow(clippy::too_many_arguments)]
 pub fn project_start(
     document: &mut impl UiDocumentAccess,
     model: &StartModel,
     category: StartCategory,
     query: &str,
     session: &SessionCapabilities,
+    show_all_programs_button: bool,
+    show_search_box: bool,
 ) -> Result<(), String> {
-    let results = start_visible_results(model, category, query);
-    project_start_with_results(document, model, category, query, session, &results)
-}
-
-/// Same projection as [`project_start`], with the visible results supplied by the caller. A
-/// Start projection therefore filters the application set once for rows, rail state and count.
-pub(crate) fn project_start_with_results(
-    document: &mut impl UiDocumentAccess,
-    model: &StartModel,
-    category: StartCategory,
-    query: &str,
-    session: &SessionCapabilities,
-    results: &[&DesktopApplication],
-) -> Result<(), String> {
-    // Search mode hides the whole category rail (incl. Power) and searches all.
     let searching = !query.trim().is_empty();
-    // All Programs replaces the category rail with one alphabetical list.
-    let categories_shown = model.view == flamewm_shell_core::start_menu::StartView::Categories;
-    document.visible("start-categories", !searching && categories_shown)?;
-    project_start_view_toggle(document, model)?;
-    // A search ignores the category, so one query serves every rail check and the count.
-    // Non-search rail checks used to build one filtered Vec per bucket and recompute each
-    // application's bucket for every bucket; one pass over the applications serves all nine.
-    let mut bucket_present = [false; PRESENTATION_CATEGORIES.len()];
-    if !searching {
-        let mut rail_buckets = [None; PRESENTATION_CATEGORIES.len()];
-        for (slot, (_, value)) in PRESENTATION_CATEGORIES.iter().enumerate() {
-            rail_buckets[slot] = category_bucket(*value);
-        }
-        for application in model.applications() {
-            let bucket = bucket_for_application(application);
-            for (slot, rail_bucket) in rail_buckets.iter().enumerate() {
-                if *rail_bucket == Some(bucket) {
-                    bucket_present[slot] = true;
-                }
-            }
-        }
-    }
+    // The KDE-style rail stays visible beside the flyout; search only replaces the flyout list.
+    document.visible("start-categories", true)?;
+    project_start_view_toggle(document, model, show_all_programs_button)?;
     let mut category_node = String::with_capacity("start-category-".len() + 16);
-    for (slot, (name, value)) in PRESENTATION_CATEGORIES.iter().enumerate() {
+    for (name, value) in PRESENTATION_CATEGORIES {
         let visible = match value {
             StartCategory::Power => session_available(*session),
             // The Favorites entry exists only while at least one application is starred.
             StartCategory::Favorites => !model.favorites().is_empty(),
-            _ if *value == category => true,
-            _ if searching => !results.is_empty(),
-            _ => bucket_present[slot],
+            _ => true,
         };
         category_node.clear();
         category_node.push_str("start-category-");
         category_node.push_str(name);
         document.visible(&category_node, visible)?;
+        // The open category keeps its dark-red highlight while the pointer is in the flyout.
+        let selected =
+            visible && !searching && model.view == StartView::Categories && value == category;
+        if selected {
+            let accent = task_accent();
+            document.background(&category_node, UiColor { a: 0x66, ..accent })?;
+            document.border(&category_node, UiColor { a: 0x99, ..accent })?;
+        } else {
+            document.background_clear(&category_node)?;
+            document.border_clear(&category_node)?;
+        }
     }
-    let count = results.len();
+    let show_search = show_search_box || searching;
+    document.visible(START_SEARCH_NODE, show_search)?;
+    document.visible(START_SEARCH_BOX_NODE, show_search)?;
     if searching {
-        let mut label = String::with_capacity(query.len() + 8);
-        let _ = write!(&mut label, "{query} ({count})");
-        document.text_ref("start-search-label", &label)?;
+        document.text_ref("start-search-label", query)?;
     } else {
-        document.text_ref("start-search-label", "Search applications")?;
+        document.text_ref("start-search-label", "Search...")?;
     }
+    let flyout_shown = searching
+        || model.view == StartView::AllPrograms
+        || match category {
+            StartCategory::All => false,
+            StartCategory::Power => session_available(*session),
+            _ => true,
+        };
+    document.visible(START_FLYOUT_NODE, flyout_shown)?;
     Ok(())
 }
+
+/// Search field ids. The shell hides both when `start.showSearchBox` is off and no query is typed.
+pub const START_SEARCH_NODE: &str = "start-search-field";
+pub const START_SEARCH_BOX_NODE: &str = "start-search-box";
+/// Flyout region inside the one Start surface.
+pub const START_FLYOUT_NODE: &str = "start-content-pane";
 
 /// Start error line. Markup must provide this node (hidden by default).
 pub const START_STATUS_NODE: &str = "start-status-label";
@@ -177,13 +181,13 @@ pub fn project_start_error(
     }
 }
 
-/// Start list row. `Header` rows are letter headings in All Programs: never selectable or
-/// launchable, and they take one slot like an app row.
+/// Start list row. `Header` rows are kept for the row protocol (never selectable or
+/// launchable); the flat All Programs list no longer emits them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgramRow<'a> {
     Header(char),
     App(&'a DesktopApplication),
-    /// Power entry pinned at the bottom of All Programs.
+    /// Session entry (Power / Session flyout).
     Session(flamewm_api::session::SessionAction),
 }
 
@@ -246,89 +250,23 @@ pub fn next_selectable_slot(
     }
 }
 
-/// Session rows pinned at the bottom of All Programs (Suspend, Reboot, Shutdown).
-const SESSION_ROW_COUNT: usize = 3;
-
-/// All Programs rows: letter headers (`#` first, then letters), each bucket in (name, id) order.
-fn all_programs_rows<'a>(
-    applications: &'a [DesktopApplication],
-    order: &[usize],
-) -> Vec<ProgramRow<'a>> {
-    // A stable sort by bucket key keeps the (name, id) order within a letter and the key order
-    // across letters, while replacing a map node and a Vec per letter with one indexed Vec.
-    let mut keyed: Vec<(char, usize)> = order
-        .iter()
-        .map(|&index| (program_bucket(&applications[index].name), index))
-        .collect();
-    keyed.sort_by_key(|&(letter, _)| letter);
-    let headers = keyed
-        .windows(2)
-        .filter(|pair| pair[0].0 != pair[1].0)
-        .count()
-        + usize::from(!keyed.is_empty());
-    let mut rows = Vec::with_capacity(keyed.len() + headers + SESSION_ROW_COUNT);
-    let mut current = None;
-    for (letter, index) in keyed {
-        if current != Some(letter) {
-            rows.push(ProgramRow::Header(letter));
-            current = Some(letter);
-        }
-        rows.push(ProgramRow::App(&applications[index]));
-    }
-    rows.extend([
-        ProgramRow::Session(flamewm_api::session::SessionAction::Suspend),
-        ProgramRow::Session(flamewm_api::session::SessionAction::Reboot),
-        ProgramRow::Session(flamewm_api::session::SessionAction::Shutdown),
-    ]);
-    rows
-}
-
-/// The Start list as rows: category/search results as apps only, or the All Programs list
-/// (letter headers included) when that view is active and no query is typed.
-/// `slot` values everywhere index these rows, so a header row occupies one slot.
+/// The Start list as rows: the flyout application list, flat and alphabetical in All Programs.
+/// `slot` values everywhere index these rows.
 #[must_use]
 pub fn start_program_rows<'a>(
     model: &'a StartModel,
     category: StartCategory,
     query: &str,
 ) -> Vec<ProgramRow<'a>> {
-    if model.view == StartView::AllPrograms && query.trim().is_empty() {
-        return all_programs_rows(model.applications(), model.sorted_order());
-    }
     start_visible_results(model, category, query)
         .into_iter()
         .map(ProgramRow::App)
         .collect()
 }
 
-/// Rows and the app-only results in one pass, for projections that need both. The Start view
-/// projection uses this so a scroll or a keystroke does not filter the list twice.
-#[must_use]
-pub(crate) fn start_program_rows_and_results<'a>(
-    model: &'a StartModel,
-    category: StartCategory,
-    query: &str,
-) -> (Vec<ProgramRow<'a>>, Vec<&'a DesktopApplication>) {
-    if model.view == StartView::AllPrograms && query.trim().is_empty() {
-        // All Programs hides the rail, so the projected document never reads results here;
-        // skip building the full application view that would be immediately discarded.
-        return (
-            all_programs_rows(model.applications(), model.sorted_order()),
-            Vec::new(),
-        );
-    }
-    let results = start_visible_results(model, category, query);
-    let rows = results.iter().copied().map(ProgramRow::App).collect();
-    (rows, results)
-}
-
-/// Number of Start rows, without building the list. All Programs counts its letter headings
-/// and session rows; every other list is just the visible application count.
+/// Number of Start rows, without building the list.
 #[must_use]
 pub fn start_program_row_count(model: &StartModel, category: StartCategory, query: &str) -> usize {
-    if model.view == StartView::AllPrograms && query.trim().is_empty() {
-        return model.applications().len() + program_bucket_count(model) + SESSION_ROW_COUNT;
-    }
     start_visible_count(model, category, query)
 }
 
@@ -340,60 +278,7 @@ pub fn start_program_row_at<'a>(
     query: &str,
     index: usize,
 ) -> Option<ProgramRow<'a>> {
-    if model.view == StartView::AllPrograms && query.trim().is_empty() {
-        return all_programs_row_at(model, index);
-    }
     start_visible_nth(model, category, query, index).map(ProgramRow::App)
-}
-
-/// Distinct letter headings of the All Programs list, in one pass over the sorted
-/// order instead of one minimum scan per heading. A `BTreeSet` keeps the heading
-/// order of [`all_programs_rows`] for any bucket char, not just ASCII.
-fn program_bucket_count(model: &StartModel) -> usize {
-    let applications = model.applications();
-    let mut present = std::collections::BTreeSet::new();
-    for &index in model.sorted_order() {
-        present.insert(program_bucket(&applications[index].name));
-    }
-    present.len()
-}
-
-/// Row `index` of the All Programs list: headings in letter order, each bucket in (name, id)
-/// order, then the session rows. Mirrors [`all_programs_rows`] without its key Vec and sort;
-/// the per-heading sizes are counted once, so a row lookup is one pass, not one scan per heading.
-fn all_programs_row_at(model: &StartModel, index: usize) -> Option<ProgramRow<'_>> {
-    let applications = model.applications();
-    let order = model.sorted_order();
-    let mut counts: std::collections::BTreeMap<char, usize> = std::collections::BTreeMap::new();
-    for &i in order {
-        *counts
-            .entry(program_bucket(&applications[i].name))
-            .or_insert(0) += 1;
-    }
-    let mut row = 0;
-    for (&bucket, &count) in &counts {
-        if row == index {
-            return Some(ProgramRow::Header(bucket));
-        }
-        row += 1;
-        if index < row + count {
-            return order
-                .iter()
-                .filter(|&&i| program_bucket(&applications[i].name) == bucket)
-                .nth(index - row)
-                .map(|&i| ProgramRow::App(&applications[i]));
-        }
-        row += count;
-    }
-    let session = index.checked_sub(row)?;
-    [
-        flamewm_api::session::SessionAction::Suspend,
-        flamewm_api::session::SessionAction::Reboot,
-        flamewm_api::session::SessionAction::Shutdown,
-    ]
-    .get(session)
-    .copied()
-    .map(ProgramRow::Session)
 }
 
 /// Per-slot selectability for the window of `count` rows starting at `first`: `false` for headers.
@@ -442,22 +327,26 @@ pub fn start_application_name_for_slot(
 
 /// Toggle label names the destination view; the chevron points there (right to All Programs,
 /// left back to Categories).
+pub const START_VIEW_TOGGLE: &str = "start-view-toggle";
 pub const START_VIEW_TOGGLE_LABEL: &str = "start-view-toggle-label";
 pub const START_VIEW_CHEVRON_LEFT: &str = "start-view-chevron-left";
 pub const START_VIEW_CHEVRON_RIGHT: &str = "start-view-chevron-right";
 
-/// Projects the All Programs toggle button: label and chevron direction for the current view.
+/// Projects the All Programs toggle row: hidden unless `start.showAllProgramsButton` is on.
+/// In All Programs it becomes the Back to categories row; both rows are the same node.
 pub fn project_start_view_toggle(
     document: &mut impl UiDocumentAccess,
     model: &StartModel,
+    show_all_programs_button: bool,
 ) -> Result<(), String> {
     let all_programs = model.view == flamewm_shell_core::start_menu::StartView::AllPrograms;
+    document.visible(START_VIEW_TOGGLE, show_all_programs_button)?;
     document.text_ref(
         START_VIEW_TOGGLE_LABEL,
         if all_programs {
-            "Categories"
+            "Back to categories"
         } else {
-            "All Programs"
+            "All programs"
         },
     )?;
     document.visible(START_VIEW_CHEVRON_LEFT, all_programs)?;
@@ -508,8 +397,10 @@ mod category_tests;
 #[cfg(test)]
 mod all_programs_tests {
     use super::*;
-    use crate::async_projection::tests::{project_start_doc, start_test_app};
-    use crate::start::{view_for_action, StartViewAction};
+    use crate::async_projection::tests::{
+        project_start_doc, project_start_doc_with, start_test_app,
+    };
+    use crate::start::{StartViewAction, view_for_action};
 
     fn model() -> StartModel {
         StartModel::new(vec![
@@ -520,27 +411,28 @@ mod all_programs_tests {
     }
 
     #[test]
-    fn all_programs_slots_map_to_apps_and_skip_headers() {
+    fn all_programs_slots_map_to_the_flat_alphabetical_list() {
         let mut model = model();
         model.view = StartView::AllPrograms;
-        // Rows: #A(0) Archive(1) #C(2) Calculator(3) Chess(4). Headers take a slot.
         let name = |slot| start_application_name_for_slot(&model, StartCategory::All, "", slot);
-        assert_eq!(name(0), None);
-        assert_eq!(name(1).as_deref(), Some("Archive"));
-        assert_eq!(name(2), None);
-        assert_eq!(name(4).as_deref(), Some("Chess"));
+        assert_eq!(name(0).as_deref(), Some("Archive"));
+        assert_eq!(name(1).as_deref(), Some("Calculator"));
+        assert_eq!(name(2).as_deref(), Some("Chess"));
+        assert_eq!(name(3), None);
         assert_eq!(
-            start_application_for_slot(&model, StartCategory::All, "", 2),
-            None
+            start_application_for_slot(&model, StartCategory::All, "", 1)
+                .map(|id| id.as_str().to_owned())
+                .as_deref(),
+            Some("org.example.calc")
         );
         assert_eq!(
             start_selectable_window(&model, StartCategory::All, "", 0, 5),
-            [false, true, false, true, true]
+            [true, true, true]
         );
     }
 
     #[test]
-    fn search_in_all_programs_has_no_headers() {
+    fn search_in_all_programs_is_a_flat_match_list() {
         let mut model = model();
         model.view = StartView::AllPrograms;
         let name = |slot| start_application_name_for_slot(&model, StartCategory::All, "ca", slot);
@@ -553,11 +445,15 @@ mod all_programs_tests {
     }
 
     #[test]
-    fn categories_view_keeps_apps_in_every_slot() {
+    fn all_category_is_the_closed_flyout_until_a_category_is_chosen() {
         let model = model();
         assert_eq!(
-            start_application_name_for_slot(&model, StartCategory::All, "", 0).as_deref(),
-            Some("Archive")
+            start_application_name_for_slot(&model, StartCategory::All, "", 0),
+            None
+        );
+        assert_eq!(
+            start_application_name_for_slot(&model, StartCategory::Games, "", 0).as_deref(),
+            Some("Chess")
         );
     }
 
@@ -579,33 +475,86 @@ mod all_programs_tests {
     }
 
     #[test]
-    fn projection_reports_view_label_chevron_and_headers() {
+    fn projection_reports_view_label_and_chevrons() {
         let mut model = model();
-        let doc = project_start_doc(&model, StartCategory::All, "");
+        let doc = project_start_doc_with(&model, StartCategory::All, "", true, false);
         assert_eq!(
             doc.texts.get(START_VIEW_TOGGLE_LABEL).map(String::as_str),
-            Some("All Programs")
+            Some("All programs")
         );
         assert_eq!(doc.visible.get(START_VIEW_CHEVRON_RIGHT), Some(&true));
         assert_eq!(doc.visible.get("start-categories"), Some(&true));
 
         model.view = StartView::AllPrograms;
-        let doc = project_start_doc(&model, StartCategory::All, "");
+        let doc = project_start_doc_with(&model, StartCategory::All, "", true, false);
         assert_eq!(
             doc.texts.get(START_VIEW_TOGGLE_LABEL).map(String::as_str),
-            Some("Categories")
+            Some("Back to categories")
         );
         assert_eq!(doc.visible.get(START_VIEW_CHEVRON_LEFT), Some(&true));
-        assert_eq!(doc.visible.get("start-categories"), Some(&false));
+        assert_eq!(doc.visible.get("start-categories"), Some(&true));
         assert_eq!(
             doc.texts.get("start-app-slot-1-label").map(String::as_str),
-            Some("A")
-        );
-        assert_eq!(doc.visible.get("start-app-slot-1-icon"), Some(&false));
-        assert_eq!(
-            doc.texts.get("start-app-slot-2-label").map(String::as_str),
             Some("Archive")
         );
+        assert_eq!(doc.visible.get("start-app-slot-1-icon"), Some(&true));
+        assert_eq!(
+            doc.texts.get("start-app-slot-2-label").map(String::as_str),
+            Some("Calculator")
+        );
+    }
+
+    #[test]
+    fn start_in_all_programs_without_the_button_has_no_back_row() {
+        let mut model = model();
+        model.view = StartView::AllPrograms;
+        let doc = project_start_doc_with(&model, StartCategory::All, "", false, false);
+        assert_eq!(doc.visible.get(START_VIEW_TOGGLE), Some(&false));
+        assert_eq!(
+            doc.texts.get("start-app-slot-1-label").map(String::as_str),
+            Some("Archive")
+        );
+        let doc = project_start_doc_with(&model, StartCategory::All, "", true, false);
+        assert_eq!(doc.visible.get(START_VIEW_TOGGLE), Some(&true));
+        assert_eq!(doc.visible.get(START_VIEW_CHEVRON_LEFT), Some(&true));
+    }
+
+    #[test]
+    fn hidden_search_box_appears_while_typing_and_hides_when_emptied() {
+        let model = model();
+        let doc = project_start_doc_with(&model, StartCategory::Games, "", false, false);
+        assert_eq!(doc.visible.get(super::START_SEARCH_NODE), Some(&false));
+        let doc = project_start_doc_with(&model, StartCategory::Games, "ca", false, false);
+        assert_eq!(doc.visible.get(super::START_SEARCH_NODE), Some(&true));
+        assert_eq!(
+            doc.texts.get("start-search-label").map(String::as_str),
+            Some("ca")
+        );
+        let doc = project_start_doc_with(&model, StartCategory::Games, "", false, false);
+        assert_eq!(doc.visible.get(super::START_SEARCH_NODE), Some(&false));
+        let doc = project_start_doc_with(&model, StartCategory::Games, "", false, true);
+        assert_eq!(doc.visible.get(super::START_SEARCH_NODE), Some(&true));
+        assert_eq!(
+            doc.texts.get("start-search-label").map(String::as_str),
+            Some("Search...")
+        );
+    }
+
+    #[test]
+    fn hovering_a_category_opens_its_flyout_at_that_row() {
+        let doc = project_start_doc(&model(), StartCategory::Games, "");
+        assert_eq!(doc.visible.get("start-content-pane"), Some(&true));
+        assert_eq!(
+            doc.texts.get("start-app-slot-1-label").map(String::as_str),
+            Some("Chess")
+        );
+        // Games is the third visible rail row (Development, Games, Graphics): top 5 + 1 * 32.
+        assert_eq!(
+            doc.positions.get("start-content-pane"),
+            Some(&(263.0, 37.0))
+        );
+        let closed = project_start_doc(&model(), StartCategory::All, "");
+        assert_eq!(closed.visible.get("start-content-pane"), Some(&false));
     }
 }
 
@@ -615,7 +564,7 @@ mod all_programs_rule_tests {
     use crate::async_projection::tests::start_test_app;
 
     #[test]
-    fn all_programs_rows_sort_case_insensitively_under_headers() {
+    fn all_programs_rows_are_one_flat_case_insensitive_list() {
         let mut model = StartModel::new(vec![
             start_test_app("b.desktop", "beta", "Utility"),
             start_test_app("z.desktop", "Zed", "Utility"),
@@ -628,17 +577,13 @@ mod all_programs_rule_tests {
         let labels: Vec<String> = start_program_rows(&model, StartCategory::All, "")
             .iter()
             .map(|row| match row {
-                ProgramRow::Header(letter) => format!("#{letter}"),
                 ProgramRow::App(app) => app.name.clone(),
-                ProgramRow::Session(_) => "session".to_owned(),
+                other => format!("{other:?}"),
             })
             .collect();
         assert_eq!(
             labels,
-            [
-                "##", "9Lives", "~tilde", "#A", "Alpha", "apple", "#B", "beta", "#Z", "Zed",
-                "session", "session", "session"
-            ]
+            ["9Lives", "Alpha", "apple", "beta", "Zed", "~tilde"]
         );
     }
 

@@ -83,6 +83,12 @@ pub(crate) struct ShellLoop {
     pub(crate) dispatcher: Option<std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
     pub(crate) start_category: StartCategory,
     pub(crate) start_query: String,
+    /// `start.showAllProgramsButton`: All Programs / Back to categories row.
+    pub(crate) start_show_all_programs_button: bool,
+    /// `start.startInAllPrograms`: open directly in the flat application list.
+    pub(crate) start_in_all_programs: bool,
+    /// `start.showSearchBox`: keep the search field visible before typing.
+    pub(crate) start_show_search_box: bool,
     pub(crate) start_selection: flamewm_shell_core::selection::ListSelection,
     /// Highlighted Start row last painted, so a hover repaints only the two changed rows.
     pub(crate) start_highlight: Option<usize>,
@@ -272,6 +278,9 @@ impl ShellLoop {
             dispatcher,
             start_category: StartCategory::All,
             start_query: String::new(),
+            start_show_all_programs_button: false,
+            start_in_all_programs: false,
+            start_show_search_box: false,
             start_selection: flamewm_shell_core::selection::ListSelection::default(),
             start_highlight: None,
             start_scroll: 0,

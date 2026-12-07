@@ -166,6 +166,8 @@ impl ShellLoop {
         ) {
             // Borrow the start fields directly: no `&mut self` call sits between
             // here and the projection, and `icon_loader` is a disjoint field.
+            let show_all_programs_button = self.start_show_all_programs_button;
+            let show_search_box = self.start_show_search_box;
             let loader = self.icon_loader.as_mut();
             let projected = runtime.with_document(self.surfaces.start, |document| {
                 async_projection::project_start_unified(
@@ -174,12 +176,16 @@ impl ShellLoop {
                     self.start_category,
                     &self.start_query,
                     &snapshot.session,
+                    show_all_programs_button,
+                    show_search_box,
                     loader,
                     self.start_scroll,
                 )
             });
             if projected.is_ok() {
                 flamewm_shell::runtime::projection_counter(ProjectionKind::Start).increment();
+                // A changed application set changes the row count: keep the popup fitted.
+                self.refit_start_surface(runtime);
                 let _ = runtime.redraw(self.surfaces.start);
             }
         }

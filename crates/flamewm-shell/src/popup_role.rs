@@ -145,13 +145,12 @@ mod popup_contract_tests {
         }
     }
 
-    /// Real CSS intrinsic for each role. Start is `.start-menu`
-    /// (`width:550px`) by the tallest child box, `.start-content-pane`
-    /// (`min-height:420px`): the pre-A12-3 `292x380` was the left-pane width
-    /// and a stale height, so the surface was mapped ~250px too narrow.
+    /// Real CSS intrinsic for each role. Start is the rail column: `.start-left-pane`
+    /// (`width:255px`) with nine 32px category rows, the All Programs row and the 45px search
+    /// field. The flyout is absolutely placed and the runtime projection widens the surface.
     fn expected_intrinsic(role: PopupRole) -> Size {
         match role {
-            PopupRole::Start => Size::new(550, 420),
+            PopupRole::Start => Size::new(255, 375),
             PopupRole::Media => Size::new(310, 200),
             PopupRole::Audio => Size::new(310, 220),
             PopupRole::Network => Size::new(310, 260),
@@ -234,8 +233,8 @@ mod popup_contract_tests {
         )
         .expect("start placement");
         assert!(start.rect.bottom() <= 597, "start {:?}", start.rect);
-        // A12-3: at 1350x641 the real CSS intrinsic (550x420) fits, so Start
-        // must open at it uncapped. A stale 292x380 fails this pin.
+        // At 1350x641 the rail intrinsic fits, so Start opens at it uncapped; the runtime
+        // projection then widens the same surface when the flyout is shown.
         let start_intrinsic = expected_intrinsic(PopupRole::Start);
         assert_eq!(
             (start.rect.width, start.rect.height),

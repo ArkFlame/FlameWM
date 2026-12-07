@@ -615,6 +615,33 @@ fn start_backdrop_percents_read_flat_keys_with_defaults() {
 }
 
 #[test]
+fn start_layout_settings_read_their_keys_with_off_defaults() {
+    use flamewm_api::settings::{
+        START_SHOW_ALL_PROGRAMS_BUTTON_KEY, START_SHOW_SEARCH_BOX_KEY,
+        START_START_IN_ALL_PROGRAMS_KEY,
+    };
+    assert!(!start_show_all_programs_button(None));
+    assert!(!start_in_all_programs(None));
+    assert!(!start_show_search_box(None));
+    let mut snapshot = SettingsSnapshot::new(3);
+    assert!(!start_show_all_programs_button(Some(&snapshot)));
+    assert!(!start_in_all_programs(Some(&snapshot)));
+    assert!(!start_show_search_box(Some(&snapshot)));
+    for key in [
+        START_SHOW_ALL_PROGRAMS_BUTTON_KEY,
+        START_START_IN_ALL_PROGRAMS_KEY,
+        START_SHOW_SEARCH_BOX_KEY,
+    ] {
+        snapshot
+            .values
+            .insert(key.to_owned(), SettingValue::Boolean(true));
+    }
+    assert!(start_show_all_programs_button(Some(&snapshot)));
+    assert!(start_in_all_programs(Some(&snapshot)));
+    assert!(start_show_search_box(Some(&snapshot)));
+}
+
+#[test]
 fn dock_pill_follows_the_taskbar_material_and_outline() {
     let blur_only = snapshot_with("taskbarMaterialMode", "blur-only");
     let mut doc = RecordingUiDoc::default();

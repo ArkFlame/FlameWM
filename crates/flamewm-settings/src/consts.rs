@@ -88,6 +88,9 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "wallpaper-share-on",
     "night-shift-on",
     "night-shift-schedule-on",
+    "start-all-programs-button-on",
+    "start-in-all-programs-on",
+    "start-search-box-on",
 ];
 /// Boolean ON/OFF twins: (setting key, ON id, OFF id, default when the key is absent).
 pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
@@ -372,6 +375,24 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "nightShiftSchedule",
         "night-shift-schedule-on",
         "night-shift-schedule-off",
+        false,
+    ),
+    (
+        "start.showAllProgramsButton",
+        "start-all-programs-button-on",
+        "start-all-programs-button-off",
+        false,
+    ),
+    (
+        "start.startInAllPrograms",
+        "start-in-all-programs-on",
+        "start-in-all-programs-off",
+        false,
+    ),
+    (
+        "start.showSearchBox",
+        "start-search-box-on",
+        "start-search-box-off",
         false,
     ),
 ];

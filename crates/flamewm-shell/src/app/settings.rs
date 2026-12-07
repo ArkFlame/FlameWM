@@ -43,6 +43,12 @@ impl ShellLoop {
         }
         self.start_model.show_all_by_default =
             crate::settings_projection::start_show_all_by_default(Some(snapshot));
+        self.start_show_all_programs_button =
+            crate::settings_projection::start_show_all_programs_button(Some(snapshot));
+        self.start_in_all_programs =
+            crate::settings_projection::start_in_all_programs(Some(snapshot));
+        self.start_show_search_box =
+            crate::settings_projection::start_show_search_box(Some(snapshot));
         // A hidden taskbar item closes its open quick-control popup.
         let items = crate::entry::settings_projection::taskbar_items(Some(snapshot));
         if self

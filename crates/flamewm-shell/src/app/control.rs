@@ -274,6 +274,8 @@ impl ShellLoop {
                         continue;
                     };
                     self.start_category = category;
+                    // A rail hover always leaves the flat list: the flyout shows the category.
+                    self.start_model.view = flamewm_shell_core::start_menu::StartView::Categories;
                     self.start_open = true;
                     self.start_selection.reset();
                     self.start_scroll = 0;

@@ -67,6 +67,20 @@ pub fn category_after_favorites(category: StartCategory, favorites_empty: bool) 
     }
 }
 
+/// View Start opens in: `start.startInAllPrograms` wins, then the legacy
+/// `showAllProgramsByDefault`, else the category rail.
+#[must_use]
+pub fn start_view_on_open(
+    start_in_all_programs: bool,
+    show_all_by_default: bool,
+) -> flamewm_shell_core::start_menu::StartView {
+    if start_in_all_programs || show_all_by_default {
+        flamewm_shell_core::start_menu::StartView::AllPrograms
+    } else {
+        flamewm_shell_core::start_menu::StartView::Categories
+    }
+}
+
 #[must_use]
 pub fn state(applications: Vec<DesktopApplication>) -> StartState {
     StartModel::new(applications)
@@ -74,7 +88,16 @@ pub fn state(applications: Vec<DesktopApplication>) -> StartState {
 
 #[cfg(test)]
 mod category_fallback_tests {
-    use super::{category_after_favorites, StartCategory};
+    use super::{StartCategory, category_after_favorites, start_view_on_open};
+    use flamewm_shell_core::start_menu::StartView;
+
+    #[test]
+    fn open_view_follows_the_all_programs_settings() {
+        assert_eq!(start_view_on_open(false, false), StartView::Categories);
+        assert_eq!(start_view_on_open(true, false), StartView::AllPrograms);
+        assert_eq!(start_view_on_open(false, true), StartView::AllPrograms);
+        assert_eq!(start_view_on_open(true, true), StartView::AllPrograms);
+    }
 
     #[test]
     fn empty_favorites_view_falls_back_to_all() {

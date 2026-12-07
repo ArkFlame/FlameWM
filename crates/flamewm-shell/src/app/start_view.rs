@@ -3,13 +3,12 @@
 use super::*;
 
 impl ShellLoop {
-    /// Returns the list to the view `show_all_by_default` selects (on open and close).
+    /// Returns the list to the view `startInAllPrograms` (or the legacy default) selects.
     pub(crate) fn reset_start_view(&mut self) {
-        self.start_model.view = if self.start_model.show_all_by_default {
-            flamewm_shell_core::start_menu::StartView::AllPrograms
-        } else {
-            flamewm_shell_core::start_menu::StartView::Categories
-        };
+        self.start_model.view = crate::start::start_view_on_open(
+            self.start_in_all_programs,
+            self.start_model.show_all_by_default,
+        );
     }
 
     /// Projects and presents the Start group on `output`. Returns `false` when
@@ -55,6 +54,8 @@ impl ShellLoop {
         // Borrowed, not cloned: the query used to be cloned into a fresh String on every
         // projection. Disjoint fields keep the borrow legal next to the loader.
         let query = &self.start_query;
+        let show_all_programs_button = self.start_show_all_programs_button;
+        let show_search_box = self.start_show_search_box;
         let loader = self.icon_loader.as_mut();
         // ONE unified document on the single Start surface: categories +
         // search + app rows + power rows project in one pass, so one
@@ -67,12 +68,33 @@ impl ShellLoop {
                 category,
                 query,
                 &session,
+                show_all_programs_button,
+                show_search_box,
                 loader,
                 scroll_rows,
             )
         })?;
         self.project_start_error_line(runtime);
+        self.refit_start_surface(runtime);
         self.project_start_selection(runtime)
+    }
+
+    /// Re-fits the open Start popup after a projection changed its content size. The surface is
+    /// measured from the one document, so search-field appearance and flyout changes resize it.
+    pub(crate) fn refit_start_surface(&mut self, runtime: &mut SurfaceRuntime) {
+        if !self.start_open || !self.surfaces.is_start_group_open() {
+            return;
+        }
+        let Some(output) = self
+            .popup_session
+            .active()
+            .map(|lease| lease.output.clone())
+        else {
+            return;
+        };
+        if let Err(error) = self.surfaces.open_start_group_for_output(runtime, &output) {
+            eprintln!("flamewm-shell: start refit failed (nonfatal): {error}");
+        }
     }
 
     /// Moves the keyboard selection through the visible Start rows (clamped, no wrap).
@@ -123,6 +145,41 @@ impl ShellLoop {
             self.project_start_selection(runtime)?;
         }
         Ok(())
+    }
+
+    /// Keyboard Right/Enter on the rail: opens the flyout for the current category. All is the
+    /// closed state, so it picks the first rail category.
+    pub(crate) fn open_start_flyout(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+    ) -> Result<(), UiBackendError> {
+        if self.start_model.view == flamewm_shell_core::start_menu::StartView::AllPrograms {
+            return Ok(());
+        }
+        if self.start_category == StartCategory::All {
+            self.start_category = StartCategory::Development;
+        }
+        self.start_scroll = 0;
+        self.start_selection.reset();
+        self.project_start(runtime)
+    }
+
+    /// Keyboard Left: returns to the rail's closed state. All Programs and a typed query keep
+    /// their list.
+    pub(crate) fn close_start_flyout(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+    ) -> Result<(), UiBackendError> {
+        if self.start_model.view == flamewm_shell_core::start_menu::StartView::AllPrograms
+            || !self.start_query.is_empty()
+            || self.start_category == StartCategory::All
+        {
+            return Ok(());
+        }
+        self.start_category = StartCategory::All;
+        self.start_scroll = 0;
+        self.start_selection.reset();
+        self.project_start(runtime)
     }
 
     /// Selectability of the visible Start rows (`false` for letter headers), slot-aligned.
@@ -207,6 +264,9 @@ impl ShellLoop {
         }
         self.ensure_loader();
         let scroll_rows = self.start_scroll;
+        let session = self.shell.snapshot().session;
+        let show_all_programs_button = self.start_show_all_programs_button;
+        let show_search_box = self.start_show_search_box;
         let loader = self.icon_loader.as_mut();
         let model = &self.start_model;
         let (category, query) = (self.start_category, &self.start_query);
@@ -216,6 +276,9 @@ impl ShellLoop {
                 model,
                 category,
                 query,
+                &session,
+                show_all_programs_button,
+                show_search_box,
                 scroll_rows,
                 loader,
             )
@@ -444,6 +507,7 @@ impl ShellLoop {
         }
         self.active_start_launch = None;
         self.project_start_error_line(runtime);
+        self.refit_start_surface(runtime);
         runtime.redraw(self.surfaces.start)?;
         Ok(())
     }

@@ -407,11 +407,28 @@ impl ShellLoop {
         {
             let payload = event.action.text.as_deref().unwrap_or_default();
             if let Some((modifiers, key)) = flamewm_shell::launcher::parse_typed_key(payload) {
+                // KDE rail: Right/Enter opens the flyout, Left returns to the closed rail.
+                if key == "Right" {
+                    self.open_start_flyout(runtime)?;
+                    return Ok(());
+                }
+                if key == "Left" {
+                    self.close_start_flyout(runtime)?;
+                    return Ok(());
+                }
                 if key == "Return" || key == "KP_Enter" {
-                    self.launch_start_slot(
-                        runtime,
-                        self.start_selection.highlighted().unwrap_or(0),
-                    )?;
+                    if self.start_category == flamewm_shell::start::StartCategory::All
+                        && self.start_query.is_empty()
+                        && self.start_model.view
+                            == flamewm_shell_core::start_menu::StartView::Categories
+                    {
+                        self.open_start_flyout(runtime)?;
+                    } else {
+                        self.launch_start_slot(
+                            runtime,
+                            self.start_selection.highlighted().unwrap_or(0),
+                        )?;
+                    }
                     return Ok(());
                 }
                 if let Some(delta) = flamewm_shell::launcher::navigation_delta(modifiers, key) {
@@ -577,7 +594,17 @@ impl ShellLoop {
             let Some(target) = flamewm_shell::start::category_for_action(action) else {
                 return Ok(());
             };
-            if !self.start_view.note_start_view(target, &self.start_query) {
+            // Same view, category and query hovers are free; a view switch re-enables the
+            // first hover so returning from All Programs still opens the flyout. The note
+            // alone cannot prove that: Left/Right change the category without touching it.
+            let note_redundant =
+                !self
+                    .start_view
+                    .note_start_view(self.start_model.view, target, &self.start_query);
+            if note_redundant
+                && self.start_category == target
+                && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories
+            {
                 return Ok(());
             }
             self.start_scroll = 0;

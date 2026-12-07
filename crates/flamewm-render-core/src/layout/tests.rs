@@ -700,7 +700,7 @@ fn clipping_canvas_in_a_squeezed_column_loses_its_height() {
 
 /// Chat-bubble shape from `ui/assistant`: a full-width flex row that packs a shrink-wrapped
 /// bubble (`max-width` 340 px border-box, 9/13 px padding) around one wrapping text run.
-fn chat_bubble_doc(text: &str, font_size: f32) -> RuntimeDocument {
+fn chat_bubble_doc(text: &str, font_size: f32, break_anywhere: bool) -> RuntimeDocument {
     let element = |parent, first_child, next_sibling, style: Style| CompiledNode {
         kind: NodeKind::Element,
         parent,
@@ -752,6 +752,7 @@ fn chat_bubble_doc(text: &str, font_size: f32) -> RuntimeDocument {
                 image: None,
                 style: Style {
                     text_wrap: crate::model::TextWrap::Wrap,
+                    break_anywhere,
                     font_size,
                     ..Style::default()
                 }
@@ -781,7 +782,7 @@ fn shrink_wrapped_bubble_text_keeps_every_glyph_on_one_line() {
     ];
     for font_size in [13.0_f32, 14.0, 15.0] {
         for text in texts {
-            let doc = chat_bubble_doc(text, font_size);
+            let doc = chat_bubble_doc(text, font_size, false);
             let layout = LayoutEngine::compute(&doc, 800.0, 600.0, InteractionState::default());
             let text_box = layout.boxes[3].rect;
             let glyphs = crate::glyphs::advance_width(text, font_size)
@@ -802,10 +803,36 @@ fn shrink_wrapped_bubble_text_keeps_every_glyph_on_one_line() {
 }
 
 #[test]
+fn shrink_wrapped_bubble_splits_with_the_paint_measure() {
+    // The real bubble sets `overflow-wrap:anywhere`, and X11 lays text out with Xft, whose
+    // whole-string advances are rounded. The bubble shrink-wraps to that rounded width and is
+    // re-laid at it, so the split must come from the same measure, not the fractional
+    // render-core caret model (which would drop the last glyph of "Hola" onto a second line).
+    let text = "Hola";
+    let fake = |text: &str, _: f32, _: u16| text.chars().count() as f32 * 5.0;
+    let doc = chat_bubble_doc(text, 14.0, true);
+    let layout = crate::text_layout::with_measure(&fake, || {
+        LayoutEngine::compute(&doc, 800.0, 600.0, InteractionState::default())
+    });
+    let text_box = layout.boxes[3].rect;
+    assert!(
+        text_box.width + 0.01 >= fake(text, 14.0, 400),
+        "{text:?}: text box {} narrower than its measured run",
+        text_box.width
+    );
+    let line_h = crate::text_layout::line_height(14.0);
+    assert!(
+        (text_box.height - line_h).abs() < 0.01,
+        "{text:?} wrapped to {} px tall (one line is {line_h})",
+        text_box.height
+    );
+}
+
+#[test]
 fn long_chat_text_wraps_inside_the_bubble_and_never_leaks_past_it() {
     let text = "a sentence that is long enough to need several lines inside the bubble, \
                 plus one-very-long-token-with-no-spaces-that-must-break-anywhere-ok";
-    let doc = chat_bubble_doc(text, 14.0);
+    let doc = chat_bubble_doc(text, 14.0, false);
     let layout = LayoutEngine::compute(&doc, 800.0, 600.0, InteractionState::default());
     let bubble = layout.boxes[2].rect;
     let text_box = layout.boxes[3].rect;

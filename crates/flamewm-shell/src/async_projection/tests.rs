@@ -24,6 +24,7 @@ pub(crate) struct FakeDoc {
     pub(crate) visible: HashMap<String, bool>,
     pub(crate) fills: HashMap<String, UiColor>,
     pub(crate) sizes: HashMap<String, (f32, f32)>,
+    pub(crate) positions: HashMap<String, (f32, f32)>,
 }
 
 impl UiDocumentAccess for FakeDoc {
@@ -46,7 +47,8 @@ impl UiDocumentAccess for FakeDoc {
     fn toggle(&mut self, _: &str, _: &str, _: bool) -> Result<(), String> {
         Ok(())
     }
-    fn position(&mut self, _: &str, _: f32, _: f32) -> Result<(), String> {
+    fn position(&mut self, id: &str, left: f32, top: f32) -> Result<(), String> {
+        self.positions.insert(id.to_owned(), (left, top));
         Ok(())
     }
     fn size(&mut self, id: &str, width: f32, height: f32) -> Result<(), String> {
@@ -116,6 +118,16 @@ pub(crate) fn project_start_doc(
     category: StartCategory,
     query: &str,
 ) -> FakeDoc {
+    project_start_doc_with(model, category, query, false, false)
+}
+
+pub(crate) fn project_start_doc_with(
+    model: &StartModel,
+    category: StartCategory,
+    query: &str,
+    show_all_programs_button: bool,
+    show_search_box: bool,
+) -> FakeDoc {
     let mut doc = FakeDoc::default();
     project_start_unified(
         &mut doc,
@@ -123,6 +135,8 @@ pub(crate) fn project_start_doc(
         category,
         query,
         &SessionCapabilities::default(),
+        show_all_programs_button,
+        show_search_box,
         None,
         0,
     )
