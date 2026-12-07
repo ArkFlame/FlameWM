@@ -1,3 +1,9 @@
+## 0.2.10 — logout returns to SDDM from nested fallback
+
+- Wayland logout: a session that fell back from DRM to the nested/winit backend no longer skips `loginctl terminate-session`. The compositor could exit 0 and consume the deliberate-logout marker while logind and SDDM kept waiting, so the greeter never came back. Only genuinely non-graphical runs are left alone.
+- Regression: `scripts/tests/session-handoff.sh` R11 reproduces a graphical nested fallback with a stub compositor and asserts `terminate-session` is called; it fails on the old logic and passes on the fix. Full handoff suite: 47/47 checks pass.
+- See docs/SESSION-LOGOUT.md.
+
 ## 0.2.9 — polished polkit prompt with real account names
 
 - Authentication prompt: identity rows are real, selectable buttons instead of a label-only `<select>`. Polkit's uid is resolved through `/etc/passwd`, so the prompt shows `linsaftw` / `enana` rather than `uid 1000`; the numeric uid is only a fallback when no account exists. Selection actions carry the index in the action name, so choosing another offered account works.

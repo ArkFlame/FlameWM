@@ -60,6 +60,11 @@ case "${STUB_MODE:-fail}" in
         : >"$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}"; exit 8 ;;
     logout-marker)  # a requested logout recorded before a crash-like exit
         : >"${FLAMEWM_SESSION_LOGOUT_MARKER:?}"; exit 8 ;;
+    nested-logout)  # DRM stage fails; the nested fallback records the logout and exits
+        if [ "${FLAMEWM_WAYLAND_BACKEND:-}" = winit ]; then
+            : >"${FLAMEWM_SESSION_LOGOUT_MARKER:?}"
+        fi
+        exit 8 ;;
     *) exit 8 ;;
 esac
 EOF
@@ -205,6 +210,18 @@ grep -aq 'terminate-session fixture' "$CASE/loginctl.log" 2>/dev/null
 check "R10 graphical session: loginctl terminate-session requested" $?
 has "cause=session_terminate"; check "R10 session_terminate lifecycle recorded" $?
 (( ELAPSED_MS < 20000 )); check "R10 session termination is bounded (${ELAPSED_MS} ms)" $?
+
+# ---- R11 a graphical session that fell back to nested still ends its logind session --------------
+CASE_R11="$BASE/r11"; mkdir -p "$CASE_R11/runtime"; chmod 700 "$CASE_R11/runtime"
+timeout 40 socat UNIX-LISTEN:"$CASE_R11/runtime/wayland-fixture",fork /dev/null >/dev/null 2>&1 & fixture=$!
+wait_for 5 test -S "$CASE_R11/runtime/wayland-fixture"
+run_chain r11 enter 60 XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-fixture STUB_MODE=nested-logout FLAMEWM_WAYLAND_BACKEND=winit
+kill "$fixture" 2>/dev/null; fixture=""
+has "cause=intentional_logout"; check "R11 nested fallback: the logout marker is honoured" $?
+! has "stage=recovery status=start"; check "R11 nested fallback: no failure screen on logout" $?
+grep -aq 'terminate-session fixture' "$CASE/loginctl.log" 2>/dev/null
+check "R11 nested fallback in a graphical session: loginctl terminate-session requested" $?
+has "cause=session_terminate"; check "R11 nested fallback: session_terminate lifecycle recorded" $?
 
 # ---- X01 no X server of any kind -----------------------------------------------------------------
 run_chain x01 enter 60 STUB_MODE=fail

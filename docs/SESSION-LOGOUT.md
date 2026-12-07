@@ -57,6 +57,18 @@ cleanup, with the hard watchdog already disarmed):
 3. The owned-descendant cleanup (`chain_cleanup` in the Wayland wrapper, the session
    supervisor's `stop_all` for X11) is the fallback for systems without logind.
 
+## Nested fallback regression (0.2.10)
+
+A display-manager session that falls back from DRM to the nested/winit backend
+is still a real login session. `chain_terminate_session` used to skip
+`loginctl terminate-session` whenever the backend was `winit`, so the compositor
+exited with code 0 and the marker was consumed, but logind and SDDM kept waiting
+for the session. The backend check is removed; only non-graphical runs (no
+`XDG_SESSION_ID`, wrong `XDG_SESSION_CLASS`/`XDG_SESSION_TYPE`) are left alone,
+because those never reach the chain finalizer. Script test R11 reproduces the
+nested fallback with a stub compositor and asserts `terminate-session` is
+called; it fails on the old logic and passes on the fix.
+
 ## Competitor precedent
 
 Read from the local `.vendor` corpora (evidence only, never a dependency):

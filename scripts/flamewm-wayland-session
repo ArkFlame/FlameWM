@@ -411,10 +411,11 @@ chain_terminate_session() {
         chain_lifecycle session_terminate skip "not_a_graphical_login_session"
         return 0
     fi
-    if [[ "$backend" == winit ]]; then
-        chain_lifecycle session_terminate skip "nested_session"
-        return 0
-    fi
+    # A nested backend can still be a real display-manager session: the fallback chain reaches it
+    # after DRM fails, and SDDM is waiting for this logind session to end. Skipping termination just
+    # because the backend is winit left the greeter waiting forever. Only non-graphical runs (checked
+    # above) are left alone; a bare nested diagnostic never reaches this chain finalizer.
+    chain_lifecycle session_terminate backend "$backend"
     if command -v loginctl >/dev/null 2>&1; then
         # loginctl signals every process of the session, this wrapper included. Ignore TERM/INT/HUP
         # while the request is in flight so the final records and the exit status are still written.
