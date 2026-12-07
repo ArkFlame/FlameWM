@@ -2,7 +2,9 @@
 
 - Start menu: one category column plus a flyout column that opens on hover, sized to its content (capped to the work area), Plasma-style rows and search field. New settings: `showAllProgramsButton` (off), `startInAllPrograms` (off), `showSearchBox` (off; the field appears when you type and hides again when emptied). Same compositor-owned translucent popup path as the other menus.
 - Ark AI: short user bubbles no longer push their last glyph onto a second line; break-anywhere text now fits with the installed (paint) measure.
-- Not verified live: popup and window corner transparency, Firefox CSD corners, titlebar pass-through, Ark AI blur.
+- Windows: the frame-body fill under decorated windows was a full rectangle, painting black triangles outside the rounded bottom corners; it is now cut out of the corner squares so the windows and desktop behind show through. Seen fixed in a nested capture (xterm over Ark AI).
+- Media and AI usage popovers now get the same translucent fill and compositor blur as Start and the context menus (they were fully transparent).
+- Not verified live: popup corners on hardware, Firefox CSD corners, titlebar pass-through.
 
 ## 0.2.4 — popup translucency path, efficiency pass (~300 redundant updates removed)
 

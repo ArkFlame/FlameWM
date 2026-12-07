@@ -36,6 +36,8 @@ pub enum SurfaceKind {
     Switcher,
     TaskMenu,
     Media,
+    /// The AI usage popover: same frosted surface as Media and Start.
+    Usage,
     Osd,
     /// The auto-hide Dock pill: takes the taskbar material and outline, never its own colours.
     Dock,

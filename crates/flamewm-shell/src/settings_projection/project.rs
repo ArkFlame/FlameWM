@@ -24,6 +24,7 @@ pub fn project(
         SurfaceKind::Switcher => "switcher-popup",
         SurfaceKind::TaskMenu => "task-menu",
         SurfaceKind::Media => "media-popup",
+        SurfaceKind::Usage => "usage-popup",
         SurfaceKind::Osd => "osd",
         SurfaceKind::Dock => "dock-bar",
     };
@@ -155,8 +156,15 @@ pub fn project(
             document.background(root, surface_background(snapshot))?;
             document.corner_radius(root, popup_corner_radius(snapshot))?;
         }
-        SurfaceKind::Media => {
-            // Root contour is always the shared Surfaces border, not the accent.
+        SurfaceKind::Media | SurfaceKind::Usage => {
+            // Root contour is always the shared Surfaces border, not the accent. The root takes the
+            // same translucent fill and blur as Start; `.tray-popup` itself is transparent, which
+            // left these popovers as a glass-less hole.
+            document.background(root, surface_background(snapshot))?;
+            document.node_backdrop(
+                root,
+                Some(flamewm_ui_core::surface::surface_blur_percent(snapshot)),
+            )?;
         }
         SurfaceKind::Osd => {
             // Volume OSD card: the shared surface fill; its outline and pill radius stay in osd.html.

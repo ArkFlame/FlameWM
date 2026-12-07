@@ -108,6 +108,10 @@ const LOCK_COVER: [f32; 4] = CLEAR;
 enum SolidKey {
     /// The frame body painted under one decorated window.
     Backdrop(WindowId),
+    /// The rows of that body inside the top corner arcs, inset so the arcs stay transparent.
+    BackdropTop(WindowId),
+    /// Likewise for the bottom corner arcs.
+    BackdropBottom(WindowId),
     /// The stand-in lock cover of an output, keyed by its physical size.
     LockCover(i32, i32),
     /// The blue-light veil of an output, keyed by its physical size.
@@ -353,14 +357,51 @@ fn client_backdrop_rect(rect: Rect, scale: f64) -> Rectangle<i32, Physical> {
 }
 
 /// Solid frame body in the window material, painted under a client that may not fill its rect.
-fn client_backdrop(id: WindowId, rect: Rect, scale: f64) -> SolidColorRenderElement {
+///
+/// The body is cut out of the rounded corner squares (`radii`: top-left, top-right, bottom-right,
+/// bottom-left, physical px): a full rectangle painted black pixels outside the arcs, where the
+/// windows and desktop behind the frame must show through. The client's own rounded clip covers
+/// the arcs themselves.
+fn client_backdrop(
+    id: WindowId,
+    rect: Rect,
+    scale: f64,
+    radii: [u8; 4],
+) -> Vec<SolidColorRenderElement> {
     let rgb = current_titlebar_material() & 0x00ff_ffff;
     let channel = |shift: u32| f32::from(((rgb >> shift) & 0xff) as u8) / 255.0;
-    stable_solid(
+    let color = [channel(16), channel(8), channel(0), 1.0];
+    let full = client_backdrop_rect(rect, scale);
+    let [tl, tr, br, bl] = radii.map(i32::from);
+    let top = tl.max(tr).min(full.size.h);
+    let bottom = bl.max(br).min(full.size.h - top);
+    let strip = |y: i32, h: i32, left: i32, right: i32| {
+        Rectangle::new(
+            (full.loc.x + left, full.loc.y + y).into(),
+            ((full.size.w - left - right).max(0), h).into(),
+        )
+    };
+    let mut out = Vec::with_capacity(3);
+    out.push(stable_solid(
         SolidKey::Backdrop(id),
-        client_backdrop_rect(rect, scale),
-        [channel(16), channel(8), channel(0), 1.0],
-    )
+        strip(top, full.size.h - top - bottom, 0, 0),
+        color,
+    ));
+    if top > 0 {
+        out.push(stable_solid(
+            SolidKey::BackdropTop(id),
+            strip(0, top, tl, tr),
+            color,
+        ));
+    }
+    if bottom > 0 {
+        out.push(stable_solid(
+            SolidKey::BackdropBottom(id),
+            strip(full.size.h - bottom, bottom, bl, br),
+            color,
+        ));
+    }
+    out
 }
 fn surface_elements(
     renderer: &mut GlowRenderer,
@@ -826,7 +867,11 @@ fn scene_elements_into(
                     // through the gap (KWin and xfwm4 paint a decorated window's body the same way).
                     // Pushed after the surface, so it sits below the client and the titlebar.
                     if !window_backdrop {
-                        out.push(Elem::Solid(client_backdrop(id, managed.rect, scale)));
+                        out.extend(
+                            client_backdrop(id, managed.rect, scale, radii)
+                                .into_iter()
+                                .map(Elem::Solid),
+                        );
                     }
                     let focused = state.focused == Some(id);
                     let titlebar = Rect::new(frame.x, frame.y, frame.w, TITLEBAR_HEIGHT);

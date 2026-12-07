@@ -574,8 +574,16 @@ impl ShellLoop {
             return;
         };
         let percents = crate::entry::settings_projection::start_backdrop_percents(settings);
-        if let Err(error) = runtime.set_popup_backdrop(self.surfaces.start, Some(percents)) {
-            eprintln!("flamewm-shell: start backdrop failed (nonfatal): {error:?}");
+        // The media and AI-usage popovers use the same frosted surface as Start and the
+        // context menus; without it they were fully transparent glass-less rectangles.
+        for (name, surface) in [
+            ("start", self.surfaces.start),
+            ("media", self.surfaces.media),
+            ("usage", self.surfaces.usage),
+        ] {
+            if let Err(error) = runtime.set_popup_backdrop(surface, Some(percents)) {
+                eprintln!("flamewm-shell: {name} backdrop failed (nonfatal): {error:?}");
+            }
         }
     }
 }

@@ -216,6 +216,10 @@ impl ShellLoop {
                 self.surfaces.media,
                 crate::entry::settings_projection::SurfaceKind::Media,
             ),
+            (
+                self.surfaces.usage,
+                crate::entry::settings_projection::SurfaceKind::Usage,
+            ),
         ] {
             runtime.with_document(surface, |document| {
                 crate::entry::settings_projection::project(document, snapshot, kind)
