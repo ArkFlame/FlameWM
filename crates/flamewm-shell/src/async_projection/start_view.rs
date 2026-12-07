@@ -1,4 +1,6 @@
 //! Start menu projection: rail and flyout documents, flyout geometry, highlight and view notes.
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
 use crate::projection::ProgramRow;
 
@@ -170,11 +172,28 @@ pub fn start_scroll_thumb_geometry(
     Some((top, height))
 }
 
+/// Completed flyout document rewrites. A hover on the same row is redundant only when a
+/// projection actually landed after that row was noted; a refused, failed or cancelled rewrite
+/// leaves the note stale and the next hover must retry instead of leaving the column closed.
+static START_PROJECTION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub(crate) fn start_projection_epoch() -> u64 {
+    START_PROJECTION_EPOCH.load(Ordering::SeqCst)
+}
+
+fn bump_start_projection_epoch() -> u64 {
+    START_PROJECTION_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 #[derive(Debug, Default)]
 pub struct StartViewNote {
     last_view: Option<flamewm_shell_core::start_menu::StartView>,
     last_category: Option<StartCategory>,
     last_query: Option<String>,
+    hover: crate::start::StartHoverGate,
+    noted_epoch: u64,
+    noted_generation: u64,
 }
 
 impl StartViewNote {
@@ -185,17 +204,42 @@ impl StartViewNote {
         category: StartCategory,
         query: &str,
     ) -> bool {
-        if self.last_view == Some(view)
+        if self.hover.cancelled() {
+            // A pointer leave or popup close invalidated the noted hover even when the view,
+            // category and query look unchanged. Re-enter must reproject the flyout.
+            self.last_view = None;
+            self.last_category = None;
+            self.last_query = None;
+        }
+        let generation = self.hover.hover(category);
+        let same_state = self.last_view == Some(view)
             && self.last_category == Some(category)
-            && self.last_query.as_deref() == Some(query)
-        {
+            && self.last_query.as_deref() == Some(query);
+        if same_state && self.noted_epoch != start_projection_epoch() {
             redundant_hover_counter().increment();
             return false;
         }
         self.last_view = Some(view);
         self.last_category = Some(category);
         self.last_query = Some(query.to_owned());
+        self.noted_epoch = start_projection_epoch();
+        self.noted_generation = generation;
         true
+    }
+
+    /// Invalidates a pending hover (pointer left the rail or the popup closed). The next hover
+    /// on the same row is a fresh request and cannot be swallowed as redundant.
+    pub fn cancel_hover(&mut self) {
+        self.hover.cancel();
+        self.last_view = None;
+        self.last_category = None;
+        self.last_query = None;
+    }
+
+    /// Generation of the last noted hover, for stale-generation regression checks.
+    #[must_use]
+    pub fn hover_generation(&self) -> u64 {
+        self.noted_generation
     }
 }
 
@@ -223,8 +267,9 @@ impl StartFlyoutContent {
 }
 
 /// Tracks what the flyout document was last projected for and what is currently mapped.
-/// The flyout may only be presented when both name the live Start state, so a category
-/// switch unmaps the old column before the rewrite instead of showing it for one frame.
+/// The flyout may only be presented when the document was rewritten for the live Start state,
+/// so a category switch never shows the previous category's rows even while the surface stays
+/// mapped across the rewrite.
 #[derive(Debug, Default)]
 pub struct StartFlyoutNote {
     projected: Option<StartFlyoutContent>,
@@ -232,11 +277,14 @@ pub struct StartFlyoutNote {
 }
 
 impl StartFlyoutNote {
-    /// Whether the mapped flyout still shows content other than `next`; the caller unmaps it
-    /// before reprojecting.
+    /// Whether the caller must unmap the flyout before rewriting its document for `next`.
+    /// It never must: the rewrite and the reposition happen in one input turn, and
+    /// [`Self::presentation`] refuses any identity that was not projected for the current
+    /// state. Keeping the surface mapped across the rewrite removes the category-switch
+    /// unmap/remap flash while still making a stale first frame impossible.
     #[must_use]
-    pub fn is_stale(&self, next: &StartFlyoutContent) -> bool {
-        self.shown.as_ref().is_some_and(|shown| shown != next)
+    pub fn is_stale(&self, _next: &StartFlyoutContent) -> bool {
+        false
     }
 
     /// Records a completed flyout projection.
@@ -267,6 +315,12 @@ impl StartFlyoutNote {
     /// Records that the flyout surface is unmapped.
     pub fn mark_hidden(&mut self) {
         self.shown = None;
+    }
+
+    /// Identity currently mapped, for regression checks on category switches.
+    #[must_use]
+    pub fn shown_content(&self) -> Option<&StartFlyoutContent> {
+        self.shown.as_ref()
     }
 }
 
@@ -364,7 +418,9 @@ pub fn project_start_flyout(
         };
     document.position(START_FLYOUT_ROOT, 0.0, 0.0)?;
     document.size(START_FLYOUT_ROOT, START_COLUMN_WIDTH, flyout_height)?;
-    project_start_power(document, model, category, query, session)
+    project_start_power(document, model, category, query, session)?;
+    bump_start_projection_epoch();
+    Ok(())
 }
 
 /// Test/document helper: both Start surfaces projected into one document. Production always
@@ -748,8 +804,8 @@ mod tests {
 
         let graphics = StartFlyoutContent::new(&model, StartCategory::Graphics, "");
         assert!(
-            note.is_stale(&graphics),
-            "a different category must be unmapped before it is projected"
+            !note.is_stale(&graphics),
+            "the document is rewritten in place; presentation gates the stale frame"
         );
         assert_eq!(
             note.presentation(&graphics, Some(2), true),
@@ -1031,13 +1087,97 @@ mod tests {
     }
 
     #[test]
-    fn start_view_note_gates_redundant_hover() {
+    fn start_view_note_gates_redundant_hover_only_after_a_projection() {
         use flamewm_shell_core::start_menu::StartView;
         let mut note = StartViewNote::default();
         assert!(note.note_start_view(StartView::Categories, StartCategory::All, ""));
+        // No flyout document landed: the same row must be retried, not deduplicated away.
+        assert!(note.note_start_view(StartView::Categories, StartCategory::All, ""));
+        bump_start_projection_epoch();
         assert!(!note.note_start_view(StartView::Categories, StartCategory::All, ""));
         assert!(note.note_start_view(StartView::Categories, StartCategory::Games, ""));
+        bump_start_projection_epoch();
         assert!(note.note_start_view(StartView::AllPrograms, StartCategory::Games, ""));
+    }
+
+    #[test]
+    fn fast_cross_category_hover_presents_only_the_final_row() {
+        use flamewm_shell_core::start_menu::StartView;
+        let model = StartModel::new(vec![
+            start_test_app("org.example.chess", "Chess", "Game"),
+            start_test_app("org.example.gimp", "GIMP", "Graphics"),
+        ]);
+        let games = StartFlyoutContent::new(&model, StartCategory::Games, "");
+        let graphics = StartFlyoutContent::new(&model, StartCategory::Graphics, "");
+        let session = SessionCapabilities::default();
+        let games_row = start_flyout_row_index(&model, StartCategory::Games, "", &session);
+        let graphics_row = start_flyout_row_index(&model, StartCategory::Graphics, "", &session);
+        assert_ne!(games_row, graphics_row, "two distinct rail rows");
+
+        let mut view_note = StartViewNote::default();
+        let mut flyout = StartFlyoutNote::default();
+        // Three rapid hovers, each with its own projection. The last one must own the surface.
+        for category in [
+            StartCategory::Games,
+            StartCategory::Graphics,
+            StartCategory::Games,
+        ] {
+            assert!(view_note.note_start_view(StartView::Categories, category, ""));
+            bump_start_projection_epoch();
+            flyout.mark_projected(StartFlyoutContent::new(&model, category, ""));
+        }
+        // A stale generation from an earlier row can never be presented.
+        flyout.mark_shown(&graphics);
+        assert_eq!(flyout.presentation(&graphics, graphics_row, true), None);
+        assert_eq!(flyout.presentation(&games, games_row, true), games_row);
+        flyout.mark_shown(&games);
+        assert_eq!(flyout.shown_content(), Some(&games));
+        assert_eq!(flyout.presentation(&games, games_row, true), games_row);
+    }
+
+    #[test]
+    fn cancelled_hover_forces_a_fresh_projection_on_reentry() {
+        use flamewm_shell_core::start_menu::StartView;
+        let mut note = StartViewNote::default();
+        assert!(note.note_start_view(StartView::Categories, StartCategory::Games, ""));
+        bump_start_projection_epoch();
+        assert!(!note.note_start_view(StartView::Categories, StartCategory::Games, ""));
+
+        let last = note.hover_generation();
+        note.cancel_hover();
+        assert!(note.note_start_view(StartView::Categories, StartCategory::Games, ""));
+        assert!(
+            note.hover_generation() > last,
+            "re-entry is a new hover generation"
+        );
+        // With no projection for the re-entry, a second motion still retries.
+        assert!(note.note_start_view(StartView::Categories, StartCategory::Games, ""));
+        bump_start_projection_epoch();
+        assert!(!note.note_start_view(StartView::Categories, StartCategory::Games, ""));
+    }
+
+    #[test]
+    fn flyout_rewrite_keeps_the_surface_mapped_until_presentation() {
+        let model = StartModel::new(vec![
+            start_test_app("org.example.chess", "Chess", "Game"),
+            start_test_app("org.example.gimp", "GIMP", "Graphics"),
+        ]);
+        let games = StartFlyoutContent::new(&model, StartCategory::Games, "");
+        let graphics = StartFlyoutContent::new(&model, StartCategory::Graphics, "");
+        let mut note = StartFlyoutNote::default();
+        note.mark_projected(games.clone());
+        note.mark_shown(&games);
+        assert!(
+            !note.is_stale(&graphics),
+            "no unmap/remap flash between categories"
+        );
+        assert_eq!(
+            note.presentation(&graphics, Some(1), true),
+            None,
+            "the old document is not presented for the new identity"
+        );
+        note.mark_projected(graphics.clone());
+        assert_eq!(note.presentation(&graphics, Some(1), true), Some(1));
     }
 
     #[test]

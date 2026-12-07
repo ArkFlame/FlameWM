@@ -56,6 +56,50 @@ pub fn category_for_action(action: &str) -> Option<StartCategory> {
         .map(|(_, category)| *category)
 }
 
+/// One hover request on the category rail. Every observed hover and every cancel advances the
+/// generation, so a projection prepared before the pointer moved or left cannot be presented
+/// for the row the pointer finally rests on.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StartHoverGate {
+    generation: u64,
+    target: Option<StartCategory>,
+    cancelled: bool,
+}
+
+impl StartHoverGate {
+    /// Observes a hover on `category`; returns the generation of this request.
+    pub fn hover(&mut self, category: StartCategory) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.target = Some(category);
+        self.cancelled = false;
+        self.generation
+    }
+
+    /// Cancels a pending hover (pointer left the rail or the popup closed). A later hover of
+    /// the same row is a fresh request even though its category has not changed.
+    pub fn cancel(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.target = None;
+        self.cancelled = true;
+        self.generation
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub fn target(&self) -> Option<StartCategory> {
+        self.target
+    }
+
+    #[must_use]
+    pub fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+}
+
 /// Category to show after the Favorites list changed: with no favorites the Favorites entry is
 /// hidden, so that view falls back to All.
 #[must_use]
@@ -228,5 +272,34 @@ mod settings_entry_tests {
             vec!["System", "Settings"]
         );
         assert_eq!(model.category_view(StartCategory::System).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod hover_gate_tests {
+    use super::{StartCategory, StartHoverGate};
+
+    #[test]
+    fn hover_gate_fences_stale_requests_and_cancel() {
+        let mut gate = StartHoverGate::default();
+        let games = gate.hover(StartCategory::Games);
+        assert_eq!(gate.target(), Some(StartCategory::Games));
+
+        let graphics = gate.hover(StartCategory::Graphics);
+        assert!(
+            graphics > games,
+            "a new category is a newer hover generation"
+        );
+        assert_eq!(gate.target(), Some(StartCategory::Graphics));
+
+        let cancelled = gate.cancel();
+        assert!(cancelled > graphics);
+        assert_eq!(gate.target(), None, "cancel drops the pending row");
+        assert!(gate.cancelled());
+
+        let games_again = gate.hover(StartCategory::Games);
+        assert!(games_again > cancelled);
+        assert_eq!(gate.target(), Some(StartCategory::Games));
+        assert!(!gate.cancelled(), "a new hover clears the cancel");
     }
 }

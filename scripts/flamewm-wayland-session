@@ -338,6 +338,9 @@ chain_run_bounded() { # seconds command...
 # record: one logout can only excuse one stage exit, and a later crash is a crash again.
 chain_logout_requested() {
     logout_marker_present || return 1
+    # Keep the decision in memory: the marker file is removed before this shell exits, and teardown
+    # bookkeeping (activation-environment restore, D-Bus calls) can still fail afterwards.
+    FLAMEWM_LOGOUT_REQUESTED=1
     rm -f "$FLAMEWM_SESSION_LOGOUT_MARKER" 2>/dev/null || :
     return 0
 }
@@ -347,6 +350,12 @@ chain_logout_requested() {
 # turn a clean compositor exit into a session failure screen.
 logout_marker_present() {
     [[ -n "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" && -e "$FLAMEWM_SESSION_LOGOUT_MARKER" ]]
+}
+
+# True once a logout was recorded, even after the one-shot marker has been consumed. SDDM's helper
+# exits with this session process's status, so every requested logout must end in exit 0.
+logout_requested() {
+    logout_marker_present || [[ "${FLAMEWM_LOGOUT_REQUESTED:-0}" == 1 ]]
 }
 
 # Lifecycle record: recovery_start, recovery_outcome, recovery_helper_exit, cleanup_start, cleanup_end,
@@ -403,36 +412,21 @@ chain_cleanup() { # grace-seconds
     chain_lifecycle cleanup_end "termed=$n,killed=$killed,took_ms=$(( $(chain_now_ms) - t0 ))"
 }
 
-# End the logind session this wrapper belongs to, bounded. A session leader that exits while its
-# logind session stays active leaves the display manager waiting forever: the user sees
-# "Returning to the login screen..." and the greeter never comes back. loginctl terminates every
-# process in the session (the owned-descendant cleanup above is the fallback for non-logind
-# systems). Only a graphical display-manager login is ours to end: a nested run or a console/startx
-# session must return to the shell that started it, never log that shell out.
-chain_terminate_session() {
-    local sid="${XDG_SESSION_ID:-}" type="${XDG_SESSION_TYPE:-}" class="${XDG_SESSION_CLASS:-}"
-    local backend="${CHAIN_BACKEND_ARG:-${FLAMEWM_WAYLAND_BACKEND:-drm}}" rc=0
+# Hand the logind session back to the display manager. This process does NOT call
+# `loginctl terminate-session`: that call signals every process in this logind session, including
+# sddm-helper, which is the parent that waits for our exit status. SDDM's helper exits with that
+# status (HelperApp::sessionFinished -> exit(status)), then closes the PAM session; SDDM only
+# restarts the greeter when the helper exits 0. Killing the session from inside therefore makes the
+# helper die with -1 before it can reap our 0, which is the observed failure screen/cursor.
+#
+# Reference split of ownership: Plasma's startplasma-wayland waits for ksmserver/KWin to finish,
+# stops only its own user target and returns 0; LightDM's TerminateSession lives in the root-owned
+# display-manager `session_stop()`; SDDM never terminates the user session from the session side.
+# Our owned descendants are already gone (chain_cleanup), so there is nothing else to end here.
+chain_release_session() {
+    local sid="${XDG_SESSION_ID:-}" backend="${CHAIN_BACKEND_ARG:-${FLAMEWM_WAYLAND_BACKEND:-drm}}"
     case "$backend" in winit|nested) backend=winit ;; native|drm|'') backend=drm ;; esac
-    chain_lifecycle session_terminate start "session_id=${sid:-none},type=${type:-none},class=${class:-none},backend=$backend"
-    if [[ -z "$sid" || "$class" != user || ( "$type" != wayland && "$type" != x11 ) ]]; then
-        chain_lifecycle session_terminate skip "not_a_graphical_login_session"
-        return 0
-    fi
-    # A nested backend can still be a real display-manager session: the fallback chain reaches it
-    # after DRM fails, and SDDM is waiting for this logind session to end. Skipping termination just
-    # because the backend is winit left the greeter waiting forever. Only non-graphical runs (checked
-    # above) are left alone; a bare nested diagnostic never reaches this chain finalizer.
-    chain_lifecycle session_terminate backend "$backend"
-    if command -v loginctl >/dev/null 2>&1; then
-        # loginctl signals every process of the session, this wrapper included. Ignore TERM/INT/HUP
-        # while the request is in flight so the final records and the exit status are still written.
-        trap '' TERM INT HUP
-        chain_run_bounded 5 loginctl terminate-session "$sid"
-        rc=$?
-        chain_lifecycle session_terminate logind "rc=$rc"
-    else
-        chain_lifecycle session_terminate logind "skipped,loginctl_missing"
-    fi
+    chain_lifecycle session_release done "session_id=${sid:-none},backend=$backend,owner=display_manager,exit=0"
     return 0
 }
 
@@ -516,8 +510,9 @@ chain_finish() { # rc
         kill -TERM "$CHAIN_WATCHDOG_PID" 2>/dev/null || :
         CHAIN_WATCHDOG_PID=""
     fi
-    chain_terminate_session
+    logout_marker_present && FLAMEWM_LOGOUT_REQUESTED=1
     rm -f "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" 2>/dev/null || :
+    chain_release_session
     chain_lifecycle session_exit "rc=$1"
 }
 
@@ -1368,7 +1363,7 @@ restore_activation_environment() {
 restore_activation_environment_on_exit() {
     local exit_status=$?
     trap - EXIT
-    if ! restore_activation_environment && (( exit_status == 0 )) && ! logout_marker_present; then
+    if ! restore_activation_environment && (( exit_status == 0 )) && ! logout_requested; then
         exit_status=1
     fi
     exit "$exit_status"
@@ -1547,7 +1542,7 @@ fi
 # The block the user sees on the VT (and finds later in the cache file). A signal we forwarded
 # ourselves is a requested logout, not a diagnosed failure. The presentation gate above already
 # reported its own reason, so this cannot report the same death twice.
-if (( result != 0 )) && [[ -z "$pending_signal" ]] && (( ! failure_reported )); then
+if (( result != 0 )) && [[ -z "$pending_signal" ]] && (( ! failure_reported )) && ! logout_requested; then
     if (( died_before_ready )); then
         report_failure died_before_ready "$result" "$exit_signal" "${gate_detail:-}"
     else
@@ -1560,7 +1555,7 @@ fi
 if (( ACTIVATION_SNAPSHOT_READY )); then
     trap - EXIT
     if ! restore_activation_environment && (( result == 0 )); then
-        if logout_marker_present; then
+        if logout_requested; then
             # The compositor already recorded a requested logout. The shared systemd user manager is
             # being torn down with the session, so a failed restore is expected here: keep the clean
             # exit and do not print a failure screen to the VT.
@@ -1578,6 +1573,18 @@ if (( xwayland_failed )); then result=3; fi
 
 # A timed-out compositor that then managed to exit 0 is still a failed session start.
 if (( first_frame_timed_out )) && (( result == 0 )); then result=124; fi
+
+# A requested logout is decided by the marker, not by teardown noise. SDDM's helper reaps this
+# process and exits with the same status; only 0 restarts the greeter instead of showing the
+# failure screen. A stage re-exec leaves the marker for its supervisor to consume; a direct run
+# consumes it here so a later crash is still a crash.
+if logout_requested; then
+    FLAMEWM_LOGOUT_REQUESTED=1
+    result=0
+    if [[ -z "${FLAMEWM_SESSION_ATTEMPT:-}" ]]; then
+        rm -f "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" 2>/dev/null || :
+    fi
+fi
 
 exit_detail="elapsed=${elapsed_ms}ms,elapsed_s=${elapsed_s},backend=$backend,signal=${pending_signal:-none},compositor_signal=${exit_signal}"
 (( died_before_ready )) && exit_detail+=",died_before_ready"

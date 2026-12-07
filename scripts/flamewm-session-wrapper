@@ -209,30 +209,15 @@ chain_cleanup() { # grace-seconds
     chain_lifecycle cleanup_end "termed=$n,killed=$killed,took_ms=$(( $(chain_now_ms) - t0 ))"
 }
 
-# End the logind session this wrapper belongs to, bounded. A session leader that exits while its
-# logind session stays active leaves the display manager waiting forever ("Returning to the login
-# screen..." with no greeter). loginctl terminates every process in the session; the session's own
-# supervisor cleanup is the fallback on systems without logind. Only a graphical
-# display-manager login is ours to end: a console/startx session must return to its shell.
-chain_terminate_session() {
-    local sid="${XDG_SESSION_ID:-}" type="${XDG_SESSION_TYPE:-}" class="${XDG_SESSION_CLASS:-}" rc=0
-    chain_lifecycle session_terminate start "session_id=${sid:-none},type=${type:-none},class=${class:-none}"
-    # Own leftovers first (bounded TERM -> KILL); logind then ends whatever escaped the token.
-    chain_cleanup 2
-    if [[ -z "$sid" || "$class" != user || ( "$type" != wayland && "$type" != x11 ) ]]; then
-        chain_lifecycle session_terminate skip "not_a_graphical_login_session"
-        return 0
-    fi
-    if command -v loginctl >/dev/null 2>&1; then
-        # loginctl signals every process of the session, this wrapper included. Ignore TERM/INT/HUP
-        # while the request is in flight so the final records and the exit status are still written.
-        trap '' TERM INT HUP
-        chain_run_bounded 5 loginctl terminate-session "$sid"
-        rc=$?
-        chain_lifecycle session_terminate logind "rc=$rc"
-    else
-        chain_lifecycle session_terminate logind "skipped,loginctl_missing"
-    fi
+# Hand the logind session back to the display manager. A session process must never call
+# `loginctl terminate-session`: logind signals every process in the session, including sddm-helper,
+# which is waiting for our exit status. The helper would exit -1 before seeing our 0 and SDDM would
+# show the failure screen. Plasma ends its own user target and exits 0; LightDM's terminate call is
+# root-owned DM code (session.c session_stop); SDDM's helper closes PAM after reaping us. Our own
+# descendants are ended by chain_cleanup, which is the whole session-side teardown.
+chain_release_session() {
+    local sid="${XDG_SESSION_ID:-}"
+    chain_lifecycle session_release done "session_id=${sid:-none},owner=display_manager,exit=0"
     return 0
 }
 
@@ -557,7 +542,8 @@ session_preflight_missing_libs() { # [binary] -> 0 clean; otherwise the next fal
 
 if (( CHAIN_WANTED )); then
     chain_supervisor "$@"; chain_rc=$?
-    chain_terminate_session
+    chain_cleanup 2
+    chain_release_session
     rm -f "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" 2>/dev/null || :
     exit "$chain_rc"
 fi

@@ -80,8 +80,13 @@ chmod 700 "$STUBS"/*
 # Launcher: records the entrypoint pid (socat EXEC cannot carry commas or colons), then becomes it.
 cat >"$BIN/launch.sh" <<'EOF'
 #!/bin/bash
-echo $$ >"$HANDOFF_PIDFILE"
-exec bash "$HANDOFF_BIN/flamewm-wayland-session"
+# Keep the wrapper (not this launcher) as the pid the tests signal, and print its real exit status
+# through the pty: SDDM's helper reaps exactly that status and only 0 restarts the greeter.
+bash "$HANDOFF_BIN/flamewm-wayland-session" "$@" <&0 &
+entry=$!
+echo "$entry" >"$HANDOFF_PIDFILE"
+wait "$entry"
+printf 'ENTRYPOINT_EXIT=%s\n' "$?"
 EOF
 chmod 700 "$BIN/launch.sh"
 
@@ -206,10 +211,10 @@ fi
 
 # ---- R10 the finalizer ends the graphical logind session, bounded ------------------------------
 run_chain r10 enter 60 XDG_SESSION_TYPE=wayland
-grep -aq 'terminate-session fixture' "$CASE/loginctl.log" 2>/dev/null
-check "R10 graphical session: loginctl terminate-session requested" $?
-has "cause=session_terminate"; check "R10 session_terminate lifecycle recorded" $?
-(( ELAPSED_MS < 20000 )); check "R10 session termination is bounded (${ELAPSED_MS} ms)" $?
+! grep -aq 'terminate-session' "$CASE/loginctl.log" 2>/dev/null
+check "R10 graphical session: session process leaves logind to the display manager" $?
+has "cause=session_release"; check "R10 session_release lifecycle recorded" $?
+(( ELAPSED_MS < 20000 )); check "R10 finalizer is bounded (${ELAPSED_MS} ms)" $?
 
 # ---- R11 a graphical session that fell back to nested still ends its logind session --------------
 CASE_R11="$BASE/r11"; mkdir -p "$CASE_R11/runtime"; chmod 700 "$CASE_R11/runtime"
@@ -219,9 +224,11 @@ run_chain r11 enter 60 XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-fixture 
 kill "$fixture" 2>/dev/null; fixture=""
 has "cause=intentional_logout"; check "R11 nested fallback: the logout marker is honoured" $?
 ! has "stage=recovery status=start"; check "R11 nested fallback: no failure screen on logout" $?
-grep -aq 'terminate-session fixture' "$CASE/loginctl.log" 2>/dev/null
-check "R11 nested fallback in a graphical session: loginctl terminate-session requested" $?
-has "cause=session_terminate"; check "R11 nested fallback: session_terminate lifecycle recorded" $?
+! grep -aq 'terminate-session' "$CASE/loginctl.log" 2>/dev/null
+check "R11 nested fallback: session process leaves logind to the display manager" $?
+has "cause=session_release"; check "R11 nested fallback: session_release lifecycle recorded" $?
+grep -aq 'ENTRYPOINT_EXIT=0' "$CASE/out"
+check "R11 nested fallback logout: entrypoint exits 0 for sddm-helper" $?
 
 # ---- R12 a failed activation-env restore on a requested logout stays a clean exit ----------------
 CASE_R12="$BASE/r12"; mkdir -p "$CASE_R12/runtime"; chmod 700 "$CASE_R12/runtime"
@@ -229,7 +236,7 @@ CASE_R12="$BASE/r12"; mkdir -p "$CASE_R12/runtime"; chmod 700 "$CASE_R12/runtime
 # Exercise the real shipped teardown function body with a failing restore, once with a logout
 # marker and once without. No compositor is needed for this bookkeeping path.
 fns="$BASE/activation-fns.sh"
-sed -n '/^logout_marker_present()/,/^}/p; /^restore_activation_environment_on_exit()/,/^}/p' \
+sed -n '/^logout_marker_present()/,/^}/p; /^logout_requested()/,/^}/p; /^restore_activation_environment_on_exit()/,/^}/p' \
     "$BIN/flamewm-wayland-session" >"$fns"
 run_restore_exit() { # marker-path
     (
@@ -245,6 +252,24 @@ run_restore_exit "$CASE_R12/runtime/logout-marker"
 check "R12 logout marker: failed activation-env restore keeps exit 0" $?
 run_restore_exit "$CASE_R12/runtime/absent-marker"
 [[ $? == 1 ]]; check "R12 without a logout marker: failed restore still exits 1" $?
+
+# ---- R13 the SDDM handoff: a requested logout exits 0 without a failure screen -------------------
+# The stub compositor records the logout and exits non-zero (crash-like teardown); the chain must
+# still hand the session back with the status SDDM's helper reaps as HELPER_SUCCESS (0), and must
+# not terminate its own logind session (that would kill sddm-helper before it sees the 0).
+CASE_R13="$BASE/r13"; mkdir -p "$CASE_R13/runtime"; chmod 700 "$CASE_R13/runtime"
+timeout 40 socat UNIX-LISTEN:"$CASE_R13/runtime/wayland-fixture",fork /dev/null >/dev/null 2>&1 & fixture=$!
+wait_for 5 test -S "$CASE_R13/runtime/wayland-fixture"
+run_chain r13 enter 60 XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-fixture STUB_MODE=nested-logout FLAMEWM_WAYLAND_BACKEND=winit
+kill "$fixture" 2>/dev/null; fixture=""
+has "cause=intentional_logout"; check "R13 logout recorded as intentional" $?
+! has "stage=recovery status=start"; check "R13 no recovery/failure screen" $?
+! has "reason=activation_environment_restore_failed"; check "R13 no activation-env failure report" $?
+grep -aq 'ENTRYPOINT_EXIT=0' "$CASE/out"
+check "R13 session process exits 0 for sddm-helper to reap" $?
+! grep -aq 'terminate-session' "$CASE/loginctl.log" 2>/dev/null
+check "R13 no session-side loginctl terminate (helper stays alive)" $?
+! compgen -G "$CASE/runtime/flamewm-logout-*" >/dev/null; check "R13 logout marker consumed" $?
 
 # ---- X01 no X server of any kind -----------------------------------------------------------------
 run_chain x01 enter 60 STUB_MODE=fail

@@ -1,3 +1,9 @@
+## 0.2.13 — SDDM-style logout ownership and stable Start flyout
+
+- Logout: the session process no longer calls `loginctl terminate-session` itself. SDDM's helper reaps the session process and exits with its status, so terminating the logind session from inside made the helper die before reaping our exit 0 and produced the failure screen/cursor. Ownership now follows the local references: `.vendor/sddm-develop/src/helper/{HelperApp,UserSession}.cpp`, `.vendor/plasma-workspace/ksmserver/logout.cpp`, `startkde/startplasma.cpp`, `.vendor/lightdm-main/src/session.c` and `.vendor/cosmic-epoch/cosmic-session`. The wrapper cleans its own descendants, records `session_release owner=display_manager`, suppresses failure reports for a requested logout and always exits 0. The X11 wrapper follows the same rule.
+- Start menu: a category hover was marked satisfied even when its flyout projection failed or was still pending, so fast sweeps across categories dropped the final hover and the second column never opened. Hover requests now carry generations; only a successful projection satisfies a note, and stale flyout rewrites no longer unmap/remap the surface.
+- Verification: `scripts/tests/session-handoff.sh` 56/56, `wayland-session-matrix.sh` 150/150, `session-recovery.sh` 14/14, `x11-session-watchdog.sh` 12/12, 182 Cargo suites; real-binary nested logout with a failing activation-env restore exits 0.
+
 ## 0.2.12 — clean logout despite activation-environment restore failure
 
 - On logout, logind tears down the shared systemd user manager while the wrapper restores the activation environment; `busctl UnsetAndSetEnvironment` can fail. The wrapper used to turn the compositor's clean exit 0 into exit 1 and print a `reason=activation_environment_restore_failed` session-failure screen. With a deliberate-logout marker present, that bookkeeping failure is now nonfatal; without a marker it still fails the session.

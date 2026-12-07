@@ -17,7 +17,7 @@
 #   runtime-insecure, missing-binary-127, not-executable-126, sigterm-forward,
 #   sigterm-escalate, log-mode-rotation, socket-xwayland-activation, invalid-backend,
 #   kde-identity-sanitized, desktop-exec-contract, presented-gate, queued-not-presented,
-#   no-frame-queued, activation-restore-failure.
+#   no-frame-queued, activation-restore-failure, abort-before-frame, logout-restore-failure.
 set -uo pipefail
 
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -108,6 +108,15 @@ case "${STUB_RUN:-exit0}" in
         printf "flamewm-wayland: startup timing session=4ms gpu=6ms gbm=1ms egl=2ms renderer=9ms scan=8ms queue=32ms present=48ms\n"
         sleep "${STUB_RUN_SLEEP:-0.4}"
         exit "${STUB_RUN_RC:-0}"
+        ;;
+    logout-marker)
+        # A requested logout: the compositor presents a frame, records the marker and then dies with a
+        # crash-like status. The wrapper must still exit 0 so the SDDM helper can reap success.
+        printf "FLAMEWM-WAYLAND-STARTUP stage=ready status=ok code=6 detail=backend_init t=30ms\n"
+        printf "FLAMEWM-WAYLAND-STARTUP stage=firstframe status=ok code=7 detail=card0 t=32ms\n"
+        printf "FLAMEWM-WAYLAND-STARTUP stage=presented status=ok code=8 detail=card0_crtc_63 t=48ms\n"
+        : > "${FLAMEWM_SESSION_LOGOUT_MARKER:?}"
+        exit "${STUB_RUN_RC:-8}"
         ;;
     abort-early)
         # The Kubuntu incident: the compositor prints its init lines, a native library writes an unprefixed
@@ -602,6 +611,22 @@ check_file_lacks "no-validated-ready" "$LOG" "stage=ready status=ok code=0 detai
 check_file_has "exit-stage-fail" "$LOG" "stage=exit status=fail code=134"
 run_count="$(grep -c "^run$" "$RECORD" 2>/dev/null || true)"
 check_eq "compositor-started-once-no-retry-loop" 1 "${run_count:-0}"
+
+# --- 24. A requested logout is clean even when teardown is noisy: the activation environment is being
+#         torn down with the session, so both restore calls fail. SDDM's helper reaps this exit status;
+#         only 0 restarts the greeter instead of showing the failure screen.
+start_case logout-restore-failure
+add_env STUB_RUN "logout-marker"
+add_env STUB_RUN_RC "8"
+add_env STUB_DBUS_RESTORE_RC "7"
+add_env STUB_BUSCTL_RESTORE_RC "8"
+run_wrapper
+check_eq "exit" 0 "$RUN_RC"
+check_file_lacks "no-failure-report" "$LOG" "reason=activation_environment_restore_failed"
+check_file_has "exit-stage-ok" "$LOG" "stage=exit status=ok code=0"
+check_file_lacks "no-recovery" "$OUT" "FLAMEWM-RECOVERY"
+! compgen -G "$RT/flamewm-logout-*" >/dev/null
+check_eq "marker-consumed" 0 $?
 
 printf '\nSUMMARY cases=%d passed=%d failed=%d\n' "$CASES" "$PASSES" "$FAILS"
 if (( FAILS > 0 )); then
