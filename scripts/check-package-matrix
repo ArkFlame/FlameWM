@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Repeatable FlameWM dependency-matrix gate. Runs native APT in disposable
+# target-release containers; never changes host package lists, status or caches.
+# Usage: scripts/check-package-matrix [--deb PATH] [--only IMAGE ...] [--evidence DIR]
+# Default targets follow docs/DEPENDENCIES.md; EOL Ubuntu releases use old-releases.
+set -Eeuo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+cd "$ROOT"
+VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+DEB="$ROOT/.target/dist/flamewm_${VERSION}_amd64.deb"
+EVIDENCE="$ROOT/.agents/runtime/package-matrix"
+TARGETS=(
+    ubuntu:22.04 ubuntu:24.04 ubuntu:24.10 ubuntu:25.04 ubuntu:25.10
+    ubuntu:26.04 ubuntu:26.10 debian:12 debian:13
+)
+
+while (($#)); do
+    case "$1" in
+        --deb) DEB="$(readlink -f "${2:?--deb needs a path}")"; shift 2 ;;
+        --evidence) EVIDENCE="$(readlink -f -m "${2:?--evidence needs a path}")"; shift 2 ;;
+        --only)
+            TARGETS=(); shift
+            while (($#)) && [[ "$1" != --* ]]; do TARGETS+=("$1"); shift; done ;;
+        -h|--help)
+            printf '%s\n' 'usage: scripts/check-package-matrix [--deb PATH] [--only IMAGE ...] [--evidence DIR]' >&2
+            exit 0 ;;
+        *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
+    esac
+done
+
+[[ -s "$DEB" ]] || { echo "MATRIX-ERROR: missing .deb: $DEB (build it with scripts/build-deb)" >&2; exit 2; }
+command -v docker >/dev/null || { echo 'MATRIX-ERROR: docker is required for isolated target APT' >&2; exit 2; }
+mkdir -p "$EVIDENCE"
+
+# Only 24.10 has moved to old-releases so far; 25.04/25.10 are still on the
+# normal archive. Recheck lifecycle before extending this list.
+is_eol() {
+    case "$1" in
+        ubuntu:24.10) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+fail=0
+for image in "${TARGETS[@]}"; do
+    name="${image//:/_}"; name="${name//\//_}"
+    log="$EVIDENCE/$name.log"
+    eol=0; is_eol "$image" && eol=1
+    printf 'MATRIX: %s (eol=%s) -> %s\n' "$image" "$eol" "$log"
+    docker run --rm -e "EOL=$eol" -v "$DEB:/tmp/flamewm.deb:ro" "$image" bash -c '
+        set -e
+        if [[ "$EOL" == 1 && -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            sed -i "s|archive.ubuntu.com|old-releases.ubuntu.com|g; s|security.ubuntu.com|old-releases.ubuntu.com|g" \
+                /etc/apt/sources.list.d/ubuntu.sources
+        fi
+        if [[ "$EOL" == 1 && -f /etc/apt/sources.list ]]; then
+            sed -i "s|archive.ubuntu.com|old-releases.ubuntu.com|g; s|security.ubuntu.com|old-releases.ubuntu.com|g" \
+                /etc/apt/sources.list
+        fi
+        apt-get update -qq
+        . /etc/os-release
+        printf "OS=%s ARCH=%s\n" "$PRETTY_NAME" "$(dpkg --print-architecture)"
+        for p in polkitd policykit-1 pkexec; do
+            printf "%s=%s\n" "$p" "$(apt-cache policy "$p" | awk "/Candidate:/{print \$2}")"
+        done
+        apt-get -s install /tmp/flamewm.deb
+    ' >"$log" 2>&1 || { echo "MATRIX-FAIL: $image (see $log)" >&2; fail=1; continue; }
+    if grep -Eq 'Unable to locate package|no installation candidate|unmet dependencies|but it is not installable|broken packages' "$log"; then
+        echo "MATRIX-FAIL: $image solver error (see $log)" >&2
+        fail=1
+        continue
+    fi
+    echo "MATRIX-PASS: $image"
+done
+
+((fail == 0)) || { echo 'MATRIX-FAILED: one or more target releases could not resolve the .deb' >&2; exit 1; }
+echo "MATRIX-OK: ${#TARGETS[@]} target releases; evidence in $EVIDENCE"

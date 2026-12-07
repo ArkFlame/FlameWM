@@ -15,6 +15,18 @@ path entries in `docs/ARCHITECTURE_EXCEPTIONS.toml`; no wildcards.
 Keep changes assigned and preserve unrelated work. Runtime, build, and release
 claims require fresh executed evidence; static inspection is not proof.
 
+## Debian dependency gate
+
+Before adding or changing any Debian runtime/build dependency or its version
+constraints: query `apt-intel` (when available) against every supported Ubuntu
+and Debian release and architecture, then confirm with native APT resolution in
+an isolated target-release environment. A `policykit-1`-style transitional name
+is not proof that a binary exists: check exact binary availability, virtual
+`Provides`, source-only results and the solver before pinning a Depends. Treat
+`unknown`, incomplete metadata or a failed solver as a FAILED verification gate,
+never as a reason to guess or loosen security. Keep the dependency matrix test
+(`scripts/check-package-matrix`) runnable without OpenCode.
+
 ## Reference-first rule (`.vendor`)
 
 When in doubt about how to implement something, check how KDE Plasma and other

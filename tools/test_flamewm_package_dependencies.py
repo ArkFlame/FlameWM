@@ -94,6 +94,22 @@ class DependencyTableTests(unittest.TestCase):
                  "xdg-desktop-portal-kde", "polkit-kde-agent-1", "policykit-1-gnome"}
         self.assertFalse(heavy & recommends)
 
+    def test_transitional_names_are_not_hard_dependencies(self):
+        """policykit-1 is a removed transitional binary on recent Ubuntu; it must stay soft.
+
+        polkitd is the real authority and exists on every supported release; the legacy name
+        is only an OR alternative so older repositories still resolve. The same applies to
+        optional tools with graceful fallbacks (fontconfig, x11-utils).
+        """
+        fields = control_fields()
+        self.assertNotIn("policykit-1", fields["Depends"])
+        self.assertNotIn("fontconfig", fields["Depends"])
+        self.assertNotIn("x11-utils", fields["Recommends"])
+        self.assertIn("polkitd", fields["Recommends"])
+        lines = CONTROL.read_text().splitlines()
+        recommends = next(line for line in lines if line.startswith("Recommends:"))
+        self.assertRegex(recommends, r"\bpolkitd \| policykit-1\b")
+
 
 class ArchMappingTests(unittest.TestCase):
     def test_arch_depends_cover_debian_depends(self):
