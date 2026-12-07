@@ -181,7 +181,7 @@ type Compositor = DrmCompositor<
     DrmDeviceFd,
 >;
 
-const CLEAR: [f32; 4] = [0.07, 0.08, 0.11, 1.0];
+const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// Render flags for a pointer path. Hardware keeps `DEFAULT`, which lets the compositor place
 /// `Kind::Cursor` elements on the cursor plane. Software clears that one bit, so the pointer is

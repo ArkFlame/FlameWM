@@ -99,11 +99,13 @@ impl X11App {
         Ok(true)
     }
 
-    /// Transparent ARGB scene clear: 0x00000000, never root_background/BLACK.
+    /// Depth-aware scene clear: transparent ARGB for ordinary surfaces, opaque black for the desktop.
     pub(crate) fn clear_scene(&mut self) -> Result<(), String> {
         // Depth-32 ARGB scene: pixel 0 == 0x00000000 transparent clear.
         // Depth-24 has no alpha: 0x00000000 would be opaque black under the panel corners.
-        let clear = scene_clear_pixel(self.depth);
+        // The desktop is the exception: it is the bottom layer, so it clears to opaque black and
+        // can never expose the root window (whose default background can be white).
+        let clear = surface_clear_pixel(self.role, self.depth);
         unsafe { XSetForeground(self.display, self.gc, clear) };
         self.reset_gc_clip();
         unsafe {

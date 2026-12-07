@@ -246,6 +246,7 @@ pub fn decode_call(call: &WireCall) -> Result<ControlRequest, ControlError> {
         (IFACE_SESSION, "LockPreview") => session_action(call, SessionAction::LockPreview),
         (IFACE_SESSION, "Logout") => session_action(call, SessionAction::Logout),
         (IFACE_SESSION, "Suspend") => session_action(call, SessionAction::Suspend),
+        (IFACE_SESSION, "Hibernate") => session_action(call, SessionAction::Hibernate),
         (IFACE_SESSION, "Reboot") => session_action(call, SessionAction::Reboot),
         (IFACE_SESSION, "Shutdown") => session_action(call, SessionAction::Shutdown),
         (IFACE_SESSION, "ScreensaverPreview") => {
@@ -540,6 +541,7 @@ pub(crate) const fn session_method(action: SessionAction) -> &'static str {
         SessionAction::LockPreview => "LockPreview",
         SessionAction::Logout => "Logout",
         SessionAction::Suspend => "Suspend",
+        SessionAction::Hibernate => "Hibernate",
         SessionAction::Reboot => "Reboot",
         SessionAction::Shutdown => "Shutdown",
         SessionAction::ScreensaverPreview => "ScreensaverPreview",

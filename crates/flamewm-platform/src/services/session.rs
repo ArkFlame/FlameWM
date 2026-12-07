@@ -19,6 +19,7 @@ impl SessionService {
             SessionAction::ScreensaverPreview => caps.lock,
             SessionAction::Logout => caps.logout,
             SessionAction::Suspend => caps.suspend,
+            SessionAction::Hibernate => caps.hibernate,
             SessionAction::Reboot => caps.reboot,
             SessionAction::Shutdown => caps.shutdown,
         };

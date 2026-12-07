@@ -209,6 +209,7 @@ impl SessionPort for FakeEngine {
             lock: false,
             logout: false,
             suspend: false,
+            hibernate: false,
             reboot: false,
             shutdown: false,
         }

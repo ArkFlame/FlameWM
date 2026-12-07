@@ -169,6 +169,12 @@ impl ShellLoop {
             let show_all_programs_button = self.start_show_all_programs_button;
             let show_search_box = self.start_show_search_box;
             let loader = self.icon_loader.as_mut();
+            let searching = !self.start_query.trim().is_empty();
+            let (rail_loader, flyout_loader) = if searching {
+                (loader, None)
+            } else {
+                (None, loader)
+            };
             let rail = runtime.with_document(self.surfaces.start, |document| {
                 async_projection::project_start_rail(
                     document,
@@ -178,6 +184,8 @@ impl ShellLoop {
                     &snapshot.session,
                     show_all_programs_button,
                     show_search_box,
+                    rail_loader,
+                    self.start_scroll,
                 )
             });
             let projected = match rail {
@@ -188,7 +196,7 @@ impl ShellLoop {
                         self.start_category,
                         &self.start_query,
                         &snapshot.session,
-                        loader,
+                        flyout_loader,
                         self.start_scroll,
                         self.start_error.is_some(),
                     )

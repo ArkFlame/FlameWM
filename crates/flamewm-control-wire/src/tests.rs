@@ -362,6 +362,7 @@ fn shell_bootstrap_round_trips_aggregate_snapshots() {
             lock: true,
             logout: true,
             suspend: false,
+            hibernate: true,
             reboot: false,
             shutdown: true,
         },
@@ -384,6 +385,13 @@ fn lock_preview_session_action_round_trips_through_wire_dispatch() {
         decode_call(&WireCall::new(IFACE_SESSION, "Lock", Vec::new())).expect("decode lock"),
         request
     );
+}
+
+#[test]
+fn hibernate_session_action_round_trips_through_wire_dispatch() {
+    let request = ControlRequest::SessionAction(SessionAction::Hibernate);
+    let call = assert_request_round_trip(&request);
+    assert_eq!(call.member, "Hibernate");
 }
 
 #[test]

@@ -292,6 +292,7 @@ impl SessionPort for WaylandDesktop {
             lock: false,
             logout: logout_supported(),
             suspend: power,
+            hibernate: hibernate_supported(),
             reboot: power,
             shutdown: power,
         }
@@ -304,12 +305,16 @@ impl SessionPort for WaylandDesktop {
                 ErrorCode::Unavailable,
                 "logout requires a managed FlameWM session",
             )),
-            SessionAction::Suspend | SessionAction::Reboot | SessionAction::Shutdown => {
+            SessionAction::Suspend
+            | SessionAction::Hibernate
+            | SessionAction::Reboot
+            | SessionAction::Shutdown => {
                 let program = power_program().ok_or_else(|| {
                     FlameError::new(ErrorCode::Unavailable, "systemctl is not installed")
                 })?;
                 let verb = match action {
                     SessionAction::Suspend => "suspend",
+                    SessionAction::Hibernate => "hibernate",
                     SessionAction::Reboot => "reboot",
                     _ => "poweroff",
                 };

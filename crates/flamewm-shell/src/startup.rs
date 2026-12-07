@@ -789,6 +789,8 @@ fn project_panel_critical(
                 &snapshot.session,
                 false,
                 false,
+                None,
+                0,
             )
         })
         .map_err(|error| format!("project start: {error:?}"))?;

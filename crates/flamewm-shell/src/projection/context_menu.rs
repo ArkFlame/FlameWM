@@ -12,13 +12,10 @@ pub fn project_context_menu(
     start_favorites: &[String],
     overflow_highlight: Option<usize>,
 ) -> Result<(), String> {
-    // Shared menu surface (radius + fill) from the Surfaces settings, same owner as desktop menus.
+    // Shared menu surface (radius + glass) from the Surfaces settings, same owner as desktop menus.
     let surface = flamewm_ui_core::context_menu::menu_surface(settings);
     // The shell task-menu popup document holds only the `task-menu` root; desktop roots live in the desktop document.
-    document.background(
-        "task-menu",
-        crate::settings_projection::surface_background(settings),
-    )?;
+    crate::settings_projection::apply_surface_glass(document, settings, "task-menu")?;
     document.corner_radius("task-menu", surface.radius as f32)?;
     for id in [
         "context-task-close",

@@ -28,7 +28,7 @@ pub const START_FLYOUT_ROOT: &str = "start-flyout";
 pub const START_STATUS_ROW_HEIGHT: f32 = 26.0;
 
 /// Rail row of the category the flyout is top-aligned with. `None` means the flyout is closed:
-/// no category is open and neither search nor All Programs is showing a list.
+/// no category is open, the query is non-empty (results live in the rail), or nothing is listed.
 #[must_use]
 pub fn start_flyout_row_index(
     model: &StartModel,
@@ -36,15 +36,19 @@ pub fn start_flyout_row_index(
     query: &str,
     session: &SessionCapabilities,
 ) -> Option<usize> {
-    if !query.trim().is_empty()
-        || model.view == flamewm_shell_core::start_menu::StartView::AllPrograms
-    {
+    // Search results replace the category rail in the Start surface, so no second column.
+    if !query.trim().is_empty() {
+        return None;
+    }
+    if model.view == flamewm_shell_core::start_menu::StartView::AllPrograms {
         return Some(0);
     }
     match category {
         StartCategory::All => None,
         StartCategory::Power if !crate::projection::session_available(*session) => None,
-        _ => Some(category_row_index(category, model, session).unwrap_or(0)),
+        // A category the rail does not list has no row to align with: keep the flyout hidden
+        // instead of falling back to the first row.
+        _ => category_row_index(category, model, session),
     }
 }
 
@@ -69,25 +73,16 @@ pub fn start_flyout_rect(
         x = rail.x - width - gap;
     }
     let x = x.clamp(work_area.x, (work_area.right() - width).max(work_area.x));
-    let top = rail.y
-        + ((START_PANEL_BORDER + START_PANEL_PADDING + row as f32 * START_CATEGORY_ROW_HEIGHT)
-            * scale)
-            .round() as i32;
+    // Row offset through the shared row-height owner: the rail's visible row track and the
+    // flyout's top alignment can never disagree about how tall N category rows are.
+    let row_px = flamewm_shell_core::start_menu::start_menu_height(
+        row,
+        START_CATEGORY_ROW_HEIGHT as u32,
+        u32::MAX,
+    ) as f32;
+    let top = rail.y + ((START_PANEL_BORDER + START_PANEL_PADDING + row_px) * scale).round() as i32;
     let y = top.clamp(work_area.y, (work_area.bottom() - height).max(work_area.y));
     Some(flamewm_api::Rect::new(x, y, width, height))
-}
-
-/// Whether a rail category is listed: Favorites needs a star, Power needs a session capability.
-fn category_visible(
-    category: StartCategory,
-    model: &StartModel,
-    session: &SessionCapabilities,
-) -> bool {
-    match category {
-        StartCategory::Power => crate::projection::session_available(*session),
-        StartCategory::Favorites => !model.favorites().is_empty(),
-        _ => true,
-    }
 }
 
 /// Visible rail row of `category`, in presentation order.
@@ -98,7 +93,7 @@ fn category_row_index(
 ) -> Option<usize> {
     let mut row = 0;
     for (_, value) in crate::start::PRESENTATION_CATEGORIES {
-        if category_visible(value, model, session) {
+        if crate::projection::start_category_visible(value, model, session) {
             if value == category {
                 return Some(row);
             }
@@ -114,12 +109,47 @@ fn session_row_count(session: &SessionCapabilities) -> usize {
         session.lock,
         session.logout,
         session.suspend,
+        session.hibernate,
         session.reboot,
         session.shutdown,
     ]
     .into_iter()
     .filter(|available| *available)
     .count()
+}
+
+/// Session rows the flyout projects for this state: Power only, never during search or the
+/// flat All Programs list.
+fn flyout_session_rows(
+    model: &StartModel,
+    category: StartCategory,
+    query: &str,
+    session: &SessionCapabilities,
+) -> usize {
+    let searching = !query.trim().is_empty();
+    let all_programs = model.view == flamewm_shell_core::start_menu::StartView::AllPrograms;
+    if category == StartCategory::Power && !searching && !all_programs {
+        session_row_count(session)
+    } else {
+        0
+    }
+}
+
+/// Whether the flyout has anything to present for this state: app rows or session rows. An
+/// empty flyout stays unmapped instead of flashing an empty column. A non-empty query is
+/// always presented by the rail's result list, never by the flyout.
+#[must_use]
+pub fn start_flyout_has_content(
+    model: &StartModel,
+    category: StartCategory,
+    query: &str,
+    session: &SessionCapabilities,
+) -> bool {
+    if !query.trim().is_empty() {
+        return false;
+    }
+    crate::projection::start_program_row_count(model, category, query) > 0
+        || flyout_session_rows(model, category, query, session) > 0
 }
 
 /// Thumb `(top, height)` in px on a slot track of `track_px` for `total` rows at `offset`, or
@@ -169,8 +199,81 @@ impl StartViewNote {
     }
 }
 
-/// Rail document projection: category rows, the optional All Programs button and the search
-/// field. The rail never holds the application list; that lives on its own flyout surface.
+/// Identity of one flyout projection: the view, category, query and model generation the
+/// flyout document was rewritten for. Presenting a document projected for a different
+/// identity is exactly the stale first frame (previous category's rows/positions/size).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartFlyoutContent {
+    view: flamewm_shell_core::start_menu::StartView,
+    category: StartCategory,
+    query: String,
+    generation: u64,
+}
+
+impl StartFlyoutContent {
+    #[must_use]
+    pub fn new(model: &StartModel, category: StartCategory, query: &str) -> Self {
+        Self {
+            view: model.view,
+            category,
+            query: query.to_owned(),
+            generation: model.generation(),
+        }
+    }
+}
+
+/// Tracks what the flyout document was last projected for and what is currently mapped.
+/// The flyout may only be presented when both name the live Start state, so a category
+/// switch unmaps the old column before the rewrite instead of showing it for one frame.
+#[derive(Debug, Default)]
+pub struct StartFlyoutNote {
+    projected: Option<StartFlyoutContent>,
+    shown: Option<StartFlyoutContent>,
+}
+
+impl StartFlyoutNote {
+    /// Whether the mapped flyout still shows content other than `next`; the caller unmaps it
+    /// before reprojecting.
+    #[must_use]
+    pub fn is_stale(&self, next: &StartFlyoutContent) -> bool {
+        self.shown.as_ref().is_some_and(|shown| shown != next)
+    }
+
+    /// Records a completed flyout projection.
+    pub fn mark_projected(&mut self, content: StartFlyoutContent) {
+        self.projected = Some(content);
+    }
+
+    /// Row to present at, or `None` while the flyout must stay hidden: only a document
+    /// projected for exactly `current`, with a rail row and content, may be shown.
+    #[must_use]
+    pub fn presentation(
+        &self,
+        current: &StartFlyoutContent,
+        row: Option<usize>,
+        has_content: bool,
+    ) -> Option<usize> {
+        if !has_content || self.projected.as_ref() != Some(current) {
+            return None;
+        }
+        row
+    }
+
+    /// Records that `content` is now mapped.
+    pub fn mark_shown(&mut self, content: &StartFlyoutContent) {
+        self.shown = Some(content.clone());
+    }
+
+    /// Records that the flyout surface is unmapped.
+    pub fn mark_hidden(&mut self) {
+        self.shown = None;
+    }
+}
+
+/// Rail document projection: category rows, the optional All Programs button, the search
+/// field and - while the query is non-empty - the search result list in place of the
+/// categories. Search rows reuse the flyout slot ids inside the rail document; the flyout
+/// surface stays closed while searching.
 #[allow(clippy::too_many_arguments)]
 pub fn project_start_rail(
     document: &mut impl UiDocumentAccess,
@@ -180,6 +283,8 @@ pub fn project_start_rail(
     session: &SessionCapabilities,
     show_all_programs_button: bool,
     show_search_box: bool,
+    loader: Option<&mut IconLoader>,
+    scroll_rows: usize,
 ) -> Result<(), String> {
     crate::projection::project_start(
         document,
@@ -189,6 +294,23 @@ pub fn project_start_rail(
         session,
         show_all_programs_button,
         show_search_box,
+    )?;
+    if query.trim().is_empty() {
+        return Ok(());
+    }
+    let rows = crate::projection::start_program_rows(model, category, query);
+    project_app_window(document, &rows, scroll_rows, loader)?;
+    // The rail grows with the match count up to the eight visible slot rows; the CSS
+    // max-height keeps the overflow scrollable inside the same column.
+    let height = flamewm_shell_core::start_menu::start_menu_height(
+        rows.len().min(START_APP_SLOT_COUNT),
+        START_APP_ROW_HEIGHT,
+        START_APP_SLOT_COUNT as u32 * START_APP_ROW_HEIGHT,
+    ) as f32;
+    document.size(
+        crate::projection::START_SEARCH_RESULTS_NODE,
+        START_COLUMN_WIDTH - START_PANEL_PADDING * 2.0,
+        height,
     )
 }
 
@@ -208,26 +330,29 @@ pub fn project_start_flyout(
     status_row: bool,
 ) -> Result<(), String> {
     bump_start_view_epoch();
+    // Search results are projected into the rail surface; the flyout keeps only category
+    // entries (and the flat All Programs list), so it never becomes a second search column.
+    let searching = !query.trim().is_empty();
     // Rows, not bare apps: All Programs interleaves letter headers, and every slot index maps
     // to one row so headers keep their place in scrolling and slot numbering.
-    let rows = crate::projection::start_program_rows(model, category, query);
-    document.visible("start-applications", !rows.is_empty())?;
-    project_app_window(document, &rows, scroll_rows, loader)?;
+    let rows = if searching {
+        Vec::new()
+    } else {
+        crate::projection::start_program_rows(model, category, query)
+    };
+    document.visible("start-applications", !searching && !rows.is_empty())?;
+    if !searching {
+        project_app_window(document, &rows, scroll_rows, loader)?;
+    }
     // The flyout is its own popup document: size its root to exactly its rows. The popup
     // measure clamps it to the work area and the list scrolls inside when capped.
-    let searching = !query.trim().is_empty();
-    let all_programs = model.view == flamewm_shell_core::start_menu::StartView::AllPrograms;
     let app_rows = rows.len().min(START_APP_SLOT_COUNT);
     let app_height = flamewm_shell_core::start_menu::start_menu_height(
         app_rows,
         START_APP_ROW_HEIGHT,
         START_APP_SLOT_COUNT as u32 * START_APP_ROW_HEIGHT,
     ) as f32;
-    let session_rows = if category == StartCategory::Power && !searching && !all_programs {
-        session_row_count(session)
-    } else {
-        0
-    };
+    let session_rows = flyout_session_rows(model, category, query, session);
     let flyout_height = START_PANEL_BORDER * 2.0
         + START_PANEL_PADDING * 2.0
         + app_height
@@ -257,6 +382,14 @@ pub fn project_start_unified(
     loader: Option<&mut IconLoader>,
     scroll_rows: usize,
 ) -> Result<(), String> {
+    // The loader belongs to whichever surface actually lists rows: the rail in search
+    // mode, the flyout otherwise. The other surface is projected without it.
+    let searching = !query.trim().is_empty();
+    let (rail_loader, flyout_loader) = if searching {
+        (loader, None)
+    } else {
+        (None, loader)
+    };
     project_start_rail(
         document,
         model,
@@ -265,6 +398,8 @@ pub fn project_start_unified(
         session,
         show_all_programs_button,
         show_search_box,
+        rail_loader,
+        scroll_rows,
     )?;
     project_start_flyout(
         document,
@@ -272,7 +407,7 @@ pub fn project_start_unified(
         category,
         query,
         session,
-        loader,
+        flyout_loader,
         scroll_rows,
         false,
     )
@@ -351,6 +486,7 @@ fn project_app_window(
                 use flamewm_api::session::SessionAction;
                 let name = match action {
                     SessionAction::Suspend => "Suspend",
+                    SessionAction::Hibernate => "Hibernate",
                     SessionAction::Reboot => "Restart",
                     _ => "Shut Down",
                 };
@@ -423,6 +559,7 @@ fn project_start_power(
     document.visible("start-session-lock", show_session && session.lock)?;
     document.visible("start-session-logout", show_session && session.logout)?;
     document.visible("start-session-suspend", show_session && session.suspend)?;
+    document.visible("start-session-hibernate", show_session && session.hibernate)?;
     document.visible("start-session-reboot", show_session && session.reboot)?;
     document.visible("start-session-shutdown", show_session && session.shutdown)?;
     Ok(())
@@ -519,6 +656,32 @@ mod tests {
     }
 
     #[test]
+    fn flyout_top_offset_follows_the_core_row_height() {
+        let rail = flamewm_api::Rect::new(100, 100, 255, 234);
+        let work_area = flamewm_api::Rect::new(0, 0, 1350, 597);
+        let top = |row| {
+            start_flyout_rect(
+                rail,
+                1.0,
+                Some(row),
+                flamewm_api::Size::new(255, 100),
+                work_area,
+                START_FLYOUT_GAP,
+            )
+            .expect("flyout placed")
+            .y
+        };
+        assert_eq!(
+            top(3) - top(0),
+            flamewm_shell_core::start_menu::start_menu_height(
+                3,
+                START_CATEGORY_ROW_HEIGHT as u32,
+                u32::MAX
+            ) as i32
+        );
+    }
+
+    #[test]
     fn flyout_rect_flips_left_when_the_right_side_has_no_room() {
         let rail = flamewm_api::Rect::new(1000, 100, 255, 234);
         let work_area = flamewm_api::Rect::new(0, 0, 1350, 597);
@@ -557,11 +720,155 @@ mod tests {
             ),
             None
         );
-        // Search and All Programs keep a flyout even with no category selected.
+        // Search results live in the rail, so a typed query never opens the flyout.
         assert_eq!(
             start_flyout_row_index(&model, StartCategory::All, "calc", &session),
+            None
+        );
+        // All Programs still keeps its flyout even with no category selected.
+        let mut all_programs = model;
+        all_programs.view = flamewm_shell_core::start_menu::StartView::AllPrograms;
+        assert_eq!(
+            start_flyout_row_index(&all_programs, StartCategory::All, "", &session),
             Some(0)
         );
+    }
+
+    #[test]
+    fn flyout_note_never_presents_a_projection_for_another_category() {
+        let model = StartModel::new(vec![
+            start_test_app("org.example.chess", "Chess", "Game"),
+            start_test_app("org.example.gimp", "GIMP", "Graphics"),
+        ]);
+        let games = StartFlyoutContent::new(&model, StartCategory::Games, "");
+        let mut note = StartFlyoutNote::default();
+        note.mark_projected(games.clone());
+        assert_eq!(note.presentation(&games, Some(1), true), Some(1));
+        note.mark_shown(&games);
+
+        let graphics = StartFlyoutContent::new(&model, StartCategory::Graphics, "");
+        assert!(
+            note.is_stale(&graphics),
+            "a different category must be unmapped before it is projected"
+        );
+        assert_eq!(
+            note.presentation(&graphics, Some(2), true),
+            None,
+            "the previous category's projection must never be presented"
+        );
+
+        note.mark_projected(graphics.clone());
+        assert_eq!(note.presentation(&graphics, Some(2), true), Some(2));
+        assert_eq!(
+            note.presentation(&graphics, Some(2), false),
+            None,
+            "an empty flyout stays hidden"
+        );
+        assert_eq!(
+            note.presentation(&graphics, None, true),
+            None,
+            "no rail row keeps the flyout hidden"
+        );
+    }
+
+    #[test]
+    fn hidden_empty_category_shifts_the_flyout_row_index() {
+        let model = StartModel::new(vec![
+            start_test_app("org.example.calc", "Calculator", "Utility"),
+            start_test_app("org.example.chess", "Chess", "Game"),
+        ]);
+        let session = SessionCapabilities::default();
+        // Development is empty and hidden, so Games is the first rail row.
+        assert_eq!(
+            start_flyout_row_index(&model, StartCategory::Games, "", &session),
+            Some(0)
+        );
+        assert_eq!(
+            start_flyout_row_index(&model, StartCategory::Utilities, "", &session),
+            Some(1)
+        );
+        assert_eq!(
+            start_flyout_row_index(&model, StartCategory::Development, "", &session),
+            None,
+            "a category the rail hides has no flyout row"
+        );
+    }
+
+    #[test]
+    fn flyout_content_requires_rows_or_session_actions() {
+        let model = StartModel::new(vec![start_test_app("org.example.chess", "Chess", "Game")]);
+        let session = SessionCapabilities::default();
+        assert!(start_flyout_has_content(
+            &model,
+            StartCategory::Games,
+            "",
+            &session
+        ));
+        assert!(!start_flyout_has_content(
+            &model,
+            StartCategory::Graphics,
+            "",
+            &session
+        ));
+        assert!(!start_flyout_has_content(
+            &model,
+            StartCategory::All,
+            "",
+            &session
+        ));
+        let power_session = SessionCapabilities {
+            shutdown: true,
+            ..SessionCapabilities::default()
+        };
+        assert!(start_flyout_has_content(
+            &model,
+            StartCategory::Power,
+            "",
+            &power_session
+        ));
+    }
+
+    #[test]
+    fn hibernate_capability_projects_its_session_row() {
+        let _guard = icon_test_lock().lock();
+        let model = StartModel::new(Vec::new());
+        let session = SessionCapabilities {
+            hibernate: true,
+            ..SessionCapabilities::default()
+        };
+        assert!(start_flyout_has_content(
+            &model,
+            StartCategory::Power,
+            "",
+            &session
+        ));
+        let mut doc = FakeDoc::default();
+        project_start_flyout(
+            &mut doc,
+            &model,
+            StartCategory::Power,
+            "",
+            &session,
+            None,
+            0,
+            false,
+        )
+        .expect("projects");
+        assert_eq!(doc.visible.get("start-group-power"), Some(&true));
+        assert_eq!(doc.visible.get("start-session-hibernate"), Some(&true));
+        assert_eq!(doc.visible.get("start-session-suspend"), Some(&false));
+    }
+
+    #[test]
+    fn rail_projection_hides_empty_categories() {
+        let _guard = icon_test_lock().lock();
+        let model = StartModel::new(vec![start_test_app("org.example.chess", "Chess", "Game")]);
+        let doc = project_start_doc(&model, StartCategory::All, "");
+        assert_eq!(doc.visible.get("start-category-games"), Some(&true));
+        assert_eq!(doc.visible.get("start-category-development"), Some(&false));
+        assert_eq!(doc.visible.get("start-category-utilities"), Some(&false));
+        assert_eq!(doc.visible.get("start-category-favorites"), Some(&false));
+        assert_eq!(doc.visible.get("start-category-power"), Some(&false));
     }
 
     #[test]
@@ -572,12 +879,13 @@ mod tests {
     }
 
     #[test]
-    fn search_under_category_finds_other_categories_and_keeps_rail() {
+    fn search_replaces_the_rail_with_matches_and_hides_the_flyout() {
         let _guard = icon_test_lock().lock();
         let model = StartModel::new(vec![
             start_test_app("org.example.calc", "Calculator", "Utility"),
             start_test_app("org.example.chess", "Chess", "Game"),
         ]);
+        let session = SessionCapabilities::default();
         let doc = project_start_doc(&model, StartCategory::Games, "calc");
         assert_eq!(
             doc.texts.get("start-app-slot-1-label").map(String::as_str),
@@ -585,8 +893,49 @@ mod tests {
             "search ignores the selected category"
         );
         assert_eq!(doc.visible.get("start-app-slot-2"), Some(&false));
-        assert_eq!(doc.visible.get("start-categories"), Some(&true));
+        assert_eq!(
+            doc.visible.get("start-categories"),
+            Some(&false),
+            "the result list replaces the category rail"
+        );
+        assert_eq!(doc.visible.get("start-search-results"), Some(&true));
         assert_eq!(doc.visible.get("start-group-power"), Some(&false));
+        // No second popup column while searching.
+        assert_eq!(
+            start_flyout_row_index(&model, StartCategory::Games, "calc", &session),
+            None
+        );
+        assert!(!start_flyout_has_content(
+            &model,
+            StartCategory::Games,
+            "calc",
+            &session
+        ));
+        let content = StartFlyoutContent::new(&model, StartCategory::Games, "calc");
+        let mut note = StartFlyoutNote::default();
+        note.mark_projected(content.clone());
+        assert_eq!(
+            note.presentation(
+                &content,
+                start_flyout_row_index(&model, StartCategory::Games, "calc", &session),
+                start_flyout_has_content(&model, StartCategory::Games, "calc", &session),
+            ),
+            None,
+            "a search projection is never presented in the flyout"
+        );
+
+        // Empty query: the category rail is back and the flyout owns the category list.
+        let doc = project_start_doc(&model, StartCategory::Games, "");
+        assert_eq!(doc.visible.get("start-categories"), Some(&true));
+        assert_eq!(doc.visible.get("start-search-results"), Some(&false));
+        assert_eq!(
+            doc.texts.get("start-app-slot-1-label").map(String::as_str),
+            Some("Chess")
+        );
+        assert_eq!(
+            start_flyout_row_index(&model, StartCategory::Games, "", &session),
+            Some(0)
+        );
     }
 
     #[test]
@@ -923,6 +1272,8 @@ mod markup_tests {
             "start-view-chevron-right",
             "start-view-toggle",
             "start-categories",
+            "start-search-results",
+            "start-scroll-thumb",
         ];
         for name in names {
             assert!(
@@ -936,12 +1287,30 @@ mod markup_tests {
                 "missing flyout node {name}"
             );
         }
+        // Search rows are drawn in the rail document with the same slot ids as the flyout.
         for slot in 1..=crate::async_projection::START_APP_SLOT_COUNT {
             for suffix in ["", "-label", "-icon"] {
                 let id = format!("id=\"start-app-slot-{slot}{suffix}\"");
-                assert!(FLYOUT_HTML.contains(&id), "missing {id}");
+                assert!(FLYOUT_HTML.contains(&id), "missing flyout {id}");
+                assert!(START_HTML.contains(&id), "missing rail search {id}");
             }
         }
         assert!(START_HTML.contains("data-action=\"start.view.toggle\""));
+        assert!(START_HTML.contains("data-action=\"start.app.1\""));
+    }
+
+    /// The static rail markup must list categories in the same order as the computed
+    /// presentation table, so hiding empty rows leaves the computed order.
+    #[test]
+    fn start_markup_lists_categories_in_presentation_order() {
+        let mut last = 0;
+        for (name, _) in crate::start::PRESENTATION_CATEGORIES {
+            let id = format!("id=\"start-category-{name}\"");
+            let at = START_HTML
+                .find(&id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert!(at >= last, "category {name} is out of presentation order");
+            last = at;
+        }
     }
 }

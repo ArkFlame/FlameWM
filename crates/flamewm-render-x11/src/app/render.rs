@@ -417,6 +417,24 @@ pub(crate) fn scene_clear_pixel(depth: i32) -> std::os::raw::c_ulong {
     }
 }
 
+/// Opaque black for a backbuffer of `depth`: ARGB32 keeps alpha in the top byte, so depth 32 needs
+/// `0xff000000` while depth 24 is plain `0`.
+pub(crate) fn opaque_black_pixel(depth: i32) -> std::os::raw::c_ulong {
+    if depth >= 32 { 0xff00_0000 } else { 0 }
+}
+
+/// Background/clear pixel for one surface. The desktop is the bottom layer and must be opaque
+/// black: an unpainted pixel there would otherwise show the root window, whose default background
+/// can be white. Every other role keeps the depth-aware scene clear (transparency is intentional
+/// for docks, menus and overlays).
+pub(crate) fn surface_clear_pixel(role: X11WindowRole, depth: i32) -> std::os::raw::c_ulong {
+    if role == X11WindowRole::Desktop {
+        opaque_black_pixel(depth)
+    } else {
+        scene_clear_pixel(depth)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{background_bind_plan, popup_mask_spans};
@@ -638,6 +656,7 @@ mod layout_reuse_tests {
 #[cfg(test)]
 mod scene_clear_tests {
     use super::*;
+    use crate::X11WindowRole;
 
     #[test]
     fn depth24_scene_clear_is_never_opaque_black() {
@@ -647,6 +666,26 @@ mod scene_clear_tests {
             "corner pixels must not be 0x000000 on depth 24"
         );
         assert_eq!(scene_clear_pixel(32), TRANSPARENT_CLEAR_PIXEL);
+    }
+
+    #[test]
+    fn desktop_surface_clears_to_opaque_black_at_both_depths() {
+        // Depth 24 has no alpha: plain black.
+        assert_eq!(surface_clear_pixel(X11WindowRole::Desktop, 24), 0);
+        // ARGB32 keeps alpha in the top byte: opaque black, never transparent black.
+        assert_eq!(surface_clear_pixel(X11WindowRole::Desktop, 32), 0xff00_0000);
+    }
+
+    #[test]
+    fn non_desktop_surfaces_keep_the_intentional_transparency() {
+        assert_eq!(
+            surface_clear_pixel(X11WindowRole::Dock, 32),
+            TRANSPARENT_CLEAR_PIXEL
+        );
+        assert_eq!(
+            surface_clear_pixel(X11WindowRole::PopupMenu, 24),
+            OPAQUE_SCENE_CLEAR_PIXEL
+        );
     }
 }
 

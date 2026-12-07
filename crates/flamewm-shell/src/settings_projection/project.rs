@@ -115,15 +115,10 @@ pub fn project(
             project_start_icon(document, custom_start_icon(snapshot))?;
         }
         SurfaceKind::Start | SurfaceKind::StartFlyout => {
-            // Start and its flyout column share the surfaceColor/surfaceOpacity pair with the
-            // taskbar and popups; each is its own rounded glass panel.
-            document.background(root, surface_background(snapshot))?;
+            // Start and its flyout column share the one surface glass with the taskbar and
+            // popups; each is its own rounded panel.
+            apply_surface_glass(document, snapshot, root)?;
             document.corner_radius(root, popup_corner_radius(snapshot))?;
-            // Translucent Start blurs the wallpaper beneath it, as desktop menus do (surfaceBlurPercent).
-            document.node_backdrop(
-                root,
-                Some(flamewm_ui_core::surface::surface_blur_percent(snapshot)),
-            )?;
             if surface == SurfaceKind::Start {
                 // Opaque interior token: the menu root already carries the surface alpha, so the
                 // search field must not apply surfaceOpacity a second time.
@@ -154,36 +149,29 @@ pub fn project(
             }
         }
         SurfaceKind::TaskMenu => {
-            // Task menu shares the desktop menu frame (ui/shared/menu.css 1px border); no accent outline.
+            // Task menu shares the desktop menu frame (ui/shared/menu.css 1px border); no accent
+            // outline. Its root still carries the one surface glass.
+            apply_surface_glass(document, snapshot, root)?;
         }
         SurfaceKind::Launcher | SurfaceKind::Switcher => {
-            // Launcher and switcher share the Start surface pair so the popups match in every theme.
-            document.background(root, surface_background(snapshot))?;
+            // Launcher and switcher share the Start surface glass so the popups match in every theme.
+            apply_surface_glass(document, snapshot, root)?;
             document.corner_radius(root, popup_corner_radius(snapshot))?;
         }
         SurfaceKind::Media | SurfaceKind::Usage => {
             // Root contour is always the shared Surfaces border, not the accent. The root takes the
-            // same translucent fill and blur as Start; `.tray-popup` itself is transparent, which
-            // left these popovers as a glass-less hole.
-            document.background(root, surface_background(snapshot))?;
-            document.node_backdrop(
-                root,
-                Some(flamewm_ui_core::surface::surface_blur_percent(snapshot)),
-            )?;
+            // same glass as Start; `.tray-popup` itself is transparent.
+            apply_surface_glass(document, snapshot, root)?;
         }
         SurfaceKind::NotificationCenter => {
             // Same glass as the network popover: `.tray-popup` is transparent, so the root
             // carries the surface fill, its blur and the popup corner radius.
-            document.background(root, surface_background(snapshot))?;
-            document.node_backdrop(
-                root,
-                Some(flamewm_ui_core::surface::surface_blur_percent(snapshot)),
-            )?;
+            apply_surface_glass(document, snapshot, root)?;
             document.corner_radius(root, popup_corner_radius(snapshot))?;
         }
         SurfaceKind::Osd => {
-            // Volume OSD card: the shared surface fill; its outline and pill radius stay in osd.html.
-            document.background(root, surface_background(snapshot))?;
+            // Volume OSD card: the shared surface glass; its outline and pill radius stay in osd.html.
+            apply_surface_glass(document, snapshot, root)?;
         }
         SurfaceKind::Dock => {
             // Pill fill is the taskbar material; the outline comes from project_surface_outline above.
@@ -218,7 +206,7 @@ pub(super) fn dock_pill_alpha(snapshot: &SettingsSnapshot) -> Option<u8> {
     {
         return None;
     }
-    let (opacity, _) = super::glass::start_backdrop_percents(snapshot);
+    let (opacity, _) = super::glass::surface_backdrop_percents(snapshot);
     Some((u16::from(opacity.min(100)) * 255).div_ceil(100) as u8)
 }
 

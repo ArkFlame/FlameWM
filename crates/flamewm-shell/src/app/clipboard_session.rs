@@ -33,6 +33,13 @@ impl ShellLoop {
         // later tick, so opening Super+Shift+V never waits on a control bus round trip.
         let _ = flamewm_shell::control_actions::enqueue_clipboard_list(self.dispatcher.as_ref());
         self.project_clipboard(runtime)?;
+        if let Some(settings) = self.settings_cache.as_ref() {
+            let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);
+            if let Err(error) = runtime.set_popup_backdrop(self.surfaces.clipboard, Some(percents))
+            {
+                eprintln!("flamewm-shell: clipboard backdrop failed (nonfatal): {error:?}");
+            }
+        }
         match self.surfaces.open_clipboard_on(runtime, &target.output) {
             Ok(_) => {
                 self.popup_session.commit(&transition);
@@ -104,7 +111,17 @@ impl ShellLoop {
     /// Re-projects the rows, selection and empty state into the clipboard document.
     fn project_clipboard(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), UiBackendError> {
         let list = &self.clipboard;
-        runtime.with_document(self.surfaces.clipboard, |document| list.project(document))
+        let settings = self.settings_cache.as_ref();
+        runtime.with_document(self.surfaces.clipboard, |document| {
+            if let Some(settings) = settings {
+                crate::entry::settings_projection::apply_surface_glass(
+                    document,
+                    settings,
+                    "clipboard-popup",
+                )?;
+            }
+            list.project(document)
+        })
     }
 
     /// Applies clipboard history replies drained from the control mutation queue. A reply that

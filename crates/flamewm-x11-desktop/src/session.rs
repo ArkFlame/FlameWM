@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) const SESSION_SUPERVISOR_PID: &str = "FLAMEWM_SESSION_SUPERVISOR_PID";
 pub(super) const SESSION_LOGOUT_OWNER: &str = "FLAMEWM_SESSION_LOGOUT_OWNER";
+pub(super) const SESSION_LOGOUT_MARKER: &str = "FLAMEWM_SESSION_LOGOUT_MARKER";
 
 pub(super) static SESSION_LOGOUT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -14,8 +15,27 @@ pub fn session_logout_supported() -> bool {
     )
 }
 
+/// Hibernation needs systemctl and a kernel that advertises disk sleep.
+#[must_use]
+pub fn hibernate_supported() -> bool {
+    std::path::Path::new("/usr/bin/systemctl").exists()
+        && flamewm_api::session::hibernate_state_supported(
+            &std::fs::read_to_string("/sys/power/state").unwrap_or_default(),
+        )
+}
+
 pub fn request_session_logout() {
+    record_logout_marker(std::env::var_os(SESSION_LOGOUT_MARKER).as_deref());
     SESSION_LOGOUT_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Record the requested logout for the session wrapper. Best effort: a missing or unwritable
+/// marker never blocks the logout itself.
+pub(super) fn record_logout_marker(marker: Option<&OsStr>) {
+    let Some(marker) = marker.filter(|marker| !marker.is_empty()) else {
+        return;
+    };
+    let _ = std::fs::write(marker, b"logout\n");
 }
 
 pub fn take_session_logout_request() -> bool {
@@ -51,7 +71,8 @@ mod session_logout_tests {
     use rustix::process::Pid;
 
     use super::{
-        request_session_logout, session_logout_owner_matches, take_session_logout_request,
+        record_logout_marker, request_session_logout, session_logout_owner_matches,
+        take_session_logout_request,
     };
 
     #[test]
@@ -86,5 +107,20 @@ mod session_logout_tests {
         request_session_logout();
         assert!(take_session_logout_request());
         assert!(!take_session_logout_request());
+    }
+
+    #[test]
+    fn requested_logout_writes_the_session_marker() {
+        let marker = std::env::temp_dir().join(format!(
+            "flamewm-x11-logout-marker-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        record_logout_marker(Some(marker.as_os_str()));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"logout\n");
+        let _ = std::fs::remove_file(&marker);
+        record_logout_marker(None);
+        assert!(!marker.exists());
     }
 }

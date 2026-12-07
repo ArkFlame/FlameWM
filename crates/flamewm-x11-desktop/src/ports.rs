@@ -202,6 +202,7 @@ impl SessionPort for X11Desktop {
             lock: Path::new("/usr/bin/loginctl").exists(),
             logout: session_logout_supported(),
             suspend: Path::new("/usr/bin/systemctl").exists(),
+            hibernate: hibernate_supported(),
             reboot: Path::new("/usr/bin/systemctl").exists(),
             shutdown: Path::new("/usr/bin/systemctl").exists(),
         }
@@ -222,6 +223,7 @@ impl SessionPort for X11Desktop {
                 return Ok(());
             }
             SessionAction::Suspend => ("systemctl", &["suspend"]),
+            SessionAction::Hibernate => ("systemctl", &["hibernate"]),
             SessionAction::Reboot => ("systemctl", &["reboot"]),
             SessionAction::Shutdown => ("systemctl", &["poweroff"]),
         };

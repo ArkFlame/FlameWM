@@ -58,13 +58,15 @@ case "${STUB_MODE:-fail}" in
         exit 8 ;;
     plain-socket)  # a regular file where the socket should be
         : >"$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}"; exit 8 ;;
+    logout-marker)  # a requested logout recorded before a crash-like exit
+        : >"${FLAMEWM_SESSION_LOGOUT_MARKER:?}"; exit 8 ;;
     *) exit 8 ;;
 esac
 EOF
 for x in Xvfb Xorg Xephyr startx xinit; do
     printf '#!/bin/sh\nprintf "%s invoked\\n" >>"${STUB_RECORD:-/dev/null}"\nexit 0\n' "$x" >"$STUBS/$x"
 done
-printf '#!/bin/sh\nexit 0\n' >"$STUBS/loginctl"
+printf '#!/bin/sh\nprintf "loginctl %%s\\n" "$*" >>"${STUB_LOGINCTL_RECORD:-/dev/null}"\nexit 0\n' >"$STUBS/loginctl"
 printf '#!/bin/sh\nexit 1\n' >"$STUBS/systemctl"
 printf '#!/bin/sh\nexit 1\n' >"$STUBS/dbus-update-activation-environment"
 printf '#!/bin/sh\n[ "${1:-}" = "--" ] && shift\nexec "$@"\n' >"$STUBS/dbus-run-session"
@@ -105,6 +107,7 @@ run_chain() {
         export FLAMEWM_WAYLAND_BINARY="$STUBS/flamewm-wayland" FLAMEWM_SERVICES_BINARY="$CASE/no-bridge"
         export FLAMEWM_WAYLAND_STARTUP_TIMEOUT_MS=200 FLAMEWM_WAYLAND_SHUTDOWN_TIMEOUT_MS=200 FLAMEWM_WAYLAND_READY_TIMEOUT_MS=200
         export FLAMEWM_RECOVERY_TIMEOUT_S="$tmo" STUB_RECORD="$CASE/stub.log" STUB_LEAK_PID="$CASE/leak.pid"
+        export STUB_LOGINCTL_RECORD="$CASE/loginctl.log"
         export FLAMEWM_SESSION_CLEANUP_GRACE_S=1
         local kv; for kv in "$@"; do export "${kv?}"; done
         if [[ "$mode" == term || "$mode" == hup ]]; then
@@ -185,6 +188,23 @@ has "signal_TERM"; check "R08 TERM recorded as the recovery outcome" $?
 run_chain r08h hup 60
 has "cause=session_exit"; check "R08 HUP during recovery: session_exit reached" $?
 (( ELAPSED_MS < 15000 )); check "R08 HUP: ended promptly (${ELAPSED_MS} ms)" $?
+
+# ---- R09 a requested logout is not a crash: no recovery dialog --------------------------------
+if [[ -d /run/systemd/seats || -d /run/elogind ]]; then
+    run_chain r09 enter 60 STUB_MODE=logout-marker
+    has "cause=intentional_logout"; check "R09 logout marker: chain records an intentional logout" $?
+    ! has "stage=recovery status=start"; check "R09 logout marker: no recovery dialog" $?
+    ! compgen -G "$CASE/runtime/flamewm-logout-*" >/dev/null; check "R09 logout marker: marker consumed" $?
+else
+    printf 'note R09: no systemd-logind/elogind runtime on this host, drm stage would skip\n'
+fi
+
+# ---- R10 the finalizer ends the graphical logind session, bounded ------------------------------
+run_chain r10 enter 60 XDG_SESSION_TYPE=wayland
+grep -aq 'terminate-session fixture' "$CASE/loginctl.log" 2>/dev/null
+check "R10 graphical session: loginctl terminate-session requested" $?
+has "cause=session_terminate"; check "R10 session_terminate lifecycle recorded" $?
+(( ELAPSED_MS < 20000 )); check "R10 session termination is bounded (${ELAPSED_MS} ms)" $?
 
 # ---- X01 no X server of any kind -----------------------------------------------------------------
 run_chain x01 enter 60 STUB_MODE=fail

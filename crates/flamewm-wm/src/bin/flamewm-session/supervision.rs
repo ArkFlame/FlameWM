@@ -132,6 +132,10 @@ pub(super) fn spawn(plan: ProcessPlan) -> Result<Running, String> {
     }
     if plan.role == SessionRole::WindowManager {
         command.env("FLAMEWM_SESSION_LOGOUT_OWNER", "1");
+    } else {
+        // Only the WM records a deliberate logout; a shell or desktop must never consume or
+        // overwrite the session's marker.
+        command.env_remove("FLAMEWM_SESSION_LOGOUT_MARKER");
     }
     for (key, value) in allocator_tuning_defaults(|key| {
         env::var_os(key).is_some() || plan.environment.contains_key(key)

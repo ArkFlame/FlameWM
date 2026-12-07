@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_api::session::SessionCapabilities;
 use flamewm_api::DesktopAppId;
 
 fn application(categories: &[&str]) -> DesktopApplication {
@@ -73,6 +74,93 @@ fn named(id: &str, name: &str) -> DesktopApplication {
     app.id = DesktopAppId::new(id);
     app.name = name.to_owned();
     app
+}
+
+fn catalog(entries: &[(&str, &str, &[&str])]) -> StartModel {
+    StartModel::new(
+        entries
+            .iter()
+            .map(|(id, name, categories)| {
+                let mut app = application(*categories);
+                app.id = DesktopAppId::new(*id);
+                app.name = (*name).to_owned();
+                app
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn rail_lists_only_categories_with_matching_applications() {
+    let model = catalog(&[
+        ("gimp.desktop", "GIMP", &["Graphics"]),
+        ("chess.desktop", "Chess", &["Game"]),
+        ("calc.desktop", "Calculator", &["Utility"]),
+    ]);
+    let session = SessionCapabilities::default();
+    assert_eq!(
+        start_visible_categories(&model, &session),
+        [
+            StartCategory::Games,
+            StartCategory::Graphics,
+            StartCategory::Utilities
+        ],
+        "empty categories are hidden and the rest keep presentation order"
+    );
+    assert!(!start_category_visible(
+        StartCategory::Development,
+        &model,
+        &session
+    ));
+    assert!(start_category_visible(
+        StartCategory::Games,
+        &model,
+        &session
+    ));
+}
+
+#[test]
+fn rail_order_is_stable_regardless_of_catalog_order() {
+    let first = catalog(&[
+        ("a.desktop", "A", &["Graphics"]),
+        ("b.desktop", "B", &["Game"]),
+    ]);
+    let second = catalog(&[
+        ("b.desktop", "B", &["Game"]),
+        ("a.desktop", "A", &["Graphics"]),
+    ]);
+    let session = SessionCapabilities::default();
+    assert_eq!(
+        start_visible_categories(&first, &session),
+        start_visible_categories(&second, &session)
+    );
+}
+
+#[test]
+fn rail_favorites_and_power_follow_stars_and_capabilities() {
+    let mut model = catalog(&[("calc.desktop", "Calculator", &["Utility"])]);
+    let session = SessionCapabilities::default();
+    assert!(
+        !start_visible_categories(&model, &session).contains(&StartCategory::Favorites),
+        "Favorites is hidden without stars"
+    );
+    assert!(
+        !start_visible_categories(&model, &session).contains(&StartCategory::Power),
+        "Power is hidden without a session action"
+    );
+    model.set_favorites(vec!["calc.desktop".into()]);
+    let session = SessionCapabilities {
+        lock: true,
+        ..SessionCapabilities::default()
+    };
+    assert_eq!(
+        start_visible_categories(&model, &session),
+        [
+            StartCategory::Favorites,
+            StartCategory::Utilities,
+            StartCategory::Power
+        ]
+    );
 }
 
 #[test]

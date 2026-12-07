@@ -336,7 +336,7 @@ impl SwitcherController {
             runtime.with_document(surface, |document| {
                 settings_projection::project(document, settings, SurfaceKind::Switcher)
             })?;
-            let (opacity, blur) = settings_projection::start_backdrop_percents(settings);
+            let (opacity, blur) = settings_projection::surface_backdrop_percents(settings);
             runtime.set_popup_backdrop(surface, Some((opacity, blur)))?;
         }
         runtime.with_document(surface, |document| paint(document, frame))?;

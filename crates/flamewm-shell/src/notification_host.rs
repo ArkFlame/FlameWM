@@ -306,7 +306,7 @@ impl NotificationHost {
         // now: the centre is never a transparent hole before the first snapshot, and its
         // open-time backdrop registration always has percents to install.
         let defaults = SettingsSnapshot::new(0);
-        let backdrop = Some(settings_projection::start_backdrop_percents(&defaults));
+        let backdrop = Some(settings_projection::surface_backdrop_percents(&defaults));
         if let Err(error) = runtime.with_document(center, |document| {
             settings_projection::project(
                 document,
@@ -317,6 +317,21 @@ impl NotificationHost {
             eprintln!(
                 "flamewm-shell: notification center default projection failed (nonfatal): {error:?}"
             );
+        }
+        // The toast root is projected with the same defaults, so it is never an opaque CSS card
+        // before the first settings snapshot arrives.
+        if let Err(error) = runtime.with_document(surface, |document| {
+            settings_projection::apply_surface_glass(document, &defaults, "notification-card")
+        }) {
+            eprintln!(
+                "flamewm-shell: notification toast default projection failed (nonfatal): {error:?}"
+            );
+        }
+        if let Err(error) = runtime.set_popup_backdrop(
+            surface,
+            Some(settings_projection::surface_backdrop_percents(&defaults)),
+        ) {
+            eprintln!("flamewm-shell: notification toast backdrop failed (nonfatal): {error:?}");
         }
         Ok(Some(Self {
             provider,
@@ -387,7 +402,7 @@ impl NotificationHost {
             return;
         }
         self.settings_revision = Some(settings.revision);
-        self.backdrop = Some(settings_projection::start_backdrop_percents(settings));
+        self.backdrop = Some(settings_projection::surface_backdrop_percents(settings));
         if let Err(error) = runtime.with_document(self.center, |document| {
             settings_projection::project(
                 document,
@@ -398,6 +413,19 @@ impl NotificationHost {
             eprintln!(
                 "flamewm-shell: notification center settings projection failed (nonfatal): {error:?}"
             );
+        }
+        if let Err(error) = runtime.with_document(self.surface, |document| {
+            settings_projection::apply_surface_glass(document, settings, "notification-card")
+        }) {
+            eprintln!(
+                "flamewm-shell: notification toast settings projection failed (nonfatal): {error:?}"
+            );
+        }
+        if let Err(error) = runtime.set_popup_backdrop(
+            self.surface,
+            Some(settings_projection::surface_backdrop_percents(settings)),
+        ) {
+            eprintln!("flamewm-shell: notification toast backdrop failed (nonfatal): {error:?}");
         }
         self.apply_backdrop(runtime);
         if self.center_open {

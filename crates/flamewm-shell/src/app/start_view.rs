@@ -60,9 +60,31 @@ impl ShellLoop {
         let show_all_programs_button = self.start_show_all_programs_button;
         let show_search_box = self.start_show_search_box;
         let status_row = self.start_error.is_some();
+        // Never leave the previous category (or the default slot placeholders) mapped while
+        // the flyout document is being rewritten for the new one: unmap first, project,
+        // measure/position in `sync_start_flyout`, then show.
+        let flyout_content = async_projection::StartFlyoutContent::new(
+            &self.start_model,
+            category,
+            &self.start_query,
+        );
+        if self.start_flyout_note.is_stale(&flyout_content) {
+            self.surfaces
+                .hide_start_flyout(runtime)
+                .map_err(UiBackendError::Renderer)?;
+            self.start_flyout_note.mark_hidden();
+        }
         let loader = self.icon_loader.as_mut();
+        // The loader belongs to the surface that lists rows: the rail in search mode, the
+        // flyout otherwise. The other document is projected without it.
+        let searching = !self.start_query.trim().is_empty();
+        let (rail_loader, flyout_loader) = if searching {
+            (loader, None)
+        } else {
+            (None, loader)
+        };
         // Two popup documents: the rail keeps categories/search chrome, the flyout owns the
-        // app rows. Each surface measures its own intrinsic and is presented separately.
+        // category app rows. Each surface measures its own intrinsic and is presented separately.
         let start_model = &self.start_model;
         runtime.with_document(self.surfaces.start, |document| {
             async_projection::project_start_rail(
@@ -73,6 +95,8 @@ impl ShellLoop {
                 &session,
                 show_all_programs_button,
                 show_search_box,
+                rail_loader,
+                scroll_rows,
             )
         })?;
         runtime.with_document(self.surfaces.start_flyout, |document| {
@@ -82,11 +106,12 @@ impl ShellLoop {
                 category,
                 query,
                 &session,
-                loader,
+                flyout_loader,
                 scroll_rows,
                 status_row,
             )
         })?;
+        self.start_flyout_note.mark_projected(flyout_content);
         self.project_start_error_line(runtime);
         self.refit_start_surface(runtime);
         self.project_start_selection(runtime)
@@ -113,35 +138,46 @@ impl ShellLoop {
     }
 
     /// Places the flyout popup beside the rail from the hovered category row, or hides it when no
-    /// category (or search / All Programs list) is open. Pure geometry lives in the projection.
+    /// category (or search / All Programs list) is open. A flyout is presented only after its
+    /// document was projected for exactly this Start state and its geometry is measured; any
+    /// other state keeps the surface unmapped instead of showing the previous category.
     pub(crate) fn sync_start_flyout(
         &mut self,
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
         if !self.surfaces.is_start_group_open() {
-            return self
-                .surfaces
-                .hide_start_flyout(runtime)
-                .map_err(UiBackendError::Renderer);
+            return self.hide_start_flyout(runtime);
+        }
+        // Search results replace the rail in the Start surface: no second popup column.
+        if !self.start_query.trim().is_empty() {
+            return self.hide_start_flyout(runtime);
         }
         let session = self.shell.snapshot().session;
+        let content = async_projection::StartFlyoutContent::new(
+            &self.start_model,
+            self.start_category,
+            &self.start_query,
+        );
         let row = async_projection::start_flyout_row_index(
             &self.start_model,
             self.start_category,
             &self.start_query,
             &session,
         );
-        let Some(rail) = self.surfaces.start_rect() else {
-            return self
-                .surfaces
-                .hide_start_flyout(runtime)
-                .map_err(UiBackendError::Renderer);
+        let has_content = async_projection::start_flyout_has_content(
+            &self.start_model,
+            self.start_category,
+            &self.start_query,
+            &session,
+        );
+        let Some(row) = self
+            .start_flyout_note
+            .presentation(&content, row, has_content)
+        else {
+            return self.hide_start_flyout(runtime);
         };
-        let Some(row) = row else {
-            return self
-                .surfaces
-                .hide_start_flyout(runtime)
-                .map_err(UiBackendError::Renderer);
+        let Some(rail) = self.surfaces.start_rect() else {
+            return self.hide_start_flyout(runtime);
         };
         let scale = runtime.surface_ui_scale(self.surfaces.start)?;
         let work_area = self.surfaces.selected_work_area();
@@ -152,12 +188,7 @@ impl ShellLoop {
             work_area,
         ) {
             Ok(size) => size,
-            Err(_) => {
-                return self
-                    .surfaces
-                    .hide_start_flyout(runtime)
-                    .map_err(UiBackendError::Renderer);
-            }
+            Err(_) => return self.hide_start_flyout(runtime),
         };
         let Some(rect) = async_projection::start_flyout_rect(
             rail,
@@ -167,14 +198,22 @@ impl ShellLoop {
             work_area,
             async_projection::START_FLYOUT_GAP,
         ) else {
-            return self
-                .surfaces
-                .hide_start_flyout(runtime)
-                .map_err(UiBackendError::Renderer);
+            return self.hide_start_flyout(runtime);
         };
         self.surfaces
             .show_start_flyout(runtime, rect)
-            .map_err(UiBackendError::Renderer)
+            .map_err(UiBackendError::Renderer)?;
+        self.start_flyout_note.mark_shown(&content);
+        Ok(())
+    }
+
+    /// Unmaps the flyout column and records that nothing is shown.
+    fn hide_start_flyout(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), UiBackendError> {
+        self.surfaces
+            .hide_start_flyout(runtime)
+            .map_err(UiBackendError::Renderer)?;
+        self.start_flyout_note.mark_hidden();
+        Ok(())
     }
 
     /// Moves the keyboard selection through the visible Start rows (clamped, no wrap).
@@ -228,30 +267,40 @@ impl ShellLoop {
     }
 
     /// Keyboard Right/Enter on the rail: opens the flyout for the current category. All is the
-    /// closed state, so it picks the first rail category.
+    /// closed state, so it picks the first category the rail actually lists.
     pub(crate) fn open_start_flyout(
         &mut self,
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
-        if self.start_model.view == flamewm_shell_core::start_menu::StartView::AllPrograms {
+        // While searching the rail already lists the matches: the flyout must never open.
+        if !self.start_query.trim().is_empty()
+            || self.start_model.view == flamewm_shell_core::start_menu::StartView::AllPrograms
+        {
             return Ok(());
         }
-        if self.start_category == StartCategory::All {
-            self.start_category = StartCategory::Development;
+        let session = self.shell.snapshot().session;
+        let visible = projection::start_visible_categories(&self.start_model, &session);
+        if !visible.contains(&self.start_category) {
+            let Some(first) = visible.into_iter().next() else {
+                return Ok(());
+            };
+            self.start_category = first;
         }
         self.start_scroll = 0;
         self.start_selection.reset();
         self.project_start(runtime)
     }
 
-    /// Keyboard Left: returns to the rail's closed state. All Programs and a typed query keep
-    /// their list.
+    /// Keyboard Left: returns to the rail's closed state. All Programs keeps its list; a typed
+    /// query keeps the rail's search results and can never leave a flyout mapped beside them.
     pub(crate) fn close_start_flyout(
         &mut self,
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
+        if !self.start_query.trim().is_empty() {
+            return self.hide_start_flyout(runtime);
+        }
         if self.start_model.view == flamewm_shell_core::start_menu::StartView::AllPrograms
-            || !self.start_query.is_empty()
             || self.start_category == StartCategory::All
         {
             return Ok(());
@@ -339,7 +388,9 @@ impl ShellLoop {
     /// Wheel-tick reprojection of the visible window only. Falls back to the full projection when
     /// icon bindings are stale, because only that path re-requests icons for a new theme.
     fn project_start_window(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), UiBackendError> {
-        if self.start_icons_stale {
+        // Search rows live in the rail, whose window is rewritten by the full projection;
+        // the flyout window path only serves category / All Programs lists.
+        if self.start_icons_stale || !self.start_query.trim().is_empty() {
             return self.project_start(runtime);
         }
         self.ensure_loader();
@@ -457,7 +508,14 @@ impl ShellLoop {
             .highlighted()
             .filter(|index| *index < visible_count);
         let previous = self.start_highlight;
-        runtime.with_document(self.surfaces.start_flyout, |document| {
+        // The highlighted rows live where the list is drawn: the rail during search,
+        // the flyout for category and All Programs lists.
+        let surface = if self.start_query.trim().is_empty() {
+            self.surfaces.start_flyout
+        } else {
+            self.surfaces.start
+        };
+        runtime.with_document(surface, |document| {
             async_projection::project_start_highlight_delta(document, previous, highlighted)
         })?;
         self.start_highlight = highlighted;
@@ -657,7 +715,7 @@ impl ShellLoop {
         let Some(settings) = self.settings_cache.as_ref() else {
             return;
         };
-        let percents = crate::entry::settings_projection::start_backdrop_percents(settings);
+        let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);
         // The media and AI-usage popovers use the same frosted surface as Start and the
         // context menus; without it they were fully transparent glass-less rectangles.
         for (name, surface) in [

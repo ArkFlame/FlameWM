@@ -28,8 +28,14 @@ impl X11App {
             }
         }
         // Same depth-aware clear as `clear_scene`: a depth-24 backbuffer has no alpha, so 0 would
-        // be opaque black in the repainted corners.
-        unsafe { XSetForeground(self.display, self.gc, scene_clear_pixel(self.depth)) };
+        // be opaque black in the repainted corners. The desktop clears opaque black at every depth.
+        unsafe {
+            XSetForeground(
+                self.display,
+                self.gc,
+                surface_clear_pixel(self.role, self.depth),
+            )
+        };
         self.reset_gc_clip();
         unsafe {
             XFillRectangle(

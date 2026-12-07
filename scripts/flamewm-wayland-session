@@ -79,6 +79,8 @@
 # a bounded grace period, then sends SIGKILL to that one pid only; the bridge is stopped afterwards.
 # There is no pkill/killall and no process-group kill. Exit code is the compositor's; 127 (missing
 # binary), 126 (not executable), 3 (XWayland unavailable on the drm backend) and 2 (missing feature) are produced by the wrapper itself.
+# A logout the compositor recorded in FLAMEWM_SESSION_LOGOUT_MARKER ends the chain as intentional
+# even when teardown changes that code; the last chain step also ends the logind session, bounded.
 #
 # Test-only knobs (scripts/tests/wayland-session-matrix.sh; they do not change a real session):
 #   FLAMEWM_WAYLAND_BINARY               compositor path (default /usr/bin/flamewm-wayland)
@@ -142,12 +144,27 @@ CHAIN_GUARD_MAX="${FLAMEWM_CHAIN_GUARD_MAX:-3}"
 CHAIN_ATTEMPTS=0
 CHAIN_CHILD=""
 CHAIN_WATCHDOG_PID=""
+# Effective --backend value seen by the chain supervisor, used to keep the logind finalizer away
+# from nested (winit) runs that are guests of another desktop session.
+CHAIN_BACKEND_ARG=""
 # Private per-run token in every descendant's environment: lets cleanup find reparented orphans.
 # The chain supervisor (no FLAMEWM_SESSION_ATTEMPT) always mints a fresh token so a token inherited from an
 # outer session can never make this run clean up someone else's processes; its attempts reuse it.
 if [[ -z "${FLAMEWM_SESSION_ATTEMPT:-}" || -z "${FLAMEWM_SESSION_TOKEN:-}" ]]; then FLAMEWM_SESSION_TOKEN="$$-${RANDOM}${RANDOM}"; fi
 export FLAMEWM_SESSION_TOKEN
 CHAIN_BINDIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+
+# Deliberate-logout marker: the compositor writes this file before it stops its loop, so the chain
+# can tell a requested logout from a crash even when teardown ends with a non-zero code. The path is
+# fresh per session (pid + random) and exported, so stage re-execs share it and a stale file from an
+# earlier login can never be mistaken for this one.
+if [[ -z "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" ]]; then
+    _logout_dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+    [[ -d "$_logout_dir" && -w "$_logout_dir" ]] || _logout_dir="${TMPDIR:-/tmp}"
+    FLAMEWM_SESSION_LOGOUT_MARKER="$_logout_dir/flamewm-logout-$$-${RANDOM}${RANDOM}"
+fi
+export FLAMEWM_SESSION_LOGOUT_MARKER
+unset _logout_dir
 
 chain_now_ms() {
     local value sec frac
@@ -295,6 +312,36 @@ flamewm_foreign_drm_master_active() {
 # Every wait below is bounded and polls with `read -t` on a private pipe (no sleep, no unbounded wait).
 chain_pause() { read -r -t "$1" <> <(:) 2>/dev/null || :; }
 
+# Run a command with a hard bound. Without `timeout`, poll the pid with `read -t` and escalate
+# TERM then KILL, so a stuck loginctl can never hold the logout forever.
+chain_run_bounded() { # seconds command...
+    local seconds="$1" pid waited=0
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout --foreground -k 2 "$seconds" "$@"
+        return $?
+    fi
+    "$@" & pid=$!
+    while (( waited < seconds * 10 )) && kill -s 0 "$pid" 2>/dev/null; do
+        chain_pause 0.1
+        waited=$(( waited + 1 ))
+    done
+    if kill -s 0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || :
+        chain_pause 0.2
+        kill -KILL "$pid" 2>/dev/null || :
+    fi
+    wait "$pid" 2>/dev/null
+}
+
+# A requested logout is recorded by the compositor in FLAMEWM_SESSION_LOGOUT_MARKER. Consume the
+# record: one logout can only excuse one stage exit, and a later crash is a crash again.
+chain_logout_requested() {
+    [[ -n "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" && -e "$FLAMEWM_SESSION_LOGOUT_MARKER" ]] || return 1
+    rm -f "$FLAMEWM_SESSION_LOGOUT_MARKER" 2>/dev/null || :
+    return 0
+}
+
 # Lifecycle record: recovery_start, recovery_outcome, recovery_helper_exit, cleanup_start, cleanup_end,
 # session_exit. Same line format as the stage records so one grep reads the whole story.
 chain_lifecycle() { # event [detail]
@@ -347,6 +394,38 @@ chain_cleanup() { # grace-seconds
     done
     for pid in "${alive[@]}"; do kill -KILL "$pid" 2>/dev/null && killed=$(( killed + 1 )); done
     chain_lifecycle cleanup_end "termed=$n,killed=$killed,took_ms=$(( $(chain_now_ms) - t0 ))"
+}
+
+# End the logind session this wrapper belongs to, bounded. A session leader that exits while its
+# logind session stays active leaves the display manager waiting forever: the user sees
+# "Returning to the login screen..." and the greeter never comes back. loginctl terminates every
+# process in the session (the owned-descendant cleanup above is the fallback for non-logind
+# systems). Only a graphical display-manager login is ours to end: a nested run or a console/startx
+# session must return to the shell that started it, never log that shell out.
+chain_terminate_session() {
+    local sid="${XDG_SESSION_ID:-}" type="${XDG_SESSION_TYPE:-}" class="${XDG_SESSION_CLASS:-}"
+    local backend="${CHAIN_BACKEND_ARG:-${FLAMEWM_WAYLAND_BACKEND:-drm}}" rc=0
+    case "$backend" in winit|nested) backend=winit ;; native|drm|'') backend=drm ;; esac
+    chain_lifecycle session_terminate start "session_id=${sid:-none},type=${type:-none},class=${class:-none},backend=$backend"
+    if [[ -z "$sid" || "$class" != user || ( "$type" != wayland && "$type" != x11 ) ]]; then
+        chain_lifecycle session_terminate skip "not_a_graphical_login_session"
+        return 0
+    fi
+    if [[ "$backend" == winit ]]; then
+        chain_lifecycle session_terminate skip "nested_session"
+        return 0
+    fi
+    if command -v loginctl >/dev/null 2>&1; then
+        # loginctl signals every process of the session, this wrapper included. Ignore TERM/INT/HUP
+        # while the request is in flight so the final records and the exit status are still written.
+        trap '' TERM INT HUP
+        chain_run_bounded 5 loginctl terminate-session "$sid"
+        rc=$?
+        chain_lifecycle session_terminate logind "rc=$rc"
+    else
+        chain_lifecycle session_terminate logind "skipped,loginctl_missing"
+    fi
+    return 0
 }
 
 # Hard overall deadline for the logout path: after N seconds TERM ourselves (the handler cleans up and
@@ -429,6 +508,8 @@ chain_finish() { # rc
         kill -TERM "$CHAIN_WATCHDOG_PID" 2>/dev/null || :
         CHAIN_WATCHDOG_PID=""
     fi
+    chain_terminate_session
+    rm -f "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" 2>/dev/null || :
     chain_lifecycle session_exit "rc=$1"
 }
 
@@ -482,8 +563,10 @@ chain_supervisor_stages() {
     local -a base_args=()
     while (( $# > 0 )); do
         case "$1" in
-            --backend=*) shift ;;
-            --backend) shift; if (( $# > 0 )) && [[ "$1" != -* ]]; then shift; fi ;;
+            --backend=*) CHAIN_BACKEND_ARG="${1#--backend=}"; shift ;;
+            --backend)
+                shift
+                if (( $# > 0 )) && [[ "$1" != -* ]]; then CHAIN_BACKEND_ARG="$1"; shift; fi ;;
             *) base_args+=("$1"); shift ;;
         esac
     done
@@ -509,6 +592,13 @@ chain_supervisor_stages() {
         env FLAMEWM_SESSION_ATTEMPT="$stage" "$0" ${base_args[@]+"${base_args[@]}"} --backend="$stage" & CHAIN_CHILD=$!
         chain_wait "$CHAIN_CHILD"; rc=$?
         CHAIN_CHILD=""
+        # The compositor recorded a requested logout before exiting: no recovery dialog, whatever
+        # teardown did to the exit code.
+        if chain_logout_requested; then
+            chain_record "$stage" ok intentional_logout 0 "$(chain_works "$stage")" "none" "chain_stopped"
+            chain_clear_guard
+            return 0
+        fi
         if (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )); then
             chain_record "$stage" ok none 0 "$(chain_works "$stage")" "none" "chain_stopped"
             chain_clear_guard
@@ -1079,7 +1169,7 @@ start_ms="$(now_ms)"
 # (crates/flamewm-wm-wayland/src/control.rs:managed_logout), which otherwise reads as
 # "logout unavailable" and hides the entry from the session menu.
 # Both are scoped to the compositor command: they describe this one child, not the session.
-compositor_env=(FLAMEWM_SESSION_LOGOUT_OWNER=1 "FLAMEWM_SESSION_SUPERVISOR_PID=$$")
+compositor_env=(FLAMEWM_SESSION_LOGOUT_OWNER=1 "FLAMEWM_SESSION_SUPERVISOR_PID=$$" "FLAMEWM_SESSION_LOGOUT_MARKER=$FLAMEWM_SESSION_LOGOUT_MARKER")
 if (( ${#compositor_args[@]} > 0 )); then
     env "${compositor_env[@]}" "$SESSION" "${compositor_args[@]}" & session_pid=$!
 else

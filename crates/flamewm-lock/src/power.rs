@@ -388,6 +388,7 @@ mod tests {
             lock: true,
             logout: true,
             suspend: true,
+            hibernate: true,
             reboot: true,
             shutdown: true,
         }

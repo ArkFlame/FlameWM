@@ -18,3 +18,10 @@ fn flat_glass_commits_opaque_fill_and_no_desktop_blur() {
     assert_eq!(titlebar_fill(), (0x0033_3333, 165));
     set_glass_fill(0x0017_2135, 255, 0, true);
 }
+
+/// The first frame before any wallpaper surface exists must be opaque black, never a light
+/// default, so the output cannot flash white at session start.
+#[test]
+fn compositor_clear_is_opaque_black() {
+    assert_eq!(CLEAR, [0.0, 0.0, 0.0, 1.0]);
+}

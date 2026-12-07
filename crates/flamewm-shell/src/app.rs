@@ -5,7 +5,7 @@ use chrono::{Datelike, Local};
 use flamewm_api::settings::{SettingValue, SettingsSnapshot, SettingsTransaction};
 use flamewm_control_core::ControlRequest;
 use flamewm_platform::panel::TaskbarFrame;
-use flamewm_shell::async_projection::{self, StartViewNote};
+use flamewm_shell::async_projection::{self, StartFlyoutNote, StartViewNote};
 use flamewm_shell::icon_loader::{DependentSurface, IconLoader, IconTarget};
 use flamewm_shell::projection::PanelView;
 use flamewm_shell::quick_controls::protocol::OpenResult;
@@ -92,6 +92,8 @@ pub(crate) struct ShellLoop {
     pub(crate) start_selection: flamewm_shell_core::selection::ListSelection,
     /// Highlighted Start row last painted, so a hover repaints only the two changed rows.
     pub(crate) start_highlight: Option<usize>,
+    /// Whether `start_highlight` was painted in the rail (search mode) instead of the flyout.
+    pub(crate) start_highlight_in_rail: bool,
     /// First visible Start application row (rows, not pixels); clamped at use.
     pub(crate) start_scroll: usize,
     pub(crate) desktop_hidden: Vec<flamewm_api::WindowRef>,
@@ -188,6 +190,9 @@ pub(crate) struct ShellLoop {
     pub(crate) task_icon_cache: async_projection::TaskIconCache,
     pub(crate) loader_root: std::path::PathBuf,
     pub(crate) start_view: StartViewNote,
+    /// Flyout projection/mapping identity: a stale mapped flyout is unmapped before the next
+    /// projection and only a projection matching the live Start state may be presented.
+    pub(crate) start_flyout_note: StartFlyoutNote,
     pub(crate) quick_control: flamewm_shell::quick_controls::QuickControlSupervisor,
     pub(crate) popup_session: flamewm_shell_core::popup_session::PopupSession,
     job_view_provider: Option<flamewm_integrations_linux::job_view::KioJobViewProvider>,
@@ -283,6 +288,7 @@ impl ShellLoop {
             start_show_search_box: false,
             start_selection: flamewm_shell_core::selection::ListSelection::default(),
             start_highlight: None,
+            start_highlight_in_rail: false,
             start_scroll: 0,
             desktop_hidden: Vec::new(),
             launcher: Default::default(),
@@ -342,6 +348,7 @@ impl ShellLoop {
             task_icon_cache: Default::default(),
             loader_root,
             start_view: StartViewNote::default(),
+            start_flyout_note: StartFlyoutNote::default(),
             quick_control,
             popup_session: flamewm_shell_core::popup_session::PopupSession::default(),
             job_view_provider: None,

@@ -1092,9 +1092,15 @@ unsafe fn create_default_window(
         return Err("overlay: XDefaultVisual returned NULL".to_string());
     }
     let mut attributes = MaybeUninit::<XSetWindowAttributes>::zeroed();
-    // SAFETY: the zeroed struct is a valid XSetWindowAttributes; only the masked field is set.
+    // SAFETY: the zeroed struct is a valid XSetWindowAttributes; only the masked fields are set.
     let attributes_ptr = attributes.as_mut_ptr();
-    unsafe { (*attributes_ptr).override_redirect = 1 };
+    unsafe {
+        (*attributes_ptr).background_pixel = 0;
+        (*attributes_ptr).override_redirect = 1;
+    }
+    // Without a background pixel the window inherits the root background, which can be white,
+    // and flashes it between map and the first paint. Black is the never-white default.
+    let mask = CW_BACK_PIXEL | CW_OVERRIDE_REDIRECT;
     // SAFETY: live display, the default visual of `screen`, and an initialized attribute struct.
     let window = unsafe {
         XCreateWindow(
@@ -1108,7 +1114,7 @@ unsafe fn create_default_window(
             depth,
             INPUT_OUTPUT_CLASS,
             visual,
-            CW_OVERRIDE_REDIRECT,
+            mask,
             attributes_ptr,
         )
     };

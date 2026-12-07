@@ -51,7 +51,22 @@ impl ShellLoop {
         self.surfaces
             .open_bluetooth(runtime)
             .map_err(UiBackendError::Renderer)?;
+        let settings = self.settings_cache.as_ref();
+        if let Some(settings) = settings {
+            let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);
+            if let Err(error) = runtime.set_popup_backdrop(self.surfaces.bluetooth, Some(percents))
+            {
+                eprintln!("flamewm-shell: bluetooth backdrop failed (nonfatal): {error:?}");
+            }
+        }
         runtime.with_document(self.surfaces.bluetooth, |document| {
+            if let Some(settings) = settings {
+                crate::entry::settings_projection::apply_surface_glass(
+                    document,
+                    settings,
+                    "bluetooth",
+                )?;
+            }
             projection::project_bluetooth(document, &shown, &dialog)
         })
     }

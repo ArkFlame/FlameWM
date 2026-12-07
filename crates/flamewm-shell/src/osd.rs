@@ -349,7 +349,7 @@ impl OsdController {
         })?;
         self.painted = Some(level);
         if let Some(settings) = settings {
-            let (opacity, blur) = settings_projection::start_backdrop_percents(settings);
+            let (opacity, blur) = settings_projection::surface_backdrop_percents(settings);
             runtime.set_popup_backdrop(surface, Some((opacity, blur)))?;
         }
         runtime.move_resize(
@@ -365,8 +365,8 @@ impl OsdController {
 
     /// Feeds the active workspace index (`None` when the snapshot has no workspaces). A change
     /// shows the workspace card for [`WORKSPACE_HOLD`] + [`FADE`] when `workspaceOsd` is on. The
-    /// card is flat: no backdrop, so no blur. Call before [`OsdController::update`], which owns
-    /// the shared hide deadline.
+    /// card takes the same surface glass and backdrop as the level card. Call before
+    /// [`OsdController::update`], which owns the shared hide deadline.
     pub fn update_workspace(
         &mut self,
         runtime: &mut SurfaceRuntime,
@@ -403,7 +403,14 @@ impl OsdController {
         })?;
         // The workspace card hid the level rows, so the next level paint must write them all.
         self.painted = None;
-        runtime.set_popup_backdrop(surface, None)?;
+        // Same glass material as the level card: the root fill's blur needs the backdrop beneath.
+        match settings {
+            Some(settings) => {
+                let (opacity, blur) = settings_projection::surface_backdrop_percents(settings);
+                runtime.set_popup_backdrop(surface, Some((opacity, blur)))?;
+            }
+            None => runtime.set_popup_backdrop(surface, None)?,
+        }
         runtime.move_resize(
             surface,
             card.x,

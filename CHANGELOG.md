@@ -1,3 +1,12 @@
+## 0.2.6 — logout, session icons, glass, start menu search
+
+- Logout: leaving the session from the Start menu returns to SDDM without the "could not start desktop session" recovery dialog (a deliberate logout is no longer treated as a crashed chain), and the recovery dialog's return-to-login action terminates the session instead of hanging. See docs/SESSION-LOGOUT.md.
+- Session power: Sleep uses a moon icon, Hibernate is added with its own icon and only shows when the system can hibernate.
+- Wallpaper: no white/pastel flash while the wallpaper loads; the background is black until it is ready.
+- Start menu: the flyout is shown only once its rows and geometry are computed; empty categories are hidden (the rail is built from the installed apps); while searching, the results replace the category rail as a scrollable list and no flyout opens.
+- Surfaces: one shared glass helper applies the configured surface colour, opacity and blur to every popup, the Start menu rail and flyout included (the Start menu was solid, the volume mixer had no blur).
+- Not verified live: logout against a real SDDM session, hibernate on hardware, the Start search list and glass visuals (no input injection in the nested session).
+
 ## 0.2.5 — KDE-style start menu, Ark AI bubble wrap fix
 
 - Start menu: one category column plus a flyout column that opens on hover, sized to its content (capped to the work area), Plasma-style rows and search field. New settings: `showAllProgramsButton` (off), `startInAllPrograms` (off), `showSearchBox` (off; the field appears when you type and hides again when emptied). Same compositor-owned translucent popup path as the other menus.

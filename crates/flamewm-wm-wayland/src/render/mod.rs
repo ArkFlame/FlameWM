@@ -97,7 +97,8 @@ thread_local! {
     static WINIT_SCENE: RefCell<Option<SceneCache>> = const { RefCell::new(None) };
 }
 
-pub(crate) const CLEAR: [f32; 4] = [0.07, 0.08, 0.11, 1.0];
+/// Opaque black: the never-white colour of the first frames, before any wallpaper surface exists.
+pub(crate) const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// Opaque colour of the compositor's stand-in lock cover. An output without a client surface
 /// clears to this tone, so no window behind the lock can show through.
 const LOCK_COVER: [f32; 4] = CLEAR;

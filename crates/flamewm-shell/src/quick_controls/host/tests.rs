@@ -530,7 +530,7 @@ fn settings_change_between_opens_changes_menu_background() {
 fn background_for(settings: &SettingsSnapshot) -> (flamewm_ui_x11::UiColor, (u8, u8)) {
     (
         crate::settings_projection::menu_background(settings),
-        crate::settings_projection::start_backdrop_percents(settings),
+        crate::settings_projection::surface_backdrop_percents(settings),
     )
 }
 

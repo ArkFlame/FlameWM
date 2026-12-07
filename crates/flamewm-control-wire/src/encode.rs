@@ -462,6 +462,7 @@ pub fn session_capability_names(capabilities: SessionCapabilities) -> Vec<String
         (capabilities.lock, "lock"),
         (capabilities.logout, "logout"),
         (capabilities.suspend, "suspend"),
+        (capabilities.hibernate, "hibernate"),
         (capabilities.reboot, "reboot"),
         (capabilities.shutdown, "shutdown"),
     ]

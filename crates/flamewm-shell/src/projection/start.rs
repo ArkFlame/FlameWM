@@ -99,6 +99,40 @@ fn start_visible_nth<'a>(
     }
 }
 
+/// Whether the rail lists `category` for this catalog and session. Application categories use
+/// the same predicate as the flyout list, so a category row exists exactly when it would have
+/// rows; Favorites needs a star and Power needs a session action.
+#[must_use]
+pub fn start_category_visible(
+    category: StartCategory,
+    model: &StartModel,
+    session: &SessionCapabilities,
+) -> bool {
+    match category {
+        StartCategory::Power => session_available(*session),
+        StartCategory::Favorites => !model.favorites().is_empty(),
+        StartCategory::All => true,
+        _ => model
+            .applications()
+            .iter()
+            .any(|application| application_matches_category(application, category)),
+    }
+}
+
+/// Rail categories in presentation order, computed from the installed catalog. Empty groups are
+/// hidden (KDE Application Menu does the same) instead of rendering a fixed category list.
+#[must_use]
+pub fn start_visible_categories(
+    model: &StartModel,
+    session: &SessionCapabilities,
+) -> Vec<StartCategory> {
+    PRESENTATION_CATEGORIES
+        .iter()
+        .map(|(_, category)| *category)
+        .filter(|category| start_category_visible(*category, model, session))
+        .collect()
+}
+
 /// Rail, search field and flyout chrome. Runs after the app window, so it never filters the
 /// application list a second time.
 #[allow(clippy::too_many_arguments)]
@@ -112,17 +146,16 @@ pub fn project_start(
     show_search_box: bool,
 ) -> Result<(), String> {
     let searching = !query.trim().is_empty();
-    // The KDE-style rail stays visible beside the flyout; search only replaces the flyout list.
-    document.visible("start-categories", true)?;
-    project_start_view_toggle(document, model, show_all_programs_button)?;
+    // Search mode replaces the category rail in place with the result list; an empty query
+    // restores the categories (and the flyout stays the owner of category entries).
+    document.visible("start-categories", !searching)?;
+    document.visible(START_SEARCH_RESULTS_NODE, searching)?;
+    project_start_view_toggle(document, model, show_all_programs_button && !searching)?;
+    let visible_categories = start_visible_categories(model, session);
     let mut category_node = String::with_capacity("start-category-".len() + 16);
     for (name, value) in PRESENTATION_CATEGORIES {
-        let visible = match value {
-            StartCategory::Power => session_available(*session),
-            // The Favorites entry exists only while at least one application is starred.
-            StartCategory::Favorites => !model.favorites().is_empty(),
-            _ => true,
-        };
+        // Hidden rows collapse (`display:none`), so the rail height follows the computed list.
+        let visible = visible_categories.contains(&value);
         category_node.clear();
         category_node.push_str("start-category-");
         category_node.push_str(name);
@@ -153,6 +186,9 @@ pub fn project_start(
 /// Search field ids. The shell hides both when `start.showSearchBox` is off and no query is typed.
 pub const START_SEARCH_NODE: &str = "start-search-field";
 pub const START_SEARCH_BOX_NODE: &str = "start-search-box";
+
+/// Search result list in the rail document; shown only while the query is non-empty.
+pub const START_SEARCH_RESULTS_NODE: &str = "start-search-results";
 
 /// Start error line. Markup must provide this node (hidden by default).
 pub const START_STATUS_NODE: &str = "start-status-label";
@@ -538,7 +574,7 @@ mod all_programs_tests {
             doc.texts.get("start-app-slot-1-label").map(String::as_str),
             Some("Chess")
         );
-        // Games is the second visible rail row (Development, Games): top 5 + 1 * 32.
+        // Games is the first visible rail row: Development is empty and hidden.
         assert_eq!(
             crate::async_projection::start_flyout_row_index(
                 &model(),
@@ -546,7 +582,7 @@ mod all_programs_tests {
                 "",
                 &Default::default(),
             ),
-            Some(1)
+            Some(0)
         );
         let closed = project_start_doc(&model(), StartCategory::All, "");
         assert_eq!(

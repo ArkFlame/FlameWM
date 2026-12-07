@@ -183,7 +183,7 @@ pub fn decode_reply(call: &WireCall, reply: &WireReply) -> Result<ControlRespons
         | (IFACE_PANELS, "SetEdge" | "SetSize" | "Pin" | "Unpin" | "Reorder")
         | (
             IFACE_SESSION,
-            "Lock" | "LockPreview" | "Logout" | "Suspend" | "Reboot" | "Shutdown"
+            "Lock" | "LockPreview" | "Logout" | "Suspend" | "Hibernate" | "Reboot" | "Shutdown"
             | "ScreensaverPreview",
         )
         | (IFACE_WINDOWS, "ActivateWindow" | "MinimizeWindow" | "RestoreWindow" | "CloseWindow")

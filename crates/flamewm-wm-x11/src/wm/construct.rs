@@ -207,7 +207,13 @@ pub(crate) fn connection_lost_fault(detail: &str) -> StartupFault {
 }
 
 pub(super) fn become_wm<C: Connection>(conn: &C, screen: &Screen) -> Result<(), ReplyError> {
-    let attrs = ChangeWindowAttributesAux::new().event_mask(super::hot_corner::root_event_mask());
+    // The root window shows through every surface that has not painted its first frame (session
+    // start, a desktop restart, an unpainted ARGB window). The server's default root background
+    // is the light weave, or whatever the display manager left there, so own it as opaque black
+    // for the whole session before any client can be seen over it.
+    let attrs = ChangeWindowAttributesAux::new()
+        .event_mask(super::hot_corner::root_event_mask())
+        .background_pixel(screen.black_pixel);
     let mut report = StartupReport::default();
     let result = match conn.change_window_attributes(screen.root, &attrs) {
         Ok(cookie) => cookie.check(),
@@ -216,6 +222,10 @@ pub(super) fn become_wm<C: Connection>(conn: &C, screen: &Screen) -> Result<(), 
             Err(ReplyError::ConnectionError(error))
         }
     };
+    if result.is_ok() {
+        // Replace the current root contents with the black background just installed.
+        let _ = conn.clear_area(false, screen.root, 0, 0, 0, 0);
+    }
     // A lost connection cannot answer extension queries; stop here so no false "absent" records follow.
     if matches!(result, Err(ReplyError::ConnectionError(_))) {
         if !report.is_empty() {

@@ -2,14 +2,16 @@
 
 use super::*;
 
-/// Shared surface background for the audio, Wi-Fi and calendar popups: the `surfaceColor` /
-/// `surfaceOpacity` pair on the popup root. Layers inside stay transparent.
+/// Shared surface glass for the audio, Wi-Fi and calendar popups: the `surfaceColor` /
+/// `surfaceOpacity` fill plus the backdrop blur on the popup root. Layers inside stay transparent.
 pub fn project_menu_background(
     document: &mut impl UiDocumentAccess,
     snapshot: &SettingsSnapshot,
     root: &str,
 ) -> Result<(), String> {
-    document.background(root, surface_background(snapshot))?;
+    // The one surface glass: projected fill plus the backdrop blur registration. Popups used to
+    // get only the fill, so their blur depended on the separate window backdrop.
+    apply_surface_glass(document, snapshot, root)?;
     project_surface_outline(document, root, snapshot)?;
     document.corner_radius(root, popup_corner_radius(snapshot))?;
     document.surface_padding(

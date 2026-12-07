@@ -893,6 +893,34 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_wallpaper_change_keeps_the_previous_image() {
+        // CONTRACT: requesting a different wallpaper must not blank the presented one while the
+        // new raster is still decoding; the old image stays until the new generation is admitted.
+        // FAILURE MUTATION: reset `state.presentation` in `request_layout`; this test turns red.
+        let first = temp_path("ppm");
+        let second = temp_path("ppm");
+        ppm(&first, [10, 20, 30]);
+        ppm(&second, [40, 50, 60]);
+        let mut loader = WallpaperLoader::new(1, 1, packaged_root()).expect("start loader");
+        let first_generation = loader
+            .request_layout(&first, WallpaperFit::Fill, &[], true)
+            .expect("request first wallpaper");
+        wait_applied(&mut loader, first_generation);
+        let previous = loader.state().presentation.clone();
+        let second_generation = loader
+            .request_layout(&second, WallpaperFit::Fill, &[], true)
+            .expect("request second wallpaper");
+        assert!(second_generation > first_generation);
+        // Nothing polls (and so nothing can apply) between the request and this assertion: the
+        // worker may have decoded already, but the UI-turn state must still show the old image.
+        assert_eq!(loader.state().presentation, previous);
+        wait_applied(&mut loader, second_generation);
+        loader.shutdown();
+        let _ = fs::remove_file(first);
+        let _ = fs::remove_file(second);
+    }
+
+    #[test]
     fn t13_wallpaper_loader_retains_prior_valid_result_on_stale_or_failed_load() {
         // CONTRACT: stale and failed loads are non-destructive; the last valid wallpaper stays
         // available until a newer valid generation is admitted.

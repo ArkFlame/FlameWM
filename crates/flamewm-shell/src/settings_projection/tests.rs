@@ -401,6 +401,91 @@ fn start_and_popups_share_surface_pair_and_ignore_legacy_startmenu_keys() {
     );
 }
 
+/// The configured glass: surface colour with 40% opacity and a 12 px blur (30%).
+fn configured_glass_snapshot() -> SettingsSnapshot {
+    let mut snapshot = SettingsSnapshot::new(7);
+    for (key, value) in [
+        ("reduceTransparency", SettingValue::Boolean(false)),
+        ("surfaceCustom", SettingValue::Boolean(true)),
+        ("surfaceColor", SettingValue::Text("#204060".to_owned())),
+        ("glassCustom", SettingValue::Boolean(true)),
+        ("glassOpacityPercent", SettingValue::Percent(40)),
+        ("glassBlurPx", SettingValue::Percent(12)),
+    ] {
+        snapshot.values.insert(key.to_owned(), value);
+    }
+    snapshot
+}
+
+// OBSERVABLE: every SurfaceKind root carries the configured surface fill (alpha 102, not opaque)
+// and the configured blur (12 px is 30%). MUTATION: an arm that paints a fill without registering
+// its blur, or an opaque fill, fails here for that root.
+#[test]
+fn every_surface_kind_gets_the_one_glass_fill_and_blur() {
+    let _accent = lock_task_accent();
+    let snapshot = configured_glass_snapshot();
+    let (fill, blur) = surface_glass(&snapshot);
+    assert_eq!(fill.a, 102);
+    assert_eq!(blur, 30);
+    assert_eq!(surface_backdrop_percents(&snapshot), (40, 30));
+    let mut doc = RecordingUiDoc::default();
+    for (kind, root) in [
+        (SurfaceKind::Panel, "taskbar"),
+        (SurfaceKind::Start, "start-menu"),
+        (SurfaceKind::StartFlyout, "start-flyout"),
+        (SurfaceKind::Launcher, "launcher-popup"),
+        (SurfaceKind::Switcher, "switcher-popup"),
+        (SurfaceKind::TaskMenu, "task-menu"),
+        (SurfaceKind::Media, "media-popup"),
+        (SurfaceKind::Usage, "usage-popup"),
+        (SurfaceKind::NotificationCenter, "notification-center"),
+        (SurfaceKind::Osd, "osd"),
+        (SurfaceKind::Dock, "dock-bar"),
+    ] {
+        project(&mut doc, &snapshot, kind).expect("surface projection");
+        assert_eq!(doc.backgrounds[root].a, 102, "{root} fill");
+        match kind {
+            // The bar's blur is its window-level pseudo-transparency, installed from the same
+            // material (`taskbar_backdrop_percents` / `dock_backdrop_percents`).
+            SurfaceKind::Panel => assert_eq!(
+                taskbar_backdrop_percents(&snapshot).1,
+                30,
+                "{root} window backdrop blur"
+            ),
+            SurfaceKind::Dock => assert_eq!(
+                dock_backdrop_percents(&snapshot).1,
+                30,
+                "{root} window backdrop blur"
+            ),
+            _ => assert_eq!(doc.backdrops.get(root), Some(&Some(30)), "{root} blur"),
+        }
+    }
+}
+
+// OBSERVABLE: every popup root goes through the same helper, so none is a glass-less or opaque
+// hole. MUTATION: dropping apply_surface_glass from project_menu_background fails every root.
+#[test]
+fn every_popup_root_gets_the_one_glass_fill_and_blur() {
+    let _accent = lock_task_accent();
+    let snapshot = configured_glass_snapshot();
+    let mut doc = RecordingUiDoc::default();
+    for root in [
+        "audio-popup",
+        "wifi-popup",
+        "clock-popup",
+        "battery-popup",
+        "weather-popup",
+        "bluetooth",
+        "clipboard-popup",
+        "dock-menu",
+        "notification-card",
+    ] {
+        project_menu_background(&mut doc, &snapshot, root).expect("popup glass");
+        assert_eq!(doc.backgrounds[root].a, 102, "{root} fill");
+        assert_eq!(doc.backdrops.get(root), Some(&Some(30)), "{root} blur");
+    }
+}
+
 #[test]
 fn taskbar_projection_and_backdrop_follow_surface_keys() {
     let _accent = lock_task_accent();
@@ -628,10 +713,10 @@ fn custom_start_icon_is_none_for_empty_and_blank_values() {
 }
 
 #[test]
-fn start_backdrop_percents_read_flat_keys_with_defaults() {
+fn surface_backdrop_percents_match_the_root_fill_and_blur() {
     let mut snapshot = SettingsSnapshot::new(1);
     assert_eq!(
-        start_backdrop_percents(&snapshot),
+        surface_backdrop_percents(&snapshot),
         (DEFAULT_SURFACE_OPACITY, DEFAULT_SURFACE_BLUR_PERCENT)
     );
     snapshot
@@ -640,8 +725,8 @@ fn start_backdrop_percents_read_flat_keys_with_defaults() {
     snapshot
         .values
         .insert("surfaceBlurPercent".to_owned(), SettingValue::Percent(30));
-    assert_eq!(start_backdrop_percents(&snapshot), (50, 30));
-    assert_eq!(start_backdrop_percents(&snapshot), (50, 30));
+    assert_eq!(surface_backdrop_percents(&snapshot), (50, 30));
+    assert_eq!(surface_backdrop_percents(&snapshot), (50, 30));
 }
 
 #[test]
@@ -1257,7 +1342,7 @@ fn high_contrast_projects_opaque_palette_surfaces_and_keeps_scrims() {
     // Translucent scrims keep their own alpha.
     assert_eq!(doc.variables["--c-00000080"], rgb(0, 0x80));
     assert_eq!(
-        super::glass::start_backdrop_percents(&snapshot),
+        super::glass::surface_backdrop_percents(&snapshot),
         (100, 0),
         "high contrast start popup is flat"
     );

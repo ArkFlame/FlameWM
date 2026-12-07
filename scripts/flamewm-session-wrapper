@@ -54,6 +54,26 @@ CHAIN_GUARD_MAX="${FLAMEWM_CHAIN_GUARD_MAX:-3}"
 CHAIN_ATTEMPTS=0
 CHAIN_CHILD=""
 
+# Private per-run token in every descendant's environment: lets the logout finalizer find
+# reparented orphans without ever touching another session's processes. The supervisor always
+# mints a fresh one (an inherited token may belong to an outer session); stage re-execs reuse it.
+if [[ -z "${FLAMEWM_SESSION_ATTEMPT:-}" || -z "${FLAMEWM_SESSION_TOKEN:-}" ]]; then
+    FLAMEWM_SESSION_TOKEN="$$-${RANDOM}${RANDOM}"
+fi
+export FLAMEWM_SESSION_TOKEN
+
+# Deliberate-logout marker: the window manager writes this file when the user asks to log out, so
+# the chain can tell a requested logout from a crash even when teardown ends with a non-zero code.
+# Fresh per session (pid + random), exported, so stage re-execs share it and a stale file from an
+# earlier login can never be mistaken for this one.
+if [[ -z "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" ]]; then
+    _logout_dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+    [[ -d "$_logout_dir" && -w "$_logout_dir" ]] || _logout_dir="${TMPDIR:-/tmp}"
+    FLAMEWM_SESSION_LOGOUT_MARKER="$_logout_dir/flamewm-logout-$$-${RANDOM}${RANDOM}"
+fi
+export FLAMEWM_SESSION_LOGOUT_MARKER
+unset _logout_dir
+
 chain_now_ms() {
     local value sec frac
     if [[ -r /proc/uptime ]] && read -r value _ < /proc/uptime 2>/dev/null; then
@@ -108,6 +128,112 @@ chain_wait() {
         kill -s 0 "$pid" 2>/dev/null || break
     done
     return "$rc"
+}
+
+chain_pause() { read -r -t "$1" <> <(:) 2>/dev/null || :; }
+
+# Run a command with a hard bound. Without `timeout`, poll the pid with `read -t` and escalate
+# TERM then KILL, so a stuck loginctl can never hold the logout forever.
+chain_run_bounded() { # seconds command...
+    local seconds="$1" pid waited=0
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout --foreground -k 2 "$seconds" "$@"
+        return $?
+    fi
+    "$@" & pid=$!
+    while (( waited < seconds * 10 )) && kill -s 0 "$pid" 2>/dev/null; do
+        chain_pause 0.1
+        waited=$(( waited + 1 ))
+    done
+    if kill -s 0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || :
+        chain_pause 0.2
+        kill -KILL "$pid" 2>/dev/null || :
+    fi
+    wait "$pid" 2>/dev/null
+}
+
+# A requested logout is recorded by the window manager in FLAMEWM_SESSION_LOGOUT_MARKER. Consume the
+# record: one logout can only excuse one stage exit, and a later crash is a crash again.
+chain_logout_requested() {
+    [[ -n "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" && -e "$FLAMEWM_SESSION_LOGOUT_MARKER" ]] || return 1
+    rm -f "$FLAMEWM_SESSION_LOGOUT_MARKER" 2>/dev/null || :
+    return 0
+}
+
+chain_lifecycle() { # event [detail]
+    chain_record lifecycle ok "$1" 0 "login_handoff" "none" "${2:-}"
+}
+
+# Own descendants only: this shell's process tree plus processes carrying the private session
+# token (orphans reparented to init). Another session's processes carry neither.
+chain_descendants() {
+    local -a queue=("$$")
+    local p c f
+    if command -v pgrep >/dev/null 2>&1; then
+        while (( ${#queue[@]} > 0 )); do
+            p="${queue[0]}"; queue=("${queue[@]:1}")
+            for c in $(pgrep -P "$p" 2>/dev/null); do
+                printf '%s\n' "$c"
+                queue+=("$c")
+            done
+        done
+    fi
+    if [[ -n "${FLAMEWM_SESSION_TOKEN:-}" ]]; then
+        while IFS= read -r f; do
+            f="${f#/proc/}"; f="${f%%/*}"
+            [[ "$f" =~ ^[0-9]+$ ]] && printf '%s\n' "$f"
+        done < <(grep -alF "FLAMEWM_SESSION_TOKEN=$FLAMEWM_SESSION_TOKEN" /proc/[0-9]*/environ 2>/dev/null)
+    fi
+}
+
+chain_cleanup() { # grace-seconds
+    local grace="${1:-2}" pid t0 n=0 killed=0 i
+    local -a pids=() alive=()
+    [[ "$grace" =~ ^[0-9]+$ ]] || grace=2
+    mapfile -t pids < <(chain_descendants | sort -un)
+    local keep=()
+    for pid in "${pids[@]}"; do [[ "$pid" == "$$" ]] || keep+=("$pid"); done
+    pids=("${keep[@]}")
+    (( ${#pids[@]} > 0 )) || return 0
+    t0="$(chain_now_ms)"
+    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null && n=$(( n + 1 )); done
+    for (( i = 0; i < grace * 10; i++ )); do
+        alive=()
+        for pid in "${pids[@]}"; do kill -s 0 "$pid" 2>/dev/null && alive+=("$pid"); done
+        (( ${#alive[@]} == 0 )) && break
+        chain_pause 0.1
+    done
+    for pid in "${alive[@]}"; do kill -KILL "$pid" 2>/dev/null && killed=$(( killed + 1 )); done
+    chain_lifecycle cleanup_end "termed=$n,killed=$killed,took_ms=$(( $(chain_now_ms) - t0 ))"
+}
+
+# End the logind session this wrapper belongs to, bounded. A session leader that exits while its
+# logind session stays active leaves the display manager waiting forever ("Returning to the login
+# screen..." with no greeter). loginctl terminates every process in the session; the session's own
+# supervisor cleanup is the fallback on systems without logind. Only a graphical
+# display-manager login is ours to end: a console/startx session must return to its shell.
+chain_terminate_session() {
+    local sid="${XDG_SESSION_ID:-}" type="${XDG_SESSION_TYPE:-}" class="${XDG_SESSION_CLASS:-}" rc=0
+    chain_lifecycle session_terminate start "session_id=${sid:-none},type=${type:-none},class=${class:-none}"
+    # Own leftovers first (bounded TERM -> KILL); logind then ends whatever escaped the token.
+    chain_cleanup 2
+    if [[ -z "$sid" || "$class" != user || ( "$type" != wayland && "$type" != x11 ) ]]; then
+        chain_lifecycle session_terminate skip "not_a_graphical_login_session"
+        return 0
+    fi
+    if command -v loginctl >/dev/null 2>&1; then
+        # loginctl signals every process of the session, this wrapper included. Ignore TERM/INT/HUP
+        # while the request is in flight so the final records and the exit status are still written.
+        trap '' TERM INT HUP
+        chain_run_bounded 5 loginctl terminate-session "$sid"
+        rc=$?
+        chain_lifecycle session_terminate logind "rc=$rc"
+    else
+        chain_lifecycle session_terminate logind "skipped,loginctl_missing"
+    fi
+    return 0
 }
 
 chain_cause() {
@@ -298,6 +424,13 @@ chain_supervisor() {
             preflight_libs "$SESSION" || : # record only; safe mode remains the last resort
             run_safe_mode; rc=$?
         fi
+        # The window manager recorded a requested logout before exiting: no recovery dialog,
+        # whatever teardown did to the exit code.
+        if chain_logout_requested; then
+            chain_record "$stage" ok intentional_logout 0 "$(chain_works "$stage")" "none" "chain_stopped"
+            chain_clear_guard
+            return 0
+        fi
         if (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )); then
             chain_record "$stage" ok none 0 "$(chain_works "$stage")" "none" "chain_stopped"
             chain_clear_guard
@@ -423,8 +556,10 @@ session_preflight_missing_libs() { # [binary] -> 0 clean; otherwise the next fal
 }
 
 if (( CHAIN_WANTED )); then
-    chain_supervisor "$@"
-    exit $?
+    chain_supervisor "$@"; chain_rc=$?
+    chain_terminate_session
+    rm -f "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" 2>/dev/null || :
+    exit "$chain_rc"
 fi
 
 # Missing or non-executable session binary (stale install, wrong FLAMEWM_SESSION_BINARY): without the

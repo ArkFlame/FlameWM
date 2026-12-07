@@ -686,6 +686,7 @@ mod tests {
     /// Golden recorded from the pre-migration dock (dock slot classes reverted after 2e41bbe4 regressed compile
     /// time). Re-pinned from 284001 bytes once the shared shell styles (a0a0034b) changed the compiled output.
     /// Re-pinned 284_243 -> 284_327 for the iNiR shared tokens and launcher styling (0.2.0).
+    /// Re-pinned 284_345 -> 284_403 on 2026-12-07 (shared surface glass CSS, Start flyout and search styles).
     /// Update only for an intended dock change.
     /// Re-pinned 284_218 -> 284_243 for intended shell changes since a0a0034b (64a2c909 urgency tokens,
     /// d162695b media focus ring, b6e0b87b notification centre, 13a66467, 3966bd23, a8c1e394, d42da107).
@@ -696,7 +697,7 @@ mod tests {
         let page = ui_dir().join("shell/dock.html");
         assert_eq!(
             compiled_page_digest(&page, false),
-            (284_345, 0x8700_f670_70f2_b502)
+            (284_403, 0x4cf6_ac35_c345_378b)
         );
     }
 
@@ -734,7 +735,7 @@ mod tests {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, true),
-            (889_077, 0x9fee_7365_6b8e_e179)
+            (897_987, 0xe81e_4cb0_97a9_68e8)
         );
     }
 

@@ -1106,7 +1106,21 @@ impl ShellLoop {
             },
         };
         let labels: Vec<&str> = items.iter().map(|item| dock::menu_label(*item)).collect();
+        let settings = self.settings_cache.as_ref();
+        if let Some(settings) = settings {
+            let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);
+            if let Err(error) = runtime.set_popup_backdrop(menu, Some(percents)) {
+                eprintln!("flamewm-shell: dock menu backdrop failed (nonfatal): {error:?}");
+            }
+        }
         let _ = runtime.with_document(menu, |document| {
+            if let Some(settings) = settings {
+                crate::entry::settings_projection::apply_surface_glass(
+                    document,
+                    settings,
+                    "dock-menu",
+                )?;
+            }
             for n in 1..=4usize {
                 let item = format!("dock-menu-{n}");
                 match labels.get(n - 1) {

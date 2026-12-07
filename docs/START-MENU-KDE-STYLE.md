@@ -29,10 +29,12 @@ Application Menu (kicker).
   (`apply_start_backdrop` -> `set_popup_backdrop` for both surfaces; see
   `docs/PERF_TECHNIQUES_2026-12-06.md`, "Popup translucency contract"). No new backdrop
   path was added.
-- Rail rows (icon, bold label, right chevron): Favorites (only with favorites), Development,
-  Games, Graphics, Internet, Multimedia, System, Utilities, Power / Session (only when the
-  session offers an action). The selected category keeps a dark-red rounded highlight with a
-  lighter outline; hover uses the same tokens in CSS.
+- Rail rows (icon, bold label, right chevron) are computed from the installed catalog:
+  Development, Games, Graphics, Internet, Multimedia, System and Utilities only while at least
+  one application matches them, Favorites only with favorites, and Power / Session only when
+  the session offers an action. Empty groups are hidden (as in KDE's Application Menu) and the
+  rail height follows the visible rows. The selected category keeps a dark-red rounded
+  highlight with a lighter outline; hover uses the same tokens in CSS.
 - Hovering a category, or Right/Enter on the rail, opens the flyout beside the rail, top-aligned
   with the hovered row. It lists the category's apps (icon + bold label) in alphabetical order.
   Clicking an app launches it and closes the menu. Left/Escape returns to the rail; Escape on
@@ -51,13 +53,16 @@ Application Menu (kicker).
   `ui/shell/start-flyout.html` by `build.rs`). Direct surface wiring is used instead of a
   new `PopupRole`: the rail keeps `PopupRole::Start` for its anchor and grab.
 - Placement is pure geometry (`async_projection::start_flyout_rect`): the flyout's left edge
-  is the rail's right edge + 4 px, its top is the rail's top + panel padding + hovered row x
-  32 px, clamped to the work area. When the right side has no room it flips to the rail's
-  left. Height is exactly its rows (capped to the work area; the list scrolls inside).
+  is the rail's right edge + 4 px, its top is the rail's top + panel padding + the visible
+  row index times 36 px (`start_menu_height`), clamped to the work area. When the right side
+  has no room it flips to the rail's left. Height is exactly its rows (capped to the work
+  area; the list scrolls inside).
 - The flyout is shown only while a category (or Power / Session, search results or All
   Programs) is open; `sync_start_flyout` hides it when no category is open and
   `close_transients` hides BOTH surfaces on every Start close path (Escape, outside click,
-  launching an app).
+  launching an app). A category switch unmaps the flyout before reprojecting, and it is only
+  presented again once the projection matches the live category/view/query and the measured
+  geometry is ready, so the previous category's rows are never shown for a frame.
 - The rail owns the single Start pointer grab. Presses on the flyout arrive as an outside
   release on the rail, so the event router treats both surfaces as inside the Start group
   (`input_output` also maps flyout events to the opener's output). Moving the pointer from

@@ -78,16 +78,22 @@ pub(crate) use panel::{
 pub use polkit::project_polkit;
 pub use start::{
     next_selectable_slot, project_start, project_start_error, start_application_for_slot,
-    start_application_name_for_slot, start_program_row_at, start_program_row_count,
-    start_program_rows, start_scroll_max, start_scroll_step, start_selectable_window,
-    start_visible_results, view_after_back, ProgramRow, START_STATUS_NODE, START_WHEEL_ROWS,
+    start_application_name_for_slot, start_category_visible, start_program_row_at,
+    start_program_row_count, start_program_rows, start_scroll_max, start_scroll_step,
+    start_selectable_window, start_visible_categories, start_visible_results, view_after_back,
+    ProgramRow, START_SEARCH_RESULTS_NODE, START_STATUS_NODE, START_WHEEL_ROWS,
 };
 pub use usage::{project_usage, project_usage_focus};
 pub use weather::{project_weather_popup, project_weather_tray};
 
 #[must_use]
 pub(crate) fn session_available(session: SessionCapabilities) -> bool {
-    session.lock || session.logout || session.suspend || session.reboot || session.shutdown
+    session.lock
+        || session.logout
+        || session.suspend
+        || session.hibernate
+        || session.reboot
+        || session.shutdown
 }
 
 fn resolve_icon(

@@ -43,7 +43,7 @@ pub(crate) fn open_request(
             root,
         )));
     }
-    let backdrop = crate::settings_projection::start_backdrop_percents(&snapshot.settings);
+    let backdrop = crate::settings_projection::surface_backdrop_percents(&snapshot.settings);
     if let Err(error) = runtime.set_popup_backdrop(surface, Some(backdrop)) {
         eprintln!("flamewm-quick-control: popup backdrop skipped (nonfatal): {error:?}");
     }

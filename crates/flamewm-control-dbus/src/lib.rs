@@ -812,6 +812,7 @@ mod tests {
                 lock: false,
                 logout: false,
                 suspend: false,
+                hibernate: false,
                 reboot: false,
                 shutdown: false,
             },

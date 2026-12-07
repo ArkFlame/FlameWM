@@ -153,7 +153,8 @@ where
         reactor.borrow_mut().dispatch(wait)?;
         // The control reply is sent by the reactor callback before it returns.
         // Exit successfully on the following turn so the session supervisor
-        // can stop and reap its managed dependents.
+        // can stop and reap its managed dependents. request_session_logout()
+        // already recorded the deliberate-logout marker for the session wrapper.
         if flamewm_x11_desktop::take_session_logout_request() {
             return Ok(());
         }

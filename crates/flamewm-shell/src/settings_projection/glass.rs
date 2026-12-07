@@ -1,4 +1,5 @@
-//! Glass and backdrop material percent projection for panels and Start.
+//! One glass and backdrop material projection for every shell surface: fill, node blur and the
+//! pseudo-transparency percents beneath it.
 
 use super::*;
 
@@ -13,9 +14,16 @@ pub fn taskbar_backdrop_percents(snapshot: &SettingsSnapshot) -> (u8, u8) {
 #[must_use]
 pub fn dock_backdrop_percents(snapshot: &SettingsSnapshot) -> (u8, u8) {
     if flamewm_api::settings_groups::dock_surface_custom(snapshot) {
-        start_backdrop_percents(&flamewm_api::settings_groups::dock_effective_snapshot(
-            snapshot,
-        ))
+        let effective = flamewm_api::settings_groups::dock_effective_snapshot(snapshot);
+        flamewm_ui_core::glass::window_backdrop_material(
+            &effective,
+            percent_setting(&effective, "surfaceOpacity", DEFAULT_SURFACE_OPACITY),
+            percent_setting(
+                &effective,
+                "surfaceBlurPercent",
+                DEFAULT_SURFACE_BLUR_PERCENT,
+            ),
+        )
     } else {
         taskbar_backdrop_percents(snapshot)
     }
@@ -47,14 +55,39 @@ pub(super) fn blur_px_to_percent(blur_px: u16) -> u8 {
     u8::try_from(percent.min(100)).unwrap_or(100)
 }
 
-/// Start popup `(opacity, blur)` percents for its pseudo-transparency backdrop: the shared
-/// `surfaceOpacity` / `surfaceBlurPercent` pair.
+/// The one glass material every shell surface root paints: the projected surface fill
+/// (`surfaceColor` at the configured opacity) and the backdrop blur percent.
 #[must_use]
-pub fn start_backdrop_percents(snapshot: &SettingsSnapshot) -> (u8, u8) {
-    // highContrast and reduceTransparency both resolve to the flat (opaque, unblurred) material.
-    flamewm_ui_core::glass::window_backdrop_material(
-        snapshot,
-        percent_setting(snapshot, "surfaceOpacity", DEFAULT_SURFACE_OPACITY),
-        percent_setting(snapshot, "surfaceBlurPercent", DEFAULT_SURFACE_BLUR_PERCENT),
+pub fn surface_glass(snapshot: &SettingsSnapshot) -> (UiColor, u8) {
+    (
+        surface_background(snapshot),
+        flamewm_ui_core::surface::surface_blur_percent(snapshot),
     )
+}
+
+/// The one glass application for every surface root: projected fill plus the backdrop blur
+/// registration. Every popup and panel root goes through this, so a new surface cannot forget
+/// either half of the material.
+pub fn apply_surface_glass(
+    document: &mut impl UiDocumentAccess,
+    snapshot: &SettingsSnapshot,
+    root: &str,
+) -> Result<(), String> {
+    let (fill, blur) = surface_glass(snapshot);
+    document.background(root, fill)?;
+    document.node_backdrop(root, Some(blur))
+}
+
+/// Alpha byte as its percent, the inverse of the shared fill mapping.
+#[must_use]
+pub fn alpha_percent(alpha: u8) -> u8 {
+    u8::try_from((u32::from(alpha) * 100 + 127) / 255).unwrap_or(100)
+}
+
+/// Pseudo-transparency `(opacity, blur)` for a surface: exactly the material its root paints,
+/// so the layer beneath can never disagree with the fill above it.
+#[must_use]
+pub fn surface_backdrop_percents(snapshot: &SettingsSnapshot) -> (u8, u8) {
+    let (fill, blur) = surface_glass(snapshot);
+    (alpha_percent(fill.a), blur)
 }

@@ -287,6 +287,7 @@ impl SessionPort for FakeDesktop {
             lock: true,
             logout: true,
             suspend: true,
+            hibernate: true,
             reboot: true,
             shutdown: true,
         }

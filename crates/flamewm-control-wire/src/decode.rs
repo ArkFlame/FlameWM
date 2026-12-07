@@ -319,6 +319,7 @@ pub(crate) fn session_capabilities(names: &[String]) -> SessionCapabilities {
         lock: names.iter().any(|name| name == "lock"),
         logout: names.iter().any(|name| name == "logout"),
         suspend: names.iter().any(|name| name == "suspend"),
+        hibernate: names.iter().any(|name| name == "hibernate"),
         reboot: names.iter().any(|name| name == "reboot"),
         shutdown: names.iter().any(|name| name == "shutdown"),
     }

@@ -66,7 +66,12 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
             state.refocus();
         }
         // Stops the loop; the session wrapper reaps the compositor and tears the session down.
-        Command::Logout => state.loop_signal.stop(),
+        // The marker tells the wrapper this is a requested logout, not a crash, so it exits
+        // without the recovery dialog even if teardown ends with a non-zero status.
+        Command::Logout => {
+            super::session::record_intentional_logout();
+            state.loop_signal.stop();
+        }
     }
     state.request_redraw();
 }

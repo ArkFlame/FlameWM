@@ -5,7 +5,11 @@ impl State {
     /// so toolkits use X11 and reach the compositor through `XWayland`.
     pub fn spawn(&self, program: &str, args: &[&str]) {
         let mut command = Command::new(program);
-        command.args(args);
+        command
+            .args(args)
+            // Only the compositor records a deliberate logout; a launched app must never be able
+            // to consume or overwrite the session's marker.
+            .env_remove("FLAMEWM_SESSION_LOGOUT_MARKER");
         match self.display_number {
             Some(display) => {
                 command

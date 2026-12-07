@@ -630,6 +630,11 @@ impl ShellLoop {
             && event.action.inside
             && action.starts_with("start.category.");
         if category_hover {
+            // Search mode owns the rail: the category rows are replaced, so a hover must not
+            // switch category or open the flyout while a query is typed.
+            if !self.start_query.trim().is_empty() {
+                return Ok(());
+            }
             // Moving from the app list onto the category rail leaves the list.
             self.reset_start_selection(runtime)?;
             // Same-view hovers are free; only a real target change updates

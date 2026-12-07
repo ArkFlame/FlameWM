@@ -47,6 +47,7 @@ impl ShellRuntime {
                 "session.lock" => Some(ShellControl::SessionAction(SessionAction::Lock)),
                 "session.logout" => Some(ShellControl::SessionAction(SessionAction::Logout)),
                 "session.suspend" => Some(ShellControl::SessionAction(SessionAction::Suspend)),
+                "session.hibernate" => Some(ShellControl::SessionAction(SessionAction::Hibernate)),
                 "session.reboot" => Some(ShellControl::SessionAction(SessionAction::Reboot)),
                 "session.shutdown" => Some(ShellControl::SessionAction(SessionAction::Shutdown)),
                 // Routed to the Start favorite toggle by the event router, never a launch.
