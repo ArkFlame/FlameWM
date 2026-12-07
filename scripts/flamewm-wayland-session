@@ -337,9 +337,16 @@ chain_run_bounded() { # seconds command...
 # A requested logout is recorded by the compositor in FLAMEWM_SESSION_LOGOUT_MARKER. Consume the
 # record: one logout can only excuse one stage exit, and a later crash is a crash again.
 chain_logout_requested() {
-    [[ -n "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" && -e "$FLAMEWM_SESSION_LOGOUT_MARKER" ]] || return 1
+    logout_marker_present || return 1
     rm -f "$FLAMEWM_SESSION_LOGOUT_MARKER" 2>/dev/null || :
     return 0
+}
+
+# Non-consuming check used by teardown: a logout is already recorded, so a best-effort
+# bookkeeping failure (systemd activation environment restore during session teardown) must not
+# turn a clean compositor exit into a session failure screen.
+logout_marker_present() {
+    [[ -n "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" && -e "$FLAMEWM_SESSION_LOGOUT_MARKER" ]]
 }
 
 # Lifecycle record: recovery_start, recovery_outcome, recovery_helper_exit, cleanup_start, cleanup_end,
@@ -1361,7 +1368,7 @@ restore_activation_environment() {
 restore_activation_environment_on_exit() {
     local exit_status=$?
     trap - EXIT
-    if ! restore_activation_environment && (( exit_status == 0 )); then
+    if ! restore_activation_environment && (( exit_status == 0 )) && ! logout_marker_present; then
         exit_status=1
     fi
     exit "$exit_status"
@@ -1553,9 +1560,16 @@ fi
 if (( ACTIVATION_SNAPSHOT_READY )); then
     trap - EXIT
     if ! restore_activation_environment && (( result == 0 )); then
-        result=1
-        log "FAILED: activation environment restore failed; changing successful session exit to 1"
-        report_failure activation_environment_restore_failed "$result"
+        if logout_marker_present; then
+            # The compositor already recorded a requested logout. The shared systemd user manager is
+            # being torn down with the session, so a failed restore is expected here: keep the clean
+            # exit and do not print a failure screen to the VT.
+            log "activation environment restore skipped: logout already requested"
+        else
+            result=1
+            log "FAILED: activation environment restore failed; changing successful session exit to 1"
+            report_failure activation_environment_restore_failed "$result"
+        fi
     fi
 fi
 

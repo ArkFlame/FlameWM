@@ -223,6 +223,29 @@ grep -aq 'terminate-session fixture' "$CASE/loginctl.log" 2>/dev/null
 check "R11 nested fallback in a graphical session: loginctl terminate-session requested" $?
 has "cause=session_terminate"; check "R11 nested fallback: session_terminate lifecycle recorded" $?
 
+# ---- R12 a failed activation-env restore on a requested logout stays a clean exit ----------------
+CASE_R12="$BASE/r12"; mkdir -p "$CASE_R12/runtime"; chmod 700 "$CASE_R12/runtime"
+: >"$CASE_R12/runtime/logout-marker"
+# Exercise the real shipped teardown function body with a failing restore, once with a logout
+# marker and once without. No compositor is needed for this bookkeeping path.
+fns="$BASE/activation-fns.sh"
+sed -n '/^logout_marker_present()/,/^}/p; /^restore_activation_environment_on_exit()/,/^}/p' \
+    "$BIN/flamewm-wayland-session" >"$fns"
+run_restore_exit() { # marker-path
+    (
+        source "$fns"
+        restore_activation_environment() { return 1; }
+        trap - EXIT
+        FLAMEWM_SESSION_LOGOUT_MARKER="$1"
+        restore_activation_environment_on_exit
+    ) >/dev/null 2>&1
+    return $?
+}
+run_restore_exit "$CASE_R12/runtime/logout-marker"
+check "R12 logout marker: failed activation-env restore keeps exit 0" $?
+run_restore_exit "$CASE_R12/runtime/absent-marker"
+[[ $? == 1 ]]; check "R12 without a logout marker: failed restore still exits 1" $?
+
 # ---- X01 no X server of any kind -----------------------------------------------------------------
 run_chain x01 enter 60 STUB_MODE=fail
 ! grep -aqE 'Xvfb|Xorg|Xephyr|startx|xinit' "$CASE/stub.log"; check "X01 no X server/launcher was ever invoked" $?

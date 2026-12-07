@@ -57,6 +57,22 @@ cleanup, with the hard watchdog already disarmed):
 3. The owned-descendant cleanup (`chain_cleanup` in the Wayland wrapper, the session
    supervisor's `stop_all` for X11) is the fallback for systems without logind.
 
+## Activation-environment restore on logout (0.2.12)
+
+The wrapper snapshots the shared D-Bus/systemd activation environment at startup
+and restores it on exit. On logout, logind tears the user manager down while the
+wrapper is still restoring; the `busctl UnsetAndSetEnvironment` call can then
+fail. The old code changed the compositor's clean exit 0 into exit 1 and printed
+a failure report (`reason=activation_environment_restore_failed`) on the VT even
+though the logout marker was present.
+
+A non-consuming `logout_marker_present` check now keeps that bookkeeping failure
+nonfatal when a logout was requested; without a marker, a failed restore is
+still a failed session. Real-binary nested reproduction with a failing `busctl`
+stub: before the fix `WRAPPER_RC=1` plus a failure report; after it
+`WRAPPER_RC=0`, `stage=exit status=ok code=0`, no failure report. Regression R12
+exercises the shipped teardown function directly and fails on the old logic.
+
 ## Stale XWayland compositor selection (0.2.11)
 
 `Props::claim_compositor` used to refuse to claim `_NET_WM_CM_S0` whenever any

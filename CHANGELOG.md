@@ -1,3 +1,9 @@
+## 0.2.12 — clean logout despite activation-environment restore failure
+
+- On logout, logind tears down the shared systemd user manager while the wrapper restores the activation environment; `busctl UnsetAndSetEnvironment` can fail. The wrapper used to turn the compositor's clean exit 0 into exit 1 and print a `reason=activation_environment_restore_failed` session-failure screen. With a deliberate-logout marker present, that bookkeeping failure is now nonfatal; without a marker it still fails the session.
+- Reproduced with the real compositor and a failing `busctl` stub: before `WRAPPER_RC=1` plus a failure report, after `WRAPPER_RC=0`, `stage=exit status=ok code=0`, no failure report. Regression R12 fails on the old logic.
+- See docs/SESSION-LOGOUT.md.
+
 ## 0.2.11 — claim the XWayland compositor selection on every start
 
 - `Props::claim_compositor` no longer gives up when `_NET_WM_CM_S0` has an owner. A stale selection from an earlier compositor could survive into the new session ("XWayland compositor selection already owned") and suppress the backdrop/ARGB handshake. The claim is now unconditional like wlroots, then verified. A real-binary nested logout now logs `XWayland ARGB compositor selection active`, consumes the marker and exits 0.
