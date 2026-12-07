@@ -151,7 +151,9 @@ impl State {
         self.raw_pointer = location;
         if let Some((surface, MotionConstraint::Locked)) = constrained.as_ref() {
             self.send_relative_motion(surface, delta, delta, time);
-            return None;
+            // The locked pointer does not move on screen, so the cached hit under it is still
+            // the answer; returning it keeps a locked motion from looking like a hover change.
+            return self.pointer_hit;
         }
         let confined = constrained
             .filter(|(_, motion)| *motion == MotionConstraint::Confined)
@@ -342,7 +344,9 @@ impl State {
             None => {
                 previous != location
                     && motion_needs_scene(
-                        self.model.hit(previous.x, previous.y),
+                        // The previous motion already resolved the owner at this point; the
+                        // cached hit answers it without a second window-stack scan.
+                        self.pointer_hit,
                         // The walk above already resolved the owner at this point; asking the
                         // model again rescans the whole window stack for the same answer.
                         target.managed_hit,
@@ -359,6 +363,7 @@ impl State {
             }
         }
         let managed_hit = target.managed_hit;
+        self.pointer_hit = managed_hit;
         self.update_pointer_focus(location, target.focus, time);
         managed_hit
     }
@@ -634,6 +639,7 @@ impl State {
         let location = Point::from((px, py));
         self.pointer = location;
         self.raw_pointer = location;
+        self.pointer_hit = None;
         self.request_cursor_paint();
     }
 

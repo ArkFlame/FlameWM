@@ -113,6 +113,22 @@ fn start_app_context_menu_preserves_start_but_other_menus_close_transients() {
 }
 
 #[test]
+fn start_close_path_hides_both_start_surfaces() {
+    let source = include_str!("lifecycle.rs");
+    let body = source
+        .split_once("pub fn close_transients(")
+        .and_then(|(_, rest)| rest.split_once("\n    }\n"))
+        .map(|(body, _)| body)
+        .expect("close_transients must exist");
+    let body: String = body.split_whitespace().collect();
+    assert!(body.contains("self.start,"), "rail surface is closed");
+    assert!(
+        body.contains("self.start_flyout,"),
+        "flyout surface is closed with the rail"
+    );
+}
+
+#[test]
 fn absent_pointer_falls_back_to_output_origin() {
     let size = context_menu_size(2);
     let rect = context_menu_rect(test_output_id(), test_output_rect(), None, size);

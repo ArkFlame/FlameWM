@@ -130,7 +130,10 @@ impl ShellLoop {
                     }
                 }
                 DependentSurface::Start => {
-                    if matches!(runtime.with_document(self.surfaces.start, apply), Ok(true)) {
+                    if matches!(
+                        runtime.with_document(self.surfaces.start_flyout, apply),
+                        Ok(true)
+                    ) {
                         need_submenu = true;
                     }
                 }
@@ -166,7 +169,7 @@ impl ShellLoop {
             }
         }
         if need_submenu {
-            let _ = runtime.redraw(self.surfaces.start);
+            let _ = runtime.redraw(self.surfaces.start_flyout);
         }
     }
 

@@ -171,6 +171,24 @@ impl ShellLoop {
             // In All Programs with no query, Escape returns to Categories instead of closing.
             let in_all_programs = self.start_open
                 && self.start_model.view == flamewm_shell_core::start_menu::StartView::AllPrograms;
+            // Escape returns from the flyout to the rail first; a second Escape closes Start.
+            if input == "\u{1b}"
+                && self.start_open
+                && self.surfaces.is_start_group_open()
+                && self.surfaces.is_start_flyout_shown()
+                && self.start_query.is_empty()
+                && !in_all_programs
+                && self
+                    .shell
+                    .snapshot()
+                    .system
+                    .network
+                    .pending_secret
+                    .is_none()
+            {
+                self.close_start_flyout(runtime)?;
+                return Ok(());
+            }
             if input == "\u{1b}"
                 && !escape_clears_start_query(self.start_open, &self.start_query)
                 && !in_all_programs
@@ -291,6 +309,30 @@ impl ShellLoop {
             self.activate_menu_row(runtime, &menu_rows[index])?;
             return self.apply_controls(runtime);
         }
+        // The rail owns the one Start grab, but the flyout popup is part of the same group:
+        // a press there arrives as an outside release on the rail and must not dismiss Start.
+        if action == OUTSIDE_RELEASE_ACTION
+            && self.surfaces.is_start_group_open()
+            && self.surfaces.is_start_flyout_shown()
+        {
+            if let Ok(origin) = runtime.surface_device_rect(event.surface) {
+                let scale = runtime.surface_ui_scale(event.surface).unwrap_or(1.0);
+                let x = origin.x + event.action.x * scale;
+                let y = origin.y + event.action.y * scale;
+                let inside = |rx: f32, ry: f32, rw: f32, rh: f32| {
+                    x >= rx && y >= ry && x < rx + rw && y < ry + rh
+                };
+                let start_inside = runtime
+                    .surface_device_rect(self.surfaces.start)
+                    .is_ok_and(|r| inside(r.x, r.y, r.width, r.height));
+                let flyout_inside = runtime
+                    .surface_device_rect(self.surfaces.start_flyout)
+                    .is_ok_and(|r| inside(r.x, r.y, r.width, r.height));
+                if start_inside || flyout_inside {
+                    return Ok(());
+                }
+            }
+        }
         let decision = outside_release_decision(
             action,
             event.action.phase == ActionPhase::Release,
@@ -380,6 +422,7 @@ impl ShellLoop {
                 Err(error) if is_popup_refusal(&error) => {}
                 Err(error) => return Err(UiBackendError::Renderer(error)),
             }
+            self.sync_start_flyout(runtime)?;
             return Ok(());
         }
 

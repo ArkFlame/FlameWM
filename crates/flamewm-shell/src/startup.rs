@@ -478,7 +478,14 @@ pub(super) fn execute() -> Result<(), String> {
                     state.tick_tray(runtime);
                 }
                 if let Some(host) = notifications.as_ref() {
-                    if let Err(error) = host.borrow_mut().tick(runtime, Some(&shared_wake)) {
+                    let mut host = host.borrow_mut();
+                    {
+                        // The notification surfaces are not part of ShellSurfaces, so the
+                        // centre picks up the shell's live settings here, once per revision.
+                        let state = tick_state.borrow();
+                        host.sync_settings(runtime, state.settings_cache.as_ref());
+                    }
+                    if let Err(error) = host.tick(runtime, Some(&shared_wake)) {
                         eprintln!("flamewm-shell: notification UI update failed: {error}");
                     }
                 }
@@ -774,7 +781,7 @@ fn project_panel_critical(
     .map_err(|error| format!("project panel: {error:?}"))?;
     runtime
         .with_document(surfaces.start, |document| {
-            async_projection::project_start_unified(
+            async_projection::project_start_rail(
                 document,
                 start_model,
                 start::StartCategory::All,
@@ -782,11 +789,23 @@ fn project_panel_critical(
                 &snapshot.session,
                 false,
                 false,
-                None,
-                0,
             )
         })
         .map_err(|error| format!("project start: {error:?}"))?;
+    runtime
+        .with_document(surfaces.start_flyout, |document| {
+            async_projection::project_start_flyout(
+                document,
+                start_model,
+                start::StartCategory::All,
+                "",
+                &snapshot.session,
+                None,
+                0,
+                false,
+            )
+        })
+        .map_err(|error| format!("project start flyout: {error:?}"))?;
     Ok(())
 }
 

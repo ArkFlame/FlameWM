@@ -190,6 +190,10 @@ pub struct State {
     /// Last position a backend reported. Equals `pointer` unless a pointer lock keeps the cursor
     /// still; relative motion is measured from here so locked deltas are not lost or doubled.
     pub raw_pointer: Point<f64, Logical>,
+    /// Hit the last motion resolved under `pointer`, so the next motion compares hover without
+    /// walking the window stack again. `None` means unknown: a move outside the motion path (a
+    /// lock-hint warp or an output reflow) clears it instead of trusting a stale point.
+    pub pointer_hit: Option<Hit>,
     /// Cursor position hint a client committed on a pointer lock, in surface-local units. Applied
     /// once the lock is gone: smithay removes a destroyed lock without a callback, so the hint is
     /// kept from the commit and settled on the next pointer update (`settle_lock_hint`).
@@ -405,6 +409,7 @@ impl State {
             shortcuts,
             pointer: Point::from((0.0, 0.0)),
             raw_pointer: Point::from((0.0, 0.0)),
+            pointer_hit: None,
             lock_hint: None,
             pointer_layout: Vec::new(),
             layout_outputs: Vec::new(),
@@ -767,6 +772,7 @@ impl State {
         let output = self.output_rect();
         let (px, py) = crate::model::clamp_point_into(self.pointer.x, self.pointer.y, output);
         self.pointer = Point::from((px, py));
+        self.pointer_hit = None;
         let mut fitted = Vec::new();
         for (name, previous, work) in &changed {
             let rect = self.output_rect_on(name);

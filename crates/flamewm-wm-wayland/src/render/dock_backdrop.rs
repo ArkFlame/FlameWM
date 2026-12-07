@@ -257,6 +257,7 @@ fn scene_stamp(
 }
 
 /// Whether `wanted` is exactly the cached stamp, in order and length.
+#[cfg(test)]
 fn stamp_matches(
     wanted: impl Iterator<Item = (RectKey, CommitCounter)>,
     cached: &[(RectKey, CommitCounter)],
@@ -271,23 +272,23 @@ fn stamp_matches(
     seen == cached.len()
 }
 
-/// Whether `elements` still carry exactly the cached scene stamp: same overlapping elements, same
-/// rects, same commit counters. Compares in place, so a frame that changes nothing allocates no
-/// stamp.
-fn scene_matches(
-    elements: &[Elem],
-    region: Rectangle<i32, Physical>,
-    scale: f64,
-    cached: &[(RectKey, CommitCounter)],
-) -> bool {
-    stamp_matches(
-        elements.iter().filter_map(|element| {
-            let geometry = element.geometry(Scale::from(scale));
-            region
-                .overlaps(geometry)
-                .then(|| (rect_key(geometry), element.current_commit()))
-        }),
-        cached,
+/// Physical damage an element committed since `cached`, in output coordinates. A commit that
+/// changed no pixels reports [`StampDamage::None`]; a commit smithay can no longer resolve
+/// reports the element's whole geometry, which intersects the region and recaptures.
+fn stamp_damage(element: &Elem, scale: f64, cached: CommitCounter) -> StampDamage {
+    let geometry = element.geometry(Scale::from(scale));
+    let damage = element.damage_since(Scale::from(scale), Some(cached));
+    if damage.is_empty() {
+        return StampDamage::None;
+    }
+    StampDamage::Rects(
+        damage
+            .into_iter()
+            .map(|mut rect| {
+                rect.loc += geometry.loc;
+                rect
+            })
+            .collect(),
     )
 }
 
@@ -521,25 +522,43 @@ pub(crate) fn refresh_dock_backdrops(
         let elements = scene_beneath(state, renderer, &mut decorations, site.index, region, scale);
         let (window_radii, site_material) =
             site_parameters(state, site.site, material, site.window_radii);
-        let cached = decorations.docks.get(&site.site);
-        // Check the static exact-key path first, preserving one allocation-free stamp comparison
-        // per unchanged frame. A moving window may use its prior capture briefly if the scene
-        // beneath it still matches; Docks always retain the exact-key policy.
-        if let Some(backing) = cached {
+        let mut reused = false;
+        if let Some(backing) = decorations.docks.get_mut(&site.site) {
             let same_fields = backing.key.rect == site.rect
                 && backing.key.radius == site.radius
                 && backing.key.window_radii == window_radii
                 && backing.key.scale_milli == scale_milli
                 && backing.key.material == site_material;
-            if same_fields && scene_matches(&elements, region, scale, &backing.key.scene) {
-                live.push(site.site);
-                continue;
+            // Check the static exact-key path first. A commit whose damage misses the Dock
+            // rect (the marquee line moving elsewhere under it) only advances the stored
+            // commit, so it no longer forces a recapture. A moving window may use its prior
+            // capture briefly if the scene beneath it still matches; Docks always retain the
+            // exact-key policy.
+            if same_fields {
+                let overlapping: Vec<&Elem> = elements
+                    .iter()
+                    .filter(|element| region.overlaps(element.geometry(Scale::from(scale))))
+                    .collect();
+                reused = stamp_matches_damage(
+                    std::slice::from_ref(&region),
+                    &mut backing.key.scene,
+                    overlapping.iter().map(|element| {
+                        (
+                            rect_key(element.geometry(Scale::from(scale))),
+                            element.current_commit(),
+                        )
+                    }),
+                    |index, cached| stamp_damage(overlapping[index], scale, cached),
+                )
+                .is_some();
             }
             // Same window, only the scene beneath changed: refresh within the capture-cost budget.
-            if same_fields && !refresh_due(backing.captured_at, backing.cost, Instant::now()) {
+            if !reused
+                && same_fields
+                && !refresh_due(backing.captured_at, backing.cost, Instant::now())
+            {
                 state.request_redraw();
-                live.push(site.site);
-                continue;
+                reused = true;
             }
             // The reuse checks below compare fields only, never the scene stamp: leave it empty
             // instead of cloning the cached Vec on every moving frame.
@@ -556,7 +575,8 @@ pub(crate) fn refresh_dock_backdrops(
             // window crosses new element edges every frame, which would defeat the reuse. An
             // interactive resize changes the size too, so it gets the same bounded reuse while the
             // grab is active; the forced redraw below lands a fresh capture at the final geometry.
-            if matches!(site.site, BackdropSite::Window(_))
+            if !reused
+                && matches!(site.site, BackdropSite::Window(_))
                 && (reuse_while_moving(backing, &wanted, Instant::now())
                     || (matches!(state.grab, Some(Grab::Resize { .. }))
                         && reuse_while_resizing(backing, &wanted, Instant::now())))
@@ -566,9 +586,12 @@ pub(crate) fn refresh_dock_backdrops(
                 // at the final rect once the reuse limit passes, instead of leaving a stale backdrop
                 // on screen.
                 state.request_redraw();
-                live.push(site.site);
-                continue;
+                reused = true;
             }
+        }
+        if reused {
+            live.push(site.site);
+            continue;
         }
         let key = BackdropKey {
             site: site.site,
@@ -1067,6 +1090,31 @@ mod tests {
             }
         }
         assert_eq!(recaptures, 0, "a static scene never recaptures");
+    }
+
+    #[test]
+    fn a_commit_damaging_outside_the_dock_keeps_the_cached_backdrop() {
+        let region: Rectangle<i32, Physical> = Rectangle::from_size((200, 40).into());
+        let mut cached = vec![((0, 0, 200, 40), committed(1))];
+        // The marquee line moves across the desktop beneath the Dock but never inside it.
+        let matched = stamp_matches_damage(
+            std::slice::from_ref(&region),
+            &mut cached,
+            std::iter::once(((0, 0, 200, 40), committed(2))),
+            |_, _| StampDamage::Rects(vec![Rectangle::new((0, 100).into(), (10, 10).into())]),
+        );
+        assert!(matched.is_some(), "outside damage must not recapture");
+        assert_eq!(cached[0].1, committed(2));
+        // The same commit with damage inside the Dock recaptures.
+        assert!(
+            stamp_matches_damage(
+                std::slice::from_ref(&region),
+                &mut cached,
+                std::iter::once(((0, 0, 200, 40), committed(3))),
+                |_, _| StampDamage::Rects(vec![Rectangle::new((10, 10).into(), (10, 10).into())]),
+            )
+            .is_none()
+        );
     }
 
     #[test]

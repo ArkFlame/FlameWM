@@ -237,32 +237,37 @@ fn close_hover_is_local_to_control_and_keeps_alpha_corners() {
 }
 
 #[test]
-fn desktop_capture_is_reused_until_size_or_commits_change() {
+fn desktop_capture_replaces_the_stamp_and_clears_pending_damage() {
     let commit = |n: usize| CommitCounter::from(n);
     let mut cache = Decorations::default();
-    assert!(!cache.desktop_current((4, 3), &[]), "empty cache must miss");
-    cache.set_desktop((4, 3), vec![commit(1), commit(7)], vec![0; 4]);
-    assert!(cache.desktop_current((4, 3), &[commit(1), commit(7)]));
-    // Wallpaper repaint: same surfaces and size, one surface committed again.
-    assert!(!cache.desktop_current((4, 3), &[commit(1), commit(8)]));
-    // Surface added or removed on the desktop layer.
-    assert!(!cache.desktop_current((4, 3), &[commit(1)]));
-    // Output resized.
-    assert!(!cache.desktop_current((5, 3), &[commit(1), commit(7)]));
+    cache.set_desktop((4, 3), vec![((0, 0, 4, 3), commit(1))], vec![0; 4]);
+    cache.desktop.as_mut().expect("capture").pending_damage =
+        Some(Rectangle::new((1, 1).into(), (2, 2).into()));
+    // Wallpaper repaint: same surface and size, one surface committed again.
+    cache.set_desktop((4, 3), vec![((0, 0, 4, 3), commit(8))], vec![0; 4]);
+    let desktop = cache.desktop.as_ref().expect("capture");
+    assert_eq!(desktop.commits, vec![((0, 0, 4, 3), commit(8))]);
+    assert_eq!(
+        desktop.pending_damage, None,
+        "a capture consumes the damage ignored since the last one"
+    );
+    // Output resized: the next wait check drops the throttle and recaptures.
+    assert_eq!(cache.recapture_wait((5, 3), Instant::now()), None);
 }
 
 #[test]
 fn idle_desktop_drops_the_output_sized_capture() {
     let commit = |n: usize| CommitCounter::from(n);
     let mut cache = Decorations::default();
-    cache.set_desktop((4, 3), vec![commit(1)], vec![0; 4]);
+    cache.set_desktop((4, 3), vec![((0, 0, 4, 3), commit(1))], vec![0; 4]);
     cache.drop_desktop();
     assert!(
         cache.desktop.is_none(),
         "idle capture must not stay resident"
     );
-    assert!(
-        !cache.desktop_current((4, 3), &[commit(1)]),
+    assert_eq!(
+        cache.recapture_wait((4, 3), Instant::now()),
+        None,
         "next use recaptures"
     );
 }

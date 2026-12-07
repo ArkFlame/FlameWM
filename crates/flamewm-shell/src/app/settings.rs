@@ -209,6 +209,10 @@ impl ShellLoop {
                 crate::entry::settings_projection::SurfaceKind::Start,
             ),
             (
+                self.surfaces.start_flyout,
+                crate::entry::settings_projection::SurfaceKind::StartFlyout,
+            ),
+            (
                 self.surfaces.task_menu,
                 crate::entry::settings_projection::SurfaceKind::TaskMenu,
             ),
@@ -276,6 +280,9 @@ impl ShellLoop {
         }
         if self.surfaces.is_start_group_open() {
             let _ = runtime.redraw(self.surfaces.start);
+            if self.surfaces.is_start_flyout_shown() {
+                let _ = runtime.redraw(self.surfaces.start_flyout);
+            }
         }
         if self.context_menu.is_some() {
             let _ = runtime.redraw(self.surfaces.task_menu);

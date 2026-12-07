@@ -1,21 +1,42 @@
-# Start menu: KDE Kickoff-style layout
+# Start menu: KDE Application Menu (kicker) style
 
-The Start menu is now a narrow category column with a flyout app column, modelled on KDE
-Plasma's Kickoff menu.
+The Start menu is a narrow category rail with a flyout app column, modelled on KDE Plasma's
+Application Menu (kicker).
+
+## Ported kicker metrics
+
+- Both category and application rows are 36 px high; icons are 20 px and vertically centered.
+  The shared 8 px horizontal inset and 8 px icon/label gap give labels a 36 px start from
+  the row edge. Category chevrons occupy the trailing 16 px and align to the right.
+- The panels use a 4 px inter-surface gap, 5 px inner padding, 1 px outline, and 12 px outer
+  radius. Row highlights share a 6 px radius and a 1 px transparent border inset.
+- Flyout placement starts at the hovered row's top (panel outline + 5 px padding + row index
+  times 36 px), flips to the opposite side when needed, and clamps within the output work area.
+- Reference basis: `.vendor/plasma-desktop/applets/kicker/MenuRepresentation.qml:118-127`
+  defines the sidebar's 2 px inner margin and `smallSpacing` sidebar-to-list margin
+  (`:124`). `SideBarItem.qml:23-25` uses medium icons; `ItemListDelegate.qml:49-62` and
+  `:103-116` use a doubled small-spacing icon/label gap and small icons/chevrons.
+  `ItemListView.qml:129-133` sets zero list spacing and `:170-175` delegates highlights
+  to Plasma's shared Highlight component. FlameWM maps those relative kicker metrics to
+  20 px icons, 8 px row gap, 36 px rows, 4 px surface gap, and rounded highlights.
 
 ## Layout
 
-- One dark translucent panel, 255 px per column, using the existing Start glass material and
-  the compositor-owned popup backdrop (`apply_start_backdrop` ->
-  `set_popup_backdrop`; see `docs/PERF_TECHNIQUES_2026-12-06.md`, "Popup translucency
-  contract"). No new backdrop path was added.
+- Two separate dark translucent popup panels, 255 px wide each, with a 4 px gap between
+  them: the rail (`start-menu`, `ui/shell/start.html`) and the flyout
+  (`start-flyout`, `ui/shell/start-flyout.html`). Each has its own rounded corners,
+  1 px outline, translucent fill and compositor-owned popup backdrop
+  (`apply_start_backdrop` -> `set_popup_backdrop` for both surfaces; see
+  `docs/PERF_TECHNIQUES_2026-12-06.md`, "Popup translucency contract"). No new backdrop
+  path was added.
 - Rail rows (icon, bold label, right chevron): Favorites (only with favorites), Development,
   Games, Graphics, Internet, Multimedia, System, Utilities, Power / Session (only when the
   session offers an action). The selected category keeps a dark-red rounded highlight with a
   lighter outline; hover uses the same tokens in CSS.
 - Hovering a category, or Right/Enter on the rail, opens the flyout beside the rail, top-aligned
   with the hovered row. It lists the category's apps (icon + bold label) in alphabetical order.
-  Clicking an app launches it and closes the menu. Left closes the flyout.
+  Clicking an app launches it and closes the menu. Left/Escape returns to the rail; Escape on
+  the closed rail closes the menu.
 - Power / Session shows the session actions the capabilities allow: Lock, Log Out, Sleep
   (suspend), Restart, Shut Down. Switch User and Hibernate have no `SessionAction` or
   capability today, so they are not offered.
@@ -23,14 +44,34 @@ Plasma's Kickoff menu.
   appears above it only when enabled.
 - All Programs and search results stay in the flyout; the rail is never replaced.
 
+## Two-surface design
+
+- `start_flyout` is its own `SurfaceHandle` in `ShellSurfaces`, created next to `start`
+  (`runtime/lifecycle.rs`) from `flamewm-start-flyout.rwr` (compiled from
+  `ui/shell/start-flyout.html` by `build.rs`). Direct surface wiring is used instead of a
+  new `PopupRole`: the rail keeps `PopupRole::Start` for its anchor and grab.
+- Placement is pure geometry (`async_projection::start_flyout_rect`): the flyout's left edge
+  is the rail's right edge + 4 px, its top is the rail's top + panel padding + hovered row x
+  32 px, clamped to the work area. When the right side has no room it flips to the rail's
+  left. Height is exactly its rows (capped to the work area; the list scrolls inside).
+- The flyout is shown only while a category (or Power / Session, search results or All
+  Programs) is open; `sync_start_flyout` hides it when no category is open and
+  `close_transients` hides BOTH surfaces on every Start close path (Escape, outside click,
+  launching an app).
+- The rail owns the single Start pointer grab. Presses on the flyout arrive as an outside
+  release on the rail, so the event router treats both surfaces as inside the Start group
+  (`input_output` also maps flyout events to the opener's output). Moving the pointer from
+  the rail onto the flyout never closes it.
+- Keyboard focus stays on the rail surface; key events are routed to the shared Start model,
+  so Right/Enter opens the flyout, Left/Escape returns, and Up/Down navigate the app rows.
+
 ## Adaptive size
 
-The projection sizes `start-menu` and `start-content-pane` from content
-(`async_projection/start_view.rs`): rows x row height, capped at eight app rows
-(`flamewm_shell_core::start_menu::start_menu_height`). The popup measure clamps the result to
-the work area, and both columns scroll inside when capped. The flyout is a second region of the
-same X surface (not a second popup), so both columns share one material and one rounded shape;
-the gap between them shows the same glass.
+Each surface is sized from its own content. The rail's intrinsic height comes from its CSS
+(category rows + optional All Programs row + optional search field). The flyout projection
+(`async_projection/start_view.rs`) sizes `start-flyout` from rows x row height, capped at
+eight app rows (`flamewm_shell_core::start_menu::start_menu_height`). The popup measure
+clamps each result to the work area, and both columns scroll inside when capped.
 
 ## Settings
 

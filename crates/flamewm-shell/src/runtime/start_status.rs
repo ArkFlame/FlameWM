@@ -13,6 +13,11 @@ impl ShellSurfaces {
                 // The task menu and media are not open here (`transient` names only Start), so
                 // unmapping them would only repeat a present on unrelated surfaces.
                 runtime.hide(self.start).map_err(ui_error)?;
+                if self.start_flyout_shown {
+                    runtime.hide(self.start_flyout).map_err(ui_error)?;
+                }
+                self.start_flyout_shown = false;
+                self.start_rect = None;
                 self.transient = None;
                 self.transient_output = None;
                 return Ok(());
@@ -55,13 +60,20 @@ impl ShellSurfaces {
                 panel_ui_scale(panel.placement.output.shell_scale_percent),
             )
             .map_err(ui_error)?;
-        start_surface::open(
+        runtime
+            .apply_output_scale(
+                self.start_flyout,
+                panel_ui_scale(panel.placement.output.shell_scale_percent),
+            )
+            .map_err(ui_error)?;
+        let rect = start_surface::open(
             runtime,
             panel.panel,
             self.start,
             panel.placement.work_area,
             panel.placement.panel.edge,
         )?;
+        self.start_rect = Some(rect);
         self.transient = Some(Transient::StartGroup);
         self.transient_output = Some(output.clone());
         Ok(())
@@ -97,6 +109,12 @@ impl ShellSurfaces {
                 panel_ui_scale(panel.placement.output.shell_scale_percent),
             )
             .map_err(ui_error)?;
+        runtime
+            .apply_output_scale(
+                self.start_flyout,
+                panel_ui_scale(panel.placement.output.shell_scale_percent),
+            )
+            .map_err(ui_error)?;
         let rect = start_surface::refit(
             runtime,
             panel.panel,
@@ -106,7 +124,41 @@ impl ShellSurfaces {
             POPUP_GAP,
         )
         .map_err(|error| error.to_string())?;
+        self.start_rect = Some(rect);
         self.map_raise(runtime, self.start, rect)
+    }
+
+    /// Last presented Start rail rect (device px), the flyout anchor.
+    #[must_use]
+    pub fn start_rect(&self) -> Option<flamewm_api::Rect> {
+        self.start_rect
+    }
+
+    #[must_use]
+    pub fn is_start_flyout_shown(&self) -> bool {
+        self.start_flyout_shown
+    }
+
+    /// Presents the flyout column at `rect` (device px). It never takes the pointer grab:
+    /// the rail owns the Start grab, and the shell classifies presses on the flyout as inside.
+    pub fn show_start_flyout(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        rect: flamewm_api::Rect,
+    ) -> Result<(), String> {
+        self.map_raise(runtime, self.start_flyout, rect)?;
+        self.start_flyout_shown = true;
+        Ok(())
+    }
+
+    /// Hides the flyout column; a no-op while it is already hidden.
+    pub fn hide_start_flyout(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
+        if !self.start_flyout_shown {
+            return Ok(());
+        }
+        runtime.close_surface(self.start_flyout).map_err(ui_error)?;
+        self.start_flyout_shown = false;
+        Ok(())
     }
 
     #[must_use]

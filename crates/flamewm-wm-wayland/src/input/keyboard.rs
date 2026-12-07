@@ -65,6 +65,9 @@ impl State {
         // Plain motion (no grab, no focus-follows-mouse) only moves the cursor: it needs a paint but
         // not a shell-mirror rebuild, so it takes the cheaper request.
         let mut plain_motion = false;
+        // Motion that changed only titlebar hover (or cancelled a pressed look): the scene paint
+        // was already requested and the control mirror did not move.
+        let mut hover_only = false;
         match event {
             InputEvent::Keyboard { event } => {
                 // A forwarded key changes no pixel by itself: the client repaints on its commit. Only a
@@ -75,18 +78,22 @@ impl State {
             }
             InputEvent::PointerMotionAbsolute { event } => {
                 let location = event.position_transformed(self.output_size);
-                let hover_before = self.model.hit(self.pointer.x, self.pointer.y);
-                self.on_motion(location, event.time_msec());
-                // One hit test after the motion serves both checks below: the model is not mutated
-                // between them, only `pressed_hit` is.
-                let hover_after = self.model.hit(self.pointer.x, self.pointer.y);
+                // The previous motion resolved this point's owner; reuse it instead of walking
+                // the window stack again before and after the motion.
+                let hit_before = self.pointer_hit;
+                let hit_after = self.on_motion(location, event.time_msec());
                 // Leaving the held control cancels its pressed look; re-entering does not restore it.
-                if self.pressed_hit.is_some() && hover_after != self.pressed_hit {
+                let pressed_cancelled = self.pressed_hit.is_some() && hit_after != self.pressed_hit;
+                if pressed_cancelled {
                     self.pressed_hit = None;
                 }
-                // A hit change can move a titlebar button's hover, which the scene draws.
-                plain_motion =
-                    self.grab.is_none() && !self.focus_follows_mouse && hover_after == hover_before;
+                // Only a titlebar button's hover change alters the scene; other hit changes move
+                // the cursor image and reuse the cached scene.
+                plain_motion = self.grab.is_none()
+                    && !self.focus_follows_mouse
+                    && !pressed_cancelled
+                    && !super::pointer::motion_needs_scene(hit_before, hit_after);
+                hover_only = !plain_motion && self.grab.is_none() && !self.focus_follows_mouse;
             }
             InputEvent::PointerButton { event } => self.on_button::<I>(&event),
             InputEvent::PointerAxis { event } => self.on_axis::<I>(&event),
@@ -96,6 +103,13 @@ impl State {
             // Nested winit with a host-drawn pointer: the host moves its own cursor, so no frame.
             if self.backend.is_none() || !Self::host_draws_pointer_status(&self.cursor_status) {
                 self.request_cursor_paint();
+            }
+        } else if hover_only {
+            // `on_motion` already requested the hover paint; a second request at the same
+            // instant would only arm a redundant trailing frame. Request one only when no
+            // frame is pending (a pressed-look cancel with no hover change, or a stale hit).
+            if !self.redraw_pending() {
+                self.request_paint();
             }
         } else {
             self.request_redraw();

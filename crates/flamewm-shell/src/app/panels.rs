@@ -157,7 +157,7 @@ impl ShellLoop {
                 }
             }
         }
-        // Applications own the unified Start document, only when the app
+        // Applications own the two Start documents (rail + flyout), only when the app
         // set changed and Start is open; hidden Start stays untouched.
         if start_icon_refresh_due(
             &mut self.start_icons_stale,
@@ -169,8 +169,8 @@ impl ShellLoop {
             let show_all_programs_button = self.start_show_all_programs_button;
             let show_search_box = self.start_show_search_box;
             let loader = self.icon_loader.as_mut();
-            let projected = runtime.with_document(self.surfaces.start, |document| {
-                async_projection::project_start_unified(
+            let rail = runtime.with_document(self.surfaces.start, |document| {
+                async_projection::project_start_rail(
                     document,
                     &self.start_model,
                     self.start_category,
@@ -178,15 +178,31 @@ impl ShellLoop {
                     &snapshot.session,
                     show_all_programs_button,
                     show_search_box,
-                    loader,
-                    self.start_scroll,
                 )
             });
+            let projected = match rail {
+                Ok(()) => runtime.with_document(self.surfaces.start_flyout, |document| {
+                    async_projection::project_start_flyout(
+                        document,
+                        &self.start_model,
+                        self.start_category,
+                        &self.start_query,
+                        &snapshot.session,
+                        loader,
+                        self.start_scroll,
+                        self.start_error.is_some(),
+                    )
+                }),
+                Err(error) => Err(error),
+            };
             if projected.is_ok() {
                 flamewm_shell::runtime::projection_counter(ProjectionKind::Start).increment();
                 // A changed application set changes the row count: keep the popup fitted.
                 self.refit_start_surface(runtime);
                 let _ = runtime.redraw(self.surfaces.start);
+                if self.surfaces.is_start_flyout_shown() {
+                    let _ = runtime.redraw(self.surfaces.start_flyout);
+                }
             }
         }
         if changed.windows || changed.workspaces || changed.panels || resynced {

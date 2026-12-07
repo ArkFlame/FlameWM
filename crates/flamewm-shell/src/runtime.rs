@@ -43,6 +43,8 @@ const DOCK_MENU_ARTIFACT: &[u8] =
 const DOCK_LABEL_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-dock-label.rwr"));
 const START_ARTIFACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-start.rwr"));
+const START_FLYOUT_ARTIFACT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-start-flyout.rwr"));
 const TASK_MENU_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-task-menu.rwr"));
 const MEDIA_ARTIFACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-media.rwr"));
@@ -553,6 +555,11 @@ pub struct PanelSurfaceRecord {
 /// single-output code path reads only the primary record.
 pub struct ShellSurfaces {
     pub start: SurfaceHandle,
+    /// Second Start popup: the category flyout column, its own rounded glass panel.
+    pub start_flyout: SurfaceHandle,
+    start_flyout_shown: bool,
+    /// Last presented Start rail rect (device px), the flyout's positioning anchor.
+    start_rect: Option<flamewm_api::Rect>,
     pub task_menu: SurfaceHandle,
     pub media: SurfaceHandle,
     /// AI usage card popup; in-process status popup like media.

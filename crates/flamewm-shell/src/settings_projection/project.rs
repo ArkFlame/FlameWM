@@ -20,11 +20,13 @@ pub fn project(
     let root = match surface {
         SurfaceKind::Panel => "taskbar",
         SurfaceKind::Start => "start-menu",
+        SurfaceKind::StartFlyout => "start-flyout",
         SurfaceKind::Launcher => "launcher-popup",
         SurfaceKind::Switcher => "switcher-popup",
         SurfaceKind::TaskMenu => "task-menu",
         SurfaceKind::Media => "media-popup",
         SurfaceKind::Usage => "usage-popup",
+        SurfaceKind::NotificationCenter => "notification-center",
         SurfaceKind::Osd => "osd",
         SurfaceKind::Dock => "dock-bar",
     };
@@ -112,8 +114,9 @@ pub fn project(
             project_clock_at(document, Local::now(), clock_display(snapshot))?;
             project_start_icon(document, custom_start_icon(snapshot))?;
         }
-        SurfaceKind::Start => {
-            // Start shares the surfaceColor/surfaceOpacity pair with the taskbar and popups.
+        SurfaceKind::Start | SurfaceKind::StartFlyout => {
+            // Start and its flyout column share the surfaceColor/surfaceOpacity pair with the
+            // taskbar and popups; each is its own rounded glass panel.
             document.background(root, surface_background(snapshot))?;
             document.corner_radius(root, popup_corner_radius(snapshot))?;
             // Translucent Start blurs the wallpaper beneath it, as desktop menus do (surfaceBlurPercent).
@@ -121,32 +124,34 @@ pub fn project(
                 root,
                 Some(flamewm_ui_core::surface::surface_blur_percent(snapshot)),
             )?;
-            // Opaque interior token: the menu root already carries the surface alpha, so the
-            // search field must not apply surfaceOpacity a second time.
-            // The search field's contour is the shared Surfaces outline, not the fixed `--rim` token.
-            document.border(
-                "start-search-box",
-                flamewm_ui_x11::surface_style::surface_outline(snapshot),
-            )?;
-            // Dark keeps the near-black field; Light uses the light input tone.
-            let field = if light {
-                UiColor {
-                    r: 0xf4,
-                    g: 0xf5,
-                    b: 0xf7,
-                    a: 0xff,
-                }
-            } else {
-                UiColor {
-                    r: 0x14,
-                    g: 0x16,
-                    b: 0x18,
-                    a: 0xff,
-                }
-            };
-            document.background("start-search-box", field)?;
-            // No accent outline: the menu's rounded panes cover the border on three sides, so an
-            // accent-coloured border only ever showed as a red line down the left edge.
+            if surface == SurfaceKind::Start {
+                // Opaque interior token: the menu root already carries the surface alpha, so the
+                // search field must not apply surfaceOpacity a second time.
+                // The search field's contour is the shared Surfaces outline, not the fixed `--rim` token.
+                document.border(
+                    "start-search-box",
+                    flamewm_ui_x11::surface_style::surface_outline(snapshot),
+                )?;
+                // Dark keeps the near-black field; Light uses the light input tone.
+                let field = if light {
+                    UiColor {
+                        r: 0xf4,
+                        g: 0xf5,
+                        b: 0xf7,
+                        a: 0xff,
+                    }
+                } else {
+                    UiColor {
+                        r: 0x14,
+                        g: 0x16,
+                        b: 0x18,
+                        a: 0xff,
+                    }
+                };
+                document.background("start-search-box", field)?;
+                // No accent outline: the menu's rounded panes cover the border on three sides, so an
+                // accent-coloured border only ever showed as a red line down the left edge.
+            }
         }
         SurfaceKind::TaskMenu => {
             // Task menu shares the desktop menu frame (ui/shared/menu.css 1px border); no accent outline.
@@ -165,6 +170,16 @@ pub fn project(
                 root,
                 Some(flamewm_ui_core::surface::surface_blur_percent(snapshot)),
             )?;
+        }
+        SurfaceKind::NotificationCenter => {
+            // Same glass as the network popover: `.tray-popup` is transparent, so the root
+            // carries the surface fill, its blur and the popup corner radius.
+            document.background(root, surface_background(snapshot))?;
+            document.node_backdrop(
+                root,
+                Some(flamewm_ui_core::surface::surface_blur_percent(snapshot)),
+            )?;
+            document.corner_radius(root, popup_corner_radius(snapshot))?;
         }
         SurfaceKind::Osd => {
             // Volume OSD card: the shared surface fill; its outline and pill radius stay in osd.html.

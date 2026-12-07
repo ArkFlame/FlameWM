@@ -1015,11 +1015,17 @@ fn render_into(
     let scene_scale = state.output_scale();
     let host_draws_pointer = State::host_draws_pointer_status(&state.cursor_status);
     let mut lap = stage_timers::Lap::start();
-    refresh_desktop_backdrop(state, backend.renderer(), size)?;
-    lap.mark(stage_timers::Stage::DesktopBackdrop);
-    if let Err(error) = refresh_dock_backdrops(state, backend.renderer()) {
-        eprintln!("flamewm-wayland: dock backdrop failed: {error}");
+    // Backdrops are scene content: a paint that reuses the cached scene cannot read a new
+    // capture, so both refreshes run only when the scene will be rebuilt, exactly as the tty
+    // path does. Each refresh already requests its own redraw when a capture becomes due.
+    let cached = WINIT_SCENE.with(|slot| slot.borrow_mut().take());
+    if scene_dirty || cached.is_none() {
+        refresh_desktop_backdrop(state, backend.renderer(), size)?;
+        if let Err(error) = refresh_dock_backdrops(state, backend.renderer()) {
+            eprintln!("flamewm-wayland: dock backdrop failed: {error}");
+        }
     }
+    lap.mark(stage_timers::Stage::DesktopBackdrop);
     lap.mark(stage_timers::Stage::DockBackdrops);
     // While locked, the lock client owns the screen: painting the desktop behind it would put
     // other clients' content back on the output the lock exists to cover. A dead locker leaves an
@@ -1029,7 +1035,6 @@ fn render_into(
     state.prune_dead_surface_outputs();
     // A lock screen owns the output; its elements (or the opaque cover) must never be reused as a
     // desktop scene once the lock is gone.
-    let cached = WINIT_SCENE.with(|slot| slot.borrow_mut().take());
     let (elements, cache_key) =
         match crate::session_lock::screen_for(state.session_locked, state.lock_surface()) {
             Screen::Lock(surface) => (

@@ -147,22 +147,12 @@ pub fn project_start(
     } else {
         document.text_ref("start-search-label", "Search...")?;
     }
-    let flyout_shown = searching
-        || model.view == StartView::AllPrograms
-        || match category {
-            StartCategory::All => false,
-            StartCategory::Power => session_available(*session),
-            _ => true,
-        };
-    document.visible(START_FLYOUT_NODE, flyout_shown)?;
     Ok(())
 }
 
 /// Search field ids. The shell hides both when `start.showSearchBox` is off and no query is typed.
 pub const START_SEARCH_NODE: &str = "start-search-field";
 pub const START_SEARCH_BOX_NODE: &str = "start-search-box";
-/// Flyout region inside the one Start surface.
-pub const START_FLYOUT_NODE: &str = "start-content-pane";
 
 /// Start error line. Markup must provide this node (hidden by default).
 pub const START_STATUS_NODE: &str = "start-status-label";
@@ -543,18 +533,39 @@ mod all_programs_tests {
     #[test]
     fn hovering_a_category_opens_its_flyout_at_that_row() {
         let doc = project_start_doc(&model(), StartCategory::Games, "");
-        assert_eq!(doc.visible.get("start-content-pane"), Some(&true));
+        assert!(doc.sizes.contains_key("start-flyout"));
         assert_eq!(
             doc.texts.get("start-app-slot-1-label").map(String::as_str),
             Some("Chess")
         );
-        // Games is the third visible rail row (Development, Games, Graphics): top 5 + 1 * 32.
+        // Games is the second visible rail row (Development, Games): top 5 + 1 * 32.
         assert_eq!(
-            doc.positions.get("start-content-pane"),
-            Some(&(263.0, 37.0))
+            crate::async_projection::start_flyout_row_index(
+                &model(),
+                StartCategory::Games,
+                "",
+                &Default::default(),
+            ),
+            Some(1)
         );
         let closed = project_start_doc(&model(), StartCategory::All, "");
-        assert_eq!(closed.visible.get("start-content-pane"), Some(&false));
+        assert_eq!(
+            crate::async_projection::start_flyout_row_index(
+                &model(),
+                StartCategory::All,
+                "",
+                &Default::default(),
+            ),
+            None,
+            "no category open means no flyout"
+        );
+        assert_eq!(
+            closed
+                .texts
+                .get("start-app-slot-1-label")
+                .map(String::as_str),
+            Some("")
+        );
     }
 }
 

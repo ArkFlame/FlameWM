@@ -335,9 +335,9 @@ pub(crate) fn plan_region_paint(input: RegionInput<'_>) -> RedrawPlan {
         }
         return full("no_local_diff");
     }
-    let Some(region) = diff_region(old, input.new, input.viewport) else {
-        // `None` also means a changed command count (a hover style that adds a border or
-        // shadow emits one more command). Only equal lists may skip.
+    let Some(region) = diff_region_any(old, input.new, input.viewport) else {
+        // `None` means no command changed bounds or an unsupported command appeared.
+        // Only equal lists may skip.
         return full("no_local_diff");
     };
     // Region painting is opt-in; the live default is a Full repaint of a real diff.
@@ -522,6 +522,25 @@ pub(crate) fn diff_strips(
     (!strips.is_empty()).then_some(strips)
 }
 
+/// Smallest region that covers both, for accumulating a damage plan.
+fn merge_region(union: Option<PixelRegion>, bounds: PixelRegion) -> PixelRegion {
+    match union {
+        None => bounds,
+        Some(u) => {
+            let x0 = u.x.min(bounds.x);
+            let y0 = u.y.min(bounds.y);
+            let x1 = (u.x + u.width as i32).max(bounds.x + bounds.width as i32);
+            let y1 = (u.y + u.height as i32).max(bounds.y + bounds.height as i32);
+            PixelRegion {
+                x: x0,
+                y: y0,
+                width: (x1 - x0) as u32,
+                height: (y1 - y0) as u32,
+            }
+        }
+    }
+}
+
 /// Smallest region that covers every command whose old or new form differs. Equal command
 /// lists give `None`. Pixels outside the region see the same sequence of covering commands
 /// in both lists, so they are unchanged.
@@ -540,22 +559,51 @@ pub(crate) fn diff_region(
         }
         for command in [before, after] {
             let bounds = command_bounds(command, viewport)?;
-            union = Some(match union {
-                None => bounds,
-                Some(u) => {
-                    let x0 = u.x.min(bounds.x);
-                    let y0 = u.y.min(bounds.y);
-                    let x1 = (u.x + u.width as i32).max(bounds.x + bounds.width as i32);
-                    let y1 = (u.y + u.height as i32).max(bounds.y + bounds.height as i32);
-                    PixelRegion {
-                        x: x0,
-                        y: y0,
-                        width: (x1 - x0) as u32,
-                        height: (y1 - y0) as u32,
-                    }
-                }
-            });
+            union = Some(merge_region(union, bounds));
         }
+    }
+    union
+}
+
+/// [`diff_region`] for a changed command count too: a selection border added or removed by a
+/// marquee toggle shifts every later command, so index pairing would report the whole tail.
+/// Equal prefix and suffix commands are trimmed; the region covers every command left on
+/// either side, so a pixel outside it is covered by the same command sequence in both lists.
+pub(crate) fn diff_region_any(
+    old: &[PaintCommand],
+    new: &[PaintCommand],
+    viewport: (u32, u32),
+) -> Option<PixelRegion> {
+    if old.len() == new.len() {
+        return diff_region(old, new, viewport);
+    }
+    let mut start = 0;
+    while start < old.len() && start < new.len() && old[start] == new[start] {
+        start += 1;
+    }
+    let (mut end_old, mut end_new) = (old.len(), new.len());
+    while end_old > start && end_new > start && old[end_old - 1] == new[end_new - 1] {
+        end_old -= 1;
+        end_new -= 1;
+    }
+    // A clip push or pop changes how every later command is clipped, so the unchanged suffix
+    // is not provably unchanged: fall back to a full repaint.
+    if old[start..end_old]
+        .iter()
+        .chain(&new[start..end_new])
+        .any(|command| {
+            matches!(
+                command,
+                PaintCommand::PushClip { .. } | PaintCommand::PopClip
+            )
+        })
+    {
+        return None;
+    }
+    let mut union: Option<PixelRegion> = None;
+    for command in old[start..end_old].iter().chain(&new[start..end_new]) {
+        let bounds = command_bounds(command, viewport)?;
+        union = Some(merge_region(union, bounds));
     }
     union
 }
@@ -611,6 +659,50 @@ mod region_tests {
     fn unchanged_list_has_no_region() {
         let list = vec![fill(0.0, 0.0, 10.0, 10.0, 255)];
         assert_eq!(diff_region(&list, &list, VIEW), None);
+        assert_eq!(diff_region_any(&list, &list, VIEW), None);
+    }
+
+    /// Selecting an item inserts its highlight behind the icon: the command count changes, but
+    /// only the item may repaint. Index pairing would report the whole tail; prefix/suffix
+    /// trimming keeps the region on the item.
+    #[test]
+    fn selection_toggle_that_inserts_a_command_repaints_only_that_item() {
+        const VIEW: (u32, u32) = (400, 300);
+        let icon = fill(100.0, 100.0, 40.0, 30.0, 255);
+        let old = vec![fill(0.0, 0.0, 400.0, 300.0, 255), icon.clone()];
+        let mut new = old.clone();
+        new.insert(1, fill(100.0, 100.0, 40.0, 30.0, 40));
+        let region = diff_region_any(&old, &new, VIEW).expect("inserted command");
+        assert_eq!(
+            region,
+            command_bounds(&icon.clone(), VIEW).expect("icon bounds")
+        );
+        assert!(region.area() * 10 < u64::from(VIEW.0) * u64::from(VIEW.1));
+        // Removing it again plans the same item rect.
+        assert_eq!(diff_region_any(&new, &old, VIEW), Some(region));
+    }
+
+    #[test]
+    fn appended_command_trims_the_equal_prefix() {
+        let base = vec![
+            fill(0.0, 0.0, 10.0, 10.0, 255),
+            fill(20.0, 0.0, 10.0, 10.0, 255),
+        ];
+        let mut longer = base.clone();
+        longer.push(fill(40.0, 0.0, 10.0, 10.0, 255));
+        let expected = command_bounds(&longer[2], VIEW).expect("new command bounds");
+        assert_eq!(diff_region_any(&base, &longer, VIEW), Some(expected));
+        assert_eq!(diff_region_any(&longer, &base, VIEW), Some(expected));
+    }
+
+    #[test]
+    fn equal_lengths_use_the_pair_diff() {
+        let old = vec![fill(10.0, 10.0, 20.0, 20.0, 255)];
+        let new = vec![fill(11.0, 10.0, 20.0, 20.0, 255)];
+        assert_eq!(
+            diff_region_any(&old, &new, VIEW),
+            diff_region(&old, &new, VIEW)
+        );
     }
 
     #[test]
@@ -697,8 +789,9 @@ mod region_tests {
 
     /// A hover style that adds a command (for example a border) changes the command count. That
     /// is a real change and must repaint on pointer input, never be mistaken for "identical".
+    /// Prefix/suffix trimming keeps the repaint on the added command, not the whole window.
     #[test]
-    fn hover_that_adds_a_command_repaints_on_input() {
+    fn hover_that_adds_a_command_repaints_its_region_on_input() {
         let old = vec![fill(0.0, 0.0, 10.0, 10.0, 255)];
         let new = vec![
             fill(0.0, 0.0, 10.0, 10.0, 255),
@@ -718,7 +811,7 @@ mod region_tests {
                 full_latched: false,
                 base_valid: true,
             }),
-            RedrawPlan::Full
+            RedrawPlan::Region(command_bounds(&new[1], VIEW).expect("added command bounds"))
         );
     }
 
@@ -871,6 +964,27 @@ mod region_tests {
         let one = vec![fill(0.0, 0.0, 5.0, 5.0, 255)];
         let two = vec![fill(0.0, 0.0, 5.0, 5.0, 255), fill(9.0, 9.0, 5.0, 5.0, 255)];
         assert_eq!(diff_region(&one, &two, VIEW), None);
+        // The any-length planner still bounds the appended command.
+        let region = diff_region_any(&one, &two, VIEW).expect("bounded");
+        assert_eq!(region, command_bounds(&two[1], VIEW).expect("bounds"));
+    }
+
+    #[test]
+    fn an_inserted_clip_falls_back_to_full() {
+        let old = vec![fill(0.0, 0.0, 100.0, 100.0, 255)];
+        let new = vec![
+            PaintCommand::PushClip {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+            },
+            fill(0.0, 0.0, 100.0, 100.0, 255),
+            PaintCommand::PopClip,
+        ];
+        assert_eq!(diff_region_any(&old, &new, VIEW), None);
     }
 
     #[test]

@@ -1,16 +1,18 @@
-//! Start menu projection: unified start view, highlight and view notes.
+//! Start menu projection: rail and flyout documents, flyout geometry, highlight and view notes.
 use super::*;
 use crate::projection::ProgramRow;
 
 /// Pixel height of one Start application row in the virtual list.
 const START_APP_ROW_HEIGHT: u32 = 36;
-/// KDE-style rail geometry. The CSS uses the same numbers; the projection sizes the one Start
-/// surface from them so the popup is exactly as tall as its content until the work-area cap.
+/// KDE-style rail geometry. The CSS uses the same numbers; the projection sizes each Start
+/// surface from them so both popups are exactly as tall as their content until the work-area cap.
 pub const START_COLUMN_WIDTH: f32 = 255.0;
-pub const START_FLYOUT_GAP: f32 = 8.0;
-pub const START_CATEGORY_ROW_HEIGHT: f32 = 32.0;
-pub const START_SEARCH_HEIGHT: f32 = 45.0;
+/// Gap between the rail and the flyout column, in logical px.
+pub const START_FLYOUT_GAP: f32 = 4.0;
+pub const START_CATEGORY_ROW_HEIGHT: f32 = 36.0;
 pub const START_PANEL_PADDING: f32 = 5.0;
+/// 1px popup outline included in the measured rail rect.
+const START_PANEL_BORDER: f32 = 1.0;
 /// Label size for application rows, and the smaller accent size for letter headers.
 const START_ROW_FONT_PX: f32 = 12.0;
 const START_HEADER_FONT_PX: f32 = 11.0;
@@ -20,18 +22,59 @@ const START_SCROLL_TRACK_TOP_PX: f32 = 5.0;
 const START_SCROLL_THUMB_WIDTH_PX: f32 = 3.0;
 const START_SCROLL_THUMB_RIGHT_INSET_PX: f32 = 4.0;
 const START_SCROLL_MIN_THUMB_PX: f32 = 24.0;
-/// Content pane node: the flyout column beside the category rail.
-const START_CONTENT_PANE: &str = "start-content-pane";
+/// Flyout root node: its own popup document, never a region of the rail.
+pub const START_FLYOUT_ROOT: &str = "start-flyout";
+/// Height reserved for the projected error line under the flyout rows.
+pub const START_STATUS_ROW_HEIGHT: f32 = 26.0;
 
-/// `(left, width, height)` of the Start flyout for the active view. The rail keeps its 255px
-/// column; All Programs and search stay in the flyout, so the frame never spans the rail.
+/// Rail row of the category the flyout is top-aligned with. `None` means the flyout is closed:
+/// no category is open and neither search nor All Programs is showing a list.
 #[must_use]
-pub fn start_content_frame(_all_programs: bool) -> (f32, f32, f32) {
-    (
-        START_COLUMN_WIDTH + START_FLYOUT_GAP,
-        START_COLUMN_WIDTH,
-        START_APP_SLOT_COUNT as f32 * START_APP_ROW_HEIGHT as f32,
-    )
+pub fn start_flyout_row_index(
+    model: &StartModel,
+    category: StartCategory,
+    query: &str,
+    session: &SessionCapabilities,
+) -> Option<usize> {
+    if !query.trim().is_empty()
+        || model.view == flamewm_shell_core::start_menu::StartView::AllPrograms
+    {
+        return Some(0);
+    }
+    match category {
+        StartCategory::All => None,
+        StartCategory::Power if !crate::projection::session_available(*session) => None,
+        _ => Some(category_row_index(category, model, session).unwrap_or(0)),
+    }
+}
+
+/// Device rect of the flyout popup: immediately right of the rail, top-aligned with `row`,
+/// clamped inside the work area, and flipped to the rail's left when the right side has no room.
+/// `flyout` is the measured device size of the flyout document.
+#[must_use]
+pub fn start_flyout_rect(
+    rail: flamewm_api::Rect,
+    scale: f32,
+    row: Option<usize>,
+    flyout: flamewm_api::Size,
+    work_area: flamewm_api::Rect,
+    gap: f32,
+) -> Option<flamewm_api::Rect> {
+    let row = row?;
+    let width = flyout.width.clamp(1, work_area.width.max(1));
+    let height = flyout.height.clamp(1, work_area.height.max(1));
+    let gap = (gap * scale).round().max(0.0) as i32;
+    let mut x = rail.right() + gap;
+    if x + width > work_area.right() {
+        x = rail.x - width - gap;
+    }
+    let x = x.clamp(work_area.x, (work_area.right() - width).max(work_area.x));
+    let top = rail.y
+        + ((START_PANEL_BORDER + START_PANEL_PADDING + row as f32 * START_CATEGORY_ROW_HEIGHT)
+            * scale)
+            .round() as i32;
+    let y = top.clamp(work_area.y, (work_area.bottom() - height).max(work_area.y));
+    Some(flamewm_api::Rect::new(x, y, width, height))
 }
 
 /// Whether a rail category is listed: Favorites needs a star, Power needs a session capability.
@@ -63,14 +106,6 @@ fn category_row_index(
         }
     }
     None
-}
-
-/// Rail rows currently listed.
-fn category_row_count(model: &StartModel, session: &SessionCapabilities) -> usize {
-    crate::start::PRESENTATION_CATEGORIES
-        .iter()
-        .filter(|(_, value)| category_visible(*value, model, session))
-        .count()
 }
 
 /// Session rows the Power / Session flyout can offer.
@@ -134,10 +169,82 @@ impl StartViewNote {
     }
 }
 
-/// Unified Start document projection (J04/J07): categories + search +
-/// app rows + power rows in ONE document on the single Start surface.
-/// Labels/visibility immediate; icons cached-or-Flame-fallback with queued
-/// HIGH worker requests. Never resolves on the caller thread.
+/// Rail document projection: category rows, the optional All Programs button and the search
+/// field. The rail never holds the application list; that lives on its own flyout surface.
+#[allow(clippy::too_many_arguments)]
+pub fn project_start_rail(
+    document: &mut impl UiDocumentAccess,
+    model: &StartModel,
+    category: StartCategory,
+    query: &str,
+    session: &SessionCapabilities,
+    show_all_programs_button: bool,
+    show_search_box: bool,
+) -> Result<(), String> {
+    crate::projection::project_start(
+        document,
+        model,
+        category,
+        query,
+        session,
+        show_all_programs_button,
+        show_search_box,
+    )
+}
+
+/// Flyout document projection: the visible app/session window, its scroll thumb, and the
+/// Power / Session block. `status_row` reserves the error line's row. Labels/visibility
+/// immediate; icons cached-or-Flame-fallback with queued HIGH worker requests. Never resolves
+/// on the caller thread.
+#[allow(clippy::too_many_arguments)]
+pub fn project_start_flyout(
+    document: &mut impl UiDocumentAccess,
+    model: &StartModel,
+    category: StartCategory,
+    query: &str,
+    session: &SessionCapabilities,
+    loader: Option<&mut IconLoader>,
+    scroll_rows: usize,
+    status_row: bool,
+) -> Result<(), String> {
+    bump_start_view_epoch();
+    // Rows, not bare apps: All Programs interleaves letter headers, and every slot index maps
+    // to one row so headers keep their place in scrolling and slot numbering.
+    let rows = crate::projection::start_program_rows(model, category, query);
+    document.visible("start-applications", !rows.is_empty())?;
+    project_app_window(document, &rows, scroll_rows, loader)?;
+    // The flyout is its own popup document: size its root to exactly its rows. The popup
+    // measure clamps it to the work area and the list scrolls inside when capped.
+    let searching = !query.trim().is_empty();
+    let all_programs = model.view == flamewm_shell_core::start_menu::StartView::AllPrograms;
+    let app_rows = rows.len().min(START_APP_SLOT_COUNT);
+    let app_height = flamewm_shell_core::start_menu::start_menu_height(
+        app_rows,
+        START_APP_ROW_HEIGHT,
+        START_APP_SLOT_COUNT as u32 * START_APP_ROW_HEIGHT,
+    ) as f32;
+    let session_rows = if category == StartCategory::Power && !searching && !all_programs {
+        session_row_count(session)
+    } else {
+        0
+    };
+    let flyout_height = START_PANEL_BORDER * 2.0
+        + START_PANEL_PADDING * 2.0
+        + app_height
+        + session_rows as f32 * START_APP_ROW_HEIGHT as f32
+        + if status_row {
+            START_STATUS_ROW_HEIGHT
+        } else {
+            0.0
+        };
+    document.position(START_FLYOUT_ROOT, 0.0, 0.0)?;
+    document.size(START_FLYOUT_ROOT, START_COLUMN_WIDTH, flyout_height)?;
+    project_start_power(document, model, category, query, session)
+}
+
+/// Test/document helper: both Start surfaces projected into one document. Production always
+/// projects each surface separately (`project_start_rail` + `project_start_flyout`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn project_start_unified(
     document: &mut impl UiDocumentAccess,
@@ -150,16 +257,7 @@ pub fn project_start_unified(
     loader: Option<&mut IconLoader>,
     scroll_rows: usize,
 ) -> Result<(), String> {
-    // Canonical indexed path: borrowed query view from the precomputed index, then the single
-    // presentation-bucket filter. No clone, no set_query-on-temporary. (Shell StartCategory is
-    // the presentation seam; core filter_view takes the core category type.)
-    bump_start_view_epoch();
-    // Rows, not bare apps: All Programs interleaves letter headers, and every slot index maps
-    // to one row so headers keep their place in scrolling and slot numbering.
-    // One query pass supplies both the row slots and the rail/count results.
-    let rows = crate::projection::start_program_rows(model, category, query);
-    document.visible("start-applications", !rows.is_empty())?;
-    project_app_window(
+    project_start_rail(
         document,
         model,
         category,
@@ -167,18 +265,16 @@ pub fn project_start_unified(
         session,
         show_all_programs_button,
         show_search_box,
-        &rows,
-        scroll_rows,
-        loader,
     )?;
-    project_start_chrome(
+    project_start_flyout(
         document,
         model,
         category,
         query,
         session,
-        show_all_programs_button,
-        show_search_box,
+        loader,
+        scroll_rows,
+        false,
     )
 }
 
@@ -190,38 +286,21 @@ pub fn project_start_scroll(
     model: &StartModel,
     category: StartCategory,
     query: &str,
-    session: &SessionCapabilities,
-    show_all_programs_button: bool,
-    show_search_box: bool,
+    _session: &SessionCapabilities,
+    _show_all_programs_button: bool,
+    _show_search_box: bool,
     scroll_rows: usize,
     loader: Option<&mut IconLoader>,
 ) -> Result<usize, String> {
     let rows = crate::projection::start_program_rows(model, category, query);
-    project_app_window(
-        document,
-        model,
-        category,
-        query,
-        session,
-        show_all_programs_button,
-        show_search_box,
-        &rows,
-        scroll_rows,
-        loader,
-    )
+    project_app_window(document, &rows, scroll_rows, loader)
 }
 
-/// Visible Start window: flyout frame, app rows with their icons, and the scroll thumb. Returns the
-/// clamped offset in rows.
+/// Visible Start window: app rows with their icons and the scroll thumb. Returns the clamped
+/// offset in rows.
 #[allow(clippy::too_many_arguments)]
 fn project_app_window(
     document: &mut impl UiDocumentAccess,
-    model: &StartModel,
-    category: StartCategory,
-    query: &str,
-    session: &SessionCapabilities,
-    show_all_programs_button: bool,
-    show_search_box: bool,
     rows: &[ProgramRow<'_>],
     scroll_rows: usize,
     mut loader: Option<&mut IconLoader>,
@@ -306,70 +385,9 @@ fn project_app_window(
             }
         }
     }
-    // One Start surface, two regions: the rail keeps its column and the flyout sits beside it,
-    // top-aligned with the open category. Explicit sizes make the popup exactly as tall as the
-    // content; the popup measure clamps them to the work area and the panes scroll inside.
-    let searching = !query.trim().is_empty();
-    let all_programs = model.view == flamewm_shell_core::start_menu::StartView::AllPrograms;
-    let search_visible = show_search_box || searching;
-    let flyout_visible = searching
-        || all_programs
-        || match category {
-            StartCategory::All => false,
-            StartCategory::Power => crate::projection::session_available(*session),
-            _ => true,
-        };
-    let row_index = category_row_index(category, model, session).unwrap_or(0);
-    let left_height = START_PANEL_PADDING * 2.0
-        + category_row_count(model, session) as f32 * START_CATEGORY_ROW_HEIGHT
-        + if show_all_programs_button {
-            START_CATEGORY_ROW_HEIGHT
-        } else {
-            0.0
-        }
-        + if search_visible {
-            START_SEARCH_HEIGHT
-        } else {
-            0.0
-        };
-    let app_rows = rows.len().min(START_APP_SLOT_COUNT);
-    let app_height = flamewm_shell_core::start_menu::start_menu_height(
-        app_rows,
-        START_APP_ROW_HEIGHT,
-        START_APP_SLOT_COUNT as u32 * START_APP_ROW_HEIGHT,
-    ) as f32;
-    let session_rows = if category == StartCategory::Power && !searching && !all_programs {
-        session_row_count(session)
-    } else {
-        0
-    };
-    let flyout_height =
-        START_PANEL_PADDING * 2.0 + app_height + session_rows as f32 * START_APP_ROW_HEIGHT as f32;
-    let flyout_top = if searching || all_programs {
-        START_PANEL_PADDING
-    } else {
-        START_PANEL_PADDING + row_index as f32 * START_CATEGORY_ROW_HEIGHT
-    };
-    let (pane_left, pane_width, _) = start_content_frame(all_programs);
-    document.position(
-        START_CONTENT_PANE,
-        pane_left,
-        if flyout_visible { flyout_top } else { 0.0 },
-    )?;
-    document.size(START_CONTENT_PANE, pane_width, flyout_height)?;
-    let menu_width = START_COLUMN_WIDTH
-        + if flyout_visible {
-            START_FLYOUT_GAP + START_COLUMN_WIDTH
-        } else {
-            0.0
-        };
-    let menu_height = left_height.max(if flyout_visible {
-        flyout_top + flyout_height
-    } else {
-        0.0
-    });
-    document.size("start-menu", menu_width, menu_height)?;
-    let thumb_left = pane_width - START_SCROLL_THUMB_WIDTH_PX - START_SCROLL_THUMB_RIGHT_INSET_PX;
+    // Rows are projected; the flyout root is sized by `project_start_flyout` from the row count.
+    let thumb_left =
+        START_COLUMN_WIDTH - START_SCROLL_THUMB_WIDTH_PX - START_SCROLL_THUMB_RIGHT_INSET_PX;
     match start_scroll_thumb_geometry(
         rows.len(),
         scroll_rows,
@@ -389,16 +407,13 @@ fn project_app_window(
     Ok(scroll_rows)
 }
 
-/// Session block and the category rail / search label, which a scroll never changes.
-#[allow(clippy::too_many_arguments)]
-fn project_start_chrome(
+/// Power / Session block inside the flyout, which a scroll never changes.
+fn project_start_power(
     document: &mut impl UiDocumentAccess,
     model: &StartModel,
     category: StartCategory,
     query: &str,
     session: &SessionCapabilities,
-    show_all_programs_button: bool,
-    show_search_box: bool,
 ) -> Result<(), String> {
     let show_session = query.trim().is_empty()
         && category == StartCategory::Power
@@ -410,17 +425,6 @@ fn project_start_chrome(
     document.visible("start-session-suspend", show_session && session.suspend)?;
     document.visible("start-session-reboot", show_session && session.reboot)?;
     document.visible("start-session-shutdown", show_session && session.shutdown)?;
-    // Category rail + search label live in the same unified document, so
-    // one intrinsic union covers the whole Start surface.
-    crate::projection::project_start(
-        document,
-        model,
-        category,
-        query,
-        session,
-        show_all_programs_button,
-        show_search_box,
-    )?;
     Ok(())
 }
 
@@ -493,10 +497,71 @@ mod tests {
     use crate::async_projection::tests::*;
 
     #[test]
-    fn flyout_keeps_the_second_column_in_every_view() {
-        // All Programs and search stay in the flyout; the rail is never replaced.
-        assert_eq!(start_content_frame(true), (263.0, 255.0, 288.0));
-        assert_eq!(start_content_frame(false), (263.0, 255.0, 288.0));
+    fn flyout_rect_sits_right_of_the_rail_and_top_aligns_with_the_hovered_row() {
+        let rail = flamewm_api::Rect::new(100, 100, 255, 234);
+        let work_area = flamewm_api::Rect::new(0, 0, 1350, 597);
+        let rect = start_flyout_rect(
+            rail,
+            1.0,
+            Some(3),
+            flamewm_api::Size::new(255, 200),
+            work_area,
+            START_FLYOUT_GAP,
+        )
+        .expect("flyout placed");
+        assert_eq!(rect.x, rail.right() + START_FLYOUT_GAP as i32);
+        assert_eq!(
+            rect.y,
+            rail.y + 1 + START_PANEL_PADDING as i32 + 3 * START_CATEGORY_ROW_HEIGHT as i32,
+            "top-aligned with the hovered category row"
+        );
+        assert_eq!((rect.width, rect.height), (255, 200));
+    }
+
+    #[test]
+    fn flyout_rect_flips_left_when_the_right_side_has_no_room() {
+        let rail = flamewm_api::Rect::new(1000, 100, 255, 234);
+        let work_area = flamewm_api::Rect::new(0, 0, 1350, 597);
+        let rect = start_flyout_rect(
+            rail,
+            1.0,
+            Some(0),
+            flamewm_api::Size::new(255, 200),
+            work_area,
+            START_FLYOUT_GAP,
+        )
+        .expect("flyout placed");
+        assert_eq!(rect.x, rail.x - 255 - START_FLYOUT_GAP as i32);
+        assert!(
+            rect.right() <= rail.x,
+            "flipped flyout stays left of the rail"
+        );
+    }
+
+    #[test]
+    fn flyout_is_hidden_without_an_open_category() {
+        let model = StartModel::new(Vec::new());
+        let session = SessionCapabilities::default();
+        assert_eq!(
+            start_flyout_row_index(&model, StartCategory::All, "", &session),
+            None
+        );
+        assert_eq!(
+            start_flyout_rect(
+                flamewm_api::Rect::new(0, 0, 255, 234),
+                1.0,
+                None,
+                flamewm_api::Size::new(255, 200),
+                flamewm_api::Rect::new(0, 0, 1350, 597),
+                START_FLYOUT_GAP,
+            ),
+            None
+        );
+        // Search and All Programs keep a flyout even with no category selected.
+        assert_eq!(
+            start_flyout_row_index(&model, StartCategory::All, "calc", &session),
+            Some(0)
+        );
     }
 
     #[test]
@@ -562,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn start_surface_is_sized_from_content_not_a_fixed_height() {
+    fn flyout_surface_is_sized_from_content_not_a_fixed_height() {
         let _guard = icon_test_lock().lock();
         let model = StartModel::new(
             (1..=4)
@@ -576,13 +641,11 @@ mod tests {
                 .collect(),
         );
         let doc = project_start_doc(&model, StartCategory::Utilities, "");
-        let (width, height) = doc.sizes.get("start-menu").copied().expect("menu sized");
-        assert_eq!(width, 518.0, "rail + gap + flyout");
-        // The flyout top is row-aligned, so the union grows with the category's rail row.
-        assert_eq!(height, 351.0);
+        // The flyout is its own surface: 1px outline + 5px padding top/bottom + four 36px rows.
+        assert_eq!(doc.sizes.get("start-flyout"), Some(&(255.0, 156.0)));
         let closed = project_start_doc(&model, StartCategory::All, "");
-        // Rail only: 5px padding + 7 listed categories * 32 (no search row, no Power).
-        assert_eq!(closed.sizes.get("start-menu"), Some(&(255.0, 234.0)));
+        // No rows: only the outline and the two 5px padding bands. The surface stays hidden at runtime.
+        assert_eq!(closed.sizes.get("start-flyout"), Some(&(255.0, 12.0)));
         let css = include_str!("../../../../ui/shell/flamewm.css");
         let rule = |selector: &str| -> &str {
             let start = css
@@ -592,7 +655,30 @@ mod tests {
             &css[start..end]
         };
         assert!(!rule(".start-menu").contains("height:420px"));
-        assert!(rule(".start-content-pane").contains("max-height:100%"));
+        assert!(rule(".start-flyout").contains("max-height:100%"));
+    }
+
+    #[test]
+    fn error_status_row_grows_the_flyout() {
+        let _guard = icon_test_lock().lock();
+        let model = StartModel::new(Vec::new());
+        let mut doc = FakeDoc::default();
+        project_start_flyout(
+            &mut doc,
+            &model,
+            StartCategory::Games,
+            "",
+            &SessionCapabilities::default(),
+            None,
+            0,
+            true,
+        )
+        .expect("projects");
+        assert_eq!(
+            doc.sizes.get("start-flyout"),
+            Some(&(255.0, 12.0 + START_STATUS_ROW_HEIGHT)),
+            "the error line gets its own row"
+        );
     }
 
     #[test]
@@ -639,7 +725,6 @@ mod start_scroll_tests {
     use super::*;
     use crate::async_projection::tests::*;
 
-    const START_HTML: &str = include_str!("../../../../ui/shell/start.html");
     use crate::projection::{start_application_name_for_slot, start_scroll_max, start_scroll_step};
 
     fn numbered_apps(count: usize, category: &str) -> StartModel {
@@ -785,8 +870,9 @@ mod start_scroll_tests {
         assert_eq!(doc.visible.get("start-app-slot-1"), Some(&true));
         assert_eq!(doc.visible.get("start-app-slot-2"), Some(&true));
         assert!(!doc.visible.contains_key("start-fav-slot-1"));
-        assert!(!START_HTML.contains("start-fav-"));
-        assert!(START_HTML.contains("data-action=\"start.app.1\""));
+        const FLYOUT_HTML: &str = include_str!("../../../../ui/shell/start-flyout.html");
+        assert!(!FLYOUT_HTML.contains("start-fav-"));
+        assert!(FLYOUT_HTML.contains("data-action=\"start.app.1\""));
     }
 
     #[test]
@@ -825,6 +911,7 @@ mod scroll_thumb_tests {
 #[cfg(test)]
 mod markup_tests {
     const START_HTML: &str = include_str!("../../../../ui/shell/start.html");
+    const FLYOUT_HTML: &str = include_str!("../../../../ui/shell/start-flyout.html");
 
     /// Every node the All Programs projection writes by name must exist in the markup, or the
     /// projection fails at runtime with a missing-node error.
@@ -836,8 +923,6 @@ mod markup_tests {
             "start-view-chevron-right",
             "start-view-toggle",
             "start-categories",
-            "start-applications",
-            "start-list",
         ];
         for name in names {
             assert!(
@@ -845,10 +930,16 @@ mod markup_tests {
                 "missing node {name}"
             );
         }
+        for name in ["start-applications", "start-list", "start-flyout"] {
+            assert!(
+                FLYOUT_HTML.contains(&format!("id=\"{name}\"")),
+                "missing flyout node {name}"
+            );
+        }
         for slot in 1..=crate::async_projection::START_APP_SLOT_COUNT {
             for suffix in ["", "-label", "-icon"] {
                 let id = format!("id=\"start-app-slot-{slot}{suffix}\"");
-                assert!(START_HTML.contains(&id), "missing {id}");
+                assert!(FLYOUT_HTML.contains(&id), "missing {id}");
             }
         }
         assert!(START_HTML.contains("data-action=\"start.view.toggle\""));

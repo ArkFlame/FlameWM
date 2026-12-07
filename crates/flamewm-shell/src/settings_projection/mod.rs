@@ -32,12 +32,17 @@ const DEFAULT_FONT_FAMILY: &str = "IBM Plex Sans";
 pub enum SurfaceKind {
     Panel,
     Start,
+    /// The Start flyout column: its own popup surface with the Start material.
+    StartFlyout,
     Launcher,
     Switcher,
     TaskMenu,
     Media,
     /// The AI usage popover: same frosted surface as Media and Start.
     Usage,
+    /// The notification centre popover opened from the tray bell: the same frosted
+    /// `.tray-popup` surface as the network/media popovers.
+    NotificationCenter,
     Osd,
     /// The auto-hide Dock pill: takes the taskbar material and outline, never its own colours.
     Dock,

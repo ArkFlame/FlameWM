@@ -128,53 +128,101 @@ pub(super) struct ChromeBuffer {
     pub(super) desktop: Option<DesktopUpload>,
 }
 
+/// Whether one control draws differently between two feedback states.
+fn slot_state_changed(from: Feedback, to: Feedback, button: Button) -> bool {
+    (from.hover == Some(button), from.pressed == Some(button))
+        != (to.hover == Some(button), to.pressed == Some(button))
+}
+
+/// Union of the bar columns owned by every control whose state changed, or `None` when no
+/// control changed on this bar.
+///
+/// The controls are adjacent, so moving hover between two of them is one small span (the
+/// intervening control is conservatively included) rather than one damage entry per button.
+/// The memory buffer's upload merges a frame's damage into a single region anyway.
+fn feedback_damage(
+    from: Feedback,
+    to: Feedback,
+    slots: &[ControlSlot],
+    width: i32,
+) -> Option<(i32, i32)> {
+    let mut span: Option<(i32, i32)> = None;
+    for slot in slots {
+        if !slot_state_changed(from, to, slot.button) {
+            continue;
+        }
+        // Narrow bars place controls past their right edge; damage and clear only the columns
+        // the buffer owns, or the GL upload exceeds the texture.
+        let Some((x0, x1)) = owned_span(slot.x0, slot.x1, width) else {
+            continue;
+        };
+        span = Some(match span {
+            Some((a, b)) => (a.min(x0), b.max(x1)),
+            None => (x0, x1),
+        });
+    }
+    span
+}
+
+/// Repaints every control whose state changed and returns the single damage span covering them.
+/// `None` when nothing on this bar changed (or every changed control lies outside it).
+fn repaint_feedback_into(
+    out: &mut [u8],
+    w: usize,
+    h: usize,
+    rounded: bool,
+    previous: Feedback,
+    feedback: Feedback,
+    slots: &[ControlSlot],
+) -> Option<Rectangle<i32, Buffer>> {
+    let (x0, x1) = feedback_damage(previous, feedback, slots, w as i32)?;
+    for slot in slots {
+        if !slot_state_changed(previous, feedback, slot.button) {
+            continue;
+        }
+        let Some((sx0, sx1)) = owned_span(slot.x0, slot.x1, w as i32) else {
+            continue;
+        };
+        // The glyph and disk stay on the unclipped cell, so a narrow bar never shifts them.
+        let cell = (slot.x0, slot.x1);
+        let mut clipped = *slot;
+        clipped.x0 = sx0;
+        clipped.x1 = sx1;
+        repaint_slot(out, w, h, rounded, None, &clipped, cell, feedback);
+    }
+    Some(Rectangle::new(
+        (x0, 0).into(),
+        ((x1 - x0), TITLEBAR_HEIGHT).into(),
+    ))
+}
+
 impl ChromeBuffer {
     /// Repaints the controls whose hover or pressed state differs from the cached bar. Only those
     /// button rects are damaged; the rest of the bitmap and its damage bag are untouched.
-    pub(super) fn repaint_feedback(&mut self, feedback: Feedback) {
-        if self.feedback == feedback {
-            return;
+    /// Returns whether any pixels were repainted.
+    pub(super) fn repaint_feedback(&mut self, feedback: Feedback) -> bool {
+        let previous = self.feedback;
+        if previous == feedback {
+            return false;
         }
         let (w, h) = (
             self.width.max(1).min(32767) as usize,
             TITLEBAR_HEIGHT as usize,
         );
         let slots = control_slots(self.width, self.maximized);
-        let changed = [
-            self.feedback.hover,
-            self.feedback.pressed,
-            feedback.hover,
-            feedback.pressed,
-        ];
         let rounded = self.rounded;
         let ChromeBuffer { buffer, .. } = self;
         let mut ctx = buffer.render();
-        for (index, target) in changed.iter().enumerate() {
-            let Some(button) = *target else { continue };
-            if changed[..index].contains(target) {
-                continue;
-            }
-            let Some(mut slot) = slots.iter().find(|slot| slot.button == button).copied() else {
-                continue;
-            };
-            // The glyph and disk stay on the unclipped cell, so a narrow bar never shifts them.
-            let cell = (slot.x0, slot.x1);
-            // Narrow bars place controls past their right edge; damage and clear only the columns
-            // the buffer owns, or the GL upload exceeds the texture.
-            let Some((x0, x1)) = owned_span(slot.x0, slot.x1, w as i32) else {
-                continue;
-            };
-            slot.x0 = x0;
-            slot.x1 = x1;
-            let rect =
-                Rectangle::<i32, Buffer>::new((x0, 0).into(), ((x1 - x0), TITLEBAR_HEIGHT).into());
-            let _ = ctx.draw(|mem| {
-                repaint_slot(mem, w, h, rounded, None, &slot, cell, feedback);
-                Ok::<_, std::convert::Infallible>(vec![rect])
-            });
-        }
+        // One draw for the whole union: the upload merges the frame's damage into one region,
+        // so a draw per button would only add bookkeeping around the same single update.
+        let mut damage: Option<Rectangle<i32, Buffer>> = None;
+        let _ = ctx.draw(|mem| {
+            damage = repaint_feedback_into(mem, w, h, rounded, previous, feedback, &slots);
+            Ok::<_, std::convert::Infallible>(damage.iter().cloned().collect())
+        });
         drop(ctx);
         self.feedback = feedback;
+        damage.is_some()
     }
 }
 
@@ -193,10 +241,9 @@ pub(super) struct ControlSlot {
     x1: i32,
 }
 
-pub(super) fn control_slots(width: i32, maximized: bool) -> Vec<ControlSlot> {
-    chrome::control_button_geometries(chrome::SceneRect::new(0, 0, width, TITLEBAR_HEIGHT))
-        .into_iter()
-        .map(|geometry| {
+pub(super) fn control_slots(width: i32, maximized: bool) -> [ControlSlot; 3] {
+    chrome::control_button_geometries(chrome::SceneRect::new(0, 0, width, TITLEBAR_HEIGHT)).map(
+        |geometry| {
             let role = match geometry.role {
                 WindowControlRole::Maximize if maximized => WindowControlRole::Restore,
                 role => role,
@@ -212,8 +259,8 @@ pub(super) fn control_slots(width: i32, maximized: bool) -> Vec<ControlSlot> {
                 x0: geometry.bounds.x,
                 x1: geometry.bounds.x + geometry.bounds.width,
             }
-        })
-        .collect()
+        },
+    )
 }
 
 /// Opaque-over-backdrop titlebar background for columns `x0..x1` of a `w` x `h` bar.
@@ -342,19 +389,12 @@ fn desktop_upload(
 }
 
 impl Decorations {
-    /// Whether the cached desktop capture still matches the output and the desktop layer's commits.
-    pub(super) fn desktop_current(&self, size: (usize, usize), commits: &[CommitCounter]) -> bool {
-        self.desktop.as_ref().is_some_and(|d| {
-            d.width == size.0 && d.height == size.1 && d.commits.as_slice() == commits
-        })
-    }
-
     /// Replaces the desktop capture. Surface backdrops cropped from the old one are rebuilt; titlebars
     /// re-upload their GPU copy when they see the new generation.
     pub(super) fn set_desktop(
         &mut self,
         size: (usize, usize),
-        commits: Vec<CommitCounter>,
+        commits: Vec<StampEntry>,
         pixels: Vec<u8>,
     ) {
         let (sw, sh) = stored_size(size);
@@ -368,6 +408,7 @@ impl Decorations {
             width: size.0,
             height: size.1,
             commits,
+            pending_damage: None,
             generation: self.desktop.as_ref().map_or(1, |d| d.generation + 1),
             pixels,
             captured_at: Instant::now(),
@@ -1132,22 +1173,6 @@ mod hover_repaint_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut pixels = bar(Feedback::default());
         let slots = control_slots(W, false);
-        let step = |pixels: &mut Vec<u8>, from: Feedback, to: Feedback| {
-            for slot in &slots {
-                if [from.hover, from.pressed, to.hover, to.pressed].contains(&Some(slot.button)) {
-                    repaint_slot(
-                        pixels,
-                        W as usize,
-                        H,
-                        false,
-                        None,
-                        slot,
-                        (slot.x0, slot.x1),
-                        to,
-                    );
-                }
-            }
-        };
         let min = Feedback {
             hover: Some(Button::Minimize),
             pressed: None,
@@ -1156,9 +1181,59 @@ mod hover_repaint_tests {
             hover: Some(Button::Close),
             pressed: Some(Button::Close),
         };
-        step(&mut pixels, Feedback::default(), min);
-        step(&mut pixels, min, close);
+        let first = repaint_feedback_into(
+            &mut pixels,
+            W as usize,
+            H,
+            false,
+            Feedback::default(),
+            min,
+            &slots,
+        )
+        .expect("entering minimize damages its control");
+        let second = repaint_feedback_into(&mut pixels, W as usize, H, false, min, close, &slots)
+            .expect("moving to close damages both controls");
+        // The incremental path lands on exactly the full rebuild's pixels.
         assert_eq!(pixels, bar(close));
+        let slot = |button| {
+            slots
+                .iter()
+                .find(|slot| slot.button == button)
+                .expect("control slot")
+        };
+        let (min_slot, close_slot) = (slot(Button::Minimize), slot(Button::Close));
+        assert_eq!(
+            (first.loc.x, first.size.w),
+            (min_slot.x0, min_slot.x1 - min_slot.x0)
+        );
+        // One span from the left edge of the first changed control to the right edge of the last.
+        assert_eq!(
+            (second.loc.x, second.size.w),
+            (min_slot.x0, close_slot.x1 - min_slot.x0)
+        );
+    }
+
+    #[test]
+    fn unchanged_feedback_repaints_nothing() {
+        let _guard = crate::render::GLASS_STATICS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rest = Feedback::default();
+        let mut pixels = bar(rest);
+        let before = pixels.clone();
+        assert!(
+            repaint_feedback_into(
+                &mut pixels,
+                W as usize,
+                H,
+                false,
+                rest,
+                rest,
+                &control_slots(W, false),
+            )
+            .is_none()
+        );
+        assert_eq!(pixels, before);
     }
 
     #[test]
@@ -1185,15 +1260,102 @@ mod hover_repaint_tests {
             ),
             desktop: None,
         };
-        // Same feedback: no-op, feedback stays put.
-        buffer.repaint_feedback(rest);
+        // Same feedback: no repaint, no damage, feedback stays put.
+        assert!(!buffer.repaint_feedback(rest));
         assert_eq!(buffer.feedback, rest);
         let hover = Feedback {
             hover: Some(Button::Close),
             pressed: None,
         };
-        buffer.repaint_feedback(hover);
+        assert!(buffer.repaint_feedback(hover));
         assert_eq!(buffer.feedback, hover);
+        // A repeated hover state is not painted again.
+        assert!(!buffer.repaint_feedback(hover));
+    }
+
+    #[test]
+    fn unchanged_feedback_damages_nothing() {
+        let slots = control_slots(W, false);
+        let rest = Feedback::default();
+        assert_eq!(feedback_damage(rest, rest, &slots, W), None);
+        let hover = Feedback {
+            hover: Some(Button::Close),
+            pressed: None,
+        };
+        assert_eq!(feedback_damage(hover, hover, &slots, W), None);
+    }
+
+    #[test]
+    fn moving_hover_between_buttons_damages_one_span_covering_both() {
+        let slots = control_slots(W, false);
+        let span = |button| {
+            let slot = slots
+                .iter()
+                .find(|slot| slot.button == button)
+                .expect("control slot");
+            (slot.x0, slot.x1)
+        };
+        let (min_x0, _) = span(Button::Minimize);
+        let (_, close_x1) = span(Button::Close);
+        let from = Feedback {
+            hover: Some(Button::Minimize),
+            pressed: None,
+        };
+        let to = Feedback {
+            hover: Some(Button::Close),
+            pressed: None,
+        };
+        // One span from the left edge of the first affected control to the right edge of the
+        // last, never the whole bar.
+        assert_eq!(
+            feedback_damage(from, to, &slots, W),
+            Some((min_x0, close_x1))
+        );
+        assert!(min_x0 > 0);
+        // A press on the hovered control repaints just that control.
+        let (max_x0, max_x1) = span(Button::Maximize);
+        let hovered = Feedback {
+            hover: Some(Button::Maximize),
+            pressed: None,
+        };
+        let pressed = Feedback {
+            pressed: Some(Button::Maximize),
+            ..hovered
+        };
+        assert_eq!(
+            feedback_damage(hovered, pressed, &slots, W),
+            Some((max_x0, max_x1))
+        );
+    }
+
+    #[test]
+    fn feedback_damage_is_clipped_to_the_bar() {
+        let rest = Feedback::default();
+        let narrow = 10;
+        let slots = control_slots(narrow, false);
+        for button in [Button::Close, Button::Minimize, Button::Maximize] {
+            let hover = Feedback {
+                hover: Some(button),
+                pressed: None,
+            };
+            if let Some((x0, x1)) = feedback_damage(rest, hover, &slots, narrow) {
+                assert!(0 <= x0 && x0 < x1 && x1 <= narrow, "{button:?}: {x0}..{x1}");
+            }
+        }
+        // The close control ends at the bar's right edge; a control fully left of it owns nothing.
+        let close = Feedback {
+            hover: Some(Button::Close),
+            pressed: None,
+        };
+        assert_eq!(
+            feedback_damage(rest, close, &slots, narrow),
+            Some((0, narrow))
+        );
+        let minimize = Feedback {
+            hover: Some(Button::Minimize),
+            pressed: None,
+        };
+        assert_eq!(feedback_damage(rest, minimize, &slots, narrow), None);
     }
 
     #[test]

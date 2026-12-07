@@ -4,7 +4,10 @@
 - Ark AI: short user bubbles no longer push their last glyph onto a second line; break-anywhere text now fits with the installed (paint) measure.
 - Windows: the frame-body fill under decorated windows was a full rectangle, painting black triangles outside the rounded bottom corners; it is now cut out of the corner squares so the windows and desktop behind show through. Seen fixed in a nested capture (xterm over Ark AI).
 - Media and AI usage popovers now get the same translucent fill and compositor blur as Start and the context menus (they were fully transparent).
-- Not verified live: popup corners on hardware, Firefox CSD corners, titlebar pass-through.
+- Start menu: the category rail and the flyout are now two separate glass popup surfaces (KDE Application Menu style) instead of one merged element; flyout aligned to the hovered row.
+- Notification centre popup gets the same surface fill and blur as the network popup.
+- Perf: XWayland marquee drag and titlebar button hover only damage the changed edge strips or button rects (precise damage, stable backdrop stamps). See docs/PERF_TECHNIQUES_2026-12-06.md.
+- Not verified live (no input injection in the nested session): the Start flyout placement and glass, notification popup glass, CPU reductions on hardware, popup corners, Firefox CSD corners.
 
 ## 0.2.4 — popup translucency path, efficiency pass (~300 redundant updates removed)
 

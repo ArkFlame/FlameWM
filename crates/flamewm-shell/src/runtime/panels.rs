@@ -200,7 +200,9 @@ impl ShellSurfaces {
             })
             .or_else(|| {
                 let owns_popup = match self.transient {
-                    Some(Transient::StartGroup) => surface == self.start,
+                    Some(Transient::StartGroup) => {
+                        surface == self.start || surface == self.start_flyout
+                    }
                     Some(Transient::ContextMenu) => surface == self.task_menu,
                     Some(Transient::Media) => surface == self.media,
                     Some(Transient::Usage) => surface == self.usage,
@@ -214,6 +216,12 @@ impl ShellSurfaces {
     #[must_use]
     pub fn selected_panel(&self) -> SurfaceHandle {
         self.selected().panel
+    }
+
+    /// Work area of the selected panel output (device px).
+    #[must_use]
+    pub fn selected_work_area(&self) -> flamewm_api::Rect {
+        self.selected().placement.work_area
     }
 
     /// Resolve the native panel surface for an output without changing the

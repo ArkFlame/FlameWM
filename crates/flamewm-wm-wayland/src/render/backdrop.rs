@@ -2,7 +2,9 @@
 
 use super::*;
 
-use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+use smithay::backend::renderer::utils::{
+    DamageSnapshot, RendererSurfaceStateUserData, SurfaceView,
+};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
 
@@ -149,6 +151,161 @@ impl smithay::backend::renderer::element::RenderElement<GlowRenderer> for Transl
 /// ([`schedule_desktop_wake`]) recaptures the final state once the burst settles.
 pub(super) const DESKTOP_RECAPTURE_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Physical rect of one stamp entry, `(x, y, w, h)`.
+pub(super) type StampRect = (i32, i32, i32, i32);
+
+/// One entry of a backdrop's scene stamp: a physical rect and the commit counter it had when
+/// the backdrop was captured.
+pub(super) type StampEntry = (StampRect, CommitCounter);
+
+/// What an element changed since the commit a cached stamp recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StampDamage {
+    /// No commit, or a commit that changed no pixels.
+    None,
+    /// Physical damage, already in output coordinates.
+    Rects(Vec<Rectangle<i32, Physical>>),
+    /// The commit is older than the retained damage history: recapture.
+    Unknown,
+}
+
+/// Outcome of a stamp that still matches.
+pub(super) struct StampMatch {
+    /// Damage that missed every region and was therefore ignored. A later consumer covering it
+    /// must recapture.
+    pub(super) ignored: Vec<Rectangle<i32, Physical>>,
+}
+
+/// Whether `current` still matches `cached` for `regions`, refreshing each advanced cached
+/// commit in place. `None` means the backdrop must be recaptured.
+///
+/// A commit whose damage misses every region changes no pixel the backdrop shows, so it still
+/// matches: only the cached commit advances, which keeps smithay's bounded damage history
+/// recent. `damage_since` runs only for an entry whose commit advanced and receives its index
+/// and cached commit; a commit too old for the history reports [`StampDamage::Unknown`].
+pub(super) fn stamp_matches_damage(
+    regions: &[Rectangle<i32, Physical>],
+    cached: &mut [StampEntry],
+    current: impl Iterator<Item = (StampRect, CommitCounter)>,
+    mut damage_since: impl FnMut(usize, CommitCounter) -> StampDamage,
+) -> Option<StampMatch> {
+    let mut seen = 0;
+    let mut ignored = Vec::new();
+    for (rect, commit) in current {
+        let entry = cached.get_mut(seen)?;
+        if entry.0 != rect {
+            return None;
+        }
+        if entry.1 != commit {
+            match damage_since(seen, entry.1) {
+                StampDamage::None => {}
+                StampDamage::Rects(rects) => {
+                    if rects
+                        .iter()
+                        .any(|damage| regions.iter().any(|region| region.overlaps(*damage)))
+                    {
+                        return None;
+                    }
+                    ignored.extend(rects);
+                }
+                StampDamage::Unknown => return None,
+            }
+            entry.1 = commit;
+        }
+        seen += 1;
+    }
+    (seen == cached.len()).then_some(StampMatch { ignored })
+}
+
+/// Smallest rect covering both, for accumulating ignored damage.
+pub(super) fn union_rect(
+    a: Rectangle<i32, Physical>,
+    b: Rectangle<i32, Physical>,
+) -> Rectangle<i32, Physical> {
+    Rectangle::<i32, Physical>::from_extremities(
+        Point::<i32, Physical>::from((a.loc.x.min(b.loc.x), a.loc.y.min(b.loc.y))),
+        Point::<i32, Physical>::from((
+            (a.loc.x + a.size.w).max(b.loc.x + b.size.w),
+            (a.loc.y + a.size.h).max(b.loc.y + b.size.h),
+        )),
+    )
+}
+
+/// One surface in the desktop capture's stamp: where it is, how its buffer maps and its damage
+/// history. Enough to decide whether a later commit touched a region the capture is sampled in.
+pub(super) struct DesktopStampEntry {
+    pub(super) rect: StampRect,
+    pub(super) commit: CommitCounter,
+    /// Surface origin in output physical pixels.
+    location: Point<f64, Physical>,
+    buffer_size: Size<i32, Buffer>,
+    buffer_scale: i32,
+    buffer_transform: Transform,
+    view: Option<SurfaceView>,
+    damage: DamageSnapshot<i32, Buffer>,
+}
+
+/// Maps one buffer-space damage rect of a desktop surface to output physical coordinates.
+/// The transform, buffer scale and viewport are applied exactly as the surface element does;
+/// `location` is the surface origin. `None` when the viewport crops the damage away.
+fn map_surface_damage(
+    rect: Rectangle<i32, Buffer>,
+    buffer_size: Size<i32, Buffer>,
+    buffer_scale: i32,
+    buffer_transform: Transform,
+    view: Option<SurfaceView>,
+    location: Point<f64, Physical>,
+    output_scale: f64,
+) -> Option<Rectangle<i32, Physical>> {
+    let mut logical = rect.to_f64().to_logical(
+        f64::from(buffer_scale),
+        buffer_transform,
+        &buffer_size.to_f64(),
+    );
+    if let Some(view) = view {
+        logical = logical.intersection(view.src)?;
+        if view.src.size.w <= 0.0 || view.src.size.h <= 0.0 {
+            return None;
+        }
+        let scale = smithay::utils::Scale::from((
+            f64::from(view.dst.w) / view.src.size.w,
+            f64::from(view.dst.h) / view.src.size.h,
+        ));
+        logical.loc -= view.src.loc;
+        logical = logical.upscale(scale);
+    }
+    let physical = logical.to_physical(output_scale);
+    let mapped = Rectangle::new(physical.loc + location, physical.size).to_i32_up();
+    (mapped.size.w > 0 && mapped.size.h > 0).then_some(mapped)
+}
+
+/// Physical damage a desktop surface committed since `cached`, in output coordinates.
+fn desktop_damage(
+    entry: &DesktopStampEntry,
+    cached: CommitCounter,
+    output_scale: f64,
+) -> StampDamage {
+    let Some(damage) = entry.damage.damage_since(Some(cached)) else {
+        return StampDamage::Unknown;
+    };
+    StampDamage::Rects(
+        damage
+            .iter()
+            .filter_map(|rect| {
+                map_surface_damage(
+                    *rect,
+                    entry.buffer_size,
+                    entry.buffer_scale,
+                    entry.buffer_transform,
+                    entry.view,
+                    entry.location,
+                    output_scale,
+                )
+            })
+            .collect(),
+    )
+}
+
 /// The blurred desktop is kept at 1/`DESKTOP_SCALE` linear size. It only shows as a soft tint under
 /// chrome, so the quarter-size copy is visually equivalent at 1/16 of the resident bytes.
 pub(super) const DESKTOP_SCALE: usize = 4;
@@ -230,10 +387,15 @@ pub(super) struct DesktopBackdrop {
     /// Output size the capture stands for; the pixels are stored at [`stored_size`] of it.
     pub(super) width: usize,
     pub(super) height: usize,
-    /// Commit fingerprint of every surface the capture drew (a superset: see
-    /// `collect_desktop_commits`). A wallpaper repaint is a new commit on its surface, so it
-    /// changes this and triggers a recapture.
-    pub(super) commits: Vec<CommitCounter>,
+    /// Stamp of every surface the capture drew (a superset: see `collect_desktop_stamp`).
+    /// Each entry is the surface's physical rect and its commit at capture time. A wallpaper
+    /// repaint, a surface added or removed, or damage that reaches a consumer region changes
+    /// this and triggers a recapture; a commit whose damage misses every consumer region only
+    /// advances the stored commit.
+    pub(super) commits: Vec<StampEntry>,
+    /// Union of damage ignored since the capture because it missed every consumer region.
+    /// A consumer region that later covers it forces the recapture.
+    pub(super) pending_damage: Option<Rectangle<i32, Physical>>,
     pub(super) pixels: Vec<u8>,
     /// Bumped by every capture, so a titlebar knows its uploaded copy is stale.
     pub(super) generation: u64,
@@ -746,25 +908,32 @@ pub(super) fn schedule_desktop_wake(state: &State, wait: Duration) {
     }
 }
 
-/// Commit counters of every surface under the desktop layers and below-unmanaged windows,
-/// in scene order, read straight from surface state. A render element reports the same
-/// counter, so this checks the desktop cache without importing textures or building
-/// elements. It is a superset of the captured elements (a surface without a view is
-/// included too): an extra counter only costs one recapture, never a stale capture.
-fn collect_desktop_commits(state: &State, out: &mut Vec<CommitCounter>) {
+/// One stamp entry per mapped surface under the desktop layers and below-unmanaged windows,
+/// in scene order, read straight from surface state. A render element reports the same rect
+/// and commit, so this checks the desktop cache without importing textures or building
+/// elements. It is a superset of the captured elements: an extra entry only costs one
+/// recapture, never a stale capture.
+fn collect_desktop_stamp(state: &State, out: &mut Vec<DesktopStampEntry>) {
     use crate::scene::SceneItem;
+    let scale = state.output_scale();
     crate::scene::walk_front_to_back::<()>(state, |item| {
         match item {
             SceneItem::Layer { surface, .. }
                 if matches!(surface.layer(), Layer::Bottom | Layer::Background) =>
             {
-                collect_tree_commits(surface.wl_surface(), out);
+                if let Some(geometry) = layer_map_for_output(&state.output).layer_geometry(&surface)
+                {
+                    let origin = physical_point(geometry.loc.x, geometry.loc.y, scale);
+                    collect_tree_stamp(surface.wl_surface(), origin.to_f64(), scale, out);
+                }
             }
             SceneItem::Unmanaged(index)
                 if state.unmanaged.get(index).is_some_and(|entry| entry.below) =>
             {
                 if let Some(surface) = state.unmanaged[index].surface.wl_surface() {
-                    collect_tree_commits(&surface, out);
+                    let geometry = state.unmanaged[index].surface.geometry();
+                    let origin = physical_point(geometry.loc.x, geometry.loc.y, scale);
+                    collect_tree_stamp(&surface, origin.to_f64(), scale, out);
                 }
             }
             _ => {}
@@ -773,28 +942,75 @@ fn collect_desktop_commits(state: &State, out: &mut Vec<CommitCounter>) {
     });
 }
 
-/// Appends the current commit counter of every surface in `surface`'s subtree that has
-/// renderer state, parents first: the order `render_elements_from_surface_tree` emits in.
-fn collect_tree_commits(surface: &WlSurface, out: &mut Vec<CommitCounter>) {
+/// Appends one entry per mapped surface in `surface`'s subtree, parents first, at `location`
+/// (output physical px): the order `render_elements_from_surface_tree` emits in.
+fn collect_tree_stamp(
+    surface: &WlSurface,
+    location: Point<f64, Physical>,
+    scale: f64,
+    out: &mut Vec<DesktopStampEntry>,
+) {
     with_surface_tree_downward(
         surface,
-        (),
-        |_, _, _| TraversalAction::DoChildren(()),
-        |_, states, _| {
-            if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>()
-                && let Ok(data) = data.lock()
-            {
-                out.push(data.current_commit());
+        location,
+        |_, states, location| {
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                return TraversalAction::SkipChildren;
+            };
+            let Ok(data) = data.lock() else {
+                return TraversalAction::SkipChildren;
+            };
+            match data.view() {
+                Some(view) => {
+                    let mut location = *location;
+                    location += view.offset.to_f64().to_physical(scale);
+                    TraversalAction::DoChildren(location)
+                }
+                None => TraversalAction::SkipChildren,
             }
+        },
+        |_, states, location| {
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                return;
+            };
+            let Ok(data) = data.lock() else { return };
+            let Some(view) = data.view() else { return };
+            if data.buffer().is_none() {
+                return;
+            }
+            let Some(logical_size) = data.buffer_size() else {
+                return;
+            };
+            let buffer_scale = data.buffer_scale();
+            let buffer_transform = data.buffer_transform();
+            let mut location = *location;
+            location += view.offset.to_f64().to_physical(scale);
+            let rect =
+                Rectangle::new(location, view.dst.to_f64().to_physical(scale)).to_i32_round();
+            out.push(DesktopStampEntry {
+                rect: physical_rect_key(rect),
+                commit: data.current_commit(),
+                location,
+                buffer_size: logical_size.to_buffer(buffer_scale, buffer_transform),
+                buffer_scale,
+                buffer_transform,
+                view: Some(view),
+                damage: data.damage(),
+            });
         },
         |_, _, _| true,
     );
 }
 
+/// `StampRect` for an already physical rectangle.
+fn physical_rect_key(rect: Rectangle<i32, Physical>) -> StampRect {
+    (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
+}
+
 thread_local! {
-    /// Commit fingerprint of the desktop scene, reused by every cache check so a steady frame
-    /// allocates nothing. Only the copy stored in `DesktopBackdrop` outlives the frame.
-    static DESKTOP_COMMITS: std::cell::RefCell<Vec<CommitCounter>> =
+    /// Stamp of the desktop scene, reused by every cache check so a steady frame allocates
+    /// nothing. Only the rect and commit of each entry outlive the frame in `DesktopBackdrop`.
+    static DESKTOP_STAMP: std::cell::RefCell<Vec<DesktopStampEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// The desktop capture's damage tracker, kept across captures. With age 0 it always
     /// damages the whole output, so no damage state carries between captures; only its
@@ -804,10 +1020,36 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
 }
 
+/// Rects where the desktop capture is sampled, physical: every visible managed window (its
+/// titlebar and frame backdrop use the whole window rect, conservatively) and every unmanaged
+/// surface above the desktop (Dock bar, translucent popup). A desktop commit outside all of
+/// them changes no pixel any consumer shows.
+fn desktop_consumer_regions(state: &State) -> Vec<Rectangle<i32, Physical>> {
+    let scale = state.output_scale();
+    let mut regions = Vec::with_capacity(state.unmanaged.len() + 4);
+    for id in state.model.visible_top_first_iter() {
+        if let Some(managed) = state.model.get(id) {
+            regions.push(client_backdrop_rect(managed.rect, scale));
+        }
+    }
+    for entry in &state.unmanaged {
+        if entry.below || entry.surface.wl_surface().is_none() {
+            continue;
+        }
+        let rect = entry.visible_rect();
+        regions.push(client_backdrop_rect(
+            Rect::new(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
+            scale,
+        ));
+    }
+    regions
+}
+
 /// Captures and blurs the desktop layer when the cached capture is missing, the output changed
-/// size, or any desktop-layer element committed (a wallpaper repaint, a surface added or removed).
-/// Steady-state frames read nothing back; they only compare commit counters. Called by both the
-/// winit and DRM render paths before they build the frame.
+/// size, or desktop-layer damage reaches a region a consumer shows. A commit whose damage misses
+/// every consumer region (the marquee line moving across empty desktop) only advances the stored
+/// commits, so a rubber-band drag costs no readback or blur. Steady-state frames read nothing
+/// back. Called by both the winit and DRM render paths before they build the frame.
 pub(crate) fn refresh_desktop_backdrop(
     state: &State,
     renderer: &mut GlowRenderer,
@@ -818,24 +1060,56 @@ pub(crate) fn refresh_desktop_backdrop(
     // menus open) must not recapture on every desktop commit: drop the capture instead. Only a
     // window that the scene actually paints consumes it: a minimized window or one on another
     // workspace has no titlebar on screen.
-    let consumer = state.model.visible_top_first_iter().next().is_some()
-        || state.unmanaged.iter().any(|entry| !entry.below);
     // Flat (`reduceTransparency`, the default) no material is translucent: nothing reads the blur,
     // so the capture, its readback and the blur are skipped entirely. The lock client owns the
     // screen, so nothing behind it reads the capture either.
-    if !consumer || state.session_locked || glass_flat() {
+    if state.session_locked || glass_flat() {
+        state.decorations.borrow_mut().drop_desktop();
+        return Ok(());
+    }
+    let consumer_regions = desktop_consumer_regions(state);
+    if consumer_regions.is_empty() {
         state.decorations.borrow_mut().drop_desktop();
         return Ok(());
     }
     let mut clock = PhaseClock::start();
     let dims = (size.w.max(1) as usize, size.h.max(1) as usize);
+    let scale = state.output_scale();
     // The cache check comes first: building elements imports textures and allocates, and a
-    // steady frame only needs to know whether any desktop surface committed.
-    let cached = DESKTOP_COMMITS.with(|slot| {
-        let mut commits = slot.borrow_mut();
-        commits.clear();
-        collect_desktop_commits(state, &mut commits);
-        state.decorations.borrow().desktop_current(dims, &commits)
+    // steady frame only needs to compare a stamp.
+    let cached = DESKTOP_STAMP.with(|slot| {
+        let mut stamp = slot.borrow_mut();
+        stamp.clear();
+        collect_desktop_stamp(state, &mut stamp);
+        let mut decorations = state.decorations.borrow_mut();
+        let Some(desktop) = decorations.desktop.as_mut() else {
+            return false;
+        };
+        if (desktop.width, desktop.height) != dims {
+            return false;
+        }
+        match stamp_matches_damage(
+            &consumer_regions,
+            &mut desktop.commits,
+            stamp.iter().map(|entry| (entry.rect, entry.commit)),
+            |index, cached| desktop_damage(&stamp[index], cached, scale),
+        ) {
+            Some(matched) => {
+                for damage in matched.ignored {
+                    desktop.pending_damage = Some(match desktop.pending_damage {
+                        Some(pending) => union_rect(pending, damage),
+                        None => damage,
+                    });
+                }
+                // A consumer region that now covers ignored damage needs fresh pixels.
+                !desktop.pending_damage.is_some_and(|pending| {
+                    consumer_regions
+                        .iter()
+                        .any(|region| region.overlaps(pending))
+                })
+            }
+            None => false,
+        }
     });
     clock.split("commits");
     if cached {
@@ -882,13 +1156,18 @@ pub(crate) fn refresh_desktop_backdrop(
         DESKTOP_BLUR_PERCENT.load(std::sync::atomic::Ordering::Relaxed),
     );
     clock.split("blur");
-    // Move the fingerprint into the capture: the next cache check clears and refills the
-    // thread-local, so copying it here was a wasted allocation and memcpy per capture.
-    let commits = DESKTOP_COMMITS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    // Move the stamp into the capture and put the reusable Vec back afterwards: the next cache
+    // check clears and refills it, so copying it here was a wasted allocation and memcpy.
+    let stamp = DESKTOP_STAMP.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    let commits: Vec<StampEntry> = stamp
+        .iter()
+        .map(|entry| (entry.rect, entry.commit))
+        .collect();
     state
         .decorations
         .borrow_mut()
         .set_desktop(dims, commits, blurred);
+    DESKTOP_STAMP.with(|slot| *slot.borrow_mut() = stamp);
     DESKTOP_TRACKER.with(|slot| {
         *slot.borrow_mut() = Some((dims, state.output.clone(), tracker));
     });
@@ -919,5 +1198,204 @@ mod scratch_tests {
 
         let mut slot: Option<((usize, usize), u32)> = None;
         assert_eq!(take_scratch(&mut slot, (4, 3)), None);
+    }
+}
+
+#[cfg(test)]
+mod marquee_tests {
+    use super::*;
+
+    fn committed(times: usize) -> CommitCounter {
+        let mut commit = CommitCounter::default();
+        for _ in 0..times {
+            commit.increment();
+        }
+        commit
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    fn buffer_rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Buffer> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn a_commit_damaging_outside_every_region_is_ignored_and_stored() {
+        let regions = [rect(0, 0, 100, 50)];
+        let mut cached = vec![((0, 0, 100, 100), committed(1))];
+        let outcome = stamp_matches_damage(
+            &regions,
+            &mut cached,
+            std::iter::once(((0, 0, 100, 100), committed(2))),
+            |_, _| StampDamage::Rects(vec![rect(150, 10, 10, 10)]),
+        )
+        .expect("damage outside the region keeps the backdrop");
+        assert_eq!(
+            cached[0].1,
+            committed(2),
+            "the cached commit advances so the damage history stays recent"
+        );
+        assert_eq!(outcome.ignored, vec![rect(150, 10, 10, 10)]);
+    }
+
+    #[test]
+    fn a_commit_damaging_inside_a_region_recaptures() {
+        let regions = [rect(0, 0, 100, 50)];
+        let mut cached = vec![((0, 0, 100, 100), committed(1))];
+        assert!(
+            stamp_matches_damage(
+                &regions,
+                &mut cached,
+                std::iter::once(((0, 0, 100, 100), committed(2))),
+                |_, _| StampDamage::Rects(vec![rect(40, 10, 10, 10)]),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn an_unknown_commit_history_recaptures() {
+        let regions = [rect(0, 0, 100, 50)];
+        let mut cached = vec![((0, 0, 100, 100), committed(1))];
+        assert!(
+            stamp_matches_damage(
+                &regions,
+                &mut cached,
+                std::iter::once(((0, 0, 100, 100), committed(2))),
+                |_, _| StampDamage::Unknown,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_commit_without_pixel_damage_matches() {
+        let regions = [rect(0, 0, 100, 50)];
+        let mut cached = vec![((0, 0, 100, 100), committed(1))];
+        let outcome = stamp_matches_damage(
+            &regions,
+            &mut cached,
+            std::iter::once(((0, 0, 100, 100), committed(2))),
+            |_, _| StampDamage::None,
+        )
+        .expect("a frame-callback-only commit changes nothing");
+        assert!(outcome.ignored.is_empty());
+        assert_eq!(cached[0].1, committed(2));
+    }
+
+    #[test]
+    fn added_removed_or_reordered_entries_recapture() {
+        let regions = [rect(0, 0, 100, 50)];
+        let mut cached = vec![
+            ((0, 0, 10, 10), committed(1)),
+            ((20, 0, 10, 10), committed(2)),
+        ];
+        // Extra entry.
+        assert!(
+            stamp_matches_damage(
+                &regions,
+                &mut cached,
+                [
+                    ((0, 0, 10, 10), committed(1)),
+                    ((20, 0, 10, 10), committed(2)),
+                    ((40, 0, 10, 10), committed(3)),
+                ]
+                .into_iter(),
+                |_, _| StampDamage::None,
+            )
+            .is_none()
+        );
+        // Missing entry.
+        assert!(
+            stamp_matches_damage(
+                &regions,
+                &mut cached,
+                std::iter::once(((0, 0, 10, 10), committed(1))),
+                |_, _| StampDamage::None,
+            )
+            .is_none()
+        );
+        // Restacked entries: the same elements in another order.
+        assert!(
+            stamp_matches_damage(
+                &regions,
+                &mut cached,
+                [
+                    ((20, 0, 10, 10), committed(2)),
+                    ((0, 0, 10, 10), committed(1)),
+                ]
+                .into_iter(),
+                |_, _| StampDamage::None,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn buffer_damage_maps_to_output_physical_coordinates() {
+        // A 2x buffer on a 2x output: buffer pixels equal output physical pixels.
+        let mapped = map_surface_damage(
+            buffer_rect(10, 20, 5, 5),
+            (200, 200).into(),
+            2,
+            Transform::Normal,
+            None,
+            (100.0, 50.0).into(),
+            2.0,
+        )
+        .expect("mapped damage");
+        assert_eq!(mapped, rect(110, 70, 5, 5));
+    }
+
+    #[test]
+    fn buffer_damage_maps_through_the_viewport() {
+        let view = SurfaceView {
+            src: Rectangle::from_size((50.0, 50.0).into()),
+            dst: (100, 100).into(),
+            offset: (0, 0).into(),
+        };
+        // The viewport doubles the surface: 10 logical px become 20 output px.
+        let mapped = map_surface_damage(
+            buffer_rect(10, 10, 10, 10),
+            (50, 50).into(),
+            1,
+            Transform::Normal,
+            Some(view),
+            (5.0, 5.0).into(),
+            1.0,
+        )
+        .expect("mapped damage");
+        assert_eq!(mapped, rect(25, 25, 20, 20));
+    }
+
+    #[test]
+    fn damage_cropped_away_by_the_viewport_maps_to_nothing() {
+        let view = SurfaceView {
+            src: Rectangle::new((10.0, 10.0).into(), (20.0, 20.0).into()),
+            dst: (40, 40).into(),
+            offset: (0, 0).into(),
+        };
+        assert_eq!(
+            map_surface_damage(
+                buffer_rect(0, 0, 5, 5),
+                (50, 50).into(),
+                1,
+                Transform::Normal,
+                Some(view),
+                (0.0, 0.0).into(),
+                1.0,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn union_rect_covers_both_inputs() {
+        let a = rect(10, 10, 10, 10);
+        let b = rect(30, 5, 5, 20);
+        assert_eq!(union_rect(a, b), rect(10, 5, 25, 20));
+        assert_eq!(union_rect(b, a), rect(10, 5, 25, 20));
     }
 }

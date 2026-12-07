@@ -39,6 +39,15 @@ impl ShellSurfaces {
                 primary_placement.start_layout.popover,
             ),
         )?;
+        let start_flyout = create_surface(
+            runtime,
+            START_FLYOUT_ARTIFACT,
+            popup_config(
+                "FlameWM start flyout",
+                SurfaceRole::PopupMenu,
+                primary_placement.start_layout.popover,
+            ),
+        )?;
         let task_menu = create_surface(
             runtime,
             TASK_MENU_ARTIFACT,
@@ -120,6 +129,9 @@ impl ShellSurfaces {
         }
         Ok(Self {
             start,
+            start_flyout,
+            start_flyout_shown: false,
+            start_rect: None,
             task_menu,
             media,
             usage,
@@ -151,7 +163,13 @@ impl ShellSurfaces {
     /// each surface unmaps at once. Reopen paths use it too, so a closing overlay is reversed
     /// by the following `show`.
     pub fn close_transients(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
-        for surface in [self.start, self.task_menu, self.media, self.usage] {
+        for surface in [
+            self.start,
+            self.start_flyout,
+            self.task_menu,
+            self.media,
+            self.usage,
+        ] {
             let animated = dismiss_animates(
                 surface == self.start,
                 self.start_motion,
@@ -165,6 +183,8 @@ impl ShellSurfaces {
         }
         self.transient = None;
         self.transient_output = None;
+        self.start_flyout_shown = false;
+        self.start_rect = None;
         Ok(())
     }
 

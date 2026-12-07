@@ -56,6 +56,10 @@ pub(super) struct NotificationHost {
     center: SurfaceHandle,
     center_open: bool,
     center_view: notification_center::CenterView,
+    /// Latest popup backdrop percents for the centre, reapplied before each show.
+    backdrop: Option<(u8, u8)>,
+    /// Settings revision the centre document was last projected from.
+    settings_revision: Option<u64>,
     /// History revision the center was last projected from; `None` forces a projection.
     center_revision: Option<u64>,
     /// Active notification ids the center was last projected with; toast expiry changes them.
@@ -298,6 +302,22 @@ impl NotificationHost {
                 },
             )
             .map_err(|error| format!("create notification center surface: {error:?}"))?;
+        // Settings arrive asynchronously through the shell loop, so project the shipped defaults
+        // now: the centre is never a transparent hole before the first snapshot, and its
+        // open-time backdrop registration always has percents to install.
+        let defaults = SettingsSnapshot::new(0);
+        let backdrop = Some(settings_projection::start_backdrop_percents(&defaults));
+        if let Err(error) = runtime.with_document(center, |document| {
+            settings_projection::project(
+                document,
+                &defaults,
+                settings_projection::SurfaceKind::NotificationCenter,
+            )
+        }) {
+            eprintln!(
+                "flamewm-shell: notification center default projection failed (nonfatal): {error:?}"
+            );
+        }
         Ok(Some(Self {
             provider,
             surface,
@@ -305,6 +325,8 @@ impl NotificationHost {
             center,
             center_open: false,
             center_view: notification_center::CenterView::default(),
+            backdrop,
+            settings_revision: None,
             center_revision: None,
             center_active: Vec::new(),
             center_focus: None,
@@ -338,6 +360,49 @@ impl NotificationHost {
             .on_ready()
             .map(|_| ())
             .map_err(|error| error.message)
+    }
+
+    /// Installs the centre's opt-in desktop-layer backdrop. The runtime expects it before each
+    /// first show, so the open path reapplies it as well as settings updates.
+    fn apply_backdrop(&self, runtime: &mut SurfaceRuntime) {
+        let Some(percents) = self.backdrop else {
+            return;
+        };
+        if let Err(error) = runtime.set_popup_backdrop(self.center, Some(percents)) {
+            eprintln!("flamewm-shell: notification center backdrop failed (nonfatal): {error:?}");
+        }
+    }
+
+    /// Projects the centre root and refreshes its backdrop after a settings change. The shell tick
+    /// calls this with its live snapshot, mirroring `apply_start_backdrop` for the Start group.
+    pub(super) fn sync_settings(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        settings: Option<&SettingsSnapshot>,
+    ) {
+        let Some(settings) = settings else {
+            return;
+        };
+        if self.settings_revision == Some(settings.revision) {
+            return;
+        }
+        self.settings_revision = Some(settings.revision);
+        self.backdrop = Some(settings_projection::start_backdrop_percents(settings));
+        if let Err(error) = runtime.with_document(self.center, |document| {
+            settings_projection::project(
+                document,
+                settings,
+                settings_projection::SurfaceKind::NotificationCenter,
+            )
+        }) {
+            eprintln!(
+                "flamewm-shell: notification center settings projection failed (nonfatal): {error:?}"
+            );
+        }
+        self.apply_backdrop(runtime);
+        if self.center_open {
+            let _ = runtime.redraw(self.center);
+        }
     }
 
     pub(super) fn handle_event(
@@ -438,6 +503,7 @@ impl NotificationHost {
         self.center_focus = None;
         self.center_revision = None;
         let shown = if self.center_open {
+            self.apply_backdrop(runtime);
             let shown = runtime.show(self.center);
             // The pointer grab hands the override-redirect centre keyboard focus, so Escape
             // reaches it. A refused grab leaves the centre open without that focus.

@@ -33,6 +33,7 @@ fn all_shell_surfaces_share_live_contour_settings() {
     for (kind, root) in [
         (SurfaceKind::Panel, "taskbar"),
         (SurfaceKind::Start, "start-menu"),
+        (SurfaceKind::StartFlyout, "start-flyout"),
         (SurfaceKind::Launcher, "launcher-popup"),
         (SurfaceKind::Switcher, "switcher-popup"),
         (SurfaceKind::TaskMenu, "task-menu"),
@@ -83,6 +84,35 @@ fn osd_projection_applies_surface_fill_and_accent_token() {
     assert_eq!(doc.backgrounds["osd"].a, 102);
     assert_eq!(doc.variables["--accent"].g, 0xff);
     assert!(!doc.backgrounds.contains_key("start-menu"));
+}
+
+#[test]
+fn notification_center_projection_applies_fill_backdrop_and_popup_radius() {
+    let mut snapshot = SettingsSnapshot::new(1);
+    snapshot.values.insert(
+        "reduceTransparency".to_owned(),
+        SettingValue::Boolean(false),
+    );
+    snapshot
+        .values
+        .insert("surfaceOpacity".to_owned(), SettingValue::Percent(40));
+    let mut doc = RecordingUiDoc::default();
+    project(&mut doc, &snapshot, SurfaceKind::NotificationCenter)
+        .expect("notification center projection");
+    // The html root is a transparent `.tray-popup`, so the projection owns its glass.
+    assert_eq!(
+        doc.backgrounds["notification-center"],
+        surface_background(&snapshot)
+    );
+    assert_eq!(doc.backgrounds["notification-center"].a, 102);
+    assert_eq!(
+        doc.backdrops["notification-center"],
+        Some(flamewm_ui_core::surface::surface_blur_percent(&snapshot))
+    );
+    assert_eq!(
+        doc.radii["notification-center"],
+        popup_corner_radius(&snapshot)
+    );
 }
 
 #[test]
