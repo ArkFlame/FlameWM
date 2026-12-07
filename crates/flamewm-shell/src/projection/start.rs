@@ -400,7 +400,7 @@ mod all_programs_tests {
     use crate::async_projection::tests::{
         project_start_doc, project_start_doc_with, start_test_app,
     };
-    use crate::start::{StartViewAction, view_for_action};
+    use crate::start::{view_for_action, StartViewAction};
 
     fn model() -> StartModel {
         StartModel::new(vec![

@@ -88,7 +88,7 @@ pub fn state(applications: Vec<DesktopApplication>) -> StartState {
 
 #[cfg(test)]
 mod category_fallback_tests {
-    use super::{StartCategory, category_after_favorites, start_view_on_open};
+    use super::{category_after_favorites, start_view_on_open, StartCategory};
     use flamewm_shell_core::start_menu::StartView;
 
     #[test]
