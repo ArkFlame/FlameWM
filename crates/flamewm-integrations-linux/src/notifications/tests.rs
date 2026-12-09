@@ -199,8 +199,8 @@ fn image_path_decodes_a_bounded_png_downscaled_once() {
     let link = dir.join("linked.png");
     std::os::unix::fs::symlink(&wide, &link).unwrap();
     assert!(
-        image_path_hint(link.to_str().unwrap()).is_none(),
-        "a symlink at the final component is refused"
+        image_path_hint(link.to_str().unwrap()).is_some(),
+        "a symlink to a regular image resolves and decodes"
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -70,6 +70,94 @@ pub(super) fn image_data_hint(value: &MessageItem) -> Option<NotificationImage> 
     )
 }
 
+#[cfg(test)]
+mod path_symlink_tests {
+    use super::*;
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        !crc
+    }
+
+    fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+        out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&body).to_be_bytes());
+    }
+
+    /// Stored-deflate 1x1 opaque RGBA PNG.
+    fn one_pixel_png() -> Vec<u8> {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+        std::io::Write::write_all(&mut encoder, &[0, 0x80, 0x80, 0x80, 0xff]).unwrap();
+        let idat = encoder.finish().unwrap();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut out, *b"IHDR", &ihdr);
+        chunk(&mut out, *b"IDAT", &idat);
+        chunk(&mut out, *b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn symlinked_png_decodes_while_fifo_dir_and_dangling_links_are_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-nf-image-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("target.png");
+        std::fs::write(&target, one_pixel_png()).unwrap();
+        let link = dir.join("linked.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let image =
+            image_path_hint(link.to_str().unwrap()).expect("symlink to regular png decodes");
+        assert_eq!((image.width, image.height), (1, 1));
+
+        let fifo = dir.join("fifo-target.png");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            fifo.as_path(),
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let fifo_link = dir.join("fifo-link.png");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+        assert!(
+            image_path_hint(fifo_link.to_str().unwrap()).is_none(),
+            "a symlink to a FIFO is refused without blocking"
+        );
+
+        let subdir = dir.join("dir-target.png");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let dir_link = dir.join("dir-link.png");
+        std::os::unix::fs::symlink(&subdir, &dir_link).unwrap();
+        assert!(
+            image_path_hint(dir_link.to_str().unwrap()).is_none(),
+            "a symlink to a directory is refused"
+        );
+
+        let dangling = dir.join("dangling.png");
+        std::os::unix::fs::symlink(dir.join("nowhere.png"), &dangling).unwrap();
+        assert!(
+            image_path_hint(dangling.to_str().unwrap()).is_none(),
+            "an unresolvable link fails closed"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Nearest-neighbour downscale of a validated buffer so that neither edge exceeds
 /// `NOTIFICATION_ICON_EDGE`. Output is always RGBA with alpha 255 when the source has none.
 #[must_use]
@@ -120,11 +208,17 @@ pub(super) fn image_path_hint(reference: &str) -> Option<NotificationImage> {
     if !path.starts_with('/') || !path.to_ascii_lowercase().ends_with(".png") {
         return None;
     }
-    // O_NONBLOCK stops a FIFO swapped in after a path check from blocking the reactor in open(2),
-    // and O_NOFOLLOW refuses a symlink at the final component. The file type is then checked on
-    // the opened descriptor, not on the path, so the checked object is the one that is read.
+    // Symlinks are resolved first, so a legitimately linked icon still decodes. An unresolvable
+    // path (missing, dangling, looping) or a resolved target that is not a regular file is refused.
+    // O_NONBLOCK stops a FIFO swapped in after this check from blocking the reactor in open(2),
+    // and O_NOFOLLOW refuses a symlink swapped in at the resolved final component. The file type
+    // is then checked again on the opened descriptor, so the checked object is the one that is read.
+    let canonical = std::fs::canonicalize(&path).ok()?;
+    if !std::fs::metadata(&canonical).ok()?.is_file() {
+        return None;
+    }
     let fd = rustix::fs::open(
-        path.as_str(),
+        canonical.as_path(),
         rustix::fs::OFlags::RDONLY
             | rustix::fs::OFlags::NONBLOCK
             | rustix::fs::OFlags::NOFOLLOW

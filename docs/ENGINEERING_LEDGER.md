@@ -298,3 +298,4 @@ No landed fix exists for any OPEN row. Scout closures carry no artifact path in 
   owner lookup. Scan T/U residuals: XWayland configure `value as i32`
   (`xwayland.rs` ~1546), `control/*` RefCell reentrancy unchecked, dev scripts
   (`build-iso.sh` hardcoded path, `scripts/gate` /tmp, `bash -c` in pool-run/look-capture).
+- `REG-01` update: FIXED in code (unit proof, runtime UNVERIFIED): `ChildPipe::wait` no longer kills on timeout and `Drop` hands a live child to a bounded 5 s reaper thread; notification `image-path` canonicalizes then opens NOFOLLOW (symlink to a regular image decodes, FIFO/dir/dangling refused). STILL OPEN: path-only tray icons (needs a size-capped, NOFOLLOW file-icon path in `integrations-linux` icons decode plus the shell worker); `assistant_taskbar_icon` default is harmless because the shell ANDs it with `assistant.enabled`; `sender_pin` 1 s retry window.

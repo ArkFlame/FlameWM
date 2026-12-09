@@ -1,6 +1,7 @@
 //! Child-process stdio as a reactor source. The source owns the `Child`, its stdin and its stdout;
-//! the reactor owns the registration. Dropping the source kills and reaps the child if it is still
-//! running; [`ChildPipe::wait`] is idempotent for callers that reap earlier.
+//! the reactor owns the registration. Dropping the source closes stdin and, if the child is still
+//! running, hands it to a detached reaper that kills and reaps it after a grace period.
+//! [`ChildPipe::wait`] is idempotent for callers that reap earlier.
 
 use std::cell::Cell;
 use std::io::{self, Read, Write};
@@ -11,11 +12,13 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
-/// Longest [`ChildPipe::wait`] blocks its caller. The shell calls it on the event-loop thread, so a
-/// helper stuck in uninterruptible sleep must not freeze the UI. Past this limit the child is
-/// abandoned: it is no longer waited on, the kernel reaps it whenever it finally exits, and the
-/// caller gets `TimedOut`.
+/// Longest [`ChildPipe::wait`] blocks its caller. The shell calls it on the event-loop thread, so it
+/// never waits longer than this. A child still running at the limit is not killed: `wait` returns
+/// `TimedOut` and the pipe keeps the child, so a later `wait` or the drop can still collect it.
 const REAP_LIMIT: Duration = Duration::from_millis(250);
+/// How long a dropped, still-running child may keep running before the detached reaper kills it.
+const REAPER_GRACE: Duration = Duration::from_secs(5);
+const REAPER_INTERVAL: Duration = Duration::from_millis(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 std::thread_local! {
@@ -34,7 +37,9 @@ pub fn reset_wait_calls() {
 }
 
 pub struct ChildPipe {
-    child: Child,
+    /// `None` only after the drop has handed the child away.
+    child: Option<Child>,
+    pid: u32,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     reaped: bool,
@@ -61,7 +66,8 @@ impl ChildPipe {
         let flags = fcntl_getfl(stdout.as_fd()).map_err(io::Error::from)?;
         fcntl_setfl(stdout.as_fd(), flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
         Ok(Self {
-            child,
+            pid: child.id(),
+            child: Some(child),
             stdin: Some(stdin),
             stdout,
             reaped: false,
@@ -115,13 +121,13 @@ impl ChildPipe {
     /// # Errors
     /// Returns the kill error.
     pub fn kill(&mut self) -> io::Result<()> {
-        self.child.kill()
+        self.child_mut()?.kill()
     }
 
     /// Process id of the child. Valid until the child is reaped with [`ChildPipe::wait`].
     #[must_use]
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.pid
     }
 
     /// Sends SIGKILL to `pid`. For a timer that holds no pipe. The caller must pass the pid of a
@@ -141,10 +147,15 @@ impl ChildPipe {
     /// not wait twice; they return `NotFound` after the first successful reap.
     ///
     /// # Errors
-    /// Returns the wait error, or `TimedOut` when the child is still running at the deadline (for
-    /// example stuck in uninterruptible sleep). A timed-out child is left unreaped, so `Drop` makes
-    /// one more bounded attempt; it is then abandoned, never blocked on.
+    /// Returns the wait error, or `TimedOut` when the child is still running at the deadline. A
+    /// timed-out child is not killed and stays owned by the pipe, so a later `wait` or the drop can
+    /// still collect its status.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.wait_within(REAP_LIMIT)
+    }
+
+    /// [`wait`](Self::wait) with an explicit deadline.
+    fn wait_within(&mut self, limit: Duration) -> io::Result<ExitStatus> {
         self.close_stdin();
         if self.reaped {
             return Err(io::Error::new(
@@ -152,15 +163,16 @@ impl ChildPipe {
                 "child already reaped",
             ));
         }
-        let deadline = Instant::now() + REAP_LIMIT;
+        let deadline = Instant::now() + limit;
+        let child = self.child_mut()?;
         let status = loop {
-            match self.child.try_wait()? {
+            match child.try_wait()? {
                 Some(status) => break status,
                 None if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
                 None => {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "child still running at the reap deadline; abandoned",
+                        "child still running at the wait deadline; not killed",
                     ));
                 }
             }
@@ -169,15 +181,56 @@ impl ChildPipe {
         WAIT_CALLS.with(|count| count.set(count.get() + 1));
         Ok(status)
     }
+
+    fn child_mut(&mut self) -> io::Result<&mut Child> {
+        self.child
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "child already released"))
+    }
 }
 
 impl Drop for ChildPipe {
+    /// Never blocks. A child that already exited is reaped here; a running child is handed to a
+    /// detached reaper, which kills and reaps it after [`REAPER_GRACE`].
     fn drop(&mut self) {
-        if !self.reaped {
-            let _ = self.kill();
-            let _ = self.wait();
+        if self.reaped {
+            return;
+        }
+        self.close_stdin();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            detach_reaper(child, REAPER_GRACE);
         }
     }
+}
+
+/// Hands a still-running child to one detached thread. The thread polls until the child exits or
+/// `grace` passes, then kills it and reaps it. The caller never blocks.
+fn detach_reaper(child: Child, grace: Duration) {
+    let pid = child.id();
+    let spawned = thread::Builder::new()
+        .name("child-reaper".into())
+        .spawn(move || reap_or_kill(child, grace));
+    if spawned.is_err() {
+        // No thread could be started, so the child cannot be reaped here. Kill it at least, so it
+        // does not outlive the pipe; it stays a zombie until the process exits.
+        let _ = ChildPipe::kill_pid(pid);
+    }
+}
+
+fn reap_or_kill(mut child: Child, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => thread::sleep(REAPER_INTERVAL),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl AsFd for ChildPipe {
@@ -195,6 +248,7 @@ impl AsRawFd for ChildPipe {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::path::Path;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
@@ -205,6 +259,19 @@ mod tests {
         let mut command = Command::new("sh");
         command.arg("-c").arg(script);
         command
+    }
+
+    /// True once the kernel no longer has `/proc/<pid>`, which for our own child means it was reaped.
+    fn proc_gone_within(pid: u32, limit: Duration) -> bool {
+        let entry = format!("/proc/{pid}");
+        let deadline = Instant::now() + limit;
+        while Path::new(&entry).exists() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
 
     #[test]
@@ -230,11 +297,43 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_running_pipe_kills_and_reaps_once() {
-        reset_wait_calls();
+    fn dropping_a_running_pipe_returns_at_once_and_the_child_is_reaped_later() {
         let pipe = ChildPipe::spawn(&mut sh("exec sleep 30")).expect("spawn");
+        let pid = pipe.pid();
+        let started = Instant::now();
         drop(pipe);
-        assert_eq!(wait_calls(), 1);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "drop must not block"
+        );
+        assert!(proc_gone_within(pid, Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn detached_reaper_kills_and_reaps_a_hung_child() {
+        let child = sh("exec sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        detach_reaper(child, Duration::from_millis(50));
+        assert!(proc_gone_within(pid, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn slow_child_keeps_its_status_past_the_default_limit() {
+        let mut pipe = ChildPipe::spawn(&mut sh("sleep 0.6; exit 7")).expect("spawn");
+        let err = pipe.wait().expect_err("child outlives REAP_LIMIT");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let status = pipe
+            .wait_within(Duration::from_secs(5))
+            .expect("second wait collects the status");
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(
+            pipe.wait().expect_err("already reaped").kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]
