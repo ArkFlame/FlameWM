@@ -144,7 +144,6 @@ use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::utils::{DeviceFd, Size, Transform};
 use smithay::wayland::compositor::{BufferAssignment, SurfaceAttributes, with_states};
-use smithay::wayland::drm_syncobj::DrmSyncPoint;
 
 use crate::Stage;
 use crate::StageStatus;
@@ -618,9 +617,6 @@ struct OutputSurface {
     vrr_enabled: bool,
     /// Transition flag: `vrr_eligible` counts changes into the fast path, not repeated frames.
     vrr_candidate: bool,
-    /// Acquire timeline whose commit is currently blocked by a syncobj `Blocker`.
-    pending_acquire: Option<DrmSyncPoint>,
-    syncobj_wait_registered: bool,
     /// Scheduled cursor update, latched at queue and retired at presentation.
     cursor_change: CursorChange,
     /// One-shot timer that wakes this output on the next vblank grid after a cursor update.
@@ -737,8 +733,6 @@ impl Drm {
             // The flip is gone with the session, so its stall is not ours to report any more.
             out.flip_queued_at = None;
             // A paused session loses planes and VRR state: re-evaluate both on the next paint.
-            out.pending_acquire = None;
-            out.syncobj_wait_registered = false;
             out.vrr_enabled = false;
             out.vrr_candidate = false;
             out.cursor_change = CursorChange::None;
@@ -809,7 +803,7 @@ impl Drm {
         // The protocol global belongs to the live scanout device: create it once, retarget its
         // timelines after a resume/rebuild, and retire queued eventfd sources on this loop.
         state.ensure_drm_syncobj(self.device.device_fd());
-        sync::drain_pending_sources(&mut self.surfaces, &self.handle, drm, state);
+        sync::drain_pending_sources(&self.handle, state);
         // Client dmabufs queued by `DmabufHandler` are imported here, where the renderer is.
         crate::dmabuf::settle_pending(state, &mut self.renderer);
         // Same per-paint stale-surface sweep as the nested path (`render/mod.rs:846`): a client
@@ -1274,7 +1268,6 @@ impl Drm {
                                         Ok(()) => {
                                             out.frames.queue();
                                             out.flip_queued_at = Some(Instant::now());
-                                            out.pending_acquire = None;
                                             queued.push(u32::from(out.crtc));
                                             crate::pointer_stats::bump(
                                                 crate::pointer_stats::Event::FrameQueued,
@@ -1591,7 +1584,6 @@ impl Drm {
             let out = &mut self.surfaces[index];
             out.flip_queued_at = None;
             out.recoveries = 0;
-            out.syncobj_wait_registered = false;
             out.last_present = Some(Instant::now());
             out.frame_target = None;
             out.cursor_change = presented_cursor_change(out.cursor_change);

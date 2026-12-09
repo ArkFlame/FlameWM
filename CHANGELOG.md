@@ -1,3 +1,11 @@
+## 0.2.20 — two-rescan convergence pass
+
+- DRM syncobj: removed write-only per-output acquire bookkeeping (Smithay blockers remain the sole gate), and `drain_pending_sources` now returns immediately for an empty pending list instead of walking the scene every frame.
+- DRM frame callbacks use the same monotonic clock as the nested path; secondary-output lookup caches names, avoiding a String allocation per scanned output on commit.
+- Nested frame callbacks reuse scratch buffers, cloning output names only on layout changes; grouping/order and the final cursor callback are unchanged.
+- Ledger reconciled: one canonical status per feature ID, with wired/gate columns citing current call sites.
+- Verification: default and DRM+multi-GPU cargo checks clean; 182 suites / 7456 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.19 — final residual cleanups
 
 - Painted frames now feed the scene visitor directly instead of allocating a `Vec<SceneItem>` with cloned surface handles each frame; the capture path keeps its original helper.

@@ -509,8 +509,6 @@ pub(super) fn build_output(
         vrr_support: None,
         vrr_enabled: false,
         vrr_candidate: false,
-        pending_acquire: None,
-        syncobj_wait_registered: false,
         cursor_change: CursorChange::None,
         refresh_token: None,
         last_present: None,

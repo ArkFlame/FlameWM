@@ -1,5 +1,14 @@
 use super::*;
 
+/// Index of `name` in the cached output-name row, bounded by the handle row. A changed or
+/// reordered output set invalidates the cache; the caller then falls back to the primary output.
+fn cached_output_index(names: &[String], handles: usize, name: &str) -> Option<usize> {
+    names
+        .iter()
+        .position(|candidate| candidate == name)
+        .filter(|&index| index < handles)
+}
+
 impl State {
     pub fn output_rect(&self) -> Rect {
         Rect::new(0, 0, self.output_size.w, self.output_size.h)
@@ -15,15 +24,14 @@ impl State {
 
     /// Output handle for a connector name; the primary output when the name is not driven.
     ///
-    /// The cached primary name answers the common case without cloning every output's name just to
-    /// compare it: `Output::name` allocates a `String` from its lock on each call.
+    /// The cached primary name answers the common case. Secondary names come from `layout_outputs`,
+    /// kept in step with `output_handles`, so no `Output::name` allocation happens on the commit path.
     pub fn output_handle(&self, name: &str) -> Output {
         if name == self.primary_name {
             return self.output.clone();
         }
-        self.output_handles
-            .iter()
-            .find(|out| out.name() == name)
+        cached_output_index(&self.layout_outputs, self.output_handles.len(), name)
+            .and_then(|index| self.output_handles.get(index))
             .unwrap_or(&self.output)
             .clone()
     }
@@ -31,18 +39,16 @@ impl State {
     /// Output handle a surface sits on, the primary output when unmapped.
     pub fn output_handle_of(&self, surface: &WlSurface) -> Output {
         let key = smithay::reexports::wayland_server::Resource::id(surface);
-        // Every commit resolves this. The two lookups stay reference-only: the home name is compared
-        // against the cached primary name first (no allocation, and it is where most surfaces live),
-        // and only a real secondary output pays for the handle scan.
+        // Every commit resolves this without allocating: the home name is compared against the
+        // cached primary name first, then resolved against the cached `layout_outputs` row.
         let Some(name) = self.surface_outputs.output_of(&key) else {
             return self.output.clone();
         };
         if name == self.primary_name {
             return self.output.clone();
         }
-        self.output_handles
-            .iter()
-            .find(|out| out.name() == name)
+        cached_output_index(&self.layout_outputs, self.output_handles.len(), name)
+            .and_then(|index| self.output_handles.get(index))
             .unwrap_or(&self.output)
             .clone()
     }
@@ -213,5 +219,20 @@ impl State {
             || (self.output_size.w, self.output_size.h).into(),
             |mode| mode.size,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cached_output_index;
+
+    /// A removed/reordered output leaves the name row stale; the bounded lookup must not resolve a
+    /// handle that no longer exists, so the caller falls back to the primary output.
+    #[test]
+    fn a_stale_name_row_does_not_resolve_a_removed_output() {
+        let names = ["DP-1".to_owned(), "HDMI-1".to_owned()];
+        assert_eq!(cached_output_index(&names, 2, "HDMI-1"), Some(1));
+        assert_eq!(cached_output_index(&names, 1, "HDMI-1"), None);
+        assert_eq!(cached_output_index(&names, 2, "none"), None);
     }
 }

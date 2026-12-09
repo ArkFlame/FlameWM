@@ -1496,6 +1496,76 @@ pub fn serve_screencopy(
 /// Callback interval for a window fully covered by one above it (see `send_frame_callbacks`).
 const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
+type SurfaceCallback = (
+    smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    Option<Duration>,
+);
+
+/// Scratch reused by every painted frame on this thread. Clearing a `Vec`, `HashMap` or `HashSet`
+/// keeps its allocation, so a steady-state frame pays for none of these containers. Inner group Vecs
+/// move between `groups` and `pool` instead of being dropped each frame.
+#[derive(Default)]
+struct CallbackScratch {
+    order: Vec<(crate::model::WindowId, crate::model::Rect)>,
+    on_output: std::collections::HashSet<crate::model::WindowId>,
+    layout: Vec<(crate::model::Rect, String)>,
+    groups: HashMap<usize, Vec<SurfaceCallback>>,
+    pool: Vec<Vec<SurfaceCallback>>,
+}
+
+thread_local! {
+    static CALLBACK_SCRATCH: RefCell<CallbackScratch> =
+        RefCell::new(CallbackScratch::default());
+}
+
+/// Appends to `groups[index]`, recycling a previously used Vec from `pool` when the group is new.
+fn push_group<T>(
+    groups: &mut HashMap<usize, Vec<T>>,
+    pool: &mut Vec<Vec<T>>,
+    index: usize,
+    value: T,
+) {
+    if !groups.contains_key(&index) {
+        let mut recycled = pool.pop().unwrap_or_default();
+        recycled.clear();
+        groups.insert(index, recycled);
+    }
+    groups
+        .get_mut(&index)
+        .expect("group just inserted")
+        .push(value);
+}
+
+#[cfg(test)]
+mod callback_scratch_tests {
+    use super::push_group;
+    use std::collections::HashMap;
+
+    #[test]
+    fn reused_groups_match_a_fresh_map_and_keep_within_group_order() {
+        let mut fresh: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut groups: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut pool: Vec<Vec<u32>> = Vec::new();
+        for scene in [
+            vec![(usize::MAX, 10), (0, 11), (usize::MAX, 12), (1, 13)],
+            vec![(0, 20), (usize::MAX, 21)],
+            vec![],
+        ] {
+            // Both maps describe one frame. `groups` was drained at the end of the previous frame;
+            // the fresh reference must be cleared too, or it still holds those earlier callbacks.
+            fresh.clear();
+            for (index, value) in scene {
+                fresh.entry(index).or_default().push(value);
+                push_group(&mut groups, &mut pool, index, value);
+            }
+            assert_eq!(groups, fresh, "same grouping and per-group callback order");
+            for (_, values) in groups.drain() {
+                pool.push(values);
+            }
+        }
+    }
+}
+
 fn send_frame_callbacks(state: &State) {
     // Frame callback `done` stamps and smithay's per-surface throttle both need a monotonic clock:
     // `SurfaceFrameThrottlingState::update` subtracts the last stamp, so a wall-clock step backwards
@@ -1514,148 +1584,178 @@ fn send_frame_callbacks(state: &State) {
     // A window fully inside one on-output window above it is not seen: its client gets one callback
     // per second instead of one per refresh. Uncovered windows keep the refresh pacing, so a window
     // revealed by a raise is never held behind a recent timestamp. Same rule as the DRM path.
-    let order: Vec<(crate::model::WindowId, crate::model::Rect)> = state
-        .model
-        .visible_top_first_iter()
-        .filter_map(|id| state.model.get(id).map(|managed| (id, managed.frame())))
-        .filter(|(_, frame)| frame_reaches_output(*frame, scale, visible))
-        .collect();
-    let covered = crate::model::occlusion::occluded(&order);
-    // Every non-hidden toplevel that reaches the output is already in `order`: reuse that set
-    // instead of re-projecting each window's frame through `frame_reaches_output` below.
-    let on_output: std::collections::HashSet<crate::model::WindowId> =
-        order.iter().map(|(id, _)| *id).collect();
-    let throttle_for = |id: crate::model::WindowId| {
-        if covered.contains(&id) {
-            Some(OCCLUDED_FRAME_INTERVAL)
-        } else {
-            throttle
+    CALLBACK_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let CallbackScratch {
+            order,
+            on_output,
+            layout,
+            groups,
+            pool,
+        } = &mut *scratch;
+        // Recycle last frame's group Vecs and clear the other scratch containers. Their allocations
+        // stay live, so a steady-state frame allocates none of these four collections.
+        for (_, values) in groups.drain() {
+            pool.push(values);
         }
-    };
-    // Primary outputs of the surfaces, in `pointer_layout` order. Empty for a single-output session
-    // (the nested backend), where every surface keeps the old primary output and dispatch path.
-    let layout: Vec<(crate::model::Rect, String)> = state
-        .pointer_layout
-        .iter()
-        .zip(state.layout_outputs.iter())
-        .map(|(rect, name)| (*rect, name.clone()))
-        .collect();
-    type SurfaceCallback = (
-        smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-        Option<Duration>,
-    );
-    // One group per output. A surface straddling two outputs is attributed to the one holding most
-    // of it, so it gets one callback per frame rather than one from each output it touches.
-    let mut groups: HashMap<usize, Vec<SurfaceCallback>> = HashMap::new();
-    for (id, top) in &state.toplevels {
-        // A hidden window (other workspace, minimised) gets no frame callback: the callback is what
-        // unblocks the client's next commit, so it would keep rasterising off screen at the refresh
-        // rate. The first frame after the window is shown resumes its pipeline.
-        if state.model.is_hidden(*id) {
-            continue;
-        }
-        // Off-output window: fully clipped, so its element list is skipped and any callback would
-        // only drive rasterisation nobody can see.
-        let home = state.model.get(*id);
-        if home.is_some_and(|_| !on_output.contains(id)) {
-            continue;
-        }
-        let frame = home.map_or(crate::model::Rect::new(0, 0, 0, 0), |m| m.frame());
-        let surface = top.wl_surface();
-        let index = crate::scene::primary_output_for(
-            smithay::reexports::wayland_server::Resource::id(surface),
-            &layout,
-            frame,
+        order.clear();
+        order.extend(
+            state
+                .model
+                .visible_top_first_iter()
+                .filter_map(|id| state.model.get(id).map(|managed| (id, managed.frame())))
+                .filter(|(_, frame)| frame_reaches_output(*frame, scale, visible)),
         );
-        let window_throttle = throttle_for(*id);
-        groups
-            .entry(index)
-            .or_default()
-            .push((surface.clone(), window_throttle));
-        // Popups inherit their parent's output: they are placed beside the parent frame and were
-        // already dispatched with the parent's throttle.
-        for (popup, _) in PopupManager::popups_for_surface(surface) {
-            groups
-                .entry(index)
-                .or_default()
-                .push((popup.wl_surface().clone(), window_throttle));
-        }
-    }
-    // XWayland presents only after its previous frame callback: without these, an X11 client
-    // keeps the first (usually blank) buffer on screen. Hidden managed windows are skipped for the
-    // same reason as hidden Wayland toplevels above, and an off-output frame is skipped too;
-    // unmanaged ones (docks, menus) are always drawn.
-    for (id, window) in &state.x11 {
-        if state.model.is_hidden(*id) {
-            continue;
-        }
-        let home = state.model.get(*id);
-        if home.is_some_and(|_| !on_output.contains(id)) {
-            continue;
-        }
-        let Some(surface) = window.wl_surface() else {
-            continue;
+        let covered = crate::model::occlusion::occluded(order.as_slice());
+        // Every non-hidden toplevel that reaches the output is already in `order`: reuse that set
+        // instead of re-projecting each window's frame through `frame_reaches_output` below.
+        on_output.clear();
+        on_output.extend(order.iter().map(|(id, _)| *id));
+        let throttle_for = |id: crate::model::WindowId| {
+            if covered.contains(&id) {
+                Some(OCCLUDED_FRAME_INTERVAL)
+            } else {
+                throttle
+            }
         };
-        let frame = home.map_or_else(
-            || {
-                let g = window.geometry();
-                crate::model::Rect::new(g.loc.x, g.loc.y, g.size.w, g.size.h)
-            },
-            |m| m.frame(),
-        );
-        let index = crate::scene::primary_output_for(
-            smithay::reexports::wayland_server::Resource::id(&surface),
-            &layout,
-            frame,
-        );
-        groups
-            .entry(index)
-            .or_default()
-            .push((surface, throttle_for(*id)));
-    }
-    for entry in &state.unmanaged {
-        let Some(surface) = entry.surface.wl_surface() else {
-            continue;
-        };
-        let g = entry.visible_rect();
-        let rect = crate::model::Rect::new(g.loc.x, g.loc.y, g.size.w, g.size.h);
-        let index = crate::scene::primary_output_for(
-            smithay::reexports::wayland_server::Resource::id(&surface),
-            &layout,
-            rect,
-        );
-        groups.entry(index).or_default().push((surface, throttle));
-    }
-    // Scoped so the per-output layer map lock is released before the cursor callback, never held
-    // across unrelated work (smithay deadlocks on a second guard for the same output).
-    {
-        let map = layer_map_for_output(output);
-        for layer in map.layers() {
-            let surface = layer.layer_surface().wl_surface().clone();
-            // A layer belongs to the output whose map holds it; `surface_outputs` is the owner's
-            // record of that assignment, with the primary as the single-output fallback.
-            let index = state
-                .surface_outputs
-                .output_of(&smithay::reexports::wayland_server::Resource::id(&surface))
-                .and_then(|name| state.layout_outputs.iter().position(|n| n == name))
-                .unwrap_or(crate::scene::PRIMARY_OUTPUT);
-            groups.entry(index).or_default().push((surface, throttle));
+        // Primary outputs of the surfaces, in `pointer_layout` order. Rebuild only when the layout
+        // actually changes; steady-state frames borrow the cached pairs without cloning any name.
+        let changed = layout.len() != state.pointer_layout.len()
+            || layout.len() != state.layout_outputs.len()
+            || layout
+                .iter()
+                .zip(state.pointer_layout.iter().zip(state.layout_outputs.iter()))
+                .any(|((rect, name), (live_rect, live_name))| {
+                    *rect != *live_rect || name.as_str() != live_name.as_str()
+                });
+        if changed {
+            layout.clear();
+            layout.extend(
+                state
+                    .pointer_layout
+                    .iter()
+                    .zip(state.layout_outputs.iter())
+                    .map(|(rect, name)| (*rect, name.clone())),
+            );
         }
-    }
-    for (index, surfaces) in groups {
-        let target = if index == crate::scene::PRIMARY_OUTPUT {
-            &state.output
-        } else {
-            state.output_handles.get(index).unwrap_or(&state.output)
-        };
-        for (surface, window_throttle) in surfaces {
-            send_frames_surface_tree(&surface, target, time, window_throttle, |_, _| {
-                Some(target.clone())
-            });
+        // One group per output. A surface straddling two outputs is attributed to the one holding most
+        // of it, so it gets one callback per frame rather than one from each output it touches.
+        for (id, top) in &state.toplevels {
+            // A hidden window (other workspace, minimised) gets no frame callback: the callback is what
+            // unblocks the client's next commit, so it would keep rasterising off screen at the refresh
+            // rate. The first frame after the window is shown resumes its pipeline.
+            if state.model.is_hidden(*id) {
+                continue;
+            }
+            // Off-output window: fully clipped, so its element list is skipped and any callback would
+            // only drive rasterisation nobody can see.
+            let home = state.model.get(*id);
+            if home.is_some_and(|_| !on_output.contains(id)) {
+                continue;
+            }
+            let frame = home.map_or(crate::model::Rect::new(0, 0, 0, 0), |m| m.frame());
+            let surface = top.wl_surface();
+            let index = crate::scene::primary_output_for(
+                smithay::reexports::wayland_server::Resource::id(surface),
+                layout.as_slice(),
+                frame,
+            );
+            let window_throttle = throttle_for(*id);
+            push_group(
+                &mut *groups,
+                &mut *pool,
+                index,
+                (surface.clone(), window_throttle),
+            );
+            // Popups inherit their parent's output: they are placed beside the parent frame and were
+            // already dispatched with the parent's throttle.
+            for (popup, _) in PopupManager::popups_for_surface(surface) {
+                push_group(
+                    &mut *groups,
+                    &mut *pool,
+                    index,
+                    (popup.wl_surface().clone(), window_throttle),
+                );
+            }
         }
-    }
-    // Final callbacks: the cursor is not a scene owner, so it keeps the primary output.
-    send_cursor_frame(state, time);
+        // XWayland presents only after its previous frame callback: without these, an X11 client
+        // keeps the first (usually blank) buffer on screen. Hidden managed windows are skipped for the
+        // same reason as hidden Wayland toplevels above, and an off-output frame is skipped too;
+        // unmanaged ones (docks, menus) are always drawn.
+        for (id, window) in &state.x11 {
+            if state.model.is_hidden(*id) {
+                continue;
+            }
+            let home = state.model.get(*id);
+            if home.is_some_and(|_| !on_output.contains(id)) {
+                continue;
+            }
+            let Some(surface) = window.wl_surface() else {
+                continue;
+            };
+            let frame = home.map_or_else(
+                || {
+                    let g = window.geometry();
+                    crate::model::Rect::new(g.loc.x, g.loc.y, g.size.w, g.size.h)
+                },
+                |m| m.frame(),
+            );
+            let index = crate::scene::primary_output_for(
+                smithay::reexports::wayland_server::Resource::id(&surface),
+                layout.as_slice(),
+                frame,
+            );
+            push_group(
+                &mut *groups,
+                &mut *pool,
+                index,
+                (surface, throttle_for(*id)),
+            );
+        }
+        for entry in &state.unmanaged {
+            let Some(surface) = entry.surface.wl_surface() else {
+                continue;
+            };
+            let g = entry.visible_rect();
+            let rect = crate::model::Rect::new(g.loc.x, g.loc.y, g.size.w, g.size.h);
+            let index = crate::scene::primary_output_for(
+                smithay::reexports::wayland_server::Resource::id(&surface),
+                layout.as_slice(),
+                rect,
+            );
+            push_group(&mut *groups, &mut *pool, index, (surface, throttle));
+        }
+        // Scoped so the per-output layer map lock is released before the cursor callback, never held
+        // across unrelated work (smithay deadlocks on a second guard for the same output).
+        {
+            let map = layer_map_for_output(output);
+            for layer in map.layers() {
+                let surface = layer.layer_surface().wl_surface().clone();
+                // A layer belongs to the output whose map holds it; `surface_outputs` is the owner's
+                // record of that assignment, with the primary as the single-output fallback.
+                let index = state
+                    .surface_outputs
+                    .output_of(&smithay::reexports::wayland_server::Resource::id(&surface))
+                    .and_then(|name| state.layout_outputs.iter().position(|n| n == name))
+                    .unwrap_or(crate::scene::PRIMARY_OUTPUT);
+                push_group(&mut *groups, &mut *pool, index, (surface, throttle));
+            }
+        }
+        for (index, surfaces) in groups.iter() {
+            let target = if *index == crate::scene::PRIMARY_OUTPUT {
+                &state.output
+            } else {
+                state.output_handles.get(*index).unwrap_or(&state.output)
+            };
+            for (surface, window_throttle) in surfaces.iter() {
+                send_frames_surface_tree(surface, target, time, *window_throttle, |_, _| {
+                    Some(target.clone())
+                });
+            }
+        }
+        // Final callbacks: the cursor is not a scene owner, so it keeps the primary output.
+        send_cursor_frame(state, time);
+    });
 }
 
 /// Frame callback for the client's cursor surface, so an animated cursor keeps committing.

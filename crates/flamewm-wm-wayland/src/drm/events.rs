@@ -308,12 +308,16 @@ pub(super) fn occluded_windows(state: &State) -> Vec<WindowId> {
     occlusion::occluded(&order)
 }
 
+/// CLOCK_MONOTONIC stamp shared with `presentation_scale`'s `wp_presentation` feedback. Wall clock
+/// can step backwards and its epoch-ms value wraps the u32 Wayland timestamp every ~49 days.
+fn callback_time() -> Duration {
+    smithay::utils::Clock::<smithay::utils::Monotonic>::new()
+        .now()
+        .into()
+}
+
 pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId]) {
-    let time = Duration::from_millis(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64),
-    );
+    let time = callback_time();
     let refresh = Some(refresh_throttle(state));
     let output = &state.output;
     // Visible means overlapping any layout output, not only this one: `send_frames_surface_tree`
@@ -393,4 +397,17 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId]) {
         }
     }
     render::send_cursor_frame(state, time);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::callback_time;
+
+    #[test]
+    fn frame_callback_time_is_monotonic_and_not_wall_clock_epoch() {
+        let first = callback_time();
+        let second = callback_time();
+        assert!(second >= first, "monotonic clock never steps backwards");
+        assert!(first > std::time::Duration::ZERO);
+    }
 }

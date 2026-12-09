@@ -1,15 +1,13 @@
 # MASSIVE_PERFORMANCE_PORT feature matrix
 
-Status values: DONE (patch landed, Cargo pending centrally), REJECTED (documented evidence), ACTIVE, NOT STARTED. All writers have disjoint owned paths; scouts are read-only. Sessions are in CPU-CAMPAIGN-REGISTRY.md.
+Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (documented evidence), ACTIVE, NOT STARTED. One canonical row per feature ID: earlier REOPENED rows and superseded rejections are folded into that row's note, never kept as competing statuses. Ledger dimensions remain separate in LIVE-MATRIX.md: implemented / wired / compiled / unit-tested / integration-tested / runtime / benchmarked / integrated / blocked / rejected. All writers have disjoint owned paths; scouts are read-only. Sessions are in CPU-CAMPAIGN-REGISTRY.md.
 
 | Feature | Status | Owner / note |
 | --- | --- | --- |
-| JAY-01 Vulkan backend | REOPENED | New feasibility agent re-audits exact pinned Smithay traits and licence-compatible libraries |
-| JAY-04 multi-GPU | REOPENED | New agent auditing renderer_multi/GpuManager/Anvil in exact pinned source |
-| JAY-03/GAMESCOPE-03/05/07 + JAY-06 | REOPENED | New end-to-end DRM agent: real scanout, overlays, VRR, fullscreen, drm_syncobj + counters |
+| JAY-01 Vulkan backend | REJECTED | Canonical: pinned Smithay has no Vulkan renderer, `backend_vulkan` is instance/allocator only, ash is absent from Cargo.lock/cache and the workspace denies unsafe; earlier REOPENED audit row collapsed here |
+| JAY-04 multi-GPU | DONE | Wired: Drm `gpu`/`render_nodes`/`surface_signature` fields and multi-GPU refresh/offload (drm/mod.rs:696,700,797,1353); earlier "no renderer abstraction" rejection and REOPENED audit row superseded; hardware unverified |
 | JAY-02 damage batching/instancing | DONE | X11 render batched strips; render-core transform/scale smear; no Vulkan instancing |
-| JAY-03 direct scanout | DONE | DRM lane pure eligibility precheck; DrmCompositor atomic test remains authority |
-| JAY-04 multi-GPU | REJECTED | JAY-04 scout: no renderer abstraction in Smithay 0.7; narrow dmabuf feedback moved to JAY-05 |
+| JAY-03 direct scanout | DONE | DRM lane pure eligibility precheck; DrmCompositor atomic test remains authority; earlier combined REOPENED row collapsed into this and the GAMESCOPE/JAY-06 rows below |
 | JAY-05 DMA-BUF lifecycle | ACTIVE | JAY-05 agent owns dmabuf.rs |
 | JAY-06 explicit sync/fences | DONE | DRM lane bounded EGLFence + frame pacing; no Vulkan timeline |
 | JAY-07 hardware cursor/colour | DONE | DRM lane cursor-only dirty scoping/cadence |
@@ -29,7 +27,7 @@ Status values: DONE (patch landed, Cargo pending centrally), REJECTED (documente
 | LABWC-07 XWayland lifecycle | DONE | XWM lane event-driven watchers retained |
 | LABWC-08 pointer hit testing | DONE | Wayland input hit cache + native X11 lane |
 | SWAY-01 deadline frame scheduling | DONE | DRM lane vblank anchor |
-| SWAY-02 adaptive render budget | REJECTED | DRM lane: existing BuildBudget already bounds render work |
+| SWAY-02 adaptive render budget | DONE | BuildBudget `admit`/`record` timing wired into the DRM paint loop (state/build_budget.rs:25-40; drm/mod.rs:924,944); earlier "fixed-work budget" rejection superseded; no measured gain claimed |
 | SWAY-03 transactional window updates | NOT STARTED | launch now |
 | SWAY-04 output-local callbacks | DONE | Commit + DRM lanes |
 | SWAY-05 high-refresh input | DONE | Input lane + native X11 lane |

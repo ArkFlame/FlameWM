@@ -4,14 +4,14 @@ use smithay::reexports::wayland_server::Resource as _;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor::{Blocker, BlockerState, add_blocker, with_states};
 use smithay::wayland::drm_syncobj::{
-    DrmSyncPoint, DrmSyncPointBlocker, DrmSyncPointSource, DrmSyncobjCachedState,
+    DrmSyncPointBlocker, DrmSyncPointSource, DrmSyncobjCachedState,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 thread_local! {
     /// Sources generated during a commit, registered once the DRM loop is available.
-    static PENDING_SYNCOBJ: RefCell<Vec<(WlSurface, DrmSyncPoint, DrmSyncPointSource, Arc<AtomicBool>)>> =
+    static PENDING_SYNCOBJ: RefCell<Vec<(WlSurface, DrmSyncPointSource, Arc<AtomicBool>)>> =
         const { RefCell::new(Vec::new()) };
 }
 
@@ -66,46 +66,20 @@ pub(crate) fn on_commit(surface: &WlSurface) {
     PENDING_SYNCOBJ.with(|pending| {
         pending
             .borrow_mut()
-            .push((surface.clone(), point, source, released))
+            .push((surface.clone(), source, released))
     });
 }
 
-/// Resolve one pending surface against a precomputed output map. Pure so repeated pending sources
-/// can be tested without a display or a GPU.
-fn matching_index<T: PartialEq>(tops: &[(usize, T)], surface: &T) -> Option<usize> {
-    tops.iter()
-        .find(|entry| &entry.1 == surface)
-        .map(|(index, _)| *index)
-}
-
-/// Registers queued commit blockers on the DRM loop. Per-output acquire bookkeeping is set here
-/// and retired by the source callback; the source itself is owned by calloop until it fires.
-pub(crate) fn drain_pending_sources(
-    surfaces: &mut [OutputSurface],
-    handle: &LoopHandle<'static, State>,
-    drm: &Rc<RefCell<Drm>>,
-    state: &mut State,
-) {
+/// Registers queued commit blockers on the DRM loop. Smithay's transaction blocker is the only
+/// acquire gate: the source callback calls `blocker_cleared` when the fence fires, and the failure
+/// path releases the blocker explicitly. No per-output bookkeeping is needed or kept.
+pub(crate) fn drain_pending_sources(handle: &LoopHandle<'static, State>, state: &mut State) {
     let pending = PENDING_SYNCOBJ.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
-    // The scene is not mutated until the registered callbacks run, so the top surface of every
-    // output is invariant across this loop. Resolve it once rather than per pending source.
-    let top_surfaces: Vec<(usize, WlSurface)> = surfaces
-        .iter()
-        .enumerate()
-        .filter_map(|(index, out)| {
-            crate::scene::fullscreen_top_on(state, &out.output)
-                .and_then(|top| state.window_wl_surface(top.id))
-                .map(|surface| (index, surface))
-        })
-        .collect();
-    for (surface, point, source, released) in pending {
-        let index = matching_index(&top_surfaces, &surface);
-        if let Some(out) = index.and_then(|index| surfaces.get_mut(index)) {
-            out.pending_acquire = Some(point);
-            out.syncobj_wait_registered = true;
-        }
-        let crtc = index.map(|index| u32::from(surfaces[index].crtc));
-        let again = Rc::clone(drm);
+    // The common case is no explicit-sync commit at all: do zero scene/output work and bail out.
+    if pending.is_empty() {
+        return;
+    }
+    for (surface, source, released) in pending {
         let surface_for_error = surface.clone();
         if let Err(error) = handle.insert_source(source, move |_, _, state| {
             // Clone the handle before taking `&mut State`: the caller's immutable borrow of
@@ -113,18 +87,6 @@ pub(crate) fn drain_pending_sources(
             let display = state.display.clone();
             if let Some(client) = surface.client() {
                 State::client_compositor_state(&client).blocker_cleared(state, &display);
-            }
-            if let Some(crtc) = crtc {
-                if let Ok(mut d) = again.try_borrow_mut() {
-                    if let Some(out) = d
-                        .surfaces
-                        .iter_mut()
-                        .find(|out| u32::from(out.crtc) == crtc)
-                    {
-                        out.pending_acquire = None;
-                        out.syncobj_wait_registered = false;
-                    }
-                }
             }
             state.request_full_redraw();
             Ok(())
@@ -140,10 +102,6 @@ pub(crate) fn drain_pending_sources(
             eprintln!(
                 "flamewm-wayland: syncobj acquire source not armed, using implicit sync: {error}"
             );
-            if let Some(out) = index.and_then(|index| surfaces.get_mut(index)) {
-                out.pending_acquire = None;
-                out.syncobj_wait_registered = false;
-            }
         }
     }
 }
@@ -246,7 +204,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockerState, SyncWait, matching_index, rescuable_state, sync_wait_outcome};
+    use super::{BlockerState, SyncWait, rescuable_state, sync_wait_outcome};
 
     #[test]
     fn a_failed_or_timed_out_fence_wait_never_queues() {
@@ -260,18 +218,28 @@ mod tests {
         assert_eq!(sync_wait_outcome(Err(()), 1, budget), (SyncWait::Fail, 1));
     }
 
+    /// An empty pending list returns before touching the scene, outputs or loop.
+    #[test]
+    fn empty_pending_list_does_no_scene_work() {
+        let src = include_str!("sync.rs");
+        let drain = src
+            .split("pub(crate) fn drain_pending_sources")
+            .nth(1)
+            .expect("drain exists")
+            .split("\n}\n")
+            .next()
+            .expect("drain body ends");
+        let early = drain.find("if pending.is_empty()").expect("empty guard");
+        assert!(
+            !drain.contains("fullscreen_top_on"),
+            "no scene walk from an empty pending drain"
+        );
+        assert!(drain[early..].contains("return;"));
+    }
+
     /// A source-registration failure releases the already-attached blocker, so the client's
     /// transaction proceeds via implicit sync instead of freezing in `Pending`.
     #[test]
-    /// Repeated pending sources reuse the same precomputed map without re-walking the scene.
-    #[test]
-    fn repeated_pending_sources_resolve_against_one_output_map() {
-        let tops = [(0usize, "DP-1"), (1, "HDMI-1"), (2, "eDP-1")];
-        assert_eq!(matching_index(&tops, &"HDMI-1"), Some(1));
-        assert_eq!(matching_index(&tops, &"HDMI-1"), Some(1));
-        assert_eq!(matching_index(&tops, &"none"), None);
-    }
-
     fn a_failed_source_registration_releases_the_blocker() {
         assert_eq!(
             rescuable_state(false, BlockerState::Pending),
