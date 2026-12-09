@@ -219,7 +219,9 @@ impl State {
             return;
         }
         let previous = self.focused.and_then(|id| self.window_wl_surface(id));
-        keyboard.set_focus(self, previous, SERIAL_COUNTER.next_serial());
+        let x11 = self.focused.and_then(|id| self.x11_window(id)).cloned();
+        // An X11 window restored after a layer leaves needs X input focus too, not only seat focus.
+        self.set_keyboard_focus_with_x11(previous, x11);
     }
 
     /// Single focus authority: raises the window, activates it and moves keyboard focus.
@@ -227,7 +229,15 @@ impl State {
     /// While a session lock is active no other client may take focus: the lock surface is the
     /// only thing allowed to receive input, or the lock could be bypassed by keystrokes.
     pub fn set_focus(&mut self, id: Option<WindowId>) {
-        if self.pin_focus_to_lock() || self.pin_focus_to_exclusive_layer() {
+        if self.pin_focus_to_lock() {
+            return;
+        }
+        if self.pin_focus_to_exclusive_layer() {
+            // Keyboard stays on the layer, but the model remembers the activation so the window
+            // gets focus back when the layer goes away.
+            if id.is_some() {
+                self.focused = id;
+            }
             return;
         }
         let previous = self.focused;
@@ -259,6 +269,10 @@ impl State {
         }
         if let Some(window) = id.and_then(|id| self.x11_window(id)).cloned() {
             self.set_x11_input_focus(&window);
+        }
+        // Keyboard focus moved: the old window's lock or confine lets go and the pointer re-syncs now.
+        if previous != id {
+            self.on_keyboard_focus_changed(previous);
         }
         // The geometry configure above is now outstanding: painting its new model rect with the
         // client's old buffer would be the intermediate scene rebuild the transaction avoids. The
@@ -304,6 +318,7 @@ impl State {
         if self.focused == Some(id) {
             return;
         }
+        let previous = self.focused;
         self.focused = Some(id);
         let keyboard = self.seat.get_keyboard();
         let surface = self.window_wl_surface(id);
@@ -314,6 +329,7 @@ impl State {
         if let Some(window) = self.x11_window(id).cloned() {
             self.set_x11_input_focus(&window);
         }
+        self.on_keyboard_focus_changed(previous);
         self.request_redraw();
     }
 }

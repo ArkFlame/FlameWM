@@ -112,11 +112,17 @@ pub(super) fn button_at(frame: Rect, px: f64, py: f64) -> Option<Button> {
 
 /// Client rect inside a grip band along any edge starts a resize. The right and bottom bands are
 /// only [`RESIZE_EDGE_RB`] deep, so client scrollbars keep their clicks.
-pub(super) fn in_resize_grip(rect: Rect, px: f64, py: f64) -> bool {
+pub(super) fn in_resize_grip(rect: Rect, decorated: bool, px: f64, py: f64) -> bool {
     if !rect.contains(px, py) {
         return false;
     }
-    ResizeEdge::at(rect, px, py).any()
+    let mut edge = ResizeEdge::at(rect, px, py);
+    // A decorated window resizes from the top of its titlebar only, never from the first rows of
+    // the client area under the bar.
+    if decorated {
+        edge.top = false;
+    }
+    edge.any()
 }
 
 /// The frame plus the outside reach of the right and bottom handles.
@@ -171,6 +177,10 @@ pub(super) fn in_top_grip(frame: Rect, px: f64, py: f64) -> bool {
 pub fn resize_edge_at(frame: Rect, rect: Rect, px: f64, py: f64) -> ResizeEdge {
     corner_at(frame, px, py).unwrap_or_else(|| {
         let mut edge = ResizeEdge::at(rect, px, py);
+        // The band under a titlebar is not a top handle; only the titlebar's own top rows are.
+        if frame.y < rect.y {
+            edge.top = false;
+        }
         edge.top |= in_top_grip(frame, px, py);
         edge
     })

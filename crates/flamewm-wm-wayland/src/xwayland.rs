@@ -250,8 +250,11 @@ impl Props {
 
     /// X-side keyboard focus: `XWayland` does not derive it from Wayland keyboard focus while we are
     /// the WM, so without this X clients receive no key events. Reuses the long-lived connection.
-    pub fn set_input_focus(&self, window: X11Window) {
-        if !focus_request_needed(self.last_focus.get(), window) {
+    /// `explicit` is true for every activation (click, taskbar, alt-tab, popup restore): those
+    /// always send, because X focus can change behind the latch. Only a non-activation caller may
+    /// pass `false` to drop a repeat of the latched target.
+    pub fn set_input_focus(&self, window: X11Window, explicit: bool) {
+        if !focus_request_needed(self.last_focus.get(), window, explicit) {
             return;
         }
         SET_INPUT_FOCUS.hit();
@@ -270,6 +273,18 @@ impl Props {
     fn clear_focus(&self, window: X11Window) {
         self.last_focus
             .set(focus_after_remove(self.last_focus.get(), window));
+    }
+
+    /// Any X window unmapped or destroyed: X input focus may have sat on it (a popup another client
+    /// focused) and reverted to PointerRoot, so the latch cannot name a live focus target. Dropped
+    /// unconditionally; the next activation sends `SetInputFocus` again.
+    fn forget_focus(&self) {
+        self.last_focus.set(None);
+    }
+
+    /// The X11 window this connection last asked X to focus, if still believed current.
+    fn focus_latch(&self) -> Option<X11Window> {
+        self.last_focus.get()
     }
 
     /// Reconciles the latch with canonical focus on every restack, including focus changes to a
@@ -617,8 +632,8 @@ fn parse_window_material(values: &[u32]) -> (u8, u8) {
 
 /// Whether `SetInputFocus` changes protocol state. The same target twice is a no-op; dropping it
 /// avoids a second flush of the X connection on repeated focus requests.
-fn focus_request_needed(last: Option<X11Window>, next: X11Window) -> bool {
-    last != Some(next)
+fn focus_request_needed(last: Option<X11Window>, next: X11Window, explicit: bool) -> bool {
+    explicit || last != Some(next)
 }
 
 /// Drops a latched X focus target when that XID is unmapped or destroyed. Without this the next
@@ -948,8 +963,40 @@ impl State {
     /// `SetInputFocus` itself, which any client connection may do. A second connection keeps this
     /// independent of the XWM connection smithay owns.
     pub fn set_x11_input_focus(&self, window: &X11Surface) {
+        // Every current caller is an explicit activation, so this always sends.
         if let Some(props) = self.props.as_ref() {
-            props.set_input_focus(window.window_id());
+            props.set_input_focus(window.window_id(), true);
+        }
+    }
+
+    /// Whether the property connection exists, so the X focus latch is actually tracked.
+    pub(crate) fn x11_focus_tracked(&self) -> bool {
+        self.props.is_some()
+    }
+
+    /// The X11 window this WM last gave X input focus (`None` when unknown or reverted).
+    pub(crate) fn x11_focus_latch(&self) -> Option<X11Window> {
+        self.props.as_ref().and_then(Props::focus_latch)
+    }
+
+    /// The one keyboard-focus path for popup grabs and popup focus. Sets the seat keyboard to
+    /// `surface`; for an X11 target it asserts X input focus (`SetInputFocus`, never deduped) and
+    /// latches it, otherwise it reconciles the latch so a later return to that window re-sends.
+    pub(crate) fn set_keyboard_focus_with_x11(
+        &mut self,
+        surface: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+        x11: Option<X11Surface>,
+    ) {
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.set_focus(self, surface, crate::state::next_serial());
+        }
+        match x11 {
+            Some(window) => self.set_x11_input_focus(&window),
+            None => {
+                if let Some(props) = self.props.as_ref() {
+                    props.reconcile_focus(None);
+                }
+            }
         }
     }
 
@@ -1319,10 +1366,10 @@ impl State {
         {
             return;
         }
-        // RevertToPointerRoot means a latched focus on a removed XID would leave X input focus
-        // pointing at PointerRoot after the next map. Clear it here, before any refocus.
+        // RevertToPointerRoot: X focus may have sat on this XID (or on a popup another client
+        // focused) and reverted to PointerRoot. Clear the latch before any refocus, managed or not.
         if let Some(props) = self.props.as_ref() {
-            props.clear_focus(wid);
+            props.forget_focus();
             props.forget_configure(wid);
         }
         let unmanaged_index = self
@@ -1968,9 +2015,18 @@ mod request_dedup_tests {
 
     #[test]
     fn repeated_x11_focus_target_is_dropped_but_a_change_is_sent() {
-        assert!(!focus_request_needed(Some(0x20), 0x20));
-        assert!(focus_request_needed(None, 0x20));
-        assert!(focus_request_needed(Some(0x20), 0x21));
+        assert!(!focus_request_needed(Some(0x20), 0x20, false));
+        assert!(focus_request_needed(None, 0x20, false));
+        assert!(focus_request_needed(Some(0x20), 0x21, false));
+    }
+
+    #[test]
+    fn explicit_activation_always_sends_x_input_focus() {
+        // Focus can move behind the latch (popup map or unmap, other clients), so an activation
+        // must reach X even when the latch still names the target.
+        assert!(focus_request_needed(Some(0x20), 0x20, true));
+        assert!(focus_request_needed(None, 0x20, true));
+        assert!(focus_request_needed(Some(0x21), 0x20, true));
     }
 
     #[test]
@@ -2081,14 +2137,14 @@ mod rootless_lifecycle_tests {
     #[test]
     fn unmap_remap_refocus_reasserts_x_input_focus() {
         let mut last_focus = Some(0x20_u32);
-        assert!(!focus_request_needed(last_focus, 0x20));
+        assert!(!focus_request_needed(last_focus, 0x20, false));
         // Unmap clears the latch so the same XID can take focus after it maps again.
         last_focus = focus_after_remove(last_focus, 0x20);
         assert_eq!(last_focus, None);
-        assert!(focus_request_needed(last_focus, 0x20));
-        // Once the refocus is applied, ordinary repeats are still suppressed.
+        assert!(focus_request_needed(last_focus, 0x20, false));
+        // Once the refocus is applied, ordinary non-activation repeats are still suppressed.
         last_focus = Some(0x20);
-        assert!(!focus_request_needed(last_focus, 0x20));
+        assert!(!focus_request_needed(last_focus, 0x20, false));
     }
 
     #[test]

@@ -146,8 +146,8 @@ fn resize_edges_pick_sides_and_corners_in_the_grip_band() {
     assert!(edge.left && !edge.right && !edge.top && !edge.bottom);
     let corner = ResizeEdge::at(rect, 398.0, 298.0);
     assert!(corner.right && corner.bottom && !corner.left && !corner.top);
-    assert!(in_resize_grip(rect, 150.0, 101.0));
-    assert!(!in_resize_grip(rect, 200.0, 200.0));
+    assert!(in_resize_grip(rect, false, 150.0, 101.0));
+    assert!(!in_resize_grip(rect, false, 200.0, 200.0));
 }
 
 #[test]
@@ -497,4 +497,18 @@ fn defaults_are_titlebars_on_and_no_margin() {
         assert_eq!(model.window_margin, DEFAULT_WINDOW_MARGIN);
         assert_eq!(model.work_area(), None);
     }
+}
+
+#[test]
+fn titlebar_resizes_from_its_top_only_not_the_band_below_it() {
+    let rect = Rect::new(100, 130, 400, 300);
+    let frame = Rect::new(100, 100, 400, 330);
+    // First client rows under the titlebar: no top handle on a decorated window.
+    assert!(!in_resize_grip(rect, true, 300.0, 131.0));
+    assert!(in_resize_grip(rect, false, 300.0, 131.0));
+    assert!(!resize_edge_at(frame, rect, 300.0, 131.0).top);
+    // The top rows of the titlebar still resize from the top.
+    assert!(resize_edge_at(frame, rect, 300.0, 102.0).top);
+    // The lower part of the titlebar drags and does not resize.
+    assert!(!resize_edge_at(frame, rect, 300.0, 120.0).any());
 }

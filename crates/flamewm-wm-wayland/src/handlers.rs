@@ -1073,6 +1073,8 @@ impl SeatHandler for State {
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
         self.client_cursor_status = image;
         self.refresh_cursor_status();
+        // A hidden cursor starts a capture of the focused window; a visible one releases it.
+        self.on_client_cursor_image();
     }
 }
 
@@ -1085,11 +1087,17 @@ impl PointerConstraintsHandler for State {
         if pointer.current_focus().as_ref() != Some(surface) {
             return;
         }
+        // A managed window's constraint is wanted only while that window holds keyboard focus.
+        if !self.constraint_focus_allowed(surface) {
+            return;
+        }
         with_pointer_constraint(surface, pointer, |c| {
             if let Some(c) = c.filter(|c| !c.is_active()) {
                 c.activate();
             }
         });
+        // A pointer outside a newly active constraint's rect is warped in at once.
+        self.apply_pointer_capture();
     }
 
     /// A lock committed a cursor position hint. The warp happens when the lock ends (see

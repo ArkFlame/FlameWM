@@ -1,0 +1,408 @@
+//! Pointer capture: while a window holds keyboard focus and either holds an active pointer lock or
+//! confine, or its client has hidden the cursor, the pointer stays inside that window's client rect.
+//! Games that hide the cursor (SDL, most under XWayland) otherwise let it leave the window.
+//!
+//! Cost per pointer motion: when nothing is captured, one thread-local `Option` check. A captured
+//! motion reads a cached window (id, surface, rect) and validates it in constant time: focus, the
+//! model revision (any window move or resize) and the output layout. Only a mismatch rebuilds the
+//! cache. The cache is also rebuilt on focus, cursor-image and constraint changes.
+
+use std::cell::RefCell;
+use std::sync::OnceLock;
+
+use smithay::input::pointer::CursorImageStatus;
+use smithay::wayland::pointer_constraints::with_pointer_constraint;
+
+use super::hit_cache::invalidate_managed_hit;
+use super::*;
+use crate::model::{Rect, WindowId};
+
+/// Output rect, layout row count and first layout row, the layout a cached capture was read under.
+pub(crate) type CaptureLayout = (Rect, usize, Option<Rect>);
+
+/// What a cached capture was read under. Matching this key means no state the rect depends on moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CaptureKey {
+    pub(crate) id: WindowId,
+    pub(crate) revision: u64,
+    pub(crate) layout: CaptureLayout,
+}
+
+/// The captured window, cached. `hidden` is the cursor-image answer; a constraint answer is
+/// re-read on every captured motion because clients can drop a constraint without a callback.
+struct Captured {
+    key: CaptureKey,
+    surface: WlSurface,
+    rect: Rect,
+    hidden: bool,
+}
+
+thread_local! {
+    /// The captured window, or `None`: the common case costs one check per motion.
+    static CAPTURED: RefCell<Option<Captured>> = const { RefCell::new(None) };
+    /// The surface whose client hid the cursor last. A visible cursor image clears it.
+    static HIDDEN_CURSOR: RefCell<Option<WlSurface>> = const { RefCell::new(None) };
+}
+
+/// Kill switch: `FLAMEWM_POINTER_CAPTURE_CLAMP=0` turns the clamp and the warp off. Read once.
+fn clamp_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("FLAMEWM_POINTER_CAPTURE_CLAMP").map_or(true, |v| v != "0"))
+}
+
+/// Nearest point to `(x, y)` inside `rect`. The rect is half-open, as `Rect::contains` is: the far
+/// edge is outside, and the largest f64 below it is the last point inside. Sub-pixel positions up
+/// to that edge are kept, so slow motion next to the edge does not lose its fraction to rounding.
+/// An empty rect has no inside, so the point is returned unchanged.
+pub(crate) fn clamp_to_capture_rect(x: f64, y: f64, rect: Rect) -> (f64, f64) {
+    if rect.w <= 0 || rect.h <= 0 {
+        return (x, y);
+    }
+    let max_x = f64::from(rect.x + rect.w).next_down();
+    let max_y = f64::from(rect.y + rect.h).next_down();
+    (
+        x.clamp(f64::from(rect.x), max_x),
+        y.clamp(f64::from(rect.y), max_y),
+    )
+}
+
+/// Output-space point of a surface-local cursor hint (a lock's `set_cursor_position_hint`). The
+/// hint is in the client's own units, measured from its surface origin. That origin is the client
+/// rect's top-left: a titlebar sits above the rect and is not part of the surface. A stretched
+/// client scales the hint out to its output rect. The result is clamped into the client rect, the
+/// area the hint names, so an out-of-range hint cannot land in a decoration or another window.
+pub(crate) fn hint_output_point(
+    hint: (f64, f64),
+    client: Rect,
+    stretch: Option<(f64, f64)>,
+) -> (f64, f64) {
+    let origin = (f64::from(client.x), f64::from(client.y));
+    let scale = stretch.unwrap_or((1.0, 1.0));
+    let (x, y) = crate::fullscreen_stretch::to_output_space(hint, origin, scale);
+    clamp_to_capture_rect(x, y, client)
+}
+
+/// The motion path's point under a cached capture rect. `None` (nothing captured) returns the
+/// point unchanged, without any arithmetic.
+pub(crate) fn capture_point(cached: Option<Rect>, x: f64, y: f64) -> (f64, f64) {
+    match cached {
+        Some(rect) => clamp_to_capture_rect(x, y, rect),
+        None => (x, y),
+    }
+}
+
+/// Capture state transition: capture applies only with the kill switch on, a window holding
+/// keyboard focus, and either an active lock or confine on its surface or a hidden cursor.
+pub(crate) fn capture_wanted(
+    enabled: bool,
+    focused: bool,
+    constrained: bool,
+    hidden: bool,
+) -> bool {
+    enabled && focused && (constrained || hidden)
+}
+
+/// Whether a cached capture still answers for the live state. Any change of focus, window geometry
+/// (the model revision) or output layout makes it stale.
+pub(crate) fn capture_key_matches(
+    cached: CaptureKey,
+    focused: Option<WindowId>,
+    revision: u64,
+    layout: CaptureLayout,
+) -> bool {
+    focused == Some(cached.id) && cached.revision == revision && cached.layout == layout
+}
+
+/// A constraint on a managed window is wanted only while that window holds keyboard focus. Other
+/// surfaces (layers, popups, unmanaged) keep the protocol rule: active while the pointer is over them.
+fn surface_is_focus_gated(state: &State, surface: &WlSurface) -> bool {
+    state.window_for_surface(surface).is_some()
+}
+
+fn now_msec() -> u32 {
+    let time: std::time::Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
+        .now()
+        .into();
+    u32::try_from(time.as_millis()).unwrap_or(0)
+}
+
+impl State {
+    /// Whether a constraint on `surface` may be active now: a managed window's constraint needs that
+    /// window to hold keyboard focus.
+    pub(crate) fn constraint_focus_allowed(&self, surface: &WlSurface) -> bool {
+        !surface_is_focus_gated(self, surface)
+            || self.window_for_surface(surface) == self.focused
+    }
+
+    fn capture_layout(&self) -> CaptureLayout {
+        (
+            self.output_rect(),
+            self.pointer_layout.len(),
+            self.pointer_layout.first().copied(),
+        )
+    }
+
+    fn constraint_active_on(&self, surface: &WlSurface) -> bool {
+        self.seat.get_pointer().is_some_and(|pointer| {
+            with_pointer_constraint(surface, &pointer, |c| c.is_some_and(|c| c.is_active()))
+        })
+    }
+
+    fn compute_capture(&self) -> Option<Captured> {
+        let id = self.focused?;
+        let surface = self.window_wl_surface(id)?;
+        let hidden = HIDDEN_CURSOR.with(|cell| cell.borrow().as_ref() == Some(&surface));
+        let constrained = self.constraint_active_on(&surface);
+        if !capture_wanted(clamp_enabled(), true, constrained, hidden) {
+            return None;
+        }
+        let rect = self.model.get(id)?.rect;
+        Some(Captured {
+            key: CaptureKey {
+                id,
+                revision: self.model.revision(),
+                layout: self.capture_layout(),
+            },
+            surface,
+            rect,
+            hidden,
+        })
+    }
+
+    /// Reads the capture policy from the live state and stores it. Runs on focus, cursor-image and
+    /// constraint changes, and when a cached capture is found stale. Returns the captured rect.
+    pub(crate) fn refresh_capture(&self) -> Option<Rect> {
+        let captured = self.compute_capture();
+        let rect = captured.as_ref().map(|cap| cap.rect);
+        CAPTURED.with(|cell| *cell.borrow_mut() = captured);
+        rect
+    }
+
+    /// The captured rect from the cache. A cache whose key or constraint no longer matches is rebuilt.
+    fn capture_rect_cached(&self) -> Option<Rect> {
+        let fresh = CAPTURED.with(|cell| {
+            let cache = cell.borrow();
+            let cap = cache.as_ref()?;
+            let valid = capture_key_matches(
+                cap.key,
+                self.focused,
+                self.model.revision(),
+                self.capture_layout(),
+            ) && (cap.hidden || self.constraint_active_on(&cap.surface));
+            Some(valid.then_some(cap.rect))
+        });
+        match fresh {
+            Some(Some(rect)) => Some(rect),
+            _ => self.refresh_capture(),
+        }
+    }
+
+    /// The point the motion path uses. Nothing captured: one thread-local check, point unchanged.
+    pub(crate) fn capture_clamped(&self, location: Point<f64, Logical>) -> Point<f64, Logical> {
+        if CAPTURED.with(|cell| cell.borrow().is_none()) {
+            return location;
+        }
+        let (x, y) = capture_point(self.capture_rect_cached(), location.x, location.y);
+        Point::from((x, y))
+    }
+
+    /// The client's cursor image arrived. A hidden image makes the pointer-focused client the owner
+    /// of a captured cursor; a visible image (named or surface) releases it.
+    pub(crate) fn on_client_cursor_image(&mut self) {
+        let owner = if matches!(self.client_cursor_status, CursorImageStatus::Hidden) {
+            self.seat.get_pointer().and_then(|pointer| pointer.current_focus())
+        } else {
+            None
+        };
+        let was_owned = HIDDEN_CURSOR.with(|cell| cell.borrow().is_some());
+        let owned = owner.is_some();
+        HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = owner);
+        if owned || was_owned {
+            self.apply_pointer_capture();
+        }
+    }
+
+    /// Starts or re-syncs a capture at once: a pointer outside the captured rect is warped to its
+    /// nearest inside point, then constraint sync runs for the pointer's current surface.
+    pub(crate) fn apply_pointer_capture(&mut self) {
+        if let Some(rect) = self.refresh_capture() {
+            let (x, y) = clamp_to_capture_rect(self.pointer.x, self.pointer.y, rect);
+            let inside = Point::from((x, y));
+            if inside != self.pointer {
+                self.pointer = inside;
+                self.raw_pointer = inside;
+                self.pointer_hit = None;
+                invalidate_managed_hit();
+                self.request_cursor_paint();
+            }
+        }
+        let location = self.pointer;
+        let target = self.pointer_target(location);
+        self.pointer_hit = target.managed_hit;
+        self.update_pointer_focus(location, target.focus, now_msec());
+    }
+
+    /// Keyboard focus moved away from `previous`. The old window's lock or confine is released now,
+    /// the pointer is re-synced to the new focus, and a captured new focus takes effect at once.
+    /// The hidden-cursor owner is kept: it captures only while its own window is focused, so focus
+    /// returning to that window captures again without a new cursor request.
+    pub(crate) fn on_keyboard_focus_changed(&mut self, previous: Option<WindowId>) {
+        if let Some(pointer) = self.seat.get_pointer()
+            && let Some(surface) = previous.and_then(|id| self.window_wl_surface(id))
+        {
+            self.release_constraint(&surface, &pointer);
+        }
+        self.apply_pointer_capture();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RECT: Rect = Rect::new(100, 50, 640, 480);
+
+    fn layout() -> CaptureLayout {
+        let out = Rect::new(0, 0, 1920, 1080);
+        (out, 1, Some(out))
+    }
+
+    fn key(id: WindowId, revision: u64) -> CaptureKey {
+        CaptureKey {
+            id,
+            revision,
+            layout: layout(),
+        }
+    }
+
+    #[test]
+    fn point_inside_the_rect_is_untouched() {
+        assert_eq!(clamp_to_capture_rect(300.5, 200.25, RECT), (300.5, 200.25));
+    }
+
+    #[test]
+    fn point_outside_is_pulled_to_the_last_point_inside_the_far_edges() {
+        let right = 740.0_f64.next_down();
+        let bottom = 530.0_f64.next_down();
+        assert_eq!(clamp_to_capture_rect(-10.0, 9000.0, RECT), (100.0, bottom));
+        assert_eq!(clamp_to_capture_rect(5000.0, 0.0, RECT), (right, 50.0));
+        assert!(right < 740.0 && bottom < 530.0, "the far edge is outside");
+    }
+
+    #[test]
+    fn fraction_just_inside_the_far_edge_survives_the_clamp() {
+        // 738.9 + a 0.3 step lands at 739.2: still inside, so no rounding drift per event.
+        assert_eq!(
+            clamp_to_capture_rect(739.2, 100.5, RECT),
+            (739.2, 100.5)
+        );
+    }
+
+    #[test]
+    fn hint_maps_from_the_client_origin_under_a_titlebar() {
+        // The frame starts at y=20 with a 30px titlebar, so the surface (client area) starts at y=50.
+        // A hint at surface (0,0) must land on the client origin, not the frame origin.
+        let client = Rect::new(100, 50, 640, 480);
+        assert_eq!(hint_output_point((0.0, 0.0), client, None), (100.0, 50.0));
+        assert_eq!(
+            hint_output_point((10.5, 20.25), client, None),
+            (110.5, 70.25)
+        );
+    }
+
+    #[test]
+    fn stretched_hint_scales_to_the_output_rect() {
+        // An 800x600 game on a 1366x768 output rect at the origin: the centre hint is the centre.
+        let out = Rect::new(0, 0, 1366, 768);
+        let stretch = crate::fullscreen_stretch::stretch((800, 600), (1366, 768));
+        let (x, y) = hint_output_point((400.0, 300.0), out, stretch);
+        assert!((x - 683.0).abs() < 1e-9 && (y - 384.0).abs() < 1e-9, "got {x},{y}");
+    }
+
+    #[test]
+    fn stretched_hint_under_a_titlebar_offset_keeps_the_client_origin() {
+        // Client area at (10,40), 1000x750, showing an 800x600 surface: scale 1.25 on both axes.
+        let client = Rect::new(10, 40, 1000, 750);
+        let stretch = crate::fullscreen_stretch::stretch((800, 600), (1000, 750));
+        assert_eq!(
+            hint_output_point((400.0, 300.0), client, stretch),
+            (10.0 + 500.0, 40.0 + 375.0)
+        );
+    }
+
+    #[test]
+    fn out_of_range_hint_is_clamped_into_the_client_rect() {
+        let client = Rect::new(10, 40, 1000, 750);
+        assert_eq!(
+            hint_output_point((-5.0, 9999.0), client, None),
+            (10.0, 790.0_f64.next_down())
+        );
+    }
+
+    #[test]
+    fn empty_rect_leaves_the_point_alone() {
+        assert_eq!(
+            clamp_to_capture_rect(3.0, 4.0, Rect::new(0, 0, 0, 10)),
+            (3.0, 4.0)
+        );
+    }
+
+    #[test]
+    fn capture_needs_kill_switch_focus_and_a_cursor_or_constraint() {
+        assert!(capture_wanted(true, true, true, false));
+        assert!(capture_wanted(true, true, false, true));
+        assert!(!capture_wanted(true, true, false, false));
+        assert!(!capture_wanted(false, true, true, true), "kill switch off");
+        assert!(!capture_wanted(true, false, true, true), "no focused window");
+    }
+
+    #[test]
+    fn inactive_fast_path_returns_the_point_unchanged() {
+        // Nothing cached: the motion point passes through untouched, even far outside any output.
+        assert_eq!(capture_point(None, -5000.5, 9e6), (-5000.5, 9e6));
+        assert_eq!(capture_point(None, 1.0, 2.0), (1.0, 2.0));
+    }
+
+    #[test]
+    fn cached_capture_clamps_the_motion_point() {
+        assert_eq!(capture_point(Some(RECT), -1.0, -1.0), (100.0, 50.0));
+    }
+
+    #[test]
+    fn cache_holds_while_focus_revision_and_layout_are_unchanged() {
+        let cached = key(7, 3);
+        assert!(capture_key_matches(cached, Some(7), 3, layout()));
+    }
+
+    #[test]
+    fn cache_drops_when_focus_moves_or_nothing_is_focused() {
+        let cached = key(7, 3);
+        assert!(!capture_key_matches(cached, Some(8), 3, layout()), "focus moved");
+        assert!(!capture_key_matches(cached, None, 3, layout()), "no focus");
+    }
+
+    #[test]
+    fn cache_drops_when_the_window_moves_or_resizes() {
+        let cached = key(7, 3);
+        assert!(!capture_key_matches(cached, Some(7), 4, layout()), "revision bumped");
+    }
+
+    #[test]
+    fn cache_drops_when_the_output_layout_changes() {
+        let cached = key(7, 3);
+        let small = Rect::new(0, 0, 1280, 720);
+        assert!(!capture_key_matches(
+            cached,
+            Some(7),
+            3,
+            (small, 1, Some(small))
+        ), "output changed");
+        assert!(!capture_key_matches(
+            cached,
+            Some(7),
+            3,
+            (Rect::new(0, 0, 1920, 1080), 2, Some(Rect::new(0, 0, 1920, 1080)))
+        ), "layout row count changed");
+    }
+}

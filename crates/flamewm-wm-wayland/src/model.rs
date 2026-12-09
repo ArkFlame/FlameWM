@@ -640,7 +640,7 @@ impl WindowModel {
                     None => Hit::Titlebar(window.id),
                 });
             }
-            if in_resize_grip(window.rect, px, py) {
+            if in_resize_grip(window.rect, window.decorated(), px, py) {
                 return Some(Hit::Resize(window.id));
             }
             return Some(Hit::Client(window.id));

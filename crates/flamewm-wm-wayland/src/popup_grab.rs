@@ -111,8 +111,8 @@ impl State {
         }
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.unset_grab(self);
-            keyboard.set_focus(self, None, crate::state::next_serial());
         }
+        self.set_keyboard_focus_with_x11(None, None);
     }
 
     /// Removes the popup keyboard grab and hands focus back to the focused window. The grab's own
@@ -126,7 +126,9 @@ impl State {
             return;
         }
         let surface = self.focused.and_then(|id| self.window_wl_surface(id));
-        keyboard.set_focus(self, surface, crate::state::next_serial());
+        let x11 = self.focused.and_then(|id| self.x11_window(id)).cloned();
+        // Shared path: seat focus, X input focus (never deduped) and the latch move together.
+        self.set_keyboard_focus_with_x11(surface, x11);
     }
 }
 

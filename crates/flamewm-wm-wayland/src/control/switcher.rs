@@ -344,16 +344,64 @@ impl Service {
                 entry
                     .surface
                     .wl_surface()
-                    .map(|surface| (entry.surface.window_id(), surface))
+                    .map(|surface| (entry.surface.clone(), surface))
             });
-        let Some((window, surface)) = top else { return };
-        if self.popup_focus.borrow().is_some_and(|last| last == window) {
+        let Some((popup, surface)) = top else { return };
+        let window = popup.window_id();
+        // Runs every loop turn: the latch (cleared on any X unmap) is what lets a re-opened popup
+        // with the same XID take focus again, while a live popup stays a cheap no-op.
+        let recorded = *self.popup_focus.borrow();
+        if !popup_focus_needed(
+            recorded,
+            window,
+            state.x11_focus_tracked(),
+            state.x11_focus_latch(),
+        ) {
             return;
         }
         *self.popup_focus.borrow_mut() = Some(window);
-        if let Some(keyboard) = state.seat.get_keyboard() {
-            keyboard.set_focus(state, Some(surface), crate::state::next_serial());
-        }
+        state.set_keyboard_focus_with_x11(Some(surface), Some(popup));
+    }
+}
+
+/// Whether `focus_new_popup` must move keyboard and X input focus to `popup`. A recorded popup
+/// with a live X latch is skipped; a new XID, or a latch cleared by an unmap, re-asserts focus.
+/// The latch is only checked when the X property connection exists, so a WM without it still
+/// focuses each popup once rather than every turn.
+fn popup_focus_needed(
+    recorded: Option<u32>,
+    popup: u32,
+    x11_tracked: bool,
+    latch: Option<u32>,
+) -> bool {
+    recorded != Some(popup) || (x11_tracked && latch != Some(popup))
+}
+
+#[cfg(test)]
+mod popup_focus_tests {
+    use super::popup_focus_needed;
+
+    #[test]
+    fn first_sight_of_a_popup_takes_focus() {
+        assert!(popup_focus_needed(None, 0x30, true, None));
+        assert!(popup_focus_needed(Some(0x31), 0x30, true, Some(0x30)));
+    }
+
+    #[test]
+    fn live_popup_with_latch_is_skipped_each_turn() {
+        assert!(!popup_focus_needed(Some(0x30), 0x30, true, Some(0x30)));
+    }
+
+    #[test]
+    fn reopened_popup_with_same_xid_regains_focus_after_unmap() {
+        // The unmap cleared the latch, so the recorded XID alone must not block the new map.
+        assert!(popup_focus_needed(Some(0x30), 0x30, true, None));
+        assert!(popup_focus_needed(Some(0x30), 0x30, true, Some(0x40)));
+    }
+
+    #[test]
+    fn without_x_tracking_the_recorded_popup_is_not_reasserted_every_turn() {
+        assert!(!popup_focus_needed(Some(0x30), 0x30, false, None));
     }
 }
 

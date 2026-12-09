@@ -207,6 +207,10 @@ impl State {
             // the answer; returning it keeps a locked motion from looking like a hover change.
             return self.pointer_hit;
         }
+        // A captured window (active lock or confine, or a hidden cursor, while focused) keeps the
+        // pointer in its client rect before any other rule judges the point. Nothing captured is a
+        // single thread-local check.
+        let location = self.capture_clamped(location);
         let confined = constrained
             .filter(|(_, motion)| *motion == MotionConstraint::Confined)
             .map(|(surface, _)| surface);
@@ -458,34 +462,53 @@ impl State {
         focus: Option<(WlSurface, Point<f64, Logical>)>,
         time: u32,
     ) {
-        if let Some(pointer) = self.seat.get_pointer() {
-            let previous = pointer.current_focus();
-            // A stretched client is addressed in its own coordinates, so the event carries the
-            // client-space point that `tree_focus_at` hit-tested against.
-            let location = self.client_space_location(focus.as_ref(), location);
-            // The same surface at the same client-space point is what the pointer already
-            // delivered: a repeated axis or clamped motion would only resend identical
-            // coordinates and an empty frame.
-            let unchanged = pointer.current_location() == location
-                && previous.as_ref() == focus.as_ref().map(|(surface, _)| surface);
-            // Constraint sync reads only the surfaces it is given, never the pointer's current
-            // focus, so it runs before motion takes ownership of `focus`: no second copy of the
-            // focused-surface tuple per event.
-            self.sync_pointer_constraints(&pointer, previous, focus.as_ref(), location);
-            if unchanged {
-                return;
-            }
-            pointer.motion(
-                self,
-                focus,
-                &MotionEvent {
-                    location,
-                    serial: next_serial(),
-                    time,
-                },
-            );
-            pointer.frame(self);
+        self.deliver_pointer_focus(location, focus, time, true);
+    }
+
+    /// Syncs constraints, then delivers the motion. A release that warps the cursor to a lock hint
+    /// (`warp_to_lock_hint`) changes `self.pointer` under this call: the client must then get the
+    /// warped point, with focus re-resolved there, or it and the compositor cursor disagree. The
+    /// warped delivery runs with `may_warp` off, so one motion syncs at most twice.
+    fn deliver_pointer_focus(
+        &mut self,
+        location: Point<f64, Logical>,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        time: u32,
+        may_warp: bool,
+    ) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let previous = pointer.current_focus();
+        // A stretched client is addressed in its own coordinates, so the event carries the
+        // client-space point that `tree_focus_at` hit-tested against.
+        let client_location = self.client_space_location(focus.as_ref(), location);
+        // The same surface at the same client-space point is what the pointer already delivered:
+        // a repeated axis or clamped motion would only resend identical coordinates and an empty frame.
+        let same_surface = previous.as_ref() == focus.as_ref().map(|(surface, _)| surface);
+        // Constraint sync reads only the surfaces it is given, never the pointer's current focus,
+        // so it runs before motion takes ownership of `focus`.
+        let warped =
+            self.sync_pointer_constraints(&pointer, previous, focus.as_ref(), client_location);
+        if warped && may_warp {
+            let at = self.pointer;
+            let target = self.pointer_target(at);
+            self.pointer_hit = target.managed_hit;
+            return self.deliver_pointer_focus(at, target.focus, time, false);
         }
+        if pointer.current_location() == client_location && same_surface {
+            return;
+        }
+        pointer.motion(
+            self,
+            focus,
+            &MotionEvent {
+                location: client_location,
+                serial: next_serial(),
+                time,
+            },
+        );
+        pointer.frame(self);
     }
 
     /// The point a client receives for an output-space pointer `location`: the client's own
@@ -632,41 +655,54 @@ impl State {
 
     /// Activates or deactivates the pointer constraints of the surfaces the pointer left or entered.
     /// Smithay sends `locked`/`confined` only when asked, so the compositor owns this policy.
+    /// Returns `true` when a release warped the cursor to a lock hint.
     fn sync_pointer_constraints(
         &mut self,
         pointer: &PointerHandle<Self>,
         previous: Option<WlSurface>,
         next: Option<&(WlSurface, Point<f64, Logical>)>,
         location: Point<f64, Logical>,
-    ) {
+    ) -> bool {
+        let mut warped = false;
         if let Some(old) = previous.filter(|old| next.is_none_or(|(new, _)| new != old)) {
-            self.release_constraint(&old, pointer);
+            warped |= self.release_constraint(&old, pointer);
         }
         let Some((surface, origin)) = next else {
-            return;
+            return warped;
         };
         let local = location - *origin;
         let Some((active, contains)) = with_pointer_constraint(surface, pointer, |c| {
             c.map(|c| (c.is_active(), c.region().map(|r| region_hit(r, local))))
         }) else {
-            return;
+            return warped;
         };
-        match constraint_transition(active, constraint_wanted(true, contains)) {
-            Some(true) => with_pointer_constraint(surface, pointer, |c| {
-                if let Some(c) = c {
-                    c.activate();
-                }
-            }),
-            Some(false) => self.release_constraint(surface, pointer),
+        // A managed window's constraint is wanted only while that window holds keyboard focus.
+        let wanted = constraint_wanted(true, contains) && self.constraint_focus_allowed(surface);
+        match constraint_transition(active, wanted) {
+            Some(true) => {
+                with_pointer_constraint(surface, pointer, |c| {
+                    if let Some(c) = c {
+                        c.activate();
+                    }
+                });
+                self.refresh_capture();
+            }
+            Some(false) => warped |= self.release_constraint(surface, pointer),
             None => {}
         }
+        warped
     }
 
     /// Deactivates an active constraint on `surface`. A lock that carries a cursor position hint
     /// (zwp_locked_pointer_v1 `set_cursor_position_hint`, which Xwayland's warp emulation sends) warps
     /// the compositor cursor to that hint on unlock, as the protocol specifies. The hint is read before
     /// `deactivate`, because a oneshot lock is destroyed by it.
-    fn release_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+    /// Returns `true` when the release warped the cursor to a lock hint.
+    pub(super) fn release_constraint(
+        &mut self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+    ) -> bool {
         let hint = with_pointer_constraint(surface, pointer, |c| {
             let c = c.filter(|c| c.is_active())?;
             let hint = match &*c {
@@ -676,9 +712,13 @@ impl State {
             c.deactivate();
             hint
         });
-        if let Some(hint) = hint {
-            self.lock_hint = None;
-            self.warp_to_lock_hint(surface, hint);
+        self.refresh_capture();
+        match hint {
+            Some(hint) => {
+                self.lock_hint = None;
+                self.warp_to_lock_hint(surface, hint)
+            }
+            None => false,
         }
     }
 
@@ -706,17 +746,17 @@ impl State {
 
     /// Moves the compositor cursor to a lock's position hint. The hint is surface-local in the
     /// client's own units, so a stretched window maps it back through the stretch first.
-    fn warp_to_lock_hint(&mut self, surface: &WlSurface, hint: Point<f64, Logical>) {
+    /// Returns `true` when the cursor moved. The hint is converted through the client rect (the
+    /// surface origin, below any titlebar) and the stretch, and clamped into that rect in f64.
+    fn warp_to_lock_hint(&mut self, surface: &WlSurface, hint: Point<f64, Logical>) -> bool {
         let Some(id) = self.window_for_surface(surface) else {
-            return;
+            return false;
         };
         let Some(rect) = self.model.get(id).map(|window| window.rect) else {
-            return;
+            return false;
         };
-        let origin = (f64::from(rect.x), f64::from(rect.y));
-        let stretch = self.window_stretch(id).unwrap_or((1.0, 1.0));
-        let (x, y) = crate::fullscreen_stretch::to_output_space((hint.x, hint.y), origin, stretch);
-        let (px, py) = crate::model::clamp_point_into(x, y, self.output_rect());
+        let stretch = self.window_stretch(id);
+        let (px, py) = super::capture::hint_output_point((hint.x, hint.y), rect, stretch);
         let location = Point::from((px, py));
         self.pointer = location;
         self.raw_pointer = location;
@@ -724,6 +764,7 @@ impl State {
         // A warp is a scene change outside the motion path: never answer from the old point.
         invalidate_managed_hit();
         self.request_cursor_paint();
+        true
     }
 
     /// Resolve the first front-to-back scene owner under the pointer. It supplies both the
