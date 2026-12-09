@@ -1,6 +1,7 @@
 //! Start menu icon and slide projection.
 
 use std::cell::RefCell;
+use std::io::Read;
 use std::time::SystemTime;
 
 use super::*;
@@ -90,14 +91,10 @@ pub(super) fn load_start_icon(path: &str) -> Result<RuntimeImage, String> {
     let path = std::path::Path::new(path);
     let format = ImageSourceFormat::from_extension(path)
         .ok_or_else(|| format!("unsupported start icon format: {}", path.display()))?;
-    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
-    let len = metadata.len();
-    if len > MAX_START_ICON_BYTES {
-        return Err(format!("start icon exceeds {MAX_START_ICON_BYTES} bytes"));
-    }
+    let (file, metadata) = open_start_icon(path)?;
     let key = StartIconKey {
         path: path.display().to_string(),
-        len,
+        len: metadata.len(),
         modified: metadata.modified().ok(),
     };
     if let Some(cached) = START_ICON_CACHE.with(|cache| match cache.borrow().as_ref() {
@@ -106,7 +103,7 @@ pub(super) fn load_start_icon(path: &str) -> Result<RuntimeImage, String> {
     }) {
         return Ok(cached);
     }
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let bytes = read_capped(file)?;
     let image = decode_bytes_at(
         &bytes,
         format,
@@ -124,6 +121,133 @@ pub(super) fn load_start_icon(path: &str) -> Result<RuntimeImage, String> {
         *cache.borrow_mut() = Some((key, image.clone()));
     });
     Ok(image)
+}
+
+/// Opens a Start icon without ever blocking on what it names. `O_NONBLOCK` makes `open` return
+/// immediately for a FIFO or device with no writer, and `fstat` on the descriptor then refuses
+/// anything that is not a regular file. Symlinks are followed, so a link to a regular file works.
+fn open_start_icon(path: &std::path::Path) -> Result<(std::fs::File, std::fs::Metadata), String> {
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|error| std::io::Error::from(error).to_string())?;
+    let file = std::fs::File::from(fd);
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "start icon is not a regular file: {}",
+            path.display()
+        ));
+    }
+    if metadata.len() > MAX_START_ICON_BYTES {
+        return Err(format!("start icon exceeds {MAX_START_ICON_BYTES} bytes"));
+    }
+    Ok((file, metadata))
+}
+
+/// Reads at most `MAX_START_ICON_BYTES` bytes. The `take` guard catches a file that grew after
+/// the `fstat` in [`open_start_icon`].
+fn read_capped(reader: impl std::io::Read) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_START_ICON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_START_ICON_BYTES {
+        return Err(format!("start icon exceeds {MAX_START_ICON_BYTES} bytes"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-start-icon-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn fifo_named_png_is_refused_without_blocking() {
+        let dir = scratch_dir("fifo");
+        let fifo = dir.join("icon.png");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+
+        let (tx, rx) = mpsc::channel();
+        let target = fifo.display().to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_start_icon(&target).map(|_| ()));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("load_start_icon must return promptly for a FIFO");
+        let error = result.expect_err("a FIFO is not a Start icon");
+        assert!(
+            error.contains("not a regular file"),
+            "unexpected error: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regular_file_and_symlink_to_it_are_read() {
+        let dir = scratch_dir("regular");
+        let target = dir.join("real.png");
+        std::fs::File::create(&target)
+            .and_then(|mut file| file.write_all(b"hello"))
+            .expect("write regular file");
+        let link = dir.join("link.png");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        for path in [&target, &link] {
+            let (file, metadata) = open_start_icon(path).expect("open regular icon");
+            assert!(metadata.file_type().is_file());
+            assert_eq!(read_capped(file).expect("read regular icon"), b"hello");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversize_file_is_refused_by_fstat() {
+        let dir = scratch_dir("oversize");
+        let big = dir.join("big.png");
+        std::fs::File::create(&big)
+            .and_then(|file| file.set_len(MAX_START_ICON_BYTES + 1))
+            .expect("create oversize file");
+        let error = open_start_icon(&big).expect_err("oversize icon must be refused");
+        assert!(error.contains("exceeds"), "unexpected error: {error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reader_growing_past_cap_is_refused() {
+        let at_cap = vec![0u8; MAX_START_ICON_BYTES as usize];
+        assert_eq!(
+            read_capped(&at_cap[..])
+                .expect("exact cap is allowed")
+                .len(),
+            at_cap.len()
+        );
+        let over = vec![0u8; MAX_START_ICON_BYTES as usize + 1];
+        assert!(read_capped(&over[..]).is_err());
+    }
 }
 
 /// Start presentation for the panel edge hosting Start. `start_button` is the Start button's root

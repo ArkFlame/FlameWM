@@ -3,7 +3,34 @@
 use super::settings::{output_scale_to_apply, saved_shell_scales};
 use super::*;
 use flamewm_api::clipboard::ClipboardRequest;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Upper bound on `on_ready` passes per bus turn. Each pass already visits at most
+/// `MAX_DISPATCH_PER_TURN` messages.
+const MAX_BUS_PASSES_PER_TURN: usize = 8;
+/// Wall-clock budget for one bus turn, so the compositor thread returns to rendering and input.
+const BUS_TURN_BUDGET: Duration = Duration::from_millis(4);
+
+/// Runs `pass` until it reports no traffic, or until `max_passes` or `budget` is spent. Returns
+/// `(busy, capped)`; `capped` means work may remain and the caller must rely on its wake source.
+fn drain_bus_passes(
+    mut pass: impl FnMut() -> usize,
+    elapsed: impl Fn() -> Duration,
+    max_passes: usize,
+    budget: Duration,
+) -> (bool, bool) {
+    let mut busy = false;
+    for _ in 0..max_passes {
+        if pass() == 0 {
+            return (busy, false);
+        }
+        busy = true;
+        if elapsed() >= budget {
+            return (busy, true);
+        }
+    }
+    (busy, true)
+}
 
 impl Service {
     /// Connects to the session bus, owns `com.arkflame.FlameWM1` and starts the platform host.
@@ -230,12 +257,15 @@ impl Service {
     pub fn turn(&self, state: &mut State) -> bool {
         let _span = crate::profile::control();
         self.sync(state);
-        let mut busy = false;
         self.host
             .borrow_mut()
             .set_clipboard_history(state.clipboard_history());
-        loop {
-            let visited = {
+        // Bounded: a same-uid peer that keeps the bus busy would otherwise pin this thread. When the
+        // cap or budget stops us, the bus fd is level-triggered and `on_ready` re-arms a backlog
+        // wake after a full pass, so the next loop iteration re-polls without waiting for traffic.
+        let started = Instant::now();
+        let (mut busy, _capped) = drain_bus_passes(
+            || {
                 let mut host = self.host.borrow_mut();
                 match self.server.on_ready(&mut *host, self.now_ms()) {
                     Ok(visited) => visited,
@@ -244,12 +274,11 @@ impl Service {
                         0
                     }
                 }
-            };
-            if visited == 0 {
-                break;
-            }
-            busy = true;
-        }
+            },
+            || started.elapsed(),
+            MAX_BUS_PASSES_PER_TURN,
+            BUS_TURN_BUDGET,
+        );
         // Clipboard requests from this turn's bus traffic; applied on the compositor, never on the bus.
         let clipboard = self.host.borrow_mut().take_clipboard_request();
         if let Some(request) = clipboard {
@@ -338,5 +367,66 @@ impl Service {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod bus_turn_bound_tests {
+    use super::*;
+
+    #[test]
+    fn flooded_bus_stops_at_pass_cap() {
+        let mut passes = 0;
+        let (busy, capped) = drain_bus_passes(
+            || {
+                passes += 1;
+                32
+            },
+            || Duration::ZERO,
+            MAX_BUS_PASSES_PER_TURN,
+            BUS_TURN_BUDGET,
+        );
+        assert_eq!(passes, MAX_BUS_PASSES_PER_TURN);
+        assert!(busy && capped);
+    }
+
+    #[test]
+    fn flooded_bus_stops_at_time_budget() {
+        let mut passes = 0;
+        let (busy, capped) = drain_bus_passes(
+            || {
+                passes += 1;
+                1
+            },
+            || Duration::from_millis(5),
+            MAX_BUS_PASSES_PER_TURN,
+            BUS_TURN_BUDGET,
+        );
+        assert_eq!(passes, 1);
+        assert!(busy && capped);
+    }
+
+    #[test]
+    fn normal_traffic_drains_in_one_turn() {
+        let mut script = vec![3, 0].into_iter();
+        let (busy, capped) = drain_bus_passes(
+            || script.next().unwrap_or(0),
+            || Duration::ZERO,
+            MAX_BUS_PASSES_PER_TURN,
+            BUS_TURN_BUDGET,
+        );
+        assert!(busy && !capped);
+        assert_eq!(script.len(), 0);
+    }
+
+    #[test]
+    fn idle_bus_reports_not_busy() {
+        let (busy, capped) = drain_bus_passes(
+            || 0,
+            || Duration::ZERO,
+            MAX_BUS_PASSES_PER_TURN,
+            BUS_TURN_BUDGET,
+        );
+        assert!(!busy && !capped);
     }
 }

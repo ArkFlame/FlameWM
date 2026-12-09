@@ -1,6 +1,12 @@
 use super::*;
 use std::sync::OnceLock;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+
+/// Queued signals waiting behind the worker; a full queue drops the newest request.
+const SIGNAL_QUEUE_CAP: usize = 16;
+/// A signal program that runs longer than this is killed so later signals still run.
+const SIGNAL_DEADLINE: Duration = Duration::from_secs(30);
+const SIGNAL_POLL: Duration = Duration::from_millis(20);
 
 /// One queued control signal; owned fields keep the worker independent of compositor state.
 struct SignalRequest {
@@ -10,12 +16,32 @@ struct SignalRequest {
     socket: String,
 }
 
+/// Waits for `child` up to `deadline`, polling `try_wait`. On timeout the child is killed and
+/// reaped, so one hung program never blocks the worker's queue.
+fn wait_bounded(child: &mut Child, deadline: Duration, poll: Duration) -> std::io::Result<()> {
+    let start = Instant::now();
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        if start.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("still running after {deadline:?}; killed"),
+            ));
+        }
+        std::thread::sleep(poll);
+    }
+}
+
 /// One lazily started worker drains signals sequentially, so a key never pays for fork/exec or
 /// the child's `/proc` priority reset. No per-signal thread is created.
-fn signal_worker() -> &'static Sender<SignalRequest> {
-    static WORKER: OnceLock<Sender<SignalRequest>> = OnceLock::new();
+fn signal_worker() -> &'static SyncSender<SignalRequest> {
+    static WORKER: OnceLock<SyncSender<SignalRequest>> = OnceLock::new();
     WORKER.get_or_init(|| {
-        let (sender, receiver) = mpsc::channel::<SignalRequest>();
+        let (sender, receiver) = mpsc::sync_channel::<SignalRequest>(SIGNAL_QUEUE_CAP);
         let started = std::thread::Builder::new()
             .name("flamewm-signal".to_owned())
             .spawn(move || {
@@ -40,7 +66,11 @@ fn signal_worker() -> &'static Sender<SignalRequest> {
                     }
                     match flamewm_integrations_linux::realtime::spawn_user_program(&mut command) {
                         Ok(mut child) => {
-                            let _ = child.wait();
+                            if let Err(error) =
+                                wait_bounded(&mut child, SIGNAL_DEADLINE, SIGNAL_POLL)
+                            {
+                                eprintln!("flamewm-wayland: {} {error}", request.program);
+                            }
                         }
                         Err(error) => {
                             eprintln!("flamewm-wayland: spawn {} failed: {error}", request.program)
@@ -135,8 +165,52 @@ impl State {
             display: self.display_number,
             socket: self.socket_name.clone(),
         };
-        if let Err(error) = signal_worker().send(request) {
-            eprintln!("flamewm-wayland: signal queue unavailable: {error}");
+        match signal_worker().try_send(request) {
+            Ok(()) => {}
+            Err(TrySendError::Full(dropped)) => {
+                eprintln!(
+                    "flamewm-wayland: signal queue full ({SIGNAL_QUEUE_CAP}); dropped {}",
+                    dropped.program
+                );
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                eprintln!("flamewm-wayland: signal queue unavailable");
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_bounded_kills_a_hung_child_at_the_deadline() {
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let started = Instant::now();
+        let result = wait_bounded(
+            &mut child,
+            Duration::from_millis(150),
+            Duration::from_millis(5),
+        );
+        let error = result.expect_err("hung child must time out");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "deadline not honoured"
+        );
+        assert!(
+            child.try_wait().expect("reaped").is_some(),
+            "child must be reaped"
+        );
+    }
+
+    #[test]
+    fn wait_bounded_returns_ok_for_a_fast_child() {
+        let mut child = Command::new("true").spawn().expect("spawn true");
+        assert!(wait_bounded(&mut child, Duration::from_secs(5), Duration::from_millis(5)).is_ok());
     }
 }
