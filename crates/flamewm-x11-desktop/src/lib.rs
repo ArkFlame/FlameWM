@@ -34,6 +34,7 @@ use x11rb::errors::ConnectionError;
 use x11rb::protocol::randr::{self, ConnectionExt as RandrConnectionExt};
 use x11rb::protocol::xproto::{self, Atom, AtomEnum, ConnectionExt, Window};
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 mod session;
 pub use session::*;
@@ -46,6 +47,58 @@ pub mod shared;
 pub mod shortcuts;
 
 pub const ICONIC_STATE: u32 = 3;
+
+/// Root CARDINAL owned by the lock supervisor: 1 while the session is locked.
+/// A dedicated connection keeps the channel usable from the supervisor thread,
+/// which cannot borrow the WM's single-threaded connection.
+pub const SESSION_LOCKED_PROPERTY: &str = "_FLAMEWM_SESSION_LOCKED";
+
+pub(crate) trait LockStateWriter: Send + Sync {
+    fn write(&self, locked: bool) -> FlameResult<()>;
+}
+
+pub(crate) struct SessionLockChannel {
+    conn: RustConnection,
+    root: Window,
+    atom: Atom,
+}
+
+impl SessionLockChannel {
+    pub(crate) fn connect() -> FlameResult<Self> {
+        let (conn, screen) = x11rb::connect(None).map_err(FlameError::io)?;
+        let root = conn.setup().roots[screen].root;
+        let atom = conn
+            .intern_atom(false, SESSION_LOCKED_PROPERTY.as_bytes())
+            .map_err(FlameError::io)?
+            .reply()
+            .map_err(FlameError::io)?
+            .atom;
+        Ok(Self { conn, root, atom })
+    }
+}
+
+impl LockStateWriter for SessionLockChannel {
+    /// Replace writes 1 before the lock child exists; on a clean unlock it writes
+    /// 0 and removes the property so absence also reads as unlocked.
+    fn write(&self, locked: bool) -> FlameResult<()> {
+        self.conn
+            .change_property32(
+                xproto::PropMode::REPLACE,
+                self.root,
+                self.atom,
+                AtomEnum::CARDINAL,
+                &[u32::from(locked)],
+            )
+            .map_err(FlameError::io)?;
+        if !locked {
+            self.conn
+                .delete_property(self.root, self.atom)
+                .map_err(FlameError::io)?;
+        }
+        self.conn.flush().map_err(FlameError::io)
+    }
+}
+
 pub struct X11Desktop {
     conn: RustConnection,
     root: Window,

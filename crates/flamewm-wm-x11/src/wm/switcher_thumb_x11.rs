@@ -7,9 +7,16 @@
 
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::ConnectionExt as _;
-use x11rb::protocol::xproto::{ConnectionExt, ImageFormat, MapState};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat, MapState};
+
+use crate::atoms::SESSION_LOCKED_PROPERTY;
 
 use super::switcher_thumb_provider::{Capture, ThumbSource, WindowState};
+
+/// Only an explicit `1` locks; unset, zero or any other value means unlocked.
+fn locked_value(value: u32) -> bool {
+    value == 1
+}
 
 pub(crate) struct X11ThumbSource<'a, C: Connection> {
     pub(crate) conn: &'a C,
@@ -27,6 +34,32 @@ impl<C: Connection> ThumbSource for X11ThumbSource<'_, C> {
             viewable: attrs.map_state == MapState::VIEWABLE,
             iconic: (self.iconic)(window),
         })
+    }
+
+    fn session_locked(&mut self) -> bool {
+        let Ok(cookie) = self
+            .conn
+            .intern_atom(false, SESSION_LOCKED_PROPERTY.as_bytes())
+        else {
+            return false;
+        };
+        let Ok(atom) = cookie.reply() else {
+            return false;
+        };
+        let Some(root) = self.conn.setup().roots.first().map(|screen| screen.root) else {
+            return false;
+        };
+        self.conn
+            .get_property(false, root, atom.atom, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| {
+                if reply.type_ != u32::from(AtomEnum::CARDINAL) {
+                    return None;
+                }
+                reply.value32().and_then(|mut values| values.next())
+            })
+            .is_some_and(locked_value)
     }
 
     fn capture(&mut self, window: u32) -> Option<Capture> {
@@ -77,6 +110,14 @@ impl<C: Connection> X11ThumbSource<'_, C> {
 mod tests {
     use super::*;
     use x11rb::COPY_FROM_PARENT;
+
+    #[test]
+    fn only_explicit_one_locks() {
+        assert!(!locked_value(0));
+        assert!(locked_value(1));
+        assert!(!locked_value(2));
+    }
+
     use x11rb::protocol::composite::Redirect;
     use x11rb::protocol::xproto::{CreateWindowAux, EventMask, WindowClass};
 

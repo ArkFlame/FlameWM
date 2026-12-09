@@ -14,7 +14,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::os::raw::{c_int, c_ulong};
+use std::os::raw::{c_int, c_long, c_ulong};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,9 @@ use crate::xrender_transform::{PICT_STANDARD_RGB_24, XRenderTransformApi};
 
 /// Shortest spacing between two live refreshes while what lies behind keeps changing.
 pub(crate) const LIVE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Bounded age of the cached lock property: at most one root read per this window, not per frame.
+const LOCK_STATE_TTL: Duration = Duration::from_millis(25);
 
 /// `DamageReportNonEmpty`: one notify per damaged frame until the damage is subtracted.
 const DAMAGE_REPORT_NON_EMPTY: c_int = 3;
@@ -141,6 +144,8 @@ struct LiveCache {
     dirty_windows: RefCell<HashSet<Window>>,
     /// Damage reported since the last refresh: sampled pixels may have changed.
     damaged: Cell<bool>,
+    /// Lock property value and when it was read; a PropertyNotify clears it for a fresh read.
+    locked: Cell<Option<(Instant, bool)>>,
 }
 
 impl LiveCache {
@@ -158,6 +163,18 @@ impl LiveCache {
 
     fn note_damage(&self) {
         self.damaged.set(true);
+    }
+
+    fn invalidate_lock(&self) {
+        self.locked.set(None);
+    }
+
+    /// Cached lock value while it is younger than `ttl`.
+    fn cached_lock(&self, ttl: Duration) -> Option<bool> {
+        self.locked
+            .get()
+            .filter(|(at, _)| at.elapsed() <= ttl)
+            .map(|(_, locked)| locked)
     }
 
     fn invalidated(&self) -> bool {
@@ -240,6 +257,7 @@ pub(crate) struct LiveScene {
     root: Window,
     frames_atom: Atom,
     desktop_atom: Atom,
+    lock_atom: Atom,
     /// This window's top-level ancestor (its WM frame); 0 until found.
     own_top: Window,
     target: Option<Target>,
@@ -298,6 +316,53 @@ fn is_unchanged(last: &mut Option<SmallKey>, key: SmallKey) -> bool {
     false
 }
 
+/// Covered-window pixels are composed only while the lock property did not report a lock.
+fn covers_allowed(locked: bool) -> bool {
+    !locked
+}
+
+/// Only an explicit CARDINAL `1` fails closed. An unset property, wrong type or format, or no
+/// item keeps the current (unlocked) behavior, so a supervisor that has not published yet cannot
+/// hide the backdrop.
+fn locked_from_property(ty: Atom, format: c_int, items: c_ulong, first: Option<c_long>) -> bool {
+    ty == XA_CARDINAL && format == 32 && items >= 1 && first == Some(1)
+}
+
+/// Reads the root's `_FLAMEWM_SESSION_LOCKED` CARDINAL.
+///
+/// # Safety
+///
+/// `display` must be live.
+unsafe fn read_session_locked(display: *mut Display, root: Window, atom: Atom) -> bool {
+    let (mut ty, mut format, mut items, mut after) = (0, 0, 0, 0);
+    let mut data: *mut u8 = std::ptr::null_mut();
+    // SAFETY: out-pointers reference live locals; Xlib allocates `data`, freed below.
+    let status = unsafe {
+        crate::xlib_ext::XGetWindowProperty(
+            display,
+            root,
+            atom,
+            0,
+            1,
+            0,
+            XA_CARDINAL,
+            &mut ty,
+            &mut format,
+            &mut items,
+            &mut after,
+            &mut data,
+        )
+    };
+    if status != 0 || data.is_null() {
+        return false;
+    }
+    // SAFETY: format-32 properties come back as C longs; the flag is the first item.
+    let first = (items >= 1).then(|| unsafe { *data.cast::<c_long>() });
+    let locked = locked_from_property(ty, format, items, first);
+    unsafe { XFree(data.cast()) };
+    locked
+}
+
 /// Whether two root rects overlap.
 fn overlaps(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
     let (ax1, ay1) = (
@@ -353,6 +418,7 @@ struct ClassifyContext<'a> {
     rect: FrameRect,
     frames_atom: Atom,
     desktop_atom: Atom,
+    lock_atom: Atom,
     cache: &'a LiveCache,
 }
 
@@ -399,6 +465,11 @@ fn classify_event(event: &XEvent, ctx: &ClassifyContext<'_>) -> (bool, bool) {
             let property = unsafe { *(event as *const XEvent).cast::<XPropertyEventFields>() };
             if property.atom == ctx.frames_atom {
                 ctx.cache.invalidate_frames();
+                ctx.cache.note_damage();
+                (true, true)
+            } else if property.atom == ctx.lock_atom && ctx.lock_atom != 0 {
+                // A lock change invalidates the cached value and forces a real composition.
+                ctx.cache.invalidate_lock();
                 ctx.cache.note_damage();
                 (true, true)
             } else if property.atom == ctx.desktop_atom && ctx.desktop_atom != 0 {
@@ -473,6 +544,10 @@ impl LiveScene {
         // window. `only_if_exists` avoids creating an atom nobody publishes.
         let desktop_name = std::ffi::CString::new(crate::backdrop::DESKTOP_FRAME_PROPERTY).ok()?;
         let desktop_atom = unsafe { XInternAtom(display, desktop_name.as_ptr(), 1) };
+        // The lock supervisor publishes this CARDINAL on the root; intern even before it exists
+        // so a property created later still matches the event and the cached read.
+        let lock_name = std::ffi::CString::new("_FLAMEWM_SESSION_LOCKED").ok()?;
+        let lock_atom = unsafe { XInternAtom(display, lock_name.as_ptr(), 0) };
         // SAFETY: live display; root substructure and property changes are the events that
         // invalidate the cached frame list and stacking order.
         unsafe {
@@ -488,6 +563,7 @@ impl LiveScene {
             root,
             frames_atom,
             desktop_atom,
+            lock_atom,
             own_top: 0,
             target: None,
             named: HashMap::new(),
@@ -516,6 +592,7 @@ impl LiveScene {
                 rect: self.rect,
                 frames_atom: self.frames_atom,
                 desktop_atom: self.desktop_atom,
+                lock_atom: self.lock_atom,
                 cache: &self.cache,
             },
         )
@@ -534,6 +611,51 @@ impl LiveScene {
     pub(crate) fn forget_composed(&mut self) {
         forget_key(&mut self.last_small);
         self.clean = None;
+    }
+
+    /// Cached, TTL-bounded read of the lock property. `force` bypasses the TTL for the TOCTOU
+    /// rechecks around pixmap naming and the returned pixels.
+    ///
+    /// # Safety
+    ///
+    /// `display` must be live.
+    unsafe fn session_locked(&mut self, display: *mut Display, force: bool) -> bool {
+        if !force && let Some(locked) = self.cache.cached_lock(LOCK_STATE_TTL) {
+            return locked;
+        }
+        let locked = unsafe { read_session_locked(display, self.root, self.lock_atom) };
+        self.cache.locked.set(Some((Instant::now(), locked)));
+        locked
+    }
+
+    /// Paints the solid fallback and published desktop into `target`: the only pixels a locked
+    /// session may show.
+    ///
+    /// # Safety
+    ///
+    /// Every picture lives on `display`; solid fills are freed after use.
+    unsafe fn paint_base(
+        &mut self,
+        display: *mut Display,
+        target: c_ulong,
+        rect: FrameRect,
+        factor: u32,
+        size: (u32, u32),
+    ) {
+        unsafe {
+            if let Ok(fill) = self.api.create_solid_fill(
+                display,
+                FALLBACK_RGB.0,
+                FALLBACK_RGB.1,
+                FALLBACK_RGB.2,
+                0xffff,
+            ) {
+                self.api
+                    .composite_src(display, fill, target, (0, 0, size.0, size.1));
+                self.api.free_picture(display, fill);
+            }
+            self.compose_desktop(display, target, rect, factor, size);
+        }
     }
 
     pub(crate) unsafe fn compose(
@@ -574,33 +696,41 @@ impl LiveScene {
             self.last_refresh = Some(Instant::now());
             return Some(LiveFrame::Unchanged);
         }
+        let locked = unsafe { self.session_locked(display, false) };
         let frames = unsafe { self.redirected_frames(display) }?;
         let target = unsafe { self.ensure_target(display, screen, size) }?;
         self.rect = rect;
         self.last_refresh = Some(Instant::now());
         // SAFETY: every picture below lives on `display`; solid fills are freed after use.
-        unsafe {
-            if let Ok(fill) = self.api.create_solid_fill(
-                display,
-                FALLBACK_RGB.0,
-                FALLBACK_RGB.1,
-                FALLBACK_RGB.2,
-                0xffff,
-            ) {
-                self.api
-                    .composite_src(display, fill, target, (0, 0, size.0, size.1));
-                self.api.free_picture(display, fill);
-            }
-            self.compose_desktop(display, target, rect, factor, size);
-        }
-        let behind = unsafe { self.frames_behind(display, window, frames.as_ref(), rect) };
+        unsafe { self.paint_base(display, target, rect, factor, size) };
+        let behind = if covers_allowed(locked) {
+            unsafe { self.frames_behind(display, window, frames.as_ref(), rect) }
+        } else {
+            Vec::new()
+        };
         for frame in &behind {
             unsafe { self.compose_frame(display, target, *frame, rect, factor, size) };
         }
         unsafe { self.track_damage(display, &behind) };
         self.behind = behind;
         self.frames = frames;
+        if locked {
+            unsafe { self.drop_named(display) };
+            self.forget_composed();
+        }
         let pixmap = self.target.as_ref()?.pixmap;
+        // TOCTOU: a lock published after the first check must not leave composed window pixels in
+        // the returned image. Repaint the base, drop named pixmaps and force a re-send.
+        if unsafe { self.session_locked(display, true) } {
+            if !locked {
+                unsafe {
+                    self.paint_base(display, target, rect, factor, size);
+                    self.drop_named(display);
+                }
+                self.behind.clear();
+            }
+            self.forget_composed();
+        }
         let small =
             crate::backdrop::capture_drawable_rect(display, pixmap as u64, (0, 0, size.0, size.1))
                 .ok()?;
@@ -888,6 +1018,13 @@ impl LiveScene {
             if let Some(old) = self.named.remove(&frame.window) {
                 unsafe { self.free_named(display, old) };
             }
+            // TOCTOU: recheck before naming; a lock published since compose's first check must
+            // not materialize this covered window's pixels.
+            if unsafe { self.session_locked(display, true) } {
+                unsafe { self.drop_named(display) };
+                self.forget_composed();
+                return;
+            }
             // SAFETY: the WM redirects every listed frame, so naming its pixmap is valid; a frame
             // destroyed meanwhile yields an X error that the protocol handler ignores.
             let pixmap = unsafe { (self.extensions.name_window_pixmap)(display, frame.window) };
@@ -959,6 +1096,17 @@ impl LiveScene {
                     }
                 }
             }
+        }
+    }
+
+    /// Frees every named covered-window pixmap: a locked session retains none of their pixels.
+    ///
+    /// # Safety
+    ///
+    /// `display` must be live.
+    unsafe fn drop_named(&mut self, display: *mut Display) {
+        for (_, named) in std::mem::take(&mut self.named) {
+            unsafe { self.free_named(display, named) };
         }
     }
 
@@ -1040,6 +1188,7 @@ mod tests {
     const DAMAGE_BASE: c_int = 91;
     const FRAMES_ATOM: Atom = 0x1234;
     const DESKTOP_ATOM: Atom = 0x1235;
+    const LOCK_ATOM: Atom = 0x1236;
 
     fn root_event(kind: c_int, window: Window) -> XEvent {
         // SAFETY: an all-zero XEvent is a valid value of every variant.
@@ -1078,6 +1227,7 @@ mod tests {
             rect,
             frames_atom: FRAMES_ATOM,
             desktop_atom: DESKTOP_ATOM,
+            lock_atom: LOCK_ATOM,
             cache,
         }
     }
@@ -1196,6 +1346,52 @@ mod tests {
         assert!(cache.dirty_windows.borrow().contains(&0x400));
         cache.clear_invalidation();
         assert!(!cache.invalidated());
+    }
+
+    #[test]
+    fn only_explicit_cardinal_one_locks() {
+        assert!(locked_from_property(XA_CARDINAL, 32, 1, Some(1)));
+        assert!(!locked_from_property(XA_CARDINAL, 32, 1, Some(0)));
+        assert!(!locked_from_property(XA_CARDINAL, 32, 1, Some(2)));
+        assert!(!locked_from_property(XA_CARDINAL, 32, 1, None));
+        assert!(!locked_from_property(XA_CARDINAL, 32, 0, Some(1)));
+        assert!(!locked_from_property(XA_WINDOW, 32, 1, Some(1)));
+        assert!(!locked_from_property(XA_CARDINAL, 8, 1, Some(1)));
+    }
+
+    #[test]
+    fn covered_pixels_are_composed_only_while_unlocked() {
+        assert!(covers_allowed(false));
+        assert!(!covers_allowed(true));
+    }
+
+    #[test]
+    fn lock_cache_is_bounded_by_its_ttl() {
+        let cache = LiveCache::default();
+        assert_eq!(cache.cached_lock(LOCK_STATE_TTL), None);
+        cache.locked.set(Some((Instant::now(), true)));
+        assert_eq!(cache.cached_lock(LOCK_STATE_TTL), Some(true));
+        cache.locked.set(Some((
+            Instant::now() - LOCK_STATE_TTL - LOCK_STATE_TTL,
+            false,
+        )));
+        assert_eq!(cache.cached_lock(LOCK_STATE_TTL), None);
+        cache.locked.set(Some((Instant::now(), true)));
+        cache.invalidate_lock();
+        assert_eq!(cache.cached_lock(LOCK_STATE_TTL), None);
+    }
+
+    #[test]
+    fn lock_property_event_forces_a_fresh_read_and_refresh() {
+        let cache = LiveCache::default();
+        cache.locked.set(Some((Instant::now(), false)));
+        let event = property_event(ROOT, LOCK_ATOM);
+        assert_eq!(
+            classify_event(&event, &context(&cache, &[], &[], (0, 0, 1, 1))),
+            (true, true)
+        );
+        assert_eq!(cache.cached_lock(LOCK_STATE_TTL), None);
+        assert!(cache.invalidated());
     }
 
     #[test]

@@ -6,8 +6,13 @@
 //! `switcher_thumb_x11.rs`, tests use a fake.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use super::switcher_thumbs::{ThumbCache, ThumbKey, capture_to_thumb};
+
+/// How long a root lock-state read is trusted before it is fetched again.
+pub(crate) const LOCK_TTL_MS: u64 = 200;
 
 /// Cached thumbnail: `(w, h, pixels)`.
 pub(crate) type Thumb = (u32, u32, Vec<u8>);
@@ -41,6 +46,15 @@ pub(crate) trait ThumbSource {
     fn state(&mut self, window: u32) -> Option<WindowState>;
     /// `None` when the read fails.
     fn capture(&mut self, window: u32) -> Option<Capture>;
+    /// Explicit session lock; `false` when unset, missing or unreadable.
+    fn session_locked(&mut self) -> bool {
+        false
+    }
+    /// Monotonic clock (ms) bounding `session_locked` reads.
+    fn now_ms(&mut self) -> u64 {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
 }
 
 /// Captures allowed per event-loop turn.
@@ -80,12 +94,22 @@ pub(crate) struct ThumbProvider {
     pending: VecDeque<ThumbKey>,
     /// Windows damaged since their last successful capture: never served from cache.
     dirty: HashSet<u32>,
+    lock_cached: bool,
+    lock_checked_at: Option<u64>,
+    was_locked: bool,
 }
 
 impl ThumbProvider {
     /// Returns the cached thumbnail for `key`, or `None` and schedules a capture. Repeated
     /// requests for one window keep a single pending entry (the newest key).
     pub(crate) fn request(&mut self, key: ThumbKey) -> Option<&Thumb> {
+        // A lock observation is authoritative immediately: never serve pre-lock pixels, even
+        // before the next pump gets a chance to refresh the property.
+        if self.lock_cached || self.was_locked {
+            // Never serve pre-lock pixels, but keep the capture queued: pump() refuses
+            // to consume pending entries while locked, so it runs right after unlock.
+            self.drop_locked_cache();
+        }
         let hit = !self.dirty.contains(&key.window) && self.cache.get(key).is_some();
         if hit {
             return self.cache.get(key);
@@ -123,6 +147,33 @@ impl ThumbProvider {
         self.dirty.remove(&window);
     }
 
+    /// Drops every cached frame and queued capture synchronously on a lock observation.
+    fn drop_locked_cache(&mut self) {
+        for window in self.cache.windows().collect::<Vec<_>>() {
+            self.cache.remove_window(window);
+        }
+        self.pending.clear();
+    }
+
+    /// Refreshes the root lock flag at most once per `LOCK_TTL_MS`. `force` is for the
+    /// PropertyNotify hook and the TOCTOU recheck: both must act on a fresh observation now.
+    pub(crate) fn observe_lock<S: ThumbSource>(&mut self, source: &mut S, force: bool) -> bool {
+        let now = source.now_ms();
+        if force
+            || self
+                .lock_checked_at
+                .is_none_or(|at| now.saturating_sub(at) >= LOCK_TTL_MS)
+        {
+            self.lock_cached = source.session_locked();
+            self.lock_checked_at = Some(now);
+            if self.lock_cached {
+                self.drop_locked_cache();
+            }
+        }
+        self.was_locked = self.lock_cached;
+        self.lock_cached
+    }
+
     /// Runs up to the budget's remaining captures in FIFO order. Windows that are not capturable
     /// are dropped from the queue without spending budget. A capture whose size differs from its
     /// key is discarded (the window resized; the newer key is requested again by the UI). Returns
@@ -133,6 +184,9 @@ impl ThumbProvider {
         budget: &mut CaptureBudget,
     ) -> usize {
         let mut stored = 0;
+        if self.observe_lock(source, false) {
+            return 0;
+        }
         while let Some(&key) = self.pending.front() {
             if !source
                 .state(key.window)
@@ -151,6 +205,10 @@ impl ThumbProvider {
             if (cap.width, cap.height) != (key.src_w, key.src_h) {
                 continue;
             }
+            // TOCTOU: the lock may have been set while `capture` read the pixels.
+            if self.observe_lock(source, true) {
+                break;
+            }
             if let Some(thumb) = capture_to_thumb(&cap.data, cap.width, cap.height, cap.stride) {
                 // One size per window: a resize replaces the old thumbnail instead of adding one.
                 self.cache.remove_window(key.window);
@@ -160,6 +218,29 @@ impl ThumbProvider {
             }
         }
         stored
+    }
+
+    /// Root `PropertyNotify` hook: event-driven invalidation of the lock cache, with no TTL
+    /// delay. The event loop supplies a fresh read over its own X connection and root atom.
+    /// Returns the resulting lock state; unrelated properties are ignored.
+    pub(crate) fn on_root_lock_property(
+        &mut self,
+        window: u32,
+        atom: u32,
+        root: u32,
+        lock_atom: u32,
+        read_locked: impl FnOnce() -> bool,
+    ) -> bool {
+        if lock_atom == 0 || window != root || atom != lock_atom {
+            return false;
+        }
+        self.lock_cached = read_locked();
+        self.lock_checked_at = None;
+        self.was_locked = self.lock_cached;
+        if self.lock_cached {
+            self.drop_locked_cache();
+        }
+        self.lock_cached
     }
 
     pub(crate) fn pending_len(&self) -> usize {
@@ -191,6 +272,9 @@ mod tests {
         states: HashMap<u32, WindowState>,
         sizes: HashMap<u32, (u32, u32)>,
         captures: Vec<u32>,
+        locked: bool,
+        now_ms: u64,
+        lock_on_capture: Option<u32>,
     }
 
     impl Fake {
@@ -209,8 +293,19 @@ mod tests {
             self.states.get(&window).copied()
         }
 
+        fn session_locked(&mut self) -> bool {
+            self.locked
+        }
+
+        fn now_ms(&mut self) -> u64 {
+            self.now_ms
+        }
+
         fn capture(&mut self, window: u32) -> Option<Capture> {
             self.captures.push(window);
+            if self.lock_on_capture == Some(window) {
+                self.locked = true;
+            }
             let (w, h) = *self.sizes.get(&window)?;
             Some(Capture {
                 width: w,
@@ -444,5 +539,87 @@ mod tests {
         s.sizes.insert(1, (1280, 800));
         let mut b = CaptureBudget::new(1);
         assert_eq!(turn(&mut p, &mut s, &mut b), 1);
+    }
+
+    #[test]
+    fn lock_blocks_capture_and_clears_pre_lock_cache() {
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        p.request(key(1));
+        let mut b = CaptureBudget::new(4);
+        assert_eq!(turn(&mut p, &mut s, &mut b), 1);
+        assert!(p.request(key(1)).is_some());
+
+        s.locked = true;
+        assert!(p.on_root_lock_property(42, 7, 42, 7, || s.locked));
+        assert!(
+            p.request(key(1)).is_none(),
+            "pre-lock pixels are not served before the next pump"
+        );
+        assert_eq!(turn(&mut p, &mut s, &mut b), 0);
+        assert_eq!(s.captures, vec![1], "no capture while locked");
+        assert!(
+            p.request(key(1)).is_none(),
+            "pre-lock pixels are not served"
+        );
+        assert_eq!(turn(&mut p, &mut s, &mut b), 0);
+        assert_eq!(s.captures, vec![1], "queued captures stay dropped");
+    }
+
+    #[test]
+    fn unrelated_root_property_notify_does_not_touch_lock() {
+        let mut p = ThumbProvider::default();
+        assert!(!p.on_root_lock_property(42, 8, 42, 7, || true));
+        assert!(!p.on_root_lock_property(9, 7, 42, 7, || true));
+        assert!(!p.on_root_lock_property(42, 7, 42, 0, || true));
+    }
+
+    #[test]
+    fn property_notify_unlock_restores_captures_without_ttl() {
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        s.locked = true;
+        p.request(key(1));
+        let mut b = CaptureBudget::new(1);
+        assert_eq!(turn(&mut p, &mut s, &mut b), 0);
+
+        s.locked = false;
+        assert!(!p.on_root_lock_property(42, 7, 42, 7, || s.locked));
+        p.request(key(1));
+        assert_eq!(turn(&mut p, &mut s, &mut b), 1);
+        assert!(p.request(key(1)).is_some());
+    }
+
+    #[test]
+    fn lock_during_capture_is_not_cached() {
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        s.lock_on_capture = Some(1);
+        p.request(key(1));
+        let mut b = CaptureBudget::new(1);
+        assert_eq!(turn(&mut p, &mut s, &mut b), 0);
+        assert_eq!(s.captures, vec![1]);
+        assert!(p.request(key(1)).is_none(), "TOCTOU pixels are discarded");
+    }
+
+    #[test]
+    fn lock_read_is_bounded_by_ttl() {
+        let mut p = ThumbProvider::default();
+        let mut s = Fake::live(&[1]);
+        s.locked = true;
+        p.request(key(1));
+        let mut b = CaptureBudget::new(1);
+        assert_eq!(turn(&mut p, &mut s, &mut b), 0);
+
+        s.locked = false;
+        s.now_ms = LOCK_TTL_MS - 1;
+        p.request(key(1));
+        assert_eq!(turn(&mut p, &mut s, &mut b), 0, "cached lock within TTL");
+        assert!(s.captures.is_empty());
+
+        s.now_ms = LOCK_TTL_MS;
+        p.request(key(1));
+        assert_eq!(turn(&mut p, &mut s, &mut b), 1, "unlocked after TTL");
+        assert!(p.request(key(1)).is_some());
     }
 }

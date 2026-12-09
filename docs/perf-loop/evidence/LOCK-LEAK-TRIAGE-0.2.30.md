@@ -41,5 +41,16 @@ periodic re-grab rather than a queryable lock flag.
   pre-lock-open switcher scenario; needs the same lock-state channel.
 - **Multi-output lock coverage** is a documented backlog gap, not re-reported here.
 
+## X11 channel residual risk (review finding)
+
+The root CARDINAL property channel is fail-closed for ordinary clients and preserves
+unlocked behavior, but it is **not a security boundary**: any client with display access
+can write or delete the root property. The supervisor writes once and does not monitor or
+re-assert it. This is retained as defense-in-depth only; a real guarantee requires
+verifying lock-client liveness or doing captures inside the lock process. Review also
+found concrete defects to repair before landing: a duplicate-lock start can clear the
+property early, the `Loginctl` lock path never publishes it, the wm-x11 reader does not
+check the property type, and cached thumbnails can be served for up to 200 ms after lock.
+
 No runtime claim is made: all findings are static source evidence and the X11 gates need
 a live session to verify.

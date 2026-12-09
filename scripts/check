@@ -16,7 +16,8 @@ python3 -I -m unittest discover -s tools -p 'test_flamewm_archiver_mime_contract
 cargo metadata --format-version 1 --no-deps >/dev/null
 python3 -I tools/ensure_desktop_conversion_cargo.py --profile dev --include-ui
 cargo check --workspace --all-targets
-cargo test --workspace
+# Default `cargo test` skips cfg-gated DRM/multi-gpu tests; --all-features compiles and runs them.
+cargo test --workspace --all-targets --all-features
 python3 -I tools/ensure_desktop_conversion_cargo.py --profile release --include-ui
 cargo build --release --workspace
 mkdir -p .target/flamewm

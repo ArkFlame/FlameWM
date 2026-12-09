@@ -24,17 +24,21 @@ else
 fi
 echo "lint: $(cargo --version) | $(rustc --version)"
 
-echo "lint: [1/4] architecture boundary guard"
+echo "lint: [1/5] architecture boundary guard"
 python3 -I tools/architecture_guard.py
 python3 -I -m unittest discover -s tools -p 'test_architecture_guard.py' -q
 
-echo "lint: [2/4] cargo fmt --check"
+echo "lint: [2/5] cargo fmt --check"
 cargo fmt --all -- --check
 
-echo "lint: [3/4] cargo check --workspace --all-targets"
+echo "lint: [3/5] cargo check --workspace --all-targets"
 cargo check --workspace --all-targets
 
-echo "lint: [4/4] cargo clippy -D warnings"
+echo "lint: [4/5] cargo clippy -D warnings"
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-echo "OK FlameWM lint (CI parity: guard, fmt, check, clippy -D warnings)"
+echo "lint: [5/5] cargo test --all-features"
+# Executes cfg-gated DRM/multi-gpu tests that clippy only typechecks.
+cargo test --workspace --all-features --all-targets
+
+echo "OK FlameWM lint (CI parity: guard, fmt, check, clippy -D warnings, test -all-features)"

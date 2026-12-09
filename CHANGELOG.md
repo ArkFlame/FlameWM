@@ -1,3 +1,10 @@
+## 0.2.32 — X11 lock-state channel
+
+- A single-instance X11 lock supervisor publishes `_FLAMEWM_SESSION_LOCKED` on the root window before spawning a lock child, keeps it set across respawn and the Loginctl path, and clears it only on confirmed unlock.
+- Live-backdrop glass and wm-x11 switcher thumbnails read the property with bounded TTL, PropertyNotify invalidation and capture-time rechecks; cached pre-lock pixels are dropped synchronously and captures queue for after unlock.
+- The channel is defense-in-depth only — X root properties are spoofable by any display-access client; this limitation is recorded with the runtime-evidence gaps.
+- Verification: default 182 suites / 7518 tests and feature-enabled 7607 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.31 — lock-screen capture hardening
 
 - Switcher thumbnails are gated on live lock state and cached pre-lock thumbnails are cleared on lock; dock backdrop refresh now skips locked sessions.

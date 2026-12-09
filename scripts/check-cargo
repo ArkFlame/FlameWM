@@ -6,3 +6,5 @@ ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
 cd "$ROOT"
 python3 -I tools/ensure_desktop_conversion_cargo.py --profile dev --include-ui
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo check --workspace --all-targets
+# Execute cfg-gated DRM/multi-gpu tests that clippy only typechecks.
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo test --workspace --all-features --all-targets

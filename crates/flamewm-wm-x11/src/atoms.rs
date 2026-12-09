@@ -5,6 +5,9 @@ use x11rb::protocol::xproto::{Atom, ConnectionExt as _};
 
 pub type AnyError = Box<dyn Error + Send + Sync + 'static>;
 
+/// Root CARDINAL: `1` while the session is locked. Read-only, never advertised.
+pub(crate) const SESSION_LOCKED_PROPERTY: &str = "_FLAMEWM_SESSION_LOCKED";
+
 #[derive(Debug, Clone)]
 pub struct Atoms {
     pub utf8_string: Atom,
@@ -72,12 +75,14 @@ pub struct Atoms {
     pub redirected_frames: Atom,
     /// Wallpaper layout (`flamewm_render_x11::backdrop::WALLPAPER_OUTPUTS_PROPERTY`).
     pub wallpaper_outputs: Atom,
+    /// Session lock flag published by the lock supervisor; only an explicit `1` blocks captures.
+    pub session_locked: Atom,
 }
 
 impl Atoms {
     pub fn new<C: Connection>(conn: &C) -> Result<Self, AnyError> {
         // Send every InternAtom before reading any reply: one round trip for all names.
-        let names: [&str; 61] = [
+        let names: [&str; 62] = [
             "UTF8_STRING",
             "WM_PROTOCOLS",
             "WM_DELETE_WINDOW",
@@ -139,6 +144,7 @@ impl Atoms {
             "WM_CHANGE_STATE",
             flamewm_render_x11::backdrop::REDIRECTED_FRAMES_PROPERTY,
             flamewm_render_x11::backdrop::WALLPAPER_OUTPUTS_PROPERTY,
+            SESSION_LOCKED_PROPERTY,
         ];
         let cookies = names
             .iter()
@@ -210,7 +216,8 @@ impl Atoms {
             wm_change_state,
             redirected_frames,
             wallpaper_outputs,
-        ]: [Atom; 61] = replies.try_into().map_err(|_| "atom count mismatch")?;
+            session_locked,
+        ]: [Atom; 62] = replies.try_into().map_err(|_| "atom count mismatch")?;
         Ok(Self {
             utf8_string,
             wm_protocols,
@@ -273,6 +280,7 @@ impl Atoms {
             wm_change_state,
             redirected_frames,
             wallpaper_outputs,
+            session_locked,
         })
     }
 

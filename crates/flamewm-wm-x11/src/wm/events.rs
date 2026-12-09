@@ -548,6 +548,20 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         }
         if window == self.conn.setup().roots[self.screen_num].root {
+            // Event-driven lock-state invalidation for switcher thumbnails: the root
+            // property is published by the lock supervisor, so a PropertyNotify is the
+            // fastest signal to drop cached pre-lock pixels. Unrelated properties are
+            // ignored by the hook; the source's typed read stays authoritative.
+            if atom == self.atoms.session_locked {
+                let locked_now = self.read_first_cardinal(window, atom) == Some(1);
+                self.switcher_thumbs.on_root_lock_property(
+                    window,
+                    atom,
+                    window,
+                    self.atoms.session_locked,
+                    || locked_now,
+                );
+            }
             if atom == self.atoms.net_current_desktop {
                 // Our own publish echoes back here after the snapshot was already
                 // emitted; bumping for it would make the shell's revision stale.

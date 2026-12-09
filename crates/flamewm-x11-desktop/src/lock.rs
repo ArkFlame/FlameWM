@@ -113,13 +113,19 @@ fn append_lock_failure(record: FailureRecord) {
 
 /// Owns the lock child for the lifetime of the lock screen: respawns it per
 /// [`decide`] and returns once supervision stops.
-pub(super) fn supervise_lock(program: PathBuf, mut child: Child) {
+pub(super) fn supervise_lock(
+    program: PathBuf,
+    mut child: Child,
+    lock_state: std::sync::Arc<dyn LockStateWriter>,
+    active: std::sync::Arc<AtomicBool>,
+) {
     let mut restarts: VecDeque<Instant> = VecDeque::new();
     loop {
         let status = match child.wait() {
             Ok(status) => status,
             Err(error) => {
                 eprintln!("flamewm: lock screen wait failed: {error}");
+                release_lock_session(&active);
                 return;
             }
         };
@@ -131,7 +137,17 @@ pub(super) fn supervise_lock(program: PathBuf, mut child: Child) {
             restarts.pop_front();
         }
         match decide(status, restarts.len()) {
-            LockSupervision::Stop => return,
+            LockSupervision::Stop => {
+                // Only this supervisor clears the root property, and only after a
+                // successful child exit; crashes leave the session marked locked.
+                if let Err(error) = lock_state.write(false) {
+                    eprintln!("flamewm: session lock state clear failed: {error}");
+                }
+                // Last (single-instance) supervisor exits: release the slot only
+                // after the property is cleared, never before.
+                release_lock_session(&active);
+                return;
+            }
             LockSupervision::Respawn { delay } => {
                 if delay == LOCK_CRASH_LOOP_DELAY {
                     append_lock_failure(lock_failure_record(
@@ -204,21 +220,71 @@ pub(super) fn respawn_until_started<T>(
 /// Shared handle the supervisor thread uses to take ownership of the lock child.
 type SupervisorSlot = std::sync::Arc<Mutex<Option<Child>>>;
 
+/// Process-wide single-instance slot. Injectable so tests use an isolated flag.
+fn active_lock_flag() -> std::sync::Arc<AtomicBool> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Arc<AtomicBool>> = std::sync::OnceLock::new();
+    ACTIVE
+        .get_or_init(|| std::sync::Arc::new(AtomicBool::new(false)))
+        .clone()
+}
+
+fn acquire_lock_session(active: &AtomicBool) -> FlameResult<()> {
+    active
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| ())
+        .map_err(|_| FlameError::new(ErrorCode::Unavailable, "a lock session is already active"))
+}
+
+fn release_lock_session(active: &AtomicBool) {
+    active.store(false, Ordering::Release);
+}
+
 /// Starts the lock screen. The lock binary is spawned detached; a supervisor
 /// thread respawns it if it crashes so the screen cannot silently unlock.
 pub fn start_lock_screen() -> FlameResult<()> {
+    let active = active_lock_flag();
     match current_lock_program() {
-        LockProgram::Screen(program) => start_lock_screen_with(program, spawn_supervisor_thread),
-        LockProgram::Loginctl => Command::new("loginctl")
-            .arg("lock-session")
-            .status()
-            .map_err(FlameError::io)?
-            .success()
-            .then_some(())
-            .ok_or_else(|| {
-                FlameError::new(ErrorCode::PermissionDenied, "session action command failed")
-            }),
+        LockProgram::Screen(program) => {
+            let channel = std::sync::Arc::new(SessionLockChannel::connect()?);
+            start_lock_screen_with(program, spawn_supervisor_thread, channel, active)
+        }
+        LockProgram::Loginctl => start_loginctl_lock_with(
+            || Command::new("loginctl").arg("lock-session").status(),
+            std::sync::Arc::new(SessionLockChannel::connect()?),
+            active,
+        ),
     }
+}
+
+/// Publishes lock state before asking a third-party locker to paint, under the
+/// same single-instance guard as the supervised path. A failed command rolls the
+/// publication back; a successful one keeps it set because there is no child
+/// whose exit could signal an unlock.
+fn start_loginctl_lock_with(
+    run: impl FnOnce() -> std::io::Result<ExitStatus>,
+    lock_state: std::sync::Arc<dyn LockStateWriter>,
+    active: std::sync::Arc<AtomicBool>,
+) -> FlameResult<()> {
+    acquire_lock_session(&active)?;
+    if let Err(error) = lock_state.write(true) {
+        release_lock_session(&active);
+        return Err(error);
+    }
+    let result = match run() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => Err(FlameError::new(
+            ErrorCode::PermissionDenied,
+            "session action command failed",
+        )),
+        Err(error) => Err(FlameError::io(error)),
+    };
+    if result.is_err() {
+        let _ = lock_state.write(false);
+    }
+    // No supervisor owns the slot on this path: the property stays published
+    // after success, but the slot must not block a later supervised lock.
+    release_lock_session(&active);
+    result
 }
 
 /// Spawns the supervisor thread; the thread takes the lock child from `slot`.
@@ -227,6 +293,8 @@ fn spawn_supervisor_thread(
     program: PathBuf,
     name: &str,
     slot: SupervisorSlot,
+    lock_state: std::sync::Arc<dyn LockStateWriter>,
+    active: std::sync::Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     thread::Builder::new()
         .name(name.to_owned())
@@ -236,7 +304,7 @@ fn spawn_supervisor_thread(
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
                 .expect("lock child handed to supervisor");
-            supervise_lock(program, child);
+            supervise_lock(program, child, lock_state, active);
         })
         .map(|_| ())
 }
@@ -246,23 +314,48 @@ fn spawn_supervisor_thread(
 /// start never leaves an unsupervised lock process running.
 fn start_lock_screen_with(
     program: PathBuf,
-    spawn_supervisor: impl FnOnce(PathBuf, &str, SupervisorSlot) -> std::io::Result<()>,
+    spawn_supervisor: impl FnOnce(
+        PathBuf,
+        &str,
+        SupervisorSlot,
+        std::sync::Arc<dyn LockStateWriter>,
+        std::sync::Arc<AtomicBool>,
+    ) -> std::io::Result<()>,
+    lock_state: std::sync::Arc<dyn LockStateWriter>,
+    active: std::sync::Arc<AtomicBool>,
 ) -> FlameResult<()> {
-    let slot = SupervisorSlot::new(Mutex::new(Some(
-        spawn_lock_process(&program, &[]).map_err(FlameError::io)?,
-    )));
+    acquire_lock_session(&active)?;
+    // Mark the session locked before the child exists: no reader can then see a
+    // live lock client with an unlocked root property. A failed supervisor start
+    // leaves the property set rather than exposing the session.
+    if let Err(error) = lock_state.write(true) {
+        release_lock_session(&active);
+        return Err(error);
+    }
+    let child = match spawn_lock_process(&program, &[]) {
+        Ok(child) => child,
+        Err(error) => {
+            release_lock_session(&active);
+            return Err(FlameError::io(error));
+        }
+    };
+    let slot = SupervisorSlot::new(Mutex::new(Some(child)));
     let started = spawn_supervisor(
         program,
         "flamewm-lock-supervisor",
         SupervisorSlot::clone(&slot),
+        lock_state,
+        active.clone(),
     );
-    started.map_err(|error| {
+    if let Err(error) = started {
         if let Some(mut child) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        FlameError::io(error)
-    })
+        release_lock_session(&active);
+        return Err(FlameError::io(error));
+    }
+    Ok(())
 }
 
 pub(super) fn current_lock_program() -> LockProgram {
@@ -642,6 +735,34 @@ mod lock_supervision_tests {
 #[cfg(test)]
 mod lock_start_tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn isolated_flag() -> std::sync::Arc<AtomicBool> {
+        std::sync::Arc::new(AtomicBool::new(false))
+    }
+
+    struct RecordingLockState(std::sync::Arc<Mutex<Vec<bool>>>);
+
+    impl LockStateWriter for RecordingLockState {
+        fn write(&self, locked: bool) -> FlameResult<()> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(locked);
+            Ok(())
+        }
+    }
+
+    fn recording_writer() -> (
+        std::sync::Arc<dyn LockStateWriter>,
+        std::sync::Arc<Mutex<Vec<bool>>>,
+    ) {
+        let writes = std::sync::Arc::new(Mutex::new(Vec::new()));
+        (
+            std::sync::Arc::new(RecordingLockState(std::sync::Arc::clone(&writes))),
+            writes,
+        )
+    }
 
     /// Fake lock binary that stays alive until killed.
     fn long_running_lock(dir: &Path) -> PathBuf {
@@ -666,15 +787,28 @@ mod lock_start_tests {
         let program = long_running_lock(&dir);
         let observed = std::sync::Arc::new(Mutex::new(None));
         let observed_seam = std::sync::Arc::clone(&observed);
-        let result = start_lock_screen_with(program, |_, _, slot| {
-            *observed_seam.lock().unwrap_or_else(PoisonError::into_inner) = slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-                .map(Child::id);
-            Err(std::io::Error::other("forced thread spawn failure"))
-        });
+        let (lock_state, writes) = recording_writer();
+        let active = isolated_flag();
+        let result = start_lock_screen_with(
+            program,
+            |_, _, slot, _, _| {
+                *observed_seam.lock().unwrap_or_else(PoisonError::into_inner) = slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .map(Child::id);
+                Err(std::io::Error::other("forced thread spawn failure"))
+            },
+            lock_state,
+            std::sync::Arc::clone(&active),
+        );
         assert!(result.is_err());
+        assert_eq!(
+            *writes.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![true],
+            "session must be marked locked before the child spawns"
+        );
+        assert!(!active.load(Ordering::Acquire));
         let pid = observed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -682,6 +816,88 @@ mod lock_start_tests {
         assert!(
             !pid_alive(pid),
             "lock child {pid} survived a failed supervisor spawn"
+        );
+    }
+
+    #[test]
+    fn clean_unlock_clears_state_only_after_successful_exit() {
+        let dir = temp_dir("lock-state-lifecycle");
+        let program = dir.join(LOCK_SCREEN_BINARY);
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("write fake lock");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake lock");
+        let (lock_state, writes) = recording_writer();
+        let supervisor_state = std::sync::Arc::clone(&lock_state);
+        let active = isolated_flag();
+        let supervisor_active = std::sync::Arc::clone(&active);
+        start_lock_screen_with(
+            program,
+            move |program, _, slot, _, _| {
+                let child = slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .expect("lock child handed to supervisor");
+                supervise_lock(program, child, supervisor_state, supervisor_active);
+                Ok(())
+            },
+            lock_state,
+            std::sync::Arc::clone(&active),
+        )
+        .expect("lock start");
+        assert_eq!(
+            *writes.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![true, false]
+        );
+        assert!(!active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn duplicate_lock_start_is_rejected_without_publishing() {
+        let dir = temp_dir("duplicate-lock-start");
+        let (lock_state, writes) = recording_writer();
+        let active = isolated_flag();
+        active.store(true, Ordering::Release);
+        let result = start_lock_screen_with(
+            dir.join(LOCK_SCREEN_BINARY),
+            |_, _, _, _, _| Ok(()),
+            lock_state,
+            active,
+        );
+        assert!(result.is_err());
+        assert!(
+            writes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn loginctl_path_publishes_and_rolls_back_only_on_command_failure() {
+        let (lock_state, writes) = recording_writer();
+        let active = isolated_flag();
+        start_loginctl_lock_with(
+            || Ok(ExitStatus::from_raw(0)),
+            std::sync::Arc::clone(&lock_state),
+            std::sync::Arc::clone(&active),
+        )
+        .expect("loginctl lock");
+        assert_eq!(
+            *writes.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![true]
+        );
+        assert!(!active.load(Ordering::Acquire));
+
+        let result = start_loginctl_lock_with(
+            || Err(std::io::Error::other("loginctl failed")),
+            lock_state,
+            active,
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            *writes.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![true, true, false]
         );
     }
 }
