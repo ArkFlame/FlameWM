@@ -1,6 +1,6 @@
 # MASSIVE_PERFORMANCE_PORT feature matrix
 
-Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (documented evidence), ACTIVE, NOT STARTED. One canonical row per feature ID: earlier REOPENED rows and superseded rejections are folded into that row's note, never kept as competing statuses. Ledger dimensions remain separate in LIVE-MATRIX.md: implemented / wired / compiled / unit-tested / integration-tested / runtime / benchmarked / integrated / blocked / rejected. All writers have disjoint owned paths; scouts are read-only. Sessions are in CPU-CAMPAIGN-REGISTRY.md.
+Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (documented evidence), ACTIVE, NOT STARTED. One canonical row per feature ID: earlier REOPENED rows and superseded rejections are folded into that row's note, never kept as competing statuses. Ledger dimensions remain separate in LIVE-MATRIX.md: implemented / wired / compiled / unit-tested / integration-tested / runtime / benchmarked / integrated / blocked / rejected; `benchmarked=no` with `measured=attempted-no-gain` is not an achieved gain. Current evidence: `docs/perf-loop/evidence/DISCOVERY-WAVE-0.2.24.md` and `docs/perf-loop/evidence/matched-0.2.18-0.2.24-verdict.md`; runtime presentation stays blocked per `DRM-PREFLIGHT-0.2.24.md`. All writers have disjoint owned paths; scouts are read-only. Sessions are in CPU-CAMPAIGN-REGISTRY.md.
 
 | Feature | Status | Owner / note |
 | --- | --- | --- |
@@ -15,9 +15,11 @@ Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (d
 | GAMESCOPE-02 async GPU composition | DONE/REJECTED | DRM lane: bounded fence/pacing semantics; Vulkan compute rejected |
 | GAMESCOPE-03 hardware overlay planes | REJECTED | DRM lane: Smithay 0.7 plane ownership/HDR constraint |
 | GAMESCOPE-04 low-latency frame queue | DONE | DRM lane bounded pacing/queue policy |
-| GAMESCOPE-05 VRR | REJECTED | DRM lane: no mode/VRR API in current backend |
+| GAMESCOPE-05 VRR | DONE | Implemented and wired: `VrrSupport`, `vrr_decision`, per-output `vrr_support`/`vrr_enabled`/`vrr_candidate`, `vrr_supported` probe and `use_vrr` transition (drm/mod.rs); earlier "no mode/VRR API" rejection superseded; hardware BLOCKED (no VRR monitor; preflight shows capability only, not presentation) |
 | GAMESCOPE-06 scaling/filtering | REJECTED | DRM lane: GlowRenderer swapchain ownership; one-pass scaling already present |
 | GAMESCOPE-07 fullscreen fast path | REJECTED | DRM lane: partial-composite bypass unsafe without new plane/HDR design |
+| COSMIC-01 fullscreen-only scanout flags | DONE | `frame_flags` drops `ALLOW_OVERLAY_PLANE_SCANOUT` for every path (drm/mod.rs), pure `fullscreen_scanout_drops_the_overlay_plane_fallback` test added; vendor precedent `.vendor/cosmic-epoch/cosmic-comp/src/backend/kms/surface/mod.rs:1053-1055` (GPL-3.0); does not reopen GAMESCOPE-03; hardware presentation unverified |
+| KWIN-01 opaque-covered damage culling | REJECTED | Exact evidence: Smithay 0.7 `render_elements!` emits `Elem::damage_since` per variant with no hook (`third_party/smithay/src/backend/renderer/element/mod.rs:717-728`); `DamageSet` has no in-place mutation (`backend/renderer/utils/mod.rs:296-344`); a second `impl Element for Elem` is illegal by coherence; prototype helper reverted, not left dead. Reopen only with a macro hook or justified renderer refactor |
 | LABWC-01 retained scene graph | DONE | Already present; DRM lane verified scene cache reuse |
 | LABWC-02 per-output damage | DONE | Commit lane + DRM cursor scoping |
 | LABWC-03 occlusion culling | DONE | Already present (occluded_windows); DRM lane verified |
@@ -40,7 +42,7 @@ Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (d
 | SATELLITE-06 event loop/IPC | DONE | XWM + IPC lanes |
 | SATELLITE-07 clipboard/aux protocols | DONE | XWM lane; compatibility preserved |
 | 8.1 unified invalidation | DONE | Commit lane nine-kind Invalidation |
-| 8.2 selection rectangle fast path | DONE | Desktop marquee + batched X11 strips |
+| 8.2 selection rectangle fast path | DONE | Desktop marquee + batched X11 strips; `benchmarked=no`, `measured=attempted-no-gain`: 6 ABBA pairs, mean +0.225 pp render share, CI [-1.67,+2.12], 3/6 favour candidate — no defensible gain (matched-0.2.18-0.2.24-verdict.md) |
 | 8.3 global surface update | DONE | `CommitPixels` classification and `commit_changes_pixels` (handlers.rs:408) drive `CommitPixels`-gated refresh; earlier "launch now" row superseded |
 | 8.4 desktop frame publication | DONE | Marquee + IPC lanes (serial suppression under review) |
 | 8.5 blur/effects | DONE | Shell effect dependency caches; per-dimension evidence in LIVE-MATRIX.md |

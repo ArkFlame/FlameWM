@@ -36,5 +36,8 @@ Feature → session → ownership → status. Sessions are native OpenCode subag
 | SATELLITE-04 rootless XWayland | ses_dad21b0e0ffeDkozg9SxSYmjV8 | wm-wayland/src/xwayland.rs | complete (`note_lifecycle` xwayland.rs:324, `lifecycle_transition` 658) |
 | 8.3 global surface updates | ses_dad218b14ffegJm9s2P25S39SI | wm-wayland handlers.rs, state/redraw.rs | complete (`CommitPixels`, handlers.rs:408) |
 | 8.6 smart damage cost model | ses_dad2160f0ffeX3s46qTCh37n53 | render-core damage.rs/tests, render-x11 damage_plan.rs | complete (`choose_damage_strategy`, damage.rs:236; `plan_damage_paint`, render.rs:369) |
+| COSMIC-01 fullscreen scanout flags | n/a (discovery wave 0.2.24) | wm-wayland drm/mod.rs | complete (DONE/wired: `frame_flags` overlay bit drop + pure unit test; hardware unverified) |
+| KWIN-01 opaque-covered culling | n/a (discovery wave 0.2.24) | read-only vendor/Smithay evidence | complete (canonical REJECTED: no `render_elements!` hook, no `DamageSet` mutation, helper reverted) |
+| benchmark / runtime evidence 0.2.24 | n/a (discovery wave 0.2.24) | docs/perf-loop/evidence/** | complete (matched verdict: no defensible gain; DRM preflight: capability only, presentation BLOCKED) |
 
 Next slots: two independent post-integration rescans, final reviewer passes, release build.

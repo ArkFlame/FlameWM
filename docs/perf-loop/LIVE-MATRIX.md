@@ -6,7 +6,7 @@ DOCUMENTATION CODER subagent from current conversation evidence (no source edits
 builds, docker, network or commits were performed for this update). **Historical
 claims (earlier revision) are kept separate from fresh evidence below.** A `yes`
 in Compiled / Unit tests / Integration tests records the current-wave whole-workspace
-gate reruns, not a per-feature harness; wiring is cited separately in each evidence note.
+gate reruns, not a per-feature harness; wiring is cited separately in each evidence note. Discovery-wave evidence: `evidence/DISCOVERY-WAVE-0.2.24.md`, matched benchmark: `evidence/matched-0.2.18-0.2.24-verdict.md`, runtime preflight: `evidence/DRM-PREFLIGHT-0.2.24.md`.
 
 ## Status vocabulary
 
@@ -35,9 +35,11 @@ gate reruns, not a per-feature harness; wiring is cited separately in each evide
 | GAMESCOPE-02 async GPU | yes | partial | no | yes | yes | yes | no | no | no | bounded fences/pacing retained; Vulkan compute incompatible; current-wave gates passed (see Fresh evidence) |
 | GAMESCOPE-03 overlays | yes (reopened) | yes | partial | yes | yes | yes | blocked | no | no | scanout flags + plane counters; atomic hardware proof unavailable (blocked); current-wave gates passed (see Fresh evidence) |
 | GAMESCOPE-04 frame queue | yes | yes | yes | yes | yes | yes | no | no | no | bounded pacing/queue policy; current-wave gates passed (see Fresh evidence) |
-| GAMESCOPE-05 VRR | yes (reopened) | yes | partial | yes | yes | yes | blocked | no | no | VRR capability/transition gate; no VRR monitor here (blocked); current-wave gates passed (see Fresh evidence) |
+| GAMESCOPE-05 VRR | yes (reopened) | yes | yes | yes | yes | yes | blocked | no | no | canonical DONE in FEATURE-MATRIX.md: `VrrSupport`/`vrr_decision`/`vrr_supported`/`use_vrr` and per-output `vrr_support`/`vrr_enabled`/`vrr_candidate` wired; preflight shows capability only, no VRR monitor and console takeover unsafe — BLOCKED, not verified |
 | GAMESCOPE-06 scaling | yes | audited | n/a | n/a | n/a | n/a | no | no | no | one-pass scaling already present in GlowRenderer path |
 | GAMESCOPE-07 fullscreen fast path | yes (reopened) | yes | partial | yes | yes | yes | blocked | no | no | fullscreen eligibility/restored composition; hardware proof unavailable (blocked); current-wave gates passed (see Fresh evidence) |
+| COSMIC-01 fullscreen scanout flags | yes (vendor) | yes | yes | yes | yes | yes | blocked | no | no | `frame_flags` drops `ALLOW_OVERLAY_PLANE_SCANOUT` (drm/mod.rs), pure `fullscreen_scanout_drops_the_overlay_plane_fallback` test; precedent `.vendor/cosmic-epoch/cosmic-comp/src/backend/kms/surface/mod.rs:1053-1055`; does not reopen GAMESCOPE-03; hardware presentation BLOCKED by console safety |
+| KWIN-01 opaque-covered culling | yes (vendor) | no | no | n/a | n/a | n/a | n/a | no | rejected | rejected with exact evidence: `render_elements!` emits `Elem::damage_since` with no hook (`third_party/smithay/src/backend/renderer/element/mod.rs:717-728`); `DamageSet` has no in-place mutation (`backend/renderer/utils/mod.rs:296-344`); second `impl Element for Elem` illegal by coherence; prototype helper reverted, not dead code; reopen only with a macro hook |
 | LABWC-01 retained scene | yes | yes | yes | yes | yes | yes | no | no | no | existing SceneCache reused; current-wave gates passed (see Fresh evidence) |
 | LABWC-02 per-output damage | yes | yes | yes | yes | yes | yes | no | no | no | cursor scoping + invalidation; current-wave gates passed (see Fresh evidence) |
 | LABWC-03 occlusion | yes | yes | yes | yes | yes | yes | no | no | no | existing occluded_windows path; current-wave gates passed (see Fresh evidence) |
@@ -54,7 +56,7 @@ gate reruns, not a per-feature harness; wiring is cited separately in each evide
 | SWAY-06 independent outputs | yes | yes | yes | yes | yes | yes | no | no | no | per-output dirty scope; current-wave gates passed (see Fresh evidence) |
 | SATELLITE-01..07 | yes | yes | yes | yes | yes | yes | no | no | no | XWM caches/index/lifecycle; IPC event-driven; current-wave gates passed (see Fresh evidence) |
 | 8.1 unified invalidation | yes | yes | yes | yes | yes | yes | no | no | no | nine-kind Invalidation; current-wave gates passed (see Fresh evidence) |
-| 8.2 selection fast path | yes | yes | yes | yes | yes | yes | no | no | no | matched marquee comparison shows no defensible gain; the earlier 16.1%/83.5% split came from staged 0.2.13 binaries, not a patched binary — not a valid positive benchmark; current-wave gates passed (see Fresh evidence) |
+| 8.2 selection fast path | yes | yes | yes | yes | yes | yes | no | no | no | `benchmarked=no`, `measured=attempted-no-gain`: 6 ABBA pairs, mean +0.225 pp render share, CI [-1.67,+2.12], 3/6 favour candidate — no defensible gain (matched-0.2.18-0.2.24-verdict.md); older 16.1%/83.5% split was staged 0.2.13, not a patched binary |
 | 8.3 global surface updates | yes | yes | yes | yes | yes | yes | no | no | no | CommitPixels + mirror refresh; current-wave gates passed (see Fresh evidence) |
 | 8.4 desktop-frame publication | yes | yes | yes | yes | yes | yes | no | no | no | serial suppression reviewed: no live consumer of serial word; current-wave gates passed (see Fresh evidence) |
 | 8.5 blur/effects | yes | yes | yes | yes | yes | yes | no | no | no | shell effect dependency caches; current-wave gates passed (see Fresh evidence) |
@@ -83,9 +85,23 @@ gate reruns, not a per-feature harness; wiring is cited separately in each evide
   (state/mod.rs:1347); adaptive timing is wired via `BuildBudget::admit`/`record`
   (state/build_budget.rs:25,43; drm/mod.rs:927,947). These are static call-site facts,
   not fresh runtime, benchmark or hardware evidence.
-- **Benchmark harness.** The matched marquee comparison shows **no defensible gain**.
-  The earlier 16.1%/83.5% render/wait split came from staged 0.2.13 binaries, not a
-  patched binary, so it is not valid positive benchmark evidence.
+- **Benchmark dimension: attempted, no gain.** `matched-0.2.18-0.2.24-verdict.md`:
+  6 usable ABBA pairs, render-share delta mean **+0.225 pp**, 95 % CI **[-1.67,+2.12]**,
+  3/6 favour candidate. `benchmarked=no`, `measured=attempted-no-gain`, not achieved.
+  The prior `noprofile-normalized-verdict.md` result is invalid: a 4.4× varying bracket
+  denominator and an early-ending bracket from a SIGCHLD-interrupted `wait`; both were
+  fixed, and the primary metric is now the compositor's 1 s profiler tick.
+- **Discovery wave 0.2.24.** `DISCOVERY-WAVE-0.2.24.md` records the COSMIC `frame_flags`
+  change as DONE/wired with a pure unit test and hardware-unverified note, and KWin
+  opaque-covered culling as evidence-based REJECTED with the prototype helper reverted.
+  DPMS-off gating, recursive frame-time estimation and gamescope present-target
+  re-anchoring remain DEFERRED, not implemented.
+- **Runtime preflight.** `DRM-PREFLIGHT-0.2.24.md`: native DRM compiled, 2 cards,
+  2 render nodes, 2 connected connectors, active logind; capability is present, but
+  VRR/scanout/multi-GPU presentation is BLOCKED by console-takeover safety. Firefox
+  is absent and logout would end the live session. No Runtime cell flips to `yes`.
+- **Weak tests repaired.** A source-text-parsing sync test was replaced by a behavior
+  seam and the DRM sweep helper gained a negative gating test.
 
 ## Historical claims (earlier revision — superseded, not fresh)
 
@@ -100,15 +116,19 @@ not be quoted as the only integration evidence.
 ## Unverified scenarios
 
 Runtime proof is unavailable here: **VRR**, **direct scanout**, **multi-GPU**,
-**Firefox**, **Steam**, and **logout**, plus live-session behavior. These remain
-`blocked` / unverified and must not be read as passing; the matched marquee shows no
-defensible gain.
+**Firefox**, **Steam**, and **logout**, plus live-session behavior. The 0.2.24 preflight
+shows capability (2 cards, 2 render nodes, 2 connected connectors, active logind) but
+no presentation: logind TakeControl + DRM master + VT switch would take the console from
+the live KWin session; Firefox is not installed; logout would end the session. These
+remain `blocked` / unverified and must not be read as passing; the matched marquee shows
+no defensible gain.
 
 ## Next gates
 
-1. Obtain hardware/runtime evidence for VRR, scanout, multi-GPU, Firefox, Steam and
-   logout before flipping any Runtime/Integrated cell to `yes`.
-2. Run a patched-binary marquee comparison that shows a defensible gain before claiming
-   Benchmarked `yes`; the matched comparison currently shows none.
+1. Obtain hardware/runtime evidence for VRR, scanout and multi-GPU only with an
+   explicitly safe console arrangement; do not flip any Runtime/Integrated cell from
+   preflight capability alone. Firefox, Steam and logout remain unverified here.
+2. Extend the matched ABBA protocol beyond 6 usable pairs and obtain a defensible gain
+   before claiming Benchmarked `yes`; `measured=attempted-no-gain` is not achieved.
 3. Keep re-running the two cargo check configs, the full workspace suite and the
    non-Cargo gates after any further source change; wiring edits alone do not count.

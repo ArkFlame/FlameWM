@@ -1,3 +1,11 @@
+## 0.2.25 — discovery wave and benchmark evidence
+
+- DRM `frame_flags` drops `ALLOW_OVERLAY_PLANE_SCANOUT` on FlameWM's fullscreen-only scanout path (COSMIC precedent), saving an atomic TEST_ONLY per frame.
+- Replaced the source-text sync test with a behavior seam and added a negative sweep-gating test; fixed a SIGCHLD race that ended the marquee bracket before the workload finished.
+- Scroll/axis events coalesce into one `AxisFrame` per loop turn (Jay precedent); banded damage-region merging reduces the merged damage rect count with proven coverage equivalence. An unsafe axis focus cache was reverted after review found stale-focus risk on popup/layer map.
+- Added a paired ABBA matched-marquee harness and evidence: six pairs show no statistically defensible composition-share gain (CI includes zero); documented read-only DRM preflight and evidence-based rejection of opaque damage culling.
+- Verification: default and DRM+multi-GPU cargo checks clean; default 182 suites / 7479 tests and feature-enabled 7567 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.24 — test-only helper and popup buffer cleanup
 
 - The owned `front_to_back_on` Vec builder is now test-only after the multi-GPU visitor migration; translucent popup tiles use a pooled thread-local buffer like the occluder list.

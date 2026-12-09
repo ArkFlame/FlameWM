@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Matched-baseline one-second marquee: ABBA pairs of the repository harness.
+#
+# Reuses scripts/perf/scoped-scenarios unchanged (private Xvfb + nested winit +
+# private XWayland; no host display, no builds, no python, no sleep binary).
+# PRIMARY metric: the compositor's own 1 s profiler tick composition share
+# `wmwayland.dispatch.render share=` from summary.md -- independent of the
+# harness's /proc bracket, whose window is unreliable. Absolute utime+stime
+# deltas are retained as a diagnostic only.
+#
+# Usage:
+#   scripts/perf/matched-marquee --base DIR --cand DIR --pairs N --out DIR
+#   DIR values are binary dirs, e.g. .target/stage/flamewm-0.2.18/usr/bin
+# Output: raw runs under DIR/pair-NN-{B1,C1,C2,B2}, DIR/pairs.tsv, DIR/summary.md
+set -Eeuo pipefail
+
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
+ROOT="$(cd "$HERE/../.." && pwd -P)"
+HARNESS="$ROOT/scripts/perf/scoped-scenarios"
+HELPER="${XTEST_BIN:-$ROOT/scripts/perf/.build/xinject_drag}"
+BASE=''; CAND=''; PAIRS=10; OUT=''; AGG_ONLY=0
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/perf/matched-marquee --base DIR --cand DIR --pairs N --out DIR
+  --base/--cand  staged binary dirs containing flamewm-wayland + flamewm-desktop
+  --pairs        ABBA pair count (default 10; each pair = 4 one-second runs)
+  --out          evidence directory (created; a completed pair is not rerun)
+Env: XTEST_BIN overrides the locally built XTest helper path.
+EOF
+}
+while (($#)); do
+  case "$1" in
+    --base|--cand|--pairs|--out)
+      (($# >= 2)) || { echo "matched-marquee: $1 needs a value" >&2; exit 2; }
+      case "$1" in --base) BASE=$2;; --cand) CAND=$2;; --pairs) PAIRS=$2;; --out) OUT=$2;; esac
+      shift 2 ;;
+    --aggregate-only) AGG_ONLY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "matched-marquee: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+[[ -d "$BASE" && -x "$BASE/flamewm-wayland" ]] || { echo "bad --base: $BASE" >&2; exit 2; }
+[[ -d "$CAND" && -x "$CAND/flamewm-wayland" ]] || { echo "bad --cand: $CAND" >&2; exit 2; }
+[[ $PAIRS =~ ^[1-9][0-9]*$ ]] || { echo "--pairs must be positive" >&2; exit 2; }
+[[ -x "$HARNESS" && -x "$HELPER" ]] || { echo "harness or XTest helper missing" >&2; exit 2; }
+mkdir -p "$OUT"
+
+# A run is valid if the fixed workload really ran and the compositor emitted a
+# 1 s profiler render share. The /proc bracket is diagnostic, not a gate.
+validate() {
+  local dir="$1" envfile="$dir/environment.txt" summary="$dir/summary.md" line
+  [[ -f "$envfile" && -f "$summary" ]] || return 1
+  line=$(grep -m1 '^xtest=XTEST marquee ' "$envfile" 2>/dev/null || true)
+  local xt motions rev sweeps share interval
+  xt=$(sed -n 's/.*elapsed_ms=\([0-9][0-9]*\).*/\1/p' <<<"$line")
+  motions=$(sed -n 's/.*motions=\([0-9][0-9]*\).*/\1/p' <<<"$line")
+  rev=$(sed -n 's/.*reversals=\([0-9][0-9]*\).*/\1/p' <<<"$line")
+  sweeps=$(sed -n 's/.*sweeps=\([0-9][0-9]*\).*/\1/p' <<<"$line")
+  share=$(sed -n 's/.*wmwayland\.dispatch\.render share=\([0-9.]*\).*/\1/p' "$summary" | head -1)
+  interval=$(grep -m1 '^INTERVAL_SECS=' "$dir/compositor.log" 2>/dev/null || true)
+  [[ $xt =~ ^[0-9]+$ && $motions =~ ^[0-9]+$ && $share =~ ^[0-9.]+$ ]] || return 1
+  [[ $interval == 'INTERVAL_SECS=1'* ]] || return 1
+  (( xt >= 980 && xt <= 1020 )) || return 1
+  (( motions >= 122 && motions <= 126 )) || return 1
+  [[ $rev == 10 && $sweeps == 5 ]] || return 1
+  printf 'render_share=%s xtest_elapsed_ms=%s motions=%s\n' "$share" "$xt" "$motions"
+}
+
+run_one() { # explicit output dir, bindir
+  local dir="$1" bin="$2" tag
+  tag=$(basename "$dir")
+  [[ -f "$dir/pid-cpu.txt" && -f "$dir/summary.md" ]] && return 0
+  FLAMEWM_BIN_DIR="$bin" XTEST_BIN="$HELPER" \
+    "$HARNESS" --scenario marquee --samples 1 --out "$dir" \
+    >"$dir.stdout" 2>"$dir.stderr" || return 1
+  validate "$dir" >"$dir.valid" || { echo "INVALID $tag" >&2; return 1; }
+}
+
+if (( ! AGG_ONLY )); then
+for ((i=1; i<=PAIRS; i++)); do
+  p=$(printf 'pair-%02d' "$i")
+  ok=0
+  for attempt in 1 2; do
+    ok=1
+    for label in B1 C1 C2 B2; do
+      case "$label" in B1|B2) bin=$BASE;; C1|C2) bin=$CAND;; esac
+      run_one "$OUT/$p-$label" "$bin" || { ok=0; break; }
+    done
+    (( ok )) && break
+    for label in B1 C1 C2 B2; do rm -rf "$OUT/$p-$label"; done
+  done
+  (( ok )) || { echo "pair $i failed validity twice; aborting" >&2; exit 3; }
+  echo "pair $i complete"
+done
+fi
+
+# Within-pair ABBA: B = mean(B1,B2), C = mean(C1,C2), delta = C - B.
+# Skip incomplete pairs so a partial run is still analyzed honestly.
+{
+  printf 'pair\trender_b\trender_c\trender_delta\twait_b\twait_c\twait_delta\n'
+  for ((i=1; i<=PAIRS; i++)); do
+    p=$(printf 'pair-%02d' "$i")
+    complete=1
+    for label in B1 C1 C2 B2; do
+      [[ -f "$OUT/$p-$label/summary.md" ]] || complete=0
+    done
+    (( complete )) || continue
+    awk -v p="$p" '
+      function share(file, label,    line) {
+        while ((getline line < file) > 0)
+          if (index(line, label " share=")) {
+            split(line, f, " "); for (k in f) if (f[k] ~ /^share=/) {split(f[k], a, "="); return a[2]+0}
+          }
+        return -1
+      }
+      BEGIN {
+        rb=(share(ARGV[1],"wmwayland.dispatch.render")+share(ARGV[2],"wmwayland.dispatch.render"))/2
+        rc=(share(ARGV[3],"wmwayland.dispatch.render")+share(ARGV[4],"wmwayland.dispatch.render"))/2
+        wb=(share(ARGV[1],"wait")+share(ARGV[2],"wait"))/2
+        wc=(share(ARGV[3],"wait")+share(ARGV[4],"wait"))/2
+        printf "%s\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\n", p, rb,rc,rc-rb, wb,wc,wc-wb
+      }
+    ' "$OUT/$p-B1/summary.md" "$OUT/$p-B2/summary.md" \
+      "$OUT/$p-C1/summary.md" "$OUT/$p-C2/summary.md"
+  done
+} >"$OUT/pairs.tsv"
+
+awk -F'\t' 'NR==1 {next}
+  { n++; d4+=$4; d7+=$7; a4[n]=$4; a7[n]=$7 }
+  END {
+    print "# matched-marquee: paired ABBA render-share deltas (candidate - baseline)"
+    print "# render = wmwayland.dispatch.render share of the compositor 1 s tick; negative favours candidate"
+    printf "pairs=%d\n", n
+    printf "render_delta_mean=%.3f ", d4/n
+    neg=0; for (k=1;k<=n;k++) if (a4[k]<0) neg++
+    printf "render_pairs_favour_cand=%d/%d\n", neg, n
+    printf "wait_delta_mean=%.3f ", d7/n
+    neg=0; for (k=1;k<=n;k++) if (a7[k]<0) neg++
+    printf "wait_pairs_favour_cand=%d/%d\n", neg, n
+  }' "$OUT/pairs.tsv" >"$OUT/summary.md"
+cat "$OUT/summary.md"

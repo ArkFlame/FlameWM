@@ -1,9 +1,50 @@
 //! Pointer input: motion, hit routing, focus-follows-mouse, and axis scrolling.
 
+use std::cell::RefCell;
+
 use super::hit_cache::{cached_managed_hit, invalidate_managed_hit};
 use super::*;
 use smithay::input::pointer::{CursorIcon, PointerHandle, RelativeMotionEvent};
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
+
+/// Scroll events accumulated until the end of one event-loop turn (jay `PendingScroll`).
+/// `AxisFrame::value` accumulates but `v120` overwrites, so steps are summed explicitly.
+#[derive(Default)]
+struct PendingScroll {
+    frame: Option<AxisFrame>,
+    scheduled: bool,
+}
+
+impl PendingScroll {
+    fn push(&mut self, frame: AxisFrame) {
+        let Some(pending) = self.frame.as_mut() else {
+            self.frame = Some(frame);
+            return;
+        };
+        pending.time = frame.time;
+        if let Some(source) = frame.source {
+            pending.source = Some(source);
+        }
+        pending.axis.0 += frame.axis.0;
+        pending.axis.1 += frame.axis.1;
+        if let Some((x, y)) = frame.v120 {
+            let steps = pending.v120.get_or_insert((0, 0));
+            steps.0 += x;
+            steps.1 += y;
+        }
+        pending.stop.0 |= frame.stop.0;
+        pending.stop.1 |= frame.stop.1;
+    }
+
+    fn take(&mut self) -> Option<AxisFrame> {
+        self.scheduled = false;
+        self.frame.take()
+    }
+}
+
+thread_local! {
+    static PENDING_SCROLL: RefCell<PendingScroll> = RefCell::new(PendingScroll::default());
+}
 
 /// Pick the first owner that actually contains the point. The same helper makes front-to-back
 /// semantics explicit in tests using foreground Dock/Desktop, popup, layer, and managed fixtures.
@@ -373,6 +414,17 @@ impl State {
     /// an implicit grab is active preserves that grab's delivery target, while stationary presses
     /// and axes still observe the current scene stack.
     pub(super) fn update_pointer_focus(
+        &mut self,
+        location: Point<f64, Logical>,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        time: u32,
+    ) {
+        // Axis events from this turn reach clients before any motion this focus update sends.
+        self.flush_pending_axis();
+        self.update_pointer_focus_inner(location, focus, time);
+    }
+
+    fn update_pointer_focus_inner(
         &mut self,
         location: Point<f64, Logical>,
         focus: Option<(WlSurface, Point<f64, Logical>)>,
@@ -759,9 +811,9 @@ impl State {
     }
 
     pub(super) fn on_axis<I: InputBackend>(&mut self, event: &impl PointerAxisEvent<I>) {
-        let Some(pointer) = self.seat.get_pointer() else {
+        if self.seat.get_pointer().is_none() {
             return;
-        };
+        }
         // One read each: the source is consulted once per axis and the time twice per event.
         let time = event.time_msec();
         let source = event.source();
@@ -776,10 +828,34 @@ impl State {
                 frame = frame.v120(axis, steps as i32);
             }
         }
+        let first = PENDING_SCROLL.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            let first = !pending.scheduled;
+            pending.push(frame);
+            pending.scheduled = true;
+            first
+        });
+        if first {
+            // Idle runs after this loop turn's event sources: all its axis events form one frame.
+            self.loop_handle
+                .insert_idle(|state| state.flush_pending_axis());
+        }
+    }
+
+    /// Deliver one turn's accumulated axis events as one frame (jay `PendingScroll::take`).
+    pub(crate) fn flush_pending_axis(&mut self) {
+        let Some(frame) = PENDING_SCROLL.with(|pending| pending.borrow_mut().take()) else {
+            return;
+        };
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
         let location = self.pointer;
         if self.locked_focus().is_none() {
+            // A popup or layer can map or unmap without moving the pointer or bumping the model,
+            // so every axis frame re-hit-tests the live scene as before.
             let target = self.pointer_target(location);
-            self.update_pointer_focus(location, target.focus, time);
+            self.update_pointer_focus_inner(location, target.focus, frame.time);
         }
         pointer.axis(self, frame);
         pointer.frame(self);
@@ -1167,5 +1243,35 @@ mod pointer_constraint_tests {
         let shifted_anchor = (-0.4, 20.0);
         let by_point = Point::<f64, Logical>::from((30.6, 41.3));
         assert!(grab_motion_needs_work(shifted_anchor, a, by_point));
+    }
+}
+
+#[cfg(test)]
+mod scroll_coalescing_tests {
+    use super::*;
+
+    #[test]
+    fn multiple_axis_events_become_one_frame() {
+        let mut pending = PendingScroll::default();
+        for (time, value, steps) in [(10, 2.0, 120), (11, -0.5, -120), (12, 4.0, 240)] {
+            pending.push(
+                AxisFrame::new(time)
+                    .source(AxisSource::Wheel)
+                    .value(Axis::Vertical, value)
+                    .v120(Axis::Vertical, steps),
+            );
+        }
+        pending.push(
+            AxisFrame::new(13)
+                .source(AxisSource::Finger)
+                .stop(Axis::Vertical),
+        );
+        let frame = pending.take().unwrap();
+        assert_eq!(frame.axis.1, 5.5);
+        assert_eq!(frame.v120, Some((0, 240)));
+        assert_eq!(frame.source, Some(AxisSource::Finger));
+        assert_eq!(frame.time, 13);
+        assert!(frame.stop.1);
+        assert!(pending.take().is_none());
     }
 }

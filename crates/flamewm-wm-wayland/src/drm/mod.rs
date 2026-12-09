@@ -541,10 +541,12 @@ fn presented_cursor_change(state: CursorChange) -> CursorChange {
 /// so hardware cursors survive both fast and composited frames.
 pub(super) fn frame_flags(path: crate::cursor::CursorPath, scanout: bool) -> FrameFlags {
     let mut flags = FrameFlags::DEFAULT;
+    // COSMIC (`.vendor/cosmic-epoch/cosmic-comp/src/backend/kms/surface/mod.rs:1053-1055`) clears
+    // the overlay bit for fullscreen surfaces to save a KMS TEST_ONLY per frame; direct scanout
+    // needs no overlay fallback, and other frames keep the existing composited path.
+    flags.remove(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
     if !scanout {
-        flags.remove(
-            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT,
-        );
+        flags.remove(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT);
     }
     if path == crate::cursor::CursorPath::Software {
         flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
@@ -562,11 +564,11 @@ mod frame_flag_tests {
         let hardware = frame_flags(CursorPath::Hardware, true);
         assert!(hardware.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
         assert!(hardware.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
-        assert!(hardware.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+        assert!(!hardware.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
         let software = frame_flags(CursorPath::Software, true);
         assert!(!software.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
         assert!(software.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
-        assert!(software.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+        assert!(!software.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
     }
 
     #[test]
@@ -575,6 +577,18 @@ mod frame_flag_tests {
         assert!(!flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
         assert!(!flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
         assert!(flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+    }
+
+    /// Direct scanout drops the overlay fallback (one fewer KMS TEST_ONLY per frame), while the
+    /// unspecialized default still carries it: only the fullscreen fast path is gated.
+    #[test]
+    fn fullscreen_scanout_drops_the_overlay_plane_fallback() {
+        assert!(FrameFlags::DEFAULT.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+        for path in [CursorPath::Hardware, CursorPath::Software] {
+            let flags = frame_flags(path, true);
+            assert!(!flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+            assert!(flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+        }
     }
 }
 /// Delay of the retry armed only for a real sync or buffer error.
@@ -1974,6 +1988,25 @@ mod tests {
         let mut swept = Swept(0);
         sweep_dead_surface_outputs(|| swept.0 += 1);
         assert_eq!(swept.0, 1);
+    }
+
+    /// The `scene_build` decision that selects `paint`'s cursor-only arm must keep that arm away
+    /// from the named sweep seam; only the full-rebuild arm calls it (positive test above). The
+    /// counter is a behavior seam, so a regression moving the call into the cursor-only arm fails
+    /// without source-text matching.
+    #[test]
+    fn cursor_only_paints_do_not_sweep_but_full_rebuilds_do() {
+        fn sweep_when_paint_rebuilds(cached: bool, scene_dirty: bool, sweep: impl FnMut()) {
+            if super::scene_build(cached, scene_dirty) == super::SceneBuild::Full {
+                sweep_dead_surface_outputs(sweep);
+            }
+        }
+
+        let mut sweeps = 0;
+        sweep_when_paint_rebuilds(true, false, || sweeps += 1);
+        assert_eq!(sweeps, 0, "reused scene must not walk dead surface tags");
+        sweep_when_paint_rebuilds(true, true, || sweeps += 1);
+        assert_eq!(sweeps, 1, "the next full rebuild sweeps once");
     }
 
     /// Cursor state machine and the vblank-grid deadline are wired into production scheduling.

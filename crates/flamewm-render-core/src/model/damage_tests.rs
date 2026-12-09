@@ -961,3 +961,90 @@ fn fixture_document_with_image() -> RuntimeDocument {
     })
     .expect("image scene validates")
 }
+
+/// Whole-pixel set touched by a rect list, used to prove coalescing changes only its shape.
+fn covered_pixels(rects: &[Rect]) -> Vec<(i32, i32)> {
+    let mut pixels = Vec::new();
+    for rect in rects {
+        for y in (rect.y as i32)..((rect.y + rect.height) as i32) {
+            for x in (rect.x as i32)..((rect.x + rect.width) as i32) {
+                pixels.push((x, y));
+            }
+        }
+    }
+    pixels.sort_unstable();
+    pixels.dedup();
+    pixels
+}
+
+#[test]
+fn coalesce_bands_merges_vertically_adjacent_equal_x_rects() {
+    let rects = [
+        Rect::new(10.0, 10.0, 40.0, 20.0),
+        Rect::new(10.0, 30.0, 40.0, 20.0),
+    ];
+    let bands = coalesce_bands(&rects);
+    assert_eq!(bands, vec![Rect::new(10.0, 10.0, 40.0, 40.0)]);
+    assert_eq!(covered_pixels(&bands), covered_pixels(&rects));
+}
+
+#[test]
+fn coalesce_bands_keeps_horizontally_adjacent_rects_separate() {
+    let rects = [
+        Rect::new(10.0, 10.0, 40.0, 20.0),
+        Rect::new(50.0, 10.0, 40.0, 20.0),
+    ];
+    let bands = coalesce_bands(&rects);
+    assert_eq!(bands.len(), 2);
+    assert_eq!(covered_pixels(&bands), covered_pixels(&rects));
+}
+
+#[test]
+fn coalesce_bands_keeps_partial_x_overlap_separate() {
+    let rects = [
+        Rect::new(10.0, 10.0, 40.0, 20.0),
+        Rect::new(20.0, 30.0, 40.0, 20.0),
+    ];
+    let bands = coalesce_bands(&rects);
+    assert_eq!(bands.len(), 2);
+    assert_eq!(covered_pixels(&bands), covered_pixels(&rects));
+}
+
+#[test]
+fn coalesce_bands_never_expands_alpha_sensitive_damage() {
+    // Diagonal touching: a bounding merge would repaint two empty corners and change blending.
+    let rects = [
+        Rect::new(0.0, 0.0, 10.0, 10.0),
+        Rect::new(10.0, 10.0, 10.0, 10.0),
+    ];
+    let bands = coalesce_bands(&rects);
+    assert_eq!(bands, rects.to_vec());
+    assert_eq!(covered_pixels(&bands), covered_pixels(&rects));
+}
+
+#[test]
+fn coalesce_bands_preserves_coverage_for_representative_layouts() {
+    let layouts: [&[Rect]; 3] = [
+        &[
+            Rect::new(0.0, 0.0, 20.0, 10.0),
+            Rect::new(0.0, 10.0, 20.0, 10.0),
+            Rect::new(20.0, 0.0, 20.0, 10.0),
+        ],
+        &[
+            Rect::new(0.0, 0.0, 30.0, 10.0),
+            Rect::new(5.0, 10.0, 30.0, 10.0),
+            Rect::new(0.0, 20.0, 30.0, 10.0),
+        ],
+        &[
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Rect::new(0.0, 10.0, 10.0, 10.0),
+            Rect::new(10.0, 0.0, 10.0, 10.0),
+            Rect::new(10.0, 10.0, 10.0, 10.0),
+        ],
+    ];
+    for rects in layouts {
+        let bands = coalesce_bands(rects);
+        assert_eq!(covered_pixels(&bands), covered_pixels(rects));
+        assert!(bands.len() <= rects.len());
+    }
+}

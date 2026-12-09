@@ -295,12 +295,13 @@ if [[ "$SCENARIO" == marquee ]]; then
   DISPLAY="$xwayland_display" "$xtest" marquee 160 150 1460 840 1000 8 12 \
     >/dev/null 2>"$XT_LOG" &
   driver_pid=$!
-  for _ in {1..40}; do
-    grep -q '^XTEST marquee ' "$XT_LOG" 2>/dev/null && break
-    kill -0 "$driver_pid" 2>/dev/null || break
-    pause 0.05
+  # Wait until the helper is actually reaped. A single `wait` can be interrupted
+  # by SIGCHLD from the harness's other children (compositor/Xvfb/XWayland), which
+  # ended the bracket before the 1 s workload finished and made /proc CPU deltas
+  # cover a shorter, non-comparable window. Re-wait while the PID is still alive.
+  while kill -0 "$driver_pid" 2>/dev/null; do
+    wait "$driver_pid" 2>/dev/null || true
   done
-  wait "$driver_pid" 2>/dev/null || true  # completion line precedes final XSync/XCloseDisplay
   driver_pid=''
   T1=$(date +%s%3N)
   after=$(snap)

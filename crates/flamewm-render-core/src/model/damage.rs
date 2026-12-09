@@ -268,7 +268,7 @@ pub fn choose_damage_strategy(input: DamageCostInput<'_>) -> DamageStrategy {
         && metrics.overlap_fraction() >= DAMAGE_OVERLAP_FRACTION
         && metrics.total_fraction() >= DAMAGE_MERGE_AREA_FRACTION
     {
-        return DamageStrategy::MergedRegion(metrics.merged_rect);
+        return DamageStrategy::MergedRegion(coalesced_bound(input.rects, metrics.merged_rect));
     }
     // Sparse few-rect damage stays precise even when its bound is large: two opposite-corner
     // changes must not repaint the space between them.
@@ -300,7 +300,7 @@ pub fn choose_damage_strategy(input: DamageCostInput<'_>) -> DamageStrategy {
         best_cost = costs.batched_px;
     }
     if costs.merged_px < best_cost {
-        best = DamageStrategy::MergedRegion(metrics.merged_rect);
+        best = DamageStrategy::MergedRegion(coalesced_bound(input.rects, metrics.merged_rect));
         best_cost = costs.merged_px;
     }
     if costs.full_px < best_cost {
@@ -591,6 +591,69 @@ fn explained_by_flow_sibling(
     false
 }
 
+/// Jay-derived banded coalescing of damage rects. Rects are grouped into horizontal bands and a
+/// band is folded into the previous one only when both have the same count, identical x-extents in
+/// order, and the previous band ends exactly where this one starts. The union of the rects is then
+/// unchanged, so no touched pixel is lost and no untouched pixel is painted (alpha-safe). Rects
+/// that merely overlap or touch in x are left separate: a bounding rect would paint empty space.
+#[must_use]
+pub fn coalesce_bands(rects: &[Rect]) -> Vec<Rect> {
+    let mut sorted: Vec<Rect> = rects
+        .iter()
+        .copied()
+        .filter(|rect| {
+            rect.x.is_finite()
+                && rect.y.is_finite()
+                && rect.width.is_finite()
+                && rect.height.is_finite()
+                && rect.width > 0.0
+                && rect.height > 0.0
+        })
+        .collect();
+    sorted.sort_by(|a, b| {
+        a.y.total_cmp(&b.y)
+            .then(a.x.total_cmp(&b.x))
+            .then((a.y + a.height).total_cmp(&(b.y + b.height)))
+            .then(a.width.total_cmp(&b.width))
+    });
+    let mut out: Vec<Rect> = Vec::with_capacity(sorted.len());
+    let (mut prev_start, mut prev_y2) = (0usize, f32::NEG_INFINITY);
+    let mut i = 0;
+    while i < sorted.len() {
+        let (y1, y2) = (sorted[i].y, sorted[i].y + sorted[i].height);
+        let mut end = i + 1;
+        while end < sorted.len() && sorted[end].y == y1 && sorted[end].y + sorted[end].height == y2
+        {
+            end += 1;
+        }
+        let band = &sorted[i..end];
+        if prev_y2 == y1
+            && out.len() - prev_start == band.len()
+            && out[prev_start..]
+                .iter()
+                .zip(band)
+                .all(|(a, b)| a.x == b.x && a.width == b.width)
+        {
+            for rect in &mut out[prev_start..] {
+                rect.height = y2 - rect.y;
+            }
+        } else {
+            prev_start = out.len();
+            out.extend_from_slice(band);
+        }
+        prev_y2 = y2;
+        i = end;
+    }
+    out
+}
+
+/// Exact band-collapsed rect for the merged strategy when all damage is one rectangle; otherwise
+/// the measured outward bound. Both cover every input pixel, so the choice cannot lose damage.
+fn coalesced_bound(rects: &[Rect], measured: Rect) -> Rect {
+    let bands = coalesce_bands(rects);
+    if bands.len() == 1 { bands[0] } else { measured }
+}
+
 /// Resolves node-tracked mutations into surface damage.
 ///
 /// Every node whose old or new box (or content extent) differs is damaged at both places.
@@ -645,7 +708,10 @@ fn resolve_node_damage(
         return SurfaceDamage::None;
     }
     let viewport_area = viewport.width.max(0.0) * viewport.height.max(0.0);
-    let Some(set) = DamageRegions::new(&regions) else {
+    // Feed the existing region merge coverage-preserving bands: the input Vec is shorter before
+    // `DamageRegions::new` scans it, and the exact-x rule forbids painting untouched gaps.
+    let bands = coalesce_bands(&regions);
+    let Some(set) = DamageRegions::new(&bands) else {
         // Too many disjoint boxes to track: one bounding rect, still clipped and bounded.
         let bound = regions.iter().copied().fold(regions[0], union_two);
         return if bound.width * bound.height > viewport_area * DAMAGE_FULL_AREA_FRACTION {
