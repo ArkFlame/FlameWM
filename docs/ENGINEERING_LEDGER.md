@@ -288,3 +288,13 @@ No landed fix exists for any OPEN row. Scout closures carry no artifact path in 
   uncompilable (`flamewm-lock` `wl_buffer` non-exhaustive) and is fixed in `7708bc5e9`.
   The v0.2.34 DRM+multi-GPU count of 7645 was not reproduced; the 0.2.35 wave records no new
   test totals. Evidence: CHANGELOG.md 0.2.35-unreleased.
+- `REG-01` 0.2.35 post-release review (read-only, nothing run), OPEN: `flamewm-reactor`
+  `ChildPipe::wait` gives up after 250 ms and `Drop` kills first, so a slow helper loses its
+  exit status; fix: reap timed-out children on later ticks. `flamewm-tray` `theme_icon_name`
+  drops absolute-path icon names, so path-only icons (no pixmap) show nothing; fix: route
+  absolute `.png`/`.svg` through the icon resolver. Notification `image-path` refuses a
+  symlinked file; fix: canonicalize then open NOFOLLOW. `assistant_taskbar_icon` still
+  defaults true while the assistant is off. `sender_pin` denies calls within 1 s of a failed
+  owner lookup. Scan T/U residuals: XWayland configure `value as i32`
+  (`xwayland.rs` ~1546), `control/*` RefCell reentrancy unchecked, dev scripts
+  (`build-iso.sh` hardcoded path, `scripts/gate` /tmp, `bash -c` in pool-run/look-capture).
