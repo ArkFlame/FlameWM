@@ -2,9 +2,10 @@
 //!
 //! `xdg-desktop-portal` forwards `Screenshot(handle, app_id, window, options)` here and takes the
 //! answer as the reply itself: `(response u, results a{sv})`, with `uri` holding the saved PNG.
-//! Only the non-interactive path exists: `interactive=true` is refused with response 2 because the
-//! selection UI is not served by this backend. The pixels come from the full output: zwlr-screencopy
-//! on a native Wayland session, the X11 root otherwise.
+//! `interactive=true` is refused with response 2 because the selection UI is not served by this
+//! backend. Non-interactive calls are also refused with response 2 until a consent source exists
+//! (see `CONSENT_SOURCE_AVAILABLE`), so nothing is written without the user's consent. The pixels
+//! come from the full output: zwlr-screencopy on a native Wayland session, the X11 root otherwise.
 //!
 //! The bus is driven through `flamewm-dbus-reactor::BusPump`, the owner of D-Bus I/O.
 
@@ -241,10 +242,20 @@ fn capture_to_file() -> Result<String, String> {
     Ok(file_uri(&path))
 }
 
+/// No consent source exists to this backend: the frontend's permission store is not consulted here
+/// and no prompt UI is served. A non-interactive call would otherwise write a full-output PNG to
+/// `Pictures/Screenshots` with no user consent, so every such call is refused (response 2,
+/// fail-closed) until a consent source is wired in and this flag flips.
+const CONSENT_SOURCE_AVAILABLE: bool = false;
+
 /// Answers one call: `(response, uri)`. Every failure becomes response 2 and a stderr line.
 fn answer(request: &Request) -> (u32, Option<String>) {
     if request.interactive {
         eprintln!("flamewm-screenshot portal: interactive screenshots are not supported");
+        return (RESPONSE_OTHER, None);
+    }
+    if !CONSENT_SOURCE_AVAILABLE {
+        eprintln!("flamewm-screenshot portal: refused non-interactive capture: no consent source");
         return (RESPONSE_OTHER, None);
     }
     match capture_to_file() {
@@ -412,6 +423,13 @@ mod tests {
             entries[0].1,
             MessageItem::Variant(Box::new(MessageItem::Str("file:///tmp/a.png".into())))
         );
+    }
+
+    #[test]
+    fn non_interactive_capture_is_refused_without_consent_source() {
+        let (response, uri) = answer(&Request { interactive: false });
+        assert_eq!(response, RESPONSE_OTHER);
+        assert_eq!(uri, None);
     }
 
     #[test]

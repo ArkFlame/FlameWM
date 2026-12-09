@@ -30,6 +30,25 @@ check 'portals.conf does not select flamewm for ScreenCast' \
     not_contains 'org.freedesktop.impl.portal.ScreenCast=' "$(<"$CONF")"
 check 'portals.conf keeps the generic backend fallback' grep -qxF 'default=gtk;kde;' "$CONF"
 
+# Packaging paths: frontends discover the backend under portals/ and read portals.conf from the
+# xdg-desktop-portal/ directory. Both the staged package and the install manifest must agree.
+MANIFEST="$ROOT/packaging/install-manifest.txt"
+PACKAGE="$ROOT/scripts/package"
+check 'install manifest ships flamewm.portal to portals/' grep -qE \
+    '^packaging/xdg-desktop-portal/flamewm\.portal[[:space:]]+usr/share/xdg-desktop-portal/portals/flamewm\.portal$' "$MANIFEST"
+check 'install manifest ships flamewm-portals.conf to xdg-desktop-portal/' grep -qE \
+    '^packaging/xdg-desktop-portal/flamewm-portals\.conf[[:space:]]+usr/share/xdg-desktop-portal/flamewm-portals\.conf$' "$MANIFEST"
+check 'package stages flamewm.portal to portals/' grep -qF \
+    '"$STAGE/usr/share/xdg-desktop-portal/portals/flamewm.portal"' "$PACKAGE"
+check 'package stages flamewm-portals.conf to xdg-desktop-portal/' grep -qF \
+    '"$STAGE/usr/share/xdg-desktop-portal/flamewm-portals.conf"' "$PACKAGE"
+
+# Fail-closed consent: the Screenshot backend must refuse non-interactive captures until a consent
+# source exists, so no full-output PNG is written without the user's consent.
+PORTAL_RS="$ROOT/crates/flamewm-screenshot/src/portal.rs"
+check 'screenshot portal refuses non-interactive capture without consent' \
+    grep -qxF 'const CONSENT_SOURCE_AVAILABLE: bool = false;' "$PORTAL_RS"
+
 # Behavioral X11 identity check: the wrapper must overwrite a foreign desktop name, not merely
 # fill an empty one, so portal config selection matches this session. No session is started:
 # --check execs a stub that prints the effective value.
