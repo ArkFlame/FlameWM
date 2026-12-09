@@ -468,6 +468,8 @@ impl<C: Connection> Wm<'_, C> {
         };
         let mut source = X11ThumbSource {
             conn: self.conn,
+            lock_atom: self.atoms.session_locked,
+            root: self.conn.setup().roots[self.screen_num].root,
             iconic: &iconic,
             redirected_frame: &redirected_frame,
         };

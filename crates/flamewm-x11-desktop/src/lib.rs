@@ -89,10 +89,14 @@ impl LockStateWriter for SessionLockChannel {
                 AtomEnum::CARDINAL,
                 &[u32::from(locked)],
             )
+            .map_err(FlameError::io)?
+            .check()
             .map_err(FlameError::io)?;
         if !locked {
             self.conn
                 .delete_property(self.root, self.atom)
+                .map_err(FlameError::io)?
+                .check()
                 .map_err(FlameError::io)?;
         }
         self.conn.flush().map_err(FlameError::io)

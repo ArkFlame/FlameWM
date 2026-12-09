@@ -7,9 +7,7 @@
 
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::ConnectionExt as _;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat, MapState};
-
-use crate::atoms::SESSION_LOCKED_PROPERTY;
+use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, ImageFormat, MapState};
 
 use super::switcher_thumb_provider::{Capture, ThumbSource, WindowState};
 
@@ -20,6 +18,10 @@ fn locked_value(value: u32) -> bool {
 
 pub(crate) struct X11ThumbSource<'a, C: Connection> {
     pub(crate) conn: &'a C,
+    /// Pre-interned by `Atoms`; no InternAtom round trip per lock observation.
+    pub(crate) lock_atom: Atom,
+    /// DISPLAY-selected screen's root, where the supervisor publishes the lock property.
+    pub(crate) root: u32,
     /// WM-owned iconic state, which X does not expose directly.
     pub(crate) iconic: &'a dyn Fn(u32) -> bool,
     /// The redirected frame that contains this client, if the WM redirected it.
@@ -37,20 +39,8 @@ impl<C: Connection> ThumbSource for X11ThumbSource<'_, C> {
     }
 
     fn session_locked(&mut self) -> bool {
-        let Ok(cookie) = self
-            .conn
-            .intern_atom(false, SESSION_LOCKED_PROPERTY.as_bytes())
-        else {
-            return false;
-        };
-        let Ok(atom) = cookie.reply() else {
-            return false;
-        };
-        let Some(root) = self.conn.setup().roots.first().map(|screen| screen.root) else {
-            return false;
-        };
         self.conn
-            .get_property(false, root, atom.atom, AtomEnum::CARDINAL, 0, 1)
+            .get_property(false, self.root, self.lock_atom, AtomEnum::CARDINAL, 0, 1)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .and_then(|reply| {
@@ -109,7 +99,16 @@ impl<C: Connection> X11ThumbSource<'_, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atoms::SESSION_LOCKED_PROPERTY;
     use x11rb::COPY_FROM_PARENT;
+
+    fn lock_atom<C: Connection>(conn: &C) -> Atom {
+        conn.intern_atom(false, SESSION_LOCKED_PROPERTY.as_bytes())
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom
+    }
 
     #[test]
     fn only_explicit_one_locks() {
@@ -180,6 +179,8 @@ mod tests {
         let redirected = |w: u32| (w == client).then_some(frame);
         let mut source = X11ThumbSource {
             conn: &conn,
+            lock_atom: lock_atom(&conn),
+            root: screen.root,
             iconic: &iconic,
             redirected_frame: &redirected,
         };
@@ -287,6 +288,8 @@ mod tests {
             budget.begin_turn();
             let mut source = X11ThumbSource {
                 conn: &conn,
+                lock_atom: lock_atom(&conn),
+                root: screen.root,
                 iconic: &iconic,
                 redirected_frame: &redirected,
             };

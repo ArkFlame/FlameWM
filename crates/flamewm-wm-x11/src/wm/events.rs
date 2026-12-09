@@ -1,5 +1,6 @@
 use super::raw_keys::is_escape_chord;
 use super::*;
+use x11rb::protocol::xproto::GetPropertyReply;
 
 impl<C: Connection> Wm<'_, C> {
     /// Dispatches one event. A request that raced a client's destruction (`BadWindow` and friends)
@@ -553,7 +554,7 @@ impl<C: Connection> Wm<'_, C> {
             // fastest signal to drop cached pre-lock pixels. Unrelated properties are
             // ignored by the hook; the source's typed read stays authoritative.
             if atom == self.atoms.session_locked {
-                let locked_now = self.read_first_cardinal(window, atom) == Some(1);
+                let locked_now = self.read_typed_root_cardinal(window, atom) == Some(1);
                 self.switcher_thumbs.on_root_lock_property(
                     window,
                     atom,
@@ -783,6 +784,18 @@ impl<C: Connection> Wm<'_, C> {
             .and_then(|values| values.first().copied())
     }
 
+    /// Lock-flag read with the thumbnail source's CARDINAL type check: a format-32
+    /// property of another type must not invalidate cached pre-lock pixels.
+    fn read_typed_root_cardinal(&self, window: Window, atom: Atom) -> Option<u32> {
+        self.conn
+            .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
+            .ok()?
+            .reply()
+            .ok()
+            .as_ref()
+            .and_then(typed_cardinal_first)
+    }
+
     fn is_maximize_atom(&self, atom: Atom) -> bool {
         atom == self.atoms.net_wm_state_maximized_horz
             || atom == self.atoms.net_wm_state_maximized_vert
@@ -978,6 +991,13 @@ fn switch_target(
         .find(|&client| Some(client) != active && eligible(client))
 }
 
+/// Accepts the first value only for an actual CARDINAL property.
+fn typed_cardinal_first(reply: &GetPropertyReply) -> Option<u32> {
+    (reply.type_ == u32::from(AtomEnum::CARDINAL))
+        .then(|| reply.value32()?.next())
+        .flatten()
+}
+
 #[cfg(test)]
 mod window_switch_tests {
     use super::*;
@@ -1035,5 +1055,30 @@ mod desktop_adoption_tests {
             external_desktop_target(Some(flamewm_api::workspace::MAX_WORKSPACES as u32)),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod lock_property_type_tests {
+    use super::*;
+
+    fn reply(type_: u32) -> GetPropertyReply {
+        GetPropertyReply {
+            format: 32,
+            sequence: 0,
+            length: 1,
+            type_,
+            bytes_after: 0,
+            value_len: 1,
+            value: 1u32.to_ne_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn non_cardinal_root_lock_property_is_ignored() {
+        let cardinal = u32::from(AtomEnum::CARDINAL);
+        assert_eq!(typed_cardinal_first(&reply(cardinal)), Some(1));
+        assert_eq!(typed_cardinal_first(&reply(cardinal + 1)), None);
+        assert_eq!(typed_cardinal_first(&reply(0)), None);
     }
 }

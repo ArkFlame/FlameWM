@@ -106,8 +106,8 @@ impl ThumbProvider {
         // A lock observation is authoritative immediately: never serve pre-lock pixels, even
         // before the next pump gets a chance to refresh the property.
         if self.lock_cached || self.was_locked {
-            // Never serve pre-lock pixels, but keep the capture queued: pump() refuses
-            // to consume pending entries while locked, so it runs right after unlock.
+            // Drop stale queued captures; this key is re-queued below and the UI re-requests
+            // after unlock. pump() refuses to capture while the lock is observed.
             self.drop_locked_cache();
         }
         let hit = !self.dirty.contains(&key.window) && self.cache.get(key).is_some();

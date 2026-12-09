@@ -242,49 +242,38 @@ fn release_lock_session(active: &AtomicBool) {
 /// Starts the lock screen. The lock binary is spawned detached; a supervisor
 /// thread respawns it if it crashes so the screen cannot silently unlock.
 pub fn start_lock_screen() -> FlameResult<()> {
-    let active = active_lock_flag();
     match current_lock_program() {
         LockProgram::Screen(program) => {
             let channel = std::sync::Arc::new(SessionLockChannel::connect()?);
-            start_lock_screen_with(program, spawn_supervisor_thread, channel, active)
+            start_lock_screen_with(
+                program,
+                spawn_supervisor_thread,
+                channel,
+                active_lock_flag(),
+            )
         }
-        LockProgram::Loginctl => start_loginctl_lock_with(
+        LockProgram::Loginctl => run_loginctl_lock(
             || Command::new("loginctl").arg("lock-session").status(),
-            std::sync::Arc::new(SessionLockChannel::connect()?),
-            active,
+            None,
         ),
     }
 }
 
-/// Publishes lock state before asking a third-party locker to paint, under the
-/// same single-instance guard as the supervised path. A failed command rolls the
-/// publication back; a successful one keeps it set because there is no child
-/// whose exit could signal an unlock.
-fn start_loginctl_lock_with(
+/// Third-party locker path: there is no first-party child whose exit can signal
+/// an unlock, so the root property must stay untouched here. `property` exists
+/// only as a test seam; production never opens a channel on this path.
+fn run_loginctl_lock(
     run: impl FnOnce() -> std::io::Result<ExitStatus>,
-    lock_state: std::sync::Arc<dyn LockStateWriter>,
-    active: std::sync::Arc<AtomicBool>,
+    _property: Option<&dyn LockStateWriter>,
 ) -> FlameResult<()> {
-    acquire_lock_session(&active)?;
-    if let Err(error) = lock_state.write(true) {
-        release_lock_session(&active);
-        return Err(error);
-    }
-    let result = match run() {
+    match run() {
         Ok(status) if status.success() => Ok(()),
         Ok(_) => Err(FlameError::new(
             ErrorCode::PermissionDenied,
             "session action command failed",
         )),
         Err(error) => Err(FlameError::io(error)),
-    };
-    if result.is_err() {
-        let _ = lock_state.write(false);
     }
-    // No supervisor owns the slot on this path: the property stays published
-    // after success, but the slot must not block a later supervised lock.
-    release_lock_session(&active);
-    result
 }
 
 /// Spawns the supervisor thread; the thread takes the lock child from `slot`.
@@ -874,30 +863,21 @@ mod lock_start_tests {
     }
 
     #[test]
-    fn loginctl_path_publishes_and_rolls_back_only_on_command_failure() {
+    fn loginctl_path_leaves_lock_property_untouched() {
         let (lock_state, writes) = recording_writer();
-        let active = isolated_flag();
-        start_loginctl_lock_with(
-            || Ok(ExitStatus::from_raw(0)),
-            std::sync::Arc::clone(&lock_state),
-            std::sync::Arc::clone(&active),
-        )
-        .expect("loginctl lock");
-        assert_eq!(
-            *writes.lock().unwrap_or_else(PoisonError::into_inner),
-            vec![true]
-        );
-        assert!(!active.load(Ordering::Acquire));
-
-        let result = start_loginctl_lock_with(
+        run_loginctl_lock(|| Ok(ExitStatus::from_raw(0)), Some(lock_state.as_ref()))
+            .expect("loginctl lock");
+        let result = run_loginctl_lock(
             || Err(std::io::Error::other("loginctl failed")),
-            lock_state,
-            active,
+            Some(lock_state.as_ref()),
         );
         assert!(result.is_err());
-        assert_eq!(
-            *writes.lock().unwrap_or_else(PoisonError::into_inner),
-            vec![true, true, false]
+        assert!(
+            writes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "unsupervised third-party lock must not publish root state"
         );
     }
 }
