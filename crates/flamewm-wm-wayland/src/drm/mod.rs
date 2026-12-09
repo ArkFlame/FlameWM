@@ -754,12 +754,15 @@ fn fail_pending_when_gated(gate: Option<&'static str>, fail: impl FnOnce()) -> b
     }
 }
 
-/// The first error of an epoch quiesces the notifier. Repeated errors before activation are no-ops.
-fn quiesce_drm_error(quiesced: &mut bool) -> bool {
+/// A new error starts a new epoch: the attempted marker is cleared so this device loss gets its own
+/// bounded rebuild. Repeated errors before activation are no-ops.
+fn quiesce_drm_error(quiesced: &mut bool, epoch: &mut u64, attempted: &mut Option<u64>) -> bool {
     if *quiesced {
         return false;
     }
     *quiesced = true;
+    *epoch = epoch.wrapping_add(1);
+    *attempted = None;
     true
 }
 
@@ -770,7 +773,6 @@ fn allow_drm_rebuild(quiesced: &mut bool, epoch: &mut u64, attempted: &mut Optio
         return false;
     }
     *quiesced = false;
-    *epoch = epoch.wrapping_add(1);
     *attempted = Some(*epoch);
     true
 }
@@ -819,6 +821,15 @@ impl Drm {
     fn next_surface_generation(&mut self) -> u64 {
         self.surface_generation = next_generation(self.surface_generation);
         self.surface_generation
+    }
+
+    /// Starts a fresh error epoch and clears the consumed rebuild marker.
+    fn quiesce_error_epoch(&mut self) -> bool {
+        quiesce_drm_error(
+            &mut self.error_quiesced,
+            &mut self.drm_error_epoch,
+            &mut self.rebuild_attempted_epoch,
+        )
     }
 
     /// Consumes the one rebuild allowed for this error epoch. Borrowing the three fields inside the
@@ -2351,7 +2362,7 @@ mod input_retry_tests {
     use super::{
         FRAME_RETRY, FrameDecision, INPUT_RETRY_ATTEMPTS, MAX_RETRIES, allow_drm_rebuild,
         input_retry_delay, plan_frame_not_before, quiesce_drm_error, retry_delay_from,
-        retry_owed_not_before,
+        retry_owed_not_before, timer_generation_matches,
     };
     use std::time::{Duration, Instant};
 
@@ -2378,35 +2389,52 @@ mod input_retry_tests {
         assert_eq!(input_retry_delay(u32::MAX), None);
     }
 
-    /// One error per epoch quiesces the notifier; an activation unlocks one rebuild, and a repeated
-    /// error in the same epoch cannot unlock a second one.
+    /// Each distinct error starts a new epoch and gets one bounded rebuild; repeated errors in that
+    /// epoch are silent and a second activation without a new error gets no second attempt.
     #[test]
     fn error_quiesces_once_per_epoch_then_allows_rebuild() {
         let mut quiesced = false;
         let mut epoch = 0u64;
         let mut attempted = None;
-        assert!(quiesce_drm_error(&mut quiesced));
-        assert!(!quiesce_drm_error(&mut quiesced));
-        assert!(allow_drm_rebuild(&mut quiesced, &mut epoch, &mut attempted));
+        assert!(quiesce_drm_error(&mut quiesced, &mut epoch, &mut attempted));
         assert_eq!(epoch, 1);
+        assert_eq!(attempted, None);
+        assert!(!quiesce_drm_error(
+            &mut quiesced,
+            &mut epoch,
+            &mut attempted
+        ));
+        assert!(allow_drm_rebuild(&mut quiesced, &mut epoch, &mut attempted));
+        assert_eq!(attempted, Some(1));
         assert!(!allow_drm_rebuild(
             &mut quiesced,
             &mut epoch,
             &mut attempted
         ));
-        assert!(quiesce_drm_error(&mut quiesced));
-        assert!(!quiesce_drm_error(&mut quiesced));
-        assert!(!allow_drm_rebuild(
+        // A later error in the same epoch starts epoch 2 and frees the consumed marker.
+        assert!(quiesce_drm_error(&mut quiesced, &mut epoch, &mut attempted));
+        assert_eq!(epoch, 2);
+        assert_eq!(attempted, None);
+        assert!(!quiesce_drm_error(
             &mut quiesced,
             &mut epoch,
             &mut attempted
         ));
-        let mut fresh_activation = None;
-        assert!(allow_drm_rebuild(
-            &mut quiesced,
-            &mut epoch,
-            &mut fresh_activation
-        ));
+        assert!(allow_drm_rebuild(&mut quiesced, &mut epoch, &mut attempted));
+        assert_eq!(attempted, Some(2));
+    }
+
+    /// A stale watchdog fires on a reused CRTC but must not forget the current surface's live token.
+    #[test]
+    fn stale_timer_does_not_clear_current_token() {
+        let current_token = Some(42u64);
+        assert!(!timer_generation_matches((4, 1), 4, 2));
+        let after = if timer_generation_matches((4, 1), 4, 2) {
+            None
+        } else {
+            current_token
+        };
+        assert_eq!(after, Some(42));
     }
 
     /// The retry budget belongs to one output: exhausting it escalates there while the other output

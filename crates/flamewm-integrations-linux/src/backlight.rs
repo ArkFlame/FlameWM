@@ -85,6 +85,8 @@ pub struct BacklightProvider {
     /// Set for one media-key action: `set_percent` queues the call on the reactor-driven bus
     /// instead of blocking the input path until logind answers.
     queued: Cell<bool>,
+    /// Generation observed once by the input path, consumed by the next `set_percent` fence.
+    observed_generation: Cell<Option<u64>>,
     /// Calls awaiting a reply, by D-Bus serial.
     pending: HashMap<u32, PendingWrite>,
     /// A queued write finished; the loop must re-read the device and publish the final level.
@@ -130,7 +132,13 @@ impl BacklightProvider {
     /// when both paths fail. `generation` must match the last observation. In queued mode the
     /// logind call is sent without waiting; the reactor drains the reply and completes the write.
     pub fn set_percent(&mut self, percent: u8, generation: u64) -> FlameResult<()> {
-        if generation != self.snapshot().generation {
+        // The media key already observed the device; fence against that observation instead of
+        // reading sysfs a second time on the input path.
+        let current = self
+            .observed_generation
+            .take()
+            .unwrap_or_else(|| self.snapshot().generation);
+        if generation != current {
             return Err(FlameError::stale("stale backlight generation"));
         }
         let Some(device) = self.device.as_ref() else {
@@ -157,6 +165,15 @@ impl BacklightProvider {
     /// Enables reactor-driven writes for one input-path action.
     pub fn set_queued(&self, queued: bool) {
         self.queued.set(queued);
+    }
+
+    /// Reuses the generation already read on the input path, avoiding a second sysfs read.
+    pub fn set_observed_generation(&self, generation: u64) {
+        self.observed_generation.set(Some(generation));
+    }
+
+    pub fn clear_observed_generation(&self) {
+        self.observed_generation.set(None);
     }
 
     /// System-bus fd the compositor watches for `SetBrightness` replies.
@@ -229,6 +246,15 @@ impl BacklightProvider {
         self.last_queued.set(Some(percent));
     }
 
+    /// A direct sysfs write is the newest completion: fence older pending writes from rewriting it.
+    fn finish_direct(&mut self, generation: u64) {
+        let rank = (generation, self.next_seq);
+        self.next_seq += 1;
+        self.completed_rank = Some(self.completed_rank.map_or(rank, |done| done.max(rank)));
+        self.last_queued.set(None);
+        self.completed.set(true);
+    }
+
     /// Queues `SetBrightness` on the reactor-driven bus. If the call cannot even be queued, fall
     /// back to sysfs in this turn so a media key is never lost.
     fn queue_logind(
@@ -240,7 +266,7 @@ impl BacklightProvider {
     ) -> FlameResult<()> {
         let Some(pump) = self.pump.as_ref() else {
             let sysfs = write_sysfs(&self.root, device, raw);
-            self.completed.set(true);
+            self.finish_direct(generation);
             return sysfs.map_err(|error| {
                 FlameError::unavailable(format!(
                     "backlight write failed: logind: system bus is unavailable; sysfs: {}",
@@ -263,7 +289,7 @@ impl BacklightProvider {
             }
             Err(error) => {
                 let sysfs = write_sysfs(&self.root, device, raw);
-                self.completed.set(true);
+                self.finish_direct(generation);
                 sysfs.map_err(|sysfs_error| {
                     FlameError::unavailable(format!(
                         "backlight write failed: logind: {}; sysfs: {}",
@@ -280,7 +306,7 @@ impl BacklightProvider {
         if self.pending.is_empty() {
             return;
         }
-        let mut errors = Vec::new();
+        let mut errors: Option<Vec<String>> = None;
         let mut completed = self.completed_rank;
         if let Some(pump) = self.pump.as_ref() {
             let mut pending = std::mem::take(&mut self.pending);
@@ -299,10 +325,13 @@ impl BacklightProvider {
                         .read1::<String>()
                         .unwrap_or_else(|_| "logind rejected SetBrightness".to_owned());
                     if let Err(error) = write_sysfs(root, &write.device, write.raw) {
-                        errors.push(format!(
-                            "backlight write failed: logind: {detail}; sysfs: {}",
-                            error.message
-                        ));
+                        Self::note_error(
+                            &mut errors,
+                            format!(
+                                "backlight write failed: logind: {detail}; sysfs: {}",
+                                error.message
+                            ),
+                        );
                     }
                 }
                 let rank = (write.generation, write.seq);
@@ -313,8 +342,10 @@ impl BacklightProvider {
         }
         self.expire(Instant::now(), &mut errors, &mut completed);
         self.completed_rank = completed;
-        for error in errors {
-            eprintln!("flamewm-wayland: {error}");
+        if let Some(errors) = errors {
+            for error in errors {
+                eprintln!("flamewm-wayland: {error}");
+            }
         }
         if self.pending.is_empty() {
             self.completed.set(true);
@@ -322,13 +353,25 @@ impl BacklightProvider {
         }
     }
 
+    /// Allocates the error list only when a write actually failed.
+    fn note_error(errors: &mut Option<Vec<String>>, message: String) {
+        errors.get_or_insert_with(Vec::new).push(message);
+    }
+
     /// Applies the sysfs fallback for calls that outlived their reply deadline.
     fn expire(
         &mut self,
         now: Instant,
-        errors: &mut Vec<String>,
+        errors: &mut Option<Vec<String>>,
         completed: &mut Option<(u64, u64)>,
     ) {
+        // Most reply wakes are not deadline wakes: skip building and sorting an overdue list.
+        if self
+            .earliest_deadline()
+            .is_none_or(|deadline| deadline > now)
+        {
+            return;
+        }
         let mut overdue = self
             .pending
             .iter()
@@ -344,10 +387,10 @@ impl BacklightProvider {
             if Self::fallback_allowed(*completed, write.generation, write.seq)
                 && let Err(error) = write_sysfs(&self.root, &write.device, write.raw)
             {
-                errors.push(format!(
-                    "backlight write timed out; sysfs: {}",
-                    error.message
-                ));
+                Self::note_error(
+                    errors,
+                    format!("backlight write timed out; sysfs: {}", error.message),
+                );
             }
             let rank = (write.generation, write.seq);
             *completed = Some((*completed).map_or(rank, |done| done.max(rank)));
@@ -361,6 +404,7 @@ impl BacklightProvider {
             root,
             snapshot: BrightnessSnapshot::default(),
             queued: Cell::new(false),
+            observed_generation: Cell::new(None),
             pending: HashMap::new(),
             completed: Cell::new(false),
             wake_armed: Cell::new(false),
@@ -437,9 +481,17 @@ fn discover(root: &Path) -> Option<BacklightDevice> {
 }
 
 fn read_text(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|text| text.trim().to_owned())
+    let mut text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    if trimmed.len() != text.len() {
+        let start = text.len() - text.trim_start().len();
+        let end = start + trimmed.len();
+        if start > 0 {
+            text.drain(..start);
+        }
+        text.truncate(end - start);
+    }
+    Some(text)
 }
 
 fn read_u32(path: &Path) -> Option<u32> {
@@ -583,6 +635,7 @@ mod tests {
             root: root.clone(),
             snapshot: BrightnessSnapshot::default(),
             queued: Cell::new(false),
+            observed_generation: Cell::new(None),
             pending: HashMap::new(),
             completed: Cell::new(false),
             wake_armed: Cell::new(false),
@@ -678,6 +731,7 @@ mod tests {
             root: root.clone(),
             snapshot: BrightnessSnapshot::default(),
             queued: Cell::new(true),
+            observed_generation: Cell::new(None),
             pending: HashMap::new(),
             completed: Cell::new(false),
             wake_armed: Cell::new(false),
@@ -716,6 +770,52 @@ mod tests {
             std::fs::read_to_string(root.join("intel_backlight").join("brightness"))
                 .expect("brightness"),
             "31200"
+        );
+    }
+
+    #[test]
+    fn a_direct_write_fences_an_older_pending_fallback() {
+        let root = scratch("direct-fence");
+        panel(&root, "intel_backlight", "raw", 48_000, 24_000);
+        let mut provider = BacklightProvider {
+            pump: None,
+            device: discover(&root),
+            root: root.clone(),
+            snapshot: BrightnessSnapshot::default(),
+            queued: Cell::new(true),
+            observed_generation: Cell::new(None),
+            pending: HashMap::new(),
+            completed: Cell::new(false),
+            wake_armed: Cell::new(false),
+            completed_rank: None,
+            next_seq: 0,
+            last_queued: Cell::new(None),
+            timer_armed: Cell::new(false),
+        };
+        let generation = provider.snapshot().generation;
+        provider.record_pending(
+            1,
+            "intel_backlight",
+            raw_from_percent(45, 48_000),
+            45,
+            generation,
+        );
+        provider.set_observed_generation(generation);
+        provider
+            .set_percent(65, generation)
+            .expect("direct sysfs write");
+        let brightness = || {
+            std::fs::read_to_string(root.join("intel_backlight").join("brightness"))
+                .expect("brightness")
+        };
+        assert_eq!(brightness(), "31200");
+        assert_eq!(provider.queued_target(), None);
+        provider.pending.get_mut(&1).expect("older call").deadline = Instant::now();
+        provider.drain_reply();
+        assert_eq!(
+            brightness(),
+            "31200",
+            "an older write must not overwrite the new level"
         );
     }
 

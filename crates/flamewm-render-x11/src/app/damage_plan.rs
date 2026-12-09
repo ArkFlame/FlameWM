@@ -497,13 +497,20 @@ fn bounded_region(region: PixelRegion, viewport: (u32, u32)) -> Option<PixelRegi
 
 /// Retained clip semantics: a device pixel survives only when it lies wholly inside every clip
 /// (the same ceil/floor cut the AA painter applies to runs). `PushClip` rects are scaled first.
-fn inside_clips(clips: &[Rect], x: i32, y: i32) -> bool {
-    clips.iter().all(|clip| {
-        x >= clip.x.ceil() as i32
-            && x + 1 <= (clip.x + clip.width).floor() as i32
-            && y >= clip.y.ceil() as i32
-            && y + 1 <= (clip.y + clip.height).floor() as i32
-    })
+/// Fold the whole stack into one inclusive-left/exclusive-right box once per command instead of
+/// walking it for every stroke pixel.
+fn clip_pixel_bounds(clips: &[Rect]) -> Option<(i32, i32, i32, i32)> {
+    if clips.is_empty() {
+        return None;
+    }
+    let (mut left, mut top, mut right, mut bottom) = (i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+    for clip in clips {
+        left = left.max(clip.x.ceil() as i32);
+        top = top.max(clip.y.ceil() as i32);
+        right = right.min((clip.x + clip.width).floor() as i32);
+        bottom = bottom.min((clip.y + clip.height).floor() as i32);
+    }
+    Some((left, top, right, bottom))
 }
 
 /// Rasterizes only the two supported rect primitives into `region`. Every other command is a
@@ -600,6 +607,7 @@ fn rasterize_coverage(
                 let thickness = thickness.min(width_px / 2).min(height / 2).max(1);
                 let radius =
                     clamp_radius(width_px, height, (*radius * scale).round().max(0.0) as u32);
+                let clip = clip_pixel_bounds(&clips);
                 let mut runs = Vec::new();
                 for row in 0..height {
                     stroke_row_runs_into(&mut runs, width_px, height, radius, thickness, row);
@@ -608,7 +616,13 @@ fn rasterize_coverage(
                         for col in start..start.saturating_add(len) {
                             let px = x.saturating_add(col as i32);
                             let py = y.saturating_add(row as i32);
-                            if inside_clips(&clips, px, py) {
+                            let visible = match clip {
+                                None => true,
+                                Some((left, top, right, bottom)) => {
+                                    px >= left && px < right && py >= top && py < bottom
+                                }
+                            };
+                            if visible {
                                 buffer.blend(px, py, src);
                             }
                         }
@@ -640,25 +654,36 @@ pub(crate) fn stroke_coverage_xor(
     if old_pixels == new_pixels {
         return Some(Vec::new());
     }
-    let mut rects = Vec::new();
-    for (index, (before, after)) in old_pixels.iter().zip(&new_pixels).enumerate() {
-        if before != after {
-            let x = region
-                .x
-                .saturating_add((index % region.width as usize) as i32);
-            let y = region
-                .y
-                .saturating_add((index / region.width as usize) as i32);
-            rects.push(Rect {
-                x: x as f32,
-                y: y as f32,
-                width: 1.0,
+    // Emit merged horizontal runs, not one 1x1 rect per changed pixel: coalesce_bands then sorts
+    // O(runs) bands instead of O(changed pixels) rects, with the same exact pixel union.
+    let mut bands = Vec::new();
+    let width = region.width as usize;
+    for (row, (old_row, new_row)) in old_pixels
+        .chunks_exact(width)
+        .zip(new_pixels.chunks_exact(width))
+        .enumerate()
+    {
+        let y = region.y.saturating_add(row as i32) as f32;
+        let mut col = 0usize;
+        while col < width {
+            if old_row[col] == new_row[col] {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            while col < width && old_row[col] != new_row[col] {
+                col += 1;
+            }
+            bands.push(Rect {
+                x: region.x.saturating_add(start as i32) as f32,
+                y,
+                width: (col - start) as f32,
                 height: 1.0,
             });
         }
     }
     Some(
-        coalesce_bands(&rects)
+        coalesce_bands(&bands)
             .into_iter()
             .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
             .map(|rect| PixelRegion {
@@ -944,6 +969,24 @@ mod region_tests {
         let changed =
             stroke_coverage_xor(&old, &recoloured, 1.0, whole, VIEW).expect("recoloured rect");
         assert!(!changed.is_empty());
+    }
+
+    #[test]
+    fn one_hundred_pixel_changed_row_is_one_band() {
+        let old = vec![fill(0.0, 0.0, 100.0, 1.0, 128)];
+        let new = vec![fill(0.0, 0.0, 100.0, 1.0, 255)];
+        let region = PixelRegion {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 1,
+        };
+        let strips = stroke_coverage_xor(&old, &new, 1.0, region, VIEW).expect("changed row");
+        assert_eq!(
+            strips,
+            vec![region],
+            "one contiguous 100px row must emit a single band"
+        );
     }
 
     /// A close move paints two thin edge bands; a far jump paints two wider bands. The exact

@@ -114,12 +114,12 @@ pub(super) fn on_pageflip_stall(
     let current = u32::from(d.surfaces[index].crtc);
     let current_generation = d.surfaces[index].generation;
     if !timer_generation_matches((crtc, generation), current, current_generation) {
-        // The CRTC was reused by a newer surface: this timer has no authority over it.
-        d.surfaces[index].stall_token = None;
+        // The CRTC was reused by a newer surface: this timer has no authority over it. Only the
+        // firing source is dropped; the current surface's token may belong to a live flip.
         return TimeoutAction::Drop;
     }
     let Some(queued_at) = d.surfaces[index].flip_queued_at else {
-        d.surfaces[index].stall_token = None;
+        // No flip for this generation: drop the fired source without forgetting a live token.
         return TimeoutAction::Drop;
     };
     let elapsed = queued_at.elapsed();
@@ -226,7 +226,7 @@ pub(super) fn on_drm_event(
             let Ok(mut d) = drm.try_borrow_mut() else {
                 return;
             };
-            if !quiesce_drm_error(&mut d.error_quiesced) {
+            if !d.quiesce_error_epoch() {
                 return;
             }
             // smithay's notifier returns PostAction::Continue even for DrmEvent::Error, so a

@@ -187,12 +187,22 @@ impl State {
         time: u32,
         constrained: Option<(WlSurface, MotionConstraint)>,
     ) -> Option<Hit> {
+        // Observation only. Scripted marquee motion (and XWayland motion) reaches this function
+        // directly, without passing through `State::process_input`, so keyboard.rs alone cannot
+        // sample it. One gated timestamp serves the input_dispatch sample and the scene handoff;
+        // with profiling off it is `None` and no clock is read.
+        let motion_at = crate::profile::phase_start();
+        if motion_at.is_some() {
+            self.phase_action_at.set(motion_at);
+        }
         // Backends report the host or device position in `raw_pointer`; the cursor (`pointer`) may
         // stay put while a lock is active, so the relative delta is taken from the raw position.
         let delta = relative_delta(self.raw_pointer, location);
         self.raw_pointer = location;
         if let Some((surface, MotionConstraint::Locked)) = constrained.as_ref() {
             self.send_relative_motion(surface, delta, delta, time);
+            // No WM scene action: do not leave a scene boundary for a later unrelated paint.
+            self.phase_action_at.take();
             // The locked pointer does not move on screen, so the cached hit under it is still
             // the answer; returning it keeps a locked motion from looking like a hover change.
             return self.pointer_hit;
@@ -399,10 +409,23 @@ impl State {
         };
         // A grab branch that already requested the scene paint must not repeat the request, and
         // an event at the same point moves no cursor: there is nothing for the frame to show.
-        match motion_paint(painted, scene_changed, previous != location) {
+        let paint = motion_paint(painted, scene_changed, previous != location);
+        match paint {
             MotionPaint::Scene => self.request_paint(),
             MotionPaint::Pointer => self.request_pointer_motion_paint(),
             MotionPaint::None => {}
+        }
+        // Only a grab branch or the common tail that actually set scene_dirty owes a sample.
+        // Plain cursor motion is deliberately excluded: at device rate it would flood the ring
+        // with samples for events that never reached the scene.
+        if crate::profile::phase_owed(motion_at.is_some(), motion_owes_phase(painted, paint)) {
+            crate::profile::phase_between(
+                "input_dispatch",
+                motion_at,
+                crate::profile::phase_start(),
+            );
+        } else {
+            self.phase_action_at.take();
         }
         let managed_hit = target.managed_hit;
         self.pointer_hit = managed_hit;
@@ -992,6 +1015,13 @@ pub(super) fn motion_paint(painted: bool, scene_changed: bool, moved: bool) -> M
     }
 }
 
+/// Pure recording predicate: a motion owes a phase only when a scene paint was actually
+/// requested, either by a grab branch (`painted`) or by the common tail (`MotionPaint::Scene`).
+/// A cursor-only move (`MotionPaint::Pointer`) never does.
+pub(super) const fn motion_owes_phase(painted: bool, paint: MotionPaint) -> bool {
+    painted || matches!(paint, MotionPaint::Scene)
+}
+
 /// Surface-local region test; the protocol region is in integer surface coordinates.
 fn region_hit(
     region: &smithay::wayland::compositor::RegionAttributes,
@@ -1051,6 +1081,15 @@ mod motion_repaint_tests {
         assert_eq!(motion_paint(false, true, true), MotionPaint::Scene);
         assert_eq!(motion_paint(true, true, true), MotionPaint::None);
         assert_eq!(motion_paint(true, false, false), MotionPaint::None);
+    }
+
+    /// A cursor-only move is the dominant marquee event; it must never emit a phase sample.
+    #[test]
+    fn phase_is_owed_only_for_a_scene_paint() {
+        assert!(!motion_owes_phase(false, motion_paint(false, false, true)));
+        assert!(!motion_owes_phase(false, motion_paint(false, false, false)));
+        assert!(motion_owes_phase(false, motion_paint(false, true, true)));
+        assert!(motion_owes_phase(true, motion_paint(true, false, true)));
     }
 
     /// Scene-building count over one simulated second of desktop motion at 1 kHz with a titlebar

@@ -23,6 +23,48 @@ use crate::polkit_dialog::{PolkitDialog, Submission};
 /// Time the helper gets after the password is written before it is killed and the answer fails.
 pub const HELPER_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+struct ActiveAuth {
+    cookie: String,
+    pid: u32,
+    finished: Rc<Cell<bool>>,
+}
+
+std::thread_local! {
+    static ACTIVE_AUTH: RefCell<Option<ActiveAuth>> = const { RefCell::new(None) };
+}
+
+fn cancelled(cookie: &str) -> bool {
+    ACTIVE_AUTH.with(|active| {
+        active
+            .borrow()
+            .as_ref()
+            .is_none_or(|auth| auth.cookie != cookie)
+    })
+}
+
+fn clear_active(cookie: &str) {
+    ACTIVE_AUTH.with(|active| {
+        let mut active = active.borrow_mut();
+        if active.as_ref().is_some_and(|auth| auth.cookie == cookie) {
+            *active = None;
+        }
+    });
+}
+
+fn cancel_running(cookie: &str) {
+    ACTIVE_AUTH.with(|active| {
+        if let Some(auth) = active
+            .borrow_mut()
+            .as_mut()
+            .filter(|auth| auth.cookie == cookie)
+        {
+            auth.finished.set(true);
+            let _ = ChildPipe::kill_pid(auth.pid);
+        }
+    });
+    clear_active(cookie);
+}
+
 /// Starts the real helper for `submission` and answers it on the reactor.
 ///
 /// # Errors
@@ -84,18 +126,22 @@ where
 {
     let cookie = submission.cookie.clone();
     let pipe = spawn_helper(command, user, &cookie)?;
+    let auth_cookie = cookie.clone();
+    let pid = pipe.pid();
     let finished = Rc::new(Cell::new(false));
     let mut settle = settle;
     let mut settle_once = {
         let finished = Rc::clone(&finished);
         move |cookie: &str, outcome: AuthOutcome| {
             finished.set(true);
+            clear_active(cookie);
             settle(cookie, outcome);
         }
     };
     let mut pending = Some(submission);
     let mut conversation = HelperConversation::default();
     let handle = reactor.clone();
+    let callback_finished = Rc::clone(&finished);
     reactor
         .register_child_pipe(pipe, move |_fd, pipe: &mut ChildPipe, _| {
             let step = match drive(pipe, &mut conversation) {
@@ -104,7 +150,9 @@ where
                     eprintln!("flamewm-shell: polkit helper read failed: {error}");
                     let _ = pipe.kill();
                     let _ = pipe.wait();
-                    settle_once(&cookie, AuthOutcome::Failed);
+                    if !cancelled(&cookie) {
+                        settle_once(&cookie, AuthOutcome::Failed);
+                    }
                     return FdAction::Remove;
                 }
             };
@@ -119,12 +167,13 @@ where
                     if !answered {
                         let _ = pipe.kill();
                         let _ = pipe.wait();
-                        settle_once(&cookie, AuthOutcome::Failed);
+                        if !cancelled(&cookie) {
+                            settle_once(&cookie, AuthOutcome::Failed);
+                        }
                         return FdAction::Remove;
                     }
                     conversation.answered();
-                    let pid = pipe.pid();
-                    let guard = Rc::clone(&finished);
+                    let guard = Rc::clone(&callback_finished);
                     let armed = handle.register_timer(answer_timeout, move || {
                         // Only a helper that is still pending is killed; a finished one may have
                         // been reaped, and its pid could then belong to another process.
@@ -135,24 +184,36 @@ where
                     if armed.is_err() {
                         let _ = pipe.kill();
                         let _ = pipe.wait();
-                        settle_once(&cookie, AuthOutcome::Failed);
+                        if !cancelled(&cookie) {
+                            settle_once(&cookie, AuthOutcome::Failed);
+                        }
                         return FdAction::Remove;
                     }
                     FdAction::Continue
                 }
                 HelperStep::Done(outcome) => {
                     let _ = pipe.wait();
-                    settle_once(&cookie, outcome);
+                    if !cancelled(&cookie) {
+                        settle_once(&cookie, outcome);
+                    }
                     FdAction::Remove
                 }
             }
         })
         .map(|_| ())
-        .map_err(|error| io::Error::other(format!("register polkit helper: {error}")))
+        .map_err(|error| io::Error::other(format!("register polkit helper: {error}")))?;
+    ACTIVE_AUTH.with(|active| {
+        *active.borrow_mut() = Some(ActiveAuth {
+            cookie: auth_cookie,
+            pid,
+            finished: Rc::clone(&finished),
+        });
+    });
+    Ok(())
 }
 
-/// Cancels the active prompt: the pending call gets `Error.Cancelled`, and the next prompt, if
-/// any, becomes active. Returns whether a prompt was active.
+/// Cancels the active prompt: a running helper is killed and reaped, the pending call gets
+/// `Error.Cancelled`, and the next prompt, if any, becomes active. Returns whether a prompt was active.
 pub fn cancel_active(agent: &Rc<RefCell<PolkitAgent>>, dialog: &Rc<RefCell<PolkitDialog>>) -> bool {
     cancel_with(dialog, |cookie, outcome| {
         if let Err(error) = agent.borrow_mut().finish(cookie, outcome) {
@@ -161,7 +222,8 @@ pub fn cancel_active(agent: &Rc<RefCell<PolkitAgent>>, dialog: &Rc<RefCell<Polki
     })
 }
 
-/// Cancel without the bus: removes the active prompt and reports `Cancelled` through `finish`.
+/// Cancel without the bus: removes the active prompt, kills a running helper, and reports
+/// `Cancelled` through `finish`. Cancel before submit has no helper to kill.
 fn cancel_with(
     dialog: &Rc<RefCell<PolkitDialog>>,
     mut finish: impl FnMut(&str, AuthOutcome),
@@ -169,6 +231,7 @@ fn cancel_with(
     let Some(cookie) = dialog.borrow_mut().cancel() else {
         return false;
     };
+    cancel_running(&cookie);
     finish(&cookie, AuthOutcome::Cancelled);
     true
 }
@@ -317,6 +380,54 @@ exec sleep 30
             .push((cookie.to_owned(), outcome))));
         assert_eq!(seen, vec![("a".to_owned(), AuthOutcome::Cancelled)]);
         assert_eq!(dialog.borrow().active().expect("next").cookie, "b");
+    }
+
+    /// A cancel after submit kills the running helper, reaps it without waiting for the answer
+    /// timeout, and never lets the helper settle or dismiss a second time.
+    #[test]
+    fn cancel_after_submit_reaps_helper_and_settles_only_cancelled() {
+        use flamewm_reactor::child_pipe::{reset_wait_calls, wait_calls};
+
+        let dialog = dialog_with(&["cookie-x", "cookie-y"]);
+        dialog
+            .borrow_mut()
+            .active_mut()
+            .expect("active")
+            .input("hunter2");
+        let submission = dialog.borrow_mut().submit().expect("submission");
+        let settled = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&settled);
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(HANG).arg("sh");
+        let mut reactor = Reactor::new().expect("reactor");
+        reset_wait_calls();
+        start_with(
+            &reactor.handle(),
+            command,
+            "alice",
+            submission,
+            Duration::from_secs(30),
+            move |cookie, outcome| sink.borrow_mut().push((cookie.to_owned(), outcome)),
+        )
+        .expect("start");
+        reactor
+            .dispatch(Some(Duration::from_millis(50)))
+            .expect("dispatch");
+
+        let mut seen = Vec::new();
+        assert!(cancel_with(&dialog, |cookie, outcome| seen
+            .push((cookie.to_owned(), outcome))));
+        assert_eq!(seen, vec![("cookie-x".to_owned(), AuthOutcome::Cancelled)]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wait_calls() == 0 && Instant::now() < deadline {
+            reactor
+                .dispatch(Some(Duration::from_millis(20)))
+                .expect("dispatch");
+        }
+        assert_eq!(wait_calls(), 1, "cancelled helper must be reaped promptly");
+        assert!(settled.borrow().is_empty(), "no second settle after cancel");
+        assert_eq!(dialog.borrow().active().expect("next").cookie, "cookie-y");
     }
 
     #[test]

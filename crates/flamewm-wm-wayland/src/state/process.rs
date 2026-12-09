@@ -1,4 +1,59 @@
 use super::*;
+use std::sync::OnceLock;
+use std::sync::mpsc::{self, Sender};
+
+/// One queued control signal; owned fields keep the worker independent of compositor state.
+struct SignalRequest {
+    program: String,
+    args: Vec<String>,
+    display: Option<u32>,
+    socket: String,
+}
+
+/// One lazily started worker drains signals sequentially, so a key never pays for fork/exec or
+/// the child's `/proc` priority reset. No per-signal thread is created.
+fn signal_worker() -> &'static Sender<SignalRequest> {
+    static WORKER: OnceLock<Sender<SignalRequest>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<SignalRequest>();
+        let started = std::thread::Builder::new()
+            .name("flamewm-signal".to_owned())
+            .spawn(move || {
+                for request in receiver {
+                    let mut command = Command::new(&request.program);
+                    command
+                        .args(&request.args)
+                        .env_remove("FLAMEWM_SESSION_LOGOUT_MARKER");
+                    match request.display {
+                        Some(display) => {
+                            command
+                                .env("DISPLAY", format!(":{display}"))
+                                .env_remove("WAYLAND_DISPLAY")
+                                .env("GDK_BACKEND", "x11")
+                                .env("QT_QPA_PLATFORM", "xcb")
+                                .env("SDL_VIDEODRIVER", "x11")
+                                .env("MOZ_ENABLE_WAYLAND", "0");
+                        }
+                        None => {
+                            command.env("WAYLAND_DISPLAY", &request.socket);
+                        }
+                    }
+                    match flamewm_integrations_linux::realtime::spawn_user_program(&mut command) {
+                        Ok(mut child) => {
+                            let _ = child.wait();
+                        }
+                        Err(error) => {
+                            eprintln!("flamewm-wayland: spawn {} failed: {error}", request.program)
+                        }
+                    }
+                }
+            });
+        if let Err(error) = started {
+            eprintln!("flamewm-wayland: signal worker unavailable: {error}");
+        }
+        sender
+    })
+}
 
 impl State {
     /// Starts a program. Once `XWayland` runs, children get `DISPLAY` and no `WAYLAND_DISPLAY`,
@@ -66,49 +121,22 @@ impl State {
     }
 
     /// Emits a `com.arkflame.FlameWM1` signal on the session bus, the same signal the X11 WM sends.
-    /// `dbus-send` is spawned on a short-lived worker: fork/exec and the child's `/proc` priority
-    /// reset must not delay the keyboard shortcut that requested the signal.
+    /// Queued to one reused worker: fork/exec and the child's `/proc` priority reset never delay
+    /// the keyboard shortcut that requested the signal.
     pub fn emit_control_signal(&self, member: &str) {
-        let program = "dbus-send".to_owned();
-        let args = vec![
-            "--session".to_owned(),
-            "--type=signal".to_owned(),
-            "/com/arkflame/FlameWM1".to_owned(),
-            format!("com.arkflame.FlameWM1.{member}"),
-        ];
-        let display = self.display_number;
-        let socket = self.socket_name.clone();
-        let spawned = std::thread::Builder::new()
-            .name("flamewm-signal".to_owned())
-            .spawn(move || {
-                let mut command = Command::new(&program);
-                command
-                    .args(&args)
-                    .env_remove("FLAMEWM_SESSION_LOGOUT_MARKER");
-                match display {
-                    Some(display) => {
-                        command
-                            .env("DISPLAY", format!(":{display}"))
-                            .env_remove("WAYLAND_DISPLAY")
-                            .env("GDK_BACKEND", "x11")
-                            .env("QT_QPA_PLATFORM", "xcb")
-                            .env("SDL_VIDEODRIVER", "x11")
-                            .env("MOZ_ENABLE_WAYLAND", "0");
-                    }
-                    None => {
-                        command.env("WAYLAND_DISPLAY", &socket);
-                    }
-                }
-                match flamewm_integrations_linux::realtime::spawn_user_program(&mut command) {
-                    Ok(mut child) => {
-                        // Reap here instead of on the compositor's pidfd watch.
-                        let _ = child.wait();
-                    }
-                    Err(error) => eprintln!("flamewm-wayland: spawn {program} failed: {error}"),
-                }
-            });
-        if let Err(error) = spawned {
-            eprintln!("flamewm-wayland: signal worker unavailable: {error}");
+        let request = SignalRequest {
+            program: "dbus-send".to_owned(),
+            args: vec![
+                "--session".to_owned(),
+                "--type=signal".to_owned(),
+                "/com/arkflame/FlameWM1".to_owned(),
+                format!("com.arkflame.FlameWM1.{member}"),
+            ],
+            display: self.display_number,
+            socket: self.socket_name.clone(),
+        };
+        if let Err(error) = signal_worker().send(request) {
+            eprintln!("flamewm-wayland: signal queue unavailable: {error}");
         }
     }
 }

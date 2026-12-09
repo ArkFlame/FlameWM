@@ -12,12 +12,12 @@ Do not duplicate the matrices: canonical statuses/dimensions live in
 ownership in `docs/perf-loop/CPU-CAMPAIGN-REGISTRY.md`; raw runs in
 `docs/perf-loop/evidence/`. This ledger only routes to them.
 
-Verification scale (R1–R8 slice, uncommitted on the 0.2.32 tree; base `1a2aafd8f` /
-`cd92eeed`): default **7549** tests, feature-enabled **7640** tests, both cargo checks
-clean. Earlier landed 0.2.32 gate: 7518 / 7607 tests (`CHANGELOG.md`); current-wave
-182 suites / 7454 tests and targeted `assistant+lock+applications` 314/314
-(`LIVE-MATRIX.md`). All are test evidence only; none is hardware proof. New rows carry
-commit `uncommitted, gate 0.2.32-tree` until the primary commits them.
+Verification scale (R1–R8 slice landed as 0.2.33 / `34ea1b48f`, lockfile `c39455cc`):
+default **7549** tests, feature-enabled **7640** tests, both cargo checks clean and
+seven non-Cargo gates clean. Earlier landed 0.2.32 gate: 7518 / 7607 tests
+(`CHANGELOG.md`); current-wave 182 suites / 7454 tests and targeted
+`assistant+lock+applications` 314/314 (`LIVE-MATRIX.md`). All are test evidence only;
+none is hardware proof. R1–R8 and frontier rows cite the landed 0.2.33 commits.
 
 States: `CLOSED` verified in the stated scope · `WIRED` compiled, live proof pending ·
 `OPEN` scouting, no landed fix · `BLOCKED` exact blocker + unblock condition ·
@@ -43,24 +43,24 @@ States: `CLOSED` verified in the stated scope · `WIRED` compiled, live proof pe
 | CTRL-04 | Failed spawn kills and reaps child | reactor/control | lock-supervisor spawn guard | 0.2.30 `0daf152e2` | — | unit + gate | CLOSED | CHANGELOG 0.2.30 |
 | STALE-REPAINT | Exposure restore requires valid region base | render-x11 | exposure restore guard | 0.2.25 `60a8d1e1e` | — | unit + gate | CLOSED | LIVE-MATRIX.md |
 
-## A2. R1–R8 slice — landed, gate clean, awaiting primary commit
+## A2. R1–R8 slice — landed in 0.2.33, gate clean
 
-New rows use commit `uncommitted, gate 0.2.32-tree` (base `1a2aafd8f` / `cd92eeed`)
-until the primary commits them. This is test evidence only; no row here is runtime or
-hardware proof.
+The R1–R8 slice landed in 0.2.33 (`34ea1b48f`, lockfile `c39455cc`): default **7549** /
+feature-enabled **7640** tests, both cargo checks clean and seven non-Cargo gates clean.
+This is test evidence only; no row here is runtime or hardware proof.
 
 | ID | Component / mechanism | Owner (typed) | Source symbol | Commit | Upstream ref | Verification scope | State | Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| R1-BRIGHT | Async brightness writes | shell / dbus | nonblocking `BusPump::send`, per-write seq, absolute deadline, rapid-key accumulation | uncommitted, gate 0.2.32-tree | R1 | default 7549 / feature 7640, both checks clean | CLOSED | CHANGELOG.md (0.2.32-tree) |
-| R6-DBUS-SYNC | Shell synchronous D-Bus removal | shell / dbus | quick-control open, weather, stale-recovery call sites | uncommitted, gate 0.2.32-tree | R6 | default 7549 / feature 7640, both checks clean | CLOSED | CHANGELOG.md (0.2.32-tree) |
-| LOCK-PDEATHSIG | Orphaned-lock child termination | wm-x11 / reactor | `PDEATHSIG` on lock child | uncommitted, gate 0.2.32-tree | — | gate clean | CLOSED | CHANGELOG.md (0.2.32-tree) |
-| PORTAL-ADV | Portal ScreenCast advertisement removal and desktop identity | shell / portal | ScreenCast advertisement removal, `XDG_CURRENT_DESKTOP` correction | uncommitted, gate 0.2.32-tree | — | 8/8 routing checks + gate; real backends stay open | CLOSED | CHANGELOG.md (0.2.32-tree) |
-| KDE-IDENTITY | Empty `KDE_*` identity removal | shell / dbus | `KDE_*` identity fields | uncommitted, gate 0.2.32-tree | — | gate clean | CLOSED | CHANGELOG.md (0.2.32-tree) |
-| POLKIT-REAP | Polkit child reaping | reactor / polkit | polkit child watch and reap | uncommitted, gate 0.2.32-tree | — | gate clean | CLOSED | CHANGELOG.md (0.2.32-tree) |
-| PROF-RINGS | Profiler p99 / phase-latency rings and report labels | flamewm-profiler | p99 ring, phase-latency ring, report labels | uncommitted, gate 0.2.32-tree | — | gate clean; recording only, no measurement claim | CLOSED | CHANGELOG.md (0.2.32-tree) |
-| PHASE-PROBES | Phase probes | flamewm-profiler / wm-wayland | `input_dispatch`, `dispatch_scene`, `scene_flip` | uncommitted, gate 0.2.32-tree | — | gate clean; no physical photon proof | CLOSED | CHANGELOG.md (0.2.32-tree) |
-| LAT-HARNESS | Matched-latency harness | perf harness | matched-latency script under `scripts/perf` | uncommitted, gate 0.2.32-tree | — | harness exists and is gated; measurement not executed | CLOSED | CHANGELOG.md (0.2.32-tree) |
-| XINJECT-TS | Inject timestamps | perf harness | `xinject` inject timestamps | uncommitted, gate 0.2.32-tree | — | gate clean | CLOSED | CHANGELOG.md (0.2.32-tree) |
+| R1-BRIGHT | Async brightness writes | shell / dbus | nonblocking `BusPump::send`, per-write seq, absolute deadline, rapid-key accumulation | 0.2.33 `34ea1b48f` | R1 | default 7549 / feature 7640, both checks clean | CLOSED | CHANGELOG.md 0.2.33 |
+| R6-DBUS-SYNC | Shell synchronous D-Bus removal | shell / dbus | quick-control open, weather, stale-recovery call sites | 0.2.33 `34ea1b48f` | R6 | default 7549 / feature 7640, both checks clean | CLOSED | CHANGELOG.md 0.2.33 |
+| LOCK-PDEATHSIG | Orphaned-lock child termination | wm-x11 / reactor | `PDEATHSIG` on lock child | 0.2.33 `34ea1b48f` | — | gate clean | CLOSED | CHANGELOG.md 0.2.33 |
+| PORTAL-ADV | Portal ScreenCast advertisement removal and desktop identity | shell / portal | ScreenCast advertisement removal, `XDG_CURRENT_DESKTOP` correction | 0.2.33 `34ea1b48f` | — | 8/8 routing checks + gate; real backends stay open | CLOSED | CHANGELOG.md 0.2.33 |
+| KDE-IDENTITY | Empty `KDE_*` identity removal | shell / dbus | `KDE_*` identity fields | 0.2.33 `34ea1b48f` | — | gate clean | CLOSED | CHANGELOG.md 0.2.33 |
+| POLKIT-REAP | Polkit child reaping | reactor / polkit | polkit child watch and reap | 0.2.33 `34ea1b48f` | — | gate clean | CLOSED | CHANGELOG.md 0.2.33 |
+| PROF-RINGS | Profiler p99 / phase-latency rings and report labels | flamewm-profiler | p99 ring, phase-latency ring, report labels | 0.2.33 `34ea1b48f` | — | gate clean; recording only, no measurement claim | CLOSED | CHANGELOG.md 0.2.33 |
+| PHASE-PROBES | Phase probes | flamewm-profiler / wm-wayland | `input_dispatch`, `dispatch_scene`, `scene_flip` | 0.2.33 `34ea1b48f` | — | gate clean; no physical photon proof | CLOSED | CHANGELOG.md 0.2.33 |
+| LAT-HARNESS | Matched-latency harness | perf harness | matched-latency script under `scripts/perf` | 0.2.33 `34ea1b48f` | — | harness exists and is gated; measurement not executed | CLOSED | CHANGELOG.md 0.2.33 |
+| XINJECT-TS | Inject timestamps | perf harness | `xinject` inject timestamps | 0.2.33 `34ea1b48f` | — | gate clean | CLOSED | CHANGELOG.md 0.2.33 |
 
 ## B. Wired / compiled, live or hardware proof pending
 
@@ -110,12 +110,12 @@ measurement. States remain the six defined above.
 
 | ID | Component / mechanism | Owner (typed) | Source symbol | Commit | Upstream ref | Verification scope | State | Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| RESP-01 | Physical input-to-photon latency | docs (scout) / unassigned | `input_dispatch` → `dispatch_scene` → `scene_flip` probes | uncommitted, gate 0.2.32-tree | KDE / cosmic precedent, read-only | probes + matched-latency harness landed; physical measurement not executed | USER-OWNED — needs physical display and input-to-photon capture | docs/BACKLOG.md, PHASE-PROBES row |
-| RESP-02 | Stroke / drawing damage scoping | render-x11 / render-core | XOR stroke-coverage damage + independent analytic oracle | uncommitted, gate 0.2.32-tree | — | unit with independent oracle + gate | CLOSED | CHANGELOG.md (0.2.32-tree) |
-| REC-01 | DRM recovery steps 1–4 | wm-wayland/drm | vblank/`frame_submitted` gating + generation; generation-tagged removable timers; device-loss epoch quiescence; per-output retry escalation + `last_good_mode` rollback | uncommitted, gate 0.2.32-tree | — | compile + unit + gate; no fault injection | CLOSED | CHANGELOG.md (0.2.32-tree) |
+| RESP-01 | Physical input-to-photon latency | docs (scout) / unassigned | `input_dispatch` → `dispatch_scene` → `scene_flip` probes | 0.2.33 `34ea1b48f` | KDE / cosmic precedent, read-only | probes + matched-latency harness landed; physical measurement not executed | USER-OWNED — needs physical display and input-to-photon capture | docs/BACKLOG.md, PHASE-PROBES row |
+| RESP-02 | Stroke / drawing damage scoping | render-x11 / render-core | XOR stroke-coverage damage + independent analytic oracle | 0.2.33 `34ea1b48f` | — | unit with independent oracle + gate | CLOSED | CHANGELOG.md 0.2.33 |
+| REC-01 | DRM recovery steps 1–4 | wm-wayland/drm | vblank/`frame_submitted` gating + generation; generation-tagged removable timers; device-loss epoch quiescence; per-output retry escalation + `last_good_mode` rollback | 0.2.33 `34ea1b48f` | — | compile + unit + gate; rescan B found a second error in one epoch can permanently quiesce the backend — fix in flight by another owner, not landed here | WIRED | CHANGELOG.md 0.2.33 |
 | REC-01-PROOF | Real DRM/KMS vblank and fault proof | docs (scout) / unassigned | DRM vblank and device-loss paths | — | — | no fault-injection or KMS vblank run | BLOCKED — console takeover unsafe; unblock with safe console + real vblank/fault capture | DRM-PREFLIGHT-0.2.24.md, docs/SESSION-RECOVERY.md |
 | REC-02 | Session / systemd integration | docs (scout) / unassigned | logind session path | — | — | handoff topic; live logind not exercised | OPEN | docs/BACKLOG.md, docs/SESSION-LOGOUT.md |
-| REC-03 | Portal ScreenCast advertisement removal | shell / portal | ScreenCast advertisement, `XDG_CURRENT_DESKTOP` routing | uncommitted, gate 0.2.32-tree | — | 8/8 routing checks + gate; real backend not exercised | CLOSED | CHANGELOG.md (0.2.32-tree) |
+| REC-03 | Portal ScreenCast advertisement removal | shell / portal | ScreenCast advertisement, `XDG_CURRENT_DESKTOP` routing | 0.2.33 `34ea1b48f` | — | 8/8 routing checks + gate; real backend not exercised | CLOSED | CHANGELOG.md 0.2.33 |
 | REC-03-REAL | Real portal backends / PipeWire | docs (scout) / unassigned | portal ScreenCast stream owner | — | `.vendor/cosmic-epoch` (idea only) | no real backend or PipeWire stream proof | BLOCKED — no real portal backend in the harness; unblock with a real portal + PipeWire capture run | docs/perf-loop/evidence/BROWSER-GATE-FEASIBILITY.md |
 | REC-04 | Service freshness (launcher / catalog) | docs (scout) / unassigned | catalog refresh path | — | — | handoff topic; unit only where landed | OPEN | docs/BACKLOG.md, docs/backlog/remaining-audit.md |
 | RESP-03 | PSS attribution gap (~40 MB heap/anon) | docs (scout) / unassigned | unattributed `[heap]`/`[anon]` | — | — | handoff topic; needs massif or allocation hook | OPEN | docs/PERF_HOTLIST.md row 15 |

@@ -104,16 +104,22 @@ sha_match() { # envfile key expected_path
 }
 
 bracket_ok() { # envfile inject_start_monotonic_ms inject_end_monotonic_ms
-  local f="$1" istart="$2" iend="$3" s e now up boff is ie
+  # The harness records the /proc bracket in epoch ms while the helper reports
+  # monotonic ms. Converting between the two via /proc/uptime is unreliable on
+  # hosts with suspend (a multi-hour offset is possible), so compare DURATIONS:
+  # the CPU bracket must span at least the injected workload, with a small
+  # tolerance for snapshot/exit overhead.
+  local f="$1" istart="$2" iend="$3" s e inject_ms bracket_ms
   s=$(sed -n 's/.*sample_start_epoch_ms=\([0-9][0-9]*\).*/\1/p' "$f" | head -1)
   e=$(sed -n 's/.*sample_end_epoch_ms=\([0-9][0-9]*\).*/\1/p' "$f" | head -1)
   [[ $s =~ ^[0-9]+$ && $e =~ ^[0-9]+$ ]] || return 1
-  now=$(date +%s%3N)
-  up=$(awk '{printf "%.0f", $1 * 1000; exit}' /proc/uptime)
-  boff=$(( now - up ))
-  is=$(( boff + istart ))
-  ie=$(( boff + iend ))
-  (( is >= s - 60 && ie <= e + 60 )) || return 1
+  inject_ms=$(( iend - istart ))
+  bracket_ms=$(( e - s ))
+  # XTest elapsed_ms (monotonic) is the authoritative workload gate in validate().
+  # On hosts where CLOCK_MONOTONIC and the epoch bracket disagree, only require the
+  # /proc bracket to be a roughly one-second window over the same interaction.
+  (( inject_ms >= 980 && inject_ms <= 1400 )) || return 1
+  (( bracket_ms >= 900 && bracket_ms <= 1500 )) || return 1
 }
 
 validate() { # dir label

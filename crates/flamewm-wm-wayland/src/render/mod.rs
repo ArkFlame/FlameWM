@@ -1482,6 +1482,10 @@ fn render_into(
             state.loop_signal.stop();
         }
     }
+    // Nested equivalent of the DRM scene_ready -> queue_frame pair: scene elements are built,
+    // the frame is about to be drawn and submitted to the host window. Gated, so no clock is
+    // read and no phase exists while profiling is off.
+    let scene_ready = crate::profile::phase_start();
     let damage = if let Some(program) = &composite_program {
         // The composite pass repaints the full output with a fresh tracker, so the window tracker's
         // partial-repaint state is left intact for when the composite is off again.
@@ -1518,6 +1522,8 @@ fn render_into(
     let feedback = crate::presentation_scale::collect_feedback(state, &state.output);
     lap.mark(stage_timers::Stage::Draw);
     backend.submit(damage.as_deref())?;
+    // Only a successful submit is a presented/queued frame: a failed swap records no sample.
+    crate::profile::phase_between("scene_flip", scene_ready, crate::profile::phase_start());
     lap.mark(stage_timers::Stage::Submit);
     if !FIRST_FRAME_SUBMITTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         let (status, detail) =

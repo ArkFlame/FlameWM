@@ -47,6 +47,11 @@ impl Service {
     /// reactor-driven system bus, and let the reply drain publish the level the panel reached.
     pub fn media_brightness_key(&self, up: bool) {
         let observed = self.backlight.borrow_mut().snapshot();
+        // The action handler's `set_percent` fences against this observation, so it need not
+        // re-read sysfs on the libinput path.
+        self.backlight
+            .borrow()
+            .set_observed_generation(observed.generation);
         let queued = self.backlight.borrow().queued_target();
         let base = step_base(observed, queued);
         self.host.borrow_mut().system_mut().update_brightness(base);
@@ -60,6 +65,7 @@ impl Service {
         self.backlight.borrow().set_queued(true);
         let applied = self.host.borrow_mut().media_brightness_key(key);
         self.backlight.borrow().set_queued(false);
+        self.backlight.borrow().clear_observed_generation();
         if let Err(error) = applied {
             eprintln!("flamewm-wayland: brightness key {key:?} was not applied: {error:?}");
             // The pre-key refresh may still have observed a real level change.
