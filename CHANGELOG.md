@@ -8,6 +8,11 @@ Unit and gate scope only. Runtime proof is UNVERIFIED for every item; no cargo o
 - Installer: root PAM, no root source build, checksum verification fails closed (opt-out with `--allow-unverified`), `.service` prefix rewrite, startx wrapper lookup, polkit live rule removal, bounded uninstall manifest (`8231a7fec`).
 - Robustness: child reaps on the shell loop and supervisor startup are bounded; device-watch stop pipe is CLOEXEC (`c03b173c1`).
 - Security: control signals are matched by sender; settings writes are bounded to what the reader accepts; app discovery skips symlinked dirs (`a81856f94`).
+- Security: X11 desktop client property reads are capped at 1024/4096 words and over-cap reads report `truncated_text`; keyboard grab is recorded before the pointer warp (`33ab44cc9`).
+- Security: terminal OSC total is capped at 4096 bytes and titles at 256; assistant model download has `--max-filesize`, `--max-time` and a stall guard (`38a50ec1f`).
+- Security: Wayland activation tokens are pruned after 30 s and capped at 256; idle inhibitors hold weak surface references and prune on surface death (`34c9a9b88`).
+- Known open (medium): xdg-activation serial is not validated (no issued-serial ring); wlr-screencopy is exposed to all clients without consent. Known open (low-medium): ext-foreign-toplevel-list is unlocked for all clients. Test gap: e2e tests pass when a dependency is missing (`FLAMEWM_REQUIRE_E2E` pending). Scan gaps: shm truncated-pool SIGBUS, viewporter, cursor-shape, xdg-decoration, assistant hermes/openai, remote-fs decoder, conversion-core write path; shell crate spot-checked only.
+- Verification: unit and gate scope only for the items above; runtime proof is UNVERIFIED for every item. No cargo or git run in this writer pass.
 - Known open (low): `_NET_WM_STATE` and title reads are capped; `claim_compositor` leaks on the error path; unbounded reads of `.desktop`, mimeapps and frecency files; same-uid trust boundaries (hotkey capture, power actions, logout descendants). See `docs/ENGINEERING_LEDGER.md` section D4.
 
 ## 0.2.35-unreleased — post-tag corrections
