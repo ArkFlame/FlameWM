@@ -252,13 +252,15 @@ impl State {
             return;
         }
         let previous = self.focused;
+        self.focused = id;
+        // Focus leaving the window an Alt+F7/F8 grab is on ends the grab, so its keys reach the new window.
+        self.end_keyboard_move_on_focus(id);
         // Only the top of the visible stack can change when one window is raised to the end of the
         // stacking vector: a hidden window (minimised or on another workspace) leaves the visible
         // order alone, and a window already on top keeps it. Comparing that one id is exactly the
         // full `visible_top_first` list comparison the two `Vec<WindowId>` copies used to do, with
         // no allocation and no O(windows) walk per focus event.
         let top_before = self.model.visible_top_first_iter().next();
-        self.focused = id;
         if let Some(id) = id {
             self.model.raise(id);
         }
@@ -334,6 +336,7 @@ impl State {
         }
         let previous = self.focused;
         self.focused = Some(id);
+        self.end_keyboard_move_on_focus(Some(id));
         let keyboard = self.seat.get_keyboard();
         let surface = self.window_wl_surface(id);
         if let Some(keyboard) = keyboard {

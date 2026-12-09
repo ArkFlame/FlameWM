@@ -32,6 +32,12 @@ fn clear_grab_slot(slot: &mut Option<(WindowId, KeyboardGrab)>, id: WindowId) {
     }
 }
 
+/// Whether focus moving to `new_focus` ends an open grab on `grab_window`. Any other window, and
+/// no window at all, ends it; re-asserting the grabbed window (a refocus) keeps it.
+pub(super) fn focus_change_ends_grab(grab_window: WindowId, new_focus: Option<WindowId>) -> bool {
+    new_focus != Some(grab_window)
+}
+
 fn model_rect(rect: flamewm_api::Rect) -> Rect {
     Rect::new(rect.x, rect.y, rect.width, rect.height)
 }
@@ -68,6 +74,17 @@ impl State {
     /// Ends an open keyboard grab without changing the window. Called on pointer buttons.
     pub(super) fn end_keyboard_move(&mut self) {
         Self::clear_keyboard_grab_slot(&mut self.kbd_grab);
+    }
+
+    /// Ends an open keyboard grab when focus moves off its window, with the same cleanup as a
+    /// pointer button. The grab was never stacked on focus: its window keeps its applied geometry.
+    pub(crate) fn end_keyboard_move_on_focus(&mut self, new_focus: Option<WindowId>) {
+        let Some((grab_window, _)) = self.kbd_grab.as_ref() else {
+            return;
+        };
+        if focus_change_ends_grab(*grab_window, new_focus) {
+            self.end_keyboard_move();
+        }
     }
 
     /// Clears a keyboard grab slot, e.g. when the session locks.
@@ -159,6 +176,13 @@ mod tests {
         let mut g = grab(Mode::Resize);
         assert_eq!(step_for_keysym(&mut g, XK_A), None);
         assert_eq!(g.step(Key::Commit), Step::Commit(START));
+    }
+
+    #[test]
+    fn focus_off_the_grabbed_window_ends_the_grab_but_refocus_keeps_it() {
+        assert!(focus_change_ends_grab(1, Some(2)));
+        assert!(focus_change_ends_grab(1, None));
+        assert!(!focus_change_ends_grab(1, Some(1)));
     }
 
     #[test]
