@@ -3,7 +3,12 @@
 //! This is deliberately a small traversal over the compositor's existing owners, not a second
 //! scene graph. `render` paints these entries in order and `input` stops at the first hit.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::Hash;
+
 use smithay::desktop::{LayerSurface, PopupManager, layer_map_for_output};
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point};
 use smithay::wayland::shell::wlr_layer::Layer;
@@ -12,9 +17,141 @@ use smithay::output::Output;
 
 #[cfg(feature = "drm")]
 use crate::model::Managed;
-use crate::model::{Mode, WindowId};
+use crate::model::{Mode, Rect, WindowId};
 use crate::state::State;
 use crate::xwayland::Kind;
+
+/// Sentinel for the compositor's own output (`State::output`); layout indices start at zero.
+/// wlroots (`wlr_scene.c:486-497`) and Sway (`output.c:152`) assign a surface to the output holding
+/// most of it, so frame callbacks are gated to that one output instead of every one a surface
+/// touches.
+pub(crate) const PRIMARY_OUTPUT: usize = usize::MAX;
+
+/// Cap on cached surface homes. A normal session has well under a hundred live surfaces; the cap
+/// keeps a long session that repeatedly maps and destroys ids from growing without bound.
+const MAX_PRIMARY_OUTPUTS: usize = 256;
+
+/// Output layout: `(logical rect, name)` per driven output, in `State::pointer_layout` order.
+pub(crate) type OutputLayout = [(Rect, String)];
+
+/// One surface's cached home. Its geometry and the layout stamp invalidate the answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PrimaryHome {
+    output: usize,
+    geometry: Rect,
+    last_used: u64,
+}
+
+/// Bounded LRU cache of surface -> primary output. An output layout change clears every entry; a
+/// moved surface only recomputes its own entry. Generic over the key so the policy is testable
+/// without a Wayland server.
+#[derive(Debug)]
+pub(crate) struct PrimaryOutputs<K> {
+    homes: HashMap<K, PrimaryHome>,
+    layout: Vec<(Rect, String)>,
+    seq: u64,
+}
+
+impl<K> Default for PrimaryOutputs<K> {
+    fn default() -> Self {
+        Self {
+            homes: HashMap::new(),
+            layout: Vec::new(),
+            seq: 0,
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone> PrimaryOutputs<K> {
+    /// Primary output index for `key` at `geometry`, recomputed only when the geometry or the
+    /// output layout changed.
+    pub(crate) fn index_for(&mut self, key: K, layout: &OutputLayout, geometry: Rect) -> usize {
+        if self.layout.as_slice() != layout {
+            // Outputs were added, removed or moved: every cached largest-overlap answer is stale.
+            self.homes.clear();
+            self.layout = layout.to_vec();
+        }
+        self.seq += 1;
+        let seq = self.seq;
+        if let Some(home) = self.homes.get_mut(&key) {
+            home.last_used = seq;
+            if home.geometry != geometry {
+                home.geometry = geometry;
+                home.output = primary_output_index(layout, geometry);
+            }
+            return home.output;
+        }
+        let output = primary_output_index(layout, geometry);
+        self.homes.insert(
+            key,
+            PrimaryHome {
+                output,
+                geometry,
+                last_used: seq,
+            },
+        );
+        if self.homes.len() > MAX_PRIMARY_OUTPUTS {
+            let lru = self
+                .homes
+                .iter()
+                .min_by_key(|(_, home)| home.last_used)
+                .map(|(key, _)| key.clone())
+                .expect("a map past the bound has a home");
+            self.homes.remove(&lru);
+        }
+        output
+    }
+
+    /// Forgets every home, e.g. when outputs are torn down.
+    pub(crate) fn clear(&mut self) {
+        self.homes.clear();
+        self.layout.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.homes.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &K) -> bool {
+        self.homes.contains_key(key)
+    }
+}
+
+thread_local! {
+    /// The compositor walks surfaces on one thread, as the scene cache in `render` does.
+    static PRIMARY_OUTPUTS: RefCell<PrimaryOutputs<ObjectId>> =
+        RefCell::new(PrimaryOutputs::default());
+}
+
+/// Cached primary output for one surface. `layout` is built once per frame by the caller.
+pub(crate) fn primary_output_for(key: ObjectId, layout: &OutputLayout, geometry: Rect) -> usize {
+    PRIMARY_OUTPUTS.with(|cache| cache.borrow_mut().index_for(key, layout, geometry))
+}
+
+/// Output whose rect overlaps most of `rect`, with ties going to the lower index (the rule already
+/// used for window homes in `output_layout::output_for_rect`). `PRIMARY_OUTPUT` when nothing overlaps.
+pub(crate) fn primary_output_index(outputs: &OutputLayout, rect: Rect) -> usize {
+    outputs
+        .iter()
+        .enumerate()
+        .map(|(index, (output, _))| (index, overlap_area(*output, rect)))
+        .filter(|(_, area)| *area > 0)
+        .max_by(|(ia, a), (ib, b)| a.cmp(b).then(ib.cmp(ia)))
+        .map(|(index, _)| index)
+        .unwrap_or(PRIMARY_OUTPUT)
+}
+
+fn overlap_area(a: Rect, b: Rect) -> i64 {
+    let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    if w <= 0 || h <= 0 {
+        0
+    } else {
+        i64::from(w) * i64::from(h)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) enum SceneItem {
@@ -251,7 +388,80 @@ pub(crate) fn fullscreen_top_on<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::compose_front_to_back;
+    use super::{PRIMARY_OUTPUT, PrimaryOutputs, compose_front_to_back, primary_output_index};
+    use crate::model::Rect;
+
+    fn layout() -> Vec<(Rect, String)> {
+        vec![
+            (Rect::new(0, 0, 100, 100), "left".into()),
+            (Rect::new(100, 0, 100, 100), "right".into()),
+        ]
+    }
+
+    #[test]
+    fn the_output_with_the_largest_overlap_wins_and_ties_go_to_the_first() {
+        let outputs = layout();
+        // This frame spans x=60..160: 40 px (4000 sq px) on "left", 60 px (6000 sq px) on
+        // "right", so the larger overlap wins. An 80 px frame here would overlap both by 40 px
+        // and be a tie, correctly won by the lower index.
+        assert_eq!(
+            primary_output_index(&outputs, Rect::new(60, 0, 100, 100)),
+            1
+        );
+        // Equal overlap: the lower layout index, matching `output_layout::output_for_rect`.
+        assert_eq!(
+            primary_output_index(&outputs, Rect::new(50, 0, 100, 100)),
+            0
+        );
+        assert_eq!(
+            primary_output_index(&outputs, Rect::new(500, 500, 10, 10)),
+            PRIMARY_OUTPUT
+        );
+    }
+
+    #[test]
+    fn moving_a_surface_recomputes_only_its_own_home() {
+        let outputs = layout();
+        let mut cache = PrimaryOutputs::<u32>::default();
+        assert_eq!(cache.index_for(1, &outputs, Rect::new(0, 0, 80, 80)), 0);
+        assert_eq!(cache.index_for(2, &outputs, Rect::new(120, 0, 80, 80)), 1);
+        // The same surface moved to the other output: its entry follows the new geometry.
+        assert_eq!(cache.index_for(1, &outputs, Rect::new(120, 0, 80, 80)), 1);
+        assert!(cache.contains(&2));
+    }
+
+    #[test]
+    fn changing_the_output_layout_invalidates_every_cached_home() {
+        let outputs = layout();
+        let mut cache = PrimaryOutputs::<u32>::default();
+        // x=60..160 overlaps "right" by 60 px against 40 px on "left": home index 1.
+        assert_eq!(cache.index_for(1, &outputs, Rect::new(60, 0, 100, 100)), 1);
+        assert_eq!(cache.index_for(2, &outputs, Rect::new(10, 0, 80, 100)), 0);
+        // "right" moves away, so both frames lose their layout overlap and fall back to primary.
+        let moved = vec![(Rect::new(200, 0, 100, 100), "right".into())];
+        assert_eq!(
+            cache.index_for(1, &moved, Rect::new(60, 0, 100, 100)),
+            PRIMARY_OUTPUT
+        );
+        assert_eq!(
+            cache.index_for(2, &moved, Rect::new(10, 0, 80, 100)),
+            PRIMARY_OUTPUT
+        );
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn the_surface_output_cache_is_bounded_and_keeps_recent_homes() {
+        let outputs = layout();
+        let mut cache = PrimaryOutputs::<u32>::default();
+        for id in 0..300 {
+            cache.index_for(id, &outputs, Rect::new(0, 0, 80, 80));
+        }
+        assert!(cache.len() <= 256, "one eviction per insert over the bound");
+        assert!(cache.contains(&299));
+        assert!(!cache.contains(&0));
+    }
 
     #[test]
     fn scene_stack_places_docks_popups_and_layers_above_the_surfaces_they_cover() {

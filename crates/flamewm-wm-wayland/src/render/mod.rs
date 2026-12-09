@@ -1491,6 +1491,21 @@ fn send_frame_callbacks(state: &State) {
             throttle
         }
     };
+    // Primary outputs of the surfaces, in `pointer_layout` order. Empty for a single-output session
+    // (the nested backend), where every surface keeps the old primary output and dispatch path.
+    let layout: Vec<(crate::model::Rect, String)> = state
+        .pointer_layout
+        .iter()
+        .zip(state.layout_outputs.iter())
+        .map(|(rect, name)| (*rect, name.clone()))
+        .collect();
+    type SurfaceCallback = (
+        smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        Option<Duration>,
+    );
+    // One group per output. A surface straddling two outputs is attributed to the one holding most
+    // of it, so it gets one callback per frame rather than one from each output it touches.
+    let mut groups: HashMap<usize, Vec<SurfaceCallback>> = HashMap::new();
     for (id, top) in &state.toplevels {
         // A hidden window (other workspace, minimised) gets no frame callback: the callback is what
         // unblocks the client's next commit, so it would keep rasterising off screen at the refresh
@@ -1500,59 +1515,105 @@ fn send_frame_callbacks(state: &State) {
         }
         // Off-output window: fully clipped, so its element list is skipped and any callback would
         // only drive rasterisation nobody can see.
-        if state
-            .model
-            .get(*id)
-            .is_some_and(|_| !on_output.contains(id))
-        {
+        let home = state.model.get(*id);
+        if home.is_some_and(|_| !on_output.contains(id)) {
             continue;
         }
+        let frame = home.map_or(crate::model::Rect::new(0, 0, 0, 0), |m| m.frame());
         let surface = top.wl_surface();
+        let index = crate::scene::primary_output_for(
+            smithay::reexports::wayland_server::Resource::id(surface),
+            &layout,
+            frame,
+        );
         let window_throttle = throttle_for(*id);
-        send_frames_surface_tree(surface, output, time, window_throttle, |_, _| {
-            Some(output.clone())
-        });
+        groups
+            .entry(index)
+            .or_default()
+            .push((surface.clone(), window_throttle));
+        // Popups inherit their parent's output: they are placed beside the parent frame and were
+        // already dispatched with the parent's throttle.
         for (popup, _) in PopupManager::popups_for_surface(surface) {
-            send_frames_surface_tree(popup.wl_surface(), output, time, window_throttle, |_, _| {
-                Some(output.clone())
-            });
+            groups
+                .entry(index)
+                .or_default()
+                .push((popup.wl_surface().clone(), window_throttle));
         }
     }
     // XWayland presents only after its previous frame callback: without these, an X11 client
     // keeps the first (usually blank) buffer on screen. Hidden managed windows are skipped for the
     // same reason as hidden Wayland toplevels above, and an off-output frame is skipped too;
     // unmanaged ones (docks, menus) are always drawn.
-    let managed_x11 = state
-        .x11
-        .iter()
-        .filter(|(id, _)| {
-            !state.model.is_hidden(*id)
-                && state.model.get(*id).is_none_or(|_| on_output.contains(id))
-        })
-        .filter_map(|(id, window)| Some((throttle_for(*id), window.wl_surface()?)));
-    let unmanaged_x11 = state
-        .unmanaged
-        .iter()
-        .filter_map(|entry| Some((throttle, entry.surface.wl_surface()?)));
-    for (window_throttle, surface) in managed_x11.chain(unmanaged_x11) {
-        send_frames_surface_tree(&surface, output, time, window_throttle, |_, _| {
-            Some(output.clone())
-        });
+    for (id, window) in &state.x11 {
+        if state.model.is_hidden(*id) {
+            continue;
+        }
+        let home = state.model.get(*id);
+        if home.is_some_and(|_| !on_output.contains(id)) {
+            continue;
+        }
+        let Some(surface) = window.wl_surface() else {
+            continue;
+        };
+        let frame = home.map_or_else(
+            || {
+                let g = window.geometry();
+                crate::model::Rect::new(g.loc.x, g.loc.y, g.size.w, g.size.h)
+            },
+            |m| m.frame(),
+        );
+        let index = crate::scene::primary_output_for(
+            smithay::reexports::wayland_server::Resource::id(&surface),
+            &layout,
+            frame,
+        );
+        groups
+            .entry(index)
+            .or_default()
+            .push((surface, throttle_for(*id)));
+    }
+    for entry in &state.unmanaged {
+        let Some(surface) = entry.surface.wl_surface() else {
+            continue;
+        };
+        let g = entry.visible_rect();
+        let rect = crate::model::Rect::new(g.loc.x, g.loc.y, g.size.w, g.size.h);
+        let index = crate::scene::primary_output_for(
+            smithay::reexports::wayland_server::Resource::id(&surface),
+            &layout,
+            rect,
+        );
+        groups.entry(index).or_default().push((surface, throttle));
     }
     // Scoped so the per-output layer map lock is released before the cursor callback, never held
     // across unrelated work (smithay deadlocks on a second guard for the same output).
     {
         let map = layer_map_for_output(output);
         for layer in map.layers() {
-            send_frames_surface_tree(
-                layer.layer_surface().wl_surface(),
-                output,
-                time,
-                throttle,
-                |_, _| Some(output.clone()),
-            );
+            let surface = layer.layer_surface().wl_surface().clone();
+            // A layer belongs to the output whose map holds it; `surface_outputs` is the owner's
+            // record of that assignment, with the primary as the single-output fallback.
+            let index = state
+                .surface_outputs
+                .output_of(&smithay::reexports::wayland_server::Resource::id(&surface))
+                .and_then(|name| state.layout_outputs.iter().position(|n| n == name))
+                .unwrap_or(crate::scene::PRIMARY_OUTPUT);
+            groups.entry(index).or_default().push((surface, throttle));
         }
     }
+    for (index, surfaces) in groups {
+        let target = if index == crate::scene::PRIMARY_OUTPUT {
+            &state.output
+        } else {
+            state.output_handles.get(index).unwrap_or(&state.output)
+        };
+        for (surface, window_throttle) in surfaces {
+            send_frames_surface_tree(&surface, target, time, window_throttle, |_, _| {
+                Some(target.clone())
+            });
+        }
+    }
+    // Final callbacks: the cursor is not a scene owner, so it keeps the primary output.
     send_cursor_frame(state, time);
 }
 

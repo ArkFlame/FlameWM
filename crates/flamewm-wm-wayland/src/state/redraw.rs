@@ -75,6 +75,41 @@ pub(crate) enum RepaintScope {
     Mirror,
 }
 
+/// Whether the changed owner has a visible primary output. Derived from the window model and its
+/// occlusion authority inside this module; unknown targets stay `Visible` so no repaint is ever
+/// delayed on a guess.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Visibility {
+    Visible,
+    Offscreen,
+    Occluded,
+}
+
+/// KWin delays repaints for items that are not the repaint driver (`renderloop.cpp:290-299`,
+/// `213-221`). FlameWM applies that only to structural/overlay scene work whose owner has no
+/// visible pixels: visible input latency, frame callbacks, buffer release, lock and screencopy are
+/// untouched. One 30 Hz tick is the bounded delay; `None` means paint on this loop turn.
+pub(crate) fn delay_offscreen_invalidation(
+    kind: InvalidationKind,
+    visibility: Visibility,
+    locked: bool,
+    screencopy_pending: bool,
+) -> Option<Duration> {
+    if locked || screencopy_pending || visibility == Visibility::Visible {
+        return None;
+    }
+    if matches!(
+        kind,
+        InvalidationKind::Overlay
+            | InvalidationKind::StructuralScene
+            | InvalidationKind::FullRepaint
+    ) {
+        Some(Duration::from_millis(33))
+    } else {
+        None
+    }
+}
+
 pub(crate) const fn invalidation_scope(kind: InvalidationKind) -> RepaintScope {
     match kind {
         InvalidationKind::NoDamage => RepaintScope::None,
@@ -120,6 +155,61 @@ pub(crate) fn invalidation_is_noop(
         })
 }
 
+/// Resolve an invalidation target against the same visibility and occlusion authorities the
+/// painter uses. A surface with no window (layer, cursor, unknown) is treated as visible: an
+/// unproven offscreen claim must never delay real input.
+fn invalidation_visibility(state: &State, invalidation: &Invalidation) -> Visibility {
+    let window = match &invalidation.target {
+        InvalidationTarget::Window(id) => Some(*id),
+        InvalidationTarget::Surface(id) => {
+            use smithay::reexports::wayland_server::Resource as _;
+            smithay::reexports::wayland_server::protocol::wl_surface::WlSurface::from_id(
+                &state.display,
+                id.clone(),
+            )
+            .ok()
+            .and_then(|surface| state.window_for_surface(&surface))
+        }
+        _ => None,
+    };
+    let Some(id) = window else {
+        return Visibility::Visible;
+    };
+    let Some(window) = state.model.get(id) else {
+        return Visibility::Visible;
+    };
+    if window.minimized || window.workspace != state.model.current_workspace() {
+        return Visibility::Offscreen;
+    }
+    let visible: Vec<(WindowId, crate::model::Rect)> = state
+        .model
+        .visible_top_first_iter()
+        .filter_map(|id| state.model.get(id).map(|window| (id, window.rect)))
+        .collect();
+    if crate::model::occlusion::occluded(&visible).contains(&id) {
+        Visibility::Occluded
+    } else {
+        Visibility::Visible
+    }
+}
+
+thread_local! {
+    /// One delayed repaint at a time on this single compositor thread.
+    static OFFSCREEN_PAINT_TIMER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Claims the single offscreen-paint slot: the first caller wins, later callers are coalesced
+/// until the timer fires (or fails and releases it). Pure over the cell so the once-only rule
+/// can be tested without constructing a `State` or arming a calloop timer.
+fn claim_offscreen_paint_slot(armed: &std::cell::Cell<bool>) -> bool {
+    !armed.replace(true)
+}
+
+/// Releases the slot when the delayed paint fires or its timer cannot be armed.
+fn release_offscreen_paint_slot(armed: &std::cell::Cell<bool>) {
+    armed.set(false);
+}
+
 impl State {
     /// Records an invalidation and applies its narrowest repaint. Returns `false` when it
     /// was coalesced into an earlier identical invalidation (no new work was scheduled).
@@ -141,7 +231,22 @@ impl State {
         // `Invalidation` owns a `String` target and is deliberately not `Copy`.
         let scope = invalidation_scope(record.kind);
         let refreshes_mirror = invalidation_refreshes_mirror(record.kind);
-        *self.last_invalidation.borrow_mut() = Some(record);
+        *self.last_invalidation.borrow_mut() = Some(record.clone());
+        // Offscreen/occluded structural work is the only case KWin-style repaint delay is safe:
+        // the state change itself (including the control mirror) is still published now.
+        let visibility = invalidation_visibility(self, &record);
+        if let Some(wait) = delay_offscreen_invalidation(
+            record.kind,
+            visibility,
+            self.session_locked,
+            !self.screencopy_pending.is_empty(),
+        ) {
+            if refreshes_mirror {
+                self.mirror_dirty.set(true);
+            }
+            self.defer_offscreen_paint(wait);
+            return true;
+        }
         match scope {
             RepaintScope::None => {}
             RepaintScope::Cursor => self.request_cursor_paint(),
@@ -245,6 +350,31 @@ impl State {
             self.redraw_dirty.set(true);
             self.request_winit_frame();
             self.ping_drm();
+        }
+    }
+
+    /// One bounded trailing paint for an offscreen/occluded structural change. The model state is
+    /// already current when this is called; only the repaint moves to the next 30 Hz tick, and a
+    /// failed timer falls straight back to an immediate paint so the final state is never lost.
+    pub(crate) fn defer_offscreen_paint(&self, wait: Duration) {
+        if !OFFSCREEN_PAINT_TIMER.with(claim_offscreen_paint_slot) {
+            return;
+        }
+        let inserted = self.loop_handle.insert_source(
+            smithay::reexports::calloop::timer::Timer::from_duration(wait),
+            |_, (), state| {
+                OFFSCREEN_PAINT_TIMER.with(release_offscreen_paint_slot);
+                state.scene_dirty.set(true);
+                state.redraw_dirty.set(true);
+                state.request_winit_frame();
+                state.ping_drm();
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            },
+        );
+        if inserted.is_err() {
+            OFFSCREEN_PAINT_TIMER.with(release_offscreen_paint_slot);
+            self.scene_dirty.set(true);
+            self.request_paint();
         }
     }
 
@@ -460,7 +590,8 @@ mod pointer_motion_frame_tests {
 mod invalidation_tests {
     use super::{
         Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget, RepaintScope,
-        invalidation_is_noop, invalidation_refreshes_mirror, invalidation_scope,
+        Visibility, claim_offscreen_paint_slot, delay_offscreen_invalidation, invalidation_is_noop,
+        invalidation_refreshes_mirror, invalidation_scope, release_offscreen_paint_slot,
     };
     use smithay::reexports::wayland_server::backend::ObjectId;
 
@@ -568,5 +699,52 @@ mod invalidation_tests {
             ..first.clone()
         };
         assert!(!invalidation_is_noop(Some(&first), &other_target, true));
+    }
+
+    /// The real timer path claims this slot once: a burst of offscreen invalidations schedules
+    /// one trailing paint, and the fire path releases it so a later change can schedule another.
+    #[test]
+    fn offscreen_paint_slot_is_claimed_once_and_reset_on_fire() {
+        let armed = std::cell::Cell::new(false);
+        assert!(claim_offscreen_paint_slot(&armed));
+        assert!(!claim_offscreen_paint_slot(&armed));
+        assert!(!claim_offscreen_paint_slot(&armed));
+        release_offscreen_paint_slot(&armed);
+        assert!(claim_offscreen_paint_slot(&armed));
+    }
+
+    /// A visible structural change paints now; only offscreen/occluded structural work takes one
+    /// bounded 33 ms trailing repaint. Lock and screencopy never take the delay.
+    #[test]
+    fn offscreen_structural_invalidations_are_delayed_once() {
+        for kind in [
+            InvalidationKind::Overlay,
+            InvalidationKind::StructuralScene,
+            InvalidationKind::FullRepaint,
+        ] {
+            assert_eq!(
+                delay_offscreen_invalidation(kind, Visibility::Visible, false, false),
+                None
+            );
+            let wait = delay_offscreen_invalidation(kind, Visibility::Occluded, false, false);
+            assert_eq!(wait, Some(std::time::Duration::from_millis(33)));
+            assert_eq!(
+                delay_offscreen_invalidation(kind, Visibility::Offscreen, true, false),
+                None
+            );
+            assert_eq!(
+                delay_offscreen_invalidation(kind, Visibility::Offscreen, false, true),
+                None
+            );
+        }
+        assert_eq!(
+            delay_offscreen_invalidation(
+                InvalidationKind::SurfaceLocalPixels,
+                Visibility::Offscreen,
+                false,
+                false
+            ),
+            None
+        );
     }
 }

@@ -1,7 +1,7 @@
 use super::frame_pacing::{
-    FrameDecision, GpuProbe, OutputFrames, SYNC_WAIT_BUDGET_MS, SYNC_WAIT_LIMIT_MS, SceneBuild,
-    SyncWait, arm_retry, pick_gpu, plan_frame, retry_owed, scan_failed, scene_build,
-    sync_wait_decision,
+    FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SYNC_WAIT_BUDGET_MS,
+    SYNC_WAIT_LIMIT_MS, SceneBuild, SyncWait, arm_retry, pick_gpu, plan_frame, retry_owed,
+    scan_failed, scene_build, sync_wait_decision,
 };
 use super::{Rect, focus_needs_restack, reserve_struts};
 
@@ -140,6 +140,7 @@ fn idle_and_paused_never_paint() {
         queued: false,
         needs_retry: true,
         sync_waited_ms: 0,
+        render_times: RenderTimeJournal::default(),
     };
     assert_eq!(paused.plan(true, true), FrameDecision::Idle);
     assert_eq!(paused.plan(false, true), FrameDecision::Idle);
@@ -156,6 +157,7 @@ fn resume_forces_a_full_redraw() {
         dirty: false,
         needs_retry: true,
         sync_waited_ms: 0,
+        render_times: RenderTimeJournal::default(),
     };
     frames.park();
     assert_eq!(frames, OutputFrames::default());

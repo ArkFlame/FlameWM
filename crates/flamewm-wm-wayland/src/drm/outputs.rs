@@ -1,4 +1,5 @@
 use super::*;
+use crate::dmabuf::ScanoutOutput;
 use smithay::backend::allocator::Modifier;
 
 /// Reports one connector that was left out, as `stage=outputs status=skip detail=<connector> <why>`.
@@ -471,9 +472,12 @@ pub(super) fn build_output(
         .copied()
         .filter(|format| rung.allows(format.modifier))
         .collect();
-    if let Err(error) = crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout)
-    {
-        eprintln!("flamewm-wayland: scanout feedback unavailable: {error}");
+    let (drm_width, drm_height) = drm_mode.size();
+    let identity = scanout_identity(conn, &output, u32::from(drm_width), u32::from(drm_height));
+    match crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout, identity) {
+        Ok(true) => {}
+        Ok(false) => {} // Not debounced yet: keep the default global feedback.
+        Err(error) => eprintln!("flamewm-wayland: scanout feedback unavailable: {error}"),
     }
     // The pointer path is decided once, by the first output that comes up: its cursor plane (if any)
     // decides hardware, `FLAMEWM_CURSOR` overrides. Logged once so the path is visible at startup.
@@ -511,24 +515,53 @@ pub(super) fn build_output(
         refresh_token: None,
         last_present: None,
         scanout_rung: Some(rung),
+        frame_target: None,
     })
+}
+
+/// Stable identity of one connector for DMA-BUF scanout hints: geometry and transform are part of
+/// the key so a stale hint cannot survive a modeset or rotation.
+pub(super) fn scanout_identity(
+    connector: connector::Handle,
+    output: &Output,
+    width: u32,
+    height: u32,
+) -> ScanoutOutput {
+    ScanoutOutput {
+        id: u64::from(u32::from(connector)),
+        transform: output.current_transform(),
+        width,
+        height,
+    }
 }
 
 /// Reinstalls Scanout-preference feedback from the live rung and renderer formats. Called at init
 /// and again after resume, before any client commits against the new render node.
 pub(super) fn refresh_scanout_feedback(d: &Drm) {
-    let Some(rung) = d.surfaces.first().and_then(|out| out.scanout_rung) else {
+    let Some(out) = d.surfaces.first() else {
         return;
     };
+    let Some(rung) = out.scanout_rung else {
+        return;
+    };
+    let Some(mode) = out.output.current_mode() else {
+        return;
+    };
+    let identity = scanout_identity(
+        out.connector,
+        &out.output,
+        u32::try_from(mode.size.w).unwrap_or(0),
+        u32::try_from(mode.size.h).unwrap_or(0),
+    );
     let scanout: Vec<Format> = d
         .formats
         .iter()
         .copied()
         .filter(|format| rung.allows(format.modifier))
         .collect();
-    if let Err(error) = crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout)
-    {
-        eprintln!("flamewm-wayland: scanout feedback unavailable: {error}");
+    match crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout, identity) {
+        Ok(true) | Ok(false) => {} // `false` keeps the default feedback until debounce completes.
+        Err(error) => eprintln!("flamewm-wayland: scanout feedback unavailable: {error}"),
     }
 }
 

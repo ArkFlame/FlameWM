@@ -154,6 +154,19 @@ impl CompositorHandler for State {
         if let Some(snapshot) = crate::dmabuf::current_feedback_snapshot() {
             crate::dmabuf::set_surface_feedback(surface, &snapshot);
         }
+        // Preferred buffer transform follows the debounced scanout hint; keep the client's own
+        // buffer scale. Smithay ignores surfaces below version 6 and caches identical state.
+        with_states(surface, |states| {
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            let scale = attrs.current().buffer_scale;
+            drop(attrs);
+            smithay::wayland::compositor::send_surface_state(
+                surface,
+                states,
+                scale,
+                crate::dmabuf::preferred_transform(),
+            );
+        });
         // One read for both the resize reimport and the layer re-layout below.
         let after = if tracks_geometry {
             buffer_geometry(surface)

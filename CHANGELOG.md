@@ -1,3 +1,12 @@
+## 0.2.15 — deeper upstream porting pass
+
+- KWin present-time guards: a present-not-before target prevents late reschedules from pushing a frame later; per-output render-time journals now bound sync-wait decisions instead of a fixed budget. Guarded frame targets are consumed by DRM scheduling and retries.
+- wlroots/Sway primary-output attribution: surfaces are grouped by largest overlap and frame callbacks dispatch once per surface on their home output, with a bounded 256-entry cache invalidated by geometry/layout changes.
+- wlroots scanout-feedback debounce: per-output 30-frame debounce with a bounded 8-entry pending-feedback LRU; the preferred buffer transform follows the installed hint. Interleaved compositing of one output no longer resets another output's debounce. Stale hints clear on geometry/transform/renderer changes.
+- KWin delayed offscreen repaint: structural invalidations for fully occluded/offscreen items are deferred once by 33 ms; visible items, lock, screencopy and final state are never delayed.
+- Verification: default and DRM+multi-GPU cargo checks clean; 182 suites / 7449 tests pass. Hardware VRR/scanout/multi-GPU, Firefox/Steam/logout and live-desktop CPU remain unverified; matched 1s marquee comparison found no statistically defensible gain (overlapping IQRs).
+- Sway tearing test-then-fallback and a Vulkan backend remain rejected with pinned Smithay API evidence; Xorg/XWayland internals are incompatible with FlameWM's X11-client ownership.
+
 ## 0.2.14 — performance campaign: wired efficiency paths, no measured CPU gain yet
 
 - Damage and invalidation: XWayland marquee strips are batched and a six-way damage cost model helper is called from the X11 strip path; render-core gained transform/scale/smear damage mapping with unit tests. The commit lane added a nine-kind `Invalidation`, so unified invalidation is implemented and wired.

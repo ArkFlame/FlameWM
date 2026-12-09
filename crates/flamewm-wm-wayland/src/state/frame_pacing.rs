@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 /// What the tty backend should do with one output on the next loop turn.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
@@ -31,6 +32,40 @@ pub fn plan_frame(queued: bool, dirty: bool, has_callback: bool, paused: bool) -
         (true | false, false) => FrameDecision::Idle,
         (false, true) => FrameDecision::Draw,
     }
+}
+
+/// Present-not-before guard, ported from `.vendor/kwin-master/src/core/renderloop.cpp:37-48`
+/// `RenderLoopPrivate::scheduleNextRepaint`: once a frame is scheduled for `target`, a reschedule
+/// at or after that instant would present later and is ignored; an earlier hint may pull it in.
+/// FlameWM already defers a request made while `queued` to the owning vblank; this is the same rule
+/// for callers that carry an explicit target instant.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn present_not_before(target: Option<Instant>, proposed: Instant) -> Instant {
+    match target {
+        Some(target) if proposed >= target => target,
+        _ => proposed,
+    }
+}
+
+/// Plans one output while keeping its target vblank under jitter. `plan_frame` still owns the
+/// dirty/callback/queued rule; the guard only decides whether the proposed target replaces the
+/// existing one. A late reschedule returns the unchanged target with the unchanged decision.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn plan_frame_not_before(
+    queued: bool,
+    dirty: bool,
+    has_callback: bool,
+    paused: bool,
+    target: Option<Instant>,
+    proposed: Instant,
+) -> (FrameDecision, Option<Instant>) {
+    let decision = plan_frame(queued, dirty, has_callback, paused);
+    let kept = if target.is_some_and(|target| proposed >= target) {
+        target
+    } else {
+        Some(proposed)
+    };
+    (decision, kept)
 }
 
 /// How a paint obtains its scene elements (everything except the cursor).
@@ -78,6 +113,21 @@ pub fn retry_owed(needs_retry: bool, _dirty: bool, sync_waited_ms: u128, paused:
     sync_waited_ms > 0 || needs_retry
 }
 
+/// Retry counterpart of [`plan_frame_not_before`]: the debt is unchanged, and a reschedule at or
+/// after the owed target cannot move it out. Callers still cap the retry attempts.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn retry_owed_not_before(
+    needs_retry: bool,
+    dirty: bool,
+    sync_waited_ms: u128,
+    paused: bool,
+    target: Option<Instant>,
+    proposed: Instant,
+) -> (bool, Option<Instant>) {
+    let owed = retry_owed(needs_retry, dirty, sync_waited_ms, paused);
+    (owed, Some(present_not_before(target, proposed)))
+}
+
 /// Longest a single paint may block on a GPU fence before the output is deferred instead.
 ///
 /// Smithay returns `RenderFrameResult::needs_sync` when KMS cannot wait for the render itself (no
@@ -119,16 +169,100 @@ pub enum SyncWait {
 /// Pure on purpose: the whole sync contract is then testable on a machine without a GPU.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub fn sync_wait_decision(needs_sync: bool, waited_ms: u128) -> SyncWait {
+    sync_wait_decision_with_budget(needs_sync, waited_ms, SYNC_WAIT_BUDGET_MS)
+}
+
+/// Same decision with a caller-supplied budget, so a bounded render-time estimate can feed the
+/// existing fence bands without changing their meaning. The wedged threshold stays fixed.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn sync_wait_decision_with_budget(
+    needs_sync: bool,
+    waited_ms: u128,
+    budget_ms: u128,
+) -> SyncWait {
     if !needs_sync {
         // Nothing to synchronize with: this is the only case where queueing straight away is correct.
         return SyncWait::Wait;
     }
-    if waited_ms < SYNC_WAIT_BUDGET_MS {
+    if waited_ms < budget_ms {
         SyncWait::Wait
     } else if waited_ms < SYNC_WAIT_LIMIT_MS {
         SyncWait::Defer
     } else {
         SyncWait::Fail
+    }
+}
+
+/// Smallest bounded render-time journal, from `.vendor/kwin-master/src/core/renderloop.cpp:61,182-187`
+/// and `renderloop_p.h:50`: average the last eight measured paints, add a quarter-vblank safety
+/// margin, clamp to `[2ms, 2 * vblank]`, and allow the low-power compensation of `renderloop.cpp:76-80`.
+/// A fixed sliding average (not a per-frame jump) is what keeps the budget from oscillating.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub const RENDER_JOURNAL_CAP: usize = 8;
+/// Sub-millisecond timings are unpredictable, so KWin's 2 ms minimum is kept here too.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub const MIN_RENDER_ESTIMATE: Duration = Duration::from_millis(2);
+
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderTimeJournal {
+    samples: [Duration; RENDER_JOURNAL_CAP],
+    len: usize,
+    next: usize,
+}
+
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+impl Default for RenderTimeJournal {
+    fn default() -> Self {
+        Self {
+            samples: [Duration::ZERO; RENDER_JOURNAL_CAP],
+            len: 0,
+            next: 0,
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+impl RenderTimeJournal {
+    /// Records one completed paint; the caller supplies the measured render time.
+    pub fn add(&mut self, sample: Duration) {
+        self.samples[self.next] = sample.max(MIN_RENDER_ESTIMATE);
+        self.next = (self.next + 1) % RENDER_JOURNAL_CAP;
+        self.len = self.len.min(RENDER_JOURNAL_CAP - 1) + 1;
+    }
+
+    /// Bounded estimate, or `None` before the first sample so callers keep the fixed budget.
+    #[must_use]
+    pub fn estimate(&self, vblank: Duration, low_power: bool) -> Option<Duration> {
+        if self.len == 0 {
+            return None;
+        }
+        let total = self
+            .samples
+            .iter()
+            .take(self.len)
+            .fold(Duration::ZERO, |sum, sample| sum.saturating_add(*sample));
+        let average = total / self.len as u32;
+        let cap = vblank.saturating_mul(2);
+        let mut estimate = average
+            .saturating_add(vblank / 4)
+            .clamp(MIN_RENDER_ESTIMATE, cap);
+        if low_power && cap > Duration::from_micros(1) {
+            estimate = estimate.max(cap - Duration::from_micros(1));
+        }
+        Some(estimate)
+    }
+}
+
+/// Turns an estimate into the fence budget: never above the pinned [`SYNC_WAIT_BUDGET`], never
+/// below the 2 ms floor, and the unchanged budget while the journal is empty.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn sync_wait_budget(estimate: Option<Duration>) -> Duration {
+    match estimate {
+        Some(value) if value < MIN_RENDER_ESTIMATE => MIN_RENDER_ESTIMATE,
+        Some(value) if value > SYNC_WAIT_BUDGET => SYNC_WAIT_BUDGET,
+        Some(value) => value,
+        None => SYNC_WAIT_BUDGET,
     }
 }
 
@@ -191,6 +325,9 @@ pub struct OutputFrames {
     /// frame. It is what turns "deferred" into "wedged" after repeated passes, and it is why the wait
     /// never has to be unbounded.
     pub sync_waited_ms: u128,
+    /// Per-output render-time samples; one output's slow paints cannot tighten another's fence
+    /// budget. Empty means the fixed [`SYNC_WAIT_BUDGET`] stays in force.
+    pub render_times: RenderTimeJournal,
 }
 
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
@@ -343,6 +480,94 @@ mod tests {
             SyncWait::Defer
         );
         assert_eq!(sync_wait_decision(true, SYNC_WAIT_LIMIT_MS), SyncWait::Fail);
+        // A caller-supplied budget moves only the defer edge; the wedged edge stays fixed.
+        assert_eq!(sync_wait_decision_with_budget(true, 7, 8), SyncWait::Wait);
+        assert_eq!(sync_wait_decision_with_budget(true, 8, 8), SyncWait::Defer);
+        assert_eq!(
+            sync_wait_decision_with_budget(true, SYNC_WAIT_LIMIT_MS, 8),
+            SyncWait::Fail
+        );
+    }
+
+    /// KWin present-not-before: a late reschedule keeps the already targeted vblank and the
+    /// original decision; only an earlier hint may pull the target in.
+    #[test]
+    fn late_reschedule_is_rejected_without_changing_the_decision() {
+        let start = Instant::now();
+        let target = start + Duration::from_millis(16);
+        assert_eq!(
+            present_not_before(Some(target), target + Duration::from_millis(5)),
+            target
+        );
+        assert_eq!(
+            present_not_before(Some(target), start + Duration::from_millis(5)),
+            start + Duration::from_millis(5)
+        );
+        assert_eq!(present_not_before(None, target), target);
+        let (decision, kept) = plan_frame_not_before(
+            false,
+            true,
+            false,
+            false,
+            Some(target),
+            target + Duration::from_millis(8),
+        );
+        assert_eq!(decision, FrameDecision::Draw);
+        assert_eq!(kept, Some(target));
+        let (decision, kept) = plan_frame_not_before(
+            true,
+            true,
+            false,
+            false,
+            Some(target),
+            target + Duration::from_millis(8),
+        );
+        assert_eq!(decision, FrameDecision::Deferred);
+        assert_eq!(kept, Some(target));
+        let (owed, kept) = retry_owed_not_before(
+            true,
+            true,
+            0,
+            false,
+            Some(target),
+            target + Duration::from_millis(8),
+        );
+        assert!(owed);
+        assert_eq!(kept, Some(target));
+    }
+
+    /// The render-time journal is bounded by 2 vblanks and floored at 2 ms, starts with the fixed
+    /// budget, compensates for a low-power GPU and does not jump on one outlier.
+    #[test]
+    fn render_time_journal_is_bounded_and_stable() {
+        let vblank = Duration::from_millis(16);
+        let mut journal = RenderTimeJournal::default();
+        assert_eq!(journal.estimate(vblank, false), None);
+        assert_eq!(
+            sync_wait_budget(journal.estimate(vblank, false)),
+            SYNC_WAIT_BUDGET
+        );
+        for _ in 0..RENDER_JOURNAL_CAP {
+            journal.add(Duration::from_millis(1));
+        }
+        let estimate = journal.estimate(vblank, false).unwrap();
+        assert!(estimate >= MIN_RENDER_ESTIMATE);
+        assert!(estimate <= vblank.saturating_mul(2));
+        assert_eq!(sync_wait_budget(Some(estimate)), estimate);
+        journal.add(Duration::from_secs(1));
+        assert!(journal.estimate(vblank, false).unwrap() <= vblank.saturating_mul(2));
+        let low_power = journal.estimate(vblank, true).unwrap();
+        assert!(low_power >= vblank - Duration::from_micros(1));
+        assert!(low_power <= vblank.saturating_mul(2));
+        assert_eq!(low_power, vblank.saturating_mul(2));
+        assert_eq!(
+            sync_wait_budget(Some(Duration::from_secs(1))),
+            SYNC_WAIT_BUDGET
+        );
+        assert_eq!(
+            sync_wait_budget(Some(Duration::from_micros(1))),
+            MIN_RENDER_ESTIMATE
+        );
     }
 
     /// A cached scene and no scene change is the only cursor-only build.
@@ -372,5 +597,30 @@ mod tests {
     #[test]
     fn combined_nested_changes_still_paint_once() {
         assert_eq!(nested_frame(true, true, true, false), NestedFrame::Paint);
+    }
+
+    /// The journal is per output: a slow output's samples cannot tighten a fast output's budget.
+    #[test]
+    fn render_time_journal_is_per_output() {
+        let mut slow = OutputFrames::default();
+        let fast = OutputFrames::default();
+        slow.render_times.add(Duration::from_millis(200));
+        let vblank = Duration::from_millis(16);
+        let slow_budget = sync_wait_budget(slow.render_times.estimate(vblank, false));
+        let fast_budget = sync_wait_budget(fast.render_times.estimate(vblank, false));
+        assert_eq!(fast_budget, SYNC_WAIT_BUDGET);
+        assert!(slow_budget > Duration::from_millis(2) && slow_budget <= SYNC_WAIT_BUDGET);
+        // A late retry hint keeps the earlier target; an unowed retry does not move it.
+        let target = Instant::now() + Duration::from_millis(5);
+        let (owed, kept) = retry_owed_not_before(
+            false,
+            false,
+            0,
+            false,
+            Some(target),
+            target + Duration::from_millis(3),
+        );
+        assert!(!owed);
+        assert_eq!(kept, Some(target));
     }
 }

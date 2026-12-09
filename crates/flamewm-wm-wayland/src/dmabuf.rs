@@ -19,6 +19,7 @@ use smithay::backend::renderer::glow::GlowRenderer;
 use smithay::backend::renderer::{ImportDma, ImportEgl};
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Transform;
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::dmabuf::{
     DmabufFeedback, DmabufFeedbackBuilder, ImportNotifier, SurfaceDmabufFeedbackState,
@@ -298,53 +299,291 @@ pub fn set_surface_feedback(surface: &WlSurface, feedback: &DmabufFeedback) {
     });
 }
 
-/// Replaces the stored feedback with a Scanout-preference snapshot built from the live renderer.
-/// The DRM owner calls this after `init`/`refresh_feedback` once a plane format is known; on error
-/// the previous (default) snapshot stays in place. It does not bump the import generation: the
-/// renderer itself is unchanged, so cached textures remain valid.
+/// Frames a scanout candidate must persist before its preference is announced; composition counts
+/// down to zero before the hint is cleared. Mirrors wlroots' bounded debounce.
+const DMABUF_FEEDBACK_DEBOUNCE_FRAMES: u8 = 30;
+
+/// Output identity for a scanout hint. Geometry and transform are part of the identity: changing
+/// either invalidates the old hint instead of letting a stale transform reach clients.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ScanoutOutput {
+    pub id: u64,
+    pub transform: Transform,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Bounded per-output cache of feedback built at init/resume. Multi-output compositors need one
+/// entry per output: a single slot would leave every output but the last one without a hint.
+const MAX_PENDING_SCANOUTS: usize = 8;
+
+#[derive(Debug)]
+struct PendingScanouts {
+    entries: HashMap<ScanoutOutput, (Arc<DmabufFeedback>, u64)>,
+    clock: u64,
+}
+
+impl PendingScanouts {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn insert(&mut self, output: ScanoutOutput, feedback: Arc<DmabufFeedback>) {
+        // Same output id with different geometry/transform is a stale generation of that output.
+        self.entries
+            .retain(|key, _| key.id != output.id || *key == output);
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(output, (feedback, self.clock));
+        if self.len() > MAX_PENDING_SCANOUTS {
+            let mut oldest: Vec<_> = self
+                .entries
+                .iter()
+                .map(|(key, (_, used))| (*used, *key))
+                .collect();
+            oldest.sort_unstable_by_key(|(used, _)| *used);
+            for (_, key) in oldest.into_iter().take(self.len() - MAX_PENDING_SCANOUTS) {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    fn get(&mut self, output: ScanoutOutput) -> Option<Arc<DmabufFeedback>> {
+        self.clock = self.clock.wrapping_add(1);
+        let used = self.clock;
+        let entry = self.entries.get_mut(&output)?;
+        entry.1 = used;
+        Some(entry.0.clone())
+    }
+
+    fn remove(&mut self, output: ScanoutOutput) {
+        self.entries.remove(&output);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+}
+
+#[derive(Debug)]
+struct FeedbackState {
+    default_snapshot: Option<Arc<DmabufFeedback>>,
+    snapshot: Option<Arc<DmabufFeedback>>,
+    primary_output: Option<ScanoutOutput>,
+    hint_output: Option<ScanoutOutput>,
+    pending_scanouts: PendingScanouts,
+    debounces: HashMap<ScanoutOutput, u8>,
+}
+
+impl FeedbackState {
+    fn new() -> Self {
+        Self {
+            default_snapshot: None,
+            snapshot: None,
+            primary_output: None,
+            hint_output: None,
+            pending_scanouts: PendingScanouts::new(),
+            debounces: HashMap::new(),
+        }
+    }
+
+    fn set_default(&mut self, feedback: DmabufFeedback) {
+        let snapshot = Arc::new(feedback);
+        self.default_snapshot = Some(snapshot.clone());
+        self.snapshot = Some(snapshot);
+        self.reset_scanout();
+    }
+
+    fn clear(&mut self) {
+        self.default_snapshot = None;
+        self.snapshot = None;
+        self.reset_scanout();
+    }
+
+    fn reset_scanout(&mut self) {
+        self.primary_output = None;
+        self.hint_output = None;
+        self.pending_scanouts.clear();
+        self.debounces.clear();
+    }
+
+    fn debounce_for(&self, output: ScanoutOutput) -> u8 {
+        self.debounces.get(&output).copied().unwrap_or(0)
+    }
+
+    /// Restores the default snapshot without discarding other outputs' cached feedback or
+    /// accumulators: the next scanout burst can reinstall after the debounce bound again.
+    fn clear_hint(&mut self) {
+        self.snapshot = self.default_snapshot.clone();
+        if let Some(output) = self.hint_output.take() {
+            self.debounces.remove(&output);
+        }
+    }
+
+    fn note_scanout(&mut self, output: ScanoutOutput) {
+        if self.primary_output != Some(output) {
+            // Switching outputs clears the active hint, not the other outputs' cached feedback.
+            self.clear_hint();
+        }
+        self.primary_output = Some(output);
+        let debounce = self.debounces.entry(output).or_insert(0);
+        *debounce = debounce
+            .saturating_add(1)
+            .min(DMABUF_FEEDBACK_DEBOUNCE_FRAMES);
+        self.install_pending(output);
+    }
+
+    fn note_composited(&mut self, output: ScanoutOutput) {
+        let next = {
+            let debounce = self.debounces.entry(output).or_insert(0);
+            *debounce = debounce.saturating_sub(1);
+            *debounce
+        };
+        if next == 0 {
+            self.debounces.remove(&output);
+            // Only this output's hint is cleared; sibling outputs keep their accumulators.
+            if self.primary_output == Some(output) {
+                self.clear_hint();
+            }
+        }
+    }
+
+    fn install(&mut self, output: ScanoutOutput, feedback: Arc<DmabufFeedback>) -> bool {
+        if self.primary_output != Some(output)
+            || self.debounce_for(output) < DMABUF_FEEDBACK_DEBOUNCE_FRAMES
+        {
+            return false;
+        }
+        self.snapshot = Some(feedback);
+        self.hint_output = Some(output);
+        true
+    }
+
+    fn install_pending(&mut self, output: ScanoutOutput) -> bool {
+        match self.pending_scanouts.get(output) {
+            Some(feedback) => self.install(output, feedback),
+            None => false,
+        }
+    }
+
+    /// Caches feedback built at init/resume. Init/resume have no frames yet, so installation is
+    /// deferred to the frame path; a runtime reinstall with the bound already reached applies now.
+    fn cache_scanout(&mut self, output: ScanoutOutput, feedback: Arc<DmabufFeedback>) -> bool {
+        if self.primary_output != Some(output) {
+            self.clear_hint();
+            self.debounces.remove(&output);
+        }
+        self.primary_output = Some(output);
+        self.pending_scanouts.insert(output, feedback);
+        self.install_pending(output)
+    }
+
+    fn preferred_transform(&self) -> Transform {
+        self.hint_output
+            .map_or(Transform::Normal, |output| output.transform)
+    }
+}
+
+static FEEDBACK_STATE: OnceLock<RwLock<FeedbackState>> = OnceLock::new();
+
+fn with_feedback_state<R>(f: impl FnOnce(&FeedbackState) -> R) -> R {
+    let state = FEEDBACK_STATE
+        .get_or_init(|| RwLock::new(FeedbackState::new()))
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&state)
+}
+
+fn with_feedback_state_mut<R>(f: impl FnOnce(&mut FeedbackState) -> R) -> R {
+    let mut state = FEEDBACK_STATE
+        .get_or_init(|| RwLock::new(FeedbackState::new()))
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut state)
+}
+
+/// Counts one frame where `output` was a scanout candidate. A new output identity (geometry,
+/// transform or id) drops the old hint immediately; otherwise the counter saturates at the bound.
+pub fn note_scanout_candidate(output: ScanoutOutput) {
+    with_feedback_state_mut(|state| state.note_scanout(output));
+}
+
+/// Counts one composited frame. The hint is cleared only when the counter reaches zero and the
+/// composited output is still the primary scanout output, so transient composition cannot thrash
+/// client feedback.
+pub fn note_composited_frame(output: ScanoutOutput) {
+    with_feedback_state_mut(|state| state.note_composited(output));
+}
+
+/// Preferred buffer transform implied by the active scanout hint; `Normal` when no hint is active.
+pub fn preferred_transform() -> Transform {
+    with_feedback_state(FeedbackState::preferred_transform)
+}
+
+/// Caches a Scanout-preference snapshot built from the live renderer for `output`. Init/resume
+/// have no frames yet, so `note_scanout_candidate` installs it when the debounce bound is reached;
+/// a later runtime call with the bound already reached installs it immediately. Returns whether it
+/// was installed now; `false` leaves the default global snapshot in place. On error the previous
+/// snapshot and cached hint stay unchanged. The import generation is untouched: the renderer is
+/// unchanged, so cached textures remain valid.
 pub fn install_scanout_feedback(
     renderer: &GlowRenderer,
     scanout_device: DevT,
     scanout_formats: Vec<Format>,
-) -> Result<(), std::io::Error> {
+    output: ScanoutOutput,
+) -> Result<bool, std::io::Error> {
     let Some(main) = main_device(renderer) else {
+        with_feedback_state_mut(|state| {
+            state.clear_hint();
+            state.pending_scanouts.remove(output);
+        });
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "no render node for scanout feedback",
         ));
     };
-    let feedback = scanout_feedback(
+    let feedback = match scanout_feedback(
         main,
         renderer.dmabuf_formats().into_iter().collect(),
         scanout_device,
         scanout_formats,
-    )?;
-    store_feedback_snapshot(feedback);
-    Ok(())
+    ) {
+        Ok(feedback) => feedback,
+        Err(error) => {
+            // Never let a previously cached hint survive a failed reconfiguration.
+            with_feedback_state_mut(|state| {
+                state.clear_hint();
+                state.pending_scanouts.remove(output);
+            });
+            return Err(error);
+        }
+    };
+    Ok(with_feedback_state_mut(|state| {
+        state.cache_scanout(output, Arc::new(feedback))
+    }))
 }
 
 /// Current feedback for per-surface preference updates: the default global snapshot from `init`/
-/// `refresh_feedback`, or the Scanout snapshot installed by the DRM owner. `None` before `init`,
-/// after a failed init, and whenever a renderer rebuild invalidated the previous generation. The
-/// value is cheap to clone: `DmabufFeedback` is an `Arc`-backed immutable snapshot in Smithay 0.7.
-static FEEDBACK_SNAPSHOT: RwLock<Option<Arc<DmabufFeedback>>> = RwLock::new(None);
-
-/// Returns the current immutable feedback for a surface commit; handlers pass `&snapshot` directly
-/// to [`set_surface_feedback`]. A poisoned lock is reported as no snapshot, never as stale feedback.
+/// `refresh_feedback`, or the debounced Scanout snapshot installed by the DRM owner. `None` before
+/// `init` and after a failed init. `DmabufFeedback` is an `Arc`-backed immutable snapshot in
+/// Smithay 0.7, so clones are cheap.
 pub fn current_feedback_snapshot() -> Option<Arc<DmabufFeedback>> {
-    FEEDBACK_SNAPSHOT.read().ok()?.clone()
+    with_feedback_state(|state| state.snapshot.clone())
 }
 
 fn store_feedback_snapshot(feedback: DmabufFeedback) {
-    if let Ok(mut snapshot) = FEEDBACK_SNAPSHOT.write() {
-        *snapshot = Some(Arc::new(feedback));
-    }
+    with_feedback_state_mut(|state| state.set_default(feedback));
 }
 
 fn clear_feedback_snapshot() {
-    if let Ok(mut snapshot) = FEEDBACK_SNAPSHOT.write() {
-        *snapshot = None;
-    }
+    with_feedback_state_mut(FeedbackState::clear);
 }
 
 /// The `dev_t` clients must use as the feedback's main device: the render node behind the
@@ -497,11 +736,13 @@ mod tests {
 
     use smithay::backend::allocator::Modifier;
     use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+    use smithay::utils::Transform;
 
     use super::{
-        BufferKey, DmabufFeedback, ImportCache, clear_feedback_snapshot, current_feedback_snapshot,
-        default_feedback, filter_formats, invalidate_cache, lock_import_state, scanout_feedback,
-        store_feedback_snapshot,
+        BufferKey, DMABUF_FEEDBACK_DEBOUNCE_FRAMES, DmabufFeedback, FeedbackState, ImportCache,
+        MAX_PENDING_SCANOUTS, PendingScanouts, ScanoutOutput, clear_feedback_snapshot,
+        current_feedback_snapshot, default_feedback, filter_formats, invalidate_cache,
+        lock_import_state, scanout_feedback, store_feedback_snapshot,
     };
     use smithay::backend::allocator::{Format, Fourcc};
 
@@ -517,6 +758,25 @@ mod tests {
         let mut builder = Dmabuf::builder((16, 16), code, modifier, DmabufFlags::empty());
         assert!(builder.add_plane(fd, 0, 0, 64));
         builder.build().unwrap()
+    }
+
+    fn output(id: u64, transform: Transform, width: u32, height: u32) -> ScanoutOutput {
+        ScanoutOutput {
+            id,
+            transform,
+            width,
+            height,
+        }
+    }
+
+    fn preferred_feedback() -> DmabufFeedback {
+        scanout_feedback(
+            0x0100_0080,
+            vec![format(Fourcc::Argb8888, Modifier::Linear)],
+            0x0100_0100,
+            vec![format(Fourcc::Argb8888, Modifier::Linear)],
+        )
+        .unwrap()
     }
 
     // Restores the process-wide snapshot even if a test panics, so handlers cannot observe a
@@ -687,6 +947,195 @@ mod tests {
         assert_eq!(cache.get(&keys[2]), Some(2));
         cache.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn scanout_hint_clears_after_debounce_returns_to_zero() {
+        let mut state = FeedbackState::new();
+        state.set_default(
+            default_feedback(
+                0x0100_0080,
+                vec![format(Fourcc::Argb8888, Modifier::Linear)],
+            )
+            .unwrap(),
+        );
+        let out = output(7, Transform::_90, 1920, 1080);
+        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
+            state.note_scanout(out);
+        }
+        let scanout = Arc::new(preferred_feedback());
+        assert!(state.install(out, scanout.clone()));
+        assert_eq!(state.snapshot.as_ref(), Some(&scanout));
+        assert_eq!(state.preferred_transform(), Transform::_90);
+
+        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
+            state.note_composited(out);
+        }
+        assert_eq!(state.snapshot, state.default_snapshot);
+        assert_eq!(state.preferred_transform(), Transform::Normal);
+    }
+
+    #[test]
+    fn geometry_or_transform_change_invalidates_stale_hint() {
+        let mut state = FeedbackState::new();
+        state.set_default(
+            default_feedback(
+                0x0100_0080,
+                vec![format(Fourcc::Argb8888, Modifier::Linear)],
+            )
+            .unwrap(),
+        );
+        let old = output(7, Transform::_90, 1920, 1080);
+        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
+            state.note_scanout(old);
+        }
+        assert!(state.install(old, Arc::new(preferred_feedback())));
+        assert_eq!(state.preferred_transform(), Transform::_90);
+
+        let changed = output(7, Transform::_270, 1920, 1080);
+        state.note_scanout(changed);
+        assert_eq!(state.debounce_for(changed), 1);
+        assert_eq!(state.primary_output, Some(changed));
+        assert!(state.hint_output.is_none());
+        assert_eq!(state.preferred_transform(), Transform::Normal);
+
+        for _ in 1..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
+            state.note_scanout(changed);
+        }
+        assert!(state.install(changed, Arc::new(preferred_feedback())));
+        assert_eq!(state.preferred_transform(), Transform::_270);
+
+        let resized = output(7, Transform::_270, 1280, 720);
+        state.note_scanout(resized);
+        assert_eq!(state.primary_output, Some(resized));
+        assert!(state.hint_output.is_none());
+        assert_eq!(state.debounce_for(resized), 1);
+        assert_eq!(state.preferred_transform(), Transform::Normal);
+    }
+
+    #[test]
+    fn cached_scanout_hint_installs_after_debounce_frames() {
+        let mut state = FeedbackState::new();
+        state.set_default(
+            default_feedback(
+                0x0100_0080,
+                vec![format(Fourcc::Argb8888, Modifier::Linear)],
+            )
+            .unwrap(),
+        );
+        let out = output(7, Transform::_90, 1920, 1080);
+        // Init/resume have no frames: the hint is cached but not yet installed.
+        assert!(!state.cache_scanout(out, Arc::new(preferred_feedback())));
+        assert!(state.hint_output.is_none());
+        assert_eq!(state.preferred_transform(), Transform::Normal);
+        assert!(Arc::ptr_eq(
+            state.snapshot.as_ref().unwrap(),
+            state.default_snapshot.as_ref().unwrap()
+        ));
+
+        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
+            state.note_scanout(out);
+        }
+        assert_eq!(state.hint_output, Some(out));
+        assert_eq!(state.preferred_transform(), Transform::_90);
+
+        state.note_composited(out);
+        assert_eq!(state.preferred_transform(), Transform::_90);
+        for _ in 1..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
+            state.note_composited(out);
+        }
+        assert!(state.hint_output.is_none());
+        assert_eq!(state.preferred_transform(), Transform::Normal);
+
+        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
+            state.note_scanout(out);
+        }
+        assert_eq!(state.preferred_transform(), Transform::_90);
+    }
+
+    #[test]
+    fn two_outputs_can_both_install_hints() {
+        let mut state = FeedbackState::new();
+        state.set_default(
+            default_feedback(
+                0x0100_0080,
+                vec![format(Fourcc::Argb8888, Modifier::Linear)],
+            )
+            .unwrap(),
+        );
+        let a = output(1, Transform::_90, 1920, 1080);
+        let b = output(2, Transform::_270, 1280, 720);
+        assert!(!state.cache_scanout(a, Arc::new(preferred_feedback())));
+        assert!(!state.cache_scanout(b, Arc::new(preferred_feedback())));
+
+        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
+            state.note_scanout(a);
+        }
+        assert_eq!(state.hint_output, Some(a));
+        assert_eq!(state.preferred_transform(), Transform::_90);
+
+        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
+            state.note_scanout(b);
+        }
+        assert_eq!(state.hint_output, Some(b));
+        assert_eq!(state.preferred_transform(), Transform::_270);
+
+        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
+            state.note_scanout(a);
+        }
+        assert_eq!(state.hint_output, Some(a));
+        assert_eq!(state.preferred_transform(), Transform::_90);
+    }
+
+    #[test]
+    fn interleaved_compositing_does_not_reset_another_outputs_debounce() {
+        let mut state = FeedbackState::new();
+        state.set_default(
+            default_feedback(
+                0x0100_0080,
+                vec![format(Fourcc::Argb8888, Modifier::Linear)],
+            )
+            .unwrap(),
+        );
+        let a = output(1, Transform::_90, 1920, 1080);
+        let b = output(2, Transform::Normal, 1280, 720);
+        state.cache_scanout(a, Arc::new(preferred_feedback()));
+        state.cache_scanout(b, Arc::new(preferred_feedback()));
+
+        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
+            state.note_scanout(a);
+            state.note_composited(b);
+        }
+        assert_eq!(state.debounce_for(a), DMABUF_FEEDBACK_DEBOUNCE_FRAMES);
+        assert_eq!(state.debounce_for(b), 0);
+        assert_eq!(state.hint_output, Some(a));
+        assert_eq!(state.preferred_transform(), Transform::_90);
+    }
+
+    #[test]
+    fn pending_scanouts_are_bounded_and_drop_stale_geometry() {
+        let mut pending = PendingScanouts::new();
+        let feedback = Arc::new(preferred_feedback());
+        for id in 0..MAX_PENDING_SCANOUTS as u64 {
+            pending.insert(output(id, Transform::Normal, 800, 600), feedback.clone());
+        }
+        assert_eq!(pending.len(), MAX_PENDING_SCANOUTS);
+        pending.insert(output(99, Transform::Normal, 800, 600), feedback.clone());
+        assert_eq!(pending.len(), MAX_PENDING_SCANOUTS);
+        assert!(
+            pending
+                .get(output(0, Transform::Normal, 800, 600))
+                .is_none()
+        );
+
+        let rotated = output(1, Transform::_90, 800, 600);
+        pending.insert(rotated, feedback.clone());
+        assert!(
+            pending
+                .get(output(1, Transform::Normal, 800, 600))
+                .is_none()
+        );
+        assert!(pending.get(rotated).is_some());
     }
 
     #[test]

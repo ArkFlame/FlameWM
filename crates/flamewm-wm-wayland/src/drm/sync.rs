@@ -85,10 +85,28 @@ pub(crate) fn drain_pending_sources(
     }
 }
 
+/// Records one successful paint in this output's journal and returns its bounded fence budget.
+/// A sub-millisecond vblank disables the estimate rather than letting `estimate` clamp an empty
+/// range; an empty journal keeps the fixed [`SYNC_WAIT_BUDGET`].
+pub(super) fn render_budget(
+    journal: &mut RenderTimeJournal,
+    elapsed: Duration,
+    vblank: Duration,
+) -> Duration {
+    journal.add(elapsed);
+    let estimate = if vblank < Duration::from_millis(1) {
+        None
+    } else {
+        journal.estimate(vblank, false)
+    };
+    sync_wait_budget(estimate)
+}
+
 /// Returns the decision and the new cumulative wait.
 pub(super) fn frame_sync_wait<B, F, E>(
     result: &RenderFrameResult<'_, B, F, E>,
     already_waited: u128,
+    budget: Duration,
 ) -> (SyncWait, u128)
 where
     B: Buffer,
@@ -119,14 +137,15 @@ where
     let start = Instant::now();
     // One bounded kernel wait, not a spin: `eglClientWaitSyncKHR` returns as soon as the fence
     // signals, and at the latest after the budget.
-    let signaled = fence
-        .client_wait(Some(SYNC_WAIT_BUDGET), false)
-        .unwrap_or(false);
+    let signaled = fence.client_wait(Some(budget), false).unwrap_or(false);
     let waited = already_waited.saturating_add(start.elapsed().as_millis());
     if signaled {
         return (SyncWait::Wait, 0);
     }
-    (sync_wait_decision(true, waited), waited)
+    (
+        sync_wait_decision_with_budget(true, waited, budget.as_millis()),
+        waited,
+    )
 }
 
 /// Whether a render error is the kernel rejecting the atomic state (`DrmError::TestFailed`).

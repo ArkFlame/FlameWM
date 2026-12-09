@@ -173,8 +173,9 @@ use crate::render::{self, Elem};
 use crate::stage_line;
 use crate::startup::{FIRST_FRAME_DEADLINE, FirstFrameGate, NO_FAILURE, PAGEFLIP_STALL_WINDOW};
 use crate::state::{
-    FrameDecision, GpuProbe, OutputFrames, SYNC_WAIT_BUDGET, SceneBuild, State, SyncWait, pick_gpu,
-    retry_owed, scan_failed, scene_build, sync_wait_decision,
+    FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SYNC_WAIT_BUDGET, SceneBuild, State,
+    SyncWait, pick_gpu, plan_frame_not_before, present_not_before, retry_owed_not_before,
+    scan_failed, scene_build, sync_wait_budget, sync_wait_decision_with_budget,
 };
 
 /// The feedback of the frame a flip carries, handed back by `frame_submitted` on its vblank.
@@ -603,6 +604,8 @@ struct OutputSurface {
     last_present: Option<Instant>,
     /// The primary-plane rung that succeeded at init, reused after resume to rebuild feedback.
     scanout_rung: Option<ScanoutRung>,
+    /// Earliest vblank this output may present; late reschedules never push it out.
+    frame_target: Option<Instant>,
 }
 
 /// The scene element list of the last full paint. Its first `cursor_len` entries are the cursor.
@@ -716,6 +719,7 @@ impl Drm {
             out.vrr_candidate = false;
             out.cursor_change = CursorChange::None;
             out.last_present = None;
+            out.frame_target = None;
             if let Some(token) = out.refresh_token.take() {
                 self.handle.remove(token);
             }
@@ -1015,20 +1019,40 @@ impl Drm {
         // pass is what paints it again once the fence has had time to signal. That timer is a
         // *retry*, never a substitute for synchronizing: no frame is ever queued over an unfinished
         // buffer (see [`frame_sync_wait`]).
-        let retry = self.surfaces.iter().any(|out| {
-            retry_owed(
+        let mut retry_delay = FRAME_RETRY;
+        let retry = self.surfaces.iter_mut().any(|out| {
+            let now = Instant::now();
+            let proposed = next_refresh_deadline(
+                out.last_present.unwrap_or(now),
+                now,
+                refresh_interval(&out.output),
+            );
+            let (owed, target) = retry_owed_not_before(
                 out.frames.needs_retry,
                 out.frames.dirty,
                 out.frames.sync_waited_ms,
                 self.paused,
-            ) || (self.first_frame.queued_count() == 0 && out.frames.dirty)
+                out.frame_target,
+                proposed,
+            );
+            // `retry_owed_not_before` always returns a target; only an actually owed retry may
+            // move the schedule. Its wait follows the guarded target, never a fixed guess.
+            if owed {
+                out.frame_target = target;
+                let now = Instant::now();
+                retry_delay = target
+                    .map(|target| target.saturating_duration_since(now))
+                    .unwrap_or(FRAME_RETRY)
+                    .clamp(Duration::from_millis(1), FRAME_RETRY);
+            }
+            owed || (self.first_frame.queued_count() == 0 && out.frames.dirty)
         });
         if retry && !self.retry_scheduled && self.retry_attempts < MAX_RETRIES {
             self.retry_scheduled = true;
             self.retry_attempts += 1;
             let again = Rc::clone(drm);
             let _ = self.handle.insert_source(
-                Timer::from_duration(FRAME_RETRY),
+                Timer::from_duration(retry_delay),
                 move |_, (), state| {
                     if let Ok(mut d) = again.try_borrow_mut() {
                         d.retry_scheduled = false;
@@ -1096,7 +1120,22 @@ impl Drm {
             // `Deferred` is not a reason to paint: a frame is still in flight, so this output is
             // re-planned by the vblank that clears `queued`, and painting now would queue over it.
             // `callbacks` is the per-output share of the global callback debt prepared in `paint`.
-            if out.frames.plan(callbacks[index], self.paused) != FrameDecision::Draw {
+            let now = Instant::now();
+            let proposed = next_refresh_deadline(
+                out.last_present.unwrap_or(now),
+                now,
+                refresh_interval(&out.output),
+            );
+            let (decision, target) = plan_frame_not_before(
+                out.frames.queued,
+                out.frames.dirty,
+                callbacks[index],
+                self.paused,
+                out.frame_target,
+                proposed,
+            );
+            out.frame_target = target;
+            if decision != FrameDecision::Draw {
                 continue;
             }
             let already_waited = out.frames.sync_waited_ms;
@@ -1151,7 +1190,8 @@ impl Drm {
             // keeps every local it captures in scope at the definition site, so the offload and Glow
             // expansions type-check independently without changing the Glow branch.
             macro_rules! render_and_record {
-                ($renderer:expr, $elements:expr) => {
+                ($renderer:expr, $elements:expr) => {{
+                    let render_started = Instant::now();
                     match out
                         .compositor
                         .render_frame($renderer, $elements, CLEAR, flags)
@@ -1177,7 +1217,30 @@ impl Drm {
                                     out.frames.wake();
                                 }
                             } else {
-                                let (decision, waited) = frame_sync_wait(&result, already_waited);
+                                // DMA-BUF feedback follows what KMS actually did, per output.
+                                if let Some(mode) = out.output.current_mode() {
+                                    let identity = scanout_identity(
+                                        out.connector,
+                                        &out.output,
+                                        u32::try_from(mode.size.w).unwrap_or(0),
+                                        u32::try_from(mode.size.h).unwrap_or(0),
+                                    );
+                                    match &result.primary_element {
+                                        PrimaryPlaneElement::Element(_) => {
+                                            crate::dmabuf::note_scanout_candidate(identity);
+                                        }
+                                        PrimaryPlaneElement::Swapchain(_) => {
+                                            crate::dmabuf::note_composited_frame(identity);
+                                        }
+                                    }
+                                }
+                                let budget = render_budget(
+                                    &mut out.frames.render_times,
+                                    render_started.elapsed(),
+                                    refresh_interval(&out.output),
+                                );
+                                let (decision, waited) =
+                                    frame_sync_wait(&result, already_waited, budget);
                                 match decision {
                                     SyncWait::Wait => match out.compositor.queue_frame(Some(
                                         presentation_scale::collect_feedback(state, &out.output),
@@ -1220,6 +1283,8 @@ impl Drm {
                             }
                         }
                         Err(error) => {
+                            // A failed render supplies no completion sample: only successful paints
+                            // may tighten this output's fence budget.
                             if is_test_failed(&error) {
                                 test_failed = true;
                                 if scanout {
@@ -1240,7 +1305,7 @@ impl Drm {
                             );
                         }
                     }
-                };
+                }};
             }
             let elements = lock_frame.as_deref().unwrap_or(elements);
             #[cfg(feature = "multi-gpu")]
@@ -1502,6 +1567,7 @@ impl Drm {
             out.recoveries = 0;
             out.syncobj_wait_registered = false;
             out.last_present = Some(Instant::now());
+            out.frame_target = None;
             out.cursor_change = presented_cursor_change(out.cursor_change);
             if let Some(token) = out.stall_token.take() {
                 self.handle.remove(token);
@@ -1535,8 +1601,15 @@ impl Drm {
             return;
         }
         let now = Instant::now();
-        let interval = refresh_interval(&out.output);
-        let deadline = next_refresh_deadline(out.last_present.unwrap_or(now), now, interval);
+        // The guarded frame target is authoritative: a late reschedule has already been refused a
+        // later deadline by `plan_frame_not_before`/`present_not_before`.
+        let deadline = out.frame_target.unwrap_or_else(|| {
+            next_refresh_deadline(
+                out.last_present.unwrap_or(now),
+                now,
+                refresh_interval(&out.output),
+            )
+        });
         let delay = deadline
             .saturating_duration_since(now)
             .max(Duration::from_millis(1));
@@ -1584,11 +1657,13 @@ impl Drm {
 #[cfg(test)]
 mod tests {
     use super::{
-        CursorChange, DirtyScope, FrameFlags, ScanoutEligibility, VrrSupport, callback_owes_paint,
-        cursor_affected, dirty_scope, frame_flags, latch_cursor_change, next_refresh_deadline,
-        note_cursor_change, note_rejection, note_stats, opaque_candidate, pauses_scanout,
-        presentation_line, presentation_stats, presented_cursor_change, scanout_eligible,
-        sweep_dead_surface_outputs, vrr_decision,
+        CursorChange, DirtyScope, FrameDecision, FrameFlags, RenderTimeJournal, SYNC_WAIT_BUDGET,
+        ScanoutEligibility, SyncWait, VrrSupport, callback_owes_paint, cursor_affected,
+        dirty_scope, frame_flags, latch_cursor_change, next_refresh_deadline, note_cursor_change,
+        note_rejection, note_stats, opaque_candidate, pauses_scanout, plan_frame_not_before,
+        present_not_before, presentation_line, presentation_stats, presented_cursor_change,
+        retry_owed_not_before, scanout_eligible, sweep_dead_surface_outputs, sync_wait_budget,
+        sync_wait_decision_with_budget, vrr_decision,
     };
     use smithay::reexports::rustix::fs::makedev;
     use std::time::{Duration, Instant};
@@ -1873,6 +1948,30 @@ mod tests {
         let change = latch_cursor_change(note_cursor_change(CursorChange::None));
         assert_eq!(change, CursorChange::AwaitingLatch);
         assert_eq!(presented_cursor_change(change), CursorChange::None);
+    }
+
+    /// A late reschedule never moves the target vblank out, and the render-time journal only ever
+    /// tightens the fixed fence budget within its bounds.
+    #[test]
+    fn late_reschedule_and_bounded_sync_wait() {
+        let target = Instant::now() + Duration::from_millis(10);
+        let late = target + Duration::from_millis(5);
+        assert_eq!(present_not_before(Some(target), late), target);
+        let (decision, kept) = plan_frame_not_before(false, true, false, false, Some(target), late);
+        assert_eq!(decision, FrameDecision::Draw);
+        assert_eq!(kept, Some(target));
+        let (owed, kept) = retry_owed_not_before(true, false, 0, false, Some(target), late);
+        assert!(owed);
+        assert_eq!(kept, Some(target));
+        assert_eq!(sync_wait_budget(None), SYNC_WAIT_BUDGET);
+        let mut journal = RenderTimeJournal::default();
+        journal.add(Duration::from_millis(5));
+        let budget = sync_wait_budget(journal.estimate(Duration::from_millis(16), false));
+        assert!(budget >= Duration::from_millis(2) && budget <= SYNC_WAIT_BUDGET);
+        assert_eq!(
+            sync_wait_decision_with_budget(true, budget.as_millis(), budget.as_millis()),
+            SyncWait::Defer
+        );
     }
 }
 
