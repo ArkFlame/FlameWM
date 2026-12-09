@@ -165,6 +165,14 @@ fn sync_layout(state: &mut State, added: &[Output]) {
             .push(Rect::new(location.x, location.y, size.0, size.1));
         state.output_scales.push((out.name(), scale));
     }
+    // Invariant for `State::output_handle_ref`: the primary seed at row zero has no handle, and
+    // each pushed name sits next to its handle in `output_handles`. The last added output therefore
+    // resolves to its own handle instead of falling back to the primary.
+    debug_assert_eq!(state.layout_outputs.len(), state.output_handles.len() + 1);
+    let names_start = state.layout_outputs.len() - added.len();
+    for (name, out) in state.layout_outputs[names_start..].iter().zip(added.iter()) {
+        debug_assert_eq!(name, &out.name());
+    }
     let mut live = state.layout_outputs.clone();
     live.push(primary);
     state.surface_outputs.retain_outputs(&live);

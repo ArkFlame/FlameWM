@@ -48,7 +48,7 @@ fn wm_builder_fields() -> &'static WmBuilderFields {
 /// host snapshot; launch/repaint paths never rediscover.
 fn discover_catalog_once() -> Result<std::sync::Arc<ApplicationCatalog>, AnyError> {
     wm_builder_fields().discover_counter.increment();
-    Ok(std::sync::Arc::new(ApplicationCatalog::discover()?))
+    Ok(ApplicationCatalog::discover()?)
 }
 
 /// Callback invoked with the current settings snapshot at each settings sync

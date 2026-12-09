@@ -33,43 +33,43 @@ pub struct ApplicationCatalog {
 impl ApplicationCatalog {
     /// Dock, drag, finder and control-service callers ask for this on every event.
     /// Reuse the parsed snapshot until an application dir or desktop file changes.
-    pub fn discover() -> FlameResult<Self> {
+    pub fn discover() -> FlameResult<std::sync::Arc<Self>> {
         Self::from_cached_dirs(&xdg_application_dirs(), false)
     }
 
     /// MIME choosers must also see `NoDisplay` and other-desktop handlers.
     /// This does not expose those entries in Start or the application menu.
     /// Handlers have their own cache so a menu discovery cannot hide their entries.
-    pub fn discover_file_handlers() -> FlameResult<Self> {
+    pub fn discover_file_handlers() -> FlameResult<std::sync::Arc<Self>> {
         Self::from_cached_dirs(&xdg_application_dirs(), true)
     }
 
     /// Cached discovery over `dirs`. Stamps are taken before parsing: a change during the
     /// parse forces another refresh on the next call, just like the shared catalog.
-    fn from_cached_dirs(dirs: &[PathBuf], handlers: bool) -> FlameResult<Self> {
+    fn from_cached_dirs(dirs: &[PathBuf], handlers: bool) -> FlameResult<std::sync::Arc<Self>> {
         let cache = discovery_cache(handlers);
         let snapshot = cache
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(cached) = snapshot {
-            // Compare against the cached stamps in place: a hit clones only the cache Arc,
-            // never the catalog or the recorded PathBufs, and holds no lock during the stats.
+            // Compare against the cached stamps in place: a hit clones only the catalog Arc,
+            // never a DesktopEntry or the recorded PathBufs, and holds no lock during the stats.
             if stamps_unchanged(dirs, &cached.stamps) {
-                return Ok(cached.catalog.as_ref().clone());
+                return Ok(std::sync::Arc::clone(&cached.catalog));
             }
         }
         note_discovery_read();
         // The refresh walk and parse stay outside the lock: a change would otherwise
         // serialize every caller behind the first directory sweep on the UI thread.
         let stamps = discovery_stamps(dirs);
-        let catalog = Self::from_dirs_with_visibility(dirs, handlers)?;
+        let catalog = std::sync::Arc::new(Self::from_dirs_with_visibility(dirs, handlers)?);
         *cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(std::sync::Arc::new(CachedDiscovery {
                 stamps,
-                catalog: std::sync::Arc::new(catalog.clone()),
+                catalog: std::sync::Arc::clone(&catalog),
             }));
         Ok(catalog)
     }
@@ -660,7 +660,44 @@ mod discovery_cache_tests {
         assert_eq!(names(&first), ["First"]);
         let second = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert_eq!(reads(), 1, "unchanged dirs must not re-parse desktop files");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "unchanged stamps must return the cached Arc, not a deep clone"
+        );
         assert_eq!(names(&second), names(&first));
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn cached_discovery_hit_reuses_arc_and_changed_stamp_refreshes() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_discovery_caches();
+        let root = temp_dir();
+        let path = write_entry(&root, "First");
+        let dirs = vec![root.clone()];
+        let first = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
+        let hit = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &hit),
+            "a stamp hit must clone only the Arc"
+        );
+        assert_eq!(reads(), 1);
+        write_entry(&root, "Second");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .expect("bump mtime");
+        let refreshed = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &refreshed),
+            "a changed stamp must install a new Arc"
+        );
+        assert_eq!(reads(), 2, "changed stamp must force exactly one re-parse");
+        assert_eq!(names(&refreshed), ["Second"]);
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -720,6 +757,9 @@ mod discovery_cache_tests {
         assert!(names(&handlers).contains(&"Hidden".to_owned()));
         let menu_again = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("menu");
         let handlers_again = ApplicationCatalog::from_cached_dirs(&dirs, true).expect("handlers");
+        assert!(std::sync::Arc::ptr_eq(&menu, &menu_again));
+        assert!(std::sync::Arc::ptr_eq(&handlers, &handlers_again));
+        assert!(!std::sync::Arc::ptr_eq(&menu_again, &handlers_again));
         assert_eq!(reads(), 2, "both caches are reused");
         assert_eq!(names(&menu_again), ["Visible"]);
         assert!(names(&handlers_again).contains(&"Hidden".to_owned()));

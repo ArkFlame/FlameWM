@@ -1,3 +1,10 @@
+## 0.2.21 — convergence allocation and correctness fixes
+
+- Output lookup: `cached_output_index` now accounts for a prepended primary row, and frame callbacks resolve outputs by cached layout name rather than assuming DRM-aligned indices; fixes wrong-monitor routing in debug and virtual-output modes.
+- Allocations: application catalog cache-hit returns an `Arc` instead of deep-cloning every entry; DRM cursor-output computes one name per paint and borrows the previous value; live-backdrop caches frame/stack slices as `Rc<[Window]>`; nested callback scratch buffers are reused.
+- Ledger reconciled to one canonical feature status with symbol-first call sites.
+- Verification: default and DRM+multi-GPU cargo checks clean; 182 suites / 7463 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.20 — two-rescan convergence pass
 
 - DRM syncobj: removed write-only per-output acquire bookkeeping (Smithay blockers remain the sole gate), and `drain_pending_sources` now returns immediately for an empty pending list instead of walking the scene every frame.

@@ -12,7 +12,7 @@ impl Service {
         let mirror = Rc::new(RefCell::new(build_mirror(state, 1)));
         let commands = Rc::new(RefCell::new(Vec::new()));
         let catalog = match flamewm_applications::ApplicationCatalog::discover() {
-            Ok(catalog) => Some(Arc::new(catalog)),
+            Ok(catalog) => Some(catalog),
             Err(error) => {
                 eprintln!("flamewm-wayland: application catalog unavailable: {error}");
                 None

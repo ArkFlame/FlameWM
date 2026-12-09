@@ -63,12 +63,12 @@ struct ApplicationCatalogCache(std::cell::OnceCell<std::sync::Arc<ApplicationCat
 impl ApplicationCatalogCache {
     fn get_or_discover(
         &self,
-        discover: impl FnOnce() -> FlameResult<ApplicationCatalog>,
+        discover: impl FnOnce() -> FlameResult<std::sync::Arc<ApplicationCatalog>>,
     ) -> FlameResult<std::sync::Arc<ApplicationCatalog>> {
         if let Some(catalog) = self.0.get() {
             return Ok(catalog.clone());
         }
-        let catalog = std::sync::Arc::new(discover()?);
+        let catalog = discover()?;
         Ok(self.0.get_or_init(|| catalog).clone())
     }
 }
@@ -549,7 +549,7 @@ mod catalog_cache_tests {
         let first = cache
             .get_or_discover(|| {
                 calls += 1;
-                Ok(ApplicationCatalog::default())
+                Ok(std::sync::Arc::new(ApplicationCatalog::default()))
             })
             .expect("discovered catalog");
         let second = cache
@@ -568,7 +568,7 @@ mod catalog_cache_tests {
         assert!(format!("{error:?}").contains("no application dirs"));
         assert!(
             cache
-                .get_or_discover(|| Ok(ApplicationCatalog::default()))
+                .get_or_discover(|| Ok(std::sync::Arc::new(ApplicationCatalog::default())))
                 .is_ok()
         );
     }

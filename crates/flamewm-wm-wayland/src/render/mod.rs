@@ -1745,7 +1745,12 @@ fn send_frame_callbacks(state: &State) {
             let target = if *index == crate::scene::PRIMARY_OUTPUT {
                 &state.output
             } else {
-                state.output_handles.get(*index).unwrap_or(&state.output)
+                // scene indices are layout-output indices; debug/virtual modes prepend a primary
+                // row without a handle, so resolve through the cached layout name.
+                state
+                    .layout_outputs
+                    .get(*index)
+                    .map_or(&state.output, |name| state.output_handle_ref(name))
             };
             for (surface, window_throttle) in surfaces.iter() {
                 send_frames_surface_tree(surface, target, time, *window_throttle, |_, _| {

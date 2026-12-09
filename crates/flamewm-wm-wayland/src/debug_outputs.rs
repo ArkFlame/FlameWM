@@ -195,6 +195,13 @@ fn sync_layout(state: &mut State) {
     state.layout_outputs = names;
     state.pointer_layout = rects;
     state.output_scales = scales;
+    // Invariant for `State::output_handle_ref`: row zero is the primary, which has no handle, and
+    // rows 1.. are the live handles in the same order. The lookup detects that one-row offset by
+    // name, so a secondary resolves to its own Output instead of the next one or the primary.
+    debug_assert_eq!(state.layout_outputs.len(), state.output_handles.len() + 1);
+    for (name, out) in state.layout_outputs[1..].iter().zip(&state.output_handles) {
+        debug_assert_eq!(name, &out.name());
+    }
     let mut live_names = state.layout_outputs.clone();
     live_names.push(primary);
     state.surface_outputs.retain_outputs(&live_names);

@@ -15,6 +15,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::os::raw::{c_int, c_ulong};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::backdrop::{BLUR_DOWNSCALE, BlurredCanvas, blur_in_place_slice, blurred_argb_words};
@@ -127,11 +128,12 @@ struct Behind {
 /// classification can invalidate entries without an exclusive borrow of the scene.
 #[derive(Default)]
 struct LiveCache {
-    /// WM's redirected-frame list, from the root property.
-    frames: Option<Vec<Window>>,
+    /// WM's redirected-frame list, from the root property. `Rc` lets a refresh hold a borrowed
+    /// slice while `frame_rect` mutates the rest of the cache, without copying the window list.
+    frames: Option<Rc<[Window]>>,
     frames_dirty: Cell<bool>,
     /// Root children in stacking order, bottom first.
-    stack: Option<Vec<Window>>,
+    stack: Option<Rc<[Window]>>,
     stack_dirty: Cell<bool>,
     /// Root rect of a viewable frame; `None` marks a frame that cannot be composited.
     attrs: HashMap<Window, Option<FrameRect>>,
@@ -171,6 +173,39 @@ impl LiveCache {
         self.damaged.set(false);
         self.dirty_windows.borrow_mut().clear();
     }
+}
+
+/// Cached frame list for a refresh, or `None` when a property event made it stale. Only the
+/// refcount is touched: the window slice itself is never cloned.
+fn cached_frames(cache: &LiveCache) -> Option<Rc<[Window]>> {
+    if cache.frames_dirty.get() {
+        return None;
+    }
+    cache.frames.as_ref().map(Rc::clone)
+}
+
+/// Cached root stacking order for a refresh; see [`cached_frames`].
+fn cached_stack(cache: &LiveCache) -> Option<Rc<[Window]>> {
+    if cache.stack_dirty.get() {
+        return None;
+    }
+    cache.stack.as_ref().map(Rc::clone)
+}
+
+/// Stores a freshly queried frame list and returns the exact slice `compose` will borrow.
+fn store_frames(cache: &mut LiveCache, frames: Vec<Window>) -> Rc<[Window]> {
+    let frames: Rc<[Window]> = frames.into();
+    cache.frames = Some(Rc::clone(&frames));
+    cache.frames_dirty.set(false);
+    frames
+}
+
+/// Stores a freshly queried stacking order and returns the slice `frames_behind` will borrow.
+fn store_stack(cache: &mut LiveCache, stack: Vec<Window>) -> Rc<[Window]> {
+    let stack: Rc<[Window]> = stack.into();
+    cache.stack = Some(Rc::clone(&stack));
+    cache.stack_dirty.set(false);
+    stack
 }
 
 /// Geometry and blur of the last composed image. Together with an empty invalidation set, an
@@ -215,8 +250,9 @@ pub(crate) struct LiveScene {
     /// Root rects of the frames composed by the last refresh, to filter root events.
     behind: Vec<Behind>,
     /// Redirected frames listed at the last refresh. Root events of other windows (the move
-    /// outline, popups) never change the backdrop and are ignored.
-    frames: Vec<Window>,
+    /// outline, popups) never change the backdrop and are ignored. The slice is shared with the
+    /// cache so a refresh does not copy it.
+    frames: Rc<[Window]>,
     /// Root rect the last refresh was composed for.
     rect: (i32, i32, u32, u32),
     pub(crate) last_refresh: Option<Instant>,
@@ -458,7 +494,7 @@ impl LiveScene {
             damages: HashMap::new(),
             desktop: None,
             behind: Vec::new(),
-            frames: Vec::new(),
+            frames: Rc::from([]),
             rect: (0, 0, 0, 0),
             last_refresh: None,
             last_small: None,
@@ -557,7 +593,7 @@ impl LiveScene {
             }
             self.compose_desktop(display, target, rect, factor, size);
         }
-        let behind = unsafe { self.frames_behind(display, window, &frames, rect) };
+        let behind = unsafe { self.frames_behind(display, window, frames.as_ref(), rect) };
         for frame in &behind {
             unsafe { self.compose_frame(display, target, *frame, rect, factor, size) };
         }
@@ -587,12 +623,11 @@ impl LiveScene {
     }
 
     /// Frames the WM redirects, from the root property; `None` without one. The property is only
-    /// re-read when a root PropertyNotify for it invalidated the cached list.
-    unsafe fn redirected_frames(&mut self, display: *mut Display) -> Option<Vec<Window>> {
-        if !self.cache.frames_dirty.get()
-            && let Some(frames) = self.cache.frames.as_ref()
-        {
-            return Some(frames.clone());
+    /// re-read when a root PropertyNotify for it invalidated the cached list. A valid cache is
+    /// returned as a refcounted slice, never as a copied `Vec`.
+    unsafe fn redirected_frames(&mut self, display: *mut Display) -> Option<Rc<[Window]>> {
+        if let Some(frames) = cached_frames(&self.cache) {
+            return Some(frames);
         }
         let (mut actual_type, mut actual_format, mut items, mut after) = (0, 0, 0, 0);
         let mut data: *mut u8 = std::ptr::null_mut();
@@ -626,9 +661,7 @@ impl LiveScene {
             .collect()
         });
         unsafe { XFree(data.cast()) };
-        self.cache.frames = frames.clone();
-        self.cache.frames_dirty.set(false);
-        frames
+        frames.map(|frames| store_frames(&mut self.cache, frames))
     }
 
     unsafe fn ensure_target(
@@ -799,15 +832,12 @@ impl LiveScene {
         frames: &[Window],
         rect: (i32, i32, u32, u32),
     ) -> Vec<Behind> {
-        let stack = if !self.cache.stack_dirty.get()
-            && let Some(stack) = self.cache.stack.as_ref()
-        {
-            stack.clone()
-        } else {
-            let (stack, _) = unsafe { query_tree(display, self.root) };
-            self.cache.stack = Some(stack.clone());
-            self.cache.stack_dirty.set(false);
-            stack
+        let stack = match cached_stack(&self.cache) {
+            Some(stack) => stack,
+            None => {
+                let (stack, _) = unsafe { query_tree(display, self.root) };
+                store_stack(&mut self.cache, stack)
+            }
         };
         if !stack.contains(&self.own_top) {
             self.own_top = window;
@@ -969,7 +999,7 @@ impl LiveScene {
             XSelectInput(display, self.root, 0);
         }
         self.behind.clear();
-        self.frames.clear();
+        self.frames = Rc::from([]);
         self.last_small = None;
         self.clean = None;
         self.cache = LiveCache::default();
@@ -1284,5 +1314,62 @@ mod tests {
         changed[255] ^= 1;
         assert_eq!(hash_pixels(&base), hash_pixels(&base.clone()));
         assert_ne!(hash_pixels(&base), hash_pixels(&changed));
+    }
+
+    /// The frames slice `compose` borrows after a frame change: only the invalidated list is
+    /// replaced, and the unchanged stacking slice keeps its identity (no per-refresh Vec clone).
+    #[test]
+    fn compose_after_frame_change_reuses_the_stacking_slice() {
+        let mut cache = LiveCache::default();
+        let frames = store_frames(&mut cache, vec![0x10, 0x11]);
+        let stack = store_stack(&mut cache, vec![0x10, 0x11, 0x12]);
+        assert!(Rc::ptr_eq(&frames, &cached_frames(&cache).unwrap()));
+        cache.invalidate_frames();
+        assert!(
+            cached_frames(&cache).is_none(),
+            "frame change forces a property read"
+        );
+        let next = store_frames(&mut cache, vec![0x10, 0x11, 0x13]);
+        assert_eq!(&*next, &[0x10, 0x11, 0x13]);
+        assert!(!Rc::ptr_eq(&frames, &next));
+        assert!(
+            Rc::ptr_eq(&stack, &cached_stack(&cache).unwrap()),
+            "the unchanged stack must not be copied"
+        );
+    }
+
+    /// The stack slice `frames_behind` borrows after a root restack: the frame list is preserved.
+    #[test]
+    fn compose_after_stack_change_reuses_the_frame_slice() {
+        let mut cache = LiveCache::default();
+        let frames = store_frames(&mut cache, vec![0x20, 0x21]);
+        let stack = store_stack(&mut cache, vec![0x20, 0x21, 0x22]);
+        cache.invalidate_stack();
+        assert!(
+            cached_stack(&cache).is_none(),
+            "stack change forces QueryTree"
+        );
+        let next = store_stack(&mut cache, vec![0x22, 0x20, 0x21]);
+        assert_eq!(&*next, &[0x22, 0x20, 0x21]);
+        assert!(!Rc::ptr_eq(&stack, &next));
+        assert!(
+            Rc::ptr_eq(&frames, &cached_frames(&cache).unwrap()),
+            "the unchanged frame list must not be copied"
+        );
+    }
+
+    /// A property refresh stores the new slice once; each refresh then only clones the refcount.
+    #[test]
+    fn compose_after_property_refresh_keeps_the_same_frame_slice() {
+        let mut cache = LiveCache::default();
+        let frames = store_frames(&mut cache, vec![0x30, 0x31]);
+        let borrowed = cached_frames(&cache).unwrap();
+        assert!(Rc::ptr_eq(&frames, &borrowed));
+        assert_eq!(
+            Rc::strong_count(&frames),
+            3,
+            "cache and two borrowers, no Vec copy"
+        );
+        assert!(!cache.frames_dirty.get());
     }
 }

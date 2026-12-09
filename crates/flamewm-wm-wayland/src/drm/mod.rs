@@ -836,14 +836,20 @@ impl Drm {
                 .any(|out| out.frames.needs_retry || out.frames.sync_waited_ms > 0),
         );
         let scoped = scope == DirtyScope::Cursor;
-        let cursor_name = state.output_name_under_pointer();
-        let previous_cursor = self.cursor_output.clone();
+        // One owned name per paint; the previous name is only borrowed until this loop ends.
+        let mut cursor_name = state.output_name_under_pointer();
+        let previous_cursor = self.cursor_output.as_deref();
         // At most two outputs are woken by a cursor-only request: where the cursor was last drawn
         // and where it is now. All other cases keep the mirrored all-output wake.
         let mut callbacks = Vec::with_capacity(self.surfaces.len());
-        for out in &mut self.surfaces {
-            let affected =
-                cursor_affected(previous_cursor.as_deref(), &cursor_name, &out.output.name());
+        for (index, out) in self.surfaces.iter_mut().enumerate() {
+            // `layout_outputs` is rebuilt with the surface list, so it names this connector without
+            // `Output::name`'s per-output String allocation. A stale row is treated as unaffected,
+            // which only costs a full paint and never hides a cursor update.
+            let affected = state
+                .layout_outputs
+                .get(index)
+                .is_some_and(|name| cursor_affected(previous_cursor, &cursor_name, name));
             if dirty && (!scoped || affected) {
                 out.frames.dirty = true;
                 if scoped {
@@ -873,6 +879,9 @@ impl Drm {
         // already shows the new pointer position, so it is consumed instead of costing a second paint.
         if let Some(motion) = self.motion.take() {
             input::apply_motion(state, motion);
+            // Recompute only for the frame that actually moved the pointer, keeping the cached
+            // cursor name on the final position rather than the one the wake was scoped with.
+            cursor_name = state.output_name_under_pointer();
             let _ = state.take_redraw();
             // Entering a hovered control changes the scene: undo the cursor-only wake so the
             // full mirror still paints the new decoration on every output.
@@ -1094,7 +1103,7 @@ impl Drm {
         // Remember where the cursor was drawn so the next cursor-only request can clear it when
         // the pointer has moved to another output. Motion was applied above, so read the final
         // position, not the one the wake was scoped with.
-        self.cursor_output = Some(state.output_name_under_pointer());
+        self.cursor_output = Some(cursor_name);
         let stats_after = presentation_stats();
         if stats_after != stats_before {
             eprintln!("{}", presentation_line(&stats_after));
@@ -1734,6 +1743,19 @@ mod tests {
         );
         assert!(callback_owes_paint(true, true));
         assert!(!callback_owes_paint(true, false));
+    }
+
+    /// After an output change the previous cursor name is only borrowed while the wake loop runs,
+    /// and the newly computed name is moved into the cache so both outputs stay affected.
+    #[test]
+    fn cursor_output_cache_follows_an_output_change() {
+        let previous = Some("DP-1".to_owned());
+        let current = "HDMI-1".to_owned();
+        assert!(cursor_affected(previous.as_deref(), &current, "DP-1"));
+        assert!(cursor_affected(previous.as_deref(), &current, "HDMI-1"));
+        assert!(!cursor_affected(previous.as_deref(), &current, "eDP-1"));
+        let cached = Some(current);
+        assert_eq!(cached.as_deref(), Some("HDMI-1"));
     }
 
     /// JAY-03/GAMESCOPE-07 precheck: every compositing escape hatch vetoes direct scanout, and a

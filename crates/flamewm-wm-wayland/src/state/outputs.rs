@@ -1,11 +1,23 @@
 use super::*;
 
-/// Index of `name` in the cached output-name row, bounded by the handle row. A changed or
-/// reordered output set invalidates the cache; the caller then falls back to the primary output.
-fn cached_output_index(names: &[String], handles: usize, name: &str) -> Option<usize> {
+/// Index into `output_handles` for a secondary connector `name`.
+///
+/// `layout_outputs` is the borrowed name row cached next to the handle row: the DRM producer fills
+/// it with connector names only, while `debug_outputs` and `virtual_output` prepend the primary
+/// name even though `output_handles` holds only secondary handles. Detecting that one-row offset
+/// from the first name keeps every producer aligned without an `Output::name` allocation on the
+/// commit path. A removed or reordered output simply fails the bounds check and falls back.
+fn cached_output_index(
+    names: &[String],
+    handles: usize,
+    primary: &str,
+    name: &str,
+) -> Option<usize> {
+    let offset = usize::from(names.first().is_some_and(|first| first == primary));
     names
         .iter()
         .position(|candidate| candidate == name)
+        .and_then(|index| index.checked_sub(offset))
         .filter(|&index| index < handles)
 }
 
@@ -22,35 +34,37 @@ impl State {
             .map_or_else(|| self.primary_name.clone(), str::to_owned)
     }
 
-    /// Output handle for a connector name; the primary output when the name is not driven.
+    /// Borrowed handle for a connector name, primary included.
     ///
-    /// The cached primary name answers the common case. Secondary names come from `layout_outputs`,
-    /// kept in step with `output_handles`, so no `Output::name` allocation happens on the commit path.
-    pub fn output_handle(&self, name: &str) -> Output {
+    /// Secondary names are resolved against the cached `layout_outputs` row by name, so no
+    /// `Output::name` allocation happens on the commit path and neither a prepended primary row
+    /// (debug/virtual) nor a connector-only row (DRM) can shift the handle.
+    pub(crate) fn output_handle_ref(&self, name: &str) -> &Output {
         if name == self.primary_name {
-            return self.output.clone();
+            return &self.output;
         }
-        cached_output_index(&self.layout_outputs, self.output_handles.len(), name)
-            .and_then(|index| self.output_handles.get(index))
-            .unwrap_or(&self.output)
-            .clone()
+        cached_output_index(
+            &self.layout_outputs,
+            self.output_handles.len(),
+            &self.primary_name,
+            name,
+        )
+        .and_then(|index| self.output_handles.get(index))
+        .unwrap_or(&self.output)
+    }
+
+    /// Output handle for a connector name; the primary output when the name is not driven.
+    pub fn output_handle(&self, name: &str) -> Output {
+        self.output_handle_ref(name).clone()
     }
 
     /// Output handle a surface sits on, the primary output when unmapped.
     pub fn output_handle_of(&self, surface: &WlSurface) -> Output {
         let key = smithay::reexports::wayland_server::Resource::id(surface);
-        // Every commit resolves this without allocating: the home name is compared against the
-        // cached primary name first, then resolved against the cached `layout_outputs` row.
-        let Some(name) = self.surface_outputs.output_of(&key) else {
-            return self.output.clone();
-        };
-        if name == self.primary_name {
-            return self.output.clone();
-        }
-        cached_output_index(&self.layout_outputs, self.output_handles.len(), name)
-            .and_then(|index| self.output_handles.get(index))
-            .unwrap_or(&self.output)
-            .clone()
+        self.surface_outputs.output_of(&key).map_or_else(
+            || self.output.clone(),
+            |name| self.output_handle_ref(name).clone(),
+        )
     }
 
     /// Records the output a surface sits on. Sends `wl_surface.leave` on the output it left and
@@ -226,13 +240,63 @@ impl State {
 mod tests {
     use super::cached_output_index;
 
-    /// A removed/reordered output leaves the name row stale; the bounded lookup must not resolve a
-    /// handle that no longer exists, so the caller falls back to the primary output.
+    const PRIMARY: &str = "primary";
+
+    /// DRM: connector-only name row, aligned with the handle row from index zero.
     #[test]
-    fn a_stale_name_row_does_not_resolve_a_removed_output() {
+    fn drm_name_row_starts_at_zero() {
         let names = ["DP-1".to_owned(), "HDMI-1".to_owned()];
-        assert_eq!(cached_output_index(&names, 2, "HDMI-1"), Some(1));
-        assert_eq!(cached_output_index(&names, 1, "HDMI-1"), None);
-        assert_eq!(cached_output_index(&names, 2, "none"), None);
+        assert_eq!(cached_output_index(&names, 2, PRIMARY, "HDMI-1"), Some(1));
+        assert_eq!(cached_output_index(&names, 1, PRIMARY, "HDMI-1"), None);
+        assert_eq!(cached_output_index(&names, 2, PRIMARY, "none"), None);
+    }
+
+    /// Debug mode prepends the primary name while `output_handles` holds only live secondaries.
+    #[test]
+    fn primary_prepended_debug_row_offsets_handles_by_one() {
+        let names = [
+            PRIMARY.to_owned(),
+            "virtual-1".to_owned(),
+            "virtual-2".to_owned(),
+        ];
+        assert_eq!(
+            cached_output_index(&names, 2, PRIMARY, "virtual-1"),
+            Some(0)
+        );
+        assert_eq!(
+            cached_output_index(&names, 2, PRIMARY, "virtual-2"),
+            Some(1)
+        );
+        assert_eq!(cached_output_index(&names, 2, PRIMARY, PRIMARY), None);
+    }
+
+    /// Virtual output seeded from an empty row: one added handle, no primary handle. The last added
+    /// output must resolve to that handle instead of falling back to the primary output.
+    #[test]
+    fn virtual_output_without_primary_handle_resolves_last_added() {
+        let names = [PRIMARY.to_owned(), "virtual-1".to_owned()];
+        assert_eq!(
+            cached_output_index(&names, 1, PRIMARY, "virtual-1"),
+            Some(0)
+        );
+    }
+
+    /// Two secondaries resolve to distinct handles; a removed handle is never resolved.
+    #[test]
+    fn two_secondaries_resolve_distinctly_and_stale_rows_do_not() {
+        let names = [
+            PRIMARY.to_owned(),
+            "virtual-1".to_owned(),
+            "virtual-2".to_owned(),
+        ];
+        assert_eq!(
+            cached_output_index(&names, 2, PRIMARY, "virtual-1"),
+            Some(0)
+        );
+        assert_eq!(
+            cached_output_index(&names, 2, PRIMARY, "virtual-2"),
+            Some(1)
+        );
+        assert_eq!(cached_output_index(&names, 1, PRIMARY, "virtual-2"), None);
     }
 }

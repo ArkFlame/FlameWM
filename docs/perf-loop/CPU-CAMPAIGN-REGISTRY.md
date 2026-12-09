@@ -22,19 +22,19 @@ Feature → session → ownership → status. Sessions are native OpenCode subag
 | upstream Labwc+Sway | ses_dad33e940ffem0S8ME3IRQAGO1 | read-only labwc @ c6a55f3, sway @ c320345 | complete |
 | upstream XWayland Satellite | ses_dad33c1adffeuTAxXoEcfpvLzo | read-only satellite @ 6f6b617 | complete |
 
-| JAY-01 Vulkan feasibility | ses_dad2bb46affe10b29TAMz6e2Xj | read-only | active |
-| JAY-04 multi-GPU feasibility | ses_dad2b83aeffeFX4V2esOlORJku | read-only | active |
-| JAY-05 DMA-BUF lifecycle | ses_dad2b56c0ffeVbt3RThMgZwYeK | wm-wayland/src/dmabuf.rs | active |
-| LABWC-08 Wayland input / SWAY-05 | ses_dad2b2f39ffeimHg3Fl2RnsjQ3 | wm-wayland/src/input/**, cursor.rs, pointer_stats.rs | active |
+| JAY-01 Vulkan feasibility | ses_dad2bb46affe10b29TAMz6e2Xj | read-only | complete (canonical REJECTED in FEATURE-MATRIX.md) |
+| JAY-04 multi-GPU feasibility | ses_dad2b83aeffeFX4V2esOlORJku | read-only | complete (canonical DONE; wiring cited in FEATURE-MATRIX.md) |
+| JAY-05 DMA-BUF lifecycle | ses_dad2b56c0ffeVbt3RThMgZwYeK | wm-wayland/src/dmabuf.rs | complete (canonical DONE; scanout feedback wired) |
+| LABWC-08 Wayland input / SWAY-05 | ses_dad2b2f39ffeimHg3Fl2RnsjQ3 | wm-wayland/src/input/**, cursor.rs, pointer_stats.rs | complete (canonical DONE; LIVE-MATRIX.md) |
 | whole-codebase scout | ses_dad2b09d4ffeyJ1j774Dt9E9xq | read-only | active |
 | visual regression | ses_dad2ae0b2ffem5Q2mruZLB7xMv | evidence only under .agents/runtime/perf-visual | active |
 
 | Rust allocation specialist | ses_dad2a6387ffe8x9lHAAehwl6Hj | api/session-core/window-core/desktop-core/conversion-core/xsettings/lock/imageviewer/remote-fs/debug | complete |
 | compatibility specialist | ses_dad2a3565ffeZpn6eymEzPoZXw | read-only, cached images only | complete |
 | independent reviewer | ses_dad27f847ffeooGDgMHzYs67E5 | read-only | active |
-| SWAY-03 transactional updates | ses_dad21d916ffepVV56KfkLR5uyo | wm-wayland state/mod.rs, focus.rs, control/** | active |
-| SATELLITE-04 rootless XWayland | ses_dad21b0e0ffeDkozg9SxSYmjV8 | wm-wayland/src/xwayland.rs | active |
-| 8.3 global surface updates | ses_dad218b14ffegJm9s2P25S39SI | wm-wayland handlers.rs, state/redraw.rs | active |
-| 8.6 smart damage cost model | ses_dad2160f0ffeX3s46qTCh37n53 | render-core damage.rs/tests, render-x11 damage_plan.rs | active |
+| SWAY-03 transactional updates | ses_dad21d916ffepVV56KfkLR5uyo | wm-wayland state/mod.rs, focus.rs, control/** | complete (`GEOMETRY_ACK_TIMEOUT`, state/mod.rs:39) |
+| SATELLITE-04 rootless XWayland | ses_dad21b0e0ffeDkozg9SxSYmjV8 | wm-wayland/src/xwayland.rs | complete (`note_lifecycle`/`lifecycle_transition`, xwayland.rs:324,650) |
+| 8.3 global surface updates | ses_dad218b14ffegJm9s2P25S39SI | wm-wayland handlers.rs, state/redraw.rs | complete (`CommitPixels`, handlers.rs:376-394) |
+| 8.6 smart damage cost model | ses_dad2160f0ffeX3s46qTCh37n53 | render-core damage.rs/tests, render-x11 damage_plan.rs | complete (`choose_damage_strategy`, damage.rs:236; `plan_damage_paint`, render.rs:369) |
 
 Next slots: two independent post-integration rescans, final reviewer passes, release build.
