@@ -4,6 +4,8 @@ impl State {
     /// Starts a program. Once `XWayland` runs, children get `DISPLAY` and no `WAYLAND_DISPLAY`,
     /// so toolkits use X11 and reach the compositor through `XWayland`.
     pub fn spawn(&self, program: &str, args: &[&str]) {
+        // Sweep children whose pidfd watch failed; they have no wake-up of their own.
+        self.reap_children();
         let mut command = Command::new(program);
         command
             .args(args)
@@ -57,6 +59,9 @@ impl State {
             });
         if let Err(error) = watched {
             eprintln!("flamewm-wayland: child {pid:?} exit is not watched: {error}");
+            // No pidfd wake-up will fire for this child; reap the ones already gone now, and
+            // the next spawn sweeps the rest.
+            self.reap_children();
         }
     }
 

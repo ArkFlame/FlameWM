@@ -1,3 +1,10 @@
+## 0.2.27 — bounded queues and child reaping
+
+- Pending DMABUF imports, screencopy copies and child-process registrations are now bounded; excess notifiers/copies are failed cleanly.
+- DMABUF imports queued while the DRM session is paused/inactive are failed and cleared at the paint gate; child processes are reaped at spawn and in the pidfd watch error branch, bounding fd/zombie growth.
+- A read-only review confirmed no double/never-fail path and that live children are not reaped.
+- Verification: default 182 suites / 7481 tests and feature-enabled 7570 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.26 — in-place damage coalescing and runtime evidence
 
 - `coalesce_bands` now compacts in place with an unstable sort and `coalesced_bound` detects the single-band case without allocating; coverage equivalence and cost-model decisions are unchanged.

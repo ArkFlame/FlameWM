@@ -717,6 +717,18 @@ pub struct Drm {
 /// [`finish`] on every exit path, including a panic.
 pub struct DrmHandle(pub Rc<RefCell<Drm>>);
 
+/// A closed render gate never reaches `settle_pending`, so queued native imports must be failed at
+/// the gate itself; a long suspend or lock otherwise grows fd/notifier state without bound. The
+/// closure is the seam that keeps this decision pure and testable.
+fn fail_pending_when_gated(gate: Option<&'static str>, fail: impl FnOnce()) -> bool {
+    if gate.is_some() {
+        fail();
+        true
+    } else {
+        false
+    }
+}
+
 /// Starts the tty backend. Registers the session, DRM, udev and redraw-wake sources on `handle` and
 /// starts libinput and renders the first frame; vblank events drive the rest.
 ///
@@ -730,6 +742,7 @@ impl Drm {
     ///
     /// Only a logind `PauseDevice` for the scanout card (or [`finish`]) reaches this.
     fn quiesce(&mut self) {
+        // Queued imports are failed at the paint gate, which owns `State`; quiesce has no State.
         self.retry_scheduled = false;
         self.retry_attempts = 0;
         self.scene = None;
@@ -785,7 +798,9 @@ impl Drm {
             None
         };
         self.log_gate(gate);
-        if gate.is_some() || self.surfaces.is_empty() {
+        if fail_pending_when_gated(gate, || state.fail_pending_dmabufs())
+            || self.surfaces.is_empty()
+        {
             return;
         }
         #[cfg(feature = "multi-gpu")]
@@ -2007,6 +2022,19 @@ mod tests {
         assert_eq!(sweeps, 0, "reused scene must not walk dead surface tags");
         sweep_when_paint_rebuilds(true, true, || sweeps += 1);
         assert_eq!(sweeps, 1, "the next full rebuild sweeps once");
+    }
+
+    /// A paused or inactive gate must fail queued imports once; an open gate must leave them to
+    /// `settle_pending` on the next real paint.
+    #[test]
+    fn closed_gate_fails_pending_imports_but_open_gate_does_not() {
+        let mut failed = 0;
+        assert!(super::fail_pending_when_gated(
+            Some("session-paused"),
+            || failed += 1
+        ));
+        assert!(!super::fail_pending_when_gated(None, || failed += 1));
+        assert_eq!(failed, 1);
     }
 
     /// Cursor state machine and the vblank-grid deadline are wired into production scheduling.

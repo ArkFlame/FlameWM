@@ -42,6 +42,28 @@ pub(crate) const GEOMETRY_ACK_TIMEOUT: Duration = Duration::from_millis(150);
 /// cache drops everything once full instead of growing without bound.
 const SURFACE_WINDOW_CACHE_MAX: usize = 256;
 
+/// Maximum number of client objects queued for one paint. A client can issue dmabuf imports or
+/// screencopy copies faster than the compositor paints; the bound stops either queue growing
+/// without limit.
+const MAX_PENDING_PAINT_ITEMS: usize = 8;
+
+/// True when another item may be queued before the paint bound is reached.
+pub(crate) fn has_paint_queue_room(len: usize) -> bool {
+    len < MAX_PENDING_PAINT_ITEMS
+}
+
+#[cfg(test)]
+mod paint_queue_tests {
+    use super::{MAX_PENDING_PAINT_ITEMS, has_paint_queue_room};
+
+    #[test]
+    fn paint_queue_refuses_overflow() {
+        assert!(has_paint_queue_room(MAX_PENDING_PAINT_ITEMS - 1));
+        assert!(!has_paint_queue_room(MAX_PENDING_PAINT_ITEMS));
+        assert!(!has_paint_queue_room(MAX_PENDING_PAINT_ITEMS + 1));
+    }
+}
+
 /// One cached answer to "which managed window owns this surface" (`None` means no managed window).
 /// The model revision and managed-window count make map, unmap, destroy and visibility changes
 /// invalidate it without a callback. An X11 window that has not associated its `wl_surface` yet
@@ -698,12 +720,20 @@ impl State {
         })
     }
 
-    /// Collects exited children. Called from a periodic timer: calloop has no child source here,
-    /// and an unreaped child stays a zombie until the compositor exits.
+    /// Collects exited children. Called from the pidfd wake-up and before each spawn, so a child
+    /// whose pidfd watch failed is still reaped instead of lingering as a zombie.
     pub fn reap_children(&self) {
         self.children
             .borrow_mut()
             .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
+    }
+
+    /// Fails and clears every dmabuf waiting for the renderer. Called when the native session is
+    /// quiesced: those imports can never be settled after the devices are stopped.
+    pub(crate) fn fail_pending_dmabufs(&mut self) {
+        for (_, notifier) in std::mem::take(&mut self.pending_dmabufs) {
+            notifier.failed();
+        }
     }
 
     /// Replaces the primary output with one carrying the name of the backend that really started

@@ -248,6 +248,12 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for State {
                     resource.failed();
                     return;
                 }
+                // The render path drains these on the next paint; refuse copies beyond the bound
+                // so one client cannot queue frames faster than they can be served.
+                if !crate::state::has_paint_queue_room(state.screencopy_pending.len()) {
+                    resource.failed();
+                    return;
+                }
                 state.screencopy_pending.push(PendingCopy {
                     frame: resource.clone(),
                     buffer,
