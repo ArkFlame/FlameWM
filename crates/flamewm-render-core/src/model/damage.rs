@@ -610,14 +610,16 @@ pub fn coalesce_bands(rects: &[Rect]) -> Vec<Rect> {
                 && rect.height > 0.0
         })
         .collect();
-    sorted.sort_by(|a, b| {
+    // Four keys determine all rect fields, so distinct rects never compare Equal.
+    sorted.sort_unstable_by(|a, b| {
         a.y.total_cmp(&b.y)
             .then(a.x.total_cmp(&b.x))
             .then((a.y + a.height).total_cmp(&(b.y + b.height)))
             .then(a.width.total_cmp(&b.width))
     });
-    let mut out: Vec<Rect> = Vec::with_capacity(sorted.len());
-    let (mut prev_start, mut prev_y2) = (0usize, f32::NEG_INFINITY);
+    // Compact in place: merges write [prev_start..len), and len <= i, so they always precede the
+    // band still being read at [i..end). Non-merges use copy_within, which handles overlap.
+    let (mut len, mut prev_start, mut prev_y2) = (0usize, 0usize, f32::NEG_INFINITY);
     let mut i = 0;
     while i < sorted.len() {
         let (y1, y2) = (sorted[i].y, sorted[i].y + sorted[i].height);
@@ -626,32 +628,63 @@ pub fn coalesce_bands(rects: &[Rect]) -> Vec<Rect> {
         {
             end += 1;
         }
-        let band = &sorted[i..end];
         if prev_y2 == y1
-            && out.len() - prev_start == band.len()
-            && out[prev_start..]
-                .iter()
-                .zip(band)
-                .all(|(a, b)| a.x == b.x && a.width == b.width)
+            && len - prev_start == end - i
+            && (prev_start..len)
+                .zip(i..end)
+                .all(|(a, b)| sorted[a].x == sorted[b].x && sorted[a].width == sorted[b].width)
         {
-            for rect in &mut out[prev_start..] {
+            for rect in &mut sorted[prev_start..len] {
                 rect.height = y2 - rect.y;
             }
         } else {
-            prev_start = out.len();
-            out.extend_from_slice(band);
+            if len != i {
+                sorted.copy_within(i..end, len);
+            }
+            prev_start = len;
+            len += end - i;
         }
         prev_y2 = y2;
         i = end;
     }
-    out
+    sorted.truncate(len);
+    sorted
 }
 
 /// Exact band-collapsed rect for the merged strategy when all damage is one rectangle; otherwise
 /// the measured outward bound. Both cover every input pixel, so the choice cannot lose damage.
 fn coalesced_bound(rects: &[Rect], measured: Rect) -> Rect {
-    let bands = coalesce_bands(rects);
-    if bands.len() == 1 { bands[0] } else { measured }
+    // One rectangle only when every rect shares x/width and the y-intervals tile a span with no
+    // gap or overlap; check that without sorting or allocating, and keep the measured bound else.
+    let (mut first, mut min_y, mut max_y2, mut span) =
+        (None, f32::INFINITY, f32::NEG_INFINITY, 0.0f64);
+    for &rect in rects {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
+            continue;
+        }
+        if first.is_some_and(|f: Rect| f.x != rect.x || f.width != rect.width) {
+            return measured;
+        }
+        first = Some(rect);
+        min_y = min_y.min(rect.y);
+        max_y2 = max_y2.max(rect.y + rect.height);
+        span += f64::from(rect.height);
+    }
+    match first {
+        Some(f) if span == f64::from(max_y2 - min_y) => Rect {
+            x: f.x,
+            y: min_y,
+            width: f.width,
+            height: max_y2 - min_y,
+        },
+        _ => measured,
+    }
 }
 
 /// Resolves node-tracked mutations into surface damage.

@@ -1,3 +1,9 @@
+## 0.2.26 — in-place damage coalescing and runtime evidence
+
+- `coalesce_bands` now compacts in place with an unstable sort and `coalesced_bound` detects the single-band case without allocating; coverage equivalence and cost-model decisions are unchanged.
+- Added nested-winit and live terminal-client runtime evidence under the existing private-Xvfb harness; hardware presentation gates remain blocked by safety.
+- Verification: default 182 suites / 7480 tests and feature-enabled 7568 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.25 — discovery wave and benchmark evidence
 
 - DRM `frame_flags` drops `ALLOW_OVERLAY_PLANE_SCANOUT` on FlameWM's fullscreen-only scanout path (COSMIC precedent), saving an atomic TEST_ONLY per frame.

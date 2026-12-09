@@ -1048,3 +1048,29 @@ fn coalesce_bands_preserves_coverage_for_representative_layouts() {
         assert!(bands.len() <= rects.len());
     }
 }
+
+#[test]
+fn coalesce_bands_compacts_in_place_after_merge_then_wider_band() {
+    // Two-rect bands fold, then a three-rect band appends: its destination overlaps its source.
+    let rects = [
+        Rect::new(0.0, 0.0, 10.0, 10.0),
+        Rect::new(20.0, 0.0, 10.0, 10.0),
+        Rect::new(0.0, 10.0, 10.0, 10.0),
+        Rect::new(20.0, 10.0, 10.0, 10.0),
+        Rect::new(5.0, 20.0, 10.0, 10.0),
+        Rect::new(25.0, 20.0, 10.0, 10.0),
+        Rect::new(45.0, 20.0, 10.0, 10.0),
+    ];
+    let bands = coalesce_bands(&rects);
+    assert_eq!(
+        bands,
+        vec![
+            Rect::new(0.0, 0.0, 10.0, 20.0),
+            Rect::new(20.0, 0.0, 10.0, 20.0),
+            Rect::new(5.0, 20.0, 10.0, 10.0),
+            Rect::new(25.0, 20.0, 10.0, 10.0),
+            Rect::new(45.0, 20.0, 10.0, 10.0),
+        ]
+    );
+    assert_eq!(covered_pixels(&bands), covered_pixels(&rects));
+}
