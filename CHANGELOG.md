@@ -1,3 +1,11 @@
+## 0.2.34 — rescan correctness and phase coverage
+
+- Brightness direct writes fence older pending fallbacks; one sysfs read per key and a reused signal worker reduce input-path work.
+- DRM error epochs reset on each new device loss, preventing permanent quiescence; stale watchdog fires no longer clear a live stall token.
+- Polkit cancel-after-submit kills and reaps the helper and settles once; stroke damage emits merged row-run bands instead of per-pixel rects.
+- Pointer and nested-submit phase probes cover the actual marquee path; `matched-latency` validity gate is clock-domain independent.
+- Verification: default 182 suites / 7553 tests and DRM+multi-GPU 7645 tests pass.
+
 ## 0.2.33 — responsiveness and recovery milestone
 
 - Shell no longer blocks on D-Bus when opening quick controls, retrying stale weather picks, or recovering the control bus; brightness keys use nonblocking logind writes with absolute deadlines and accumulate rapid presses.
