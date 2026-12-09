@@ -20,6 +20,9 @@ use self::history::History;
 pub use self::modes::{CursorShape, MouseMode};
 use self::sgr::extended_color;
 
+/// Longest window title kept from OSC 0/2; longer titles are cut on a character boundary.
+const MAX_TITLE_CHARS: usize = 256;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Saved {
     row: usize,
@@ -1108,6 +1111,7 @@ impl Perform for Screen {
                 String::from_utf8_lossy(title)
                     .chars()
                     .filter(|c| !c.is_control())
+                    .take(MAX_TITLE_CHARS)
                     .collect(),
             );
         }

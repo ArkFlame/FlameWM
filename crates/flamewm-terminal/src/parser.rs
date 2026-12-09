@@ -20,6 +20,9 @@ pub trait Perform {
 }
 
 const OSC_LIMIT: usize = 4096;
+/// Total payload bytes kept across all segments of one OSC. Without it the per-segment and segment-count caps
+/// still allow about 16 MiB per sequence; excess bytes are dropped.
+const OSC_TOTAL_LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -46,6 +49,8 @@ pub struct Parser {
     intermediates: Vec<u8>,
     prefix: Option<u8>,
     osc: Vec<Vec<u8>>,
+    /// Payload bytes kept so far in the current OSC, bounded by `OSC_TOTAL_LIMIT`.
+    osc_bytes: usize,
     utf8: Vec<u8>,
     utf8_need: usize,
 }
@@ -70,6 +75,7 @@ impl Parser {
             intermediates: Vec::new(),
             prefix: None,
             osc: Vec::new(),
+            osc_bytes: 0,
             utf8: Vec::with_capacity(4),
             utf8_need: 0,
         }
@@ -172,10 +178,12 @@ impl Parser {
                     if self.osc.is_empty() {
                         self.osc.push(Vec::new());
                     }
-                    if let Some(last) = self.osc.last_mut()
+                    if self.osc_bytes < OSC_TOTAL_LIMIT
+                        && let Some(last) = self.osc.last_mut()
                         && last.len() < OSC_LIMIT
                     {
                         last.push(byte);
+                        self.osc_bytes += 1;
                     }
                 }
             },
@@ -229,6 +237,7 @@ impl Parser {
 
     fn finish_osc(&mut self, performer: &mut impl Perform, next: State) {
         let segments = std::mem::take(&mut self.osc);
+        self.osc_bytes = 0;
         if !segments.is_empty() {
             performer.osc(&segments);
         }
@@ -281,6 +290,7 @@ impl Parser {
             }
             b']' => {
                 self.osc.clear();
+                self.osc_bytes = 0;
                 self.state = State::OscString;
             }
             b'P' | b'X' | b'^' | b'_' => self.state = State::StringIgnore,
@@ -507,6 +517,24 @@ mod tests {
         let st = parse(b"\x1b]0;title\x1b\\x");
         assert_eq!(st.osc, vec![vec![b"0".to_vec(), b"title".to_vec()]]);
         assert_eq!(st.printed, "x");
+    }
+
+    #[test]
+    fn oversized_osc_is_capped_across_segments() {
+        // 4096 segments of 4096 bytes would be ~16 MiB; the total cap keeps at most OSC_TOTAL_LIMIT payload bytes.
+        let mut bytes = b"\x1b]0".to_vec();
+        for _ in 0..4096 {
+            bytes.push(b';');
+            bytes.extend(std::iter::repeat_n(b'a', 4096));
+        }
+        bytes.extend_from_slice(b"\x07next");
+        let rec = parse(&bytes);
+        let kept: usize = rec.osc[0].iter().map(Vec::len).sum();
+        assert_eq!(kept, OSC_TOTAL_LIMIT);
+        assert_eq!(rec.printed, "next");
+        // The cap resets for the next sequence.
+        let again = parse(b"\x1b]0;ok\x07");
+        assert_eq!(again.osc, vec![vec![b"0".to_vec(), b"ok".to_vec()]]);
     }
 
     #[test]

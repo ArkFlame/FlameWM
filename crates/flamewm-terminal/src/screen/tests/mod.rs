@@ -158,6 +158,19 @@ fn modes_and_title_are_tracked() {
 }
 
 #[test]
+fn oversized_osc_title_is_bounded_on_char_boundary() {
+    let mut screen = Screen::new(10, 5, 0);
+    // 300 two-byte chars: the title must stop at 256 chars, never splitting a char.
+    let mut bytes = b"\x1b]0;".to_vec();
+    bytes.extend("é".repeat(300).as_bytes());
+    bytes.push(0x07);
+    feed(&mut screen, &bytes);
+    let title = screen.title.as_deref().expect("title set");
+    assert_eq!(title.chars().count(), 256);
+    assert!(title.chars().all(|c| c == 'é'));
+}
+
+#[test]
 fn decscusr_sets_and_resets_app_cursor_shape() {
     let mut screen = Screen::new(10, 5, 0);
     assert_eq!(screen.cursor_shape, None);

@@ -68,10 +68,7 @@ impl Fetcher for CurlFetcher {
         cancel: &CancelToken,
     ) -> Result<(), AssistantError> {
         let mut child = Command::new(&self.program)
-            .args(["--fail", "--silent", "--show-error", "--location", "--proto", &self.proto])
-            .args(["--proto-redir", &self.proto, "--tlsv1.2", "-C", "-", "-o"])
-            .arg(dest)
-            .arg(url)
+            .args(curl_args(&self.proto, dest, url, expected))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -108,6 +105,47 @@ impl Fetcher for CurlFetcher {
             thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// Hard ceiling on one transfer. Generous for multi-GB models, but a stalled server cannot hang the worker past it.
+const CURL_MAX_TIME_SECS: &str = "21600";
+/// Slack above the pinned size, so a small size drift does not fail an otherwise good file.
+const CURL_SIZE_SLACK: u64 = 64 * 1024;
+/// Abort when throughput stays below 1 byte/s for this many seconds (stall guard).
+const CURL_STALL_SECS: &str = "120";
+
+/// Builds the curl argument vector. `--max-filesize` is set only when the pinned size is known (non-zero).
+fn curl_args(proto: &str, dest: &Path, url: &str, expected: u64) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = [
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        proto,
+        "--proto-redir",
+        proto,
+        "--tlsv1.2",
+        "--max-time",
+        CURL_MAX_TIME_SECS,
+        "--speed-limit",
+        "1",
+        "--speed-time",
+        CURL_STALL_SECS,
+        "-C",
+        "-",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    if expected > 0 {
+        args.push("--max-filesize".into());
+        args.push((expected + CURL_SIZE_SLACK).to_string().into());
+    }
+    args.push("-o".into());
+    args.push(dest.as_os_str().to_owned());
+    args.push(url.into());
+    args
 }
 
 fn file_len(path: &Path) -> u64 {
@@ -422,6 +460,42 @@ mod tests {
     use std::io::Write as _;
     use std::net::TcpListener;
     use std::thread::JoinHandle;
+
+    fn args_as_strings(args: &[std::ffi::OsString]) -> Vec<String> {
+        args.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn curl_args_bound_size_and_stalls() {
+        let dest = Path::new("/tmp/x.part");
+        let known = args_as_strings(&curl_args("=https", dest, "https://h/m.bin", 1000));
+        let at = known
+            .iter()
+            .position(|a| a == "--max-filesize")
+            .expect("bound set");
+        assert_eq!(known[at + 1], (1000 + CURL_SIZE_SLACK).to_string());
+        let max_time = known
+            .iter()
+            .position(|a| a == "--max-time")
+            .expect("max-time set");
+        assert_eq!(known[max_time + 1], CURL_MAX_TIME_SECS);
+        let speed = known
+            .iter()
+            .position(|a| a == "--speed-limit")
+            .expect("stall guard set");
+        assert_eq!(known[speed + 1], "1");
+        assert_eq!(known[speed + 2], "--speed-time");
+        assert_eq!(known[speed + 3], CURL_STALL_SECS);
+        assert_eq!(known[known.len() - 3], "-o");
+        assert_eq!(known[known.len() - 2], "/tmp/x.part");
+        assert_eq!(known[known.len() - 1], "https://h/m.bin");
+
+        let unknown = args_as_strings(&curl_args("=https", dest, "https://h/m.bin", 0));
+        assert!(!unknown.iter().any(|a| a == "--max-filesize"));
+        assert!(unknown.iter().any(|a| a == "--max-time"));
+    }
 
     /// Deterministic bytes that exercise several SHA-256 blocks. `seed` varies the content.
     fn body_seeded(len: usize, seed: usize) -> Vec<u8> {
