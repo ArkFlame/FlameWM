@@ -86,14 +86,16 @@ fn window_surfaces(state: &State) -> Vec<WlSurface> {
 
 /// Every surface whose scale follows an output: windows, popups, and layer surfaces on any output.
 /// Layer surfaces are not limited to the primary's layer map, so a panel on a second output counts.
+/// Popups of layer surfaces (menus from a panel) are included, as they are for toplevels.
 fn scaled_surfaces(state: &State) -> Vec<WlSurface> {
     let mut surfaces = window_surfaces(state);
-    surfaces.extend(
-        state
-            .layer_shell
-            .layer_surfaces()
-            .map(|layer| layer.wl_surface().clone()),
-    );
+    for layer in state.layer_shell.layer_surfaces() {
+        let surface = layer.wl_surface();
+        surfaces.push(surface.clone());
+        surfaces.extend(
+            PopupManager::popups_for_surface(surface).map(|(popup, _)| popup.wl_surface().clone()),
+        );
+    }
     surfaces
 }
 

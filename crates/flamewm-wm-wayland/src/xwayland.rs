@@ -28,10 +28,12 @@ use smithay::reexports::x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::selection::data_device::{
-    clear_data_device_selection, request_data_device_client_selection, set_data_device_selection,
+    clear_data_device_selection, current_data_device_selection_userdata,
+    request_data_device_client_selection, set_data_device_selection,
 };
 use smithay::wayland::selection::primary_selection::{
-    clear_primary_selection, request_primary_client_selection, set_primary_selection,
+    clear_primary_selection, current_primary_selection_userdata, request_primary_client_selection,
+    set_primary_selection,
 };
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
 use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId};
@@ -1702,6 +1704,30 @@ impl XwmHandler for State {
 
     fn disconnected(&mut self, _xwm: XwmId) {
         self.xwm = None;
+        // A selection mirrored from an X11 owner is compositor-owned and points at a dead owner, so a
+        // Wayland paste would hit a dropped fd. Clear only those: a Wayland client's selection is
+        // client-owned (no compositor user data), and kept text re-published by the compositor still
+        // has bytes in its slot. Cleared after `xwm` is None so the handler does not re-enter the XWM.
+        if current_data_device_selection_userdata(&self.seat).is_some()
+            && self
+                .compat
+                .clipboard
+                .slot(SelectionTarget::Clipboard)
+                .offers()
+                .is_empty()
+        {
+            clear_data_device_selection(&self.display, &self.seat);
+        }
+        if current_primary_selection_userdata(&self.seat).is_some()
+            && self
+                .compat
+                .clipboard
+                .slot(SelectionTarget::Primary)
+                .offers()
+                .is_empty()
+        {
+            clear_primary_selection(&self.display, &self.seat);
+        }
         // The duplicated calloop fd observes peer closure and removes its source; dropping Props
         // here also prevents a late queued property event from mutating state after XWayland ends.
         self.props = None;
