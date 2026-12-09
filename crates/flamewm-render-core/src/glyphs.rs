@@ -139,6 +139,12 @@ pub fn reclaim_coverage(coverage: Vec<u8>) {
     });
 }
 
+/// Number of reusable coverage buffers currently held by the pool, for diagnostics and tests.
+#[must_use]
+pub fn pooled_coverage_buffers() -> usize {
+    COVERAGE_POOL.with(|pool| pool.borrow().len())
+}
+
 /// One rasterized glyph plus the tick of its last use, so the cache can evict the coldest entry.
 struct GlyphEntry {
     mask: Arc<GlyphMask>,

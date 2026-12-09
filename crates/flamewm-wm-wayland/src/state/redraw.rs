@@ -120,6 +120,19 @@ pub(crate) fn invalidation_is_noop(
         })
 }
 
+/// Derives repaint decisions from the `Copy` kind and stamps the revision while moving the
+/// record to its owner. Keeping scope derivation ahead of the move lets callers place the
+/// record into its slot without cloning the whole invalidation (`Output` owns a `String`).
+fn prepare_invalidation(
+    mut invalidation: Invalidation,
+    revision: u64,
+) -> (RepaintScope, bool, Invalidation) {
+    let scope = invalidation_scope(invalidation.kind);
+    let refreshes_mirror = invalidation_refreshes_mirror(invalidation.kind);
+    invalidation.revision = revision;
+    (scope, refreshes_mirror, invalidation)
+}
+
 impl State {
     /// Records an invalidation and applies its narrowest repaint. Returns `false` when it
     /// was coalesced into an earlier identical invalidation (no new work was scheduled).
@@ -135,13 +148,10 @@ impl State {
         }
         let revision = self.invalidation_revision.get() + 1;
         self.invalidation_revision.set(revision);
-        let mut record = invalidation;
-        record.revision = revision;
-        // Compute the scope from the kind before moving `record` into the coalescing slot:
-        // `Invalidation` owns a `String` target and is deliberately not `Copy`.
-        let scope = invalidation_scope(record.kind);
-        let refreshes_mirror = invalidation_refreshes_mirror(record.kind);
-        *self.last_invalidation.borrow_mut() = Some(record.clone());
+        // Scope and mirror decisions come from the `Copy` kind before the non-`Copy` record
+        // (it owns a `String` target) moves into the coalescing slot, so no clone is needed.
+        let (scope, refreshes_mirror, record) = prepare_invalidation(invalidation, revision);
+        *self.last_invalidation.borrow_mut() = Some(record);
         match scope {
             RepaintScope::None => {}
             RepaintScope::Cursor => self.request_cursor_paint(),
@@ -461,6 +471,7 @@ mod invalidation_tests {
     use super::{
         Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget, RepaintScope,
         invalidation_is_noop, invalidation_refreshes_mirror, invalidation_scope,
+        prepare_invalidation,
     };
     use smithay::reexports::wayland_server::backend::ObjectId;
 
@@ -568,5 +579,40 @@ mod invalidation_tests {
             ..first.clone()
         };
         assert!(!invalidation_is_noop(Some(&first), &other_target, true));
+    }
+
+    /// No-clone proof: the `Output(String)` target keeps its exact heap buffer through
+    /// preparation, and scope decisions derived from the `Copy` kind match the stamped
+    /// record, so repaint routing and dedup are unchanged.
+    #[test]
+    fn preparing_a_record_moves_the_output_target_without_cloning() {
+        let invalidation = Invalidation {
+            kind: InvalidationKind::Geometry,
+            target: InvalidationTarget::Output(String::from("wl_output-7")),
+            reason: InvalidationReason::GeometryChange,
+            old_bounds: None,
+            new_bounds: Some((0, 0, 800, 600)),
+            revision: 0,
+        };
+        let buffer = match &invalidation.target {
+            InvalidationTarget::Output(name) => name.as_ptr(),
+            _ => unreachable!(),
+        };
+        let (scope, refreshes_mirror, record) = prepare_invalidation(invalidation, 42);
+        assert_eq!(scope, invalidation_scope(record.kind));
+        assert_eq!(refreshes_mirror, invalidation_refreshes_mirror(record.kind));
+        assert_eq!(record.revision, 42);
+        let moved = match &record.target {
+            InvalidationTarget::Output(name) => name.as_ptr(),
+            _ => unreachable!(),
+        };
+        // A clone allocates a second String with a different buffer; identical pointers
+        // prove the original allocation was moved, not copied.
+        assert_eq!(buffer, moved, "Output(String) was cloned, not moved");
+        let follow_up = Invalidation {
+            revision: 7,
+            ..record.clone()
+        };
+        assert!(invalidation_is_noop(Some(&record), &follow_up, true));
     }
 }

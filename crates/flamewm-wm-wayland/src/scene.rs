@@ -203,12 +203,33 @@ pub(crate) fn walk_front_to_back<T>(
 pub(crate) fn walk_front_to_back_on<T>(
     state: &State,
     output: &Output,
+    visit: impl FnMut(SceneItem) -> Option<T>,
+) -> Option<T> {
+    front_to_back_feed_with(|emit| walk_scene_on(state, output, emit), visit)
+}
+
+/// One traversal core for the early-stopping visitor and `front_to_back_on`'s full collect. Both
+/// drivers therefore see the same items in the same order; tests feed this core a synthetic scene.
+fn front_to_back_feed_with<T>(
+    feed: impl FnOnce(&mut dyn FnMut(SceneItem) -> bool),
     mut visit: impl FnMut(SceneItem) -> Option<T>,
 ) -> Option<T> {
+    let mut found = None;
+    feed(&mut |item| match visit(item) {
+        Some(value) => {
+            found = Some(value);
+            true
+        }
+        None => false,
+    });
+    found
+}
+
+fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem) -> bool) {
     macro_rules! emit {
         ($item:expr) => {
-            if let Some(found) = visit($item) {
-                return Some(found);
+            if visit($item) {
+                return;
             }
         };
     }
@@ -322,7 +343,6 @@ pub(crate) fn walk_front_to_back_on<T>(
     {
         emit!(item);
     }
-    None
 }
 
 /// Every scene owner in front-to-back order, for painting. Pointer hit-testing uses
@@ -340,10 +360,13 @@ pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
 #[cfg(feature = "drm")]
 pub(crate) fn front_to_back_on(state: &State, output: &Output) -> Vec<SceneItem> {
     let mut out = Vec::new();
-    walk_front_to_back_on::<()>(state, output, |item| {
-        out.push(item);
-        None
-    });
+    front_to_back_feed_with::<()>(
+        |emit| walk_scene_on(state, output, emit),
+        |item| {
+            out.push(item);
+            None
+        },
+    );
     out
 }
 
@@ -402,7 +425,7 @@ pub(crate) fn fullscreen_top_on<'a>(
 mod tests {
     use super::{
         PRIMARY_OUTPUT, PrimaryOutputs, SceneItem, compose_front_to_back, first_managed_owner,
-        primary_output_index,
+        front_to_back_feed_with, primary_output_index,
     };
     use crate::model::{Mode, Rect, WindowId};
 
@@ -570,5 +593,72 @@ mod tests {
         let top = order.iter().position(|owner| *owner == "top").unwrap();
         let bottom = order.iter().position(|owner| *owner == "bottom").unwrap();
         assert!(top < bottom, "Top layer must win over Bottom layer");
+    }
+
+    #[test]
+    fn direct_visitor_and_front_to_back_collect_keep_the_same_filtered_order() {
+        // `offload_elements` now feeds `walk_front_to_back_on` into one append closure instead of
+        // collecting `front_to_back_on`'s Vec first. Both drivers share `front_to_back_feed_with`;
+        // drive that core with a representative scene to prove order and filter match. Layer and
+        // Popup handles need a live compositor; their order is covered by the test above.
+        let scene = vec![
+            SceneItem::Unmanaged(0),
+            SceneItem::Managed(3),
+            SceneItem::Unmanaged(1),
+            SceneItem::Managed(7),
+            SceneItem::Unmanaged(4),
+        ];
+        fn label(item: &SceneItem) -> String {
+            match item {
+                SceneItem::Unmanaged(index) => format!("unmanaged-{index}"),
+                SceneItem::Managed(id) => format!("managed-{id}"),
+                _ => String::from("other"),
+            }
+        }
+        let keep = |item: &SceneItem| match item {
+            SceneItem::Managed(_) => true,
+            SceneItem::Unmanaged(index) => *index < 2,
+            _ => false,
+        };
+        fn feed_scene(scene: &[SceneItem], emit: &mut dyn FnMut(SceneItem) -> bool) {
+            for item in scene.iter().cloned() {
+                if emit(item) {
+                    break;
+                }
+            }
+        }
+
+        // Vec path, as `front_to_back_on` does: collect first, filter afterwards.
+        let mut collected = Vec::new();
+        front_to_back_feed_with::<()>(
+            |emit| feed_scene(&scene, emit),
+            |item| {
+                collected.push(item);
+                None
+            },
+        );
+        let via_vec: Vec<String> = collected
+            .iter()
+            .filter(|item| keep(item))
+            .map(label)
+            .collect();
+
+        // Visitor path, as `offload_elements` does: filter inside the walk, no item Vec.
+        let mut via_visit = Vec::new();
+        front_to_back_feed_with::<()>(
+            |emit| feed_scene(&scene, emit),
+            |item| {
+                if keep(&item) {
+                    via_visit.push(label(&item));
+                }
+                None
+            },
+        );
+
+        assert_eq!(via_vec, via_visit);
+        assert_eq!(
+            via_visit,
+            vec!["unmanaged-0", "managed-3", "unmanaged-1", "managed-7"]
+        );
     }
 }

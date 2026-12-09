@@ -1,3 +1,8 @@
+## 0.2.23 — final hot-path allocations
+
+- Multi-GPU offload feeds the scene visitor directly instead of collecting a `Vec<SceneItem>` per DRM paint; occluder and subsurface-children lists use pooled thread-local buffers; invalidation records are moved instead of cloned; lock-screen text coverage is reclaimed on every lowering exit.
+- Verification: default and DRM+multi-GPU cargo checks clean; 182 suites / 7472 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.22 — last residual allocations and DRM output fix
 
 - Fixed the output-index offset introduced in 0.2.21: DRM rows include the primary in both names and handles (offset 0), while debug/virtual rows include it only in names (offset 1); secondary monitors now resolve to their own output.

@@ -351,8 +351,22 @@ struct SurfaceSeen {
 }
 
 /// A surface first seen as an ancestor has no recorded child list; that is not a change.
-fn children_changed(previous: Option<&Vec<ObjectId>>, next: &[ObjectId]) -> bool {
+fn children_changed<T: PartialEq>(previous: Option<&Vec<T>>, next: &[T]) -> bool {
     previous.is_some_and(|previous| previous.as_slice() != next)
+}
+
+thread_local! {
+    /// Scratch child list for one commit: swapped with the recorded list so both buffers stay
+    /// warm instead of allocating a Vec and cloning ids on every commit.
+    static CHILDREN_SCRATCH: std::cell::RefCell<Vec<ObjectId>> = std::cell::RefCell::new(Vec::new());
+}
+
+/// Compare tree order with the last commit, then exchange buffers: `scratch` leaves holding
+/// the old list to be cleared and refilled next time.
+fn exchange_children<T: PartialEq>(scratch: &mut Vec<T>, recorded: &mut Option<Vec<T>>) -> bool {
+    let changed = children_changed(recorded.as_ref(), scratch.as_slice());
+    std::mem::swap(recorded.get_or_insert_with(Vec::new), scratch);
+    changed
 }
 
 fn surface_facts(states: &SurfaceData) -> SurfaceFacts {
@@ -397,32 +411,24 @@ fn commit_changes_pixels(surface: &WlSurface) -> CommitPixels {
 
     // Tree shape is read before the traversal: inside it Smithay holds the tree lock, so
     // `get_children` there would deadlock. An added or removed subsurface can expose or hide
-    // pixels even when the commit itself carries no damage.
-    let children: Vec<ObjectId> = get_children(surface)
-        .iter()
-        .map(|child| child.id())
-        .collect();
-    with_states(surface, |states| {
-        let cell = states
-            .data_map
-            .get_or_insert(|| std::cell::RefCell::new(None::<SurfaceSeen>));
-        let mut record = cell.borrow_mut();
-        match record.as_mut() {
-            Some(seen) => {
-                if children_changed(seen.children.as_ref(), &children) {
-                    let mut value = found.get();
-                    value.children = true;
-                    found.set(value);
-                }
-                seen.children = Some(children);
+    // pixels even when the commit itself carries no damage. The scratch is thread-local and
+    // only exchanged under the state borrow below, never under the tree lock.
+    CHILDREN_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        scratch.extend(get_children(surface).iter().map(|child| child.id()));
+        with_states(surface, |states| {
+            let cell = states
+                .data_map
+                .get_or_insert(|| std::cell::RefCell::new(None::<SurfaceSeen>));
+            let mut record = cell.borrow_mut();
+            let seen = record.get_or_insert_with(SurfaceSeen::default);
+            if exchange_children(&mut scratch, &mut seen.children) {
+                let mut value = found.get();
+                value.children = true;
+                found.set(value);
             }
-            None => {
-                *record = Some(SurfaceSeen {
-                    children: Some(children),
-                    ..Default::default()
-                });
-            }
-        }
+        });
     });
 
     with_surface_tree_upward(
@@ -1155,7 +1161,10 @@ mod tests {
         assert!(model_edges(E::None).is_none());
     }
 
-    use super::{CommitPixels, children_changed, classify_commit, region_facts, transform_id};
+    use super::{
+        CommitPixels, children_changed, classify_commit, exchange_children, region_facts,
+        transform_id,
+    };
     use crate::state::{InvalidationKind, InvalidationReason};
     use smithay::reexports::wayland_server::backend::ObjectId;
     use smithay::reexports::wayland_server::protocol::wl_output::Transform as WlTransform;
@@ -1290,6 +1299,29 @@ mod tests {
         assert!(!children_changed(None, &one));
         assert!(!children_changed(Some(&one), &one));
         assert!(children_changed(Some(&one), &[]));
+    }
+
+    /// The pooled list preserves exact tree order and reuses both buffers after warm-up.
+    #[test]
+    fn pooled_children_keep_order_and_reuse_allocation() {
+        let mut scratch: Vec<u32> = Vec::new();
+        let mut recorded = None;
+        let mut warm = None;
+        for round in 0..3u32 {
+            scratch.clear();
+            scratch.extend([30 + round, 10 + round, 20 + round]);
+            assert_eq!(exchange_children(&mut scratch, &mut recorded), round != 0);
+            assert_eq!(
+                recorded.as_ref().unwrap().as_slice(),
+                &[30 + round, 10 + round, 20 + round]
+            );
+            let capacity = (scratch.capacity(), recorded.as_ref().unwrap().capacity());
+            if round == 1 {
+                warm = Some(capacity);
+            } else if round == 2 {
+                assert_eq!(Some(capacity), warm);
+            }
+        }
     }
 
     #[test]

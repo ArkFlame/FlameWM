@@ -154,6 +154,26 @@ fn prepare_sources(commands: &[PaintCommand], document: &RuntimeDocument) -> Vec
     sources
 }
 
+/// Returns every mask coverage to the pool, then applies the lowering/painting result.
+/// All exits reach this once, so coverage is reclaimed exactly once on success and failure.
+fn finish(
+    prepared: Vec<Prepared>,
+    width: u32,
+    height: u32,
+    result: Result<Vec<u8>, String>,
+) -> Result<Frame, String> {
+    for source in prepared {
+        if let Prepared::Mask { coverage, .. } = source {
+            glyphs::reclaim_coverage(coverage);
+        }
+    }
+    Ok(Frame {
+        width,
+        height,
+        pixels: result?,
+    })
+}
+
 /// Lays out `document` for a `width` x `height` output and paints it into an RGBA8 frame.
 ///
 /// The frame is fully repainted, so it can be handed to a compositor as the whole lock surface.
@@ -181,26 +201,23 @@ pub fn paint_document(
     let commands = snap_commands(&commands, scale);
 
     let prepared = prepare_sources(&commands, document);
-    let sources: Vec<FrameSource<'_>> = prepared.iter().map(Prepared::as_source).collect();
-    let ops = lower_commands(&commands, scale, &sources, (width, height), None)
-        .map_err(|error| format!("lower lock frame: {}", error.as_str()))?;
-    drop(sources);
-
-    let mut pixels = vec![0u8; width as usize * height as usize * 4];
-    let painted = SoftPixels::new().paint(&mut pixels, width, height, &ops);
-    // `ops` borrows the mask coverage; release it before returning the buffers to the pool.
-    drop(ops);
-    for source in prepared {
-        if let Prepared::Mask { coverage, .. } = source {
-            glyphs::reclaim_coverage(coverage);
+    // Lowering and painting failures share one exit through `finish`, which returns the coverage
+    // already taken from the pool exactly once, whether or not a frame was produced.
+    let result = {
+        let sources: Vec<FrameSource<'_>> = prepared.iter().map(Prepared::as_source).collect();
+        match lower_commands(&commands, scale, &sources, (width, height), None) {
+            Err(error) => Err(format!("lower lock frame: {}", error.as_str())),
+            Ok(ops) => {
+                let mut pixels = vec![0u8; width as usize * height as usize * 4];
+                match SoftPixels::new().paint(&mut pixels, width, height, &ops) {
+                    Err(error) => Err(format!("paint lock frame: {error}")),
+                    Ok(()) => Ok(pixels),
+                }
+            }
         }
-    }
-    painted.map_err(|error| format!("paint lock frame: {error}"))?;
-    Ok(Frame {
-        width,
-        height,
-        pixels,
-    })
+    };
+    // `sources` and `ops` are gone, so nothing still borrows the coverage.
+    finish(prepared, width, height, result)
 }
 
 #[cfg(test)]
@@ -273,5 +290,37 @@ mod tests {
         let document = root_fill([12, 200, 40, 255]);
         let frame = paint_document(&document, 8, 8, 1.0).expect("paint");
         assert_eq!(&frame.pixels[0..4], &[12, 200, 40, 255]);
+    }
+
+    #[test]
+    fn a_failed_lowering_returns_mask_coverage_to_the_pool() {
+        let Some(warm) = glyphs::text_mask("A", 24.0, 0.0, 24.0) else {
+            return;
+        };
+        glyphs::reclaim_coverage(warm.coverage);
+        let before = glyphs::pooled_coverage_buffers();
+
+        // `finish` is the single exit paint_document uses for lowering and painting results.
+        let mask = glyphs::text_mask("A", 24.0, 0.0, 24.0).expect("mask");
+        let prepared = vec![Prepared::Mask {
+            x: mask.x,
+            y: mask.y,
+            width: mask.width,
+            height: mask.height,
+            coverage: mask.coverage,
+            color: [0, 0, 0, 255],
+        }];
+        let result = finish(
+            prepared,
+            8,
+            8,
+            Err("lower lock frame: SourceMismatch".into()),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            glyphs::pooled_coverage_buffers(),
+            before,
+            "a failed lowering must return its mask coverage exactly once"
+        );
     }
 }

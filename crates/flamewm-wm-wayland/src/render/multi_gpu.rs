@@ -442,28 +442,25 @@ where
     }
     let scale = state.output_scale();
     let mut out = Vec::new();
-    for item in crate::scene::front_to_back_on(state, output) {
+    // Feed the scene visitor straight into the append body instead of materialising
+    // `front_to_back_on`'s Vec of cloned surface handles. `walk_front_to_back_on` holds the
+    // layer-map guard while it visits, so use the origin it already resolved for layer items.
+    // The appended elements and the empty-list Glow fallback are unchanged.
+    let _ = crate::scene::walk_front_to_back_on::<()>(state, output, |item| {
         match item {
-            crate::scene::SceneItem::Layer { surface, .. } => {
-                let Some(geometry) =
-                    smithay::desktop::layer_map_for_output(output).layer_geometry(&surface)
-                else {
-                    continue;
-                };
-                collect(
-                    renderer,
-                    surface.layer_surface().wl_surface(),
-                    geometry.loc,
-                    scale,
-                    &mut out,
-                );
-            }
+            crate::scene::SceneItem::Layer { surface, origin } => collect(
+                renderer,
+                surface.layer_surface().wl_surface(),
+                origin,
+                scale,
+                &mut out,
+            ),
             crate::scene::SceneItem::Unmanaged(index) => {
                 let Some(entry) = state.unmanaged.get(index) else {
-                    continue;
+                    return None;
                 };
                 let Some(surface) = entry.surface.wl_surface() else {
-                    continue;
+                    return None;
                 };
                 collect(
                     renderer,
@@ -480,7 +477,7 @@ where
                 let (Some(managed), Some(surface)) =
                     (state.model.get(id), state.window_wl_surface(id))
                 else {
-                    continue;
+                    return None;
                 };
                 let frame = managed.frame();
                 let scale_for_surface = match state.window_stretch(id) {
@@ -498,7 +495,8 @@ where
                 ));
             }
         }
-    }
+        None
+    });
     out
 }
 
