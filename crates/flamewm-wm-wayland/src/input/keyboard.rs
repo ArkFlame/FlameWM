@@ -60,7 +60,34 @@ pub fn default_xkb_config() -> XkbConfig<'static> {
     xkb_config(DEFAULT_KEYBOARD_LAYOUT)
 }
 
+/// Remembers a keycode whose press a shortcut or grab consumed, so its release is consumed too.
+fn record_swallowed(swallowed: &mut Vec<u32>, keycode: u32) {
+    swallowed.push(keycode);
+}
+
+/// Consumes the pending swallow for `keycode`. Returns true when its release must be dropped.
+fn take_swallowed(swallowed: &mut Vec<u32>, keycode: u32) -> bool {
+    match swallowed.iter().position(|code| *code == keycode) {
+        Some(index) => {
+            swallowed.remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Drops every pending swallow. A release lost to a VT switch or session pause never arrives,
+/// so the entry would otherwise swallow the next press-and-release of that key.
+fn forget_swallowed(swallowed: &mut Vec<u32>) {
+    swallowed.clear();
+}
+
 impl State {
+    /// Clears pending swallows when the session pauses or deactivates (VT switch).
+    pub(crate) fn forget_swallowed_keys(&mut self) {
+        forget_swallowed(&mut self.swallowed_keys);
+    }
+
     pub fn process_input<I: InputBackend>(&mut self, event: InputEvent<I>) {
         // Observation only: the clock is read and the boundary stored while profiling is enabled;
         // otherwise `phase_start` is `None` and no phase code below runs.
@@ -157,10 +184,18 @@ impl State {
         let serial = next_serial();
         if !crate::session_lock::shortcuts_active(self.session_locked) {
             // Locked: every key belongs to the lock client. No WM shortcut may act on the windows
-            // behind the lock (close, focus cycling, launchers), so none is intercepted.
+            // behind the lock (close, focus cycling, launchers), so none is intercepted. A release
+            // whose press a shortcut consumed before the lock is dropped too: the lock client never
+            // saw that press, and the pending entry must not outlive its key.
             let _ = self.pin_focus_to_lock();
-            keyboard.input::<(), _>(self, keycode, key_state, serial, time, |_, _, _| {
-                FilterResult::Forward
+            keyboard.input::<(), _>(self, keycode, key_state, serial, time, |state, _, _| {
+                if key_state == KeyState::Released
+                    && take_swallowed(&mut state.swallowed_keys, keycode.raw())
+                {
+                    FilterResult::Intercept(())
+                } else {
+                    FilterResult::Forward
+                }
             });
             return false;
         }
@@ -194,7 +229,7 @@ impl State {
                     if state.kbd_grab.is_some()
                         && state.keyboard_grab_key(handle.modified_sym().raw())
                     {
-                        state.swallowed_keys.push(keycode.raw());
+                        record_swallowed(&mut state.swallowed_keys, keycode.raw());
                         return FilterResult::Intercept(None);
                     }
                     state.super_tap = false;
@@ -204,7 +239,7 @@ impl State {
                         .map(str::to_owned);
                     return match found {
                         Some(action) => {
-                            state.swallowed_keys.push(keycode.raw());
+                            record_swallowed(&mut state.swallowed_keys, keycode.raw());
                             FilterResult::Intercept(Some(action))
                         }
                         None => FilterResult::Forward,
@@ -215,16 +250,10 @@ impl State {
                     let action = tapped.then(|| ACTION_TOGGLE_START_MENU.to_owned());
                     return FilterResult::Intercept(action);
                 }
-                match state
-                    .swallowed_keys
-                    .iter()
-                    .position(|code| *code == keycode.raw())
-                {
-                    Some(index) => {
-                        state.swallowed_keys.remove(index);
-                        FilterResult::Intercept(None)
-                    }
-                    None => FilterResult::Forward,
+                if take_swallowed(&mut state.swallowed_keys, keycode.raw()) {
+                    FilterResult::Intercept(None)
+                } else {
+                    FilterResult::Forward
                 }
             },
         );
@@ -234,6 +263,52 @@ impl State {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod swallow_tests {
+    use super::{forget_swallowed, record_swallowed, take_swallowed};
+
+    /// A press consumed as a shortcut swallows exactly one release; a second release is forwarded.
+    #[test]
+    fn normal_swallow_consumes_one_release() {
+        let mut swallowed = Vec::new();
+        record_swallowed(&mut swallowed, 30);
+        assert!(take_swallowed(&mut swallowed, 30));
+        assert!(swallowed.is_empty());
+        assert!(!take_swallowed(&mut swallowed, 30));
+    }
+
+    /// Releases of other keys leave a pending swallow alone.
+    #[test]
+    fn unrelated_release_keeps_pending_swallow() {
+        let mut swallowed = Vec::new();
+        record_swallowed(&mut swallowed, 30);
+        assert!(!take_swallowed(&mut swallowed, 31));
+        assert_eq!(swallowed, vec![30]);
+    }
+
+    /// A shortcut press before the lock whose release arrives while locked is consumed then, so the
+    /// key's next unlocked press is forwarded and its release is not swallowed as stale.
+    #[test]
+    fn release_during_lock_clears_entry() {
+        let mut swallowed = Vec::new();
+        record_swallowed(&mut swallowed, 30);
+        assert!(take_swallowed(&mut swallowed, 30));
+        assert!(!take_swallowed(&mut swallowed, 30));
+    }
+
+    /// A release lost to a pause never arrives; clearing on pause stops the entry from swallowing the
+    /// next press-and-release after unlock.
+    #[test]
+    fn pause_clears_pending_swallows() {
+        let mut swallowed = Vec::new();
+        record_swallowed(&mut swallowed, 30);
+        record_swallowed(&mut swallowed, 46);
+        forget_swallowed(&mut swallowed);
+        assert!(swallowed.is_empty());
+        assert!(!take_swallowed(&mut swallowed, 30));
     }
 }
 

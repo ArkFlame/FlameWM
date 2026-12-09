@@ -274,6 +274,9 @@ fn finish_activation(state: &mut State, drm: &Rc<RefCell<Drm>>) {
 pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: LogindEvent) {
     match event {
         LogindEvent::Pause { major, minor, kind } => {
+            // The seat is paused: key releases for keys held now will never arrive, so a swallowed-key
+            // entry would otherwise eat an unrelated release later.
+            state.forget_swallowed_keys();
             {
                 let mut d = drm.borrow_mut();
                 if !pauses_scanout(d.primary_dev, major, minor) {
