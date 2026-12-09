@@ -102,12 +102,6 @@ impl<K: Eq + Hash + Clone> PrimaryOutputs<K> {
         output
     }
 
-    /// Forgets every home, e.g. when outputs are torn down.
-    pub(crate) fn clear(&mut self) {
-        self.homes.clear();
-        self.layout.clear();
-    }
-
     #[cfg(test)]
     fn len(&self) -> usize {
         self.homes.len()
@@ -447,8 +441,6 @@ mod tests {
             cache.index_for(2, &moved, Rect::new(10, 0, 80, 100)),
             PRIMARY_OUTPUT
         );
-        cache.clear();
-        assert_eq!(cache.len(), 0);
     }
 
     #[test]

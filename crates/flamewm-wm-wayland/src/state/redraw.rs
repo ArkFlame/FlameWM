@@ -60,6 +60,9 @@ pub(crate) struct Invalidation {
     pub reason: InvalidationReason,
     pub old_bounds: InvalidationBounds,
     pub new_bounds: InvalidationBounds,
+    /// Resolved only for invalidations that can actually be delayed. `None` on every pixel
+    /// commit, so the visibility/occlusion authority is never consulted for those.
+    pub visibility: Option<Visibility>,
     #[allow(dead_code)] // Assigned here; observers consume the revision for change proofs.
     pub revision: u64,
 }
@@ -121,6 +124,24 @@ pub(crate) const fn invalidation_scope(kind: InvalidationKind) -> RepaintScope {
         | InvalidationKind::Output => RepaintScope::Scene,
         InvalidationKind::StructuralScene | InvalidationKind::FullRepaint => RepaintScope::Mirror,
     }
+}
+
+/// Whether an invalidation can take the bounded offscreen delay. Only structural/overlay work
+/// owned by a window can; this gate runs before any `WlSurface::from_id`, window scan or
+/// occlusion computation, so ordinary pixel-commit invalidations do zero visibility work.
+pub(crate) const fn invalidation_can_be_delayed(
+    kind: InvalidationKind,
+    target: &InvalidationTarget,
+) -> bool {
+    matches!(
+        kind,
+        InvalidationKind::Overlay
+            | InvalidationKind::StructuralScene
+            | InvalidationKind::FullRepaint
+    ) && matches!(
+        target,
+        InvalidationTarget::Surface(_) | InvalidationTarget::Window(_)
+    )
 }
 
 /// True when the change alters a field the control mirror publishes (window geometry,
@@ -231,16 +252,25 @@ impl State {
         // `Invalidation` owns a `String` target and is deliberately not `Copy`.
         let scope = invalidation_scope(record.kind);
         let refreshes_mirror = invalidation_refreshes_mirror(record.kind);
-        *self.last_invalidation.borrow_mut() = Some(record.clone());
         // Offscreen/occluded structural work is the only case KWin-style repaint delay is safe:
-        // the state change itself (including the control mirror) is still published now.
-        let visibility = invalidation_visibility(self, &record);
-        if let Some(wait) = delay_offscreen_invalidation(
-            record.kind,
-            visibility,
-            self.session_locked,
-            !self.screencopy_pending.is_empty(),
-        ) {
+        // the state change itself (including the control mirror) is still published now. The
+        // visibility authority is consulted only for delayable kinds/targets and only when no
+        // lock or screencopy forbids the delay: every commit invalidation skips it entirely.
+        let locked = self.session_locked;
+        let screencopy_pending = !self.screencopy_pending.is_empty();
+        let visibility = if !locked
+            && !screencopy_pending
+            && invalidation_can_be_delayed(record.kind, &record.target)
+        {
+            Some(invalidation_visibility(self, &record))
+        } else {
+            None
+        };
+        record.visibility = visibility;
+        *self.last_invalidation.borrow_mut() = Some(record.clone());
+        if let Some(wait) = visibility.and_then(|visibility| {
+            delay_offscreen_invalidation(record.kind, visibility, locked, screencopy_pending)
+        }) {
             if refreshes_mirror {
                 self.mirror_dirty.set(true);
             }
@@ -590,8 +620,9 @@ mod pointer_motion_frame_tests {
 mod invalidation_tests {
     use super::{
         Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget, RepaintScope,
-        Visibility, claim_offscreen_paint_slot, delay_offscreen_invalidation, invalidation_is_noop,
-        invalidation_refreshes_mirror, invalidation_scope, release_offscreen_paint_slot,
+        Visibility, claim_offscreen_paint_slot, delay_offscreen_invalidation,
+        invalidation_can_be_delayed, invalidation_is_noop, invalidation_refreshes_mirror,
+        invalidation_scope, release_offscreen_paint_slot,
     };
     use smithay::reexports::wayland_server::backend::ObjectId;
 
@@ -606,6 +637,7 @@ mod invalidation_tests {
             reason,
             old_bounds: None,
             new_bounds: bounds,
+            visibility: None,
             revision: 0,
         }
     }
@@ -699,6 +731,47 @@ mod invalidation_tests {
             ..first.clone()
         };
         assert!(!invalidation_is_noop(Some(&first), &other_target, true));
+    }
+
+    /// Every surface-commit kind is rejected by the pure gate before `invalidate` can call the
+    /// visibility authority (WlSurface lookup + O(toplevels) window scan + occlusion sort).
+    #[test]
+    fn pixel_commit_invalidations_never_consult_visibility() {
+        let surface = InvalidationTarget::Surface(ObjectId::null());
+        for kind in [
+            InvalidationKind::NoDamage,
+            InvalidationKind::CursorOnly,
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationKind::Geometry,
+            InvalidationKind::Decoration,
+            InvalidationKind::Output,
+        ] {
+            assert!(
+                !invalidation_can_be_delayed(kind, &surface),
+                "{kind:?} must not consult visibility"
+            );
+        }
+        for kind in [
+            InvalidationKind::Overlay,
+            InvalidationKind::StructuralScene,
+            InvalidationKind::FullRepaint,
+        ] {
+            assert!(invalidation_can_be_delayed(kind, &surface), "{kind:?}");
+            assert!(invalidation_can_be_delayed(
+                kind,
+                &InvalidationTarget::Window(7)
+            ));
+            for target in [
+                InvalidationTarget::Cursor,
+                InvalidationTarget::Scene,
+                InvalidationTarget::Output("eDP-1".into()),
+            ] {
+                assert!(
+                    !invalidation_can_be_delayed(kind, &target),
+                    "{kind:?} {target:?}"
+                );
+            }
+        }
     }
 
     /// The real timer path claims this slot once: a burst of offscreen invalidations schedules

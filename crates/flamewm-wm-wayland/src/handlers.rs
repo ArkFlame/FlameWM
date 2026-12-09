@@ -245,6 +245,9 @@ impl CompositorHandler for State {
                 reason,
                 old_bounds: bounds(before),
                 new_bounds: bounds(after),
+                // Commit invalidations are never delayed; `State::invalidate` resolves
+                // visibility only for structural/overlay window changes.
+                visibility: None,
                 // Assigned by `State::invalidate` so duplicates cannot reuse a revision.
                 revision: 0,
             });

@@ -136,16 +136,30 @@ where
     };
     let start = Instant::now();
     // One bounded kernel wait, not a spin: `eglClientWaitSyncKHR` returns as soon as the fence
-    // signals, and at the latest after the budget.
-    let signaled = fence.client_wait(Some(budget), false).unwrap_or(false);
+    // signals, and at the latest after the budget. A timeout is `Ok(false)`; an error means we
+    // could not wait at all. Neither may ever be treated as a completed wait.
+    let wait = fence.client_wait(Some(budget), false);
     let waited = already_waited.saturating_add(start.elapsed().as_millis());
-    if signaled {
-        return (SyncWait::Wait, 0);
+    if let Err(ref error) = wait {
+        eprintln!(
+            "flamewm-wayland: EGL fence wait failed, degrading to implicit sync retry: {error}"
+        );
     }
-    (
-        sync_wait_decision_with_budget(true, waited, budget.as_millis()),
-        waited,
-    )
+    sync_wait_outcome(wait.map_err(|_| ()), waited, budget.as_millis())
+}
+
+/// Pure decision for a fence wait. `Ok(true)` is the only signaled case; a timeout is charged at
+/// least the full budget so the pure band logic can never return `Wait` for an unpainted buffer,
+/// and a wait error is always `Fail` (bounded retry, no queue).
+fn sync_wait_outcome(wait: Result<bool, ()>, waited_ms: u128, budget_ms: u128) -> (SyncWait, u128) {
+    match wait {
+        Ok(true) => (SyncWait::Wait, 0),
+        Ok(false) => (
+            sync_wait_decision_with_budget(true, waited_ms.max(budget_ms), budget_ms),
+            waited_ms,
+        ),
+        Err(()) => (SyncWait::Fail, waited_ms),
+    }
 }
 
 /// Whether a render error is the kernel rejecting the atomic state (`DrmError::TestFailed`).
@@ -164,5 +178,22 @@ where
         RenderFrameError::PrepareFrame(FrameError::DrmError(DrmError::TestFailed(_))) => true,
         _ => matches!(error.source(), Some(source)
             if matches!(source.downcast_ref::<DrmError>(), Some(DrmError::TestFailed(_)))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SyncWait, sync_wait_outcome};
+
+    #[test]
+    fn a_failed_or_timed_out_fence_wait_never_queues() {
+        let budget = 250u128;
+        assert_eq!(sync_wait_outcome(Ok(true), 0, budget), (SyncWait::Wait, 0));
+        // Exact budget, truncated away from the real elapsed time: still at least Defer.
+        let (decision, waited) = sync_wait_outcome(Ok(false), 0, budget);
+        assert_ne!(decision, SyncWait::Wait);
+        assert_eq!(waited, 0);
+        // A wait error with almost no charged time must not become Wait either.
+        assert_eq!(sync_wait_outcome(Err(()), 1, budget), (SyncWait::Fail, 1));
     }
 }

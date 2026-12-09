@@ -303,6 +303,9 @@ pub fn set_surface_feedback(surface: &WlSurface, feedback: &DmabufFeedback) {
 /// down to zero before the hint is cleared. Mirrors wlroots' bounded debounce.
 const DMABUF_FEEDBACK_DEBOUNCE_FRAMES: u8 = 30;
 
+/// Bound on tracked output accumulators: modesets/rotations must not grow this map without limit.
+const MAX_DEBOUNCE_OUTPUTS: usize = 8;
+
 /// Output identity for a scanout hint. Geometry and transform are part of the identity: changing
 /// either invalidates the old hint instead of letting a stale transform reach clients.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -379,7 +382,8 @@ struct FeedbackState {
     primary_output: Option<ScanoutOutput>,
     hint_output: Option<ScanoutOutput>,
     pending_scanouts: PendingScanouts,
-    debounces: HashMap<ScanoutOutput, u8>,
+    debounces: HashMap<ScanoutOutput, (u8, u64)>,
+    debounce_clock: u64,
 }
 
 impl FeedbackState {
@@ -391,6 +395,7 @@ impl FeedbackState {
             hint_output: None,
             pending_scanouts: PendingScanouts::new(),
             debounces: HashMap::new(),
+            debounce_clock: 0,
         }
     }
 
@@ -412,10 +417,38 @@ impl FeedbackState {
         self.hint_output = None;
         self.pending_scanouts.clear();
         self.debounces.clear();
+        self.debounce_clock = 0;
     }
 
     fn debounce_for(&self, output: ScanoutOutput) -> u8 {
-        self.debounces.get(&output).copied().unwrap_or(0)
+        self.debounces.get(&output).map_or(0, |(count, _)| *count)
+    }
+
+    fn touch_debounce(&mut self, output: ScanoutOutput, count: u8) {
+        self.debounce_clock = self.debounce_clock.wrapping_add(1);
+        let used = self.debounce_clock;
+        self.debounces.insert(output, (count, used));
+        if self.debounces.len() > MAX_DEBOUNCE_OUTPUTS {
+            let mut oldest: Vec<_> = self
+                .debounces
+                .iter()
+                .map(|(key, (_, used))| (*used, *key))
+                .collect();
+            oldest.sort_unstable_by_key(|(used, _)| *used);
+            for (_, key) in oldest
+                .into_iter()
+                .take(self.debounces.len() - MAX_DEBOUNCE_OUTPUTS)
+            {
+                self.debounces.remove(&key);
+            }
+        }
+    }
+
+    /// A modeset/rotation reuses the output id with new geometry/transform: its old accumulator
+    /// must not survive. Other outputs keep theirs.
+    fn clear_stale_debounces(&mut self, output: ScanoutOutput) {
+        self.debounces
+            .retain(|key, _| key.id != output.id || *key == output);
     }
 
     /// Restores the default snapshot without discarding other outputs' cached feedback or
@@ -424,6 +457,7 @@ impl FeedbackState {
         self.snapshot = self.default_snapshot.clone();
         if let Some(output) = self.hint_output.take() {
             self.debounces.remove(&output);
+            self.clear_stale_debounces(output);
         }
     }
 
@@ -431,27 +465,27 @@ impl FeedbackState {
         if self.primary_output != Some(output) {
             // Switching outputs clears the active hint, not the other outputs' cached feedback.
             self.clear_hint();
+            self.clear_stale_debounces(output);
         }
         self.primary_output = Some(output);
-        let debounce = self.debounces.entry(output).or_insert(0);
-        *debounce = debounce
+        let count = self
+            .debounce_for(output)
             .saturating_add(1)
             .min(DMABUF_FEEDBACK_DEBOUNCE_FRAMES);
+        self.touch_debounce(output, count);
         self.install_pending(output);
     }
 
     fn note_composited(&mut self, output: ScanoutOutput) {
-        let next = {
-            let debounce = self.debounces.entry(output).or_insert(0);
-            *debounce = debounce.saturating_sub(1);
-            *debounce
-        };
+        let next = self.debounce_for(output).saturating_sub(1);
         if next == 0 {
             self.debounces.remove(&output);
             // Only this output's hint is cleared; sibling outputs keep their accumulators.
             if self.primary_output == Some(output) {
                 self.clear_hint();
             }
+        } else {
+            self.touch_debounce(output, next);
         }
     }
 
@@ -479,6 +513,7 @@ impl FeedbackState {
         if self.primary_output != Some(output) {
             self.clear_hint();
             self.debounces.remove(&output);
+            self.clear_stale_debounces(output);
         }
         self.primary_output = Some(output);
         self.pending_scanouts.insert(output, feedback);
@@ -740,9 +775,9 @@ mod tests {
 
     use super::{
         BufferKey, DMABUF_FEEDBACK_DEBOUNCE_FRAMES, DmabufFeedback, FeedbackState, ImportCache,
-        MAX_PENDING_SCANOUTS, PendingScanouts, ScanoutOutput, clear_feedback_snapshot,
-        current_feedback_snapshot, default_feedback, filter_formats, invalidate_cache,
-        lock_import_state, scanout_feedback, store_feedback_snapshot,
+        MAX_DEBOUNCE_OUTPUTS, MAX_PENDING_SCANOUTS, PendingScanouts, ScanoutOutput,
+        clear_feedback_snapshot, current_feedback_snapshot, default_feedback, filter_formats,
+        invalidate_cache, lock_import_state, scanout_feedback, store_feedback_snapshot,
     };
     use smithay::backend::allocator::{Format, Fourcc};
 
@@ -1136,6 +1171,36 @@ mod tests {
                 .is_none()
         );
         assert!(pending.get(rotated).is_some());
+    }
+
+    #[test]
+    fn debounce_accumulators_stay_bounded_and_keep_active_hint() {
+        let mut state = FeedbackState::new();
+        state.set_default(
+            default_feedback(
+                0x0100_0080,
+                vec![format(Fourcc::Argb8888, Modifier::Linear)],
+            )
+            .unwrap(),
+        );
+        let active = output(99, Transform::_90, 1920, 1080);
+        state.cache_scanout(active, Arc::new(preferred_feedback()));
+        for id in 0..(MAX_DEBOUNCE_OUTPUTS as u64 + 4) {
+            state.note_scanout(output(id, Transform::Normal, 800, 600));
+            state.note_scanout(output(id, Transform::_180, 800, 600));
+        }
+        assert!(state.debounces.len() <= MAX_DEBOUNCE_OUTPUTS);
+        assert_eq!(
+            state.debounce_for(output(0, Transform::Normal, 800, 600)),
+            0
+        );
+
+        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
+            state.note_scanout(active);
+        }
+        assert!(state.debounces.len() <= MAX_DEBOUNCE_OUTPUTS);
+        assert_eq!(state.hint_output, Some(active));
+        assert_eq!(state.preferred_transform(), Transform::_90);
     }
 
     #[test]

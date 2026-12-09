@@ -480,6 +480,30 @@ fn next_refresh_deadline(last: Instant, now: Instant, interval: Duration) -> Ins
     if now >= due { now } else { due }
 }
 
+/// Only a frame that was actually planned may replace its output's target. An Idle/Deferred pass
+/// leaves the earlier target alone so a past deadline cannot be fed into the retry guard.
+fn planned_target(
+    decision: FrameDecision,
+    previous: Option<Instant>,
+    guarded: Option<Instant>,
+) -> Option<Instant> {
+    if decision == FrameDecision::Draw {
+        guarded
+    } else {
+        previous
+    }
+}
+
+/// One shared retry delay from the earliest owed output; no target means the fixed fallback.
+fn retry_delay_from(targets: impl IntoIterator<Item = Instant>, now: Instant) -> Duration {
+    targets
+        .into_iter()
+        .min()
+        .map(|target| target.saturating_duration_since(now))
+        .unwrap_or(FRAME_RETRY)
+        .clamp(Duration::from_millis(1), FRAME_RETRY)
+}
+
 /// Hardware/software cursor update state, from `.vendor/jay/src/output_schedule.rs:20-29`
 /// `Change`: a change is scheduled once, applied at latch and forgotten at presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1019,9 +1043,10 @@ impl Drm {
         // pass is what paints it again once the fence has had time to signal. That timer is a
         // *retry*, never a substitute for synchronizing: no frame is ever queued over an unfinished
         // buffer (see [`frame_sync_wait`]).
-        let mut retry_delay = FRAME_RETRY;
-        let retry = self.surfaces.iter_mut().any(|out| {
-            let now = Instant::now();
+        let now = Instant::now();
+        let mut owed_targets = Vec::new();
+        let mut retry = false;
+        for out in &mut self.surfaces {
             let proposed = next_refresh_deadline(
                 out.last_present.unwrap_or(now),
                 now,
@@ -1036,17 +1061,18 @@ impl Drm {
                 proposed,
             );
             // `retry_owed_not_before` always returns a target; only an actually owed retry may
-            // move the schedule. Its wait follows the guarded target, never a fixed guess.
-            if owed {
+            // move the schedule. The shared timer serves the earliest owed output, not `any()`'s
+            // first one, so a later output never burns the retry budget on an older deadline.
+            let first_owed = self.first_frame.queued_count() == 0 && out.frames.dirty;
+            if owed || first_owed {
                 out.frame_target = target;
-                let now = Instant::now();
-                retry_delay = target
-                    .map(|target| target.saturating_duration_since(now))
-                    .unwrap_or(FRAME_RETRY)
-                    .clamp(Duration::from_millis(1), FRAME_RETRY);
+                if let Some(target) = target {
+                    owed_targets.push(target);
+                }
+                retry = true;
             }
-            owed || (self.first_frame.queued_count() == 0 && out.frames.dirty)
-        });
+        }
+        let retry_delay = retry_delay_from(owed_targets, now);
         if retry && !self.retry_scheduled && self.retry_attempts < MAX_RETRIES {
             self.retry_scheduled = true;
             self.retry_attempts += 1;
@@ -1134,7 +1160,7 @@ impl Drm {
                 out.frame_target,
                 proposed,
             );
-            out.frame_target = target;
+            out.frame_target = planned_target(decision, out.frame_target, target);
             if decision != FrameDecision::Draw {
                 continue;
             }
@@ -1657,12 +1683,13 @@ impl Drm {
 #[cfg(test)]
 mod tests {
     use super::{
-        CursorChange, DirtyScope, FrameDecision, FrameFlags, RenderTimeJournal, SYNC_WAIT_BUDGET,
-        ScanoutEligibility, SyncWait, VrrSupport, callback_owes_paint, cursor_affected,
-        dirty_scope, frame_flags, latch_cursor_change, next_refresh_deadline, note_cursor_change,
-        note_rejection, note_stats, opaque_candidate, pauses_scanout, plan_frame_not_before,
-        present_not_before, presentation_line, presentation_stats, presented_cursor_change,
-        retry_owed_not_before, scanout_eligible, sweep_dead_surface_outputs, sync_wait_budget,
+        CursorChange, DirtyScope, FRAME_RETRY, FrameDecision, FrameFlags, RenderTimeJournal,
+        SYNC_WAIT_BUDGET, ScanoutEligibility, SyncWait, VrrSupport, callback_owes_paint,
+        cursor_affected, dirty_scope, frame_flags, latch_cursor_change, next_refresh_deadline,
+        note_cursor_change, note_rejection, note_stats, opaque_candidate, pauses_scanout,
+        plan_frame_not_before, planned_target, present_not_before, presentation_line,
+        presentation_stats, presented_cursor_change, retry_delay_from, retry_owed_not_before,
+        scanout_eligible, sweep_dead_surface_outputs, sync_wait_budget,
         sync_wait_decision_with_budget, vrr_decision,
     };
     use smithay::reexports::rustix::fs::makedev;
@@ -1972,6 +1999,28 @@ mod tests {
             sync_wait_decision_with_budget(true, budget.as_millis(), budget.as_millis()),
             SyncWait::Defer
         );
+    }
+
+    /// Idle/Deferred passes keep the earlier target; once the frame is owed, the shared retry
+    /// timer follows the earliest owed target instead of a stale past deadline.
+    #[test]
+    fn idle_keeps_target_and_owed_retry_uses_earliest_future_target() {
+        let now = Instant::now();
+        let target = now + Duration::from_millis(12);
+        assert_eq!(
+            planned_target(FrameDecision::Idle, Some(target), Some(now)),
+            Some(target)
+        );
+        assert_eq!(
+            planned_target(FrameDecision::Draw, Some(now), Some(target)),
+            Some(target)
+        );
+        let later = target + Duration::from_millis(8);
+        assert_eq!(
+            retry_delay_from([later, target], now),
+            Duration::from_millis(12).clamp(Duration::from_millis(1), FRAME_RETRY)
+        );
+        assert_eq!(retry_delay_from([], now), FRAME_RETRY);
     }
 }
 

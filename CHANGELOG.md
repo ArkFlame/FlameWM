@@ -1,3 +1,11 @@
+## 0.2.16 — post-release rescout fixes
+
+- DRM sync wait: a failed or timed-out fence wait can no longer be treated as `Wait` and queue an unpainted buffer; errors degrade to implicit sync, timeouts defer/fail, and only a signalled fence queues the frame.
+- Frame scheduling: `frame_target` is updated only on `Draw` decisions and retry delays use the earliest owed output, so idle outputs no longer burn retries on a stale past target.
+- Hot commits: pixel invalidations no longer perform window lookup, top-stack collection or O(n²) occlusion work; visibility is computed only for delay-eligible structural kinds.
+- Bounded state: per-output scanout debounce accumulators are capped at 8 with stale-identity cleanup; the dead `PrimaryOutputs::clear()` helper was removed.
+- Verification: default and DRM+multi-GPU cargo checks clean; 182 suites / 7451 tests pass. Hardware and live desktop checks remain unchanged from 0.2.15.
+
 ## 0.2.15 — deeper upstream porting pass
 
 - KWin present-time guards: a present-not-before target prevents late reschedules from pushing a frame later; per-output render-time journals now bound sync-wait decisions instead of a fixed budget. Guarded frame targets are consumed by DRM scheduling and retries.
