@@ -158,6 +158,8 @@ impl SessionLockHandler for State {
             &mut self.session_locked,
             &mut self.grab,
             &mut self.decor_cursor,
+            &mut self.kbd_grab,
+            State::clear_keyboard_grab_slot,
         );
         // Copies queued before the lock must never be served once the screen is covered.
         drain_pending_copies(&mut self.screencopy_pending, crate::screencopy::fail);
@@ -200,13 +202,19 @@ impl SessionLockHandler for State {
     }
 }
 
-/// Clears the interaction state a pre-lock pointer action left behind: a move or resize grab
-/// and a decoration resize cursor. Pointer motion is diverted while locked, so nothing else would
-/// ever end them and they would show on the lock screen.
-fn enter_lock<G, C>(session_locked: &mut bool, grab: &mut Option<G>, decor_cursor: &mut Option<C>) {
+/// Clears the interaction state a pre-lock action left behind: a pointer move or resize grab, a
+/// decoration resize cursor, and an armed keyboard move. Nothing else would end them while locked.
+fn enter_lock<G, C, K>(
+    session_locked: &mut bool,
+    grab: &mut Option<G>,
+    decor_cursor: &mut Option<C>,
+    kbd_grab: &mut Option<K>,
+    clear_kbd: impl FnOnce(&mut Option<K>),
+) {
     *session_locked = true;
     *grab = None;
     *decor_cursor = None;
+    clear_kbd(kbd_grab);
 }
 
 /// Drains captures queued before a lock and hands them to the refusal handler, so no pre-lock
@@ -396,14 +404,30 @@ mod tests {
     }
 
     #[test]
-    fn entering_a_lock_drops_pre_lock_grab_and_resize_cursor() {
+    fn entering_a_lock_drops_pre_lock_grabs_and_resize_cursor() {
+        use flamewm_api::{Rect, Size};
+        use flamewm_window_core::keyboard_move_resize::{KeyboardGrab, Mode};
         let mut locked = false;
         let mut grab = Some("move window");
         let mut decor_cursor = Some("ew-resize");
-        enter_lock(&mut locked, &mut grab, &mut decor_cursor);
+        let rect = Rect::new(0, 0, 400, 300);
+        let mut kbd_grab = Some(KeyboardGrab::begin(
+            Mode::Move,
+            rect,
+            rect,
+            Size::new(160, 96),
+        ));
+        enter_lock(
+            &mut locked,
+            &mut grab,
+            &mut decor_cursor,
+            &mut kbd_grab,
+            State::clear_keyboard_grab_slot,
+        );
         assert!(locked);
         assert_eq!(grab, None);
         assert_eq!(decor_cursor, None);
+        assert!(kbd_grab.is_none());
     }
 
     #[test]

@@ -1,15 +1,15 @@
 # MASSIVE_PERFORMANCE_PORT feature matrix
 
-Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (documented evidence), ACTIVE, NOT STARTED. One canonical row per feature ID: earlier REOPENED rows and superseded rejections are folded into that row's note, never kept as competing statuses. Ledger dimensions remain separate in LIVE-MATRIX.md: implemented / wired / compiled / unit-tested / integration-tested / runtime / benchmarked / integrated / blocked / rejected; `benchmarked=no` with `measured=attempted-no-gain` is not an achieved gain. Current evidence: `docs/perf-loop/evidence/DISCOVERY-WAVE-0.2.24.md` and `docs/perf-loop/evidence/matched-0.2.18-0.2.24-verdict.md`; runtime presentation stays blocked per `DRM-PREFLIGHT-0.2.24.md`. All writers have disjoint owned paths; scouts are read-only. Sessions are in CPU-CAMPAIGN-REGISTRY.md.
+Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (documented evidence), ACTIVE, NOT STARTED. One canonical row per feature ID: earlier REOPENED rows and superseded rejections are folded into that row's note, never kept as competing statuses. Ledger dimensions remain separate in LIVE-MATRIX.md: implemented / wired / compiled / unit-tested / integration-tested / runtime / benchmarked / integrated / blocked / rejected; `benchmarked=no` with `measured=attempted-no-gain` is not an achieved gain. Current evidence: `docs/perf-loop/evidence/DISCOVERY-WAVE-0.2.24.md` and `docs/perf-loop/evidence/matched-0.2.18-0.2.24-verdict.md`; runtime presentation stays blocked per `DRM-PREFLIGHT-0.2.24.md`. Also see `DEB-ACCEPTANCE-TRIAGE.md` (acceptance FAILs are stale harness rules, not package defects) and `BROWSER-GATE-FEASIBILITY.md` (nested-browser gate DEFERRED; Firefox/Steam/logout still BLOCKED). All writers have disjoint owned paths; scouts are read-only. Sessions are in CPU-CAMPAIGN-REGISTRY.md.
 
 | Feature | Status | Owner / note |
 | --- | --- | --- |
 | JAY-01 Vulkan backend | REJECTED | Canonical: pinned Smithay has no Vulkan renderer, `backend_vulkan` is instance/allocator only, ash is absent from Cargo.lock/cache and the workspace denies unsafe; earlier REOPENED audit row collapsed here |
-| JAY-04 multi-GPU | DONE | Wired: Drm `gpu`/`render_nodes`/`surface_signature` fields, `render::multi_gpu::refresh` (drm/mod.rs:791) and `offload_elements` (drm/mod.rs:1355); earlier "no renderer abstraction" rejection superseded; hardware unverified |
+| JAY-04 multi-GPU | DONE | Wired: Drm `gpu`/`render_nodes`/`surface_signature` fields, `render::multi_gpu::refresh` (drm/mod.rs:820) and `offload_elements` (drm/mod.rs:1384); earlier "no renderer abstraction" rejection superseded; hardware unverified |
 | JAY-02 damage batching/instancing | DONE | X11 render batched strips; render-core transform/scale smear; no Vulkan instancing |
 | JAY-03 direct scanout | DONE | DRM lane pure eligibility precheck; DrmCompositor atomic test remains authority; earlier combined REOPENED row collapsed into this and the GAMESCOPE/JAY-06 rows below |
 | JAY-05 DMA-BUF lifecycle | DONE | Bounded cache/snapshot and scanout feedback wired (`install_scanout_feedback` in drm/outputs.rs:477,560; `refresh_scanout_feedback` in drm/resume.rs:132); dmabuf.rs lane closed |
-| JAY-06 explicit sync/fences | DONE | DRM lane bounded EGLFence + frame pacing; no Vulkan timeline |
+| JAY-06 explicit sync/fences | DONE | DRM lane bounded EGLFence + frame pacing; `ensure_drm_syncobj` global advertisement (drm/mod.rs:834 -> state/mod.rs:1377); no Vulkan timeline |
 | JAY-07 hardware cursor/colour | DONE | DRM lane cursor-only dirty scoping/cadence |
 | GAMESCOPE-01 zero-copy XWayland | DONE | XWM + X11 render audits; no readback in owned paths |
 | GAMESCOPE-02 async GPU composition | DONE/REJECTED | DRM lane: bounded fence/pacing semantics; Vulkan compute rejected |
@@ -29,7 +29,7 @@ Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (d
 | LABWC-07 XWayland lifecycle | DONE | XWM lane event-driven watchers retained |
 | LABWC-08 pointer hit testing | DONE | Wayland input hit cache + native X11 lane |
 | SWAY-01 deadline frame scheduling | DONE | DRM lane vblank anchor |
-| SWAY-02 adaptive render budget | DONE | `BuildBudget::admit`/`BuildBudget::record` timing (state/build_budget.rs:25,43) wired into the DRM paint loop (drm/mod.rs:927,947); earlier "fixed-work budget" rejection superseded; no measured gain claimed |
+| SWAY-02 adaptive render budget | DONE | `BuildBudget::admit`/`BuildBudget::record` timing (state/build_budget.rs:25,43) wired into the DRM paint loop (drm/mod.rs:956,976); earlier "fixed-work budget" rejection superseded; no measured gain claimed |
 | SWAY-03 transactional window updates | DONE | Bounded geometry configure transaction: `GEOMETRY_ACK_TIMEOUT` (state/mod.rs:39), 150 ms deadline and expiry path; earlier "launch now" row superseded |
 | SWAY-04 output-local callbacks | DONE | Commit + DRM lanes |
 | SWAY-05 high-refresh input | DONE | Input lane + native X11 lane |

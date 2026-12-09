@@ -67,7 +67,12 @@ impl State {
 
     /// Ends an open keyboard grab without changing the window. Called on pointer buttons.
     pub(super) fn end_keyboard_move(&mut self) {
-        self.kbd_grab = None;
+        Self::clear_keyboard_grab_slot(&mut self.kbd_grab);
+    }
+
+    /// Clears a keyboard grab slot, e.g. when the session locks.
+    pub(crate) fn clear_keyboard_grab_slot<T>(slot: &mut Option<T>) {
+        *slot = None;
     }
 
     /// Clears an open keyboard grab when `id` is its window. Called on destroy/unmap so a stale

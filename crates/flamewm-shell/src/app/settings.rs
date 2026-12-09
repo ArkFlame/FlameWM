@@ -3,18 +3,26 @@
 use super::popups::quick_kind_shown;
 use super::*;
 
+/// True when `incoming` has settings the cache has not applied yet. A derived-only snapshot keeps
+/// its revision while changing a value, so equality, not revision order, decides whether to apply.
+fn snapshot_needs_apply(current: Option<&SettingsSnapshot>, incoming: &SettingsSnapshot) -> bool {
+    current != Some(incoming) && current.is_none_or(|cached| incoming.revision >= cached.revision)
+}
+
+/// Only a real revision bump advances the key other subsystems use to gate their caches.
+fn next_revision(current: u64, incoming: u64) -> u64 {
+    current.max(incoming)
+}
+
 impl ShellLoop {
-    /// Applies a settings snapshot. Borrowed so a stale snapshot (the common repeated revision
-    /// case) costs no deep clone before the revision guard rejects it.
+    /// Applies a settings snapshot. Borrowed so a repeated or older snapshot costs no deep clone
+    /// before the equality guard rejects it.
     pub(crate) fn apply_settings_snapshot(&mut self, snapshot: &SettingsSnapshot) {
-        if self
-            .settings_cache
-            .as_ref()
-            .is_some_and(|current| snapshot.revision <= current.revision)
-        {
+        if !snapshot_needs_apply(self.settings_cache.as_ref(), snapshot) {
             return;
         }
-        self.settings_revision = snapshot.revision;
+        // Derived-only snapshots keep the revision; other subsystems key their cache on it.
+        self.settings_revision = next_revision(self.settings_revision, snapshot.revision);
         flamewm_ui_x11::apply_render_acceleration(snapshot);
         self.cursor_theme.sync_snapshot(snapshot);
         self.weather
@@ -299,5 +307,38 @@ impl ShellLoop {
         }
         self.apply_taskbar_frame(runtime);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_only_wallpaper_mean_rgb_with_same_revision_is_applied() {
+        let mut cached = SettingsSnapshot::new(7);
+        cached.values.insert(
+            "wallpaperMeanRgb".to_owned(),
+            SettingValue::Integer(0x00a0_b1c2),
+        );
+        let mut incoming = cached.clone();
+        incoming.values.insert(
+            "wallpaperMeanRgb".to_owned(),
+            SettingValue::Integer(0x00d3_2f2f),
+        );
+
+        assert_eq!(incoming.revision, cached.revision);
+        assert_ne!(incoming, cached);
+        assert!(snapshot_needs_apply(Some(&cached), &incoming));
+        assert_eq!(next_revision(7, incoming.revision), 7);
+        assert_eq!(next_revision(7, 8), 8);
+        assert!(!snapshot_needs_apply(Some(&incoming), &incoming));
+    }
+
+    #[test]
+    fn strictly_older_revision_is_still_rejected() {
+        let cached = SettingsSnapshot::new(7);
+        let stale = SettingsSnapshot::new(6);
+        assert!(!snapshot_needs_apply(Some(&cached), &stale));
     }
 }

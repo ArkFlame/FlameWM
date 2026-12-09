@@ -1,3 +1,10 @@
+## 0.2.29 — popup bounds, lock grabs and settings freshness
+
+- Popup tracking is capped at 64 per surface, bounding per-commit popup scans against a hostile client.
+- Keyboard move/resize grabs are cleared on lock; `CopyWithDamage` now gets a full-frame damage event and dead queued screencopy frames are skipped.
+- Derived-only settings changes (wallpaper mean color) now update shell/notification glass caches even when the revision is unchanged; stale snapshots are still rejected.
+- Verification: default 182 suites / 7496 tests and feature-enabled 7585 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.28 — locked-screen capture and hostile-client hardening
 
 - Screencopy frames now use a one-shot failure flag; region and locked frames cannot be failed twice, and `lock()` drains pending copies. A frame created before locking is rechecked at `Copy` time, closing a TOCTOU path that could serve locked-screen pixels.

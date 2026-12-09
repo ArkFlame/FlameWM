@@ -58,8 +58,9 @@ pub(super) struct NotificationHost {
     center_view: notification_center::CenterView,
     /// Latest popup backdrop percents for the centre, reapplied before each show.
     backdrop: Option<(u8, u8)>,
-    /// Settings revision the centre document was last projected from.
-    settings_revision: Option<u64>,
+    /// Snapshot last projected into the centre and toast glass. A derived-only value change keeps
+    /// the revision but must still reproject, so compare the whole snapshot, not just its revision.
+    settings_projected: Option<SettingsSnapshot>,
     /// History revision the center was last projected from; `None` forces a projection.
     center_revision: Option<u64>,
     /// Active notification ids the center was last projected with; toast expiry changes them.
@@ -339,7 +340,7 @@ impl NotificationHost {
             center_open: false,
             center_view: notification_center::CenterView::default(),
             backdrop,
-            settings_revision: None,
+            settings_projected: None,
             center_revision: None,
             center_active: Vec::new(),
             center_focus: None,
@@ -396,10 +397,10 @@ impl NotificationHost {
         let Some(settings) = settings else {
             return;
         };
-        if self.settings_revision == Some(settings.revision) {
+        if self.settings_projected.as_ref() == Some(settings) {
             return;
         }
-        self.settings_revision = Some(settings.revision);
+        self.settings_projected = Some(settings.clone());
         self.backdrop = Some(settings_projection::surface_backdrop_percents(settings));
         if let Err(error) = runtime.with_document(self.center, |document| {
             settings_projection::project(

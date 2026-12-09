@@ -6,7 +6,7 @@ DOCUMENTATION CODER subagent from current conversation evidence (no source edits
 builds, docker, network or commits were performed for this update). **Historical
 claims (earlier revision) are kept separate from fresh evidence below.** A `yes`
 in Compiled / Unit tests / Integration tests records the current-wave whole-workspace
-gate reruns, not a per-feature harness; wiring is cited separately in each evidence note. Discovery-wave evidence: `evidence/DISCOVERY-WAVE-0.2.24.md`, matched benchmark: `evidence/matched-0.2.18-0.2.24-verdict.md`, runtime preflight: `evidence/DRM-PREFLIGHT-0.2.24.md`.
+gate reruns, not a per-feature harness; wiring is cited separately in each evidence note. Discovery-wave evidence: `evidence/DISCOVERY-WAVE-0.2.24.md`, matched benchmark: `evidence/matched-0.2.18-0.2.24-verdict.md`, runtime preflight: `evidence/DRM-PREFLIGHT-0.2.24.md`. Acceptance triage: `evidence/DEB-ACCEPTANCE-TRIAGE.md` (FAILs are stale harness rules, not package defects); browser gate: `evidence/BROWSER-GATE-FEASIBILITY.md` (nested-browser smoke DEFERRED, no runtime flip).
 
 ## Status vocabulary
 
@@ -27,9 +27,9 @@ gate reruns, not a per-feature harness; wiring is cited separately in each evide
 | JAY-01 Vulkan | yes (re-audit) | no | no | n/a | n/a | n/a | n/a | n/a | rejected | canonical REJECTED: pinned Smithay has no Vulkan renderer; `backend_vulkan` is only instance/allocator; ash absent from Cargo.lock/cache; workspace denies unsafe; GLES ideas adopted; FEATURE-MATRIX REOPENED row collapsed |
 | JAY-02 damage batching | yes | yes | yes | yes | yes | yes | no | no | no | X11 strips batched; instancing exists in pinned Smithay GLES; current-wave gates passed (see Fresh evidence) |
 | JAY-03 direct scanout | yes (reopened) | yes | yes | yes | yes | yes | blocked | no | no | per-output gate + counters; scanout feedback wired in drm/outputs.rs:477,560 and drm/resume.rs:132; hardware scanout proof unavailable (blocked); current-wave gates passed (see Fresh evidence) |
-| JAY-04 multi-GPU | yes (reopened) | yes | yes | yes | yes | yes | blocked | no | no | wired: Drm `gpu`/`render_nodes`/`surface_signature` fields (drm/mod.rs:692,696,699), `render::multi_gpu::refresh` (791) and `offload_elements` (1355); prior "not wired" rejection superseded; hardware unverified; gate rerun passed |
+| JAY-04 multi-GPU | yes (reopened) | yes | yes | yes | yes | yes | blocked | no | no | wired: Drm `gpu`/`render_nodes`/`surface_signature` fields, `render::multi_gpu::refresh` (drm/mod.rs:820) and `offload_elements` (drm/mod.rs:1384); prior "not wired" rejection superseded; hardware unverified; gate rerun passed |
 | JAY-05 DMA-BUF | yes | yes | yes | yes | yes | yes | no | no | no | bounded cache + snapshot; scanout feedback wired via `install_scanout_feedback` (drm/outputs.rs:477,560) and `refresh_scanout_feedback` (drm/resume.rs:132); client hint uses `set_surface_feedback` (handlers.rs:155), not install_scanout_feedback; current-wave gates passed (see Fresh evidence) |
-| JAY-06 explicit sync | yes (reopened) | yes | yes | yes | yes | yes | no | no | no | drm_syncobj hooks; global advertised via ensure_drm_syncobj (drm/mod.rs:805 -> `ensure_drm_syncobj` (state/mod.rs:1347)); implicit EGLFence authoritative; current-wave gates passed (see Fresh evidence) |
+| JAY-06 explicit sync | yes (reopened) | yes | yes | yes | yes | yes | no | no | no | `ensure_drm_syncobj` global advertisement (drm/mod.rs:834 -> state/mod.rs:1377); implicit EGLFence authoritative; current-wave gates passed (see Fresh evidence) |
 | JAY-07 cursor/colour | yes | yes | yes | yes | yes | yes | blocked | no | no | cursor-only dirty scoping; hardware cursor proof unavailable (blocked); current-wave gates passed (see Fresh evidence) |
 | GAMESCOPE-01 zero-copy | yes | audited | n/a | n/a | n/a | n/a | no | no | no | no explicit readback in audited paths; full pipeline metrics pending |
 | GAMESCOPE-02 async GPU | yes | partial | no | yes | yes | yes | no | no | no | bounded fences/pacing retained; Vulkan compute incompatible; current-wave gates passed (see Fresh evidence) |
@@ -49,7 +49,7 @@ gate reruns, not a per-feature harness; wiring is cited separately in each evide
 | LABWC-07 XWayland lifecycle | yes | yes | yes | yes | yes | yes | no | no | no | event-driven watchers; idempotent map/unmap; current-wave gates passed (see Fresh evidence) |
 | LABWC-08 pointer hit test | yes | yes | yes | yes | yes | yes | no | no | no | generation-keyed hit cache; current-wave gates passed (see Fresh evidence) |
 | SWAY-01 deadline scheduling | yes | yes | yes | yes | yes | yes | no | no | no | vblank anchor; current-wave gates passed (see Fresh evidence) |
-| SWAY-02 adaptive budget | yes | yes | yes | yes | yes | yes | no | no | no | canonical status is DONE in FEATURE-MATRIX.md: `BuildBudget::admit`/`BuildBudget::record` timing (state/build_budget.rs:25,43) wired at drm/mod.rs:927,947; prior "fixed-work" rejection and "reopened/not wired" row superseded; no measured gain claimed |
+| SWAY-02 adaptive budget | yes | yes | yes | yes | yes | yes | no | no | no | canonical status is DONE in FEATURE-MATRIX.md: `BuildBudget::admit`/`BuildBudget::record` timing (state/build_budget.rs:25,43) wired at drm/mod.rs:956,976; prior "fixed-work" rejection and "reopened/not wired" row superseded; no measured gain claimed |
 | SWAY-03 transactional updates | yes | yes | yes | yes | yes | yes | no | no | no | bounded 150ms configure transaction; current-wave gates passed (see Fresh evidence) |
 | SWAY-04 output-local callbacks | yes | yes | yes | yes | yes | yes | no | no | no | commit + DRM lanes; current-wave gates passed (see Fresh evidence) |
 | SWAY-05 high-refresh input | yes | yes | yes | yes | yes | yes | no | no | no | input coalescing; current-wave gates passed (see Fresh evidence) |
@@ -76,14 +76,15 @@ gate reruns, not a per-feature harness; wiring is cited separately in each evide
   Targeted `assistant+lock+applications` tests also passed **314/314** (LOCK-01/02).
 - **Non-Cargo gates.** All non-Cargo gates pass in this wave; they are not re-cited as
   historical-only evidence.
-- **Wiring, not proof.** JAY-04 multi-GPU is wired (Drm fields drm/mod.rs:692,696,699;
-  `render::multi_gpu::refresh` 791; `offload_elements` 1355);
+- **Wiring, not proof.** JAY-04 multi-GPU is wired via Drm `gpu`/`render_nodes`/
+  `surface_signature` fields, `render::multi_gpu::refresh` (drm/mod.rs:820) and
+  `offload_elements` (drm/mod.rs:1384);
   scanout feedback is wired via `install_scanout_feedback` (drm/outputs.rs:477,560)
   and `refresh_scanout_feedback` (drm/resume.rs:132); the client hint path calls
   `set_surface_feedback` (handlers.rs:155), not `install_scanout_feedback`;
-  `drm_syncobj` is globally advertised at drm/mod.rs:805 via `ensure_drm_syncobj`
-  (state/mod.rs:1347); adaptive timing is wired via `BuildBudget::admit`/`record`
-  (state/build_budget.rs:25,43; drm/mod.rs:927,947). These are static call-site facts,
+  `drm_syncobj` is globally advertised via `ensure_drm_syncobj` (drm/mod.rs:834 ->
+  state/mod.rs:1377); adaptive timing is wired via `BuildBudget::admit`/`record`
+  (state/build_budget.rs:25,43; drm/mod.rs:956,976). These are static call-site facts,
   not fresh runtime, benchmark or hardware evidence.
 - **Benchmark dimension: attempted, no gain.** `matched-0.2.18-0.2.24-verdict.md`:
   6 usable ABBA pairs, render-share delta mean **+0.225 pp**, 95 % CI **[-1.67,+2.12]**,
@@ -119,9 +120,11 @@ Runtime proof is unavailable here: **VRR**, **direct scanout**, **multi-GPU**,
 **Firefox**, **Steam**, and **logout**, plus live-session behavior. The 0.2.24 preflight
 shows capability (2 cards, 2 render nodes, 2 connected connectors, active logind) but
 no presentation: logind TakeControl + DRM master + VT switch would take the console from
-the live KWin session; Firefox is not installed; logout would end the session. These
-remain `blocked` / unverified and must not be read as passing; the matched marquee shows
-no defensible gain.
+the live KWin session; Firefox is not installed; logout would end the session. A nested
+Chromium smoke is DEFERRED per `BROWSER-GATE-FEASIBILITY.md` (snap network plug and
+static `about:blank` cannot prove active web-content rendering), so no browser runtime
+cell flips. These remain `blocked` / unverified and must not be read as passing; the
+matched marquee shows no defensible gain.
 
 ## Next gates
 

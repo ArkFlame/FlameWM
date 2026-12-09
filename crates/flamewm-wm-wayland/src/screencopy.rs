@@ -34,10 +34,24 @@ pub const VERSION: u32 = 3;
 /// Bytes per pixel of the only advertised format, `Xrgb8888`.
 const BPP: usize = 4;
 
-/// A frame whose `copy` request is waiting for the next render.
+/// A frame whose `copy` request is waiting for the next render. `with_damage` records a
+/// `copy_with_damage` request so `serve` can send the required damage event before `ready`.
 pub struct PendingCopy {
     pub frame: ZwlrScreencopyFrameV1,
     pub buffer: WlBuffer,
+    pub with_damage: bool,
+}
+
+/// Full-frame damage box for `copy_with_damage`: the whole announced frame, matching wlroots and
+/// jay in `.vendor/**`. `ZwlrScreencopyFrameV1::damage` exists in the pinned wayland-protocols-wlr
+/// 0.3.12, so emitting damage is supported; refusing the request would lose a valid client path.
+fn full_damage(width: u32, height: u32) -> (u32, u32, u32, u32) {
+    (0, 0, width, height)
+}
+
+/// Keeps only queued copies whose frame resource is still alive, so detached clients are skipped.
+fn live_pending<T>(pending: Vec<T>, is_alive: impl Fn(&T) -> bool) -> Vec<T> {
+    pending.into_iter().filter(|item| is_alive(item)).collect()
 }
 
 /// Per-frame user data: whether `copy` has already been used, whether a `failed` event has been
@@ -163,18 +177,23 @@ fn write_buffer(buffer: &WlBuffer, width: u32, height: u32, xrgb: &[u8]) -> Resu
     .map_err(|error| format!("not a wl_shm buffer: {error:?}"))?
 }
 
-/// Finishes queued copies from one readback. Each frame gets `ready` on success or `failed`
-/// when its buffer cannot take the pixels. Dead frames are skipped silently.
+/// Finishes queued copies from one readback. Each live frame gets `ready` on success or `failed`
+/// when its buffer cannot take the pixels; a `copy_with_damage` frame also gets a full-frame
+/// `damage` event between `flags` and `ready`, as in wlroots and jay. Dead frames are skipped.
 pub fn serve(pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8], flip_rows: bool) {
     let Some(xrgb) = xrgb_rows(rgba, width, height, flip_rows) else {
         fail(pending);
         return;
     };
-    for copy in pending {
+    for copy in live_pending(pending, |copy: &PendingCopy| copy.frame.is_alive()) {
         match write_buffer(&copy.buffer, width, height, &xrgb) {
             Ok(()) => {
                 let (hi, lo, nsec) = timestamp();
                 copy.frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
+                if copy.with_damage {
+                    let (x, y, damage_width, damage_height) = full_damage(width, height);
+                    copy.frame.damage(x, y, damage_width, damage_height);
+                }
                 copy.frame.ready(hi, lo, nsec);
             }
             Err(reason) => {
@@ -185,9 +204,9 @@ pub fn serve(pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8], fl
     }
 }
 
-/// Fails every queued copy, used when the readback itself cannot run.
+/// Fails every live queued copy, used when the readback itself cannot run.
 pub fn fail(pending: Vec<PendingCopy>) {
-    for copy in pending {
+    for copy in live_pending(pending, |copy: &PendingCopy| copy.frame.is_alive()) {
         copy.frame.failed();
     }
 }
@@ -276,6 +295,10 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for State {
         _handle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        let with_damage = matches!(
+            request,
+            zwlr_screencopy_frame_v1::Request::CopyWithDamage { .. }
+        );
         match request {
             zwlr_screencopy_frame_v1::Request::Copy { buffer }
             | zwlr_screencopy_frame_v1::Request::CopyWithDamage { buffer } => {
@@ -308,6 +331,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for State {
                 state.screencopy_pending.push(PendingCopy {
                     frame: resource.clone(),
                     buffer,
+                    with_damage,
                 });
                 state.request_redraw();
             }
@@ -373,6 +397,19 @@ mod tests {
         assert!(data.mark_failed());
         assert!(!data.mark_failed());
         assert_eq!(data.copy_action(true), CopyAction::AlreadyUsed);
+    }
+
+    #[test]
+    fn copy_with_damage_announces_the_whole_frame() {
+        assert_eq!(full_damage(64, 32), (0, 0, 64, 32));
+    }
+
+    #[test]
+    fn dead_queued_frames_are_skipped() {
+        // Frame handles are ids with a liveness flag; `serve`/`fail` filter with `is_alive()`.
+        let pending = vec![(1u8, true), (2, false), (3, true)];
+        let live = live_pending(pending, |frame: &(u8, bool)| frame.1);
+        assert_eq!(live.iter().map(|frame| frame.0).collect::<Vec<_>>(), [1, 3]);
     }
 
     #[test]

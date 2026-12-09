@@ -20,7 +20,8 @@ use smithay::delegate_viewporter;
 use smithay::delegate_xdg_decoration;
 use smithay::delegate_xdg_shell;
 use smithay::desktop::{
-    LayerSurface as DesktopLayer, PopupKind, WindowSurfaceType, layer_map_for_output,
+    LayerSurface as DesktopLayer, PopupKind, PopupManager, WindowSurfaceType,
+    find_popup_root_surface, layer_map_for_output,
 };
 use smithay::input::pointer::{CursorImageStatus, PointerHandle};
 use smithay::input::{Seat, SeatHandler, SeatState};
@@ -72,6 +73,16 @@ use crate::model::{Mode, ResizeEdge};
 use crate::state::{
     Grab, Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget, State,
 };
+
+/// Bound on popups tracked under one root surface. Smithay's `PopupManager::find_popup`
+/// scans every tracked popup tree on each popup commit, so an unbounded tree lets one client
+/// turn a creation burst into O(N) work per commit. 64 matches the renderer's popup-tile budget.
+const MAX_POPUPS_PER_SURFACE: usize = 64;
+
+/// Gate popups at the point they enter Smithay's tracked set, before any configure is sent.
+fn popup_budget_allows(live_popups: usize) -> bool {
+    live_popups < MAX_POPUPS_PER_SURFACE
+}
 
 /// Maps the xdg-shell edge onto the compositor's edge flags.
 ///
@@ -682,6 +693,19 @@ impl XdgShellHandler for State {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        // Smithay attaches each popup to its root's tree, and `find_popup` walks that tree on
+        // every popup commit. Refuse at the gate rather than tracking an unbounded tree: the
+        // client gets `popup_done` (no configure), so it never maps a popup we will not render.
+        // A popup with no resolvable root cannot be rendered and would only grow the unmapped
+        // scan, so it is refused too.
+        let root = find_popup_root_surface(&PopupKind::Xdg(surface.clone())).ok();
+        let accepted = root.as_ref().is_some_and(|root| {
+            popup_budget_allows(PopupManager::popups_for_surface(root).count())
+        });
+        if !accepted {
+            surface.send_popup_done();
+            return;
+        }
         if let Some(parent) = surface.get_parent_surface() {
             let name = self.output_name_of(&parent);
             self.set_surface_output(surface.wl_surface(), name);
@@ -1166,6 +1190,23 @@ mod tests {
     #[test]
     fn a_none_edge_is_not_a_resize() {
         assert!(model_edges(E::None).is_none());
+    }
+
+    /// The popup gate stops a creation burst at the bound while ordinary menus still fit.
+    #[test]
+    fn popup_burst_cannot_grow_tracked_set_past_bound() {
+        use super::{MAX_POPUPS_PER_SURFACE, popup_budget_allows};
+        let mut tracked = 0;
+        for _ in 0..MAX_POPUPS_PER_SURFACE * 4 {
+            if popup_budget_allows(tracked) {
+                tracked += 1;
+            }
+        }
+        assert_eq!(tracked, MAX_POPUPS_PER_SURFACE);
+        assert!(!popup_budget_allows(tracked));
+        // A menu and its submenu are far inside the budget and remain tracked.
+        assert!(popup_budget_allows(1));
+        assert!(popup_budget_allows(3));
     }
 
     use super::{
