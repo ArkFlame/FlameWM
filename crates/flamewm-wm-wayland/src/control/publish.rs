@@ -43,6 +43,22 @@ pub(super) fn windows_for_bus(windows: &[WindowSnapshot], locked: bool) -> Vec<W
         .collect()
 }
 
+/// Copies the panels snapshot for the bus, blanking task and pinned app ids while the session is locked.
+///
+/// Panel geometry, task references, order and progress stay intact so the shell keeps its layout;
+/// the app ids are the only free text here that names the user's apps.
+pub(super) fn panels_for_bus(mut panels: PanelsSnapshot, locked: bool) -> PanelsSnapshot {
+    if locked {
+        for task in &mut panels.tasks {
+            task.app_id = DesktopAppId::default();
+        }
+        for pinned in &mut panels.pinned_apps {
+            *pinned = DesktopAppId::default();
+        }
+    }
+    panels
+}
+
 /// Returns the panels snapshot to announce when it differs from the last one published.
 ///
 /// Panel edge, size and pins live in the same snapshot as the task strip, so an edge change must
@@ -215,6 +231,10 @@ impl Service {
     /// Emits `PanelsSnapshotChanged` once per distinct snapshot, so the shell re-projects panel
     /// edge placement and the Dock follows without a restart.
     fn emit_panels_if_changed(&self, snapshot: PanelsSnapshot) {
+        // Redacted like the windows snapshot: while locked the cache holds the blank view, so the
+        // unlock publish differs from it and resends the real app ids.
+        let locked = self.mirror.borrow().session_locked;
+        let snapshot = panels_for_bus(snapshot, locked);
         let before = self.published_panels.borrow().clone();
         let Some(snapshot) = panels_change(&mut self.published_panels.borrow_mut(), snapshot)
         else {
@@ -305,5 +325,51 @@ mod tests {
         let locked = windows_for_bus(&windows, true);
         assert_ne!(locked, windows);
         assert_eq!(windows_for_bus(&windows, false), windows);
+    }
+
+    fn panels_with_apps(app: &str) -> PanelsSnapshot {
+        PanelsSnapshot {
+            revision: 3,
+            panels: Vec::new(),
+            tasks: vec![flamewm_api::panels::TaskEntry {
+                id: flamewm_api::TaskEntryId::default(),
+                app_id: DesktopAppId::new(app),
+                kind: flamewm_api::panels::TaskEntryKind::Window {
+                    window: WindowRef {
+                        id: 7,
+                        generation: 2,
+                    },
+                },
+                order_index: 0,
+            }],
+            pinned_apps: vec![DesktopAppId::new(app)],
+        }
+    }
+
+    #[test]
+    fn unlocked_panels_pass_to_the_bus_unchanged() {
+        let panels = panels_with_apps("thunderbird");
+        assert_eq!(panels_for_bus(panels.clone(), false), panels);
+    }
+
+    #[test]
+    fn locked_panels_blank_task_and_pinned_app_ids_but_keep_structure() {
+        let panels = panels_with_apps("thunderbird");
+        let redacted = panels_for_bus(panels.clone(), true);
+        assert_eq!(redacted.tasks.len(), 1);
+        assert_eq!(redacted.tasks[0].app_id, DesktopAppId::default());
+        assert_eq!(redacted.tasks[0].kind, panels.tasks[0].kind);
+        assert_eq!(redacted.tasks[0].id, panels.tasks[0].id);
+        assert_eq!(redacted.tasks[0].order_index, panels.tasks[0].order_index);
+        assert_eq!(redacted.pinned_apps, vec![DesktopAppId::default()]);
+        assert_eq!(redacted.revision, panels.revision);
+    }
+
+    #[test]
+    fn unlock_resends_the_real_app_ids_as_a_change() {
+        let panels = panels_with_apps("foot");
+        let mut cache = Some(panels_for_bus(panels.clone(), true));
+        assert!(panels_change(&mut cache, panels_for_bus(panels.clone(), true)).is_none());
+        assert!(panels_change(&mut cache, panels_for_bus(panels, false)).is_some());
     }
 }
