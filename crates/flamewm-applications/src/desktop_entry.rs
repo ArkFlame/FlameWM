@@ -120,7 +120,14 @@ impl DesktopEntry {
     }
 }
 
+/// Deepest directory level the desktop-entry scan descends into below an applications root.
+pub(super) const MAX_DESKTOP_SCAN_DEPTH: usize = 8;
+
 pub(super) fn collect_desktop_files(dir: &Path, files: &mut Vec<PathBuf>) -> FlameResult<()> {
+    collect_desktop_files_at(dir, files, 0)
+}
+
+fn collect_desktop_files_at(dir: &Path, files: &mut Vec<PathBuf>, depth: usize) -> FlameResult<()> {
     for item in fs::read_dir(dir).map_err(|error| {
         FlameError::new(
             ErrorCode::IoFailure,
@@ -136,11 +143,26 @@ pub(super) fn collect_desktop_files(dir: &Path, files: &mut Vec<PathBuf>) -> Fla
         };
         let path = item.path();
         let is_dir = match item.file_type() {
-            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
-            _ => path.is_dir(),
+            // Symlinked directories are never followed: a link back to an ancestor would loop.
+            Ok(kind) if kind.is_symlink() => {
+                if path.is_dir() {
+                    eprintln!("skip symlinked applications directory {}", path.display());
+                    continue;
+                }
+                false
+            }
+            Ok(kind) => kind.is_dir(),
+            Err(_) => path.is_dir(),
         };
         if is_dir {
-            collect_desktop_files(&path, files)?;
+            if depth >= MAX_DESKTOP_SCAN_DEPTH {
+                eprintln!(
+                    "skip applications directory past depth cap {}",
+                    path.display()
+                );
+                continue;
+            }
+            collect_desktop_files_at(&path, files, depth + 1)?;
         } else if path.extension().and_then(|v| v.to_str()) == Some("desktop") {
             files.push(path);
         }
@@ -443,6 +465,67 @@ mod try_exec_path_index_tests {
             "symlinks are indexed unstatted"
         );
         assert!(!index.files.contains(OsStr::new("linked-tool")));
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod desktop_scan_loop_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-scan-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn symlink_loop_back_to_an_ancestor_terminates_and_is_skipped() {
+        let root = temp_root("loop");
+        fs::write(root.join("real.desktop"), "[Desktop Entry]\n").unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        symlink(&root, root.join("sub").join("up")).unwrap();
+        symlink(&root, root.join("self")).unwrap();
+        let mut files = Vec::new();
+        collect_desktop_files(&root, &mut files).unwrap();
+        assert_eq!(files, vec![root.join("real.desktop")]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn symlinked_directory_outside_the_root_is_not_followed() {
+        let root = temp_root("outside");
+        let other = temp_root("outside-target");
+        fs::write(other.join("foreign.desktop"), "[Desktop Entry]\n").unwrap();
+        symlink(&other, root.join("linked")).unwrap();
+        let mut files = Vec::new();
+        collect_desktop_files(&root, &mut files).unwrap();
+        assert!(files.is_empty());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn scan_depth_is_capped_below_the_root() {
+        let root = temp_root("depth");
+        let mut dir = root.clone();
+        for level in 0..(MAX_DESKTOP_SCAN_DEPTH + 4) {
+            dir = dir.join(format!("d{level}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("l{level}.desktop")), "[Desktop Entry]\n").unwrap();
+        }
+        let mut files = Vec::new();
+        collect_desktop_files(&root, &mut files).unwrap();
+        assert!(!files.is_empty());
+        assert!(files.len() <= MAX_DESKTOP_SCAN_DEPTH + 1);
         fs::remove_dir_all(&root).unwrap();
     }
 }

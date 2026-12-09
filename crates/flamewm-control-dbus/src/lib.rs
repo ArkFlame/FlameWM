@@ -472,8 +472,13 @@ impl ControlSignalClient {
     }
 }
 
+/// Match only signals sent by the Flame Control service. The well-known name is resolved by the
+/// bus daemon to its current owner, so a signal from any other peer on this object path is dropped.
 fn signal_match_rule() -> String {
-    format!("type='signal',path='{OBJECT_PATH}'")
+    format!(
+        "type='signal',sender='{}',path='{OBJECT_PATH}'",
+        flamewm_control_core::BUS_NAME
+    )
 }
 
 fn add_match_rule(pump: &BusPump, rule: &str) -> FlameResult<()> {
@@ -778,6 +783,14 @@ mod tests {
         let request = ControlSignal::LauncherToggleRequested;
         assert!(!published.already_published(&request));
         assert!(!published.already_published(&request));
+    }
+
+    #[test]
+    fn signal_match_rule_is_scoped_to_the_service_name_and_path() {
+        let rule = signal_match_rule();
+        assert!(rule.contains(&format!("sender='{}'", flamewm_control_core::BUS_NAME)));
+        assert!(rule.contains(&format!("path='{OBJECT_PATH}'")));
+        assert!(rule.starts_with("type='signal'"));
     }
 
     fn signal_message(signal: &ControlSignal) -> Message {
@@ -1124,7 +1137,10 @@ mod tests {
     fn signal_match_rule_scopes_to_control_object_path() {
         assert_eq!(
             signal_match_rule(),
-            format!("type='signal',path='{OBJECT_PATH}'")
+            format!(
+                "type='signal',sender='{}',path='{OBJECT_PATH}'",
+                flamewm_control_core::BUS_NAME
+            )
         );
     }
 

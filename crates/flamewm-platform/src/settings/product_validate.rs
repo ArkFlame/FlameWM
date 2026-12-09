@@ -1,5 +1,9 @@
 use super::*;
 
+/// Longest output id accepted as a `scale.<output>` key. Keeps one settings row bounded so a
+/// hostile or corrupt name cannot push the whole file past the config size limit.
+pub(crate) const MAX_OUTPUT_ID_BYTES: usize = 64;
+
 impl ProductSettings {
     /// Clamps every numeric range checked by validate into its accepted bounds.
     /// Used only when re-parsing live text for a write-back: a newer-version snapshot can carry
@@ -306,7 +310,7 @@ impl ProductSettings {
             }
         }
         for (output, scale) in &self.per_output_scale {
-            if !is_valid_output_id(output) {
+            if !is_valid_output_id(output) || output.len() > MAX_OUTPUT_ID_BYTES {
                 return invalid("perOutputScale output id is invalid");
             }
             if !crate::scale::is_supported_scale(*scale) {
@@ -324,5 +328,27 @@ impl ProductSettings {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_per_output_scale_key_is_rejected() {
+        let mut settings = ProductSettings::default();
+        let long = "x".repeat(MAX_OUTPUT_ID_BYTES + 1);
+        settings.per_output_scale.insert(long, 100);
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn per_output_scale_key_at_the_cap_is_accepted() {
+        let mut settings = ProductSettings::default();
+        settings
+            .per_output_scale
+            .insert("x".repeat(MAX_OUTPUT_ID_BYTES), 100);
+        assert!(settings.validate().is_ok());
     }
 }

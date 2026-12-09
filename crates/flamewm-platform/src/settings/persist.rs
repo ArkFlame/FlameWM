@@ -72,7 +72,15 @@ pub(crate) fn persist_settings(path: &Path, snapshot: &ProductSettings) -> Persi
     if !is_writable_target(path) {
         return report(degraded_notice(path, "no file path"));
     }
-    match crate::storage::write_atomic_text(path, &ConfigStore::serialize(snapshot)) {
+    let text = ConfigStore::serialize(snapshot);
+    // The reader quarantines anything above the limit, so refuse to write such a file at all.
+    if text.len() as u64 > flamewm_api::safe_config::MAX_CONFIG_BYTES {
+        return report(degraded_notice(
+            path,
+            "settings exceed the config size limit",
+        ));
+    }
+    match crate::storage::write_atomic_text(path, &text) {
         Ok(()) => PersistOutcome::Durable,
         Err(error) => report(degraded_notice(path, &error.to_string())),
     }
@@ -158,5 +166,22 @@ mod tests {
         let degraded = PersistOutcome::Degraded("notice".to_owned());
         assert_ne!(PersistOutcome::Durable, degraded);
         assert_eq!(degraded, PersistOutcome::Degraded("notice".to_owned()));
+    }
+
+    #[test]
+    fn write_refuses_a_file_the_reader_would_quarantine() {
+        // Every key is at the 64-byte cap, so each row is valid on its own, but together they
+        // serialize past MAX_CONFIG_BYTES. The write must be refused before any file is created.
+        let mut settings = ProductSettings::default();
+        for i in 0..5000 {
+            settings
+                .per_output_scale
+                .insert(format!("{i:05}{}", "y".repeat(59)), 100);
+        }
+        let path = Path::new("/nonexistent-flamewm-test-dir/settings");
+        match persist_settings(path, &settings) {
+            PersistOutcome::Degraded(notice) => assert!(notice.contains("config size limit")),
+            PersistOutcome::Durable => panic!("oversized settings must not be written"),
+        }
     }
 }
