@@ -6,9 +6,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use flamewm_downloads_core::{
     MAX_MOVES_PER_TICK, NoticeLatch, STABLE_AFTER, classify, is_candidate_name, load_notice,
@@ -25,6 +25,62 @@ const WATCH_MASK: WatchMask = WatchMask::CREATE
     .union(WatchMask::CLOSE_WRITE)
     .union(WatchMask::MOVED_FROM)
     .union(WatchMask::DELETE);
+
+/// Most directory entries read for the enable-time baseline on the reactor thread.
+const BASELINE_MAX_ENTRIES: usize = 20_000;
+/// Wall-clock budget for the enable-time baseline read. Past it the baseline is partial.
+const BASELINE_DEADLINE: Duration = Duration::from_millis(50);
+/// Most inotify events handled in one readiness turn. The rest stay queued in the kernel.
+const DRAIN_MAX_EVENTS: usize = 256;
+/// Wall-clock budget for one inotify drain turn on the reactor thread.
+const DRAIN_BUDGET: Duration = Duration::from_millis(4);
+
+/// The enable-time set of names that are never moved. `incomplete` is the "baseline incomplete"
+/// flag: names past the cap or deadline are not in `names`, so they are organised like any other
+/// file when an event arrives for them. A file is never skipped just because the read ran out.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Baseline {
+    names: BTreeSet<String>,
+    incomplete: bool,
+}
+
+/// Collects baseline names until the entry cap or the time budget is reached. Pure over its
+/// iterator, so the cap and deadline are testable without a real directory.
+fn bounded_baseline(
+    entries: impl Iterator<Item = String>,
+    max_entries: usize,
+    budget: Duration,
+) -> Baseline {
+    let started = Instant::now();
+    let mut names = BTreeSet::new();
+    for name in entries {
+        if names.len() >= max_entries || started.elapsed() >= budget {
+            return Baseline {
+                names,
+                incomplete: true,
+            };
+        }
+        names.insert(name);
+    }
+    Baseline {
+        names,
+        incomplete: false,
+    }
+}
+
+/// Reads the directory's baseline under the entry cap and time budget. Unreadable entries are
+/// skipped, as before; an unreadable directory is an error the caller reports.
+fn read_baseline(dir: &Path, max_entries: usize, budget: Duration) -> io::Result<Baseline> {
+    let entries = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok());
+    Ok(bounded_baseline(entries, max_entries, budget))
+}
+
+/// True once a drain turn has handled enough events or run long enough to yield to the loop.
+fn drain_should_yield(handled: usize, elapsed: Duration) -> bool {
+    handled >= DRAIN_MAX_EVENTS || elapsed >= DRAIN_BUDGET
+}
 
 #[derive(Debug, Clone)]
 struct Tracked {
@@ -119,12 +175,18 @@ impl Organizer {
         self.enabled = true;
         self.queue.borrow_mut().clear();
         self.tracked.clear();
-        // Baseline: everything present when the organizer starts is never moved.
-        self.ignored = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries
-                .filter_map(Result::ok)
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .collect(),
+        // Baseline: everything present when the organizer starts is never moved. The read is capped
+        // so a huge or network-mounted folder cannot stall input; a partial baseline is logged.
+        self.ignored = match read_baseline(&self.dir, BASELINE_MAX_ENTRIES, BASELINE_DEADLINE) {
+            Ok(baseline) => {
+                if baseline.incomplete {
+                    eprintln!(
+                        "desktop: downloads baseline partial after {} entries; later events are still organised",
+                        baseline.names.len()
+                    );
+                }
+                baseline.names
+            }
             Err(error) => {
                 eprintln!("desktop: downloads baseline unreadable: {error}");
                 BTreeSet::new()
@@ -295,8 +357,13 @@ impl Organizer {
     }
 }
 
-/// Reactor read callback body: drains kernel notes into the shared queue.
+/// Reactor read callback body: drains kernel notes into the shared queue. One turn handles at most
+/// `DRAIN_MAX_EVENTS` or `DRAIN_BUDGET`. Each read batch is processed whole, so no event read from
+/// the kernel is dropped; events still in the kernel keep the fd readable (level-triggered, see
+/// `flamewm-reactor`), and the next turn continues from there.
 pub fn read_events(source: &mut Inotify, queue: &Queue) {
+    let started = Instant::now();
+    let mut handled = 0usize;
     let mut buffer = [0u8; 4096];
     loop {
         let events = match source.read_events(&mut buffer) {
@@ -307,6 +374,7 @@ pub fn read_events(source: &mut Inotify, queue: &Queue) {
         let mut any = false;
         for event in events {
             any = true;
+            handled += 1;
             // Non-UTF-8 names are never downloads we can classify; skipping them is safe.
             let Some(name) = event.name.and_then(|name| name.to_str()) else {
                 continue;
@@ -319,7 +387,7 @@ pub fn read_events(source: &mut Inotify, queue: &Queue) {
                 .intersects(EventMask::DELETE | EventMask::MOVED_FROM);
             queue.borrow_mut().push((name.to_owned(), finished, gone));
         }
-        if !any {
+        if !any || drain_should_yield(handled, started.elapsed()) {
             break;
         }
     }
@@ -557,5 +625,85 @@ mod tests {
 
         assert!(!harness.organizer.ignored.contains("gone.pdf"));
         assert!(harness.organizer.ignored.contains(".present.pdf"));
+    }
+
+    #[test]
+    fn baseline_stops_at_entry_cap_and_flags_partial() {
+        let names = ["a", "b", "c", "d", "e"].map(str::to_owned);
+        let baseline = bounded_baseline(names.into_iter(), 3, FIVE_SECONDS);
+        assert!(baseline.incomplete);
+        assert_eq!(baseline.names.len(), 3);
+        assert!(baseline.names.contains("c") && !baseline.names.contains("d"));
+    }
+
+    #[test]
+    fn baseline_exactly_at_cap_is_complete() {
+        let names = ["x", "y"].map(str::to_owned);
+        let baseline = bounded_baseline(names.into_iter(), 2, FIVE_SECONDS);
+        assert!(!baseline.incomplete);
+        assert_eq!(baseline.names.len(), 2);
+    }
+
+    #[test]
+    fn baseline_past_its_deadline_is_partial() {
+        let names = ["x".to_owned()];
+        let baseline = bounded_baseline(names.into_iter(), 10, Duration::ZERO);
+        assert!(baseline.incomplete);
+        assert!(baseline.names.is_empty());
+    }
+
+    #[test]
+    fn read_baseline_on_directory_respects_cap() {
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-dl-baseline-{}-{}",
+            std::process::id(),
+            flamewm_api::clock::unix_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..5 {
+            fs::write(root.join(format!("f{i}.pdf")), b"x").unwrap();
+        }
+        let baseline = read_baseline(&root, 2, FIVE_SECONDS);
+        let _ = fs::remove_dir_all(&root);
+        let baseline = baseline.unwrap();
+        assert!(baseline.incomplete);
+        assert_eq!(baseline.names.len(), 2);
+    }
+
+    #[test]
+    fn drain_turn_yields_at_event_or_time_budget() {
+        assert!(!drain_should_yield(DRAIN_MAX_EVENTS - 1, Duration::ZERO));
+        assert!(drain_should_yield(DRAIN_MAX_EVENTS, Duration::ZERO));
+        assert!(!drain_should_yield(
+            0,
+            DRAIN_BUDGET - Duration::from_millis(1)
+        ));
+        assert!(drain_should_yield(0, DRAIN_BUDGET));
+    }
+
+    #[test]
+    fn one_drain_turn_is_capped_and_no_event_is_lost() {
+        let mut harness = Harness::new("drain-cap", true);
+        for i in 0..1000 {
+            fs::write(harness.root.join(format!("f{i:04}.bin")), b"x").unwrap();
+        }
+        // 1000 creates produce 2000 kernel events; one turn must stop short of them.
+        read_events(&mut harness.source, &harness.queue);
+        let first_turn = harness.queue.borrow().len();
+        assert!(
+            first_turn > 0 && first_turn < 2000,
+            "one turn handled {first_turn} of 2000 events"
+        );
+        // Later turns (the level-triggered fd re-fires) pick up the rest.
+        for _ in 0..200 {
+            read_events(&mut harness.source, &harness.queue);
+        }
+        let names: BTreeSet<String> = harness
+            .queue
+            .borrow()
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect();
+        assert_eq!(names.len(), 1000, "every created file must be queued");
     }
 }

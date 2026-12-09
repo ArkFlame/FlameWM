@@ -8,14 +8,15 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use flamewm_api::clipboard::ClipboardHistoryEntry;
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::io::Errno;
 use smithay::input::Seat;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -449,12 +450,104 @@ impl State {
     }
 }
 
-/// Writes kept text into a paste's fd. Off the loop so a slow reader cannot stall the compositor.
-/// Takes the slot's shared bytes, so the compositor thread never copies the payload.
+/// Most paste writer threads alive at once. A paste past this is refused and its fd closed, so the
+/// requesting client reads EOF instead of waiting on a thread that never comes.
+pub const MAX_PASTE_WRITERS: usize = 8;
+/// Overall time one paste writer may spend delivering its text before its fd is closed.
+pub const PASTE_WRITE_DEADLINE: Duration = Duration::from_secs(5);
+/// Smallest and largest sleep between retries while the reader's pipe is full.
+const BACKOFF_MIN: Duration = Duration::from_micros(200);
+const BACKOFF_MAX: Duration = Duration::from_millis(10);
+/// Paste writer threads currently alive.
+static PASTE_WRITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// One live paste writer. Dropping it releases its place under the cap, on every exit path.
+struct WriterSlot(&'static AtomicUsize);
+
+impl WriterSlot {
+    /// Takes a place when fewer than `max` writers are alive. The count rises only through a
+    /// successful compare-and-swap, so concurrent pastes cannot overshoot the cap.
+    fn acquire(counter: &'static AtomicUsize, max: usize) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                (live < max).then_some(live + 1)
+            })
+            .ok()
+            .map(|_| Self(counter))
+    }
+}
+
+impl Drop for WriterSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Why a bounded paste write stopped before every byte was delivered.
+#[derive(Debug, PartialEq, Eq)]
+enum WriteStop {
+    /// The reader did not drain its pipe before the deadline.
+    Deadline,
+    /// The reader closed its end, or the fd cannot be written.
+    Failed,
+}
+
+fn set_nonblocking(fd: &OwnedFd) -> rustix::io::Result<()> {
+    let flags = fcntl_getfl(fd)?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK)
+}
+
+/// Writes all of `bytes` to `fd` without blocking the thread indefinitely. While the reader's pipe
+/// is full, it retries with capped backoff and gives up at `deadline`. The caller owns the fd and
+/// closes it by dropping it.
+fn write_bounded(fd: &OwnedFd, bytes: &[u8], deadline: Instant) -> Result<(), WriteStop> {
+    set_nonblocking(fd).map_err(|_| WriteStop::Failed)?;
+    let mut written = 0;
+    let mut backoff = BACKOFF_MIN;
+    while written < bytes.len() {
+        match rustix::io::write(fd, &bytes[written..]) {
+            Ok(0) => return Err(WriteStop::Failed),
+            Ok(n) => {
+                written += n;
+                backoff = BACKOFF_MIN;
+            }
+            Err(error) if error == Errno::INTR => {}
+            Err(error) if error == Errno::AGAIN => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(WriteStop::Deadline);
+                }
+                std::thread::sleep(backoff.min(deadline - now));
+                backoff = (backoff * 2).min(BACKOFF_MAX);
+            }
+            Err(_) => return Err(WriteStop::Failed),
+        }
+    }
+    Ok(())
+}
+
+/// Writes kept text into a paste's fd on a worker thread, bounded in time and in live writers.
+/// Takes the slot's shared bytes, so the compositor thread never copies the payload. A paste past
+/// the writer cap is refused with a log line; the fd is dropped, so the reader sees EOF.
 pub fn write_off_loop(bytes: Arc<[u8]>, fd: OwnedFd) {
-    std::thread::spawn(move || {
-        let _ = File::from(fd).write_all(&bytes);
-    });
+    let Some(slot) = WriterSlot::acquire(&PASTE_WRITERS, MAX_PASTE_WRITERS) else {
+        eprintln!("flamewm-wayland: paste refused: {MAX_PASTE_WRITERS} writers already live");
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("paste-writer".to_owned())
+        .spawn(move || {
+            let _slot = slot;
+            let deadline = Instant::now() + PASTE_WRITE_DEADLINE;
+            if let Err(stop) = write_bounded(&fd, &bytes, deadline) {
+                eprintln!("flamewm-wayland: paste write stopped: {stop:?}");
+            }
+            // `fd` drops here, closing it on success, deadline or failure.
+        });
+    if let Err(error) = spawned {
+        // The closure was dropped unrun: its slot and fd are released with it.
+        eprintln!("flamewm-wayland: paste writer not started: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -557,6 +650,56 @@ mod tests {
         assert!(!slot.complete(old, "text/plain", Some(b"old".to_vec())));
         assert!(slot.complete(new, "text/plain", Some(b"new".to_vec())));
         assert_eq!(slot.text("text/plain"), Some(&b"new"[..]));
+    }
+
+    #[test]
+    fn writer_cap_refuses_past_max_and_frees_on_drop() {
+        static LIVE: AtomicUsize = AtomicUsize::new(0);
+        let held: Vec<WriterSlot> = (0..MAX_PASTE_WRITERS)
+            .map(|_| WriterSlot::acquire(&LIVE, MAX_PASTE_WRITERS).expect("under the cap"))
+            .collect();
+        assert!(
+            WriterSlot::acquire(&LIVE, MAX_PASTE_WRITERS).is_none(),
+            "the writer past the cap is refused"
+        );
+        drop(held);
+        assert_eq!(LIVE.load(Ordering::Acquire), 0);
+        assert!(WriterSlot::acquire(&LIVE, MAX_PASTE_WRITERS).is_some());
+    }
+
+    #[test]
+    fn stalled_reader_hits_the_deadline_and_the_write_gives_up() {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        let fd = OwnedFd::from(writer);
+        // Far larger than a pipe buffer, and the reader never reads: the write cannot finish.
+        let payload = vec![b'x'; 1 << 20];
+        let started = Instant::now();
+        let outcome = write_bounded(&fd, &payload, Instant::now() + Duration::from_millis(100));
+        assert_eq!(outcome, Err(WriteStop::Deadline));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "gave up near the deadline, not after the reader"
+        );
+        drop(fd);
+        drop(reader);
+    }
+
+    #[test]
+    fn draining_reader_gets_every_byte_within_the_deadline() {
+        use std::io::Read;
+        let (mut reader, writer) = std::io::pipe().expect("pipe");
+        let fd = OwnedFd::from(writer);
+        let payload = vec![b'y'; 1 << 20];
+        let expected = payload.len();
+        let drain = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).expect("read");
+            got.len()
+        });
+        let outcome = write_bounded(&fd, &payload, Instant::now() + Duration::from_secs(5));
+        drop(fd);
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(drain.join().expect("drain thread"), expected);
     }
 
     fn arc(text: &str) -> Arc<[u8]> {
