@@ -518,6 +518,8 @@ pub struct State {
     pub cursor_status: CursorImageStatus,
     /// Session xcursor theme and the cursors decoded from it.
     pub cursors: crate::cursor::Cursors,
+    /// Icon surface of the running client drag; drawn at the pointer until the drag ends.
+    pub dnd_icon: Option<crate::dnd_icon::DndIcon>,
     /// Server-side titlebar fills, stable across frames (see `render::Decorations`).
     pub decorations: RefCell<crate::render::Decorations>,
     pub grab: Option<Grab>,
@@ -740,6 +742,7 @@ impl State {
             decor_cursor: None,
             cursor_status: CursorImageStatus::default_named(),
             cursors: crate::cursor::Cursors::from_env(),
+            dnd_icon: None,
             decorations: RefCell::default(),
             grab: None,
             pressed_hit: None,

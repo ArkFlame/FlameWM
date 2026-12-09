@@ -1354,6 +1354,18 @@ fn render_into(
                         scene_scale,
                     )
                 };
+                // The drag icon rides in the same topmost prefix, so cursor-only paints rebuild it.
+                let cursor = {
+                    let mut elements = cursor;
+                    elements.extend(crate::dnd_icon::elements(
+                        &mut state.dnd_icon,
+                        backend.renderer(),
+                        state.pointer,
+                        scene_scale,
+                        state.session_locked,
+                    ));
+                    elements
+                };
                 let cursor_len = cursor.len();
                 // Guards for reuse: no scene change since the cached frame, unchanged output
                 // geometry/scale and pointer owner, no readback that needs freshly built elements,
@@ -1891,6 +1903,11 @@ pub fn send_cursor_frame(state: &State, time: Duration) {
     if let smithay::input::pointer::CursorImageStatus::Surface(surface) = &state.cursor_status {
         let output = &state.output;
         send_frames_surface_tree(surface, output, time, None, |_, _| Some(output.clone()));
+    }
+    // The drag icon keeps committing (animated icons) for as long as the drag holds it.
+    if let Some(icon) = crate::dnd_icon::surface(state.dnd_icon.as_ref()) {
+        let output = &state.output;
+        send_frames_surface_tree(icon, output, time, None, |_, _| Some(output.clone()));
     }
 }
 

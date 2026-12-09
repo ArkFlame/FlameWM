@@ -81,6 +81,7 @@ mod control;
 mod cursor;
 mod debug_outputs;
 mod dmabuf;
+mod dnd_icon;
 #[cfg(feature = "drm")]
 #[allow(unsafe_code)]
 // EGL display and renderer creation are unsafe in smithay; no other module may.

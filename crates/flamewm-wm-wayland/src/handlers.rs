@@ -29,6 +29,7 @@ use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_to
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{
     wl_buffer::WlBuffer,
+    wl_data_source::WlDataSource,
     wl_output::{Transform as WlTransform, WlOutput},
     wl_seat::WlSeat,
     wl_surface::WlSurface,
@@ -1165,7 +1166,23 @@ impl DataDeviceHandler for State {
     }
 }
 
-impl ClientDndGrabHandler for State {}
+impl ClientDndGrabHandler for State {
+    fn started(
+        &mut self,
+        _source: Option<WlDataSource>,
+        icon: Option<WlSurface>,
+        _seat: Seat<Self>,
+    ) {
+        self.dnd_icon = crate::dnd_icon::start(icon);
+        self.request_paint();
+    }
+
+    fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
+        // Dropped and cancelled drags both end here (`validated` false is a cancel).
+        self.dnd_icon = None;
+        self.request_paint();
+    }
+}
 impl ServerDndGrabHandler for State {}
 
 delegate_data_device!(State);
