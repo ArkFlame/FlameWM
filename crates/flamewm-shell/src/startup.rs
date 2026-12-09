@@ -826,12 +826,25 @@ fn register_signal_source(
     let client: &'static ControlSignalClient = Box::leak(Box::new(client));
     let watch = client.watch();
     let signal_state = Rc::clone(state);
+    let retry_reactor = reactor.clone();
+    let retry_state = Rc::clone(state);
     reactor
         .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
-            let _ = client.on_ready(|signal: ControlSignal| {
+            match client.on_ready(|signal: ControlSignal| {
                 signal_state.borrow_mut().note_signal(&signal);
-            });
-            flamewm_reactor::FdAction::Continue
+            }) {
+                Ok(_) => flamewm_reactor::FdAction::Continue,
+                Err(error) => {
+                    eprintln!("flamewm-shell: control signal source failed: {error}");
+                    // The fd is level-triggered: a dead bus would keep it readable and spin the
+                    // loop. Drop the source and re-attach through the bounded bus retry chain,
+                    // which opens a fresh client and re-registers this source on success.
+                    if let Err(error) = arm_bus_retry(&retry_reactor, Rc::clone(&retry_state)) {
+                        eprintln!("flamewm-shell: control bus re-attach not armed: {error}");
+                    }
+                    flamewm_reactor::FdAction::Remove
+                }
+            }
         })
         .map(|_| ())
         .map_err(|error| format!("register control signal source: {error}"))
