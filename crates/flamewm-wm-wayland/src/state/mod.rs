@@ -390,8 +390,12 @@ impl Grab {
         titlebar: bool,
     ) -> Self {
         let frame = managed.frame();
-        let anchor_num = (pointer.0.round() as i32 - frame.x).clamp(0, frame.w);
-        let anchor_y = (pointer.1.round() as i32 - frame.y).clamp(0, crate::model::TITLEBAR_HEIGHT);
+        let anchor_num = (pointer.0.round() as i32)
+            .saturating_sub(frame.x)
+            .clamp(0, frame.w);
+        let anchor_y = (pointer.1.round() as i32)
+            .saturating_sub(frame.y)
+            .clamp(0, crate::model::TITLEBAR_HEIGHT);
         Self::Move {
             id,
             pointer,
@@ -606,6 +610,9 @@ pub struct State {
     pub xwayland_shell: XWaylandShellState,
     /// X11 window manager, present once `XWayland` reports ready.
     pub xwm: Option<X11Wm>,
+    /// The previous X11 window manager after its XWayland connection closed. smithay's commit hook
+    /// can still ask for it while the dying client drains; it is dropped on the next XWayland start.
+    pub retired_xwm: Option<X11Wm>,
     /// Managed X11 windows, keyed by the model identifier.
     pub x11: Vec<(WindowId, X11Surface)>,
     /// Titles cached on map; never roundtrip to `XWayland` in the renderer hot path.
@@ -783,6 +790,7 @@ impl State {
             loop_handle,
             xwayland_shell,
             xwm: None,
+            retired_xwm: None,
             x11: Vec::new(),
             titles: HashMap::new(),
             unmanaged: Vec::new(),

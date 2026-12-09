@@ -598,11 +598,13 @@ fn strut_from_values(partial: &[u32], strut: &[u32]) -> Option<[i32; 4]> {
     if values.len() < 4 || values[..4].iter().all(|value| *value == 0) {
         return None;
     }
+    // A client-supplied u32 above i32::MAX would wrap negative with `as`; clamp instead.
+    let edge = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
     Some([
-        values[0] as i32,
-        values[1] as i32,
-        values[2] as i32,
-        values[3] as i32,
+        edge(values[0]),
+        edge(values[1]),
+        edge(values[2]),
+        edge(values[3]),
     ])
 }
 
@@ -754,8 +756,22 @@ impl Unmanaged {
         let geometry = self.surface.geometry();
         match self.dock_band {
             Some([x, y, w, h]) if self.kind == Kind::Dock => Rectangle::new(
-                (geometry.loc.x + x as i32, geometry.loc.y + y as i32).into(),
-                (w as i32, h as i32).into(),
+                (
+                    geometry
+                        .loc
+                        .x
+                        .saturating_add(i32::try_from(x).unwrap_or(i32::MAX)),
+                    geometry
+                        .loc
+                        .y
+                        .saturating_add(i32::try_from(y).unwrap_or(i32::MAX)),
+                )
+                    .into(),
+                (
+                    i32::try_from(w).unwrap_or(i32::MAX),
+                    i32::try_from(h).unwrap_or(i32::MAX),
+                )
+                    .into(),
             ),
             _ => geometry,
         }
@@ -1001,6 +1017,8 @@ impl State {
                 }
             }
         }
+        // The previous connection is closed; its retired manager is no longer reachable from a live client.
+        self.retired_xwm = None;
         self.xwm = Some(wm);
         self.display_number = Some(display);
         eprintln!("flamewm-wayland: XWayland ready on DISPLAY=:{display}");
@@ -1460,11 +1478,28 @@ impl State {
     }
 }
 
+/// The manager that answers smithay: the live one, else the retired one after its connection closed.
+fn live_or_retired<'a, T>(
+    live: Option<&'a mut T>,
+    retired: Option<&'a mut T>,
+) -> Option<&'a mut T> {
+    live.or(retired)
+}
+
+/// Moves the live manager into the retired slot when its connection closes. A missing live
+/// manager leaves the existing retired one in place.
+fn retire_xwm<T>(live: &mut Option<T>, retired: &mut Option<T>) {
+    if let Some(wm) = live.take() {
+        *retired = Some(wm);
+    }
+}
+
 impl XwmHandler for State {
     fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
-        self.xwm
-            .as_mut()
-            .expect("XWayland handlers fire only while the X11 window manager runs")
+        // smithay's serial commit hook can run for a dying XWayland after `disconnected`; the
+        // retired manager answers it. Panicking here would abort the compositor (panic = "abort").
+        live_or_retired(self.xwm.as_mut(), self.retired_xwm.as_mut())
+            .expect("XWayland handlers fire only while an X11 window manager exists")
     }
 
     fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
@@ -1703,7 +1738,7 @@ impl XwmHandler for State {
     }
 
     fn disconnected(&mut self, _xwm: XwmId) {
-        self.xwm = None;
+        retire_xwm(&mut self.xwm, &mut self.retired_xwm);
         // A selection mirrored from an X11 owner is compositor-owned and points at a dead owner, so a
         // Wayland paste would hit a dropped fd. Clear only those: a Wayland client's selection is
         // client-owned (no compositor user data), and kept text re-published by the compositor still
@@ -2175,5 +2210,47 @@ mod x11_request_counter_tests {
         assert!(!raise_sends_configure(Some(xid), xid));
         assert!(raise_sends_configure(None, xid));
         assert!(raise_sends_configure(Some(0x5678), xid));
+    }
+}
+
+#[cfg(test)]
+mod retired_xwm_tests {
+    use super::{live_or_retired, retire_xwm, strut_from_values};
+
+    #[test]
+    fn hook_prefers_live_manager_then_falls_back_to_retired() {
+        let (mut live, mut retired) = (Some(1_u8), Some(2_u8));
+        assert_eq!(
+            live_or_retired(live.as_mut(), retired.as_mut()),
+            Some(&mut 1)
+        );
+        let mut none: Option<u8> = None;
+        assert_eq!(
+            live_or_retired(none.as_mut(), retired.as_mut()),
+            Some(&mut 2)
+        );
+        assert_eq!(live_or_retired(none.as_mut(), None::<&mut u8>), None);
+    }
+
+    #[test]
+    fn disconnect_retires_manager_and_keeps_hook_answerable() {
+        let (mut live, mut retired) = (Some(7_u8), None);
+        retire_xwm(&mut live, &mut retired);
+        assert_eq!(live, None);
+        assert_eq!(retired, Some(7));
+        // A second disconnect with no live manager keeps the retired one.
+        retire_xwm(&mut live, &mut retired);
+        assert_eq!(retired, Some(7));
+        // A new XWayland start clears the slot, as `start` does with `retired_xwm = None`.
+        retired = None;
+        assert_eq!(live_or_retired(live.as_mut(), retired.as_mut()), None);
+    }
+
+    #[test]
+    fn oversized_strut_values_clamp_instead_of_wrapping_negative() {
+        assert_eq!(
+            strut_from_values(&[u32::MAX, 0, 40, 0], &[]),
+            Some([i32::MAX, 0, 40, 0])
+        );
     }
 }

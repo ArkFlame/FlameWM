@@ -389,8 +389,16 @@ mod strut_owner_tests {
 /// Where a window homed on a removed output lands on `work`: the same offset from the removed
 /// output's origin, clamped so it stays inside `work`. A window larger than `work` keeps its size.
 pub(crate) fn migrate_rect(rect: Rect, removed: Rect, work: Rect) -> Rect {
-    let x = work.x + (rect.x - removed.x).clamp(0, (work.w - rect.w).max(0));
-    let y = work.y + (rect.y - removed.y).clamp(0, (work.h - rect.h).max(0));
+    let x = work.x.saturating_add(
+        rect.x
+            .saturating_sub(removed.x)
+            .clamp(0, work.w.saturating_sub(rect.w).max(0)),
+    );
+    let y = work.y.saturating_add(
+        rect.y
+            .saturating_sub(removed.y)
+            .clamp(0, work.h.saturating_sub(rect.h).max(0)),
+    );
     Rect::new(x, y, rect.w, rect.h)
 }
 
