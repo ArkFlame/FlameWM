@@ -159,6 +159,8 @@ impl SessionLockHandler for State {
             &mut self.grab,
             &mut self.decor_cursor,
         );
+        // Copies queued before the lock must never be served once the screen is covered.
+        drain_pending_copies(&mut self.screencopy_pending, crate::screencopy::fail);
         self.refresh_cursor_status();
     }
 
@@ -205,6 +207,15 @@ fn enter_lock<G, C>(session_locked: &mut bool, grab: &mut Option<G>, decor_curso
     *session_locked = true;
     *grab = None;
     *decor_cursor = None;
+}
+
+/// Drains captures queued before a lock and hands them to the refusal handler, so no pre-lock
+/// pixels can be written after the lock screen goes up. Generic over the frame handle for tests.
+fn drain_pending_copies<T>(pending: &mut Vec<T>, refuse: impl FnOnce(Vec<T>)) {
+    let queued = std::mem::take(pending);
+    if !queued.is_empty() {
+        refuse(queued);
+    }
 }
 
 /// What the output shows. A live lock surface wins. Otherwise a locked session stays blank:
@@ -372,6 +383,16 @@ mod tests {
         let locks = [("DP-1", 1u8, true), ("DP-1", 2, true)];
         let pick = |output| newest_live_for(&locks[..], |l| l.0, |l| l.2, output).map(|l| l.1);
         assert_eq!(pick("DP-1"), Some(2));
+    }
+
+    #[test]
+    fn locking_refuses_copies_queued_before_the_lock() {
+        // Frame handles are ids here; `lock()` passes `screencopy::fail` as the handler.
+        let mut pending = vec![1u8, 2, 3];
+        let mut refused = Vec::new();
+        drain_pending_copies(&mut pending, |frames| refused.extend(frames));
+        assert!(pending.is_empty());
+        assert_eq!(refused, [1, 2, 3]);
     }
 
     #[test]

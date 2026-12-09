@@ -25,6 +25,13 @@ fn api_rect(rect: Rect) -> flamewm_api::Rect {
     flamewm_api::Rect::new(rect.x, rect.y, rect.w, rect.h)
 }
 
+/// Clears `slot` when it belongs to `id`, leaving a grab on another window intact.
+fn clear_grab_slot(slot: &mut Option<(WindowId, KeyboardGrab)>, id: WindowId) {
+    if slot.as_ref().is_some_and(|(g, _)| *g == id) {
+        *slot = None;
+    }
+}
+
 fn model_rect(rect: flamewm_api::Rect) -> Rect {
     Rect::new(rect.x, rect.y, rect.width, rect.height)
 }
@@ -61,6 +68,12 @@ impl State {
     /// Ends an open keyboard grab without changing the window. Called on pointer buttons.
     pub(super) fn end_keyboard_move(&mut self) {
         self.kbd_grab = None;
+    }
+
+    /// Clears an open keyboard grab when `id` is its window. Called on destroy/unmap so a stale
+    /// window identity cannot survive the surface.
+    pub(crate) fn clear_keyboard_grab_for(&mut self, id: WindowId) {
+        clear_grab_slot(&mut self.kbd_grab, id);
     }
 
     /// Routes a key press while the grab is open. Returns true when the keysym was a grab key.
@@ -147,5 +160,14 @@ mod tests {
     fn rect_conversion_round_trips() {
         let rect = Rect::new(7, 9, 300, 200);
         assert_eq!(model_rect(api_rect(rect)), rect);
+    }
+
+    #[test]
+    fn grab_slot_is_cleared_only_for_its_own_window() {
+        let mut slot = Some((7, grab(Mode::Move)));
+        clear_grab_slot(&mut slot, 8);
+        assert!(slot.is_some());
+        clear_grab_slot(&mut slot, 7);
+        assert!(slot.is_none());
     }
 }

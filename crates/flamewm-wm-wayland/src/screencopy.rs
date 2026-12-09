@@ -40,12 +40,61 @@ pub struct PendingCopy {
     pub buffer: WlBuffer,
 }
 
-/// Per-frame user data: whether `copy` has already been used, and the size announced to the
-/// client, which the copied buffer must match exactly.
+/// Per-frame user data: whether `copy` has already been used, whether a `failed` event has been
+/// sent (or is due), and the size announced to the client, which the copied buffer must match.
 pub struct FrameData {
     used: AtomicBool,
+    failed: AtomicBool,
     width: u32,
     height: u32,
+}
+
+/// What a `copy` request is allowed to do with a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyAction {
+    /// The single allowed use was already consumed: post `AlreadyUsed`.
+    AlreadyUsed,
+    /// The frame was already refused: emit nothing and queue nothing.
+    Ignore,
+    /// Send one `failed` event.
+    Fail,
+    /// Queue the copy for the next paint.
+    Queue,
+}
+
+impl FrameData {
+    /// `refused` marks the `failed` event already sent at frame creation.
+    fn new(width: u32, height: u32, refused: bool) -> Self {
+        Self {
+            used: AtomicBool::new(false),
+            failed: AtomicBool::new(refused),
+            width,
+            height,
+        }
+    }
+
+    /// Marks the frame refused and reports whether a `failed` event is still due.
+    fn mark_failed(&self) -> bool {
+        !self.failed.swap(true, Ordering::Relaxed)
+    }
+
+    /// Decides the fate of a `copy` request, consuming the frame's single allowed use. The
+    /// current lock state is checked here: a frame created before `lock()` must not yield pixels.
+    fn copy_action(&self, locked: bool) -> CopyAction {
+        if self.used.swap(true, Ordering::Relaxed) {
+            return CopyAction::AlreadyUsed;
+        }
+        if self.failed.load(Ordering::Relaxed) {
+            return CopyAction::Ignore;
+        }
+        if locked {
+            return CopyAction::Fail;
+        }
+        if self.width == 0 || self.height == 0 {
+            return CopyAction::Fail;
+        }
+        CopyAction::Queue
+    }
 }
 
 /// Converts an RGBA readback (`Abgr8888` bytes in memory order R, G, B, A) into `Xrgb8888` rows
@@ -200,21 +249,14 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
         match request {
             zwlr_screencopy_manager_v1::Request::CaptureOutput { frame, .. } => {
                 let size = state.screencopy_output_size();
-                let data = FrameData {
-                    used: AtomicBool::new(false),
-                    width: size.0,
-                    height: size.1,
-                };
+                let locked = state.session_locked;
+                let data = FrameData::new(size.0, size.1, locked);
                 let frame = data_init.init(frame, data);
-                announce(&frame, size, state.session_locked);
+                announce(&frame, size, locked);
             }
             zwlr_screencopy_manager_v1::Request::CaptureOutputRegion { frame, .. } => {
                 // Region capture is not implemented: refuse, the client falls back to full output.
-                let data = FrameData {
-                    used: AtomicBool::new(false),
-                    width: 0,
-                    height: 0,
-                };
+                let data = FrameData::new(0, 0, true);
                 let frame = data_init.init(frame, data);
                 frame.failed();
             }
@@ -237,21 +279,30 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for State {
         match request {
             zwlr_screencopy_frame_v1::Request::Copy { buffer }
             | zwlr_screencopy_frame_v1::Request::CopyWithDamage { buffer } => {
-                if data.used.swap(true, Ordering::Relaxed) {
-                    resource.post_error(
-                        zwlr_screencopy_frame_v1::Error::AlreadyUsed,
-                        "frame already copied",
-                    );
-                    return;
-                }
-                if data.width == 0 || data.height == 0 {
-                    resource.failed();
-                    return;
+                match data.copy_action(state.session_locked) {
+                    CopyAction::AlreadyUsed => {
+                        resource.post_error(
+                            zwlr_screencopy_frame_v1::Error::AlreadyUsed,
+                            "frame already copied",
+                        );
+                        return;
+                    }
+                    // A refused frame (locked session or region capture) emits nothing further
+                    // and can never be queued, so it cannot yield pixels on a later `copy`.
+                    CopyAction::Ignore | CopyAction::Fail => {
+                        if data.mark_failed() {
+                            resource.failed();
+                        }
+                        return;
+                    }
+                    CopyAction::Queue => {}
                 }
                 // The render path drains these on the next paint; refuse copies beyond the bound
                 // so one client cannot queue frames faster than they can be served.
                 if !crate::state::has_paint_queue_room(state.screencopy_pending.len()) {
-                    resource.failed();
+                    if data.mark_failed() {
+                        resource.failed();
+                    }
                     return;
                 }
                 state.screencopy_pending.push(PendingCopy {
@@ -289,5 +340,50 @@ mod tests {
     #[test]
     fn a_readback_that_does_not_match_the_geometry_is_rejected() {
         assert_eq!(xrgb_rows(&[0; 7], 1, 2, false), None);
+    }
+
+    #[test]
+    fn region_frame_then_copy_sends_only_one_failure() {
+        // Region capture announces `failed` at creation; a later `copy` must emit no second event.
+        let data = FrameData::new(0, 0, true);
+        assert!(data.failed.load(Ordering::Relaxed));
+        assert!(!data.mark_failed());
+        assert_eq!(data.copy_action(false), CopyAction::Ignore);
+        assert_eq!(data.copy_action(false), CopyAction::AlreadyUsed);
+    }
+
+    #[test]
+    fn locked_frame_then_copy_is_not_queued() {
+        // A locked frame keeps its real geometry, so only the refusal flag can stop a copy.
+        let data = FrameData::new(1920, 1080, true);
+        assert_eq!(data.copy_action(true), CopyAction::Ignore);
+        assert!(data.failed.load(Ordering::Relaxed));
+        // An unlocked zero-sized frame still gets exactly one failure.
+        let zero = FrameData::new(0, 0, false);
+        assert_eq!(zero.copy_action(false), CopyAction::Fail);
+        assert!(zero.mark_failed());
+        assert!(!zero.mark_failed());
+        assert_eq!(zero.copy_action(false), CopyAction::AlreadyUsed);
+    }
+
+    #[test]
+    fn a_frame_locked_after_creation_is_failed_once_and_never_queued() {
+        let data = FrameData::new(64, 64, false);
+        assert_eq!(data.copy_action(true), CopyAction::Fail);
+        assert!(data.mark_failed());
+        assert!(!data.mark_failed());
+        assert_eq!(data.copy_action(true), CopyAction::AlreadyUsed);
+    }
+
+    #[test]
+    fn a_normal_frame_still_serves_pixels() {
+        let data = FrameData::new(2, 1, false);
+        assert_eq!(data.copy_action(false), CopyAction::Queue);
+        assert!(!data.failed.load(Ordering::Relaxed));
+        let src = [30, 20, 10, 0, 60, 50, 40, 0];
+        assert_eq!(
+            xrgb_rows(&src, 2, 1, false),
+            Some(vec![10, 20, 30, 0xff, 40, 50, 60, 0xff])
+        );
     }
 }

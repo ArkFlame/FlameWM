@@ -1,3 +1,9 @@
+## 0.2.28 — locked-screen capture and hostile-client hardening
+
+- Screencopy frames now use a one-shot failure flag; region and locked frames cannot be failed twice, and `lock()` drains pending copies. A frame created before locking is rechecked at `Copy` time, closing a TOCTOU path that could serve locked-screen pixels.
+- Transient toplevel teardown is iterative (adjacency map + explicit stack), removing an O(N^2) scan and a stack-overflow DoS on deeply nested parent chains; close order and cycle handling are unchanged.
+- Verification: default 182 suites / 7491 tests and feature-enabled 7580 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.27 — bounded queues and child reaping
 
 - Pending DMABUF imports, screencopy copies and child-process registrations are now bounded; excess notifiers/copies are failed cleanly.

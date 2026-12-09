@@ -815,6 +815,7 @@ impl XdgShellHandler for State {
         ) {
             self.grab = None;
         }
+        self.clear_keyboard_grab_for(id);
         if self.focused == Some(id) {
             self.focused = None;
             self.refocus();

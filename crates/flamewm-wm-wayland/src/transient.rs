@@ -25,25 +25,37 @@ pub fn center_over_parent(parent: Rect, w: i32, h: i32, work: Rect) -> Rect {
 /// called `set_parent`. `root` itself is not returned; stale and cyclic edges are ignored.
 #[must_use]
 pub fn descendant_close_order(root: u64, edges: &[(u64, u64)]) -> Vec<u64> {
-    fn collect(
-        id: u64,
-        edges: &[(u64, u64)],
-        out: &mut Vec<u64>,
-        seen: &mut std::collections::HashSet<u64>,
-    ) {
-        for &(child, parent) in edges {
-            if parent == id && seen.insert(child) {
-                collect(child, edges, out, seen);
-                out.push(child);
-            }
-        }
+    use std::collections::{HashMap, HashSet};
+
+    // One pass: parent -> children, in the order the edges were recorded.
+    let mut children: HashMap<u64, Vec<u64>> = HashMap::with_capacity(edges.len());
+    for &(child, parent) in edges {
+        children.entry(parent).or_default().push(child);
     }
 
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     // A cycle back to the root must not re-add the window already being destroyed.
     seen.insert(root);
-    collect(root, edges, &mut out, &mut seen);
+    // Explicit stack of (window, next child index): iterative post-order, so a deep
+    // parent chain cannot overflow the compositor thread's stack. Child order is
+    // still the deterministic edge order recorded above.
+    let mut stack = vec![(root, 0usize)];
+    while let Some(&(id, next)) = stack.last() {
+        let kids: &[u64] = children.get(&id).map(Vec::as_slice).unwrap_or_default();
+        if next < kids.len() {
+            let child = kids[next];
+            stack.last_mut().unwrap().1 += 1;
+            if seen.insert(child) {
+                stack.push((child, 0));
+            }
+        } else {
+            stack.pop();
+            if id != root {
+                out.push(id);
+            }
+        }
+    }
     out
 }
 
@@ -99,5 +111,22 @@ mod tests {
         let edges = [(2, 1), (1, 2)];
         assert_eq!(descendant_close_order(1, &edges), vec![2]);
         assert_eq!(descendant_close_order(7, &edges).len(), 0);
+    }
+
+    #[test]
+    fn deep_chain_uses_no_recursion_and_keeps_close_order() {
+        // 10k-deep parent chain: recursion here would overflow the thread stack.
+        let edges: Vec<(u64, u64)> = (1..=10_000u64).map(|id| (id, id - 1)).collect();
+        let order = descendant_close_order(0, &edges);
+        assert_eq!(order, (1..=10_000u64).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn cycle_in_deep_chain_terminates_and_keeps_order() {
+        // A cycle back into the chain must be visited once and stop traversal.
+        let mut edges: Vec<(u64, u64)> = (1..=5_000u64).map(|id| (id, id - 1)).collect();
+        edges.push((0, 5_000));
+        let order = descendant_close_order(0, &edges);
+        assert_eq!(order, (1..=5_000u64).rev().collect::<Vec<_>>());
     }
 }
