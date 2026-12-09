@@ -11,6 +11,7 @@ description = "FlameWM archive core: list, extract, create and edit zip, tar, ta
 [dependencies]
 bzip2 = { version = "=0.6.1", default-features = false, features = ["bzip2-sys"] }
 flate2 = "=1.1.10"
+rustix = { workspace = true }
 tar = "=0.4.46"
 xz2 = "=0.1.7"
 zip = { version = "=9.2.0", default-features = false, features = ["deflate", "aes-crypto"] }
