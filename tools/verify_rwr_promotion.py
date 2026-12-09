@@ -26,19 +26,19 @@ def sha256_file(path: Path) -> str:
 # re-accepted here. Non-pinned owners keep full token-identity checks.
 ACCEPTED_OWNERS: dict[str, dict[str, str]] = {
     "crates/flamewm-render-core/src/lib.rs": {
-        "sha256": "c2b9c66541a4be9796fdb2c97570fe40c87ccbf88aedc5c35ddab97df4ca23ab",
-        "delta": "adds PixelBackend, PixelOp, RoundedRect and RenderAcceleration (shared CPU/GPU renderer domain), the hash module (fast integer-keyed maps), and backdrop/glyphs/lower/outline/soft modules (backend-neutral rasterizer); surface_material module removed as dead code",
-        "reason": "re-accepted 2026-11-05 after reviewing diff 678ec1e3..HEAD: 727dae43 (dead SurfaceRim removal), 4ec49af3 (backend-neutral rasterizer), ef81ce72 (text without Xft), 0ecc86ec (Wayland corners); surface_material removal is intended dead-code cleanup; previously re-accepted after merged PR #15 (2026-10-30)",
+        "sha256": "1f186dba2b3746b891206cb88c990e0811dbbf72ca6d4609906a02f2ec1ed512",
+        "delta": "adds PixelBackend, PixelOp, RoundedRect and RenderAcceleration (shared CPU/GPU renderer domain), the hash module (fast integer-keyed maps), and backdrop/glyphs/lower/outline/soft modules (backend-neutral rasterizer); surface_material module removed as dead code; re-exports glyphs::SharedBuffers",
+        "reason": "re-accepted 2026-12-08 after reviewing diff e4123c085..HEAD (a81410ba3): only `pub use glyphs::SharedBuffers;` added; signed 0.0.9 corpus verified with sha256sum -c MANIFEST.sha256 (exit 0); prior: re-accepted 2026-11-05 after reviewing diff 678ec1e3..HEAD: 727dae43 (dead SurfaceRim removal), 4ec49af3 (backend-neutral rasterizer), ef81ce72 (text without Xft), 0ecc86ec (Wayland corners); surface_material removal is intended dead-code cleanup; previously re-accepted after merged PR #15 (2026-10-30)",
     },
     "crates/flamewm-render-core/src/codec.rs": {
-        "sha256": "6b1ecf0a7f9a72d0b4c2ed61d94d70ab10f09f70bee2c0a9c4738801c2fb02ef",
-        "delta": "shares identical node styles when decoding compiled documents; clippy cleanups; split into reader/writer/wire/tests submodules; focus_style and codec format v9; text-overflow ellipsis with format v10 (v9 still decodes)",
-        "reason": "re-accepted 2026-11-14 after reviewing diff 082b2a73..HEAD: 2c7a33d8 (submodule split; every pinned item still present in render-core HEAD), f84b0197 (:focus-visible focus_style, codec v9), b8814053 (text-overflow, format v10); previously re-accepted 2026-10-28",
+        "sha256": "361d5ec28227a6ac919a5286510330a423c7582028e1b836a22e416a71c258fd",
+        "delta": "shares identical node styles when decoding compiled documents; clippy cleanups; split into reader/writer/wire/tests submodules; focus_style and codec format v9; text-overflow ellipsis with format v10 (v9 still decodes); uses FastMap for shared styles and as_chunks::<3>() for RGB decoding",
+        "reason": "re-accepted 2026-12-08 after reviewing diff e4123c085..HEAD (a81410ba3): std::collections::HashMap replaced by crate::hash::FastMap and chunks_exact(3) by as_chunks::<3>().0; wire bytes and decode semantics unchanged; signed 0.0.9 corpus verified; prior: re-accepted 2026-11-14 after reviewing diff 082b2a73..HEAD: 2c7a33d8 (submodule split; every pinned item still present in render-core HEAD), f84b0197 (:focus-visible focus_style, codec v9), b8814053 (text-overflow, format v10); previously re-accepted 2026-10-28",
     },
     "crates/flamewm-render-compiler/src/compile.rs": {
-        "sha256": "0b52dd67e4f99662068efa8d34a8dce74dd07691a8609820ce30578ff498bebb",
-        "delta": "shares identical node styles on lowering; rustfmt after upstream merge; shared text-shadow root token (default inherited by all text, opt-out via text-shadow: none); built-in accent token defaults seeded from flamewm_api::settings::DEFAULT_ACCENT_RGB (new flamewm-api path dependency); selector matching, test and build-tree split into submodules; used-only Tailwind utilities; hostile-nesting rejection; bigram-prefiltered utility lookup",
-        "reason": "re-accepted 2026-11-14 after reviewing diff f914d07a..HEAD: 485c55dd and 443bb5e8 (module split, per-element selector matching), 347a4ec3 (reject hostile CSS/HTML nesting), 9a08f45e (used-only utility classes), f1140a53 (bigram prefilter, key cache), 4be194c8 (build-tree helpers); pinned items all present in render-compiler HEAD; previously re-accepted 2026-11-05 (4a60472d..HEAD) and 2026-10-28",
+        "sha256": "2367531a32c49a4a943765babb0f06f3c47a36d694813b5d5c63bf9cec1f2df9",
+        "delta": "shares identical node styles on lowering; rustfmt after upstream merge; shared text-shadow root token (default inherited by all text, opt-out via text-shadow: none); built-in accent token defaults seeded from flamewm_api::settings::DEFAULT_ACCENT_RGB (new flamewm-api path dependency); selector matching, test and build-tree split into submodules; used-only Tailwind utilities; hostile-nesting rejection; bigram-prefiltered utility lookup; image/asset fingerprints digest pixel buffers with fnv1a64 instead of appending every pixel",
+        "reason": "re-accepted 2026-12-08 after reviewing diff e4123c085..HEAD (a81410ba3): cache_key and compile_parsed fold fnv1a64(&bytes)/fnv1a64(&asset.pixels) into the fingerprint input instead of copying whole buffers; deterministic fingerprint contract retained; signed 0.0.9 corpus verified; prior: re-accepted 2026-11-14 after reviewing diff f914d07a..HEAD: 485c55dd and 443bb5e8 (module split, per-element selector matching), 347a4ec3 (reject hostile CSS/HTML nesting), 9a08f45e (used-only utility classes), f1140a53 (bigram prefilter, key cache), 4be194c8 (build-tree helpers); pinned items all present in render-compiler HEAD; previously re-accepted 2026-11-05 (4a60472d..HEAD) and 2026-10-28",
     },
     "crates/flamewm-render-x11/src/xlib.rs": {
         "sha256": "89493024cb616075ac9b531c86097b9fecb6c2c5408dfa0d519dc5764b495f00",
@@ -46,24 +46,24 @@ ACCEPTED_OWNERS: dict[str, dict[str, str]] = {
         "reason": "re-accepted 2026-11-05 after reviewing diff 09b1f337..HEAD: f5eeb330 (dead-code removal, test-only gating), d03292b3 (VisibilityNotify events for obscured desktop), ba51c1af (XCrossingEvent, X11 client typing, idle wakeups); re-accepted 2026-11-14 after reviewing diff ba51c1af..HEAD: 07c311d4 (additive XK_PAGE_UP/PAGE_DOWN/HOME/END/ISO_LEFT_TAB keysyms, 5 lines); previously re-accepted 2026-10-29. Build not run in this review (see report)",
     },
     "crates/flamewm-render-x11/src/xft.rs": {
-        "sha256": "2c399e75804ab0340d4e18c7fb5fabaa327b1469368d7976fceb7c66d19c88af",
-        "delta": "text_alpha_mask plus clip, scroll and backdrop support added since 0.0.9; scoped_text_measure (Xft-backed layout measurement) and an ignored per-call bench test; split into xft/surface_controller/app-event modules; libXft kept mapped through XCloseDisplay; process-wide Xft default layout measure; batched text-shadow masks",
-        "reason": "re-accepted 2026-11-14 after reviewing diff d2907568..HEAD: ef16d30a (module split; all pinned items present in render-x11 HEAD), c15b2835 (keep libXft/libXrender mapped), b9acdbfb and ba30f33b (Xft default layout measure), 460f1ba9 (batched text-shadow masks), 9e0a075b (caret probe test); previously re-accepted 2026-11-05 (270405f9..HEAD) and 2026-10-28",
+        "sha256": "12803a2a49c30a812c573abbc06ea5288ef1ac58d3d53fcffb3cccfe1c764239",
+        "delta": "text_alpha_mask plus clip, scroll and backdrop support added since 0.0.9; scoped_text_measure (Xft-backed layout measurement) and an ignored per-call bench test; split into xft/surface_controller/app-event modules; libXft kept mapped through XCloseDisplay; process-wide Xft default layout measure; batched text-shadow masks; XftCharExistsFn/char_exists glyph probe, named_fonts, fallback_faces/fallback_for, bounded measure cache (4096 entries, 256-byte keys) and a fallback module",
+        "reason": "re-accepted 2026-12-08 after reviewing diff e4123c085..HEAD (a81410ba3): additive Xft FFI slot, font-fallback/name caches and bounded advance-measure cache; existing Xft mechanics (text masks, clipping, dynamic libXft mapping) retained; signed 0.0.9 corpus verified; prior: re-accepted 2026-11-14 after reviewing diff d2907568..HEAD: ef16d30a (module split; all pinned items present in render-x11 HEAD), c15b2835 (keep libXft/libXrender mapped), b9acdbfb and ba30f33b (Xft default layout measure), 460f1ba9 (batched text-shadow masks), 9e0a075b (caret probe test); previously re-accepted 2026-11-05 (270405f9..HEAD) and 2026-10-28",
     },
     "crates/flamewm-render-x11/src/xrender.rs": {
-        "sha256": "ae390023f2c006c441d1ddb83638642a6211f5f05b2e8b42a1d6d1dd51a393ff",
-        "delta": "clippy cleanups and memory-footprint changes since 0.0.9; freed-pixmap XRender test runs in a fresh process",
-        "reason": "re-accepted 2026-11-14 after reviewing diff a0b8586f..HEAD: 6d0caa60 (test-only: isolated child process for the freed-pixmap check; no production code change); previously re-accepted 2026-10-28",
+        "sha256": "220884ecd448cbe0b03bb0be6b39f8f8084768f65d00a11345b12b0304504831",
+        "delta": "clippy cleanups and memory-footprint changes since 0.0.9; freed-pixmap XRender test runs in a fresh process; solid picture cap with flush, cached destination clip invalidated on drawable change, shared composite_fill helper and cache-cap test",
+        "reason": "re-accepted 2026-12-08 after reviewing diff e4123c085..HEAD (a81410ba3): SOLID_PICTURE_CAP=64 with solid_cache_needs_flush, destination_clip keyed by (x,y,w,h) reset on replacement, composite_fill reused by fill_rect/fill_rounded_rect, new flush-cap unit test; premultiplied solid and PictOpOver mechanics retained; signed 0.0.9 corpus verified; prior: re-accepted 2026-11-14 after reviewing diff a0b8586f..HEAD: 6d0caa60 (test-only: isolated child process for the freed-pixmap check; no production code change); previously re-accepted 2026-10-28",
     },
     "crates/flamewm-render-compiler/src/css.rs": {
-        "sha256": "3a1bb6c1c74043e1e619ba44542721290ecda180c8ca7e265b4468cf5b40a318",
-        "delta": "clippy and debloat rewrites (iterator chains, is_some_and) since 0.0.9; selector logic split into css/selector.rs and tests into css/tests; :focus-visible pseudo-state; calc/@import/tokens engine; hostile-nesting rejection",
-        "reason": "re-accepted 2026-11-14 after reviewing diff a0b8586f..HEAD: 25de98ae (CSS engine: calc/@import/cache/tokens), 443bb5e8 and 485c55dd (selector indexing and module split; skip_ascii_ws and parse helpers relocated, pinned names present in render-compiler HEAD), 347a4ec3 (reject hostile at-rule/nesting input; at-rule error text retained), 9a08f45e (used-only utilities), f84b0197 (:focus-visible); previously re-accepted 2026-10-28",
+        "sha256": "917e6ec2b147030496359b7435fa4a76fa4c160a115d3d7831c905ace69b62c0",
+        "delta": "clippy and debloat rewrites (iterator chains, is_some_and) since 0.0.9; selector logic split into css/selector.rs and tests into css/tests; :focus-visible pseudo-state; calc/@import/tokens engine; hostile-nesting rejection; strip_comments/split_top_level borrow via Cow/&str and emit_rule_block moves declarations only on the last pseudo variant",
+        "reason": "re-accepted 2026-12-08 after reviewing diff e4123c085..HEAD (a81410ba3): comment-free sheets borrow instead of copy, top-level splits return &str, pseudo variants are collected first and declarations moved only for the final rule; specificity/order/nesting semantics unchanged; signed 0.0.9 corpus verified; prior: re-accepted 2026-11-14 after reviewing diff a0b8586f..HEAD: 25de98ae (CSS engine: calc/@import/cache/tokens), 443bb5e8 and 485c55dd (selector indexing and module split; skip_ascii_ws and parse helpers relocated, pinned names present in render-compiler HEAD), 347a4ec3 (reject hostile at-rule/nesting input; at-rule error text retained), 9a08f45e (used-only utilities), f84b0197 (:focus-visible); previously re-accepted 2026-10-28",
     },
     "crates/flamewm-render-compiler/src/html.rs": {
-        "sha256": "0066cbd5597997934025a20a9ccf94904958ead7127b667595587be1fcd06b4d",
-        "delta": "clippy and debloat rewrites (iterator style and link collectors) since 0.0.9",
-        "reason": "re-accepted after reviewed post-baseline changes (2026-10-28)",
+        "sha256": "d88cda2d1acb759e012756a87918b49f9537f22cdb3cc51de461f9934961684b",
+        "delta": "clippy and debloat rewrites (iterator style and link collectors) since 0.0.9; Cow borrowing in whitespace collapse and entity decode with needs_collapsing, single-buffer style text collection and into_owned at storage boundaries",
+        "reason": "re-accepted 2026-12-08 after reviewing diff e4123c085..HEAD (a81410ba3): decode_entities/collapse_whitespace borrow when no rewrite is needed, style children append into one String, stored text/attribute values take ownership; parser output unchanged; signed 0.0.9 corpus verified; previously re-accepted after reviewed post-baseline changes (2026-10-28)",
     },
     "crates/flamewm-render-compiler/src/bin/flamewm-render-inspect.rs": {
         "sha256": "dadff8cbd8e98fa4b674f9e4b10433927adcc4eb04fd24bd1459a88ba3cb278e",
@@ -75,14 +75,14 @@ ACCEPTED_OWNERS: dict[str, dict[str, str]] = {
 # Split items pinned by SHA-256 of the exact item body at the current owner.
 ACCEPTED_ITEMS: dict[tuple[str, str], dict[str, str]] = {
     ("crates/flamewm-render-x11/src/config.rs", "pub struct X11Config"): {
-        "sha256": "bfbcb053b0db6217ee6b2decb7c69857c37748f0b3a7eff1fcb2734952923582",
-        "delta": "X11Config fields grew since 0.0.9 (xdnd, backdrop, acceleration settings)",
-        "reason": "re-accepted after reviewed post-baseline changes (2026-10-28)",
+        "sha256": "2514b12354bd106dc92553dfc30f548f5c8921bf7318ad8fba4d11d600c41dce",
+        "delta": "X11Config fields grew since 0.0.9 (xdnd, backdrop, acceleration settings); adds file_drag_hover_only: bool for hover-only XDND drop targets",
+        "reason": "re-accepted 2026-12-08 after reviewing diff e4123c085..HEAD (a81410ba3): one field added; signed 0.0.9 corpus verified (reference struct retains only width/height/title); previously re-accepted after reviewed post-baseline changes (2026-10-28)",
     },
     ("crates/flamewm-render-x11/src/config.rs", "impl Default for X11Config"): {
-        "sha256": "85ca9f3208b8341ab3ded8de2379585e8df3278e61a56801e2da75ad2ce5a8d3",
-        "delta": "X11Config defaults follow the added fields",
-        "reason": "re-accepted after reviewed post-baseline changes (2026-10-28)",
+        "sha256": "1837a7da8b7d02044442a1931688f6847129c1cbf6c6d22bcbda3a04e642cfef",
+        "delta": "X11Config defaults follow the added fields; file_drag_hover_only defaults to false and the impl was relocated below the SurfaceConfig items with its other defaults unchanged",
+        "reason": "re-accepted 2026-12-08 after reviewing diff e4123c085..HEAD (a81410ba3): new field defaults to false; reference 0.0.9 default sets only width/height/title; previously re-accepted after reviewed post-baseline changes (2026-10-28)",
     },
     ("crates/flamewm-render-x11/src/app/events.rs", "fn keyboard_text"): {
         "sha256": "b3dd46897484d141462d6deaff89771939e7e6a17d06268918489a79048cd1ff",
@@ -427,7 +427,8 @@ for path, anchor, description in [
     ("crates/flamewm-render-x11/src/app/events/event_loop.rs", "hover == Some(index),", "motion dispatch"),
     ("crates/flamewm-render-x11/src/app/mod.rs", "XSetGraphicsExposures(display, gc, 0)", "image copy"),
     ("crates/flamewm-render-x11/src/app/render/present.rs", "XCopyArea(\n                    self.display,\n                    self.backbuffer,", "present copy"),
-    ("crates/flamewm-render-x11/src/app/mod.rs", "_NET_WM_WINDOW_TYPE", "EWMH role"),
+    ("crates/flamewm-render-x11/src/app/mod.rs", "set_window_role(display, window, config.role);", "EWMH role call site"),
+    ("crates/flamewm-render-x11/src/app/window_properties.rs", "let property = intern_atom(display, \"_NET_WM_WINDOW_TYPE\");", "EWMH role"),
     ("crates/flamewm-render-x11/src/app/mod.rs", "attributes.override_redirect = 1;", "popup override redirect"),
     ("crates/flamewm-render-x11/src/app/images.rs", "revision: u64", "image revision cache"),
     ("crates/flamewm-render-x11/src/app/events.rs", "self.single_event", "single-event lifecycle"),

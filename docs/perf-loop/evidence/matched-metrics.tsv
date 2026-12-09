@@ -1,0 +1,9 @@
+arm	n	elapsed	motions	reversals	sweeps	selbegin	selvisible	rscan	rwrite	rtoggle	render	wait	wayland	flush	timer	tot_ticks	tot_ctxt	comp_ticks	comp_ctxt	desk_ticks	desk_ctxt	x11req
+B	1	1003	124	10	5	1	90	0	0	0	5.0	94.8	0.2	0.0	0.0	94	978	87	819	7	159	
+B	2	1000	123	10	5	1	0	0	0	0	12.4	87.1	0.3	0.1	0.0	106	992	98	837	8	155	
+B	3	1004	124	10	5	0	0	0	0	0	9.5	90.2	0.3	0.0	0.0	100	990	93	829	7	161	
+B	4	1004	124	10	5	0	0	0	0	0	9.1	90.6	0.2	0.1	0.0	101	997	93	840	8	157	
+C	1	1007	124	10	5	1	116	13	20	10	13.4	86.2	0.3	0.1	0.0	111	1106	101	831	10	275	xwayland.x11.configure_window,
+C	2	1004	124	10	5	1	120	9	22	11	12.5	87.1	0.3	0.1	0.0	105	1056	96	765	9	291	xwayland.x11.configure_window,
+C	3	1004	124	10	5	1	116	9	20	10	12.5	87.0	0.4	0.1	0.0	107	1077	97	790	10	287	xwayland.x11.configure_window,
+C	4	1007	123	10	5	1	122	9	22	11	13.0	86.6	0.3	0.1	0.0	116	1031	106	765	10	266	xwayland.x11.configure_window,

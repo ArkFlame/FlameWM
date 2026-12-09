@@ -4,11 +4,13 @@
 //! The traversal, symlink, selection and cancel tests use a fake tool script, so their behaviour
 //! is pinned without depending on the installed 7z version.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Scratch, make_tree};
 use crate::sevenz::{self, parse_listing};
@@ -61,10 +63,37 @@ fn listing_parses_dirs_files_and_symlinks() {
     assert!(!entries[0].encrypted);
 }
 
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// PID alone is not unique when test processes share TMPDIR or reuse PIDs. A fresh tag per
+/// fixture keeps each executable script's inode private, so no foreign writer can make `execve`
+/// fail with ETXTBSY ("Text file busy").
+fn unique_tag() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn scratch(name: &str) -> Scratch {
+    Scratch::new(&format!("7z-{name}-{}", unique_tag()))
+}
+
 /// Writes an executable `sh` script that stands in for `7z`.
 fn fake_tool(dir: &Path, script: &str) -> PathBuf {
-    let path = dir.join("fake7z");
-    fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("tool");
+    let path = dir.join(format!("fake7z-{}", unique_tag()));
+    // Close and flush the writer before any spawn: a script still open for writing is ETXTBSY.
+    {
+        let mut file = File::create(&path).expect("tool");
+        file.write_all(format!("#!/bin/sh\n{script}\n").as_bytes())
+            .expect("tool write");
+        file.flush().expect("tool flush");
+    }
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
     path
 }
@@ -79,7 +108,7 @@ fn script(listing_file: &Path, on_extract: &str) -> String {
 
 #[test]
 fn traversal_name_in_listing_stops_before_the_tool_extracts() {
-    let dir = Scratch::new("7z-traversal");
+    let dir = scratch("traversal");
     let marker = dir.path().join("ran");
     let listing = dir.path().join("listing.txt");
     fs::write(
@@ -109,7 +138,7 @@ fn traversal_name_in_listing_stops_before_the_tool_extracts() {
 
 #[test]
 fn symlink_produced_by_the_tool_is_removed_not_moved() {
-    let dir = Scratch::new("7z-symlink");
+    let dir = scratch("symlink");
     let listing = dir.path().join("listing.txt");
     fs::write(&listing, LISTING).expect("listing");
     let tool = fake_tool(
@@ -146,7 +175,7 @@ fn symlink_produced_by_the_tool_is_removed_not_moved() {
 
 #[test]
 fn selection_moves_only_the_selected_top_level_item() {
-    let dir = Scratch::new("7z-select");
+    let dir = scratch("select");
     let listing = dir.path().join("listing.txt");
     fs::write(&listing, LISTING).expect("listing");
     let tool = fake_tool(
@@ -172,7 +201,7 @@ fn selection_moves_only_the_selected_top_level_item() {
 
 #[test]
 fn existing_target_is_refused_before_any_move() {
-    let dir = Scratch::new("7z-clash");
+    let dir = scratch("clash");
     let listing = dir.path().join("listing.txt");
     fs::write(&listing, LISTING).expect("listing");
     let tool = fake_tool(
@@ -199,7 +228,7 @@ fn existing_target_is_refused_before_any_move() {
 
 #[test]
 fn cancel_kills_a_running_tool_promptly() {
-    let dir = Scratch::new("7z-cancel");
+    let dir = scratch("cancel");
     let listing = dir.path().join("listing.txt");
     fs::write(&listing, LISTING).expect("listing");
     let tool = fake_tool(dir.path(), &script(&listing, "sleep 30"));
@@ -237,7 +266,7 @@ fn real_7z_round_trip_when_installed() {
         eprintln!("SKIP: no 7z or 7zz on PATH");
         return;
     }
-    let dir = Scratch::new("7z-real");
+    let dir = scratch("real");
     make_tree(dir.path());
     let archive = dir.path().join("real.7z");
     create(

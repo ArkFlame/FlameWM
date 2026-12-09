@@ -1,0 +1,19 @@
+scenario=marquee samples=4 date=2026-12-09T01:12:44Z
+commit=a81410ba3
+dirty_commit=32 uncommitted files at sample time
+machine=Linux 7.3.0-11-generic x86_64
+cpu=11th Gen Intel(R) Core(TM) i5-11400H @ 2.70GHz
+compositor=/run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/.target/stage/flamewm-0.2.14/usr/bin/flamewm-wayland sha256=ad50f91daa34bc1b6ed44e802ab9f2ab2639c4bb599c65e355abaeddc7304890
+candidate_desktop=/run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/.target/stage/flamewm-0.2.14/usr/bin/flamewm-desktop present=yes sha256=df0163ba9bafe01db532ac829239028800ba7c0cd3e8a578590f8a2a04d720ec
+terminal=/run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/.target/stage/flamewm-0.2.14/usr/bin/flamewm-terminal present=yes
+backend=winit display=private-xvfb (no host session touched)
+profiler=disabled (--no-profile: no FLAMEWM_PROFILE_* env passed to either arm)
+display=:1
+xtest_helper=/run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/scripts/perf/.build/xinject_drag sha256=79ce291b4c5a6933525bd22cbd96e3d244fd9d01c734b117559283734298c8ea
+script_move=<none> script_drag=<none>
+client=<none>
+xwayland_display=:2
+command=FLAMEWM_WAYLAND_BACKEND=winit no-profile /run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/.target/stage/flamewm-0.2.14/usr/bin/flamewm-wayland
+desktop_ready=1 desktop=/run/media/linsaftw/SDD/GitHub/ArkFlame/flamewm-webrender/.target/stage/flamewm-0.2.14/usr/bin/flamewm-desktop
+xtest=XTEST marquee display=:2 box=160,150-1460,840 planned_ms=1000 motions=124 reversals=10 sweeps=5 elapsed_ms=1005 step_ms=8
+sample_start_epoch_ms=1796778775735 sample_end_epoch_ms=1796778776294 sample_elapsed_ms=559
