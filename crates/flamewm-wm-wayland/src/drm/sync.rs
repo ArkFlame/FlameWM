@@ -80,13 +80,16 @@ pub(crate) fn drain_pending_sources(handle: &LoopHandle<'static, State>, state: 
         return;
     }
     for (surface, source, released) in pending {
-        let surface_for_error = surface.clone();
+        // The callback needs a 'static client identity, not the whole surface. Keep the original
+        // client handle for the failure branch instead of speculatively cloning `surface`.
+        let client = surface.client();
+        let callback_client = client.clone();
         if let Err(error) = handle.insert_source(source, move |_, _, state| {
             // Clone the handle before taking `&mut State`: the caller's immutable borrow of
             // `state.display` would otherwise overlap with the mutable `blocker_cleared` argument.
             let display = state.display.clone();
-            if let Some(client) = surface.client() {
-                State::client_compositor_state(&client).blocker_cleared(state, &display);
+            if let Some(client) = &callback_client {
+                State::client_compositor_state(client).blocker_cleared(state, &display);
             }
             state.request_full_redraw();
             Ok(())
@@ -96,8 +99,8 @@ pub(crate) fn drain_pending_sources(handle: &LoopHandle<'static, State>, state: 
             // instead of leaving the client frozen on a Pending blocker forever.
             released.store(true, Ordering::SeqCst);
             let display = state.display.clone();
-            if let Some(client) = surface_for_error.client() {
-                State::client_compositor_state(&client).blocker_cleared(state, &display);
+            if let Some(client) = &client {
+                State::client_compositor_state(client).blocker_cleared(state, &display);
             }
             eprintln!(
                 "flamewm-wayland: syncobj acquire source not armed, using implicit sync: {error}"
@@ -235,6 +238,10 @@ mod tests {
             "no scene walk from an empty pending drain"
         );
         assert!(drain[early..].contains("return;"));
+        assert!(
+            !drain.contains("surface.clone()"),
+            "the failure path must not speculatively clone the surface"
+        );
     }
 
     /// A source-registration failure releases the already-attached blocker, so the client's

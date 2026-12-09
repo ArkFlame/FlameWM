@@ -611,6 +611,29 @@ pub fn output_lock_elements(
     }
 }
 
+/// Runs the dead-surface sweep only on a full scene rebuild. Cursor-only paints reuse the cached
+/// element list and cannot observe a dead output tag, so they skip the walk exactly as the DRM path
+/// does (`drm/mod.rs:931-933`); a later rebuild sees the tag and drops it.
+fn sweep_dead_surface_outputs(full_rebuild: bool, sweep: impl FnOnce()) {
+    if full_rebuild {
+        sweep();
+    }
+}
+
+#[cfg(test)]
+mod dead_surface_sweep_tests {
+    use super::sweep_dead_surface_outputs;
+
+    #[test]
+    fn cursor_only_paints_do_not_sweep_but_full_rebuilds_do() {
+        let mut sweeps = 0;
+        sweep_dead_surface_outputs(false, || sweeps += 1);
+        assert_eq!(sweeps, 0, "reused scene must not walk dead surface tags");
+        sweep_dead_surface_outputs(true, || sweeps += 1);
+        assert_eq!(sweeps, 1, "the next full rebuild sweeps once");
+    }
+}
+
 /// Appends the frame's scene elements to `out`, so a frame builder keeps one element buffer instead of
 /// allocating a second Vec and copying every element into it on each painted frame.
 pub fn build_elements_into(state: &State, renderer: &mut GlowRenderer, out: &mut Vec<Elem>) {
@@ -1217,8 +1240,7 @@ fn render_into(
     // other clients' content back on the output the lock exists to cover. A dead locker leaves an
     // opaque cover (`screen_for`), it never reveals the desktop.
     crate::session_lock::prune_dead_locks(state);
-    // Surfaces destroyed without a role-destroy callback keep their output entry otherwise.
-    state.prune_dead_surface_outputs();
+    // Dead surface-output tags are swept only on a full rebuild, inside the Desktop arm below.
     // A lock screen owns the output; its elements (or the opaque cover) must never be reused as a
     // desktop scene once the lock is gone.
     let (elements, cache_key) =
@@ -1256,6 +1278,11 @@ fn render_into(
                         && state.dump.is_none()
                         && state.screencopy_pending.is_empty()
                 });
+                // The sweep walks every tracked surface, so it runs only when the scene is really
+                // rebuilt; a cursor-only paint draws the cached list and cannot see a dead key.
+                // Same gate as the DRM full-build branch (`drm/mod.rs:931-933`).
+                let full_rebuild = reuse.is_none();
+                sweep_dead_surface_outputs(full_rebuild, || state.prune_dead_surface_outputs());
                 if let Some(mut cache) = reuse {
                     cache
                         .elements

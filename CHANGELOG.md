@@ -1,3 +1,9 @@
+## 0.2.22 — last residual allocations and DRM output fix
+
+- Fixed the output-index offset introduced in 0.2.21: DRM rows include the primary in both names and handles (offset 0), while debug/virtual rows include it only in names (offset 1); secondary monitors now resolve to their own output.
+- Text mask coverage buffers are pooled and reclaimed after paint, removing a Vec allocation per lock-screen text run; nested dead-surface pruning now runs only on full scene rebuilds; syncobj drain no longer clones a WlSurface on the success path.
+- Verification: default and DRM+multi-GPU cargo checks clean; 182 suites / 7467 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.21 — convergence allocation and correctness fixes
 
 - Output lookup: `cached_output_index` now accounts for a prepended primary row, and frame callbacks resolve outputs by cached layout name rather than assuming DRM-aligned indices; fixes wrong-monitor routing in debug and virtual-output modes.

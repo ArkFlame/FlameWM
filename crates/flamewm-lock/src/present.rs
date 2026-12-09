@@ -184,11 +184,18 @@ pub fn paint_document(
     let sources: Vec<FrameSource<'_>> = prepared.iter().map(Prepared::as_source).collect();
     let ops = lower_commands(&commands, scale, &sources, (width, height), None)
         .map_err(|error| format!("lower lock frame: {}", error.as_str()))?;
+    drop(sources);
 
     let mut pixels = vec![0u8; width as usize * height as usize * 4];
-    SoftPixels::new()
-        .paint(&mut pixels, width, height, &ops)
-        .map_err(|error| format!("paint lock frame: {error}"))?;
+    let painted = SoftPixels::new().paint(&mut pixels, width, height, &ops);
+    // `ops` borrows the mask coverage; release it before returning the buffers to the pool.
+    drop(ops);
+    for source in prepared {
+        if let Prepared::Mask { coverage, .. } = source {
+            glyphs::reclaim_coverage(coverage);
+        }
+    }
+    painted.map_err(|error| format!("paint lock frame: {error}"))?;
     Ok(Frame {
         width,
         height,

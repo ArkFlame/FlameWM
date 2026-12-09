@@ -1,19 +1,15 @@
 use super::*;
 
-/// Index into `output_handles` for a secondary connector `name`.
+/// Index into `output_handles` for connector `name`.
 ///
-/// `layout_outputs` is the borrowed name row cached next to the handle row: the DRM producer fills
-/// it with connector names only, while `debug_outputs` and `virtual_output` prepend the primary
-/// name even though `output_handles` holds only secondary handles. Detecting that one-row offset
-/// from the first name keeps every producer aligned without an `Output::name` allocation on the
-/// commit path. A removed or reordered output simply fails the bounds check and falls back.
-fn cached_output_index(
-    names: &[String],
-    handles: usize,
-    primary: &str,
-    name: &str,
-) -> Option<usize> {
-    let offset = usize::from(names.first().is_some_and(|first| first == primary));
+/// `layout_outputs` is the borrowed name row cached next to the handle row. The DRM producer puts
+/// the primary in both rows at index zero; `debug_outputs` and `virtual_output` put it only in the
+/// name row. The offset must come from the row lengths, never from `names.first() == primary`: that
+/// also holds for DRM, where the first handle is the primary and the offset is zero. Rows of equal
+/// length map one-to-one; a one-row surplus in names is the debug/virtual primary seed. A removed
+/// or reordered output fails the bounds check and falls back to the primary.
+fn cached_output_index(names: &[String], handles: usize, name: &str) -> Option<usize> {
+    let offset = names.len().saturating_sub(handles);
     names
         .iter()
         .position(|candidate| candidate == name)
@@ -36,21 +32,17 @@ impl State {
 
     /// Borrowed handle for a connector name, primary included.
     ///
-    /// Secondary names are resolved against the cached `layout_outputs` row by name, so no
-    /// `Output::name` allocation happens on the commit path and neither a prepended primary row
-    /// (debug/virtual) nor a connector-only row (DRM) can shift the handle.
+    /// The primary short-circuits to the compositor output. Secondary names resolve against the
+    /// cached `layout_outputs` row by name with the row-length offset, so no `Output::name`
+    /// allocation happens on the commit path and neither a primary seed (debug/virtual) nor a
+    /// primary-in-both-rows layout (DRM) can shift the handle.
     pub(crate) fn output_handle_ref(&self, name: &str) -> &Output {
         if name == self.primary_name {
             return &self.output;
         }
-        cached_output_index(
-            &self.layout_outputs,
-            self.output_handles.len(),
-            &self.primary_name,
-            name,
-        )
-        .and_then(|index| self.output_handles.get(index))
-        .unwrap_or(&self.output)
+        cached_output_index(&self.layout_outputs, self.output_handles.len(), name)
+            .and_then(|index| self.output_handles.get(index))
+            .unwrap_or(&self.output)
     }
 
     /// Output handle for a connector name; the primary output when the name is not driven.
@@ -242,13 +234,17 @@ mod tests {
 
     const PRIMARY: &str = "primary";
 
-    /// DRM: connector-only name row, aligned with the handle row from index zero.
+    /// Real DRM row: `d.surfaces` puts the primary at index zero in BOTH rows, so the offset is zero
+    /// even though `names.first()` is primary. The 0.2.21 first-name offset mapped the second
+    /// connector back onto the primary handle.
     #[test]
-    fn drm_name_row_starts_at_zero() {
-        let names = ["DP-1".to_owned(), "HDMI-1".to_owned()];
-        assert_eq!(cached_output_index(&names, 2, PRIMARY, "HDMI-1"), Some(1));
-        assert_eq!(cached_output_index(&names, 1, PRIMARY, "HDMI-1"), None);
-        assert_eq!(cached_output_index(&names, 2, PRIMARY, "none"), None);
+    fn drm_row_includes_primary_in_both_rows() {
+        let names = ["eDP-1".to_owned(), "HDMI-A-1".to_owned()];
+        assert_eq!(cached_output_index(&names, 2, "eDP-1"), Some(0));
+        assert_eq!(cached_output_index(&names, 2, "HDMI-A-1"), Some(1));
+        // One fewer handle means the first row is the primary seed: it has no handle to resolve.
+        assert_eq!(cached_output_index(&names, 1, "eDP-1"), None);
+        assert_eq!(cached_output_index(&names, 2, "none"), None);
     }
 
     /// Debug mode prepends the primary name while `output_handles` holds only live secondaries.
@@ -259,29 +255,19 @@ mod tests {
             "virtual-1".to_owned(),
             "virtual-2".to_owned(),
         ];
-        assert_eq!(
-            cached_output_index(&names, 2, PRIMARY, "virtual-1"),
-            Some(0)
-        );
-        assert_eq!(
-            cached_output_index(&names, 2, PRIMARY, "virtual-2"),
-            Some(1)
-        );
-        assert_eq!(cached_output_index(&names, 2, PRIMARY, PRIMARY), None);
+        assert_eq!(cached_output_index(&names, 2, "virtual-1"), Some(0));
+        assert_eq!(cached_output_index(&names, 2, "virtual-2"), Some(1));
+        assert_eq!(cached_output_index(&names, 2, PRIMARY), None);
     }
 
-    /// Virtual output seeded from an empty row: one added handle, no primary handle. The last added
-    /// output must resolve to that handle instead of falling back to the primary output.
+    /// Virtual output seeded from an empty row: one added handle, no primary handle.
     #[test]
     fn virtual_output_without_primary_handle_resolves_last_added() {
         let names = [PRIMARY.to_owned(), "virtual-1".to_owned()];
-        assert_eq!(
-            cached_output_index(&names, 1, PRIMARY, "virtual-1"),
-            Some(0)
-        );
+        assert_eq!(cached_output_index(&names, 1, "virtual-1"), Some(0));
     }
 
-    /// Two secondaries resolve to distinct handles; a removed handle is never resolved.
+    /// Two secondaries resolve to distinct handles; names in the seeded prefix have no handle.
     #[test]
     fn two_secondaries_resolve_distinctly_and_stale_rows_do_not() {
         let names = [
@@ -289,14 +275,10 @@ mod tests {
             "virtual-1".to_owned(),
             "virtual-2".to_owned(),
         ];
-        assert_eq!(
-            cached_output_index(&names, 2, PRIMARY, "virtual-1"),
-            Some(0)
-        );
-        assert_eq!(
-            cached_output_index(&names, 2, PRIMARY, "virtual-2"),
-            Some(1)
-        );
-        assert_eq!(cached_output_index(&names, 1, PRIMARY, "virtual-2"), None);
+        assert_eq!(cached_output_index(&names, 2, "virtual-1"), Some(0));
+        assert_eq!(cached_output_index(&names, 2, "virtual-2"), Some(1));
+        // With one handle and a three-name row, both leading names are seeds, not handles.
+        assert_eq!(cached_output_index(&names, 1, PRIMARY), None);
+        assert_eq!(cached_output_index(&names, 1, "virtual-1"), None);
     }
 }

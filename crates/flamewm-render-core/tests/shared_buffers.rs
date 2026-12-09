@@ -118,6 +118,42 @@ fn a_reclaimed_coverage_buffer_is_reused_without_reallocating() {
 }
 
 #[test]
+fn production_text_mask_reuses_coverage_without_allocating() {
+    if !any_font() {
+        return;
+    }
+    // An independent facade supplies the reference pixels for the identity check.
+    let mut buffers = SharedBuffers::new();
+    let expected = buffers.text_mask("Hi", 24.0, 0.0, 24.0).expect("expected");
+    let expected_geometry = (expected.x, expected.y, expected.width, expected.height);
+    let expected_coverage = expected.coverage.clone();
+    buffers.reclaim(expected);
+
+    // Warm the free function's pool with a wider run, then with the measured text.
+    let wide = glyphs::text_mask("a wide sample label", 24.0, 0.0, 24.0).expect("wide");
+    glyphs::reclaim_coverage(wide.coverage);
+    let warm = glyphs::text_mask("Hi", 24.0, 0.0, 24.0).expect("warm");
+    glyphs::reclaim_coverage(warm.coverage);
+
+    let (mask, allocs) =
+        allocations_during(|| glyphs::text_mask("Hi", 24.0, 0.0, 24.0).expect("mask"));
+    assert_eq!(
+        allocs, 0,
+        "steady-state production text_mask must not allocate"
+    );
+    assert_eq!(
+        (mask.x, mask.y, mask.width, mask.height),
+        expected_geometry,
+        "reused path has identical geometry"
+    );
+    assert_eq!(
+        mask.coverage, expected_coverage,
+        "reused path is pixel-identical"
+    );
+    glyphs::reclaim_coverage(mask.coverage);
+}
+
+#[test]
 fn empty_and_zero_size_rasterizations_do_not_dirty_the_shared_buffer() {
     if !any_font() {
         return;

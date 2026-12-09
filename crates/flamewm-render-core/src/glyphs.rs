@@ -5,6 +5,7 @@
 //! font file with `fontdue`. The result feeds the existing `PixelOp::BlendMask`, so text runs
 //! through the same lowering and blending as every other primitive.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -111,6 +112,31 @@ impl SharedBuffers {
     pub fn coverage_capacity(&self) -> usize {
         self.coverage.capacity()
     }
+}
+
+/// Bounded thread-local pool behind the free [`text_mask`] entry point. A mask owns its coverage
+/// until the painter returns it with [`reclaim_coverage`]; the cap stops a repaint sequence from
+/// retaining coverage without limit.
+const COVERAGE_POOL_CAP: usize = 16;
+
+thread_local! {
+    static COVERAGE_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Takes a reusable coverage buffer, or allocates one when the pool is empty.
+fn take_coverage() -> Vec<u8> {
+    COVERAGE_POOL.with(|pool| pool.borrow_mut().pop().unwrap_or_default())
+}
+
+/// Returns a finished mask's coverage to the pool so the next [`text_mask`] refills it instead of
+/// allocating. Buffers beyond [`COVERAGE_POOL_CAP`] are dropped.
+pub fn reclaim_coverage(coverage: Vec<u8>) {
+    COVERAGE_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < COVERAGE_POOL_CAP {
+            pool.push(coverage);
+        }
+    });
 }
 
 /// One rasterized glyph plus the tick of its last use, so the cache can evict the coldest entry.
@@ -769,8 +795,13 @@ pub fn char_index_at(text: &str, size: f32, x: f32) -> Option<usize> {
 /// layout matches a proportional font.
 #[must_use]
 pub fn text_mask(text: &str, size: f32, pen_x: f32, baseline_y: f32) -> Option<TextMask> {
-    let mut coverage = Vec::new();
-    let (x, y, width, height) = rasterize_text_mask(&mut coverage, text, size, pen_x, baseline_y)?;
+    let mut coverage = take_coverage();
+    let Some((x, y, width, height)) =
+        rasterize_text_mask(&mut coverage, text, size, pen_x, baseline_y)
+    else {
+        reclaim_coverage(coverage);
+        return None;
+    };
     Some(TextMask {
         x,
         y,
@@ -900,6 +931,36 @@ mod tests {
     fn empty_text_produces_no_mask() {
         assert!(text_mask("", 14.0, 0.0, 0.0).is_none());
         assert!(text_mask("A", 0.0, 0.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn production_text_mask_reuses_reclaimed_capacity() {
+        if !any_font() {
+            return;
+        }
+        COVERAGE_POOL.with(|pool| pool.borrow_mut().clear());
+        let wide = text_mask("a wide sample label", 24.0, 0.0, 24.0).expect("wide");
+        let capacity = wide.coverage.capacity();
+        reclaim_coverage(wide.coverage);
+        let warm = text_mask("Hi", 24.0, 0.0, 24.0).expect("warm");
+        reclaim_coverage(warm.coverage);
+        let reused = text_mask("Hi", 24.0, 0.0, 24.0).expect("reused");
+        assert_eq!(
+            reused.coverage.capacity(),
+            capacity,
+            "the production path refills the reclaimed buffer"
+        );
+        reclaim_coverage(reused.coverage);
+        COVERAGE_POOL.with(|pool| pool.borrow_mut().clear());
+    }
+
+    #[test]
+    fn coverage_pool_is_bounded() {
+        for _ in 0..COVERAGE_POOL_CAP + 8 {
+            reclaim_coverage(Vec::new());
+        }
+        assert!(COVERAGE_POOL.with(|pool| pool.borrow().len()) <= COVERAGE_POOL_CAP);
+        COVERAGE_POOL.with(|pool| pool.borrow_mut().clear());
     }
 
     #[test]

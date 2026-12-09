@@ -5,7 +5,7 @@ Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (d
 | Feature | Status | Owner / note |
 | --- | --- | --- |
 | JAY-01 Vulkan backend | REJECTED | Canonical: pinned Smithay has no Vulkan renderer, `backend_vulkan` is instance/allocator only, ash is absent from Cargo.lock/cache and the workspace denies unsafe; earlier REOPENED audit row collapsed here |
-| JAY-04 multi-GPU | DONE | Wired: Drm `gpu`/`render_nodes`/`surface_signature` fields (drm/mod.rs:692,696,699), `render::multi_gpu::refresh` (791) and `offload_elements` (1346); earlier "no renderer abstraction" rejection superseded; hardware unverified |
+| JAY-04 multi-GPU | DONE | Wired: Drm `gpu`/`render_nodes`/`surface_signature` fields, `render::multi_gpu::refresh` and `offload_elements` (drm/mod.rs:1355); earlier "no renderer abstraction" rejection superseded; hardware unverified |
 | JAY-02 damage batching/instancing | DONE | X11 render batched strips; render-core transform/scale smear; no Vulkan instancing |
 | JAY-03 direct scanout | DONE | DRM lane pure eligibility precheck; DrmCompositor atomic test remains authority; earlier combined REOPENED row collapsed into this and the GAMESCOPE/JAY-06 rows below |
 | JAY-05 DMA-BUF lifecycle | DONE | Bounded cache/snapshot and scanout feedback wired (`install_scanout_feedback` in drm/outputs.rs:477,560; `refresh_scanout_feedback` in drm/resume.rs:132); dmabuf.rs lane closed |
@@ -27,7 +27,7 @@ Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (d
 | LABWC-07 XWayland lifecycle | DONE | XWM lane event-driven watchers retained |
 | LABWC-08 pointer hit testing | DONE | Wayland input hit cache + native X11 lane |
 | SWAY-01 deadline frame scheduling | DONE | DRM lane vblank anchor |
-| SWAY-02 adaptive render budget | DONE | BuildBudget `admit`/`record` timing wired into the DRM paint loop (state/build_budget.rs:25-40; drm/mod.rs:918,938); earlier "fixed-work budget" rejection superseded; no measured gain claimed |
+| SWAY-02 adaptive render budget | DONE | `BuildBudget::admit`/`BuildBudget::record` timing (state/build_budget.rs:25,43) wired into the DRM paint loop (drm/mod.rs:927,947); earlier "fixed-work budget" rejection superseded; no measured gain claimed |
 | SWAY-03 transactional window updates | DONE | Bounded geometry configure transaction: `GEOMETRY_ACK_TIMEOUT` (state/mod.rs:39), 150 ms deadline and expiry path; earlier "launch now" row superseded |
 | SWAY-04 output-local callbacks | DONE | Commit + DRM lanes |
 | SWAY-05 high-refresh input | DONE | Input lane + native X11 lane |
@@ -35,7 +35,7 @@ Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (d
 | SATELLITE-01 protocol forwarding | DONE | XWM lane |
 | SATELLITE-02 property caching | DONE | XWM lane |
 | SATELLITE-03 O(1) XID lookup | DONE | XWM lane managed_ids index |
-| SATELLITE-04 rootless XWayland | DONE | Rootless surface lifecycle model, `note_lifecycle`/`lifecycle_transition` and tests (xwayland.rs:324,650,1968); earlier "launch now" row superseded |
+| SATELLITE-04 rootless XWayland | DONE | Rootless surface lifecycle model: `note_lifecycle` (xwayland.rs:324), `lifecycle_transition` (658) and rootless lifecycle tests (1968); earlier "launch now" row superseded |
 | SATELLITE-05 fractional scaling | DONE | XWM lane coordinate guard retained |
 | SATELLITE-06 event loop/IPC | DONE | XWM + IPC lanes |
 | SATELLITE-07 clipboard/aux protocols | DONE | XWM lane; compatibility preserved |

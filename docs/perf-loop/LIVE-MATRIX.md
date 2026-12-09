@@ -27,8 +27,8 @@ gate reruns, not a per-feature harness; wiring is cited separately in each evide
 | JAY-01 Vulkan | yes (re-audit) | no | no | n/a | n/a | n/a | n/a | n/a | rejected | canonical REJECTED: pinned Smithay has no Vulkan renderer; `backend_vulkan` is only instance/allocator; ash absent from Cargo.lock/cache; workspace denies unsafe; GLES ideas adopted; FEATURE-MATRIX REOPENED row collapsed |
 | JAY-02 damage batching | yes | yes | yes | yes | yes | yes | no | no | no | X11 strips batched; instancing exists in pinned Smithay GLES; current-wave gates passed (see Fresh evidence) |
 | JAY-03 direct scanout | yes (reopened) | yes | yes | yes | yes | yes | blocked | no | no | per-output gate + counters; scanout feedback wired in drm/outputs.rs:477,560 and drm/resume.rs:132; hardware scanout proof unavailable (blocked); current-wave gates passed (see Fresh evidence) |
-| JAY-04 multi-GPU | yes (reopened) | yes | yes | yes | yes | yes | blocked | no | no | wired: Drm `gpu`/`render_nodes`/`surface_signature` fields (drm/mod.rs:692,696,699), `render::multi_gpu::refresh` (791) and `offload_elements` (1346); prior "not wired" rejection superseded; hardware unverified; gate rerun passed |
-| JAY-05 DMA-BUF | yes | yes | yes | yes | yes | yes | no | no | no | bounded cache + snapshot; scanout feedback wired via install_scanout_feedback (drm/outputs.rs:477,560; handlers.rs:155; drm/resume.rs:132); current-wave gates passed (see Fresh evidence) |
+| JAY-04 multi-GPU | yes (reopened) | yes | yes | yes | yes | yes | blocked | no | no | wired: Drm `gpu`/`render_nodes`/`surface_signature` fields (drm/mod.rs:692,696,699), `render::multi_gpu::refresh` (791) and `offload_elements` (1355); prior "not wired" rejection superseded; hardware unverified; gate rerun passed |
+| JAY-05 DMA-BUF | yes | yes | yes | yes | yes | yes | no | no | no | bounded cache + snapshot; scanout feedback wired via `install_scanout_feedback` (drm/outputs.rs:477,560) and `refresh_scanout_feedback` (drm/resume.rs:132); client hint uses `set_surface_feedback` (handlers.rs:155), not install_scanout_feedback; current-wave gates passed (see Fresh evidence) |
 | JAY-06 explicit sync | yes (reopened) | yes | yes | yes | yes | yes | no | no | no | drm_syncobj hooks; global advertised via ensure_drm_syncobj (drm/mod.rs:805 -> `ensure_drm_syncobj` (state/mod.rs:1347)); implicit EGLFence authoritative; current-wave gates passed (see Fresh evidence) |
 | JAY-07 cursor/colour | yes | yes | yes | yes | yes | yes | blocked | no | no | cursor-only dirty scoping; hardware cursor proof unavailable (blocked); current-wave gates passed (see Fresh evidence) |
 | GAMESCOPE-01 zero-copy | yes | audited | n/a | n/a | n/a | n/a | no | no | no | no explicit readback in audited paths; full pipeline metrics pending |
@@ -47,7 +47,7 @@ gate reruns, not a per-feature harness; wiring is cited separately in each evide
 | LABWC-07 XWayland lifecycle | yes | yes | yes | yes | yes | yes | no | no | no | event-driven watchers; idempotent map/unmap; current-wave gates passed (see Fresh evidence) |
 | LABWC-08 pointer hit test | yes | yes | yes | yes | yes | yes | no | no | no | generation-keyed hit cache; current-wave gates passed (see Fresh evidence) |
 | SWAY-01 deadline scheduling | yes | yes | yes | yes | yes | yes | no | no | no | vblank anchor; current-wave gates passed (see Fresh evidence) |
-| SWAY-02 adaptive budget | yes | yes | yes | yes | yes | yes | no | no | no | canonical status is DONE in FEATURE-MATRIX.md: BuildBudget `admit`/`record` timing wired (state/build_budget.rs:25-40; drm/mod.rs:918,938); prior "fixed-work" rejection and "reopened/not wired" row superseded; no measured gain claimed |
+| SWAY-02 adaptive budget | yes | yes | yes | yes | yes | yes | no | no | no | canonical status is DONE in FEATURE-MATRIX.md: `BuildBudget::admit`/`BuildBudget::record` timing (state/build_budget.rs:25,43) wired at drm/mod.rs:927,947; prior "fixed-work" rejection and "reopened/not wired" row superseded; no measured gain claimed |
 | SWAY-03 transactional updates | yes | yes | yes | yes | yes | yes | no | no | no | bounded 150ms configure transaction; current-wave gates passed (see Fresh evidence) |
 | SWAY-04 output-local callbacks | yes | yes | yes | yes | yes | yes | no | no | no | commit + DRM lanes; current-wave gates passed (see Fresh evidence) |
 | SWAY-05 high-refresh input | yes | yes | yes | yes | yes | yes | no | no | no | input coalescing; current-wave gates passed (see Fresh evidence) |
@@ -75,11 +75,13 @@ gate reruns, not a per-feature harness; wiring is cited separately in each evide
 - **Non-Cargo gates.** All non-Cargo gates pass in this wave; they are not re-cited as
   historical-only evidence.
 - **Wiring, not proof.** JAY-04 multi-GPU is wired (Drm fields drm/mod.rs:692,696,699;
-  `render::multi_gpu::refresh` 791; `offload_elements` 1346);
-  scanout feedback is wired (drm/outputs.rs:477,560; handlers.rs:155;
-  drm/resume.rs:132); `drm_syncobj` is globally advertised via ensure_drm_syncobj
-  (drm/mod.rs:805 -> `ensure_drm_syncobj` (state/mod.rs:1347)); adaptive BuildBudget timing is wired
-  (state/build_budget.rs:25-40; drm/mod.rs:918,938). These are static call-site facts,
+  `render::multi_gpu::refresh` 791; `offload_elements` 1355);
+  scanout feedback is wired via `install_scanout_feedback` (drm/outputs.rs:477,560)
+  and `refresh_scanout_feedback` (drm/resume.rs:132); the client hint path calls
+  `set_surface_feedback` (handlers.rs:155), not `install_scanout_feedback`;
+  `drm_syncobj` is globally advertised at drm/mod.rs:805 via `ensure_drm_syncobj`
+  (state/mod.rs:1347); adaptive timing is wired via `BuildBudget::admit`/`record`
+  (state/build_budget.rs:25,43; drm/mod.rs:927,947). These are static call-site facts,
   not fresh runtime, benchmark or hardware evidence.
 - **Benchmark harness.** The matched marquee comparison shows **no defensible gain**.
   The earlier 16.1%/83.5% render/wait split came from staged 0.2.13 binaries, not a
