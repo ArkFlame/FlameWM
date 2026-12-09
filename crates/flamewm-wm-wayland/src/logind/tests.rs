@@ -19,6 +19,8 @@ pub(super) enum Call {
     PauseDeviceComplete(u32, u32),
     Subscribe,
     SubscribeSleep,
+    /// `Manager.Inhibit("sleep", ...)`, one per delay inhibitor taken.
+    Inhibit,
     ReleaseDevice(u32, u32),
 }
 
@@ -30,6 +32,8 @@ pub(super) struct FakeBus {
     /// Makes `ReleaseDevice` fail, to check that a failed release is logged and not fatal.
     pub(super) release_fails: Cell<bool>,
     pub(super) sleep_queue: RefCell<Option<SleepQueue>>,
+    /// Makes `Manager.Inhibit` fail, to check the fail-open path.
+    pub(super) inhibit_fails: Cell<bool>,
     /// Descriptor reported by `watch_fd`; `None` models a bus without one.
     pub(super) watch_fd_value: Cell<Option<RawFd>>,
     pub(super) session: RefCell<Option<String>>,
@@ -57,6 +61,7 @@ impl FakeBus {
             pump_calls: Cell::new(0),
             release_fails: Cell::new(false),
             sleep_queue: RefCell::new(None),
+            inhibit_fails: Cell::new(false),
             watch_fd_value: Cell::new(None),
             session: RefCell::new(Some(SESSION.to_owned())),
             by_pid: RefCell::new(Some(SESSION.to_owned())),
@@ -231,6 +236,17 @@ impl Bus for FakeBus {
         self.record(Call::SubscribeSleep);
         *self.sleep_queue.borrow_mut() = Some(queue);
         Ok(())
+    }
+
+    fn inhibit_sleep(&self, _who: &str, _reason: &str) -> Result<OwnedFd, LogindError> {
+        self.record(Call::Inhibit);
+        if self.inhibit_fails.get() {
+            return Err(LogindError::plain("Inhibit refused".to_owned()));
+        }
+        // A real descriptor, so dropping it in the session is an honest close.
+        Ok(std::fs::File::open("/dev/null")
+            .expect("open /dev/null")
+            .into())
     }
 
     fn pump(&self) -> Result<(), LogindError> {
@@ -887,6 +903,60 @@ pub(super) fn prepare_for_sleep_is_queued_apart_from_device_events() {
     session.take_events();
     session.ack_pause(1, 2).expect("ack");
     assert_eq!(fake.pause_acks(), vec![(1, 2)]);
+}
+
+/// The sleep delay inhibitor is taken as soon as the session opens, so logind waits for a suspend.
+#[test]
+pub(super) fn sleep_inhibitor_is_held_from_open() {
+    let (session, fake) = session();
+    assert_eq!(fake.count(&Call::Inhibit), 1);
+    assert!(session.holds_sleep_inhibitor());
+}
+
+/// Release gives the inhibitor up for suspend (once); resume re-takes it, and a re-take while one is
+/// held does not ask logind again.
+#[test]
+pub(super) fn sleep_inhibitor_is_released_for_suspend_and_retaken_on_resume() {
+    let (session, fake) = session();
+    fake.signal_sleep(true);
+    assert_eq!(session.take_sleep_events(), vec![SleepEvent::Prepare]);
+    assert!(session.release_sleep_inhibitor());
+    assert!(!session.holds_sleep_inhibitor());
+    assert!(
+        !session.release_sleep_inhibitor(),
+        "a second release has nothing to give up"
+    );
+
+    fake.signal_sleep(false);
+    assert_eq!(session.take_sleep_events(), vec![SleepEvent::Resumed]);
+    session.retake_sleep_inhibitor();
+    assert!(session.holds_sleep_inhibitor());
+    assert_eq!(fake.count(&Call::Inhibit), 2);
+    session.retake_sleep_inhibitor();
+    assert_eq!(
+        fake.count(&Call::Inhibit),
+        2,
+        "a re-take while held is a no-op"
+    );
+}
+
+/// A refused `Inhibit` never blocks the session: it still opens without an inhibitor, and the next
+/// resume tries again.
+#[test]
+pub(super) fn refused_sleep_inhibitor_fails_open() {
+    let fake = Rc::new(FakeBus::new());
+    fake.inhibit_fails.set(true);
+    let bus: Rc<dyn Bus> = fake.clone();
+    let session =
+        LogindSession::open_with_bus(bus, Some("5"), Some("seat0")).expect("session still opens");
+    assert_eq!(fake.count(&Call::Inhibit), 1);
+    assert!(!session.holds_sleep_inhibitor());
+    assert!(session.is_active_flag());
+
+    fake.inhibit_fails.set(false);
+    session.retake_sleep_inhibitor();
+    assert!(session.holds_sleep_inhibitor());
+    assert_eq!(fake.count(&Call::Inhibit), 2);
 }
 
 /// A discarded or failed card is handed back to logind by its `dev_t`.

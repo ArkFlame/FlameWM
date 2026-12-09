@@ -232,6 +232,17 @@ impl Bus for SystemBus {
         Ok(())
     }
 
+    fn inhibit_sleep(&self, who: &str, reason: &str) -> Result<OwnedFd, LogindError> {
+        let manager = self.conn.with_proxy(LOGIN, MANAGER_PATH, TIMEOUT);
+        let (fd,): (DbusFd,) =
+            manager.method_call(MANAGER_IF, "Inhibit", ("sleep", who, reason, "delay"))?;
+        // SAFETY: `into_raw_fd` gives up dbus's ownership, so the returned `OwnedFd` is the only owner;
+        // dropping it releases the inhibitor.
+        #[allow(unsafe_code)]
+        let fd = unsafe { OwnedFd::from_raw_fd(fd.into_raw_fd()) };
+        Ok(fd)
+    }
+
     fn pump(&self) -> Result<(), LogindError> {
         // Drain everything libdbus already buffered: the fd only reports data the kernel holds.
         while self.conn.process(Duration::ZERO)? {}

@@ -257,6 +257,8 @@ pub(super) fn init_backend(
         .bus_fd()
         .ok_or("logind bus has no descriptor")?;
     let session_drm = Rc::clone(&drm);
+    // Set by a `Prepare` that quiesced scanout, consumed by the matching `Resumed`.
+    let mut sleep_quiesced = false;
     handle.insert_source(
         Generic::new(
             BorrowedRawFd(session_fd),
@@ -272,10 +274,39 @@ pub(super) fn init_backend(
             for event in events {
                 on_logind_event(state, &session_drm, event);
             }
-            // Sleep signals are only recorded: logind pauses and resumes the devices itself, and
-            // quiescing here without a matching ResumeDevice could leave scanout stopped.
-            for sleep in session_drm.borrow().session.take_sleep_events() {
-                eprintln!("flamewm-wayland: logind sleep signal {sleep:?}");
+            // Sleep: while the delay inhibitor is held logind waits for us. Scanout is quiesced, then the
+            // inhibitor is released so the suspend proceeds. Resume re-takes it and reuses the kept-fd
+            // resume path. Quiesce only happens while the inhibitor is held, so logind is always waiting
+            // on us and the resume that follows is guaranteed; without it, suspend runs as before.
+            let sleeps = session_drm.borrow().session.take_sleep_events();
+            for sleep in sleeps {
+                match sleep {
+                    crate::logind::SleepEvent::Prepare => {
+                        let held = session_drm.borrow().session.holds_sleep_inhibitor();
+                        if held {
+                            let started = Instant::now();
+                            session_drm.borrow_mut().quiesce();
+                            sleep_quiesced = true;
+                            let flush = started.elapsed();
+                            eprintln!(
+                                "flamewm-wayland: logind PrepareForSleep quiesced flush_ms={} detail=sleep_quiesce",
+                                flush.as_millis()
+                            );
+                            session_drm.borrow().session.release_sleep_inhibitor();
+                        } else {
+                            eprintln!(
+                                "flamewm-wayland: logind PrepareForSleep detail=no_inhibitor_no_quiesce"
+                            );
+                        }
+                    }
+                    crate::logind::SleepEvent::Resumed => {
+                        session_drm.borrow().session.retake_sleep_inhibitor();
+                        eprintln!("flamewm-wayland: logind resumed from sleep detail=sleep_resume");
+                        if std::mem::take(&mut sleep_quiesced) {
+                            on_logind_event(state, &session_drm, LogindEvent::ActivateSession);
+                        }
+                    }
+                }
             }
             // A dead bus is reported once and the watch dropped, never spun on (level-triggered).
             if let Some(error) = session_drm.borrow().session.bus_error() {

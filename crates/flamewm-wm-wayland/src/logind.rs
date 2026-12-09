@@ -120,7 +120,8 @@ pub enum Event {
 
 /// `PrepareForSleep` from logind's manager: the machine is about to suspend, or it has woken up.
 ///
-/// logind takes no reply for this signal (no delay inhibitor is held), so it has no ack counterpart.
+/// While the session holds its delay inhibitor (see [`LogindSession::release_sleep_inhibitor`]) logind
+/// waits for that inhibitor to be released before it suspends, bounded by `InhibitDelayMaxUSec`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SleepEvent {
     /// Logind is about to suspend. Scanout should be quiesced before the machine sleeps.
@@ -252,6 +253,14 @@ pub(crate) trait Bus {
     fn subscribe(&self, session_path: &str, queue: EventQueue) -> Result<(), LogindError>;
     /// Starts `PrepareForSleep` delivery into `queue`.
     fn subscribe_sleep(&self, queue: SleepQueue) -> Result<(), LogindError>;
+    /// `org.freedesktop.login1.Manager.Inhibit("sleep", who, reason, "delay")`: the returned descriptor
+    /// holds a sleep delay until it is closed. Fails by default so a bus without it degrades cleanly.
+    fn inhibit_sleep(&self, who: &str, reason: &str) -> Result<OwnedFd, LogindError> {
+        let _ = (who, reason);
+        Err(LogindError::plain(
+            "sleep delay inhibitor not supported by this bus".to_owned(),
+        ))
+    }
     /// Dispatches buffered messages without blocking. An `Err` means the connection is unusable:
     /// the caller must stop using it, not retry it in a loop.
     fn pump(&self) -> Result<(), LogindError>;
@@ -288,6 +297,27 @@ struct Inner {
     /// Set once the bus failed. Pumping stops, the descriptor is no longer offered, and the reason
     /// stays available through [`LogindSession::bus_error`].
     bus_error: Option<LogindError>,
+    /// The sleep delay inhibitor, held while the session is live. `None` after a release for suspend
+    /// and when `Inhibit` failed (fail open: suspend then proceeds without waiting for us).
+    sleep_inhibitor: Option<OwnedFd>,
+}
+
+/// Why the session asks logind for a sleep delay. Shown in `loginctl list-inhibitors`.
+const SLEEP_INHIBIT_WHO: &str = "flamewm";
+const SLEEP_INHIBIT_REASON: &str = "quiesce scanout before suspend";
+
+/// Takes the sleep delay inhibitor. Fail open: a refusal is logged and the session carries on without
+/// one, so suspend is never blocked by this compositor.
+fn acquire_sleep_inhibitor(bus: &dyn Bus) -> Option<OwnedFd> {
+    match bus.inhibit_sleep(SLEEP_INHIBIT_WHO, SLEEP_INHIBIT_REASON) {
+        Ok(fd) => Some(fd),
+        Err(error) => {
+            eprintln!(
+                "flamewm-wayland: logind sleep inhibitor unavailable: {error} detail=fail_open"
+            );
+            None
+        }
+    }
 }
 
 impl Inner {
@@ -656,6 +686,7 @@ impl LogindSession {
             pending: Vec::new(),
             paused_devices: BTreeSet::new(),
             bus_error: None,
+            sleep_inhibitor: None,
         }));
         let events = EventQueue::new();
         let sleep = SleepQueue::new();
@@ -663,6 +694,8 @@ impl LogindSession {
         // is queued and still flips `is_active()` later.
         bus.subscribe(&session_path, events.clone())?;
         bus.subscribe_sleep(sleep.clone())?;
+        // Held for the whole live session; the sleep handler releases it only around suspend.
+        inner.borrow_mut().sleep_inhibitor = acquire_sleep_inhibitor(bus.as_ref());
         if let Some(note) = validated.note {
             eprintln!("flamewm-wayland: logind session {session_path} detail={note}");
         }
@@ -738,6 +771,33 @@ impl LogindSession {
     pub fn bus_wants_write(&self) -> bool {
         let inner = self.inner.borrow();
         inner.bus_error.is_none() && inner.bus.wants_write()
+    }
+
+    /// Whether the sleep delay inhibitor is currently held, so logind waits for this process before
+    /// it suspends.
+    pub fn holds_sleep_inhibitor(&self) -> bool {
+        self.inner.borrow().sleep_inhibitor.is_some()
+    }
+
+    /// Gives up the sleep delay inhibitor so logind may suspend. Returns whether one was held. The
+    /// descriptor is closed here, which is the release logind waits for; the caller does its scanout
+    /// quiesce before calling this.
+    pub fn release_sleep_inhibitor(&self) -> bool {
+        self.inner.borrow_mut().sleep_inhibitor.take().is_some()
+    }
+
+    /// Takes the sleep delay inhibitor again after resume. A no-op when one is already held. Fail open:
+    /// a refused `Inhibit` is logged and the session continues without it.
+    pub fn retake_sleep_inhibitor(&self) {
+        let bus = {
+            let inner = self.inner.borrow();
+            if inner.sleep_inhibitor.is_some() || inner.bus_error.is_some() {
+                return;
+            }
+            Rc::clone(&inner.bus)
+        };
+        let fd = acquire_sleep_inhibitor(bus.as_ref());
+        self.inner.borrow_mut().sleep_inhibitor = fd;
     }
 
     /// Drains the `PrepareForSleep` notifications seen since the last call, in order. Sleep is not a
