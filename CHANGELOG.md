@@ -1,4 +1,4 @@
-## Unreleased — security and robustness fixes
+## 0.2.35 — security, lock-session and robustness milestone
 
 Unit and gate scope only. Runtime proof is UNVERIFIED for every item; no cargo or git run in this writer pass.
 
