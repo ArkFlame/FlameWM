@@ -12,12 +12,15 @@ Do not duplicate the matrices: canonical statuses/dimensions live in
 ownership in `docs/perf-loop/CPU-CAMPAIGN-REGISTRY.md`; raw runs in
 `docs/perf-loop/evidence/`. This ledger only routes to them.
 
-Verification scale (R1–R8 slice landed as 0.2.33 / `34ea1b48f`, lockfile `c39455cc`):
-default **7549** tests, feature-enabled **7640** tests, both cargo checks clean and
-seven non-Cargo gates clean. Earlier landed 0.2.32 gate: 7518 / 7607 tests
-(`CHANGELOG.md`); current-wave 182 suites / 7454 tests and targeted
-`assistant+lock+applications` 314/314 (`LIVE-MATRIX.md`). All are test evidence only;
-none is hardware proof. R1–R8 and frontier rows cite the landed 0.2.33 commits.
+Verification scale (HEAD `19e3b635f`, 0.2.34 wave): default **7553** tests, DRM+multi-GPU
+(feature-enabled) **7645** tests, 182 suites (`CHANGELOG.md` 0.2.34). Tag note: `v0.2.34` =
+`50f46ee21` has Cargo.toml/CHANGELOG at 0.2.33 but Cargo.lock at 0.2.34; repaired by
+`ecb6a661f` (tag untouched). Deb sha256 `e3d2a74113076fb2c0451f596a212c1ac16e7d0cfce15449870527a2c266717b`
+is identical on Kingston; staged bins are byte-identical to the deb. Commits after the tag
+(`ecb6a661f`, `3dc4bef13`, `19e3b635f`) are not in that deb. Earlier landed gates: 0.2.33
+R1–R8 slice (`34ea1b48f`, lockfile `c39455cc`) 7549 / 7640, seven non-Cargo gates clean;
+0.2.32 7518 / 7607 (`CHANGELOG.md`); targeted `assistant+lock+applications` 314/314
+(`LIVE-MATRIX.md`). All are test evidence only; none is hardware proof.
 
 States: `CLOSED` verified in the stated scope · `WIRED` compiled, live proof pending ·
 `OPEN` scouting, no landed fix · `BLOCKED` exact blocker + unblock condition ·
@@ -93,7 +96,7 @@ Never read these rows as hardware proof.
 | REV-FENCE | Revision-fence-only settings freshness | reactor / shell | derived-change refresh guard | 0.2.29 `b04c49054` | — | derived-only changes must refresh despite unchanged revision; stale snapshots still rejected | REJECTED | CONTROL-RELIABILITY-0.2.29.md |
 | DBUS-ACK | D-Bus method-return as completion ack | reactor/dbus | `polkit_agent` reply path | 0.2.29 `b04c49054` | — | method_return is sent before outcome; ack semantics must wait for cancel/result | REJECTED | docs/backlog/remaining-audit.md |
 | LOCK-05-AUTH | X root property as lock authority | wm-x11 / docs | `_FLAMEWM_SESSION_LOCKED` | 0.2.32 `1a2aafd8f` | — | defense-in-depth only; any display-access client can spoof the property | REJECTED as authority | CHANGELOG 0.2.32 |
-| DEFER-DPMS | DPMS-off gating | wm-wayland/drm | DPMS gate | 0.2.25 `60a8d1e1e` | — | deferred, not implemented | OPEN | LIVE-MATRIX.md §Fresh evidence |
+| DEFER-DPMS | DPMS-off gating | wm-wayland/drm | DPMS gate | 0.2.25 `60a8d1e1e` | — | deferred, not implemented; no wlr-output-power or ext-idle-notify protocol support | OPEN | LIVE-MATRIX.md §Fresh evidence; scout verdict |
 | DEFER-FRAME-TIME | Recursive frame-time estimation | wm-wayland/frame pacing | frame-time journal | 0.2.25 `60a8d1e1e` | KWIN | deferred, not implemented | OPEN | DISCOVERY-WAVE-0.2.24.md |
 | DEFER-VRR-CURSOR | VRR cursor handling | wm-wayland/drm | cursor cadence | 0.2.25 `60a8d1e1e` | GAMESCOPE | deferred, not implemented | OPEN | LIVE-MATRIX.md |
 | DEFER-PRESENT-GRID | Gamescope present-target re-anchoring | wm-wayland/frame pacing | present target | 0.2.25 `60a8d1e1e` | GAMESCOPE | deferred, not implemented | OPEN | LIVE-MATRIX.md |
@@ -112,16 +115,49 @@ measurement. States remain the six defined above.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | RESP-01 | Physical input-to-photon latency | docs (scout) / unassigned | `input_dispatch` → `dispatch_scene` → `scene_flip` probes | 0.2.33 `34ea1b48f` | KDE / cosmic precedent, read-only | probes + matched-latency harness landed; physical measurement not executed | USER-OWNED — needs physical display and input-to-photon capture | docs/BACKLOG.md, PHASE-PROBES row |
 | RESP-02 | Stroke / drawing damage scoping | render-x11 / render-core | XOR stroke-coverage damage + independent analytic oracle | 0.2.33 `34ea1b48f` | — | unit with independent oracle + gate | CLOSED | CHANGELOG.md 0.2.33 |
-| REC-01 | DRM recovery steps 1–4 | wm-wayland/drm | vblank/`frame_submitted` gating + generation; generation-tagged removable timers; device-loss epoch quiescence; per-output retry escalation + `last_good_mode` rollback | 0.2.33 `34ea1b48f` | — | compile + unit + gate; rescan B found a second error in one epoch can permanently quiesce the backend — fix in flight by another owner, not landed here | WIRED | CHANGELOG.md 0.2.33 |
+| REC-01 | DRM recovery steps 1–4 | wm-wayland/drm | vblank/`frame_submitted` gating + generation; generation-tagged removable timers; device-loss epoch quiescence; per-output retry escalation + `last_good_mode` rollback | 0.2.33 `34ea1b48f`; rescan-B fix 0.2.34 `bca50f9a4` (in tag) | — | compile + unit + gate; rescan-B second error (one epoch permanently quiescing the backend) fixed in code: error epochs reset per device loss; real fault/vblank proof USER-OWNED | WIRED | CHANGELOG.md 0.2.33, 0.2.34 |
 | REC-01-PROOF | Real DRM/KMS vblank and fault proof | docs (scout) / unassigned | DRM vblank and device-loss paths | — | — | no fault-injection or KMS vblank run | BLOCKED — console takeover unsafe; unblock with safe console + real vblank/fault capture | DRM-PREFLIGHT-0.2.24.md, docs/SESSION-RECOVERY.md |
 | REC-02 | Session / systemd integration | docs (scout) / unassigned | logind session path | — | — | handoff topic; live logind not exercised | OPEN | docs/BACKLOG.md, docs/SESSION-LOGOUT.md |
 | REC-03 | Portal ScreenCast advertisement removal | shell / portal | ScreenCast advertisement, `XDG_CURRENT_DESKTOP` routing | 0.2.33 `34ea1b48f` | — | 8/8 routing checks + gate; real backend not exercised | CLOSED | CHANGELOG.md 0.2.33 |
-| REC-03-REAL | Real portal backends / PipeWire | docs (scout) / unassigned | portal ScreenCast stream owner | — | `.vendor/cosmic-epoch` (idea only) | no real backend or PipeWire stream proof | BLOCKED — no real portal backend in the harness; unblock with a real portal + PipeWire capture run | docs/perf-loop/evidence/BROWSER-GATE-FEASIBILITY.md |
+| REC-03-REAL | Real portal backends / PipeWire | docs (scout) / unassigned | portal ScreenCast stream owner | — | `.vendor/cosmic-epoch` (idea only) | no real backend or PipeWire stream proof; ScreenCast has no provider, route xdg-desktop-portal-wlr untested | BLOCKED — no real portal backend in the harness; unblock with a real portal + PipeWire capture run | docs/perf-loop/evidence/BROWSER-GATE-FEASIBILITY.md |
 | REC-04 | Service freshness (launcher / catalog) | docs (scout) / unassigned | catalog refresh path | — | — | handoff topic; unit only where landed | OPEN | docs/BACKLOG.md, docs/backlog/remaining-audit.md |
 | RESP-03 | PSS attribution gap (~40 MB heap/anon) | docs (scout) / unassigned | unattributed `[heap]`/`[anon]` | — | — | handoff topic; needs massif or allocation hook | OPEN | docs/PERF_HOTLIST.md row 15 |
-| LAT-MEASURE | Matched latency and PSS measurement | perf harness / unassigned | matched-latency harness output | — | — | harness landed (LAT-HARNESS); measurement not executed | OPEN | docs/BACKLOG.md, LAT-HARNESS row |
+| LAT-MEASURE | Matched latency and PSS measurement | perf harness / unassigned | matched-latency harness output | — | — | trials 0232, 0233, 0234 INVALID (no xtest_rc, dirty tree, no epoch fields, compositor motion_events_s=0); baseline lacks phase probes, so phase values are unavailable, not zero; no valid measurement | OPEN | docs/perf-loop/evidence/matched-latency-0232-0233/, docs/perf-loop/evidence/matched-latency-0233-0234/, MATCHED-GATES row, NEG-05 |
 | VIS-01 | Visual frame-sequence proof | docs (scout) / unassigned | visual capture harness | — | — | no frame-sequence capture yet | OPEN | docs/BACKLOG.md, docs/perf-loop/LOG.md |
 | LIVE-GATES | Hardware cursor / multi-output / Firefox / Steam / logout | docs (scout) / unassigned | DRM cursor path, session paths | — | — | capability only; no live runs | BLOCKED — no safe console, Firefox/Steam absent, logout ends session; unblock with user-owned live session | DRM-PREFLIGHT-0.2.24.md, LIVE-MATRIX.md §Unverified scenarios |
+
+## D2. 0.2.34 rescan-B repairs — landed in HEAD, unit proof only
+
+Unit-test scope only. Rows marked "post-tag" are in HEAD but not in the `v0.2.34` tag or its deb.
+Hardware DRM, polkit and live-session proof is USER-OWNED for every row here.
+
+| ID | Component / mechanism | Owner (typed) | Source symbol | Commit | Upstream ref | Verification scope | State | Evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| DRM-REARM | DRM stall token, `ActivateSession` re-arm, retry flag | wm-wayland/drm | stall token, `ActivateSession` re-arm, retry flag | 0.2.34 `3dc4bef13` (post-tag) | — | unit only; stale watchdog fires no longer clear a live token; no DRM fault run | WIRED | CHANGELOG.md 0.2.34; hardware USER-OWNED |
+| POLKIT-BUS-REAP | Polkit bus-dismiss reap | reactor / polkit | bus cancel path | 0.2.34 `3dc4bef13` (post-tag) | — | unit only; cancel-after-submit reap was UI-path only before this commit | CLOSED | CHANGELOG.md 0.2.35-unreleased |
+| DISPATCH-SCENE-LABEL | `dispatch_scene` phase label = action→scene-flag take | wm-wayland / profiler | `dispatch_scene` probe | 0.2.34 `3dc4bef13` (post-tag) | — | unit; label measures action→scene-flag take, NOT build time | WIRED | PHASE-PROBES row; MATCHED-GATES row |
+| PHASE-BUILD-END | `dispatch_scene` build-end probe | wm-wayland / profiler | build-end probe | — | — | not landed; no build-time measurement exists | OPEN | DISPATCH-SCENE-LABEL row |
+| MUT-RECONNECT | Mutation worker reconnect | reactor / dbus | mutation worker reconnect | 0.2.34 `3dc4bef13` (post-tag) | — | unit only; no live bus restart | WIRED | CHANGELOG.md 0.2.34 |
+| MATCHED-GATES | Matched-latency validity gates: clock-domain independent, epoch containment, helper exit, per-arm phase, reasons | perf harness | `scripts/perf/matched-latency` validity gates | 0.2.34 `19e3b635f` (post-tag) | — | fixture tests only; no valid trial yet | CLOSED | LAT-MEASURE row; NEG-05 |
+
+## D3. Scout-reported gaps — open or closed by scout, owners unassigned unless stated
+
+No landed fix exists for any OPEN row. Scout closures carry no artifact path in this writer's brief.
+
+| ID | Component / mechanism | Owner (typed) | Source symbol | Commit | Upstream ref | Verification scope | State | Evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| SESS-F1-UNITS | Session user units | docs (scout) / unassigned | user unit files | — | — | scout gap; live systemd user session not exercised | OPEN | REC-02 (scout F1) |
+| SESS-F4-INHIBIT | Suspend delay inhibitor | docs (scout) / unassigned | logind inhibitor | — | — | scout gap; no landed fix | OPEN | REC-02 (scout F4) |
+| SESS-F6-ENV | `WAYLAND_DISPLAY` / same-UID environment | docs (scout) / unassigned | session environment | — | — | scout gap; no landed fix | OPEN | REC-02 (scout F6) |
+| PORTAL-PKG | Portal packaging | shell / portal | portal packaging | — | — | packaged portal files stale; no landed fix | OPEN | REC-03 (scout) |
+| PORTAL-SHOT | Screenshot portal, non-interactive | shell / portal | silent Screenshot path | — | — | returns without user consent; no consent gate | OPEN | REC-03 (scout) |
+| CTRL-MUT-RECONNECT | Control mutation reconnect | reactor / control | control mutation path | — | — | scout-reported; distinct from MUT-RECONNECT until scope confirmed | OPEN | scout |
+| DESK-SYNC-BUS | Desktop startup synchronous bus calls | flamewm-desktop | main.rs:173, 240, 295 | — | — | blocking D-Bus on startup path | OPEN | scout |
+| LAYOUT-FSYNC | Layout persistence fsync on UI thread | desktop-core | persistence.rs:202 | — | — | fsync on UI thread | OPEN | scout |
+| CURSOR-IO | Cursor first-use disk I/O | render / cursor | cursor.rs:227-274 | — | — | disk I/O on first cursor use | OPEN | scout |
+| FULLSCREEN-HIDDEN | Fullscreen hidden-surface element work | wm-wayland/scene | scene.rs:277-291 | — | — | element work for hidden surfaces under fullscreen | OPEN | scout |
+| SOCKET-F3 | Stale Wayland socket | wm-wayland | socket cleanup | — | — | closed by scout | CLOSED | scout F3 verdict |
+| DEX-F5 | dex | unassigned | dex | — | — | closed by scout | CLOSED | scout F5 verdict |
 
 ## E. Negative measurements and proof gaps (must be quoted, not omitted)
 
@@ -138,3 +174,8 @@ measurement. States remain the six defined above.
   `LIVE-MATRIX.md` §Historical claims.
 - `NEG-04` Source presence, wiring and unit tests are never labelled hardware proof;
   every row in section B stays `WIRED` or `BLOCKED` until a fresh runtime run exists.
+- `NEG-05` Matched-latency trials 0232, 0233 and 0234 are INVALID: no `xtest_rc`, dirty
+  tree, no epoch fields, compositor `motion_events_s=0`. The baseline lacks phase probes, so
+  its phase values are unavailable, not zero. Verdict: NO-GAIN / insufficient evidence.
+  Evidence: `docs/perf-loop/evidence/matched-latency-0232-0233/`,
+  `docs/perf-loop/evidence/matched-latency-0233-0234/`.

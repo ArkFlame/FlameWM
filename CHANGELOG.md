@@ -1,8 +1,14 @@
+## 0.2.35-unreleased — post-tag corrections
+
+- Correction to 0.2.34: the polkit cancel-after-submit reap was UI-path only until `3dc4bef13`; the bus-dismiss path now reaps too (unit tests only).
+- Commits after the `v0.2.34` tag (`50f46ee21`) and absent from its deb: `ecb6a661f` (manifest/changelog repair), `3dc4bef13` (DRM stall token, `ActivateSession` re-arm, retry flag, `dispatch_scene` label, mutation worker reconnect), `19e3b635f` (matched-latency validity gates). The stall-token and dispatch-label lines of 0.2.34 describe this post-tag work.
+- No version bump. Hardware and live-session proof remains user-owned.
+
 ## 0.2.34 — rescan correctness and phase coverage
 
 - Brightness direct writes fence older pending fallbacks; one sysfs read per key and a reused signal worker reduce input-path work.
 - DRM error epochs reset on each new device loss, preventing permanent quiescence; stale watchdog fires no longer clear a live stall token.
-- Polkit cancel-after-submit kills and reaps the helper and settles once; stroke damage emits merged row-run bands instead of per-pixel rects.
+- Polkit cancel-after-submit kills and reaps the helper and settles once on the UI path (bus-dismiss reap: see 0.2.35-unreleased); stroke damage emits merged row-run bands instead of per-pixel rects.
 - Pointer and nested-submit phase probes cover the actual marquee path; `matched-latency` validity gate is clock-domain independent.
 - Verification: default 182 suites / 7553 tests and DRM+multi-GPU 7645 tests pass.
 
