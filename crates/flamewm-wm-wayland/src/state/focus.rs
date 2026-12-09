@@ -167,6 +167,9 @@ impl State {
 
     /// A press on an `on_demand` or `exclusive` layer gives that layer the keyboard. Other
     /// presses never move keyboard focus to a layer. Never runs while a lock is active.
+    ///
+    /// A live exclusive Top/Overlay layer keeps the keyboard (see `set_focus`), so a press on any
+    /// other layer leaves focus alone. The exclusive layer itself stays clickable.
     pub fn focus_layer_on_press(&mut self, press_focus: Option<&WlSurface>) {
         if self.session_locked {
             return;
@@ -176,6 +179,14 @@ impl State {
         };
         // A press can land on a subsurface of the layer; the layer root is what owns focus.
         let root = layer_root_of(pressed);
+        // Same predicate `pin_focus_to_exclusive_layer` pins with: the pinned layer blocks every
+        // other layer's click-focus.
+        if self
+            .exclusive_layer_surface()
+            .is_some_and(|exclusive| exclusive != root)
+        {
+            return;
+        }
         let Some(layer) = self.live_layer_for(&root) else {
             return;
         };

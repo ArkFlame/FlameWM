@@ -301,11 +301,36 @@ pub(crate) fn clamp_point_to_layout(x: f64, y: f64, outputs: &[Rect]) -> (f64, f
 /// Lifts an output-local layer zone (`non_exclusive_zone` of that output's map) to layout
 /// coordinates on `output`, clipped to the output.
 pub(crate) fn zone_in_layout(output: Rect, zone: Rect) -> Rect {
-    let left = (output.x + zone.x).max(output.x);
-    let top = (output.y + zone.y).max(output.y);
-    let right = (output.x + zone.x + zone.w).min(output.x + output.w);
-    let bottom = (output.y + zone.y + zone.h).min(output.y + output.h);
-    Rect::new(left, top, (right - left).max(0), (bottom - top).max(0))
+    // i64 throughout: a layer client can send a zone near i32::MAX, which must not wrap in release
+    // builds. Every edge is clamped into the output, so the narrowing casts below are exact.
+    let (ox, oy) = (i64::from(output.x), i64::from(output.y));
+    let out_right = ox + i64::from(output.w);
+    let out_bottom = oy + i64::from(output.h);
+    let left = (ox + i64::from(zone.x)).max(ox).min(out_right);
+    let top = (oy + i64::from(zone.y)).max(oy).min(out_bottom);
+    let right = (ox + i64::from(zone.x) + i64::from(zone.w))
+        .min(out_right)
+        .max(left);
+    let bottom = (oy + i64::from(zone.y) + i64::from(zone.h))
+        .min(out_bottom)
+        .max(top);
+    Rect::new(
+        left as i32,
+        top as i32,
+        (right - left) as i32,
+        (bottom - top) as i32,
+    )
+}
+
+/// Primary-output layer zone: [`zone_in_layout`]'s clamp, with the full `output` as the fallback
+/// when the zone is degenerate (empty, negative or entirely outside the output).
+pub(crate) fn primary_zone_in_layout(output: Rect, zone: Rect) -> Rect {
+    let clipped = zone_in_layout(output, zone);
+    if clipped.w <= 0 || clipped.h <= 0 {
+        output
+    } else {
+        clipped
+    }
 }
 
 /// Unmanaged struts that reserve space on output `name`. A strut belongs to the output its X11
@@ -420,6 +445,38 @@ mod migration_tests {
             Rect::new(1000, 0, 1280, 800)
         );
         assert_eq!(zone_in_layout(output, Rect::new(0, 0, 0, 0)).w, 0);
+    }
+
+    #[test]
+    fn hostile_layer_zone_is_clamped_without_wrapping() {
+        let output = Rect::new(0, 0, 1280, 800);
+        // exclusive_zone = i32::MAX on every edge must not wrap in release arithmetic.
+        let huge = Rect::new(i32::MAX, i32::MAX, i32::MAX, i32::MAX);
+        assert_eq!(zone_in_layout(output, huge), Rect::new(1280, 800, 0, 0));
+        // Negative extremes that wrap when added: the zone ends before the output starts.
+        let wrapped = Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        assert_eq!(zone_in_layout(output, wrapped).w, 0);
+        assert_eq!(primary_zone_in_layout(output, wrapped), output);
+    }
+
+    #[test]
+    fn primary_zone_falls_back_to_full_output_when_degenerate() {
+        let output = Rect::new(0, 0, 1280, 800);
+        // Wrapped negative y and height: the clamp drops the top and leaves nothing.
+        assert_eq!(
+            primary_zone_in_layout(output, Rect::new(0, -40, 1280, -800)),
+            output
+        );
+        // Entirely outside the output (below it): empty after clipping, so fall back.
+        assert_eq!(
+            primary_zone_in_layout(output, Rect::new(0, 900, 1280, 100)),
+            output
+        );
+        // A healthy top panel survives unchanged.
+        assert_eq!(
+            primary_zone_in_layout(output, Rect::new(0, 32, 1280, 768)),
+            Rect::new(0, 32, 1280, 768)
+        );
     }
 
     #[test]

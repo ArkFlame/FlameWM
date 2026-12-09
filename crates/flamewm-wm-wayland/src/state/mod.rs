@@ -1023,7 +1023,9 @@ impl State {
         let zone: Rectangle<i32, Logical> = map.non_exclusive_zone();
         let size = (self.output_size.w, self.output_size.h);
         let struts = self.struts_on(&self.primary_name, size);
-        work_area_with_dock(
+        let output = Rect::new(0, 0, self.output_size.w, self.output_size.h);
+        primary_work_area(
+            output,
             Rect::new(zone.loc.x, zone.loc.y, zone.size.w, zone.size.h),
             &struts,
             self.dock_reserve,
@@ -1551,11 +1553,72 @@ pub fn reserve_struts(area: Rect, struts: impl Iterator<Item = [i32; 4]>) -> Rec
 
 /// [`reserve_struts`] for the already-folded per-edge maximum.
 fn reserve_struts_max(area: Rect, [left, right, top, bottom]: [i32; 4]) -> Rect {
-    let x0 = area.x + left;
-    let y0 = area.y + top;
-    let x1 = (area.x + area.w - right).max(x0);
-    let y1 = (area.y + area.h - bottom).max(y0);
-    Rect::new(x0, y0, x1 - x0, y1 - y0)
+    // i64 with saturating narrowing: a client strut near i32::MAX must not wrap the edges.
+    let saturate = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let (ax, ay) = (i64::from(area.x), i64::from(area.y));
+    let x0 = ax + i64::from(left);
+    let y0 = ay + i64::from(top);
+    let x1 = (ax + i64::from(area.w) - i64::from(right)).max(x0);
+    let y1 = (ay + i64::from(area.h) - i64::from(bottom)).max(y0);
+    Rect::new(
+        saturate(x0),
+        saturate(y0),
+        saturate(x1 - x0),
+        saturate(y1 - y0),
+    )
+}
+
+/// Primary output work area: its layer zone (clamped onto `output`, full output when degenerate),
+/// then the folded struts and the Dock reserve. The result is clamped back into `output`, so it
+/// has a non-negative size and never leaves the output.
+fn primary_work_area(
+    output: Rect,
+    zone: Rect,
+    struts: &[[i32; 4]],
+    dock: Option<(ReserveEdge, i32)>,
+) -> Rect {
+    let zone = crate::output_layout::primary_zone_in_layout(output, zone);
+    let area = work_area_with_dock(zone, struts, dock);
+    crate::output_layout::zone_in_layout(output, area)
+}
+
+#[cfg(test)]
+mod primary_work_area_tests {
+    use super::*;
+
+    const OUTPUT: Rect = Rect::new(0, 0, 1280, 800);
+
+    fn inside(rect: Rect) -> bool {
+        rect.w >= 0
+            && rect.h >= 0
+            && rect.x >= 0
+            && rect.y >= 0
+            && rect.x + rect.w <= OUTPUT.w
+            && rect.y + rect.h <= OUTPUT.h
+    }
+
+    #[test]
+    fn wrapped_negative_zone_falls_back_to_the_full_output() {
+        // Negative y and height from a hostile exclusive_zone: no usable zone, so full output.
+        assert_eq!(
+            primary_work_area(OUTPUT, Rect::new(0, -40, 1280, -800), &[], None),
+            OUTPUT
+        );
+    }
+
+    #[test]
+    fn hostile_strut_near_i32_max_keeps_the_area_inside_the_output() {
+        let struts = [[0, 0, i32::MAX, i32::MAX]];
+        let area = primary_work_area(OUTPUT, Rect::new(0, 0, 1280, 800), &struts, None);
+        assert!(inside(area), "{area:?} escaped the output");
+        assert_eq!(area.h, 0);
+    }
+
+    #[test]
+    fn healthy_zone_passes_through_unchanged() {
+        let zone = Rect::new(0, 32, 1280, 768);
+        assert_eq!(primary_work_area(OUTPUT, zone, &[], None), zone);
+    }
 }
 
 #[cfg(test)]

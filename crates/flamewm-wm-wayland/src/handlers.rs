@@ -1094,13 +1094,25 @@ impl PointerConstraintsHandler for State {
 
     /// A lock committed a cursor position hint. The warp happens when the lock ends (see
     /// `State::settle_lock_hint` and `release_constraint`), not here: the pointer is still locked.
+    /// Only a lock that is currently active may hint. An unfocused lock never took effect, so its
+    /// hint is dropped, and any queued hint from this surface is cleared with it.
     fn cursor_position_hint(
         &mut self,
         surface: &WlSurface,
-        _pointer: &PointerHandle<Self>,
+        pointer: &PointerHandle<Self>,
         location: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) {
-        self.lock_hint = Some((surface.clone(), location));
+        let active =
+            with_pointer_constraint(surface, pointer, |c| c.is_some_and(|c| c.is_active()));
+        if active {
+            self.lock_hint = Some((surface.clone(), location));
+        } else if self
+            .lock_hint
+            .as_ref()
+            .is_some_and(|(queued, _)| queued == surface)
+        {
+            self.lock_hint = None;
+        }
     }
 }
 
