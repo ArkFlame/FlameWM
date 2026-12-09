@@ -1943,12 +1943,16 @@ impl Drm {
                         .iter_mut()
                         .find(|out| u32::from(out.crtc) == crtc)
                     {
-                        out.refresh_token = None;
+                        // Check the generation before touching the token: a stale timer from an
+                        // unplugged surface must not clear the live token of a replugged one.
                         render = timer_generation_matches(
                             (crtc, generation),
                             u32::from(out.crtc),
                             out.generation,
                         );
+                        if render {
+                            out.refresh_token = None;
+                        }
                     }
                 }
                 if render {

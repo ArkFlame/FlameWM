@@ -37,7 +37,10 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
             index += 1;
             continue;
         }
-        let gone = d.surfaces.remove(index);
+        let mut gone = d.surfaces.remove(index);
+        // Cancel the stall and refresh timers with the surface: they hold its CRTC and generation,
+        // and would otherwise fire against a replugged output on the same CRTC.
+        d.cancel_surface_timers(&mut gone);
         sync_pointer_layout(d, state);
         // A wl_output removed mid-lock takes its lock surface and cover entry with it.
         state.forget_lock_output(&gone.output.name());
