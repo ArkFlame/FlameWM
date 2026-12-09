@@ -1,5 +1,5 @@
 use super::*;
-use flamewm_wm_x11::startup_safety::{KILL_REAP_LIMIT, wait_bounded};
+use flamewm_wm_x11::startup_safety::{KILL_REAP_LIMIT, reap_after_kill, wait_bounded};
 
 /// Recovery action for one supervisor abort path, paired with the typed failure record that
 /// describes it. Keeping both in one value lets the supervisor record and act atomically, and
@@ -75,8 +75,8 @@ pub(super) fn start_optional(
             Ok(mut running) => match startup_grace(&mut running, parent, stop_requested) {
                 Ok(()) => return Ok(running),
                 Err(error) if running.child.try_wait().ok().flatten().is_none() => {
-                    let _ = running.child.kill();
-                    let _ = running.child.wait();
+                    // Bounded reap, as in stop_role: a child in uninterruptible sleep is abandoned.
+                    let _ = reap_after_kill(&mut running.child, KILL_REAP_LIMIT);
                     return Err(error);
                 }
                 Err(error) => session_diagnostics::log(label, &error),

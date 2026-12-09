@@ -92,7 +92,9 @@ impl DeviceWatch {
     pub fn spawn(notify: impl Fn() + Send + 'static) -> io::Result<Self> {
         let uevents = uevent_socket().ok();
         let mounts = File::open("/proc/self/mountinfo")?;
-        let (stop_rx, stop_tx) = rustix::pipe::pipe().map_err(io::Error::from)?;
+        // CLOEXEC: the stop pipe must not leak into children spawned by the session.
+        let (stop_rx, stop_tx) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(io::Error::from)?;
         let thread = thread::Builder::new()
             .name("device-watch".into())
             .spawn(move || {

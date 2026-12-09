@@ -6,8 +6,17 @@ use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+/// Longest [`ChildPipe::wait`] blocks its caller. The shell calls it on the event-loop thread, so a
+/// helper stuck in uninterruptible sleep must not freeze the UI. Past this limit the child is
+/// abandoned: it is no longer waited on, the kernel reaps it whenever it finally exits, and the
+/// caller gets `TimedOut`.
+const REAP_LIMIT: Duration = Duration::from_millis(250);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 std::thread_local! {
     static WAIT_CALLS: Cell<usize> = const { Cell::new(0) };
@@ -128,11 +137,13 @@ impl ChildPipe {
         rustix::process::kill_process(raw, rustix::process::Signal::KILL).map_err(io::Error::from)
     }
 
-    /// Closes stdin and waits for the child to exit. Repeated calls do not wait twice; they
-    /// return `NotFound` after the first successful reap.
+    /// Closes stdin and waits for the child to exit, for at most [`REAP_LIMIT`]. Repeated calls do
+    /// not wait twice; they return `NotFound` after the first successful reap.
     ///
     /// # Errors
-    /// Returns the wait error.
+    /// Returns the wait error, or `TimedOut` when the child is still running at the deadline (for
+    /// example stuck in uninterruptible sleep). A timed-out child is left unreaped, so `Drop` makes
+    /// one more bounded attempt; it is then abandoned, never blocked on.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.close_stdin();
         if self.reaped {
@@ -141,7 +152,19 @@ impl ChildPipe {
                 "child already reaped",
             ));
         }
-        let status = self.child.wait()?;
+        let deadline = Instant::now() + REAP_LIMIT;
+        let status = loop {
+            match self.child.try_wait()? {
+                Some(status) => break status,
+                None if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "child still running at the reap deadline; abandoned",
+                    ));
+                }
+            }
+        };
         self.reaped = true;
         WAIT_CALLS.with(|count| count.set(count.get() + 1));
         Ok(status)
