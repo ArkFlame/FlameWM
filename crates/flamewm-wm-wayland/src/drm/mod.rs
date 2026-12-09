@@ -1034,7 +1034,8 @@ impl Drm {
         // with it so only a pure cursor repaint is ever scoped to fewer outputs; motion applied
         // below is merged back into it.
         let dirty = state.take_redraw();
-        let mut scene_dirty = state.take_scene_dirty();
+        // A fast ring that ended or was deferred owes one full scrub paint (taken by the build below).
+        let mut scene_dirty = state.take_scene_dirty() || state.snap_preview.scrub_owed();
         let scope = dirty_scope(
             dirty,
             scene_dirty,
@@ -1047,7 +1048,9 @@ impl Drm {
                 .iter()
                 .any(|out| out.frames.needs_retry || out.frames.sync_waited_ms > 0),
         );
-        let scoped = scope == DirtyScope::Cursor;
+        // A visible snap ring can span outputs, and only the cursor-only paint redraws it, so a
+        // ring-visible paint wakes every output instead of the cursor's outputs alone.
+        let scoped = scope == DirtyScope::Cursor && !state.snap_preview.is_visible();
         // One owned name per paint; the previous name is only borrowed until this loop ends.
         let mut cursor_name = state.output_name_under_pointer();
         let previous_cursor = self.cursor_output.as_deref();
@@ -1108,12 +1111,14 @@ impl Drm {
 
         // Cursor first: it is the topmost element and the one the cursor plane can take. It is rebuilt
         // on every paint, since its position is the common reason to paint at all.
-        let cursor = state.cursors.elements(
+        let mut cursor = state.cursors.elements(
             &mut self.renderer,
             &state.cursor_status,
             state.pointer,
             state.output_scale(),
         );
+        // The snap ring rides right after the cursor, so a ring move is a cursor-only paint.
+        render::append_snap_preview(state, &mut self.renderer, &mut cursor);
         let cached = self.scene.take();
         // Same rule as `scene_build`: a cached scene and no scene change makes this a cursor-only paint.
         let cursor_only = cached.is_some() && !scene_dirty;
@@ -1124,6 +1129,9 @@ impl Drm {
                 // Pointer motion: the window, decoration and backdrop elements are still valid, so
                 // only the cursor slice of the cached list is swapped.
                 crate::pointer_stats::bump(crate::pointer_stats::Event::PaintCursorOnly);
+                if state.snap_preview.is_visible() {
+                    crate::pointer_stats::bump(crate::pointer_stats::Event::RingCursorOnly);
+                }
                 let count = cursor.len();
                 scene
                     .elements
@@ -1140,6 +1148,10 @@ impl Drm {
                     Ok(()) => {
                         // Same blurred desktop capture as the winit path, so DRM menus and titlebars match.
                         crate::pointer_stats::bump(crate::pointer_stats::Event::PaintFullScene);
+                        if state.snap_preview.is_visible() {
+                            crate::pointer_stats::bump(crate::pointer_stats::Event::RingFullScene);
+                        }
+                        state.snap_preview.clear_scrub();
                         // The stale-surface sweep walks every tracked surface, so it runs only when the scene is
                         // rebuilt; a cursor-only paint draws the cached list and cannot see a dead key.
                         sweep_dead_surface_outputs(|| state.prune_dead_surface_outputs());
@@ -1167,6 +1179,8 @@ impl Drm {
                         // `next`. Meanwhile the last scene is shown with its cursor, so the frame is
                         // never blank; with no scene yet there is nothing to show, so the paint waits.
                         state.defer_scene_build(next.saturating_duration_since(started));
+                        // A ring shown over a stale scene owes a full scrub when the build finally lands.
+                        state.snap_preview.defer_scrub();
                         let Some(mut scene) = stale else {
                             return;
                         };

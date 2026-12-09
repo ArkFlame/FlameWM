@@ -41,8 +41,36 @@ struct RingKey {
     radius: u32,
 }
 
+/// Parses `FLAMEWM_RESIZE_RING_FAST`. Only an explicit `0` or `false` selects the previous
+/// full-scene ring; unset or any other value keeps the cursor-slice ring.
+pub(crate) fn ring_fast_from_env(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false")
+    )
+}
+
+/// Process-wide kill switch, read from the environment once at first use.
+pub(crate) fn ring_fast() -> bool {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| {
+        ring_fast_from_env(std::env::var("FLAMEWM_RESIZE_RING_FAST").ok().as_deref())
+    })
+}
+
+/// Whether the next paint must be a full scene paint. Only the cursor-slice ring needs a scrub:
+/// it can leave a ghost edge once it is hidden or a paint that showed it was deferred. The
+/// kill-switch ring lives in the scene, so every change already repaints it.
+pub(crate) const fn scrub_due(fast: bool, ring_ended: bool, deferred_while_visible: bool) -> bool {
+    fast && (ring_ended || deferred_while_visible)
+}
+
 pub struct SnapPreview {
     accent: u32,
+    /// `FLAMEWM_RESIZE_RING_FAST` read once: true puts the ring in the cursor slice.
+    fast: bool,
+    /// Set when a fast ring ends or a paint showing it is deferred; the next paint is full.
+    scrub_owed: bool,
     shown: Option<Shown>,
     /// Key of `strips`; `None` while no ring is cached.
     key: Option<RingKey>,
@@ -65,6 +93,8 @@ impl Default for SnapPreview {
     fn default() -> Self {
         Self {
             accent: flamewm_api::settings::DEFAULT_ACCENT_RGB,
+            fast: ring_fast(),
+            scrub_owed: false,
             shown: None,
             key: None,
             strips: Vec::new(),
@@ -115,9 +145,12 @@ impl SnapPreview {
                 self.now().saturating_duration_since(t) < std::time::Duration::from_millis(16)
             });
         if paced {
-            // Defer to the next frame (one raster per frame at most) and ask for that paint.
+            // Defer to the next frame (one raster per frame at most). A paint is owed only when the
+            // deferred frame differs from what is already pending or shown: a repeated sub-step
+            // motion changes nothing a frame could show, and the pending one already owes a paint.
+            let owed = self.pending.or(self.shown.map(|s| s.frame));
             self.pending = Some(frame);
-            return true;
+            return owed != Some(frame);
         }
         self.pending = None;
         self.ensure_ring((frame.w, frame.h));
@@ -125,7 +158,33 @@ impl SnapPreview {
         before != (self.shown, self.key)
     }
 
-    /// Hides the preview and drops its buffers. Returns whether it was visible.
+    /// Whether a ring is visible. A visible ring spans outputs, so the paint wakes every output.
+    pub fn is_visible(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    /// Whether the ring rides the cursor slice (`FLAMEWM_RESIZE_RING_FAST` not disabled).
+    pub fn fast(&self) -> bool {
+        self.fast
+    }
+
+    /// Whether the next paint owes a full scene scrub.
+    pub fn scrub_owed(&self) -> bool {
+        self.scrub_owed
+    }
+
+    /// Called once the scrub paint has built the full scene.
+    pub fn clear_scrub(&mut self) {
+        self.scrub_owed = false;
+    }
+
+    /// Called when a paint that showed the ring was deferred: the next paint must be full.
+    pub fn defer_scrub(&mut self) {
+        self.scrub_owed |= scrub_due(self.fast, false, self.is_visible());
+    }
+
+    /// Hides the preview and drops its buffers. Returns whether it was visible. A fast ring
+    /// that ends owes one full scrub paint so no ghost edge survives in the cursor-only frames.
     pub fn hide(&mut self) -> bool {
         self.pending = None;
         if self.shown.take().is_none() {
@@ -133,6 +192,7 @@ impl SnapPreview {
         }
         self.strips.clear();
         self.key = None;
+        self.scrub_owed |= scrub_due(self.fast, true, false);
         true
     }
 
@@ -320,6 +380,104 @@ mod tests {
             Some((last.w, last.h)),
             "cached ring matches the last frame ({rasters} rasters)"
         );
+    }
+
+    #[test]
+    fn paced_resize_reports_only_real_changes() {
+        let mut preview = SnapPreview::default();
+        let base = std::time::Instant::now();
+        preview.clock = Some(base);
+        preview.show(FRAME);
+        let resized = Rect {
+            w: FRAME.w + 1,
+            ..FRAME
+        };
+        assert!(
+            preview.show(resized),
+            "the first deferred frame is owed a paint"
+        );
+        assert!(
+            !preview.show(resized),
+            "the same deferred frame adds no paint: the pending one already owes it"
+        );
+        assert!(preview.is_visible());
+        let newer = Rect {
+            w: FRAME.w + 2,
+            ..FRAME
+        };
+        assert!(preview.show(newer), "a new deferred frame is owed a paint");
+        preview.settle();
+        assert_eq!(preview.shown.map(|s| s.frame.w), Some(newer.w));
+    }
+
+    #[test]
+    fn kill_switch_defaults_on_and_only_zero_or_false_disables() {
+        assert!(ring_fast_from_env(None));
+        assert!(ring_fast_from_env(Some("1")));
+        assert!(ring_fast_from_env(Some("")));
+        assert!(!ring_fast_from_env(Some("0")));
+        assert!(!ring_fast_from_env(Some(" 0 ")));
+        assert!(!ring_fast_from_env(Some("False")));
+        assert!(ring_fast_from_env(Some("no")));
+    }
+
+    #[test]
+    fn scrub_is_owed_only_by_a_fast_ring_ending_or_deferring() {
+        assert!(scrub_due(true, true, false), "a fast ring ending scrubs");
+        assert!(
+            scrub_due(true, false, true),
+            "a deferred visible paint scrubs"
+        );
+        assert!(!scrub_due(true, false, false));
+        assert!(
+            !scrub_due(false, true, true),
+            "the kill switch never scrubs"
+        );
+    }
+
+    #[test]
+    fn ending_a_fast_ring_owes_one_scrub_until_the_paint_takes_it() {
+        let mut preview = SnapPreview {
+            fast: true,
+            ..SnapPreview::default()
+        };
+        preview.show(FRAME);
+        assert!(!preview.scrub_owed());
+        assert!(preview.hide());
+        assert!(preview.scrub_owed());
+        preview.clear_scrub();
+        assert!(!preview.scrub_owed());
+        assert!(
+            !preview.hide(),
+            "hiding again changes nothing and owes nothing"
+        );
+        assert!(!preview.scrub_owed());
+    }
+
+    #[test]
+    fn kill_switch_ring_never_owes_a_scrub() {
+        let mut preview = SnapPreview {
+            fast: false,
+            ..SnapPreview::default()
+        };
+        preview.show(FRAME);
+        preview.hide();
+        preview.show(FRAME);
+        preview.defer_scrub();
+        assert!(!preview.scrub_owed());
+    }
+
+    #[test]
+    fn deferred_visible_paint_owes_a_scrub() {
+        let mut preview = SnapPreview {
+            fast: true,
+            ..SnapPreview::default()
+        };
+        preview.defer_scrub();
+        assert!(!preview.scrub_owed(), "nothing visible, nothing to scrub");
+        preview.show(FRAME);
+        preview.defer_scrub();
+        assert!(preview.scrub_owed());
     }
 
     #[test]

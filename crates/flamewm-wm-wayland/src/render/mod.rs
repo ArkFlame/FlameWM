@@ -640,12 +640,24 @@ pub fn build_elements_into(state: &State, renderer: &mut GlowRenderer, out: &mut
     let scale = state.output_scale();
     let mut decorations = state.decorations.borrow_mut();
     decorations.retain(|window| state.model.get(window).is_some());
-    // Topmost: the snap preview is drawn over every window while a move grab targets a snap.
-    out.extend(state.snap_preview.elements(renderer, scale));
+    // Kill switch only: the fast ring lives in the cursor slice (`append_snap_preview`) instead.
+    if !state.snap_preview.fast() {
+        // Topmost: the snap preview is drawn over every window while a grab targets a snap.
+        out.extend(state.snap_preview.elements(renderer, scale));
+    }
     // Visit the scene directly instead of materialising `front_to_back(state)`: that Vec cloned a
     // LayerSurface/WlSurface per owner on every painted frame, only to be iterated once. The same
     // append body runs, so element order, identities and damage behaviour are unchanged.
     scene_elements_walk_into(state, renderer, &mut decorations, false, out);
+}
+
+/// Appends the snap-preview ring to the cursor slice, directly after the cursor elements. The ring
+/// is topmost above the windows and below the cursor, the same z-order the scene walk gave it.
+/// Living in the cursor slice lets a ring move repaint the cursor alone instead of the scene.
+pub fn append_snap_preview(state: &State, renderer: &mut GlowRenderer, out: &mut Vec<Elem>) {
+    if state.snap_preview.fast() {
+        out.extend(state.snap_preview.elements(renderer, state.output_scale()));
+    }
 }
 
 /// Elements for `items` in front-to-back order. `capture` builds the scene under a Dock backdrop:
@@ -1265,7 +1277,8 @@ pub fn render_frame(state: &mut State) {
     // byte-identical frame. Consume the scene flag and skip that paint: every path that changes
     // pixels calls `request_paint`/`request_redraw` and sets it again. A dump arms its own scene
     // flag through `request_redraw`, and the lock screen never takes this path.
-    let scene_dirty = state.take_scene_dirty();
+    // A fast ring that ended or was deferred owes one full scrub paint (`snap_preview::scrub_due`).
+    let scene_dirty = state.take_scene_dirty() || state.snap_preview.scrub_owed();
     // The gate now comes from the typed frame-pacing facade shared with the tty backend. Its four
     // inputs are the ones the inline condition read, so the decision and the pixels stay identical.
     if crate::state::nested_frame(
@@ -1309,6 +1322,8 @@ fn render_into(
     // One bump per observed scene change; a cursor-only frame leaves the generation untouched.
     if scene_dirty {
         bump_scene_generation();
+        // The full rebuild below clears any ring ghost; the scrub is paid by this paint.
+        state.snap_preview.clear_scrub();
     }
     let generation = scene_generation();
     let scene_scale = state.output_scale();
@@ -1364,6 +1379,7 @@ fn render_into(
                         scene_scale,
                         state.session_locked,
                     ));
+                    append_snap_preview(state, backend.renderer(), &mut elements);
                     elements
                 };
                 let cursor_len = cursor.len();

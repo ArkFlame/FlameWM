@@ -345,7 +345,11 @@ impl State {
                             crate::model::Managed::band_drawn,
                         );
                         let ring = frame_for_client(rect, band);
-                        if self.snap_preview.show(ring) {
+                        // The ring is a cursor-slice element: the common tail repaints the cursor
+                        // alone (resize-paced), so a ring move never rebuilds the scene. Kill
+                        // switch `FLAMEWM_RESIZE_RING_FAST=0`: the ring lives in the scene again.
+                        let ring_changed = self.snap_preview.show(ring);
+                        if ring_changed && !self.snap_preview.fast() {
                             self.request_paint();
                             painted = true;
                         }

@@ -22,9 +22,13 @@ pub enum Event {
     FrameQueued = 4,
     /// A frame that was queued from a cursor-only paint.
     FrameQueuedCursorOnly = 5,
+    /// A cursor-only paint while a snap ring is visible: the ring rode the cursor slice.
+    RingCursorOnly = 6,
+    /// A full scene paint while a snap ring is visible (kill switch, scrub, or a scene change).
+    RingFullScene = 7,
 }
 
-const EVENTS: usize = 6;
+const EVENTS: usize = 8;
 
 static COUNTS: [AtomicU64; EVENTS] = [const { AtomicU64::new(0) }; EVENTS];
 
@@ -69,11 +73,13 @@ impl Snapshot {
             "FLAMEWM-WAYLAND-POINTER tick={tick} window=1000ms cursor={cursor_path} \
              motion_events_s={motion_in} motion_applied_s={applied} \
              motion_per_frame={per_frame:.2} paints_cursor_only_s={} paints_full_scene_s={} \
-             frames_queued_s={} cursor_plane_moves_s={}",
+             frames_queued_s={} cursor_plane_moves_s={} ring_cursor_only_s={} ring_full_scene_s={}",
             self.get(Event::PaintCursorOnly),
             self.get(Event::PaintFullScene),
             self.get(Event::FrameQueued),
             self.get(Event::FrameQueuedCursorOnly),
+            self.get(Event::RingCursorOnly),
+            self.get(Event::RingFullScene),
         )
     }
 }
