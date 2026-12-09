@@ -1,10 +1,11 @@
 //! Public span guards, points, counters, and memory gauges.
 
+use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::span as registry;
-use crate::{enabled, now_cpu_ns, now_mono_ns};
+use crate::{enabled, nearest_rank, now_cpu_ns, now_mono_ns};
 
 /// RAII span guard returned by [`start`]. The span is recorded when it is dropped.
 ///
@@ -118,6 +119,113 @@ impl ProfilePoint {
         }
         SpanGuard::begin_at(self.idx)
     }
+}
+
+// Opt-in phase-latency rings. Only the three named phases are retained; a
+// disabled build pays one `enabled()` branch per record and holds no samples.
+pub(crate) const PHASE_LABELS: [&str; 3] = ["input_dispatch", "dispatch_scene", "scene_flip"];
+const PHASE_RING_CAP: usize = 512;
+
+/// One report-window latency summary for a single phase.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PhaseSummary {
+    pub(crate) label: &'static str,
+    pub(crate) count: u64,
+    pub(crate) max_ns: u64,
+    pub(crate) p50_ns: u64,
+    pub(crate) p95_ns: u64,
+    pub(crate) p99_ns: u64,
+}
+
+struct PhaseState {
+    count: u64,
+    max_ns: u64,
+    next: usize,
+    ring: [u64; PHASE_RING_CAP],
+}
+
+impl PhaseState {
+    const fn new() -> Self {
+        Self {
+            count: 0,
+            max_ns: 0,
+            next: 0,
+            ring: [0; PHASE_RING_CAP],
+        }
+    }
+
+    fn record(&mut self, ns: u64) {
+        self.count += 1;
+        self.max_ns = self.max_ns.max(ns);
+        self.ring[self.next] = ns;
+        self.next = (self.next + 1) % PHASE_RING_CAP;
+    }
+
+    fn take(&mut self, label: &'static str) -> PhaseSummary {
+        if self.count == 0 {
+            return PhaseSummary {
+                label,
+                count: 0,
+                max_ns: 0,
+                p50_ns: 0,
+                p95_ns: 0,
+                p99_ns: 0,
+            };
+        }
+        let mut samples = self.ring[..self.count.min(PHASE_RING_CAP as u64) as usize].to_vec();
+        samples.sort_unstable();
+        let summary = PhaseSummary {
+            label,
+            count: self.count,
+            max_ns: self.max_ns,
+            p50_ns: nearest_rank(&samples, 50),
+            p95_ns: nearest_rank(&samples, 95),
+            p99_ns: nearest_rank(&samples, 99),
+        };
+        self.count = 0;
+        self.max_ns = 0;
+        self.next = 0;
+        summary
+    }
+}
+
+const fn phase_states() -> [PhaseState; 3] {
+    [PhaseState::new(), PhaseState::new(), PhaseState::new()]
+}
+
+static PHASES: Mutex<[PhaseState; 3]> = Mutex::new(phase_states());
+
+fn phase_slot(label: &'static str) -> Option<usize> {
+    PHASE_LABELS.iter().position(|known| *known == label)
+}
+
+/// Record one phase occurrence in nanoseconds. Static labels only; no-op
+/// beyond one branch when profiling is off or the label is not a known phase.
+pub fn record_phase(label: &'static str, elapsed_ns: u64) {
+    if !enabled() {
+        return;
+    }
+    if let Some(i) = phase_slot(label) {
+        PHASES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())[i]
+            .record(elapsed_ns);
+    }
+}
+
+/// Drain every non-empty phase ring for the report.
+pub(crate) fn take_phase_summaries() -> Vec<PhaseSummary> {
+    if !enabled() {
+        return Vec::new();
+    }
+    PHASES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, state)| state.count > 0)
+        .map(|(i, state)| state.take(PHASE_LABELS[i]))
+        .collect()
 }
 
 const MAX_COUNTERS: usize = 128;
@@ -240,6 +348,44 @@ pub(crate) fn counter_reset_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_summary_uses_nearest_rank_percentiles() {
+        let mut s = PhaseState::new();
+        for i in 1..=20u64 {
+            s.record(i * 10);
+        }
+        let sum = s.take(PHASE_LABELS[0]);
+        assert_eq!(sum.label, "input_dispatch");
+        assert_eq!(sum.count, 20);
+        assert_eq!(sum.p50_ns, 100);
+        assert_eq!(sum.p95_ns, 190);
+        assert_eq!(sum.p99_ns, 200);
+        assert_eq!(sum.max_ns, 200);
+    }
+
+    #[test]
+    fn phase_take_resets_but_ring_wrap_keeps_true_max() {
+        let mut s = PhaseState::new();
+        s.record(9_000);
+        for _ in 0..PHASE_RING_CAP {
+            s.record(1);
+        }
+        let sum = s.take(PHASE_LABELS[2]);
+        assert_eq!(sum.label, "scene_flip");
+        assert_eq!(sum.count, PHASE_RING_CAP as u64 + 1);
+        assert_eq!(sum.max_ns, 9_000);
+        assert_eq!(sum.p99_ns, 1);
+        assert_eq!(s.take(PHASE_LABELS[2]).count, 0);
+    }
+
+    #[test]
+    fn only_known_phase_labels_have_slots() {
+        assert_eq!(phase_slot("input_dispatch"), Some(0));
+        assert_eq!(phase_slot("dispatch_scene"), Some(1));
+        assert_eq!(phase_slot("scene_flip"), Some(2));
+        assert_eq!(phase_slot("render"), None);
+    }
 
     #[test]
     fn counter_reset_drains() {

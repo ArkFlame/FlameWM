@@ -11,6 +11,8 @@ FORCE=0
 [[ ${1:-} == --force ]] && FORCE=1
 command -v cc >/dev/null || { echo "build-input-helper: cc unavailable" >&2; exit 2; }
 [[ -r "$SRC" ]] || { echo "build-input-helper: missing $SRC" >&2; exit 2; }
+grep -q 'inject_start_ms=%ld inject_end_ms=%ld' "$SRC" || {
+  echo "build-input-helper: helper lacks monotonic inject timestamps" >&2; exit 2; }
 if (( ! FORCE )) && [[ -x "$OUT" && "$OUT" -nt "$SRC" ]]; then
   echo "$OUT"
   exit 0

@@ -10,6 +10,7 @@ pub(super) fn kept_fd_resume(
     d.resume_input();
     for out in &mut d.surfaces {
         out.frames.wake();
+        out.retry_attempts = 0;
         if let Err(error) = out.compositor.reset_state() {
             eprintln!(
                 "flamewm-wayland: reset failed on {}: {error}",
@@ -19,7 +20,6 @@ pub(super) fn kept_fd_resume(
     }
     d.paused = false;
     d.retry_scheduled = false;
-    d.retry_attempts = 0;
     // The session was taken away, so any flip that was in flight is gone and the deadline it
     // consumed says nothing about this one: a resumed startup that never presents gets a fresh,
     // equally bounded one.
@@ -117,15 +117,15 @@ pub(super) fn rebuild(
     d.formats = formats;
     d.paused = false;
     d.retry_scheduled = false;
-    d.retry_attempts = 0;
     d.resume_input();
     let handle = d.handle.clone();
     let again = Rc::clone(drm);
     // The replacement device needs its own event source; the old one watches a dead descriptor and
     // stays registered (calloop has no cheap removal) but never reports again.
-    handle.insert_source(notifier, move |event, metadata, state| {
+    let token = handle.insert_source(notifier, move |event, metadata, state| {
         on_drm_event(state, &again, event, metadata.take());
     })?;
+    d.set_drm_event_token(token);
     scan_connectors(&mut d, state)?;
     // `refresh_feedback` above cleared the stale snapshot and bumped the epoch; now that the new
     // output rung and renderer formats are known, publish the Scanout preference once more.

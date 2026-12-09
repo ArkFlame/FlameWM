@@ -5,6 +5,7 @@ use crate::startup::{
     MAX_PAGEFLIP_RECOVERIES, PAGEFLIP_STALL, PAGEFLIP_STALL_WINDOW, StallAction, stall_action,
     stall_detail,
 };
+use crate::state::timer_generation_matches;
 use smithay::desktop::layer_map_for_output;
 
 /// Paints through the shared compositor if it is not already in use.
@@ -90,10 +91,14 @@ pub(super) fn on_first_frame_deadline(state: &mut State, drm: &Rc<RefCell<Drm>>)
 /// decided is [`stall_action`]: a late vblank clears the flag and nothing happens, a flip still in flight
 /// gets a bounded device reset and repaint (logged with the driver), and a run of stalls that survives
 /// the budget stops the compositor with [`PAGEFLIP_STALL`] so the session wrapper can fall back.
+///
+/// The timer also carries the generation that armed it: a stale timer of a disconnected CRTC must
+/// never reset a healthy surface that now owns the same CRTC.
 pub(super) fn on_pageflip_stall(
     state: &mut State,
     drm: &Rc<RefCell<Drm>>,
     crtc: u32,
+    generation: u64,
 ) -> TimeoutAction {
     let Ok(mut d) = drm.try_borrow_mut() else {
         // A paint is running on this thread: look again once the window of this flip has passed.
@@ -106,6 +111,13 @@ pub(super) fn on_pageflip_stall(
     else {
         return TimeoutAction::Drop;
     };
+    let current = u32::from(d.surfaces[index].crtc);
+    let current_generation = d.surfaces[index].generation;
+    if !timer_generation_matches((crtc, generation), current, current_generation) {
+        // The CRTC was reused by a newer surface: this timer has no authority over it.
+        d.surfaces[index].stall_token = None;
+        return TimeoutAction::Drop;
+    }
     let Some(queued_at) = d.surfaces[index].flip_queued_at else {
         d.surfaces[index].stall_token = None;
         return TimeoutAction::Drop;
@@ -210,8 +222,50 @@ pub(super) fn on_drm_event(
             };
             d.on_vblank(state, crtc, drm, vblank);
         }
-        DrmEvent::Error(error) => eprintln!("flamewm-wayland: drm error: {error}"),
+        DrmEvent::Error(error) => {
+            let Ok(mut d) = drm.try_borrow_mut() else {
+                return;
+            };
+            if !quiesce_drm_error(&mut d.error_quiesced) {
+                return;
+            }
+            // smithay's notifier returns PostAction::Continue even for DrmEvent::Error, so a
+            // log-only handler spins. One structured line, then silence until activation.
+            eprintln!("flamewm-wayland: drm error quiesced: {error}");
+            stage_line(Stage::Drm, StageStatus::Fail, "drm_error_quiesced");
+            if let Some(token) = d.drm_event_token.take() {
+                d.handle.remove(token);
+            }
+            d.cancel_all_timers();
+            for out in &mut d.surfaces {
+                out.frames.park();
+            }
+            d.first_frame.pause();
+        }
     }
+}
+
+/// A quiesced DRM error may be rebuilt once on this activation. Without an error the normal resume
+/// path is untouched; a second activation in the same epoch gets no further attempt.
+fn activation_unlocks_rebuild(drm: &Rc<RefCell<Drm>>) -> bool {
+    let mut d = drm.borrow_mut();
+    if !d.error_quiesced {
+        return true;
+    }
+    d.unlock_error_rebuild()
+}
+
+/// Restores the notifier, deadline and full redraw after a successful activation. A kept token or
+/// deadline makes the corresponding step a no-op.
+fn finish_activation(state: &mut State, drm: &Rc<RefCell<Drm>>) {
+    {
+        let mut d = drm.borrow_mut();
+        if let Err(error) = d.rearm_drm_notifier(drm) {
+            eprintln!("flamewm-wayland: drm notifier re-arm failed: {error}");
+        }
+        d.arm_first_frame_deadline(drm);
+    }
+    state.request_full_redraw();
 }
 
 /// One logind event. Pauses stop scanout and then answer logind; resumes reclaim the device.
@@ -246,8 +300,17 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                 }
             }
         }
-        LogindEvent::Resume { major, minor, fd } => resume_device(state, drm, major, minor, fd),
+        LogindEvent::Resume { major, minor, fd } => {
+            if !activation_unlocks_rebuild(drm) {
+                return;
+            }
+            resume_device(state, drm, major, minor, fd);
+            finish_activation(state, drm);
+        }
         LogindEvent::ActivateSession => {
+            if !activation_unlocks_rebuild(drm) {
+                return;
+            }
             let resumed = {
                 let mut d = drm.borrow_mut();
                 match kept_fd_resume(&mut d, state, drm) {
@@ -262,6 +325,7 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
             };
             if resumed {
                 stage_line(Stage::Drm, StageStatus::Ok, "session resumed");
+                finish_activation(state, drm);
                 render_all(state, drm);
             }
         }

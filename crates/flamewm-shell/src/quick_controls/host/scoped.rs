@@ -82,26 +82,3 @@ impl core::fmt::Display for OpenFailure {
         f.write_str(&self.reason)
     }
 }
-
-/// Fetches the current settings over the control session for one popup open. A failed connect
-/// or call keeps the last snapshot (nonfatal: the popup still opens with the previous values).
-pub(crate) fn refresh_settings_for_open(state: &std::rc::Rc<std::cell::RefCell<HostState>>) {
-    match ControlClient::connect(BusKind::Session) {
-        Ok(client) => {
-            // Windows exist once a popup opens, so the live cursor reload is safe only here.
-            let mut host = state.borrow_mut();
-            host.snapshot.refresh_settings(&client);
-            let HostState {
-                snapshot,
-                cursor_theme,
-                ..
-            } = &mut *host;
-            flamewm_ui_x11::apply_render_acceleration(&snapshot.settings);
-            cursor_theme.sync_snapshot(&snapshot.settings);
-        }
-        Err(error) => eprintln!(
-            "flamewm-quick-control: settings refresh skipped: {}",
-            error.message
-        ),
-    }
-}

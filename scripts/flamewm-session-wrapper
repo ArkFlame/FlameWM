@@ -449,8 +449,11 @@ if [[ -z "${FLAMEWM_SESSION_ATTEMPT:-}" && "${1:-}" != "--check" ]]; then
             && CHAIN_WANTED=1 ;;
     esac
 fi
-# Keep Plasma/KDE isolation: set FlameWM identity only when SDDM did not.
-if [[ -z "${XDG_CURRENT_DESKTOP:-}" ]]; then export XDG_CURRENT_DESKTOP=FlameWM; fi
+# State the session's identity instead of inheriting a foreign desktop: a display manager or a
+# parent session hands its own XDG_CURRENT_DESKTOP to the login session, which would make portal
+# config selection use that desktop's backends. Mirror the Wayland session's correction; never
+# impersonate KDE, and do not touch user or global portal configuration.
+if [[ "${XDG_CURRENT_DESKTOP:-}" != "FlameWM" ]]; then export XDG_CURRENT_DESKTOP=FlameWM; fi
 export XDG_MENU_PREFIX=flamewm-
 # Installed at <prefix>/libexec/flamewm/, the session binary at <prefix>/bin: derive it so a --prefix install
 # (e.g. /usr/local, ~/.local) does not point at a missing /usr/bin binary.

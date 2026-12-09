@@ -7,9 +7,10 @@ mod frame_pacing;
 #[cfg(feature = "drm")]
 pub(crate) use frame_pacing::{
     FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SYNC_WAIT_BUDGET, SceneBuild,
-    SyncWait, pick_gpu, plan_frame_not_before, present_not_before, retry_owed,
-    retry_owed_not_before, scan_failed, scene_build, sync_wait_budget, sync_wait_decision,
-    sync_wait_decision_with_budget,
+    SyncWait, VblankDisposition, VblankSubmission, apply_vblank, next_generation, pick_gpu,
+    plan_frame_not_before, present_not_before, retry_owed, retry_owed_not_before, scan_failed,
+    scene_build, sync_wait_budget, sync_wait_decision, sync_wait_decision_with_budget,
+    timer_generation_matches,
 };
 pub(crate) use frame_pacing::{NestedFrame, nested_frame};
 mod outputs;
@@ -493,6 +494,10 @@ pub struct State {
     /// Set by anything that can change the scene below the cursor (windows, pixels, decorations,
     /// backdrop). A paint that finds it clear reuses the last scene and only swaps the cursor.
     scene_dirty: Cell<bool>,
+    /// Start of the dispatched WM action that set `scene_dirty`, for the `dispatch_scene`
+    /// phase-latency sample. `Some` only while profiling is enabled; consumed once by the paint
+    /// that sets the scene dirty flag, so an unrelated later paint cannot emit a stale sample.
+    pub(crate) phase_action_at: Cell<Option<Instant>>,
     /// Rolling one-second allowance for tty full-scene builds (`drm::BuildBudget`). Read and written
     /// only by the tty paint, which owns `State` mutably there.
     pub build_budget: build_budget::BuildBudget,
@@ -684,6 +689,7 @@ impl State {
             // The first frame is always painted.
             redraw_dirty: Cell::new(true),
             scene_dirty: Cell::new(true),
+            phase_action_at: Cell::new(None),
             build_budget: build_budget::BuildBudget::default(),
             winit_frame_at: Cell::new(None),
             winit_frame_armed: Cell::new(false),

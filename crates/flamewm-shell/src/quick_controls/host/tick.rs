@@ -51,10 +51,9 @@ pub(crate) fn tick_host(
                         continue;
                     }
                 }
-                // Live menu settings: re-read the current settings on every open (no timers).
-                let refresh_start = std::time::Instant::now();
-                refresh_settings_for_open(state);
-                let settings_refresh = refresh_start.elapsed();
+                // Live settings arrive on the signal FD as full snapshot payloads; opening
+                // consumes the already-applied snapshot and never waits on a control call.
+                let settings_refresh = Duration::ZERO;
                 let mut guard = state.borrow_mut();
                 let guard = &mut *guard;
                 // One helper popup at a time: close the current one first,

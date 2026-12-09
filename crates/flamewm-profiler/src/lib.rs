@@ -14,7 +14,8 @@ mod span;
 mod stats;
 
 pub use memory::{MemoryGauge, SmapsSummary, parse_smaps_text};
-pub use point::{CounterPoint, ProfilePoint, SpanGuard, start};
+pub(crate) use point::take_phase_summaries;
+pub use point::{CounterPoint, ProfilePoint, SpanGuard, record_phase, start};
 pub use present_interval::record_present;
 pub use process::{cpu_percent, process_pss_kb, smaps_rollup_kb, vmrss_fallback_kb};
 pub use report::report_window;
@@ -34,6 +35,17 @@ pub(crate) fn now_cpu_ns() -> u64 {
 
 pub(crate) fn now_mono_ns() -> u64 {
     clock_ns(rustix::time::ClockId::Monotonic)
+}
+
+/// Nearest-rank percentile over a sorted slice. Shared by the present-interval
+/// and phase-latency rings so both use the same definition; empty means no
+/// sample, so all percentiles are zero.
+pub(crate) fn nearest_rank(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let rank = (sorted.len() * pct).div_ceil(100).max(1);
+    sorted[rank - 1]
 }
 
 struct Config {

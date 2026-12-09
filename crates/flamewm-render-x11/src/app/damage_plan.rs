@@ -9,9 +9,14 @@
 
 #[cfg(test)]
 use flamewm_render_core::SurfaceDamage;
+use flamewm_render_core::lower::{intersect, scale_rect, stack_bounds};
 use flamewm_render_core::{
-    DamageBuffer, DamageCostInput, DamageStrategy, PaintCommand, Rect, choose_damage_strategy,
+    Color, DamageBuffer, DamageCostInput, DamageStrategy, PaintCommand, Rect,
+    choose_damage_strategy, coalesce_bands,
 };
+
+use crate::native::rounded::clamp_radius;
+use crate::xrender_aa::{fill_row_runs_into, stroke_row_runs_into};
 
 /// Device-pixel rectangle, always inside the window bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,103 +430,245 @@ pub(crate) fn region_translucent(
     (!window_backdrop_present || window_backdrop_unchanged) && !surface_backdrop_present
 }
 
-/// Edge strips for a list whose only differences are rects that moved or resized (same variant,
-/// colour, radius and stroke width), such as the rubber-band marquee. Pixels inside every changed
-/// rect's old-and-new overlap, shrunk by the paint reach, are identical in both frames, so only the
-/// ring between that core and the old-or-new outer box needs repainting. `None` when any other
-/// kind of change is present; the caller then uses the single [`diff_region`] box.
-pub(crate) fn diff_strips(
+/// One premultiplied RGBA pixel. A straight colour is premultiplied once by its coverage, then
+/// composited source-over in command order; a zeroed buffer is the cleared-backbuffer equivalent.
+type CoveragePixel = [u8; 4];
+
+fn premultiply(color: Color, coverage: f32) -> CoveragePixel {
+    let a = (f32::from(color.a) * coverage.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let channel = |value: u8| ((u32::from(value) * u32::from(a) + 127) / 255) as u8;
+    [channel(color.r), channel(color.g), channel(color.b), a]
+}
+
+fn blend_over(dst: CoveragePixel, src: CoveragePixel) -> CoveragePixel {
+    let inv = 255u32 - u32::from(src[3]);
+    let mut out = [0u8; 4];
+    for (index, slot) in out.iter_mut().enumerate() {
+        *slot = (u32::from(src[index]) + (u32::from(dst[index]) * inv + 127) / 255).min(255) as u8;
+    }
+    out
+}
+
+struct CoverageBuffer {
+    region: PixelRegion,
+    pixels: Vec<CoveragePixel>,
+}
+
+impl CoverageBuffer {
+    fn new(region: PixelRegion) -> Self {
+        Self {
+            region,
+            pixels: vec![[0u8; 4]; region.area() as usize],
+        }
+    }
+
+    fn blend(&mut self, x: i32, y: i32, src: CoveragePixel) {
+        let right = self.region.x.saturating_add(self.region.width as i32);
+        let bottom = self.region.y.saturating_add(self.region.height as i32);
+        if x < self.region.x || y < self.region.y || x >= right || y >= bottom {
+            return;
+        }
+        let index = (y - self.region.y) as usize * self.region.width as usize
+            + (x - self.region.x) as usize;
+        self.pixels[index] = blend_over(self.pixels[index], src);
+    }
+}
+
+fn bounded_region(region: PixelRegion, viewport: (u32, u32)) -> Option<PixelRegion> {
+    let x0 = region.x.max(0);
+    let y0 = region.y.max(0);
+    let x1 = region
+        .x
+        .saturating_add(region.width as i32)
+        .min(viewport.0 as i32);
+    let y1 = region
+        .y
+        .saturating_add(region.height as i32)
+        .min(viewport.1 as i32);
+    (x1 > x0 && y1 > y0).then_some(PixelRegion {
+        x: x0,
+        y: y0,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    })
+}
+
+/// Retained clip semantics: a device pixel survives only when it lies wholly inside every clip
+/// (the same ceil/floor cut the AA painter applies to runs). `PushClip` rects are scaled first.
+fn inside_clips(clips: &[Rect], x: i32, y: i32) -> bool {
+    clips.iter().all(|clip| {
+        x >= clip.x.ceil() as i32
+            && x + 1 <= (clip.x + clip.width).floor() as i32
+            && y >= clip.y.ceil() as i32
+            && y + 1 <= (clip.y + clip.height).floor() as i32
+    })
+}
+
+/// Rasterizes only the two supported rect primitives into `region`. Every other command is a
+/// reason to fall back to the caller's full box, because its pixels cannot be predicted here.
+fn rasterize_coverage(
+    commands: &[PaintCommand],
+    scale: f32,
+    region: PixelRegion,
+) -> Option<Vec<CoveragePixel>> {
+    let mut buffer = CoverageBuffer::new(region);
+    let mut clips: Vec<Rect> = Vec::new();
+    for command in commands {
+        match command {
+            PaintCommand::PushClip { rect } => clips.push(scale_rect(*rect, scale)),
+            PaintCommand::PopClip => {
+                clips.pop();
+            }
+            PaintCommand::FillRect {
+                rect,
+                color,
+                radius,
+            } => {
+                if color.a == 0 {
+                    continue;
+                }
+                let rect = scale_rect(*rect, scale);
+                let x = rect.x.round() as i32;
+                let y = rect.y.round() as i32;
+                let width = rect.width.round().max(0.0) as u32;
+                let height = rect.height.round().max(0.0) as u32;
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                let radius = clamp_radius(width, height, (*radius * scale).round().max(0.0) as u32);
+                // The fill painter converts `partial_fill_clip(part, region)` into an XRectangle
+                // with `.round()`, not ceil/floor: a fractional clip keeps column 10 when its
+                // left edge is 10.2. Mirroring that here prevents stale columns in the XOR.
+                let fill_clip = if clips.is_empty() {
+                    None
+                } else {
+                    match stack_bounds(&clips).and_then(|bounds| intersect(rect, bounds)) {
+                        Some(part) => {
+                            let left = part.x.round() as i32;
+                            let top = part.y.round() as i32;
+                            Some((
+                                left,
+                                top,
+                                left + part.width.round() as i32,
+                                top + part.height.round() as i32,
+                            ))
+                        }
+                        None => continue,
+                    }
+                };
+                let mut runs = Vec::new();
+                for row in 0..height {
+                    fill_row_runs_into(&mut runs, width, height, radius, row);
+                    for (start, len, coverage) in runs.iter().copied() {
+                        let src = premultiply(*color, coverage);
+                        for col in start..start.saturating_add(len) {
+                            let px = x.saturating_add(col as i32);
+                            let py = y.saturating_add(row as i32);
+                            let visible = match fill_clip {
+                                None => true,
+                                Some((left, top, right, bottom)) => {
+                                    px >= left && px < right && py >= top && py < bottom
+                                }
+                            };
+                            if visible {
+                                buffer.blend(px, py, src);
+                            }
+                        }
+                    }
+                }
+            }
+            PaintCommand::StrokeRect {
+                rect,
+                color,
+                width,
+                radius,
+            } => {
+                if color.a == 0 {
+                    continue;
+                }
+                let rect = scale_rect(*rect, scale);
+                let x = rect.x.round() as i32;
+                let y = rect.y.round() as i32;
+                let width_px = rect.width.round().max(0.0) as u32;
+                let height = rect.height.round().max(0.0) as u32;
+                if width_px == 0 || height == 0 {
+                    continue;
+                }
+                let thickness = (*width * scale).round().clamp(1.0, 8.0) as u32;
+                let thickness = thickness.min(width_px / 2).min(height / 2).max(1);
+                let radius =
+                    clamp_radius(width_px, height, (*radius * scale).round().max(0.0) as u32);
+                let mut runs = Vec::new();
+                for row in 0..height {
+                    stroke_row_runs_into(&mut runs, width_px, height, radius, thickness, row);
+                    for (start, len, coverage) in runs.iter().copied() {
+                        let src = premultiply(*color, coverage);
+                        for col in start..start.saturating_add(len) {
+                            let px = x.saturating_add(col as i32);
+                            let py = y.saturating_add(row as i32);
+                            if inside_clips(&clips, px, py) {
+                                buffer.blend(px, py, src);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(buffer.pixels)
+}
+
+/// Exact device-pixel damage between two paint lists: both are rasterized independently with
+/// the same AA coverage and source-over order as the painter, then compared premultiplied channel
+/// by channel. Only unequal pixels are emitted as bands; the old-or-new bounding box is never used
+/// as a substitute. Toggles need no command pairing, and identical lists damage nothing.
+pub(crate) fn stroke_coverage_xor(
     old: &[PaintCommand],
     new: &[PaintCommand],
+    scale: f32,
+    region: PixelRegion,
     viewport: (u32, u32),
 ) -> Option<Vec<PixelRegion>> {
-    if old.len() != new.len() {
-        return None;
+    let Some(region) = bounded_region(region, viewport) else {
+        return Some(Vec::new());
+    };
+    let old_pixels = rasterize_coverage(old, scale, region)?;
+    let new_pixels = rasterize_coverage(new, scale, region)?;
+    if old_pixels == new_pixels {
+        return Some(Vec::new());
     }
-    // At most one strip per changed command; size once instead of regrowing per push.
-    let mut strips = Vec::with_capacity(old.len());
-    for (before, after) in old.iter().zip(new) {
-        if before == after {
-            continue;
-        }
-        let (a, b, reach) = match (before, after) {
-            (
-                PaintCommand::FillRect {
-                    rect: a,
-                    color: ca,
-                    radius: ra,
-                },
-                PaintCommand::FillRect {
-                    rect: b,
-                    color: cb,
-                    radius: rb,
-                },
-            ) if ca == cb && ra == rb => (*a, *b, *ra),
-            (
-                PaintCommand::StrokeRect {
-                    rect: a,
-                    color: ca,
-                    width: wa,
-                    radius: ra,
-                },
-                PaintCommand::StrokeRect {
-                    rect: b,
-                    color: cb,
-                    width: wb,
-                    radius: rb,
-                },
-            ) if ca == cb && wa == wb && ra == rb => (*a, *b, wa.max(*ra)),
-            _ => return None,
-        };
-        let pad = reach.ceil() + 2.0;
-        let grow = |r: Rect| Rect {
-            x: r.x - pad,
-            y: r.y - pad,
-            width: r.width + 2.0 * pad,
-            height: r.height + 2.0 * pad,
-        };
-        let (oa, ob) = (
-            pixel_region(grow(a), viewport),
-            pixel_region(grow(b), viewport),
-        );
-        let outer = match (oa, ob) {
-            (Some(p), Some(q)) => {
-                let x0 = p.x.min(q.x);
-                let y0 = p.y.min(q.y);
-                let x1 = (p.x + p.width as i32).max(q.x + q.width as i32);
-                let y1 = (p.y + p.height as i32).max(q.y + q.height as i32);
-                (x0, y0, x1, y1)
-            }
-            (Some(p), None) | (None, Some(p)) => {
-                (p.x, p.y, p.x + p.width as i32, p.y + p.height as i32)
-            }
-            (None, None) => continue,
-        };
-        // Core: overlap of both rects, shrunk by the reach and rounded inward.
-        let ix0 = ((a.x.max(b.x) + pad).ceil() as i32).max(outer.0);
-        let iy0 = ((a.y.max(b.y) + pad).ceil() as i32).max(outer.1);
-        let ix1 = (((a.x + a.width).min(b.x + b.width) - pad).floor() as i32).min(outer.2);
-        let iy1 = (((a.y + a.height).min(b.y + b.height) - pad).floor() as i32).min(outer.3);
-        let mut push = |x0: i32, y0: i32, x1: i32, y1: i32| {
-            if x1 > x0 && y1 > y0 {
-                strips.push(PixelRegion {
-                    x: x0,
-                    y: y0,
-                    width: (x1 - x0) as u32,
-                    height: (y1 - y0) as u32,
-                });
-            }
-        };
-        if ix1 <= ix0 || iy1 <= iy0 {
-            push(outer.0, outer.1, outer.2, outer.3);
-        } else {
-            push(outer.0, outer.1, outer.2, iy0);
-            push(outer.0, iy1, outer.2, outer.3);
-            push(outer.0, iy0, ix0, iy1);
-            push(ix1, iy0, outer.2, iy1);
+    let mut rects = Vec::new();
+    for (index, (before, after)) in old_pixels.iter().zip(&new_pixels).enumerate() {
+        if before != after {
+            let x = region
+                .x
+                .saturating_add((index % region.width as usize) as i32);
+            let y = region
+                .y
+                .saturating_add((index / region.width as usize) as i32);
+            rects.push(Rect {
+                x: x as f32,
+                y: y as f32,
+                width: 1.0,
+                height: 1.0,
+            });
         }
     }
-    (!strips.is_empty()).then_some(strips)
+    Some(
+        coalesce_bands(&rects)
+            .into_iter()
+            .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
+            .map(|rect| PixelRegion {
+                x: rect.x as i32,
+                y: rect.y as i32,
+                width: rect.width as u32,
+                height: rect.height as u32,
+            })
+            .collect(),
+    )
 }
 
 /// Test adapter for the historical strip choice; production calls [`plan_damage_paint`] with real
@@ -780,11 +927,11 @@ mod region_tests {
         const VIEW: (u32, u32) = (400, 300);
         let old = vec![fill(100.0, 100.0, 40.0, 30.0, 128)];
         let new = vec![fill(100.0, 100.0, 60.0, 50.0, 128)];
-        let strips = diff_strips(&old, &new, VIEW).expect("resized rect");
         let whole = diff_region(&old, &new, VIEW).expect("box");
+        let strips = stroke_coverage_xor(&old, &new, 1.0, whole, VIEW).expect("resized rect");
         let strip_area: u64 = strips.iter().map(|s| s.area()).sum();
         assert!(strip_area < whole.area());
-        // The shared interior (old rect shrunk by the reach) is never repainted.
+        // The region both frames paint identically is never damaged.
         let core = PixelRegion {
             x: 110,
             y: 110,
@@ -792,14 +939,15 @@ mod region_tests {
             height: 10,
         };
         assert!(strips.iter().all(|s| !s.intersects(core)));
-        // A colour change is not a pure move: no strips.
-        let recoloured = vec![fill(100.0, 100.0, 60.0, 50.0, 255)];
-        assert_eq!(diff_strips(&old, &recoloured, VIEW), None);
+        // A colour change is still exact damage: the whole rect, not a strip ring.
+        let recoloured = vec![fill(100.0, 100.0, 40.0, 30.0, 255)];
+        let changed =
+            stroke_coverage_xor(&old, &recoloured, 1.0, whole, VIEW).expect("recoloured rect");
+        assert!(!changed.is_empty());
     }
 
-    /// A close move keeps its four thin rings: their shared core is most of the box, so merging
-    /// would repaint many pixels to save three copies. A far jump leaves little core, so one box
-    /// is cheaper than four repeated clear/blit/replay/copy sequences.
+    /// A close move paints two thin edge bands; a far jump paints two wider bands. The exact
+    /// bands stay inside the bounded region whether or not the cost model batches them.
     #[test]
     fn strip_paint_adapts_to_sparse_or_dense_damage() {
         const VIEW: (u32, u32) = (400, 300);
@@ -807,21 +955,30 @@ mod region_tests {
             let old = vec![fill(100.0, 100.0, 40.0, 30.0, 128)];
             let new = vec![fill(100.0 + dx, 100.0, 40.0, 30.0, 128)];
             let region = diff_region(&old, &new, VIEW).expect("moved rect");
-            let strips = diff_strips(&old, &new, VIEW).expect("moved rect strips");
-            strips_for_paint(region, strips)
+            let strips = stroke_coverage_xor(&old, &new, 1.0, region, VIEW).expect("moved strips");
+            let painted = strips_for_paint(region, strips.clone());
+            (region, strips, painted)
         };
-        let close = plan(1.0);
-        assert!(close.len() > 1, "a one-pixel move keeps its edge rings");
-        let far = plan(25.0);
-        assert_eq!(far.len(), 1, "a far jump collapses to one region");
+        let (_close_region, close_strips, close) = plan(1.0);
+        assert!(
+            close_strips.len() > 1,
+            "a one-pixel move keeps its edge bands"
+        );
+        assert!(!close.is_empty(), "the close move still paints");
+        let (far_region, far_strips, far) = plan(25.0);
+        assert!(!far.is_empty(), "a far jump still has exact damage");
+        let area: u64 = far_strips.iter().map(|strip| strip.area()).sum();
         assert_eq!(
-            far[0],
-            diff_region(
-                &[fill(100.0, 100.0, 40.0, 30.0, 128)],
-                &[fill(125.0, 100.0, 40.0, 30.0, 128)],
-                VIEW,
-            )
-            .expect("jump box")
+            area,
+            25 * 30 * 2,
+            "both moved edges are painted exactly once"
+        );
+        assert!(
+            far_strips.iter().all(|strip| strip.x >= far_region.x
+                && strip.y >= far_region.y
+                && strip.x + strip.width as i32 <= far_region.x + far_region.width as i32
+                && strip.y + strip.height as i32 <= far_region.y + far_region.height as i32),
+            "no strip escapes the bounded region"
         );
     }
 
@@ -1417,6 +1574,584 @@ mod region_tests {
         let region = diff_region(&old, &new, VIEW).expect("moved image");
         assert!(region.x <= 0 && region.x + region.width as i32 >= 56);
         assert!(region.area() < (VIEW.0 * VIEW.1) as u64 / 4);
+    }
+}
+
+#[cfg(test)]
+mod stroke_coverage_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    const VIEW: (u32, u32) = (200, 120);
+
+    fn full_region() -> PixelRegion {
+        PixelRegion {
+            x: 0,
+            y: 0,
+            width: VIEW.0,
+            height: VIEW.1,
+        }
+    }
+
+    fn fill(rect: Rect, color: Color, radius: f32) -> PaintCommand {
+        PaintCommand::FillRect {
+            rect,
+            color,
+            radius,
+        }
+    }
+
+    fn stroke(rect: Rect, color: Color, radius: f32, width: f32) -> PaintCommand {
+        PaintCommand::StrokeRect {
+            rect,
+            color,
+            radius,
+            width,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Shape {
+        Fill {
+            rect: Rect,
+            color: Color,
+            radius: u32,
+        },
+        Stroke {
+            rect: Rect,
+            color: Color,
+            radius: u32,
+            thickness: u32,
+        },
+    }
+
+    fn scaled(rect: Rect, scale: f32) -> Rect {
+        Rect {
+            x: rect.x * scale,
+            y: rect.y * scale,
+            width: rect.width * scale,
+            height: rect.height * scale,
+        }
+    }
+
+    /// Oracle primitive conversion. It mirrors only the documented scale-then-round geometry,
+    /// never the row-run implementation being tested.
+    fn shapes(commands: &[PaintCommand], scale: f32) -> Option<Vec<(Shape, Vec<Rect>)>> {
+        let mut shapes = Vec::new();
+        let mut clips = Vec::new();
+        for command in commands {
+            match command {
+                PaintCommand::PushClip { rect } => clips.push(scaled(*rect, scale)),
+                PaintCommand::PopClip => {
+                    clips.pop();
+                }
+                PaintCommand::FillRect {
+                    rect,
+                    color,
+                    radius,
+                } => {
+                    let device = scaled(*rect, scale);
+                    let w = device.width.round().max(0.0) as u32;
+                    let h = device.height.round().max(0.0) as u32;
+                    if *color != Color::TRANSPARENT && w > 0 && h > 0 {
+                        shapes.push((
+                            Shape::Fill {
+                                rect: device,
+                                color: *color,
+                                radius: clamp_radius(
+                                    w,
+                                    h,
+                                    (*radius * scale).round().max(0.0) as u32,
+                                ),
+                            },
+                            clips.clone(),
+                        ));
+                    }
+                }
+                PaintCommand::StrokeRect {
+                    rect,
+                    color,
+                    width,
+                    radius,
+                } => {
+                    let device = scaled(*rect, scale);
+                    let w = device.width.round().max(0.0) as u32;
+                    let h = device.height.round().max(0.0) as u32;
+                    if *color != Color::TRANSPARENT && w > 0 && h > 0 {
+                        let thickness = (*width * scale).round().clamp(1.0, 8.0) as u32;
+                        let thickness = thickness.min(w / 2).min(h / 2).max(1);
+                        shapes.push((
+                            Shape::Stroke {
+                                rect: device,
+                                color: *color,
+                                radius: clamp_radius(
+                                    w,
+                                    h,
+                                    (*radius * scale).round().max(0.0) as u32,
+                                ),
+                                thickness,
+                            },
+                            clips.clone(),
+                        ));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(shapes)
+    }
+
+    /// Analytic coverage of one sub-scanline: horizontal overlap of a quarter-circle-bounded
+    /// rect with one device column. This is geometry maths, not a row-run or AA-primitive call.
+    fn row_overlap(rect: Rect, radius: u32, px: i32, y: f32) -> f32 {
+        let (y, top, bottom, px) = (
+            f64::from(y),
+            f64::from(rect.y),
+            f64::from(rect.y + rect.height),
+            f64::from(px),
+        );
+        if y < top || y >= bottom {
+            return 0.0;
+        }
+        let (left, right) = if radius <= 1 {
+            (f64::from(rect.x), f64::from(rect.x + rect.width))
+        } else {
+            let r = f64::from(radius);
+            let dist = (y - top).min(bottom - y);
+            if dist >= r {
+                (f64::from(rect.x), f64::from(rect.x + rect.width))
+            } else {
+                let dy = r - dist;
+                let dx = (r * r - dy * dy).max(0.0).sqrt();
+                let edge = r - dx;
+                (
+                    f64::from(rect.x) + edge,
+                    f64::from(rect.x + rect.width) - edge,
+                )
+            }
+        };
+        (right.min(px + 1.0) - left.max(px)).clamp(0.0, 1.0) as f32
+    }
+
+    /// Four sub-scanlines with exact analytic x-overlap. Sub-pixel coverage values must match
+    /// the painter's accumulation closely enough for u8 premultiplied rounding to agree; point
+    /// sampling at pixel centres loses the thin outer corner columns the painter still paints.
+    fn analytic_coverage(shape: Shape, px: i32, py: i32, clips: &[Rect]) -> f32 {
+        let is_fill = matches!(shape, Shape::Fill { .. });
+        let fill_clip = match shape {
+            Shape::Fill { rect, .. } if !clips.is_empty() => stack_bounds(clips)
+                .and_then(|bounds| intersect(rect, bounds))
+                .map(|part| {
+                    let left = part.x.round() as i32;
+                    let top = part.y.round() as i32;
+                    (
+                        left,
+                        top,
+                        left + part.width.round() as i32,
+                        top + part.height.round() as i32,
+                    )
+                }),
+            Shape::Fill { .. } | Shape::Stroke { .. } => None,
+        };
+        let clip_ok = if is_fill {
+            match fill_clip {
+                Some((left, top, right, bottom)) => {
+                    px >= left && px < right && py >= top && py < bottom
+                }
+                None => clips.is_empty(),
+            }
+        } else {
+            clips.iter().all(|clip| {
+                px >= clip.x.ceil() as i32
+                    && px + 1 <= (clip.x + clip.width).floor() as i32
+                    && py >= clip.y.ceil() as i32
+                    && py + 1 <= (clip.y + clip.height).floor() as i32
+            })
+        };
+        if !clip_ok {
+            return 0.0;
+        }
+        let (rect, radius) = match shape {
+            Shape::Fill { rect, radius, .. } | Shape::Stroke { rect, radius, .. } => (rect, radius),
+        };
+        let inner = match shape {
+            Shape::Stroke {
+                rect, thickness, ..
+            } => {
+                let t = thickness as f32;
+                Some((
+                    Rect {
+                        x: rect.x + t,
+                        y: rect.y + t,
+                        width: (rect.width - 2.0 * t).max(0.0),
+                        height: (rect.height - 2.0 * t).max(0.0),
+                    },
+                    radius.saturating_sub(thickness),
+                ))
+            }
+            Shape::Fill { .. } => None,
+        };
+        let mut total = 0.0;
+        for sy in 0..4u32 {
+            let y = py as f32 + (sy as f32 + 0.5) / 4.0;
+            let outer = row_overlap(rect, radius, px, y);
+            let coverage = match inner {
+                None => outer,
+                Some((inner_rect, inner_radius)) => {
+                    (outer - row_overlap(inner_rect, inner_radius, px, y)).clamp(0.0, 1.0)
+                }
+            };
+            total += coverage;
+        }
+        (total / 4.0).min(1.0)
+    }
+
+    fn oracle_pixel(color: Color, coverage: f32) -> [u8; 4] {
+        let a = ((f32::from(color.a) * coverage).round() as u8).min(255);
+        let premul = |value: u8| ((u32::from(value) * u32::from(a) + 127) / 255) as u8;
+        [premul(color.r), premul(color.g), premul(color.b), a]
+    }
+
+    fn oracle_over(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
+        let inv = 255u32 - u32::from(src[3]);
+        let mut out = [0u8; 4];
+        for index in 0..4 {
+            out[index] =
+                (u32::from(src[index]) + (u32::from(dst[index]) * inv + 127) / 255).min(255) as u8;
+        }
+        out
+    }
+
+    fn oracle_pixels(commands: &[PaintCommand], scale: f32, region: PixelRegion) -> Vec<[u8; 4]> {
+        let shapes = shapes(commands, scale).expect("oracle supports the test commands");
+        let mut pixels = vec![[0u8; 4]; region.area() as usize];
+        for (shape, clips) in shapes {
+            let (rect, color) = match shape {
+                Shape::Fill { rect, color, .. } | Shape::Stroke { rect, color, .. } => {
+                    (rect, color)
+                }
+            };
+            let x0 = rect.x.round() as i32;
+            let y0 = rect.y.round() as i32;
+            let w = rect.width.round().max(0.0) as u32;
+            let h = rect.height.round().max(0.0) as u32;
+            for row in 0..h {
+                for col in 0..w {
+                    let px = x0 + col as i32;
+                    let py = y0 + row as i32;
+                    if px < region.x
+                        || py < region.y
+                        || px >= region.x + region.width as i32
+                        || py >= region.y + region.height as i32
+                    {
+                        continue;
+                    }
+                    let coverage = analytic_coverage(shape, px, py, &clips);
+                    if coverage <= 0.0 {
+                        continue;
+                    }
+                    let index =
+                        (py - region.y) as usize * region.width as usize + (px - region.x) as usize;
+                    pixels[index] = oracle_over(pixels[index], oracle_pixel(color, coverage));
+                }
+            }
+        }
+        pixels
+    }
+
+    fn assert_exact(
+        label: &str,
+        old: Vec<PaintCommand>,
+        new: Vec<PaintCommand>,
+        scale: f32,
+        region: PixelRegion,
+        viewport: (u32, u32),
+    ) -> Vec<PixelRegion> {
+        let before = oracle_pixels(&old, scale, region);
+        let after = oracle_pixels(&new, scale, region);
+        let mut expected = HashSet::new();
+        for (index, (a, b)) in before.iter().zip(&after).enumerate() {
+            if a != b {
+                expected.insert((
+                    region.x + (index % region.width as usize) as i32,
+                    region.y + (index / region.width as usize) as i32,
+                ));
+            }
+        }
+        let actual = stroke_coverage_xor(&old, &new, scale, region, viewport).expect(label);
+        let mut seen = HashSet::new();
+        for strip in &actual {
+            for dy in 0..strip.height as i32 {
+                for dx in 0..strip.width as i32 {
+                    assert!(
+                        seen.insert((strip.x + dx, strip.y + dy)),
+                        "{label}: output strips must not overlap"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            seen, expected,
+            "{label}: emitted pixels must equal the oracle exactly"
+        );
+        actual
+    }
+
+    #[test]
+    fn xor_is_exact_for_horizontal_vertical_and_diagonal_change() {
+        let color = Color::rgb(10, 20, 30);
+        let base = Rect::new(20.0, 20.0, 30.0, 20.0);
+        for (label, next) in [
+            ("horizontal grow", Rect::new(20.0, 20.0, 40.0, 20.0)),
+            ("horizontal shrink", Rect::new(20.0, 20.0, 18.0, 20.0)),
+            ("vertical grow", Rect::new(20.0, 20.0, 30.0, 30.0)),
+            ("vertical shrink", Rect::new(20.0, 20.0, 30.0, 12.0)),
+            ("diagonal grow", Rect::new(25.0, 25.0, 40.0, 30.0)),
+            ("diagonal shrink", Rect::new(24.0, 24.0, 20.0, 14.0)),
+        ] {
+            assert_exact(
+                label,
+                vec![fill(base, color, 0.0)],
+                vec![fill(next, color, 0.0)],
+                1.0,
+                full_region(),
+                VIEW,
+            );
+        }
+    }
+
+    #[test]
+    fn xor_is_exact_for_toggles_and_identical_lists() {
+        let rect = Rect::new(30.0, 30.0, 24.0, 18.0);
+        let color = Color::rgb(40, 90, 130);
+        let added = fill(rect, color, 0.0);
+        assert_exact(
+            "fill added",
+            vec![],
+            vec![added.clone()],
+            1.0,
+            full_region(),
+            VIEW,
+        );
+        assert_exact(
+            "fill removed",
+            vec![added.clone()],
+            vec![],
+            1.0,
+            full_region(),
+            VIEW,
+        );
+        let ring = stroke(rect, color, 0.0, 3.0);
+        assert_exact(
+            "stroke added",
+            vec![],
+            vec![ring.clone()],
+            1.0,
+            full_region(),
+            VIEW,
+        );
+        assert_exact(
+            "stroke removed",
+            vec![ring],
+            vec![],
+            1.0,
+            full_region(),
+            VIEW,
+        );
+        assert_eq!(
+            stroke_coverage_xor(&[added.clone()], &[added], 1.0, full_region(), VIEW),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn xor_is_exact_for_thin_and_zero_width_strokes() {
+        let rect = Rect::new(40.0, 40.0, 30.0, 24.0);
+        let color = Color::rgb(200, 210, 220);
+        for (label, old_width, new_width) in [
+            ("zero width still paints one pixel", 0.0, 3.0),
+            ("one to two pixels", 1.0, 2.0),
+            ("far above half height clamps", 9.0, 4.0),
+        ] {
+            assert_exact(
+                label,
+                vec![stroke(rect, color, 0.0, old_width)],
+                vec![stroke(rect, color, 0.0, new_width)],
+                1.0,
+                full_region(),
+                VIEW,
+            );
+        }
+    }
+
+    #[test]
+    fn xor_is_exact_for_radius_eight_corners() {
+        let rect = Rect::new(30.0, 30.0, 40.0, 30.0);
+        let color = Color::rgb(120, 140, 160);
+        assert_exact(
+            "rounded fill grow",
+            vec![fill(rect, color, 8.0)],
+            vec![fill(Rect::new(30.0, 30.0, 50.0, 30.0), color, 8.0)],
+            1.0,
+            full_region(),
+            VIEW,
+        );
+        assert_exact(
+            "rounded stroke grow",
+            vec![stroke(rect, color, 8.0, 3.0)],
+            vec![stroke(Rect::new(30.0, 30.0, 50.0, 30.0), color, 8.0, 3.0)],
+            1.0,
+            full_region(),
+            VIEW,
+        );
+    }
+
+    #[test]
+    fn xor_is_exact_at_fractional_ui_scales() {
+        let color = Color::rgb(90, 100, 110);
+        for scale in [1.25, 1.5] {
+            assert_exact(
+                "fractional scale fill",
+                vec![fill(Rect::new(20.0, 20.0, 16.0, 12.0), color, 0.0)],
+                vec![fill(Rect::new(20.0, 20.0, 24.0, 12.0), color, 0.0)],
+                scale,
+                full_region(),
+                VIEW,
+            );
+            assert_exact(
+                "fractional scale stroke",
+                vec![stroke(Rect::new(20.0, 20.0, 16.0, 12.0), color, 3.0, 2.0)],
+                vec![stroke(Rect::new(24.0, 20.0, 16.0, 12.0), color, 3.0, 2.0)],
+                scale,
+                full_region(),
+                VIEW,
+            );
+        }
+    }
+
+    #[test]
+    fn xor_is_exact_under_a_scaled_clip_stack() {
+        let color = Color::rgb(60, 70, 80);
+        let push = PaintCommand::PushClip {
+            rect: Rect::new(30.0, 30.0, 40.0, 20.0),
+        };
+        let cut = |rect| vec![push.clone(), fill(rect, color, 0.0), PaintCommand::PopClip];
+        assert_exact(
+            "shrink cut by push clip",
+            cut(Rect::new(20.0, 20.0, 60.0, 40.0)),
+            cut(Rect::new(20.0, 20.0, 45.0, 40.0)),
+            1.0,
+            full_region(),
+            VIEW,
+        );
+        let clip = |rect| {
+            vec![
+                PaintCommand::PushClip { rect },
+                fill(Rect::new(20.0, 20.0, 80.0, 40.0), color, 0.0),
+                PaintCommand::PopClip,
+            ]
+        };
+        assert_exact(
+            "clip edge moved",
+            clip(Rect::new(30.0, 30.0, 20.0, 20.0)),
+            clip(Rect::new(40.0, 30.0, 20.0, 20.0)),
+            1.0,
+            full_region(),
+            VIEW,
+        );
+    }
+
+    #[test]
+    fn xor_is_exact_for_fractional_fill_clip() {
+        let color = Color::rgb(60, 70, 80);
+        let fractional = |rect| {
+            vec![
+                PaintCommand::PushClip {
+                    rect: Rect::new(10.2, 10.4, 20.3, 16.7),
+                },
+                fill(rect, color, 0.0),
+                PaintCommand::PopClip,
+            ]
+        };
+        assert_exact(
+            "fractional clip fill shrinks past rounded edge",
+            fractional(Rect::new(10.0, 10.0, 30.0, 28.0)),
+            fractional(Rect::new(11.0, 10.0, 30.0, 28.0)),
+            1.0,
+            full_region(),
+            VIEW,
+        );
+    }
+
+    #[test]
+    fn xor_is_exact_for_translucent_fill_stroke_and_recolour() {
+        let fill_color = Color {
+            r: 200,
+            g: 80,
+            b: 60,
+            a: 128,
+        };
+        let stroke_color = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 200,
+        };
+        let rect = Rect::new(30.0, 30.0, 40.0, 24.0);
+        assert_exact(
+            "translucent stroke grow over translucent fill",
+            vec![
+                fill(rect, fill_color, 4.0),
+                stroke(rect, stroke_color, 4.0, 3.0),
+            ],
+            vec![
+                fill(rect, fill_color, 4.0),
+                stroke(Rect::new(30.0, 30.0, 48.0, 24.0), stroke_color, 4.0, 3.0),
+            ],
+            1.0,
+            full_region(),
+            VIEW,
+        );
+        let recolour = Color {
+            r: 200,
+            g: 80,
+            b: 61,
+            a: 128,
+        };
+        assert_exact(
+            "translucent recolour",
+            vec![fill(rect, fill_color, 4.0)],
+            vec![fill(rect, recolour, 4.0)],
+            1.0,
+            full_region(),
+            VIEW,
+        );
+    }
+
+    #[test]
+    fn redraw_counters_track_the_exact_xor_area() {
+        let region = PixelRegion {
+            x: 20,
+            y: 20,
+            width: 20,
+            height: 10,
+        };
+        let rect = Rect::new(20.0, 20.0, 20.0, 10.0);
+        let strips = assert_exact(
+            "counter region",
+            vec![],
+            vec![fill(rect, Color::rgb(10, 20, 30), 0.0)],
+            1.0,
+            region,
+            VIEW,
+        );
+        let area: u64 = strips.iter().map(|strip| strip.area()).sum();
+        assert_eq!(area, 200);
+        let mut counters = RedrawCounters::default();
+        counters.record(RedrawPlan::Region(region), VIEW, 1, false);
+        assert_eq!(counters.clip_area_px, area);
+        assert_eq!(counters.copy_area_px, area);
+        assert!(area * 100 < u64::from(VIEW.0) * u64::from(VIEW.1));
     }
 }
 

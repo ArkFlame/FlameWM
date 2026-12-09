@@ -177,6 +177,9 @@ impl State {
     /// the shell mirror reports has changed.
     pub fn request_paint(&self) {
         self.scene_dirty.set(true);
+        // Observation only: the action boundary is consumed by the first paint that sets the
+        // scene dirty flag. A stale request cannot emit a sample on an unrelated later paint.
+        crate::profile::phase_finish("dispatch_scene", self.phase_action_at.take());
         self.request_cursor_paint();
     }
 

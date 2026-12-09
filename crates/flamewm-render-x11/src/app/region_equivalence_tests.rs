@@ -159,6 +159,28 @@ fn script() -> Vec<(&'static str, Step, bool)> {
             },
             true,
         ),
+        // Stroke coverage changes: a toggle removes and restores box b's border ring, then the
+        // ring grows and shrinks with its rect. These steps run only under `with_test_display`.
+        (
+            "stroke removed with box b hidden",
+            |d| d.set_visible("b", false),
+            false,
+        ),
+        (
+            "stroke restored with box b shown",
+            |d| d.set_visible("b", true),
+            false,
+        ),
+        (
+            "stroke ring grown",
+            |d| d.set_size_px("b", 80.0, 50.0),
+            true,
+        ),
+        (
+            "stroke ring shrunk",
+            |d| d.set_size_px("b", 64.0, 44.0),
+            true,
+        ),
         (
             "offscreen negative x for box c",
             |d| d.set_position_px("c", -30.0, 100.0),

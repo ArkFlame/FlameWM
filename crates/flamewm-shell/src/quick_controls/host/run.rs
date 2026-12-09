@@ -1,5 +1,30 @@
 use super::*;
 
+/// Applies one delivered control signal in place. Both the signal FD and the mutation wake FD
+/// call this, so a stale-pick retry is fenced against the newest already-delivered revision.
+fn apply_control_signal(state: &std::rc::Rc<std::cell::RefCell<HostState>>, signal: ControlSignal) {
+    match signal {
+        ControlSignal::SettingsSnapshotChanged { snapshot } => {
+            let open = state.borrow().surfaces.open.is_some();
+            if apply_settings_signal(state, snapshot) && open {
+                state.borrow_mut().system_reprojection_pending = true;
+            }
+        }
+        ControlSignal::SystemSnapshotChanged { snapshot } => {
+            let mut state = state.borrow_mut();
+            // Compare before the cache overwrite: only an open popup that reads a
+            // changed domain needs a reprojection and redraw.
+            let reproject = state.surfaces.open.is_some_and(|kind| {
+                system_reprojection_needed(kind, &state.snapshot.system, &snapshot)
+            });
+            if apply_system_snapshot(&mut state.snapshot, snapshot) && reproject {
+                state.system_reprojection_pending = true;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Run the quick-control host loop.
 ///
 /// Connects its own control client, creates the three helper-owned popup
@@ -22,6 +47,8 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
     let mut snapshot = QuickControlSnapshot::load(&client)?;
     snapshot.refresh_settings(&client);
     drop(client);
+    let mut cursor_theme = crate::cursor_theme::CursorThemeSync::default();
+    apply_settings_presentation(&snapshot.settings, &mut cursor_theme);
     flamewm_ui_x11::install_default_layout_measure();
     let mut runtime = SurfaceRuntime::new()
         .map_err(|error| HostError::Ui(format!("create UI runtime: {error:?}")))?;
@@ -43,7 +70,7 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
         system_reprojection_pending: false,
         queue: VecDeque::new(),
         shutdown: false,
-        cursor_theme: crate::cursor_theme::CursorThemeSync::default(),
+        cursor_theme,
         latest_sequence: 0,
         active_sequence: None,
     }));
@@ -79,19 +106,8 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
         };
         reactor
             .register_raw_fd_with_action(watch.fd, interest, move |_, _| {
-                let _ = signal_client.on_ready(|signal| {
-                    if let ControlSignal::SystemSnapshotChanged { snapshot } = signal {
-                        let mut state = signal_state.borrow_mut();
-                        // Compare before the cache overwrite: only an open popup that reads a
-                        // changed domain needs a reprojection and redraw.
-                        let reproject = state.surfaces.open.is_some_and(|kind| {
-                            system_reprojection_needed(kind, &state.snapshot.system, &snapshot)
-                        });
-                        if apply_system_snapshot(&mut state.snapshot, snapshot) && reproject {
-                            state.system_reprojection_pending = true;
-                        }
-                    }
-                });
+                let _ =
+                    signal_client.on_ready(|signal| apply_control_signal(&signal_state, signal));
                 flamewm_reactor::FdAction::Continue
             })
             .map_err(|error| HostError::Control(format!("register control signal fd: {error}")))?;
@@ -123,6 +139,10 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
         reactor
             .register_raw_fd_with_action(watch_fd, calloop::Interest::READ, move |_, _| {
                 crate::control_actions::drain_results(Some(&wake));
+                // Replies drain before signals; deliver queued settings signals before fencing
+                // the retry. The pump is nonblocking and the signal FD uses the same path.
+                let _ =
+                    signal_client.on_ready(|signal| apply_control_signal(&outcome_state, signal));
                 for outcome in crate::control_actions::take_weather_pick_outcomes() {
                     finish_weather_pick(&mut outcome_state.borrow_mut(), outcome);
                 }

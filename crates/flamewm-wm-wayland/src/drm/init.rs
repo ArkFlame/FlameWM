@@ -182,10 +182,15 @@ pub(super) fn init_backend(
         gpu_name,
         primary_dev,
         surfaces: Vec::new(),
+        surface_generation: 0,
+        drm_event_token: None,
+        drm_error_epoch: 0,
+        error_quiesced: false,
+        rebuild_attempted_epoch: None,
+        retry_token: None,
         paused: false,
         gate: None,
         retry_scheduled: false,
-        retry_attempts: 0,
         scene: None,
         cursor_output: None,
         occluded: None,
@@ -238,9 +243,10 @@ pub(super) fn init_backend(
     );
 
     let drm_events = Rc::clone(&drm);
-    handle.insert_source(drm_notifier, move |event, metadata, state| {
+    let token = handle.insert_source(drm_notifier, move |event, metadata, state| {
         on_drm_event(state, &drm_events, event, metadata.take());
     })?;
+    drm.borrow_mut().set_drm_event_token(token);
 
     // logind signals (VT pause and resume) arrive on the system bus. The bus fd wakes the loop only
     // when logind has data, so an idle session costs no wakeups. The events are queued by the

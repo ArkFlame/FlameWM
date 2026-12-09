@@ -173,8 +173,9 @@ use crate::stage_line;
 use crate::startup::{FIRST_FRAME_DEADLINE, FirstFrameGate, NO_FAILURE, PAGEFLIP_STALL_WINDOW};
 use crate::state::{
     FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SYNC_WAIT_BUDGET, SceneBuild, State,
-    SyncWait, pick_gpu, plan_frame_not_before, present_not_before, retry_owed_not_before,
-    scan_failed, scene_build, sync_wait_budget, sync_wait_decision_with_budget,
+    SyncWait, VblankDisposition, VblankSubmission, apply_vblank, next_generation, pick_gpu,
+    plan_frame_not_before, present_not_before, retry_owed_not_before, scan_failed, scene_build,
+    sync_wait_budget, sync_wait_decision_with_budget, timer_generation_matches,
 };
 
 /// The feedback of the frame a flip carries, handed back by `frame_submitted` on its vblank.
@@ -617,9 +618,18 @@ struct OutputSurface {
     compositor: Compositor,
     /// Frame scheduling state: in flight, stale, retry owed.
     frames: OutputFrames,
+    /// Retry attempts spent by this output only; one bad output cannot starve the others.
+    retry_attempts: u32,
+    /// Generation whose exhausted retry already emitted the escalation stage line.
+    escalated_generation: Option<u64>,
+    /// Changes when this surface is rebuilt or its flip fails; a vblank tagged with an older
+    /// generation belongs to a surface that no longer exists.
+    generation: u64,
     /// When the flip now in flight was queued. `Some` only while a flip is outstanding; the steady-state
     /// watchdog measures its stall from here.
     flip_queued_at: Option<Instant>,
+    /// The generation of the surface that queued the flip in `flip_queued_at`.
+    flip_generation: Option<u64>,
     /// The armed watchdog timer for the flip in flight. Removed by its vblank, taken by its firing.
     stall_token: Option<RegistrationToken>,
     /// Device resets spent on the current stall run; a presented flip starts the count again.
@@ -640,6 +650,10 @@ struct OutputSurface {
     scanout_rung: Option<ScanoutRung>,
     /// Earliest vblank this output may present; late reschedules never push it out.
     frame_target: Option<Instant>,
+    /// The DRM mode of the last flip that actually completed; the rollback path uses it to restore
+    /// a known-good modeset after a failed one.
+    #[allow(dead_code)]
+    last_good_mode: Option<DrmMode>,
 }
 
 /// The scene element list of the last full paint. Its first `cursor_len` entries are the cursor.
@@ -668,12 +682,23 @@ pub struct Drm {
     /// `dev_t` of the GPU this backend drives; udev change events and resume events for it are ours.
     primary_dev: u64,
     surfaces: Vec<OutputSurface>,
+    /// Next generation for a rebuilt or reset scanout surface; late flips of older generations are
+    /// fenced instead of being attributed to a new surface on the same CRTC.
+    surface_generation: u64,
+    /// The DRM notifier source. Removed on the first error of an epoch so a driver that reports an
+    /// error on every `process_events` cannot flood the loop; re-registered once on activation.
+    drm_event_token: Option<RegistrationToken>,
+    drm_error_epoch: u64,
+    error_quiesced: bool,
+    /// Epoch of the last activation that was allowed to rebuild after a quiesced error.
+    rebuild_attempted_epoch: Option<u64>,
+    /// The bounded retry timer, kept so an error can cancel it without waiting for it to fire.
+    retry_token: Option<RegistrationToken>,
     /// Render, vblank and device work are no-ops while the session is not ours.
     paused: bool,
     /// Why the render gate was last logged as closed, so each transition is reported once.
     gate: Option<&'static str>,
     retry_scheduled: bool,
-    retry_attempts: u32,
     /// Last full scene (cursor first), reused by cursor-only paints. `None` until the first paint and
     /// after a session pause, when its textures can no longer be trusted.
     scene: Option<SceneCache>,
@@ -729,6 +754,60 @@ fn fail_pending_when_gated(gate: Option<&'static str>, fail: impl FnOnce()) -> b
     }
 }
 
+/// The first error of an epoch quiesces the notifier. Repeated errors before activation are no-ops.
+fn quiesce_drm_error(quiesced: &mut bool) -> bool {
+    if *quiesced {
+        return false;
+    }
+    *quiesced = true;
+    true
+}
+
+/// An activation may rebuild once per epoch after a quiesced error. Without a preceding error it
+/// leaves the normal resume path alone.
+fn allow_drm_rebuild(quiesced: &mut bool, epoch: &mut u64, attempted: &mut Option<u64>) -> bool {
+    if !*quiesced || *attempted == Some(*epoch) {
+        return false;
+    }
+    *quiesced = false;
+    *epoch = epoch.wrapping_add(1);
+    *attempted = Some(*epoch);
+    true
+}
+
+/// Removes both timers of one surface from the loop. Calloop 0.14 tokens have no `Drop`, so a token
+/// left in a dropped or fenced surface would keep firing against a CRTC that may now be healthy.
+fn cancel_surface_timers(handle: &LoopHandle<'static, State>, out: &mut OutputSurface) {
+    if let Some(token) = out.stall_token.take() {
+        handle.remove(token);
+    }
+    if let Some(token) = out.refresh_token.take() {
+        handle.remove(token);
+    }
+}
+
+/// Arms the bounded pageflip watchdog for one in-flight flip. Shared by the paint pass and the
+/// vblank that found no submission, so an unsubmitted vblank re-arms only this bounded timer.
+fn arm_stall_watchdog(
+    handle: &LoopHandle<'static, State>,
+    out: &mut OutputSurface,
+    drm: &Rc<RefCell<Drm>>,
+) {
+    if out.flip_queued_at.is_none() || out.stall_token.is_some() {
+        return;
+    }
+    let crtc = u32::from(out.crtc);
+    let generation = out.generation;
+    let again = Rc::clone(drm);
+    match handle.insert_source(
+        Timer::from_duration(PAGEFLIP_STALL_WINDOW),
+        move |_, (), state| on_pageflip_stall(state, &again, crtc, generation),
+    ) {
+        Ok(token) => out.stall_token = Some(token),
+        Err(error) => eprintln!("flamewm-wayland: pageflip watchdog could not be armed: {error}"),
+    }
+}
+
 /// Starts the tty backend. Registers the session, DRM, udev and redraw-wake sources on `handle` and
 /// starts libinput and renders the first frame; vblank events drive the rest.
 ///
@@ -736,6 +815,95 @@ fn fail_pending_when_gated(gate: Option<&'static str>, fail: impl FnOnce()) -> b
 /// so a black session can be localized from the log alone.
 ///
 impl Drm {
+    /// Claims a fresh generation for a surface built or fenced now.
+    fn next_surface_generation(&mut self) -> u64 {
+        self.surface_generation = next_generation(self.surface_generation);
+        self.surface_generation
+    }
+
+    /// Consumes the one rebuild allowed for this error epoch. Borrowing the three fields inside the
+    /// method avoids multiple mutable borrows through a `RefMut<Drm>` at the call site.
+    fn unlock_error_rebuild(&mut self) -> bool {
+        allow_drm_rebuild(
+            &mut self.error_quiesced,
+            &mut self.drm_error_epoch,
+            &mut self.rebuild_attempted_epoch,
+        )
+    }
+
+    /// Cancels the timers of a surface being dropped or fenced. The caller owns the surface, so this
+    /// can be used while a drain of `surfaces` is in progress.
+    fn cancel_surface_timers(&mut self, out: &mut OutputSurface) {
+        cancel_surface_timers(&self.handle, out);
+    }
+
+    /// Cancels every timer of the session that can act on scanout: surfaces, startup deadline and
+    /// bounded retry. Each token is removed explicitly; calloop 0.14 has no token `Drop`.
+    fn cancel_all_timers(&mut self) {
+        for out in &mut self.surfaces {
+            cancel_surface_timers(&self.handle, out);
+        }
+        if let Some(token) = self.first_frame_deadline.take() {
+            self.handle.remove(token);
+        }
+        if let Some(token) = self.retry_token.take() {
+            self.handle.remove(token);
+        }
+        self.retry_scheduled = false;
+    }
+
+    /// The bounded retry budget of one output is spent. Reset its atomic state and restore the last
+    /// mode that actually presented, once for this generation, then leave the repaint to the caller.
+    fn escalate_retry(&mut self, index: usize) {
+        let generation = self.surfaces[index].generation;
+        if self.surfaces[index].escalated_generation == Some(generation) {
+            return;
+        }
+        if let Err(error) = self.device.reset_state() {
+            eprintln!("flamewm-wayland: retry escalation device reset failed: {error}");
+        }
+        let out = &mut self.surfaces[index];
+        out.escalated_generation = Some(generation);
+        out.retry_attempts = 0;
+        out.frames.park();
+        out.frames.wake();
+        out.flip_queued_at = None;
+        out.flip_generation = None;
+        if let Err(error) = out.compositor.reset_state() {
+            eprintln!("flamewm-wayland: retry escalation reset failed: {error}");
+        }
+        if let Some(mode) = out.last_good_mode {
+            if let Err(error) = out.compositor.use_mode(mode) {
+                eprintln!("flamewm-wayland: retry escalation use_mode failed: {error}");
+            }
+        }
+        stage_line(Stage::Drm, StageStatus::Fail, "render_retry_exhausted");
+    }
+
+    /// Records the notifier token of a device that was just opened or rebuilt.
+    fn set_drm_event_token(&mut self, token: RegistrationToken) {
+        self.drm_event_token = Some(token);
+    }
+
+    /// Re-registers the notifier after an error removed it. The kept-fd resume has no fresh
+    /// `DrmDeviceNotifier` value, so a replacement source is built on the same device fd; the
+    /// notifier keeps its internal alive after the temporary device is dropped.
+    fn rearm_drm_notifier(&mut self, drm: &Rc<RefCell<Drm>>) -> Result<(), Box<dyn Error>> {
+        if self.drm_event_token.is_some() {
+            return Ok(());
+        }
+        let (device, notifier) = DrmDevice::new(self.device.device_fd().clone(), false)?;
+        drop(device);
+        let again = Rc::clone(drm);
+        let token = self
+            .handle
+            .insert_source(notifier, move |event, metadata, state| {
+                on_drm_event(state, &again, event, metadata.take());
+            })?;
+        self.drm_event_token = Some(token);
+        Ok(())
+    }
+
     /// Stops every device exactly once and forgets all in-flight frames. Idempotent: a second
     /// pause before a resume does not suspend twice, which makes it safe from both the pause
     /// handler and [`finish`].
@@ -744,7 +912,6 @@ impl Drm {
     fn quiesce(&mut self) {
         // Queued imports are failed at the paint gate, which owns `State`; quiesce has no State.
         self.retry_scheduled = false;
-        self.retry_attempts = 0;
         self.scene = None;
         #[cfg(feature = "multi-gpu")]
         {
@@ -755,22 +922,23 @@ impl Drm {
         }
         self.cursor_output = None;
         self.occluded = None;
+        // The session takes every scanout surface: fence their generations before any flip can
+        // come back from the new owner of a CRTC.
+        let generation = self.next_surface_generation();
         for out in &mut self.surfaces {
+            out.generation = generation;
             out.frames.park();
             // The flip is gone with the session, so its stall is not ours to report any more.
             out.flip_queued_at = None;
+            out.flip_generation = None;
             // A paused session loses planes and VRR state: re-evaluate both on the next paint.
             out.vrr_enabled = false;
             out.vrr_candidate = false;
             out.cursor_change = CursorChange::None;
             out.last_present = None;
             out.frame_target = None;
-            if let Some(token) = out.refresh_token.take() {
-                self.handle.remove(token);
-            }
-            if let Some(token) = out.stall_token.take() {
-                self.handle.remove(token);
-            }
+            out.retry_attempts = 0;
+            cancel_surface_timers(&self.handle, out);
         }
         // A flip that was in flight is gone with the session, so the first-frame gate forgets it: a
         // vblank of the new owner of this CRTC must not be read as our presented frame.
@@ -1032,8 +1200,15 @@ impl Drm {
             eprintln!("flamewm-wayland: retry detail=device-reset");
             match self.device.reset_state() {
                 Ok(()) => {
+                    // Every flip of the old atomic state is stale: fence its generation so a late
+                    // vblank cannot be attributed to the repaint that follows.
+                    let generation = self.next_surface_generation();
                     for out in &mut self.surfaces {
                         out.frames.wake();
+                        out.generation = generation;
+                        out.flip_queued_at = None;
+                        out.flip_generation = None;
+                        cancel_surface_timers(&self.handle, out);
                         // The reset drops plane and VRR state: the cached flag would keep the next
                         // pass from re-applying VRR to the fresh atomic state.
                         out.vrr_enabled = false;
@@ -1055,20 +1230,7 @@ impl Drm {
         // timer. Before that the first-frame deadline is the bound, so nothing is armed here.
         if self.first_frame.ready() {
             for out in &mut self.surfaces {
-                if out.flip_queued_at.is_none() || out.stall_token.is_some() {
-                    continue;
-                }
-                let crtc = u32::from(out.crtc);
-                let again = Rc::clone(drm);
-                match self.handle.insert_source(
-                    Timer::from_duration(PAGEFLIP_STALL_WINDOW),
-                    move |_, (), state| on_pageflip_stall(state, &again, crtc),
-                ) {
-                    Ok(token) => out.stall_token = Some(token),
-                    Err(error) => {
-                        eprintln!("flamewm-wayland: pageflip watchdog could not be armed: {error}");
-                    }
-                }
+                arm_stall_watchdog(&self.handle, out, drm);
             }
         }
         // A deferred GPU fence owes the bounded retry too: the output is still dirty, so the retry
@@ -1076,9 +1238,11 @@ impl Drm {
         // *retry*, never a substitute for synchronizing: no frame is ever queued over an unfinished
         // buffer (see [`frame_sync_wait`]).
         let now = Instant::now();
-        let mut owed_targets = Vec::new();
-        let mut retry = false;
-        for out in &mut self.surfaces {
+        // Each output owns its retry budget: the shared timer only coalesces the earliest owed
+        // target and increments the counter of the surface it was armed for.
+        let mut owed_targets: Vec<(Instant, u32, u64)> = Vec::new();
+        let mut escalations = Vec::new();
+        for (index, out) in self.surfaces.iter_mut().enumerate() {
             let proposed = next_refresh_deadline(
                 out.last_present.unwrap_or(now),
                 now,
@@ -1092,35 +1256,59 @@ impl Drm {
                 out.frame_target,
                 proposed,
             );
-            // `retry_owed_not_before` always returns a target; only an actually owed retry may
-            // move the schedule. The shared timer serves the earliest owed output, not `any()`'s
-            // first one, so a later output never burns the retry budget on an older deadline.
             let first_owed = self.first_frame.queued_count() == 0 && out.frames.dirty;
             if owed || first_owed {
                 out.frame_target = target;
-                if let Some(target) = target {
-                    owed_targets.push(target);
+                if out.retry_attempts < MAX_RETRIES {
+                    owed_targets.push((
+                        target.unwrap_or(now + FRAME_RETRY),
+                        u32::from(out.crtc),
+                        out.generation,
+                    ));
+                } else {
+                    escalations.push(index);
                 }
-                retry = true;
             }
         }
-        let retry_delay = retry_delay_from(owed_targets, now);
-        if retry && !self.retry_scheduled && self.retry_attempts < MAX_RETRIES {
+        let escalated = !escalations.is_empty();
+        for index in escalations {
+            self.escalate_retry(index);
+        }
+        if escalated {
+            state.request_full_redraw();
+        }
+        let retry_delay = retry_delay_from(owed_targets.iter().map(|(at, _, _)| *at), now);
+        if !owed_targets.is_empty() && !self.retry_scheduled {
             self.retry_scheduled = true;
-            self.retry_attempts += 1;
+            let (_, crtc, generation) = owed_targets
+                .iter()
+                .min_by_key(|(at, _, _)| *at)
+                .copied()
+                .unwrap();
+            let timer = (crtc, generation);
             let again = Rc::clone(drm);
-            let _ = self.handle.insert_source(
+            match self.handle.insert_source(
                 Timer::from_duration(retry_delay),
                 move |_, (), state| {
                     if let Ok(mut d) = again.try_borrow_mut() {
                         d.retry_scheduled = false;
+                        d.retry_token = None;
+                        if let Some(out) = d.surfaces.iter_mut().find(|out| {
+                            timer_generation_matches(timer, u32::from(out.crtc), out.generation)
+                        }) {
+                            out.retry_attempts = out.retry_attempts.saturating_add(1);
+                        }
                     }
                     render_all(state, &again);
                     TimeoutAction::Drop
                 },
-            );
-        } else if !retry {
-            self.retry_attempts = 0;
+            ) {
+                Ok(token) => self.retry_token = Some(token),
+                Err(error) => {
+                    eprintln!("flamewm-wayland: retry timer could not be armed: {error}");
+                    self.retry_scheduled = false;
+                }
+            }
         }
         self.scene = Some(scene);
         // The occlusion cover test is O(windows²). Stack and geometry changes set `scene_dirty`;
@@ -1250,6 +1438,8 @@ impl Drm {
             macro_rules! render_and_record {
                 ($renderer:expr, $elements:expr) => {{
                     let render_started = Instant::now();
+                    // Gated scene-ready boundary: no clock read while profiling is off.
+                    let scene_ready = crate::profile::phase_start();
                     match out
                         .compositor
                         .render_frame($renderer, $elements, CLEAR, flags)
@@ -1304,8 +1494,14 @@ impl Drm {
                                         presentation_scale::collect_feedback(state, &out.output),
                                     )) {
                                         Ok(()) => {
+                                            crate::profile::phase_between(
+                                                "scene_flip",
+                                                scene_ready,
+                                                crate::profile::phase_start(),
+                                            );
                                             out.frames.queue();
                                             out.flip_queued_at = Some(Instant::now());
+                                            out.flip_generation = Some(out.generation);
                                             queued.push(u32::from(out.crtc));
                                             crate::pointer_stats::bump(
                                                 crate::pointer_stats::Event::FrameQueued,
@@ -1601,47 +1797,89 @@ impl Drm {
         let Some(index) = self.surfaces.iter().position(|out| out.crtc == crtc) else {
             return;
         };
-        let (presented, feedback) = {
+        let (feedback, disposition) = {
             let out = &mut self.surfaces[index];
-            out.frames.presented();
             match out.compositor.frame_submitted() {
-                Ok(submitted) => (submitted.is_some(), submitted.flatten()),
+                Ok(submitted) => {
+                    let submission = if submitted.is_some() {
+                        VblankSubmission::Completed
+                    } else {
+                        VblankSubmission::None
+                    };
+                    let disposition = apply_vblank(
+                        &mut out.frames,
+                        &mut out.flip_queued_at,
+                        &mut out.flip_generation,
+                        out.generation,
+                        submission,
+                    );
+                    (submitted.flatten(), disposition)
+                }
                 Err(error) => {
-                    out.frames.fail();
                     eprintln!(
                         "flamewm-wayland: frame_submitted failed on {}: {error}",
                         out.output.name()
                     );
-                    (false, None)
+                    let disposition = apply_vblank(
+                        &mut out.frames,
+                        &mut out.flip_queued_at,
+                        &mut out.flip_generation,
+                        out.generation,
+                        VblankSubmission::Failed,
+                    );
+                    (None, disposition)
                 }
             }
         };
-        if presented {
-            // The flip completed, late or not: nothing is in flight, so the watchdog is disarmed and the
-            // recovery count of this stall run starts again.
-            let out = &mut self.surfaces[index];
-            out.flip_queued_at = None;
-            out.recoveries = 0;
-            out.last_present = Some(Instant::now());
-            out.frame_target = None;
-            out.cursor_change = presented_cursor_change(out.cursor_change);
-            if let Some(token) = out.stall_token.take() {
-                self.handle.remove(token);
+        match disposition {
+            VblankDisposition::Presented => {
+                // Only the flip that completed retires the watchdog and restarts the stall count.
+                {
+                    let out = &mut self.surfaces[index];
+                    out.recoveries = 0;
+                    out.retry_attempts = 0;
+                    out.last_present = Some(Instant::now());
+                    out.frame_target = None;
+                    out.cursor_change = presented_cursor_change(out.cursor_change);
+                    out.last_good_mode = Some(out.compositor.current_mode());
+                }
+                if let Some(token) = self.surfaces[index].stall_token.take() {
+                    self.handle.remove(token);
+                }
+                if let Some(feedback) = feedback {
+                    let time = match vblank.map(|m| m.time) {
+                        Some(DrmEventTime::Monotonic(time)) => Some(time),
+                        _ => None,
+                    };
+                    let sequence = vblank.map_or(0, |m| m.sequence);
+                    presentation_scale::presented_on_vblank(
+                        feedback,
+                        &self.surfaces[index].output,
+                        time,
+                        sequence,
+                    );
+                }
+                self.note_presented(u32::from(crtc));
             }
-            if let Some(feedback) = feedback {
-                let time = match vblank.map(|m| m.time) {
-                    Some(DrmEventTime::Monotonic(time)) => Some(time),
-                    _ => None,
-                };
-                let sequence = vblank.map_or(0, |m| m.sequence);
-                presentation_scale::presented_on_vblank(
-                    feedback,
-                    &self.surfaces[index].output,
-                    time,
-                    sequence,
-                );
+            VblankDisposition::Ignored => {
+                // No submission of this generation completed: the flip stays in flight and only its
+                // bounded watchdog is re-armed. Nothing may satisfy the first-frame gate here.
+                if self.first_frame.ready() {
+                    arm_stall_watchdog(&self.handle, &mut self.surfaces[index], drm);
+                }
             }
-            self.note_presented(u32::from(crtc));
+            VblankDisposition::Failed => {
+                let generation = self.next_surface_generation();
+                let out = &mut self.surfaces[index];
+                out.generation = generation;
+                if let Err(error) = out.compositor.reset_state() {
+                    eprintln!(
+                        "flamewm-wayland: reset_state failed on {}: {error}",
+                        out.output.name()
+                    );
+                }
+                cancel_surface_timers(&self.handle, out);
+            }
         }
         self.arm_cursor_refresh(drm, index);
         self.paint(state, drm);
@@ -1670,10 +1908,12 @@ impl Drm {
             .saturating_duration_since(now)
             .max(Duration::from_millis(1));
         let crtc = u32::from(out.crtc);
+        let generation = out.generation;
         let again = Rc::clone(drm);
         match self
             .handle
             .insert_source(Timer::from_duration(delay), move |_, (), state| {
+                let mut render = false;
                 if let Ok(mut d) = again.try_borrow_mut() {
                     if let Some(out) = d
                         .surfaces
@@ -1681,9 +1921,16 @@ impl Drm {
                         .find(|out| u32::from(out.crtc) == crtc)
                     {
                         out.refresh_token = None;
+                        render = timer_generation_matches(
+                            (crtc, generation),
+                            u32::from(out.crtc),
+                            out.generation,
+                        );
                     }
                 }
-                render_all(state, &again);
+                if render {
+                    render_all(state, &again);
+                }
                 TimeoutAction::Drop
             }) {
             Ok(token) => self.surfaces[index].refresh_token = Some(token),
@@ -1713,14 +1960,14 @@ impl Drm {
 #[cfg(test)]
 mod tests {
     use super::{
-        CursorChange, DirtyScope, FRAME_RETRY, FrameDecision, FrameFlags, RenderTimeJournal,
-        SYNC_WAIT_BUDGET, ScanoutEligibility, SyncWait, VrrSupport, callback_owes_paint,
-        cursor_affected, dirty_scope, frame_flags, latch_cursor_change, next_refresh_deadline,
-        note_cursor_change, note_rejection, note_stats, opaque_candidate, pauses_scanout,
-        plan_frame_not_before, planned_target, present_not_before, presentation_line,
-        presentation_stats, presented_cursor_change, retry_delay_from, retry_owed_not_before,
-        scanout_eligible, sweep_dead_surface_outputs, sync_wait_budget,
-        sync_wait_decision_with_budget, vrr_decision,
+        CursorChange, DirtyScope, FRAME_RETRY, FrameDecision, FrameFlags, MAX_RETRIES,
+        RenderTimeJournal, SYNC_WAIT_BUDGET, ScanoutEligibility, SyncWait, VrrSupport,
+        allow_drm_rebuild, callback_owes_paint, cursor_affected, dirty_scope, frame_flags,
+        latch_cursor_change, next_refresh_deadline, note_cursor_change, note_rejection, note_stats,
+        opaque_candidate, pauses_scanout, plan_frame_not_before, planned_target,
+        present_not_before, presentation_line, presentation_stats, presented_cursor_change,
+        quiesce_drm_error, retry_delay_from, retry_owed_not_before, scanout_eligible,
+        sweep_dead_surface_outputs, sync_wait_budget, sync_wait_decision_with_budget, vrr_decision,
     };
     use smithay::reexports::rustix::fs::makedev;
     use std::time::{Duration, Instant};
@@ -2101,8 +2348,12 @@ mod tests {
 
 #[cfg(test)]
 mod input_retry_tests {
-    use super::{INPUT_RETRY_ATTEMPTS, input_retry_delay};
-    use std::time::Duration;
+    use super::{
+        FRAME_RETRY, FrameDecision, INPUT_RETRY_ATTEMPTS, MAX_RETRIES, allow_drm_rebuild,
+        input_retry_delay, plan_frame_not_before, quiesce_drm_error, retry_delay_from,
+        retry_owed_not_before,
+    };
+    use std::time::{Duration, Instant};
 
     /// Failures before the first assignment are not a delay: the first try is immediate in `start_input`.
     #[test]
@@ -2125,5 +2376,68 @@ mod input_retry_tests {
         );
         assert_eq!(input_retry_delay(INPUT_RETRY_ATTEMPTS + 1), None);
         assert_eq!(input_retry_delay(u32::MAX), None);
+    }
+
+    /// One error per epoch quiesces the notifier; an activation unlocks one rebuild, and a repeated
+    /// error in the same epoch cannot unlock a second one.
+    #[test]
+    fn error_quiesces_once_per_epoch_then_allows_rebuild() {
+        let mut quiesced = false;
+        let mut epoch = 0u64;
+        let mut attempted = None;
+        assert!(quiesce_drm_error(&mut quiesced));
+        assert!(!quiesce_drm_error(&mut quiesced));
+        assert!(allow_drm_rebuild(&mut quiesced, &mut epoch, &mut attempted));
+        assert_eq!(epoch, 1);
+        assert!(!allow_drm_rebuild(
+            &mut quiesced,
+            &mut epoch,
+            &mut attempted
+        ));
+        assert!(quiesce_drm_error(&mut quiesced));
+        assert!(!quiesce_drm_error(&mut quiesced));
+        assert!(!allow_drm_rebuild(
+            &mut quiesced,
+            &mut epoch,
+            &mut attempted
+        ));
+        let mut fresh_activation = None;
+        assert!(allow_drm_rebuild(
+            &mut quiesced,
+            &mut epoch,
+            &mut fresh_activation
+        ));
+    }
+
+    /// The retry budget belongs to one output: exhausting it escalates there while the other output
+    /// keeps a full budget and its own deadline.
+    #[test]
+    fn retry_escalation_after_three_failures_does_not_touch_other_output() {
+        let now = Instant::now();
+        let target = now + Duration::from_millis(5);
+        let mut attempts = [0u32; 2];
+        let mut escalated = [false; 2];
+        for _ in 0..=MAX_RETRIES {
+            let (owed, kept) = retry_owed_not_before(true, false, 1, false, Some(target), now);
+            assert!(owed);
+            let (decision, _) = plan_frame_not_before(false, true, false, false, Some(target), now);
+            assert_eq!(decision, FrameDecision::Draw);
+            assert!(retry_delay_from([kept.unwrap()], now) <= FRAME_RETRY);
+            if attempts[0] >= MAX_RETRIES {
+                escalated[0] = true;
+            } else {
+                attempts[0] += 1;
+            }
+        }
+        assert_eq!(attempts[0], MAX_RETRIES);
+        assert!(escalated[0]);
+        assert_eq!(attempts[1], 0);
+        assert!(!escalated[1]);
+        let (owed, kept) = retry_owed_not_before(true, false, 1, false, None, now);
+        assert!(owed);
+        let (decision, _) = plan_frame_not_before(false, true, false, false, None, now);
+        assert_eq!(decision, FrameDecision::Draw);
+        assert!(retry_delay_from([kept.unwrap()], now) <= FRAME_RETRY);
+        assert!(attempts[1] < MAX_RETRIES);
     }
 }

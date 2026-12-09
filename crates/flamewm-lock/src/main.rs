@@ -46,6 +46,20 @@ fn main() -> ExitCode {
             }
         };
     }
+    // A dead WM must never leave an orphan holding the single-instance flock.
+    // Set the parent-death signal first, then close the race where the parent
+    // died before this call: neither path may claim the flock. SIGKILL cannot be
+    // ignored, so the signal-ignore below does not keep the orphan alive.
+    if let Err(error) =
+        rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
+    {
+        eprintln!("flamewm-lock: cannot set parent-death signal: {error}");
+        return ExitCode::FAILURE;
+    }
+    if orphaned_before_lock(rustix::process::getppid()) {
+        eprintln!("flamewm-lock: parent is gone; not locking");
+        return ExitCode::FAILURE;
+    }
     // Ignore before any lock work so a stray SIGTERM/SIGINT/SIGHUP never unlocks.
     signals::ignore_unlock_signals();
     let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
@@ -118,6 +132,11 @@ fn present_x11(_username: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// True when no live parent spawned this lock process; PID 1 is the reparent target.
+fn orphaned_before_lock(parent: Option<rustix::process::Pid>) -> bool {
+    parent.is_none_or(|pid| pid == rustix::process::Pid::INIT)
+}
+
 /// Paints the lock for each configured surface: the same document the X11 path shows.
 #[cfg(feature = "wayland")]
 fn present_wayland(username: &str) -> ExitCode {
@@ -187,5 +206,18 @@ fn present_wayland(username: &str) -> ExitCode {
             eprintln!("flamewm-lock: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::orphaned_before_lock;
+    use rustix::process::Pid;
+
+    #[test]
+    fn orphaned_lock_rejects_missing_parent() {
+        assert!(orphaned_before_lock(None));
+        assert!(orphaned_before_lock(Some(Pid::INIT)));
+        assert!(!orphaned_before_lock(Pid::from_raw(4242)));
     }
 }

@@ -27,7 +27,7 @@ fn partial_fill_clip(part: Rect, region: Option<Rect>) -> Option<Rect> {
 
 use super::damage_plan::{
     DamagePaintPlan, PixelRegion, RedrawPlan, RegionInput, command_bounds, damage_buffer_from_base,
-    diff_strips, plan_damage_paint, plan_region_paint, region_translucent,
+    plan_damage_paint, plan_region_paint, region_translucent, stroke_coverage_xor,
 };
 
 use flamewm_render_core::{ImageTreatment, PaintCommand};
@@ -331,10 +331,16 @@ impl X11App {
                 full_latched: force_full,
                 base_valid,
             });
-            if matches!(plan, RedrawPlan::Region(_)) {
+            if let RedrawPlan::Region(region) = plan {
                 if let Some(old) = previous.as_ref() {
-                    strips = diff_strips(&old.commands, &fresh, (self.width, self.height))
-                        .unwrap_or_default();
+                    strips = stroke_coverage_xor(
+                        &old.commands,
+                        &fresh,
+                        scale,
+                        region,
+                        (self.width, self.height),
+                    )
+                    .unwrap_or_default();
                 }
             }
             // Real scene complexity for one command-replay pass, measured from the same rebuilt

@@ -1,17 +1,34 @@
 //! Child-process stdio as a reactor source. The source owns the `Child`, its stdin and its stdout;
-//! the reactor owns the registration. Dropping the source closes both pipes; the caller reaps the
-//! child with [`ChildPipe::wait`] or [`ChildPipe::kill`].
+//! the reactor owns the registration. Dropping the source kills and reaps the child if it is still
+//! running; [`ChildPipe::wait`] is idempotent for callers that reap earlier.
 
+use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
+std::thread_local! {
+    static WAIT_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Successful waits on this thread, including drops. Test seam for the shell's auth paths.
+#[doc(hidden)]
+pub fn wait_calls() -> usize {
+    WAIT_CALLS.with(Cell::get)
+}
+
+#[doc(hidden)]
+pub fn reset_wait_calls() {
+    WAIT_CALLS.with(|count| count.set(0));
+}
+
 pub struct ChildPipe {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
+    reaped: bool,
 }
 
 impl ChildPipe {
@@ -38,6 +55,7 @@ impl ChildPipe {
             child,
             stdin: Some(stdin),
             stdout,
+            reaped: false,
         })
     }
 
@@ -110,13 +128,32 @@ impl ChildPipe {
         rustix::process::kill_process(raw, rustix::process::Signal::KILL).map_err(io::Error::from)
     }
 
-    /// Closes stdin and waits for the child to exit.
+    /// Closes stdin and waits for the child to exit. Repeated calls do not wait twice; they
+    /// return `NotFound` after the first successful reap.
     ///
     /// # Errors
     /// Returns the wait error.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.close_stdin();
-        self.child.wait()
+        if self.reaped {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "child already reaped",
+            ));
+        }
+        let status = self.child.wait()?;
+        self.reaped = true;
+        WAIT_CALLS.with(|count| count.set(count.get() + 1));
+        Ok(status)
+    }
+}
+
+impl Drop for ChildPipe {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.kill();
+            let _ = self.wait();
+        }
     }
 }
 
@@ -167,6 +204,14 @@ mod tests {
         }
         assert_eq!(String::from_utf8_lossy(&out), "got secret\n");
         assert!(pipe.wait().expect("wait").success());
+    }
+
+    #[test]
+    fn dropping_a_running_pipe_kills_and_reaps_once() {
+        reset_wait_calls();
+        let pipe = ChildPipe::spawn(&mut sh("exec sleep 30")).expect("spawn");
+        drop(pipe);
+        assert_eq!(wait_calls(), 1);
     }
 
     #[test]

@@ -16,7 +16,9 @@
  *   xinject_drag marquee <xmin> <ymin> <xmax> <ymax> <duration_ms> <step_ms> [reverse_every]
  *
  * `marquee` prints absolute work counters to stderr:
- *   XTEST marquee display=... motions=N reversals=N sweeps=N elapsed_ms=N ...
+ *   XTEST marquee display=... motions=N reversals=N sweeps=N elapsed_ms=N ... inject_start_ms=N inject_end_ms=N ...
+ * `inject_start_ms`/`inject_end_ms` are CLOCK_MONOTONIC milliseconds bracketing
+ * the whole injected drag; appended so existing parsers keep working.
  */
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
@@ -44,6 +46,7 @@ static int marquee(Display *d, int screen, char **argv, int argc) {
 
     int cx = (xmin + xmax) / 2, cy = (ymin + ymax) / 2;
     double rx0 = (double)(xmax - xmin) / 2.0, ry0 = (double)(ymax - ymin) / 2.0;
+    long inject_start = now_ms();
     XTestFakeMotionEvent(d, screen, xmin, ymin, CurrentTime);
     XSync(d, False);
     usleep(100000);
@@ -74,11 +77,13 @@ static int marquee(Display *d, int screen, char **argv, int argc) {
     usleep(100000);
     XTestFakeButtonEvent(d, 1, False, CurrentTime);
     XSync(d, False);
+    long inject_end = now_ms();
     fprintf(stderr,
             "XTEST marquee display=%s box=%d,%d-%d,%d planned_ms=%ld motions=%ld "
-            "reversals=%ld sweeps=%ld elapsed_ms=%ld step_ms=%ld\n",
+            "reversals=%ld sweeps=%ld elapsed_ms=%ld step_ms=%ld "
+            "inject_start_ms=%ld inject_end_ms=%ld\n",
             DisplayString(d), xmin, ymin, xmax, ymax, duration, motions,
-            reversals, sweeps, elapsed, step);
+            reversals, sweeps, elapsed, step, inject_start, inject_end);
     return 0;
 }
 

@@ -492,6 +492,7 @@ pub(super) fn build_output(
             path.label(),
         );
     }
+    let generation = d.next_surface_generation();
     Ok(OutputSurface {
         connector: conn,
         crtc,
@@ -503,7 +504,11 @@ pub(super) fn build_output(
             dirty: true,
             ..OutputFrames::default()
         },
+        retry_attempts: 0,
+        escalated_generation: None,
+        generation,
         flip_queued_at: None,
+        flip_generation: None,
         stall_token: None,
         recoveries: 0,
         vrr_support: None,
@@ -514,6 +519,7 @@ pub(super) fn build_output(
         last_present: None,
         scanout_rung: Some(rung),
         frame_target: None,
+        last_good_mode: None,
     })
 }
 
@@ -567,7 +573,11 @@ pub(super) fn refresh_scanout_feedback(d: &Drm) {
 /// the primary `Output` global alive. Each output's `wl_output` goes with its global, so its lock
 /// surface and cover entry are forgotten too (the same rule as a connector that disconnects).
 pub(super) fn drop_outputs(d: &mut Drm, state: &mut State) {
-    for out in d.surfaces.drain(..) {
+    // Take the surfaces first: calloop 0.14 tokens have no Drop, so each dropped output's stall and
+    // refresh timers must be removed from the loop before its CRTC can be reused by a new surface.
+    let surfaces = std::mem::take(&mut d.surfaces);
+    for mut out in surfaces {
+        d.cancel_surface_timers(&mut out);
         state.forget_lock_output(&out.output.name());
         if let Some(global) = out.global {
             state.display.remove_global::<State>(global);

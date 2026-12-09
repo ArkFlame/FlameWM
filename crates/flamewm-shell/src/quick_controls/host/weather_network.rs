@@ -59,8 +59,21 @@ pub(crate) fn weather_pick(
     }
 }
 
+/// Revision a stale pick may retry against. Only a strictly newer, already-delivered snapshot
+/// can resolve a stale revision: with no newer payload there is no bus read to perform and the
+/// pick fails visibly instead.
+pub(crate) fn weather_retry_revision(
+    request: &ControlRequest,
+    delivered_revision: u64,
+) -> Option<u64> {
+    let ControlRequest::ApplySettings(transaction) = request else {
+        return None;
+    };
+    (delivered_revision > transaction.expected_revision).then_some(delivered_revision)
+}
+
 /// Applies one settled weather pick. A stale revision is resubmitted once against the
-/// freshly read settings revision; any other failure is shown in the picker.
+/// already-delivered settings revision; any other failure is shown in the picker.
 pub(crate) fn finish_weather_pick(
     state: &mut HostState,
     outcome: crate::control_actions::WeatherPickOutcome,
@@ -79,10 +92,15 @@ pub(crate) fn finish_weather_pick(
             state.system_reprojection_pending = true;
         }
         Err(flamewm_api::error::ErrorCode::StaleRevision) if outcome.pick.attempt == 0 => {
-            if let Ok(client) = ControlClient::connect(BusKind::Session) {
-                state.snapshot.refresh_settings(&client);
-            }
-            let revision = state.snapshot.settings.revision;
+            // The wake FD drains control signals before outcomes, so this revision is the
+            // freshest delivered one. No connect/refetch happens on this callback.
+            let Some(revision) =
+                weather_retry_revision(&outcome.pick.request, state.snapshot.settings.revision)
+            else {
+                state.snapshot.weather_search.status = SearchStatus::SaveFailed;
+                state.system_reprojection_pending = true;
+                return;
+            };
             let retry = weather_pick(outcome.pick.settings, revision, 1);
             let retried =
                 crate::control_actions::enqueue_weather_pick(state.dispatcher.as_ref(), retry);
@@ -153,5 +171,20 @@ pub(crate) fn sync_network_secret(snapshot: &mut QuickControlSnapshot) {
         snapshot.network_secret_focused = false;
         snapshot.network_filter_focused = false;
         snapshot.network_secret_request = key;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_pick_retries_only_with_a_delivered_newer_revision() {
+        // A slow or missing service supplies no newer snapshot: no retry, hence no blocking
+        // GetSettings from the wake FD. A delivered bump is enough to retry off-thread.
+        let pick = weather_pick(Default::default(), 7, 0);
+        assert_eq!(weather_retry_revision(&pick.request, 7), None);
+        assert_eq!(weather_retry_revision(&pick.request, 6), None);
+        assert_eq!(weather_retry_revision(&pick.request, 8), Some(8));
     }
 }

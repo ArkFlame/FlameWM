@@ -1,6 +1,19 @@
 //! Media keys, audio and network drains, and the `NetworkManager` action router.
 
 use super::*;
+use flamewm_api::system::BrightnessSnapshot;
+
+/// While queued writes are unanswered the device still reports the old level, so the next key must
+/// step from the newest queued target instead of re-reading that stale observation.
+fn step_base(observed: BrightnessSnapshot, queued: Option<u8>) -> BrightnessSnapshot {
+    match queued {
+        Some(percent) => BrightnessSnapshot {
+            percent,
+            ..observed
+        },
+        None => observed,
+    }
+}
 
 /// Routes one network action to the `NetworkManager` slot. An absent or unreachable provider answers
 /// with its own `Unavailable` error; no device is ever fabricated for the shell.
@@ -30,34 +43,59 @@ impl Service {
         }
     }
 
-    /// One panel-brightness media key: align the host fence with the device, step the backlight,
-    /// then publish the observed level so the shell OSD shows the new card in the same turn.
+    /// One panel-brightness media key: align the host fence with the device, queue the step on the
+    /// reactor-driven system bus, and let the reply drain publish the level the panel reached.
     pub fn media_brightness_key(&self, up: bool) {
         let observed = self.backlight.borrow_mut().snapshot();
-        self.host
-            .borrow_mut()
-            .system_mut()
-            .update_brightness(observed);
+        let queued = self.backlight.borrow().queued_target();
+        let base = step_base(observed, queued);
+        self.host.borrow_mut().system_mut().update_brightness(base);
         let key = if up {
             MediaBrightnessKey::Up
         } else {
             MediaBrightnessKey::Down
         };
+        // The media key arrives on the input path. A blocking logind call there stalled libinput,
+        // Wayland and paint for the whole reply timeout, so the action handler queues the call.
+        self.backlight.borrow().set_queued(true);
         let applied = self.host.borrow_mut().media_brightness_key(key);
+        self.backlight.borrow().set_queued(false);
         if let Err(error) = applied {
             eprintln!("flamewm-wayland: brightness key {key:?} was not applied: {error:?}");
             // The pre-key refresh may still have observed a real level change.
             self.publish_system();
             return;
         }
-        // Re-read instead of assuming the write landed: a device that clamps or refuses the step
-        // is still reported honestly, and the OSD only moves when the level really changed.
+        // A call that could not be queued fell back to sysfs in turn; its final state is ready now.
+        if self.backlight.borrow().take_completed() {
+            self.publish_brightness();
+        }
+    }
+
+    /// Applies the final device level after a queued brightness write completes. Called from the
+    /// system-bus fd wake and from the bounded timeout, never from the input path.
+    pub fn drain_backlight(&self) {
+        self.backlight.borrow_mut().drain_reply();
+        if self.backlight.borrow().take_completed() {
+            self.publish_brightness();
+        }
+    }
+
+    /// Re-reads instead of assuming the write landed: a device that clamps or refuses the step is
+    /// reported honestly, and the OSD only moves when the level really changed.
+    fn publish_brightness(&self) {
         let observed = self.backlight.borrow_mut().snapshot();
         self.host
             .borrow_mut()
             .system_mut()
             .update_brightness(observed);
         self.publish_system();
+    }
+
+    /// Backlight owner shared with the system action handler, exposed so the input path can arm the
+    /// reactor wake without borrowing the service's private fields.
+    pub fn backlight(&self) -> Rc<RefCell<BacklightProvider>> {
+        Rc::clone(&self.backlight)
     }
 
     /// One volume media key, capped by the shared "raise maximum volume" setting.
@@ -141,5 +179,20 @@ impl Service {
         {
             self.publish_system();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_target_becomes_the_next_step_base() {
+        let observed = BrightnessSnapshot {
+            percent: 50,
+            ..BrightnessSnapshot::default()
+        };
+        assert_eq!(step_base(observed, None).percent, 50);
+        assert_eq!(step_base(observed, Some(65)).percent, 65);
     }
 }

@@ -115,9 +115,6 @@ pub(super) fn activation_assignments(
         "XDG_CONFIG_DIRS",
         "XDG_MENU_PREFIX",
         "QT_QPA_PLATFORMTHEME",
-        "KDE_FULL_SESSION",
-        "KDE_SESSION_VERSION",
-        "KDE_SESSION_UID",
         "GNOME_KEYRING_CONTROL",
         "GPG_AGENT_INFO",
         "SSH_AUTH_SOCK",
@@ -125,13 +122,6 @@ pub(super) fn activation_assignments(
     ];
     KEYS.iter()
         .filter_map(|key| {
-            // The selected wallet generation is for explicit Brave/PAM compatibility only.
-            if matches!(
-                *key,
-                "KDE_FULL_SESSION" | "KDE_SESSION_VERSION" | "KDE_SESSION_UID"
-            ) {
-                return Some(format!("{key}="));
-            }
             environment
                 .get(*key)
                 .or_else(|| inherited.get(*key))
@@ -170,6 +160,7 @@ impl ActivationEnvironmentSnapshot {
         for line in output.lines() {
             if let Some((key, value)) = line.split_once('=')
                 && keys.iter().any(|requested| requested.as_str() == key)
+                && !value.is_empty()
             {
                 values.insert(key.to_owned(), value.to_owned());
             }
@@ -232,16 +223,12 @@ impl ActivationEnvironmentSnapshot {
     pub(super) fn dbus_restore_assignments(&self) -> Vec<String> {
         self.keys
             .iter()
-            .map(|key| {
-                let value = self
-                    .previous
-                    .iter()
-                    .find_map(|assignment| {
-                        let (name, value) = assignment.split_once('=')?;
-                        (name == key.as_str()).then_some(value)
-                    })
-                    .unwrap_or("");
-                format!("{key}={value}")
+            .filter_map(|key| {
+                let value = self.previous.iter().find_map(|assignment| {
+                    let (name, value) = assignment.split_once('=')?;
+                    (name == key.as_str() && !value.is_empty()).then_some(value)
+                })?;
+                Some(format!("{key}={value}"))
             })
             .collect()
     }
@@ -258,9 +245,8 @@ impl ActivationEnvironmentSnapshot {
             return Ok(());
         }
         self.restored = true;
-        // dbus-daemon has no unset API, so restore known values and clear
-        // previously absent keys with empty values before atomically restoring
-        // systemd's exact set/unset state.
+        // dbus-daemon has no unset API: restore only known non-empty values,
+        // never publish empty keys, and let systemd restore the exact set/unset state.
         let dbus_assignments = self.dbus_restore_assignments();
         let dbus_result = run("dbus-update-activation-environment", &dbus_assignments);
         let systemd_arguments = self.busctl_arguments();

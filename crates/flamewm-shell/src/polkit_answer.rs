@@ -103,6 +103,7 @@ where
                 Err(error) => {
                     eprintln!("flamewm-shell: polkit helper read failed: {error}");
                     let _ = pipe.kill();
+                    let _ = pipe.wait();
                     settle_once(&cookie, AuthOutcome::Failed);
                     return FdAction::Remove;
                 }
@@ -117,6 +118,7 @@ where
                     });
                     if !answered {
                         let _ = pipe.kill();
+                        let _ = pipe.wait();
                         settle_once(&cookie, AuthOutcome::Failed);
                         return FdAction::Remove;
                     }
@@ -132,6 +134,7 @@ where
                     });
                     if armed.is_err() {
                         let _ = pipe.kill();
+                        let _ = pipe.wait();
                         settle_once(&cookie, AuthOutcome::Failed);
                         return FdAction::Remove;
                     }
@@ -280,6 +283,30 @@ exec sleep 30
             run_script(HANG, "hunter2", Duration::from_millis(200)),
             vec![("cookie-x".to_owned(), AuthOutcome::Failed)]
         );
+    }
+
+    /// Every terminal path reaps its helper exactly once; dialog cancellation never starts one.
+    #[test]
+    fn terminal_paths_wait_once_except_cancel() {
+        use flamewm_reactor::child_pipe::{reset_wait_calls, wait_calls};
+
+        reset_wait_calls();
+        assert_eq!(
+            run_script(FAKE, "hunter2", HELPER_ANSWER_TIMEOUT),
+            vec![("cookie-x".to_owned(), AuthOutcome::Success)]
+        );
+        assert_eq!(wait_calls(), 1, "success must reap once");
+
+        reset_wait_calls();
+        assert_eq!(
+            run_script(HANG, "hunter2", Duration::from_millis(200)),
+            vec![("cookie-x".to_owned(), AuthOutcome::Failed)]
+        );
+        assert_eq!(wait_calls(), 1, "timeout kill must reap once");
+
+        reset_wait_calls();
+        assert!(cancel_with(&dialog_with(&["a"]), |_, _| {}));
+        assert_eq!(wait_calls(), 0, "cancel without a helper must not wait");
     }
 
     #[test]

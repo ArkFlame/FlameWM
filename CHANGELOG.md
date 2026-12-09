@@ -1,3 +1,12 @@
+## 0.2.33 — responsiveness and recovery milestone
+
+- Shell no longer blocks on D-Bus when opening quick controls, retrying stale weather picks, or recovering the control bus; brightness keys use nonblocking logind writes with absolute deadlines and accumulate rapid presses.
+- DRM recovery: vblank/frame_submitted gating with generation fences, generation-tagged removable timers, device-loss epoch quiescence, and per-output retry escalation with last-good-mode rollback.
+- Lock screen survives WM crash via parent-death signal; portal ScreenCast advertisement removed so frontends can fall back; empty KDE_* identity no longer poisons coexisting sessions; polkit helpers reaped on every terminal path.
+- Desktop selection now damages exact stroke-coverage symmetric difference (AA/scale/clip aware) instead of conservative rect rings; independent analytic oracle tests added.
+- Profiler exposes p99 and gated phase-latency rings; `scripts/perf/matched-latency` measures paired ABBA input/dispatch/scene/flip latency, absolute CPU/wakeups/PSS with validity gates. Latency/PSS/visual proof pending execution.
+- Verification: default 182 suites / 7549 tests and DRM+multi-GPU 7640 tests pass; seven non-Cargo gates pass. Hardware/live proof remains user-owned.
+
 ## 0.2.32 — X11 lock-state channel
 
 - A single-instance X11 lock supervisor publishes `_FLAMEWM_SESSION_LOCKED` on the root window before spawning a lock child, keeps it set across respawn and the Loginctl path, and clears it only on confirmed unlock.

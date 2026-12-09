@@ -394,6 +394,71 @@ impl OutputFrames {
     }
 }
 
+/// What `DrmCompositor::frame_submitted` answered on a vblank. Only `Completed` is evidence that our
+/// queued flip reached the panel; `None` and `Err` are not.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VblankSubmission {
+    None,
+    Completed,
+    Failed,
+}
+
+/// What the vblank may change: a completed flip is retired, a submission failure fences the surface,
+/// and an unsubmitted vblank leaves the in-flight flip (and its watchdog) alone.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VblankDisposition {
+    Ignored,
+    Presented,
+    Failed,
+}
+
+/// The generation counter is bumped when surfaces are rebuilt or a flip fails. `wrapping_add` keeps a
+/// long-running session well-defined after u64::MAX rebuilds.
+pub fn next_generation(generation: u64) -> u64 {
+    generation.wrapping_add(1)
+}
+
+/// A timer carries the CRTC and generation of the surface that armed it. It may act only while both
+/// still match: a disconnected/reconnected CRTC or a fenced generation must ignore the old timer.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn timer_generation_matches(timer: (u32, u64), crtc: u32, generation: u64) -> bool {
+    timer == (crtc, generation)
+}
+
+/// Applies one vblank to the pure frame state. A flip is attributed to a surface only when its tagged
+/// generation still matches: a late vblank of an old surface cannot present the current one.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn apply_vblank(
+    frames: &mut OutputFrames,
+    flip_queued_at: &mut Option<Instant>,
+    flip_generation: &mut Option<u64>,
+    generation: u64,
+    submission: VblankSubmission,
+) -> VblankDisposition {
+    let matched = *flip_generation == Some(generation);
+    match submission {
+        VblankSubmission::Failed => {
+            frames.park();
+            frames.wake();
+            *flip_queued_at = None;
+            *flip_generation = None;
+            VblankDisposition::Failed
+        }
+        VblankSubmission::None | VblankSubmission::Completed if !matched => {
+            VblankDisposition::Ignored
+        }
+        VblankSubmission::None => VblankDisposition::Ignored,
+        VblankSubmission::Completed => {
+            frames.presented();
+            *flip_queued_at = None;
+            *flip_generation = None;
+            VblankDisposition::Presented
+        }
+    }
+}
+
 /// What the nested winit path should do with one host frame opportunity.
 ///
 /// The tty backend already decides zero-frame versus paint through [`FrameDecision`]. The nested
@@ -622,5 +687,123 @@ mod tests {
         );
         assert!(!owed);
         assert_eq!(kept, Some(target));
+    }
+
+    /// `frame_submitted` answering `None` is not a presentation: the queued flip survives.
+    #[test]
+    fn vblank_without_submitted_keeps_queued() {
+        let mut frames = OutputFrames::default();
+        frames.queue();
+        let mut at = Some(Instant::now());
+        let mut flip_generation = Some(7);
+        assert_eq!(
+            apply_vblank(
+                &mut frames,
+                &mut at,
+                &mut flip_generation,
+                7,
+                VblankSubmission::None
+            ),
+            VblankDisposition::Ignored
+        );
+        assert!(frames.queued);
+        assert!(at.is_some());
+        assert_eq!(flip_generation, Some(7));
+    }
+
+    /// A second vblank for the same flip cannot present it twice: the generation tag was retired.
+    #[test]
+    fn duplicate_vblank_does_not_double_present() {
+        let mut frames = OutputFrames::default();
+        frames.queue();
+        let mut at = Some(Instant::now());
+        let mut flip_generation = Some(3);
+        assert_eq!(
+            apply_vblank(
+                &mut frames,
+                &mut at,
+                &mut flip_generation,
+                3,
+                VblankSubmission::Completed,
+            ),
+            VblankDisposition::Presented
+        );
+        assert!(!frames.queued);
+        assert_eq!(
+            apply_vblank(
+                &mut frames,
+                &mut at,
+                &mut flip_generation,
+                3,
+                VblankSubmission::Completed,
+            ),
+            VblankDisposition::Ignored
+        );
+        assert!(!frames.queued);
+    }
+
+    /// A submission error parks the flip, leaves a full repaint owed, and fences the generation.
+    #[test]
+    fn err_parks_and_bumps_generation() {
+        let mut frames = OutputFrames::default();
+        frames.queue();
+        let mut at = Some(Instant::now());
+        let mut flip_generation = Some(5);
+        assert_eq!(
+            apply_vblank(
+                &mut frames,
+                &mut at,
+                &mut flip_generation,
+                5,
+                VblankSubmission::Failed,
+            ),
+            VblankDisposition::Failed
+        );
+        assert!(!frames.queued);
+        assert!(frames.dirty);
+        assert_eq!(at, None);
+        assert_eq!(flip_generation, None);
+        assert_eq!(next_generation(5), 6);
+    }
+
+    /// A timer armed for an old generation is ignored even when the CRTC was reused.
+    #[test]
+    fn timer_for_old_generation_is_ignored() {
+        assert!(timer_generation_matches((4, 7), 4, 7));
+        assert!(!timer_generation_matches((4, 7), 4, 8));
+        assert!(!timer_generation_matches((4, 7), 5, 7));
+    }
+
+    /// An unsubmitted vblank keeps the flip's timestamp, so its bounded watchdog can be re-armed.
+    #[test]
+    fn none_keeps_watchdog() {
+        let mut frames = OutputFrames::default();
+        frames.queue();
+        let queued_at = Instant::now();
+        let mut at = Some(queued_at);
+        let mut flip_generation = Some(9);
+        assert_eq!(
+            apply_vblank(
+                &mut frames,
+                &mut at,
+                &mut flip_generation,
+                9,
+                VblankSubmission::None
+            ),
+            VblankDisposition::Ignored
+        );
+        assert_eq!(at, Some(queued_at));
+        // A vblank of a rebuilt surface cannot consume the watchdog of the old one.
+        assert_eq!(
+            apply_vblank(
+                &mut frames,
+                &mut at,
+                &mut flip_generation,
+                10,
+                VblankSubmission::Completed
+            ),
+            VblankDisposition::Ignored
+        );
+        assert_eq!(at, Some(queued_at));
     }
 }

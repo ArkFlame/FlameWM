@@ -1,6 +1,10 @@
 //! Shortcut actions: dispatch table, media routing, maximize and focus cycling.
 
 use super::*;
+use flamewm_reactor::BorrowedRawFd;
+use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::{Interest, Mode as CalloopMode, PostAction};
 
 impl State {
     /// Runs one shortcut action. Actions are the shared `flamewm-api` names.
@@ -194,8 +198,58 @@ impl State {
             return;
         };
         match key {
-            MediaKey::Brightness(up) => service.media_brightness_key(up),
+            MediaKey::Brightness(up) => {
+                service.media_brightness_key(up);
+                self.arm_backlight_wake(&service);
+            }
             MediaKey::Audio(key) => service.media_audio_key(key),
+        }
+    }
+
+    /// Watches the system bus used by `SetBrightness` and bounds a queued write's lifetime. The
+    /// reply is drained on the loop; the timeout applies the sysfs fallback if logind stays slow.
+    fn arm_backlight_wake(&self, service: &crate::control::Service) {
+        let backlight = service.backlight();
+        if !backlight.borrow().wake_armed()
+            && let Some(fd) = backlight.borrow().bus_fd()
+        {
+            let source = Generic::new(BorrowedRawFd(fd), Interest::READ, CalloopMode::Level);
+            match self.loop_handle.insert_source(source, |_, _, state| {
+                if let Some(service) = state.control.clone() {
+                    service.drain_backlight();
+                }
+                Ok(PostAction::Continue)
+            }) {
+                Ok(_) => backlight.borrow().mark_wake_armed(),
+                Err(error) => eprintln!("flamewm-wayland: backlight bus watch failed: {error}"),
+            }
+        }
+        // One absolute-deadline timeout chain, armed from the queued call's own deadline. A timer
+        // armed before the call would add a second two-second delay before the sysfs fallback.
+        let Some(deadline) = backlight.borrow().earliest_deadline() else {
+            return;
+        };
+        if !backlight.borrow().claim_timer() {
+            return;
+        }
+        let timer = Timer::from_deadline(deadline);
+        let wake_backlight = backlight.clone();
+        if let Err(error) = self.loop_handle.insert_source(timer, move |_, _, state| {
+            let Some(service) = state.control.clone() else {
+                wake_backlight.borrow().release_timer();
+                return TimeoutAction::Drop;
+            };
+            service.drain_backlight();
+            let backlight = service.backlight();
+            if let Some(next) = backlight.borrow().earliest_deadline() {
+                TimeoutAction::ToInstant(next)
+            } else {
+                backlight.borrow().release_timer();
+                TimeoutAction::Drop
+            }
+        }) {
+            backlight.borrow().release_timer();
+            eprintln!("flamewm-wayland: backlight timeout unavailable: {error}");
         }
     }
 

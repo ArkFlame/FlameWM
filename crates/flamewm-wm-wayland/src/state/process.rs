@@ -66,16 +66,49 @@ impl State {
     }
 
     /// Emits a `com.arkflame.FlameWM1` signal on the session bus, the same signal the X11 WM sends.
+    /// `dbus-send` is spawned on a short-lived worker: fork/exec and the child's `/proc` priority
+    /// reset must not delay the keyboard shortcut that requested the signal.
     pub fn emit_control_signal(&self, member: &str) {
-        let interface = format!("com.arkflame.FlameWM1.{member}");
-        self.spawn(
-            "dbus-send",
-            &[
-                "--session",
-                "--type=signal",
-                "/com/arkflame/FlameWM1",
-                interface.as_str(),
-            ],
-        );
+        let program = "dbus-send".to_owned();
+        let args = vec![
+            "--session".to_owned(),
+            "--type=signal".to_owned(),
+            "/com/arkflame/FlameWM1".to_owned(),
+            format!("com.arkflame.FlameWM1.{member}"),
+        ];
+        let display = self.display_number;
+        let socket = self.socket_name.clone();
+        let spawned = std::thread::Builder::new()
+            .name("flamewm-signal".to_owned())
+            .spawn(move || {
+                let mut command = Command::new(&program);
+                command
+                    .args(&args)
+                    .env_remove("FLAMEWM_SESSION_LOGOUT_MARKER");
+                match display {
+                    Some(display) => {
+                        command
+                            .env("DISPLAY", format!(":{display}"))
+                            .env_remove("WAYLAND_DISPLAY")
+                            .env("GDK_BACKEND", "x11")
+                            .env("QT_QPA_PLATFORM", "xcb")
+                            .env("SDL_VIDEODRIVER", "x11")
+                            .env("MOZ_ENABLE_WAYLAND", "0");
+                    }
+                    None => {
+                        command.env("WAYLAND_DISPLAY", &socket);
+                    }
+                }
+                match flamewm_integrations_linux::realtime::spawn_user_program(&mut command) {
+                    Ok(mut child) => {
+                        // Reap here instead of on the compositor's pidfd watch.
+                        let _ = child.wait();
+                    }
+                    Err(error) => eprintln!("flamewm-wayland: spawn {program} failed: {error}"),
+                }
+            });
+        if let Err(error) = spawned {
+            eprintln!("flamewm-wayland: signal worker unavailable: {error}");
+        }
     }
 }

@@ -7,7 +7,7 @@
 //! Disabled, every helper returns an inert guard: one relaxed atomic load per span.
 
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flamewm_profiler::{ProfilePoint, SpanGuard, report_window};
 use smithay::reexports::calloop::LoopHandle;
@@ -124,5 +124,55 @@ pub(crate) fn install_compose_dump(handle: &LoopHandle<'static, State>) {
     );
     if inserted.is_err() {
         eprintln!("flamewm-wayland: compose dump timer unavailable");
+    }
+}
+
+// --- Gated phase-latency timing (input -> scene -> flip) -------------------
+//
+// These helpers share one rule: no clock read and no stored timestamp while
+// profiling is off. `record_phase` itself is gated, but capturing a timestamp
+// must be gated too so the production path keeps its single-branch cost.
+
+/// Capture one phase boundary. `None` when profiling is off (no clock read).
+pub(crate) fn phase_start() -> Option<Instant> {
+    flamewm_profiler::enabled().then(Instant::now)
+}
+
+/// Pure recording decision: a phase is owed only when its start was captured
+/// and the corresponding action actually happened. Kept clock-free for tests.
+pub(crate) const fn phase_owed(start_present: bool, action_happened: bool) -> bool {
+    start_present && action_happened
+}
+
+/// Record the elapsed span between two captured boundaries. No-op unless both
+/// are present; the caller decides whether the action really happened.
+pub(crate) fn phase_between(label: &'static str, start: Option<Instant>, end: Option<Instant>) {
+    if let (Some(start), Some(end)) = (start, end) {
+        flamewm_profiler::record_phase(label, ns_between(start, end));
+    }
+}
+
+/// Record a stored boundary to now and consume it. `take()` at the call site
+/// keeps a stale request from producing a sample on an unrelated later paint.
+pub(crate) fn phase_finish(label: &'static str, start: Option<Instant>) {
+    if let Some(start) = start {
+        flamewm_profiler::record_phase(label, ns_between(start, Instant::now()));
+    }
+}
+
+fn ns_between(start: Instant, end: Instant) -> u64 {
+    u64::try_from(end.saturating_duration_since(start).as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::phase_owed;
+
+    #[test]
+    fn a_phase_is_owed_only_for_a_real_action_with_a_captured_start() {
+        assert!(phase_owed(true, true));
+        assert!(!phase_owed(false, true));
+        assert!(!phase_owed(true, false));
+        assert!(!phase_owed(false, false));
     }
 }

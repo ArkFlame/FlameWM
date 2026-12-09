@@ -108,12 +108,62 @@ impl QuickControlSnapshot {
     }
 
     /// Stores one settings snapshot: presentation for the shared menu background and the
-    /// audio tab/settings projection.
-    pub fn store_settings(&mut self, snapshot: SettingsSnapshot) {
+    /// audio tab/settings projection. A stale or duplicate delivery is ignored, so a late
+    /// reply cannot roll back a newer snapshot already delivered by a signal.
+    pub fn store_settings(&mut self, snapshot: SettingsSnapshot) -> bool {
+        if snapshot.revision < self.settings.revision || snapshot == self.settings {
+            return false;
+        }
         if let Some(SettingValue::Boolean(raise)) = snapshot.values.get(AudioSettings::SETTINGS_KEY)
         {
             self.audio_settings.raise_maximum = *raise;
         }
         self.settings = snapshot;
+        true
+    }
+}
+
+/// Applies one delivered settings signal on the reactor thread. No control client is
+/// constructed here: the payload itself is the whole update.
+pub(crate) fn apply_settings_signal(
+    state: &std::rc::Rc<std::cell::RefCell<HostState>>,
+    snapshot: SettingsSnapshot,
+) -> bool {
+    let mut host = state.borrow_mut();
+    if !host.snapshot.store_settings(snapshot) {
+        return false;
+    }
+    let HostState {
+        snapshot: current,
+        cursor_theme,
+        ..
+    } = &mut *host;
+    apply_settings_presentation(&current.settings, cursor_theme);
+    true
+}
+
+/// Live presentation from an already-loaded snapshot; runs on the thread owning the windows.
+pub(crate) fn apply_settings_presentation(
+    settings: &SettingsSnapshot,
+    cursor_theme: &mut crate::cursor_theme::CursorThemeSync,
+) {
+    flamewm_ui_x11::apply_render_acceleration(settings);
+    cursor_theme.sync_snapshot(settings);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_signal_application_is_fenced_by_typed_revision() {
+        // A slow or missing service never supplies a client here: only the delivered payload
+        // decides, and an older one must not roll back the live snapshot on open.
+        let mut snapshot = QuickControlSnapshot::new(Default::default());
+        assert!(snapshot.store_settings(SettingsSnapshot::new(4)));
+        assert!(!snapshot.store_settings(SettingsSnapshot::new(3)));
+        assert!(!snapshot.store_settings(SettingsSnapshot::new(4)));
+        assert!(snapshot.store_settings(SettingsSnapshot::new(5)));
+        assert_eq!(snapshot.settings.revision, 5);
     }
 }

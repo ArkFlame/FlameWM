@@ -39,7 +39,7 @@ pub struct OpenStageTimings {
     pub close: Duration,
     /// First-use surface creation (decode + create) inside `ensure`; zero when cached.
     pub ensure: Duration,
-    /// Settings fetch that ran on the open path just before `open_request`.
+    /// Open-path settings fetch; zero now that settings arrive on the signal FD.
     pub settings_refresh: Duration,
 }
 

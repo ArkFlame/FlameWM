@@ -6,19 +6,33 @@
 //! where the device itself is writable. Brightness is read on demand, so no D-Bus signal
 //! subscription or reactor watch is opened.
 
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use dbus::Message;
+use dbus::{Message, MessageType};
 use flamewm_api::system::{BrightnessSnapshot, ServiceAvailability};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
-use flamewm_dbus_reactor::{BusKind, BusPump};
+use flamewm_dbus_reactor::{BusKind, BusPump, MessageDisposition};
 
 pub const BACKLIGHT_ROOT: &str = "/sys/class/backlight";
 pub const LOGIND_SERVICE: &str = "org.freedesktop.login1";
 pub const LOGIND_SESSION_PATH: &str = "/org/freedesktop/login1/session/auto";
 pub const LOGIND_SESSION_INTERFACE: &str = "org.freedesktop.login1.Session";
-const LOGIND_TIMEOUT: Duration = Duration::from_secs(2);
+pub const LOGIND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// One in-flight `SetBrightness` call. The serial identifies the reply that completes it; the raw
+/// value and deadline let a rejected or unanswered call fall back to the direct sysfs write.
+struct PendingWrite {
+    device: String,
+    raw: u32,
+    generation: u64,
+    /// Ordering within one generation, so a burst of same-generation keys still accumulates.
+    seq: u64,
+    deadline: Instant,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BacklightDevice {
@@ -68,6 +82,20 @@ pub struct BacklightProvider {
     root: PathBuf,
     device: Option<BacklightDevice>,
     snapshot: BrightnessSnapshot,
+    /// Set for one media-key action: `set_percent` queues the call on the reactor-driven bus
+    /// instead of blocking the input path until logind answers.
+    queued: Cell<bool>,
+    /// Calls awaiting a reply, by D-Bus serial.
+    pending: HashMap<u32, PendingWrite>,
+    /// A queued write finished; the loop must re-read the device and publish the final level.
+    completed: Cell<bool>,
+    wake_armed: Cell<bool>,
+    /// Highest (generation, sequence) already completed; fences late or out-of-order replies.
+    completed_rank: Option<(u64, u64)>,
+    next_seq: u64,
+    /// Target percent of the newest queued write, used as the step base until it completes.
+    last_queued: Cell<Option<u8>>,
+    timer_armed: Cell<bool>,
 }
 
 impl BacklightProvider {
@@ -99,7 +127,8 @@ impl BacklightProvider {
     }
 
     /// Writes `percent` through `logind`, falling back to sysfs; the error is returned only
-    /// when both paths fail. `generation` must match the last observation.
+    /// when both paths fail. `generation` must match the last observation. In queued mode the
+    /// logind call is sent without waiting; the reactor drains the reply and completes the write.
     pub fn set_percent(&mut self, percent: u8, generation: u64) -> FlameResult<()> {
         if generation != self.snapshot().generation {
             return Err(FlameError::stale("stale backlight generation"));
@@ -107,12 +136,16 @@ impl BacklightProvider {
         let Some(device) = self.device.as_ref() else {
             return Err(FlameError::unavailable("no backlight device is present"));
         };
+        let name = device.name.clone();
         let raw = raw_from_percent(percent, device.max_brightness);
-        let logind_error = match self.write_logind(&device.name, raw) {
+        if self.queued.get() {
+            return self.queue_logind(&name, raw, percent, generation);
+        }
+        let logind_error = match self.write_logind(&name, raw) {
             Ok(()) => return Ok(()),
             Err(error) => error.message,
         };
-        let Err(sysfs_error) = write_sysfs(&self.root, &device.name, raw) else {
+        let Err(sysfs_error) = write_sysfs(&self.root, &name, raw) else {
             return Ok(());
         };
         Err(FlameError::unavailable(format!(
@@ -121,12 +154,220 @@ impl BacklightProvider {
         )))
     }
 
+    /// Enables reactor-driven writes for one input-path action.
+    pub fn set_queued(&self, queued: bool) {
+        self.queued.set(queued);
+    }
+
+    /// System-bus fd the compositor watches for `SetBrightness` replies.
+    pub fn bus_fd(&self) -> Option<RawFd> {
+        self.pump.as_ref().map(|pump| pump.watch().fd)
+    }
+
+    pub fn wake_armed(&self) -> bool {
+        self.wake_armed.get()
+    }
+
+    pub fn mark_wake_armed(&self) {
+        self.wake_armed.set(true);
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Absolute deadline of the oldest queued call, for an absolute-deadline reactor timer.
+    pub fn earliest_deadline(&self) -> Option<Instant> {
+        self.pending.values().map(|write| write.deadline).min()
+    }
+
+    /// Target of the newest queued write; the next key steps from it until the writes complete.
+    pub fn queued_target(&self) -> Option<u8> {
+        self.last_queued.get().filter(|_| self.has_pending())
+    }
+
+    /// Claims the single timeout source; released when it drops with no writes left.
+    pub fn claim_timer(&self) -> bool {
+        !self.timer_armed.replace(true)
+    }
+
+    pub fn release_timer(&self) {
+        self.timer_armed.set(false);
+    }
+
+    /// Consumes the "a queued write finished" flag exactly once.
+    pub fn take_completed(&self) -> bool {
+        self.completed.replace(false)
+    }
+
+    /// True while a late or out-of-order reply must not overwrite a newer completed level.
+    fn fallback_allowed(completed: Option<(u64, u64)>, generation: u64, seq: u64) -> bool {
+        completed.is_none_or(|done| (generation, seq) > done)
+    }
+
+    /// Records one queued call with a monotonic sequence, shared by production and test seams.
+    fn record_pending(
+        &mut self,
+        serial: u32,
+        device: &str,
+        raw: u32,
+        percent: u8,
+        generation: u64,
+    ) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.pending.insert(
+            serial,
+            PendingWrite {
+                device: device.to_owned(),
+                raw,
+                generation,
+                seq,
+                deadline: Instant::now() + LOGIND_TIMEOUT,
+            },
+        );
+        self.last_queued.set(Some(percent));
+    }
+
+    /// Queues `SetBrightness` on the reactor-driven bus. If the call cannot even be queued, fall
+    /// back to sysfs in this turn so a media key is never lost.
+    fn queue_logind(
+        &mut self,
+        device: &str,
+        raw: u32,
+        percent: u8,
+        generation: u64,
+    ) -> FlameResult<()> {
+        let Some(pump) = self.pump.as_ref() else {
+            let sysfs = write_sysfs(&self.root, device, raw);
+            self.completed.set(true);
+            return sysfs.map_err(|error| {
+                FlameError::unavailable(format!(
+                    "backlight write failed: logind: system bus is unavailable; sysfs: {}",
+                    error.message
+                ))
+            });
+        };
+        let call = Message::new_method_call(
+            LOGIND_SERVICE,
+            LOGIND_SESSION_PATH,
+            LOGIND_SESSION_INTERFACE,
+            "SetBrightness",
+        )
+        .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
+        .append3("backlight", device.to_owned(), raw);
+        match pump.send(call) {
+            Ok(serial) => {
+                self.record_pending(serial, device, raw, percent, generation);
+                Ok(())
+            }
+            Err(error) => {
+                let sysfs = write_sysfs(&self.root, device, raw);
+                self.completed.set(true);
+                sysfs.map_err(|sysfs_error| {
+                    FlameError::unavailable(format!(
+                        "backlight write failed: logind: {}; sysfs: {}",
+                        error.message, sysfs_error.message
+                    ))
+                })
+            }
+        }
+    }
+
+    /// Drains queued-write replies. A rejected call retries through sysfs; unanswered calls are
+    /// expired by the loop's timeout. The last completion flags the final level for publication.
+    pub fn drain_reply(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut errors = Vec::new();
+        let mut completed = self.completed_rank;
+        if let Some(pump) = self.pump.as_ref() {
+            let mut pending = std::mem::take(&mut self.pending);
+            let root = &self.root;
+            let _ = pump.on_ready(|message| {
+                let Some(serial) = message.get_reply_serial() else {
+                    return MessageDisposition::Unhandled;
+                };
+                let Some(write) = pending.remove(&serial) else {
+                    return MessageDisposition::Unhandled;
+                };
+                if message.msg_type() != MessageType::MethodReturn
+                    && Self::fallback_allowed(completed, write.generation, write.seq)
+                {
+                    let detail = message
+                        .read1::<String>()
+                        .unwrap_or_else(|_| "logind rejected SetBrightness".to_owned());
+                    if let Err(error) = write_sysfs(root, &write.device, write.raw) {
+                        errors.push(format!(
+                            "backlight write failed: logind: {detail}; sysfs: {}",
+                            error.message
+                        ));
+                    }
+                }
+                let rank = (write.generation, write.seq);
+                completed = Some(completed.map_or(rank, |done| done.max(rank)));
+                MessageDisposition::Handled
+            });
+            self.pending = pending;
+        }
+        self.expire(Instant::now(), &mut errors, &mut completed);
+        self.completed_rank = completed;
+        for error in errors {
+            eprintln!("flamewm-wayland: {error}");
+        }
+        if self.pending.is_empty() {
+            self.completed.set(true);
+            self.last_queued.set(None);
+        }
+    }
+
+    /// Applies the sysfs fallback for calls that outlived their reply deadline.
+    fn expire(
+        &mut self,
+        now: Instant,
+        errors: &mut Vec<String>,
+        completed: &mut Option<(u64, u64)>,
+    ) {
+        let mut overdue = self
+            .pending
+            .iter()
+            .filter(|(_, write)| write.deadline <= now)
+            .map(|(&serial, write)| (write.deadline, serial))
+            .collect::<Vec<_>>();
+        // Oldest first, so a rapid burst settles on the newest requested level.
+        overdue.sort_unstable();
+        for (_, serial) in overdue {
+            let Some(write) = self.pending.remove(&serial) else {
+                continue;
+            };
+            if Self::fallback_allowed(*completed, write.generation, write.seq)
+                && let Err(error) = write_sysfs(&self.root, &write.device, write.raw)
+            {
+                errors.push(format!(
+                    "backlight write timed out; sysfs: {}",
+                    error.message
+                ));
+            }
+            let rank = (write.generation, write.seq);
+            *completed = Some((*completed).map_or(rank, |done| done.max(rank)));
+        }
+    }
+
     fn at(root: PathBuf) -> Self {
         let mut provider = Self {
             pump: BusPump::connect(BusKind::System).ok(),
             device: discover(&root),
             root,
             snapshot: BrightnessSnapshot::default(),
+            queued: Cell::new(false),
+            pending: HashMap::new(),
+            completed: Cell::new(false),
+            wake_armed: Cell::new(false),
+            completed_rank: None,
+            next_seq: 0,
+            last_queued: Cell::new(None),
+            timer_armed: Cell::new(false),
         };
         provider.snapshot = provider.observe();
         provider
@@ -341,6 +582,14 @@ mod tests {
             device: discover(&root),
             root: root.clone(),
             snapshot: BrightnessSnapshot::default(),
+            queued: Cell::new(false),
+            pending: HashMap::new(),
+            completed: Cell::new(false),
+            wake_armed: Cell::new(false),
+            completed_rank: None,
+            next_seq: 0,
+            last_queued: Cell::new(None),
+            timer_armed: Cell::new(false),
         };
         let generation = provider.snapshot().generation;
         provider.set_percent(20, generation).expect("sysfs write");
@@ -350,5 +599,132 @@ mod tests {
             "9600"
         );
         assert_eq!(provider.snapshot().percent, 20);
+    }
+
+    /// A silent `org.freedesktop.login1` on a private bus stands in for a slow system bus. The
+    /// queued call must return to the input path before any reply, and the loop-driven deadline
+    /// must still put the requested level on the device.
+    #[test]
+    fn queued_write_does_not_block_dispatch_and_applies_the_final_state() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        let mut daemon = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("dbus-daemon must be installed for the slow-bus test");
+        let mut out = std::io::BufReader::new(daemon.stdout.take().expect("piped stdout"));
+        let mut line = String::new();
+        out.read_line(&mut line).expect("private bus address");
+        let address = line.trim().to_owned();
+        let silent = BusPump::connect_address(&address).expect("silent service bus");
+        silent.own_name(LOGIND_SERVICE).expect("own logind name");
+
+        let root = scratch("slow-bus");
+        panel(&root, "intel_backlight", "raw", 48_000, 24_000);
+        let mut provider = BacklightProvider::at(root.clone());
+        provider.pump = Some(BusPump::connect_address(&address).expect("client bus"));
+        let generation = provider.snapshot().generation;
+        provider.set_queued(true);
+        let started = Instant::now();
+        provider
+            .set_percent(75, generation)
+            .expect("queued call returns before a reply");
+        assert!(
+            started.elapsed() < LOGIND_TIMEOUT,
+            "dispatch waited for the silent bus"
+        );
+        let deadline = provider
+            .earliest_deadline()
+            .expect("queued call carries its own absolute deadline");
+        assert!(
+            deadline > Instant::now(),
+            "deadline is absolute, not relative"
+        );
+        assert_eq!(provider.queued_target(), Some(75));
+        let device_brightness = || {
+            std::fs::read_to_string(root.join("intel_backlight").join("brightness"))
+                .expect("brightness")
+        };
+        assert_eq!(device_brightness(), "24000", "no write before completion");
+        for write in provider.pending.values_mut() {
+            write.deadline = Instant::now();
+        }
+        provider.drain_reply();
+        assert!(
+            provider.take_completed(),
+            "the deadline completes the write"
+        );
+        assert_eq!(provider.snapshot().percent, 75);
+        assert_eq!(device_brightness(), "36000");
+        assert_eq!(provider.queued_target(), None);
+        assert_eq!(provider.earliest_deadline(), None);
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+    }
+
+    #[test]
+    fn rapid_keys_queue_new_targets_and_settle_on_the_last_one() {
+        let root = scratch("rapid");
+        panel(&root, "intel_backlight", "raw", 48_000, 24_000);
+        // No pump: the deterministic seam queues synthetic calls and lets the same expiry path
+        // apply both fallbacks, exactly as a slow or rejecting logind would.
+        let mut provider = BacklightProvider {
+            pump: None,
+            device: discover(&root),
+            root: root.clone(),
+            snapshot: BrightnessSnapshot::default(),
+            queued: Cell::new(true),
+            pending: HashMap::new(),
+            completed: Cell::new(false),
+            wake_armed: Cell::new(false),
+            completed_rank: None,
+            next_seq: 0,
+            last_queued: Cell::new(None),
+            timer_armed: Cell::new(false),
+        };
+        let generation = provider.snapshot().generation;
+        provider.record_pending(
+            1,
+            "intel_backlight",
+            raw_from_percent(45, 48_000),
+            45,
+            generation,
+        );
+        provider.record_pending(
+            2,
+            "intel_backlight",
+            raw_from_percent(65, 48_000),
+            65,
+            generation,
+        );
+        assert_eq!(provider.queued_target(), Some(65));
+        assert!(provider.earliest_deadline().is_some());
+        for serial in [1, 2] {
+            provider
+                .pending
+                .get_mut(&serial)
+                .expect("queued call")
+                .deadline = Instant::now();
+        }
+        provider.drain_reply();
+        assert_eq!(provider.snapshot().percent, 65);
+        assert_eq!(
+            std::fs::read_to_string(root.join("intel_backlight").join("brightness"))
+                .expect("brightness"),
+            "31200"
+        );
+    }
+
+    #[test]
+    fn a_late_error_reply_cannot_overwrite_a_newer_completed_level() {
+        assert!(BacklightProvider::fallback_allowed(None, 4, 1));
+        assert!(!BacklightProvider::fallback_allowed(Some((6, 1)), 4, 9));
+        assert!(!BacklightProvider::fallback_allowed(Some((6, 3)), 6, 2));
+        assert!(BacklightProvider::fallback_allowed(Some((6, 2)), 6, 3));
+        assert!(BacklightProvider::fallback_allowed(Some((4, 9)), 6, 1));
     }
 }

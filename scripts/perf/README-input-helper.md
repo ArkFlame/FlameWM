@@ -19,9 +19,15 @@ shrinking ellipse across the desktop icon-grid box, with rapid direction reversa
 and high-rate motion. It prints absolute work counters to stderr:
 
 ```
-XTEST marquee display=:2 box=160,150-1460,840 planned_ms=1000 motions=120 \
-  reversals=10 sweeps=5 elapsed_ms=1000 step_ms=8
+XTEST marquee display=:2 box=160,150-1460,840 planned_ms=1000 motions=124 \
+  reversals=10 sweeps=5 elapsed_ms=1000 step_ms=8 inject_start_ms=912345678 inject_end_ms=912346912
 ```
+
+The trailing `inject_start_ms`/`inject_end_ms` are `CLOCK_MONOTONIC` milliseconds
+bracketing the injected drag (initial motion through button release). They are
+appended after the existing fields, so older parsers that read `motions=`,
+`elapsed_ms=` etc. keep working. `scripts/perf/matched-latency` uses them to
+check that the harness's sample bracket really covers the injection.
 
 Safety: the harness passes only the display of its own private Xvfb/XWayland
 instance; the helper never sees a host display and never installs itself. No

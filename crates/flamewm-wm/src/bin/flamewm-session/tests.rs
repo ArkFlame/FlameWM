@@ -83,10 +83,11 @@ fn logout_cleanup_reaps_only_managed_children_without_restart() {
 }
 
 #[test]
-fn activation_clears_kde_identity_and_keeps_only_the_selected_wallet_compatibility_version() {
+fn activation_never_publishes_kde_identity_and_keeps_session_owned_values() {
     let live = BTreeMap::from([
         ("DISPLAY".to_owned(), ":0".to_owned()),
         ("XDG_CURRENT_DESKTOP".to_owned(), "FlameWM".to_owned()),
+        ("XAUTHORITY".to_owned(), String::new()),
         ("KDE_SESSION_VERSION".to_owned(), "6".to_owned()),
     ]);
     let inherited = BTreeMap::from([
@@ -100,15 +101,15 @@ fn activation_clears_kde_identity_and_keeps_only_the_selected_wallet_compatibili
         ),
     ]);
     let args = activation_assignments(&live, &inherited);
+    assert!(args.contains(&"DISPLAY=:0".to_owned()));
     assert!(args.contains(&"XDG_CURRENT_DESKTOP=FlameWM".to_owned()));
-    assert!(args.contains(&"KDE_FULL_SESSION=".to_owned()));
-    assert!(args.contains(&"KDE_SESSION_VERSION=".to_owned()));
-    assert!(!args.contains(&"KDE_SESSION_VERSION=6".to_owned()));
-    assert!(args.contains(&"KDE_SESSION_UID=".to_owned()));
+    assert!(!args.iter().any(|arg| arg.starts_with("KDE_")));
+    assert!(!args.contains(&"XAUTHORITY=".to_owned()));
     assert!(!args.iter().any(|arg| arg.contains("PAM_KWALLET5_LOGIN")));
     let generic = BTreeMap::from([("XDG_CURRENT_DESKTOP".to_owned(), "FlameWM".to_owned())]);
     let selected = activation_assignments(&generic, &inherited);
-    assert!(selected.contains(&"KDE_SESSION_VERSION=".to_owned()));
+    assert!(!selected.iter().any(|arg| arg.starts_with("KDE_")));
+    assert!(selected.contains(&"XDG_CURRENT_DESKTOP=FlameWM".to_owned()));
 }
 
 #[test]
@@ -214,9 +215,6 @@ fn explicit_brave_wallet_selection_survives_until_compatibility_setup() {
 fn activation_snapshot_restores_only_touched_systemd_keys() {
     let keys = vec![
         "DISPLAY".to_owned(),
-        "KDE_FULL_SESSION".to_owned(),
-        "KDE_SESSION_VERSION".to_owned(),
-        "KDE_SESSION_UID".to_owned(),
         "GNOME_KEYRING_CONTROL".to_owned(),
         "GPG_AGENT_INFO".to_owned(),
         "SSH_AUTH_SOCK".to_owned(),
@@ -232,8 +230,6 @@ fn activation_snapshot_restores_only_touched_systemd_keys() {
         snapshot.previous,
         vec![
             "DISPLAY=:8".to_owned(),
-            "KDE_FULL_SESSION=true".to_owned(),
-            "KDE_SESSION_VERSION=5".to_owned(),
             "GNOME_KEYRING_CONTROL=/run/user/1000/old-keyring".to_owned(),
             "GPG_AGENT_INFO=/run/user/1000/old-keyring/gpg:321:1".to_owned(),
             "SSH_AUTH_SOCK=/run/user/1000/old-keyring/ssh".to_owned(),
@@ -244,9 +240,6 @@ fn activation_snapshot_restores_only_touched_systemd_keys() {
         snapshot.dbus_restore_assignments(),
         vec![
             "DISPLAY=:8".to_owned(),
-            "KDE_FULL_SESSION=true".to_owned(),
-            "KDE_SESSION_VERSION=5".to_owned(),
-            "KDE_SESSION_UID=".to_owned(),
             "GNOME_KEYRING_CONTROL=/run/user/1000/old-keyring".to_owned(),
             "GPG_AGENT_INFO=/run/user/1000/old-keyring/gpg:321:1".to_owned(),
             "SSH_AUTH_SOCK=/run/user/1000/old-keyring/ssh".to_owned(),
@@ -256,11 +249,26 @@ fn activation_snapshot_restores_only_touched_systemd_keys() {
     let args = snapshot.busctl_arguments();
     assert_eq!(args[5], "UnsetAndSetEnvironment");
     assert_eq!(args[6], "as");
-    assert_eq!(args[7], "8");
-    assert_eq!(args[16], "as");
-    assert_eq!(args[17], "7");
-    assert!(args.contains(&"KDE_SESSION_VERSION=5".to_owned()));
+    assert_eq!(args[7], "5");
+    assert_eq!(args[13], "as");
+    assert_eq!(args[14], "5");
+    assert!(!args.iter().any(|arg| arg.starts_with("KDE_")));
     assert!(!args.contains(&"UNRELATED=value".to_owned()));
+}
+
+#[test]
+fn activation_restore_never_writes_empty_values() {
+    let snapshot = ActivationEnvironmentSnapshot::from_show_environment(
+        vec!["DISPLAY".to_owned(), "XAUTHORITY".to_owned()],
+        "DISPLAY=:8\nXAUTHORITY=\n",
+    );
+    assert_eq!(
+        snapshot.dbus_restore_assignments(),
+        vec!["DISPLAY=:8".to_owned()]
+    );
+    let args = snapshot.busctl_arguments();
+    assert!(args.contains(&"XAUTHORITY".to_owned()));
+    assert!(!args.contains(&"XAUTHORITY=".to_owned()));
 }
 
 #[test]

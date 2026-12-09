@@ -108,7 +108,9 @@ pub(super) fn execute() -> Result<(), String> {
         Ok(Some(host)) => Some(Rc::new(RefCell::new(host))),
         Ok(None) => None,
         Err(error) => {
-            eprintln!("flamewm-shell: native notifications disabled (blast radius: no notifications): {error}");
+            eprintln!(
+                "flamewm-shell: native notifications disabled (blast radius: no notifications): {error}"
+            );
             None
         }
     };
@@ -347,7 +349,7 @@ pub(super) fn execute() -> Result<(), String> {
     // their payload directly in `mark_signal` (zero fetch); legacy
     // revision-only signals are ignored for normal refresh. The tick
     // drains applied domains once per turn.
-    // The client was subscribed before the bootstrap load (see `load_bus_bootstrap`).
+    // The client was subscribed before the bootstrap load (see `load_panels_bootstrap`).
     if let Some(signal_client) = signal_client {
         register_signal_source(&reactor.handle(), &state, signal_client)?;
     }
@@ -571,19 +573,6 @@ fn subscribe_then_load<S, T>(
     Ok((subscription, load()?))
 }
 
-/// Control signal subscription first, then the bootstrap snapshot and startup settings.
-fn load_bus_bootstrap(
-) -> Result<(ShellSnapshot, Option<SettingsSnapshot>, ControlSignalClient), String> {
-    let (signal_client, (snapshot, settings)) = subscribe_then_load(
-        || {
-            ControlSignalClient::connect(BusKind::Session)
-                .map_err(|error| format!("subscribe control signals: {error}"))
-        },
-        load_bootstrap_and_settings,
-    )?;
-    Ok((snapshot, settings, signal_client))
-}
-
 #[cfg(test)]
 mod bootstrap_order_tests {
     use super::subscribe_then_load;
@@ -618,6 +607,25 @@ mod bootstrap_order_tests {
         );
         assert_eq!(result, Err("no bus".to_owned()));
         assert!(!*loaded.borrow());
+    }
+
+    #[test]
+    fn recovery_bootstrap_cannot_roll_back_a_delivered_settings_signal() {
+        // The worker's two blocking calls finish after signals queued during the load; a slow
+        // or missing service must not replace a newer snapshot already applied on the reactor.
+        let delivered = flamewm_api::settings::SettingsSnapshot::new(9);
+        assert!(super::bootstrap_settings_stale(
+            Some(&delivered),
+            &flamewm_api::settings::SettingsSnapshot::new(8)
+        ));
+        assert!(!super::bootstrap_settings_stale(
+            Some(&delivered),
+            &flamewm_api::settings::SettingsSnapshot::new(9)
+        ));
+        assert!(!super::bootstrap_settings_stale(
+            None,
+            &flamewm_api::settings::SettingsSnapshot::new(1)
+        ));
     }
 }
 
@@ -704,10 +712,10 @@ fn arm_bus_retry_attempt(
     let retry_state = Rc::clone(&state);
     reactor
         .register_timer(bus_retry_delay(attempt), move || {
-            // Failures stay silent: the one-time startup line already explains the degraded state.
-            if attach_control_bus(&retry_state, &retry_reactor).is_ok() {
-                eprintln!("flamewm-shell: session control bus attached");
-            } else {
+            // Only the cheap subscribe and worker spawn happen here; both blocking bootstrap
+            // calls run on a worker and land through the wake FD. A failed spawn re-arms the
+            // chain; a failed load re-arms it from the wake callback.
+            if attach_control_bus_async(&retry_state, &retry_reactor, attempt).is_err() {
                 // Inserting a fresh one-shot from inside this callback is supported; the source
                 // that just fired drops itself after the callback returns. The next attempt waits
                 // longer, bounded by `bus_retry_delay`.
@@ -722,14 +730,89 @@ fn arm_bus_retry_attempt(
         .map_err(|error| format!("register control bus retry: {error}"))
 }
 
-/// Late attach for a shell that started without the bus: bootstrap, signal source, then state.
-fn attach_control_bus(
+/// A bootstrap settings snapshot cannot roll back a revision already applied from a signal.
+fn bootstrap_settings_stale(
+    current: Option<&SettingsSnapshot>,
+    incoming: &SettingsSnapshot,
+) -> bool {
+    current.is_some_and(|cached| incoming.revision < cached.revision)
+}
+
+/// Late attach for a shell that started without the bus. Only the cheap signal subscribe and
+/// worker spawn run on the reactor thread: the two blocking bootstrap calls run on a worker and
+/// are applied through the wake FD. The signal source is registered *after* the bootstrap, so
+/// signals queued during the load are delivered last and their newer revisions win.
+fn attach_control_bus_async(
     state: &Rc<RefCell<ShellLoop>>,
     reactor: &flamewm_reactor::ReactorHandle,
+    attempt: u32,
 ) -> Result<(), String> {
-    let (snapshot, settings, signal_client) = load_bus_bootstrap()?;
-    register_signal_source(reactor, state, signal_client)?;
-    state.borrow_mut().apply_bus_bootstrap(snapshot, settings);
+    let signal_client = ControlSignalClient::connect(BusKind::Session)
+        .map_err(|error| format!("subscribe control signals: {error}"))?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<
+        Result<(ShellSnapshot, Option<SettingsSnapshot>), String>,
+    >(1);
+    let (mut ready, mut done) = std::os::unix::net::UnixStream::pair()
+        .map_err(|error| format!("create bus recovery wake: {error}"))?;
+    let ready_fd = {
+        use std::os::unix::io::AsRawFd;
+        ready.as_raw_fd()
+    };
+    ready
+        .set_nonblocking(true)
+        .map_err(|error| format!("bus recovery wake nonblocking: {error}"))?;
+    std::thread::Builder::new()
+        .name("flamewm-shell-bus-recovery".into())
+        .spawn(move || {
+            let result = load_bootstrap_and_settings();
+            let _ = tx.try_send(result);
+            let _ = done.write(&[1]);
+        })
+        .map_err(|error| format!("spawn bus recovery worker: {error}"))?;
+    let wake_state = Rc::clone(state);
+    let wake_reactor = reactor.clone();
+    let client_slot = Rc::new(RefCell::new(Some(signal_client)));
+    let applied = std::cell::Cell::new(false);
+    reactor
+        .register_raw_fd_with_action(ready_fd, calloop::Interest::READ, move |_, _| {
+            let mut buffer = [0_u8; 8];
+            let _ = ready.read(&mut buffer);
+            if applied.get() {
+                return flamewm_reactor::FdAction::Remove;
+            }
+            match rx.try_recv() {
+                Ok(Ok((snapshot, settings))) => {
+                    applied.set(true);
+                    let current = wake_state.borrow().settings_cache.clone();
+                    let settings = settings
+                        .filter(|incoming| !bootstrap_settings_stale(current.as_ref(), incoming));
+                    wake_state
+                        .borrow_mut()
+                        .apply_bus_bootstrap(snapshot, settings);
+                    if let Some(client) = client_slot.borrow_mut().take() {
+                        if let Err(error) =
+                            register_signal_source(&wake_reactor, &wake_state, client)
+                        {
+                            eprintln!("flamewm-shell: recovery signal source failed: {error}");
+                        }
+                    }
+                    eprintln!("flamewm-shell: session control bus attached");
+                }
+                Ok(Err(error)) => {
+                    applied.set(true);
+                    eprintln!("flamewm-shell: session control bus attach failed: {error}");
+                    let _ = arm_bus_retry_attempt(
+                        &wake_reactor,
+                        Rc::clone(&wake_state),
+                        attempt.saturating_add(1),
+                    );
+                }
+                Err(_) => return flamewm_reactor::FdAction::Continue,
+            }
+            flamewm_reactor::FdAction::Remove
+        })
+        .map(|_| ())
+        .map_err(|error| format!("register bus recovery wake: {error}"))?;
     Ok(())
 }
 

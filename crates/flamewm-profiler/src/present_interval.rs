@@ -7,7 +7,7 @@
 
 use std::sync::Mutex;
 
-use crate::{enabled, now_mono_ns};
+use crate::{enabled, nearest_rank, now_mono_ns};
 
 const RING_CAP: usize = 1024;
 
@@ -24,6 +24,7 @@ pub(crate) struct IntervalSummary {
     pub(crate) count: u64,
     pub(crate) p50_ns: u64,
     pub(crate) p95_ns: u64,
+    pub(crate) p99_ns: u64,
     pub(crate) max_ns: u64,
 }
 
@@ -63,6 +64,7 @@ impl IntervalState {
             count: self.count,
             p50_ns: nearest_rank(&samples, 50),
             p95_ns: nearest_rank(&samples, 95),
+            p99_ns: nearest_rank(&samples, 99),
             max_ns: self.max_ns,
         };
         self.count = 0;
@@ -70,12 +72,12 @@ impl IntervalState {
         self.next = 0;
         Some(summary)
     }
-}
 
-/// Nearest-rank percentile over a sorted, non-empty slice.
-fn nearest_rank(sorted: &[u64], pct: usize) -> u64 {
-    let rank = (sorted.len() * pct).div_ceil(100).max(1);
-    sorted[rank - 1]
+    /// Copy the retained raw deltas without draining the window.
+    #[cfg(test)]
+    pub(crate) fn raw_samples(&self) -> Vec<u64> {
+        self.ring[..self.count.min(RING_CAP as u64) as usize].to_vec()
+    }
 }
 
 static STATE: Mutex<IntervalState> = Mutex::new(IntervalState::new());
@@ -125,7 +127,19 @@ mod tests {
         assert_eq!(sum.count, 20);
         assert_eq!(sum.p50_ns, 100);
         assert_eq!(sum.p95_ns, 190);
+        assert_eq!(sum.p99_ns, 200);
         assert_eq!(sum.max_ns, 200);
+    }
+
+    #[test]
+    fn raw_sample_export_copies_retained_deltas_without_draining() {
+        let mut s = IntervalState::new();
+        s.record(0);
+        s.record(10);
+        s.record(30);
+        assert_eq!(s.raw_samples(), [10, 20]);
+        assert!(s.take_summary().is_some());
+        assert!(s.take_summary().is_none());
     }
 
     #[test]
@@ -159,6 +173,7 @@ mod tests {
         assert_eq!(sum.count, RING_CAP as u64 + 1);
         assert_eq!(sum.max_ns, 9_000);
         assert_eq!(sum.p95_ns, 1);
+        assert_eq!(sum.p99_ns, 1);
     }
 
     #[test]

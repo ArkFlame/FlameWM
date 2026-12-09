@@ -62,6 +62,11 @@ pub fn default_xkb_config() -> XkbConfig<'static> {
 
 impl State {
     pub fn process_input<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        // Observation only: the clock is read and the boundary stored while profiling is enabled;
+        // otherwise `phase_start` is `None` and no phase code below runs.
+        let input_at = crate::profile::phase_start();
+        // A forwarded key or an unknown event takes no WM action, so it owes no latency sample.
+        let mut dispatched = false;
         // Plain motion (no grab, no focus-follows-mouse) only moves the cursor: it needs a paint but
         // not a shell-mirror rebuild, so it takes the cheaper request.
         let mut plain_motion = false;
@@ -75,6 +80,7 @@ impl State {
                 if !self.on_key::<I>(&event) {
                     return;
                 }
+                dispatched = true;
             }
             InputEvent::PointerMotionAbsolute { event } => {
                 let location = event.position_transformed(self.output_size);
@@ -95,10 +101,25 @@ impl State {
                     && !super::pointer::motion_needs_scene(hit_before, hit_after);
                 hover_only = !plain_motion && self.grab.is_none() && !self.focus_follows_mouse;
             }
-            InputEvent::PointerButton { event } => self.on_button::<I>(&event),
-            InputEvent::PointerAxis { event } => self.on_axis::<I>(&event),
+            InputEvent::PointerButton { event } => {
+                self.on_button::<I>(&event);
+                dispatched = true;
+            }
+            InputEvent::PointerAxis { event } => {
+                self.on_axis::<I>(&event);
+                dispatched = true;
+            }
             _ => {}
         }
+        // One boundary: the end of input_dispatch is the start of dispatch_scene. Both phases
+        // reuse this single gated timestamp instead of reading the clock twice per event.
+        let dispatched_at = crate::profile::phase_start();
+        let owed = crate::profile::phase_owed(input_at.is_some(), dispatched);
+        crate::profile::phase_between(
+            "input_dispatch",
+            input_at,
+            if owed { dispatched_at } else { None },
+        );
         if plain_motion {
             // Nested winit with a host-drawn pointer: the host moves its own cursor, so no frame.
             if self.backend.is_none() || !Self::host_draws_pointer_status(&self.cursor_status) {
@@ -109,9 +130,16 @@ impl State {
             // instant would only arm a redundant trailing frame. Request one only when no
             // frame is pending (a pressed-look cancel with no hover change, or a stale hit).
             if !self.redraw_pending() {
+                if dispatched {
+                    self.phase_action_at.set(dispatched_at);
+                }
                 self.request_paint();
             }
         } else {
+            // Unknown events still repaint, but they took no WM action: no scene sample.
+            if dispatched {
+                self.phase_action_at.set(dispatched_at);
+            }
             self.request_redraw();
         }
     }

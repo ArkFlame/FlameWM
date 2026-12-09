@@ -90,8 +90,14 @@ pub fn report_window() -> String {
     let mut gauges = gauge_snapshot();
     gauges.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
     let presents = crate::present_interval::take_present_interval();
+    let phases = crate::take_phase_summaries();
 
-    if spans.is_empty() && counters.is_empty() && gauges.is_empty() && presents.is_none() {
+    if spans.is_empty()
+        && counters.is_empty()
+        && gauges.is_empty()
+        && presents.is_none()
+        && phases.is_empty()
+    {
         // Still advance the process-CPU baseline so the next window's delta
         // covers only its own interval.
         let _ = process_delta(interval.saturating_mul(1_000_000_000));
@@ -198,12 +204,28 @@ pub fn report_window() -> String {
     if let Some(p) = presents {
         out.push_str("PRESENT_INTERVAL:\n");
         out.push_str(&format!(
-            " present-interval count={} p50={} p95={} max={}\n",
+            " present-interval count={} p50={} p95={} p99={} max={}\n",
             p.count,
             fmt_ms(p.p50_ns),
             fmt_ms(p.p95_ns),
+            fmt_ms(p.p99_ns),
             fmt_ms(p.max_ns)
         ));
+    }
+
+    if !phases.is_empty() {
+        out.push_str("PHASE_LATENCY:\n");
+        for ph in phases {
+            out.push_str(&format!(
+                " {} count={} max={} p50={} p95={} p99={}\n",
+                ph.label,
+                ph.count,
+                fmt_ms(ph.max_ns),
+                fmt_ms(ph.p50_ns),
+                fmt_ms(ph.p95_ns),
+                fmt_ms(ph.p99_ns)
+            ));
+        }
     }
 
     out.push_str("MEMORY_TOP:\n");
