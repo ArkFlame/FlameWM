@@ -1,12 +1,172 @@
 use super::*;
+use smithay::wayland::shell::wlr_layer::{
+    KeyboardInteractivity, Layer as WlrLayer, LayerSurface as WlrLayerSurface,
+    LayerSurfaceCachedState,
+};
+
+/// What a layer surface's keyboard request asks the seat to do. Pure policy, unit-tested below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayerKeyboard {
+    /// Move keyboard focus to the layer now.
+    Grant,
+    /// Hand keyboard focus back to the previous window.
+    Release,
+    /// No change.
+    Keep,
+}
+
+/// `exclusive` on Top or Overlay takes the keyboard for as long as the layer is alive.
+pub(crate) fn grabs_keyboard(interactivity: KeyboardInteractivity, layer: WlrLayer) -> bool {
+    interactivity == KeyboardInteractivity::Exclusive
+        && matches!(layer, WlrLayer::Top | WlrLayer::Overlay)
+}
+
+/// `exclusive` and `on_demand` both take the keyboard when the layer is pressed.
+pub(crate) fn takes_click_focus(interactivity: KeyboardInteractivity) -> bool {
+    matches!(
+        interactivity,
+        KeyboardInteractivity::Exclusive | KeyboardInteractivity::OnDemand
+    )
+}
+
+/// Keyboard action for a layer after its commit. `holds_focus` is whether the seat already
+/// focuses that layer. A layer that drops to `none` gives the keyboard back.
+pub(crate) fn layer_keyboard_on_commit(
+    interactivity: KeyboardInteractivity,
+    layer: WlrLayer,
+    holds_focus: bool,
+) -> LayerKeyboard {
+    if grabs_keyboard(interactivity, layer) {
+        return if holds_focus {
+            LayerKeyboard::Keep
+        } else {
+            LayerKeyboard::Grant
+        };
+    }
+    if holds_focus && interactivity == KeyboardInteractivity::None {
+        return LayerKeyboard::Release;
+    }
+    LayerKeyboard::Keep
+}
+
+fn layer_keyboard_state(layer: &WlrLayerSurface) -> (KeyboardInteractivity, WlrLayer) {
+    smithay::wayland::compositor::with_states(layer.wl_surface(), |states| {
+        let mut cached = states.cached_state.get::<LayerSurfaceCachedState>();
+        let current = cached.current();
+        (current.keyboard_interactivity, current.layer)
+    })
+}
 
 impl State {
+    /// The newest live layer that holds the keyboard exclusively, if any.
+    fn exclusive_layer_surface(&self) -> Option<WlSurface> {
+        self.layer_shell
+            .layer_surfaces()
+            .rev()
+            .filter(|layer| layer.alive())
+            .find_map(|layer| {
+                let (interactivity, kind) = layer_keyboard_state(&layer);
+                grabs_keyboard(interactivity, kind).then(|| layer.wl_surface().clone())
+            })
+    }
+
+    fn live_layer_for(&self, surface: &WlSurface) -> Option<WlrLayerSurface> {
+        self.layer_shell
+            .layer_surfaces()
+            .find(|layer| layer.alive() && layer.wl_surface() == surface)
+    }
+
+    /// Keeps the keyboard on a live exclusive layer. Returns `true` when pinned, so the caller
+    /// must not move focus to a window. A session lock always wins over a layer.
+    #[must_use]
+    pub fn pin_focus_to_exclusive_layer(&mut self) -> bool {
+        if self.session_locked {
+            return false;
+        }
+        let Some(surface) = self.exclusive_layer_surface() else {
+            return false;
+        };
+        if let Some(keyboard) = self.seat.get_keyboard()
+            && keyboard.current_focus().as_ref() != Some(&surface)
+        {
+            keyboard.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
+        }
+        true
+    }
+
+    /// Applies a layer's keyboard request after its commit. Called once the layer has been
+    /// configured, so an unconfigured surface never takes the keyboard.
+    pub fn sync_layer_keyboard(&mut self, surface: &WlSurface) {
+        if self.session_locked {
+            return;
+        }
+        let Some(layer) = self.live_layer_for(surface) else {
+            return;
+        };
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let holds = keyboard.current_focus().as_ref() == Some(surface);
+        let (interactivity, kind) = layer_keyboard_state(&layer);
+        match layer_keyboard_on_commit(interactivity, kind, holds) {
+            LayerKeyboard::Grant => {
+                keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
+            }
+            LayerKeyboard::Release => self.release_layer_keyboard(surface),
+            LayerKeyboard::Keep => {}
+        }
+    }
+
+    /// A press on an `on_demand` or `exclusive` layer gives that layer the keyboard. Other
+    /// presses never move keyboard focus to a layer. Never runs while a lock is active.
+    pub fn focus_layer_on_press(&mut self, press_focus: Option<&WlSurface>) {
+        if self.session_locked {
+            return;
+        }
+        let Some(surface) = press_focus else {
+            return;
+        };
+        let Some(layer) = self.live_layer_for(surface) else {
+            return;
+        };
+        let (interactivity, _) = layer_keyboard_state(&layer);
+        if !takes_click_focus(interactivity) {
+            return;
+        }
+        if let Some(keyboard) = self.seat.get_keyboard()
+            && keyboard.current_focus().as_ref() != Some(surface)
+        {
+            keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    /// Gives keyboard focus back when a layer that held it goes away. The previous window
+    /// (`self.focused`) is restored, or the lock surface while locked. Another live exclusive
+    /// layer takes over when there is one.
+    pub fn release_layer_keyboard(&mut self, surface: &WlSurface) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.current_focus().as_ref() != Some(surface) {
+            return;
+        }
+        if self.session_locked {
+            let _ = self.pin_focus_to_lock();
+            return;
+        }
+        if self.pin_focus_to_exclusive_layer() {
+            return;
+        }
+        let previous = self.focused.and_then(|id| self.window_wl_surface(id));
+        keyboard.set_focus(self, previous, SERIAL_COUNTER.next_serial());
+    }
+
     /// Single focus authority: raises the window, activates it and moves keyboard focus.
     ///
     /// While a session lock is active no other client may take focus: the lock surface is the
     /// only thing allowed to receive input, or the lock could be bypassed by keystrokes.
     pub fn set_focus(&mut self, id: Option<WindowId>) {
-        if self.pin_focus_to_lock() {
+        if self.pin_focus_to_lock() || self.pin_focus_to_exclusive_layer() {
             return;
         }
         let previous = self.focused;
@@ -77,7 +237,7 @@ impl State {
     /// `focus_hover` calls `focus_with_stacking(client, false)` for exactly this reason, and this
     /// is the same move: keyboard focus only.
     pub fn focus_hover(&mut self, id: WindowId) {
-        if self.pin_focus_to_lock() {
+        if self.pin_focus_to_lock() || self.pin_focus_to_exclusive_layer() {
             return;
         }
         if self.focused == Some(id) {
@@ -94,5 +254,78 @@ impl State {
             self.set_x11_input_focus(&window);
         }
         self.request_redraw();
+    }
+}
+
+#[cfg(test)]
+mod layer_keyboard_tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_on_top_or_overlay_grabs_the_keyboard() {
+        assert!(grabs_keyboard(
+            KeyboardInteractivity::Exclusive,
+            WlrLayer::Top
+        ));
+        assert!(grabs_keyboard(
+            KeyboardInteractivity::Exclusive,
+            WlrLayer::Overlay
+        ));
+        assert!(!grabs_keyboard(
+            KeyboardInteractivity::Exclusive,
+            WlrLayer::Bottom
+        ));
+        assert!(!grabs_keyboard(
+            KeyboardInteractivity::Exclusive,
+            WlrLayer::Background
+        ));
+    }
+
+    #[test]
+    fn on_demand_never_grabs_and_none_never_takes_clicks() {
+        assert!(!grabs_keyboard(
+            KeyboardInteractivity::OnDemand,
+            WlrLayer::Overlay
+        ));
+        assert!(!grabs_keyboard(
+            KeyboardInteractivity::None,
+            WlrLayer::Overlay
+        ));
+        assert!(takes_click_focus(KeyboardInteractivity::OnDemand));
+        assert!(takes_click_focus(KeyboardInteractivity::Exclusive));
+        assert!(!takes_click_focus(KeyboardInteractivity::None));
+    }
+
+    #[test]
+    fn exclusive_grants_once_then_keeps() {
+        let grant =
+            layer_keyboard_on_commit(KeyboardInteractivity::Exclusive, WlrLayer::Top, false);
+        assert_eq!(grant, LayerKeyboard::Grant);
+        let keep = layer_keyboard_on_commit(KeyboardInteractivity::Exclusive, WlrLayer::Top, true);
+        assert_eq!(keep, LayerKeyboard::Keep);
+    }
+
+    #[test]
+    fn dropping_to_none_releases_only_a_layer_that_holds_focus() {
+        assert_eq!(
+            layer_keyboard_on_commit(KeyboardInteractivity::None, WlrLayer::Top, true),
+            LayerKeyboard::Release
+        );
+        assert_eq!(
+            layer_keyboard_on_commit(KeyboardInteractivity::None, WlrLayer::Top, false),
+            LayerKeyboard::Keep
+        );
+    }
+
+    #[test]
+    fn on_demand_keeps_focus_it_was_given_by_a_click() {
+        assert_eq!(
+            layer_keyboard_on_commit(KeyboardInteractivity::OnDemand, WlrLayer::Top, true),
+            LayerKeyboard::Keep
+        );
+        assert_eq!(
+            layer_keyboard_on_commit(KeyboardInteractivity::OnDemand, WlrLayer::Top, false),
+            LayerKeyboard::Keep
+        );
     }
 }

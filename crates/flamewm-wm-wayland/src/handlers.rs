@@ -239,6 +239,9 @@ impl CompositorHandler for State {
             if !State::layer_initial_configure_sent(surface) {
                 layer.layer_surface().send_configure();
             }
+            // The keyboard request is protocol state applied by this commit. Only a configured
+            // layer can take the keyboard, so this runs after the initial configure above.
+            self.sync_layer_keyboard(surface);
         }
         // A commit that carries no new buffer, no damage and no frame request changes nothing on
         // screen. Repainting for it is the idle wake storm this gate removes. Everything else is
@@ -1024,6 +1027,9 @@ impl WlrLayerShellHandler for State {
     fn ack_configure(&mut self, _surface: WlSurface, _configure: LayerSurfaceConfigure) {}
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        // Smithay drops the layer from its live list before this hook, so the fallback focus
+        // never points at the dying surface.
+        self.release_layer_keyboard(surface.wl_surface());
         let out = self.output_handle_of(surface.wl_surface());
         self.forget_surface_output(surface.wl_surface());
         let mut map = layer_map_for_output(&out);

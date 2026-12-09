@@ -74,6 +74,9 @@ impl State {
         // An outside press closes an open popup chain. The press is not consumed: it still runs the
         // normal titlebar, resize and client handling below.
         self.popup_grab_on_button(pressed, press_focus.as_ref());
+        if pressed {
+            self.focus_layer_on_press(press_focus.as_ref());
+        }
         // A release that ends a compositor grab is not forwarded: the client never saw the press.
         let ends_grab = !pressed && self.grab.is_some();
         let mut consumed = ends_grab;
