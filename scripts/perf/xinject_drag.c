@@ -18,7 +18,9 @@
  * `marquee` prints absolute work counters to stderr:
  *   XTEST marquee display=... motions=N reversals=N sweeps=N elapsed_ms=N ... inject_start_ms=N inject_end_ms=N ...
  * `inject_start_ms`/`inject_end_ms` are CLOCK_MONOTONIC milliseconds bracketing
- * the whole injected drag; appended so existing parsers keep working.
+ * the whole injected drag; `inject_start_epoch_ms`/`inject_end_epoch_ms` are the
+ * same bracket on CLOCK_REALTIME (wall-clock epoch ms, the clock the harness's
+ * sample bracket uses). All four are appended so existing parsers keep working.
  */
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
@@ -36,6 +38,12 @@ static long now_ms(void) {
     return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
+static long now_epoch_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
 static int marquee(Display *d, int screen, char **argv, int argc) {
     if (argc < 8) return 2;
     int xmin = atoi(argv[2]), ymin = atoi(argv[3]);
@@ -47,6 +55,7 @@ static int marquee(Display *d, int screen, char **argv, int argc) {
     int cx = (xmin + xmax) / 2, cy = (ymin + ymax) / 2;
     double rx0 = (double)(xmax - xmin) / 2.0, ry0 = (double)(ymax - ymin) / 2.0;
     long inject_start = now_ms();
+    long inject_start_epoch = now_epoch_ms();
     XTestFakeMotionEvent(d, screen, xmin, ymin, CurrentTime);
     XSync(d, False);
     usleep(100000);
@@ -78,12 +87,15 @@ static int marquee(Display *d, int screen, char **argv, int argc) {
     XTestFakeButtonEvent(d, 1, False, CurrentTime);
     XSync(d, False);
     long inject_end = now_ms();
+    long inject_end_epoch = now_epoch_ms();
     fprintf(stderr,
             "XTEST marquee display=%s box=%d,%d-%d,%d planned_ms=%ld motions=%ld "
             "reversals=%ld sweeps=%ld elapsed_ms=%ld step_ms=%ld "
-            "inject_start_ms=%ld inject_end_ms=%ld\n",
+            "inject_start_ms=%ld inject_end_ms=%ld "
+            "inject_start_epoch_ms=%ld inject_end_epoch_ms=%ld\n",
             DisplayString(d), xmin, ymin, xmax, ymax, duration, motions,
-            reversals, sweeps, elapsed, step, inject_start, inject_end);
+            reversals, sweeps, elapsed, step, inject_start, inject_end,
+            inject_start_epoch, inject_end_epoch);
     return 0;
 }
 

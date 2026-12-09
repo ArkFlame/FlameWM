@@ -299,13 +299,16 @@ if [[ "$SCENARIO" == marquee ]]; then
   # by SIGCHLD from the harness's other children (compositor/Xvfb/XWayland), which
   # ended the bracket before the 1 s workload finished and made /proc CPU deltas
   # cover a shorter, non-comparable window. Re-wait while the PID is still alive.
+  # The helper's exit status is kept: a non-zero rc marks the sample invalid downstream.
+  rc=unknown
   while kill -0 "$driver_pid" 2>/dev/null; do
-    wait "$driver_pid" 2>/dev/null || true
+    wait "$driver_pid" 2>/dev/null && rc=0 || rc=$?
   done
   driver_pid=''
   T1=$(date +%s%3N)
   after=$(snap)
   [[ -s "$XT_LOG" ]] && echo "xtest=$(head -1 "$XT_LOG")" >>"$ENVFILE"
+  echo "xtest_rc=$rc" >>"$ENVFILE"
 else
   T0=$(date +%s%3N)
   before=$(snap)

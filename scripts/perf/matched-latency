@@ -2,8 +2,8 @@
 # Matched one-second marquee with paired LATENCY as the primary metric.
 #
 # Extends scripts/perf/matched-marquee. Reuses scripts/perf/scoped-scenarios
-# unchanged (private Xvfb + nested winit + private XWayland; no cargo, no
-# python, no sleep binary, no host display). Each pair is ABBA B1,C1,C2,B2.
+# (private Xvfb + nested winit + private XWayland; no cargo, no python, no sleep
+# binary, no host display). Each pair is ABBA B1,C1,C2,B2.
 #
 # PRIMARY: summed p99 latency of the three opt-in phases
 #   (input_dispatch + dispatch_scene + scene_flip), with present-interval p99
@@ -11,14 +11,23 @@
 #   voluntary/nonvoluntary context switches, and smaps_rollup PSS are
 #   DIAGNOSTIC ONLY: they never decide a gain verdict.
 #
-# Validity gates (per run): XTest elapsed 980-1020ms, motions 122-126,
-# reversals=10, sweeps=5, INTERVAL_SECS=1, helper/binary sha256 match, and the
-# harness sample bracket must contain the injected drag (monotonic ms mapped
-# to epoch through /proc/uptime, with 60ms drift slack). A pair is attempted
-# twice; invalid pairs are dropped, incomplete pairs are never averaged.
+# Validity gates (per run; the first failing gate wins and the run's .valid file
+# holds reason=<gate>):
+#   xtest_rc=0, XTest elapsed 980-1020ms, motions 122-126, reversals=10, sweeps=5,
+#   INTERVAL_SECS=1, dirty_commit=0, compositor/desktop/helper sha256 equal to the
+#   staged binaries, the harness sample bracket CONTAINS the injected drag
+#   (T0 <= inject_start+2ms and inject_end <= T1+2ms, both CLOCK_REALTIME epoch ms),
+#   consecutive profiler tick spacing 900-1100ms, input_dispatch and dispatch_scene
+#   counts > 0 (both arms), compositor POINTER motion_events_s sum >= 0.9x helper motions.
+# Phase and present p99 are reported only from >= 30 samples; otherwise NA. NA is
+# unavailable, never zero: a pair with NA in either arm contributes NA, not a delta.
+# A pair is attempted twice. A failed attempt is moved under OUT/rejected/ (never
+# deleted) and its stale .valid/.stdout/.stderr siblings go with it. Incomplete
+# pairs are never averaged. CPU coverage gates are unchanged.
 #
 # Usage: scripts/perf/matched-latency --base DIR --cand DIR --pairs N --out DIR
-# Output: DIR/pair-NN-{B1,C1,C2,B2}/, DIR/pairs.tsv, DIR/summary.md
+#        scripts/perf/matched-latency --base DIR --cand DIR --validate-only DIR LABEL
+# Output: DIR/pair-NN-{B1,C1,C2,B2}/, DIR/pair-NN-*.valid, DIR/pairs.tsv, DIR/summary.md
 set -Eeuo pipefail
 
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
@@ -26,14 +35,19 @@ ROOT="$(cd "$HERE/../.." && pwd -P)"
 HARNESS="$ROOT/scripts/perf/scoped-scenarios"
 HELPER="${XTEST_BIN:-$ROOT/scripts/perf/.build/xinject_drag}"
 BASE=''; CAND=''; PAIRS=10; OUT=''; AGG_ONLY=0; DROPPED=0
+VALIDATE_ONLY=0; VO_DIR=''; VO_LABEL=''
+MIN_SAMPLES=30
 
 usage() {
   cat <<'EOF'
 Usage: scripts/perf/matched-latency --base DIR --cand DIR --pairs N --out DIR
+       scripts/perf/matched-latency --base DIR --cand DIR --validate-only DIR LABEL
   --base/--cand  staged binary dirs containing flamewm-wayland + flamewm-desktop
   --pairs        ABBA pair count (default 10; each pair = 4 one-second runs)
-  --out          evidence directory (completed pairs are not rerun)
+  --out          evidence directory (completed pairs are not rerun; failed attempts go to OUT/rejected)
   --aggregate-only  rebuild pairs.tsv/summary.md from existing evidence
+  --validate-only DIR LABEL  apply the per-run gates to one run dir (LABEL B1|B2|C1|C2);
+                 prints the result, exit 0 valid, 1 invalid, writes nothing to OUT
   --help         this text
 Env: XTEST_BIN overrides the locally built XTest helper path.
 EOF
@@ -44,6 +58,9 @@ while (($#)); do
       (($# >= 2)) || { echo "matched-latency: $1 needs a value" >&2; exit 2; }
       case "$1" in --base) BASE=$2;; --cand) CAND=$2;; --pairs) PAIRS=$2;; --out) OUT=$2;; esac
       shift 2 ;;
+    --validate-only)
+      (($# >= 3)) || { echo "matched-latency: --validate-only needs DIR LABEL" >&2; exit 2; }
+      VALIDATE_ONLY=1; VO_DIR=$2; VO_LABEL=$3; shift 3 ;;
     --aggregate-only) AGG_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "matched-latency: unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -53,45 +70,70 @@ done
 [[ -d "$CAND" && -x "$CAND/flamewm-wayland" ]] || { echo "bad --cand: $CAND" >&2; exit 2; }
 [[ $PAIRS =~ ^[1-9][0-9]*$ ]] || { echo "--pairs must be positive" >&2; exit 2; }
 [[ -x "$HARNESS" && -x "$HELPER" ]] || { echo "harness or XTest helper missing" >&2; exit 2; }
-mkdir -p "$OUT"
+if (( VALIDATE_ONLY )); then
+  case "$VO_LABEL" in B1|B2|C1|C2) ;; *) echo "matched-latency: bad LABEL: $VO_LABEL" >&2; exit 2 ;; esac
+else
+  [[ -n "$OUT" ]] || { echo "matched-latency: --out is required" >&2; exit 2; }
+  mkdir -p "$OUT"
+fi
 
-# Extract the sampled metrics from one completed run into dir/metrics.txt.
-metrics() { # dir
-  local d="$1"
+# A failed gate prints reason=<gate> (captured into the .valid file) and returns 1.
+fail() { printf 'reason=%s\n' "$1"; return 1; }
+
+# Value of KEY in a KEY=VALUE file, empty when absent.
+gval() { awk -F= -v k="$2" '$1 == k { print $2; exit }' "$1"; }
+
+# Extract the sampled metrics from one run into $2 (a temp file; validate promotes it).
+metrics() { # dir outfile
+  local d="$1" out="$2"
   local logs=("$d"/profiles/*.profile.log)
   [[ -e "${logs[0]}" ]] || logs=()
-  awk '
+  awk -v min="$MIN_SAMPLES" '
     function ns(x) { sub(/ms$/, "", x); return x * 1000000 }
-    FNR == 1 { pi_on = 0; ph_on = 0 }
-    /^PRESENT_INTERVAL:/ { pi_on = 1; next }
-    pi_on && /^ present-interval / {
-      for (i = 1; i <= NF; i++) if ($i ~ /^p99=/) { split($i, a, "="); pi = ns(a[2]) }
-      pi_on = 0; next
+    function kv(key,    i, a) {
+      for (i = 1; i <= NF; i++) if (index($i, key "=") == 1) { split($i, a, "="); return a[2] }
+      return ""
     }
-    /^ smaps / { for (i = 1; i <= NF; i++) if ($i ~ /^pss=/) { split($i, a, "="); sub(/kB$/, "", a[2]); pss = a[2] } }
-    /^PHASE_LATENCY:/ { ph_on = 1; next }
+    # Compositor probes come only from the compositor profile, never the desktop client.
+    FNR == 1 { pi_on = 0; ph_on = 0; comp = (FILENAME ~ /flamewm-wayland\.profile\.log$/) }
+    /^PRESENT_INTERVAL:/ { pi_on = comp; next }
+    pi_on && /^ present-interval / {
+      pi = ns(kv("p99")); pi_n = kv("count") + 0; pi_on = 0; next
+    }
+    /^ smaps / { pss = kv("pss"); sub(/kB$/, "", pss) }
+    /^PHASE_LATENCY:/ { ph_on = comp; next }
     ph_on && /^ / {
-      for (i = 1; i <= NF; i++) if ($i ~ /^p99=/) { split($i, a, "="); v = ns(a[2]) }
-      if ($1 == "input_dispatch") id = v
-      else if ($1 == "dispatch_scene") ds = v
-      else if ($1 == "scene_flip") sf = v
+      v = ns(kv("p99")); c = kv("count") + 0
+      if ($1 == "input_dispatch") { id = v; idn = c; seen_i = 1 }
+      else if ($1 == "dispatch_scene") { ds = v; dsn = c; seen_d = 1 }
+      else if ($1 == "scene_flip") { sf = v; sfn = c; seen_f = 1 }
       next
     }
     ph_on && NF { ph_on = 0 }
     END {
-      printf "present_p99_ns=%d\ninput_dispatch_p99_ns=%d\n", pi+0, id+0
-      printf "dispatch_scene_p99_ns=%d\nscene_flip_p99_ns=%d\n", ds+0, sf+0
-      printf "phase_sum_p99_ns=%d\npss_kb=%d\n", id+ds+sf, pss+0
+      ok = (seen_i && seen_d && seen_f && idn >= min && dsn >= min && sfn >= min) ? 1 : 0
+      if (pi_n >= min) printf "present_p99_ns=%d\n", pi; else print "present_p99_ns=NA"
+      if (ok) printf "input_dispatch_p99_ns=%d\ndispatch_scene_p99_ns=%d\nscene_flip_p99_ns=%d\nphase_sum_p99_ns=%d\n", id, ds, sf, id + ds + sf
+      else print "input_dispatch_p99_ns=NA\ndispatch_scene_p99_ns=NA\nscene_flip_p99_ns=NA\nphase_sum_p99_ns=NA"
+      printf "phase_ok=%d\ninput_dispatch_count=%d\ndispatch_scene_count=%d\nscene_flip_count=%d\npss_kb=%d\n", ok, idn + 0, dsn + 0, sfn + 0, pss + 0
     }
-  ' "${logs[@]}" >"$d/metrics.txt"
+  ' "${logs[@]}" >"$out"
   awk '/wmwayland\.dispatch\.render share=/ {
       for (i = 1; i <= NF; i++) if ($i ~ /^share=/) { split($i, a, "="); sub(/%$/, "", a[2]); print a[2]; exit }
-    }' "$d/summary.md" | sed 's/^/render_share=/' >>"$d/metrics.txt"
+    }' "$d/summary.md" | sed 's/^/render_share=/' >>"$out"
   awk '/^ wait share=/ {
       for (i = 1; i <= NF; i++) if ($i ~ /^share=/) { split($i, a, "="); sub(/%$/, "", a[2]); print a[2]; exit }
-    }' "$d/summary.md" | sed 's/^/wait_share=/' >>"$d/metrics.txt"
-  awk '/^total_dticks=/{split($0,a,"=");print "utime_stime_dticks=" a[2]}
-       /^total_dctxt=/{split($0,a,"=");print "ctxt_delta=" a[2]}' "$d/pid-cpu.txt" >>"$d/metrics.txt"
+    }' "$d/summary.md" | sed 's/^/wait_share=/' >>"$out"
+  # pid-cpu.txt carries both counters on one line: total_dticks=N total_dctxt=M.
+  awk '{ for (i = 1; i <= NF; i++) {
+      if ($i ~ /^total_dticks=/) { split($i, a, "="); print "utime_stime_dticks=" a[2] }
+      if ($i ~ /^total_dctxt=/) { split($i, a, "="); print "ctxt_delta=" a[2] }
+    } }' "$d/pid-cpu.txt" >>"$out"
+  # Compositor POINTER ticks: motion events the compositor applied to the drag.
+  awk '/^FLAMEWM-WAYLAND-POINTER /{
+      for (i = 1; i <= NF; i++) if ($i ~ /^motion_events_s=/) { split($i, a, "="); s += a[2] }
+    }
+    END { printf "compositor_motions=%d\n", s + 0 }' "$d/compositor.log" >>"$out"
 }
 
 sha_match() { # envfile key expected_path
@@ -103,30 +145,39 @@ sha_match() { # envfile key expected_path
   [[ $(sha256sum "$path" 2>/dev/null | cut -d' ' -f1) == "$sha" ]] || return 1
 }
 
-bracket_ok() { # envfile inject_start_monotonic_ms inject_end_monotonic_ms
-  # The harness records the /proc bracket in epoch ms while the helper reports
-  # monotonic ms. Converting between the two via /proc/uptime is unreliable on
-  # hosts with suspend (a multi-hour offset is possible), so compare DURATIONS:
-  # the CPU bracket must span at least the injected workload, with a small
-  # tolerance for snapshot/exit overhead.
-  local f="$1" istart="$2" iend="$3" s e inject_ms bracket_ms
-  s=$(sed -n 's/.*sample_start_epoch_ms=\([0-9][0-9]*\).*/\1/p' "$f" | head -1)
-  e=$(sed -n 's/.*sample_end_epoch_ms=\([0-9][0-9]*\).*/\1/p' "$f" | head -1)
-  [[ $s =~ ^[0-9]+$ && $e =~ ^[0-9]+$ ]] || return 1
-  inject_ms=$(( iend - istart ))
-  bracket_ms=$(( e - s ))
-  # XTest elapsed_ms (monotonic) is the authoritative workload gate in validate().
-  # On hosts where CLOCK_MONOTONIC and the epoch bracket disagree, only require the
-  # /proc bracket to be a roughly one-second window over the same interaction.
-  (( inject_ms >= 980 && inject_ms <= 1400 )) || return 1
-  (( bracket_ms >= 900 && bracket_ms <= 1500 )) || return 1
+bracket_ok() { # envfile xtest_line
+  # Both brackets are CLOCK_REALTIME epoch ms (the harness uses date +%s%3N and the
+  # helper prints inject_*_epoch_ms), so the drag must lie inside the sample window.
+  local f="$1" line="$2" t0 t1 es ee
+  t0=$(sed -n 's/.*sample_start_epoch_ms=\([0-9][0-9]*\).*/\1/p' "$f" | head -1)
+  t1=$(sed -n 's/.*sample_end_epoch_ms=\([0-9][0-9]*\).*/\1/p' "$f" | head -1)
+  es=$(sed -n 's/.*inject_start_epoch_ms=\([0-9][0-9]*\).*/\1/p' <<<"$line")
+  ee=$(sed -n 's/.*inject_end_epoch_ms=\([0-9][0-9]*\).*/\1/p' <<<"$line")
+  [[ $t0 =~ ^[0-9]+$ && $t1 =~ ^[0-9]+$ && $es =~ ^[0-9]+$ && $ee =~ ^[0-9]+$ ]] || { fail bracket-epoch-missing; return 1; }
+  (( es <= ee )) || { fail inject-epoch-order; return 1; }
+  (( t0 <= es + 2 && ee <= t1 + 2 )) || { fail bracket-not-contained; return 1; }
+}
+
+tick_spacing_ok() { # tick-epochs.txt
+  local r n bad
+  [[ -s "$1" ]] || { fail tick-epochs-missing; return 1; }
+  r=$(awk -F'[= ]+' '/^tick=/ {
+      e = $4 + 0
+      if (k) { d = e - prev; if (d < 900 || d > 1100) bad++ }
+      prev = e; k++
+    } END { printf "%d %d", k + 0, bad + 0 }' "$1")
+  read -r n bad <<<"$r"
+  (( n >= 2 )) || { fail tick-count-low; return 1; }
+  (( bad == 0 )) || { fail tick-spacing; return 1; }
 }
 
 validate() { # dir label
-  local dir="$1" label="$2" f="$1/environment.txt" line comp bin
-  [[ -f "$f" && -f "$dir/summary.md" && -s "$dir/pid-cpu.txt" ]] || return 1
+  local dir="$1" label="$2" f="$1/environment.txt" tmp="$1/metrics.tmp"
+  local line bin xt motions rev sweeps istart iend interval xrc dirty idn dsn cm
+  rm -f "$tmp"
+  [[ -f "$f" ]] || { fail environment-missing; return 1; }
+  [[ -f "$dir/summary.md" && -s "$dir/pid-cpu.txt" && -f "$dir/compositor.log" ]] || { fail artifacts-missing; return 1; }
   line=$(grep -m1 '^xtest=XTEST marquee ' "$f" 2>/dev/null || true)
-  local xt motions rev sweeps istart iend interval
   xt=$(sed -n 's/.*elapsed_ms=\([0-9][0-9]*\).*/\1/p' <<<"$line")
   motions=$(sed -n 's/.*motions=\([0-9][0-9]*\).*/\1/p' <<<"$line")
   rev=$(sed -n 's/.*reversals=\([0-9][0-9]*\).*/\1/p' <<<"$line")
@@ -134,32 +185,72 @@ validate() { # dir label
   istart=$(sed -n 's/.*inject_start_ms=\([0-9][0-9]*\).*/\1/p' <<<"$line")
   iend=$(sed -n 's/.*inject_end_ms=\([0-9][0-9]*\).*/\1/p' <<<"$line")
   interval=$(grep -m1 '^INTERVAL_SECS=1' "$dir/compositor.log" 2>/dev/null || true)
-  [[ $xt =~ ^[0-9]+$ && $motions =~ ^[0-9]+$ && $rev =~ ^[0-9]+$ && $sweeps =~ ^[0-9]+$ ]] || return 1
-  [[ $istart =~ ^[0-9]+$ && $iend =~ ^[0-9]+$ && -n $interval ]] || return 1
-  (( istart <= iend )) || return 1
-  (( xt >= 980 && xt <= 1020 )) || return 1
-  (( motions >= 122 && motions <= 126 )) || return 1
-  [[ $rev == 10 && $sweeps == 5 ]] || return 1
+  [[ $xt =~ ^[0-9]+$ && $motions =~ ^[0-9]+$ && $rev =~ ^[0-9]+$ && $sweeps =~ ^[0-9]+$ ]] || { fail xtest-line-missing; return 1; }
+  xrc=$(sed -n 's/^xtest_rc=\([0-9a-z]*\)$/\1/p' "$f" | head -1)
+  [[ -n $xrc ]] || { fail xtest-rc-missing; return 1; }
+  [[ $xrc == 0 ]] || { fail xtest-rc-nonzero; return 1; }
+  dirty=$(sed -n 's/^dirty_commit=\([0-9][0-9]*\).*/\1/p' "$f" | head -1)
+  [[ -n $dirty ]] || { fail dirty-commit-missing; return 1; }
+  [[ $dirty == 0 ]] || { fail dirty-tree; return 1; }
+  [[ $istart =~ ^[0-9]+$ && $iend =~ ^[0-9]+$ && -n $interval ]] || { fail inject-or-interval-missing; return 1; }
+  (( istart <= iend )) || { fail inject-order; return 1; }
+  (( xt >= 980 && xt <= 1020 )) || { fail elapsed-out-of-range; return 1; }
+  (( motions >= 122 && motions <= 126 )) || { fail motions-out-of-range; return 1; }
+  [[ $rev == 10 && $sweeps == 5 ]] || { fail reversals-sweeps-mismatch; return 1; }
   case "$label" in B1|B2) bin=$BASE;; C1|C2) bin=$CAND;; esac
-  sha_match "$f" compositor "$bin/flamewm-wayland" || return 1
-  sha_match "$f" candidate_desktop "$bin/flamewm-desktop" || return 1
-  sha_match "$f" xtest_helper "$HELPER" || return 1
-  bracket_ok "$f" "$istart" "$iend" || return 1
-  metrics "$dir"
-  printf 'elapsed_ms=%s motions=%s reversals=%s sweeps=%s inject=[%s,%s] bracket=ok\n' \
-    "$xt" "$motions" "$rev" "$sweeps" "$istart" "$iend"
+  sha_match "$f" compositor "$bin/flamewm-wayland" || { fail sha-mismatch-compositor; return 1; }
+  sha_match "$f" candidate_desktop "$bin/flamewm-desktop" || { fail sha-mismatch-desktop; return 1; }
+  sha_match "$f" xtest_helper "$HELPER" || { fail sha-mismatch-helper; return 1; }
+  bracket_ok "$f" "$line" || return 1
+  tick_spacing_ok "$dir/tick-epochs.txt" || return 1
+  metrics "$dir" "$tmp"
+  idn=$(gval "$tmp" input_dispatch_count); dsn=$(gval "$tmp" dispatch_scene_count); cm=$(gval "$tmp" compositor_motions)
+  if ! (( ${idn:-0} > 0 && ${dsn:-0} > 0 )); then rm -f "$tmp"; fail phase-counts-zero; return 1; fi
+  if ! (( ${cm:-0} * 10 >= motions * 9 )); then rm -f "$tmp"; fail compositor-motion-low; return 1; fi
+  mv "$tmp" "$dir/metrics.txt"
+  printf 'elapsed_ms=%s motions=%s reversals=%s sweeps=%s inject=[%s,%s] bracket=ok xtest_rc=0 dirty_commit=0 compositor_motions=%s phase_ok=%s\n' \
+    "$xt" "$motions" "$rev" "$sweeps" "$istart" "$iend" "$cm" "$(gval "$dir/metrics.txt" phase_ok)"
+}
+
+# Move a failed attempt (dir plus its .valid/.stdout/.stderr siblings) under OUT/rejected/.
+reject() { # path
+  local p dest=''
+  for p in "$1" "$1.valid" "$1.stdout" "$1.stderr"; do
+    [[ -e $p || -L $p ]] || continue
+    if [[ -z $dest ]]; then
+      mkdir -p "$OUT/rejected"
+      dest=$(mktemp -d "$OUT/rejected/$(basename "$1").XXXXXX")
+    fi
+    mv "$p" "$dest/"
+  done
 }
 
 run_one() { # dir bin label
   local dir="$1" bin="$2" label="$3" tag
   tag=$(basename "$dir")
   [[ -f "$dir/metrics.txt" ]] && return 0
-  [[ -f "$dir/summary.md" ]] && { validate "$dir" "$label" >"$dir.valid" || return 1; return 0; }
-  FLAMEWM_BIN_DIR="$bin" XTEST_BIN="$HELPER" \
-    "$HARNESS" --scenario marquee --samples 1 --out "$dir" \
-    >"$dir.stdout" 2>"$dir.stderr" || return 1
-  validate "$dir" "$label" >"$dir.valid" || { echo "INVALID $tag" >&2; return 1; }
+  if [[ -f "$dir/summary.md" ]]; then
+    if validate "$dir" "$label" >"$dir.valid"; then return 0; fi
+    echo "INVALID $tag" >&2
+    return 1
+  fi
+  reject "$dir"
+  if ! FLAMEWM_BIN_DIR="$bin" XTEST_BIN="$HELPER" \
+      "$HARNESS" --scenario marquee --samples 1 --out "$dir" \
+      >"$dir.stdout" 2>"$dir.stderr"; then
+    printf 'reason=harness-exit\n' >"$dir.valid"
+    echo "INVALID $tag (harness-exit)" >&2
+    return 1
+  fi
+  if validate "$dir" "$label" >"$dir.valid"; then return 0; fi
+  echo "INVALID $tag" >&2
+  return 1
 }
+
+if (( VALIDATE_ONLY )); then
+  if validate "$VO_DIR" "$VO_LABEL"; then exit 0; fi
+  exit 1
+fi
 
 if (( ! AGG_ONLY )); then
   for ((i=1; i<=PAIRS; i++)); do
@@ -172,7 +263,7 @@ if (( ! AGG_ONLY )); then
         run_one "$OUT/$p-$label" "$bin" "$label" || { ok=0; break; }
       done
       (( ok )) && break
-      for label in B1 C1 C2 B2; do rm -rf "$OUT/$p-$label"; done
+      for label in B1 C1 C2 B2; do reject "$OUT/$p-$label"; done
     done
     if (( ! ok )); then
       DROPPED=$((DROPPED + 1)); echo "pair $i invalid twice; dropped" >&2
@@ -183,7 +274,8 @@ if (( ! AGG_ONLY )); then
 fi
 
 # Paired ABBA within each complete pair: B = mean(B1,B2), C = mean(C1,C2),
-# delta = C - B. Incomplete pairs are skipped, never averaged.
+# delta = C - B. Incomplete pairs are skipped, never averaged. A metric with NA
+# in any of the four runs is NA for that pair (unavailable, not zero).
 {
   printf 'pair\tpresent_b\tpresent_c\tpresent_delta\tphase_b\tphase_c\tphase_delta\tinput_b\tinput_c\tinput_delta\tdispatch_b\tdispatch_c\tdispatch_delta\tflip_b\tflip_c\tflip_delta\trender_b\trender_c\trender_delta\twait_b\twait_c\twait_delta\tutime_b\tutime_c\tutime_delta\tctxt_b\tctxt_c\tctxt_delta\tpss_b\tpss_c\tpss_delta\n'
   for ((i=1; i<=PAIRS; i++)); do
@@ -194,14 +286,20 @@ fi
     done
     (( complete )) || continue
     awk -v p="$p" '
-      function val(file, key,    line, a) {
+      function raw(file, key,    line, a, v) {
+        v = ""
         while ((getline line < file) > 0)
-          if (index(line, key "=")) { split(line, a, "="); return a[2] + 0 }
-        return 0
+          if (index(line, key "=") == 1) { split(line, a, "="); v = a[2]; break }
+        close(file)
+        return v
       }
-      function trio(key,    b, c) {
-        b = (val(ARGV[1], key) + val(ARGV[2], key)) / 2
-        c = (val(ARGV[3], key) + val(ARGV[4], key)) / 2
+      function trio(key,    v1, v2, v3, v4, b, c) {
+        v1 = raw(ARGV[1], key); v2 = raw(ARGV[2], key)
+        v3 = raw(ARGV[3], key); v4 = raw(ARGV[4], key)
+        if (v1 == "" || v2 == "" || v3 == "" || v4 == "" || v1 == "NA" || v2 == "NA" || v3 == "NA" || v4 == "NA") {
+          printf "\tNA\tNA\tNA"; return
+        }
+        b = (v1 + v2) / 2; c = (v3 + v4) / 2
         printf "\t%.0f\t%.0f\t%.0f", b, c, c - b
       }
       BEGIN {
@@ -226,15 +324,20 @@ awk -F'\t' -v dropped="$DROPPED" '
     if (k > n - k) k = n - k
     r = 1; for (i = 1; i <= k; i++) r = r * (n - i + 1) / i; return r
   }
-  function stat(col, name, verdict,    k, n, sum, ss, mean, sd, se, t, lo, hi, neg, pos, tie, p) {
+  function stat(col, name, verdict,    k, n, sum, ss, mean, sd, se, t, lo, hi, neg, pos, tie, p, v) {
     n = 0; sum = 0; neg = 0; pos = 0; tie = 0
     for (k = 1; k <= rows; k++) {
+      if (!ok[col, k]) continue
       v = d[col, k] + 0; n++; sum += v
       if (v < 0) neg++; else if (v > 0) pos++; else tie++
     }
-    if (!n) { printf "metric=%s n=0\n", name; return }
+    if (!n) {
+      printf "metric=%s n=0 NA (unavailable in at least one arm of every pair)\n", name
+      if (verdict) printf "VERDICT: PHASE-UNAVAILABLE (no pair has phase p99 in both arms with >=30 samples)\n"
+      return
+    }
     mean = sum / n
-    ss = 0; for (k = 1; k <= rows; k++) ss += (d[col, k] - mean) ^ 2
+    ss = 0; for (k = 1; k <= rows; k++) if (ok[col, k]) ss += (d[col, k] - mean) ^ 2
     sd = (n > 1) ? sqrt(ss / (n - 1)) : 0
     se = (n > 0) ? sd / sqrt(n) : 0
     t = (n <= 2) ? 12.706 : ((n - 1 <= 30) ? T[n - 1] : 1.96)
@@ -244,20 +347,26 @@ awk -F'\t' -v dropped="$DROPPED" '
     p /= 2 ^ (neg + pos); if (p > 1) p = 1
     printf "metric=%s n=%d mean=%.3f sd=%.3f se=%.3f ci95=[%.3f,%.3f] sign=%d/%d/%d sign_p=%.4f%s\n", \
       name, n, mean, sd, se, lo, hi, neg, pos, tie, p, (verdict ? " PRIMARY" : " diagnostic")
-    if (verdict && n > 0) {
-      if (!have_phase) printf "VERDICT: PHASE-UNAVAILABLE (no phase p99 in profiler logs)\n"
+    if (verdict) {
+      if (n < 2) printf "VERDICT: inconclusive (n=%d pair, CI undefined)\n", n
       else if (hi < 0) printf "VERDICT: candidate faster (95%% CI entirely negative)\n"
       else if (lo > 0) printf "VERDICT: candidate slower (95%% CI entirely positive)\n"
       else printf "VERDICT: inconclusive (95%% CI spans zero)\n"
     }
   }
   NR == 1 { next }
-  { rows++; for (c = 2; c <= NF; c++) d[c, rows] = $c + 0
-    if ($5 > 0 || $8 > 0 || $11 > 0 || $14 > 0) have_phase = 1 }
+  {
+    rows++
+    for (c = 2; c <= NF; c++) {
+      if ($c == "" || $c == "NA") { ok[c, rows] = 0; continue }
+      ok[c, rows] = 1; d[c, rows] = $c + 0
+    }
+  }
   END {
     print "# matched-latency: paired ABBA latency deltas (candidate - baseline)"
     print "# PRIMARY: phase_sum_p99_ns = input_dispatch + dispatch_scene + scene_flip p99; negative favours candidate."
     print "# Composition shares and /proc/PSS counters are DIAGNOSTIC ONLY, never a gain verdict."
+    print "# NA = unavailable (probe missing in either arm, or fewer than 30 samples); NA is excluded, never zero."
     printf "pairs=%d dropped=%d\n", rows, dropped
     if (rows == 0) { print "VERDICT: NO-DATA (no complete valid pair)"; exit }
     stat(7,  "phase_sum_p99_ns", 1)
