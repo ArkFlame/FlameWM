@@ -289,7 +289,7 @@ flamewm_foreign_drm_master_active() {
     local seat="${XDG_SEAT:-seat0}" sid info line active type class sseat
     while read -r sid _; do
         [[ -n "$sid" && "$sid" != "$XDG_SESSION_ID" ]] || continue
-        info="$(loginctl --no-pager show-session "$sid" -p Active -p Type -p Class -p Seat 2>/dev/null)" || continue
+        info="$(run_bounded 3 loginctl --no-pager show-session "$sid" -p Active -p Type -p Class -p Seat 2>/dev/null)" || continue
         active=""; type=""; class=""; sseat=""
         while IFS= read -r line; do
             case "$line" in
@@ -303,7 +303,7 @@ flamewm_foreign_drm_master_active() {
             && ( "$type" == wayland || "$type" == x11 ) ]]; then
             return 0
         fi
-    done < <(loginctl --no-legend --no-pager list-sessions 2>/dev/null)
+    done < <(run_bounded 3 loginctl --no-legend --no-pager list-sessions 2>/dev/null)
     return 1
 }
 
@@ -1159,13 +1159,6 @@ trap 'on_signal TERM' TERM
 trap 'on_signal INT' INT
 trap 'on_signal HUP' HUP
 
-if [[ -x "$BRIDGE" ]]; then
-    "$BRIDGE" --run & bridge_pid=$!
-    log "service bridge started pid=$bridge_pid"
-else
-    log "service bridge not started: $BRIDGE is not executable"
-fi
-
 start_ms="$(now_ms)"
 # This wrapper supervises the compositor, so it is the session's logout owner. The compositor
 # only accepts SessionAction::Logout when it was started as that owner's child
@@ -1282,6 +1275,19 @@ if [[ "$backend" == drm ]] && (( socket_ok )) && [[ -n "$LOG_FILE" && -z "$xwayl
     failure_reported=1
 fi
 
+# Services bridge: started only now, after DISPLAY is exported (or XWayland was found unavailable above).
+# The bridge captures its environment at start and waits for the WM on DISPLAY; starting it earlier
+# made it see no DISPLAY and skip autostart/providers for the whole session. bridge_pid stays "" when
+# it is not started, and the cleanup block at the end is a no-op then.
+if (( xwayland_failed == 0 )); then
+    if [[ -x "$BRIDGE" ]]; then
+        "$BRIDGE" --run & bridge_pid=$!
+        log "service bridge started pid=$bridge_pid display=${DISPLAY:-<unset>}"
+    else
+        log "service bridge not started: $BRIDGE is not executable"
+    fi
+fi
+
 # D-Bus activation environment, synced AFTER the Wayland socket and the XWayland DISPLAY exist so an
 # activated client never inherits a greeter's DISPLAY. Snapshot the systemd user-manager values first;
 # it can outlive this login, so restore only the keys this wrapper changes when it exits.
@@ -1307,7 +1313,7 @@ activation_snapshot() {
     local -A manager_environment=()
     command -v systemctl >/dev/null 2>&1 || return 1
     command -v busctl >/dev/null 2>&1 || return 1
-    environment="$(systemctl --user show-environment 2>/dev/null)" || return 1
+    environment="$(run_bounded 3 systemctl --user show-environment 2>/dev/null)" || return 1
     while IFS= read -r entry; do
         [[ "$entry" == *=* ]] || continue
         manager_environment["${entry%%=*}"]="${entry#*=}"
