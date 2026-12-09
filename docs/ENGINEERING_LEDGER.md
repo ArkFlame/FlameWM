@@ -140,6 +140,38 @@ Hardware DRM, polkit and live-session proof is USER-OWNED for every row here.
 | MUT-RECONNECT | Mutation worker reconnect | reactor / dbus | mutation worker reconnect | 0.2.34 `3dc4bef13` (post-tag) | — | unit only; no live bus restart | WIRED | CHANGELOG.md 0.2.34 |
 | MATCHED-GATES | Matched-latency validity gates: clock-domain independent, epoch containment, helper exit, per-arm phase, reasons | perf harness | `scripts/perf/matched-latency` validity gates | 0.2.34 `19e3b635f` (post-tag) | — | fixture tests only; no valid trial yet | CLOSED | LAT-MEASURE row; NEG-05 |
 
+## D4. 0.2.35-unreleased slices — verified-code only, runtime UNVERIFIED unless stated
+
+Each row records two facts separately: the code/unit/gate scope (verified-code) and the
+live or hardware proof (runtime-proof). No row here has runtime-proof; every one is
+`UNVERIFIED` until a fresh session, capture or hardware run exists. This writer did not run
+cargo or git; commit hashes are as reported for this wave. `CLOSED` here means verified-code
+in the stated scope only, never runtime.
+
+| ID | Component / mechanism | Owner (typed) | Source symbol | Commit | Upstream ref | Verification scope | State | Evidence |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| LOCK-SINGLE-HOLDER | Lock single-holder | wm-wayland / smithay patch | smithay patch | 0.2.35 `70a66e43b` | — | verified-code: patch-level change; runtime-proof: UNVERIFIED | WIRED | CHANGELOG.md 0.2.35-unreleased |
+| SHELL-CTRL-SIGNAL | Shell control signal source self-removal and backoff | shell / reactor | control signal source | 0.2.35 `14357ce42` | — | verified-code: self-removal and backoff; runtime-proof: UNVERIFIED | WIRED | CHANGELOG.md 0.2.35-unreleased |
+| SHELL-CTRL-FD | `Box::leak` fd residual in control signal source | shell / reactor | `Box::leak` of signal-source fd | — | — | known residual, no fix landed | OPEN | CHANGELOG.md 0.2.35-unreleased |
+| DRM-UNPLUG-TIMER | DRM unplug timer cancel and refresh-token generation check | wm-wayland/drm | unplug timer cancel, refresh token generation | 0.2.35 `e5feb828a` | — | verified-code: unit/gate scope; runtime-proof: hardware UNVERIFIED | WIRED | CHANGELOG.md 0.2.35-unreleased; hardware USER-OWNED |
+| XWM-SELECTION-CLEAR | XWM stale selection clear and layer-surface popup rescale | wm-x11/xwm, wm-wayland/layer | stale selection clear, layer popup rescale | 0.2.35 `45d958c22` | — | verified-code: unit/gate scope; runtime-proof: UNVERIFIED | WIRED | CHANGELOG.md 0.2.35-unreleased |
+| POPUP-GRAB | xdg popup grab | wm-wayland/handlers | xdg popup grab | 0.2.35 `020eda360` | — | verified-code: unit/gate scope; runtime-proof: UNVERIFIED | WIRED | CHANGELOG.md 0.2.35-unreleased |
+| POPUP-GRAB-LOCK | Lock regression of popup grab, fixed: lock dismisses popup grab, clears clipboard history, cancels switcher, redacts titles and app ids on bus and foreign-toplevel while locked | shell / wm-wayland / lock | popup grab lock path, bus and foreign-toplevel redaction | 0.2.35 `471aca4bd` (fixes `020eda360`) | — | verified-code: unit/gate scope; runtime-proof: UNVERIFIED | WIRED | CHANGELOG.md 0.2.35-unreleased |
+| PANEL-APPID-REDACT | Panel task app-id and pin redaction on bus while locked | shell / panels | panel task app-id and pin redaction | 0.2.35 `a1e859e19` | — | verified-code: unit/gate scope; runtime-proof: UNVERIFIED | WIRED | CHANGELOG.md 0.2.35-unreleased |
+| LAYER-KBD-INTERACTIVITY | Layer-shell `keyboard_interactivity` (exclusive/on_demand), focus restore on destroy, never during lock | wm-wayland/layer | keyboard_interactivity handling, focus restore | 0.2.35 `17cf38c25` | — | verified-code: unit/gate scope; runtime-proof: UNVERIFIED | WIRED | CHANGELOG.md 0.2.35-unreleased |
+| SESSION-BRIDGE-ORDER | Session bridge starts after DISPLAY export; bounded loginctl/systemctl probes | shell / session | session bridge start, bounded probes | 0.2.35 `899def69e` (predecessor `ecad18a7b`) | — | verified-code: unit/gate scope; runtime-proof: autostart UNVERIFIED | WIRED | CHANGELOG.md 0.2.35-unreleased |
+| SESSION-READY-DIR | Private ready-marker dir instead of predictable `/tmp` path; dex and x11-utils become Recommends | shell / session, packaging | ready-marker dir | 0.2.35 `899def69e` | — | verified-code: unit/gate scope; packaging Recommends not installed-tested; runtime-proof: UNVERIFIED | WIRED | CHANGELOG.md 0.2.35-unreleased |
+| PORTAL-SCREENSHOT-CONSENT | Portal Screenshot non-interactive refused without consent (behaviour change: non-interactive callers now fail) | shell / portal | Screenshot non-interactive path | not recorded for this wave | — | verified-code: refusal path; trade-off accepted; runtime-proof: UNVERIFIED | WIRED | CHANGELOG.md 0.2.35-unreleased; supersedes PORTAL-SHOT in D3 |
+| FLAMEWM-LOCK-SLOTRING | flamewm-lock SlotRing release test was feature-gated and never ran by default; `wl_buffer` non-exhaustive event handled so `--all-features` test build compiles | flamewm-lock | SlotRing release test, `wl_buffer` event handler | 0.2.35 `7708bc5e9` | — | verified-code: test now runs by default and `--all-features` compiles; runtime-proof: N/A (unit) | CLOSED | CHANGELOG.md 0.2.35-unreleased |
+| IDLE-INHIBIT | Idle-inhibit liveness | shell / wm-wayland | idle-inhibit liveness | — | — | no landed fix; no runtime evidence | OPEN | CHANGELOG.md 0.2.35-unreleased |
+| BRIDGE-WM-WAIT | Session bridge one-shot 25 s WM wait | shell / session | bridge one-shot WM wait | — | — | scout residual; no landed fix | OPEN | CHANGELOG.md 0.2.35-unreleased |
+| NESTED-FALLBACK-REAP | Nested-fallback child cleanup | shell / session | nested-fallback child cleanup | — | — | scout residual; no landed fix | OPEN | CHANGELOG.md 0.2.35-unreleased |
+| BUSCTL-ELOGIND | `busctl` absent on elogind hosts | shell / session | `busctl` probe | — | — | scout residual; no landed fix | OPEN | CHANGELOG.md 0.2.35-unreleased |
+
+Open rows carried from earlier waves and still unchanged: SESS-F1-UNITS, REC-03-REAL
+(ScreenCast provider), DEFER-DPMS (shelved, no caller), CURSOR-IO, FULLSCREEN-HIDDEN,
+PHASE-BUILD-END, LAT-MEASURE.
+
 ## D3. Scout-reported gaps — open or closed by scout, owners unassigned unless stated
 
 No landed fix exists for any OPEN row. Scout closures carry no artifact path in this writer's brief.
@@ -150,7 +182,7 @@ No landed fix exists for any OPEN row. Scout closures carry no artifact path in 
 | SESS-F4-INHIBIT | Suspend delay inhibitor | docs (scout) / unassigned | logind inhibitor | — | — | scout gap; no landed fix | OPEN | REC-02 (scout F4) |
 | SESS-F6-ENV | `WAYLAND_DISPLAY` / same-UID environment | docs (scout) / unassigned | session environment | — | — | scout gap; no landed fix | OPEN | REC-02 (scout F6) |
 | PORTAL-PKG | Portal packaging | shell / portal | portal packaging | — | — | packaged portal files stale; no landed fix | OPEN | REC-03 (scout) |
-| PORTAL-SHOT | Screenshot portal, non-interactive | shell / portal | silent Screenshot path | — | — | returns without user consent; no consent gate | OPEN | REC-03 (scout) |
+| PORTAL-SHOT | Screenshot portal, non-interactive | shell / portal | silent Screenshot path | 0.2.35 (see D4) | — | consent gate added in code: non-interactive Screenshot refused without consent; runtime-proof UNVERIFIED | WIRED | D4 PORTAL-SCREENSHOT-CONSENT; CHANGELOG.md 0.2.35-unreleased |
 | CTRL-MUT-RECONNECT | Control mutation reconnect | reactor / control | control mutation path | — | — | scout-reported; distinct from MUT-RECONNECT until scope confirmed | OPEN | scout |
 | DESK-SYNC-BUS | Desktop startup synchronous bus calls | flamewm-desktop | main.rs:173, 240, 295 | — | — | blocking D-Bus on startup path | OPEN | scout |
 | LAYOUT-FSYNC | Layout persistence fsync on UI thread | desktop-core | persistence.rs:202 | — | — | fsync on UI thread | OPEN | scout |
@@ -178,4 +210,11 @@ No landed fix exists for any OPEN row. Scout closures carry no artifact path in 
   tree, no epoch fields, compositor `motion_events_s=0`. The baseline lacks phase probes, so
   its phase values are unavailable, not zero. Verdict: NO-GAIN / insufficient evidence.
   Evidence: `docs/perf-loop/evidence/matched-latency-0232-0233/`,
-  `docs/perf-loop/evidence/matched-latency-0233-0234/`.
+  `docs/perf-loop/evidence/matched-latency-0233-0234/`. Compositor saw `motion_events_s=0`
+  in those trials; cause uninvestigated, so LAT-MEASURE stays OPEN.
+- `NEG-06` Gate limits, 0.2.35 wave: `cargo clippy --workspace --all-targets --all-features
+  -- -D warnings` fails with 11+ pre-existing `flamewm-api` lints (toolchain drift, unchanged
+  since `50f46ee21`; not churned in this wave). The `--all-features` test build was
+  uncompilable (`flamewm-lock` `wl_buffer` non-exhaustive) and is fixed in `7708bc5e9`.
+  The v0.2.34 DRM+multi-GPU count of 7645 was not reproduced; the 0.2.35 wave records no new
+  test totals. Evidence: CHANGELOG.md 0.2.35-unreleased.

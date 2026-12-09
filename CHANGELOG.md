@@ -2,6 +2,19 @@
 
 - Correction to 0.2.34: the polkit cancel-after-submit reap was UI-path only until `3dc4bef13`; the bus-dismiss path now reaps too (unit tests only).
 - Commits after the `v0.2.34` tag (`50f46ee21`) and absent from its deb: `ecb6a661f` (manifest/changelog repair), `3dc4bef13` (DRM stall token, `ActivateSession` re-arm, retry flag, `dispatch_scene` label, mutation worker reconnect), `19e3b635f` (matched-latency validity gates). The stall-token and dispatch-label lines of 0.2.34 describe this post-tag work.
+- Lock: single-holder enforced through a smithay patch (`70a66e43b`).
+- Shell control signal source self-removes and backs off (`14357ce42`); a `Box::leak` fd residual remains OPEN.
+- DRM: unplug timer is cancelled and refresh tokens carry a generation check (`e5feb828a`); hardware unverified.
+- XWM clears a stale selection; layer-surface popups rescale (`45d958c22`).
+- xdg popup grab (`020eda360`). Its lock regression is fixed in `471aca4bd`: lock dismisses the popup grab, clears clipboard history, cancels the switcher, and redacts titles and app ids on the bus and foreign-toplevel while locked.
+- Panels redact task app ids on the bus while locked (`a1e859e19`).
+- Layer-shell `keyboard_interactivity` (exclusive/on_demand) is honoured; focus is restored on destroy and never changed during lock (`17cf38c25`).
+- Session bridge starts after the DISPLAY export so autostart runs, with bounded loginctl/systemctl probes (`ecad18a7b`, `899def69e`).
+- Private ready-marker directory replaces the predictable `/tmp` path; dex and x11-utils become Recommends (`899def69e`).
+- Behaviour change: portal Screenshot in non-interactive mode is now refused without consent. Trade-off: non-interactive callers that relied on silent capture now fail.
+- flamewm-lock: the SlotRing release test was feature-gated and never ran by default; it now runs, and the `wl_buffer` non-exhaustive event is handled so `--all-features` tests compile (`7708bc5e9`).
+- Verification: code and unit scope only, recorded per item in `docs/ENGINEERING_LEDGER.md` section D4. Runtime proof is UNVERIFIED for every item above. No cargo or git run in this writer pass.
+- Limits: `cargo clippy --workspace --all-targets --all-features -- -D warnings` fails with 11+ pre-existing `flamewm-api` lints (toolchain drift, unchanged since `50f46ee21`, not churned). The v0.2.34 DRM+multi-GPU count of 7645 was not reproduced.
 - No version bump. Hardware and live-session proof remains user-owned.
 
 ## 0.2.34 — rescan correctness and phase coverage
