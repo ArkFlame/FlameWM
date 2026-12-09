@@ -1,3 +1,4 @@
+use super::sampling::custom_needs;
 use super::*;
 
 /// Values one widget card hands the document: fill, backdrop blur and corner radius.
@@ -110,12 +111,14 @@ pub(super) fn widget_placeholders(state: &DesktopState, time: WallTime) -> Place
     }
 }
 
-/// True for widget kinds whose drawn output reads the wall clock.
+/// True for widget kinds whose drawn output reads the wall clock. A custom card reads it only
+/// when its template names a clock placeholder (`%time%`, `%date%`, `%weekday%`).
 fn uses_wall_time(widget: &Widget) -> bool {
-    matches!(
-        widget.kind,
-        WidgetKind::Clock | WidgetKind::Calendar | WidgetKind::Custom
-    )
+    match widget.kind {
+        WidgetKind::Clock | WidgetKind::Calendar => true,
+        WidgetKind::Custom => custom_needs(&widget.template).clock,
+        _ => false,
+    }
 }
 
 /// Placeholder wall time for a desktop whose widgets never render time. Nothing formats it and

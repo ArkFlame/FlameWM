@@ -31,6 +31,61 @@ fn sampler_widgets_arm_the_sample_timer_without_a_clock_tick() {
 
 /// Idle samplers re-read raw counters every tick, but only the drawn values reach the
 /// document. Equal drawn values must compare equal so an idle desktop stops repainting.
+fn custom_state(template: &str) -> WidgetState {
+    let mut store = WidgetStore::default();
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 320,
+        height: 160,
+    };
+    let id = store.add(WidgetKind::Custom, rect).expect("custom fits");
+    store.get_mut(id).expect("custom").template = template.into();
+    WidgetState::new(store, PathBuf::new())
+}
+
+#[test]
+fn custom_template_without_placeholders_neither_ticks_nor_samples() {
+    let mut state = custom_state("Hello <bold>friend</bold>, %username% on %hostname%");
+    state.arm(Instant::now());
+    assert_eq!(
+        state.due, None,
+        "a static custom card must not wake each second"
+    );
+    assert_eq!(
+        state.sample_due, None,
+        "a static custom card must not sample procfs"
+    );
+}
+
+#[test]
+fn custom_clock_placeholder_ticks_by_second_without_sampling() {
+    let mut state = custom_state("<gray>%date% · %TIME%</gray>");
+    state.arm(Instant::now());
+    assert!(
+        state.due.is_some(),
+        "a clock placeholder needs the second tick"
+    );
+    assert_eq!(
+        state.sample_due, None,
+        "a clock placeholder reads no procfs stats"
+    );
+}
+
+#[test]
+fn custom_stat_placeholder_samples_without_a_second_tick() {
+    let mut state = custom_state("CPU %cpu% · RAM %ram%");
+    state.arm(Instant::now());
+    assert!(
+        state.sample_due.is_some(),
+        "a stat placeholder needs the sample timer"
+    );
+    assert_eq!(
+        state.due, None,
+        "a stat placeholder must not wake each second"
+    );
+}
+
 #[test]
 fn sample_key_compares_drawn_values_not_raw_counters() {
     let mut state = WidgetState::new(WidgetStore::default(), PathBuf::new());

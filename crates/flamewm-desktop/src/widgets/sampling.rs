@@ -48,9 +48,11 @@ impl WidgetState {
                 | WidgetKind::Ring
                 | WidgetKind::History
                 | WidgetKind::Network => sampling = true,
+                // A custom card wakes only for the placeholders its template names.
                 WidgetKind::Custom => {
-                    sampling = true;
-                    second = true;
+                    let needs = custom_needs(&widget.template);
+                    sampling |= needs.any_sample();
+                    second |= needs.clock;
                 }
                 WidgetKind::Clock => {
                     if widget.flag("showSeconds") || is_analog(widget) {
@@ -89,10 +91,15 @@ impl WidgetState {
     pub(super) fn sample(&mut self) {
         // One pass decides every metric: four separate scans walked the same widget list and
         // re-matched the same kinds for each flag.
-        let (mut cpu, mut memory, mut network, mut custom) = (false, false, false, false);
+        let (mut cpu, mut memory, mut network, mut uptime) = (false, false, false, false);
         for widget in self.store.widgets() {
             match widget.kind {
-                WidgetKind::Custom => custom = true,
+                WidgetKind::Custom => {
+                    let needs = custom_needs(&widget.template);
+                    cpu |= needs.cpu;
+                    memory |= needs.memory;
+                    uptime |= needs.uptime;
+                }
                 WidgetKind::Network => network = true,
                 WidgetKind::Cpu => cpu = true,
                 WidgetKind::Memory => memory = true,
@@ -103,8 +110,7 @@ impl WidgetState {
                 _ => {}
             }
         }
-        self.samples
-            .refresh(cpu || custom, memory || custom, network, custom);
+        self.samples.refresh(cpu, memory, network, uptime);
         self.sample_due = Some(Instant::now() + SAMPLE_INTERVAL);
     }
 
@@ -161,6 +167,62 @@ impl WidgetState {
             self.media_dirty |= self.has_media_widget();
         }
     }
+}
+
+/// Which live inputs a custom template reads. Mirrors `expand_placeholders` in
+/// `flamewm_widgets_core::widget_text`: `%name%` with an ASCII alphanumeric or `_` name, matched
+/// case-insensitively against the same `Placeholders::lookup` names.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CustomNeeds {
+    pub(super) clock: bool,
+    pub(super) cpu: bool,
+    pub(super) memory: bool,
+    pub(super) uptime: bool,
+}
+
+impl CustomNeeds {
+    pub(super) fn any_sample(self) -> bool {
+        self.cpu || self.memory || self.uptime
+    }
+}
+
+pub(super) fn custom_needs(template: &str) -> CustomNeeds {
+    let mut needs = CustomNeeds::default();
+    let mut rest = template;
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            break;
+        };
+        let name = &after[..end];
+        let known = name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && match name.to_ascii_lowercase().as_str() {
+                "time" | "date" | "weekday" | "day" => {
+                    needs.clock = true;
+                    true
+                }
+                "cpu" => {
+                    needs.cpu = true;
+                    true
+                }
+                "memory" | "ram" => {
+                    needs.memory = true;
+                    true
+                }
+                "uptime" => {
+                    needs.uptime = true;
+                    true
+                }
+                // username, hostname and unknown names are static text for this purpose.
+                _ => false,
+            };
+        // A consumed token skips its closing `%`; anything else resumes at that `%`, as the
+        // expander does, so `%nope%time%` still finds `time`.
+        rest = if known { &after[end + 1..] } else { after };
+    }
+    needs
 }
 
 /// Numeric memory inputs of one sample; the drawn text is a pure function of these.
