@@ -64,14 +64,34 @@ pub(super) fn parse_actions(items: &[MessageItem]) -> (Vec<NotificationAction>, 
         };
         if key == DEFAULT_ACTION_KEY {
             default_action = true;
-        } else if actions.len() < MAX_VISIBLE_ACTIONS && !key.is_empty() {
+        } else if actions.len() < MAX_VISIBLE_ACTIONS
+            && !key.is_empty()
+            && key.len() <= MAX_ACTION_KEY_BYTES
+        {
             actions.push(NotificationAction {
                 key: key.clone(),
-                label: sanitize_markup(label),
+                label: truncate_to_bytes(sanitize_markup(label), MAX_ACTION_LABEL_BYTES),
             });
         }
     }
     (actions, default_action)
+}
+
+/// Longest action key kept. Keys are echoed back on `ActionInvoked`, so an over-long key is
+/// dropped rather than truncated, which would break the match against the advertised key.
+pub(super) const MAX_ACTION_KEY_BYTES: usize = 64;
+/// Longest action label kept, in bytes, cut on a character boundary.
+pub(super) const MAX_ACTION_LABEL_BYTES: usize = 256;
+
+fn truncate_to_bytes(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
 }
 
 /// True when a client-advertised action key may be invoked on this notification.

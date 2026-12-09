@@ -23,6 +23,10 @@ pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const NAME_OWNER_CHANGED: &str = "NameOwnerChanged";
 const PROPERTIES_CHANGED: &str = "PropertiesChanged";
 const GET_ALL: &str = "GetAll";
+/// Most MPRIS players tracked at once; further bus names are ignored.
+const MAX_TRACKED_PLAYERS: usize = 32;
+/// Longest title, artist or identity kept, in characters.
+const MAX_PLAYER_TEXT_CHARS: usize = 256;
 const ADD_MATCH: &str = "AddMatch";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,6 +359,12 @@ impl MprisProvider {
         if !self.owners.contains_key(&player) {
             return Ok(());
         }
+        // A client that opens many MPRIS names is capped; extra names are ignored, not queued.
+        let is_new =
+            !self.players.contains_key(&player) && !self.pending_players.contains_key(&player);
+        if is_new && self.players.len() + self.pending_players.len() >= MAX_TRACKED_PLAYERS {
+            return Ok(());
+        }
         self.pending_players
             .insert(player.clone(), PendingPlayer::default());
         self.queue_properties(player.clone(), MPRIS_ROOT_INTERFACE)?;
@@ -650,7 +660,7 @@ fn parse_property_changes(
         let value = unwrap_variant(value);
         match (interface, key.as_str()) {
             (MPRIS_ROOT_INTERFACE, "Identity") => {
-                changes.identity = Some(item_string(&value, "MPRIS identity")?);
+                changes.identity = Some(clip_text(item_string(&value, "MPRIS identity")?));
             }
             (MPRIS_PLAYER_INTERFACE, "PlaybackStatus") => {
                 changes.playback = Some(
@@ -689,8 +699,10 @@ fn parse_metadata(item: &MessageItem, changes: &mut PropertyChanges) -> FlameRes
         let key = item_string(&key, "MPRIS metadata key")?;
         let value = unwrap_variant(value);
         match key.as_str() {
-            "xesam:title" => changes.track_title = Some(item_string(&value, "MPRIS title")?),
-            "xesam:artist" => changes.artist = Some(artists(&value)?),
+            "xesam:title" => {
+                changes.track_title = Some(clip_text(item_string(&value, "MPRIS title")?));
+            }
+            "xesam:artist" => changes.artist = Some(clip_text(artists(&value)?)),
             _ => {}
         }
     }
@@ -708,6 +720,14 @@ fn artists(item: &MessageItem) -> FlameResult<String> {
         .map(|value| item_string(&value, "MPRIS artist value"))
         .collect::<FlameResult<Vec<_>>>()
         .map(|values| values.join(", "))
+}
+
+/// Player text (title, artist, identity) is shown in a bar, so it is cut at parse time.
+fn clip_text(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(MAX_PLAYER_TEXT_CHARS) {
+        text.truncate(end);
+    }
+    text
 }
 
 fn apply_changes(info: &mut PlayerInfo, changes: PropertyChanges) {

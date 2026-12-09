@@ -185,7 +185,44 @@ fn image_path_decodes_a_bounded_png_downscaled_once() {
     let too_wide = dir.join("too-wide.png");
     std::fs::write(&too_wide, png_fixture(513, 1)).unwrap();
     assert!(image_path_hint(too_wide.to_str().unwrap()).is_none());
+    let fifo = dir.join("swapped.png");
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        fifo.as_path(),
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap();
+    assert!(
+        image_path_hint(fifo.to_str().unwrap()).is_none(),
+        "a FIFO is refused without blocking in open"
+    );
+    let link = dir.join("linked.png");
+    std::os::unix::fs::symlink(&wide, &link).unwrap();
+    assert!(
+        image_path_hint(link.to_str().unwrap()).is_none(),
+        "a symlink at the final component is refused"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn action_keys_and_labels_are_length_bounded() {
+    let long_key = "k".repeat(MAX_ACTION_KEY_BYTES + 1);
+    let items = vec![
+        MessageItem::Str(long_key),
+        MessageItem::Str("dropped".to_owned()),
+        MessageItem::Str("ok".to_owned()),
+        MessageItem::Str("é".repeat(200)),
+    ];
+    let (actions, default_action) = parse_actions(&items);
+    assert!(!default_action);
+    assert_eq!(actions.len(), 1, "over-long key is dropped, not truncated");
+    assert_eq!(actions[0].key, "ok");
+    assert!(actions[0].label.len() <= MAX_ACTION_LABEL_BYTES);
+    assert!(
+        actions[0].label.chars().all(|c| c == 'é'),
+        "cut on a char boundary"
+    );
 }
 
 #[test]

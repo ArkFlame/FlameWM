@@ -120,13 +120,25 @@ pub(super) fn image_path_hint(reference: &str) -> Option<NotificationImage> {
     if !path.starts_with('/') || !path.to_ascii_lowercase().ends_with(".png") {
         return None;
     }
-    let metadata = std::fs::metadata(&path).ok()?;
+    // O_NONBLOCK stops a FIFO swapped in after a path check from blocking the reactor in open(2),
+    // and O_NOFOLLOW refuses a symlink at the final component. The file type is then checked on
+    // the opened descriptor, not on the path, so the checked object is the one that is read.
+    let fd = rustix::fs::open(
+        path.as_str(),
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    let mut file = std::fs::File::from(fd);
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_IMAGE_PATH_BYTES {
         return None;
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(&path)
-        .ok()?
+    file.by_ref()
         .take(MAX_IMAGE_PATH_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;

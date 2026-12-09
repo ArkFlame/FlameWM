@@ -401,12 +401,18 @@ fn notice_kind(message: &Message, member: &str) -> Option<PromptKind> {
         ("DisplayPinCode", [MessageItem::ObjectPath(path), MessageItem::Str(pin)]) => {
             Some(PromptKind::DisplayPinCode {
                 device: path.to_string(),
-                pin: pin.clone(),
+                // BlueZ PINs are short; a longer value from a peer is cut, not stored whole.
+                pin: pin.chars().take(MAX_PIN_CHARS).collect(),
             })
         }
         _ => None,
     }
 }
+
+/// Most resolved `Device1` names cached at once.
+const MAX_DEVICE_NAMES: usize = 64;
+/// Longest passkey text stored for a `DisplayPinCode` prompt, in characters.
+const MAX_PIN_CHARS: usize = 32;
 
 /// Name the card shows for `path`: the cached `Device1` name, else the address, else the path.
 /// An empty cached name means `BlueZ` answered with none, or with an error.
@@ -439,6 +445,10 @@ fn take_name_reply(
         MessageType::MethodReturn => device_name(&message.get_items()),
         _ => None,
     };
+    // The cache is capped; a refused name leaves the card on the address fallback.
+    if !names.contains_key(&device) && names.len() >= MAX_DEVICE_NAMES {
+        return MessageDisposition::Handled;
+    }
     names.insert(device, name.unwrap_or_default());
     MessageDisposition::Handled
 }
@@ -676,6 +686,17 @@ mod tests {
         let (id, _) = queue.prompts().next().expect("queued prompt");
         assert!(queue.decide(id, decision));
         queue.take_outbox().pop().expect("reply")
+    }
+
+    #[test]
+    fn pin_text_is_capped_at_parse_time() {
+        let long = "1".repeat(MAX_PIN_CHARS + 10);
+        let message = call_with("DisplayPinCode", &[device(), MessageItem::Str(long)]);
+        let kind = notice_kind(&message, "DisplayPinCode").expect("pin notice");
+        assert!(matches!(
+            kind,
+            PromptKind::DisplayPinCode { ref pin, .. } if pin.chars().count() == MAX_PIN_CHARS
+        ));
     }
 
     #[test]

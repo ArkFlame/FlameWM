@@ -578,10 +578,6 @@ fn notify(
     } else {
         history.popup_decision(app_name, urgency)
     };
-    let image = parsed
-        .image
-        .clone()
-        .or_else(|| parsed.image_path.as_deref().and_then(image_path_hint));
     let mut view = NotificationView {
         id: 0,
         app_name: app_name.clone(),
@@ -591,13 +587,28 @@ fn notify(
         progress: parsed.progress,
         actions,
         default_action,
-        image: image.clone(),
-        icon_name: if image.is_some() {
+        image: parsed.image.clone(),
+        icon_name: if parsed.image.is_some() {
             None
         } else {
             icon_name_for(&parsed, app_icon)
         },
     };
+    // An absolute image-path is opened and decoded only when this notification will be shown.
+    // Suppressed (DND, muted) and over-cap messages never touch the filesystem. A repeat that
+    // would coalesce needs the decoded icon for its match, so it is decoded when text matches.
+    if decision == PopupDecision::Show
+        && parsed.image.is_none()
+        && parsed.image_path.is_some()
+        && (replacing
+            || notifications.len() < MAX_NOTIFICATIONS
+            || duplicate_text_exists(notifications, &view))
+    {
+        if let Some(image) = parsed.image_path.as_deref().and_then(image_path_hint) {
+            view.image = Some(image);
+            view.icon_name = None;
+        }
+    }
     // A repeat of the same content without an explicit target coalesces into the
     // active toast instead of consuming another bounded slot. Explicit replaces_id
     // stays authoritative and is handled by `replacing` above.
@@ -760,6 +771,24 @@ fn duplicate_id(
     notifications
         .iter()
         .find_map(|(&id, active)| (DuplicateKey::of(&active.view) == key).then_some(id))
+}
+
+/// True when an active toast has the same text and actions as `view`, ignoring icon identity.
+/// Used to decide whether a deferred image-path decode is needed before coalescing.
+fn duplicate_text_exists(
+    notifications: &BTreeMap<u32, Notification>,
+    view: &NotificationView,
+) -> bool {
+    let key = DuplicateKey {
+        icon_name: None,
+        ..DuplicateKey::of(view)
+    };
+    notifications.values().any(|active| {
+        DuplicateKey {
+            icon_name: None,
+            ..DuplicateKey::of(&active.view)
+        } == key
+    })
 }
 
 fn closed_signal(id: u32, reason: NotificationCloseReason) -> Message {
