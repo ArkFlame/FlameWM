@@ -160,7 +160,18 @@ impl CompositorHandler for State {
         } else {
             None
         };
+        // A surface that gains or loses its buffer maps or unmaps (toplevels, layers, popups, subsurfaces).
+        // Its pointer target changes without any motion, so the revision pair is bumped for the refocus.
+        let had_buffer =
+            with_renderer_surface_state(surface, |state| state.buffer_size().is_some())
+                .unwrap_or(false);
         on_commit_buffer_handler::<Self>(surface);
+        let has_buffer =
+            with_renderer_surface_state(surface, |state| state.buffer_size().is_some())
+                .unwrap_or(false);
+        if had_buffer != has_buffer {
+            self.focus_revision.surfaces = self.focus_revision.surfaces.wrapping_add(1);
+        }
         // Explicit sync: attach the timeline blocker before anything can import or paint the
         // new buffer. With no global/client support this is a no-op and implicit sync stays in use.
         #[cfg(feature = "drm")]

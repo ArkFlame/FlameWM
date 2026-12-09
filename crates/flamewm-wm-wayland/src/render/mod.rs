@@ -1421,6 +1421,11 @@ pub fn render_frame(state: &mut State) {
     // pixels calls `request_paint`/`request_redraw` and sets it again. A dump arms its own scene
     // flag through `request_redraw`, and the lock screen never takes this path.
     // A fast ring that ended or was deferred owes one full scrub paint (`snap_preview::scrub_due`).
+    // Nested pointer refocus: a map, unmap, move or relayout under a still cursor re-resolves focus
+    // and owes a scene paint when the hover target changed. Idle frames stop at one compare.
+    if state.refocus_under_cursor() {
+        state.request_paint();
+    }
     let scene_dirty = state.take_scene_dirty() || state.snap_preview.scrub_owed();
     // A frame-only commit (no pixels) still owes its client a callback, which only a paint sends.
     let frame_owed = state.take_frame_only_owed();

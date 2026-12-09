@@ -410,6 +410,15 @@ impl Grab {
     }
 }
 
+/// Inputs of the last pointer-focus resolve under a stationary cursor. `surfaces` is bumped on every
+/// surface map or unmap (`handlers::commit`); the model revision covers windows. `resolved` is the
+/// pair that was current when focus was last re-resolved, so an unchanged pair costs one compare.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FocusRevision {
+    pub surfaces: u64,
+    pub resolved: (u64, u64),
+}
+
 pub struct State {
     pub display: DisplayHandle,
     pub loop_signal: LoopSignal,
@@ -494,6 +503,9 @@ pub struct State {
     /// walking the window stack again. `None` means unknown: a move outside the motion path (a
     /// lock-hint warp or an output reflow) clears it instead of trusting a stale point.
     pub pointer_hit: Option<Hit>,
+    /// Revision pair under which pointer focus was last re-resolved without a motion. Lets a map,
+    /// unmap, move or relayout under a still cursor deliver enter/hover (`refocus_under_cursor`).
+    pub focus_revision: FocusRevision,
     /// Cursor position hint a client committed on a pointer lock, in surface-local units. Applied
     /// once the lock is gone: smithay removes a destroyed lock without a callback, so the hint is
     /// kept from the commit and settled on the next pointer update (`settle_lock_hint`).
@@ -738,6 +750,7 @@ impl State {
             pointer: Point::from((0.0, 0.0)),
             raw_pointer: Point::from((0.0, 0.0)),
             pointer_hit: None,
+            focus_revision: FocusRevision::default(),
             lock_hint: None,
             pointer_layout: Vec::new(),
             layout_outputs: Vec::new(),

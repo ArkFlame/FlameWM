@@ -1167,6 +1167,16 @@ impl Drm {
             }
         }
 
+        // A map, unmap, move or relayout under a still pointer changes its target with no motion to
+        // deliver enter/hover. The revision pair decides; an idle frame is one compare.
+        if state.refocus_under_cursor() {
+            scene_dirty = true;
+            for out in &mut self.surfaces {
+                out.frames.dirty = true;
+            }
+            callbacks.fill(true);
+        }
+
         // Cursor first: it is the topmost element and the one the cursor plane can take. It is rebuilt
         // on every paint, since its position is the common reason to paint at all.
         let mut cursor = state.cursors.elements(

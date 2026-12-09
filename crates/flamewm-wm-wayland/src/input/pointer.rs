@@ -456,6 +456,35 @@ impl State {
         self.update_pointer_focus_inner(location, focus, time);
     }
 
+    /// Re-resolves pointer focus under a stationary cursor after a map, unmap, move or relayout,
+    /// since only motion reaches `update_pointer_focus` otherwise. Gated by `refocus_due`, so an
+    /// idle frame pays one tuple compare. Returns true when the hover target changed and the caller
+    /// owes a scene paint.
+    pub(crate) fn refocus_under_cursor(&mut self) -> bool {
+        let key = (self.model.revision(), self.focus_revision.surfaces);
+        // The idle path stops at the compare: the gate inputs below are only read after a change.
+        if self.focus_revision.resolved == key || !refocus_enabled() {
+            return false;
+        }
+        let blocked = refocus_blocked(
+            self.grab.is_some(),
+            self.motion_constraint().is_some(),
+            self.refresh_capture().is_some(),
+            self.session_locked,
+            self.seat.get_pointer().is_some(),
+        );
+        if !refocus_due(self.focus_revision.resolved, key, blocked) {
+            return false;
+        }
+        self.focus_revision.resolved = key;
+        let location = self.pointer;
+        let before = self.pointer_hit;
+        let target = self.pointer_target(location);
+        self.pointer_hit = target.managed_hit;
+        self.update_pointer_focus(location, target.focus, monotonic_msec());
+        motion_needs_scene(before, target.managed_hit)
+    }
+
     fn update_pointer_focus_inner(
         &mut self,
         location: Point<f64, Logical>,
@@ -1086,6 +1115,71 @@ fn region_hit(
         local.x.round() as i32,
         local.y.round() as i32,
     )))
+}
+
+/// Kill switch `FLAMEWM_POINTER_REFOCUS=0`: focus is re-resolved only by motion, as before. Read once.
+pub(crate) fn refocus_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("FLAMEWM_POINTER_REFOCUS").map_or(true, |v| v != "0"))
+}
+
+/// Whether a stationary-cursor refocus must wait: a grab moves the pointer's own target, a pointer
+/// constraint or capture owns the cursor position, a session lock owns focus, and without a pointer
+/// there is no position to resolve.
+pub(crate) fn refocus_blocked(
+    grab: bool,
+    constrained: bool,
+    captured: bool,
+    session_locked: bool,
+    has_pointer: bool,
+) -> bool {
+    grab || constrained || captured || session_locked || !has_pointer
+}
+
+/// Whether focus must be re-resolved now: nothing blocks it, and the revision pair differs from the
+/// pair of the last resolve. An unchanged pair (every idle frame) is false.
+pub(crate) fn refocus_due(resolved: (u64, u64), current: (u64, u64), blocked: bool) -> bool {
+    !blocked && resolved != current
+}
+
+/// Monotonic milliseconds for a focus delivery that has no backend timestamp.
+fn monotonic_msec() -> u32 {
+    let time: std::time::Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
+        .now()
+        .into();
+    u32::try_from(time.as_millis()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod refocus_tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_revision_pair_is_never_due() {
+        assert!(!refocus_due((4, 2), (4, 2), false));
+    }
+
+    #[test]
+    fn model_or_surface_revision_change_is_due_when_unblocked() {
+        assert!(refocus_due((4, 2), (5, 2), false));
+        assert!(refocus_due((4, 2), (4, 3), false));
+    }
+
+    #[test]
+    fn blocked_refocus_waits_and_is_due_once_the_block_lifts() {
+        assert!(!refocus_due((0, 0), (1, 0), true));
+        assert!(refocus_due((0, 0), (1, 0), false));
+    }
+
+    #[test]
+    fn each_blocking_state_blocks_and_a_quiet_pointer_does_not() {
+        assert!(refocus_blocked(true, false, false, false, true));
+        assert!(refocus_blocked(false, true, false, false, true));
+        assert!(refocus_blocked(false, false, true, false, true));
+        assert!(refocus_blocked(false, false, false, true, true));
+        assert!(refocus_blocked(false, false, false, false, false));
+        assert!(!refocus_blocked(false, false, false, false, true));
+    }
 }
 
 #[cfg(test)]
