@@ -245,9 +245,6 @@ impl CompositorHandler for State {
                 reason,
                 old_bounds: bounds(before),
                 new_bounds: bounds(after),
-                // Commit invalidations are never delayed; `State::invalidate` resolves
-                // visibility only for structural/overlay window changes.
-                visibility: None,
                 // Assigned by `State::invalidate` so duplicates cannot reuse a revision.
                 revision: 0,
             });
@@ -271,7 +268,7 @@ impl State {
     /// Whether the surface belongs to a window the model does not show (minimised or on another
     /// workspace). Commits from such a window change no on-screen pixels, so they owe no repaint.
     fn surface_is_hidden(&self, surface: &WlSurface) -> bool {
-        self.window_for_surface(surface)
+        self.window_for_surface_cached(surface)
             .is_some_and(|id| self.model.is_hidden(id))
     }
 }
@@ -602,7 +599,9 @@ impl XdgShellHandler for State {
         self.model
             .set_client_side(id, crate::model::xdg_client_side(false));
         self.set_surface_output(surface.wl_surface(), name);
-        self.toplevels.push((id, surface));
+        self.toplevels.push((id, surface.clone()));
+        // First commit of a mapped window is O(1): record the association at map time.
+        self.cache_surface_window(surface.wl_surface(), id);
         self.foreign_toplevel_open(id, ToplevelFacts::default());
         self.set_focus(Some(id));
     }
@@ -773,6 +772,8 @@ impl XdgShellHandler for State {
         let Some(id) = self.window_for_surface(surface.wl_surface()) else {
             return;
         };
+        // A destroyed window's surface must not keep an owner in the commit cache.
+        self.invalidate_surface_window(surface.wl_surface());
         // Close xdg transients deepest-first so no dialog is orphaned when its parent goes away.
         // Sending `close` lets each client destroy its own surface, which recurses through this
         // callback for deeper children.

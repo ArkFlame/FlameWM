@@ -247,12 +247,6 @@ pub fn invalidate_cache() {
     state.caches.clear();
 }
 
-/// Cumulative cache hits, misses and cross-GPU `Dmabuf::node()` hints. Node hints are metrics only.
-pub fn import_cache_stats() -> (u64, u64, u64) {
-    let state = lock_import_state();
-    (state.hits, state.misses, state.cross_gpu)
-}
-
 /// One-shot delta for the one-second profiler line; resets the counters under the cache lock.
 pub fn take_import_cache_stats() -> (u64, u64, u64) {
     let mut state = lock_import_state();

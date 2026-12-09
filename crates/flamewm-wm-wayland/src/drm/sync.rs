@@ -2,13 +2,40 @@ use super::*;
 use smithay::backend::renderer::sync::Fence;
 use smithay::reexports::wayland_server::Resource as _;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::wayland::compositor::{add_blocker, with_states};
-use smithay::wayland::drm_syncobj::{DrmSyncPoint, DrmSyncPointSource, DrmSyncobjCachedState};
+use smithay::wayland::compositor::{Blocker, BlockerState, add_blocker, with_states};
+use smithay::wayland::drm_syncobj::{
+    DrmSyncPoint, DrmSyncPointBlocker, DrmSyncPointSource, DrmSyncobjCachedState,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 thread_local! {
     /// Sources generated during a commit, registered once the DRM loop is available.
-    static PENDING_SYNCOBJ: RefCell<Vec<(WlSurface, DrmSyncPoint, DrmSyncPointSource)>> =
+    static PENDING_SYNCOBJ: RefCell<Vec<(WlSurface, DrmSyncPoint, DrmSyncPointSource, Arc<AtomicBool>)>> =
         const { RefCell::new(Vec::new()) };
+}
+
+/// Smithay's `DrmSyncPointBlocker` reports `Released` only when its eventfd source runs. If the
+/// source cannot be registered, a plain blocker would stay `Pending` and freeze the client's
+/// transaction forever. This wrapper keeps Smithay's blocker for the normal path and exposes an
+/// explicit release override for the failure path, which degrades that frame to implicit sync.
+struct RescuableBlocker {
+    inner: DrmSyncPointBlocker,
+    released: Arc<AtomicBool>,
+}
+
+impl Blocker for RescuableBlocker {
+    fn state(&self) -> BlockerState {
+        rescuable_state(self.released.load(Ordering::SeqCst), self.inner.state())
+    }
+}
+
+fn rescuable_state(released: bool, inner: BlockerState) -> BlockerState {
+    if released {
+        BlockerState::Released
+    } else {
+        inner
+    }
 }
 
 /// Called from the compositor commit handler. A committed acquire point becomes a Smithay
@@ -28,8 +55,19 @@ pub(crate) fn on_commit(surface: &WlSurface) {
     let Ok((blocker, source)) = point.generate_blocker() else {
         return;
     };
-    add_blocker(surface, blocker);
-    PENDING_SYNCOBJ.with(|pending| pending.borrow_mut().push((surface.clone(), point, source)));
+    let released = Arc::new(AtomicBool::new(false));
+    add_blocker(
+        surface,
+        RescuableBlocker {
+            inner: blocker,
+            released: Arc::clone(&released),
+        },
+    );
+    PENDING_SYNCOBJ.with(|pending| {
+        pending
+            .borrow_mut()
+            .push((surface.clone(), point, source, released))
+    });
 }
 
 /// Registers queued commit blockers on the DRM loop. Per-output acquire bookkeeping is set here
@@ -38,10 +76,10 @@ pub(crate) fn drain_pending_sources(
     surfaces: &mut [OutputSurface],
     handle: &LoopHandle<'static, State>,
     drm: &Rc<RefCell<Drm>>,
-    state: &State,
+    state: &mut State,
 ) {
     let pending = PENDING_SYNCOBJ.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
-    for (surface, point, source) in pending {
+    for (surface, point, source, released) in pending {
         let index = surfaces.iter().position(|out| {
             crate::scene::fullscreen_top_on(state, &out.output)
                 .and_then(|top| state.window_wl_surface(top.id))
@@ -54,6 +92,7 @@ pub(crate) fn drain_pending_sources(
         }
         let crtc = index.map(|index| u32::from(surfaces[index].crtc));
         let again = Rc::clone(drm);
+        let surface_for_error = surface.clone();
         if let Err(error) = handle.insert_source(source, move |_, _, state| {
             // Clone the handle before taking `&mut State`: the caller's immutable borrow of
             // `state.display` would otherwise overlap with the mutable `blocker_cleared` argument.
@@ -76,7 +115,17 @@ pub(crate) fn drain_pending_sources(
             state.request_full_redraw();
             Ok(())
         }) {
-            eprintln!("flamewm-wayland: syncobj acquire source not armed: {error}");
+            // The blocker is already attached to this surface. Release it explicitly and re-run
+            // Smithay's transaction check so the pending buffer is applied via implicit sync
+            // instead of leaving the client frozen on a Pending blocker forever.
+            released.store(true, Ordering::SeqCst);
+            let display = state.display.clone();
+            if let Some(client) = surface_for_error.client() {
+                State::client_compositor_state(&client).blocker_cleared(state, &display);
+            }
+            eprintln!(
+                "flamewm-wayland: syncobj acquire source not armed, using implicit sync: {error}"
+            );
             if let Some(out) = index.and_then(|index| surfaces.get_mut(index)) {
                 out.pending_acquire = None;
                 out.syncobj_wait_registered = false;
@@ -183,7 +232,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{SyncWait, sync_wait_outcome};
+    use super::{BlockerState, SyncWait, rescuable_state, sync_wait_outcome};
 
     #[test]
     fn a_failed_or_timed_out_fence_wait_never_queues() {
@@ -195,5 +244,19 @@ mod tests {
         assert_eq!(waited, 0);
         // A wait error with almost no charged time must not become Wait either.
         assert_eq!(sync_wait_outcome(Err(()), 1, budget), (SyncWait::Fail, 1));
+    }
+
+    /// A source-registration failure releases the already-attached blocker, so the client's
+    /// transaction proceeds via implicit sync instead of freezing in `Pending`.
+    #[test]
+    fn a_failed_source_registration_releases_the_blocker() {
+        assert_eq!(
+            rescuable_state(false, BlockerState::Pending),
+            BlockerState::Pending
+        );
+        assert_eq!(
+            rescuable_state(true, BlockerState::Pending),
+            BlockerState::Released
+        );
     }
 }

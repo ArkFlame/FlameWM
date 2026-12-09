@@ -1,3 +1,10 @@
+## 0.2.17 — convergence rescout fixes
+
+- DRM syncobj: a failed event-source registration now explicitly releases the client blocker and degrades to implicit sync, instead of leaving a transaction pending and freezing the surface.
+- Hot commits: hidden-surface checks use a bounded 256-entry surface→window cache instead of scanning all toplevels and X11 windows on every commit.
+- Cleanup: unreachable offscreen-delay machinery, its dead visibility field, and the unused cumulative DMA-BUF stats helper were removed; occlusion recomputation now runs only on scene rebuilds.
+- Verification: default and DRM+multi-GPU cargo checks clean; 182 suites / 7453 tests pass. Hardware and live-desktop limitations are unchanged from 0.2.16.
+
 ## 0.2.16 — post-release rescout fixes
 
 - DRM sync wait: a failed or timed-out fence wait can no longer be treated as `Wait` and queue an unpainted buffer; errors degrade to implicit sync, timeouts defer/fail, and only a signalled fence queues the frame.

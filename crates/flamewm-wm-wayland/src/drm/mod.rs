@@ -1091,9 +1091,9 @@ impl Drm {
             self.retry_attempts = 0;
         }
         self.scene = Some(scene);
-        // The occlusion cover test is O(windows²); the window stack only changes when the scene is
-        // rebuilt, so a cursor-only paint reuses the answer computed for the scene it reuses.
-        if !cursor_only || self.occluded.is_none() {
+        // The occlusion cover test is O(windows²). Stack and geometry changes set `scene_dirty`;
+        // a plain buffer/retry/VRR paint keeps the cached answer, so only those passes avoid it.
+        if scene_dirty || self.occluded.is_none() {
             self.occluded = Some(occluded_windows(state));
         }
         send_frame_callbacks(state, self.occluded.as_deref().unwrap_or_default());
