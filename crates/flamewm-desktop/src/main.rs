@@ -399,7 +399,7 @@ pub fn main() -> Result<(), String> {
     let geometry_slot = WindowGeometrySlot::default();
     // Armed while a menu or the delete confirm is open: root presses reach the close path.
     let press_watch = RawPressWatch::default();
-    run_with_controller_events_role_with_presses_and_reactor_geometry(
+    let run_result = run_with_controller_events_role_with_presses_and_reactor_geometry(
         document,
         UiWindowConfig {
             width: surface.width as u32,
@@ -614,8 +614,14 @@ pub fn main() -> Result<(), String> {
                 Ok(())
             }
         },
-    )?;
+    );
+    // Layout saves are deferred to the background flusher, and statics are never dropped, so the
+    // final layout is committed here. This runs even when the loop returned an error.
     sticky::flush_now(&state_cell.borrow());
+    if let Err(error) = LayoutStore::flush_pending() {
+        eprintln!("desktop: layout flush at exit failed: {error:?}");
+    }
+    run_result?;
     Ok(())
 }
 

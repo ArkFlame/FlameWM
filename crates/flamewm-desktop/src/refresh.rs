@@ -29,6 +29,10 @@ pub(crate) fn update_gauges(state: &DesktopState) {
     icon_gauge().set(state.icons.memory_estimate_bytes() as u64);
 }
 
+/// Bound for the reads that run before the first frame. A slow bus degrades to the defaults, and
+/// live signals correct them, instead of stalling the first frame behind the 10 s call timeout.
+const STARTUP_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub(crate) fn query_workspaces() -> WorkspaceSnapshot {
     let fallback = WorkspaceSnapshot {
         revision: 0,
@@ -39,10 +43,12 @@ pub(crate) fn query_workspaces() -> WorkspaceSnapshot {
         names: Vec::new(),
     };
     match control_client() {
-        Ok(client) => match client.call(&ControlRequest::GetWorkspaces) {
-            Ok(ControlResponse::Workspaces(snapshot)) => snapshot,
-            _ => fallback,
-        },
+        Ok(client) => {
+            match client.call_with_timeout(&ControlRequest::GetWorkspaces, STARTUP_QUERY_TIMEOUT) {
+                Ok(ControlResponse::Workspaces(snapshot)) => snapshot,
+                _ => fallback,
+            }
+        }
         Err(_) => fallback,
     }
 }
@@ -51,17 +57,19 @@ pub(crate) fn query_workspaces() -> WorkspaceSnapshot {
 /// an unreachable host leaves the widget in its "No data" state.
 pub(crate) fn query_weather_feed() -> flamewm_api::weather::WeatherFeedSnapshot {
     match control_client() {
-        Ok(client) => match client.call(&ControlRequest::GetWeatherFeed) {
-            Ok(ControlResponse::WeatherFeed(snapshot)) => snapshot,
-            Ok(response) => {
-                eprintln!("desktop: startup GetWeatherFeed returned {response:?}; no forecast");
-                flamewm_api::weather::WeatherFeedSnapshot::default()
+        Ok(client) => {
+            match client.call_with_timeout(&ControlRequest::GetWeatherFeed, STARTUP_QUERY_TIMEOUT) {
+                Ok(ControlResponse::WeatherFeed(snapshot)) => snapshot,
+                Ok(response) => {
+                    eprintln!("desktop: startup GetWeatherFeed returned {response:?}; no forecast");
+                    flamewm_api::weather::WeatherFeedSnapshot::default()
+                }
+                Err(error) => {
+                    eprintln!("desktop: startup GetWeatherFeed failed: {}", error.message);
+                    flamewm_api::weather::WeatherFeedSnapshot::default()
+                }
             }
-            Err(error) => {
-                eprintln!("desktop: startup GetWeatherFeed failed: {}", error.message);
-                flamewm_api::weather::WeatherFeedSnapshot::default()
-            }
-        },
+        }
         Err(error) => {
             eprintln!("desktop: weather feed subscription degraded: {error}");
             flamewm_api::weather::WeatherFeedSnapshot::default()
@@ -72,20 +80,22 @@ pub(crate) fn query_weather_feed() -> flamewm_api::weather::WeatherFeedSnapshot 
 pub(crate) fn query_settings() -> SettingsSnapshot {
     let fallback = SettingsSnapshot::new(0);
     match control_client() {
-        Ok(client) => match client.call(&ControlRequest::GetSettings) {
-            Ok(ControlResponse::Settings(snapshot)) => snapshot,
-            Ok(response) => {
-                eprintln!("desktop: startup GetSettings returned {response:?}; using defaults");
-                fallback
+        Ok(client) => {
+            match client.call_with_timeout(&ControlRequest::GetSettings, STARTUP_QUERY_TIMEOUT) {
+                Ok(ControlResponse::Settings(snapshot)) => snapshot,
+                Ok(response) => {
+                    eprintln!("desktop: startup GetSettings returned {response:?}; using defaults");
+                    fallback
+                }
+                Err(error) => {
+                    eprintln!(
+                        "desktop: startup GetSettings failed: {}; using defaults",
+                        error.message
+                    );
+                    fallback
+                }
             }
-            Err(error) => {
-                eprintln!(
-                    "desktop: startup GetSettings failed: {}; using defaults",
-                    error.message
-                );
-                fallback
-            }
-        },
+        }
         Err(error) => {
             eprintln!("desktop: startup settings subscription degraded: {error}; using defaults");
             fallback
