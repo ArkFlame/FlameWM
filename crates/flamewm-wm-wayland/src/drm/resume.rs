@@ -120,8 +120,11 @@ pub(super) fn rebuild(
     d.resume_input();
     let handle = d.handle.clone();
     let again = Rc::clone(drm);
-    // The replacement device needs its own event source; the old one watches a dead descriptor and
-    // stays registered (calloop has no cheap removal) but never reports again.
+    // The replacement device needs its own event source. Remove the old one first: it owns the old
+    // device descriptor, which stays open for as long as the source is registered.
+    if let Some(old) = d.drm_event_token.take() {
+        handle.remove(old);
+    }
     let token = handle.insert_source(notifier, move |event, metadata, state| {
         on_drm_event(state, &again, event, metadata.take());
     })?;
