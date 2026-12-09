@@ -292,7 +292,9 @@ XT_LOG="$OUT/xtest.log"
 if [[ "$SCENARIO" == marquee ]]; then
   before=$(snap)
   T0=$(date +%s%3N)
-  DISPLAY="$xwayland_display" "$xtest" marquee 160 150 1460 840 1000 8 12 \
+  # XTest must inject on the display that hosts the nested winit compositor window
+  # (DISPLAY=:$display_num), not the XWayland display used for the desktop client.
+  DISPLAY=":$display_num" "$xtest" marquee 160 150 1460 840 1000 8 12 \
     >/dev/null 2>"$XT_LOG" &
   driver_pid=$!
   # Wait until the helper is actually reaped. A single `wait` can be interrupted

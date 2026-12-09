@@ -114,5 +114,39 @@ printf '%s %-16s phase_delta=%s present_delta=%s (expect NA, numeric)\n' "$verdi
 if grep -q '^VERDICT: PHASE-UNAVAILABLE' "$AGG/summary.md"; then verdict=PASS; pass=$((pass + 1)); else verdict=FAIL; failed=$((failed + 1)); fi
 printf '%s %-16s summary carries VERDICT: PHASE-UNAVAILABLE\n' "$verdict" aggregate-verdict
 
+# build-input-helper fixtures: a stale prebuilt binary (old inject strings, newer mtime than
+# the source) must be rebuilt, and a binary carrying the epoch strings must be reused. A
+# stub cc stands in for the real compiler, so no X11 libraries are needed.
+BIH="$T/bih"; mkdir -p "$BIH/.build" "$T/bin"
+cat >"$T/bin/cc" <<'STUB'
+#!/usr/bin/env bash
+echo call >>"$CC_CALLS"
+out=; while (( $# )); do [[ $1 == -o ]] && out=$2; shift; done
+printf 'inject_start_ms=%%ld inject_end_ms=%%ld inject_start_epoch_ms=%%ld inject_end_epoch_ms=%%ld\n' >"$out"
+chmod +x "$out"
+STUB
+chmod +x "$T/bin/cc"
+export CC_CALLS="$T/cc.calls"
+cp "$HERE/build-input-helper" "$HERE/xinject_drag.c" "$BIH/"
+chmod +x "$BIH/build-input-helper"
+touch -d '-1 min' "$BIH/xinject_drag.c"
+printf 'inject_start_ms=%%ld inject_end_ms=%%ld\n' >"$BIH/.build/xinject_drag"
+chmod +x "$BIH/.build/xinject_drag"
+touch -d '+1 min' "$BIH/.build/xinject_drag"
+: >"$CC_CALLS"
+bih_rc=0; PATH="$T/bin:$PATH" "$BIH/build-input-helper" >/dev/null 2>&1 || bih_rc=$?
+bih_calls=$(wc -l <"$CC_CALLS")
+if (( bih_rc == 0 )) && (( bih_calls == 1 )) && grep -a -q 'inject_start_epoch_ms=%ld' "$BIH/.build/xinject_drag"; then
+  verdict=PASS; pass=$((pass + 1))
+else verdict=FAIL; failed=$((failed + 1)); fi
+printf '%s %-16s stale prebuilt rebuilt (rc=%d cc_calls=%d)\n' "$verdict" build-input-stale "$bih_rc" "$bih_calls"
+
+: >"$CC_CALLS"
+bih_rc=0; PATH="$T/bin:$PATH" "$BIH/build-input-helper" >/dev/null 2>&1 || bih_rc=$?
+bih_calls=$(wc -l <"$CC_CALLS")
+if (( bih_rc == 0 )) && (( bih_calls == 0 )); then verdict=PASS; pass=$((pass + 1))
+else verdict=FAIL; failed=$((failed + 1)); fi
+printf '%s %-16s current prebuilt reused (rc=%d cc_calls=%d)\n' "$verdict" build-input-fresh "$bih_rc" "$bih_calls"
+
 echo "matched-latency gate tests: $pass passed, $failed failed"
 (( failed == 0 ))

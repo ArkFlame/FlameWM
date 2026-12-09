@@ -11,9 +11,14 @@ FORCE=0
 [[ ${1:-} == --force ]] && FORCE=1
 command -v cc >/dev/null || { echo "build-input-helper: cc unavailable" >&2; exit 2; }
 [[ -r "$SRC" ]] || { echo "build-input-helper: missing $SRC" >&2; exit 2; }
-grep -q 'inject_start_ms=%ld inject_end_ms=%ld' "$SRC" || {
-  echo "build-input-helper: helper lacks monotonic inject timestamps" >&2; exit 2; }
-if (( ! FORCE )) && [[ -x "$OUT" && "$OUT" -nt "$SRC" ]]; then
+grep -q 'inject_start_ms=%ld inject_end_ms=%ld' "$SRC" && grep -q 'inject_start_epoch_ms=%ld inject_end_epoch_ms=%ld' "$SRC" || {
+  echo "build-input-helper: helper lacks monotonic+epoch inject timestamps" >&2; exit 2; }
+# A prebuilt binary is only reusable if it carries the epoch timestamp strings too;
+# an older build can be newer than the source by mtime yet lack the fields.
+binary_has_epoch() {
+  [[ -x "$OUT" ]] && grep -a -q 'inject_start_epoch_ms=%ld' "$OUT" && grep -a -q 'inject_end_epoch_ms=%ld' "$OUT"
+}
+if (( ! FORCE )) && binary_has_epoch && [[ "$OUT" -nt "$SRC" ]]; then
   echo "$OUT"
   exit 0
 fi

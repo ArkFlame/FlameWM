@@ -366,6 +366,15 @@ pub(crate) fn init_winit(
         }
         WinitEvent::Input(event) => {
             let _span = profile::input();
+            // Nested pointer motion never reaches the DRM bump (drm/input.rs), so count it here
+            // to keep MotionIn meaningful for winit sessions too.
+            if matches!(
+                event,
+                smithay::backend::input::InputEvent::PointerMotionAbsolute { .. }
+                    | smithay::backend::input::InputEvent::PointerMotion { .. }
+            ) {
+                crate::pointer_stats::bump(crate::pointer_stats::Event::MotionIn);
+            }
             state.process_input(event);
         }
         WinitEvent::Redraw => render::render_frame(state),
