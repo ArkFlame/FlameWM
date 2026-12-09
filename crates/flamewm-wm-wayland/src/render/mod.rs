@@ -634,6 +634,173 @@ mod dead_surface_sweep_tests {
     }
 }
 
+/// One managed window's client elements inside a built element list. `start..end` are absolute indices
+/// when recorded; a cached scene stores them relative to the end of its cursor slice (see `relative_run`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClientRun {
+    pub(crate) id: crate::model::WindowId,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+/// What a full build records next to its elements: each window's client run, and whether anything in the
+/// scene samples the desktop beneath it (a window or dock backdrop). A sampled scene can never be patched.
+#[derive(Default, Debug)]
+pub(crate) struct SceneRuns {
+    pub(crate) runs: Vec<ClientRun>,
+    pub(crate) sampled: bool,
+}
+
+thread_local! {
+    /// Set only for the duration of `build_elements_recorded`; the walk notes into it.
+    static SCENE_RUNS: RefCell<Option<SceneRuns>> = const { RefCell::new(None) };
+}
+
+fn note_client_run(id: crate::model::WindowId, start: usize, end: usize) {
+    SCENE_RUNS.with(|slot| {
+        if let Some(recorded) = slot.borrow_mut().as_mut() {
+            recorded.runs.push(ClientRun { id, start, end });
+        }
+    });
+}
+
+fn note_scene_sampled() {
+    SCENE_RUNS.with(|slot| {
+        if let Some(recorded) = slot.borrow_mut().as_mut() {
+            recorded.sampled = true;
+        }
+    });
+}
+
+/// Converts an absolute run into one relative to the end of the cursor slice, so it stays valid when a
+/// cursor-only paint swaps a cursor slice of a different length.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub(crate) fn relative_run(run: ClientRun, cursor_len: usize) -> ClientRun {
+    ClientRun {
+        start: run.start.saturating_sub(cursor_len),
+        end: run.end.saturating_sub(cursor_len),
+        ..run
+    }
+}
+
+/// The absolute index range of a relative run, given the cursor slice length in front of it now.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub(crate) fn absolute_run(run: ClientRun, cursor_len: usize) -> std::ops::Range<usize> {
+    cursor_len + run.start..cursor_len + run.end
+}
+
+/// A managed window's client elements, appended to `out` in the walk's order: the rounded or translucent
+/// wrapper a managed window gets, and the corner radii its backdrop needs. The full walk and the game fast
+/// path both call this, so a rebuilt run is element-for-element what a full build emits.
+fn managed_client_run_into(
+    state: &State,
+    id: crate::model::WindowId,
+    renderer: &mut GlowRenderer,
+    decorations: &mut Decorations,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    scale: f64,
+    out: &mut Vec<Elem>,
+) -> Option<[u8; 4]> {
+    let managed = state.model.get(id)?;
+    let radii = if managed.client_side {
+        // The client draws its own rounded frame, but its backdrop must still leave
+        // those corner squares transparent for the scene behind it to show through.
+        client_corner_radii_for(
+            managed.mode,
+            false,
+            managed.rect.w,
+            managed.rect.h,
+            DecorationStyle::Rounded,
+        )
+        .map(|radius| physical_radius(radius, scale))
+    } else {
+        client_corner_radii(managed, managed.titlebars).map(|radius| physical_radius(radius, scale))
+    };
+    let program = if radii.iter().any(|radius| *radius > 0) {
+        decorations.clip_program(renderer)
+    } else {
+        None
+    };
+    // Only the toplevel's own surface carries the window silhouette: a subsurface is
+    // clipped by its parent's rounded edge, not by arcs around its own smaller rect.
+    let root = Id::from_wayland_resource(surface);
+    out.extend(
+        managed_client_elements(state, id, renderer, surface, managed.rect, scale)
+            .into_iter()
+            .map(|element| match (element, &program) {
+                (Elem::Surface(inner), Some(program))
+                    if inner.id() == &root && RoundedSurfaceElement::clippable(&inner) =>
+                {
+                    Elem::Rounded(RoundedSurfaceElement::new(inner, program, radii))
+                }
+                // A client drawing its own rounded corners may declare an opaque
+                // region that includes them; honouring it paints their zero-alpha
+                // pixels black instead of blending the scene behind.
+                (Elem::Surface(inner), _) if managed.client_side => {
+                    Elem::Translucent(backdrop::TranslucentPopupElement::new(inner))
+                }
+                (element, _) => element,
+            }),
+    );
+    Some(radii)
+}
+
+/// Rebuilds one window's client run for a game fast-path paint. `false` when the window has no surface
+/// or model entry; the caller then falls back to a full build.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub(crate) fn rebuild_window_client_run(
+    state: &State,
+    renderer: &mut GlowRenderer,
+    id: crate::model::WindowId,
+    out: &mut Vec<Elem>,
+) -> bool {
+    let Some(surface) = state.window_wl_surface(id) else {
+        return false;
+    };
+    let scale = state.output_scale();
+    let mut decorations = state.decorations.borrow_mut();
+    managed_client_run_into(state, id, renderer, &mut *decorations, &surface, scale, out).is_some()
+}
+
+/// Builds the frame's scene like `build_elements_into` and also reports each managed window's client run
+/// and whether the scene samples the desktop beneath it.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub(crate) fn build_elements_recorded(
+    state: &State,
+    renderer: &mut GlowRenderer,
+    out: &mut Vec<Elem>,
+) -> SceneRuns {
+    SCENE_RUNS.with(|slot| *slot.borrow_mut() = Some(SceneRuns::default()));
+    build_elements_into(state, renderer, out);
+    let mut recorded = SCENE_RUNS
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default();
+    // A dock or translucent window keeps its backdrop texture (the scene beneath it) in the decorations.
+    recorded.sampled |= !state.decorations.borrow().docks.is_empty();
+    recorded
+}
+
+#[cfg(test)]
+mod client_run_tests {
+    use super::{ClientRun, absolute_run, relative_run};
+
+    #[test]
+    fn a_relative_run_follows_a_cursor_slice_that_changed_length() {
+        // Absolute 10..14 behind a 2-element cursor slice.
+        let stored = relative_run(
+            ClientRun {
+                id: 3,
+                start: 10,
+                end: 14,
+            },
+            2,
+        );
+        assert_eq!(absolute_run(stored, 2), 10..14);
+        // The cursor slice grew by three: the same run now sits 13..17.
+        assert_eq!(absolute_run(stored, 5), 13..17);
+    }
+}
+
 /// Appends the frame's scene elements to `out`, so a frame builder keeps one element buffer instead of
 /// allocating a second Vec and copying every element into it on each painted frame.
 pub fn build_elements_into(state: &State, renderer: &mut GlowRenderer, out: &mut Vec<Elem>) {
@@ -956,51 +1123,50 @@ fn scene_elements_with(
             if popup_tiles.capacity() > MAX_POPUP_TILE_CAPACITY {
                 popup_tiles.shrink_to(MAX_POPUP_TILE_CAPACITY);
             }
-            let mut append = |item: SceneItem| match item {
-                SceneItem::Layer { surface, origin } => {
-                    // `walk_front_to_back` holds the layer-map guard while it visits, so read the origin
-                    // it already resolved instead of calling `layer_map_for_output` again here.
-                    out.extend(surface_elements(
-                        renderer,
-                        surface.wl_surface(),
-                        origin.x,
-                        origin.y,
-                        scale,
-                    ));
-                }
-                SceneItem::Unmanaged(index) => {
-                    let Some(entry) = state.unmanaged.get(index) else {
-                        return;
-                    };
-                    if entry.below && !popup_tiles.is_empty() {
-                        out.append(&mut popup_tiles);
-                    }
-                    if let Some(surface) = entry.surface.wl_surface() {
-                        let geometry = entry.surface.geometry();
-                        let elements = surface_elements(
+            let mut append =
+                |item: SceneItem| match item {
+                    SceneItem::Layer { surface, origin } => {
+                        // `walk_front_to_back` holds the layer-map guard while it visits, so read the origin
+                        // it already resolved instead of calling `layer_map_for_output` again here.
+                        out.extend(surface_elements(
                             renderer,
-                            &surface,
-                            geometry.loc.x,
-                            geometry.loc.y,
+                            surface.wl_surface(),
+                            origin.x,
+                            origin.y,
                             scale,
-                        );
-                        // A Dock's published pill radius clips its corners in the shader. The X11 buffer
-                        // may be XRGB (software XWayland), whose corner pixels carry no alpha and would
-                        // otherwise composite as opaque black.
-                        let radius = u8::try_from(entry.corner_radius).unwrap_or(u8::MAX);
-                        // A floating taskbar draws only its bar: the strip beside it is transparent, so
-                        // the clip band (element-local physical px) is applied through the same program.
-                        let band = entry.dock_band.map(|band| dock_band_physical(band, scale));
-                        let program = (radius > 0 || band.is_some())
-                            .then(|| decorations.clip_program(renderer))
-                            .flatten();
-                        // A popup (not a Dock, not a desktop surface) is translucent by design: its
-                        // declared opaque region is ignored so the windows beneath it are never culled.
-                        let popup = entry.strut.is_none() && !entry.below;
-                        out.extend(
-                            elements
-                                .into_iter()
-                                .map(|element| match (element, &program) {
+                        ));
+                    }
+                    SceneItem::Unmanaged(index) => {
+                        let Some(entry) = state.unmanaged.get(index) else {
+                            return;
+                        };
+                        if entry.below && !popup_tiles.is_empty() {
+                            out.append(&mut popup_tiles);
+                        }
+                        if let Some(surface) = entry.surface.wl_surface() {
+                            let geometry = entry.surface.geometry();
+                            let elements = surface_elements(
+                                renderer,
+                                &surface,
+                                geometry.loc.x,
+                                geometry.loc.y,
+                                scale,
+                            );
+                            // A Dock's published pill radius clips its corners in the shader. The X11 buffer
+                            // may be XRGB (software XWayland), whose corner pixels carry no alpha and would
+                            // otherwise composite as opaque black.
+                            let radius = u8::try_from(entry.corner_radius).unwrap_or(u8::MAX);
+                            // A floating taskbar draws only its bar: the strip beside it is transparent, so
+                            // the clip band (element-local physical px) is applied through the same program.
+                            let band = entry.dock_band.map(|band| dock_band_physical(band, scale));
+                            let program = (radius > 0 || band.is_some())
+                                .then(|| decorations.clip_program(renderer))
+                                .flatten();
+                            // A popup (not a Dock, not a desktop surface) is translucent by design: its
+                            // declared opaque region is ignored so the windows beneath it are never culled.
+                            let popup = entry.strut.is_none() && !entry.below;
+                            out.extend(elements.into_iter().map(|element| {
+                                match (element, &program) {
                                     (Elem::Surface(inner), Some(program))
                                         if RoundedSurfaceElement::clippable(&inner) =>
                                     {
@@ -1015,215 +1181,192 @@ fn scene_elements_with(
                                         backdrop::TranslucentPopupElement::new(inner),
                                     ),
                                     (element, _) => element,
+                                }
+                            }));
+                            // Translucent X11 menus and tooltips blur the desktop beneath them. The tile is
+                            // masked to the popup's published corner radius, so its corners are transparent
+                            // and the scene beneath shows through there. A Dock (strut) blends over the
+                            // scene beneath it instead, captured by `dock_backdrop`.
+                            let rect = Rect::new(
+                                geometry.loc.x,
+                                geometry.loc.y,
+                                geometry.size.w,
+                                geometry.size.h,
+                            );
+                            match unmanaged_backdrop_tile(
+                                entry.below,
+                                capture,
+                                glass_flat(),
+                                entry.strut.is_some(),
+                                radius,
+                            ) {
+                                BackdropTile::Dock => {
+                                    // The blurred scene is only needed under the bar, not the strip.
+                                    let bar = entry.visible_rect();
+                                    out.extend(decorations.dock_backdrop(
+                                        renderer,
+                                        (bar.loc.x, bar.loc.y, bar.size.w, bar.size.h),
+                                        scale,
+                                    ));
+                                }
+                                BackdropTile::Popup(radius) => {
+                                    popup_tiles.extend(decorations.surface_backdrop(
+                                        renderer,
+                                        rect,
+                                        scale,
+                                        u32::from(radius),
+                                    ))
+                                }
+                                BackdropTile::None => {}
+                            }
+                        }
+                    }
+                    SceneItem::Popup { surface, origin } => {
+                        // Native xdg_popup: translucent by design, so its declared opaque region is ignored.
+                        out.extend(
+                            surface_elements(renderer, &surface, origin.x, origin.y, scale)
+                                .into_iter()
+                                .map(|element| match element {
+                                    Elem::Surface(inner) => Elem::Translucent(
+                                        backdrop::TranslucentPopupElement::new(inner),
+                                    ),
+                                    other => other,
                                 }),
                         );
-                        // Translucent X11 menus and tooltips blur the desktop beneath them. The tile is
-                        // masked to the popup's published corner radius, so its corners are transparent
-                        // and the scene beneath shows through there. A Dock (strut) blends over the
-                        // scene beneath it instead, captured by `dock_backdrop`.
-                        let rect = Rect::new(
-                            geometry.loc.x,
-                            geometry.loc.y,
-                            geometry.size.w,
-                            geometry.size.h,
-                        );
-                        match unmanaged_backdrop_tile(
-                            entry.below,
-                            capture,
-                            glass_flat(),
-                            entry.strut.is_some(),
-                            radius,
-                        ) {
-                            BackdropTile::Dock => {
-                                // The blurred scene is only needed under the bar, not the strip.
-                                let bar = entry.visible_rect();
-                                out.extend(decorations.dock_backdrop(
-                                    renderer,
-                                    (bar.loc.x, bar.loc.y, bar.size.w, bar.size.h),
-                                    scale,
-                                ));
-                            }
-                            BackdropTile::Popup(radius) => {
-                                popup_tiles.extend(decorations.surface_backdrop(
-                                    renderer,
-                                    rect,
-                                    scale,
-                                    u32::from(radius),
-                                ))
-                            }
-                            BackdropTile::None => {}
-                        }
                     }
-                }
-                SceneItem::Popup { surface, origin } => {
-                    // Native xdg_popup: translucent by design, so its declared opaque region is ignored.
-                    out.extend(
-                        surface_elements(renderer, &surface, origin.x, origin.y, scale)
-                            .into_iter()
-                            .map(|element| match element {
-                                Elem::Surface(inner) => {
-                                    Elem::Translucent(backdrop::TranslucentPopupElement::new(inner))
-                                }
-                                other => other,
-                            }),
-                    );
-                }
-                SceneItem::Managed(id) => {
-                    // Borrow, never clone: this runs once per visible window on every painted frame, and
-                    // `Managed` carries a dozen rects and modes. Nothing below mutates the window model.
-                    let Some(managed) = state.model.get(id) else {
-                        return;
-                    };
-                    let Some(surface) = state.window_wl_surface(id) else {
-                        return;
-                    };
-                    let frame = managed.frame();
-                    let frame_rect = client_backdrop_rect(frame, scale);
-                    // `frame_rect` is exactly `client_backdrop_rect(frame, scale)`: reuse it instead
-                    // of letting `frame_reaches_output` recompute the same mapping.
-                    if !frame_rect.overlaps(visible)
-                        || occluders.iter().any(|outer| covers(*outer, frame_rect))
-                    {
-                        return;
-                    }
-                    let first = out.len();
-                    let mut dl = stage_timers::Lap::detail(!capture);
-                    // Front-to-back list: the outline comes first in this window's group, so the ring
-                    // sits above the client and the titlebar and above every window behind it.
-                    decorations.outline_elements_into(
-                        renderer,
-                        id,
-                        frame,
-                        outline_radius(managed),
-                        scale,
-                        out,
-                    );
-                    dl.mark(stage_timers::Stage::Outline);
-                    let window_backdrop = !capture
-                        && window_needs_backdrop(
-                            true,
-                            false,
-                            DockMaterial {
-                                opacity: managed.material.0,
-                                blur: managed.material.1,
-                            },
-                            glass_flat(),
-                        );
-                    let radii = if managed.client_side {
-                        // The client draws its own rounded frame, but its backdrop must still leave
-                        // those corner squares transparent for the scene behind it to show through.
-                        client_corner_radii_for(
-                            managed.mode,
-                            false,
-                            managed.rect.w,
-                            managed.rect.h,
-                            DecorationStyle::Rounded,
-                        )
-                        .map(|radius| physical_radius(radius, scale))
-                    } else {
-                        client_corner_radii(managed, managed.titlebars)
-                            .map(|radius| physical_radius(radius, scale))
-                    };
-                    let program = if radii.iter().any(|radius| *radius > 0) {
-                        decorations.clip_program(renderer)
-                    } else {
-                        None
-                    };
-                    // Only the toplevel's own surface carries the window silhouette: a subsurface is
-                    // clipped by its parent's rounded edge, not by arcs around its own smaller rect.
-                    let root = Id::from_wayland_resource(&surface);
-                    out.extend(
-                        managed_client_elements(state, id, renderer, &surface, managed.rect, scale)
-                            .into_iter()
-                            .map(|element| match (element, &program) {
-                                (Elem::Surface(inner), Some(program))
-                                    if inner.id() == &root
-                                        && RoundedSurfaceElement::clippable(&inner) =>
-                                {
-                                    Elem::Rounded(RoundedSurfaceElement::new(inner, program, radii))
-                                }
-                                // A client drawing its own rounded corners may declare an opaque
-                                // region that includes them; honouring it paints their zero-alpha
-                                // pixels black instead of blending the scene behind.
-                                (Elem::Surface(inner), _) if managed.client_side => {
-                                    Elem::Translucent(backdrop::TranslucentPopupElement::new(inner))
-                                }
-                                (element, _) => element,
-                            }),
-                    );
-                    dl.mark(stage_timers::Stage::Surface);
-                    if window_backdrop {
-                        out.extend(decorations.window_backdrop(
-                            renderer,
-                            id,
-                            (
-                                managed.rect.x,
-                                managed.rect.y,
-                                managed.rect.w,
-                                managed.rect.h,
-                            ),
-                            scale,
-                        ));
-                    }
-                    dl.mark(stage_timers::Stage::WindowBackdrop);
-                    if managed.decorated() {
-                        // A cell-grid client may commit a buffer shorter than its configured size. Paint
-                        // the frame body behind the client over its full extent, so no desktop shows
-                        // through the gap (KWin and xfwm4 paint a decorated window's body the same way).
-                        // Pushed after the surface, so it sits below the client and the titlebar.
-                        if !window_backdrop {
-                            out.extend(
-                                client_backdrop(id, managed.rect, scale, radii)
-                                    .into_iter()
-                                    .map(Elem::Solid),
-                            );
-                        }
-                        let focused = state.focused == Some(id);
-                        let titlebar = Rect::new(frame.x, frame.y, frame.w, TITLEBAR_HEIGHT);
-                        let hovered = match hovered_button {
-                            Some(Hit::Button(hit, button)) if hit == id => Some(button),
-                            _ => None,
+                    SceneItem::Managed(id) => {
+                        // Borrow, never clone: this runs once per visible window on every painted frame, and
+                        // `Managed` carries a dozen rects and modes. Nothing below mutates the window model.
+                        let Some(managed) = state.model.get(id) else {
+                            return;
                         };
-                        // Pressed only while the pointer is still on the control that was pressed.
-                        let pressed = match state.pressed_hit {
-                            // `hovered_button` already hit-tested the same immutable `state` and pointer
-                            // at the top of this traversal. Re-testing per decorated window was pure
-                            // duplicate work on every painted frame, and input is untouched in between.
-                            Some(hit) if hovered_button == Some(hit) => hovered,
-                            _ => None,
+                        let Some(surface) = state.window_wl_surface(id) else {
+                            return;
                         };
-                        let title = state.window_title(id);
-                        if let Some(element) = decorations.element(
-                            renderer,
-                            id,
-                            titlebar,
-                            (
-                                focused,
-                                managed.mode == Mode::Maximized,
-                                managed.mode.rounded_frame(),
-                            ),
-                            Feedback {
-                                hover: hovered,
-                                pressed,
-                            },
-                            title,
-                            scale,
-                        ) {
-                            out.push(element);
-                        }
-                        // The blurred desktop goes beneath the bar (front-to-back order: after it).
-                        if let Some(backdrop) =
-                            decorations.titlebar_backdrop(renderer, id, titlebar, scale)
+                        let frame = managed.frame();
+                        let frame_rect = client_backdrop_rect(frame, scale);
+                        // `frame_rect` is exactly `client_backdrop_rect(frame, scale)`: reuse it instead
+                        // of letting `frame_reaches_output` recompute the same mapping.
+                        if !frame_rect.overlaps(visible)
+                            || occluders.iter().any(|outer| covers(*outer, frame_rect))
                         {
-                            out.push(backdrop);
+                            return;
                         }
-                        dl.mark(stage_timers::Stage::Titlebar);
+                        let first = out.len();
+                        let mut dl = stage_timers::Lap::detail(!capture);
+                        // Front-to-back list: the outline comes first in this window's group, so the ring
+                        // sits above the client and the titlebar and above every window behind it.
+                        decorations.outline_elements_into(
+                            renderer,
+                            id,
+                            frame,
+                            outline_radius(managed),
+                            scale,
+                            out,
+                        );
+                        dl.mark(stage_timers::Stage::Outline);
+                        let window_backdrop = !capture
+                            && window_needs_backdrop(
+                                true,
+                                false,
+                                DockMaterial {
+                                    opacity: managed.material.0,
+                                    blur: managed.material.1,
+                                },
+                                glass_flat(),
+                            );
+                        // The client run is shared with the game fast path (`managed_client_run_into`), so its
+                        // element order and wrappers stay identical to what a fast-path rebuild emits.
+                        let run_start = out.len();
+                        let Some(radii) = managed_client_run_into(
+                            state,
+                            id,
+                            renderer,
+                            &mut *decorations,
+                            &surface,
+                            scale,
+                            out,
+                        ) else {
+                            return;
+                        };
+                        if !capture {
+                            note_client_run(id, run_start, out.len());
+                        }
+                        dl.mark(stage_timers::Stage::Surface);
+                        if window_backdrop {
+                            // A window backdrop samples the scene beneath it: a pixel-only patch would leave it stale.
+                            note_scene_sampled();
+                            out.extend(decorations.window_backdrop(
+                                renderer,
+                                id,
+                                (
+                                    managed.rect.x,
+                                    managed.rect.y,
+                                    managed.rect.w,
+                                    managed.rect.h,
+                                ),
+                                scale,
+                            ));
+                        }
+                        dl.mark(stage_timers::Stage::WindowBackdrop);
+                        if managed.decorated() {
+                            // A cell-grid client may commit a buffer shorter than its configured size. Paint
+                            // the frame body behind the client over its full extent, so no desktop shows
+                            // through the gap (KWin and xfwm4 paint a decorated window's body the same way).
+                            // Pushed after the surface, so it sits below the client and the titlebar.
+                            if !window_backdrop {
+                                out.extend(
+                                    client_backdrop(id, managed.rect, scale, radii)
+                                        .into_iter()
+                                        .map(Elem::Solid),
+                                );
+                            }
+                            let focused = state.focused == Some(id);
+                            let titlebar = Rect::new(frame.x, frame.y, frame.w, TITLEBAR_HEIGHT);
+                            let hovered = match hovered_button {
+                                Some(Hit::Button(hit, button)) if hit == id => Some(button),
+                                _ => None,
+                            };
+                            // Pressed only while the pointer is still on the control that was pressed.
+                            let pressed = match state.pressed_hit {
+                                // `hovered_button` already hit-tested the same immutable `state` and pointer
+                                // at the top of this traversal. Re-testing per decorated window was pure
+                                // duplicate work on every painted frame, and input is untouched in between.
+                                Some(hit) if hovered_button == Some(hit) => hovered,
+                                _ => None,
+                            };
+                            let title = state.window_title(id);
+                            if let Some(element) = decorations.element(
+                                renderer,
+                                id,
+                                titlebar,
+                                (
+                                    focused,
+                                    managed.mode == Mode::Maximized,
+                                    managed.mode.rounded_frame(),
+                                ),
+                                Feedback {
+                                    hover: hovered,
+                                    pressed,
+                                },
+                                title,
+                                scale,
+                            ) {
+                                out.push(element);
+                            }
+                            // The blurred desktop goes beneath the bar (front-to-back order: after it).
+                            if let Some(backdrop) =
+                                decorations.titlebar_backdrop(renderer, id, titlebar, scale)
+                            {
+                                out.push(backdrop);
+                            }
+                            dl.mark(stage_timers::Stage::Titlebar);
+                        }
+                        // Everything this window paints is now in `out`; its opaque areas hide whatever
+                        // lower windows are fully behind it.
+                        collect_occluders(&out[first..], scale, &mut occluders);
                     }
-                    // Everything this window paints is now in `out`; its opaque areas hide whatever
-                    // lower windows are fully behind it.
-                    collect_occluders(&out[first..], scale, &mut occluders);
-                }
-            };
+                };
             walk(&mut append);
             drop(append);
             // No desktop item came after the last window: the held popup tiles sit at the bottom.

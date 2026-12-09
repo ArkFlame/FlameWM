@@ -180,6 +180,7 @@ impl State {
         // It is consumed by `take_scene_dirty`, the paint that takes the scene flag and starts
         // the scene rebuild, so the sample covers action dispatch through that handoff.
         self.scene_dirty.set(true);
+        note_scene_request();
         self.request_cursor_paint();
     }
 
@@ -267,6 +268,7 @@ impl State {
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub(crate) fn defer_scene_build(&self, wait: Duration) {
         self.scene_dirty.set(true);
+        mark_scene_mixed();
         self.arm_resize_paint_timer(wait);
     }
 
@@ -349,6 +351,7 @@ impl State {
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub fn take_scene_dirty(&self) -> bool {
         let taken = self.scene_dirty.replace(false);
+        reset_scene_log();
         let (sample, rest) = consume_scene_boundary(taken, self.phase_action_at.take());
         self.phase_action_at.set(rest);
         crate::profile::phase_finish("dispatch_scene", sample);
@@ -657,5 +660,355 @@ mod invalidation_tests {
             ..record.clone()
         };
         assert!(invalidation_is_noop(Some(&record), &follow_up, true));
+    }
+}
+
+/// Game fast path: a client commit that only changes its own window's pixels may reuse the cached
+/// scene and rebuild that window's client elements, instead of a full scene build. Kill switch:
+/// `FLAMEWM_GAME_FAST_PATH=0` restores the full build for every commit.
+#[allow(dead_code)] // Read by the paint splice once it is wired.
+pub(crate) fn game_fast_path_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FLAMEWM_GAME_FAST_PATH").map_or(true, |value| value != "0"))
+}
+
+/// Every fact the commit path and the paint scheduler have established. All must hold.
+#[allow(dead_code)] // Built by the commit path once the paint splice is wired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FastPathFacts {
+    /// Kill switch, see [`game_fast_path_enabled`].
+    pub enabled: bool,
+    /// A cached scene exists to splice into.
+    pub cached_scene: bool,
+    /// The commit is `SurfaceLocalPixels` with `BufferOrDamage`: pixels changed, nothing else.
+    pub pixels_only: bool,
+    /// The committing surface is the window's own toplevel surface, not a subsurface of it.
+    pub root_surface: bool,
+    /// Subsurface tree shape changed (a subsurface was added, removed or moved).
+    pub children_changed: bool,
+    /// Window frame moved or resized, or the buffer size changed.
+    pub geometry_changed: bool,
+    /// Scene work other than this window is already owed (scene, mirror or redraw flags).
+    pub other_scene_owed: bool,
+    /// Grab, snap ring, switcher, lock, dump or screencopy is active.
+    pub overlay_active: bool,
+    /// The window or the area under it is sampled by glass, dock or translucent items.
+    pub sampled: bool,
+    /// The cached scene has a client element range recorded for this window.
+    pub element_range_known: bool,
+}
+
+/// True when the commit can reuse the cached scene. Any false precondition falls back to the
+/// full scene build, which is always correct.
+#[allow(dead_code)] // Called by the commit path once the paint splice is wired.
+pub(crate) fn can_fast_path(facts: FastPathFacts) -> bool {
+    facts.enabled
+        && facts.cached_scene
+        && facts.pixels_only
+        && facts.root_surface
+        && facts.element_range_known
+        && !facts.children_changed
+        && !facts.geometry_changed
+        && !facts.other_scene_owed
+        && !facts.overlay_active
+        && !facts.sampled
+}
+
+/// Whether an output rect `(x, y, w, h)` overlaps any of the window bounds to wake. Bounds with
+/// no area never match; the caller passes both the old and the new window rect.
+#[allow(dead_code)] // Wired by the output wake scoping; the decision is unit-tested here.
+pub(crate) fn wake_overlaps(output: (i32, i32, i32, i32), bounds: &[(i32, i32, i32, i32)]) -> bool {
+    let (ox, oy, ow, oh) = output;
+    bounds.iter().any(|&(x, y, w, h)| {
+        w > 0 && h > 0 && ow > 0 && oh > 0 && x < ox + ow && ox < x + w && y < oy + oh && oy < y + h
+    })
+}
+
+/// Scrub interval: while the fast path runs, one full scene build is forced at least this often.
+pub(crate) const FAST_PATH_SCRUB: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Tracks the last full scene build so the fast path can schedule its periodic scrub.
+#[allow(dead_code)] // Driven by the paint scheduler once the splice is wired.
+#[derive(Default, Debug)]
+pub(crate) struct ScrubClock {
+    last_full: Option<std::time::Instant>,
+}
+
+#[allow(dead_code)] // Driven by the paint scheduler once the splice is wired.
+impl ScrubClock {
+    /// Records a full scene build at `now`.
+    pub(crate) fn note_full(&mut self, now: std::time::Instant) {
+        self.last_full = Some(now);
+    }
+
+    /// Forces the next fast-path frame to be a full build (structural events call this).
+    pub(crate) fn force_full(&mut self) {
+        self.last_full = None;
+    }
+
+    /// True when a full build is owed: never built, forced, or the scrub interval has elapsed.
+    pub(crate) fn scrub_due(&self, now: std::time::Instant) -> bool {
+        self.last_full.map_or(true, |last| {
+            now.saturating_duration_since(last) >= FAST_PATH_SCRUB
+        })
+    }
+}
+
+/// Where the pending scene request came from. A paint may reuse the cached scene and rebuild only one
+/// window's client run while every request since the last scene take is a pixel commit of that window.
+/// Any other requester, or one whose origin is unknown, makes the log `Mixed` and forces a full build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PixelScene {
+    /// No scene request is pending.
+    Clean,
+    /// Every pending request is a root-surface pixel commit of this window.
+    Pixels(WindowId),
+    /// Some other request is pending: layout, decoration, stacking, input, timers or unknown origin.
+    Mixed,
+}
+
+/// Folds one scene request into the log. `context` names the window whose pixel commit is being
+/// invalidated right now; `None` means the requester is not such a commit.
+pub(crate) fn merge_scene_request(log: PixelScene, context: Option<WindowId>) -> PixelScene {
+    match (log, context) {
+        (PixelScene::Mixed, _) | (_, None) => PixelScene::Mixed,
+        (PixelScene::Clean, Some(window)) => PixelScene::Pixels(window),
+        (PixelScene::Pixels(seen), Some(window)) if seen == window => PixelScene::Pixels(window),
+        (PixelScene::Pixels(_), Some(_)) => PixelScene::Mixed,
+    }
+}
+
+thread_local! {
+    /// Origin of the pending scene request. Reset whenever the scene flag is taken.
+    static SCENE_LOG: std::cell::Cell<PixelScene> = const { std::cell::Cell::new(PixelScene::Clean) };
+    /// The window whose pixel commit is being invalidated right now. Set only inside `invalidate_commit`.
+    static SCENE_CONTEXT: std::cell::Cell<Option<WindowId>> = const { std::cell::Cell::new(None) };
+    /// Full-build clock of the game fast path.
+    static SCRUB: RefCell<ScrubClock> = RefCell::new(ScrubClock::default());
+}
+
+fn note_scene_request() {
+    let context = SCENE_CONTEXT.with(std::cell::Cell::get);
+    SCENE_LOG.with(|log| log.set(merge_scene_request(log.get(), context)));
+}
+
+fn mark_scene_mixed() {
+    SCENE_LOG.with(|log| log.set(PixelScene::Mixed));
+}
+
+fn reset_scene_log() {
+    SCENE_LOG.with(|log| log.set(PixelScene::Clean));
+}
+
+impl State {
+    /// Invalidates one commit. `window` is set only for a root-surface pixel commit that the fast path
+    /// may reuse; every other invalidation passes `None`, which is exactly `invalidate`.
+    pub(crate) fn invalidate_commit(
+        &self,
+        window: Option<WindowId>,
+        invalidation: Invalidation,
+    ) -> bool {
+        SCENE_CONTEXT.with(|context| context.set(window));
+        let scheduled = self.invalidate(invalidation);
+        SCENE_CONTEXT.with(|context| context.set(None));
+        scheduled
+    }
+
+    /// The window whose pixel commits are the only pending scene request, if any. Read before the
+    /// paint takes the scene flag.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn pixel_scene_window(&self) -> Option<WindowId> {
+        if !self.scene_dirty.get() {
+            return None;
+        }
+        match SCENE_LOG.with(std::cell::Cell::get) {
+            PixelScene::Pixels(window) => Some(window),
+            PixelScene::Clean | PixelScene::Mixed => None,
+        }
+    }
+
+    /// True when nothing that needs a full build is active: no grab, lock, readback, dump, snap ring or
+    /// owed snap scrub. Each of these reads or draws scene state the cached list does not carry.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn game_fast_path_overlay_clear(&self) -> bool {
+        self.grab.is_none()
+            && !self.session_locked
+            && self.dump.is_none()
+            && self.screencopy_pending.is_empty()
+            && !self.snap_preview.is_visible()
+            && !self.snap_preview.scrub_owed()
+    }
+
+    /// True when a full scene build is owed to the fast path: never built, or one second since the last.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn game_scrub_due(&self, now: Instant) -> bool {
+        SCRUB.with(|clock| clock.borrow().scrub_due(now))
+    }
+
+    /// Records a full scene build at `now`, restarting the scrub interval.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn game_note_full(&self, now: Instant) {
+        SCRUB.with(|clock| clock.borrow_mut().note_full(now));
+    }
+
+    /// Decides the fast path for a paint whose only scene request is a pixel commit of one window.
+    /// The caller supplies the facts it knows; the commit context fixes root surface, no subsurface
+    /// change and no geometry change. A due scrub answers false, so one full build lands per second.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn game_fast_path_taken(
+        &self,
+        motion_pending: bool,
+        cached: bool,
+        sampled: bool,
+        run_known: bool,
+    ) -> bool {
+        let eligible = can_fast_path(FastPathFacts {
+            enabled: game_fast_path_enabled(),
+            cached_scene: cached,
+            pixels_only: !motion_pending,
+            root_surface: true,
+            children_changed: false,
+            geometry_changed: false,
+            other_scene_owed: false,
+            overlay_active: !self.game_fast_path_overlay_clear(),
+            sampled,
+            element_range_known: run_known,
+        });
+        if !eligible {
+            return false;
+        }
+        if self.game_scrub_due(Instant::now()) {
+            crate::pointer_stats::bump(crate::pointer_stats::Event::GameFastScrub);
+            return false;
+        }
+        true
+    }
+
+    /// True when output `name` overlaps window `id`'s rect: a pixel paint of that window owes it a flip.
+    /// A window with no model entry wakes the output, since skipping it could hide the frame.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn output_overlaps_window(&self, name: &str, id: WindowId) -> bool {
+        let Some(managed) = self.model.get(id) else {
+            return true;
+        };
+        let output = self.output_rect_on(name);
+        wake_overlaps(
+            (output.x, output.y, output.w, output.h),
+            &[(
+                managed.rect.x,
+                managed.rect.y,
+                managed.rect.w,
+                managed.rect.h,
+            )],
+        )
+    }
+}
+
+#[cfg(test)]
+mod scene_log_tests {
+    use super::{PixelScene, merge_scene_request};
+
+    #[test]
+    fn one_windows_pixel_commits_keep_the_log_scoped() {
+        let log = merge_scene_request(PixelScene::Clean, Some(7));
+        assert_eq!(log, PixelScene::Pixels(7));
+        assert_eq!(merge_scene_request(log, Some(7)), PixelScene::Pixels(7));
+    }
+
+    #[test]
+    fn any_other_requester_or_window_forces_a_full_build() {
+        assert_eq!(
+            merge_scene_request(PixelScene::Clean, None),
+            PixelScene::Mixed
+        );
+        assert_eq!(
+            merge_scene_request(PixelScene::Pixels(7), None),
+            PixelScene::Mixed
+        );
+        assert_eq!(
+            merge_scene_request(PixelScene::Pixels(7), Some(8)),
+            PixelScene::Mixed
+        );
+        assert_eq!(
+            merge_scene_request(PixelScene::Mixed, Some(7)),
+            PixelScene::Mixed
+        );
+    }
+}
+
+#[cfg(test)]
+mod game_fast_path_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn ready() -> FastPathFacts {
+        FastPathFacts {
+            enabled: true,
+            cached_scene: true,
+            pixels_only: true,
+            root_surface: true,
+            children_changed: false,
+            geometry_changed: false,
+            other_scene_owed: false,
+            overlay_active: false,
+            sampled: false,
+            element_range_known: true,
+        }
+    }
+
+    #[test]
+    fn fast_path_admits_only_pure_pixel_commits() {
+        assert!(can_fast_path(ready()));
+        let cases: [fn(&mut FastPathFacts); 10] = [
+            |f| f.enabled = false,
+            |f| f.cached_scene = false,
+            |f| f.pixels_only = false,
+            |f| f.root_surface = false,
+            |f| f.children_changed = true,
+            |f| f.geometry_changed = true,
+            |f| f.other_scene_owed = true,
+            |f| f.overlay_active = true,
+            |f| f.sampled = true,
+            |f| f.element_range_known = false,
+        ];
+        for break_one in cases {
+            let mut facts = ready();
+            break_one(&mut facts);
+            assert!(!can_fast_path(facts), "{facts:?}");
+        }
+    }
+
+    #[test]
+    fn wake_only_outputs_the_window_overlaps() {
+        let left = (0, 0, 1920, 1080);
+        let right = (1920, 0, 1920, 1080);
+        let window = [(100, 100, 800, 600)];
+        assert!(wake_overlaps(left, &window));
+        assert!(!wake_overlaps(right, &window));
+        // A window straddling the seam wakes both outputs.
+        let seam = [(1800, 100, 400, 600)];
+        assert!(wake_overlaps(left, &seam) && wake_overlaps(right, &seam));
+        // Old bounds count too: a window that left an output must wake it.
+        let old_left = [(100, 100, 800, 600), (2500, 100, 800, 600)];
+        assert!(wake_overlaps(right, &old_left));
+        // Empty rects never wake anything.
+        assert!(!wake_overlaps(left, &[(10, 10, 0, 50)]));
+    }
+
+    #[test]
+    fn scrub_forces_a_full_build_each_second() {
+        let t0 = Instant::now();
+        let mut clock = ScrubClock::default();
+        assert!(clock.scrub_due(t0), "never built");
+        clock.note_full(t0);
+        assert!(!clock.scrub_due(t0 + Duration::from_millis(999)));
+        assert!(clock.scrub_due(t0 + Duration::from_secs(1)));
+        clock.note_full(t0 + Duration::from_secs(1));
+        assert!(!clock.scrub_due(t0 + Duration::from_millis(1500)));
+        clock.force_full();
+        assert!(
+            clock.scrub_due(t0 + Duration::from_millis(1500)),
+            "structural event"
+        );
     }
 }

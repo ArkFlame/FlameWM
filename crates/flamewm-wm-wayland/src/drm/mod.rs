@@ -418,6 +418,31 @@ fn presentation_line(stats: &PresentationStats) -> String {
     )
 }
 
+/// Whether a pass changed anything worth a log line. Frame counters move on every flip, so a pass that
+/// only presented a frame stays silent; every other counter still logs as before.
+fn presentation_worth_logging(before: &PresentationStats, after: &PresentationStats) -> bool {
+    let mut quiet = *after;
+    quiet.frames_composited = before.frames_composited;
+    quiet.frames_directly_presented = before.frames_directly_presented;
+    quiet != *before
+}
+
+#[cfg(test)]
+mod presentation_log_tests {
+    use super::{PresentationStats, presentation_worth_logging};
+
+    #[test]
+    fn a_plain_flip_does_not_log_but_a_rejection_does() {
+        let before = PresentationStats::EMPTY;
+        let mut flipped = before;
+        flipped.frames_composited += 1;
+        assert!(!presentation_worth_logging(&before, &flipped));
+        let mut rejected = flipped;
+        rejected.scanout_rejected += 1;
+        assert!(presentation_worth_logging(&flipped, &rejected));
+    }
+}
+
 /// VRR is only requested when the connector advertises a no-modeset transition and the frame is
 /// an eligible fullscreen candidate. `RequiresModeset` deliberately stays off: a fast path must
 /// not reconfigure the display on every fullscreen transition.
@@ -661,6 +686,11 @@ struct OutputSurface {
 struct SceneCache {
     elements: Vec<Elem>,
     cursor_len: usize,
+    /// Each managed window's client elements, relative to the end of the cursor slice so they survive a
+    /// cursor slice of another length (see `render::relative_run`).
+    runs: Vec<render::ClientRun>,
+    /// True when the build had a window or dock backdrop sampling the scene: a pixel-only patch is unsafe.
+    sampled: bool,
 }
 
 pub struct Drm {
@@ -1034,8 +1064,31 @@ impl Drm {
         // with it so only a pure cursor repaint is ever scoped to fewer outputs; motion applied
         // below is merged back into it.
         let dirty = state.take_redraw();
+        // The window whose pixel commits are the only scene request. Read before the scene flag is taken.
+        let pixel_window = state.pixel_scene_window();
         // A fast ring that ended or was deferred owes one full scrub paint (taken by the build below).
         let mut scene_dirty = state.take_scene_dirty() || state.snap_preview.scrub_owed();
+        // Game fast path candidate: a pixel-only request for a window whose client run the cached scene holds,
+        // with every gate open, and whose rect overlaps an output. The final decision is made where the cached
+        // scene is taken; a fallback wakes every output, so skipping an output here never hides a frame.
+        let fast_window = pixel_window
+            .filter(|_| {
+                let cached = self.scene.as_ref();
+                state.game_fast_path_taken(
+                    self.motion.is_pending(),
+                    cached.is_some(),
+                    cached.is_some_and(|scene| scene.sampled),
+                    pixel_window.is_some_and(|id| {
+                        cached.is_some_and(|scene| scene.runs.iter().any(|run| run.id == id))
+                    }),
+                )
+            })
+            .filter(|&id| {
+                state
+                    .layout_outputs
+                    .iter()
+                    .any(|name| state.output_overlaps_window(name, id))
+            });
         let scope = dirty_scope(
             dirty,
             scene_dirty,
@@ -1061,11 +1114,16 @@ impl Drm {
             // `layout_outputs` is rebuilt with the surface list, so it names this connector without
             // `Output::name`'s per-output String allocation. A stale row is treated as unaffected,
             // which only costs a full paint and never hides a cursor update.
-            let affected = state
-                .layout_outputs
-                .get(index)
-                .is_some_and(|name| cursor_affected(previous_cursor, &cursor_name, name));
-            if dirty && (!scoped || affected) {
+            // A window-scoped pixel paint wakes the outputs its window overlaps. A row missing from
+            // `layout_outputs` counts as affected, since skipping an output could hide its frame.
+            let affected = match (fast_window, state.layout_outputs.get(index)) {
+                (Some(id), Some(name)) => state.output_overlaps_window(name, id),
+                (Some(_), None) => true,
+                (None, Some(name)) => cursor_affected(previous_cursor, &cursor_name, name),
+                (None, None) => false,
+            };
+            let wake_scoped = scoped || fast_window.is_some();
+            if dirty && (!wake_scoped || affected) {
                 out.frames.dirty = true;
                 if scoped {
                     out.cursor_change = note_cursor_change(out.cursor_change);
@@ -1073,7 +1131,7 @@ impl Drm {
             }
             // A skipped output still sends its clients frame callbacks this pass; only the
             // redundant paint is removed, so their next commit is never starved.
-            callbacks.push(callback_owes_paint(scoped, affected));
+            callbacks.push(callback_owes_paint(wake_scoped, affected));
         }
         // Only `Draw` is a reason to build elements: a `Deferred` output has a frame in flight and
         // is planned again by its vblank, and an `Idle` one has nothing to do.
@@ -1122,13 +1180,42 @@ impl Drm {
         let cached = self.scene.take();
         // Same rule as `scene_build`: a cached scene and no scene change makes this a cursor-only paint.
         let cursor_only = cached.is_some() && !scene_dirty;
+        // Game fast path: the window's new client elements, with their absolute range in the cached list.
+        // A replacement of another length cannot be spliced in place, so it falls back to the full build.
+        let mut fast = fast_window.and_then(|id| {
+            let scene = cached.as_ref()?;
+            let run = scene.runs.iter().copied().find(|run| run.id == id)?;
+            let range = render::absolute_run(run, scene.cursor_len);
+            let mut replacement = Vec::with_capacity(range.len());
+            if !render::rebuild_window_client_run(state, &mut self.renderer, id, &mut replacement) {
+                return None;
+            }
+            (replacement.len() == range.len()).then_some((range, replacement))
+        });
+        let fast_used = fast.is_some();
+        if fast_window.is_some() && !fast_used {
+            // The window-scoped wake only served the fast path: a full build paints every output.
+            for out in &mut self.surfaces {
+                out.frames.dirty = true;
+            }
+            callbacks.fill(true);
+        }
         // One output-mode lookup serves both the backdrop capture and the screencopy readback.
         let output_size = state.physical_output_size();
-        let scene = match (scene_build(cached.is_some(), scene_dirty), cached) {
+        let scene = match (
+            scene_build(cached.is_some(), scene_dirty && !fast_used),
+            cached,
+        ) {
             (SceneBuild::CursorOnly, Some(mut scene)) => {
                 // Pointer motion: the window, decoration and backdrop elements are still valid, so
                 // only the cursor slice of the cached list is swapped.
                 crate::pointer_stats::bump(crate::pointer_stats::Event::PaintCursorOnly);
+                if let Some((range, replacement)) = fast.take() {
+                    // Game fast path: the window's client run is the only new pixels. It sits behind the cursor
+                    // slice, so it is spliced first, while the cached cursor length still indexes it.
+                    scene.elements.splice(range, replacement).for_each(drop);
+                    crate::pointer_stats::bump(crate::pointer_stats::Event::GameFastPaint);
+                }
                 if state.snap_preview.is_visible() {
                     crate::pointer_stats::bump(crate::pointer_stats::Event::RingCursorOnly);
                 }
@@ -1167,11 +1254,22 @@ impl Drm {
                         }
                         let cursor_len = cursor.len();
                         let mut elements = cursor;
-                        render::build_elements_into(state, &mut self.renderer, &mut elements);
+                        let built = render::build_elements_recorded(
+                            state,
+                            &mut self.renderer,
+                            &mut elements,
+                        );
                         state.build_budget.record(started.elapsed());
+                        state.game_note_full(started);
                         SceneCache {
                             elements,
                             cursor_len,
+                            runs: built
+                                .runs
+                                .into_iter()
+                                .map(|run| render::relative_run(run, cursor_len))
+                                .collect(),
+                            sampled: built.sampled,
                         }
                     }
                     Err(next) => {
@@ -1350,7 +1448,7 @@ impl Drm {
         self.scene = Some(scene);
         // The occlusion cover test is O(windows²). Stack and geometry changes set `scene_dirty`;
         // a plain buffer/retry/VRR paint keeps the cached answer, so only those passes avoid it.
-        if scene_dirty || self.occluded.is_none() {
+        if (scene_dirty && !fast_used) || self.occluded.is_none() {
             self.occluded = Some(occluded_windows(state));
         }
         send_frame_callbacks(state, self.occluded.as_deref().unwrap_or_default());
@@ -1359,7 +1457,7 @@ impl Drm {
         // position, not the one the wake was scoped with.
         self.cursor_output = Some(cursor_name);
         let stats_after = presentation_stats();
-        if stats_after != stats_before {
+        if presentation_worth_logging(&stats_before, &stats_after) {
             eprintln!("{}", presentation_line(&stats_after));
         }
     }

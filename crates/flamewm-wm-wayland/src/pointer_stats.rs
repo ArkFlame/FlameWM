@@ -26,9 +26,13 @@ pub enum Event {
     RingCursorOnly = 6,
     /// A full scene paint while a snap ring is visible (kill switch, scrub, or a scene change).
     RingFullScene = 7,
+    /// A pixel-only paint that rebuilt just the committing window's client elements over the cached scene.
+    GameFastPaint = 8,
+    /// A pixel-only paint the game fast path gave up to the once-per-second full scrub build.
+    GameFastScrub = 9,
 }
 
-const EVENTS: usize = 8;
+const EVENTS: usize = 10;
 
 static COUNTS: [AtomicU64; EVENTS] = [const { AtomicU64::new(0) }; EVENTS];
 
@@ -73,13 +77,16 @@ impl Snapshot {
             "FLAMEWM-WAYLAND-POINTER tick={tick} window=1000ms cursor={cursor_path} \
              motion_events_s={motion_in} motion_applied_s={applied} \
              motion_per_frame={per_frame:.2} paints_cursor_only_s={} paints_full_scene_s={} \
-             frames_queued_s={} cursor_plane_moves_s={} ring_cursor_only_s={} ring_full_scene_s={}",
+             frames_queued_s={} cursor_plane_moves_s={} ring_cursor_only_s={} ring_full_scene_s={} \
+             game_fast_paint_s={} game_fast_scrub_s={}",
             self.get(Event::PaintCursorOnly),
             self.get(Event::PaintFullScene),
             self.get(Event::FrameQueued),
             self.get(Event::FrameQueuedCursorOnly),
             self.get(Event::RingCursorOnly),
             self.get(Event::RingFullScene),
+            self.get(Event::GameFastPaint),
+            self.get(Event::GameFastScrub),
         )
     }
 }

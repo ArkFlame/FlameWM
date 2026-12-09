@@ -254,15 +254,34 @@ impl CompositorHandler for State {
         let (kind, reason) = classify_commit(work, is_cursor, is_hidden, resized);
         if kind != InvalidationKind::NoDamage {
             let bounds = |geo: Option<(i32, i32, i32)>| geo.map(|(w, h, _)| (0, 0, w, h));
-            self.invalidate(Invalidation {
-                kind,
-                target: InvalidationTarget::Surface(surface.id()),
-                reason,
-                old_bounds: bounds(before),
-                new_bounds: bounds(after),
-                // Assigned by `State::invalidate` so duplicates cannot reuse a revision.
-                revision: 0,
-            });
+            // Only a plain content commit of a window's own root surface may keep the cached scene: the
+            // game fast path rebuilds that window's client elements alone. Anything else passes no window.
+            let pixel_window = (kind == InvalidationKind::SurfaceLocalPixels
+                && reason == InvalidationReason::BufferOrDamage
+                && work.content
+                && !work.children
+                && !work.state
+                && !resized
+                && !is_hidden
+                && !is_cursor)
+                .then(|| self.window_for_surface(surface))
+                .flatten()
+                .filter(|&id| {
+                    self.window_wl_surface(id)
+                        .is_some_and(|root| root.id() == surface.id())
+                });
+            self.invalidate_commit(
+                pixel_window,
+                Invalidation {
+                    kind,
+                    target: InvalidationTarget::Surface(surface.id()),
+                    reason,
+                    old_bounds: bounds(before),
+                    new_bounds: bounds(after),
+                    // Assigned by `State::invalidate` so duplicates cannot reuse a revision.
+                    revision: 0,
+                },
+            );
         }
     }
 }
@@ -532,8 +551,11 @@ fn classify_commit(
         );
     }
     if work.frame && !work.content && !work.children && !work.state {
+        // A frame request without new pixels changes no scene element. The cursor-scope repaint still
+        // sends this surface its frame callback (send_frame_callbacks runs on every paint) and reuses the
+        // cached scene, so it skips the full scene build that a pixel invalidation would cost.
         return (
-            InvalidationKind::SurfaceLocalPixels,
+            InvalidationKind::CursorOnly,
             InvalidationReason::FrameCallback,
         );
     }
@@ -1337,7 +1359,7 @@ mod tests {
         assert_eq!(
             classify_commit(frame, false, false, false),
             (
-                InvalidationKind::SurfaceLocalPixels,
+                InvalidationKind::CursorOnly,
                 InvalidationReason::FrameCallback
             )
         );
