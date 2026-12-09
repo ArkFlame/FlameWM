@@ -22,6 +22,8 @@ pub(super) struct ThumbCache {
     slots: VecDeque<(WindowId, Instant, SwitcherThumb)>,
     /// Windows whose preview this open already sent, so later publishes send a reference only.
     announced: Vec<WindowId>,
+    /// Set while the session is locked: no pixels may be stored or published.
+    locked: bool,
 }
 
 /// Process-wide preview generations. Unique across opens, so the shell's pixel cache never serves
@@ -29,11 +31,26 @@ pub(super) struct ThumbCache {
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl ThumbCache {
+    /// Drops every pre-lock preview and blocks captures and publishes until `unlock`.
+    pub(super) fn lock(&mut self) {
+        *self = Self::default();
+        self.locked = true;
+    }
+
+    /// Resumes previews after unlock; the next capture fills the empty cache.
+    pub(super) fn unlock(&mut self) {
+        self.locked = false;
+    }
+
     /// Keeps `thumb` as the preview for `id`. Wire references and malformed or empty buffers are
     /// refused, so the entry keeps its `title` and `app_id` row. Evicts the oldest preview at `THUMB_CAP`.
     /// A preview with generation `0` (untracked) gets a fresh generation here.
     pub(super) fn store(&mut self, id: WindowId, mut thumb: SwitcherThumb) -> bool {
-        if thumb.is_reference() || !thumb.is_well_formed() || thumb.width == 0 || thumb.height == 0
+        if self.locked
+            || thumb.is_reference()
+            || !thumb.is_well_formed()
+            || thumb.width == 0
+            || thumb.height == 0
         {
             return false;
         }
@@ -68,6 +85,9 @@ impl ThumbCache {
     /// pixels; later ones send the same generation without pixels, so a Tab press does not resend
     /// every preview.
     pub(super) fn wire(&mut self, id: WindowId) -> Option<SwitcherThumb> {
+        if self.locked {
+            return None;
+        }
         let (_, _, thumb) = self.slots.iter().find(|(known, _, _)| *known == id)?;
         if self.announced.contains(&id) {
             return Some(SwitcherThumb {
@@ -164,6 +184,16 @@ impl Service {
             .borrow()
             .as_ref()
             .is_some_and(|switcher| !switcher.pending.is_empty())
+    }
+
+    /// On lock, drop pre-lock pixels and refuse captures and publishes until unlock.
+    pub(crate) fn clear_switcher_thumbs(&self) {
+        self.thumbs.borrow_mut().lock();
+    }
+
+    /// On unlock, let the next open capture previews again.
+    pub(crate) fn unlock_switcher_thumbs(&self) {
+        self.thumbs.borrow_mut().unlock();
     }
 
     /// Keeps a rendered preview for the open switcher and republishes the list. With no open
@@ -380,6 +410,19 @@ mod thumb_tests {
         let again = cache.wire(3).expect("stored");
         assert_eq!(again.generation, first.generation);
         assert!(again.is_reference(), "repeat publish is a reference");
+    }
+
+    #[test]
+    fn locked_switcher_stores_and_publishes_no_thumbnails() {
+        let mut cache = ThumbCache::default();
+        assert!(cache.store(1, thumb(0, 2, 2)));
+        cache.lock();
+        assert!(cache.wire(1).is_none(), "pre-lock pixels are dropped");
+        assert!(!cache.store(2, thumb(0, 2, 2)), "no capture while locked");
+        assert!(cache.wire(2).is_none(), "no publish while locked");
+        cache.unlock();
+        assert!(cache.store(3, thumb(0, 2, 2)));
+        assert!(cache.wire(3).is_some(), "unlocked capture publishes again");
     }
 
     #[test]

@@ -1,3 +1,10 @@
+## 0.2.31 — lock-screen capture hardening
+
+- Switcher thumbnails are gated on live lock state and cached pre-lock thumbnails are cleared on lock; dock backdrop refresh now skips locked sessions.
+- Screencopy, rendering, input and PPM dump lock gates re-audited; X11-side glass and thumbnail capture deferred with a concrete root-property lock-channel design.
+- An attempted arbitrary-client session-action gate was reverted because it would break legitimate logout until a lock-agent credential channel exists.
+- Verification: default 182 suites / 7505 tests and feature-enabled 7594 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.30 — control error-path consistency
 
 - Shortcut commits are deferred until persistence succeeds, so a failed save cannot leave live bindings diverged from disk.

@@ -18,9 +18,17 @@ const CAPTURES_PER_FRAME: usize = 1;
 const THUMB_MAX_W: u32 = 160;
 const THUMB_MAX_H: u32 = 100;
 
+/// A held lock covers every window: no preview may be read back or published.
+const fn previews_allowed(session_locked: bool) -> bool {
+    !session_locked
+}
+
 /// Renders queued switcher previews, at most `CAPTURES_PER_FRAME` per call. Does nothing when no
-/// switcher is open, so an idle compositor does no extra GPU work.
+/// switcher is open, so an idle compositor does no extra GPU work. A locked session reads no pixels.
 pub fn serve_switcher_thumbs(state: &mut State, renderer: &mut GlowRenderer) {
+    if !previews_allowed(state.session_locked) {
+        return;
+    }
     let Some(service) = state.control.clone() else {
         return;
     };
@@ -123,6 +131,12 @@ fn thumb_fit(src_w: u32, src_h: u32) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_sessions_capture_no_thumbnails() {
+        assert!(!previews_allowed(true));
+        assert!(previews_allowed(false));
+    }
 
     #[test]
     fn thumb_fit_never_upscales_and_keeps_aspect() {

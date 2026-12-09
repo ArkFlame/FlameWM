@@ -154,12 +154,18 @@ impl SessionLockHandler for State {
         // supplies a surface for it. Windows stay unreachable throughout, covered or not.
         self.locked_outputs.clear();
         self.lock_cover = seed_cover(&self.layout_outputs, &self.output.name());
+        let control = self.control.clone();
         enter_lock(
             &mut self.session_locked,
             &mut self.grab,
             &mut self.decor_cursor,
             &mut self.kbd_grab,
             State::clear_keyboard_grab_slot,
+            || {
+                if let Some(service) = control {
+                    service.clear_switcher_thumbs();
+                }
+            },
         );
         // Copies queued before the lock must never be served once the screen is covered.
         drain_pending_copies(&mut self.screencopy_pending, crate::screencopy::fail);
@@ -168,6 +174,9 @@ impl SessionLockHandler for State {
 
     fn unlock(&mut self) {
         self.session_locked = false;
+        if let Some(service) = &self.control {
+            service.unlock_switcher_thumbs();
+        }
         self.clear_lock_surfaces();
         // The keyboard still points at the destroyed lock surface; hand focus back or no client
         // receives keys until something else moves focus.
@@ -203,18 +212,21 @@ impl SessionLockHandler for State {
 }
 
 /// Clears the interaction state a pre-lock action left behind: a pointer move or resize grab, a
-/// decoration resize cursor, and an armed keyboard move. Nothing else would end them while locked.
+/// decoration resize cursor, an armed keyboard move, and cached switcher thumbnails. Nothing else
+/// would end them while locked.
 fn enter_lock<G, C, K>(
     session_locked: &mut bool,
     grab: &mut Option<G>,
     decor_cursor: &mut Option<C>,
     kbd_grab: &mut Option<K>,
     clear_kbd: impl FnOnce(&mut Option<K>),
+    clear_thumbs: impl FnOnce(),
 ) {
     *session_locked = true;
     *grab = None;
     *decor_cursor = None;
     clear_kbd(kbd_grab);
+    clear_thumbs();
 }
 
 /// Drains captures queued before a lock and hands them to the refusal handler, so no pre-lock
@@ -423,11 +435,31 @@ mod tests {
             &mut decor_cursor,
             &mut kbd_grab,
             State::clear_keyboard_grab_slot,
+            || {},
         );
         assert!(locked);
         assert_eq!(grab, None);
         assert_eq!(decor_cursor, None);
         assert!(kbd_grab.is_none());
+    }
+
+    #[test]
+    fn entering_a_lock_clears_cached_switcher_thumbnails() {
+        let mut locked = false;
+        let mut grab: Option<u8> = None;
+        let mut decor_cursor: Option<u8> = None;
+        let mut kbd_grab: Option<u8> = None;
+        let mut cached = vec![1u8, 2, 3];
+        enter_lock(
+            &mut locked,
+            &mut grab,
+            &mut decor_cursor,
+            &mut kbd_grab,
+            |_| {},
+            || cached.clear(),
+        );
+        assert!(locked);
+        assert!(cached.is_empty(), "pre-lock pixels are not retained");
     }
 
     #[test]

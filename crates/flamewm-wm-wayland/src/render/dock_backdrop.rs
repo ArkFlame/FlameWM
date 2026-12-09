@@ -53,6 +53,11 @@ pub(super) fn window_needs_backdrop(
     visible && !covered && material.needs_backdrop() && !flat
 }
 
+/// Locked sessions and flat material drop cached captures instead of reading the scene beneath docks.
+fn dock_backdrop_blocked(session_locked: bool, flat: bool) -> bool {
+    session_locked || flat
+}
+
 /// Everything a cached Dock backdrop was built from. Equal keys mean the cached pixels are current.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BackdropKey {
@@ -414,6 +419,11 @@ pub(crate) fn refresh_dock_backdrops(
     state: &State,
     renderer: &mut GlowRenderer,
 ) -> Result<(), Box<dyn Error>> {
+    // Defense in depth: a locked session must not read the scene beneath docks or glass.
+    if dock_backdrop_blocked(state.session_locked, glass_flat()) {
+        state.decorations.borrow_mut().drop_docks();
+        return Ok(());
+    }
     let material = current_dock_material();
     let mut decorations = state.decorations.borrow_mut();
     let mut sites = if material.needs_backdrop() && !glass_flat() {
@@ -927,6 +937,16 @@ mod tests {
             cost,
             at
         ));
+    }
+
+    #[test]
+    fn locked_session_blocks_dock_backdrop_refresh() {
+        // The lock client owns the screen: no Dock or glass capture is read while locked.
+        assert!(dock_backdrop_blocked(true, false));
+        assert!(dock_backdrop_blocked(true, true));
+        // Unlocked behavior is unchanged: only flat material blocks capture.
+        assert!(!dock_backdrop_blocked(false, false));
+        assert!(dock_backdrop_blocked(false, true));
     }
 
     fn committed(times: usize) -> CommitCounter {
