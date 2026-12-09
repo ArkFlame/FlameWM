@@ -32,7 +32,7 @@ chmod 700 "$BIN"/flamewm-session "$BIN"/flamewm-session-legacy
 
 run_case() { # name mode binary timeout-s ; sets RC ELAPSED HOME_DIR PIDS
     local name="$1" mode="$2" bin="$3" tmo="$4"
-    HOME_DIR="$BASE/$name"; mkdir -p "$HOME_DIR/home" "$HOME_DIR/rt"; PIDS="$HOME_DIR/pids"; : >"$PIDS"
+    HOME_DIR="$BASE/$name"; mkdir -p "$HOME_DIR/home"; mkdir -m 700 "$HOME_DIR/rt"; PIDS="$HOME_DIR/pids"; : >"$PIDS"
     local start=$SECONDS
     env -i PATH="$PATH" HOME="$HOME_DIR/home" XDG_CACHE_HOME="$HOME_DIR/home/.cache" XDG_RUNTIME_DIR="$HOME_DIR/rt" \
         TMPDIR="$HOME_DIR" FLAMEWM_SESSION_FALLBACK=0 FLAMEWM_SESSION_BINARY="$bin" \
@@ -57,7 +57,8 @@ run_case ready ready "$BIN/flamewm-session" 30
 [[ $RC == 0 ]]; check "ready: exit 0, no timeout" $?
 (( ELAPSED < 8 )); check "ready: returned with the session, not the budget (${ELAPSED}s)" $?
 ! grep -q 'no_ready_timeout' "$HOME_DIR/out"; check "ready: no timeout record" $?
-[[ -z "$(ls "$HOME_DIR"/x11-session-ready.* 2>/dev/null)" ]]; check "ready: marker file cleaned up" $?
+[[ -z "$(ls -A "$HOME_DIR"/rt 2>/dev/null)" ]]; check "ready: marker dir cleaned up" $?
+! grep -q 'watchdog disabled' "$HOME_DIR/out"; check "ready: private dir used (watchdog armed)" $?
 
 run_case legacy legacy "$BIN/flamewm-session-legacy" 1
 [[ $RC == 0 ]]; check "legacy binary: watchdog not armed, exit 0" $?

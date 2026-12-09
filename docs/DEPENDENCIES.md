@@ -87,9 +87,9 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 | xdg-desktop-portal | xdg-desktop-portal | Recommends | Portal frontend for packaging/xdg-desktop-portal/flamewm-portals.conf | No portal dialogs |
 | xdg-desktop-portal-gtk | xdg-desktop-portal-gtk | Recommends | Default portal backend (`default=gtk`) | No GTK portal backend |
 | x11-xserver-utils | xorg-xrandr | Suggests | xrandr layout query and restore at login (flamewm-x11-desktop, flamewm-wm) | Display layout not restored |
-| x11-utils | xorg-xprop | Suggests | xprop readiness gate for deferred autostart (tools/flamewm_desktop_services.py) | Autostart gate degrades |
+| x11-utils | xorg-xprop | Recommends | xprop readiness gate for deferred autostart (tools/flamewm_desktop_services.py) | Autostart gate degrades |
 | xterm | xterm | Suggests | Terminal for the safe-mode recovery shell (alternative: x-terminal-emulator) | Recovery shell falls back to another terminal |
-| dex | dex | Suggests | `dex --autostart` for XDG autostart entries | XDG autostart entries do not run |
+| dex | dex | Recommends | `dex --autostart` for XDG autostart entries | XDG autostart entries do not run |
 | ffmpeg | ffmpeg | Suggests | Screen recording (flamewm-screenshot, flamewm-explorer) | Recording disabled |
 | imagemagick | imagemagick | Suggests | `convert` and `import` (Convert wheel, screenshot tools) | Convert wheel disabled |
 | ark | ark | Suggests | Archive extraction from Explorer | Extraction disabled |

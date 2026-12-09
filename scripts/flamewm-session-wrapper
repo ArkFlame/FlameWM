@@ -581,13 +581,33 @@ fi
 # healthy), and only for this wrapper's own pid: nothing else on the machine is touched.
 READY_TIMEOUT_S="${FLAMEWM_X11_READY_TIMEOUT_S:-90}"
 [[ "$READY_TIMEOUT_S" =~ ^[0-9]+$ ]] || READY_TIMEOUT_S=90
+# The marker lives in a fresh mktemp -d directory (mode 700, owned by us, not a symlink) under
+# XDG_RUNTIME_DIR or the cache dir. Nothing is created in /tmp: if no such directory can be made the
+# watchdog is disabled (fail closed) rather than writing a predictable name another user could pre-link.
+make_private_ready_dir() {
+    local base dir
+    for base in "${XDG_RUNTIME_DIR:-}" "${CHAIN_CACHE_DIR:-}"; do
+        [[ -n "$base" && -d "$base" && ! -L "$base" && -O "$base" && -w "$base" ]] || continue
+        (( 8#$(stat -c %a "$base" 2>/dev/null || echo 777) & 022 )) && continue
+        dir="$(mktemp -d "$base/x11-ready.XXXXXX" 2>/dev/null)" || continue
+        if [[ -n "$dir" && -d "$dir" && ! -L "$dir" && -O "$dir" ]] && chmod 700 "$dir" 2>/dev/null; then
+            printf '%s' "$dir"
+            return 0
+        fi
+        [[ -n "$dir" ]] && rmdir "$dir" 2>/dev/null
+    done
+    return 1
+}
 ready_file=""
+ready_dir=""
 watchdog_pid=""
 if (( READY_TIMEOUT_S > 0 )) && grep -aqF FLAMEWM_SESSION_READY_FILE "$SESSION" 2>/dev/null; then
-    ready_dir="${CHAIN_CACHE_DIR:-${TMPDIR:-/tmp}}"
-    [[ -d "$ready_dir" && -w "$ready_dir" ]] || ready_dir="${TMPDIR:-/tmp}"
-    ready_file="$ready_dir/x11-session-ready.$$"
-    rm -f "$ready_file" "$ready_file.timeout" 2>/dev/null || :
+    ready_dir="$(make_private_ready_dir)" || ready_dir=""
+    if [[ -n "$ready_dir" ]]; then
+        ready_file="$ready_dir/ready.$$"
+    else
+        echo "flamewm-session: no private directory for the readiness marker; watchdog disabled" >&2
+    fi
 fi
 if [[ -n "$ready_file" ]]; then
     env FLAMEWM_SESSION_READY_FILE="$ready_file" "$SESSION" "$@" & session_pid=$!
@@ -635,6 +655,7 @@ if [[ -n "$ready_file" ]]; then
         result=124
     fi
     rm -f "$ready_file" "$ready_file.timeout" 2>/dev/null || :
+    rmdir "$ready_dir" 2>/dev/null || :
 fi
 if [[ -n "$bridge_pid" ]]; then
     kill -TERM "$bridge_pid" 2>/dev/null || :
