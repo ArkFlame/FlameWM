@@ -1,5 +1,7 @@
 use super::*;
 use flamewm_wm_x11::startup_safety::{KILL_REAP_LIMIT, reap_after_kill};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 pub(super) fn add_app_compatibility_environment(
     processes: &mut [ProcessPlan],
@@ -119,12 +121,18 @@ pub(super) fn activation_assignments(
         "GPG_AGENT_INFO",
         "SSH_AUTH_SOCK",
         "SSH_AGENT_PID",
+        "WAYLAND_DISPLAY",
     ];
     KEYS.iter()
         .filter_map(|key| {
-            environment
-                .get(*key)
-                .or_else(|| inherited.get(*key))
+            // WAYLAND_DISPLAY is published only when this session's own children receive it.
+            // An inherited value from an outer compositor is not this session's to publish.
+            let value = if *key == "WAYLAND_DISPLAY" {
+                environment.get(*key)
+            } else {
+                environment.get(*key).or_else(|| inherited.get(*key))
+            };
+            value
                 .filter(|value| !value.is_empty())
                 .map(|value| format!("{key}={value}"))
         })
@@ -147,24 +155,115 @@ pub(super) fn apply_session_environment(
     }
 }
 
+/// Non-empty `KEY=VALUE` lines of `show-environment` output for the requested keys.
+fn environment_values(keys: &[String], output: &str) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    for line in output.lines() {
+        if let Some((key, value)) = line.split_once('=')
+            && keys.iter().any(|requested| requested.as_str() == key)
+            && !value.is_empty()
+        {
+            values.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    values
+}
+
+/// Per-user registry of live Flame sessions and the activation values each one published: one
+/// `<pid>.env` file per session under `$XDG_RUNTIME_DIR/flamewm/activation`. Without it, a second
+/// session of the same user silently overwrites the first one's activation environment, and the
+/// first session to exit reverts values the other still relies on.
+#[derive(Debug, Clone)]
+pub(super) struct SessionRegistry {
+    dir: PathBuf,
+    pid: u32,
+}
+
+impl SessionRegistry {
+    /// `None` without `XDG_RUNTIME_DIR`; the session then runs without cross-session bookkeeping.
+    pub(super) fn from_runtime_dir() -> Option<Self> {
+        let runtime = env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty())?;
+        Some(Self {
+            dir: PathBuf::from(runtime).join("flamewm").join("activation"),
+            pid: std::process::id(),
+        })
+    }
+
+    fn own_file(&self) -> PathBuf {
+        self.dir.join(format!("{}.env", self.pid))
+    }
+
+    pub(super) fn publish(&self, assignments: &[String]) -> std::io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let temporary = self.dir.join(format!("{}.tmp", self.pid));
+        let mut text = assignments.join("\n");
+        text.push('\n');
+        fs::write(&temporary, text)?;
+        fs::rename(&temporary, self.own_file())
+    }
+
+    pub(super) fn withdraw(&self) {
+        let _ = fs::remove_file(self.own_file());
+    }
+
+    /// Values published by other sessions that are still alive. When two live sessions claim the
+    /// same key the newer one (higher pid) wins. Entries of dead sessions are removed.
+    pub(super) fn other_claims(&self) -> BTreeMap<String, String> {
+        let mut claims: BTreeMap<String, (u32, String)> = BTreeMap::new();
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return BTreeMap::new();
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("env") {
+                continue;
+            }
+            let Some(pid) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == self.pid {
+                continue;
+            }
+            if !Path::new("/proc").join(pid.to_string()).exists() {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            for line in text.lines() {
+                if let Some((key, value)) = line.split_once('=')
+                    && !value.is_empty()
+                    && claims.get(key).is_none_or(|(owner, _)| *owner < pid)
+                {
+                    claims.insert(key.to_owned(), (pid, value.to_owned()));
+                }
+            }
+        }
+        claims
+            .into_iter()
+            .map(|(key, (_, value))| (key, value))
+            .collect()
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ActivationEnvironmentSnapshot {
     pub(super) keys: Vec<String>,
     pub(super) previous: Vec<String>,
     pub(super) restored: bool,
+    /// Exactly the `KEY=VALUE` values this session published; the compare-and-swap baseline.
+    pub(super) ours: BTreeMap<String, String>,
+    pub(super) registry: Option<SessionRegistry>,
 }
 
 impl ActivationEnvironmentSnapshot {
     pub(super) fn from_show_environment(keys: Vec<String>, output: &str) -> Self {
-        let mut values = BTreeMap::new();
-        for line in output.lines() {
-            if let Some((key, value)) = line.split_once('=')
-                && keys.iter().any(|requested| requested.as_str() == key)
-                && !value.is_empty()
-            {
-                values.insert(key.to_owned(), value.to_owned());
-            }
-        }
+        let values = environment_values(&keys, output);
         let previous = keys
             .iter()
             .filter_map(|key| values.get(key).map(|value| format!("{key}={value}")))
@@ -173,6 +272,14 @@ impl ActivationEnvironmentSnapshot {
             keys,
             previous,
             restored: false,
+            ours: BTreeMap::new(),
+            registry: None,
+        }
+    }
+
+    fn withdraw(&self) {
+        if let Some(registry) = &self.registry {
+            registry.withdraw();
         }
     }
 
@@ -234,7 +341,75 @@ impl ActivationEnvironmentSnapshot {
     }
 
     pub(super) fn restore(&mut self) -> Result<(), String> {
-        self.restore_with(run_bounded_activation_command)
+        if self.restored {
+            return Ok(());
+        }
+        let claims = self
+            .registry
+            .as_ref()
+            .map(SessionRegistry::other_claims)
+            .unwrap_or_default();
+        match current_user_environment() {
+            Ok(current) => {
+                self.restore_owned_with(&current, &claims, run_bounded_activation_command)
+            }
+            Err(error) => {
+                self.restored = true;
+                self.withdraw();
+                Err(format!(
+                    "current activation values unreadable, nothing reverted: {error}"
+                ))
+            }
+        }
+    }
+
+    /// Compare-and-swap restore. A key is reverted only while it still holds the value this session
+    /// published; a value another session wrote since is theirs and stays. A key a live session
+    /// still claims is handed to that session instead of the pre-session value.
+    pub(super) fn restore_owned_with(
+        &mut self,
+        current_output: &str,
+        claims: &BTreeMap<String, String>,
+        run: impl FnMut(&str, &[String]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.restored {
+            return Ok(());
+        }
+        self.restored = true;
+        self.withdraw();
+        let current = environment_values(&self.keys, current_output);
+        let mut owned = Self {
+            keys: Vec::new(),
+            previous: Vec::new(),
+            restored: false,
+            ours: BTreeMap::new(),
+            registry: None,
+        };
+        for key in &self.keys {
+            let published = self.ours.get(key);
+            if published.is_none() || current.get(key) != published {
+                eprintln!(
+                    "{SESSION_LOG_PREFIX}: activation {key} changed by another session; not reverted"
+                );
+                continue;
+            }
+            owned.keys.push(key.clone());
+            let target = claims.get(key).cloned().or_else(|| {
+                self.previous.iter().find_map(|assignment| {
+                    let (name, value) = assignment.split_once('=')?;
+                    (name == key.as_str() && !value.is_empty()).then(|| value.to_owned())
+                })
+            });
+            if let Some(value) = target {
+                owned.previous.push(format!("{key}={value}"));
+            }
+        }
+        if owned.keys.is_empty() {
+            // Nothing to publish; mark the helper spent so its Drop does not re-run a restore.
+            owned.restored = true;
+            return Ok(());
+        }
+        owned.restore_with(run)
     }
 
     pub(super) fn restore_with(
@@ -245,8 +420,9 @@ impl ActivationEnvironmentSnapshot {
             return Ok(());
         }
         self.restored = true;
-        // dbus-daemon has no unset API: restore only known non-empty values,
-        // never publish empty keys, and let systemd restore the exact set/unset state.
+        // dbus-daemon has no unset API: restore only known non-empty values and never publish
+        // empty keys. A key this session introduced and nobody claims therefore stays set on the
+        // D-Bus side; systemd, via busctl below, gets the exact set/unset state.
         let dbus_assignments = self.dbus_restore_assignments();
         let dbus_result = run("dbus-update-activation-environment", &dbus_assignments);
         let systemd_arguments = self.busctl_arguments();
@@ -345,13 +521,29 @@ pub(super) fn activation_assignment_keys(assignments: &[String]) -> Vec<String> 
     keys
 }
 
+/// Current `systemctl --user show-environment` output, the baseline for compare-and-swap restore.
+fn current_user_environment() -> Result<String, String> {
+    let output = output_bounded(
+        Command::new("systemctl").args(["--user", "show-environment"]),
+        PRE_WM_COMMAND_LIMIT,
+    )
+    .map_err(|_| "systemctl user environment unavailable".to_owned())?;
+    if !output.status.success() {
+        return Err(format!(
+            "systemctl show-environment exited with {}",
+            output.status
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 pub(super) fn sync_activation_environment(
     environment: &BTreeMap<String, String>,
 ) -> Option<ActivationEnvironmentSnapshot> {
     let inherited = env::vars().collect::<BTreeMap<_, _>>();
     let assignments = activation_assignments(environment, &inherited);
     let keys = activation_assignment_keys(&assignments);
-    let snapshot = match ActivationEnvironmentSnapshot::capture(keys) {
+    let mut snapshot = match ActivationEnvironmentSnapshot::capture(keys) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             eprintln!(
@@ -360,6 +552,18 @@ pub(super) fn sync_activation_environment(
             return None;
         }
     };
+    snapshot.ours = assignments
+        .iter()
+        .filter_map(|assignment| assignment.split_once('='))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+    let registry = SessionRegistry::from_runtime_dir();
+    if let Some(registry) = &registry
+        && let Err(error) = registry.publish(&assignments)
+    {
+        eprintln!("{SESSION_LOG_PREFIX}: session registry not written: {error}");
+    }
+    snapshot.registry = registry;
     let mut command = Command::new("dbus-update-activation-environment");
     command.arg("--systemd").args(assignments);
     match output_bounded(&mut command, PRE_WM_COMMAND_LIMIT).map(|output| output.status) {
@@ -389,5 +593,129 @@ pub(super) fn write_ready_marker() {
     match std::fs::write(&path, format!("pid={}\n", std::process::id())) {
         Ok(()) => eprintln!("{SESSION_LOG_PREFIX}: ready marker written"),
         Err(error) => eprintln!("{SESSION_LOG_PREFIX}: ready marker not written: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod competing_session_tests {
+    use super::*;
+
+    type Calls = Vec<(String, Vec<String>)>;
+
+    /// Session A published DISPLAY=:1 over the pre-session DISPLAY=:0.
+    fn session_a() -> ActivationEnvironmentSnapshot {
+        let mut snapshot = ActivationEnvironmentSnapshot::from_show_environment(
+            vec!["DISPLAY".to_owned()],
+            "DISPLAY=:0\n",
+        );
+        snapshot.ours = BTreeMap::from([("DISPLAY".to_owned(), ":1".to_owned())]);
+        snapshot
+    }
+
+    /// Session B synced afterwards: it captured A's :1 as its previous value and published :2.
+    fn session_b() -> ActivationEnvironmentSnapshot {
+        let mut snapshot = ActivationEnvironmentSnapshot::from_show_environment(
+            vec!["DISPLAY".to_owned()],
+            "DISPLAY=:1\n",
+        );
+        snapshot.ours = BTreeMap::from([("DISPLAY".to_owned(), ":2".to_owned())]);
+        snapshot
+    }
+
+    fn restore_recording(
+        snapshot: &mut ActivationEnvironmentSnapshot,
+        current: &str,
+        claims: &BTreeMap<String, String>,
+    ) -> (Result<(), String>, Calls) {
+        let mut calls: Calls = Vec::new();
+        let result = snapshot.restore_owned_with(current, claims, |program, arguments| {
+            calls.push((program.to_owned(), arguments.to_vec()));
+            Ok(())
+        });
+        (result, calls)
+    }
+
+    #[test]
+    fn exiting_older_session_does_not_revert_newer_session_value() {
+        let mut a = session_a();
+        let (result, calls) = restore_recording(&mut a, "DISPLAY=:2\n", &BTreeMap::new());
+        assert_eq!(result, Ok(()));
+        assert!(calls.is_empty(), "A must not touch B's DISPLAY: {calls:?}");
+    }
+
+    #[test]
+    fn exiting_newer_session_hands_shared_key_to_live_older_session() {
+        let mut b = session_b();
+        let claims = BTreeMap::from([("DISPLAY".to_owned(), ":1".to_owned())]);
+        let (result, calls) = restore_recording(&mut b, "DISPLAY=:2\n", &claims);
+        assert_eq!(result, Ok(()));
+        let busctl = calls
+            .iter()
+            .find(|(program, _)| program == "busctl")
+            .map(|(_, arguments)| arguments.clone())
+            .expect("busctl restore ran");
+        assert!(busctl.contains(&"DISPLAY=:1".to_owned()), "{busctl:?}");
+        assert!(!busctl.contains(&"DISPLAY=:0".to_owned()), "{busctl:?}");
+    }
+
+    #[test]
+    fn last_session_restores_pre_session_value_when_nobody_claims_it() {
+        let mut a = session_a();
+        let (result, calls) = restore_recording(&mut a, "DISPLAY=:1\n", &BTreeMap::new());
+        assert_eq!(result, Ok(()));
+        let busctl = calls
+            .iter()
+            .find(|(program, _)| program == "busctl")
+            .map(|(_, arguments)| arguments.clone())
+            .expect("busctl restore ran");
+        assert!(busctl.contains(&"DISPLAY=:0".to_owned()), "{busctl:?}");
+    }
+
+    #[test]
+    fn wayland_display_is_published_only_when_the_session_owns_it() {
+        let inherited = BTreeMap::from([("WAYLAND_DISPLAY".to_owned(), "wayland-0".to_owned())]);
+        let without_session_value = BTreeMap::from([("DISPLAY".to_owned(), ":1".to_owned())]);
+        assert!(
+            !activation_assignments(&without_session_value, &inherited)
+                .iter()
+                .any(|assignment| assignment.starts_with("WAYLAND_DISPLAY="))
+        );
+        let owned = BTreeMap::from([("WAYLAND_DISPLAY".to_owned(), "wayland-1".to_owned())]);
+        assert!(
+            activation_assignments(&owned, &inherited)
+                .contains(&"WAYLAND_DISPLAY=wayland-1".to_owned())
+        );
+    }
+
+    #[test]
+    fn registry_reports_live_peers_and_prunes_dead_ones() {
+        let dir = env::temp_dir().join(format!("flamewm-activation-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let me = SessionRegistry {
+            dir: dir.clone(),
+            pid: std::process::id(),
+        };
+        // pid 1 is always alive on Linux; pid 4000000000 is beyond the kernel pid range.
+        let peer = SessionRegistry {
+            dir: dir.clone(),
+            pid: 1,
+        };
+        me.publish(&["DISPLAY=:2".to_owned()])
+            .expect("publish self");
+        peer.publish(&["DISPLAY=:1".to_owned(), "XDG_SESSION_TYPE=x11".to_owned()])
+            .expect("publish peer");
+        fs::write(dir.join("4000000000.env"), "DISPLAY=:9\n").expect("dead entry");
+
+        let claims = me.other_claims();
+        assert_eq!(claims.get("DISPLAY").map(String::as_str), Some(":1"));
+        assert_eq!(
+            claims.get("XDG_SESSION_TYPE").map(String::as_str),
+            Some("x11")
+        );
+        assert!(!dir.join("4000000000.env").exists());
+
+        me.withdraw();
+        assert!(!dir.join(format!("{}.env", std::process::id())).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
