@@ -13,6 +13,12 @@
 - Private ready-marker directory replaces the predictable `/tmp` path; dex and x11-utils become Recommends (`899def69e`).
 - Behaviour change: portal Screenshot in non-interactive mode is now refused without consent. Trade-off: non-interactive callers that relied on silent capture now fail.
 - flamewm-lock: the SlotRing release test was feature-gated and never ran by default; it now runs, and the `wl_buffer` non-exhaustive event is handled so `--all-features` tests compile (`7708bc5e9`).
+- Exclusive layer-shell surfaces hold focus only while mapped; popup dismissal and grab no longer steal exclusive-layer focus; a subsurface press focuses the layer root (`7f6cf1414`).
+- A stale swallowed shortcut key is cleared on release during lock and on logind pause (`443aae6cd`).
+- Drag-and-drop icon is drawn at the pointer (`7e0726544`); its attach offset is still 0,0 pending the commit hook (OPEN).
+- Matched-latency harness: XTEST injects into the correct display, winit motion is counted, stale helper binaries are rejected; fixture 17/17 (`a1fae7c41`). No valid pair yet: staged 0.2.33/0.2.34 binaries lack the winit counter.
+- Reflow clamps the pointer to the output layout rather than the primary output, for multi-monitor setups (`553f8ca49`).
+- Session registry entries carry process start time; dead sessions are pruned before capture so crashed values are never restored (`93025ddd8`).
 - Verification: code and unit scope only, recorded per item in `docs/ENGINEERING_LEDGER.md` section D4. Runtime proof is UNVERIFIED for every item above. No cargo or git run in this writer pass.
 - Limits: `cargo clippy --workspace --all-targets --all-features -- -D warnings` fails with 11+ pre-existing `flamewm-api` lints (toolchain drift, unchanged since `50f46ee21`, not churned). The v0.2.34 DRM+multi-GPU count of 7645 was not reproduced.
 - No version bump. Hardware and live-session proof remains user-owned.
