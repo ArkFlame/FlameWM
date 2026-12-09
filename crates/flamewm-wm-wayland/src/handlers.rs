@@ -689,6 +689,7 @@ impl XdgShellHandler for State {
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.popup_grab_on_destroy(surface.wl_surface());
         self.forget_surface_output(surface.wl_surface());
     }
 
@@ -760,7 +761,45 @@ impl XdgShellHandler for State {
         }
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+    fn grab(&mut self, surface: PopupSurface, _seat: WlSeat, serial: Serial) {
+        // Explicit grab (xdg_popup.grab): the chain takes the keyboard and an outside press dismisses
+        // it topmost-first. A refused grab is dismissed here, except InvalidGrab, which smithay has
+        // already answered with a protocol error. Only the single seat is used, so the WlSeat
+        // argument is not looked up.
+        let kind = PopupKind::Xdg(surface.clone());
+        let Some(root) = find_popup_root_surface(&kind).ok() else {
+            surface.send_popup_done();
+            return;
+        };
+        let seat = self.seat.clone();
+        let mut grab = match self
+            .popups
+            .grab_popup::<State>(root.clone(), kind, &seat, serial)
+        {
+            Ok(grab) => grab,
+            Err(err) => {
+                if !matches!(err, smithay::desktop::PopupGrabError::InvalidGrab) {
+                    surface.send_popup_done();
+                }
+                return;
+            }
+        };
+        if let Some(keyboard) = seat.get_keyboard() {
+            // A keyboard already held by a different grab yields only to this same input event.
+            let prior = grab.previous_serial().unwrap_or(serial);
+            if keyboard.is_grabbed() && !(keyboard.has_grab(serial) || keyboard.has_grab(prior)) {
+                grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+                return;
+            }
+            keyboard.set_focus(self, grab.current_grab(), serial);
+            keyboard.set_grab(
+                self,
+                smithay::desktop::PopupKeyboardGrab::new(&grab),
+                serial,
+            );
+        }
+        self.popup_grab = Some(crate::popup_grab::PopupGrabState { grab, root });
+    }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         self.set_maximized(surface.wl_surface(), true);

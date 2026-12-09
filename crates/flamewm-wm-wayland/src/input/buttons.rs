@@ -58,18 +58,22 @@ impl State {
         // focus, and no managed decoration can take it.
         // The focus tuple is handed to the seat by value; only the hit classification is kept
         // for the button logic below, so the target is not cloned to keep it alive.
-        let (managed_hit, scene_hit) = if self.locked_focus().is_some() {
-            (None, true)
+        let (managed_hit, scene_hit, press_focus) = if self.locked_focus().is_some() {
+            (None, true, None)
         } else {
             let target = self.pointer_target(location);
+            let press_focus = target.focus.as_ref().map(|(surface, _)| surface.clone());
             self.update_pointer_focus(location, target.focus, event.time_msec());
-            (target.managed_hit, target.scene_hit)
+            (target.managed_hit, target.scene_hit, press_focus)
         };
         let serial = SERIAL_COUNTER.next_serial();
         if pressed {
             // Any button press cancels a bare-Super tap, as X11 `press_other` does.
             self.super_tap = false;
         }
+        // An outside press closes an open popup chain. The press is not consumed: it still runs the
+        // normal titlebar, resize and client handling below.
+        self.popup_grab_on_button(pressed, press_focus.as_ref());
         // A release that ends a compositor grab is not forwarded: the client never saw the press.
         let ends_grab = !pressed && self.grab.is_some();
         let mut consumed = ends_grab;

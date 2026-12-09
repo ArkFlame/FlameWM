@@ -104,6 +104,7 @@ mod logind;
 mod model;
 mod output_layout;
 mod pointer_stats;
+mod popup_grab;
 mod presentation_scale;
 mod probe;
 mod profile;

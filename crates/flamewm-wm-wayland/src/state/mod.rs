@@ -366,6 +366,8 @@ pub struct State {
     /// Primary selection, xdg-activation and idle-inhibit state (see `compat`).
     pub compat: crate::compat::CompatState,
     pub popups: PopupManager,
+    /// Explicit xdg popup grab in force (keyboard capture and outside-press dismissal), if any.
+    pub popup_grab: Option<crate::popup_grab::PopupGrabState>,
     pub seat: Seat<State>,
     pub output: Output,
     /// Global of `output`; kept so the primary output can be replaced under its real backend name.
@@ -631,6 +633,7 @@ impl State {
             data_device,
             compat,
             popups: PopupManager::default(),
+            popup_grab: None,
             seat,
             output,
             output_size: Size::from((1280, 800)),

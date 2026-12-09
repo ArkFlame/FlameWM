@@ -1,0 +1,139 @@
+//! Explicit xdg popup grabs: keyboard capture for a menu chain, outside-press dismissal and release.
+//!
+//! A client asks for a grab with `xdg_popup.grab`. Smithay's [`PopupManager::grab_popup`] records
+//! the chain and returns a [`PopupGrab`]; the WM installs a keyboard grab on it so keys reach the
+//! popup, and keeps the grab here so an outside press can dismiss the chain topmost-first.
+//! Modelled on `.vendor/smithay-master/anvil/src/shell/xdg.rs` (`grab`) and smithay's
+//! `desktop/wayland/popup/grab.rs` (`PopupKeyboardGrab`, `ungrab`).
+
+use smithay::desktop::{PopupGrab, PopupManager, PopupUngrabStrategy};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::IsAlive;
+use smithay::wayland::compositor::get_parent;
+
+use crate::state::State;
+
+/// The popup grab in force and the toplevel or layer surface its chain hangs from.
+pub struct PopupGrabState {
+    pub grab: PopupGrab<State>,
+    pub root: WlSurface,
+}
+
+/// A press outside the grabbed popup tree dismisses the grab. A release never does, and neither
+/// does an inside press: the menu keeps its own clicks. No grab means nothing to dismiss.
+pub(crate) fn press_dismisses_grab(
+    grab_active: bool,
+    pressed: bool,
+    inside_popup_tree: bool,
+) -> bool {
+    grab_active && pressed && !inside_popup_tree
+}
+
+/// Whether any live popup other than `except` is still tracked under `root`.
+fn has_live_popups(root: &WlSurface, except: Option<&WlSurface>) -> bool {
+    PopupManager::popups_for_surface(root)
+        .any(|(popup, _)| popup.alive() && !except.is_some_and(|gone| popup.wl_surface() == gone))
+}
+
+/// True when `focus` is a popup of the chain under `root`, or a subsurface of one.
+fn in_popup_tree(root: &WlSurface, focus: &WlSurface) -> bool {
+    let mut current = Some(focus.clone());
+    while let Some(surface) = current {
+        if PopupManager::popups_for_surface(root).any(|(popup, _)| popup.wl_surface() == &surface) {
+            return true;
+        }
+        current = get_parent(&surface);
+    }
+    false
+}
+
+impl State {
+    /// Runs on every pointer button. An outside press dismisses the chain; a grab whose popups
+    /// are all gone is released. The press itself is not consumed, so a titlebar drag or a click on
+    /// the desktop still acts on the same press.
+    pub(crate) fn popup_grab_on_button(&mut self, pressed: bool, focus: Option<&WlSurface>) {
+        let Some(state) = self.popup_grab.as_ref() else {
+            return;
+        };
+        if !has_live_popups(&state.root, None) {
+            self.release_popup_grab();
+            return;
+        }
+        let inside = focus.is_some_and(|surface| in_popup_tree(&state.root, surface));
+        if press_dismisses_grab(true, pressed, inside) {
+            self.dismiss_popup_grab();
+        }
+    }
+
+    /// Runs when a popup resource is destroyed by its client. The grab ends once no other live
+    /// popup remains under the same root, and keyboard focus returns to the window.
+    pub(crate) fn popup_grab_on_destroy(&mut self, destroyed: &WlSurface) {
+        let Some(state) = self.popup_grab.as_ref() else {
+            return;
+        };
+        if !has_live_popups(&state.root, Some(destroyed)) {
+            self.release_popup_grab();
+        }
+    }
+
+    /// Dismisses the chain topmost-first. Each `Topmost` ungrab pops one popup and sends its
+    /// `popup_done`; the root comes back once none remain, which ends the loop.
+    pub(crate) fn dismiss_popup_grab(&mut self) {
+        let Some(mut state) = self.popup_grab.take() else {
+            return;
+        };
+        while let Some(next) = state.grab.ungrab(PopupUngrabStrategy::Topmost) {
+            if next == state.root {
+                break;
+            }
+        }
+        self.restore_keyboard_focus();
+    }
+
+    /// Drops the grab without dismissing anything (every popup is already gone).
+    pub(crate) fn release_popup_grab(&mut self) {
+        if self.popup_grab.take().is_some() {
+            self.restore_keyboard_focus();
+        }
+    }
+
+    /// Removes the popup keyboard grab and hands focus back to the focused window. The grab's own
+    /// focus handling would otherwise leave keys on a popup that no longer exists.
+    fn restore_keyboard_focus(&mut self) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        keyboard.unset_grab(self);
+        if self.pin_focus_to_lock() {
+            return;
+        }
+        let surface = self.focused.and_then(|id| self.window_wl_surface(id));
+        keyboard.set_focus(self, surface, crate::state::next_serial());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::press_dismisses_grab;
+
+    #[test]
+    fn outside_press_under_grab_dismisses() {
+        assert!(press_dismisses_grab(true, true, false));
+    }
+
+    #[test]
+    fn inside_press_keeps_grab() {
+        assert!(!press_dismisses_grab(true, true, true));
+    }
+
+    #[test]
+    fn release_never_dismisses() {
+        assert!(!press_dismisses_grab(true, false, false));
+        assert!(!press_dismisses_grab(true, false, true));
+    }
+
+    #[test]
+    fn no_grab_means_nothing_to_dismiss() {
+        assert!(!press_dismisses_grab(false, true, false));
+    }
+}
