@@ -146,10 +146,6 @@ impl SettingsService {
                 shortcut_port.rollback_shortcuts();
                 return Err(error);
             }
-            if let Err(error) = shortcut_port.commit_shortcuts() {
-                shortcut_port.rollback_shortcuts();
-                return Err(error);
-            }
         }
         // Shortcut changes must be durable before they are committed, so they persist synchronously.
         // Every other change is live now and debounced to disk; a background write failure is
@@ -164,6 +160,14 @@ impl SettingsService {
                 shortcut_port.rollback_shortcuts();
             }
             return Err(error);
+        }
+        // Queue the live bindings only after the write succeeds: a command queued before a failed
+        // persistence would still be applied on the next bus drain while the stored defaults hold.
+        if changes_shortcuts {
+            if let Err(error) = shortcut_port.commit_shortcuts() {
+                shortcut_port.rollback_shortcuts();
+                return Err(error);
+            }
         }
         self.store.apply_snapshot(candidate)?;
         Ok(self.snapshot())
@@ -692,6 +696,57 @@ mod debounce_and_effect_tests {
         }
 
         fn rollback_shortcuts(&mut self) {}
+    }
+
+    #[derive(Default)]
+    struct RecordingShortcutPort {
+        commits: usize,
+        rollbacks: usize,
+    }
+
+    impl ShortcutPort for RecordingShortcutPort {
+        fn prepare_shortcuts(
+            &mut self,
+            _bindings: &BTreeMap<String, KeyBinding>,
+        ) -> FlameResult<()> {
+            Ok(())
+        }
+
+        fn commit_shortcuts(&mut self) -> FlameResult<()> {
+            self.commits += 1;
+            Ok(())
+        }
+
+        fn rollback_shortcuts(&mut self) {
+            self.rollbacks += 1;
+        }
+    }
+
+    #[test]
+    fn failed_shortcut_persistence_does_not_commit_live_bindings() {
+        // An empty path fails `check_path` before the writer is ever touched.
+        let mut service = SettingsService::new(PathBuf::new());
+        let mut port = RecordingShortcutPort::default();
+        let transaction = SettingsTransaction {
+            expected_revision: service.snapshot().revision,
+            changes: vec![SettingsChange {
+                key: format!("hotkey.{}", flamewm_api::shortcuts::ACTION_WINDOW_CLOSE),
+                value: Some(SettingValue::Text("Ctrl+Alt+W".to_owned())),
+            }],
+            reset_section: None,
+        };
+
+        let error = service
+            .apply(&mut port, &transaction)
+            .expect_err("empty persistence path must fail the shortcut transaction");
+
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert_eq!(port.commits, 0, "no live shortcut command may be queued");
+        assert_eq!(
+            port.rollbacks, 1,
+            "the staged grabs must still be rolled back"
+        );
+        assert_eq!(service.current().revision, 1);
     }
 
     fn settings_path(stem: &str) -> PathBuf {

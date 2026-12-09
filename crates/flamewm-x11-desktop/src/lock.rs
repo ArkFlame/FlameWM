@@ -201,18 +201,14 @@ pub(super) fn respawn_until_started<T>(
     }
 }
 
+/// Shared handle the supervisor thread uses to take ownership of the lock child.
+type SupervisorSlot = std::sync::Arc<Mutex<Option<Child>>>;
+
 /// Starts the lock screen. The lock binary is spawned detached; a supervisor
 /// thread respawns it if it crashes so the screen cannot silently unlock.
 pub fn start_lock_screen() -> FlameResult<()> {
     match current_lock_program() {
-        LockProgram::Screen(program) => {
-            let child = spawn_lock_process(&program, &[]).map_err(FlameError::io)?;
-            thread::Builder::new()
-                .name("flamewm-lock-supervisor".to_owned())
-                .spawn(move || supervise_lock(program, child))
-                .map(|_| ())
-                .map_err(FlameError::io)
-        }
+        LockProgram::Screen(program) => start_lock_screen_with(program, spawn_supervisor_thread),
         LockProgram::Loginctl => Command::new("loginctl")
             .arg("lock-session")
             .status()
@@ -223,6 +219,50 @@ pub fn start_lock_screen() -> FlameResult<()> {
                 FlameError::new(ErrorCode::PermissionDenied, "session action command failed")
             }),
     }
+}
+
+/// Spawns the supervisor thread; the thread takes the lock child from `slot`.
+/// Returns `Err` without taking the child if the thread cannot be spawned.
+fn spawn_supervisor_thread(
+    program: PathBuf,
+    name: &str,
+    slot: SupervisorSlot,
+) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let child = slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .expect("lock child handed to supervisor");
+            supervise_lock(program, child);
+        })
+        .map(|_| ())
+}
+
+/// Spawns the lock child and starts its supervisor. If supervision cannot start,
+/// the just-spawned child is killed and reaped before returning `Err` so a failed
+/// start never leaves an unsupervised lock process running.
+fn start_lock_screen_with(
+    program: PathBuf,
+    spawn_supervisor: impl FnOnce(PathBuf, &str, SupervisorSlot) -> std::io::Result<()>,
+) -> FlameResult<()> {
+    let slot = SupervisorSlot::new(Mutex::new(Some(
+        spawn_lock_process(&program, &[]).map_err(FlameError::io)?,
+    )));
+    let started = spawn_supervisor(
+        program,
+        "flamewm-lock-supervisor",
+        SupervisorSlot::clone(&slot),
+    );
+    started.map_err(|error| {
+        if let Some(mut child) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        FlameError::io(error)
+    })
 }
 
 pub(super) fn current_lock_program() -> LockProgram {
@@ -596,5 +636,52 @@ mod lock_supervision_tests {
         assert!(line.contains("stage=\"x11-lock-crash-loop\""));
         assert!(line.contains("code=subsystem_error"));
         assert!(line.contains("degraded=\"lock_screen\""));
+    }
+}
+
+#[cfg(test)]
+mod lock_start_tests {
+    use super::*;
+
+    /// Fake lock binary that stays alive until killed.
+    fn long_running_lock(dir: &Path) -> PathBuf {
+        let program = dir.join(LOCK_SCREEN_BINARY);
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").expect("write fake lock");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake lock");
+        program
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[test]
+    fn failed_supervisor_spawn_kills_and_reaps_the_lock_child() {
+        let dir = temp_dir("supervisor-spawn-failure");
+        let program = long_running_lock(&dir);
+        let observed = std::sync::Arc::new(Mutex::new(None));
+        let observed_seam = std::sync::Arc::clone(&observed);
+        let result = start_lock_screen_with(program, |_, _, slot| {
+            *observed_seam.lock().unwrap_or_else(PoisonError::into_inner) = slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(Child::id);
+            Err(std::io::Error::other("forced thread spawn failure"))
+        });
+        assert!(result.is_err());
+        let pid = observed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .expect("lock child was spawned");
+        assert!(
+            !pid_alive(pid),
+            "lock child {pid} survived a failed supervisor spawn"
+        );
     }
 }

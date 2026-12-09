@@ -366,11 +366,21 @@ pub fn main() -> Result<(), String> {
         .clone_from(&workspace_mutations);
     if let Some(dispatcher) = workspace_mutations.as_ref() {
         let dispatcher = Arc::clone(dispatcher);
+        let mean_state = std::rc::Rc::clone(&state_cell);
         let registration = reactor.register_raw_fd_with_action(
             dispatcher.wake_fd(),
             calloop::Interest::READ,
             move |_, _| {
                 while let Some(result) = dispatcher.try_recv_result() {
+                    {
+                        let mut state = mean_state.borrow_mut();
+                        let state = &mut *state;
+                        note_wallpaper_mean_result(
+                            &mut state.published_wallpaper_mean,
+                            &mut state.wallpaper_mean_generation,
+                            &result.outcome,
+                        );
+                    }
                     if let Err(error) = result.outcome {
                         eprintln!("desktop: workspace mutation failed: {}", error.message);
                     }

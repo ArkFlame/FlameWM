@@ -301,7 +301,7 @@ fn name_owner_lost(message: &Message) -> Option<String> {
 /// turn). Writing it again re-marshals the whole dictionary for every subscriber with no state
 /// change, so a repeated revision is dropped before encoding. State lives per connection: a fresh
 /// connection publishes its first snapshot, and clients fetch their initial state on connect.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct PublishedRevisions {
     panels: Option<u64>,
     topology: Option<u64>,
@@ -350,10 +350,26 @@ fn publish_signal(
     published: &RefCell<PublishedRevisions>,
     signal: &ControlSignal,
 ) -> FlameResult<()> {
+    publish_with(published, signal, || send_signal(pump, signal))
+}
+
+/// Records the revision only after `send` succeeds. A failed send restores the prior cache so the
+/// next identical state is delivered instead of being dropped as a repeat.
+fn publish_with(
+    published: &RefCell<PublishedRevisions>,
+    signal: &ControlSignal,
+    send: impl FnOnce() -> FlameResult<()>,
+) -> FlameResult<()> {
+    // Snapshot before `already_published` advances the slot, so a failed send can restore it.
+    let before = published.borrow().clone();
     if published.borrow_mut().already_published(signal) {
         return Ok(());
     }
-    send_signal(pump, signal)
+    let result = send();
+    if result.is_err() {
+        *published.borrow_mut() = before;
+    }
+    result
 }
 
 fn send_signal(pump: &BusPump, signal: &ControlSignal) -> FlameResult<()> {
@@ -700,6 +716,46 @@ mod tests {
         assert_eq!(
             settings_signal_keys(&changed),
             Some(vec!["dock.autoHide".to_owned()])
+        );
+    }
+
+    #[test]
+    fn failed_send_leaves_cache_unadvanced_and_retries_identical_signal() {
+        let published = RefCell::new(PublishedRevisions::default());
+        let panels = |revision| ControlSignal::PanelsSnapshotChanged {
+            snapshot: flamewm_api::panels::PanelsSnapshot {
+                revision,
+                panels: Vec::new(),
+                tasks: Vec::new(),
+                pinned_apps: Vec::new(),
+            },
+        };
+        assert!(publish_with(&published, &panels(3), || Ok(())).is_ok());
+        let calls = RefCell::new(0);
+        let mut send = || {
+            *calls.borrow_mut() += 1;
+            if *calls.borrow() == 1 {
+                Err(FlameError::unavailable("bus write failed"))
+            } else {
+                Ok(())
+            }
+        };
+        assert!(publish_with(&published, &panels(4), &mut send).is_err());
+        assert_eq!(published.borrow().panels, Some(3));
+        assert!(publish_with(&published, &panels(4), &mut send).is_ok());
+        assert_eq!(published.borrow().panels, Some(4));
+        assert_eq!(*calls.borrow(), 2);
+        assert!(
+            publish_with(&published, &panels(4), || {
+                *calls.borrow_mut() += 1;
+                Ok(())
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            *calls.borrow(),
+            2,
+            "a repeated revision must not be sent again"
         );
     }
 

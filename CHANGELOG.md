@@ -1,3 +1,10 @@
+## 0.2.30 — control error-path consistency
+
+- Shortcut commits are deferred until persistence succeeds, so a failed save cannot leave live bindings diverged from disk.
+- A failed lock-supervisor spawn now kills and reaps the just-spawned child; failed wallpaper-mean worker results clear publish flags so the next frame retries.
+- D-Bus published/seen caches roll back on send failure, so an identical later state is delivered instead of being filtered as stale.
+- Verification: default 182 suites / 7501 tests and feature-enabled 7590 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.29 — popup bounds, lock grabs and settings freshness
 
 - Popup tracking is capped at 64 per surface, bounding per-commit popup scans against a hostile client.

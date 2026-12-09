@@ -1,5 +1,6 @@
 use super::menu_popup::with_popup_document;
 use super::*;
+use flamewm_control_core::ControlError;
 use std::borrow::Cow;
 
 pub(crate) fn rescan_desktop(state: &mut DesktopState) -> Result<(), String> {
@@ -137,6 +138,19 @@ pub(crate) fn publish_wallpaper_mean(state: &mut DesktopState) {
     } else {
         // Queue full or closed: retry on the next frame rather than leaving the backdrop unpublished.
         state.wallpaper_mean_generation = None;
+    }
+}
+
+/// A rejected worker mutation must not consume the generation: clear both marks so the next frame
+/// re-enqueues the mean instead of leaving the backdrop tint stale.
+pub(crate) fn note_wallpaper_mean_result(
+    published: &mut Option<u32>,
+    generation: &mut Option<u64>,
+    outcome: &Result<ControlResponse, ControlError>,
+) {
+    if outcome.is_err() {
+        *published = None;
+        *generation = None;
     }
 }
 
@@ -715,5 +729,22 @@ mod cursor_retry_tests {
             "broken",
             "reload broken failed"
         ));
+    }
+}
+
+#[cfg(test)]
+mod wallpaper_mean_result_tests {
+    use super::*;
+    use flamewm_api::error::FlameError;
+
+    #[test]
+    fn rejected_result_clears_flags_and_ok_keeps_retry_unblocked() {
+        let mut published = Some(0x123456);
+        let mut generation = Some(9);
+        let stale: ControlError = FlameError::stale("stale revision").into();
+        note_wallpaper_mean_result(&mut published, &mut generation, &Err(stale));
+        assert_eq!((published, generation), (None, None));
+        note_wallpaper_mean_result(&mut published, &mut generation, &Ok(ControlResponse::Unit));
+        assert_eq!((published, generation), (None, None));
     }
 }

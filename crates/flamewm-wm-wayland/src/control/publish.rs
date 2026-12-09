@@ -1,6 +1,14 @@
 //! Bus signal publication: system, window, workspace, and panel snapshots.
 
 use super::*;
+use std::cell::RefCell;
+
+/// Restores a publication cache when a signal send failed, so the next turn retries that snapshot.
+fn restore_on_error<T>(cache: &RefCell<T>, before: T, sent: bool) {
+    if !sent {
+        *cache.borrow_mut() = before;
+    }
+}
 
 /// Returns the system snapshot to announce when it differs from the last one published.
 ///
@@ -39,6 +47,7 @@ impl Service {
     /// half-updated host through a re-entrant read.
     pub(super) fn publish_system(&self) {
         let snapshot = self.host.borrow().system_snapshot();
+        let before = self.published_system.borrow().clone();
         let Some(snapshot) = system_change(&mut self.published_system.borrow_mut(), snapshot)
         else {
             return;
@@ -46,24 +55,29 @@ impl Service {
         // The revision is read before the snapshot moves into its signal: cloning it only to
         // keep the revision alive duplicated the whole system snapshot on every change.
         let revision = snapshot.revision;
+        let mut sent = true;
         if let Err(error) = self
             .server
             .emit_signal(&ControlSignal::SystemSnapshotChanged { snapshot })
         {
             eprintln!("flamewm-wayland: system signal failed: {error}");
+            sent = false;
         }
         if let Err(error) = self
             .server
             .emit_signal(&ControlSignal::SystemChanged { revision })
         {
             eprintln!("flamewm-wayland: system revision signal failed: {error}");
+            sent = false;
         }
+        restore_on_error(&self.published_system, before, sent);
     }
 
     pub(super) fn publish_changes(&self) {
         // Compare through the mirror first: cloning every window snapshot on each quiet turn was
         // pure allocation, and the published copy is only needed once a change is known.
         if *self.published.borrow() != self.mirror.borrow().windows {
+            let before = self.published.borrow().clone();
             let windows = self.mirror.borrow().windows.clone();
             let revision = windows
                 .iter()
@@ -71,12 +85,17 @@ impl Service {
                 .max()
                 .unwrap_or(0);
             (*self.published.borrow_mut()).clone_from(&windows);
-            if let Err(error) = self
+            let sent = match self
                 .server
                 .emit_signal(&ControlSignal::WindowsSnapshotChanged { revision, windows })
             {
-                eprintln!("flamewm-wayland: windows signal failed: {error}");
-            }
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("flamewm-wayland: windows signal failed: {error}");
+                    false
+                }
+            };
+            restore_on_error(&self.published, before, sent);
             self.publish_panels();
         }
         self.publish_workspaces();
@@ -124,21 +143,26 @@ impl Service {
             names: (1..=count).map(|index| index.to_string()).collect(),
             occupancy,
         };
+        let before = self.published_workspaces.borrow().clone();
         *self.published_workspaces.borrow_mut() = Some(snapshot.clone());
         // Move the snapshot into its signal instead of cloning it a second time: the published
         // copy above is the only duplicate the comparison needs.
+        let mut sent = true;
         if let Err(error) = self
             .server
             .emit_signal(&ControlSignal::WorkspacesSnapshotChanged { snapshot })
         {
             eprintln!("flamewm-wayland: workspace signal failed: {error}");
+            sent = false;
         }
         if let Err(error) = self
             .server
             .emit_signal(&ControlSignal::WorkspacesChanged { revision })
         {
             eprintln!("flamewm-wayland: workspace signal failed: {error}");
+            sent = false;
         }
+        restore_on_error(&self.published_workspaces, before, sent);
         // The task strip shows the active workspace's windows, so it moves with the pager.
         self.publish_panels();
     }
@@ -161,15 +185,44 @@ impl Service {
     /// Emits `PanelsSnapshotChanged` once per distinct snapshot, so the shell re-projects panel
     /// edge placement and the Dock follows without a restart.
     fn emit_panels_if_changed(&self, snapshot: PanelsSnapshot) {
+        let before = self.published_panels.borrow().clone();
         let Some(snapshot) = panels_change(&mut self.published_panels.borrow_mut(), snapshot)
         else {
             return;
         };
-        if let Err(error) = self
+        let sent = match self
             .server
             .emit_signal(&ControlSignal::PanelsSnapshotChanged { snapshot })
         {
-            eprintln!("flamewm-wayland: panels signal failed: {error}");
-        }
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("flamewm-wayland: panels signal failed: {error}");
+                false
+            }
+        };
+        restore_on_error(&self.published_panels, before, sent);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_send_leaves_cache_unadvanced_and_retries_identical_snapshot() {
+        let snapshot = SystemSnapshot::default();
+        let cache = RefCell::new(None);
+        let before = cache.borrow().clone();
+        assert!(system_change(&mut cache.borrow_mut(), snapshot.clone()).is_some());
+        restore_on_error(&cache, before, false);
+        assert!(
+            cache.borrow().is_none(),
+            "a failed send must not mark the revision published"
+        );
+        let before = cache.borrow().clone();
+        assert!(system_change(&mut cache.borrow_mut(), snapshot.clone()).is_some());
+        restore_on_error(&cache, before, true);
+        assert_eq!(*cache.borrow(), Some(snapshot.clone()));
+        assert!(system_change(&mut cache.borrow_mut(), snapshot).is_none());
     }
 }
