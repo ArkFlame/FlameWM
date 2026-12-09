@@ -131,8 +131,7 @@ impl State {
     /// Whether a constraint on `surface` may be active now: a managed window's constraint needs that
     /// window to hold keyboard focus.
     pub(crate) fn constraint_focus_allowed(&self, surface: &WlSurface) -> bool {
-        !surface_is_focus_gated(self, surface)
-            || self.window_for_surface(surface) == self.focused
+        !surface_is_focus_gated(self, surface) || self.window_for_surface(surface) == self.focused
     }
 
     fn capture_layout(&self) -> CaptureLayout {
@@ -211,7 +210,9 @@ impl State {
     /// of a captured cursor; a visible image (named or surface) releases it.
     pub(crate) fn on_client_cursor_image(&mut self) {
         let owner = if matches!(self.client_cursor_status, CursorImageStatus::Hidden) {
-            self.seat.get_pointer().and_then(|pointer| pointer.current_focus())
+            self.seat
+                .get_pointer()
+                .and_then(|pointer| pointer.current_focus())
         } else {
             None
         };
@@ -293,10 +294,7 @@ mod tests {
     #[test]
     fn fraction_just_inside_the_far_edge_survives_the_clamp() {
         // 738.9 + a 0.3 step lands at 739.2: still inside, so no rounding drift per event.
-        assert_eq!(
-            clamp_to_capture_rect(739.2, 100.5, RECT),
-            (739.2, 100.5)
-        );
+        assert_eq!(clamp_to_capture_rect(739.2, 100.5, RECT), (739.2, 100.5));
     }
 
     #[test]
@@ -317,7 +315,10 @@ mod tests {
         let out = Rect::new(0, 0, 1366, 768);
         let stretch = crate::fullscreen_stretch::stretch((800, 600), (1366, 768));
         let (x, y) = hint_output_point((400.0, 300.0), out, stretch);
-        assert!((x - 683.0).abs() < 1e-9 && (y - 384.0).abs() < 1e-9, "got {x},{y}");
+        assert!(
+            (x - 683.0).abs() < 1e-9 && (y - 384.0).abs() < 1e-9,
+            "got {x},{y}"
+        );
     }
 
     #[test]
@@ -354,7 +355,10 @@ mod tests {
         assert!(capture_wanted(true, true, false, true));
         assert!(!capture_wanted(true, true, false, false));
         assert!(!capture_wanted(false, true, true, true), "kill switch off");
-        assert!(!capture_wanted(true, false, true, true), "no focused window");
+        assert!(
+            !capture_wanted(true, false, true, true),
+            "no focused window"
+        );
     }
 
     #[test]
@@ -378,31 +382,42 @@ mod tests {
     #[test]
     fn cache_drops_when_focus_moves_or_nothing_is_focused() {
         let cached = key(7, 3);
-        assert!(!capture_key_matches(cached, Some(8), 3, layout()), "focus moved");
+        assert!(
+            !capture_key_matches(cached, Some(8), 3, layout()),
+            "focus moved"
+        );
         assert!(!capture_key_matches(cached, None, 3, layout()), "no focus");
     }
 
     #[test]
     fn cache_drops_when_the_window_moves_or_resizes() {
         let cached = key(7, 3);
-        assert!(!capture_key_matches(cached, Some(7), 4, layout()), "revision bumped");
+        assert!(
+            !capture_key_matches(cached, Some(7), 4, layout()),
+            "revision bumped"
+        );
     }
 
     #[test]
     fn cache_drops_when_the_output_layout_changes() {
         let cached = key(7, 3);
         let small = Rect::new(0, 0, 1280, 720);
-        assert!(!capture_key_matches(
-            cached,
-            Some(7),
-            3,
-            (small, 1, Some(small))
-        ), "output changed");
-        assert!(!capture_key_matches(
-            cached,
-            Some(7),
-            3,
-            (Rect::new(0, 0, 1920, 1080), 2, Some(Rect::new(0, 0, 1920, 1080)))
-        ), "layout row count changed");
+        assert!(
+            !capture_key_matches(cached, Some(7), 3, (small, 1, Some(small))),
+            "output changed"
+        );
+        assert!(
+            !capture_key_matches(
+                cached,
+                Some(7),
+                3,
+                (
+                    Rect::new(0, 0, 1920, 1080),
+                    2,
+                    Some(Rect::new(0, 0, 1920, 1080))
+                )
+            ),
+            "layout row count changed"
+        );
     }
 }
