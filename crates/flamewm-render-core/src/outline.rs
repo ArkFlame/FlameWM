@@ -145,6 +145,103 @@ pub fn ring_coverage_sdf(
     ((hits * 255 + SAMPLES * SAMPLES / 2) / (SAMPLES * SAMPLES)) as u8
 }
 
+/// Coverage (`0..=255`) of the rounded-rect interior at pixel `(x, y)`: the same 4x4 supersampling
+/// as [`ring_coverage`], over the silhouette itself. A radius of `<= 1` is a plain rectangle.
+#[must_use]
+pub fn fill_coverage(width: u32, height: u32, radius: u32, x: u32, y: u32) -> u8 {
+    if width == 0 || height == 0 || x >= width || y >= height {
+        return 0;
+    }
+    let radius = radius.min(width.min(height) / 2);
+    if radius <= 1 {
+        return 255;
+    }
+    let (w, h, outer) = (width as f32, height as f32, radius as f32);
+    let mut hits = 0;
+    for sy in 0..SAMPLES {
+        for sx in 0..SAMPLES {
+            let px = x as f32 + (sx as f32 + 0.5) / SAMPLES as f32;
+            let py = y as f32 + (sy as f32 + 0.5) / SAMPLES as f32;
+            if inside_rounded(px, py, w, h, outer) {
+                hits += 1;
+            }
+        }
+    }
+    ((hits * 255 + SAMPLES * SAMPLES / 2) / (SAMPLES * SAMPLES)) as u8
+}
+
+/// Straight-alpha RGBA of the rounded-rect interior fill over the region `(x0, y0, w, h)` of a
+/// `width` x `height` silhouette: `alpha` scaled by [`fill_coverage`]. Rasterising a region lets a
+/// caller build only the corner tiles of a large fill instead of a full-size buffer.
+#[must_use]
+pub fn fill_rgba_region(
+    width: u32,
+    height: u32,
+    radius: u32,
+    rgb: u32,
+    alpha: u8,
+    (x0, y0, w, h): (u32, u32, u32, u32),
+) -> Vec<u8> {
+    let mut out = vec![0_u8; w as usize * h as usize * 4];
+    if alpha == 0 {
+        return out;
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let coverage = fill_coverage(width, height, radius, x0 + x, y0 + y);
+            if coverage == 0 {
+                continue;
+            }
+            let at = (y as usize * w as usize + x as usize) * 4;
+            out[at..at + 4].copy_from_slice(&[
+                (rgb >> 16) as u8,
+                (rgb >> 8) as u8,
+                rgb as u8,
+                ring_alpha(alpha, coverage),
+            ]);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::*;
+
+    #[test]
+    fn fill_is_full_inside_and_empty_on_the_cut_corner() {
+        assert_eq!(fill_coverage(40, 30, 8, 20, 15), 255, "centre is covered");
+        assert_eq!(fill_coverage(40, 30, 8, 0, 0), 0, "rounded corner is cut");
+        assert_eq!(fill_coverage(40, 30, 8, 40, 0), 0, "outside is empty");
+        assert_eq!(
+            fill_coverage(40, 30, 0, 0, 0),
+            255,
+            "radius 0 is a rectangle"
+        );
+    }
+
+    #[test]
+    fn corner_tile_scales_alpha_and_keeps_the_colour() {
+        let tile = fill_rgba_region(40, 30, 8, 0x3366cc, 20, (0, 0, 8, 8));
+        assert_eq!(tile.len(), 8 * 8 * 4);
+        // Pixel (0,0) is outside the arc: transparent.
+        assert_eq!(tile[3], 0);
+        // Pixel (7,7) is inside: alpha is ring_alpha(20, coverage) and colour is the fill colour.
+        let at = (7 * 8 + 7) * 4;
+        assert_eq!(&tile[at..at + 3], &[0x33, 0x66, 0xcc]);
+        assert!(tile[at + 3] > 0 && tile[at + 3] <= 20);
+    }
+
+    #[test]
+    fn zero_alpha_fill_is_empty() {
+        assert!(
+            fill_rgba_region(40, 30, 8, 0xffffff, 0, (0, 0, 4, 4))
+                .iter()
+                .all(|b| *b == 0)
+        );
+    }
+}
+
 /// `width * height * 4` straight-alpha RGBA of the ring, zero where the coverage is 0.
 #[must_use]
 pub fn outline_rgba(

@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_api::Rect;
 
 pub fn decode_call(call: &WireCall) -> Result<ControlRequest, ControlError> {
     match (call.interface.as_str(), call.member.as_str()) {
@@ -195,6 +196,21 @@ pub fn decode_call(call: &WireCall) -> Result<ControlRequest, ControlError> {
             })
         }
         (IFACE_CLIPBOARD, "Clear") => nullary(call, ControlRequest::ClearClipboardHistory),
+        (IFACE_DESKTOP, "BeginMarquee") => {
+            expect_arity(call, 5)?;
+            let fill = required_u32(&call.args[4], "fillAlpha")?;
+            Ok(ControlRequest::DesktopMarqueeBegin {
+                rect: marquee_rect_from_args(&call.args[..4])?,
+                fill_alpha: u8::try_from(fill).map_err(|_| invalid("fillAlpha must be 0..=255"))?,
+            })
+        }
+        (IFACE_DESKTOP, "UpdateMarquee") => {
+            expect_arity(call, 4)?;
+            Ok(ControlRequest::DesktopMarqueeUpdate {
+                rect: marquee_rect_from_args(&call.args)?,
+            })
+        }
+        (IFACE_DESKTOP, "EndMarquee") => nullary(call, ControlRequest::DesktopMarqueeEnd),
         (IFACE_PANELS, "GetSnapshot") => nullary(call, ControlRequest::GetPanels),
         (IFACE_WEATHER, "GetSnapshot") => nullary(call, ControlRequest::GetWeatherFeed),
         (IFACE_WEATHER, "Publish") => {
@@ -438,6 +454,15 @@ pub fn encode_call(request: &ControlRequest) -> Result<WireCall, ControlError> {
             WireCall::new(IFACE_CLIPBOARD, "Select", vec![WireValue::U64(*id)])
         }
         ControlRequest::ClearClipboardHistory => nullary_call(IFACE_CLIPBOARD, "Clear"),
+        ControlRequest::DesktopMarqueeBegin { rect, fill_alpha } => {
+            let mut args = marquee_rect_args(*rect);
+            args.push(WireValue::U32(u32::from(*fill_alpha)));
+            WireCall::new(IFACE_DESKTOP, "BeginMarquee", args)
+        }
+        ControlRequest::DesktopMarqueeUpdate { rect } => {
+            WireCall::new(IFACE_DESKTOP, "UpdateMarquee", marquee_rect_args(*rect))
+        }
+        ControlRequest::DesktopMarqueeEnd => nullary_call(IFACE_DESKTOP, "EndMarquee"),
         ControlRequest::GetPanels => nullary_call(IFACE_PANELS, "GetSnapshot"),
         ControlRequest::GetWeatherFeed => nullary_call(IFACE_WEATHER, "GetSnapshot"),
         ControlRequest::PublishWeatherFeed { payload } => WireCall::new(
@@ -506,6 +531,35 @@ pub fn encode_call(request: &ControlRequest) -> Result<WireCall, ControlError> {
         }
     };
     Ok(call)
+}
+
+/// The marquee rect as four `i32` values: x, y, width, height.
+fn marquee_rect_args(rect: Rect) -> Vec<WireValue> {
+    vec![
+        WireValue::I32(rect.x),
+        WireValue::I32(rect.y),
+        WireValue::I32(rect.width),
+        WireValue::I32(rect.height),
+    ]
+}
+
+/// Inverse of [`marquee_rect_args`]. Non-positive sizes are refused here, before the host sees them.
+fn marquee_rect_from_args(args: &[WireValue]) -> Result<Rect, ControlError> {
+    let int = |index: usize, name: &str| {
+        args[index]
+            .as_i32()
+            .ok_or_else(|| invalid(&format!("{name} must be int32")))
+    };
+    let rect = Rect {
+        x: int(0, "x")?,
+        y: int(1, "y")?,
+        width: int(2, "width")?,
+        height: int(3, "height")?,
+    };
+    if rect.width <= 0 || rect.height <= 0 {
+        return Err(invalid("marquee width and height must be positive"));
+    }
+    Ok(rect)
 }
 
 pub(crate) fn workspace_call(member: &str, index: usize, revision: u64) -> WireCall {

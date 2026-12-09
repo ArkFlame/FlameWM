@@ -876,6 +876,7 @@ impl State {
             && self.dump.is_none()
             && self.screencopy_pending.is_empty()
             && !self.snap_preview.is_visible()
+            && !self.desktop_marquee.is_visible()
             && !self.snap_preview.scrub_owed()
     }
 

@@ -825,6 +825,12 @@ pub fn append_snap_preview(state: &State, renderer: &mut GlowRenderer, out: &mut
     if state.snap_preview.fast() {
         out.extend(state.snap_preview.elements(renderer, state.output_scale()));
     }
+    // The desktop rubber band is always a cursor-slice overlay: its damage is its own rect.
+    out.extend(state.desktop_marquee.elements(
+        renderer,
+        state.output_scale(),
+        crate::marquee::desktop_origin(state),
+    ));
 }
 
 /// Elements for `items` in front-to-back order. `capture` builds the scene under a Dock backdrop:

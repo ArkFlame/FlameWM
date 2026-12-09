@@ -67,6 +67,7 @@ pub(super) fn desktop_state(cards: &[(Rect, &str)]) -> DesktopState {
         selection_output: None,
         rubber_items: Vec::new(),
         selection_overlay: None,
+        marquee: Default::default(),
         item_drag: None,
         drag_pending: None,
         launchers: BTreeMap::new(),

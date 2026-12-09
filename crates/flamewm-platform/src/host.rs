@@ -15,11 +15,19 @@ use flamewm_api::system::{SystemAction, SystemSnapshot};
 use flamewm_api::wm_features::{FullscreenMonitorSpan, InteractiveMoveResize};
 use flamewm_api::workspace::WorkspaceSnapshot;
 use flamewm_api::{
-    DesktopAppId, ErrorCode, FlameError, FlameResult, ModeId, OutputId, PanelEdge, TaskEntryId,
-    TransactionId, WindowRef,
+    DesktopAppId, ErrorCode, FlameError, FlameResult, ModeId, OutputId, PanelEdge, Rect,
+    TaskEntryId, TransactionId, WindowRef,
 };
 
 use crate::panel::TaskbarFrame;
+
+/// The desktop selection rubber band a compositor draws for the desktop: logical rect in the
+/// desktop window's own coordinates, and the fill alpha of the band's interior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopMarquee {
+    pub rect: Rect,
+    pub fill_alpha: u8,
+}
 use crate::scale::is_supported_scale;
 use crate::services::applications::ApplicationService;
 use crate::services::background::BackgroundService;
@@ -56,6 +64,12 @@ pub struct PlatformHost<E: EnginePorts> {
     weather: WeatherFeedService,
     clipboard_entries: Vec<ClipboardHistoryEntry>,
     clipboard_request: Option<ClipboardRequest>,
+    /// Set by the backend that draws the desktop marquee itself (the Wayland compositor).
+    marquee_overlay: bool,
+    /// Latest marquee the desktop asked for; `None` while hidden.
+    marquee: Option<DesktopMarquee>,
+    /// `marquee` changed since the backend last took it.
+    marquee_changed: bool,
 }
 
 impl<E: EnginePorts> PlatformHost<E> {
@@ -78,6 +92,9 @@ impl<E: EnginePorts> PlatformHost<E> {
             weather: WeatherFeedService::default(),
             clipboard_entries: Vec::new(),
             clipboard_request: None,
+            marquee_overlay: false,
+            marquee: None,
+            marquee_changed: false,
         }
     }
 
@@ -271,9 +288,84 @@ impl<E: EnginePorts> PlatformHost<E> {
         self.generation
     }
 
+    /// The shared list plus the capabilities only this backend can honour.
     #[must_use]
     pub fn capabilities(&self) -> Capabilities {
-        Capabilities::current()
+        let capabilities = Capabilities::current();
+        if self.marquee_overlay {
+            capabilities.with(flamewm_api::capabilities::names::DESKTOP_MARQUEE_OVERLAY)
+        } else {
+            capabilities
+        }
+    }
+
+    /// Enables the desktop marquee requests for a backend that draws them. Disabling hides a
+    /// marquee that is still shown.
+    pub fn set_marquee_overlay(&mut self, enabled: bool) {
+        self.marquee_overlay = enabled;
+        if !enabled {
+            self.desktop_marquee_end();
+        }
+    }
+
+    /// Shows the desktop marquee at `rect` (desktop-window logical px). Refused unless enabled.
+    pub fn desktop_marquee_begin(&mut self, rect: Rect, fill_alpha: u8) -> FlameResult<()> {
+        self.require_marquee_overlay()?;
+        Self::marquee_rect_is_valid(rect)?;
+        let next = DesktopMarquee { rect, fill_alpha };
+        if self.marquee != Some(next) {
+            self.marquee = Some(next);
+            self.marquee_changed = true;
+        }
+        Ok(())
+    }
+
+    /// Moves the shown marquee to `rect`, keeping its fill. Refused unless a marquee is shown.
+    pub fn desktop_marquee_update(&mut self, rect: Rect) -> FlameResult<()> {
+        self.require_marquee_overlay()?;
+        Self::marquee_rect_is_valid(rect)?;
+        let Some(current) = self.marquee else {
+            return Err(FlameError::new(
+                ErrorCode::NotFound,
+                "no desktop marquee is shown",
+            ));
+        };
+        if current.rect != rect {
+            self.marquee = Some(DesktopMarquee { rect, ..current });
+            self.marquee_changed = true;
+        }
+        Ok(())
+    }
+
+    /// Hides the desktop marquee. Idempotent.
+    pub fn desktop_marquee_end(&mut self) {
+        if self.marquee.take().is_some() {
+            self.marquee_changed = true;
+        }
+    }
+
+    /// The marquee state after the last change, once per change: `Some(None)` means hidden.
+    /// Returns `None` when nothing changed since the previous take.
+    pub fn take_desktop_marquee(&mut self) -> Option<Option<DesktopMarquee>> {
+        std::mem::take(&mut self.marquee_changed).then_some(self.marquee)
+    }
+
+    fn require_marquee_overlay(&self) -> FlameResult<()> {
+        if self.marquee_overlay {
+            Ok(())
+        } else {
+            Err(FlameError::unsupported(
+                "desktop marquee overlay is not available on this backend",
+            ))
+        }
+    }
+
+    fn marquee_rect_is_valid(rect: Rect) -> FlameResult<()> {
+        if rect.width > 0 && rect.height > 0 {
+            Ok(())
+        } else {
+            Err(FlameError::invalid("desktop marquee needs a positive size"))
+        }
     }
 
     pub fn refresh_windows(&mut self) -> FlameResult<bool> {

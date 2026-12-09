@@ -132,6 +132,10 @@ pub fn decode_reply(call: &WireCall, reply: &WireReply) -> Result<ControlRespons
             expect_reply_arity(reply, 0)?;
             Ok(ControlResponse::Unit)
         }
+        (IFACE_DESKTOP, "BeginMarquee" | "UpdateMarquee" | "EndMarquee") => {
+            expect_reply_arity(reply, 0)?;
+            Ok(ControlResponse::Unit)
+        }
         (IFACE_CLIPBOARD, "List") => Ok(ControlResponse::ClipboardHistory(
             required_array(single_reply(reply)?, "entries")?
                 .iter()

@@ -294,4 +294,23 @@
       <arg name="snapshot" type="a{sv}"/>
     </signal>
   </interface>
+  <!-- Desktop: the selection rubber band. Clients send these with NO_REPLY_EXPECTED; only the
+       Wayland compositor honours them (capability desktop.marquee-overlay). Owner-gated: only the
+       sender that began the marquee may move or end it. -->
+  <interface name="com.arkflame.FlameWM1.Desktop">
+    <method name="BeginMarquee">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+      <arg name="width" type="i" direction="in"/>
+      <arg name="height" type="i" direction="in"/>
+      <arg name="fillAlpha" type="u" direction="in"/>
+    </method>
+    <method name="UpdateMarquee">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+      <arg name="width" type="i" direction="in"/>
+      <arg name="height" type="i" direction="in"/>
+    </method>
+    <method name="EndMarquee"/>
+  </interface>
 </node>

@@ -19,7 +19,8 @@ use flamewm_api::system::{SystemAction, SystemSnapshot};
 use flamewm_api::window::WindowSnapshot;
 use flamewm_api::workspace::WorkspaceSnapshot;
 use flamewm_api::{
-    DesktopAppId, ErrorCode, FlameError, ModeId, OutputId, PanelEdge, TransactionId, WindowRef,
+    DesktopAppId, ErrorCode, FlameError, ModeId, OutputId, PanelEdge, Rect, TransactionId,
+    WindowRef,
 };
 use flamewm_platform::host::PlatformHost;
 
@@ -41,6 +42,7 @@ pub const IFACE_APPLICATIONS: &str = "com.arkflame.FlameWM1.Applications";
 pub const IFACE_SYSTEM: &str = "com.arkflame.FlameWM1.System";
 pub const IFACE_WEATHER: &str = "com.arkflame.FlameWM1.Weather";
 pub const IFACE_CLIPBOARD: &str = "com.arkflame.FlameWM1.Clipboard";
+pub const IFACE_DESKTOP: &str = "com.arkflame.FlameWM1.Desktop";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
@@ -224,6 +226,18 @@ pub enum ControlRequest {
     },
     /// Empties the clipboard history.
     ClearClipboardHistory,
+    /// Shows the desktop selection rubber band at `rect` (desktop-window logical px). Sent with
+    /// no reply expected; only a backend with `desktop.marquee-overlay` honours it.
+    DesktopMarqueeBegin {
+        rect: Rect,
+        fill_alpha: u8,
+    },
+    /// Moves the shown marquee to `rect`. Coalesced by the sender; no reply expected.
+    DesktopMarqueeUpdate {
+        rect: Rect,
+    },
+    /// Hides the marquee. Sent with no reply expected; idempotent.
+    DesktopMarqueeEnd,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,6 +519,16 @@ impl Dispatcher {
             }
             ControlRequest::ClearClipboardHistory => {
                 host.request_clipboard_clear();
+                ControlResponse::Unit
+            }
+            ControlRequest::DesktopMarqueeBegin { rect, fill_alpha } => {
+                unit(host.desktop_marquee_begin(rect, fill_alpha))?
+            }
+            ControlRequest::DesktopMarqueeUpdate { rect } => {
+                unit(host.desktop_marquee_update(rect))?
+            }
+            ControlRequest::DesktopMarqueeEnd => {
+                host.desktop_marquee_end();
                 ControlResponse::Unit
             }
         };

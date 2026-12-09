@@ -178,6 +178,12 @@ impl SnapPreview {
         self.scrub_owed = false;
     }
 
+    /// Asks for one full scene scrub on the next paint. The desktop marquee is a cursor-slice
+    /// overlay like this ring, so its hide owes the same scrub that a fast ring's hide owes.
+    pub fn owe_scrub(&mut self) {
+        self.scrub_owed = true;
+    }
+
     /// Called when a paint that showed the ring was deferred: the next paint must be full.
     pub fn defer_scrub(&mut self) {
         self.scrub_owed |= scrub_due(self.fast, false, self.is_visible());

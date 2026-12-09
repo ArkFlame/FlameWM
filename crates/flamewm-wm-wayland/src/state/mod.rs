@@ -551,6 +551,8 @@ pub struct State {
     geometry_timer_armed: Cell<bool>,
     /// Rounded snap-target preview, shown only while a move grab targets a snap; hidden on release.
     pub snap_preview: crate::snap_preview::SnapPreview,
+    /// The desktop selection rubber band the desktop client asked for over the control bus.
+    pub desktop_marquee: crate::marquee::MarqueeLayer,
     /// `showContentWhileDragging`: live window move (true) or a landing outline only (false).
     pub show_content_while_dragging: bool,
     /// `snapPreviewEnabled`: draw the snap-zone ring while a move targets a zone (X11 default on).
@@ -770,6 +772,7 @@ impl State {
             geometry_txn: GeometryTransaction::default(),
             geometry_timer_armed: Cell::new(false),
             snap_preview: Default::default(),
+            desktop_marquee: Default::default(),
             show_content_while_dragging,
             snap_preview_enabled,
             colour_filter: Default::default(),

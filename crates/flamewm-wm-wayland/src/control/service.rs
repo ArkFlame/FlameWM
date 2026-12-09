@@ -150,6 +150,8 @@ impl Service {
                 "the Wayland compositor does not integrate media providers yet",
             )),
         }));
+        // The compositor draws the desktop rubber band itself; advertised as desktop.marquee-overlay.
+        host.set_marquee_overlay(crate::marquee::enabled());
         host.start()
             .map_err(|error| format!("platform host start failed: {error}"))?;
         // Without this the compositor keeps its compiled-in defaults, so a hotkey rebind saved in
@@ -288,6 +290,32 @@ impl Service {
                     state.select_clipboard_history(id);
                 }
                 ClipboardRequest::Clear => state.clear_clipboard_history(),
+            }
+        }
+        // Desktop rubber band from this turn's bus traffic: only the latest state matters, so the
+        // host keeps one slot and this applies it once. A hide owes the same scrub as a fast ring.
+        if let Some(change) = self.host.borrow_mut().take_desktop_marquee() {
+            busy = true;
+            let changed = match change {
+                Some(marquee) => {
+                    let rect = crate::model::Rect {
+                        x: marquee.rect.x,
+                        y: marquee.rect.y,
+                        w: marquee.rect.width,
+                        h: marquee.rect.height,
+                    };
+                    state.desktop_marquee.show(rect, marquee.fill_alpha)
+                }
+                None => {
+                    let hidden = state.desktop_marquee.hide();
+                    if hidden {
+                        state.snap_preview.owe_scrub();
+                    }
+                    hidden
+                }
+            };
+            if changed {
+                state.request_redraw();
             }
         }
         // Drain in place: collecting the queue into a fresh `Vec` allocated on every bus turn

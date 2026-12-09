@@ -113,6 +113,8 @@ pub(crate) struct DesktopState {
     pub(crate) rubber_items: Vec<RubberItem>,
     /// Overlay rect currently shown; `None` while hidden (initially hidden by the first-paint guard).
     pub(crate) selection_overlay: Option<Rect>,
+    /// Sends the rubber band to a compositor that draws it; see `crate::rubber::MarqueeLink`.
+    pub(crate) marquee: crate::entry::rubber::MarqueeLink,
     pub(crate) item_drag: Option<ItemDrag>,
     /// Latest item-drag pointer; applied once per flush so motion never rebuilds the ghost.
     pub(crate) drag_pending: Option<(f32, f32)>,

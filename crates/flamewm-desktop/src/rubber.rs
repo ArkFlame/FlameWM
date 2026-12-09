@@ -208,7 +208,91 @@ pub(super) fn sync_selection_visuals(
     Ok(())
 }
 
+/// Drives the compositor-drawn rubber band (capability `desktop.marquee-overlay`). One bus
+/// connection is reused. A failed send drops it and the capability, so the next change reconnects
+/// and reads the capability again. A backend without the capability keeps the document node.
+#[derive(Default)]
+pub(crate) struct MarqueeLink {
+    client: Option<flamewm_control_dbus::ControlClient>,
+    /// `None` until read and again after a bus failure; `Some(false)` on backends without it.
+    capable: Option<bool>,
+    /// The compositor holds a band from this desktop (Begin sent, End not yet).
+    shown: bool,
+}
+
+impl MarqueeLink {
+    /// Reads the capability once per connection. A failed read counts as not capable.
+    pub(crate) fn ensure_capable(&mut self) {
+        if self.capable.is_some() {
+            return;
+        }
+        let mut capable = false;
+        if let Ok(client) =
+            flamewm_control_dbus::ControlClient::connect(flamewm_dbus_reactor::BusKind::Session)
+        {
+            if let Ok(flamewm_control_core::ControlResponse::Capabilities(items)) = client
+                .call_with_timeout(
+                    &flamewm_control_core::ControlRequest::GetCapabilities,
+                    std::time::Duration::from_millis(250),
+                )
+            {
+                capable = items
+                    .iter()
+                    .any(|item| item == flamewm_api::capabilities::names::DESKTOP_MARQUEE_OVERLAY);
+            }
+            self.client = Some(client);
+        }
+        self.capable = Some(capable);
+    }
+
+    /// Whether the compositor draws the band, so the document node must stay hidden.
+    pub(crate) fn draws_band(&self) -> bool {
+        self.capable == Some(true)
+    }
+
+    /// Mirrors the overlay: Begin for the first rect, Update while shown, End on hide.
+    pub(crate) fn sync(&mut self, overlay: Option<Rect>, fill_alpha: u8) {
+        match overlay {
+            Some(rect) => {
+                let request = if self.shown {
+                    flamewm_control_core::ControlRequest::DesktopMarqueeUpdate { rect }
+                } else {
+                    flamewm_control_core::ControlRequest::DesktopMarqueeBegin { rect, fill_alpha }
+                };
+                self.shown = self.send(&request);
+            }
+            None => {
+                if self.shown {
+                    self.send(&flamewm_control_core::ControlRequest::DesktopMarqueeEnd);
+                }
+                self.shown = false;
+            }
+        }
+    }
+
+    /// Sends one request with no reply expected. `false` when the bus refused it, and the link is
+    /// then reset so the next change reconnects.
+    fn send(&mut self, request: &flamewm_control_core::ControlRequest) -> bool {
+        if self.client.is_none() {
+            self.client = flamewm_control_dbus::ControlClient::connect(
+                flamewm_dbus_reactor::BusKind::Session,
+            )
+            .ok();
+        }
+        let sent = self
+            .client
+            .as_ref()
+            .is_some_and(|client| client.send_no_reply(request).is_ok());
+        if !sent {
+            self.client = None;
+            self.capable = None;
+        }
+        sent
+    }
+}
+
 /// Shows `overlay` at its rect, or hides the overlay for `None`. Setters run only on change.
+/// On a compositor that draws the band, the rect goes over the bus instead of the document node.
 pub(super) fn set_selection_overlay(
     document: &mut impl UiDocumentAccess,
     state: &mut DesktopState,
@@ -217,15 +301,23 @@ pub(super) fn set_selection_overlay(
     if state.selection_overlay == overlay {
         return Ok(());
     }
-    match overlay {
-        Some(rect) => {
-            if state.selection_overlay.is_none() {
-                document.visible("desktop-selection", true)?;
+    state.marquee.ensure_capable();
+    if state.marquee.draws_band() {
+        // The compositor draws the band: the document node stays hidden so it never draws twice.
+        document.visible("desktop-selection", false)?;
+        let fill_alpha = selection_style(&state.settings).0;
+        state.marquee.sync(overlay, fill_alpha);
+    } else {
+        match overlay {
+            Some(rect) => {
+                if state.selection_overlay.is_none() {
+                    document.visible("desktop-selection", true)?;
+                }
+                document.position("desktop-selection", rect.x as f32, rect.y as f32)?;
+                document.size("desktop-selection", rect.width as f32, rect.height as f32)?;
             }
-            document.position("desktop-selection", rect.x as f32, rect.y as f32)?;
-            document.size("desktop-selection", rect.width as f32, rect.height as f32)?;
+            None => document.visible("desktop-selection", false)?,
         }
-        None => document.visible("desktop-selection", false)?,
     }
     state.selection_overlay = overlay;
     Ok(())

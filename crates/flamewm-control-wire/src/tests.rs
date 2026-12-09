@@ -5,6 +5,53 @@ use flamewm_api::system::{
     NetworkKind, NetworkSnapshot, PlaybackState, ServiceAvailability, VpnProfileSnapshot,
 };
 
+#[test]
+fn desktop_marquee_round_trips_and_refuses_bad_geometry() {
+    let rect = flamewm_api::Rect {
+        x: -4,
+        y: 12,
+        width: 240,
+        height: 96,
+    };
+    let begin = assert_request_round_trip(&ControlRequest::DesktopMarqueeBegin {
+        rect,
+        fill_alpha: 20,
+    });
+    assert_eq!(begin.interface, IFACE_DESKTOP);
+    assert_eq!(begin.member, "BeginMarquee");
+    assert_request_round_trip(&ControlRequest::DesktopMarqueeUpdate { rect });
+    let end = assert_request_round_trip(&ControlRequest::DesktopMarqueeEnd);
+    assert_eq!(end.member, "EndMarquee");
+
+    let zero_height = WireCall::new(
+        IFACE_DESKTOP,
+        "UpdateMarquee",
+        vec![
+            WireValue::I32(0),
+            WireValue::I32(0),
+            WireValue::I32(4),
+            WireValue::I32(0),
+        ],
+    );
+    assert!(decode_call(&zero_height).is_err(), "zero height is refused");
+
+    let overflow_alpha = WireCall::new(
+        IFACE_DESKTOP,
+        "BeginMarquee",
+        vec![
+            WireValue::I32(0),
+            WireValue::I32(0),
+            WireValue::I32(4),
+            WireValue::I32(4),
+            WireValue::U32(256),
+        ],
+    );
+    assert!(
+        decode_call(&overflow_alpha).is_err(),
+        "alpha above 255 is refused"
+    );
+}
+
 fn assert_request_round_trip(request: &ControlRequest) -> WireCall {
     let call = encode_call(request).expect("encode");
     assert_eq!(decode_call(&call).expect("decode"), *request);

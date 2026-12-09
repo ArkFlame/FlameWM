@@ -31,6 +31,7 @@ pub struct ControlServer {
     pump: BusPump,
     dispatcher: Dispatcher,
     capture_owner: RefCell<CaptureOwner>,
+    marquee_owner: RefCell<MarqueeOwner>,
     published: RefCell<PublishedRevisions>,
 }
 
@@ -42,6 +43,7 @@ impl ControlServer {
             pump,
             dispatcher: Dispatcher::new(),
             capture_owner: RefCell::new(CaptureOwner::default()),
+            marquee_owner: RefCell::new(MarqueeOwner::default()),
             published: RefCell::new(PublishedRevisions::default()),
         })
     }
@@ -58,10 +60,14 @@ impl ControlServer {
         let pump = &self.pump;
         let dispatcher = &self.dispatcher;
         let capture_owner = &self.capture_owner;
+        let marquee_owner = &self.marquee_owner;
         let published = &self.published;
         pump.on_ready(|message| {
             if let Some(name) = name_owner_lost(message) {
                 release_lost_capture_owner(dispatcher, host, capture_owner, &name);
+                if marquee_owner.borrow_mut().owner_lost(&name) {
+                    host.desktop_marquee_end();
+                }
                 return MessageDisposition::Unhandled;
             }
             // Compare the borrowed path in place: this runs for every bus message the WM
@@ -71,17 +77,23 @@ impl ControlServer {
             {
                 return MessageDisposition::Unhandled;
             }
-            let result = handle_call(dispatcher, host, capture_owner, message, now_ms).and_then(
-                |(reply, signals)| {
-                    if let Some(reply) = reply {
-                        pump.send(reply)?;
-                    }
-                    for signal in signals {
-                        publish_signal(pump, published, &signal)?;
-                    }
-                    Ok(())
-                },
-            );
+            let result = handle_call(
+                dispatcher,
+                host,
+                capture_owner,
+                marquee_owner,
+                message,
+                now_ms,
+            )
+            .and_then(|(reply, signals)| {
+                if let Some(reply) = reply {
+                    pump.send(reply)?;
+                }
+                for signal in signals {
+                    publish_signal(pump, published, &signal)?;
+                }
+                Ok(())
+            });
             if let Err(error) = result
                 && !message.get_no_reply()
                 && let Ok(name) = ErrorName::new(error_name(&error))
@@ -123,6 +135,7 @@ fn handle_call<E: EnginePorts>(
     dispatcher: &Dispatcher,
     host: &mut PlatformHost<E>,
     capture_owner: &RefCell<CaptureOwner>,
+    marquee_owner: &RefCell<MarqueeOwner>,
     message: &Message,
     now_ms: u64,
 ) -> FlameResult<(Option<Message>, Vec<ControlSignal>)> {
@@ -148,6 +161,18 @@ fn handle_call<E: EnginePorts>(
             .map_err(to_flame_error)?;
         ended_lease = Some(*lease);
     }
+    // Marquee owner rules: only the sender that began the marquee may move it; any sender may end it.
+    let marquee_update_sender = matches!(&request, ControlRequest::DesktopMarqueeUpdate { .. })
+        .then(|| sender_name(message));
+    if let Some(sender) = &marquee_update_sender {
+        marquee_owner
+            .borrow()
+            .authorize_update(sender)
+            .map_err(to_flame_error)?;
+    }
+    let marquee_begin_sender = matches!(&request, ControlRequest::DesktopMarqueeBegin { .. })
+        .then(|| sender_name(message));
+    let marquee_end = matches!(&request, ControlRequest::DesktopMarqueeEnd);
     let settings_keys = settings_signal_keys(&request);
     // Only the request *kind* is needed after dispatch; cloning the whole request (settings
     // transactions, shortcut maps, placements) copied every payload for a variant check.
@@ -159,6 +184,12 @@ fn handle_call<E: EnginePorts>(
         capture_owner
             .borrow_mut()
             .record_begin(&sender_name(message), *lease);
+    }
+    if let Some(sender) = marquee_begin_sender {
+        marquee_owner.borrow_mut().record_begin(&sender);
+    }
+    if marquee_end {
+        marquee_owner.borrow_mut().record_end();
     }
     if let Some(lease) = ended_lease {
         capture_owner.borrow_mut().record_end(lease);
@@ -268,6 +299,79 @@ impl CaptureOwner {
             Some((owner, lease)) if owner == name => Some(*lease),
             _ => None,
         }
+    }
+}
+
+/// Owner rules for the desktop selection marquee. The bus sender whose Begin shows the band owns
+/// it: only that sender may move it, and when its name leaves the bus the band is hidden so a
+/// crashed desktop never leaves a stale rubber band on screen.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MarqueeOwner {
+    owner: Option<String>,
+}
+
+impl MarqueeOwner {
+    pub fn record_begin(&mut self, sender: &str) {
+        self.owner = Some(sender.to_owned());
+    }
+
+    pub fn record_end(&mut self) {
+        self.owner = None;
+    }
+
+    /// Refuses an Update from anyone but the owner. With no owner, the host reports `NotFound`.
+    pub fn authorize_update(&self, sender: &str) -> Result<(), ControlError> {
+        match &self.owner {
+            Some(owner) if owner != sender => Err(control_error(
+                ErrorCode::PermissionDenied,
+                "desktop marquee belongs to another client",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// `true` when `name` owned the marquee; ownership is cleared so the caller hides it once.
+    pub fn owner_lost(&mut self, name: &str) -> bool {
+        if self.owner.as_deref() == Some(name) {
+            self.owner = None;
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod marquee_owner_tests {
+    use super::MarqueeOwner;
+
+    #[test]
+    fn only_the_owner_can_move_the_marquee() {
+        let mut owner = MarqueeOwner::default();
+        assert!(owner.authorize_update(":1.7").is_ok(), "no owner yet");
+        owner.record_begin(":1.7");
+        assert!(owner.authorize_update(":1.7").is_ok());
+        assert!(owner.authorize_update(":1.9").is_err());
+    }
+
+    #[test]
+    fn owner_loss_hides_once_and_other_names_do_not() {
+        let mut owner = MarqueeOwner::default();
+        owner.record_begin(":1.7");
+        assert!(
+            !owner.owner_lost(":1.9"),
+            "a stranger leaving keeps the band"
+        );
+        assert!(owner.owner_lost(":1.7"), "the owner leaving hides it");
+        assert!(!owner.owner_lost(":1.7"), "a second loss is a no-op");
+        assert!(owner.authorize_update(":1.9").is_ok(), "ownership is gone");
+    }
+
+    #[test]
+    fn end_clears_ownership() {
+        let mut owner = MarqueeOwner::default();
+        owner.record_begin(":1.7");
+        owner.record_end();
+        assert!(!owner.owner_lost(":1.7"));
     }
 }
 
@@ -437,6 +541,25 @@ impl ControlClient {
             .map_err(control_error_from_transport)?;
         let values = wire_args(reply.get_items())?;
         decode_reply(&call, &WireReply { values })
+    }
+
+    /// Sends a call with NO_REPLY_EXPECTED: fire-and-forget for coalesced per-frame updates. The
+    /// host's refusal is not returned because the bus never sends one back.
+    pub fn send_no_reply(&self, request: &ControlRequest) -> Result<(), ControlError> {
+        let mut call = encode_call(request)?;
+        let mut message = Message::new_method_call(
+            flamewm_control_core::BUS_NAME,
+            OBJECT_PATH,
+            &call.interface,
+            &call.member,
+        )
+        .map_err(|error| FlameError::invalid(&error))?;
+        message.set_no_reply(true);
+        append_wire_values(&mut message, std::mem::take(&mut call.args))?;
+        self.pump
+            .send(message)
+            .map(|_| ())
+            .map_err(control_error_from_transport)
     }
 }
 

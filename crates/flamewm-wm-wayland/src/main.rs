@@ -102,6 +102,7 @@ mod lock_cover;
 mod lock_global;
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 mod logind;
+mod marquee;
 mod model;
 mod output_layout;
 mod pointer_stats;

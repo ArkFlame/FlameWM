@@ -32,6 +32,9 @@ pub mod names {
     pub const ENGINE_INTERACTIVE_MOVERESIZE: &str = "engine.interactive-moveresize";
     pub const ENGINE_RANDR_TOPOLOGY: &str = "engine.randr-topology";
     pub const ENGINE_XEMBED_TRAY: &str = "engine.xembed-tray";
+    /// The compositor draws the desktop selection rubber band itself (Wayland only). Not in
+    /// `CURRENT_CAPABILITIES`: `PlatformHost::capabilities` adds it for the backend that supports it.
+    pub const DESKTOP_MARQUEE_OVERLAY: &str = "desktop.marquee-overlay";
 }
 
 pub const CURRENT_CAPABILITIES: [&str; 31] = [
@@ -89,6 +92,15 @@ impl Capabilities {
         self.items.iter().any(|item| item == capability)
     }
 
+    /// Adds one backend-specific capability to the list. A name already present is kept once.
+    #[must_use]
+    pub fn with(mut self, capability: &str) -> Self {
+        if !self.has(capability) {
+            self.items.push(capability.to_owned());
+        }
+        self
+    }
+
     #[must_use]
     pub fn items(&self) -> &[String] {
         &self.items
@@ -113,5 +125,15 @@ mod tests {
     #[test]
     fn current_capabilities_include_workspace_transactions() {
         assert!(Capabilities::current().has(names::WORKSPACE_TRANSACTIONS));
+    }
+
+    #[test]
+    fn marquee_overlay_is_backend_gated_not_in_the_shared_list() {
+        assert!(!Capabilities::current().has(names::DESKTOP_MARQUEE_OVERLAY));
+        assert!(!CURRENT_CAPABILITIES.contains(&names::DESKTOP_MARQUEE_OVERLAY));
+        let wayland = Capabilities::current().with(names::DESKTOP_MARQUEE_OVERLAY);
+        assert!(wayland.has(names::DESKTOP_MARQUEE_OVERLAY));
+        let twice = wayland.clone().with(names::DESKTOP_MARQUEE_OVERLAY);
+        assert_eq!(twice, wayland, "a repeated capability is listed once");
     }
 }
