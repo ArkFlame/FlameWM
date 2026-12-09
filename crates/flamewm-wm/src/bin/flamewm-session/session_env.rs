@@ -196,8 +196,14 @@ impl SessionRegistry {
     pub(super) fn publish(&self, assignments: &[String]) -> std::io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let temporary = self.dir.join(format!("{}.tmp", self.pid));
-        let mut text = assignments.join("\n");
-        text.push('\n');
+        // The start time lets a later session tell this process from a later reuse of its pid.
+        let mut text = proc_starttime(self.pid)
+            .map(|ticks| format!("{STARTTIME_PREFIX}{ticks}\n"))
+            .unwrap_or_default();
+        for assignment in assignments {
+            text.push_str(assignment);
+            text.push('\n');
+        }
         fs::write(&temporary, text)?;
         fs::rename(&temporary, self.own_file())
     }
@@ -209,46 +215,162 @@ impl SessionRegistry {
     /// Values published by other sessions that are still alive. When two live sessions claim the
     /// same key the newer one (higher pid) wins. Entries of dead sessions are removed.
     pub(super) fn other_claims(&self) -> BTreeMap<String, String> {
-        let mut claims: BTreeMap<String, (u32, String)> = BTreeMap::new();
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return BTreeMap::new();
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("env") {
-                continue;
-            }
-            let Some(pid) = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .and_then(|stem| stem.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            if pid == self.pid {
-                continue;
-            }
-            if !Path::new("/proc").join(pid.to_string()).exists() {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
+        self.other_claims_with(proc_alive, proc_starttime)
+    }
+
+    fn other_claims_with(
+        &self,
+        live: impl Fn(u32) -> bool,
+        starttime: impl Fn(u32) -> Option<u64>,
+    ) -> BTreeMap<String, String> {
+        let (alive, _) = self.partition(live, starttime);
+        let peers: Vec<(u32, String)> = alive
+            .into_iter()
+            .filter(|(pid, _)| *pid != self.pid)
+            .collect();
+        claims_of(&peers)
+    }
+
+    /// Start-of-session cleanup: removes the files of dead sessions and returns the `KEY=VALUE`
+    /// assignments they published, minus any a live session still claims. Runs before the capture,
+    /// so a crashed session's values are not recorded as this session's `previous`.
+    pub(super) fn prune_dead(&self) -> Vec<String> {
+        self.prune_dead_with(proc_alive, proc_starttime)
+    }
+
+    fn prune_dead_with(
+        &self,
+        live: impl Fn(u32) -> bool,
+        starttime: impl Fn(u32) -> Option<u64>,
+    ) -> Vec<String> {
+        let (alive, dead) = self.partition(live, starttime);
+        unclaimed_assignments(&alive, &dead)
+    }
+
+    /// Reads every registry file and splits them into (alive, dead) by the injected checks. Dead
+    /// files are unlinked here.
+    fn partition(
+        &self,
+        live: impl Fn(u32) -> bool,
+        starttime: impl Fn(u32) -> Option<u64>,
+    ) -> (Vec<(u32, String)>, Vec<(u32, String)>) {
+        let mut alive = Vec::new();
+        let mut dead = Vec::new();
+        for (pid, path) in self.env_entries() {
             let Ok(text) = fs::read_to_string(&path) else {
                 continue;
             };
-            for line in text.lines() {
-                if let Some((key, value)) = line.split_once('=')
-                    && !value.is_empty()
-                    && claims.get(key).is_none_or(|(owner, _)| *owner < pid)
-                {
-                    claims.insert(key.to_owned(), (pid, value.to_owned()));
-                }
+            if entry_alive(pid, &text, &live, &starttime) {
+                alive.push((pid, text));
+            } else {
+                let _ = fs::remove_file(&path);
+                dead.push((pid, text));
             }
         }
-        claims
-            .into_iter()
-            .map(|(key, (_, value))| (key, value))
+        (alive, dead)
+    }
+
+    /// `<pid>.env` files of this registry directory, with the pid they belong to.
+    fn env_entries(&self) -> Vec<(u32, PathBuf)> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("env") {
+                    return None;
+                }
+                let pid = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.parse::<u32>().ok())?;
+                Some((pid, path))
+            })
             .collect()
     }
+}
+
+const STARTTIME_PREFIX: &str = "#starttime=";
+
+fn proc_alive(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).exists()
+}
+
+fn proc_starttime(pid: u32) -> Option<u64> {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| stat_starttime(&stat))
+}
+
+/// Field 22 (`starttime`, clock ticks since boot) of a `/proc/<pid>/stat` line. The command name is
+/// in parentheses and may contain spaces or ')', so the fields are counted after the last ')'.
+pub(super) fn stat_starttime(stat: &str) -> Option<u64> {
+    let after_name = stat.get(stat.rfind(')')? + 1..)?;
+    // The first field after the name is the state (field 3), so field 22 is index 19.
+    after_name.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The `#starttime=<ticks>` header a registry file may start with. Files written before the header
+/// existed have none.
+fn recorded_starttime(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(STARTTIME_PREFIX))
+        .and_then(|ticks| ticks.trim().parse().ok())
+}
+
+/// Non-empty `KEY=VALUE` lines of a registry file. Comment lines such as the header are skipped.
+fn assignment_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter(|line| {
+            line.split_once('=')
+                .is_some_and(|(_, value)| !value.is_empty())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// An entry is live when its pid exists and, if the file recorded a start time, the process still
+/// has that start time. A file without one (written before the check) is judged by existence alone.
+pub(super) fn entry_alive(
+    pid: u32,
+    text: &str,
+    live: impl Fn(u32) -> bool,
+    starttime: impl Fn(u32) -> Option<u64>,
+) -> bool {
+    live(pid) && recorded_starttime(text).is_none_or(|recorded| starttime(pid) == Some(recorded))
+}
+
+/// Per key, the value of the newest live session (highest pid) that claims it.
+fn claims_of(peers: &[(u32, String)]) -> BTreeMap<String, String> {
+    let mut claims: BTreeMap<String, (u32, String)> = BTreeMap::new();
+    for (pid, text) in peers {
+        for line in assignment_lines(text) {
+            if let Some((key, value)) = line.split_once('=')
+                && claims.get(key).is_none_or(|(owner, _)| owner < pid)
+            {
+                claims.insert(key.to_owned(), (*pid, value.to_owned()));
+            }
+        }
+    }
+    claims
+        .into_iter()
+        .map(|(key, (_, value))| (key, value))
+        .collect()
+}
+
+/// Assignments published by dead sessions that no live session publishes too.
+fn unclaimed_assignments(alive: &[(u32, String)], dead: &[(u32, String)]) -> Vec<String> {
+    let claimed: Vec<String> = alive
+        .iter()
+        .flat_map(|(_, text)| assignment_lines(text))
+        .collect();
+    dead.iter()
+        .flat_map(|(_, text)| assignment_lines(text))
+        .filter(|assignment| !claimed.contains(assignment))
+        .collect()
 }
 
 #[derive(Debug)]
@@ -543,6 +665,13 @@ pub(super) fn sync_activation_environment(
     let inherited = env::vars().collect::<BTreeMap<_, _>>();
     let assignments = activation_assignments(environment, &inherited);
     let keys = activation_assignment_keys(&assignments);
+    // Dead sessions are pruned before the capture: a crashed session's values still sit in the user
+    // manager and must not be recorded as this session's `previous`.
+    let registry = SessionRegistry::from_runtime_dir();
+    let dead = registry
+        .as_ref()
+        .map(SessionRegistry::prune_dead)
+        .unwrap_or_default();
     let mut snapshot = match ActivationEnvironmentSnapshot::capture(keys) {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -552,12 +681,14 @@ pub(super) fn sync_activation_environment(
             return None;
         }
     };
+    snapshot
+        .previous
+        .retain(|assignment| !dead.contains(assignment));
     snapshot.ours = assignments
         .iter()
         .filter_map(|assignment| assignment.split_once('='))
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect();
-    let registry = SessionRegistry::from_runtime_dir();
     if let Some(registry) = &registry
         && let Err(error) = registry.publish(&assignments)
     {
@@ -717,5 +848,88 @@ mod competing_session_tests {
         me.withdraw();
         assert!(!dir.join(format!("{}.env", std::process::id())).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A `/proc/<pid>/stat` line with field 22 set to `start`; `name` goes inside the parentheses.
+    fn stat_line(name: &str, start: u64) -> String {
+        format!("42 ({name}) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 1000")
+    }
+
+    #[test]
+    fn stat_starttime_counts_fields_after_the_last_paren() {
+        assert_eq!(stat_starttime(&stat_line("a b", 9999)), Some(9999));
+        assert_eq!(stat_starttime(&stat_line("x) y", 12)), Some(12));
+        assert_eq!(stat_starttime("42 (a) S 1"), None);
+        assert_eq!(stat_starttime("42 a S 1 2 3"), None);
+    }
+
+    #[test]
+    fn entry_without_recorded_start_time_is_judged_by_existence() {
+        let legacy = "DISPLAY=:1\n";
+        assert!(entry_alive(7, legacy, |_| true, |_| Some(1)));
+        assert!(entry_alive(7, legacy, |_| true, |_| None));
+        assert!(!entry_alive(7, legacy, |_| false, |_| Some(1)));
+    }
+
+    #[test]
+    fn pid_reuse_with_a_different_start_time_is_dead() {
+        let recorded = format!("{STARTTIME_PREFIX}500\nDISPLAY=:1\n");
+        // The same pid, now started later: a different process reusing the number.
+        assert!(!entry_alive(7, &recorded, |_| true, |_| Some(777)));
+        assert!(entry_alive(7, &recorded, |_| true, |_| Some(500)));
+        // Start time unreadable while the pid exists: not provably the same session.
+        assert!(!entry_alive(7, &recorded, |_| true, |_| None));
+        assert!(!entry_alive(7, &recorded, |_| false, |_| Some(500)));
+    }
+
+    #[test]
+    fn claims_skip_header_and_newer_pid_wins() {
+        let peers = vec![
+            (5, format!("{STARTTIME_PREFIX}100\nDISPLAY=:1\n")),
+            (9, "DISPLAY=:2\nXDG_SESSION_TYPE=x11\n".to_owned()),
+        ];
+        let claims = claims_of(&peers);
+        assert_eq!(claims.get("DISPLAY").map(String::as_str), Some(":2"));
+        assert_eq!(
+            claims.get("XDG_SESSION_TYPE").map(String::as_str),
+            Some("x11")
+        );
+        assert!(!claims.keys().any(|key| key.starts_with('#')));
+    }
+
+    #[test]
+    fn dead_values_are_pruned_unless_a_live_session_claims_them() {
+        let dead = vec![(
+            4_000_000_000,
+            "DISPLAY=:1\nWAYLAND_DISPLAY=wayland-1\n".to_owned(),
+        )];
+        let alive = vec![(9, "DISPLAY=:1\n".to_owned())];
+        assert_eq!(
+            unclaimed_assignments(&alive, &dead),
+            vec!["WAYLAND_DISPLAY=wayland-1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn crashed_session_value_is_not_restored_as_previous() {
+        // The user manager still holds the dead session's DISPLAY=:1 when this session starts.
+        let dead = vec!["DISPLAY=:1".to_owned()];
+        let mut snapshot = ActivationEnvironmentSnapshot::from_show_environment(
+            vec!["DISPLAY".to_owned()],
+            "DISPLAY=:1\n",
+        );
+        snapshot
+            .previous
+            .retain(|assignment| !dead.contains(assignment));
+        snapshot.ours = BTreeMap::from([("DISPLAY".to_owned(), ":2".to_owned())]);
+        assert!(snapshot.previous.is_empty());
+        let (result, calls) = restore_recording(&mut snapshot, "DISPLAY=:2\n", &BTreeMap::new());
+        assert_eq!(result, Ok(()));
+        let busctl = calls
+            .iter()
+            .find(|(program, _)| program == "busctl")
+            .map(|(_, arguments)| arguments.clone())
+            .expect("busctl restore ran");
+        assert!(!busctl.contains(&"DISPLAY=:1".to_owned()), "{busctl:?}");
     }
 }
