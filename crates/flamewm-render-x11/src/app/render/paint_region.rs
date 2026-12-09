@@ -1,17 +1,87 @@
 use super::*;
 
+/// Ordered X requests for one batched region repaint. The plan is pure so tests can verify clip
+/// state and ordering without a display; `paint_regions` dispatches exactly this sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegionOp {
+    SetClearColour,
+    ResetGcClip,
+    Fill(PixelRegion),
+    SetClip(PixelRegion),
+    RestoreBackdrop(PixelRegion),
+    PaintCommands(PixelRegion),
+    ResetDestinationClip,
+    Copy(PixelRegion),
+    Flush,
+}
+
+/// Which step of rect `index` failed. A failure truncates the plan before any copy or flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegionFailure {
+    Clip(usize),
+    Backdrop(usize),
+    Commands(usize),
+}
+
+fn with_cleanup(mut ops: Vec<RegionOp>) -> Vec<RegionOp> {
+    ops.push(RegionOp::ResetDestinationClip);
+    ops.push(RegionOp::ResetGcClip);
+    ops
+}
+
+/// Full success plan, or the attempted prefix plus clip cleanup for a failure. An empty `regions`
+/// with a failure is the cleanup-only plan used after a failed dispatch. No variant has a copy
+/// after a failure, and the destination clip is always reset before the first copy.
+pub(crate) fn region_ops(
+    regions: &[PixelRegion],
+    failure: Option<RegionFailure>,
+    flush: bool,
+) -> Vec<RegionOp> {
+    if regions.is_empty() {
+        return match failure {
+            Some(_) => with_cleanup(Vec::new()),
+            None => Vec::new(),
+        };
+    }
+    let mut ops = vec![RegionOp::SetClearColour, RegionOp::ResetGcClip];
+    ops.extend(regions.iter().copied().map(RegionOp::Fill));
+    for (index, region) in regions.iter().enumerate() {
+        ops.push(RegionOp::SetClip(*region));
+        if failure == Some(RegionFailure::Clip(index)) {
+            return with_cleanup(ops);
+        }
+        ops.push(RegionOp::RestoreBackdrop(*region));
+        if failure == Some(RegionFailure::Backdrop(index)) {
+            return with_cleanup(ops);
+        }
+        ops.push(RegionOp::PaintCommands(*region));
+        if failure == Some(RegionFailure::Commands(index)) {
+            return with_cleanup(ops);
+        }
+    }
+    ops.extend([RegionOp::ResetDestinationClip, RegionOp::ResetGcClip]);
+    ops.extend(regions.iter().copied().map(RegionOp::Copy));
+    if flush {
+        ops.push(RegionOp::Flush);
+    }
+    ops
+}
+
 impl X11App {
-    /// Repaints only `region` of the retained backbuffer: clear it, paint the commands that
-    /// touch it under a picture clip, reset the clip, then copy that rect to the window.
-    /// Returns the number of commands painted.
-    pub(super) unsafe fn paint_region(
+    /// Repaints only `regions` of the retained backbuffer, then copies each painted rect to the
+    /// window by dispatching [`region_ops`]. Shared setup is issued once; a failure resets the clip
+    /// and lets the caller fall back to a full repaint.
+    pub(super) unsafe fn paint_regions(
         &mut self,
-        region: PixelRegion,
+        regions: &[PixelRegion],
         document: &RuntimeDocument,
         scale: f32,
         flush: bool,
     ) -> Result<u64, String> {
         let _region_guard = flamewm_profiler::start("render.region");
+        if regions.is_empty() {
+            return Ok(0);
+        }
         // Validate before touching the backbuffer: bailing out after the clear below would leave
         // the region blank, so an unsupported command must fall back with the pixels intact.
         {
@@ -27,64 +97,107 @@ impl X11App {
                 return Err("unsupported command in region paint".to_string());
             }
         }
-        // Same depth-aware clear as `clear_scene`: a depth-24 backbuffer has no alpha, so 0 would
-        // be opaque black in the repainted corners. The desktop clears opaque black at every depth.
-        unsafe {
-            XSetForeground(
-                self.display,
-                self.gc,
-                surface_clear_pixel(self.role, self.depth),
-            )
-        };
-        self.reset_gc_clip();
-        unsafe {
-            XFillRectangle(
-                self.display,
-                self.backbuffer,
-                self.gc,
-                region.x,
-                region.y,
-                region.width,
-                region.height,
-            )
-        };
-        let xrender = self
-            .xrender
-            .as_mut()
-            .ok_or("region paint needs the XRender backend")?;
-        let clip = XRectangle {
-            x: region.x as i16,
-            y: region.y as i16,
-            width: region.width as u16,
-            height: region.height as u16,
-        };
-        unsafe { xrender.set_destination_clip(clip)? };
-        // The clear above erased the window backdrop here; lay it back (clipped to the region).
-        unsafe { self.paint_surface_backdrop()? };
-        self.region_text_clip = Some(region);
-        let painted = unsafe { self.paint_region_commands(region, document, scale) };
-        // Reset on every path, error or not: the clips must never leak into a later frame.
-        self.region_text_clip = None;
-        let reset = self.reset_destination_clip();
-        let visits = painted?;
-        reset?;
-        self.reset_gc_clip();
-        unsafe {
-            XCopyArea(
-                self.display,
-                self.backbuffer,
-                self.window,
-                self.gc,
-                region.x,
-                region.y,
-                region.width,
-                region.height,
-                region.x,
-                region.y,
-            )
-        };
-        if flush {
-            unsafe { XFlush(self.display) };
+        if self.xrender.is_none() {
+            return Err("region paint needs the XRender backend".to_string());
+        }
+        let mut visits = 0u64;
+        let mut completed = 0usize;
+        let mut failure = None;
+        for op in region_ops(regions, None, flush) {
+            match op {
+                RegionOp::SetClearColour => unsafe {
+                    XSetForeground(
+                        self.display,
+                        self.gc,
+                        surface_clear_pixel(self.role, self.depth),
+                    );
+                },
+                RegionOp::ResetGcClip => self.reset_gc_clip(),
+                RegionOp::Fill(region) => unsafe {
+                    XFillRectangle(
+                        self.display,
+                        self.backbuffer,
+                        self.gc,
+                        region.x,
+                        region.y,
+                        region.width,
+                        region.height,
+                    );
+                },
+                RegionOp::SetClip(region) => {
+                    let clip = XRectangle {
+                        x: region.x as i16,
+                        y: region.y as i16,
+                        width: region.width as u16,
+                        height: region.height as u16,
+                    };
+                    let step = match self.xrender.as_mut() {
+                        Some(xrender) => unsafe { xrender.set_destination_clip(clip) },
+                        None => Err("region paint needs the XRender backend".to_string()),
+                    };
+                    if let Err(error) = step {
+                        failure = Some((error, RegionFailure::Clip(completed)));
+                        break;
+                    }
+                }
+                RegionOp::RestoreBackdrop(_) => {
+                    if let Err(error) = unsafe { self.paint_surface_backdrop() } {
+                        failure = Some((error, RegionFailure::Backdrop(completed)));
+                        break;
+                    }
+                }
+                RegionOp::PaintCommands(region) => {
+                    self.region_text_clip = Some(region);
+                    let result = unsafe { self.paint_region_commands(region, document, scale) };
+                    self.region_text_clip = None;
+                    match result {
+                        Ok(count) => {
+                            visits += count;
+                            completed += 1;
+                        }
+                        Err(error) => {
+                            failure = Some((error, RegionFailure::Commands(completed)));
+                            break;
+                        }
+                    }
+                }
+                RegionOp::ResetDestinationClip => {
+                    if let Err(error) = self.reset_destination_clip() {
+                        self.reset_gc_clip();
+                        return Err(error);
+                    }
+                }
+                RegionOp::Copy(region) => unsafe {
+                    let _copy_guard = flamewm_profiler::start("render.copy");
+                    XCopyArea(
+                        self.display,
+                        self.backbuffer,
+                        self.window,
+                        self.gc,
+                        region.x,
+                        region.y,
+                        region.width,
+                        region.height,
+                        region.x,
+                        region.y,
+                    );
+                },
+                RegionOp::Flush => unsafe {
+                    XFlush(self.display);
+                },
+            }
+        }
+        if let Some((error, stage)) = failure {
+            for op in region_ops(&[], Some(stage), false) {
+                match op {
+                    RegionOp::ResetDestinationClip => {
+                        let _ = self.reset_destination_clip();
+                    }
+                    RegionOp::ResetGcClip => self.reset_gc_clip(),
+                    _ => {}
+                }
+            }
+            return Err(error);
         }
         Ok(visits)
     }
@@ -141,5 +254,104 @@ impl X11App {
             unsafe { self.paint(command, document, scale)? };
         }
         Ok(visits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PixelRegion, RegionFailure, RegionOp, region_ops};
+
+    fn rects() -> [PixelRegion; 2] {
+        let region = |x| PixelRegion {
+            x,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        [region(0), region(16)]
+    }
+
+    /// The plan, not source text, proves the shared setup happens once, each rect is clipped before
+    /// its backdrop and commands, and the destination clip is reset before any copy or flush.
+    #[test]
+    fn batched_ops_reset_the_clip_before_copies() {
+        let [a, b] = rects();
+        let ops = region_ops(&[a, b], None, true);
+        assert_eq!(ops[0], RegionOp::SetClearColour);
+        assert_eq!(ops[1], RegionOp::ResetGcClip);
+        assert_eq!(
+            ops.iter()
+                .filter(|op| **op == RegionOp::SetClearColour)
+                .count(),
+            1
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(op, RegionOp::Fill(_)))
+                .count(),
+            2
+        );
+        let clip = ops
+            .iter()
+            .position(|op| matches!(op, RegionOp::SetClip(_)))
+            .expect("per-rect clip");
+        let backdrop = ops
+            .iter()
+            .position(|op| matches!(op, RegionOp::RestoreBackdrop(_)))
+            .expect("backdrop restore");
+        let commands = ops
+            .iter()
+            .position(|op| matches!(op, RegionOp::PaintCommands(_)))
+            .expect("command replay");
+        let reset = ops
+            .iter()
+            .position(|op| *op == RegionOp::ResetDestinationClip)
+            .expect("clip reset");
+        let copy = ops
+            .iter()
+            .position(|op| matches!(op, RegionOp::Copy(_)))
+            .expect("copy");
+        assert!(clip < backdrop && backdrop < commands && commands < reset && reset < copy);
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(op, RegionOp::Copy(_)))
+                .count(),
+            2
+        );
+        assert_eq!(ops.last(), Some(&RegionOp::Flush));
+        // The second rect gets its own clip before its backdrop; no reset between the two paints.
+        assert_eq!(
+            ops.iter()
+                .filter(|op| **op == RegionOp::ResetDestinationClip)
+                .count(),
+            1
+        );
+    }
+
+    /// A failed paint pass truncates before copies and appends clip cleanup; the caller then falls
+    /// back to a full repaint, so a partial backbuffer is never presented.
+    #[test]
+    fn failed_region_ops_never_copy_and_reset_the_clip() {
+        let [a, b] = rects();
+        let ops = region_ops(&[a, b], Some(RegionFailure::Commands(1)), true);
+        assert!(
+            ops.iter()
+                .all(|op| !matches!(op, RegionOp::Copy(_) | RegionOp::Flush))
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(op, RegionOp::PaintCommands(_)))
+                .count(),
+            2,
+            "the failing attempt is still present in the plan"
+        );
+        assert_eq!(
+            ops[ops.len() - 2..],
+            [RegionOp::ResetDestinationClip, RegionOp::ResetGcClip]
+        );
+        assert_eq!(
+            region_ops(&[], Some(RegionFailure::Clip(0)), false),
+            vec![RegionOp::ResetDestinationClip, RegionOp::ResetGcClip]
+        );
     }
 }

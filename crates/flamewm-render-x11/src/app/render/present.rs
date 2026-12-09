@@ -1,5 +1,55 @@
 use super::*;
 
+/// Whether the root payload identity changed. An in-place repaint of the same pixmap at the same
+/// origin and size is not a new desktop framebuffer, even though its pixels changed.
+fn desktop_frame_identity_changed(
+    previous: Option<(Pixmap, i32, i32, u32, u32)>,
+    current: (Pixmap, i32, i32, u32, u32),
+) -> bool {
+    previous != Some(current)
+}
+
+/// Pure Expose-restore decision. The bound pixmap only restores a complete frame: a region paint
+/// rewrites part of the backbuffer and leaves the rest at the previous frame, so an Expose of an
+/// area a moving window uncovered would otherwise restore stale pixels (the maroon band after a
+/// held-button titlebar move) until an unrelated resize forced a full repaint. `full_base_valid`
+/// is the backbuffer's region-paint base latch: false immediately after any region paint, true
+/// after a full paint.
+fn background_restores_exposure(
+    role: X11WindowRole,
+    backbuffer: Pixmap,
+    background_bound: Pixmap,
+    presented_size: Option<(u32, u32)>,
+    scene_size: (u32, u32),
+    full_base_valid: bool,
+) -> bool {
+    role == X11WindowRole::Desktop
+        && backbuffer != 0
+        && background_bound == backbuffer
+        && presented_size == Some(scene_size)
+        && full_base_valid
+}
+
+/// Read side of the Expose fast path, split out so a test can drive the production latch write
+/// through the same decision the live `exposure_restored_by_background` method uses.
+pub(crate) fn exposure_restored_from_state(
+    role: X11WindowRole,
+    backbuffer: Pixmap,
+    background_bound: Pixmap,
+    presented_size: Option<(u32, u32)>,
+    scene_size: (u32, u32),
+    latch: bool,
+) -> bool {
+    background_restores_exposure(
+        role,
+        backbuffer,
+        background_bound,
+        presented_size,
+        scene_size,
+        latch,
+    )
+}
+
 impl X11App {
     /// Present per SurfaceAlphaMode: composited/shape via backbuffer copy,
     /// opaque fallback paints flattened pixels (already flattened in pixel()).
@@ -33,9 +83,10 @@ impl X11App {
     }
 
     /// Publishes the presented desktop frame on the root ([`crate::backdrop::DESKTOP_FRAME_PROPERTY`])
-    /// with the next present serial. The window origin is only queried when the pixmap or size
-    /// changed.
-    pub(super) unsafe fn publish_desktop_frame(&mut self) {
+    /// with the next present serial. A cursor, hover, marquee or selection-only repaint uses the
+    /// same backbuffer, origin and size: readers already hold that framebuffer, so no property is
+    /// written and no serial is burned. Only a new pixmap, move or resize publishes again.
+    pub(super) unsafe fn publish_desktop_frame(&mut self, incremental: bool) {
         // The root origin is queried on every publish: the desktop can move (XMoveResizeWindow)
         // without its backbuffer or size changing, and readers would then sample the wrong rect.
         let root = unsafe { XRootWindow(self.display, self.screen) };
@@ -63,6 +114,12 @@ impl X11App {
                 (x, y)
             }
         };
+        let identity = (self.backbuffer, x, y, self.width, self.height);
+        if incremental
+            && !desktop_frame_identity_changed(self.published_desktop_frame_identity, identity)
+        {
+            return;
+        }
         let serial = self
             .published_desktop_frame
             .map_or(0, |last| last.wrapping_add(1));
@@ -89,6 +146,7 @@ impl X11App {
             );
         }
         self.published_desktop_frame = Some(serial);
+        self.published_desktop_frame_identity = Some(identity);
     }
 
     /// Deletes the published desktop frame: its pixmap is about to be freed.
@@ -97,6 +155,7 @@ impl X11App {
         let atom = unsafe { self.desktop_frame_atom() };
         unsafe { XDeleteProperty(self.display, root, atom) };
         self.published_desktop_frame = None;
+        self.published_desktop_frame_identity = None;
     }
 
     pub(super) unsafe fn desktop_frame_atom(&mut self) -> Atom {
@@ -115,10 +174,14 @@ impl X11App {
     /// surface every moving window and outline exposes; other surfaces keep repainting, since a
     /// resize can leave their window edges different from the retained backbuffer.
     pub(crate) fn exposure_restored_by_background(&self) -> bool {
-        self.role == X11WindowRole::Desktop
-            && self.backbuffer != 0
-            && self.background_bound == self.backbuffer
-            && self.presented_size == Some((self.width, self.height))
+        exposure_restored_from_state(
+            self.role,
+            self.backbuffer,
+            self.background_bound,
+            self.presented_size,
+            (self.width, self.height),
+            self.region_base_valid,
+        )
     }
 
     pub(super) fn release_retired_after_bind(&mut self) {
@@ -214,5 +277,137 @@ impl X11App {
             unsafe { XFlush(self.display) };
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod desktop_frame_publication_tests {
+    use super::desktop_frame_identity_changed;
+
+    #[test]
+    fn marquee_repaint_into_same_framebuffer_does_not_publish() {
+        let identity = (7, 0, 0, 1920, 1080);
+        assert!(!desktop_frame_identity_changed(Some(identity), identity));
+    }
+
+    #[test]
+    fn first_publish_new_pixmap_move_and_resize_do_publish() {
+        let identity = (7, 0, 0, 1920, 1080);
+        assert!(desktop_frame_identity_changed(None, identity));
+        assert!(desktop_frame_identity_changed(
+            Some(identity),
+            (8, 0, 0, 1920, 1080)
+        ));
+        assert!(desktop_frame_identity_changed(
+            Some(identity),
+            (7, 10, 0, 1920, 1080)
+        ));
+        assert!(desktop_frame_identity_changed(
+            Some(identity),
+            (7, 0, 0, 3840, 1080)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod exposure_restore_tests {
+    use super::super::{PixelRegion, RedrawPlan, redraw_finish_plan, write_redraw_finish};
+    use super::{X11WindowRole, background_restores_exposure, exposure_restored_from_state};
+
+    /// A held-button titlebar move uncovers desktop pixels. Only a fully presented backbuffer may
+    /// restore them: a region paint leaves part of the pixmap at the previous frame, which was the
+    /// stale maroon band that survived until a resize forced a full repaint.
+    #[test]
+    fn a_region_painted_backbuffer_cannot_restore_a_move_exposure() {
+        let size = (1600, 900);
+        let restored = |base_valid| {
+            background_restores_exposure(X11WindowRole::Desktop, 7, 7, Some(size), size, base_valid)
+        };
+        assert!(
+            restored(true),
+            "a full frame is still restored by the server"
+        );
+        assert!(!restored(false), "a mixed region-paint frame must repaint");
+    }
+
+    /// Regression for the stale-repaint loop: render.rs clears the latch when a Region paint
+    /// starts and must keep it false when that paint completes. The Expose after it must repaint,
+    /// not restore the mixed old/new backbuffer. A later Full redraw restores the fast path.
+    #[test]
+    fn expose_after_a_completed_region_redraw_repaints() {
+        let size = (1600, 900);
+        let region = PixelRegion {
+            x: 10,
+            y: 20,
+            width: 120,
+            height: 8,
+        };
+        // Drive the exact latch write redraw performs, then feed that latch through the same
+        // read path the Expose handler uses.
+        let mut latch = true;
+        write_redraw_finish(&mut latch, RedrawPlan::Region(region));
+        assert!(
+            !latch,
+            "a completed Region redraw must not restore a full base"
+        );
+        assert!(
+            !exposure_restored_from_state(X11WindowRole::Desktop, 7, 7, Some(size), size, latch),
+            "Expose after a region redraw must repaint instead of restoring stale pixels"
+        );
+        write_redraw_finish(&mut latch, RedrawPlan::Full);
+        assert!(latch);
+        assert!(
+            exposure_restored_from_state(X11WindowRole::Desktop, 7, 7, Some(size), size, latch),
+            "Full-frame fast path is preserved"
+        );
+        // Pure plan checks stay, but are no longer the whole regression test.
+        assert!(!redraw_finish_plan(RedrawPlan::Region(region)).base_valid);
+        assert!(redraw_finish_plan(RedrawPlan::Full).base_valid);
+    }
+
+    /// The other guards stay intact: only the bound desktop pixmap at the current size counts.
+    #[test]
+    fn exposure_restore_is_scoped_to_the_current_bound_desktop_frame() {
+        let size = (1600, 900);
+        assert!(!background_restores_exposure(
+            X11WindowRole::Normal,
+            7,
+            7,
+            Some(size),
+            size,
+            true,
+        ));
+        assert!(!background_restores_exposure(
+            X11WindowRole::Desktop,
+            7,
+            8,
+            Some(size),
+            size,
+            true,
+        ));
+        assert!(!background_restores_exposure(
+            X11WindowRole::Desktop,
+            7,
+            7,
+            None,
+            size,
+            true,
+        ));
+        assert!(!background_restores_exposure(
+            X11WindowRole::Desktop,
+            7,
+            7,
+            Some((1280, 800)),
+            size,
+            true,
+        ));
+        assert!(!background_restores_exposure(
+            X11WindowRole::Desktop,
+            0,
+            0,
+            Some(size),
+            size,
+            true,
+        ));
     }
 }

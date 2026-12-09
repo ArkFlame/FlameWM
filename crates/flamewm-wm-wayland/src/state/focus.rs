@@ -39,7 +39,12 @@ impl State {
         if let Some(window) = id.and_then(|id| self.x11_window(id)).cloned() {
             self.set_x11_input_focus(&window);
         }
-        self.request_redraw();
+        // The geometry configure above is now outstanding: painting its new model rect with the
+        // client's old buffer would be the intermediate scene rebuild the transaction avoids. The
+        // ack (or the bounded recovery timer) requests the one final paint instead.
+        if !self.geometry_transaction_pending() {
+            self.request_redraw();
+        }
     }
 
     /// Keeps the keyboard on the lock surface while locked.

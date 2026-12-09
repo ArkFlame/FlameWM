@@ -1,7 +1,7 @@
 //! Local wall-clock time through the C library, since std has no local-time API.
 use std::ffi::{c_char, c_int, c_long};
 use std::mem::MaybeUninit;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Broken-down local time; the lock screen only needs these fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,28 @@ unsafe extern "C" {
     fn localtime_r(time: *const c_long, out: *mut Tm) -> *mut Tm;
 }
 
+/// Delay from an elapsed Unix timestamp to the next wall-clock minute boundary.
+/// Local time zones use whole-minute offsets, so the Unix second is enough here.
+fn delay_to_next_minute(elapsed: Duration) -> Duration {
+    let seconds = elapsed.as_secs() % 60;
+    let nanos = u64::from(elapsed.subsec_nanos());
+    if seconds == 0 && nanos == 0 {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_secs(60 - seconds) - Duration::from_nanos(nanos)
+    }
+}
+
+/// Delay until the next minute boundary. Falls back to a full minute if the
+/// system clock is before the Unix epoch.
+#[must_use]
+pub fn minute_timer_delay() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(delay_to_next_minute)
+        .unwrap_or(Duration::from_secs(60))
+}
+
 /// Current local time, or `None` if the clock or C library cannot convert it.
 #[must_use]
 pub fn local_now() -> Option<LocalTime> {
@@ -56,4 +78,29 @@ pub fn local_now() -> Option<LocalTime> {
         hour: u8::try_from(tm.tm_hour).ok()?,
         minute: u8::try_from(tm.tm_min).ok()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minute_timer_fires_at_the_next_wall_minute() {
+        assert_eq!(
+            delay_to_next_minute(Duration::ZERO),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            delay_to_next_minute(Duration::from_millis(10_500)),
+            Duration::from_millis(49_500)
+        );
+        assert_eq!(
+            delay_to_next_minute(Duration::from_secs(59) + Duration::from_millis(900)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            delay_to_next_minute(Duration::from_secs(120)),
+            Duration::from_secs(60)
+        );
+    }
 }

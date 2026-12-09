@@ -158,6 +158,15 @@ pub(crate) struct ShellLoop {
     /// Epoch second of the last panel clock projection; one wall second is painted once even
     /// when the reactor minute timer and the shell deadline land on the same second.
     pub(crate) clock_projected_sec: Option<i64>,
+    /// Last clock text written to the panel documents; a tick that formats the same
+    /// minute or second writes no document node and shapes no glyphs again.
+    pub(crate) clock_text_cache: flamewm_shell::effect_deps::TextCache,
+    /// Root-content generation shared by every translucent shell surface. Bumped only
+    /// when root children change, never by pointer motion or a dock slide.
+    pub(crate) effect_generation: u64,
+    /// Surface and popup backdrop percents last installed; the same surface and
+    /// material are not registered twice.
+    pub(crate) popup_backdrop_percents: Option<(flamewm_ui_x11::SurfaceHandle, (u8, u8))>,
     pub(crate) audio_tab: AudioTab,
     pub(crate) audio_settings: AudioSettings,
     cursor_theme: flamewm_shell::cursor_theme::CursorThemeSync,
@@ -323,6 +332,9 @@ impl ShellLoop {
             clock_next_at: None,
             clock_settings_key: None,
             clock_projected_sec: None,
+            clock_text_cache: flamewm_shell::effect_deps::TextCache::default(),
+            effect_generation: 0,
+            popup_backdrop_percents: None,
             audio_tab: AudioTab::default(),
             audio_settings: AudioSettings::default(),
             cursor_theme: flamewm_shell::cursor_theme::CursorThemeSync::default(),
@@ -382,6 +394,33 @@ impl ShellLoop {
             start_icons_stale: false,
             pointer_position: None,
         })
+    }
+
+    /// One shared root-content generation for every backdrop consumer. The flag is
+    /// consumed at most once per real change; later consumers in the same turn see
+    /// the same generation and skip their blur work.
+    pub(super) fn take_effect_generation(&mut self, runtime: &mut SurfaceRuntime) -> u64 {
+        if runtime.take_root_changed() {
+            self.effect_generation = self.effect_generation.wrapping_add(1);
+        }
+        self.effect_generation
+    }
+
+    /// Installs popup backdrop percents only when they actually changed. Native
+    /// `set_popup_backdrop` is an unconditional assignment, so a hover or a
+    /// settings pass with the same material used to touch every popup surface.
+    pub(super) fn set_popup_backdrop_cached(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        surface: flamewm_ui_x11::SurfaceHandle,
+        percents: (u8, u8),
+    ) -> Result<(), UiBackendError> {
+        if self.popup_backdrop_percents == Some((surface, percents)) {
+            return Ok(());
+        }
+        runtime.set_popup_backdrop(surface, Some(percents))?;
+        self.popup_backdrop_percents = Some((surface, percents));
+        Ok(())
     }
 }
 

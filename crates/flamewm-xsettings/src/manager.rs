@@ -90,6 +90,9 @@ pub struct XSettingsManager<P: ManagerPort> {
     window: u32,
     state: PublishedState,
     ownership: ManagerOwnership,
+    /// Last input accepted by `republish`. An identical input maps to the same
+    /// settings table, so repeating it can skip the whole table rebuild.
+    last_input: Option<XSettingsInput>,
 }
 
 impl<P: ManagerPort> XSettingsManager<P> {
@@ -156,6 +159,12 @@ impl<P: ManagerPort> XSettingsManager<P> {
     /// Returns `true` when a new serial was written, `false` for a no-op or when
     /// the manager has lost the selection (a lost manager never writes).
     pub fn publish(&mut self, desired: &BTreeMap<String, XSettingsValue>) -> FlameResult<bool> {
+        // A direct table publish invalidates any input-level dedup: the caller owns the table.
+        self.last_input = None;
+        self.publish_desired(desired)
+    }
+
+    fn publish_desired(&mut self, desired: &BTreeMap<String, XSettingsValue>) -> FlameResult<bool> {
         self.drain_events()?;
         if self.ownership != ManagerOwnership::Owned {
             return Ok(false);
@@ -170,10 +179,21 @@ impl<P: ManagerPort> XSettingsManager<P> {
     }
 
     /// Typed republish entry point for the WM settings-change path: publishes
-    /// [`published_settings`] for `input` (only on change). Lost-selection
-    /// handling is inside [`Self::publish`].
+    /// [`published_settings`] for `input` (only on change). An input equal to the
+    /// last accepted one skips rebuilding and diffing the table; the manager
+    /// connection is still drained so a `SelectionClear` is never missed.
     pub fn republish(&mut self, input: &XSettingsInput) -> FlameResult<bool> {
-        self.publish(&published_settings(input))
+        if self.last_input.as_ref() == Some(input) {
+            return self.drain_events().map(|_| false);
+        }
+        let desired = published_settings(input);
+        let published = self.publish_desired(&desired)?;
+        if self.ownership == ManagerOwnership::Owned {
+            // `Ok(false)` here means the table already matched the published state,
+            // so this input is now the one that describes the current state.
+            self.last_input = Some(input.clone());
+        }
+        Ok(published)
     }
 }
 
@@ -203,6 +223,7 @@ pub fn acquire_manager<P: ManagerPort>(
         window,
         state: PublishedState::default(),
         ownership: ManagerOwnership::Owned,
+        last_input: None,
     };
     manager.publish(desired)?;
     Ok(manager)
@@ -377,6 +398,34 @@ mod tests {
             manager.port().calls.last(),
             Some(Call::Write { window: WINDOW, .. })
         ));
+    }
+
+    #[test]
+    fn republish_is_a_no_op_for_an_unchanged_input() {
+        let mut manager = claimed();
+        let input = XSettingsInput::default();
+        assert!(
+            !manager.republish(&input).expect("state starts at default"),
+            "default input already matches the published table"
+        );
+        let serial = manager.state().serial;
+        let calls = manager.port().calls.len();
+        assert!(!manager.republish(&input).expect("repeat is a no-op"));
+        assert_eq!(manager.state().serial, serial);
+        assert_eq!(manager.port().calls.len(), calls);
+
+        let changed = light_input();
+        assert!(
+            manager
+                .republish(&changed)
+                .expect("changed input publishes")
+        );
+        assert_eq!(manager.state().serial, serial + 1);
+        assert!(
+            !manager
+                .republish(&changed)
+                .expect("changed input is now current")
+        );
     }
 
     fn claimed() -> XSettingsManager<FakePort> {

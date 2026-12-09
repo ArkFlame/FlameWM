@@ -29,21 +29,28 @@ const DEFAULT_SURFACE_RIM_PERCENT: u8 = crate::glass::DARK.rim_percent;
 pub fn surface_fill(snapshot: &SettingsSnapshot) -> SurfaceFill {
     // highContrast is the opaque palette surface whatever the glass keys say; check it before the
     // full appearance build it would discard (the same order `dock_fill` uses).
-    if crate::glass::high_contrast_from_settings(snapshot) {
+    let high_contrast = crate::glass::high_contrast_from_settings(snapshot);
+    if high_contrast {
         return SurfaceFill {
             rgb: crate::glass::palette_from_settings(snapshot).surface.0,
             alpha: 255,
             width: 1,
         };
     }
-    surface_fill_with(snapshot, crate::glass::appearance_from_settings(snapshot))
+    surface_fill_with(
+        snapshot,
+        crate::glass::appearance_from_settings(snapshot),
+        high_contrast,
+    )
 }
 
 /// [`surface_fill`] for a caller that already resolved the appearance, so one projection resolves
-/// the settings once instead of once per surface it paints.
+/// the settings once instead of once per surface it paints. `high_contrast` is that caller's
+/// already-checked flag.
 fn surface_fill_with(
     snapshot: &SettingsSnapshot,
     appearance: crate::glass::Appearance,
+    high_contrast: bool,
 ) -> SurfaceFill {
     // Menus, popups and Start take the GlassRegular resolver: alpha comes from glassOpacityPercent,
     // reduceTransparency makes it opaque. `surfaceColor` stays the user tint when glass is translucent.
@@ -56,7 +63,8 @@ fn surface_fill_with(
         },
     );
     // highContrast: the opaque surface is the palette surface (pure black on Dark, white on Light).
-    let rgb = if crate::glass::high_contrast_from_settings(snapshot) {
+    // The caller already checked the setting; re-reading it here would repeat that map lookup.
+    let rgb = if high_contrast {
         crate::glass::palette_from_settings(snapshot).surface.0
     } else if appearance.reduce_transparency {
         material.tint_rgb
@@ -130,7 +138,8 @@ pub fn dock_fill(snapshot: &SettingsSnapshot) -> SurfaceFill {
     // highContrast (WCAG 1.4.11): the taskbar and its capsules take the opaque palette surface, the
     // same as menus and Start, whatever the Dock material, tint or glass alpha says. Checked before
     // the appearance build it would discard.
-    if crate::glass::high_contrast_from_settings(snapshot) {
+    let high_contrast = crate::glass::high_contrast_from_settings(snapshot);
+    if high_contrast {
         return SurfaceFill {
             rgb: crate::glass::palette_from_settings(snapshot).surface.0,
             alpha: 255,
@@ -149,7 +158,7 @@ pub fn dock_fill(snapshot: &SettingsSnapshot) -> SurfaceFill {
     let appearance = crate::glass::appearance_from_settings(snapshot);
     // Inherit is the shared surface: same surfaceColor, glass alpha and reduce-transparency solid
     // as popups and widgets, so the taskbar cannot drift from them.
-    let mut fill = surface_fill_with(snapshot, appearance);
+    let mut fill = surface_fill_with(snapshot, appearance, high_contrast);
     // Light ink is dark: a translucent light bar over a dark wallpaper reads as dark glass
     // with dark text (Pass 12). Only the taskbar takes the floor; popups keep the glass alpha.
     if appearance.light && !appearance.reduce_transparency {
@@ -1005,5 +1014,43 @@ mod high_contrast_tests {
     fn default_menu_fill_stays_translucent() {
         let fill = surface_fill(&SettingsSnapshot::new(1));
         assert_ne!(fill.alpha, 255);
+    }
+}
+
+#[cfg(test)]
+mod cached_surface_fill_tests {
+    use super::*;
+
+    fn snapshot(revision: u64, pairs: &[(&str, SettingValue)]) -> SettingsSnapshot {
+        let mut snapshot = SettingsSnapshot::new(revision);
+        for (key, value) in pairs {
+            snapshot.values.insert((*key).into(), value.clone());
+        }
+        snapshot
+    }
+
+    fn custom_pairs(opacity: u8) -> Vec<(&'static str, SettingValue)> {
+        vec![
+            ("surfaceCustom", SettingValue::Boolean(true)),
+            ("surfaceColor", SettingValue::Text("#336699".into())),
+            ("surfaceOpacity", SettingValue::Percent(opacity)),
+        ]
+    }
+
+    #[test]
+    fn fills_are_unchanged_when_only_the_revision_changes() {
+        let pairs = custom_pairs(50);
+        let first = snapshot(1, &pairs);
+        let derived = snapshot(2, &pairs);
+        assert_eq!(surface_fill(&first), surface_fill(&derived));
+        assert_eq!(dock_fill(&first), dock_fill(&derived));
+    }
+
+    #[test]
+    fn fills_track_changed_content_at_the_same_revision() {
+        let first = snapshot(1, &custom_pairs(50));
+        let changed = snapshot(1, &custom_pairs(80));
+        assert_ne!(surface_fill(&first), surface_fill(&changed));
+        assert_ne!(dock_fill(&first), dock_fill(&changed));
     }
 }

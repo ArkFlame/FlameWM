@@ -17,13 +17,111 @@ impl ScrollState {
     }
 }
 
-/// Damage for one surface frame: None skips redraw, Region is bounding-box
-/// repaint bookkeeping, Full rebuilds layout+paint. Merge takes max coverage.
+/// Maximum disjoint damage rectangles retained before the set collapses to one bounding rect.
+pub const DAMAGE_REGION_CAP: usize = 8;
+
+/// Two rects that overlap or share an edge can be one rect without losing coverage.
+fn overlaps_or_touches(a: Rect, b: Rect) -> bool {
+    a.x <= b.x + b.width.max(0.0)
+        && b.x <= a.x + a.width.max(0.0)
+        && a.y <= b.y + b.height.max(0.0)
+        && b.y <= a.y + a.height.max(0.0)
+}
+
+/// Conservative union of two rects, rounded outward by construction (inputs are whole pixels).
+fn bounding_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width.max(0.0)).max(b.x + b.width.max(0.0));
+    let y1 = (a.y + a.height.max(0.0)).max(b.y + b.height.max(0.0));
+    Rect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0.0),
+        height: (y1 - y0).max(0.0),
+    }
+}
+
+/// A bounded set of disjoint whole-pixel damage rectangles. Keeping the parts separate avoids
+/// promoting two distant small changes to `Full` merely because their bounding box is large.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DamageRegions {
+    rects: [Rect; DAMAGE_REGION_CAP],
+    len: usize,
+}
+
+impl DamageRegions {
+    /// Coalesces overlapping or edge-touching rects, drops empty ones, and returns `None` when
+    /// more than `DAMAGE_REGION_CAP` disjoint rects remain (the caller must then bound them).
+    #[must_use]
+    pub fn new(rects: &[Rect]) -> Option<Self> {
+        let mut set = Self {
+            rects: [Rect::default(); DAMAGE_REGION_CAP],
+            len: 0,
+        };
+        for &rect in rects {
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                continue;
+            }
+            set.push(rect)?;
+        }
+        (set.len > 0).then_some(set)
+    }
+
+    fn push(&mut self, rect: Rect) -> Option<()> {
+        let mut merged = rect;
+        // A merge can make the enlarged rect overlap an earlier entry, so restart the scan.
+        let mut i = 0;
+        while i < self.len {
+            if overlaps_or_touches(merged, self.rects[i]) {
+                merged = bounding_rect(merged, self.rects[i]);
+                self.rects[i] = self.rects[self.len - 1];
+                self.len -= 1;
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        if self.len == DAMAGE_REGION_CAP {
+            return None;
+        }
+        self.rects[self.len] = merged;
+        self.len += 1;
+        Some(())
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[Rect] {
+        &self.rects[..self.len]
+    }
+
+    #[must_use]
+    pub fn bounding_rect(self) -> Rect {
+        let mut rects = self.rects[..self.len].iter().copied();
+        let Some(first) = rects.next() else {
+            return Rect::default();
+        };
+        rects.fold(first, bounding_rect)
+    }
+
+    /// Rects are disjoint after construction, so the sum is exact coverage (no double count).
+    #[must_use]
+    pub fn total_area(self) -> f32 {
+        self.rects[..self.len]
+            .iter()
+            .map(|rect| rect.width.max(0.0) * rect.height.max(0.0))
+            .sum()
+    }
+}
+
+/// Damage for one surface frame: None skips redraw, Region is a bounding-box repaint, Regions
+/// keeps bounded disjoint boxes separate, Full rebuilds layout+paint. Merge preserves coverage.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SurfaceDamage {
     #[default]
     None,
     Region(Rect),
+    Regions(DamageRegions),
     Full,
 }
 
@@ -33,6 +131,16 @@ impl SurfaceDamage {
         matches!(self, Self::None)
     }
 
+    /// Single bounding rect for consumers that only support one clip, `None` for None/Full.
+    #[must_use]
+    pub fn bounding_rect(self) -> Option<Rect> {
+        match self {
+            Self::None | Self::Full => None,
+            Self::Region(rect) => Some(rect),
+            Self::Regions(regions) => Some(regions.bounding_rect()),
+        }
+    }
+
     #[must_use]
     pub fn merge(self, other: Self) -> Self {
         match (self, other) {
@@ -40,16 +148,28 @@ impl SurfaceDamage {
             (a, Self::None) => a,
             (Self::Full, _) | (_, Self::Full) => Self::Full,
             (Self::Region(a), Self::Region(b)) => {
-                let x0 = a.x.min(b.x);
-                let y0 = a.y.min(b.y);
-                let x1 = (a.x + a.width.max(0.0)).max(b.x + b.width.max(0.0));
-                let y1 = (a.y + a.height.max(0.0)).max(b.y + b.height.max(0.0));
-                Self::Region(Rect {
-                    x: x0,
-                    y: y0,
-                    width: (x1 - x0).max(0.0),
-                    height: (y1 - y0).max(0.0),
-                })
+                if overlaps_or_touches(a, b) {
+                    Self::Region(bounding_rect(a, b))
+                } else {
+                    DamageRegions::new(&[a, b])
+                        .map_or_else(|| Self::Region(bounding_rect(a, b)), Self::Regions)
+                }
+            }
+            (Self::Region(rect), Self::Regions(set)) | (Self::Regions(set), Self::Region(rect)) => {
+                let mut set = set;
+                match set.push(rect) {
+                    Some(()) => Self::Regions(set),
+                    None => Self::Region(bounding_rect(set.bounding_rect(), rect)),
+                }
+            }
+            (Self::Regions(a), Self::Regions(b)) => {
+                let mut set = a;
+                for &rect in b.as_slice() {
+                    if set.push(rect).is_none() {
+                        return Self::Region(bounding_rect(a.bounding_rect(), b.bounding_rect()));
+                    }
+                }
+                Self::Regions(set)
             }
         }
     }

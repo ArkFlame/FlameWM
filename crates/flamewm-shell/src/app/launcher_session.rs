@@ -226,12 +226,16 @@ impl ShellLoop {
     }
 
     /// Installs the Launcher backdrop percents from settings, as the Start popup does.
-    fn apply_launcher_backdrop(&self, runtime: &mut SurfaceRuntime) {
-        let Some(settings) = self.settings_cache.as_ref() else {
+    fn apply_launcher_backdrop(&mut self, runtime: &mut SurfaceRuntime) {
+        let percents = self
+            .settings_cache
+            .as_ref()
+            .map(crate::entry::settings_projection::surface_backdrop_percents);
+        let Some(percents) = percents else {
             return;
         };
-        let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);
-        if let Err(error) = runtime.set_popup_backdrop(self.surfaces.launcher, Some(percents)) {
+        let surface = self.surfaces.launcher;
+        if let Err(error) = self.set_popup_backdrop_cached(runtime, surface, percents) {
             eprintln!("flamewm-shell: launcher backdrop failed (nonfatal): {error:?}");
         }
     }

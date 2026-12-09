@@ -46,10 +46,13 @@ impl ShellLoop {
             InteractionOrigin::Ignore => return Ok(()),
             InteractionOrigin::Output(output) => output,
         };
+        // Pointer motion dominates this route. One shared snapshot handle serves the
+        // connectivity check and the interaction context; the second acquisition
+        // used to be a second borrow of the shell on every event.
+        let snapshot = self.shell.snapshot_rc();
         if !interaction_origin_is_connected(
             &output,
-            self.shell
-                .snapshot()
+            snapshot
                 .displays
                 .outputs
                 .iter()
@@ -58,7 +61,6 @@ impl ShellLoop {
         {
             return Ok(());
         }
-        let snapshot = self.shell.snapshot();
         let interaction = InteractionContext {
             source_surface: event.surface,
             output: output.clone(),

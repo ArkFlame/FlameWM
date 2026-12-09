@@ -61,7 +61,7 @@ pub fn project_clock_time_at(
     now: DateTime<Local>,
     display: ClockDisplay,
 ) -> Result<(), String> {
-    document.text("clock-time", clock_time_text(display, now))
+    document.text_ref("clock-time", &clock_time_text(display, now))
 }
 
 #[must_use]

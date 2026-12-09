@@ -1,5 +1,6 @@
 //! Pointer input: motion, hit routing, focus-follows-mouse, and axis scrolling.
 
+use super::hit_cache::{cached_managed_hit, invalidate_managed_hit};
 use super::*;
 use smithay::input::pointer::{CursorIcon, PointerHandle, RelativeMotionEvent};
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
@@ -237,6 +238,8 @@ impl State {
                     if let Some(rect) = feedback.live {
                         self.model.set_rect(id, rect);
                         rect_changed = previous_rect != Some(rect);
+                        // `set_rect` bumps the model revision on a real change; a repeated
+                        // sub-pixel step leaves both the hit cache and the revision untouched.
                         // Only a cross-output step can change this window's home output (and with
                         // it `wl_surface.enter` and the fractional scale). Rebuilding every
                         // toplevel's home on each in-output step allocates a string and clones a
@@ -355,12 +358,10 @@ impl State {
         };
         // A grab branch that already requested the scene paint must not repeat the request, and
         // an event at the same point moves no cursor: there is nothing for the frame to show.
-        if !painted {
-            if scene_changed {
-                self.request_paint();
-            } else if previous != location {
-                self.request_pointer_motion_paint();
-            }
+        match motion_paint(painted, scene_changed, previous != location) {
+            MotionPaint::Scene => self.request_paint(),
+            MotionPaint::Pointer => self.request_pointer_motion_paint(),
+            MotionPaint::None => {}
         }
         let managed_hit = target.managed_hit;
         self.pointer_hit = managed_hit;
@@ -640,6 +641,8 @@ impl State {
         self.pointer = location;
         self.raw_pointer = location;
         self.pointer_hit = None;
+        // A warp is a scene change outside the motion path: never answer from the old point.
+        invalidate_managed_hit();
         self.request_cursor_paint();
     }
 
@@ -703,7 +706,11 @@ impl State {
                 })
             }
             SceneItem::Managed(id) => {
-                let hit = (*managed.get_or_insert_with(|| self.model.hit(location.x, location.y)))?;
+                // One cached classification per point per model generation: an unchanged point
+                // does not rebuild every frame rectangle in the stack. Surface focus, popups and
+                // input regions are still resolved below by the live scene walk.
+                let hit =
+                    (*managed.get_or_insert_with(|| cached_managed_hit(&self.model, location)))?;
                 let hit_id = match hit {
                     Hit::Button(window, _)
                     | Hit::Titlebar(window)
@@ -887,6 +894,28 @@ pub(super) fn motion_needs_scene(before: Option<Hit>, after: Option<Hit>) -> boo
     hover_button(before) != hover_button(after)
 }
 
+/// The single paint one motion event owes. A grab branch that already requested the paint wins;
+/// otherwise a scene change wins over a cursor move, and a stationary event owes nothing. Keeping
+/// the choice in one pure decision prevents a grab and the common tail from queueing two frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MotionPaint {
+    None,
+    Pointer,
+    Scene,
+}
+
+pub(super) fn motion_paint(painted: bool, scene_changed: bool, moved: bool) -> MotionPaint {
+    if painted {
+        MotionPaint::None
+    } else if scene_changed {
+        MotionPaint::Scene
+    } else if moved {
+        MotionPaint::Pointer
+    } else {
+        MotionPaint::None
+    }
+}
+
 /// Surface-local region test; the protocol region is in integer surface coordinates.
 fn region_hit(
     region: &smithay::wayland::compositor::RegionAttributes,
@@ -937,6 +966,17 @@ mod motion_repaint_tests {
         assert!(!motion_needs_scene(Some(min), Some(min)));
     }
 
+    /// One event owes at most one paint: a grab's own request suppresses the tail, a scene change
+    /// beats a cursor move, and a duplicate event at the same point owes nothing.
+    #[test]
+    fn motion_owes_exactly_one_coalesced_paint() {
+        assert_eq!(motion_paint(false, false, false), MotionPaint::None);
+        assert_eq!(motion_paint(false, false, true), MotionPaint::Pointer);
+        assert_eq!(motion_paint(false, true, true), MotionPaint::Scene);
+        assert_eq!(motion_paint(true, true, true), MotionPaint::None);
+        assert_eq!(motion_paint(true, false, false), MotionPaint::None);
+    }
+
     /// Scene-building count over one simulated second of desktop motion at 1 kHz with a titlebar
     /// crossing: the pure decision gives one scene rebuild per button-hover transition, and every
     /// other event is a cursor paint on the cached scene.
@@ -982,6 +1022,40 @@ mod pointer_constraint_tests {
         assert!(!constraint_wanted(true, Some(false)));
         assert!(!constraint_wanted(false, None));
         assert!(!constraint_wanted(false, Some(true)));
+    }
+
+    /// A changed input region must be observed on the next stationary event: the surface tree is
+    /// still walked, and the region test rounds surface-local coordinates to integer surface pixels.
+    #[test]
+    fn input_region_change_is_observed_without_motion() {
+        use smithay::utils::Rectangle;
+        use smithay::wayland::compositor::{RectangleKind, RegionAttributes};
+
+        let region = RegionAttributes {
+            rects: vec![
+                (RectangleKind::Add, Rectangle::from_size((10, 10).into())),
+                (RectangleKind::Subtract, Rectangle::from_size((5, 5).into())),
+            ],
+        };
+        assert!(!region_hit(&region, (4.4, 4.4).into()));
+        assert!(region_hit(&region, (5.2, 5.4).into()));
+        assert!(region_hit(&region, (9.4, 9.4).into()));
+
+        // The same point with a different region flips the decision with no pointer motion: the
+        // check is on the live region, never on the cached decoration hit.
+        assert!(!constraint_wanted(
+            true,
+            Some(region_hit(&region, (4.0, 4.0).into()))
+        ));
+        assert!(constraint_wanted(
+            true,
+            Some(region_hit(&region, (5.0, 5.0).into()))
+        ));
+        let empty = RegionAttributes::default();
+        assert!(!constraint_wanted(
+            true,
+            Some(region_hit(&empty, (5.0, 5.0).into()))
+        ));
     }
 
     #[test]

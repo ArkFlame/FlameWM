@@ -10,10 +10,13 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::OnceLock;
 
+use flamewm_profiler::CounterPoint;
 use smithay::delegate_xwayland_shell;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode as CalloopMode, PostAction};
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::x11rb::connection::Connection;
 use smithay::reexports::x11rb::protocol::Event as X11Event;
 use smithay::reexports::x11rb::protocol::xproto::{
@@ -36,6 +39,75 @@ use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 
 use crate::model::{Rect, ResizeEdge as Edge, WindowId};
 use crate::state::{Grab, State};
+
+/// Opt-in X11 request counter. Same cached `OnceLock<CounterPoint>` shape used
+/// by other FlameWM counters, but the registry slot is resolved only while
+/// profiling is on: a disabled hit reads the cached profiler config and takes
+/// one branch, with no CounterPoint allocation or relaxed `fetch_add`; an
+/// enabled hit performs one relaxed `fetch_add` per call.
+struct X11Counter {
+    slot: OnceLock<CounterPoint>,
+    label: &'static str,
+    #[cfg(test)]
+    observed: std::sync::atomic::AtomicU64,
+}
+
+impl X11Counter {
+    const fn new(label: &'static str) -> Self {
+        Self {
+            slot: OnceLock::new(),
+            label,
+            #[cfg(test)]
+            observed: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn add_when(&'static self, profiling: bool, n: u64) {
+        if !profiling {
+            return;
+        }
+        self.slot
+            .get_or_init(|| CounterPoint::new(self.label))
+            .increment_by(n);
+        #[cfg(test)]
+        self.observed
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn hit_when(&'static self, profiling: bool) {
+        self.add_when(profiling, 1);
+    }
+
+    #[inline]
+    fn hit(&'static self) {
+        self.hit_when(flamewm_profiler::enabled());
+    }
+
+    #[inline]
+    fn add(&'static self, n: u64) {
+        self.add_when(flamewm_profiler::enabled(), n);
+    }
+
+    #[cfg(test)]
+    fn observed(&self) -> u64 {
+        self.observed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Call-site counters record attempted X11 requests before the connection
+/// accepts them or a reply succeeds: reads, writes, focus, event-mask changes
+/// and batch groups all mean attempts. `configure_window` is the exception: it
+/// counts only ConfigureWindow paths known to issue a request, so a
+/// `raise_window` that finds the XID already top is not counted.
+static PROPERTY_READS: X11Counter = X11Counter::new("xwayland.x11.property_read");
+static PROPERTY_WRITES: X11Counter = X11Counter::new("xwayland.x11.property_write");
+static SET_INPUT_FOCUS: X11Counter = X11Counter::new("xwayland.x11.set_input_focus");
+static CONFIGURE_WINDOW: X11Counter = X11Counter::new("xwayland.x11.configure_window");
+static RESTACKS: X11Counter = X11Counter::new("xwayland.x11.restack");
+static EVENT_MASK_SELECTIONS: X11Counter = X11Counter::new("xwayland.x11.event_mask_selection");
+static READ32_MANY_GROUPS: X11Counter = X11Counter::new("xwayland.x11.read32_many_group");
 
 /// Window role as far as `FlameWM` cares about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +134,14 @@ pub struct Props {
     net_wm_state: Atom,
     fullscreen: Atom,
     net_wm_name: Atom,
+    /// `_NET_WM_CM_S0`, interned with the other startup atoms so the compositor claim needs no
+    /// extra blocking round trip.
+    cm_selection: Atom,
+    /// `_FLAMEWM_COMPOSITOR_BACKDROP`, interned with the other startup atoms.
+    compositor_backdrop: Atom,
+    /// Last X11 target given keyboard focus. Re-issuing `SetInputFocus` for the same window only
+    /// flushes the connection again, so identical focus requests are dropped.
+    last_focus: std::cell::Cell<Option<X11Window>>,
     /// Unmapped `InputOnly` window retaining the _`NET_WM_CM_S0` selection for `XWayland`.
     _compositor_owner: Option<X11Window>,
     /// Set once the Dock property event source is registered. Every Dock strut, corner and band
@@ -72,6 +152,18 @@ pub struct Props {
     /// Last complete X11 bottom-to-top stack sent by `sync_xwayland_stacking`. An unchanged order
     /// then re-issues no `ConfigureWindow` per window. `None` until a full pass succeeds.
     last_stack: std::cell::RefCell<Option<Vec<X11Window>>>,
+    /// XID -> internal window id for managed X11 clients. `manage_x11` and `forget_x11` are the
+    /// only mutators of `State::x11`, so this index is updated at every insert/remove/reuse and
+    /// makes the per-request XID lookup constant-time instead of a scan of all managed windows.
+    managed_ids: std::cell::RefCell<HashMap<X11Window, WindowId>>,
+    /// Map/associate/unmap fence per XID. XWayland can deliver a second map request, a late
+    /// associate or a duplicate unmap; without this, each one repeated property reads, focus
+    /// requests and a full restack.
+    lifecycles: std::cell::RefCell<HashMap<X11Window, SurfaceLifecycle>>,
+    /// Last geometry passed to `X11Surface::configure` per XID. Smithay 0.7 does not expose its
+    /// applied/pending configure rect, so FlameWM caches the rect it actually sent and drops a
+    /// repeated request for the same rect instead of reconfiguring the client.
+    configures: std::cell::RefCell<HashMap<X11Window, Rectangle<i32, Logical>>>,
 }
 
 /// Interns every name in one pipeline: all requests are queued, then the replies are collected.
@@ -105,6 +197,8 @@ impl Props {
             net_wm_state,
             fullscreen,
             net_wm_name,
+            cm_selection,
+            compositor_backdrop,
         ] = intern_atoms(
             &conn,
             [
@@ -120,6 +214,8 @@ impl Props {
                 "_NET_WM_STATE",
                 "_NET_WM_STATE_FULLSCREEN",
                 "_NET_WM_NAME",
+                "_NET_WM_CM_S0",
+                "_FLAMEWM_COMPOSITOR_BACKDROP",
             ],
         )?;
         let props = Self {
@@ -135,10 +231,16 @@ impl Props {
             net_wm_state,
             fullscreen,
             net_wm_name,
+            cm_selection,
+            compositor_backdrop,
+            last_focus: std::cell::Cell::new(None),
             _compositor_owner: None,
             event_driven: std::cell::Cell::new(false),
             watched_docks: HashSet::new(),
             last_stack: std::cell::RefCell::new(None),
+            managed_ids: std::cell::RefCell::new(HashMap::new()),
+            lifecycles: std::cell::RefCell::new(HashMap::new()),
+            configures: std::cell::RefCell::new(HashMap::new()),
             conn,
         };
         Ok(props)
@@ -147,6 +249,10 @@ impl Props {
     /// X-side keyboard focus: `XWayland` does not derive it from Wayland keyboard focus while we are
     /// the WM, so without this X clients receive no key events. Reuses the long-lived connection.
     pub fn set_input_focus(&self, window: X11Window) {
+        if !focus_request_needed(self.last_focus.get(), window) {
+            return;
+        }
+        SET_INPUT_FOCUS.hit();
         let focus = self.conn.set_input_focus(
             InputFocus::POINTER_ROOT,
             window,
@@ -154,7 +260,21 @@ impl Props {
         );
         if focus.is_ok() {
             let _ = self.conn.flush();
+            self.last_focus.set(Some(window));
         }
+    }
+
+    /// Forgets an XID that left the X11 scene. A later remap of the same XID must send focus again.
+    fn clear_focus(&self, window: X11Window) {
+        self.last_focus
+            .set(focus_after_remove(self.last_focus.get(), window));
+    }
+
+    /// Reconciles the latch with canonical focus on every restack, including focus changes to a
+    /// non-X11 window that never call `set_x11_input_focus` themselves.
+    fn reconcile_focus(&self, focused_xid: Option<X11Window>) {
+        self.last_focus
+            .set(focus_after_non_x11(self.last_focus.get(), focused_xid));
     }
 
     /// Duplicate the properties connection fd for calloop readiness; the X11 connection remains
@@ -167,13 +287,19 @@ impl Props {
     /// Select notifications before the initial property read so an intervening update is either
     /// reflected by that read or remains queued for the event source.
     fn watch_window(&mut self, window: X11Window) -> Result<(), Box<dyn Error>> {
+        // A remap of an already-watched XID needs no new event-mask request: the selection is
+        // still active and the second `check()` was a redundant X round trip.
+        if self.watched_docks.contains(&window) {
+            return Ok(());
+        }
+        EVENT_MASK_SELECTIONS.hit();
         self.conn
             .change_window_attributes(
                 window,
                 &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
             )?
             .check()?;
-        self.conn.flush()?;
+        // `check()` already flushed and waited for the reply; a second flush only repeats a syscall.
         self.watched_docks.insert(window);
         Ok(())
     }
@@ -184,13 +310,48 @@ impl Props {
         if !self.watched_docks.remove(&window) {
             return;
         }
+        EVENT_MASK_SELECTIONS.hit();
         if let Ok(cookie) = self.conn.change_window_attributes(
             window,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
         ) {
             let _ = cookie.check();
         }
-        let _ = self.conn.flush();
+    }
+
+    /// Applies one lifecycle event for an XID. `false` marks a duplicate or stale event that must
+    /// not issue X requests, focus changes, restacks or repaints.
+    fn note_lifecycle(&self, window: X11Window, event: SurfaceLifecycleEvent) -> bool {
+        let mut lifecycles = self.lifecycles.borrow_mut();
+        let current = lifecycles
+            .get(&window)
+            .copied()
+            .unwrap_or(SurfaceLifecycle::New);
+        let (next, changed) = lifecycle_transition(current, event);
+        if changed {
+            if next == SurfaceLifecycle::New {
+                lifecycles.remove(&window);
+            } else {
+                lifecycles.insert(window, next);
+            }
+        }
+        changed
+    }
+
+    /// Geometry the WM last applied to this XID, when it has configured it.
+    fn applied_configure(&self, window: X11Window) -> Option<Rectangle<i32, Logical>> {
+        self.configures.borrow().get(&window).copied()
+    }
+
+    /// Records a configure that was actually sent. The cached rect covers both Smithay's applied
+    /// and pending state without depending on API the pinned 0.7 surface does not expose.
+    fn note_configure(&self, window: X11Window, geometry: Rectangle<i32, Logical>) {
+        self.configures.borrow_mut().insert(window, geometry);
+    }
+
+    /// Drops the cached rect when the XID leaves the scene so reuse cannot suppress a configure.
+    fn forget_configure(&self, window: X11Window) {
+        self.configures.borrow_mut().remove(&window);
     }
 
     /// Drain queued watched X11 property events; values are fetched by the compositor callback.
@@ -198,7 +359,14 @@ impl Props {
         // Most drains see only managed-window property events, so the set is allocated on the
         // first relevant event instead of on every call.
         let mut affected = None;
-        while let Some(event) = self.conn.poll_for_event()? {
+        let mut drained = 0;
+        // Level-triggered readiness brings us back if a burst exceeds the budget; one callback
+        // must never spin on an unbounded stream of X11 property events.
+        while !drain_budget_done(drained) {
+            let Some(event) = self.conn.poll_for_event()? else {
+                break;
+            };
+            drained += 1;
             if let X11Event::PropertyNotify(event) = event
                 && self.watched_docks.contains(&event.window)
                 && (is_strut_property(event.atom, self.strut, self.strut_partial)
@@ -218,11 +386,7 @@ impl Props {
     /// that fact to X11 clients on this *private `XWayland` display* before launching Shell.
     /// Do not displace a pre-existing CM owner, and keep the owner window alive for our lifetime.
     fn claim_compositor(&mut self) -> Result<bool, Box<dyn Error>> {
-        let selection = self
-            .conn
-            .intern_atom(false, b"_NET_WM_CM_S0")?
-            .reply()?
-            .atom;
+        let selection = self.cm_selection;
         // Claim even when a previous owner is still recorded. A stale owner from an earlier
         // compositor on the same X server must not silence the backdrop/ARGB handshake; wlroots
         // does the same unconditionally in xwm.c (set_selection_owner for WM_S0 and NET_WM_CM_S0).
@@ -260,18 +424,21 @@ impl Props {
 
     fn publish_backdrop(&self) -> Result<(), Box<dyn Error>> {
         let root = self.conn.setup().roots[0].root;
-        let atom = self
-            .conn
-            .intern_atom(false, b"_FLAMEWM_COMPOSITOR_BACKDROP")?
-            .reply()?
-            .atom;
+        PROPERTY_WRITES.hit();
         self.conn
-            .change_property32(PropMode::REPLACE, root, atom, AtomEnum::CARDINAL, &[1])?
+            .change_property32(
+                PropMode::REPLACE,
+                root,
+                self.compositor_backdrop,
+                AtomEnum::CARDINAL,
+                &[1],
+            )?
             .check()?;
         Ok(())
     }
 
     fn read32(&self, window: X11Window, property: Atom, ty: AtomEnum) -> Vec<u32> {
+        PROPERTY_READS.hit();
         self.conn
             .get_property(false, window, property, ty, 0, 64)
             .ok()
@@ -283,6 +450,8 @@ impl Props {
     /// Reads several 32-bit properties in one pipelined batch. Every request is queued before
     /// the first reply is awaited, so N properties cost one round trip instead of N.
     fn read32_many(&self, requests: &[(X11Window, Atom, AtomEnum)]) -> Vec<Vec<u32>> {
+        READ32_MANY_GROUPS.hit();
+        PROPERTY_READS.add(requests.len() as u64);
         let cookies: Vec<_> = requests
             .iter()
             .map(|&(window, property, ty)| {
@@ -305,23 +474,30 @@ impl Props {
     /// One-time title read when mapping the window. X11 title strings are not in Wayland
     /// buffer pixels; the compositor needs the `WM_NAME` to paint its native titlebar.
     pub fn title(&self, window: X11Window) -> Option<String> {
-        for property in [self.net_wm_name, AtomEnum::WM_NAME.into()] {
-            let Ok(cookie) = self
-                .conn
-                .get_property(false, window, property, AtomEnum::ANY, 0, 256)
-            else {
-                continue;
-            };
-            let Ok(reply) = cookie.reply() else {
-                continue;
-            };
-            let value = String::from_utf8_lossy(&reply.value);
-            let title = value.split('\0').next().unwrap_or("").trim();
-            if !title.is_empty() {
-                return Some(title.to_owned());
-            }
-        }
-        None
+        // Queue both name requests before awaiting either reply: one round trip instead of two
+        // when a client publishes only the legacy `WM_NAME`. Reply order matches request order,
+        // so `_NET_WM_NAME` still wins over `WM_NAME`.
+        PROPERTY_READS.add(2);
+        let cookies = [
+            self.conn
+                .get_property(false, window, self.net_wm_name, AtomEnum::ANY, 0, 256),
+            self.conn.get_property(
+                false,
+                window,
+                u32::from(AtomEnum::WM_NAME),
+                AtomEnum::ANY,
+                0,
+                256,
+            ),
+        ];
+        let values = cookies.map(|cookie| {
+            cookie
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|reply| reply.value)
+                .unwrap_or_default()
+        });
+        title_from_values(&values)
     }
 
     /// `_NET_WM_STATE_FULLSCREEN` set before the map request, which smithay does not report.
@@ -435,6 +611,123 @@ fn parse_window_material(values: &[u32]) -> (u8, u8) {
     }
 }
 
+/// Whether `SetInputFocus` changes protocol state. The same target twice is a no-op; dropping it
+/// avoids a second flush of the X connection on repeated focus requests.
+fn focus_request_needed(last: Option<X11Window>, next: X11Window) -> bool {
+    last != Some(next)
+}
+
+/// Drops a latched X focus target when that XID is unmapped or destroyed. Without this the next
+/// map and refocus of the same XID is mistaken for a duplicate and `SetInputFocus` is skipped.
+fn focus_after_remove(last: Option<X11Window>, removed: X11Window) -> Option<X11Window> {
+    if last == Some(removed) { None } else { last }
+}
+
+/// Drops the latch when canonical focus no longer names that X11 window. `focused_xid` is `None`
+/// for a Wayland window or no focus at all, so returning to X11 must reassert `SetInputFocus`.
+fn focus_after_non_x11(
+    last: Option<X11Window>,
+    focused_xid: Option<X11Window>,
+) -> Option<X11Window> {
+    if last.is_some() && focused_xid != last {
+        None
+    } else {
+        last
+    }
+}
+
+/// Per-XID progress through smithay's map/associate/unmap callbacks. `New` means no map has been
+/// handled for this XID yet; `Associated` means the `wl_surface` has arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceLifecycle {
+    New,
+    Mapped,
+    Associated,
+}
+
+/// Callback delivered for one X11 XID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceLifecycleEvent {
+    Map,
+    Associate,
+    Remove,
+}
+
+/// Idempotent lifecycle step. `false` means the event is a duplicate or stale and calls no X or
+/// compositor work; a completed unmap returns to `New` so a reused XID can map again.
+fn lifecycle_transition(
+    current: SurfaceLifecycle,
+    event: SurfaceLifecycleEvent,
+) -> (SurfaceLifecycle, bool) {
+    use SurfaceLifecycle as S;
+    use SurfaceLifecycleEvent as E;
+    match (current, event) {
+        (S::New, E::Map) => (S::Mapped, true),
+        (S::Mapped, E::Associate) => (S::Associated, true),
+        (S::Mapped | S::Associated, E::Remove) => (S::New, true),
+        (S::Mapped | S::Associated, E::Map)
+        | (S::Associated, E::Associate)
+        | (S::New, E::Associate | E::Remove) => (current, false),
+    }
+}
+
+/// First non-empty title from the `_NET_WM_NAME` then `WM_NAME` replies, in that precedence order.
+/// Replies are raw bytes: X11 titles may be UTF-8 strings or legacy encoded single lines.
+fn title_from_values(values: &[Vec<u8>]) -> Option<String> {
+    values.iter().find_map(|value| {
+        let text = String::from_utf8_lossy(value);
+        let title = text.split('\0').next().unwrap_or("").trim();
+        (!title.is_empty()).then(|| title.to_owned())
+    })
+}
+
+/// Whether a `ConfigureRequest` would leave the X window geometry unchanged. Managed windows are
+/// configured to the model rect, so a repeated request for an already-applied rect has no effect.
+fn same_geometry(current: Rectangle<i32, Logical>, requested: Rectangle<i32, Logical>) -> bool {
+    current.loc == requested.loc && current.size == requested.size
+}
+
+/// Whether a configure request repeats the rect the WM last sent for this XID. `geometry()` is the
+/// buffer bbox minus frame extents with a zero origin, not the configured rect; comparing it with
+/// the requested model rect never suppresses a repeat for a moved window. The cache is FlameWM's
+/// own record of the applied/pending configure state on pinned Smithay 0.7.
+fn configure_is_noop(
+    applied: Option<Rectangle<i32, Logical>>,
+    requested: Rectangle<i32, Logical>,
+) -> bool {
+    applied.is_some_and(|rect| same_geometry(rect, requested))
+}
+
+/// Whether `Xwm::raise_window` will issue `ConfigureWindow` for this XID.
+/// Smithay returns `Ok` without a request when the XID is already top of its
+/// internal stack; `current_top` tracks that stack as the pass raises windows.
+fn raise_sends_configure(current_top: Option<X11Window>, xid: X11Window) -> bool {
+    current_top != Some(xid)
+}
+
+/// Indexed XID lookup; the fallback scan is only for sessions without a properties connection.
+fn indexed_managed_id(
+    index: &HashMap<X11Window, WindowId>,
+    surface: &X11Surface,
+) -> Option<WindowId> {
+    index.get(&surface.window_id()).copied()
+}
+
+/// Drop an index entry only when it still names the window being forgotten. A late unmap of a
+/// reused XID must not erase the newer window's entry.
+fn forget_indexed_id(
+    index: &mut HashMap<X11Window, WindowId>,
+    xid: X11Window,
+    id: WindowId,
+) -> bool {
+    if index.get(&xid) == Some(&id) {
+        index.remove(&xid);
+        true
+    } else {
+        false
+    }
+}
+
 /// X11 window the compositor draws without managing.
 pub struct Unmanaged {
     pub surface: X11Surface,
@@ -479,6 +772,14 @@ fn replace_strut(cached: &mut Option<[i32; 4]>, current: Option<[i32; 4]>) -> bo
 /// Whether a property event can affect a Dock's reserved work area.
 fn is_strut_property(atom: Atom, strut: Atom, strut_partial: Atom) -> bool {
     atom == strut || atom == strut_partial
+}
+
+/// Maximum X11 property events consumed by one level-triggered watcher callback.
+const STRUT_EVENT_BUDGET: usize = 256;
+
+/// Whether the watcher has reached its per-callback event budget.
+fn drain_budget_done(drained: usize) -> bool {
+    drained >= STRUT_EVENT_BUDGET
 }
 
 /// Maximum number of XWayland start attempts in one session.
@@ -610,6 +911,12 @@ impl State {
     }
 
     pub fn x11_id(&self, window: &X11Surface) -> Option<WindowId> {
+        if let Some(props) = self.props.as_ref() {
+            let indexed = indexed_managed_id(&props.managed_ids.borrow(), window);
+            if indexed.is_some() {
+                return indexed;
+            }
+        }
         self.x11
             .iter()
             .find(|(_, managed)| managed.window_id() == window.window_id())
@@ -746,7 +1053,11 @@ impl State {
             .and_then(|props| props.title(window.window_id()))
             .unwrap_or_else(|| "FlameWM".to_owned());
         self.titles.insert(id, title);
+        let wid = window.window_id();
         self.x11.push((id, window));
+        if let Some(props) = self.props.as_ref() {
+            props.managed_ids.borrow_mut().insert(wid, id);
+        }
         if wants_fullscreen {
             let output = self.output_rect_of(id);
             self.model.set_fullscreen(id, output, true);
@@ -834,6 +1145,10 @@ impl State {
                     .map(|index| (index, xid))
             })
             .collect();
+        // Property notifications from managed windows and non-Dock surfaces need no request at all.
+        if tracked.is_empty() {
+            return;
+        }
         let Some(props) = self.props.as_ref() else {
             return;
         };
@@ -866,6 +1181,9 @@ impl State {
             .filter(|(_, window)| requested.contains(&window.window_id()))
             .map(|(id, window)| (*id, window.window_id()))
             .collect();
+        if updates.is_empty() {
+            return;
+        }
         let Some(props) = self.props.as_ref() else {
             return;
         };
@@ -891,6 +1209,16 @@ impl State {
     /// its internal stack in `raise_window`; failures are reported with the affected XID so input
     /// routing cannot silently drift from the scene order.
     pub(crate) fn sync_xwayland_stacking(&mut self) {
+        // `set_focus` restacks on every focus change. If the X11 focus latch still names a window
+        // that is no longer canonically focused, focus moved to a Wayland window or cleared; the
+        // next X11 focus must not be suppressed by the stale latch.
+        if let Some(props) = self.props.as_ref() {
+            let focused_xid = self
+                .focused
+                .and_then(|id| self.x11_window(id))
+                .map(X11Surface::window_id);
+            props.reconcile_focus(focused_xid);
+        }
         let Some(xwm) = self.xwm.as_mut() else {
             return;
         };
@@ -923,6 +1251,14 @@ impl State {
         {
             return;
         }
+        RESTACKS.hit();
+        let mut current_top = self.props.as_ref().and_then(|props| {
+            props
+                .last_stack
+                .borrow()
+                .as_ref()
+                .and_then(|stack| stack.last().copied())
+        });
         let surfaces: HashMap<X11Window, &X11Surface> = self
             .unmanaged
             .iter()
@@ -938,6 +1274,12 @@ impl State {
             if let Err(error) = xwm.raise_window(*surface) {
                 synced = false;
                 eprintln!("flamewm-wayland: failed to restack XWayland window 0x{xid:x}: {error}");
+            } else {
+                // Smithay restacks with `ConfigureWindow` unless the XID is already top.
+                if raise_sends_configure(current_top, xid) {
+                    CONFIGURE_WINDOW.hit();
+                }
+                current_top = Some(xid);
             }
         }
         if synced && let Some(props) = self.props.as_ref() {
@@ -948,6 +1290,21 @@ impl State {
     /// Removes an X11 window from every list it may sit in and refocuses if it was focused.
     fn forget_x11(&mut self, window: &X11Surface) {
         let wid = window.window_id();
+        // Unmap and destroy are both delivered for one XID. Only the first one changes state;
+        // the second must not restack or repaint again. An unknown/before-map unmap is ignored.
+        if self
+            .props
+            .as_ref()
+            .is_some_and(|props| !props.note_lifecycle(wid, SurfaceLifecycleEvent::Remove))
+        {
+            return;
+        }
+        // RevertToPointerRoot means a latched focus on a removed XID would leave X input focus
+        // pointing at PointerRoot after the next map. Clear it here, before any refocus.
+        if let Some(props) = self.props.as_ref() {
+            props.clear_focus(wid);
+            props.forget_configure(wid);
+        }
         let unmanaged_index = self
             .unmanaged
             .iter()
@@ -973,6 +1330,9 @@ impl State {
         }
         if let Some(index) = managed_index {
             let (id, _) = self.x11.remove(index);
+            if let Some(props) = self.props.as_ref() {
+                forget_indexed_id(&mut props.managed_ids.borrow_mut(), wid, id);
+            }
             self.model.remove(id);
             self.titles.remove(&id);
             if self.grab.is_some_and(
@@ -1028,12 +1388,40 @@ impl XWaylandShellHandler for State {
         _wl_surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
         window: X11Surface,
     ) {
+        let xid = window.window_id();
+        // Association is delivered once per surface. A late repeat after unmap, or one for a
+        // window that never mapped here, would only repeat focus, restack and hit-test work.
+        if self
+            .props
+            .as_ref()
+            .is_some_and(|props| !props.note_lifecycle(xid, SurfaceLifecycleEvent::Associate))
+        {
+            return;
+        }
         // The wl_surface can arrive after the map request; re-apply focus so keyboard input lands.
+        // A remapped XID may still hold a stale latch, so drop it before reasserting X focus.
         let focused_managed = self
             .x11_id(&window)
             .is_some_and(|id| self.focused == Some(id));
         if focused_managed {
-            self.set_focus(self.focused);
+            if let Some(props) = self.props.as_ref() {
+                props.clear_focus(xid);
+            }
+            let associated = window.wl_surface();
+            let already_focused = self
+                .seat
+                .get_keyboard()
+                .and_then(|keyboard| keyboard.current_focus())
+                .as_ref()
+                .zip(associated.as_ref())
+                .is_some_and(|(current, new)| current.id() == new.id());
+            if already_focused {
+                // Wayland focus already follows this surface: only X input focus needs reasserting.
+                // This avoids a second `apply_geometry`, serial and repaint from `set_focus`.
+                self.set_x11_input_focus(&window);
+            } else {
+                self.set_focus(self.focused);
+            }
         }
         // Association may complete after mapping and changes which X surfaces are available for
         // input and restacking, even when this is not the keyboard-focused window.
@@ -1081,7 +1469,23 @@ impl XwmHandler for State {
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
 
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let _ = window.set_mapped(true);
+        let xid = window.window_id();
+        // A client can repeat a map request while the window is already in the model. Regranting
+        // it reissues MapWindow plus WM_STATE and creates duplicate managed/unmanaged entries.
+        if self
+            .props
+            .as_ref()
+            .is_some_and(|props| !props.note_lifecycle(xid, SurfaceLifecycleEvent::Map))
+        {
+            return;
+        }
+        if window.set_mapped(true).is_err()
+            && let Some(props) = self.props.as_ref()
+        {
+            // The X server refused the map; let a later request retry instead of latching a
+            // window that never entered the model.
+            props.note_lifecycle(xid, SurfaceLifecycleEvent::Remove);
+        }
         let kind = self.kind_of(&window);
         match kind {
             Kind::Dock | Kind::Desktop => self.map_unmanaged(window, kind),
@@ -1090,6 +1494,16 @@ impl XwmHandler for State {
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        let xid = window.window_id();
+        // Popups, menus and tooltips map frequently. A repeated MapNotify for the same XID needs
+        // no new property read, watch, strut reflow or restack.
+        if self
+            .props
+            .as_ref()
+            .is_some_and(|props| !props.note_lifecycle(xid, SurfaceLifecycleEvent::Map))
+        {
+            return;
+        }
         let kind = self.kind_of(&window);
         self.map_unmanaged(window, kind);
     }
@@ -1151,7 +1565,23 @@ impl XwmHandler for State {
                 )),
             )
         };
-        let _ = window.configure(geometry);
+        // A client repeating a request for the geometry it already has would only reissue
+        // `ConfigureWindow`. FlameWM caches the rect it sent; `geometry()` is the zero-origin
+        // buffer bbox minus frame extents and cannot detect a moved window.
+        let xid = window.window_id();
+        let applied = self
+            .props
+            .as_ref()
+            .and_then(|props| props.applied_configure(xid));
+        if configure_is_noop(applied, geometry) {
+            return;
+        }
+        if window.configure(geometry).is_ok() {
+            CONFIGURE_WINDOW.hit();
+            if let Some(props) = self.props.as_ref() {
+                props.note_configure(xid, geometry);
+            }
+        }
     }
 
     fn configure_notify(
@@ -1466,6 +1896,171 @@ mod stacking_tests {
 }
 
 #[cfg(test)]
+mod request_dedup_tests {
+    use super::{
+        STRUT_EVENT_BUDGET, drain_budget_done, focus_request_needed, forget_indexed_id,
+        same_geometry, title_from_values,
+    };
+    use smithay::utils::{Logical, Rectangle};
+    use std::collections::HashMap;
+
+    #[test]
+    fn repeated_x11_focus_target_is_dropped_but_a_change_is_sent() {
+        assert!(!focus_request_needed(Some(0x20), 0x20));
+        assert!(focus_request_needed(None, 0x20));
+        assert!(focus_request_needed(Some(0x20), 0x21));
+    }
+
+    #[test]
+    fn title_prefers_net_wm_name_and_falls_back_to_legacy_name() {
+        assert_eq!(
+            title_from_values(&[b"UTF8\0".to_vec(), b"Legacy".to_vec()]).as_deref(),
+            Some("UTF8")
+        );
+        assert_eq!(
+            title_from_values(&[Vec::new(), b"  Legacy\0extra".to_vec()]).as_deref(),
+            Some("Legacy")
+        );
+        assert_eq!(title_from_values(&[b"\0".to_vec(), b"\n".to_vec()]), None);
+    }
+
+    #[test]
+    fn late_unmap_does_not_erase_a_reused_xid_index_entry() {
+        let mut index = HashMap::new();
+        index.insert(0x30, 7_u64);
+        assert!(forget_indexed_id(&mut index, 0x30, 7));
+        assert!(index.is_empty());
+
+        // Remap reuses the XID with a new internal id; an old unmap for XID 0x30 must not clear it.
+        index.insert(0x30, 8);
+        assert!(!forget_indexed_id(&mut index, 0x30, 7));
+        assert_eq!(index.get(&0x30), Some(&8));
+        assert!(forget_indexed_id(&mut index, 0x30, 8));
+    }
+
+    #[test]
+    fn property_event_drain_is_bounded() {
+        assert!(!drain_budget_done(0));
+        assert!(!drain_budget_done(STRUT_EVENT_BUDGET - 1));
+        assert!(drain_budget_done(STRUT_EVENT_BUDGET));
+        assert!(drain_budget_done(STRUT_EVENT_BUDGET + 1));
+    }
+
+    #[test]
+    fn identical_configure_geometry_is_a_noop() {
+        let current = Rectangle::<i32, Logical>::new((10, 20).into(), (300, 200).into());
+        assert!(same_geometry(
+            current,
+            Rectangle::new((10, 20).into(), (300, 200).into())
+        ));
+        assert!(!same_geometry(
+            current,
+            Rectangle::new((10, 20).into(), (301, 200).into())
+        ));
+        assert!(!same_geometry(
+            current,
+            Rectangle::new((11, 20).into(), (300, 200).into())
+        ));
+    }
+}
+
+#[cfg(test)]
+mod rootless_lifecycle_tests {
+    use super::{
+        SurfaceLifecycle, SurfaceLifecycleEvent, configure_is_noop, focus_after_non_x11,
+        focus_after_remove, focus_request_needed, lifecycle_transition,
+    };
+    use smithay::utils::{Logical, Rectangle};
+
+    #[test]
+    fn map_associate_unmap_and_xid_reuse_are_one_transition_each() {
+        let (state, changed) =
+            lifecycle_transition(SurfaceLifecycle::New, SurfaceLifecycleEvent::Map);
+        assert_eq!(state, SurfaceLifecycle::Mapped);
+        assert!(changed);
+
+        assert_eq!(
+            lifecycle_transition(state, SurfaceLifecycleEvent::Map),
+            (SurfaceLifecycle::Mapped, false),
+            "a repeated map request must not regrant or duplicate the window"
+        );
+        let (state, changed) = lifecycle_transition(state, SurfaceLifecycleEvent::Associate);
+        assert_eq!(state, SurfaceLifecycle::Associated);
+        assert!(changed);
+        assert_eq!(
+            lifecycle_transition(state, SurfaceLifecycleEvent::Associate),
+            (SurfaceLifecycle::Associated, false),
+            "a repeated associate must not reissue focus, restack or hit test"
+        );
+
+        let (state, changed) = lifecycle_transition(state, SurfaceLifecycleEvent::Remove);
+        assert_eq!(state, SurfaceLifecycle::New);
+        assert!(changed);
+        assert_eq!(
+            lifecycle_transition(state, SurfaceLifecycleEvent::Remove),
+            (SurfaceLifecycle::New, false),
+            "destroy after unmap is stale"
+        );
+        assert_eq!(
+            lifecycle_transition(state, SurfaceLifecycleEvent::Map),
+            (SurfaceLifecycle::Mapped, true),
+            "a reused XID must map from scratch"
+        );
+    }
+
+    #[test]
+    fn association_before_map_is_ignored() {
+        assert_eq!(
+            lifecycle_transition(SurfaceLifecycle::New, SurfaceLifecycleEvent::Associate),
+            (SurfaceLifecycle::New, false)
+        );
+    }
+
+    #[test]
+    fn unmap_remap_refocus_reasserts_x_input_focus() {
+        let mut last_focus = Some(0x20_u32);
+        assert!(!focus_request_needed(last_focus, 0x20));
+        // Unmap clears the latch so the same XID can take focus after it maps again.
+        last_focus = focus_after_remove(last_focus, 0x20);
+        assert_eq!(last_focus, None);
+        assert!(focus_request_needed(last_focus, 0x20));
+        // Once the refocus is applied, ordinary repeats are still suppressed.
+        last_focus = Some(0x20);
+        assert!(!focus_request_needed(last_focus, 0x20));
+    }
+
+    #[test]
+    fn focus_leaving_x11_invalidates_the_latch() {
+        assert_eq!(focus_after_non_x11(Some(0x20), Some(0x20)), Some(0x20));
+        assert_eq!(focus_after_non_x11(Some(0x20), None), None);
+        assert_eq!(focus_after_non_x11(Some(0x20), Some(0x21)), None);
+        assert_eq!(focus_after_non_x11(None, None), None);
+    }
+
+    #[test]
+    fn cached_configure_geometry_suppresses_repeat_but_bbox_does_not() {
+        let requested = Rectangle::<i32, Logical>::new((80, 100).into(), (640, 480).into());
+        let applied = Rectangle::new((80, 100).into(), (640, 480).into());
+        assert!(configure_is_noop(Some(applied), requested));
+        assert!(!configure_is_noop(None, requested));
+        assert!(
+            !configure_is_noop(
+                Some(Rectangle::new((0, 0).into(), (640, 480).into())),
+                requested
+            ),
+            "a zero-origin buffer bbox is not the applied window rect"
+        );
+        assert!(
+            !configure_is_noop(
+                Some(Rectangle::new((81, 100).into(), (640, 480).into())),
+                requested
+            ),
+            "a moved rect must still be configured"
+        );
+    }
+}
+
+#[cfg(test)]
 mod xwayland_failure_decision_tests {
     use super::{XWAYLAND_START_LIMIT, xwayland_failure_decision};
 
@@ -1493,5 +2088,65 @@ mod xwayland_failure_decision_tests {
         for attempts in [XWAYLAND_START_LIMIT, XWAYLAND_START_LIMIT + 1, u32::MAX] {
             assert!(!xwayland_failure_decision(attempts, false).restart);
         }
+    }
+}
+
+#[cfg(test)]
+mod x11_request_counter_tests {
+    use super::{
+        CONFIGURE_WINDOW, EVENT_MASK_SELECTIONS, PROPERTY_READS, PROPERTY_WRITES,
+        READ32_MANY_GROUPS, RESTACKS, SET_INPUT_FOCUS, X11Counter, raise_sends_configure,
+    };
+
+    #[test]
+    fn counters_are_opt_in_and_count_exactly() {
+        let counters: &[&X11Counter] = &[
+            &PROPERTY_READS,
+            &PROPERTY_WRITES,
+            &SET_INPUT_FOCUS,
+            &CONFIGURE_WINDOW,
+            &RESTACKS,
+            &EVENT_MASK_SELECTIONS,
+            &READ32_MANY_GROUPS,
+        ];
+        for counter in counters {
+            if !flamewm_profiler::enabled() {
+                // Exercise the production entry points through the disabled branch.
+                counter.hit();
+                counter.add(7);
+            }
+            counter.hit_when(false);
+            counter.add_when(false, 7);
+            assert!(
+                counter.slot.get().is_none(),
+                "{} initialized while profiling off",
+                counter.label
+            );
+            assert_eq!(counter.observed(), 0, "{} counted while off", counter.label);
+        }
+        for counter in counters {
+            counter.hit_when(true);
+            counter.add_when(true, 4);
+            assert_eq!(counter.observed(), 5, "{} count mismatch", counter.label);
+            assert!(
+                counter.slot.get().is_some(),
+                "{} not initialized while profiling on",
+                counter.label
+            );
+        }
+        if flamewm_profiler::enabled() {
+            let start = PROPERTY_READS.observed();
+            PROPERTY_READS.hit();
+            PROPERTY_READS.add(2);
+            assert_eq!(PROPERTY_READS.observed(), start + 3);
+        }
+    }
+
+    #[test]
+    fn raise_top_noop_does_not_count_a_configure_window() {
+        let xid = 0x1234;
+        assert!(!raise_sends_configure(Some(xid), xid));
+        assert!(raise_sends_configure(None, xid));
+        assert!(raise_sends_configure(Some(0x5678), xid));
     }
 }

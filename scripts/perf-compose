@@ -14,7 +14,15 @@ snap() { # prints "comm ticks" per thread (utime+stime)
   done
 }
 a=$(snap)
-read -rt "$secs" <> <(:) || true
+# A pipe writer exits immediately, so `read -t` on `<(:)` hits EOF in ~10 ms and the
+# "1 s" window is effectively zero. Hold a FIFO open read-write in this shell so
+# the bounded read lasts the full interval; no sleep binary, no polling loop.
+wait_dir=$(mktemp -d "${TMPDIR:-/tmp}/perf-compose.XXXXXX")
+mkfifo "$wait_dir/tick"
+exec {wait_fd}<>"$wait_dir/tick"
+read -rt "$secs" -u "$wait_fd" || true
+exec {wait_fd}>&-
+rm -f "$wait_dir/tick"; rmdir "$wait_dir"
 b=$(snap)
 { echo "$a" | sed 's/^/A /'; echo "$b" | sed 's/^/B /'; } | awk '
   { tag=$1; ticks=$NF; $1=""; $NF=""; name=$0; gsub(/^ +| +$/,"",name)

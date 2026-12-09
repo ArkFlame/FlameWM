@@ -127,6 +127,9 @@ pub(super) fn rebuild(
         on_drm_event(state, &again, event, metadata.take());
     })?;
     scan_connectors(&mut d, state)?;
+    // `refresh_feedback` above cleared the stale snapshot and bumped the epoch; now that the new
+    // output rung and renderer formats are known, publish the Scanout preference once more.
+    refresh_scanout_feedback(&d);
     // Same rule as the kept-fd resume: the session is ours again, so the startup deadline starts over.
     d.first_frame.resume();
     d.arm_first_frame_deadline(drm);

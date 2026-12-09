@@ -14,11 +14,15 @@ mod wayland;
 use capture::{Capture as _, Image, Rect};
 use flamewm_session_core::diagnostics::{fallback_log_path, install_panic_hook, session_log_path};
 use rustix::process::getuid;
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use x11rb::connection::Connection;
@@ -198,11 +202,22 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(o)
 }
 
-fn pictures_dir() -> PathBuf {
+/// Resolve XDG user-dirs once per process. Config edits take effect on the next short-lived
+/// invocation, never halfway through a capture that saves several files.
+fn pictures_dir() -> &'static Path {
+    static CACHE: OnceLock<PathBuf> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        pictures_dir_from(
+            std::env::var_os("HOME").as_deref(),
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        )
+    })
+}
+
+fn pictures_dir_from(home: Option<&OsStr>, config_home: Option<&OsStr>) -> PathBuf {
     // XDG user-dirs is intentionally not parsed as shell: unsafe interpolation must never execute.
-    let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
-    let config =
-        std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
+    let home = home.map_or_else(std::env::temp_dir, PathBuf::from);
+    let config = config_home.map_or_else(|| home.join(".config"), PathBuf::from);
     if let Ok(contents) = fs::read_to_string(config.join("user-dirs.dirs")) {
         for line in contents.lines() {
             if let Some((_, value)) = line.trim().split_once('=') {
@@ -248,6 +263,43 @@ fn render_name(
     Ok(format!("{name}.{extension}"))
 }
 
+fn created_dirs() -> &'static Mutex<HashSet<PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Create each parent once per process; directories already known to exist are left untouched.
+fn ensure_dir(dir: &Path, created: &mut HashSet<PathBuf>) -> Result<(), String> {
+    if !created.contains(dir) {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        created.insert(dir.to_path_buf());
+    }
+    Ok(())
+}
+
+fn ensure_dir_cached(dir: &Path) -> Result<(), String> {
+    let cache = created_dirs();
+    if cache
+        .lock()
+        .map_err(|_| "directory cache is poisoned".to_string())?
+        .contains(dir)
+    {
+        return Ok(());
+    }
+    let mut created = cache
+        .lock()
+        .map_err(|_| "directory cache is poisoned".to_string())?;
+    ensure_dir(dir, &mut created)
+}
+
+fn ensure_parent(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_dir_cached(parent)
+    } else {
+        Ok(())
+    }
+}
+
 fn default_output(
     extension: &str,
     template: &str,
@@ -255,7 +307,7 @@ fn default_output(
     rect: Rect,
 ) -> Result<PathBuf, String> {
     let dir = pictures_dir();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    ensure_dir_cached(dir)?;
     let name = render_name(
         template,
         mode,
@@ -268,9 +320,7 @@ fn default_output(
 }
 
 fn new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
+    ensure_parent(path)?;
     // create_new guards user data against accidental overwrite and symlink tricks.
     let mut f = OpenOptions::new()
         .write(true)
@@ -285,8 +335,8 @@ fn new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn selection<C: Connection>(
-    conn: &C,
+fn selection(
+    conn: &x11rb::rust_connection::RustConnection,
     screen: usize,
     mode: Mode,
     backend: &dyn capture::Capture,
@@ -339,17 +389,10 @@ fn record_video(
     source_kind: record::SourceKind,
     output_size: (u32, u32),
 ) -> Result<record::Stats, String> {
-    if !record::ffmpeg_available() {
-        return Err(
-            "screen recording needs ffmpeg on PATH (not found); screenshots work without it".into(),
-        );
-    }
     if path.exists() {
         return Err(format!("output already exists: {}", path.display()));
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    ensure_parent(path)?;
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     let args = record::encoder_args(extension, fps, (rect.w, rect.h), audio_source)?;
     let mut child = std::process::Command::new("ffmpeg")
@@ -360,7 +403,7 @@ fn record_video(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("ffmpeg unavailable: {e}"))?;
+        .map_err(|e| record::ffmpeg_spawn_error(&e))?;
     let mut stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
     let stop = Arc::new(AtomicBool::new(false));
     let indicator = notify::recording_indicator(stop.clone());
@@ -713,6 +756,73 @@ mod tests {
         let error = new_file(&blocker.join("shot.png"), b"x").unwrap_err();
         assert!(error.contains("not-a-dir"), "{error}");
         assert_eq!(fs::read(&blocker).unwrap(), b"file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pictures_dir_resolver_follows_xdg_config_changes_on_fresh_resolution() {
+        let dir = scratch("xdg");
+        let home = dir.join("home");
+        let config = dir.join("config");
+        fs::create_dir_all(&config).unwrap();
+        let user_dirs = config.join("user-dirs.dirs");
+        let resolve = || pictures_dir_from(Some(home.as_os_str()), Some(config.as_os_str()));
+
+        fs::write(&user_dirs, "XDG_PICTURES_DIR=\"$HOME/My Pics\"\n").unwrap();
+        assert_eq!(resolve(), home.join("My Pics/Screenshots"));
+        fs::write(&user_dirs, "XDG_PICTURES_DIR=\"../escape\"\n").unwrap();
+        assert_eq!(resolve(), home.join("Pictures/Screenshots"));
+        fs::write(&user_dirs, "XDG_PICTURES_DIR=\"/srv/shots\"\n").unwrap();
+        assert_eq!(resolve(), PathBuf::from("/srv/shots/Screenshots"));
+        fs::write(&user_dirs, "XDG_PICTURES_DIR=\"$(touch /tmp/pwned)\"\n").unwrap();
+        assert_eq!(resolve(), home.join("Pictures/Screenshots"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pictures_dir_is_resolved_once_per_process() {
+        assert!(std::ptr::eq(pictures_dir(), pictures_dir()));
+    }
+
+    #[test]
+    fn a_cached_directory_is_not_created_again() {
+        let parent = scratch("cached");
+        let dir = parent.join("shots");
+        let mut created = HashSet::new();
+        ensure_dir(&dir, &mut created).expect("first save creates the parent");
+        assert!(dir.is_dir());
+        assert_eq!(created.len(), 1);
+
+        fs::remove_dir(&dir).expect("test removes the cached directory");
+        ensure_dir(&dir, &mut created).expect("repeat save uses the cache");
+        assert!(!dir.exists(), "a cached parent must not be recreated");
+        assert_eq!(created.len(), 1);
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn repeated_saves_share_a_parent_and_custom_output_still_works() {
+        let dir = scratch("saves");
+        let shots = dir.join("Screenshots");
+        for name in ["first.png", "second.png"] {
+            new_file(&shots.join(name), name.as_bytes()).expect("save");
+        }
+        assert!(
+            created_dirs().lock().expect("cache lock").contains(&shots),
+            "the pictures parent must be cached after the first save"
+        );
+
+        let first = shots.join("first.png");
+        let error = new_file(&first, b"overwrite").unwrap_err();
+        assert!(error.contains("first.png"), "{error}");
+        assert_eq!(fs::read(&first).unwrap(), b"first.png");
+
+        let custom = dir.join("custom/nested/clip.png");
+        let options = parse(&["--output".into(), custom.to_string_lossy().into_owned()]).unwrap();
+        assert!(options.save);
+        assert_eq!(options.output.as_deref(), Some(custom.as_path()));
+        new_file(options.output.as_ref().unwrap(), b"custom").expect("custom path");
+        assert_eq!(fs::read(&custom).unwrap(), b"custom");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -12,7 +12,9 @@ use std::time::Instant;
 use x11rb::NONE;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
-use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEvent, SelectionEventMask};
+use x11rb::protocol::xfixes::{
+    ConnectionExt as _, SelectionEvent, SelectionEventMask, SelectionNotifyEvent,
+};
 use x11rb::protocol::xproto::{Atom, Window};
 
 use crate::history::ClipHistory;
@@ -44,15 +46,83 @@ enum Step {
     Reserve,
 }
 
-fn step(owner: Window, subtype: SelectionEvent) -> Step {
-    match (
-        owner == NONE,
-        u8::from(subtype) == u8::from(SelectionEvent::SET_SELECTION_OWNER),
-    ) {
-        (false, _) => Step::Fetch,
-        (true, true) => Step::Forget,
-        (true, false) => Step::Reserve,
+/// XFixes reports `owner=None` when a selection vanishes, but a server may also report the
+/// destroyed/closing window itself in `owner`. Only a genuinely different live window is a new
+/// owner; the vanished window must still resolve to `Reserve`.
+fn step(note: &SelectionNotifyEvent) -> Step {
+    if note.subtype == SelectionEvent::SET_SELECTION_OWNER {
+        return if note.owner == NONE {
+            Step::Forget
+        } else {
+            Step::Fetch
+        };
     }
+    if note.owner != NONE && note.owner != note.window {
+        Step::Fetch
+    } else {
+        Step::Reserve
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    /// Repeated notification for the already-kept generation: no reads and no state change.
+    Skip,
+    /// Query the owner and record its text.
+    Fetch,
+    /// Explicit clear: drop history and the kept generation.
+    Forget,
+    /// Owner gone: drop the generation and re-serve the newest kept text.
+    Reserve,
+}
+
+/// What `run` must do for `note`, after classifying the event and before any fetch.
+fn action(note: &SelectionNotifyEvent, kept: Option<(Window, u32)>, live: bool) -> Action {
+    match step(note) {
+        Step::Fetch if already_kept(note, kept, live) => Action::Skip,
+        Step::Fetch => Action::Fetch,
+        Step::Forget => Action::Forget,
+        Step::Reserve => Action::Reserve,
+    }
+}
+
+/// Keeper state shared by `run` and its unit tests. `advance` applies every non-fetch state
+/// change up front so a stale generation cannot survive into a coalescing decision.
+struct Keeper {
+    history: ClipHistory,
+    live: bool,
+    kept: Option<(Window, u32)>,
+}
+
+impl Keeper {
+    fn new() -> Self {
+        Self {
+            history: ClipHistory::new(),
+            live: false,
+            kept: None,
+        }
+    }
+
+    fn advance(&mut self, note: &SelectionNotifyEvent) -> Action {
+        let pending = action(note, self.kept, self.live);
+        match pending {
+            Action::Forget => {
+                self.history.clear();
+                self.live = false;
+                self.kept = None;
+            }
+            Action::Reserve => self.kept = None,
+            Action::Skip | Action::Fetch => {}
+        }
+        pending
+    }
+}
+
+/// Whether `note` repeats the selection generation whose text is already the newest history
+/// item. The owner window plus selection timestamp identify one generation: a second owner, or
+/// new text from the same owner, has a different generation and must still be fetched.
+fn already_kept(note: &SelectionNotifyEvent, kept: Option<(Window, u32)>, live: bool) -> bool {
+    live && kept == Some((note.owner, note.selection_timestamp))
 }
 
 /// Whether an owner's text may be kept. `targets` is `None` when the owner did not answer
@@ -97,9 +167,9 @@ fn run(display: Option<&str>) -> Result<(), String> {
     conn.flush().map_err(err)?;
     let clipboard = Clipboard::connect_display(display)?;
 
-    let mut history = ClipHistory::new();
-    // True when the current owner's text is the newest history item and may be re-served.
-    let mut live = false;
+    // `live` means the newest history item may be re-served; `kept` is the selection
+    // generation (owner window, selection timestamp) whose text it was.
+    let mut state = Keeper::new();
     loop {
         let Event::XfixesSelectionNotify(note) = conn.wait_for_event().map_err(err)? else {
             continue;
@@ -107,8 +177,9 @@ fn run(display: Option<&str>) -> Result<(), String> {
         if note.selection != selection {
             continue;
         }
-        match step(note.owner, note.subtype) {
-            Step::Fetch => {
+        match state.advance(&note) {
+            Action::Skip => continue,
+            Action::Fetch => {
                 let owner_targets = advertised(&clipboard, targets);
                 let text = if keepable(owner_targets.as_deref(), hint) {
                     clipboard.get_text().ok().flatten()
@@ -116,17 +187,16 @@ fn run(display: Option<&str>) -> Result<(), String> {
                     None
                 };
                 // A duplicate of the newest item is still the live text; a rejected item is not.
-                live = text.is_some_and(|text| {
-                    let same_as_newest = history.iter().next() == Some(text.as_str());
-                    history.push(text) || same_as_newest
+                let live = text.is_some_and(|text| {
+                    let same_as_newest = state.history.iter().next() == Some(text.as_str());
+                    state.history.push(text) || same_as_newest
                 });
+                state.live = live;
+                state.kept = live.then_some((note.owner, note.selection_timestamp));
             }
-            Step::Forget => {
-                history.clear();
-                live = false;
-            }
-            Step::Reserve => {
-                if let Some(text) = history.iter().next().filter(|_| live)
+            Action::Forget => {}
+            Action::Reserve => {
+                if let Some(text) = state.history.iter().next().filter(|_| state.live)
                     && let Err(error) = clipboard.set_text(text)
                 {
                     eprintln!("flamewm: clipboard keeper could not re-serve text: {error}");
@@ -140,26 +210,107 @@ fn run(display: Option<&str>) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn owner_window_or_client_close_reserves_and_explicit_clear_forgets() {
-        assert_eq!(
-            step(0, SelectionEvent::SELECTION_WINDOW_DESTROY),
-            Step::Reserve
-        );
-        assert_eq!(
-            step(0, SelectionEvent::SELECTION_CLIENT_CLOSE),
-            Step::Reserve
-        );
-        assert_eq!(step(0, SelectionEvent::SET_SELECTION_OWNER), Step::Forget);
+    fn notify(
+        owner: Window,
+        subtype: SelectionEvent,
+        window: Window,
+        selection_timestamp: u32,
+    ) -> SelectionNotifyEvent {
+        SelectionNotifyEvent {
+            response_type: 0,
+            subtype,
+            sequence: 0,
+            window,
+            owner,
+            selection: 2,
+            timestamp: 3,
+            selection_timestamp,
+        }
+    }
+
+    fn live_state(owner: Window, timestamp: u32) -> Keeper {
+        let mut state = Keeper::new();
+        assert!(state.history.push("kept".into()));
+        state.live = true;
+        state.kept = Some((owner, timestamp));
+        state
     }
 
     #[test]
-    fn foreign_owner_is_always_fetched() {
-        assert_eq!(step(42, SelectionEvent::SET_SELECTION_OWNER), Step::Fetch);
+    fn owner_window_or_client_close_reserves_and_explicit_clear_forgets() {
+        let destroy = SelectionEvent::SELECTION_WINDOW_DESTROY;
+        let close = SelectionEvent::SELECTION_CLIENT_CLOSE;
+        assert_eq!(step(&notify(NONE, destroy, 42, 7)), Step::Reserve);
+        assert_eq!(step(&notify(NONE, close, 42, 7)), Step::Reserve);
         assert_eq!(
-            step(42, SelectionEvent::SELECTION_WINDOW_DESTROY),
-            Step::Fetch
+            step(&notify(NONE, SelectionEvent::SET_SELECTION_OWNER, 42, 7)),
+            Step::Forget
         );
+    }
+
+    #[test]
+    fn foreign_owner_is_fetched_but_vanished_window_is_reserved() {
+        let set = SelectionEvent::SET_SELECTION_OWNER;
+        let destroy = SelectionEvent::SELECTION_WINDOW_DESTROY;
+        assert_eq!(step(&notify(42, set, 1, 7)), Step::Fetch);
+        assert_eq!(step(&notify(42, destroy, 42, 7)), Step::Reserve);
+        assert_eq!(
+            step(&notify(42, SelectionEvent::SELECTION_CLIENT_CLOSE, 42, 7)),
+            Step::Reserve
+        );
+        assert_eq!(step(&notify(43, destroy, 42, 7)), Step::Fetch);
+    }
+
+    #[test]
+    fn destroyed_window_as_owner_reserves_even_for_a_coalescible_generation() {
+        let mut state = live_state(42, 7);
+        let note = notify(42, SelectionEvent::SELECTION_WINDOW_DESTROY, 42, 7);
+        assert_eq!(state.advance(&note), Action::Reserve);
+        assert_eq!(state.kept, None);
+        assert!(state.live);
+        assert_eq!(state.history.iter().next(), Some("kept"));
+    }
+
+    #[test]
+    fn different_live_owner_after_destroy_is_fetched() {
+        let mut state = live_state(42, 7);
+        let note = notify(43, SelectionEvent::SELECTION_WINDOW_DESTROY, 42, 7);
+        assert_eq!(state.advance(&note), Action::Fetch);
+        assert_eq!(state.kept, Some((42, 7)));
+        assert!(state.live);
+    }
+
+    #[test]
+    fn explicit_clear_forgets_history_and_generation() {
+        let mut state = live_state(42, 7);
+        let note = notify(NONE, SelectionEvent::SET_SELECTION_OWNER, 1, 7);
+        assert_eq!(state.advance(&note), Action::Forget);
+        assert_eq!(state.kept, None);
+        assert!(!state.live);
+        assert_eq!(state.history.iter().count(), 0);
+    }
+
+    #[test]
+    fn repeated_notification_for_the_kept_generation_is_skipped() {
+        let mut state = live_state(42, 7);
+        let note = notify(42, SelectionEvent::SET_SELECTION_OWNER, 1, 7);
+        assert_eq!(state.advance(&note), Action::Skip);
+        assert_eq!(state.kept, Some((42, 7)));
+        assert!(state.live);
+    }
+
+    #[test]
+    fn new_generation_owner_or_lost_live_text_is_fetched() {
+        let state = live_state(42, 7);
+        let set = SelectionEvent::SET_SELECTION_OWNER;
+        for (note, kept, live) in [
+            (notify(42, set, 1, 8), state.kept, state.live),
+            (notify(43, set, 1, 7), state.kept, state.live),
+            (notify(42, set, 1, 7), None, state.live),
+            (notify(42, set, 1, 7), state.kept, false),
+        ] {
+            assert_eq!(action(&note, kept, live), Action::Fetch);
+        }
     }
 
     #[test]

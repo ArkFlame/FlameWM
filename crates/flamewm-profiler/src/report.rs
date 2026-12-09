@@ -62,11 +62,28 @@ pub(crate) fn profile_filename(process: &str) -> String {
 /// peaks, prepend process CPU/memory header, append to
 /// `$FLAMEWM_PROFILE_DIR/<process>.profile.log` when set.
 /// Returns empty string when disabled or no samples exist.
+/// Effective row count for every report section. The configured value now takes
+/// effect up to a bounded ceiling (the counter registry has 128 slots); the
+/// default of 8 and the previous 1-row floor are unchanged.
+pub(crate) fn effective_top(configured: usize) -> usize {
+    configured.clamp(1, 32)
+}
+
+/// Render the counter section so retention of a configured TOP can be tested
+/// without mutating process-global configuration.
+fn render_counters(counters: &[(&'static str, u64)], top: usize) -> String {
+    let mut out = String::from("COUNTERS:\n");
+    for (label, value) in counters.iter().take(top) {
+        out.push_str(&format!(" {label} value={value}\n"));
+    }
+    out
+}
+
 pub fn report_window() -> String {
     if !crate::enabled() {
         return String::new();
     }
-    let top = crate::config().top.clamp(1, 8);
+    let top = effective_top(crate::config().top);
     let interval = crate::config().interval_secs;
     let spans = crate::stats::span_aggs_reset();
     let counters = crate::stats::counter_aggs_reset();
@@ -175,10 +192,7 @@ pub fn report_window() -> String {
     }
 
     if !counters.is_empty() {
-        out.push_str("COUNTERS:\n");
-        for (label, value) in counters.iter().take(top) {
-            out.push_str(&format!(" {label} value={value}\n"));
-        }
+        out.push_str(&render_counters(&counters, top));
     }
 
     if let Some(p) = presents {
@@ -272,6 +286,24 @@ mod tests {
         assert_eq!(profile_filename("flamewm-wm"), "flamewm-wm.profile.log");
         assert_eq!(profile_filename("a/b c"), "a_b_c.profile.log");
         assert_eq!(profile_filename(""), "flamewm.profile.log");
+    }
+
+    #[test]
+    fn configured_top_16_retains_sixteen_counters() {
+        const LABELS: [&str; 16] = [
+            "c00", "c01", "c02", "c03", "c04", "c05", "c06", "c07", "c08", "c09", "c10", "c11",
+            "c12", "c13", "c14", "c15",
+        ];
+        let counters: Vec<(&'static str, u64)> =
+            LABELS.iter().map(|&label| (label, 1_u64)).collect();
+        let top = effective_top(16);
+        assert_eq!(top, 16);
+        let rendered = render_counters(&counters, top);
+        assert_eq!(rendered.lines().count(), 17); // "COUNTERS:" plus 16 rows
+        assert!(rendered.contains(" c15 value=1"));
+        assert_eq!(effective_top(8), 8); // default unchanged
+        assert_eq!(effective_top(0), 1); // floor unchanged
+        assert_eq!(effective_top(usize::MAX), 32); // bounded ceiling
     }
 
     #[test]

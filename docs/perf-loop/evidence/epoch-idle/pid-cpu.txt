@@ -1,0 +1,8 @@
+sample_window=3.382s (elapsed_ms=3382; per-PID utime+stime ticks and voluntary+nonvoluntary ctxt)
+BEFORE 408317 timeout 10208 0 2
+BEFORE 408332 flamewm-wayland 163480 27 191
+AFTER  408317 timeout 10208 0 2
+AFTER  408332 flamewm-wayland 163480 29 199
+total_dticks=2 total_dctxt=8
+408317 timeout dticks=0 dctxt=0
+408332 flamewm-wayland dticks=2 dctxt=8

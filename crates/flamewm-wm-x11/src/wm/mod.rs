@@ -205,7 +205,7 @@ use crate::frame::model::{
     frame_border_for_mode,
 };
 use crate::frame::resources::{
-    FrameRegistry, FrameResources, INPUT_CHILD_EVENT_MASK, cursor_for_region,
+    FrameEventTarget, FrameRegistry, FrameResources, INPUT_CHILD_EVENT_MASK, cursor_for_region,
 };
 use crate::frame::session::{InteractionSession, MoveSession};
 use crate::geometry::Rect;
@@ -558,6 +558,16 @@ pub(crate) struct Wm<'a, C: Connection> {
     popup_windows: HashSet<Window>,
     snap_preview: SnapPreviewSurface,
     chrome_runtimes: HashMap<Window, chrome_runtime::ChromeRuntime>,
+    /// Edge colours sampled from `GetImage` during interactive drags. Keyed by the
+    /// client's painted rect so a pure move reuses one sample instead of three
+    /// synchronous round trips per chrome repaint.
+    client_edges: HashMap<
+        Window,
+        (
+            crate::frame::chrome::ClientEdgesKey,
+            crate::frame::chrome::ClientEdges,
+        ),
+    >,
     /// Live skin chrome tokens (settings-derived); changes repaint all frames.
     decoration_tokens: flamewm_skin::recipes::decoration::ChromeTokens,
     /// `titlebars` value the frames were last reflowed for; a change resizes every Server frame.

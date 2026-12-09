@@ -1,5 +1,11 @@
 use super::*;
 
+/// Override-redirect windows are popups before any type property is consulted (ICCCM/EWMH
+/// classification order preserved). Pure so the short-circuit is testable without a display.
+fn override_redirect_kind(override_redirect: bool) -> Option<WindowKind> {
+    override_redirect.then_some(WindowKind::Popup)
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn handle_configure_notify(
         &mut self,
@@ -162,15 +168,26 @@ impl<C: Connection> Wm<'_, C> {
             let kind = if self.popup_windows.contains(&event.window) {
                 WindowKind::Popup
             } else {
-                let override_redirect = self
-                    .conn
-                    .get_window_attributes(event.window)?
-                    .reply()?
-                    .override_redirect;
-                if override_redirect {
-                    WindowKind::Popup
+                // Both reads are needed to classify a normal untracked window. Send them
+                // before awaiting either reply: one round trip instead of two serial RTTs.
+                let attrs = self.conn.get_window_attributes(event.window)?;
+                let types = self.conn.get_property(
+                    false,
+                    event.window,
+                    self.atoms.net_wm_window_type,
+                    AtomEnum::ATOM,
+                    0,
+                    16,
+                )?;
+                let override_redirect = attrs.reply()?.override_redirect;
+                if let Some(kind) = override_redirect_kind(override_redirect) {
+                    kind
                 } else {
-                    self.window_kind(event.window, false)?
+                    let types: Vec<Atom> = types
+                        .reply()?
+                        .value32()
+                        .map_or_else(Vec::new, Iterator::collect);
+                    classify(&self.atoms, &types, false)
                 }
             };
             self.conn.configure_window(
@@ -370,5 +387,11 @@ mod moveresize_tests {
             ConfigWindow::default(),
             "gravity bits are not axes"
         );
+    }
+
+    #[test]
+    fn override_redirect_short_circuits_type_classification() {
+        assert_eq!(override_redirect_kind(true), Some(WindowKind::Popup));
+        assert_eq!(override_redirect_kind(false), None);
     }
 }

@@ -2,6 +2,7 @@
 
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::FileOp;
 
@@ -150,12 +151,12 @@ pub fn text_plain(paths: &[PathBuf]) -> Vec<u8> {
 }
 
 /// Every file-clipboard target the owner advertises, in publication order.
-pub fn payloads(paths: &[PathBuf], op: FileOp) -> Vec<(&'static str, Vec<u8>)> {
+pub fn payloads(paths: &[PathBuf], op: FileOp) -> Vec<(&'static str, Arc<[u8]>)> {
     vec![
-        (URI_LIST, uri_list(paths)),
-        (GNOME_FILES, gnome_files(op, paths)),
-        (KDE_CUT, kde_cut(op).to_vec()),
-        (TEXT_PLAIN, text_plain(paths)),
+        (URI_LIST, Arc::from(uri_list(paths))),
+        (GNOME_FILES, Arc::from(gnome_files(op, paths))),
+        (KDE_CUT, Arc::from(kde_cut(op))),
+        (TEXT_PLAIN, Arc::from(text_plain(paths))),
     ]
 }
 
@@ -163,19 +164,21 @@ pub const IMAGE_PNG: &str = "image/png";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// `image/png` target. Returns `None` unless `png` starts with the PNG signature.
-pub fn png_payloads(png: &[u8]) -> Option<Vec<(&'static str, Vec<u8>)>> {
+pub fn png_payloads(png: &[u8]) -> Option<Vec<(&'static str, Arc<[u8]>)>> {
     png.starts_with(PNG_SIGNATURE)
-        .then(|| vec![(IMAGE_PNG, png.to_vec())])
+        .then(|| vec![(IMAGE_PNG, Arc::from(png))])
 }
 
 /// Text targets: `UTF8_STRING` always, STRING only for ASCII text (its Latin-1 meaning would
-/// corrupt UTF-8 bytes). Non-ASCII text is copied once, not twice.
-pub fn text_payloads(text: &str) -> Vec<(&'static str, Vec<u8>)> {
-    if !text.is_ascii() {
-        return vec![("UTF8_STRING", text.as_bytes().to_vec())];
+/// corrupt UTF-8 bytes). Bytes are copied once into a shared allocation that both ASCII targets
+/// reuse; non-ASCII text needs only `UTF8_STRING`.
+pub fn text_payloads(text: &str) -> Vec<(&'static str, Arc<[u8]>)> {
+    let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
+    if text.is_ascii() {
+        vec![("UTF8_STRING", Arc::clone(&bytes)), ("STRING", bytes)]
+    } else {
+        vec![("UTF8_STRING", bytes)]
     }
-    let bytes = text.as_bytes().to_vec();
-    vec![("UTF8_STRING", bytes.clone()), ("STRING", bytes)]
 }
 
 #[cfg(test)]
@@ -301,6 +304,19 @@ mod tests {
             .collect();
         assert_eq!(names, [URI_LIST, GNOME_FILES, KDE_CUT, TEXT_PLAIN]);
     }
+
+    #[test]
+    fn file_payload_bytes_match_the_encodings_exactly() {
+        let paths = [path("/a b"), path("/ü#")];
+        let payloads = payloads(&paths, FileOp::Cut);
+        assert_eq!(payloads[0].1.as_ref(), uri_list(&paths).as_slice());
+        assert_eq!(
+            payloads[1].1.as_ref(),
+            gnome_files(FileOp::Cut, &paths).as_slice()
+        );
+        assert_eq!(payloads[2].1.as_ref(), kde_cut(FileOp::Cut));
+        assert_eq!(payloads[3].1.as_ref(), text_plain(&paths).as_slice());
+    }
 }
 
 #[cfg(test)]
@@ -314,10 +330,19 @@ mod text_tests {
     }
 
     #[test]
+    fn ascii_targets_share_one_byte_allocation() {
+        let payloads = text_payloads("one copy");
+        assert!(Arc::ptr_eq(&payloads[0].1, &payloads[1].1));
+        assert_eq!(payloads[0].1.as_ref(), b"one copy".as_slice());
+        assert_eq!(payloads[1].1.as_ref(), b"one copy".as_slice());
+    }
+
+    #[test]
     fn non_ascii_text_offers_only_utf8_with_exact_bytes() {
         let payloads = text_payloads("é界");
         assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0], ("UTF8_STRING", "é界".as_bytes().to_vec()));
+        assert_eq!(payloads[0].0, "UTF8_STRING");
+        assert_eq!(payloads[0].1.as_ref(), "é界".as_bytes());
     }
 
     #[test]
@@ -325,7 +350,8 @@ mod text_tests {
         let mut png = PNG_SIGNATURE.to_vec();
         png.extend_from_slice(b"IHDR");
         let payloads = png_payloads(&png).expect("png signature");
-        assert_eq!(payloads, vec![(IMAGE_PNG, png.clone())]);
+        assert_eq!(payloads[0].0, IMAGE_PNG);
+        assert_eq!(payloads[0].1.as_ref(), png.as_slice());
         assert!(png_payloads(b"GIF89a").is_none());
         assert!(png_payloads(b"").is_none());
     }

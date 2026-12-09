@@ -12,7 +12,8 @@
 //! a window that moves away or closes leaves nothing behind. Refreshes follow root stacking and
 //! geometry changes and XDamage on the frames below, at most every [`LIVE_INTERVAL`].
 
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::os::raw::{c_int, c_ulong};
 use std::time::{Duration, Instant};
 
@@ -28,13 +29,31 @@ pub(crate) const LIVE_INTERVAL: Duration = Duration::from_millis(50);
 /// `DamageReportNonEmpty`: one notify per damaged frame until the damage is subtracted.
 const DAMAGE_REPORT_NON_EMPTY: c_int = 3;
 const SUBSTRUCTURE_NOTIFY_MASK: std::os::raw::c_long = 1 << 19;
+const PROPERTY_CHANGE_MASK: std::os::raw::c_long = 1 << 22;
 const DESTROY_NOTIFY: c_int = 17;
 const UNMAP_NOTIFY: c_int = 18;
 const REPARENT_NOTIFY: c_int = 21;
 const GRAVITY_NOTIFY: c_int = 24;
 const CIRCULATE_NOTIFY: c_int = 26;
+const PROPERTY_NOTIFY: c_int = 28;
 /// Flat layer used where neither the desktop frame nor a frame covers the window.
 const FALLBACK_RGB: (u16, u16, u16) = (0x2323, 0x2626, 0x2929);
+
+/// The fields of `XPropertyEvent` this module needs. `XEvent` has no property variant, but its
+/// layout starts with the same prefix (`type`, `serial`, `send_event`, `display`, `window`) used
+/// by every X11 event, followed by `atom` here.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XPropertyEventFields {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: crate::xlib::Bool,
+    display: *mut Display,
+    window: Window,
+    atom: Atom,
+    time: crate::xlib::Time,
+    state: c_int,
+}
 
 type NameWindowPixmapFn = unsafe extern "C" fn(*mut Display, Window) -> Pixmap;
 type DamageQueryExtensionFn = unsafe extern "C" fn(*mut Display, *mut c_int, *mut c_int) -> Bool;
@@ -94,11 +113,89 @@ struct Target {
     picture: c_ulong,
 }
 
+/// Outer root rect of a frame behind the window.
+type FrameRect = (i32, i32, u32, u32);
+
 /// One frame behind the window this refresh: its outer root rect.
 #[derive(Clone, Copy)]
 struct Behind {
     window: Window,
-    rect: (i32, i32, u32, u32),
+    rect: FrameRect,
+}
+
+/// Server state reused between refreshes. The mutation happens through the cells so event
+/// classification can invalidate entries without an exclusive borrow of the scene.
+#[derive(Default)]
+struct LiveCache {
+    /// WM's redirected-frame list, from the root property.
+    frames: Option<Vec<Window>>,
+    frames_dirty: Cell<bool>,
+    /// Root children in stacking order, bottom first.
+    stack: Option<Vec<Window>>,
+    stack_dirty: Cell<bool>,
+    /// Root rect of a viewable frame; `None` marks a frame that cannot be composited.
+    attrs: HashMap<Window, Option<FrameRect>>,
+    /// Frames whose cached attributes a root event made stale.
+    dirty_windows: RefCell<HashSet<Window>>,
+    /// Damage reported since the last refresh: sampled pixels may have changed.
+    damaged: Cell<bool>,
+}
+
+impl LiveCache {
+    fn invalidate_frames(&self) {
+        self.frames_dirty.set(true);
+    }
+
+    fn invalidate_stack(&self) {
+        self.stack_dirty.set(true);
+    }
+
+    fn invalidate_window(&self, window: Window) {
+        self.dirty_windows.borrow_mut().insert(window);
+    }
+
+    fn note_damage(&self) {
+        self.damaged.set(true);
+    }
+
+    fn invalidated(&self) -> bool {
+        self.frames_dirty.get()
+            || self.stack_dirty.get()
+            || self.damaged.get()
+            || !self.dirty_windows.borrow().is_empty()
+    }
+
+    fn clear_invalidation(&self) {
+        self.frames_dirty.set(false);
+        self.stack_dirty.set(false);
+        self.damaged.set(false);
+        self.dirty_windows.borrow_mut().clear();
+    }
+}
+
+/// Geometry and blur of the last composed image. Together with an empty invalidation set, an
+/// equal key means the composited pixels cannot have changed and no X round trip is needed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CleanKey {
+    rect: FrameRect,
+    size: (u32, u32),
+    blur_percent: u8,
+}
+
+fn no_op_refresh(
+    clean: Option<CleanKey>,
+    rect: FrameRect,
+    size: (u32, u32),
+    blur_percent: u8,
+    invalidated: bool,
+) -> bool {
+    !invalidated
+        && clean
+            == Some(CleanKey {
+                rect,
+                size,
+                blur_percent,
+            })
 }
 
 /// Live backdrop state of one translucent window.
@@ -107,6 +204,7 @@ pub(crate) struct LiveScene {
     extensions: Extensions,
     root: Window,
     frames_atom: Atom,
+    desktop_atom: Atom,
     /// This window's top-level ancestor (its WM frame); 0 until found.
     own_top: Window,
     target: Option<Target>,
@@ -125,6 +223,10 @@ pub(crate) struct LiveScene {
     /// Key of the last composed image: hash of the sampled pixels, their size, the root rect and
     /// the blur strength. An equal key means the snapshot already on the window is current.
     last_small: Option<SmallKey>,
+    /// Geometry of that composition, paired with [`Self::cache`]'s invalidation set: when no event
+    /// made any input stale, the next refresh is a no-op without any X round trip.
+    clean: Option<CleanKey>,
+    cache: LiveCache,
 }
 
 /// Identity of one composed live image; see [`LiveScene::last_small`].
@@ -206,47 +308,78 @@ fn target_rect(
 /// delivers every client message other clients send there (EWMH `_NET_ACTIVE_WINDOW`,
 /// `_NET_WM_STATE`, `_NET_WM_MOVERESIZE`, ...); none of them is for this window, and an event left
 /// unconsumed here is one the window's own handlers would misread as theirs.
-fn classify_event(
-    event: &XEvent,
+struct ClassifyContext<'a> {
     root: Window,
     damage_event_base: c_int,
     own_top: Window,
-    frames: &[Window],
-    behind: &[Behind],
-    rect: (i32, i32, u32, u32),
-) -> (bool, bool) {
+    frames: &'a [Window],
+    behind: &'a [Behind],
+    rect: FrameRect,
+    frames_atom: Atom,
+    desktop_atom: Atom,
+    cache: &'a LiveCache,
+}
+
+fn classify_event(event: &XEvent, ctx: &ClassifyContext<'_>) -> (bool, bool) {
     // SAFETY: type_ is the common discriminator at the start of every XEvent variant.
     let kind = unsafe { event.type_ };
-    if kind == damage_event_base {
+    if kind == ctx.damage_event_base {
+        ctx.cache.note_damage();
         return (true, true);
     }
     // SAFETY: xany is the common prefix of every event.
-    if unsafe { event.xany.window } != root {
+    if unsafe { event.xany.window } != ctx.root {
         return (false, false);
     }
     match kind {
         CONFIGURE_NOTIFY => {
             // SAFETY: the discriminator selects XConfigureEvent.
             let configure = unsafe { event.xconfigure };
-            if configure.window == own_top || !frames.contains(&configure.window) {
+            if configure.window == ctx.own_top || !ctx.frames.contains(&configure.window) {
                 return (true, false);
             }
+            // Geometry is the only cached field this changes; stacking order stays put.
+            ctx.cache.invalidate_window(configure.window);
             let moved = (
                 configure.x,
                 configure.y,
                 (configure.width + 2 * configure.border_width).max(0) as u32,
                 (configure.height + 2 * configure.border_width).max(0) as u32,
             );
-            let was_behind = behind.iter().any(|b| b.window == configure.window);
-            (true, was_behind || overlaps(moved, rect))
+            let was_behind = ctx.behind.iter().any(|b| b.window == configure.window);
+            (true, was_behind || overlaps(moved, ctx.rect))
         }
         // A frame mapped for the first time is not listed yet, so every map counts.
-        MAP_NOTIFY => (true, true),
+        MAP_NOTIFY => {
+            // SAFETY: the discriminator selects XMapEvent.
+            let window = unsafe { event.xmap.window };
+            ctx.cache.invalidate_stack();
+            ctx.cache.invalidate_window(window);
+            (true, true)
+        }
+        PROPERTY_NOTIFY => {
+            // SAFETY: the discriminator selects XPropertyEvent; the local layout matches Xlib's
+            // XPropertyEvent and fits in XEvent. Only `atom` is read.
+            let property = unsafe { *(event as *const XEvent).cast::<XPropertyEventFields>() };
+            if property.atom == ctx.frames_atom {
+                ctx.cache.invalidate_frames();
+                ctx.cache.note_damage();
+                (true, true)
+            } else if property.atom == ctx.desktop_atom && ctx.desktop_atom != 0 {
+                // The published pixmap may now hold different pixels.
+                ctx.cache.note_damage();
+                (true, true)
+            } else {
+                (true, false)
+            }
+        }
         UNMAP_NOTIFY | DESTROY_NOTIFY | REPARENT_NOTIFY | GRAVITY_NOTIFY | CIRCULATE_NOTIFY => {
             // SAFETY: Unmap, Destroy, Reparent, Gravity and Circulate events share
             // XConfigureEvent's prefix (`type`, `serial`, `send_event`, `display`, `event`, `window`).
             let window = unsafe { event.xconfigure.window };
-            (true, frames.contains(&window))
+            ctx.cache.invalidate_stack();
+            ctx.cache.invalidate_window(window);
+            (true, ctx.frames.contains(&window))
         }
         // CreateNotify (an unmapped child shows nothing), client messages and anything else.
         _ => (true, false),
@@ -300,13 +433,25 @@ impl LiveScene {
         let root = unsafe { XRootWindow(display, screen) };
         let name = std::ffi::CString::new(crate::backdrop::REDIRECTED_FRAMES_PROPERTY).ok()?;
         let frames_atom = unsafe { XInternAtom(display, name.as_ptr(), 0) };
-        // SAFETY: live display; SubstructureNotify on the root is shared by every client.
-        unsafe { XSelectInput(display, root, SUBSTRUCTURE_NOTIFY_MASK) };
+        // Property notifications for the published desktop frame also change what lies behind the
+        // window. `only_if_exists` avoids creating an atom nobody publishes.
+        let desktop_name = std::ffi::CString::new(crate::backdrop::DESKTOP_FRAME_PROPERTY).ok()?;
+        let desktop_atom = unsafe { XInternAtom(display, desktop_name.as_ptr(), 1) };
+        // SAFETY: live display; root substructure and property changes are the events that
+        // invalidate the cached frame list and stacking order.
+        unsafe {
+            XSelectInput(
+                display,
+                root,
+                SUBSTRUCTURE_NOTIFY_MASK | PROPERTY_CHANGE_MASK,
+            )
+        };
         Some(Self {
             api,
             extensions,
             root,
             frames_atom,
+            desktop_atom,
             own_top: 0,
             target: None,
             named: HashMap::new(),
@@ -317,6 +462,8 @@ impl LiveScene {
             rect: (0, 0, 0, 0),
             last_refresh: None,
             last_small: None,
+            clean: None,
+            cache: LiveCache::default(),
         })
     }
 
@@ -324,12 +471,17 @@ impl LiveScene {
     pub(crate) fn classify(&self, event: &XEvent) -> (bool, bool) {
         classify_event(
             event,
-            self.root,
-            self.extensions.damage_event_base,
-            self.own_top,
-            &self.frames,
-            &self.behind,
-            self.rect,
+            &ClassifyContext {
+                root: self.root,
+                damage_event_base: self.extensions.damage_event_base,
+                own_top: self.own_top,
+                frames: &self.frames,
+                behind: &self.behind,
+                rect: self.rect,
+                frames_atom: self.frames_atom,
+                desktop_atom: self.desktop_atom,
+                cache: &self.cache,
+            },
         )
     }
 
@@ -345,6 +497,7 @@ impl LiveScene {
     /// sends the pixels again.
     pub(crate) fn forget_composed(&mut self) {
         forget_key(&mut self.last_small);
+        self.clean = None;
     }
 
     pub(crate) unsafe fn compose(
@@ -355,7 +508,6 @@ impl LiveScene {
         rect: (i32, i32, u32, u32),
         blur_percent: u8,
     ) -> Option<LiveFrame> {
-        let frames = unsafe { self.redirected_frames(display) }?;
         let (width, height) = (rect.2, rect.3);
         if width == 0 || height == 0 {
             return None;
@@ -367,6 +519,26 @@ impl LiveScene {
             1
         };
         let size = (width.div_ceil(factor), height.div_ceil(factor));
+        let clean = CleanKey {
+            rect,
+            size,
+            blur_percent,
+        };
+        // Nothing that feeds the composition has changed since the last one: skip the property,
+        // tree, attribute and image round trips. The 50 ms deadline still advances, so damage
+        // events keep driving refreshes at the same cadence.
+        if no_op_refresh(
+            self.clean,
+            rect,
+            size,
+            blur_percent,
+            self.cache.invalidated(),
+        ) {
+            self.rect = rect;
+            self.last_refresh = Some(Instant::now());
+            return Some(LiveFrame::Unchanged);
+        }
+        let frames = unsafe { self.redirected_frames(display) }?;
         let target = unsafe { self.ensure_target(display, screen, size) }?;
         self.rect = rect;
         self.last_refresh = Some(Instant::now());
@@ -398,26 +570,30 @@ impl LiveScene {
                 .ok()?;
         let key = (hash_pixels(&small.pixels), size, rect, blur_percent);
         if is_unchanged(&mut self.last_small, key) {
+            self.clean = Some(clean);
+            self.cache.clear_invalidation();
             return Some(LiveFrame::Unchanged);
         }
-        if factor == 1 {
-            return Some(LiveFrame::Pixels(blurred_argb_words(
-                width,
-                height,
-                small.pixels,
-                0,
-                blur_percent,
-            )));
-        }
-        let mut pixels = small.pixels;
-        blur_in_place_slice(&mut pixels, size.0, size.1, radius / factor as f32);
-        Some(LiveFrame::Pixels(
-            BlurredCanvas::from_scaled(width, height, pixels)?.crop((0, 0), (width, height)),
-        ))
+        let pixels = if factor == 1 {
+            blurred_argb_words(width, height, small.pixels, 0, blur_percent)
+        } else {
+            let mut pixels = small.pixels;
+            blur_in_place_slice(&mut pixels, size.0, size.1, radius / factor as f32);
+            BlurredCanvas::from_scaled(width, height, pixels)?.crop((0, 0), (width, height))
+        };
+        self.clean = Some(clean);
+        self.cache.clear_invalidation();
+        Some(LiveFrame::Pixels(pixels))
     }
 
-    /// Frames the WM redirects, from the root property; `None` without one.
-    unsafe fn redirected_frames(&self, display: *mut Display) -> Option<Vec<Window>> {
+    /// Frames the WM redirects, from the root property; `None` without one. The property is only
+    /// re-read when a root PropertyNotify for it invalidated the cached list.
+    unsafe fn redirected_frames(&mut self, display: *mut Display) -> Option<Vec<Window>> {
+        if !self.cache.frames_dirty.get()
+            && let Some(frames) = self.cache.frames.as_ref()
+        {
+            return Some(frames.clone());
+        }
         let (mut actual_type, mut actual_format, mut items, mut after) = (0, 0, 0, 0);
         let mut data: *mut u8 = std::ptr::null_mut();
         // SAFETY: out-pointers reference live locals; Xlib allocates `data`, freed below.
@@ -450,6 +626,8 @@ impl LiveScene {
             .collect()
         });
         unsafe { XFree(data.cast()) };
+        self.cache.frames = frames.clone();
+        self.cache.frames_dirty.set(false);
         frames
     }
 
@@ -581,8 +759,39 @@ impl LiveScene {
         }
     }
 
+    /// Root rect of a viewable 24-bit frame, cached until a root event names that window.
+    ///
+    /// # Safety
+    ///
+    /// `display` must be live.
+    unsafe fn frame_rect(&mut self, display: *mut Display, window: Window) -> Option<FrameRect> {
+        if !self.cache.dirty_windows.borrow().contains(&window)
+            && let Some(rect) = self.cache.attrs.get(&window).copied()
+        {
+            return rect;
+        }
+        let mut attributes = std::mem::MaybeUninit::<XWindowAttributes>::zeroed();
+        // SAFETY: XGetWindowAttributes fills the struct on success; zeroed is a valid fallback.
+        let ok = unsafe { XGetWindowAttributes(display, window, attributes.as_mut_ptr()) };
+        // SAFETY: zero-initialised and possibly filled above.
+        let attributes = unsafe { attributes.assume_init() };
+        let rect =
+            (ok != 0 && attributes.map_state == IS_VIEWABLE && attributes.depth == 24).then(|| {
+                (
+                    attributes.x,
+                    attributes.y,
+                    (attributes.width + 2 * attributes.border_width).max(0) as u32,
+                    (attributes.height + 2 * attributes.border_width).max(0) as u32,
+                )
+            });
+        self.cache.attrs.insert(window, rect);
+        self.cache.dirty_windows.borrow_mut().remove(&window);
+        rect
+    }
+
     /// Viewable redirected frames stacked below `window`'s top-level ancestor that overlap
-    /// `rect`, bottom first.
+    /// `rect`, bottom first. The root tree and each frame's attributes are only re-queried after
+    /// an event that can change them.
     unsafe fn frames_behind(
         &mut self,
         display: *mut Display,
@@ -590,7 +799,16 @@ impl LiveScene {
         frames: &[Window],
         rect: (i32, i32, u32, u32),
     ) -> Vec<Behind> {
-        let (stack, _) = unsafe { query_tree(display, self.root) };
+        let stack = if !self.cache.stack_dirty.get()
+            && let Some(stack) = self.cache.stack.as_ref()
+        {
+            stack.clone()
+        } else {
+            let (stack, _) = unsafe { query_tree(display, self.root) };
+            self.cache.stack = Some(stack.clone());
+            self.cache.stack_dirty.set(false);
+            stack
+        };
         if !stack.contains(&self.own_top) {
             self.own_top = window;
             loop {
@@ -606,22 +824,9 @@ impl LiveScene {
         };
         let mut behind = Vec::new();
         for &candidate in stack[..position].iter().filter(|w| frames.contains(w)) {
-            let mut attributes = std::mem::MaybeUninit::<XWindowAttributes>::zeroed();
-            // SAFETY: XGetWindowAttributes fills the struct on success; zeroed is a valid fallback.
-            if unsafe { XGetWindowAttributes(display, candidate, attributes.as_mut_ptr()) } == 0 {
+            let Some(outer) = (unsafe { self.frame_rect(display, candidate) }) else {
                 continue;
-            }
-            // SAFETY: zero-initialised and possibly filled above.
-            let attributes = unsafe { attributes.assume_init() };
-            if attributes.map_state != IS_VIEWABLE || attributes.depth != 24 {
-                continue;
-            }
-            let outer = (
-                attributes.x,
-                attributes.y,
-                (attributes.width + 2 * attributes.border_width).max(0) as u32,
-                (attributes.height + 2 * attributes.border_width).max(0) as u32,
-            );
+            };
             if overlaps(outer, rect) {
                 behind.push(Behind {
                     window: candidate,
@@ -764,7 +969,10 @@ impl LiveScene {
             XSelectInput(display, self.root, 0);
         }
         self.behind.clear();
+        self.frames.clear();
         self.last_small = None;
+        self.clean = None;
+        self.cache = LiveCache::default();
     }
 }
 
@@ -800,7 +1008,8 @@ mod tests {
 
     const ROOT: Window = 0x2cf;
     const DAMAGE_BASE: c_int = 91;
-    const PROPERTY_NOTIFY: c_int = 28;
+    const FRAMES_ATOM: Atom = 0x1234;
+    const DESKTOP_ATOM: Atom = 0x1235;
 
     fn root_event(kind: c_int, window: Window) -> XEvent {
         // SAFETY: an all-zero XEvent is a valid value of every variant.
@@ -824,16 +1033,50 @@ mod tests {
         event
     }
 
+    fn context<'a>(
+        cache: &'a LiveCache,
+        frames: &'a [Window],
+        behind: &'a [Behind],
+        rect: FrameRect,
+    ) -> ClassifyContext<'a> {
+        ClassifyContext {
+            root: ROOT,
+            damage_event_base: DAMAGE_BASE,
+            own_top: 0x500,
+            frames,
+            behind,
+            rect,
+            frames_atom: FRAMES_ATOM,
+            desktop_atom: DESKTOP_ATOM,
+            cache,
+        }
+    }
+
     fn classify_root(kind: c_int, window: Window) -> (bool, bool) {
+        let cache = LiveCache::default();
         classify_event(
             &root_event(kind, window),
-            ROOT,
-            DAMAGE_BASE,
-            0x500,
-            &[0x400],
-            &[],
-            (0, 0, 100, 100),
+            &context(&cache, &[0x400], &[], (0, 0, 100, 100)),
         )
+    }
+
+    /// A root PropertyNotify with a chosen atom, the one event variant `XEvent` does not name.
+    fn property_event(window: Window, atom: Atom) -> XEvent {
+        // SAFETY: an all-zero XEvent is a valid value of every variant.
+        let mut event: XEvent = unsafe { std::mem::zeroed() };
+        let property = XPropertyEventFields {
+            type_: PROPERTY_NOTIFY,
+            serial: 0,
+            send_event: 0,
+            display: std::ptr::null_mut(),
+            window,
+            atom,
+            time: 0,
+            state: 0,
+        };
+        // SAFETY: `XPropertyEventFields` shares XEvent's prefix and fits in its storage.
+        unsafe { *(&mut event as *mut XEvent).cast::<XPropertyEventFields>() = property };
+        event
     }
 
     #[test]
@@ -859,16 +1102,123 @@ mod tests {
 
     #[test]
     fn damage_counts_and_events_of_other_windows_pass_through() {
+        let cache = LiveCache::default();
         let damage = root_event(DAMAGE_BASE, 0x400);
         assert_eq!(
-            classify_event(&damage, ROOT, DAMAGE_BASE, 0, &[], &[], (0, 0, 1, 1)),
+            classify_event(&damage, &context(&cache, &[], &[], (0, 0, 1, 1))),
             (true, true)
         );
         let mut own = root_event(CLIENT_MESSAGE, 0);
         own.xany.window = 0x500;
         assert_eq!(
-            classify_event(&own, ROOT, DAMAGE_BASE, 0, &[], &[], (0, 0, 1, 1)),
+            classify_event(&own, &context(&cache, &[], &[], (0, 0, 1, 1))),
             (false, false)
+        );
+    }
+
+    #[test]
+    fn events_invalidate_only_the_cached_state_they_can_change() {
+        let cache = LiveCache::default();
+        let frames = [0x400];
+        let behind: [Behind; 0] = [];
+        let ctx = context(&cache, &frames, &behind, (0, 0, 100, 100));
+        // An unrelated root property is still consumed, but invalidates nothing.
+        assert_eq!(
+            classify_event(&property_event(ROOT, 0x999), &ctx),
+            (true, false)
+        );
+        assert!(!cache.invalidated());
+
+        // The WM's redirected-frame list changed: re-read the property and re-sample pixels.
+        assert_eq!(
+            classify_event(&property_event(ROOT, FRAMES_ATOM), &ctx),
+            (true, true)
+        );
+        assert!(cache.frames_dirty.get());
+        assert!(cache.damaged.get());
+        cache.clear_invalidation();
+        assert!(!cache.invalidated());
+
+        // A new published desktop frame keeps the property list but changes the pixels.
+        assert_eq!(
+            classify_event(&property_event(ROOT, DESKTOP_ATOM), &ctx),
+            (true, true)
+        );
+        assert!(cache.damaged.get());
+        assert!(!cache.frames_dirty.get());
+        cache.clear_invalidation();
+
+        // A frame configure invalidates only that frame's cached geometry.
+        assert_eq!(
+            classify_event(&root_event(CONFIGURE_NOTIFY, 0x400), &ctx),
+            (true, true)
+        );
+        assert!(cache.dirty_windows.borrow().contains(&0x400));
+        assert!(!cache.stack_dirty.get());
+        cache.clear_invalidation();
+
+        // An unmap can also change the stacking order and the geometry of its window.
+        assert_eq!(
+            classify_event(&root_event(UNMAP_NOTIFY, 0x400), &ctx),
+            (true, true)
+        );
+        assert!(cache.stack_dirty.get());
+        assert!(cache.dirty_windows.borrow().contains(&0x400));
+        cache.clear_invalidation();
+        assert!(!cache.invalidated());
+    }
+
+    #[test]
+    fn no_op_refresh_needs_same_geometry_and_no_invalidation() {
+        let clean = CleanKey {
+            rect: (0, 0, 100, 80),
+            size: (25, 20),
+            blur_percent: 40,
+        };
+        assert!(no_op_refresh(
+            Some(clean),
+            clean.rect,
+            clean.size,
+            clean.blur_percent,
+            false
+        ));
+        assert!(!no_op_refresh(
+            None,
+            clean.rect,
+            clean.size,
+            clean.blur_percent,
+            false
+        ));
+        assert!(!no_op_refresh(
+            Some(clean),
+            (1, 0, 100, 80),
+            clean.size,
+            clean.blur_percent,
+            false
+        ));
+        assert!(!no_op_refresh(
+            Some(clean),
+            clean.rect,
+            (25, 21),
+            clean.blur_percent,
+            false
+        ));
+        assert!(!no_op_refresh(
+            Some(clean),
+            clean.rect,
+            clean.size,
+            41,
+            false
+        ));
+        assert!(
+            !no_op_refresh(
+                Some(clean),
+                clean.rect,
+                clean.size,
+                clean.blur_percent,
+                true
+            ),
+            "damage or a property change forces a real refresh"
         );
     }
 

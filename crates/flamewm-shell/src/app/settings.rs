@@ -243,6 +243,7 @@ impl ShellLoop {
         // now so a settings change (or a first settings arrival after the last task update) cannot leave it stale.
         // A domain refresh already projected the slots, so it skips this whole block.
         if full_reprojection {
+            self.clock_text_cache.clear();
             let shell_snapshot = self.shell.snapshot();
             // Taskbar item settings (tray, clock, pager visibility) follow the same reprojection.
             let task_changed = flamewm_shell::runtime::ChangedDomains {

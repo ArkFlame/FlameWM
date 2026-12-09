@@ -3,8 +3,9 @@ use super::*;
 /// Root property on which the desktop surface publishes its presented frame for in-process readers:
 /// `CARDINAL[6]` = backbuffer pixmap, window root `x`, `y` (two's complement), `width`, `height`,
 /// present serial. The pixmap holds what the desktop shows, so readers sample it without reading
-/// the root. It is rewritten after every present: the serial change tells the WM
-/// that a read racing that repaint must be redone. Deleted when the desktop surface goes away.
+/// the root. It is rewritten when the presented framebuffer identity changes (new pixmap, origin
+/// or size); an in-place regional repaint keeps the serial because readers compose from the live
+/// pixmap and detect content changes by pixel hash. Deleted when the desktop surface goes away.
 pub const DESKTOP_FRAME_PROPERTY: &str = "_FLAMEWM_DESKTOP_FRAME";
 
 /// Root property on which the WM lists the frames it redirects automatically through Composite

@@ -1,0 +1,14 @@
+sample_window=1.230s (elapsed_ms=1230; per-PID utime+stime ticks and voluntary+nonvoluntary ctxt)
+BEFORE 398791 timeout 10336 0 3
+BEFORE 398795 flamewm-wayland 168616 36 308
+BEFORE 398878 timeout 10376 0 2
+BEFORE 398882 flamewm-desktop 31568 41 937
+AFTER  398791 timeout 10336 0 3
+AFTER  398795 flamewm-wayland 178064 144 1206
+AFTER  398878 timeout 10376 0 2
+AFTER  398882 flamewm-desktop 31060 50 1114
+total_dticks=117 total_dctxt=1075
+398791 timeout dticks=0 dctxt=0
+398795 flamewm-wayland dticks=108 dctxt=898
+398878 timeout dticks=0 dctxt=0
+398882 flamewm-desktop dticks=9 dctxt=177

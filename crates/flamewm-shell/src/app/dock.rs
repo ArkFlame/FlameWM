@@ -39,9 +39,6 @@ pub(crate) struct DockDrag {
 }
 
 /// Last projected dock state; an identical state skips the document write.
-/// Device rect, opacity and blur of the backdrop installed on the Dock surface.
-type DockBackdropKey = ((i32, i32, u32, u32), u8, u8);
-
 pub(crate) type DockSync = (
     dock::DockFrame,
     (i32, i32, u32, u32),
@@ -66,8 +63,9 @@ pub(crate) struct DockStage {
     mapped: Option<(bool, bool)>,
     /// `(placed rect, reserved bar px, corner radius px)` last sent to the window system.
     strut: Option<DockStrutKey>,
-    /// Backdrop last installed as `(device rect, opacity, blur)`; a recapture happens only when one changes.
-    backdrop: Option<DockBackdropKey>,
+    /// Backdrop inputs last installed; a recapture happens only when content,
+    /// material, live-source mode or sampled rect changes.
+    backdrop: flamewm_shell::effect_deps::BackdropCache,
     /// Hover label popup, created on first hover and hidden otherwise.
     pub(crate) label: Option<flamewm_ui_x11::SurfaceHandle>,
     /// Text and root position the label popup last showed; `None` while hidden. A tick with the
@@ -562,7 +560,7 @@ impl ShellLoop {
         if shown && !model.is_hidden() {
             self.apply_dock_backdrop(runtime, surface, moved);
         } else {
-            self.dock_stage.backdrop = None;
+            self.dock_stage.backdrop.clear();
         }
         let reveal_rect = dock::reveal_rect(placed, output, frame.edge, scale);
         if self.dock_stage.reveal_placed != Some(reveal_rect) {
@@ -624,36 +622,59 @@ impl ShellLoop {
     /// the taskbar material, so changing the surface material changes both together. With windows
     /// beneath (X11 window manager) the live composition shows them; otherwise the desktop layer.
     /// Recomposes on a rect or material change, and on root child changes while the live path is
-    /// in use. An opaque material takes no capture.
+    /// in use. A pointer hover, a slide or a same-generation tick reuses the cached composition.
+    /// An opaque material takes no capture.
     fn apply_dock_backdrop(
         &mut self,
         runtime: &mut SurfaceRuntime,
         surface: flamewm_ui_x11::SurfaceHandle,
         rect: (i32, i32, u32, u32),
     ) {
+        use flamewm_shell::effect_deps::{blur_affected_rect, trace_details, BackdropKey};
+
         let (opacity, blur) = match self.settings_cache.as_ref() {
             Some(settings) => crate::entry::settings_projection::dock_backdrop_percents(settings),
             None => return,
         };
         // Opaque material hides whatever lies beneath: drop any backdrop and capture nothing.
         if !flamewm_ui_x11::backdrop::backdrop_needed(opacity, blur) {
-            if self.dock_stage.backdrop.take().is_some() {
+            if self.dock_stage.backdrop.installed() {
                 let _ = runtime.set_surface_backdrop(surface, None);
+                self.dock_stage.backdrop.clear();
             }
             return;
         }
-        let key = (rect, opacity, blur);
-        let root_changed = runtime.take_root_changed();
+        let generation = self.take_effect_generation(runtime);
         let live_active = runtime.live_backdrop_in_use();
-        if !flamewm_ui_x11::backdrop::recompose_needed(
-            self.dock_stage.backdrop.as_ref(),
-            &key,
-            root_changed,
-            live_active,
-        ) {
+        let key = BackdropKey {
+            rect,
+            opacity,
+            blur,
+            // A static desktop-layer backdrop does not sample root children.
+            generation: if live_active { generation } else { 0 },
+            live: live_active,
+        };
+        let previous = self.dock_stage.backdrop.last_key();
+        if !self.dock_stage.backdrop.needs_recompose(key) {
             return;
         }
-        self.dock_stage.backdrop = Some(key);
+        // Only the blur reach of this rect can be affected by a content change.
+        // The cache key above carries the same reach through every later motion.
+        // Computing it is worth nothing unless the backdrop trace is actually on;
+        // this gate mirrors the one in `crate::surface_backdrop::backdrop_trace`.
+        static DEBUG_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace_enabled = *DEBUG_TRACE
+            .get_or_init(|| std::env::var_os("FLAMEWM_DEBUG_BACKDROP").is_some_and(|v| v == "1"));
+        if let Some(trace) = trace_details(trace_enabled, || {
+            let affected = blur_affected_rect(rect, opacity, blur, runtime.root_geometry());
+            let content_invalidation = previous.is_some_and(|old| old.generation != key.generation);
+            format!(
+                "dock backdrop previous={previous:?} rect={rect:?} affected={affected:?} generation={generation} live={live_active} content_invalidation={content_invalidation}",
+            )
+        }) {
+            crate::surface_backdrop::backdrop_trace(format_args!("{trace}"));
+        }
+        self.dock_stage.backdrop.mark(key);
         if rect.2 == 0 || rect.3 == 0 {
             let _ = runtime.set_surface_backdrop(surface, None);
             return;

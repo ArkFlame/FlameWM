@@ -3,15 +3,17 @@
 use super::*;
 
 use crate::logind::LogindSession;
+use smithay::backend::drm::DrmNode;
+use smithay::backend::egl::EGLDevice;
 
 /// One seat GPU that opened, with the descriptor kept for GBM.
-pub(super) struct OpenedGpu {
-    pub(super) name: String,
+pub(crate) struct OpenedGpu {
+    pub(crate) name: String,
     /// `dev_t` of the card: udev change and resume events are matched against it.
-    pub(super) dev: u64,
-    pub(super) device: DrmDevice,
-    pub(super) fd: DrmDeviceFd,
-    pub(super) notifier: DrmDeviceNotifier,
+    pub(crate) dev: u64,
+    pub(crate) device: DrmDevice,
+    pub(crate) fd: DrmDeviceFd,
+    pub(crate) notifier: DrmDeviceNotifier,
 }
 
 /// Driver-specific behaviour the compositor must not ignore, from KWin's handling of virtual GPUs.
@@ -36,6 +38,267 @@ pub(crate) fn driver_quirks(driver: &str) -> DriverQuirks {
             skip_buffer_wait: false,
         },
         _ => DriverQuirks::default(),
+    }
+}
+
+/// Capability facts of one card, in plain `dev_t` identities so the choice is testable with no GPU.
+///
+/// These are the three roles JAY-04 must keep apart: `scanout` is the display-owning card,
+/// `render_node` is a card that can allocate/render buffers, and `software` rules a card out as a
+/// render offload target. Connector presence comes from the startup probe; render-node presence is
+/// taken from the DRM node type and, for the card with a live EGL display, from `EGLDevice`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GpuCaps {
+    pub(crate) dev_id: u64,
+    pub(crate) render_node: bool,
+    pub(crate) scanout: bool,
+    pub(crate) software: bool,
+    pub(crate) internal_panel: bool,
+}
+
+/// EGL-side facts for a card that already owns a display: does it have a render node, and is it a
+/// software rasterizer? An absent or failed EGL query degrades to the DRM node's own render-node
+/// check and to `software = false`, exactly the conservative fallback Anvil uses when EGL cannot
+/// describe a device.
+fn egl_caps(node: DrmNode, display: Option<&EGLDisplay>) -> (bool, bool) {
+    match display.and_then(|display| EGLDevice::device_for_display(display).ok()) {
+        Some(device) => (
+            device.try_get_render_node().ok().flatten().is_some() || node.has_render(),
+            device.is_software(),
+        ),
+        None => (node.has_render(), false),
+    }
+}
+
+/// Enumerates seat cards by `stat` only: no `TakeDevice`, no DRM master, no second EGL context.
+/// The output card carries the connector probe; every other card is only a render candidate.
+pub(crate) fn enumerate_gpu_caps(
+    seat: &str,
+    output: u64,
+    output_probe: GpuProbe,
+    display: Option<&EGLDisplay>,
+) -> Vec<GpuCaps> {
+    let mut caps = Vec::new();
+    for path in udev::all_gpus(seat).unwrap_or_default() {
+        let Ok(node) = DrmNode::from_path(&path) else {
+            continue;
+        };
+        let dev_id = node.dev_id();
+        if caps.iter().any(|caps: &GpuCaps| caps.dev_id == dev_id) {
+            continue;
+        }
+        let is_output = dev_id == output;
+        let (render_node, software) = if is_output {
+            egl_caps(node, display)
+        } else {
+            (node.has_render(), false)
+        };
+        caps.push(GpuCaps {
+            dev_id,
+            render_node,
+            scanout: is_output && output_probe.connected,
+            software,
+            internal_panel: is_output && output_probe.internal,
+        });
+    }
+    // A card that udev could not enumerate still owns the outputs we are about to scan out.
+    if !caps.iter().any(|caps: &GpuCaps| caps.dev_id == output) {
+        let (render_node, software) = match DrmNode::from_dev_id(output) {
+            Ok(node) => egl_caps(node, display),
+            Err(_) => (false, false),
+        };
+        caps.push(GpuCaps {
+            dev_id: output,
+            render_node,
+            scanout: output_probe.connected,
+            software,
+            internal_panel: output_probe.internal,
+        });
+    }
+    caps
+}
+
+/// Explicit render-GPU override from `FLAMEWM_RENDER_DEVICE`, a DRM node path. Never authority:
+/// an unusable path or a node that is not capable simply leaves the choice to the policy below.
+pub(crate) fn preferred_render_device() -> Option<u64> {
+    let path = std::env::var("FLAMEWM_RENDER_DEVICE").ok()?;
+    DrmNode::from_path(path).ok().map(|node| node.dev_id())
+}
+
+/// Whether a pool is worth building: the scanout card plus at least one other hardware render
+/// node. A single capable card stays on the unchanged `GlowRenderer` path.
+#[cfg(feature = "multi-gpu")]
+pub(crate) fn has_pool_candidates(caps: &[GpuCaps], selection: RenderGpuSelection) -> bool {
+    let capable = caps
+        .iter()
+        .filter(|caps| caps.render_node && !caps.software)
+        .count();
+    match selection {
+        RenderGpuSelection::Local { .. } => false,
+        RenderGpuSelection::Offload { render, output } => {
+            capable > 1 && render != output && caps.iter().any(|caps| caps.dev_id == render)
+        }
+    }
+}
+
+/// A udev event on a secondary render card invalidates the pool; an event on an unrelated device
+/// must not cost a rebuild. The output card is handled by the existing connector rescan.
+#[cfg(feature = "multi-gpu")]
+pub(crate) fn pool_event_affects(
+    kind: super::hotplug::UdevKind,
+    is_output: bool,
+    is_render_node: bool,
+) -> bool {
+    use super::hotplug::UdevKind;
+    !is_output
+        && is_render_node
+        && matches!(
+            kind,
+            UdevKind::Added | UdevKind::Removed | UdevKind::Changed
+        )
+}
+
+/// Takes the offload GPU from logind and wraps it in a GBM device for `GpuPool::add_node`.
+/// Failures are logged and skipped: a display-only card or one held by another compositor leaves
+/// this seat on its single-GPU path, it never fails startup.
+#[cfg(feature = "multi-gpu")]
+pub(crate) fn open_render_gpus(
+    session: &LogindSession,
+    seat: &str,
+    output: u64,
+    render: DrmNode,
+) -> Result<Vec<(DrmNode, GbmDevice<DrmDeviceFd>, OpenedGpu)>, Box<dyn Error>> {
+    let mut opened = Vec::new();
+    for path in udev::all_gpus(seat).unwrap_or_default() {
+        let Ok(node) = DrmNode::from_path(&path) else {
+            continue;
+        };
+        if node.dev_id() != render.dev_id() || render.dev_id() == output {
+            continue;
+        }
+        let gpu = match open_gpu(session, &path) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                eprintln!(
+                    "flamewm-wayland: render gpu {} skip: {error}",
+                    gpu_name(&path)
+                );
+                continue;
+            }
+        };
+        match GbmDevice::new(gpu.fd.clone()) {
+            Ok(gbm) => opened.push((node, gbm, gpu)),
+            Err(error) => {
+                eprintln!("flamewm-wayland: render gpu gbm failed: {error}");
+                release_taken(session, gpu.dev, &gpu.name);
+            }
+        }
+    }
+    if opened.is_empty() {
+        return Err("offload GPU could not be taken".into());
+    }
+    Ok(opened)
+}
+
+/// Minimal connector facts for a pool rebuild after pause/hotplug: only whether the scanout card
+/// still has an output. Internal-panel status was already used at startup to choose that card.
+#[cfg(feature = "multi-gpu")]
+pub(crate) fn output_probe(connected: bool) -> GpuProbe {
+    GpuProbe {
+        internal: false,
+        connected,
+    }
+}
+
+#[cfg(feature = "multi-gpu")]
+fn gpu_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Which GPU renders the compositor frame for one output card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenderGpuSelection {
+    /// Render on the display-owning card: the existing single-GPU path, with no copy.
+    Local { output: u64 },
+    /// Render on a distinct card and let Smithay's `MultiRenderer` copy to the output card.
+    Offload { render: u64, output: u64 },
+}
+
+/// Picks render versus output GPU from capability facts.
+///
+/// The single-GPU case is the default and stays byte-for-byte on the old path. Offload is chosen
+/// only for an explicit override, or when the display card has no usable render node and another
+/// seat card does (the display-only + dedicated GPU case). A missing output card is the only
+/// failure: there is nothing to present on, so the caller must not build a renderer.
+pub(crate) fn choose_render_gpu(
+    caps: &[GpuCaps],
+    output: u64,
+    preferred: Option<u64>,
+) -> Option<RenderGpuSelection> {
+    let output_caps = caps
+        .iter()
+        .find(|caps| caps.dev_id == output && caps.scanout)?;
+    let capable = |dev_id: u64| {
+        caps.iter()
+            .any(|caps| caps.dev_id == dev_id && caps.render_node && !caps.software)
+    };
+    if let Some(render) = preferred
+        && render != output
+        && capable(render)
+    {
+        return Some(RenderGpuSelection::Offload { render, output });
+    }
+    if output_caps.render_node && !output_caps.software {
+        return Some(RenderGpuSelection::Local { output });
+    }
+    caps.iter()
+        .find(|caps| caps.dev_id != output && capable(caps.dev_id))
+        .map(|caps| RenderGpuSelection::Offload {
+            render: caps.dev_id,
+            output,
+        })
+        .or(Some(RenderGpuSelection::Local { output }))
+}
+
+/// Recovery from a failed offload (renderer creation, import or copy): the display card keeps
+/// presenting through the unchanged single-GPU path; no hotplug or resume state is consulted.
+pub(crate) fn fallback_selection(selection: RenderGpuSelection) -> RenderGpuSelection {
+    match selection {
+        RenderGpuSelection::Local { output } => RenderGpuSelection::Local { output },
+        RenderGpuSelection::Offload { output, .. } => RenderGpuSelection::Local { output },
+    }
+}
+
+/// Revalidates a selection after a udev change or a session resume. A vanished render card drops
+/// back to local; a vanished output card is reported as `None` so the existing scanout-failure
+/// path remains the one that stops the session.
+pub(crate) fn revalidate_selection(
+    selection: RenderGpuSelection,
+    caps: &[GpuCaps],
+) -> Option<RenderGpuSelection> {
+    let output = match selection {
+        RenderGpuSelection::Local { output } | RenderGpuSelection::Offload { output, .. } => output,
+    };
+    if !caps
+        .iter()
+        .any(|caps| caps.dev_id == output && caps.scanout)
+    {
+        return None;
+    }
+    match selection {
+        RenderGpuSelection::Local { .. } => Some(RenderGpuSelection::Local { output }),
+        RenderGpuSelection::Offload { render, .. } => Some(
+            if caps
+                .iter()
+                .any(|caps| caps.dev_id == render && caps.render_node && !caps.software)
+            {
+                selection
+            } else {
+                RenderGpuSelection::Local { output }
+            },
+        ),
     }
 }
 
@@ -328,5 +591,171 @@ mod tests {
             PathBuf::from("/dev/dri/card0"),
         ];
         assert_eq!(merge_gpu_paths(None, all.clone()), all);
+    }
+}
+
+#[cfg(test)]
+mod gpu_selection_tests {
+    use super::{
+        GpuCaps, RenderGpuSelection, choose_render_gpu, fallback_selection, revalidate_selection,
+    };
+
+    fn cap(dev_id: u64, render_node: bool, scanout: bool, software: bool) -> GpuCaps {
+        GpuCaps {
+            dev_id,
+            render_node,
+            scanout,
+            software,
+            internal_panel: false,
+        }
+    }
+
+    /// The unchanged fast path: a capable output card renders for itself, even when another card is
+    /// present. No copy and no `MultiRenderer` is introduced merely because a second GPU exists.
+    #[test]
+    fn a_render_capable_output_gpu_stays_local() {
+        let caps = [cap(10, true, true, false), cap(20, true, false, false)];
+        assert_eq!(
+            choose_render_gpu(&caps, 10, None),
+            Some(RenderGpuSelection::Local { output: 10 })
+        );
+    }
+
+    /// A display-only card plus a dedicated render node is the PRIME case: render offload is chosen
+    /// and the output identity is still the scanout card.
+    #[test]
+    fn a_display_only_output_offloads_to_a_render_node() {
+        let caps = [cap(10, false, true, false), cap(20, true, false, false)];
+        assert_eq!(
+            choose_render_gpu(&caps, 10, None),
+            Some(RenderGpuSelection::Offload {
+                render: 20,
+                output: 10,
+            })
+        );
+    }
+
+    /// The explicit override wins only when it names a distinct, capable, non-software card.
+    /// An override of the output card, or of a software card, stays local.
+    #[test]
+    fn explicit_override_is_honoured_only_when_capable() {
+        let caps = [cap(10, true, true, false), cap(20, true, false, true)];
+        assert_eq!(
+            choose_render_gpu(&caps, 10, Some(20)),
+            Some(RenderGpuSelection::Local { output: 10 })
+        );
+        let caps = [cap(10, true, true, false), cap(20, true, false, false)];
+        assert_eq!(
+            choose_render_gpu(&caps, 10, Some(20)),
+            Some(RenderGpuSelection::Offload {
+                render: 20,
+                output: 10,
+            })
+        );
+    }
+
+    /// No scanout card means no selection at all; the caller keeps its existing "no connector"
+    /// failure instead of rendering into nothing.
+    #[test]
+    fn a_missing_output_card_has_no_selection() {
+        assert_eq!(choose_render_gpu(&[], 10, Some(20)), None);
+        assert_eq!(
+            choose_render_gpu(&[cap(10, true, false, false)], 10, None),
+            None
+        );
+    }
+
+    /// Failed offload always lands on the display card, including when the local card cannot render
+    /// on its own; the existing error path still decides whether that can present.
+    #[test]
+    fn a_failed_offload_falls_back_to_the_display_card() {
+        let offload = RenderGpuSelection::Offload {
+            render: 20,
+            output: 10,
+        };
+        assert_eq!(
+            fallback_selection(offload),
+            RenderGpuSelection::Local { output: 10 }
+        );
+        assert_eq!(
+            fallback_selection(RenderGpuSelection::Local { output: 10 }),
+            RenderGpuSelection::Local { output: 10 }
+        );
+    }
+
+    /// Hotplug/resume revalidation drops a vanished or now-software render card, keeps a live
+    /// offload, and refuses a selection whose output card disappeared.
+    #[test]
+    fn revalidation_drops_vanished_gpus_but_keeps_a_live_offload() {
+        let offload = RenderGpuSelection::Offload {
+            render: 20,
+            output: 10,
+        };
+        let caps = [cap(10, false, true, false), cap(20, true, false, false)];
+        assert_eq!(revalidate_selection(offload, &caps), Some(offload));
+        assert_eq!(
+            revalidate_selection(offload, &caps[..1]),
+            Some(RenderGpuSelection::Local { output: 10 })
+        );
+        assert_eq!(revalidate_selection(offload, &[]), None);
+    }
+}
+
+#[cfg(all(test, feature = "multi-gpu"))]
+mod pool_tests {
+    use super::{GpuCaps, RenderGpuSelection, has_pool_candidates, pool_event_affects};
+    use crate::drm::hotplug::UdevKind;
+
+    #[test]
+    fn a_pool_needs_two_hardware_render_nodes_and_a_live_offload() {
+        let offload = RenderGpuSelection::Offload {
+            render: 20,
+            output: 10,
+        };
+        let caps = [
+            GpuCaps {
+                dev_id: 10,
+                scanout: true,
+                render_node: true,
+                software: false,
+                internal_panel: true,
+            },
+            GpuCaps {
+                dev_id: 20,
+                scanout: false,
+                render_node: true,
+                software: false,
+                internal_panel: false,
+            },
+        ];
+        assert!(has_pool_candidates(&caps, offload));
+        assert!(!has_pool_candidates(
+            &caps,
+            RenderGpuSelection::Local { output: 10 }
+        ));
+        assert!(
+            !has_pool_candidates(&caps[..1], offload),
+            "one node is the single-GPU path"
+        );
+        let software = [
+            caps[0],
+            GpuCaps {
+                software: true,
+                ..caps[1]
+            },
+        ];
+        assert!(!has_pool_candidates(&software, offload));
+    }
+
+    #[test]
+    fn only_render_card_events_invalidate_the_pool() {
+        assert!(pool_event_affects(UdevKind::Added, false, true));
+        assert!(pool_event_affects(UdevKind::Removed, false, true));
+        assert!(pool_event_affects(UdevKind::Changed, false, true));
+        assert!(!pool_event_affects(UdevKind::Changed, false, false));
+        assert!(
+            !pool_event_affects(UdevKind::Added, true, true),
+            "output uses rescan"
+        );
     }
 }

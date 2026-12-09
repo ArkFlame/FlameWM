@@ -389,6 +389,10 @@ pub(crate) struct X11App {
     pub(crate) presented_size: Option<(u32, u32)>,
     /// Desktop surfaces only: the present serial last published on the root.
     pub(crate) published_desktop_frame: Option<u32>,
+    /// Payload identity of that publish. A repaint into the same backbuffer at the same origin
+    /// and size (cursor, hover, marquee, selection toggles) does not create a new framebuffer,
+    /// so the root property is left untouched.
+    pub(crate) published_desktop_frame_identity: Option<(Pixmap, i32, i32, u32, u32)>,
     /// Root-relative origin of the window, reused across desktop publishes. Cleared by every
     /// ConfigureNotify (a move always sends one); `None` means query on the next publish.
     pub(crate) root_origin: Option<(i32, i32)>,
@@ -872,6 +876,7 @@ impl X11App {
             background_bound: 0,
             presented_size: None,
             published_desktop_frame: None,
+            published_desktop_frame_identity: None,
             root_origin: None,
             desktop_frame_atom: 0,
             retired_backbuffer: None,

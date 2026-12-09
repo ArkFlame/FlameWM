@@ -102,6 +102,55 @@ pub(super) fn init_backend(
         &format!("egl_display_context elapsed_{}ms", timing.egl_ms),
     );
 
+    // Multi-GPU capability discovery and role selection. This is stat-only: the chosen card is
+    // still the one opened above, and the single-GPU renderer below is unchanged. The typed pool
+    // in `render::multi_gpu` is the consumer of this decision once the primary owner stores it.
+    let output_probe = GpuProbe {
+        internal: gpu_detail == "detail=panel",
+        connected: gpu_detail != "detail=none-connected",
+    };
+    let caps = device::enumerate_gpu_caps(&seat, primary_dev, output_probe, Some(&egl));
+    #[cfg(feature = "multi-gpu")]
+    let (mut gpu_runtime, mut render_nodes) =
+        (crate::render::multi_gpu::GpuRuntime::default(), Vec::new());
+    if let Some(selection) =
+        device::choose_render_gpu(&caps, primary_dev, device::preferred_render_device())
+    {
+        match selection {
+            device::RenderGpuSelection::Local { output } => {
+                eprintln!("flamewm-wayland: gpu_selection render=local output={output}");
+            }
+            device::RenderGpuSelection::Offload { render, output } => {
+                eprintln!(
+                    "flamewm-wayland: gpu_selection render=offload render_node={render} output={output}"
+                );
+                #[cfg(feature = "multi-gpu")]
+                if device::has_pool_candidates(&caps, selection) {
+                    match crate::render::multi_gpu::GpuRuntime::build(
+                        &session,
+                        &seat,
+                        primary_dev,
+                        &gbm,
+                        &caps,
+                        selection,
+                    ) {
+                        Ok((built, taken)) => {
+                            eprintln!(
+                                "flamewm-wayland: multi_gpu pool built generation={}",
+                                built.generation()
+                            );
+                            gpu_runtime = built;
+                            render_nodes = taken;
+                        }
+                        Err(error) => {
+                            eprintln!("flamewm-wayland: multi_gpu pool unavailable: {error}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 5. GLES renderer: the step that loads the GL entry points and is slow on real hardware.
     let step = Instant::now();
     eprintln!("flamewm-wayland: init phase=renderer");
@@ -138,6 +187,7 @@ pub(super) fn init_backend(
         retry_scheduled: false,
         retry_attempts: 0,
         scene: None,
+        cursor_output: None,
         occluded: None,
         first_frame: FirstFrameGate::new(),
         first_frame_deadline: None,
@@ -147,6 +197,12 @@ pub(super) fn init_backend(
         input_failures: 0,
         motion: Default::default(),
         handle: handle.clone(),
+        #[cfg(feature = "multi-gpu")]
+        gpu: gpu_runtime,
+        #[cfg(feature = "multi-gpu")]
+        render_nodes,
+        #[cfg(feature = "multi-gpu")]
+        surface_signature: 0,
     }));
     {
         // 6. Connectors: the first frame can only be rendered once these exist.
@@ -245,6 +301,25 @@ pub(super) fn init_backend(
             UdevEvent::Removed { device_id } => (device_id, hotplug::UdevKind::Removed),
         };
         let primary = udev_drm.borrow().primary_dev;
+        #[cfg(feature = "multi-gpu")]
+        {
+            let is_render = match &event {
+                UdevEvent::Added { path, .. } => {
+                    smithay::backend::drm::DrmNode::from_path(path).is_ok()
+                }
+                _ => udev_drm
+                    .borrow()
+                    .render_nodes
+                    .iter()
+                    .any(|node| node.opened.as_ref().is_some_and(|gpu| gpu.dev == device_id)),
+            };
+            if device::pool_event_affects(kind, device_id == primary, is_render)
+                && let Ok(mut d) = udev_drm.try_borrow_mut()
+            {
+                d.gpu.invalidate();
+                d.render_nodes.clear();
+            }
+        }
         if hotplug::primary_action(kind, device_id == primary) == hotplug::PrimaryAction::Ignore {
             return;
         }

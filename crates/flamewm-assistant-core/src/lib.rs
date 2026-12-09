@@ -38,8 +38,8 @@ pub use speech::{
 pub use store::{ChatStore, Message, MsgState, Role, SessionState, now_ms};
 
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Every failure the assistant core reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +98,48 @@ impl From<std::io::Error> for AssistantError {
 
 /// Shared cancellation flag. Clones observe the same state.
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    /// One-shot wake closures, e.g. a channel send that ends a blocking stream read.
+    hooks: Mutex<Vec<(u64, Box<dyn Fn() + Send + Sync>)>>,
+    next_hook: AtomicU64,
+}
+
+impl fmt::Debug for CancelState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CancelState")
+            .field("cancelled", &self.cancelled.load(Ordering::SeqCst))
+            .field("hooks", &self.hooks.lock().map_or(0, |hooks| hooks.len()))
+            .finish()
+    }
+}
+
+/// Registration for a cancellation wake. Dropping it unregisters the closure, so a
+/// finished operation never leaves a callback behind for later turns.
+#[must_use = "dropping the registration immediately unregisters the wake"]
+pub struct CancelHook {
+    state: Arc<CancelState>,
+    id: u64,
+}
+
+impl CancelHook {
+    fn lock(state: &CancelState) -> MutexGuard<'_, Vec<(u64, Box<dyn Fn() + Send + Sync>)>> {
+        state
+            .hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Drop for CancelHook {
+    fn drop(&mut self) {
+        Self::lock(&self.state).retain(|(id, _)| *id != self.id);
+    }
+}
 
 impl CancelToken {
     #[must_use]
@@ -106,13 +147,43 @@ impl CancelToken {
         Self::default()
     }
 
+    /// Registers `wake` to run once if this token is cancelled. Cancellation before
+    /// registration calls `wake` immediately. The returned guard must be kept alive
+    /// for as long as the wake is wanted.
+    pub fn on_cancel(&self, wake: impl Fn() + Send + Sync + 'static) -> CancelHook {
+        let id = self.0.next_hook.fetch_add(1, Ordering::Relaxed);
+        if self.0.cancelled.load(Ordering::SeqCst) {
+            // Cancellation won the race: call the wake directly, never store it.
+            wake();
+        } else {
+            let mut hooks = CancelHook::lock(&self.0);
+            // Re-check under the lock so a cancellation between the two loads cannot lose it.
+            if self.0.cancelled.load(Ordering::SeqCst) {
+                drop(hooks);
+                wake();
+            } else {
+                hooks.push((id, Box::new(wake)));
+            }
+        }
+        CancelHook {
+            state: Arc::clone(&self.0),
+            id,
+        }
+    }
+
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        if self.0.cancelled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let hooks = std::mem::take(&mut *CancelHook::lock(&self.0));
+        for (_, wake) in hooks {
+            wake();
+        }
     }
 
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.cancelled.load(Ordering::SeqCst)
     }
 }
 
@@ -209,5 +280,56 @@ pub(crate) mod test_support {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("test dir");
         dir
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::CancelToken;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn cancel_wakes_each_live_hook_once() {
+        let token = CancelToken::new();
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
+        let counts = [Arc::clone(&first), Arc::clone(&second)];
+        let mut hooks = Vec::new();
+        for count in counts {
+            hooks.push(token.on_cancel(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        token.cancel();
+        token.cancel();
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dropped_hook_is_not_woken() {
+        let token = CancelToken::new();
+        let woken = Arc::new(AtomicUsize::new(0));
+        {
+            let count = Arc::clone(&woken);
+            let _hook = token.on_cancel(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        token.cancel();
+        assert_eq!(woken.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn hook_registered_after_cancel_wakes_immediately() {
+        let token = CancelToken::new();
+        token.cancel();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&woken);
+        let _hook = token.on_cancel(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
     }
 }

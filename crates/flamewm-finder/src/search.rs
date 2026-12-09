@@ -256,14 +256,49 @@ pub fn rank(index: &Index, query: &Query, now: i64) -> Hits {
     }
 }
 
-/// Byte ranges of every term occurrence in the name, sorted and merged, for highlighting.
-#[must_use]
-pub fn highlight_ranges(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
-    let lower = name.to_lowercase();
-    if lower.len() != name.len() {
-        return Vec::new();
+/// One borrowed piece of a name: either plain text or a highlighted term occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segment<'a> {
+    pub text: &'a str,
+    pub hit: bool,
+}
+
+impl<'a> Segment<'a> {
+    /// Empty slot used to initialise a fixed array of pieces.
+    pub const EMPTY: Self = Self {
+        text: "",
+        hit: false,
+    };
+
+    #[must_use]
+    pub const fn plain(text: &'a str) -> Self {
+        Self { text, hit: false }
     }
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
+}
+
+/// Finds byte ranges of every term occurrence in `name`, sorted and merged into `ranges`.
+/// `lower` and `ranges` are caller-owned and cleared, so a repaint reuses the same allocations.
+pub fn highlight_ranges_into(
+    name: &str,
+    terms: &[String],
+    lower: &mut String,
+    ranges: &mut Vec<(usize, usize)>,
+) {
+    ranges.clear();
+    lower.clear();
+    // ASCII names fold byte by byte into the reusable buffer, with no temporary String; other
+    // names keep the exact `to_lowercase` rule, including its length change.
+    if name.is_ascii() {
+        lower.extend(
+            name.bytes()
+                .map(|byte| char::from(byte).to_ascii_lowercase()),
+        );
+    } else {
+        lower.push_str(&name.to_lowercase());
+    }
+    if lower.len() != name.len() {
+        return;
+    }
     for term in terms.iter().filter(|term| !term.is_empty()) {
         let mut from = 0;
         while let Some(found) = lower.get(from..).and_then(|rest| rest.find(term.as_str())) {
@@ -274,33 +309,94 @@ pub fn highlight_ranges(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
         }
     }
     ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in ranges {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
+    let mut kept = 0;
+    for at in 0..ranges.len() {
+        let (start, end) = ranges[at];
+        if kept > 0 && start <= ranges[kept - 1].1 {
+            ranges[kept - 1].1 = ranges[kept - 1].1.max(end);
+        } else {
+            ranges[kept] = (start, end);
+            kept += 1;
         }
     }
-    merged
+    ranges.truncate(kept);
 }
 
-/// Splits the name into alternating plain and highlighted pieces. Concatenating the pieces gives
-/// back the name.
-#[must_use]
-pub fn segments(name: &str, terms: &[String]) -> Vec<(String, bool)> {
-    let mut pieces = Vec::new();
+/// Writes at most `max` borrowed pieces into `out`. Pieces past `max` are folded into the last
+/// slot, with their texts concatenated in `tail` and the highlight flag cleared, as folding did for
+/// owned pieces. Returns the number of slots used.
+pub fn segments_into<'a>(
+    name: &'a str,
+    terms: &[String],
+    out: &mut [Segment<'a>],
+    lower: &mut String,
+    ranges: &mut Vec<(usize, usize)>,
+    tail: &'a mut String,
+    max: usize,
+) -> usize {
+    let max = max.min(out.len());
+    if max == 0 {
+        return 0;
+    }
+    // The tail buffer is shared by every row of the paint: start from empty each time.
+    tail.clear();
     let mut at = 0;
-    for (start, end) in highlight_ranges(name, terms) {
+    let mut count = 0;
+    let mut folded = false;
+    highlight_ranges_into(name, terms, lower, ranges);
+    for &(start, end) in &*ranges {
         if start > at {
-            pieces.push((name[at..start].to_owned(), false));
+            push_piece(
+                out,
+                &name[at..start],
+                false,
+                max,
+                &mut count,
+                tail,
+                &mut folded,
+            );
         }
-        pieces.push((name[start..end].to_owned(), true));
+        push_piece(
+            out,
+            &name[start..end],
+            true,
+            max,
+            &mut count,
+            tail,
+            &mut folded,
+        );
         at = end;
     }
     if at < name.len() {
-        pieces.push((name[at..].to_owned(), false));
+        push_piece(out, &name[at..], false, max, &mut count, tail, &mut folded);
     }
-    pieces
+    if folded {
+        out[max - 1].text = tail.as_str();
+        out[max - 1].hit = false;
+    }
+    count
+}
+
+/// Adds one piece, folding it into `tail` once every slot is already filled.
+fn push_piece<'a>(
+    out: &mut [Segment<'a>],
+    text: &'a str,
+    hit: bool,
+    max: usize,
+    count: &mut usize,
+    tail: &mut String,
+    folded: &mut bool,
+) {
+    if *count < max {
+        out[*count] = Segment { text, hit };
+        *count += 1;
+    } else {
+        if !*folded {
+            tail.push_str(out[max - 1].text);
+            *folded = true;
+        }
+        tail.push_str(text);
+    }
 }
 
 #[cfg(test)]
@@ -308,6 +404,7 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_000_000_000;
+    const SEGMENT_SLOTS_FOR_TEST: usize = 8;
 
     fn entry(path: &str, is_dir: bool, modified: i64) -> Entry {
         Entry::new(path.to_owned(), is_dir, 1, modified)
@@ -315,6 +412,90 @@ mod tests {
 
     fn index(entries: Vec<Entry>) -> Index {
         Index::new(entries, false)
+    }
+
+    // Verbatim copies of the owned, allocating implementation that the borrowed one replaced.
+    fn reference_ranges(name: &str, terms: &[String]) -> Vec<(usize, usize)> {
+        let lower = name.to_lowercase();
+        if lower.len() != name.len() {
+            return Vec::new();
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for term in terms.iter().filter(|term| !term.is_empty()) {
+            let mut from = 0;
+            while let Some(found) = lower.get(from..).and_then(|rest| rest.find(term.as_str())) {
+                let start = from + found;
+                let end = start + term.len();
+                ranges.push((start, end));
+                from = end;
+            }
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        merged
+    }
+
+    fn reference_segments(name: &str, terms: &[String]) -> Vec<(String, bool)> {
+        let mut pieces = Vec::new();
+        let mut at = 0;
+        for (start, end) in reference_ranges(name, terms) {
+            if start > at {
+                pieces.push((name[at..start].to_owned(), false));
+            }
+            pieces.push((name[start..end].to_owned(), true));
+            at = end;
+        }
+        if at < name.len() {
+            pieces.push((name[at..].to_owned(), false));
+        }
+        pieces
+    }
+
+    fn reference_fold(mut pieces: Vec<(String, bool)>, max: usize) -> Vec<(String, bool)> {
+        if pieces.len() <= max {
+            return pieces;
+        }
+        let tail: String = pieces
+            .split_off(max - 1)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        pieces.push((tail, false));
+        pieces
+    }
+
+    fn borrowed_pieces(
+        name: &str,
+        terms: &[&str],
+        max: usize,
+    ) -> (Vec<(String, bool)>, usize, usize) {
+        let terms: Vec<String> = terms.iter().map(|term| (*term).to_owned()).collect();
+        let expected = reference_fold(reference_segments(name, &terms), max);
+        let mut lower = String::new();
+        let mut ranges = Vec::new();
+        let mut tail = String::new();
+        let mut slots = [Segment::EMPTY; 16];
+        let count = segments_into(
+            name,
+            &terms,
+            &mut slots,
+            &mut lower,
+            &mut ranges,
+            &mut tail,
+            max,
+        );
+        let actual: Vec<(String, bool)> = slots[..count]
+            .iter()
+            .map(|piece| (piece.text.to_owned(), piece.hit))
+            .collect();
+        assert_eq!(actual, expected, "name {name:?}, terms {terms:?}");
+        (actual, count, tail.capacity())
     }
 
     #[test]
@@ -441,24 +622,33 @@ mod tests {
 
     #[test]
     fn highlight_marks_every_term_occurrence() {
-        assert_eq!(
-            highlight_ranges("Quarterly Report.pdf", &["report".to_owned()]),
-            vec![(10, 16)]
+        let mut lower = String::new();
+        let mut ranges = Vec::new();
+        highlight_ranges_into(
+            "Quarterly Report.pdf",
+            &["report".to_owned()],
+            &mut lower,
+            &mut ranges,
         );
+        assert_eq!(ranges, vec![(10, 16)]);
         // Two terms, one repeated: each occurrence is marked and overlaps merge.
-        let ranges = highlight_ranges(
+        highlight_ranges_into(
             "report 2024 report",
             &["report".to_owned(), "2024".to_owned()],
+            &mut lower,
+            &mut ranges,
         );
         assert_eq!(ranges, vec![(0, 6), (7, 11), (12, 18)]);
-        assert_eq!(highlight_ranges("abc", &["zz".to_owned()]).len(), 0);
+        highlight_ranges_into("abc", &["zz".to_owned()], &mut lower, &mut ranges);
+        assert_eq!(ranges.len(), 0);
     }
 
     #[test]
     fn segments_alternate_and_rebuild_the_name() {
-        let pieces = segments(
+        let (pieces, _, _) = borrowed_pieces(
             "Quarterly Report 2024.pdf",
-            &["report".to_owned(), "24".to_owned()],
+            &["report", "24"],
+            SEGMENT_SLOTS_FOR_TEST,
         );
         assert_eq!(
             pieces,
@@ -472,5 +662,73 @@ mod tests {
         );
         let rebuilt: String = pieces.iter().map(|(text, _)| text.as_str()).collect();
         assert_eq!(rebuilt, "Quarterly Report 2024.pdf");
+    }
+
+    #[test]
+    fn borrowed_segments_match_the_previous_owned_output() {
+        for (name, terms) in [
+            ("Quarterly Report 2024.pdf", vec!["report", "24"]),
+            ("report 2024 report", vec!["report", "2024"]),
+            ("a1a2a3a4a5a6a7a8a9", vec!["a"]),
+            ("İstanbul", vec!["istanbul"]),
+            ("", vec!["a"]),
+            ("abc", vec![]),
+        ] {
+            borrowed_pieces(name, &terms, 4);
+            borrowed_pieces(name, &terms, 8);
+        }
+    }
+
+    #[test]
+    fn borrowed_segment_buffers_keep_capacity_across_repeated_rows() {
+        let mut lower = String::with_capacity(64);
+        let mut ranges = Vec::with_capacity(16);
+        let mut tail = String::with_capacity(64);
+        let caps = (lower.capacity(), ranges.capacity(), tail.capacity());
+        let terms = ["a".to_owned()];
+        for _ in 0..8 {
+            let mut slots = [Segment::EMPTY; 8];
+            let count = segments_into(
+                "a1a2a3a4a5a6a7a8a9",
+                &terms,
+                &mut slots,
+                &mut lower,
+                &mut ranges,
+                &mut tail,
+                8,
+            );
+            assert_eq!(count, 8);
+            assert_eq!(slots[7].text, "4a5a6a7a8a9");
+            assert!(!slots[7].hit);
+        }
+        assert_eq!((lower.capacity(), ranges.capacity(), tail.capacity()), caps);
+    }
+
+    #[test]
+    fn folded_tail_is_reset_and_plain_across_repeated_rows() {
+        let cases: [(&str, &[&str], &str); 2] = [
+            ("a1a2a3a4a5a6a7a8a9", &["a"], "4a5a6a7a8a9"),
+            ("bb1bb2bb3bb4bb5bb6bb7bb8", &["bb"], "4bb5bb6bb7bb8"),
+        ];
+        let mut lower = String::new();
+        let mut ranges = Vec::new();
+        let mut tail = String::new();
+        for row in 0..8 {
+            let (name, words, expected) = cases[row % 2];
+            let terms: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+            let mut slots = [Segment::EMPTY; 8];
+            let count = segments_into(
+                name,
+                &terms,
+                &mut slots,
+                &mut lower,
+                &mut ranges,
+                &mut tail,
+                8,
+            );
+            assert_eq!(count, 8, "row {row}");
+            assert_eq!(slots[7].text, expected, "row {row}");
+            assert!(!slots[7].hit, "row {row}");
+        }
     }
 }

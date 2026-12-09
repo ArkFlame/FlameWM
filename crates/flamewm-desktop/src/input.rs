@@ -2,6 +2,31 @@ use super::drop_confirm;
 use super::*;
 use flamewm_ui_x11::{DropPayload, UiDragAction, UiDragEvent};
 
+std::thread_local! {
+    /// Slot count of the open wheel, keyed by mode and selected file. Hover hit
+    /// tests reuse it; opening the wheel or switching mode primes it from labels.
+    static WHEEL_SLOT_CACHE: std::cell::RefCell<Option<(WheelMode, Option<PathBuf>, usize)>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static WHEEL_COUNT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn cached_wheel_slot_count(mode: WheelMode, path: Option<&Path>) -> Option<usize> {
+    WHEEL_SLOT_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .filter(|entry| entry.0 == mode && entry.1.as_deref() == path)
+            .map(|(_, _, count)| *count)
+    })
+}
+
+fn remember_wheel_slot_count(mode: WheelMode, path: Option<&Path>, count: usize) {
+    WHEEL_SLOT_CACHE.with(|cache| {
+        *cache.borrow_mut() = Some((mode, path.map(Path::to_path_buf), count));
+    });
+}
+
 /// Desktop keyboard actions are delivered as typed key events, not `keyboard.input`
 /// action strings. Suppress Delete in rename/sticky editors and modifier chords.
 pub(crate) fn handle_desktop_key(
@@ -154,13 +179,21 @@ pub(crate) fn wheel_hit_at(state: &DesktopState, x: f32, y: f32) -> Option<usize
 }
 
 /// Number of live segments without building any label string; hover hit tests use this.
+/// A new mode or file probes once; repeated hits reuse the count primed at open/mode switch.
 pub(crate) fn wheel_slot_count(mode: WheelMode, path: Option<&Path>) -> usize {
-    match (mode, path) {
+    if let Some(count) = cached_wheel_slot_count(mode, path) {
+        return count;
+    }
+    #[cfg(test)]
+    WHEEL_COUNT_PROBES.with(|probes| probes.set(probes.get() + 1));
+    let count = match (mode, path) {
         (WheelMode::Actions, _) => WheelAction::ALL.len(),
         (_, None) => 0,
         (WheelMode::Convert, Some(path)) => offered_formats(path).len(),
         (WheelMode::Tools, Some(path)) => offered_tools(path).len(),
-    }
+    };
+    remember_wheel_slot_count(mode, path, count);
+    count
 }
 
 /// Labels for the eight segments of the current mode. Actions need no file.
@@ -188,6 +221,8 @@ pub(crate) fn set_wheel_slot_labels(
     path: Option<&Path>,
 ) -> Result<(), String> {
     let labels = wheel_slot_labels(mode, path);
+    // The labels already probed the providers; hover must not probe them again.
+    remember_wheel_slot_count(mode, path, labels.len());
     for (slot, id) in convert_wheel::SLOT_IDS.iter().enumerate() {
         let label = labels.get(slot);
         document.visible(*id, label.is_some())?;
@@ -334,4 +369,90 @@ pub(crate) fn update_wheel_hover(
         document.visible("convert-wheel-highlight", false)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flamewm_ui_x11::test_support::RecordingUiDoc;
+
+    fn reset_probes() {
+        WHEEL_COUNT_PROBES.with(|probes| probes.set(0));
+    }
+
+    fn probes() -> usize {
+        WHEEL_COUNT_PROBES.with(|probes| probes.get())
+    }
+
+    #[test]
+    fn hover_after_mode_switch_reuses_the_labels_count() {
+        let mut doc = RecordingUiDoc::default();
+        let path = Path::new("/tmp/flamewm-wheel-mode.png");
+        reset_probes();
+        set_wheel_slot_labels(&mut doc, WheelMode::Convert, Some(path)).expect("open wheel");
+        assert_eq!(probes(), 0, "opening computes the labels once");
+        let convert = wheel_slot_count(WheelMode::Convert, Some(path));
+        assert_eq!(wheel_slot_count(WheelMode::Convert, Some(path)), convert);
+        assert_eq!(probes(), 0, "hover in the open mode uses the primed count");
+
+        set_wheel_slot_labels(&mut doc, WheelMode::Tools, Some(path)).expect("mode switch");
+        assert_eq!(probes(), 0, "mode switch primes from labels");
+        let tools = wheel_slot_count(WheelMode::Tools, Some(path));
+        assert_eq!(wheel_slot_count(WheelMode::Tools, Some(path)), tools);
+        assert_eq!(probes(), 0, "hover after mode switch uses the primed count");
+    }
+
+    #[test]
+    fn hover_after_path_change_probes_once_then_reuses() {
+        let mut doc = RecordingUiDoc::default();
+        let first = Path::new("/tmp/flamewm-wheel-a.png");
+        let second = Path::new("/tmp/flamewm-wheel-b.mp4");
+        reset_probes();
+        set_wheel_slot_labels(&mut doc, WheelMode::Convert, Some(first)).expect("open wheel");
+        assert_eq!(
+            wheel_slot_count(WheelMode::Convert, Some(first)),
+            wheel_slot_count(WheelMode::Convert, Some(first))
+        );
+        assert_eq!(probes(), 0, "first hover after open uses the primed count");
+
+        assert_eq!(
+            wheel_slot_count(WheelMode::Convert, Some(second)),
+            wheel_slot_count(WheelMode::Convert, Some(second))
+        );
+        assert_eq!(probes(), 1, "a different file probes once, not per hover");
+
+        assert_eq!(
+            wheel_slot_count(WheelMode::Convert, Some(first)),
+            wheel_slot_count(WheelMode::Convert, Some(first))
+        );
+        assert_eq!(probes(), 2, "switching back probes once, then reuses");
+    }
+
+    #[test]
+    fn primed_count_matches_displayed_labels_for_every_mode() {
+        let path = Path::new("/tmp/flamewm-wheel-value.png");
+        for mode in [WheelMode::Convert, WheelMode::Tools, WheelMode::Actions] {
+            let mut doc = RecordingUiDoc::default();
+            set_wheel_slot_labels(&mut doc, mode, Some(path)).expect("prime from labels");
+            assert_eq!(
+                wheel_slot_count(mode, Some(path)),
+                wheel_slot_labels(mode, Some(path)).len(),
+                "{mode:?} cached count must equal displayed slots"
+            );
+        }
+    }
+
+    #[test]
+    fn path_change_reprobes_a_real_count_after_stale_zero() {
+        let stale = Path::new("/tmp/flamewm-wheel-stale.png");
+        let fresh = Path::new("/tmp/flamewm-wheel-fresh.png");
+        let real = wheel_slot_labels(WheelMode::Convert, Some(fresh)).len();
+        assert!(real > 0, "png must offer at least one convert format");
+        reset_probes();
+        remember_wheel_slot_count(WheelMode::Convert, Some(stale), 0);
+        assert_eq!(wheel_slot_count(WheelMode::Convert, Some(stale)), 0);
+        assert_eq!(probes(), 0, "stale zero is cached for its own path");
+        assert_eq!(wheel_slot_count(WheelMode::Convert, Some(fresh)), real);
+        assert_eq!(probes(), 1, "changed path must replace the stale count");
+    }
 }

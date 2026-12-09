@@ -10,9 +10,11 @@ use crate::Error;
 use crate::cancel::Cancel;
 use crate::pool::Connector;
 use std::io::{self, Read, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,33 +32,179 @@ pub struct Transport {
     pub connect_timeout_secs: u32,
 }
 
-/// Poll slice used by all read loops, so cancellation and idle timeouts are checked ~40 times/s.
+/// Floor of the adaptive wait: the slice used while bytes are arriving. Kept public for callers
+/// that still size their own waits; `Proc::read` manages the effective interval internally.
 pub const POLL: Duration = Duration::from_millis(25);
+/// Ceiling of the adaptive wait, and therefore the worst-case cancellation latency.
+pub const POLL_MAX: Duration = Duration::from_millis(200);
+const CHUNK: usize = 64 * 1024;
+/// Bounded in-flight chunks per pipe: 8 * 64 KiB = 512 KiB maximum before backpressure.
+const CHANNEL_CAP: usize = 8;
+/// Maximum number of 64 KiB buffers retained for reuse across both pump threads.
+const BUF_POOL_CAP: usize = 4;
+/// Diagnostics are classification-only; cap them at the producer so stderr can never fill a pipe
+/// and stall the child (the stderr channel stays unbuffered on send and cannot deadlock).
+const STDERR_CAP: usize = 32 * 1024;
+
+/// Shared, bounded spare-buffer pool. `try_lock` only: neither pumps nor consumers may block on
+/// pool maintenance, so a full or contended pool simply drops the buffer instead of deadlocking.
+#[derive(Clone, Default)]
+struct BufPool(Arc<Mutex<Vec<Vec<u8>>>>);
+
+impl BufPool {
+    fn take(&self) -> Vec<u8> {
+        self.0
+            .try_lock()
+            .ok()
+            .and_then(|mut v| v.pop())
+            .unwrap_or_default()
+    }
+
+    fn put(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        if let Ok(mut v) = self.0.try_lock() {
+            if v.len() < BUF_POOL_CAP && buf.capacity() >= CHUNK {
+                v.push(buf);
+            }
+        }
+    }
+}
+
+fn take_chunk_buf(pool: &BufPool) -> Vec<u8> {
+    let mut buf = pool.take();
+    buf.resize(CHUNK, 0);
+    buf
+}
+
+/// One received chunk. Dropping it returns its buffer to the shared pool, so steady-state
+/// streaming moves buffers instead of allocating a fresh Vec for every read.
+pub struct Chunk {
+    bytes: Vec<u8>,
+    pool: BufPool,
+}
+
+impl Chunk {
+    fn new(bytes: Vec<u8>, pool: BufPool) -> Self {
+        Self { bytes, pool }
+    }
+}
+
+impl Deref for Chunk {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        self.pool.put(std::mem::take(&mut self.bytes));
+    }
+}
+
+/// Exponential idle backoff. Data resets the slice; quiet periods double it up to a hard bound,
+/// replacing the fixed 25 ms wake train without losing cancellation or idle-timeout checks.
+#[derive(Clone, Debug)]
+struct PollBackoff {
+    min: Duration,
+    max: Duration,
+    current: Duration,
+}
+
+impl PollBackoff {
+    fn new(min: Duration, max: Duration) -> Self {
+        Self {
+            min,
+            max,
+            current: min,
+        }
+    }
+
+    fn slice(&self) -> Duration {
+        self.current
+    }
+
+    fn on_idle(&mut self) {
+        self.current = (self.current * 2).min(self.max);
+    }
+
+    fn on_data(&mut self) {
+        self.current = self.min;
+    }
+}
+
+fn recv_adaptive<T>(rx: &Receiver<T>, backoff: &mut PollBackoff) -> Result<T, RecvTimeoutError> {
+    match rx.recv_timeout(backoff.slice()) {
+        Ok(v) => {
+            backoff.on_data();
+            Ok(v)
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            backoff.on_idle();
+            Err(RecvTimeoutError::Timeout)
+        }
+        Err(e) => Err(e),
+    }
+}
 
 pub enum ReadEvent {
-    Data(Vec<u8>),
+    Data(Chunk),
     Idle,
     Eof,
 }
 
-/// A running child with stdout/stderr pumped by reader threads (unbounded channels, so the child
-/// never blocks on a full pipe while the caller is busy).
+/// A running child with stdout/stderr pumped by reader threads over bounded channels. The bound
+/// gives the child backpressure instead of unbounded memory growth; cancellation/idle timeouts
+/// still drain via `read`/`finish`, so a full channel cannot pin a pump thread.
 pub struct Proc {
     child: Child,
     stdout: Receiver<Vec<u8>>,
     stderr: Receiver<Vec<u8>>,
     stdin: Option<ChildStdin>,
+    pool: BufPool,
+    backoff: PollBackoff,
 }
 
-fn pump(mut r: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
-    let (tx, rx) = channel();
+fn pump(mut r: impl Read + Send + 'static, pool: BufPool) -> Receiver<Vec<u8>> {
+    let (tx, rx) = sync_channel(CHANNEL_CAP);
     thread::spawn(move || {
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = take_chunk_buf(&pool);
         loop {
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).is_err() {
+                    buf.truncate(n);
+                    let out = std::mem::replace(&mut buf, Vec::new());
+                    if tx.send(out).is_err() {
+                        break;
+                    }
+                    buf = take_chunk_buf(&pool);
+                }
+            }
+        }
+        pool.put(buf);
+    });
+    rx
+}
+
+/// Stderr stays on an unbounded send side so the child is never backpressured on diagnostics, but
+/// the producer caps total bytes; beyond that it drains and discards.
+fn pump_stderr(mut r: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let mut scratch = vec![0u8; 4096];
+        let mut total = 0usize;
+        loop {
+            match r.read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let take = n.min(STDERR_CAP.saturating_sub(total));
+                    if take == 0 {
+                        continue;
+                    }
+                    total += take;
+                    if tx.send(scratch[..take].to_vec()).is_err() {
                         break;
                     }
                 }
@@ -79,13 +227,15 @@ impl Proc {
         let mut child = cmd
             .spawn()
             .map_err(|e| Error::Io(format!("cannot run {program}: {e}")))?;
+        let pool = BufPool::default();
         let stdout = pump(
             child
                 .stdout
                 .take()
                 .ok_or_else(|| Error::Io("no stdout pipe".into()))?,
+            pool.clone(),
         );
-        let stderr = pump(
+        let stderr = pump_stderr(
             child
                 .stderr
                 .take()
@@ -97,13 +247,18 @@ impl Proc {
             stdout,
             stderr,
             stdin,
+            pool,
+            backoff: PollBackoff::new(POLL, POLL_MAX),
         })
     }
 
+    /// Wait for the next chunk. The wait starts at [`POLL`] and doubles only while the pipe is
+    /// quiet, capped by [`POLL_MAX`]; arriving bytes reset it immediately. Cancellation and idle
+    /// timeouts remain checks on every wake, with cancellation latency bounded by `POLL_MAX`.
     #[must_use]
-    pub fn read(&self, timeout: Duration) -> ReadEvent {
-        match self.stdout.recv_timeout(timeout) {
-            Ok(v) => ReadEvent::Data(v),
+    pub fn read(&mut self) -> ReadEvent {
+        match recv_adaptive(&self.stdout, &mut self.backoff) {
+            Ok(bytes) => ReadEvent::Data(Chunk::new(bytes, self.pool.clone())),
             Err(RecvTimeoutError::Timeout) => ReadEvent::Idle,
             Err(RecvTimeoutError::Disconnected) => ReadEvent::Eof,
         }
@@ -208,7 +363,7 @@ impl Transport {
                 p.kill();
                 return Err(Error::Cancelled);
             }
-            match p.read(POLL) {
+            match p.read() {
                 ReadEvent::Data(d) => {
                     stdout.extend_from_slice(&d);
                     last = Instant::now();
@@ -331,7 +486,8 @@ impl SshConnector {
         let bound = Duration::from_secs(u64::from(self.transport.connect_timeout_secs).max(1));
         let deadline = Instant::now() + bound;
         loop {
-            match proc.read(POLL) {
+            match proc.read() {
+                // Dropping the chunk returns its buffer to the pool.
                 ReadEvent::Data(_) | ReadEvent::Idle => {}
                 ReadEvent::Eof => break,
             }
@@ -372,6 +528,7 @@ impl Connector for SshConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::channel;
 
     fn key() -> ConnKey {
         ConnKey {
@@ -469,5 +626,87 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("StrictHostKeyChecking=no")));
         let host_pos = args.iter().position(|a| a == "h.example").unwrap();
         assert_eq!(args[host_pos + 1], "true");
+    }
+
+    #[test]
+    fn adaptive_wait_bounds_idle_wakes_and_resets_on_data() {
+        let mut backoff = PollBackoff::new(POLL, POLL_MAX);
+        let mut elapsed = Duration::ZERO;
+        let mut wakes = 0;
+        while elapsed < Duration::from_secs(1) {
+            elapsed += backoff.slice();
+            backoff.on_idle();
+            wakes += 1;
+        }
+        // A fixed 25 ms slice would wake 40 times in the same second.
+        assert!(wakes <= 8, "idle wakes in 1s: {wakes}");
+        assert_eq!(backoff.slice(), POLL_MAX, "idle slice must stay capped");
+        backoff.on_data();
+        assert_eq!(backoff.slice(), POLL, "data must restore the floor slice");
+    }
+
+    #[test]
+    fn adaptive_receive_reduces_real_idle_wakes() {
+        let (tx, rx) = channel::<u8>();
+        let _keep_connected = tx;
+        let mut backoff = PollBackoff::new(Duration::from_millis(1), Duration::from_millis(8));
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let mut wakes = 0;
+        while Instant::now() < deadline {
+            assert!(matches!(
+                recv_adaptive(&rx, &mut backoff),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            wakes += 1;
+        }
+        assert!(wakes <= 10, "idle wakes in 40ms: {wakes}");
+    }
+
+    #[test]
+    fn pump_channel_is_bounded_and_unblocks_on_drain() {
+        let (tx, rx) = sync_channel::<u8>(CHANNEL_CAP);
+        for i in 0..CHANNEL_CAP {
+            tx.send(u8::try_from(i).expect("test capacity fits u8"))
+                .expect("capacity slots accept immediately");
+        }
+        let (done_tx, done_rx) = channel();
+        let producer = tx.clone();
+        thread::spawn(move || {
+            producer.send(99).expect("queued slot accepted");
+            let _ = done_tx.send(());
+        });
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_millis(20)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(rx.recv().expect("drain one slot"), 0);
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("send unblocks after a slot is drained");
+    }
+
+    #[test]
+    fn buffer_pool_recycles_and_caps_retained_buffers() {
+        let pool = BufPool::default();
+        let held: Vec<Vec<u8>> = (0..BUF_POOL_CAP + 3)
+            .map(|_| take_chunk_buf(&pool))
+            .collect();
+        for buf in held {
+            pool.put(buf);
+        }
+        let retained = (0..BUF_POOL_CAP + 3)
+            .filter(|_| pool.take().capacity() >= CHUNK)
+            .count();
+        assert_eq!(retained, BUF_POOL_CAP);
+        assert!(pool.take().is_empty(), "pool must not grow past its cap");
+    }
+
+    #[test]
+    fn chunk_drop_returns_its_buffer_to_the_pool() {
+        let pool = BufPool::default();
+        let chunk = Chunk::new(take_chunk_buf(&pool), pool.clone());
+        assert_eq!(chunk.len(), CHUNK);
+        drop(chunk);
+        assert!(pool.take().capacity() >= CHUNK);
     }
 }

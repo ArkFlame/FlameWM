@@ -76,7 +76,23 @@ pub fn next_publication(
 pub fn encode_blob(state: &PublishedState) -> FlameResult<Vec<u8>> {
     let count = u32::try_from(state.settings.len())
         .map_err(|_| FlameError::unavailable("too many XSettings entries"))?;
-    let mut out = Vec::new();
+    // Every publish re-encodes the whole table. Reserve the exact wire size once
+    // so the hot path grows the buffer zero times.
+    let capacity = state
+        .settings
+        .iter()
+        .fold(12usize, |total, (name, setting)| {
+            let value_len = match &setting.value {
+                XSettingsValue::Integer(_) => 4,
+                XSettingsValue::Text(text) => 4 + padded_len(text.len()),
+            };
+            total
+                .saturating_add(4) // type, pad, name length
+                .saturating_add(padded_len(name.len()))
+                .saturating_add(4) // last-change serial
+                .saturating_add(value_len)
+        });
+    let mut out = Vec::with_capacity(capacity);
     out.push(BYTE_ORDER_LSB_FIRST);
     out.extend_from_slice(&[0, 0, 0]);
     push_u32(&mut out, state.serial);
@@ -115,6 +131,11 @@ fn push_u32(out: &mut Vec<u8>, value: u32) {
 fn pad4(out: &mut Vec<u8>, len: usize) {
     let padding = (4 - (len % 4)) % 4;
     out.resize(out.len() + padding, 0);
+}
+
+/// Wire length after padding `len` bytes to the XSETTINGS four-byte boundary.
+fn padded_len(len: usize) -> usize {
+    len.saturating_add(3) & !3
 }
 
 #[cfg(test)]

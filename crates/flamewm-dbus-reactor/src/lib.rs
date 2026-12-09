@@ -128,10 +128,20 @@ impl BusPump {
                 }
             }
         }
-        if visited == MAX_DISPATCH_PER_TURN {
+        if Self::should_wake_for_backlog(visited, MAX_DISPATCH_PER_TURN) {
             self.wake_for_backlog()?;
         }
         Ok(visited)
+    }
+
+    /// Whether a bounded turn must re-arm the fd. Reaching the bound means `pop_message()` never
+    /// returned `None`, so messages may still sit in libdbus even if the last visit was our own
+    /// wake: new traffic can be queued behind it and the socket is already quiet. Re-arm
+    /// conservatively. A genuinely drained backlog consumes the wake, then `pop_message()`
+    /// returns `None` below the bound, so no second wake is sent.
+    #[must_use]
+    fn should_wake_for_backlog(visited: usize, bound: usize) -> bool {
+        visited >= bound
     }
 
     /// A turn that hits the visit bound may leave messages inside libdbus's own queue. Those are
@@ -315,6 +325,32 @@ mod tests {
         let missing = std::env::temp_dir().join("flamewm-no-such-bus-socket");
         let address = format!("unix:path={}", missing.display());
         assert!(BusPump::connect_address(&address).is_err());
+    }
+
+    #[test]
+    fn backlog_wake_accounts_for_messages_queued_behind_the_wake() {
+        // `true` marks the pump's own wake; other entries are real messages. The drain stops at
+        // the bound without observing an empty queue.
+        fn rearm(queue: &[bool], bound: usize) -> bool {
+            let mut visited = 0;
+            for &_own_wake in queue {
+                if visited >= bound {
+                    break;
+                }
+                visited += 1;
+            }
+            BusPump::should_wake_for_backlog(visited, bound)
+        }
+        const BOUND: usize = 32;
+        // 31 leftover messages, then the wake, then fresh traffic queued behind it: the fd is
+        // quiet but the queue is not, so the next turn must be armed.
+        let mut queue = vec![false; BOUND - 1];
+        queue.push(true);
+        queue.push(false);
+        assert!(rearm(&queue, BOUND));
+        // Genuinely drained backlog: the wake is consumed, then pop returns None below the bound.
+        assert!(!rearm(&[true], BOUND));
+        assert!(!rearm(&[], BOUND));
     }
 
     #[test]

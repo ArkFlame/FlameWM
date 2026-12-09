@@ -2,7 +2,8 @@
 //! wall-clock budget; symlinks are never followed and hidden or dependency folders are skipped. The
 //! last walk is cached on disk so the next launch can search before the new walk finishes.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -102,39 +103,28 @@ impl Index {
         // listing, then fresh walk), and each replacement must invalidate the window's cached rank.
         self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
         let entries = &self.entries;
+        let wanted: HashSet<&str> = self.doc_paths.iter().map(String::as_str).collect();
+        let (heap, positions) = collect_views(entries, &wanted);
         let newest = |&a: &usize, &b: &usize| {
             entries[b]
                 .modified
                 .cmp(&entries[a].modified)
                 .then_with(|| entries[a].path.cmp(&entries[b].path))
         };
-        let mut recent: Vec<usize> = (0..entries.len()).filter(|&i| !entries[i].is_dir).collect();
-        if recent.len() > RECENT_LIMIT {
-            recent.select_nth_unstable_by(RECENT_LIMIT - 1, newest);
-            recent.truncate(RECENT_LIMIT);
-        }
+        let mut recent: Vec<usize> = Vec::with_capacity(RECENT_LIMIT);
+        recent.extend(heap.into_iter().map(|(_, _, index)| index));
         recent.sort_unstable_by(newest);
+        // Doc paths are resolved during the same bounded pass as the newest files: a watcher
+        // commit no longer allocates one vector of every non-directory index or scans entries
+        // a second time. Paths, order and the RECENT_LIMIT cap are unchanged.
+        let docs: Vec<usize> = self
+            .doc_paths
+            .iter()
+            .filter_map(|path| positions.get(path.as_str()).copied())
+            .take(RECENT_LIMIT)
+            .collect();
         self.recent = recent;
-
-        self.docs.clear();
-        if !self.doc_paths.is_empty() {
-            // Resolve the small recent-document list against the entries instead of building a
-            // map of every entry: a watcher commit runs this after any change, and a full-index
-            // map allocated several megabytes each time.
-            let wanted: HashSet<&str> = self.doc_paths.iter().map(String::as_str).collect();
-            let mut position: HashMap<&str, usize> = HashMap::with_capacity(wanted.len());
-            for (index, entry) in entries.iter().enumerate() {
-                if wanted.contains(entry.path.as_str()) {
-                    position.insert(entry.path.as_str(), index);
-                }
-            }
-            self.docs = self
-                .doc_paths
-                .iter()
-                .filter_map(|path| position.get(path.as_str()).copied())
-                .take(RECENT_LIMIT)
-                .collect();
-        }
+        self.docs = docs;
     }
 
     #[must_use]
@@ -148,13 +138,49 @@ impl Index {
     }
 }
 
+/// One bounded pass over `entries`. The heap keeps at most `RECENT_LIMIT` file keys, and the map
+/// only grows for the few paths in `wanted`, so a commit over 250k entries allocates ~1.6 KiB of
+/// heap keys instead of a ~2 MiB vector of every file index plus a second full scan for documents.
+///
+/// The key is the reverse of the newest-files comparator: largest modified is smallest, then
+/// lexicographically smallest path is smallest. The heap's maximum is therefore the first key to
+/// evict. `index` only breaks exact ties and never changes the resulting paths or order.
+fn collect_views<'a>(
+    entries: &'a [Entry],
+    wanted: &HashSet<&str>,
+) -> (
+    BinaryHeap<(Reverse<i64>, &'a str, usize)>,
+    HashMap<&'a str, usize>,
+) {
+    let mut heap = BinaryHeap::with_capacity(RECENT_LIMIT);
+    let mut positions = HashMap::with_capacity(wanted.len());
+    // Checked once, not per entry: an empty document list must not hash every path.
+    let lookup_docs = !wanted.is_empty();
+    for (index, entry) in entries.iter().enumerate() {
+        if lookup_docs && wanted.contains(entry.path.as_str()) {
+            positions.insert(entry.path.as_str(), index);
+        }
+        if entry.is_dir {
+            continue;
+        }
+        let key = (Reverse(entry.modified), entry.path.as_str(), index);
+        if heap.len() < RECENT_LIMIT {
+            heap.push(key);
+        } else if heap.peek().is_some_and(|worst| key < *worst) {
+            heap.pop();
+            heap.push(key);
+        }
+    }
+    (heap, positions)
+}
+
 /// True for names the index never stores: hidden entries and dependency folders.
 #[must_use]
 pub fn accept_name(name: &str) -> bool {
     !name.starts_with('.') && !SKIPPED_DIRS.contains(&name)
 }
 
-fn entry_from(text: &str, is_dir: bool, meta: &fs::Metadata) -> Entry {
+fn entry_values(is_dir: bool, meta: &fs::Metadata) -> (u64, i64) {
     let size = if is_dir { 0 } else { meta.len() };
     let modified = meta
         .modified()
@@ -163,7 +189,20 @@ fn entry_from(text: &str, is_dir: bool, meta: &fs::Metadata) -> Entry {
         .map_or(0, |since| {
             i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
         });
+    (size, modified)
+}
+
+fn entry_from(text: &str, is_dir: bool, meta: &fs::Metadata) -> Entry {
+    let (size, modified) = entry_values(is_dir, meta);
     Entry::new(text.to_owned(), is_dir, size, modified)
+}
+
+/// Same entry without the `&str -> String` copy: the walk already owns its path text.
+fn entry_owned(text: String, is_dir: bool, meta: Option<fs::Metadata>) -> Entry {
+    let (size, modified) = meta
+        .as_ref()
+        .map_or((0, 0), |meta| entry_values(is_dir, meta));
+    Entry::new(text, is_dir, size, modified)
 }
 
 /// The entry for one path, with the same exclusions as [`walk`]. Symlinks are never indexed.
@@ -212,6 +251,10 @@ pub fn walk(roots: &[PathBuf], max_entries: usize, max_depth: usize, budget: Dur
         let Ok(read) = fs::read_dir(&dir) else {
             continue;
         };
+        // One path prefix per directory instead of one `DirEntry::path()` `PathBuf` per file.
+        let Some(parent) = dir.to_str() else {
+            continue;
+        };
         for item in read.flatten() {
             if Instant::now() >= deadline || entries.len() >= max_entries {
                 truncated = true;
@@ -230,25 +273,27 @@ pub fn walk(roots: &[PathBuf], max_entries: usize, max_depth: usize, budget: Dur
             if file_type.is_symlink() {
                 continue;
             }
-            let path = item.path();
-            let Some(text) = path.to_str() else {
-                continue;
-            };
+            // Append the already-decoded name to the parent: `DirEntry::path()` would
+            // allocate a `PathBuf` per row only to turn it back into this same `String`.
+            let mut text = String::with_capacity(parent.len() + 1 + name.len());
+            text.push_str(parent);
+            if !parent.ends_with('/') {
+                text.push('/');
+            }
+            text.push_str(name);
             // The cache is tab and newline separated, so such names cannot be stored.
             if text.contains(['\t', '\n']) {
                 continue;
             }
             let is_dir = file_type.is_dir();
-            entries.push(match item.metadata() {
-                Ok(meta) => entry_from(text, is_dir, &meta),
-                Err(_) => Entry::new(text.to_owned(), is_dir, 0, 0),
-            });
+            let meta = item.metadata().ok();
+            if is_dir && depth + 1 < max_depth {
+                queue.push_back((PathBuf::from(text.as_str()), depth + 1));
+            }
+            entries.push(entry_owned(text, is_dir, meta));
             if entries.len() >= max_entries {
                 truncated = true;
                 break 'walk;
-            }
-            if is_dir && depth + 1 < max_depth {
-                queue.push_back((path, depth + 1));
             }
         }
     }
@@ -441,6 +486,114 @@ mod tests {
         assert_eq!(names, ["new.txt", "old.txt"]);
     }
 
+    /// The pre-heap algorithm, kept as a test oracle: collect every non-directory index, select
+    /// the 50th, truncate, then sort. `finish` must return the same indices for distinct paths.
+    fn oracle_recent(entries: &[Entry]) -> Vec<usize> {
+        let newest = |&a: &usize, &b: &usize| {
+            entries[b]
+                .modified
+                .cmp(&entries[a].modified)
+                .then_with(|| entries[a].path.cmp(&entries[b].path))
+        };
+        let mut recent: Vec<usize> = (0..entries.len()).filter(|&i| !entries[i].is_dir).collect();
+        if recent.len() > RECENT_LIMIT {
+            recent.select_nth_unstable_by(RECENT_LIMIT - 1, newest);
+            recent.truncate(RECENT_LIMIT);
+        }
+        recent.sort_unstable_by(newest);
+        recent
+    }
+
+    #[test]
+    fn recent_matches_full_sort_oracle() {
+        for len in [
+            0,
+            1,
+            RECENT_LIMIT - 1,
+            RECENT_LIMIT,
+            RECENT_LIMIT + 1,
+            137,
+            512,
+        ] {
+            // Unique paths with tied mtimes, negative timestamps and interleaved directories
+            // exercise the comparator (modified descending, path ascending, dirs excluded).
+            let entries: Vec<Entry> = (0..len)
+                .map(|i| {
+                    let modified = (i as i64 * 37) % 97 - 48;
+                    entry(&format!("/h/f{i:05}.txt"), i % 11 == 0, modified)
+                })
+                .collect();
+            let expected = oracle_recent(&entries);
+            let index = Index::new(entries, false);
+            assert_eq!(index.recent, expected, "len={len}");
+        }
+    }
+
+    #[test]
+    fn docs_keep_full_scan_semantics_in_the_bounded_pass() {
+        let entries = vec![
+            entry("/h/old.txt", false, 1),
+            entry("/h/dir", true, 99),
+            entry("/h/new.txt", false, 5),
+        ];
+        let wanted: HashSet<&str> = ["/h/dir", "/h/new.txt"].into_iter().collect();
+        let (heap, positions) = collect_views(&entries, &wanted);
+        assert_eq!(heap.len(), 2);
+        // Directories count for document resolution even though they are skipped by `recent`.
+        assert_eq!(positions.get("/h/dir"), Some(&1));
+        assert_eq!(positions.get("/h/new.txt"), Some(&2));
+
+        let mut index = Index::new(entries, false);
+        index.set_docs(vec![
+            "/h/dir".into(),
+            "/h/missing".into(),
+            "/h/new.txt".into(),
+            "/h/old.txt".into(),
+        ]);
+        assert_eq!(index.docs, vec![1, 2, 0]);
+        assert_eq!(index.recent, vec![2, 0]);
+    }
+
+    #[test]
+    fn empty_doc_paths_skip_lookup_and_keep_recent() {
+        let entries: Vec<Entry> = (0..512)
+            .map(|i| entry(&format!("/h/f{i:03}.txt"), false, i as i64))
+            .collect();
+        let wanted: HashSet<&str> = HashSet::new();
+        let (_, positions) = collect_views(&entries, &wanted);
+        assert!(positions.is_empty());
+
+        let mut index = Index::new(entries, false);
+        index.set_docs(vec!["/h/f511.txt".into()]);
+        let recent = index.recent.clone();
+        index.set_docs(Vec::new());
+        assert_eq!(index.docs, Vec::<usize>::new());
+        assert_eq!(index.recent, recent);
+        assert_eq!(index.recent, oracle_recent(&index.entries));
+    }
+
+    #[test]
+    fn recent_and_heap_stay_bounded_for_100k_entries() {
+        const N: usize = 100_000;
+        let entries: Vec<Entry> = (0..N)
+            .map(|i| entry(&format!("/h/f{i:06}.txt"), i % 1_000 == 0, i as i64))
+            .collect();
+        let wanted: HashSet<&str> = ["/h/f099999.txt"].into_iter().collect();
+        let (heap, positions) = collect_views(&entries, &wanted);
+        assert_eq!(heap.len(), RECENT_LIMIT);
+        assert!(
+            heap.capacity() <= RECENT_LIMIT,
+            "heap capacity {} exceeds {RECENT_LIMIT}",
+            heap.capacity()
+        );
+        assert_eq!(positions.get("/h/f099999.txt"), Some(&(N - 1)));
+
+        let index = Index::new(entries, false);
+        let expected: Vec<usize> = (N - RECENT_LIMIT..N).rev().collect();
+        assert_eq!(index.recent, expected);
+        assert!(index.recent.capacity() <= RECENT_LIMIT);
+    }
+
     #[test]
     fn walk_respects_entry_limit_and_skips_hidden_and_symlinks() {
         let root = std::env::temp_dir().join(format!("finder-walk-{}", std::process::id()));
@@ -457,6 +610,15 @@ mod tests {
         let mut names: Vec<&str> = full.entries.iter().map(Entry::name).collect();
         names.sort_unstable();
         assert_eq!(names, ["a.txt", "b.txt", "deep", "visible"]);
+        // The owned path text must equal `DirEntry::path()` exactly, including the
+        // nested parent prefix, after replacing that per-entry `PathBuf` allocation.
+        let paths: Vec<&str> = full
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert!(paths.contains(&root.join("visible/a.txt").to_str().unwrap()));
+        assert!(paths.contains(&root.join("visible/deep/b.txt").to_str().unwrap()));
         assert!(!full.truncated);
 
         let capped = walk(std::slice::from_ref(&root), 2, 8, Duration::from_secs(5));

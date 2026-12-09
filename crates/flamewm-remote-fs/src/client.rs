@@ -8,9 +8,7 @@ use crate::cancel::Cancel;
 use crate::entry::{Entry, Kind, parse_ls_numeric};
 use crate::pool::Pool;
 use crate::shell;
-use crate::transport::{
-    ConnKey, POLL, ReadEvent, SshConnector, Transport, classify, ensure_private_dir,
-};
+use crate::transport::{ConnKey, ReadEvent, SshConnector, Transport, classify, ensure_private_dir};
 use crate::url::Url;
 use std::collections::HashSet;
 use std::fs::File;
@@ -446,7 +444,7 @@ fn list_stream(
             proc.kill();
             return Err(Error::Cancelled);
         }
-        match proc.read(POLL) {
+        match proc.read() {
             ReadEvent::Data(d) => {
                 last = Instant::now();
                 carry.extend_from_slice(&d);
@@ -561,7 +559,7 @@ fn download_job(
                 proc.kill();
                 return Err(Error::Cancelled);
             }
-            match proc.read(POLL) {
+            match proc.read() {
                 ReadEvent::Data(d) => {
                     last = Instant::now();
                     file.write_all(&d)?;

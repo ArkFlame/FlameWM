@@ -1,6 +1,160 @@
 use super::*;
+use smithay::reexports::wayland_server::backend::ObjectId;
+
+/// What an invalidation actually invalidates, ordered from least to most work (§8.1).
+/// A client commit normally stops at `SurfaceLocalPixels`; only a genuine shell change
+/// (`StructuralScene` / `FullRepaint`) asks the control service to rebuild the mirror.
+#[allow(dead_code)] // Categories other lanes adopt through `invalidate` (§8.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InvalidationKind {
+    NoDamage,
+    CursorOnly,
+    SurfaceLocalPixels,
+    Geometry,
+    Decoration,
+    Overlay,
+    Output,
+    StructuralScene,
+    FullRepaint,
+}
+
+/// Why the change happened. Carried with every invalidation so dedup cannot confuse a
+/// buffer repaint with a frame-callback answer or a subsurface position change.
+#[allow(dead_code)] // `Structural` is for other owners' structural invalidations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InvalidationReason {
+    NoOp,
+    CursorImage,
+    BufferOrDamage,
+    FrameCallback,
+    SubsurfaceSync,
+    /// Opaque/input region, transform, scale or buffer offset changed without damage.
+    ProtocolState,
+    GeometryChange,
+    Hidden,
+    Structural,
+}
+
+/// Stable identity of the changed thing. Surface and window ids stay valid for the life of
+/// the resource, so repeated invalidations of one thing compare equal across commits.
+#[allow(dead_code)] // Window/output/scene identities are for other owners' invalidations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InvalidationTarget {
+    Surface(ObjectId),
+    Window(WindowId),
+    Output(String),
+    Cursor,
+    Scene,
+}
+
+/// Old and new bounds in buffer pixels, as `(x, y, width, height)`. `None` when the change
+/// has no meaningful rectangle (cursor image, structural change, no-op).
+pub(crate) type InvalidationBounds = Option<(i32, i32, i32, i32)>;
+
+/// One invalidation: stable identity, old/new bounds, reason and a monotonically assigned
+/// revision. Construction does not schedule work; [`State::invalidate`] picks the scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Invalidation {
+    pub kind: InvalidationKind,
+    pub target: InvalidationTarget,
+    pub reason: InvalidationReason,
+    pub old_bounds: InvalidationBounds,
+    pub new_bounds: InvalidationBounds,
+    #[allow(dead_code)] // Assigned here; observers consume the revision for change proofs.
+    pub revision: u64,
+}
+
+/// Narrowest repaint path available today. Per-output repaint (LABWC-02/SWAY-04) needs
+/// `state/frame_pacing.rs`, which this lane does not own; `Output` therefore uses the
+/// scene path while carrying its output identity for the owning lane to consume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RepaintScope {
+    None,
+    Cursor,
+    Scene,
+    Mirror,
+}
+
+pub(crate) const fn invalidation_scope(kind: InvalidationKind) -> RepaintScope {
+    match kind {
+        InvalidationKind::NoDamage => RepaintScope::None,
+        InvalidationKind::CursorOnly => RepaintScope::Cursor,
+        InvalidationKind::SurfaceLocalPixels
+        | InvalidationKind::Geometry
+        | InvalidationKind::Decoration
+        | InvalidationKind::Overlay
+        | InvalidationKind::Output => RepaintScope::Scene,
+        InvalidationKind::StructuralScene | InvalidationKind::FullRepaint => RepaintScope::Mirror,
+    }
+}
+
+/// True when the change alters a field the control mirror publishes (window geometry,
+/// decorations or the scene topology). `control::after_dispatch` syncs the mirror only when
+/// `mirror_dirty` is set, so those invalidations owe `request_full_redraw`, not just a paint.
+/// A `SurfaceLocalPixels` commit changes textures only; the mirror must stay untouched.
+pub(crate) const fn invalidation_refreshes_mirror(kind: InvalidationKind) -> bool {
+    matches!(
+        kind,
+        InvalidationKind::Geometry
+            | InvalidationKind::Decoration
+            | InvalidationKind::StructuralScene
+            | InvalidationKind::FullRepaint
+    )
+}
+
+/// True when `next` changes nothing that the already-owed repaint does not cover. Dedup is
+/// only applied while a repaint is outstanding, so an identical invalidation after a paint
+/// still requests a fresh one instead of being swallowed by a stale record.
+pub(crate) fn invalidation_is_noop(
+    last: Option<&Invalidation>,
+    next: &Invalidation,
+    repaint_owed: bool,
+) -> bool {
+    repaint_owed
+        && last.is_some_and(|last| {
+            last.kind == next.kind
+                && last.target == next.target
+                && last.reason == next.reason
+                && last.old_bounds == next.old_bounds
+                && last.new_bounds == next.new_bounds
+        })
+}
 
 impl State {
+    /// Records an invalidation and applies its narrowest repaint. Returns `false` when it
+    /// was coalesced into an earlier identical invalidation (no new work was scheduled).
+    pub(crate) fn invalidate(&self, invalidation: Invalidation) -> bool {
+        let repaint_owed =
+            self.redraw_dirty.get() || self.scene_dirty.get() || self.mirror_dirty.get();
+        if invalidation_is_noop(
+            self.last_invalidation.borrow().as_ref(),
+            &invalidation,
+            repaint_owed,
+        ) {
+            return false;
+        }
+        let revision = self.invalidation_revision.get() + 1;
+        self.invalidation_revision.set(revision);
+        let mut record = invalidation;
+        record.revision = revision;
+        // Compute the scope from the kind before moving `record` into the coalescing slot:
+        // `Invalidation` owns a `String` target and is deliberately not `Copy`.
+        let scope = invalidation_scope(record.kind);
+        let refreshes_mirror = invalidation_refreshes_mirror(record.kind);
+        *self.last_invalidation.borrow_mut() = Some(record);
+        match scope {
+            RepaintScope::None => {}
+            RepaintScope::Cursor => self.request_cursor_paint(),
+            RepaintScope::Scene if refreshes_mirror => {
+                // Mirror-derived geometry/decoration changed: publish it before the paint.
+                self.request_full_redraw();
+            }
+            RepaintScope::Scene => self.request_paint(),
+            RepaintScope::Mirror => self.request_redraw(),
+        }
+        true
+    }
+
     /// Asks for a complete repaint of the tty backend: sets the coalescing dirty flag and pings the
     /// wake pipe, so the frame happens on the next loop turn instead of waiting for an unrelated
     /// event. Any number of calls before one paint cost a single frame.
@@ -168,18 +322,30 @@ impl State {
     /// Consumes the pending request: the paint that takes it is the one that answers it.
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub fn take_redraw(&self) -> bool {
-        self.redraw_dirty.replace(false)
+        let taken = self.redraw_dirty.replace(false);
+        if taken {
+            self.last_invalidation.borrow_mut().take();
+        }
+        taken
     }
 
     /// Consumes the scene-change flag: true when the next paint must rebuild every element.
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub fn take_scene_dirty(&self) -> bool {
-        self.scene_dirty.replace(false)
+        let taken = self.scene_dirty.replace(false);
+        if taken {
+            self.last_invalidation.borrow_mut().take();
+        }
+        taken
     }
 
     /// Consumes the mirror-change flag set by `request_full_redraw`.
     pub fn take_mirror_dirty(&self) -> bool {
-        self.mirror_dirty.replace(false)
+        let taken = self.mirror_dirty.replace(false);
+        if taken {
+            self.last_invalidation.borrow_mut().take();
+        }
+        taken
     }
 
     /// Records that the loop has to end as a startup failure (the tty backend's first-frame
@@ -287,5 +453,120 @@ mod pointer_motion_frame_tests {
     #[test]
     fn resize_motion_keeps_its_paced_frame_even_with_host_pointer() {
         assert!(pointer_motion_needs_frame(true, true));
+    }
+}
+
+#[cfg(test)]
+mod invalidation_tests {
+    use super::{
+        Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget, RepaintScope,
+        invalidation_is_noop, invalidation_refreshes_mirror, invalidation_scope,
+    };
+    use smithay::reexports::wayland_server::backend::ObjectId;
+
+    fn invalidation(
+        kind: InvalidationKind,
+        reason: InvalidationReason,
+        bounds: Option<(i32, i32, i32, i32)>,
+    ) -> Invalidation {
+        Invalidation {
+            kind,
+            target: InvalidationTarget::Surface(ObjectId::null()),
+            reason,
+            old_bounds: None,
+            new_bounds: bounds,
+            revision: 0,
+        }
+    }
+
+    #[test]
+    fn each_category_takes_only_its_own_repaint_scope() {
+        assert_eq!(
+            invalidation_scope(InvalidationKind::NoDamage),
+            RepaintScope::None
+        );
+        assert_eq!(
+            invalidation_scope(InvalidationKind::CursorOnly),
+            RepaintScope::Cursor
+        );
+        for kind in [
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationKind::Geometry,
+            InvalidationKind::Decoration,
+            InvalidationKind::Overlay,
+            InvalidationKind::Output,
+        ] {
+            assert_eq!(invalidation_scope(kind), RepaintScope::Scene, "{kind:?}");
+        }
+        for kind in [
+            InvalidationKind::StructuralScene,
+            InvalidationKind::FullRepaint,
+        ] {
+            assert_eq!(invalidation_scope(kind), RepaintScope::Mirror, "{kind:?}");
+        }
+    }
+
+    /// `control::after_dispatch` rebuilds the mirror only when `mirror_dirty` is set. Only
+    /// mirror-derived fields route through `request_full_redraw`; a surface pixel commit,
+    /// including a buffer resize, must not publish a mirror snapshot.
+    #[test]
+    fn mirror_is_refreshed_only_for_mirror_derived_invalidations() {
+        for kind in [
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationKind::CursorOnly,
+            InvalidationKind::Overlay,
+        ] {
+            assert!(!invalidation_refreshes_mirror(kind), "{kind:?}");
+        }
+        for kind in [
+            InvalidationKind::Geometry,
+            InvalidationKind::Decoration,
+            InvalidationKind::StructuralScene,
+            InvalidationKind::FullRepaint,
+        ] {
+            assert!(invalidation_refreshes_mirror(kind), "{kind:?}");
+            assert_ne!(invalidation_scope(kind), RepaintScope::None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn identical_work_is_coalesced_only_while_a_paint_is_owed() {
+        let first = invalidation(
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationReason::BufferOrDamage,
+            Some((0, 0, 32, 32)),
+        );
+        let same = first.clone();
+        assert!(invalidation_is_noop(Some(&first), &same, true));
+        // With no paint outstanding the same invalidation must still schedule one.
+        assert!(!invalidation_is_noop(Some(&first), &same, false));
+        // No earlier invalidation is never a no-op.
+        assert!(!invalidation_is_noop(None, &same, true));
+    }
+
+    #[test]
+    fn different_bounds_reason_or_target_are_not_coalesced() {
+        let first = invalidation(
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationReason::BufferOrDamage,
+            Some((0, 0, 32, 32)),
+        );
+        let moved = invalidation(
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationReason::BufferOrDamage,
+            Some((0, 0, 64, 64)),
+        );
+        assert!(!invalidation_is_noop(Some(&first), &moved, true));
+        let other_reason = invalidation(
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationReason::FrameCallback,
+            Some((0, 0, 32, 32)),
+        );
+        assert!(!invalidation_is_noop(Some(&first), &other_reason, true));
+        let other_target = Invalidation {
+            target: InvalidationTarget::Window(7),
+            ..first.clone()
+        };
+        assert!(!invalidation_is_noop(Some(&first), &other_target, true));
     }
 }

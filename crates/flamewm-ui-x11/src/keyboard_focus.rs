@@ -39,6 +39,11 @@ impl KeyboardRouter {
         if captured {
             return vec![event];
         }
+        // `route_focus` only transforms Key+Press. Moving other events straight through
+        // avoids cloning their action/text/drag payloads on every pointer event.
+        if !matches!(&event, UiControllerEvent::Key(key) if key.phase == UiKeyPhase::Press) {
+            return vec![event];
+        }
         match route_focus(document, event.clone()) {
             None => Vec::new(),
             Some(routed) if routed == event => vec![routed],
@@ -517,6 +522,30 @@ mod tests {
         let release = key("Tab", UiKeyPhase::Release, &[], None);
         assert_eq!(route_focus(&mut document, release.clone()), Some(release));
         assert_eq!(document.focus(), Some(1), "neither key moves focus");
+    }
+
+    #[test]
+    fn non_press_events_pass_through_without_touching_focus() {
+        let mut document = window_document();
+        route_focus(&mut document, key("Tab", UiKeyPhase::Press, &[], None));
+        let focus = document.focus();
+        let events = [
+            key("Tab", UiKeyPhase::Release, &[], Some("\r")),
+            press("open.menu"),
+            UiControllerEvent::Resized {
+                width: 42,
+                height: 24,
+            },
+            UiControllerEvent::Visibility { obscured: true },
+        ];
+        for event in events {
+            let expected = event.clone();
+            assert_eq!(
+                KeyboardRouter::default().route(&mut document, event, false),
+                vec![expected]
+            );
+        }
+        assert_eq!(document.focus(), focus, "pass-through must not move focus");
     }
 
     #[test]

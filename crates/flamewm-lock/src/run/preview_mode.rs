@@ -1,5 +1,8 @@
 //! Settings preview loop: shows the lock UI or the Ribbons screensaver without grabs or authentication.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use super::*;
 use crate::preview;
 
@@ -7,6 +10,36 @@ use crate::preview;
 /// shows no lock UI, so `project` is never called for it.
 pub(super) fn preview_lock_ui<T>(ribbons: bool, project: impl FnOnce() -> T) -> Option<T> {
     (!ribbons).then(project)
+}
+
+/// Counts input wakes shared with the reactor callbacks. Rendering a Ribbons frame
+/// does not call `due`, so frames never turn into pointer or keymask round trips.
+#[derive(Clone)]
+struct PreviewWake {
+    count: Rc<Cell<usize>>,
+    seen: usize,
+}
+
+impl PreviewWake {
+    fn new() -> Self {
+        Self {
+            count: Rc::new(Cell::new(0)),
+            seen: 0,
+        }
+    }
+
+    fn counter(&self) -> Rc<Cell<usize>> {
+        Rc::clone(&self.count)
+    }
+
+    /// `true` for a new input wake or for a safety check; both resample the input.
+    fn due(&mut self, now: Instant, last_sample: Instant) -> bool {
+        let count = self.count.get();
+        let due =
+            count != self.seen || now.saturating_duration_since(last_sample) >= PREVIEW_SAFETY;
+        self.seen = count;
+        due
+    }
 }
 
 /// Shared preview loop. `ribbons` selects the animated background and nothing else.
@@ -63,50 +96,116 @@ pub(super) fn preview_loop(
     show_raised(&mut runtime, surface, "preview")?;
     let mapped = Instant::now();
 
-    // Input is read by polling, so no grab is needed. The timer bounds each wait.
-    let session = Session::open()?;
+    let session = Rc::new(RefCell::new(Session::open()?));
     signals::install_preview_terminate();
     let mut reactor = Reactor::new().map_err(|error| format!("create reactor: {error}"))?;
+    let mut wake = PreviewWake::new();
+    let counter = wake.counter();
+    let input_session = Rc::clone(&session);
     reactor
-        .register_timer(PREVIEW_POLL, true, || {})
-        .map_err(|error| format!("register preview tick: {error}"))?;
+        .register_raw_fd_with_action(session.borrow().fd(), Interest::READ, move |_, _| {
+            let drained = input_session.borrow_mut().drain_events();
+            if drained.any {
+                counter.set(counter.get() + 1);
+            }
+            FdAction::Continue
+        })
+        .map_err(|error| format!("watch preview input: {error}"))?;
+    // Ribbons needs its own frame cadence; sampling input is not part of a frame.
+    if ribbons {
+        reactor
+            .register_timer(FRAME_INTERVAL, true, || {})
+            .map_err(|error| format!("register preview frames: {error}"))?;
+    }
+    reactor
+        .register_timer(PREVIEW_SAFETY, true, || {})
+        .map_err(|error| format!("register preview safety net: {error}"))?;
     let sample = |session: &Session| {
         session
             .pointer()
             .map(|pointer| PreviewInput::new(pointer.x, pointer.y, pointer.mask, session.keymap()))
     };
-    let mut previous = sample(&session);
+    let mut previous = sample(&session.borrow());
+    let mut last_sample = mapped;
+    let event_counter = wake.counter();
     run_surface_runtime_with_reactor_access(
         &mut runtime,
         &mut reactor,
-        |_, _| Ok(()),
+        move |_, _| {
+            event_counter.set(event_counter.get() + 1);
+            Ok(())
+        },
         |runtime| {
-            let current = sample(&session);
-            let dismiss = signals::preview_terminate_requested()
-                || matches!((previous, current),
-                    (Some(before), Some(now)) if preview::dismisses(mapped.elapsed(), &before, &now));
-            if dismiss {
-                frames = None;
-                runtime
-                    .destroy(surface)
-                    .map_err(|error| UiBackendError::Renderer(format!("destroy preview: {error:?}")))?;
-            }
-            if let Some(frames) = frames.as_mut() {
-                let now = Instant::now();
-                if now >= next_frame {
-                    let image = frames.frame(now);
-                    next_frame = now + FRAME_INTERVAL;
+            let now = Instant::now();
+            if wake.due(now, last_sample) || signals::preview_terminate_requested() {
+                last_sample = now;
+                let current = sample(&session.borrow());
+                let dismiss = signals::preview_terminate_requested()
+                    || matches!((previous, current),
+                        (Some(before), Some(now)) if preview::dismisses(mapped.elapsed(), &before, &now));
+                if dismiss {
+                    frames = None;
                     runtime
-                        .with_document(surface, |view| document::set_background(view, image))
-                        .map_err(|error| UiBackendError::Renderer(format!("update preview background: {error:?}")))?;
-                    runtime
-                        .redraw(surface)
-                        .map_err(|error| UiBackendError::Renderer(format!("redraw preview: {error:?}")))?;
+                        .destroy(surface)
+                        .map_err(|error| UiBackendError::Renderer(format!("destroy preview: {error:?}")))?;
                 }
+                previous = current;
             }
-            previous = current;
+            if let Some(frames) = frames.as_mut()
+                && now >= next_frame
+            {
+                let frame = frames.frame(now);
+                next_frame = now + FRAME_INTERVAL;
+                runtime
+                    .with_document(surface, |view| document::set_background(view, frame))
+                    .map_err(|error| UiBackendError::Renderer(format!("update preview background: {error:?}")))?;
+                runtime
+                    .redraw(surface)
+                    .map_err(|error| UiBackendError::Renderer(format!("redraw preview: {error:?}")))?;
+            }
             Ok(())
         },
     )
     .map_err(|error| format!("preview loop: {error:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_wakes_are_counted_not_polled() {
+        let mut wake = PreviewWake::new();
+        let counter = wake.counter();
+        let base = Instant::now();
+        assert!(!wake.due(base, base));
+        counter.set(counter.get() + 1);
+        assert!(wake.due(base + Duration::from_millis(1), base));
+        assert!(!wake.due(
+            base + Duration::from_millis(2),
+            base + Duration::from_millis(1)
+        ));
+        counter.set(counter.get() + 2);
+        assert!(wake.due(
+            base + Duration::from_millis(3),
+            base + Duration::from_millis(2)
+        ));
+    }
+
+    #[test]
+    fn safety_check_resamples_even_without_input() {
+        let mut wake = PreviewWake::new();
+        let base = Instant::now();
+        assert!(!wake.due(base + Duration::from_millis(1), base));
+        assert!(wake.due(base + PREVIEW_SAFETY, base));
+    }
+
+    /// Frames must not be counted as input: a 33 ms Ribbons frame is not an X round trip.
+    #[test]
+    fn frame_time_does_not_count_as_a_wake() {
+        let mut wake = PreviewWake::new();
+        let start = Instant::now();
+        assert!(!wake.due(start + FRAME_INTERVAL, start));
+        assert_eq!(wake.count.get(), 0);
+    }
 }

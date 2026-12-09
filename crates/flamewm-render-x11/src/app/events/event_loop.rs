@@ -197,8 +197,15 @@ impl X11App {
                     // delta via existing ActionEvent path (Motion, text=value).
                     if let Some((drag_index, track_x, track_w, min, max)) = self.range_drag {
                         let scale = document.ui_scale();
-                        let text =
-                            range_drag_text(track_x, track_w, min, max, motion.x as f32 / scale);
+                        let mut text = std::mem::take(&mut buffers.payload);
+                        range_drag_text(
+                            track_x,
+                            track_w,
+                            min,
+                            max,
+                            motion.x as f32 / scale,
+                            &mut text,
+                        );
                         let mut event = action_event(
                             scale,
                             ActionPhase::Motion,
@@ -209,7 +216,10 @@ impl X11App {
                             Some(text),
                             motion.state,
                         );
-                        if fire_node(on_action, document, &mut buffers, drag_index, &mut event)? {
+                        let fired =
+                            fire_node(on_action, document, &mut buffers, drag_index, &mut event)?;
+                        reclaim_payload(&mut buffers, &mut event);
+                        if fired {
                             self.mark_input_repaint();
                             if self.single_event && !self.input_backlog() {
                                 unsafe { self.redraw_if_dirty(document)? };
@@ -557,12 +567,14 @@ impl X11App {
                         && let Some((drag_index, track_x, track_w, min, max)) =
                             self.range_drag.take()
                     {
-                        let text = range_drag_text(
+                        let mut text = std::mem::take(&mut buffers.payload);
+                        range_drag_text(
                             track_x,
                             track_w,
                             min,
                             max,
                             button.x as f32 / document.ui_scale(),
+                            &mut text,
                         );
                         let mut event = action_event(
                             document.ui_scale(),
@@ -575,6 +587,7 @@ impl X11App {
                             button.state,
                         );
                         fire_node(on_action, document, &mut buffers, drag_index, &mut event)?;
+                        reclaim_payload(&mut buffers, &mut event);
                     }
                     let had_active = self.interaction.active;
                     let hover_before = self.interaction.hover;

@@ -200,18 +200,29 @@ impl X11App {
     /// Must run on the app's display thread.
     unsafe fn paint_mirrored_window_backdrop(&mut self) -> Result<(), String> {
         let root = unsafe { XRootWindow(self.display, self.screen) };
-        let (mut rx, mut ry, mut child) = (0, 0, 0);
-        unsafe {
-            XTranslateCoordinates(
-                self.display,
-                self.window,
-                root,
-                0,
-                0,
-                &mut rx,
-                &mut ry,
-                &mut child,
-            )
+        // The desktop publish already caches this translation. Any move arrives as a
+        // ConfigureNotify (which clears the cache), and pending events force a fresh query so a
+        // queued move is never missed. Mirroring then reuses the same root origin for the repaint.
+        let pending = unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) } > 0;
+        let (rx, ry) = match super::render::root_origin_reuse(self.root_origin, pending) {
+            Some(origin) => origin,
+            None => {
+                let (mut x, mut y, mut child) = (0, 0, 0);
+                unsafe {
+                    XTranslateCoordinates(
+                        self.display,
+                        self.window,
+                        root,
+                        0,
+                        0,
+                        &mut x,
+                        &mut y,
+                        &mut child,
+                    )
+                };
+                self.root_origin = Some((x, y));
+                (x, y)
+            }
         };
         let (width, height) = (self.width, self.height);
         let Some(captured_root) = self

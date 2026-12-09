@@ -53,7 +53,15 @@ pub(crate) fn config() -> &'static Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(60);
-        let interval_secs = interval_secs.max(10);
+        // Scoped one-second workloads opt in to a short report window with
+        // FLAMEWM_PROFILE_FAST_INTERVAL=1. Without it the long-running floor is
+        // unchanged, so a background session cannot produce a flood of reports.
+        let fast_interval = std::env::var("FLAMEWM_PROFILE_FAST_INTERVAL").is_ok_and(|v| v == "1");
+        let interval_secs = if fast_interval {
+            interval_secs.max(1)
+        } else {
+            interval_secs.max(10)
+        };
         let top = std::env::var("FLAMEWM_PROFILE_TOP")
             .ok()
             .and_then(|v| v.parse().ok())

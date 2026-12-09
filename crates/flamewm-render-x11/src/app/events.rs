@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::os::raw::{c_char, c_int, c_uint, c_ulong};
 
 use super::input::{apply_wheel_scroll, wheel_node_target};
@@ -243,15 +244,25 @@ fn action_event(
     }
 }
 
-/// Slider value text for a drag whose track starts at `track_x` (logical points).
-fn range_drag_text(track_x: f32, track_w: f32, min: f32, max: f32, x: f32) -> String {
+/// Writes the slider value text for a drag whose track starts at `track_x` (logical points) into
+/// the caller's reusable buffer. A drag emits one event per motion, so allocating here would
+/// allocate on every pointer sample.
+fn range_drag_text(track_x: f32, track_w: f32, min: f32, max: f32, x: f32, out: &mut String) {
     let track = Rect {
         x: track_x,
         y: 0.0,
         width: track_w,
         height: 8.0,
     };
-    slider_value_from_pointer(track, min, max, 0.0, x).to_string()
+    out.clear();
+    let value = slider_value_from_pointer(track, min, max, 0.0, x);
+    let _ = write!(out, "{value}");
+}
+
+/// Takes the payload buffer for an event with text and gives it back after the callback, which
+/// only borrows the event for the duration of the call.
+fn reclaim_payload(buffers: &mut ActionBuffers, event: &mut ActionEvent) {
+    buffers.payload = event.text.take().unwrap_or_default();
 }
 
 /// Keysyms `(unshifted, typed)` resolved through the server keymap. Both honor the
@@ -432,3 +443,35 @@ mod pointer_sample_regressions;
 #[cfg(test)]
 #[path = "events/tests/reactor_presentation_regressions.rs"]
 mod reactor_presentation_regressions;
+
+#[cfg(test)]
+mod range_drag_payload_tests {
+    use super::*;
+
+    #[test]
+    fn slider_value_text_is_written_into_the_reused_buffer() {
+        let mut payload = String::from("stale value");
+        range_drag_text(0.0, 100.0, 0.0, 100.0, 50.0, &mut payload);
+        let first = payload.clone();
+        assert!(!first.is_empty());
+        let allocation = payload.as_ptr();
+        range_drag_text(0.0, 100.0, 0.0, 100.0, 75.0, &mut payload);
+        assert_ne!(payload, first, "the final drag value must be emitted");
+        assert_eq!(payload.as_ptr(), allocation, "no new buffer was allocated");
+
+        let mut event = action_event(
+            1.0,
+            ActionPhase::Release,
+            1,
+            (0, 0),
+            true,
+            0,
+            Some(payload.clone()),
+            0,
+        );
+        let mut buffers = ActionBuffers::default();
+        reclaim_payload(&mut buffers, &mut event);
+        assert_eq!(buffers.payload, payload);
+        assert!(event.text.is_none());
+    }
+}

@@ -9,7 +9,9 @@
 
 #[cfg(test)]
 use flamewm_render_core::SurfaceDamage;
-use flamewm_render_core::{PaintCommand, Rect};
+use flamewm_render_core::{
+    DamageBuffer, DamageCostInput, DamageStrategy, PaintCommand, Rect, choose_damage_strategy,
+};
 
 /// Device-pixel rectangle, always inside the window bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,6 +524,146 @@ pub(crate) fn diff_strips(
     (!strips.is_empty()).then_some(strips)
 }
 
+/// Test adapter for the historical strip choice; production calls [`plan_damage_paint`] with real
+/// base freshness, command count and frame role. Several thin rings for one moved marquee each repeat the
+/// clear, backdrop blit, command replay and copy; when they already cover most of their bounding
+/// box, one box repaints few extra pixels and saves those repeated requests. Jay's damage renderer
+/// (`.vendor/jay/src/damage.rs:135-167`, `DamageVisualizer::render`) subtracts covered pixels and
+/// batches the rest into one draw; here the XRender clip is per rect, so the equivalent choice is
+/// made by [`strips_for_paint_cost`] from measured rect count, area, overlap and buffer freshness.
+/// Close moves keep their exact rings, far jumps collapse to one box.
+#[cfg(test)]
+pub(crate) fn strips_for_paint(region: PixelRegion, strips: Vec<PixelRegion>) -> Vec<PixelRegion> {
+    // `plan_region_paint` already proved the base valid, so this wrapper can use a fresh buffer.
+    // The strip bound is the effective output for this choice: comparing against the whole window
+    // would make every small strip look free to merge. `draw_cost` is zero because callers have
+    // already decided the command list is replayable and no command-count data reaches here.
+    strips_for_paint_cost(region, strips, region.area(), DamageBuffer::fresh(), 0)
+}
+
+/// Cost-model version of [`strips_for_paint`]. `output_area` is the surface being clipped,
+/// `buffer` is the base these strips would paint over, and `draw_cost` is the estimated command
+/// replay cost for one paint pass. An unknown or invalid buffer deliberately collapses to the
+/// caller's single bounded region: it is the conservative fallback, never a partial repaint over
+/// a base whose contents are not known.
+pub(crate) fn strips_for_paint_cost(
+    region: PixelRegion,
+    strips: Vec<PixelRegion>,
+    output_area: u64,
+    buffer: DamageBuffer,
+    draw_cost: u64,
+) -> Vec<PixelRegion> {
+    if strips.is_empty() {
+        return vec![region];
+    }
+    let rects: Vec<Rect> = strips
+        .iter()
+        .map(|strip| Rect {
+            x: strip.x as f32,
+            y: strip.y as f32,
+            width: strip.width as f32,
+            height: strip.height as f32,
+        })
+        .collect();
+    let strategy = choose_damage_strategy(DamageCostInput {
+        rects: &rects,
+        output_area,
+        buffer,
+        estimated_draw_cost: draw_cost,
+        cursor_only: false,
+        final_frame: false,
+    });
+    match strategy {
+        DamageStrategy::PreciseRegions | DamageStrategy::Batched => strips,
+        // `NoRender` and `CursorOnly` describe a whole-frame plan; this adapter is already inside
+        // a committed region frame, so returning no clip would silently drop the repaint. The
+        // bounded region is the safe representative for every other strategy.
+        DamageStrategy::NoRender
+        | DamageStrategy::CursorOnly(_)
+        | DamageStrategy::MergedRegion(_)
+        | DamageStrategy::Full => vec![region],
+    }
+}
+
+/// Outcome of the production cost-model decision. `Regions` are clips for the region painter;
+/// `Full` hands the frame to the full painter. Every variant still paints the frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DamagePaintPlan {
+    Regions(Vec<PixelRegion>),
+    Full,
+}
+
+/// Real base freshness from the latch consumed by `redraw`. A completed Full (or Skip) repaint
+/// leaves a full base; a region paint leaves a mixed backbuffer, which must choose `Full` rather
+/// than extend the incremental chain.
+pub(crate) fn damage_buffer_from_base(base_valid: bool) -> DamageBuffer {
+    if base_valid {
+        DamageBuffer::fresh()
+    } else {
+        DamageBuffer::Invalid
+    }
+}
+
+/// Production entry for the §8.6 cost model. `region` is the planner's bounded damage, `strips`
+/// are its optional edge rings, `draw_cost` is the real command count of the rebuilt scene,
+/// `cursor_only` is the input-only redraw flag and `final_frame` forces a full paint. Unknown,
+/// invalid or too-old bases choose `Full`; an empty damage set still returns the bounded region so
+/// a committed frame is never dropped.
+pub(crate) fn plan_damage_paint(
+    region: PixelRegion,
+    strips: Vec<PixelRegion>,
+    viewport: (u32, u32),
+    buffer: DamageBuffer,
+    draw_cost: u64,
+    cursor_only: bool,
+    final_frame: bool,
+) -> DamagePaintPlan {
+    let rects: Vec<Rect> = if strips.is_empty() {
+        vec![Rect {
+            x: region.x as f32,
+            y: region.y as f32,
+            width: region.width as f32,
+            height: region.height as f32,
+        }]
+    } else {
+        strips
+            .iter()
+            .map(|strip| Rect {
+                x: strip.x as f32,
+                y: strip.y as f32,
+                width: strip.width as f32,
+                height: strip.height as f32,
+            })
+            .collect()
+    };
+    let output_area = u64::from(viewport.0) * u64::from(viewport.1);
+    let strategy = choose_damage_strategy(DamageCostInput {
+        rects: &rects,
+        output_area,
+        buffer,
+        estimated_draw_cost: draw_cost,
+        cursor_only,
+        final_frame,
+    });
+    let regions = match strategy {
+        DamageStrategy::Full => return DamagePaintPlan::Full,
+        // The caller already committed to painting this frame; NoRender is only meaningful at a
+        // whole-frame decision point, so keep the bounded region rather than dropping damage.
+        DamageStrategy::NoRender => vec![region],
+        DamageStrategy::CursorOnly(rect) | DamageStrategy::MergedRegion(rect) => {
+            pixel_region(rect, viewport).map_or_else(|| vec![region], |rect| vec![rect])
+        }
+        DamageStrategy::PreciseRegions | DamageStrategy::Batched => {
+            if strips.is_empty() {
+                vec![region]
+            } else {
+                strips
+            }
+        }
+    };
+    DamagePaintPlan::Regions(regions)
+}
+
 /// Smallest region that covers both, for accumulating a damage plan.
 fn merge_region(union: Option<PixelRegion>, bounds: PixelRegion) -> PixelRegion {
     match union {
@@ -653,6 +795,199 @@ mod region_tests {
         // A colour change is not a pure move: no strips.
         let recoloured = vec![fill(100.0, 100.0, 60.0, 50.0, 255)];
         assert_eq!(diff_strips(&old, &recoloured, VIEW), None);
+    }
+
+    /// A close move keeps its four thin rings: their shared core is most of the box, so merging
+    /// would repaint many pixels to save three copies. A far jump leaves little core, so one box
+    /// is cheaper than four repeated clear/blit/replay/copy sequences.
+    #[test]
+    fn strip_paint_adapts_to_sparse_or_dense_damage() {
+        const VIEW: (u32, u32) = (400, 300);
+        let plan = |dx: f32| {
+            let old = vec![fill(100.0, 100.0, 40.0, 30.0, 128)];
+            let new = vec![fill(100.0 + dx, 100.0, 40.0, 30.0, 128)];
+            let region = diff_region(&old, &new, VIEW).expect("moved rect");
+            let strips = diff_strips(&old, &new, VIEW).expect("moved rect strips");
+            strips_for_paint(region, strips)
+        };
+        let close = plan(1.0);
+        assert!(close.len() > 1, "a one-pixel move keeps its edge rings");
+        let far = plan(25.0);
+        assert_eq!(far.len(), 1, "a far jump collapses to one region");
+        assert_eq!(
+            far[0],
+            diff_region(
+                &[fill(100.0, 100.0, 40.0, 30.0, 128)],
+                &[fill(125.0, 100.0, 40.0, 30.0, 128)],
+                VIEW,
+            )
+            .expect("jump box")
+        );
+    }
+
+    /// Region paint must never silently skip a frame: no diff or an unsupported pair falls back to
+    /// the caller's single region, and full latches still win over any strip plan.
+    #[test]
+    fn strip_fallback_guards_keep_the_region_and_full_paths() {
+        const VIEW: (u32, u32) = (400, 300);
+        let region = command_bounds(&fill(10.0, 10.0, 20.0, 20.0, 255), VIEW).expect("bounds");
+        assert_eq!(strips_for_paint(region, Vec::new()), vec![region]);
+        let old = vec![fill(10.0, 10.0, 20.0, 20.0, 255)];
+        let new = vec![fill(11.0, 10.0, 20.0, 20.0, 255)];
+        let input = RegionInput {
+            old: Some(&old),
+            new: &new,
+            scale: 1.0,
+            viewport: VIEW,
+            enabled: true,
+            viewport_unchanged: true,
+            backdrops: false,
+            translucent: true,
+            interaction_only: true,
+            full_latched: true,
+            base_valid: true,
+        };
+        assert_eq!(plan_region_paint(input), RedrawPlan::Full);
+    }
+
+    #[test]
+    fn cost_model_keeps_sparse_strips_and_merges_a_dense_overlapping_cluster() {
+        const OUTPUT: u64 = 400 * 300;
+        let sparse: Vec<PixelRegion> = (0..8)
+            .map(|index| PixelRegion {
+                x: index * 50,
+                y: 10,
+                width: 10,
+                height: 10,
+            })
+            .collect();
+        let bound = PixelRegion {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+        };
+        let kept = strips_for_paint_cost(bound, sparse.clone(), OUTPUT, DamageBuffer::fresh(), 10);
+        assert_eq!(kept, sparse, "few disjoint clips stay precise");
+        let dense: Vec<PixelRegion> = (0..300)
+            .map(|index| PixelRegion {
+                x: (index % 30) * 10,
+                y: (index / 30) * 10,
+                width: 100,
+                height: 100,
+            })
+            .collect();
+        let merged = strips_for_paint_cost(bound, dense, OUTPUT, DamageBuffer::fresh(), 100);
+        assert_eq!(merged, vec![bound], "hundreds of overlapping clips merge");
+    }
+
+    #[test]
+    fn cost_model_unknown_or_stale_buffer_falls_back_to_the_bounded_region() {
+        const OUTPUT: u64 = 400 * 300;
+        let sparse: Vec<PixelRegion> = (0..8)
+            .map(|index| PixelRegion {
+                x: index * 50,
+                y: 10,
+                width: 10,
+                height: 10,
+            })
+            .collect();
+        let bound = PixelRegion {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+        };
+        for buffer in [
+            DamageBuffer::Unknown,
+            DamageBuffer::Invalid,
+            DamageBuffer::aged(flamewm_render_core::DAMAGE_BUFFER_AGE_LIMIT + 1),
+        ] {
+            let planned = strips_for_paint_cost(bound, sparse.clone(), OUTPUT, buffer, 10);
+            assert_eq!(
+                planned,
+                vec![bound],
+                "buffer={buffer:?} must not paint strips"
+            );
+        }
+    }
+
+    /// Production passes the real latch and command count, not `fresh()`/`0`: a tiny cheaper
+    /// input-only frame stays a cursor clip, a final frame goes Full, and a stale base never
+    /// extends the incremental chain. Every branch still paints the frame.
+    #[test]
+    fn production_damage_plan_uses_real_base_and_cost() {
+        const VIEW: (u32, u32) = (400, 300);
+        let cursor = PixelRegion {
+            x: 100,
+            y: 100,
+            width: 16,
+            height: 16,
+        };
+        let input = |base_valid, cost, cursor_only, final_frame| {
+            plan_damage_paint(
+                cursor,
+                vec![cursor],
+                VIEW,
+                damage_buffer_from_base(base_valid),
+                cost,
+                cursor_only,
+                final_frame,
+            )
+        };
+        assert_eq!(
+            input(true, 4, true, false),
+            DamagePaintPlan::Regions(vec![cursor]),
+            "cheap isolated pointer frame stays a precise clip"
+        );
+        assert_eq!(
+            input(true, 4, true, true),
+            DamagePaintPlan::Full,
+            "a final frame cannot be a skipped cursor clip"
+        );
+        assert_eq!(
+            input(false, 4, true, false),
+            DamagePaintPlan::Full,
+            "a region-painted base is not fresh"
+        );
+        assert_eq!(
+            plan_damage_paint(
+                cursor,
+                vec![cursor],
+                VIEW,
+                flamewm_render_core::DamageBuffer::Unknown,
+                4,
+                false,
+                false,
+            ),
+            DamagePaintPlan::Full,
+            "unknown base must fall back conservatively"
+        );
+    }
+
+    /// The cost model's `NoRender` is only valid at a whole-frame decision point. Once the caller
+    /// has committed to a region frame, an empty strip list still returns the bounded region.
+    #[test]
+    fn production_damage_plan_never_drops_committed_damage() {
+        const VIEW: (u32, u32) = (400, 300);
+        let region = PixelRegion {
+            x: 5,
+            y: 5,
+            width: 10,
+            height: 10,
+        };
+        assert_eq!(
+            plan_damage_paint(
+                region,
+                Vec::new(),
+                VIEW,
+                damage_buffer_from_base(true),
+                0,
+                false,
+                false,
+            ),
+            DamagePaintPlan::Regions(vec![region])
+        );
     }
 
     #[test]

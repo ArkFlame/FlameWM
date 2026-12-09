@@ -214,15 +214,25 @@ fn text_change_with_stable_box_damages_only_text_bounds() {
 }
 
 #[test]
-fn moved_overlay_damages_union_of_old_and_new() {
+fn moved_overlay_damages_both_old_and_new_boxes() {
     let mut doc = scene(0.0);
     let old = prime(&mut doc);
     doc.set_position_px("overlay", 100.0, 60.0).expect("move");
     let new = layout(&doc);
-    let expected = union(outward(old.boxes[2].rect), outward(new.boxes[2].rect));
+    let before = outward(old.boxes[2].rect);
+    let after = outward(new.boxes[2].rect);
+    let damage = doc.take_incremental_damage(&old, &new, InteractionState::default(), viewport());
+    let SurfaceDamage::Regions(set) = damage else {
+        panic!("disjoint old/new boxes must stay precise, got {damage:?}");
+    };
+    let parts = set.as_slice();
+    assert_eq!(parts.len(), 2, "old and new boxes are disjoint");
+    assert!(parts.contains(&before), "old box is damaged: {parts:?}");
+    assert!(parts.contains(&after), "new box is damaged: {parts:?}");
     assert_eq!(
-        doc.take_incremental_damage(&old, &new, InteractionState::default(), viewport()),
-        SurfaceDamage::Region(expected)
+        damage.bounding_rect(),
+        Some(union(before, after)),
+        "single-clip consumers still get the exact bound"
     );
 }
 
@@ -247,7 +257,7 @@ fn absolute_geometry_move_keeps_layout_revision_and_bumps_geometry_revision() {
 }
 
 #[test]
-fn hundred_alternating_overlay_moves_damage_only_old_union_new() {
+fn hundred_alternating_overlay_moves_damage_only_old_and_new_boxes() {
     let mut doc = scene(0.0);
     let mut old = prime(&mut doc);
     for step in 0..100u32 {
@@ -258,12 +268,16 @@ fn hundred_alternating_overlay_moves_damage_only_old_union_new() {
         };
         doc.set_position_px("overlay", x, y).expect("move");
         let new = layout(&doc);
-        let expected = union(outward(old.boxes[2].rect), outward(new.boxes[2].rect));
-        assert_eq!(
-            doc.take_incremental_damage(&old, &new, InteractionState::default(), viewport()),
-            SurfaceDamage::Region(expected),
-            "step {step}"
-        );
+        let before = outward(old.boxes[2].rect);
+        let after = outward(new.boxes[2].rect);
+        let damage =
+            doc.take_incremental_damage(&old, &new, InteractionState::default(), viewport());
+        let SurfaceDamage::Regions(set) = damage else {
+            panic!("step {step}: disjoint old/new boxes must stay precise, got {damage:?}");
+        };
+        assert_eq!(set.as_slice().len(), 2, "step {step}");
+        assert!(set.as_slice().contains(&before), "step {step}: old box");
+        assert!(set.as_slice().contains(&after), "step {step}: new box");
         old = new;
     }
 }
@@ -327,6 +341,161 @@ fn unchanged_text_ref_keeps_revision_and_overrides() {
     );
     doc.set_text_ref("panel", "again").expect("change again");
     assert_ne!(doc.revision(), revision, "changed text still dirties");
+}
+
+/// Root with two isolated absolute boxes; `b_left/b_top` place the second one.
+fn two_overlays(b_left: f32, b_top: f32) -> RuntimeDocument {
+    let root = Style {
+        width: Length::Px(VIEW_W),
+        height: Length::Px(VIEW_H),
+        ..Style::default()
+    };
+    let a = Style {
+        position: Position::Absolute,
+        left: Length::Px(10.0),
+        top: Length::Px(10.0),
+        width: Length::Px(40.0),
+        height: Length::Px(40.0),
+        ..Style::default()
+    };
+    let b = Style {
+        position: Position::Absolute,
+        left: Length::Px(b_left),
+        top: Length::Px(b_top),
+        width: Length::Px(40.0),
+        height: Length::Px(40.0),
+        ..Style::default()
+    };
+    let nodes = vec![
+        node(NodeKind::Element, "root", "", None, Some(1), None, root),
+        node(NodeKind::Element, "a", "", Some(0), None, Some(2), a),
+        node(NodeKind::Element, "b", "", Some(0), None, None, b),
+    ];
+    RuntimeDocument::new(CompiledDocument {
+        source_fingerprint: 0,
+        root: 0,
+        variables: Vec::new(),
+        assets: Vec::new(),
+        nodes,
+    })
+    .expect("two-overlay scene validates")
+}
+
+#[test]
+fn disjoint_corner_edits_stay_bounded_regions_instead_of_full() {
+    let mut doc = two_overlays(700.0, 540.0);
+    let old = prime(&mut doc);
+    doc.set_position_px("a", 12.0, 12.0).expect("move a");
+    doc.set_position_px("b", 692.0, 532.0).expect("move b");
+    let new = layout(&doc);
+    let damage = doc.take_incremental_damage(&old, &new, InteractionState::default(), viewport());
+    let SurfaceDamage::Regions(set) = damage else {
+        panic!("two distant small edits must not become {damage:?}");
+    };
+    assert_eq!(set.as_slice().len(), 2, "each corner keeps its own box");
+    assert!(
+        set.as_slice()
+            .iter()
+            .all(|rect| rect.width <= 48.0 && rect.height <= 48.0)
+    );
+    let bound = damage
+        .bounding_rect()
+        .expect("bounded for single-clip users");
+    assert!(
+        bound.width * bound.height > VIEW_W * VIEW_H * 0.5,
+        "the union would have collapsed to Full under the old rule"
+    );
+}
+
+#[test]
+fn overlapping_edits_coalesce_to_one_region() {
+    let mut doc = two_overlays(60.0, 10.0);
+    let old = prime(&mut doc);
+    doc.set_position_px("a", 20.0, 20.0).expect("move a");
+    doc.set_position_px("b", 70.0, 20.0).expect("move b");
+    let new = layout(&doc);
+    let damage = doc.take_incremental_damage(&old, &new, InteractionState::default(), viewport());
+    let SurfaceDamage::Region(rect) = damage else {
+        panic!("overlapping edits should coalesce, got {damage:?}");
+    };
+    assert!(rect.width <= 110.0 && rect.height <= 60.0, "tight union");
+}
+
+#[test]
+fn fractional_scaled_rotated_transform_keeps_region_damage() {
+    let mut doc = scene(0.0);
+    let old = prime(&mut doc);
+    doc.set_position_px("overlay", 100.0, 60.0).expect("move");
+    let new = layout(&doc);
+    let transform = DamageTransform::scaled(1.25, 1.5)
+        .with_orientation(DamageOrientation::Rotate90)
+        .translated(700.0, 100.0)
+        .smeared(1.0);
+    let surface = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    let damage = doc.take_incremental_damage_transformed(
+        &old,
+        &new,
+        InteractionState::default(),
+        surface,
+        transform,
+    );
+    assert!(!damage.is_empty(), "a real move must still repaint");
+    assert!(
+        !matches!(damage, SurfaceDamage::Full),
+        "scaled damage is bounded"
+    );
+    let bound = damage.bounding_rect().expect("region is bounded");
+    // Old box (10,10)-(60,50) and new box (100,60)-(150,100) map near (575..689, 114..325).
+    assert!((500.0..700.0).contains(&bound.x), "x mapped and clipped");
+    assert!((100.0..400.0).contains(&bound.y), "y mapped and clipped");
+}
+
+#[test]
+fn damage_transform_maps_corners_outward_at_fractional_scale() {
+    let transform = DamageTransform::scaled(1.25, 1.5).translated(0.3, 0.7);
+    assert_eq!(
+        transform.map_rect(Rect::new(1.0, 2.0, 3.0, 4.0)),
+        Some(Rect::new(1.0, 3.0, 5.0, 7.0))
+    );
+    let smeared = transform.smeared(1.5);
+    assert_eq!(
+        smeared.map_rect(Rect::new(1.0, 2.0, 3.0, 4.0)),
+        Some(Rect::new(0.0, 2.0, 7.0, 10.0))
+    );
+    assert!(!DamageTransform::scaled(f32::NAN, 1.0).is_valid());
+}
+
+#[test]
+fn equal_value_setters_keep_revision_and_leave_no_damage() {
+    let mut doc = scene(0.0);
+    let _ = prime(&mut doc);
+    // The first write installs an override even when it matches the compiled value; clear that
+    // one legitimate change before checking repeat writes.
+    doc.set_position_px("overlay", 10.0, 10.0)
+        .expect("first position");
+    let old = layout(&doc);
+    let _ = doc.take_incremental_damage(&old, &old, InteractionState::default(), viewport());
+    let revision = doc.revision();
+    doc.set_position_px("overlay", 10.0, 10.0)
+        .expect("same position");
+    doc.set_text_ref("panel", "hello").expect("same text");
+    doc.set_visible("panel", true).expect("already visible");
+    doc.set_attribute("panel", "aria-label", "x")
+        .expect("first attribute");
+    let after_attribute = doc.revision();
+    doc.set_attribute("panel", "aria-label", "x")
+        .expect("same attribute");
+    assert_eq!(
+        after_attribute,
+        revision + 1,
+        "only the new attribute dirties"
+    );
+    assert_eq!(doc.revision(), after_attribute, "repeat is a no-op");
+    assert!(
+        doc.peek_damage().is_empty(),
+        "no pending repaint from no-ops"
+    );
+    assert_eq!(damage(&mut doc, &old), SurfaceDamage::None);
 }
 
 /// Track(1) -> one empty fill(2), like a task-manager CPU bar. `fill_absolute` picks the
@@ -611,6 +780,154 @@ fn same_size_image_replacement_damages_only_the_image_box() {
         doc.take_incremental_damage(&old, &new, InteractionState::default(), viewport()),
         SurfaceDamage::Region(outward(old.boxes[1].rect))
     );
+}
+
+fn cost_input<'a>(
+    rects: &'a [Rect],
+    buffer: DamageBuffer,
+    estimated_draw_cost: u64,
+) -> DamageCostInput<'a> {
+    DamageCostInput {
+        rects,
+        output_area: (VIEW_W * VIEW_H) as u64,
+        buffer,
+        estimated_draw_cost,
+        cursor_only: false,
+        final_frame: false,
+    }
+}
+
+#[test]
+fn cost_model_no_damage_means_no_render() {
+    assert_eq!(
+        choose_damage_strategy(cost_input(&[], DamageBuffer::fresh(), 0)),
+        DamageStrategy::NoRender
+    );
+    let empty = Rect::new(10.0, 10.0, 0.0, 5.0);
+    assert_eq!(
+        choose_damage_strategy(cost_input(&[empty], DamageBuffer::fresh(), 0)),
+        DamageStrategy::NoRender
+    );
+}
+
+#[test]
+fn cost_model_tiny_pointer_frame_uses_cursor_only() {
+    let cursor = Rect::new(100.25, 200.5, 24.0, 24.0);
+    let rects = [cursor];
+    let mut input = cost_input(&rects, DamageBuffer::fresh(), 4);
+    input.cursor_only = true;
+    assert_eq!(
+        choose_damage_strategy(input),
+        DamageStrategy::CursorOnly(cursor)
+    );
+    // The same rect with document damage is not assumed to be a pointer-only frame.
+    let mut scene = cost_input(&rects, DamageBuffer::fresh(), 4);
+    scene.cursor_only = false;
+    assert_eq!(
+        choose_damage_strategy(scene),
+        DamageStrategy::PreciseRegions
+    );
+    let mut complex = cost_input(&rects, DamageBuffer::fresh(), 16);
+    complex.cursor_only = true;
+    assert_eq!(
+        choose_damage_strategy(complex),
+        DamageStrategy::PreciseRegions
+    );
+}
+
+#[test]
+fn cost_model_keeps_few_disjoint_regions_precise() {
+    let rects: Vec<Rect> = (0..8)
+        .map(|index| Rect::new(index as f32 * 90.0, 10.0, 60.0, 60.0))
+        .collect();
+    let metrics = DamageCostMetrics::measure(&rects, (VIEW_W * VIEW_H) as u64);
+    assert_eq!(metrics.rect_count, 8);
+    assert_eq!(
+        metrics.overlap_px, 0,
+        "disjoint rects have no duplicate coverage"
+    );
+    assert!(metrics.total_fraction() < DAMAGE_FULL_AREA_FRACTION);
+    assert_eq!(
+        choose_damage_strategy(cost_input(&rects, DamageBuffer::fresh(), 10)),
+        DamageStrategy::PreciseRegions
+    );
+}
+
+#[test]
+fn cost_model_batches_many_sparse_regions() {
+    let rects: Vec<Rect> = (0..80)
+        .map(|index| Rect::new(index as f32 * 9.0, 20.0, 4.0, 4.0))
+        .collect();
+    let estimate = estimate_damage_cost(
+        DamageCostMetrics::measure(&rects, (VIEW_W * VIEW_H) as u64),
+        20,
+    );
+    assert!(estimate.batched_px < estimate.precise_px);
+    assert_eq!(
+        choose_damage_strategy(cost_input(&rects, DamageBuffer::fresh(), 20)),
+        DamageStrategy::Batched
+    );
+}
+
+#[test]
+fn cost_model_merges_hundreds_of_overlapping_rects_covering_output() {
+    let rects: Vec<Rect> = (0..300)
+        .map(|index| {
+            Rect::new(
+                (index % 30) as f32 * 25.0 + 0.5,
+                (index / 30) as f32 * 50.0 + 0.25,
+                100.5,
+                100.25,
+            )
+        })
+        .collect();
+    let metrics = DamageCostMetrics::measure(&rects, (VIEW_W * VIEW_H) as u64);
+    assert!(metrics.rect_count >= DAMAGE_MERGE_RECT_LIMIT);
+    assert!(metrics.overlap_fraction() >= DAMAGE_OVERLAP_FRACTION);
+    assert!(metrics.total_fraction() >= DAMAGE_MERGE_AREA_FRACTION);
+    assert_eq!(
+        choose_damage_strategy(cost_input(&rects, DamageBuffer::fresh(), 100)),
+        DamageStrategy::MergedRegion(metrics.merged_rect)
+    );
+    // Merging must widen outward once and contain every touched pixel, never drop damage.
+    for rect in &rects {
+        let bound = metrics.merged_rect;
+        assert!(bound.x <= rect.x && bound.y <= rect.y);
+        assert!(bound.x + bound.width >= rect.x + rect.width);
+        assert!(bound.y + bound.height >= rect.y + rect.height);
+    }
+}
+
+#[test]
+fn cost_model_unknown_invalid_or_stale_buffer_falls_back_to_full() {
+    let rects = [Rect::new(100.0, 100.0, 24.0, 24.0)];
+    for buffer in [
+        DamageBuffer::Unknown,
+        DamageBuffer::Invalid,
+        DamageBuffer::aged(DAMAGE_BUFFER_AGE_LIMIT + 1),
+    ] {
+        assert_eq!(
+            choose_damage_strategy(cost_input(&rects, buffer, 0)),
+            DamageStrategy::Full,
+            "buffer={buffer:?}"
+        );
+    }
+    assert_eq!(
+        choose_damage_strategy(cost_input(&rects, DamageBuffer::fresh(), 0)),
+        DamageStrategy::PreciseRegions
+    );
+}
+
+#[test]
+fn cost_model_final_frame_never_skips_or_partially_repaints() {
+    let mut input = cost_input(&[], DamageBuffer::fresh(), 0);
+    input.final_frame = true;
+    assert_eq!(choose_damage_strategy(input), DamageStrategy::Full);
+    let rects = [Rect::new(10.0, 10.0, 4.0, 4.0)];
+    let mut pointer = cost_input(&rects, DamageBuffer::fresh(), 0);
+    pointer.cursor_only = true;
+    pointer.final_frame = true;
+    assert_eq!(choose_damage_strategy(pointer), DamageStrategy::Full);
 }
 
 fn fixture_document_with_image() -> RuntimeDocument {

@@ -2,6 +2,92 @@
 
 use super::*;
 
+// Node ids for the eight result rows are fixed, so they are compiled in instead of formatted for
+// every slot of every repaint. Keep these lists in step with ROW_SLOTS / SEGMENT_SLOTS.
+const ROW_IDS: [&str; ROW_SLOTS] = [
+    "row-0", "row-1", "row-2", "row-3", "row-4", "row-5", "row-6", "row-7",
+];
+const ROW_ICON_PREFIXES: [&str; ROW_SLOTS] = [
+    "ico-0", "ico-1", "ico-2", "ico-3", "ico-4", "ico-5", "ico-6", "ico-7",
+];
+const PARENT_IDS: [&str; ROW_SLOTS] = [
+    "parent-0", "parent-1", "parent-2", "parent-3", "parent-4", "parent-5", "parent-6", "parent-7",
+];
+const META_IDS: [&str; ROW_SLOTS] = [
+    "meta-0", "meta-1", "meta-2", "meta-3", "meta-4", "meta-5", "meta-6", "meta-7",
+];
+const SEGMENT_IDS: [[&str; SEGMENT_SLOTS]; ROW_SLOTS] = [
+    [
+        "seg-0-0", "seg-0-1", "seg-0-2", "seg-0-3", "seg-0-4", "seg-0-5", "seg-0-6", "seg-0-7",
+    ],
+    [
+        "seg-1-0", "seg-1-1", "seg-1-2", "seg-1-3", "seg-1-4", "seg-1-5", "seg-1-6", "seg-1-7",
+    ],
+    [
+        "seg-2-0", "seg-2-1", "seg-2-2", "seg-2-3", "seg-2-4", "seg-2-5", "seg-2-6", "seg-2-7",
+    ],
+    [
+        "seg-3-0", "seg-3-1", "seg-3-2", "seg-3-3", "seg-3-4", "seg-3-5", "seg-3-6", "seg-3-7",
+    ],
+    [
+        "seg-4-0", "seg-4-1", "seg-4-2", "seg-4-3", "seg-4-4", "seg-4-5", "seg-4-6", "seg-4-7",
+    ],
+    [
+        "seg-5-0", "seg-5-1", "seg-5-2", "seg-5-3", "seg-5-4", "seg-5-5", "seg-5-6", "seg-5-7",
+    ],
+    [
+        "seg-6-0", "seg-6-1", "seg-6-2", "seg-6-3", "seg-6-4", "seg-6-5", "seg-6-6", "seg-6-7",
+    ],
+    [
+        "seg-7-0", "seg-7-1", "seg-7-2", "seg-7-3", "seg-7-4", "seg-7-5", "seg-7-6", "seg-7-7",
+    ],
+];
+const TILE_IDS: [&str; ROW_SLOTS] = [
+    "tile-0", "tile-1", "tile-2", "tile-3", "tile-4", "tile-5", "tile-6", "tile-7",
+];
+const TILE_ICON_PREFIXES: [&str; ROW_SLOTS] = [
+    "tile-0-ico",
+    "tile-1-ico",
+    "tile-2-ico",
+    "tile-3-ico",
+    "tile-4-ico",
+    "tile-5-ico",
+    "tile-6-ico",
+    "tile-7-ico",
+];
+const TILE_NAME_IDS: [&str; ROW_SLOTS] = [
+    "tile-name-0",
+    "tile-name-1",
+    "tile-name-2",
+    "tile-name-3",
+    "tile-name-4",
+    "tile-name-5",
+    "tile-name-6",
+    "tile-name-7",
+];
+const TILE_META_IDS: [&str; ROW_SLOTS] = [
+    "tile-meta-0",
+    "tile-meta-1",
+    "tile-meta-2",
+    "tile-meta-3",
+    "tile-meta-4",
+    "tile-meta-5",
+    "tile-meta-6",
+    "tile-meta-7",
+];
+
+/// Reusable text buffers for one row list. Created once per paint instead of once per row: the old
+/// path allocated an id, a separate `String` per name piece, a parent and a joined meta line for
+/// each of the eight visible rows on every keystroke and repaint.
+struct RowScratch<'a> {
+    lower: &'a mut String,
+    ranges: &'a mut Vec<(usize, usize)>,
+    tail: &'a mut String,
+    meta: &'a mut String,
+    parent: &'a mut String,
+    icon_id: &'a mut String,
+}
+
 impl Finder {
     pub(super) fn paint(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         self.paint_theme(doc)?;
@@ -102,6 +188,12 @@ impl Finder {
         };
         doc.text_ref("empty-text", empty_text)?;
         let now = now_secs();
+        let mut lower = String::new();
+        let mut ranges = Vec::new();
+        let mut tail = String::new();
+        let mut meta = String::new();
+        let mut parent = String::new();
+        let mut icon_id = String::with_capacity(24);
         for slot in 0..ROW_SLOTS {
             let position = self.first + slot;
             let item = match &mode_items {
@@ -109,10 +201,18 @@ impl Finder {
                 None => self.item_at(position),
             };
             let selected = position == self.selected;
+            let scratch = RowScratch {
+                lower: &mut lower,
+                ranges: &mut ranges,
+                tail: &mut tail,
+                meta: &mut meta,
+                parent: &mut parent,
+                icon_id: &mut icon_id,
+            };
             if tiles {
-                self.paint_tile(doc, slot, item.as_ref(), selected, now, &view)?;
+                self.paint_tile(doc, slot, item.as_ref(), selected, now, &view, scratch)?;
             } else {
-                self.paint_row(doc, slot, item.as_ref(), selected, now, &view)?;
+                self.paint_row(doc, slot, item.as_ref(), selected, now, &view, scratch)?;
             }
         }
         Ok(())
@@ -126,85 +226,106 @@ impl Finder {
         selected: bool,
         now: i64,
         view: &Index,
+        scratch: RowScratch<'_>,
     ) -> Result<(), String> {
-        let mut id = String::with_capacity(16);
-        id.push_str("row-");
-        write_slot(&mut id, slot, None);
+        let RowScratch {
+            lower,
+            ranges,
+            tail,
+            meta,
+            parent,
+            icon_id,
+        } = scratch;
+        let id = ROW_IDS[slot];
         let Some(item) = item else {
-            return doc.visible(&id, false);
+            return doc.visible(id, false);
         };
-        doc.visible(&id, true)?;
+        doc.visible(id, true)?;
         doc.background(
-            &id,
+            id,
             UiColor::from_rgb(0x00ff_ffff, if selected { 36 } else { 0 }),
         )?;
-        let (kind, pieces, parent, meta) = match item {
+        // Pieces borrow their text: from the index entry, from a static label, or from the folded
+        // tail buffer. No piece owns a String any more.
+        let mut pieces = [search::Segment::EMPTY; SEGMENT_SLOTS];
+        let (kind, count) = match item {
             Item::Entry(position) => {
                 // Borrow the entry for this row instead of cloning its two strings per paint.
                 let Some(entry) = view.entries.get(*position) else {
-                    return doc.visible(&id, false);
+                    return doc.visible(id, false);
                 };
-                (
-                    Kind::of(entry),
-                    search::segments(entry.name(), &self.parsed.terms),
-                    format::parent_for_display(&entry.path, &self.home),
-                    meta_line(entry, now),
-                )
+                let count = search::segments_into(
+                    entry.name(),
+                    &self.parsed.terms,
+                    &mut pieces,
+                    lower,
+                    ranges,
+                    tail,
+                    SEGMENT_SLOTS,
+                );
+                format::parent_for_display_into(&entry.path, &self.home, parent);
+                meta_line_into(entry, now, meta);
+                (Kind::of(entry), count)
             }
-            Item::Command(spec) => (
-                Kind::Code,
-                vec![(spec.label.to_owned(), false)],
-                String::new(),
-                spec.hint.to_owned(),
-            ),
-            Item::Scope(choice) => (
-                Kind::Folder,
-                vec![(choice.label.clone(), false)],
-                choice.query.trim().to_owned(),
-                String::new(),
-            ),
-            Item::Calc(answer) => (
-                Kind::Code,
-                vec![(answer.result.clone(), false)],
-                answer.input.clone(),
-                "Calculator".to_owned(),
-            ),
+            Item::Command(spec) => {
+                pieces[0] = search::Segment::plain(spec.label);
+                parent.clear();
+                meta.clear();
+                meta.push_str(spec.hint);
+                (Kind::Code, 1)
+            }
+            Item::Scope(choice) => {
+                pieces[0] = search::Segment::plain(choice.label.as_str());
+                parent.clear();
+                parent.push_str(choice.query.trim());
+                meta.clear();
+                (Kind::Folder, 1)
+            }
+            Item::Calc(answer) => {
+                pieces[0] = search::Segment::plain(&answer.result);
+                parent.clear();
+                parent.push_str(&answer.input);
+                meta.clear();
+                meta.push_str("Calculator");
+                (Kind::Code, 1)
+            }
             Item::App(position) => {
                 let Some(app) = self.apps.get(*position) else {
-                    return doc.visible(&id, false);
+                    return doc.visible(id, false);
                 };
-                let detail = if app.comment.is_empty() {
-                    app.generic_name.clone()
+                let count = search::segments_into(
+                    &app.name,
+                    &self.parsed.terms,
+                    &mut pieces,
+                    lower,
+                    ranges,
+                    tail,
+                    SEGMENT_SLOTS,
+                );
+                parent.clear();
+                parent.push_str(if app.comment.is_empty() {
+                    &app.generic_name
                 } else {
-                    app.comment.clone()
-                };
-                (
-                    Kind::Code,
-                    search::segments(&app.name, &self.parsed.terms),
-                    detail,
-                    "Application".to_owned(),
-                )
+                    &app.comment
+                });
+                meta.clear();
+                meta.push_str("Application");
+                (Kind::Code, count)
             }
-            Item::Action(action) => (
-                Kind::Code,
-                vec![(action.label.to_owned(), false)],
-                "System action".to_owned(),
-                String::new(),
-            ),
+            Item::Action(action) => {
+                pieces[0] = search::Segment::plain(action.label);
+                parent.clear();
+                parent.push_str("System action");
+                meta.clear();
+                (Kind::Code, 1)
+            }
         };
-        id.clear();
-        id.push_str("ico-");
-        write_slot(&mut id, slot, None);
-        self.paint_icon(doc, &id, kind)?;
-        self.paint_segments(doc, slot, pieces)?;
-        id.clear();
-        id.push_str("parent-");
-        write_slot(&mut id, slot, None);
-        doc.text_ref(&id, &parent)?;
-        id.clear();
-        id.push_str("meta-");
-        write_slot(&mut id, slot, None);
-        doc.text_ref(&id, &meta)
+        icon_id.clear();
+        icon_id.push_str(ROW_ICON_PREFIXES[slot]);
+        self.paint_icon(doc, icon_id, ROW_ICON_PREFIXES[slot], kind)?;
+        self.paint_segments(doc, slot, &pieces[..count])?;
+        doc.text_ref(PARENT_IDS[slot], parent)?;
+        doc.text_ref(META_IDS[slot], meta)
     }
 
     pub(super) fn paint_tile(
@@ -215,77 +336,68 @@ impl Finder {
         selected: bool,
         now: i64,
         view: &Index,
+        scratch: RowScratch<'_>,
     ) -> Result<(), String> {
-        // One reused buffer for the four ids of this tile instead of a fresh `format!` per id.
-        let mut id = String::with_capacity(20);
-        id.push_str("tile-");
-        write_slot(&mut id, slot, None);
-        let base = id.len();
+        let RowScratch { meta, icon_id, .. } = scratch;
+        let id = TILE_IDS[slot];
         let Some(Item::Entry(position)) = item else {
-            return doc.visible(&id, false);
+            return doc.visible(id, false);
         };
         let Some(entry) = view.entries.get(*position) else {
-            return doc.visible(&id, false);
+            return doc.visible(id, false);
         };
-        doc.visible(&id, true)?;
+        doc.visible(id, true)?;
         doc.background(
-            &id,
+            id,
             UiColor::from_rgb(0x00ff_ffff, if selected { 36 } else { 0 }),
         )?;
-        id.push_str("-ico");
-        self.paint_icon(doc, &id, Kind::of(entry))?;
-        id.truncate(base);
-        id.push_str("-name");
-        doc.text_ref(&id, entry.name())?;
-        id.truncate(base);
-        id.push_str("-meta");
-        doc.text(&id, meta_line(entry, now))
+        icon_id.clear();
+        icon_id.push_str(TILE_ICON_PREFIXES[slot]);
+        self.paint_icon(doc, icon_id, TILE_ICON_PREFIXES[slot], Kind::of(entry))?;
+        doc.text_ref(TILE_NAME_IDS[slot], entry.name())?;
+        meta_line_into(entry, now, meta);
+        doc.text_ref(TILE_META_IDS[slot], meta)
     }
 
-    /// Shows the glyph for `kind` under `prefix` and hides the others.
+    /// Shows the glyph for `kind` under `prefix` and hides the others. `id` is a reused buffer
+    /// owned by the row list, so hiding the other kinds allocates nothing per row.
     pub(super) fn paint_icon(
         &self,
         doc: &mut impl UiDocumentAccess,
+        id: &mut String,
         prefix: &str,
         kind: Kind,
     ) -> Result<(), String> {
-        // One reused buffer: a repaint hides every other kind, so formatting per candidate would
-        // allocate `KINDS.len()` strings for each visible row.
-        let mut id = String::with_capacity(prefix.len() + 12);
         for candidate in KINDS {
             id.clear();
             id.push_str(prefix);
             id.push('-');
             id.push_str(candidate.slug());
-            doc.visible(&id, candidate == kind)?;
+            doc.visible(id, candidate == kind)?;
         }
         Ok(())
     }
 
+    /// Paints borrowed pieces; the table of ids has one entry per document segment node.
     pub(super) fn paint_segments(
         &self,
         doc: &mut impl UiDocumentAccess,
         slot: usize,
-        pieces: Vec<(String, bool)>,
+        pieces: &[search::Segment<'_>],
     ) -> Result<(), String> {
-        let pieces = fold_pieces(pieces, SEGMENT_SLOTS);
-        let mut id = String::with_capacity(16);
-        for segment in 0..SEGMENT_SLOTS {
-            id.clear();
-            id.push_str("seg-");
-            write_slot(&mut id, slot, Some(segment));
+        for (segment, id) in SEGMENT_IDS[slot].iter().enumerate() {
             match pieces.get(segment) {
-                Some((text, hit)) => {
-                    doc.visible(&id, true)?;
-                    doc.text_ref(&id, text)?;
+                Some(search::Segment { text, hit }) => {
+                    doc.visible(id, true)?;
+                    doc.text_ref(id, text)?;
                     let color = if *hit {
                         self.palette.accent
                     } else {
                         self.palette.text
                     };
-                    doc.foreground(&id, UiColor::from_rgb(color, 255))?;
+                    doc.foreground(id, UiColor::from_rgb(color, 255))?;
                 }
-                None => doc.visible(&id, false)?,
+                None => doc.visible(id, false)?,
             }
         }
         Ok(())
@@ -505,4 +617,49 @@ fn push_decimal(buffer: &mut String, mut value: usize) {
         }
     }
     buffer.push_str(std::str::from_utf8(&digits[at..]).unwrap_or(""));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn formatted_id(prefix: &str, slot: usize, segment: Option<usize>) -> String {
+        let mut id = String::from(prefix);
+        write_slot(&mut id, slot, segment);
+        id
+    }
+
+    #[test]
+    fn table_ids_match_the_previously_formatted_node_ids() {
+        for slot in 0..ROW_SLOTS {
+            let tile = formatted_id("tile-", slot, None);
+            assert_eq!(ROW_IDS[slot], formatted_id("row-", slot, None));
+            assert_eq!(ROW_ICON_PREFIXES[slot], formatted_id("ico-", slot, None));
+            assert_eq!(PARENT_IDS[slot], formatted_id("parent-", slot, None));
+            assert_eq!(META_IDS[slot], formatted_id("meta-", slot, None));
+            assert_eq!(TILE_IDS[slot], tile);
+            assert_eq!(TILE_ICON_PREFIXES[slot], format!("{tile}-ico"));
+            for segment in 0..SEGMENT_SLOTS {
+                assert_eq!(
+                    SEGMENT_IDS[slot][segment],
+                    formatted_id("seg-", slot, Some(segment))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tile_name_and_meta_ids_match_the_compiled_template() {
+        const TEMPLATE: &str = include_str!("../../../ui/finder/finder.html");
+        for slot in 0..ROW_SLOTS {
+            let tile = formatted_id("tile-", slot, None);
+            let name = format!("tile-name-{slot}");
+            let meta = format!("tile-meta-{slot}");
+            assert_eq!(TILE_NAME_IDS[slot], name);
+            assert_eq!(TILE_META_IDS[slot], meta);
+            assert!(TEMPLATE.contains(&format!("id=\"{tile}\"")));
+            assert!(TEMPLATE.contains(&format!("id=\"{name}\"")));
+            assert!(TEMPLATE.contains(&format!("id=\"{meta}\"")));
+        }
+    }
 }

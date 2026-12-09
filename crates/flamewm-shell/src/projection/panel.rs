@@ -1,5 +1,8 @@
 //! Taskbar panel projection: task slots, pager, tray, element backgrounds and battery.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use super::*;
 
 const TASK_SLOT_COUNT: usize = 8;
@@ -637,6 +640,22 @@ pub struct PanelView<'a> {
     pub task_progress: &'a [flamewm_api::panels::TaskProgressEntry],
 }
 
+impl PanelView<'_> {
+    /// Root ids of the eight task slots, in slot order. Shared by the sync
+    /// projection, the async geometry pass and the icon-geometry publisher, so
+    /// none of them formats a slot id per output/slot.
+    pub(crate) const TASK_SLOT_IDS: [&'static str; TASK_SLOT_COUNT] = [
+        "task-slot-1",
+        "task-slot-2",
+        "task-slot-3",
+        "task-slot-4",
+        "task-slot-5",
+        "task-slot-6",
+        "task-slot-7",
+        "task-slot-8",
+    ];
+}
+
 /// Taskbar item settings. Each flag is the setting alone; the
 /// projection ANDs it with the item's availability. Defaults match
 /// `ProductSettings::default()`.
@@ -794,6 +813,9 @@ pub fn project_panel(
     let capacity = task_slot_capacity_for_view(&view);
     let (rendered, overflow) = task_slot_split(states.len(), view.items.activities, capacity);
     let states = &states[..rendered];
+    // One borrowed index for the whole pass: the eight slots no longer rescan
+    // the desktop application list to resolve their labels.
+    let app_names = app_name_index(snapshot);
     let (mut slot_id, mut icon_id, mut label_id, mut line_id, mut progress_id) = (
         String::new(),
         String::new(),
@@ -825,7 +847,7 @@ pub fn project_panel(
             states.get(index).is_some_and(|state| state.focused),
         )?;
         if let Some(state) = states.get(index) {
-            let label = task_label(snapshot, state);
+            let label = task_label_from_index(&app_names, state);
             let px = task_icon_device_px(view.output);
             let icon = resolve_icon(icon_resolver, &state.icon_name, IconSize::new(px, px))?;
             document.image_rgb8(&icon_id, icon)?;
@@ -850,7 +872,7 @@ pub fn project_panel(
                 )?;
             }
         } else {
-            document.text(&label_id, String::new())?;
+            document.text_ref(&label_id, "")?;
             document.visible(&line_id, false)?;
             document.background_clear(&slot_id)?;
         }
@@ -885,6 +907,7 @@ pub fn project_panel(
 }
 
 /// Display label of a task slot: the application name, falling back to its app id.
+/// Single lookup; multi-slot passes use [`app_name_index`] and [`task_label_from_index`].
 pub(crate) fn task_label<'a>(
     snapshot: &'a ShellSnapshot,
     state: &'a flamewm_shell_core::TaskVisualState,
@@ -894,6 +917,32 @@ pub(crate) fn task_label<'a>(
         .iter()
         .find(|application| application.id == state.app_id)
         .map(|application| application.name.as_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(state.app_id.as_str())
+}
+
+/// Borrowed app-id -> display-name index for one projection. The first
+/// duplicate wins, matching the order of the previous linear lookup.
+#[must_use]
+pub(crate) fn app_name_index<'a>(snapshot: &'a ShellSnapshot) -> HashMap<&'a str, &'a str> {
+    let mut index = HashMap::with_capacity(snapshot.applications.len());
+    for application in &snapshot.applications {
+        index
+            .entry(application.id.as_str())
+            .or_insert(application.name.as_str());
+    }
+    index
+}
+
+/// Label from a projection's borrowed index. Empty names fall back to the app id.
+#[must_use]
+pub(crate) fn task_label_from_index<'a>(
+    index: &HashMap<&'a str, &'a str>,
+    state: &'a flamewm_shell_core::TaskVisualState,
+) -> &'a str {
+    index
+        .get(state.app_id.as_str())
+        .copied()
         .filter(|name| !name.is_empty())
         .unwrap_or(state.app_id.as_str())
 }
@@ -942,18 +991,117 @@ pub(crate) fn task_slot_split(total: usize, activities: bool, capacity: usize) -
     (rendered, total - rendered)
 }
 
+/// Cached `+N` labels for the counts seen in practice. Rare larger counts are
+/// rendered into a caller-owned stack buffer, so no projection allocates one.
+fn overflow_label<'a>(overflow: usize, buffer: &'a mut [u8; 24]) -> &'a str {
+    static LABELS: OnceLock<Vec<String>> = OnceLock::new();
+    let labels = LABELS.get_or_init(|| (0..=64).map(|count| format!("+{count}")).collect());
+    if let Some(label) = labels.get(overflow) {
+        return label.as_str();
+    }
+    let mut digits = [0u8; 20];
+    let mut len = 0;
+    let mut value = overflow;
+    loop {
+        digits[len] = b'0' + (value % 10) as u8;
+        len += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    buffer[0] = b'+';
+    for (offset, digit) in digits[..len].iter().rev().enumerate() {
+        buffer[1 + offset] = *digit;
+    }
+    std::str::from_utf8(&buffer[..len + 1]).unwrap_or("+?")
+}
+
 /// Shows `#task-overflow` as `+N` when windows exceed the rendered buttons.
 pub(crate) fn project_task_overflow(
     document: &mut impl UiDocumentAccess,
     overflow: usize,
 ) -> Result<(), String> {
     document.visible("task-overflow", overflow > 0)?;
-    document.text_ref("task-overflow-label", &format!("+{overflow}"))
+    let mut buffer = [0u8; 24];
+    document.text_ref("task-overflow-label", overflow_label(overflow, &mut buffer))
 }
 
 #[cfg(test)]
 mod task_overflow_tests {
     use super::*;
+
+    fn app(id: &str, name: &str) -> flamewm_api::applications::DesktopApplication {
+        flamewm_api::applications::DesktopApplication {
+            id: flamewm_api::DesktopAppId::new(id),
+            name: name.to_owned(),
+            generic_name: String::new(),
+            comment: String::new(),
+            startup_wm_class: String::new(),
+            argv: Vec::new(),
+            keywords: Vec::new(),
+            icon_name: String::new(),
+            categories: Vec::new(),
+        }
+    }
+
+    fn state(app_id: &str) -> flamewm_shell_core::TaskVisualState {
+        flamewm_shell_core::TaskVisualState {
+            id: flamewm_api::TaskEntryId::new(format!("win:{app_id}")),
+            app_id: flamewm_api::DesktopAppId::new(app_id),
+            window: None,
+            icon_name: String::new(),
+            running: true,
+            focused: false,
+            minimized: false,
+            unresponsive: false,
+            attention: false,
+        }
+    }
+
+    #[test]
+    fn label_index_resolves_names_and_keeps_the_first_duplicate() {
+        let mut snapshot = ShellSnapshot::default();
+        snapshot.applications = vec![
+            app("org.example.editor", "Editor"),
+            app("org.example.blank", ""),
+            app("org.example.dup", "First"),
+            app("org.example.dup", "Second"),
+        ];
+        let index = app_name_index(&snapshot);
+        assert_eq!(
+            task_label_from_index(&index, &state("org.example.editor")),
+            "Editor"
+        );
+        assert_eq!(
+            task_label_from_index(&index, &state("org.example.blank")),
+            "org.example.blank"
+        );
+        assert_eq!(
+            task_label_from_index(&index, &state("org.example.dup")),
+            "First"
+        );
+        assert_eq!(
+            task_label_from_index(&index, &state("org.example.missing")),
+            "org.example.missing"
+        );
+        assert_eq!(
+            task_label(&snapshot, &state("org.example.editor")),
+            "Editor"
+        );
+    }
+
+    #[test]
+    fn overflow_label_is_cached_and_stable() {
+        let mut buffer = [0u8; 24];
+        assert_eq!(overflow_label(0, &mut buffer), "+0");
+        assert_eq!(overflow_label(9, &mut buffer), "+9");
+        assert_eq!(overflow_label(32, &mut buffer), "+32");
+        assert_eq!(overflow_label(65, &mut buffer), "+65");
+        let first = overflow_label(12, &mut buffer).as_ptr();
+        let second = overflow_label(12, &mut buffer).as_ptr();
+        assert_eq!(first, second, "cached count keeps one label buffer");
+    }
 
     #[test]
     fn split_keeps_eight_slots_and_counts_the_rest() {

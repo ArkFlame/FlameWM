@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use flamewm_api::settings::AppearanceMode;
@@ -148,14 +149,95 @@ pub fn resolve_cursor_theme(requested: &str, search_path: &str) -> String {
     .to_owned()
 }
 
-/// Resolves a request and returns it only when the applied theme would change.
+/// Resolves a request and returns it only when the applied theme would change. A steady request
+/// (the trimmed request equals the applied theme and resolves to itself) reuses its last
+/// resolution for `CURSOR_REVALIDATION_INTERVAL`, so repeated settings-visual syncs do not stat
+/// `XCURSOR_PATH`. A fallback is never cached, so its reload keeps retrying; revalidation is
+/// bounded, so an uninstalled confirmed theme is eventually noticed and falls back.
 #[must_use]
 pub fn cursor_theme_reload(
     applied: Option<&str>,
     requested: &str,
     search_path: &str,
 ) -> Option<String> {
+    static CACHE: OnceLock<Mutex<CursorThemeCache>> = OnceLock::new();
+    cursor_theme_reload_cached(
+        CACHE.get_or_init(Mutex::default),
+        applied,
+        requested,
+        search_path,
+        Instant::now(),
+    )
+}
+
+/// How long a steady cursor request may reuse its last resolution before the search path is
+/// checked again. Bounded so an uninstalled theme is noticed without statting `XCURSOR_PATH` on
+/// every settings-visual sync.
+const CURSOR_REVALIDATION_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+struct CursorThemeCheck {
+    requested: String,
+    search_path: String,
+    checked_at: Instant,
+}
+
+/// One cached resolution for the current steady request. A single entry bounds memory; a
+/// different request or search path is simply resolved again.
+#[derive(Debug, Default)]
+struct CursorThemeCache {
+    last: Option<CursorThemeCheck>,
+}
+
+impl CursorThemeCache {
+    fn fresh(&self, requested: &str, search_path: &str, now: Instant) -> bool {
+        self.last.as_ref().is_some_and(|last| {
+            last.requested == requested
+                && last.search_path == search_path
+                && now.saturating_duration_since(last.checked_at) < CURSOR_REVALIDATION_INTERVAL
+        })
+    }
+
+    fn note(&mut self, requested: &str, search_path: &str, checked_at: Instant) {
+        self.last = Some(CursorThemeCheck {
+            requested: requested.to_owned(),
+            search_path: search_path.to_owned(),
+            checked_at,
+        });
+    }
+}
+
+fn cursor_cache_lock(
+    cache: &Mutex<CursorThemeCache>,
+) -> std::sync::MutexGuard<'_, CursorThemeCache> {
+    // A poisoned cache holds no invariant worth failing a visual sync over.
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Resolve only when the request differs from the applied theme. A confirmed steady request
+/// (the request resolved to itself) inside the revalidation window returns the cached no-change
+/// decision without any filesystem stats. An uninstalled steady request resolves to a fallback
+/// and is never cached, so callers keep retrying the fallback on every sync.
+fn cursor_theme_reload_cached(
+    cache: &Mutex<CursorThemeCache>,
+    applied: Option<&str>,
+    requested: &str,
+    search_path: &str,
+    now: Instant,
+) -> Option<String> {
+    let requested = requested.trim();
+    let steady = applied == Some(requested);
+    if steady && cursor_cache_lock(cache).fresh(requested, search_path, now) {
+        return None;
+    }
     let resolved = resolve_cursor_theme(requested, search_path);
+    // Only a request that resolved to itself is confirmed installed. A fallback is a pending
+    // reload: caching it would cancel the retry that callers perform on the next settings sync.
+    if steady && resolved == requested {
+        cursor_cache_lock(cache).note(requested, search_path, now);
+    }
     (applied != Some(resolved.as_str())).then_some(resolved)
 }
 
@@ -1260,6 +1342,117 @@ mod tests {
             environment.get("XCURSOR_THEME").map(String::as_str),
             Some(CURSOR_THEME_ID)
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unchanged_cursor_request_skips_search_path_stats_until_revalidation() {
+        let root = cursor_test_root("steady-cache");
+        install_cursor_theme(&root, "Cached");
+        let search = root.display().to_string();
+        let cache = Mutex::new(CursorThemeCache::default());
+        let at = Instant::now();
+
+        // A steady request resolves once and records the check.
+        assert_eq!(
+            cursor_theme_reload_cached(&cache, Some("Cached"), "Cached", &search, at),
+            None
+        );
+
+        // Removing the theme makes a real resolution fall back. Inside the window the unchanged
+        // request reuses the cached decision instead of statting the search path again.
+        std::fs::remove_dir_all(root.join("Cached")).expect("remove theme");
+        assert_eq!(
+            cursor_theme_reload_cached(
+                &cache,
+                Some("Cached"),
+                "Cached",
+                &search,
+                at + Duration::from_secs(1)
+            ),
+            None
+        );
+
+        // Bounded revalidation eventually notices the uninstalled theme.
+        let fallback = resolve_cursor_theme("Cached", &search);
+        assert_ne!(fallback, "Cached");
+        assert_eq!(
+            cursor_theme_reload_cached(
+                &cache,
+                Some("Cached"),
+                "Cached",
+                &search,
+                at + CURSOR_REVALIDATION_INTERVAL + Duration::from_secs(1)
+            )
+            .as_deref(),
+            Some(fallback.as_str())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn changed_cursor_request_bypasses_revalidation_cache() {
+        let root = cursor_test_root("changed-request");
+        install_cursor_theme(&root, "First");
+        let search = root.display().to_string();
+        let cache = Mutex::new(CursorThemeCache::default());
+        let at = Instant::now();
+
+        let first = cursor_theme_reload_cached(&cache, None, "First", &search, at);
+        assert_eq!(first.as_deref(), Some("First"));
+
+        // A different request is resolved at once, even inside the revalidation window.
+        std::fs::remove_dir_all(root.join("First")).expect("remove first");
+        install_cursor_theme(&root, "Second");
+        let changed = cursor_theme_reload_cached(
+            &cache,
+            first.as_deref(),
+            "Second",
+            &search,
+            at + Duration::from_millis(1),
+        );
+        assert_eq!(changed.as_deref(), Some("Second"));
+
+        // An uninstalled request is never cached: its fallback is reported immediately.
+        let fallback = resolve_cursor_theme("Missing", &search);
+        assert_eq!(
+            cursor_theme_reload_cached(
+                &cache,
+                changed.as_deref(),
+                "Missing",
+                &search,
+                at + Duration::from_millis(2)
+            )
+            .as_deref(),
+            Some(fallback.as_str())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstalled_steady_request_keeps_retrying_inside_revalidation_window() {
+        let root = cursor_test_root("steady-fallback");
+        let search = root.display().to_string();
+        let cache = Mutex::new(CursorThemeCache::default());
+        let at = Instant::now();
+        let fallback = resolve_cursor_theme("Missing", &search);
+        assert_ne!(fallback, "Missing");
+
+        // applied == requested, but the request resolves to a fallback: no call may be cached
+        // away, or the caller's retry on the next settings sync would be cancelled.
+        for ms in [0, 1, 2] {
+            assert_eq!(
+                cursor_theme_reload_cached(
+                    &cache,
+                    Some("Missing"),
+                    "Missing",
+                    &search,
+                    at + Duration::from_millis(ms)
+                )
+                .as_deref(),
+                Some(fallback.as_str())
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -186,6 +186,17 @@ impl ShellLoop {
             .workspaces
             .as_ref()
             .map(|workspaces| workspaces.active_index);
+        // Set-like membership tracker: one panel surface per output, resolved
+        // before the slot walk instead of a linear find for every slot.
+        let mut panel_membership: std::collections::HashMap<
+            flamewm_api::OutputId,
+            flamewm_ui_x11::SurfaceHandle,
+        > = std::collections::HashMap::with_capacity(panels.len());
+        for (panel, output) in &panels {
+            // `panel_outputs` is primary first: keep the first surface, as the
+            // previous per-slot `find` did when an output had more than one.
+            panel_membership.entry(output.clone()).or_insert(*panel);
+        }
         // Slot windows only: the publisher reads no visual state, so this skips the
         // per-entry id/icon clones and the application lookup.
         let output_slots: Vec<_> = panels
@@ -200,13 +211,13 @@ impl ShellLoop {
                 (output.clone(), slots)
             })
             .collect();
+        let slot_ids = crate::projection::PanelView::TASK_SLOT_IDS;
         let desired =
             icon_geometry::desired_output_slot_geometry(&output_slots, |output, index| {
-                let node = format!("task-slot-{}", index + 1);
-                panels
-                    .iter()
-                    .find(|(_, panel_output)| panel_output == output)
-                    .and_then(|(panel, _)| runtime.node_device_rect_by_id(*panel, &node))
+                let node = *slot_ids.get(index)?;
+                let panel = *panel_membership.get(output)?;
+                runtime
+                    .node_device_rect_by_id(panel, node)
                     .map(|rect| (rect.x, rect.y, rect.width, rect.height))
             });
         let mut sink = RuntimeIconGeometrySink { runtime };
@@ -240,5 +251,14 @@ mod tests {
             false
         ));
         assert!(hidden_stale);
+    }
+
+    #[test]
+    fn icon_geometry_slot_ids_match_the_shared_slot_table() {
+        let ids = crate::projection::PanelView::TASK_SLOT_IDS;
+        assert_eq!(ids.len(), 8);
+        for (index, id) in ids.iter().enumerate() {
+            assert_eq!(*id, format!("task-slot-{}", index + 1));
+        }
     }
 }

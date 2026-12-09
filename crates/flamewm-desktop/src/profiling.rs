@@ -34,6 +34,62 @@ point_fn!(
 
 point_fn!(selection_end_counter, CounterPoint, "desktop.selection.end");
 
+// Marquee instrumentation. Each helper is one inlinable call plus a relaxed
+// atomic when profiling is off; the test-only shadow lets unit tests assert
+// counter deltas without exposing profiler internals.
+point_fn!(rubber_scan_counter, CounterPoint, "desktop.rubber.scan");
+point_fn!(rubber_noop_counter, CounterPoint, "desktop.rubber.noop");
+point_fn!(rubber_toggle_counter, CounterPoint, "desktop.rubber.toggle");
+point_fn!(rubber_write_counter, CounterPoint, "desktop.rubber.write");
+point_fn!(rubber_scan_point, ProfilePoint, "desktop.rubber.scan.full");
+
+#[cfg(test)]
+thread_local! {
+    static RUBBER_PROBE: std::cell::RefCell<[u64; 4]> = const { std::cell::RefCell::new([0; 4]) };
+}
+
+#[cfg(test)]
+pub(crate) fn rubber_probe_reset() {
+    RUBBER_PROBE.with(|counts| *counts.borrow_mut() = [0; 4]);
+}
+
+#[cfg(test)]
+pub(crate) fn rubber_probe_counts() -> [u64; 4] {
+    RUBBER_PROBE.with(|counts| *counts.borrow())
+}
+
+/// A full per-item hit scan was avoided (unchanged rect, or no pending rect).
+#[inline]
+pub(crate) fn rubber_scan_hit() {
+    rubber_scan_counter().increment();
+    #[cfg(test)]
+    RUBBER_PROBE.with(|counts| counts.borrow_mut()[0] += 1);
+}
+
+/// An equal rect short-circuited `update_rubber_selection`.
+#[inline]
+pub(crate) fn rubber_noop_hit() {
+    rubber_noop_counter().increment();
+    #[cfg(test)]
+    RUBBER_PROBE.with(|counts| counts.borrow_mut()[1] += 1);
+}
+
+/// One item's selection membership changed.
+#[inline]
+pub(crate) fn rubber_toggle_hit() {
+    rubber_toggle_counter().increment();
+    #[cfg(test)]
+    RUBBER_PROBE.with(|counts| counts.borrow_mut()[2] += 1);
+}
+
+/// One selection-style document write was issued.
+#[inline]
+pub(crate) fn rubber_write_hit() {
+    rubber_write_counter().increment();
+    #[cfg(test)]
+    RUBBER_PROBE.with(|counts| counts.borrow_mut()[3] += 1);
+}
+
 point_fn!(
     context_secondary_counter,
     CounterPoint,

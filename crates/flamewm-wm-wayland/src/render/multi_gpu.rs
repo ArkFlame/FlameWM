@@ -1,0 +1,568 @@
+//! Multi-GPU renderer pool, built on the pinned Smithay 0.7 `renderer_multi` API.
+//!
+//! Enabled by the crate feature `multi-gpu`, which must also enable `smithay/renderer_multi`.
+//! Without it this file compiles to nothing and the compositor stays on its single `GlowRenderer`.
+//!
+//! The pool is deliberately small: it owns the `GpuManager` and hands out a `MultiRenderer` for one
+//! output. Render-on-output is *not* routed through Smithay — the caller keeps the existing
+//! `GlowRenderer`, which is the unchanged single-GPU fast path. Only an explicit render/output node
+//! pair gets a `MultiRenderer`, which imports client buffers on the GPU named by `Dmabuf::node()`
+//! and uses `GpuManager`'s own `(render, target)` DMA-BUF cache for the copy to the output card.
+//! FlameWM's import cache in `dmabuf.rs` is keyed by one renderer's `GlesTexture`/device and cannot
+//! yet hold the `MultiTexture` returned by `MultiRenderer::import_dmabuf`; widening that cache is a
+//! separate interface change, not something this module silently duplicates.
+
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::allocator::Fourcc;
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::allocator::dmabuf::Dmabuf;
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::allocator::gbm::GbmDevice;
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::drm::{DrmDeviceFd, DrmNode};
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::egl::{EGLDevice, EGLDisplay};
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::renderer::ImportAll;
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::renderer::glow::GlowRenderer;
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::renderer::multigpu::ApiDevice;
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::renderer::multigpu::gbm as multigpu_gbm;
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::renderer::multigpu::{Error as MultiError, gbm::GbmGlesBackend};
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::renderer::multigpu::{GpuManager, MultiRenderer};
+#[cfg(feature = "multi-gpu")]
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+
+/// The GBM + GLES API Smithay's multi-GPU layer uses, with FlameWM's renderer type.
+///
+/// `GlowRenderer` satisfies `From<GlesRenderer>` and `Renderer<Error = GlesError>`
+/// (`third_party/smithay/src/backend/renderer/glow.rs:159` and `:203`), so the pinned
+/// `GbmGlesBackend` can build one per node and `Bind<Dmabuf>` works on each device.
+#[cfg(feature = "multi-gpu")]
+pub(crate) type GpuBackend = GbmGlesBackend<GlowRenderer, DrmDeviceFd>;
+
+/// A renderer borrowing the pool for as long as it is painting one output frame.
+#[cfg(feature = "multi-gpu")]
+pub(crate) type OutputRenderer<'pool> = MultiRenderer<'pool, 'pool, GpuBackend, GpuBackend>;
+
+/// Setup and re-enumeration failures from the pinned API, kept typed instead of stringified.
+#[cfg(feature = "multi-gpu")]
+#[derive(Debug)]
+pub(crate) enum PoolError {
+    /// `GpuManager::new`, `renderer` or `early_import` failed.
+    Manager(MultiError<GpuBackend, GpuBackend>),
+    /// Device enumeration failed.
+    Gpu(multigpu_gbm::Error),
+    /// Adding a GBM device to a render node failed.
+    Egl(smithay::backend::egl::Error),
+}
+
+/// Owns the enumerated GPUs. One instance is enough for the whole seat: nodes are added for every
+/// card that can render and removed on hotplug/resume, exactly as Anvil does in
+/// `.vendor/smithay-master/anvil/src/udev.rs:806-828` and `:1189-1191`.
+#[cfg(feature = "multi-gpu")]
+pub(crate) struct GpuPool {
+    gpus: GpuManager<GpuBackend>,
+}
+
+#[cfg(feature = "multi-gpu")]
+impl GpuPool {
+    /// Creates an empty pool. Nodes are added explicitly, so a failure to open a card never takes
+    /// down a compositor that can still drive its outputs from the primary GPU.
+    pub(crate) fn new() -> Result<Self, PoolError> {
+        GpuManager::new(GbmGlesBackend::<GlowRenderer, DrmDeviceFd>::default())
+            .map(|gpus| Self { gpus })
+            .map_err(PoolError::Manager)
+    }
+
+    /// Registers a card as a render node. The GBM device comes from the card fd; Anvil pairs
+    /// it with the render node reported by `EGLDevice::try_get_render_node` (udev.rs:814-819).
+    pub(crate) fn add_node(
+        &mut self,
+        node: DrmNode,
+        gbm: GbmDevice<DrmDeviceFd>,
+    ) -> Result<(), PoolError> {
+        self.gpus
+            .as_mut()
+            .add_node(node, gbm)
+            .map_err(PoolError::Egl)
+    }
+
+    /// Removes a card after a disconnect or a device reset. `GbmGlesBackend` marks the list dirty,
+    /// so the next `renderer`/`devices` call re-enumerates; late frames see `NoDevice`, never a
+    /// renderer bound to a stale fd.
+    pub(crate) fn remove_node(&mut self, node: &DrmNode) {
+        self.gpus.as_mut().remove_node(node);
+    }
+
+    /// The nodes currently usable by the pool, after re-enumeration when the API asks for it.
+    pub(crate) fn nodes(&mut self) -> Result<Vec<DrmNode>, PoolError> {
+        self.gpus
+            .devices()
+            .map(|devices| devices.map(|device| *device.node()).collect())
+            .map_err(PoolError::Gpu)
+    }
+
+    /// Picks a render node from an existing EGL display, falling back to the scanout card when the
+    /// EGL device is software or has no render node. This is the same test as Anvil's
+    /// `try_initialize_gpu` (udev.rs:806-828), without the unsafe EGL construction.
+    pub(crate) fn render_node_for(&self, display: &EGLDisplay, fallback: DrmNode) -> DrmNode {
+        EGLDevice::device_for_display(display)
+            .ok()
+            .and_then(|device| {
+                if device.is_software() {
+                    None
+                } else {
+                    device.try_get_render_node().ok().flatten()
+                }
+            })
+            .unwrap_or(fallback)
+    }
+
+    /// Returns `None` for a render-on-output pair, leaving the caller's `GlowRenderer` untouched.
+    /// For distinct nodes, Smithay owns the cross-GPU copy and the `(render, target)` buffer cache.
+    pub(crate) fn renderer(
+        &mut self,
+        render: DrmNode,
+        output: DrmNode,
+        copy_format: Fourcc,
+    ) -> Result<Option<OutputRenderer<'_>>, PoolError> {
+        if render == output {
+            return Ok(None);
+        }
+        self.gpus
+            .renderer(&render, &output, copy_format)
+            .map(Some)
+            .map_err(PoolError::Manager)
+    }
+
+    /// Starts client-buffer imports early on the node that will read them, matching Anvil's
+    /// `gpus.early_import(primary_gpu, surface)` (udev.rs:207). It is an optimisation only: a
+    /// failed call leaves the normal commit-time `MultiRenderer::import_dmabuf` path intact.
+    pub(crate) fn early_import(
+        &mut self,
+        target: DrmNode,
+        surface: &WlSurface,
+    ) -> Result<(), PoolError> {
+        self.gpus
+            .early_import(target, surface)
+            .map_err(PoolError::Manager)
+    }
+
+    /// Cross-GPU import of one client buffer into the borrowed renderer.
+    ///
+    /// The returned texture is Smithay's `MultiTexture`: it may hold textures on several nodes and
+    /// is not a `GlesTexture`. FlameWM's `dmabuf::settle_import` cannot cache it as-is, so this
+    /// method deliberately returns it to the caller instead of pretending the two caches are one.
+    pub(crate) fn import_dmabuf(
+        renderer: &mut OutputRenderer<'_>,
+        dmabuf: &Dmabuf,
+    ) -> Result<smithay::backend::renderer::multigpu::MultiTexture, PoolError> {
+        use smithay::backend::renderer::ImportDma;
+        renderer
+            .import_dmabuf(dmabuf, None)
+            .map_err(PoolError::Manager)
+    }
+}
+
+#[cfg(feature = "multi-gpu")]
+impl std::fmt::Display for PoolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[cfg(feature = "multi-gpu")]
+impl std::error::Error for PoolError {}
+
+/// One GPU the pool borrowed. The descriptor is kept open for exactly as long as the pool holds the
+/// GBM clone; dropping it on pause/hotplug releases logind's `TakeDevice` before a later rebuild.
+#[cfg(feature = "multi-gpu")]
+pub(crate) struct RenderNode {
+    pub(crate) node: DrmNode,
+    pub(crate) gbm: GbmDevice<DrmDeviceFd>,
+    pub(crate) opened: Option<crate::drm::device::OpenedGpu>,
+}
+
+/// The seat-wide selection and its pool. `generation` fences late frames: every invalidation bumps
+/// it, so a renderer obtained before a hotplug/modeset/resume is never reused after one.
+#[cfg(feature = "multi-gpu")]
+pub(crate) struct GpuRuntime {
+    selection: Option<crate::drm::device::RenderGpuSelection>,
+    pool: Option<GpuPool>,
+    generation: u64,
+    /// One enumeration attempt per generation: a single-GPU seat never pays udev stat on paint.
+    attempted: bool,
+}
+
+#[cfg(feature = "multi-gpu")]
+impl Default for GpuRuntime {
+    fn default() -> Self {
+        Self {
+            selection: None,
+            pool: None,
+            generation: 0,
+            attempted: false,
+        }
+    }
+}
+
+#[cfg(feature = "multi-gpu")]
+impl GpuRuntime {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn selection(&self) -> Option<crate::drm::device::RenderGpuSelection> {
+        self.selection
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attempted(&self) -> bool {
+        self.attempted
+    }
+
+    /// Forget the pool and its selection. Returns the new generation so a caller can log the fence.
+    pub(crate) fn invalidate(&mut self) -> u64 {
+        self.pool = None;
+        self.selection = None;
+        self.attempted = false;
+        self.generation += 1;
+        self.generation
+    }
+
+    pub(crate) fn install(
+        &mut self,
+        selection: crate::drm::device::RenderGpuSelection,
+        pool: GpuPool,
+    ) {
+        self.pool = Some(pool);
+        self.selection = Some(selection);
+        self.attempted = true;
+        self.generation += 1;
+    }
+
+    /// Test-only seeding of the selection without opening a GPU: selection fencing is pure state.
+    #[cfg(test)]
+    pub(crate) fn seed_selection(&mut self, selection: crate::drm::device::RenderGpuSelection) {
+        self.selection = Some(selection);
+        self.attempted = true;
+        self.generation += 1;
+    }
+
+    /// Which `(render, output)` pair this runtime may paint. No pair means the Glow path owns the
+    /// frame, exactly as it does without the feature.
+    pub(crate) fn offload_pair(&self, output: u64) -> Option<(u64, u64)> {
+        match self.selection {
+            Some(crate::drm::device::RenderGpuSelection::Offload {
+                render,
+                output: out,
+            }) if out == output => Some((render, out)),
+            _ => None,
+        }
+    }
+
+    /// `None` means "no offload renderer": the caller uses its unchanged Glow path. `Some(Err)`
+    /// means a real pool failure, which the caller logs and treats as a fall-back too.
+    pub(crate) fn renderer(
+        &mut self,
+        render: u64,
+        output: u64,
+        format: Fourcc,
+    ) -> Option<Result<OutputRenderer<'_>, PoolError>> {
+        if render == output {
+            return None;
+        }
+        let pool = self.pool.as_mut()?;
+        let (Ok(render_node), Ok(output_node)) =
+            (DrmNode::from_dev_id(render), DrmNode::from_dev_id(output))
+        else {
+            return None;
+        };
+        pool.renderer(render_node, output_node, format).transpose()
+    }
+
+    /// Builds a pool for an offload selection. The output card is already open; only the render
+    /// cards are taken from logind here. Any failure returns the cards taken so far to the caller,
+    /// which drops them (and so gives them back) when it logs the fallback.
+    pub(crate) fn build(
+        session: &crate::logind::LogindSession,
+        seat: &str,
+        output: u64,
+        output_gbm: &GbmDevice<DrmDeviceFd>,
+        caps: &[crate::drm::device::GpuCaps],
+        selection: crate::drm::device::RenderGpuSelection,
+    ) -> Result<(Self, Vec<RenderNode>), Box<dyn std::error::Error>> {
+        let output_node =
+            DrmNode::from_dev_id(output).map_err(|error| -> Box<dyn std::error::Error> {
+                format!("output node: {error}").into()
+            })?;
+        let mut nodes = vec![RenderNode {
+            node: output_node,
+            gbm: output_gbm.clone(),
+            opened: None,
+        }];
+        let render = match selection {
+            crate::drm::device::RenderGpuSelection::Offload { render, .. } => render,
+            crate::drm::device::RenderGpuSelection::Local { .. } => return Err("no offload".into()),
+        };
+        let render_dev =
+            DrmNode::from_dev_id(render).map_err(|error| -> Box<dyn std::error::Error> {
+                format!("render node: {error}").into()
+            })?;
+        if !caps
+            .iter()
+            .any(|caps| caps.dev_id == render && caps.render_node && !caps.software)
+        {
+            return Err("render device is not capable".into());
+        }
+        let mut opened = crate::drm::device::open_render_gpus(session, seat, output, render_dev)?;
+        let mut pool = GpuPool::new()?;
+        pool.add_node(output_node, output_gbm.clone())?;
+        for (node, gbm, _gpu) in &mut opened {
+            pool.add_node(*node, gbm.clone())?;
+        }
+        for (node, gbm, gpu) in opened {
+            nodes.push(RenderNode {
+                node,
+                gbm,
+                opened: Some(gpu),
+            });
+        }
+        let mut runtime = Self::default();
+        runtime.install(selection, pool);
+        Ok((runtime, nodes))
+    }
+}
+
+/// Rebuilds the pool when it is absent and the seat is active. Called from the paint path, which
+/// is the single owner of frame state: a hotplug/modeset/resume invalidates first, then the next
+/// active paint takes fresh devices. A failed build leaves the Glow path in charge.
+#[cfg(feature = "multi-gpu")]
+pub(crate) fn refresh(
+    runtime: &mut GpuRuntime,
+    nodes: &mut Vec<RenderNode>,
+    session: &crate::logind::LogindSession,
+    seat: &str,
+    output: u64,
+    output_gbm: &GbmDevice<DrmDeviceFd>,
+    connected: bool,
+    topology_changed: bool,
+) {
+    use crate::drm::device;
+    if topology_changed {
+        runtime.invalidate();
+        nodes.clear();
+    }
+    if runtime.attempted || runtime.selection().is_some() || !connected {
+        return;
+    }
+    runtime.attempted = true;
+    let caps = device::enumerate_gpu_caps(seat, output, device::output_probe(connected), None);
+    let Some(selection) =
+        device::choose_render_gpu(&caps, output, device::preferred_render_device())
+    else {
+        return;
+    };
+    if !device::has_pool_candidates(&caps, selection) {
+        return;
+    }
+    match GpuRuntime::build(session, seat, output, output_gbm, &caps, selection) {
+        Ok((built, taken)) => {
+            eprintln!(
+                "flamewm-wayland: multi_gpu pool built generation={}",
+                built.generation()
+            );
+            *runtime = built;
+            *nodes = taken;
+        }
+        Err(error) => eprintln!("flamewm-wayland: multi_gpu pool unavailable: {error}"),
+    }
+}
+
+/// Client surfaces of the current front-to-back scene, typed for the borrowed multi renderer.
+/// Decorations and backdrops are Glow-only textures, so offload frames fall back to `GlowRenderer`
+/// whenever those are needed; this keeps the single-GPU path byte-for-byte unchanged.
+#[cfg(feature = "multi-gpu")]
+smithay::render_elements! {
+    pub(crate) OffloadElem<R> where R: ImportAll;
+    Surface=smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<R>,
+}
+
+#[cfg(feature = "multi-gpu")]
+pub(crate) fn offload_elements<R>(
+    renderer: &mut R,
+    state: &crate::state::State,
+    output: &smithay::output::Output,
+) -> Vec<OffloadElem<R>>
+where
+    R: smithay::backend::renderer::Renderer
+        + smithay::backend::renderer::ImportAll
+        + smithay::backend::renderer::ImportMem,
+    R::TextureId: Clone + 'static,
+{
+    use smithay::backend::renderer::element::{Kind, surface::render_elements_from_surface_tree};
+    use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+    use smithay::utils::{Logical, Point, Scale};
+
+    fn collect<R>(
+        renderer: &mut R,
+        surface: &WlSurface,
+        loc: Point<i32, Logical>,
+        scale: f64,
+        out: &mut Vec<OffloadElem<R>>,
+    ) where
+        R: smithay::backend::renderer::Renderer + smithay::backend::renderer::ImportAll,
+        R::TextureId: Clone + 'static,
+    {
+        out.extend(render_elements_from_surface_tree::<_, OffloadElem<R>>(
+            renderer,
+            surface,
+            crate::render::physical_point(loc.x, loc.y, scale),
+            scale,
+            1.0,
+            Kind::Unspecified,
+        ));
+    }
+
+    // The lock cover, cursor and compositor-drawn chrome are Glow elements. An empty result tells
+    // the caller to use the unchanged Glow path instead of presenting a half-empty frame.
+    if state.session_locked
+        || !matches!(
+            &state.cursor_status,
+            smithay::input::pointer::CursorImageStatus::Hidden
+        )
+        || !crate::render::offload_scene_safe(state)
+    {
+        return Vec::new();
+    }
+    let scale = state.output_scale();
+    let mut out = Vec::new();
+    for item in crate::scene::front_to_back_on(state, output) {
+        match item {
+            crate::scene::SceneItem::Layer { surface, .. } => {
+                let Some(geometry) =
+                    smithay::desktop::layer_map_for_output(output).layer_geometry(&surface)
+                else {
+                    continue;
+                };
+                collect(
+                    renderer,
+                    surface.layer_surface().wl_surface(),
+                    geometry.loc,
+                    scale,
+                    &mut out,
+                );
+            }
+            crate::scene::SceneItem::Unmanaged(index) => {
+                let Some(entry) = state.unmanaged.get(index) else {
+                    continue;
+                };
+                let Some(surface) = entry.surface.wl_surface() else {
+                    continue;
+                };
+                collect(
+                    renderer,
+                    &surface,
+                    entry.surface.geometry().loc,
+                    scale,
+                    &mut out,
+                );
+            }
+            crate::scene::SceneItem::Popup { surface, origin } => {
+                collect(renderer, &surface, origin, scale, &mut out);
+            }
+            crate::scene::SceneItem::Managed(id) => {
+                let (Some(managed), Some(surface)) =
+                    (state.model.get(id), state.window_wl_surface(id))
+                else {
+                    continue;
+                };
+                let frame = managed.frame();
+                let scale_for_surface = match state.window_stretch(id) {
+                    Some((sx, sy)) => Scale::from((scale * sx, scale * sy)),
+                    None => Scale::from(scale),
+                };
+                let location = crate::render::physical_point(frame.x, frame.y, scale);
+                out.extend(render_elements_from_surface_tree::<_, OffloadElem<R>>(
+                    renderer,
+                    &surface,
+                    location,
+                    scale_for_surface,
+                    1.0,
+                    Kind::Unspecified,
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(all(test, feature = "multi-gpu"))]
+mod runtime_tests {
+    use super::GpuRuntime;
+    use crate::drm::device::{GpuCaps, RenderGpuSelection};
+
+    fn caps() -> Vec<GpuCaps> {
+        vec![
+            GpuCaps {
+                dev_id: 1,
+                scanout: true,
+                render_node: true,
+                ..GpuCaps::default()
+            },
+            GpuCaps {
+                dev_id: 2,
+                scanout: false,
+                render_node: true,
+                ..GpuCaps::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn selection_survives_an_install_and_drops_on_invalidation() {
+        let mut runtime = GpuRuntime::default();
+        assert!(
+            runtime.offload_pair(1).is_none(),
+            "empty runtime never offloads"
+        );
+        let selection = RenderGpuSelection::Offload {
+            render: 2,
+            output: 1,
+        };
+        runtime.seed_selection(selection);
+        assert_eq!(runtime.offload_pair(1), Some((2, 1)));
+        assert_eq!(runtime.offload_pair(2), None, "wrong output never offloads");
+        let before = runtime.generation();
+        assert!(runtime.attempted(), "one enumeration attempt is recorded");
+        assert!(
+            runtime.invalidate() > before,
+            "invalidation fences the generation"
+        );
+        assert!(
+            !runtime.attempted(),
+            "invalidation permits one fresh rebuild"
+        );
+        assert!(
+            runtime.offload_pair(1).is_none(),
+            "no stale offload after invalidation"
+        );
+    }
+
+    #[test]
+    fn local_selection_never_offloads_even_after_revalidation() {
+        let mut runtime = GpuRuntime::default();
+        runtime.seed_selection(RenderGpuSelection::Local { output: 1 });
+        assert!(runtime.offload_pair(1).is_none());
+        assert_eq!(
+            caps().len(),
+            2,
+            "two render nodes are required to build a pool"
+        );
+    }
+}

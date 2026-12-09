@@ -23,7 +23,7 @@ const MAX_CHUNK: usize = 64 * 1024;
 pub(crate) fn spawn(
     display: Option<String>,
     selection: &'static str,
-    payloads: Vec<(&'static str, Vec<u8>)>,
+    payloads: Vec<(&'static str, Arc<[u8]>)>,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = mpsc::channel();
     std::thread::Builder::new()
@@ -47,7 +47,7 @@ pub(crate) fn spawn(
 pub(crate) fn serve(
     display: Option<&str>,
     selection: &'static str,
-    payloads: Vec<(&'static str, Vec<u8>)>,
+    payloads: Vec<(&'static str, Arc<[u8]>)>,
 ) -> Result<(), String> {
     // `run` reports readiness on this channel; nobody waits here, so keep the receiver alive.
     let (ready_tx, _ready_rx) = mpsc::channel();
@@ -96,7 +96,7 @@ struct Transfer {
 fn run(
     display: Option<&str>,
     selection_name: &'static str,
-    payloads: Vec<(&'static str, Vec<u8>)>,
+    payloads: Vec<(&'static str, Arc<[u8]>)>,
     ready: &mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let (conn, screen) = x11rb::connect(display).map_err(err)?;
@@ -152,7 +152,7 @@ fn run(
         payloads: atoms[5..]
             .iter()
             .zip(payloads)
-            .map(|(atom, (_, bytes))| (*atom, Arc::from(bytes)))
+            .map(|(atom, (_, bytes))| (*atom, bytes))
             .collect(),
     };
     let mut pending = Vec::new();

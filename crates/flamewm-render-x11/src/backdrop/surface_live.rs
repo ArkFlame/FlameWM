@@ -20,6 +20,8 @@ pub fn backdrop_needed(opacity_percent: u8, blur_percent: u8) -> bool {
 /// Whether the backdrop must be composed again. The surface key (rect and material) changed, or
 /// root children changed while the live path is in use: what lies beneath may have moved.
 /// Without the live path a root change cannot alter the desktop-only backdrop, so it is ignored.
+/// This is the single invalidation policy: the shell's `BackdropCache` delegates here through the
+/// `flamewm-ui-x11` facade, encoding a root change as a generation bump in its key.
 #[must_use]
 pub fn recompose_needed<K: PartialEq>(
     previous: Option<&K>,

@@ -64,16 +64,18 @@ pub fn arm_retry(needs_retry: bool, dirty: bool, paused: bool) -> bool {
 
 /// Whether one paint pass owes the bounded retry timer.
 ///
-/// A real sync or buffer failure arms it ([`arm_retry`]); so does an output whose GPU fence did not
-/// signal this pass ([`OutputFrames::defer_sync`], recognised by `sync_waited_ms > 0`), because a
+/// A real sync or buffer failure arms it even when the output is still dirty and no fence time has
+/// been charged yet (`sync_waited_ms == 0`): `needs_retry` is the debt itself, so the bounded
+/// retry must be owed at zero attempts. An output whose GPU fence did not signal
+/// ([`OutputFrames::defer_sync`], recognised by `sync_waited_ms > 0`) owes it too, because a
 /// deferred output stays dirty and the bounded retry pass is the only thing that paints it again.
 /// Never while paused, and the caller still caps the number of attempts.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
-pub fn retry_owed(needs_retry: bool, dirty: bool, sync_waited_ms: u128, paused: bool) -> bool {
+pub fn retry_owed(needs_retry: bool, _dirty: bool, sync_waited_ms: u128, paused: bool) -> bool {
     if paused {
         return false;
     }
-    sync_waited_ms > 0 || arm_retry(needs_retry, dirty, paused)
+    sync_waited_ms > 0 || needs_retry
 }
 
 /// Longest a single paint may block on a GPU fence before the output is deferred instead.
@@ -291,6 +293,65 @@ pub const fn nested_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An idle output spends no frame; a dirty one paints only when no flip is in flight, and a
+    /// request made during a flip survives as `Deferred` for the vblank to re-plan.
+    #[test]
+    fn pacing_defers_a_dirty_output_and_never_paints_an_idle_one() {
+        assert_eq!(plan_frame(false, false, false, false), FrameDecision::Idle);
+        assert_eq!(plan_frame(false, true, false, false), FrameDecision::Draw);
+        assert_eq!(
+            plan_frame(true, true, false, false),
+            FrameDecision::Deferred
+        );
+        assert_eq!(
+            plan_frame(true, false, true, false),
+            FrameDecision::Deferred
+        );
+        assert_eq!(plan_frame(false, false, true, true), FrameDecision::Idle);
+    }
+
+    /// A build budget deferral keeps the scene owed, and only a real sync wait or failure arms the
+    /// bounded retry: a clean or merely empty frame never starts a periodic paint.
+    #[test]
+    fn only_sync_debt_arms_a_bounded_retry() {
+        assert!(!arm_retry(false, true, false));
+        assert!(!arm_retry(true, true, false));
+        assert!(arm_retry(true, false, false));
+        assert!(!arm_retry(true, false, true));
+        assert!(!retry_owed(false, true, 0, false));
+        assert!(retry_owed(false, true, 1, false));
+        assert!(retry_owed(true, true, 0, false));
+        assert!(!retry_owed(true, true, 1, true));
+    }
+
+    /// Explicit sync is bounded: a fence that already signalled may be queued, one inside the
+    /// budget is waited for, a later one is deferred, and a cumulative one is wedged.
+    #[test]
+    fn explicit_sync_has_wait_defer_and_fail_bands() {
+        assert_eq!(
+            sync_wait_decision(false, SYNC_WAIT_LIMIT_MS),
+            SyncWait::Wait
+        );
+        assert_eq!(sync_wait_decision(true, 0), SyncWait::Wait);
+        assert_eq!(
+            sync_wait_decision(true, SYNC_WAIT_BUDGET_MS - 1),
+            SyncWait::Wait
+        );
+        assert_eq!(
+            sync_wait_decision(true, SYNC_WAIT_BUDGET_MS),
+            SyncWait::Defer
+        );
+        assert_eq!(sync_wait_decision(true, SYNC_WAIT_LIMIT_MS), SyncWait::Fail);
+    }
+
+    /// A cached scene and no scene change is the only cursor-only build.
+    #[test]
+    fn scene_build_reuses_a_cached_scene_only_without_a_scene_change() {
+        assert_eq!(scene_build(false, false), SceneBuild::Full);
+        assert_eq!(scene_build(true, true), SceneBuild::Full);
+        assert_eq!(scene_build(true, false), SceneBuild::CursorOnly);
+    }
 
     /// A host-drawn pointer with nothing else pending is the one case that spends no frame.
     #[test]

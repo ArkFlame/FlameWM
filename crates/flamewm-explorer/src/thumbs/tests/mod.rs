@@ -82,6 +82,14 @@ fn image_vector_icon_and_launcher_rows_are_thumbnailable() {
             "{name}"
         );
     }
+    assert_eq!(
+        thumb_format(Path::new("a.PNG")),
+        Some(ThumbFormat::Raster(ImageSourceFormat::Png))
+    );
+    assert_eq!(
+        thumb_format(Path::new("b.JpEg")),
+        Some(ThumbFormat::Raster(ImageSourceFormat::Jpeg))
+    );
     assert_eq!(thumb_format(Path::new("v.svg")), Some(ThumbFormat::Svg));
     assert_eq!(thumb_format(Path::new("app.ICO")), Some(ThumbFormat::Ico));
     assert_eq!(thumb_format(Path::new("app.cur")), Some(ThumbFormat::Ico));

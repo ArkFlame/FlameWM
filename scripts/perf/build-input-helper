@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Build the repository-owned XTest input helper used by scripts/perf/scoped-scenarios.
+# Uses cc + already-installed libX11/libXtst/libm; no cargo, no sudo, no new runtime dependency.
+# Output stays under scripts/perf/.build/ (local artifact, never installed system-wide).
+# Usage: scripts/perf/build-input-helper [--force]
+set -Eeuo pipefail
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
+SRC="$HERE/xinject_drag.c"
+OUT="$HERE/.build/xinject_drag"
+FORCE=0
+[[ ${1:-} == --force ]] && FORCE=1
+command -v cc >/dev/null || { echo "build-input-helper: cc unavailable" >&2; exit 2; }
+[[ -r "$SRC" ]] || { echo "build-input-helper: missing $SRC" >&2; exit 2; }
+if (( ! FORCE )) && [[ -x "$OUT" && "$OUT" -nt "$SRC" ]]; then
+  echo "$OUT"
+  exit 0
+fi
+mkdir -p "$(dirname "$OUT")"
+# pkg-config reports the existing X11/Xtst link flags; fall back to the system names.
+flags=$(pkg-config --cflags --libs xtst x11 2>/dev/null || echo '-lXtst -lX11')
+cc -O2 -Wall -Wextra -o "$OUT.tmp" "$SRC" $flags -lm
+mv -f "$OUT.tmp" "$OUT"
+echo "$OUT"

@@ -37,7 +37,7 @@ pub fn rounded_rect_mask_spans(width: u32, height: u32, radius: u32) -> Vec<(u32
 
 use flamewm_render_core::{
     ColorValue, ColorVariable, CompiledDocument, CompiledNode, ImageAsset, InteractionState,
-    Length, NodeKind, Style,
+    LayoutEngine, Length, NodeKind, Position, Rect, Style, SurfaceDamage,
 };
 
 /// Fixture node with empty action/text and no style; callers override fields with `..`.
@@ -599,4 +599,159 @@ fn progress_fill_reaches_the_node_through_the_access_trait() {
     doc.progress_fill("row", None).expect("clear");
     assert!(doc.document.progress_fill(index).is_none());
     assert!(doc.progress_fill("missing", None).is_err());
+}
+
+/// Root with two isolated absolute leaves: the marquee that pointer motion moves
+/// and an unrelated sibling whose box must stay put.
+fn isolated_pair_doc() -> UiDocument {
+    let absolute = |id: &str, next_sibling: Option<u32>| CompiledNode {
+        parent: Some(0),
+        next_sibling,
+        style: Style {
+            position: Position::Absolute,
+            width: Length::Px(40.0),
+            height: Length::Px(20.0),
+            ..Style::default()
+        }
+        .into(),
+        ..node(id, NodeKind::Element)
+    };
+    let marquee = absolute("marquee", Some(2));
+    let sibling = absolute("sibling", None);
+    let root = CompiledNode {
+        first_child: Some(1),
+        ..node("root", NodeKind::Element)
+    };
+    make_doc(Vec::new(), Vec::new(), vec![root, marquee, sibling])
+}
+
+fn viewport_rect(viewport: (f32, f32)) -> Rect {
+    Rect::new(0.0, 0.0, viewport.0, viewport.1)
+}
+
+#[test]
+fn repeated_no_op_setters_keep_revisions_damage_and_layout_passes() {
+    let mut doc = isolated_pair_doc();
+    let viewport = (200.0, 200.0);
+    let interaction = InteractionState::default();
+    let tint = UiColor::from_rgb(0x00ff_ffff, 0x80);
+    let fill = UiProgress {
+        fraction: 0.4,
+        color: tint,
+    };
+    // Establish the values once; everything after this is a repeated identical write.
+    doc.position("marquee", 10.0, 12.0).expect("position");
+    doc.size("marquee", 40.0, 20.0).expect("size");
+    doc.progress_fill("marquee", Some(fill)).expect("progress");
+    doc.background("marquee", tint).expect("background");
+    let baseline = LayoutEngine::compute(&doc.document, viewport.0, viewport.1, interaction);
+    let _ = doc.document.take_incremental_damage(
+        &baseline,
+        &baseline,
+        interaction,
+        viewport_rect(viewport),
+    );
+    let revision = doc.document.revision();
+    let layout_revision = doc.document.layout_revision();
+    let geometry_revision = doc.document.geometry_revision();
+    // Warm the memo before sampling the pass counter: the first query is the
+    // one pass all later repeated no-op writes must reuse.
+    let sibling_box = doc.layout_box_by_id("sibling", viewport);
+    let passes = flamewm_render_core::layout_passes_on_this_thread();
+
+    for _ in 0..50 {
+        doc.position("marquee", 10.0, 12.0).expect("position");
+        doc.size("marquee", 40.0, 20.0).expect("size");
+        doc.progress_fill("marquee", Some(fill)).expect("progress");
+        doc.background("marquee", tint).expect("background");
+        assert_eq!(doc.layout_box_by_id("sibling", viewport), sibling_box);
+    }
+    assert_eq!(
+        doc.document.revision(),
+        revision,
+        "no-op writes must not bump revision"
+    );
+    assert_eq!(doc.document.layout_revision(), layout_revision);
+    assert_eq!(doc.document.geometry_revision(), geometry_revision);
+    assert_eq!(
+        flamewm_render_core::layout_passes_on_this_thread(),
+        passes,
+        "no-op writes must not invalidate the layout memo"
+    );
+    assert_eq!(
+        doc.document.take_incremental_damage(
+            &baseline,
+            &baseline,
+            interaction,
+            viewport_rect(viewport)
+        ),
+        SurfaceDamage::None,
+        "no-op writes must leave no node damage"
+    );
+}
+
+#[test]
+fn isolated_geometry_change_dirties_only_the_moved_node() {
+    let mut doc = isolated_pair_doc();
+    let viewport = (200.0, 200.0);
+    let interaction = InteractionState::default();
+    let old = LayoutEngine::compute(&doc.document, viewport.0, viewport.1, interaction);
+    let layout_revision = doc.document.layout_revision();
+    let sibling_box = doc.layout_box_by_id("sibling", viewport).expect("sibling");
+    let marquee_box = doc.layout_box_by_id("marquee", viewport).expect("marquee");
+    let _ = doc
+        .document
+        .take_incremental_damage(&old, &old, interaction, viewport_rect(viewport));
+
+    doc.position("marquee", 24.0, 16.0).expect("move");
+    let new = LayoutEngine::compute(&doc.document, viewport.0, viewport.1, interaction);
+    let damage =
+        doc.document
+            .take_incremental_damage(&old, &new, interaction, viewport_rect(viewport));
+    assert!(
+        !matches!(damage, SurfaceDamage::Full | SurfaceDamage::None),
+        "one isolated move must stay node-local damage: {damage:?}"
+    );
+    assert_eq!(doc.document.layout_revision(), layout_revision);
+    assert_eq!(doc.layout_box_by_id("sibling", viewport), Some(sibling_box));
+    assert_ne!(doc.layout_box_by_id("marquee", viewport), Some(marquee_box));
+}
+
+#[test]
+fn progress_fill_validation_and_clear_are_unchanged_by_the_early_out() {
+    let mut doc = isolated_pair_doc();
+    let fill = UiProgress {
+        fraction: 0.25,
+        color: UiColor::from_rgb(0x00ff_ffff, 0x80),
+    };
+    doc.progress_fill(
+        "marquee",
+        Some(UiProgress {
+            fraction: f32::NAN,
+            ..fill
+        }),
+    )
+    .expect_err("NaN must still be refused");
+    doc.progress_fill(
+        "marquee",
+        Some(UiProgress {
+            fraction: f32::INFINITY,
+            ..fill
+        }),
+    )
+    .expect_err("infinity must still be refused");
+    doc.progress_fill("marquee", Some(fill))
+        .expect("valid fill");
+    doc.progress_fill(
+        "marquee",
+        Some(UiProgress {
+            fraction: fill.fraction,
+            ..fill
+        }),
+    )
+    .expect("repeat");
+    doc.progress_fill("marquee", None).expect("clear");
+    doc.progress_fill("marquee", None).expect("repeat clear");
+    doc.progress_fill("missing", None)
+        .expect_err("missing node");
 }

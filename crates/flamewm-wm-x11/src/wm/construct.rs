@@ -427,6 +427,7 @@ impl<'a, C: Connection> Wm<'a, C> {
             popup_windows: HashSet::new(),
             snap_preview: SnapPreviewSurface::new(),
             chrome_runtimes: HashMap::new(),
+            client_edges: HashMap::new(),
             decoration_tokens: flamewm_skin::recipes::decoration::ChromeTokens::default(),
             titlebars_applied: crate::live_settings::titlebars(),
             window_margin_applied: crate::live_settings::window_margin(),

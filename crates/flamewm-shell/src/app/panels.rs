@@ -117,6 +117,9 @@ impl ShellLoop {
         self.ensure_loader();
         // Windows or panels or workspaces own the visible panel document.
         if panel_projection_needed(projection_changed, resynced) {
+            // A panel pass can rewrite the clock node with its own default text;
+            // the cached value must not suppress the next real settings tick.
+            self.clock_text_cache.clear();
             // C04: workspace/output/panel geometry changes invalidate the
             // helper anchor. F10: when the pre-projection resync above did
             // not fire but panels changed, resync now.
@@ -377,6 +380,8 @@ impl ShellLoop {
             windows: true,
             ..Default::default()
         };
+        // A resynced panel is a fresh template document; its cached clock text no longer applies.
+        self.clock_text_cache.clear();
         self.project_panels_partial(runtime, snapshot, changed, "resync-partial");
         // A panel created or resynced here starts from the template: project the tray again.
         self.project_tray_panels(runtime);

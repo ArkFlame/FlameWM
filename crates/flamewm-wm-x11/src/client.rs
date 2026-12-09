@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use x11rb::protocol::xproto::{Rectangle, Window};
+use x11rb::protocol::xproto::{Atom, Rectangle, Window};
 
 use crate::chrome::IconImage;
 use crate::classifier::WindowKind;
@@ -69,6 +69,9 @@ pub struct ManagedClient {
     /// Last synthetic `ConfigureNotify` payload sent to the client. A repeat with the
     /// same geometry is dropped, so an unchanged configure is not re-sent.
     pub notified: std::cell::Cell<Option<(i16, i16, u16, u16)>>,
+    /// `WM_PROTOCOLS` cached on first use; `PropertyNotify` invalidates it. Focus
+    /// and close decisions otherwise pay a synchronous `GetProperty` each time.
+    pub protocols: std::cell::RefCell<Option<Vec<Atom>>>,
     /// Frame and client configure payloads last sent by `apply_frame_geometry`; an
     /// unchanged pair skips both `ConfigureWindow` requests.
     pub frame_configured: Option<((i32, i32, u32, u32, u32), (i32, i32, u32, u32))>,
@@ -215,6 +218,7 @@ mod tests {
             client_shape: None,
             input_layout: None,
             notified: std::cell::Cell::new(None),
+            protocols: std::cell::RefCell::new(None),
             frame_configured: None,
         };
         assert!(!client.is_maximized());
@@ -226,5 +230,11 @@ mod tests {
         client.set_outer(root_to_rect(max_rect));
         assert_eq!(client.placement.current, max_rect);
         assert_eq!(client.outer, root_to_rect(max_rect));
+        // Focus/close cache: filled once, cleared by a WM_PROTOCOLS PropertyNotify.
+        assert!(client.protocols.borrow().is_none());
+        *client.protocols.borrow_mut() = Some(vec![42]);
+        assert_eq!(client.protocols.borrow().as_deref(), Some(&[42u32][..]));
+        client.protocols.borrow_mut().take();
+        assert!(client.protocols.borrow().is_none());
     }
 }

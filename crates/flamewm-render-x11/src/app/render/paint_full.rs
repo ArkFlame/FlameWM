@@ -10,6 +10,28 @@ pub(crate) fn window_clip_rect(width: u32, height: u32) -> XRectangle {
     }
 }
 
+/// Ordered phases of a full repaint. Pure so the clip-reset-before-fill invariant can be tested
+/// without a display; `paint_full` dispatches exactly this plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FullPaintStep {
+    ResetClip,
+    GpuOrClear,
+    PaintCommands,
+    FinishBackdrops,
+    Present,
+}
+
+/// The clip is restored before either the GPU attempt or the XRender clear/paint path.
+pub(crate) fn full_paint_steps() -> [FullPaintStep; 5] {
+    [
+        FullPaintStep::ResetClip,
+        FullPaintStep::GpuOrClear,
+        FullPaintStep::PaintCommands,
+        FullPaintStep::FinishBackdrops,
+        FullPaintStep::Present,
+    ]
+}
+
 impl X11App {
     /// Restores the XRender destination clip to the whole current window. A region paint narrows the
     /// clip to its own rect and resets it to the window extent of that moment; after a grow that extent
@@ -28,42 +50,51 @@ impl X11App {
         document: &RuntimeDocument,
         scale: f32,
     ) -> Result<u64, String> {
-        self.reset_destination_clip()?;
-        // Counts every whole-frame attempt; the `render.clear` count is the XRender frames.
-        let gpu = {
-            let _gpu_guard = flamewm_profiler::start("render.gpu_frame");
-            unsafe { self.paint_full_gpu(document, scale) }
-        };
-        if let Some(count) = gpu {
-            unsafe { self.present_scene()? };
-            return Ok(count);
-        }
-        {
-            let _clear_guard = flamewm_profiler::start("render.clear");
-            self.clear_scene()?;
-            unsafe { self.paint_surface_backdrop()? };
-        }
-        // Borrow retained commands by index: build fresh only when cache
-        // invalid; single coverage/shape per frame; no clone path.
-        let Some(cached) = self.cached_paint.as_ref() else {
-            return Err("paint_full has no cached paint".to_owned());
-        };
-        let count = cached.commands.len();
-        // One base pointer for the whole loop: `retained_command` re-opened the cache for every
-        // command, and `paint` never replaces it.
-        let commands = cached.commands.as_ptr();
-        {
-            let _draw_guard = flamewm_profiler::start("render.draw");
-            unsafe { self.prefetch_text_shadow_masks(count, document, scale) };
-            for index in 0..count {
-                // SAFETY: index is below the cached count; `paint` does not replace the cache.
-                let command = unsafe { &*commands.add(index) };
-                // SAFETY: redraw is entered only with the app's initialized X11 resources.
-                unsafe { self.paint(command, document, scale)? };
+        let mut count = 0usize;
+        for step in full_paint_steps() {
+            match step {
+                FullPaintStep::ResetClip => self.reset_destination_clip()?,
+                FullPaintStep::GpuOrClear => {
+                    // Counts every whole-frame attempt; the `render.clear` count is the XRender frames.
+                    let gpu = {
+                        let _gpu_guard = flamewm_profiler::start("render.gpu_frame");
+                        unsafe { self.paint_full_gpu(document, scale) }
+                    };
+                    if let Some(gpu_count) = gpu {
+                        unsafe { self.present_scene()? };
+                        return Ok(gpu_count);
+                    }
+                    {
+                        let _clear_guard = flamewm_profiler::start("render.clear");
+                        self.clear_scene()?;
+                        unsafe { self.paint_surface_backdrop()? };
+                    }
+                }
+                FullPaintStep::PaintCommands => {
+                    // Borrow retained commands by index: build fresh only when cache
+                    // invalid; single coverage/shape per frame; no clone path.
+                    let Some(cached) = self.cached_paint.as_ref() else {
+                        return Err("paint_full has no cached paint".to_owned());
+                    };
+                    count = cached.commands.len();
+                    // One base pointer for the whole loop: `retained_command` re-opened the cache
+                    // for every command, and `paint` never replaces it.
+                    let commands = cached.commands.as_ptr();
+                    {
+                        let _draw_guard = flamewm_profiler::start("render.draw");
+                        unsafe { self.prefetch_text_shadow_masks(count, document, scale) };
+                        for index in 0..count {
+                            // SAFETY: index is below the cached count; `paint` does not replace it.
+                            let command = unsafe { &*commands.add(index) };
+                            // SAFETY: redraw is entered only with initialized X11 resources.
+                            unsafe { self.paint(command, document, scale)? };
+                        }
+                    }
+                }
+                FullPaintStep::FinishBackdrops => self.finish_node_backdrops(),
+                FullPaintStep::Present => unsafe { self.present_scene()? },
             }
         }
-        self.finish_node_backdrops();
-        unsafe { self.present_scene()? };
         Ok(count as u64)
     }
 
@@ -90,7 +121,8 @@ impl X11App {
 
 #[cfg(test)]
 mod tests {
-    use super::window_clip_rect;
+    use super::super::paint_region::{RegionFailure, RegionOp, region_ops};
+    use super::{FullPaintStep, PixelRegion, full_paint_steps, window_clip_rect};
 
     #[test]
     fn destination_clip_covers_the_grown_window_not_the_region_extent() {
@@ -101,25 +133,44 @@ mod tests {
         assert_eq!((grown.width, grown.height), (1594, 820));
     }
 
+    /// The ordered plan, not source text, proves the clip is reset before the GPU/XRender fill and
+    /// that region cleanup uses the same reset owner before any copy.
     #[test]
-    fn full_paint_resets_the_destination_clip_before_any_fill() {
-        let source = include_str!("paint_full.rs");
-        let body = &source[source
-            .find("pub(super) unsafe fn paint_full(")
-            .expect("full paint entry remains")..];
-        let reset = body
-            .find("self.reset_destination_clip()?;")
-            .expect("full paint resets the clip");
-        let first_fill = body
-            .find("paint_full_gpu")
-            .expect("full paint has a GPU/XRender fill path");
-        assert!(
-            reset < first_fill,
-            "the clip must be restored before the first XRender fill of the frame"
+    fn full_paint_plan_resets_the_clip_before_any_fill() {
+        let steps = full_paint_steps();
+        assert_eq!(steps[0], FullPaintStep::ResetClip);
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|step| **step == FullPaintStep::ResetClip)
+                .count(),
+            1
         );
-        assert!(
-            include_str!("paint_region.rs").contains("self.reset_destination_clip()"),
-            "region paint and full paint share one clip reset owner"
+        let fill = steps
+            .iter()
+            .position(|step| *step == FullPaintStep::GpuOrClear)
+            .expect("GPU or XRender fill phase");
+        assert_eq!(fill, 1, "clip reset must precede the first fill");
+        let cleanup = region_ops(&[], Some(RegionFailure::Clip(0)), false);
+        assert!(cleanup.contains(&RegionOp::ResetDestinationClip));
+        let region = region_ops(
+            &[PixelRegion {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            }],
+            None,
+            true,
         );
+        let reset = region
+            .iter()
+            .position(|op| *op == RegionOp::ResetDestinationClip)
+            .expect("region clip reset");
+        let copy = region
+            .iter()
+            .position(|op| matches!(op, RegionOp::Copy(_)))
+            .expect("region copy");
+        assert!(reset < copy);
     }
 }

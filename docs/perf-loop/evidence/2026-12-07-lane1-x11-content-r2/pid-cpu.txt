@@ -1,0 +1,11 @@
+sample_window=3s (per-PID utime+stime ticks and voluntary+nonvoluntary ctxt)
+BEFORE 3860775 timeout 10444 0 5
+BEFORE 3860776 flamewm-wayland 183140 108 1188
+BEFORE 3860862 timeout 10212 0 8
+AFTER  3860775 timeout 10444 0 5
+AFTER  3860776 flamewm-wayland 183140 121 1308
+AFTER  3860862 timeout 10212 0 8
+total_dticks=13 total_dctxt=120
+3860775 timeout dticks=0 dctxt=0
+3860776 flamewm-wayland dticks=13 dctxt=120
+3860862 timeout dticks=0 dctxt=0

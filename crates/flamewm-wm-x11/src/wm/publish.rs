@@ -193,9 +193,27 @@ impl<C: Connection> Wm<'_, C> {
 
     pub(super) fn publish_client_list(&mut self) -> Result<(), ReplyError> {
         workspace_counters().query_tree.increment();
+        let tree = self.conn.query_tree(self.screen().root)?.reply()?;
+        self.publish_client_list_from_tree(Some(&tree))
+    }
+
+    /// Publish from a root tree already read this turn by the stacking owner. `None` means the
+    /// snapshot was invalidated by a client-frame restack, so one fresh read is required.
+    pub(super) fn publish_client_list_from_tree(
+        &mut self,
+        tree: Option<&x11rb::protocol::xproto::QueryTreeReply>,
+    ) -> Result<(), ReplyError> {
         // The root tree is the server's authoritative bottom-to-top order.  HashMap iteration
         // cannot represent stacking and made _NET_CLIENT_LIST_STACKING observably false.
-        let tree = self.conn.query_tree(self.screen().root)?.reply()?;
+        let owned = if tree.is_none() {
+            workspace_counters().query_tree.increment();
+            Some(self.conn.query_tree(self.screen().root)?.reply()?)
+        } else {
+            None
+        };
+        let tree = tree
+            .or(owned.as_ref())
+            .expect("a supplied or freshly read root tree");
         let windows = tree
             .children
             .iter()

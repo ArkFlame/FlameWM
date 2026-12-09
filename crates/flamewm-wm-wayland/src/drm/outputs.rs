@@ -463,6 +463,18 @@ pub(super) fn build_output(
         "flamewm-wayland: init phase=compositor format={:?} modifiers={:?} status=ok",
         rung.format, rung.modifiers
     );
+    // Once a plane rung is chosen the real scanout formats are known: publish them as the
+    // Scanout-preference feedback snapshot. Never call this before the ladder has picked a rung.
+    let scanout: Vec<Format> = d
+        .formats
+        .iter()
+        .copied()
+        .filter(|format| rung.allows(format.modifier))
+        .collect();
+    if let Err(error) = crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout)
+    {
+        eprintln!("flamewm-wayland: scanout feedback unavailable: {error}");
+    }
     // The pointer path is decided once, by the first output that comes up: its cursor plane (if any)
     // decides hardware, `FLAMEWM_CURSOR` overrides. Logged once so the path is visible at startup.
     let cursor_planes = compositor.surface().planes().cursor.len();
@@ -490,7 +502,34 @@ pub(super) fn build_output(
         flip_queued_at: None,
         stall_token: None,
         recoveries: 0,
+        vrr_support: None,
+        vrr_enabled: false,
+        vrr_candidate: false,
+        pending_acquire: None,
+        syncobj_wait_registered: false,
+        cursor_change: CursorChange::None,
+        refresh_token: None,
+        last_present: None,
+        scanout_rung: Some(rung),
     })
+}
+
+/// Reinstalls Scanout-preference feedback from the live rung and renderer formats. Called at init
+/// and again after resume, before any client commits against the new render node.
+pub(super) fn refresh_scanout_feedback(d: &Drm) {
+    let Some(rung) = d.surfaces.first().and_then(|out| out.scanout_rung) else {
+        return;
+    };
+    let scanout: Vec<Format> = d
+        .formats
+        .iter()
+        .copied()
+        .filter(|format| rung.allows(format.modifier))
+        .collect();
+    if let Err(error) = crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout)
+    {
+        eprintln!("flamewm-wayland: scanout feedback unavailable: {error}");
+    }
 }
 
 /// Drops every output surface and its compositor. The connectors go back to `State`, which keeps

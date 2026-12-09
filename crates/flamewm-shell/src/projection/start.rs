@@ -1,5 +1,7 @@
 //! Start menu projection: visible results, category filter, error line and slot lookups.
 
+use std::cell::RefCell;
+
 use super::*;
 use flamewm_shell_core::start_menu::StartView;
 
@@ -119,18 +121,132 @@ pub fn start_category_visible(
     }
 }
 
+/// Identity of one catalog projection. `StartModel::generation()` is globally unique and fresh
+/// on every application-set or favorites replacement, so recycled storage addresses cannot
+/// reuse an old rail. Session flags are the only other visibility input and are part of the key.
+/// No settings revision reaches this projection: favorites arrive through `set_favorites`,
+/// which allocates a fresh generation, so favorites/session changes are exhaustively covered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CategoryCacheKey {
+    model: *const StartModel,
+    applications: *const DesktopApplication,
+    generation: u64,
+    session: SessionCapabilities,
+    application_count: usize,
+    favorite_count: usize,
+}
+
+struct CategoryCache {
+    key: CategoryCacheKey,
+    categories: Vec<StartCategory>,
+}
+
+thread_local! {
+    static CATEGORY_CACHE: RefCell<Option<CategoryCache>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static CATEGORY_CACHE_TEST_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static CATEGORY_SCAN_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn category_cache_enabled() -> bool {
+    CATEGORY_CACHE_TEST_ENABLED.with(|enabled| enabled.get())
+}
+
+#[cfg(not(test))]
+fn category_cache_enabled() -> bool {
+    true
+}
+
+fn cached_categories(key: CategoryCacheKey) -> Option<Vec<StartCategory>> {
+    CATEGORY_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache
+            .as_ref()
+            .filter(|entry| entry.key == key)
+            .map(|entry| entry.categories.clone())
+    })
+}
+
+fn remember_categories(key: CategoryCacheKey, categories: &[StartCategory]) {
+    CATEGORY_CACHE.with(|cache| {
+        *cache.borrow_mut() = Some(CategoryCache {
+            key,
+            categories: categories.to_vec(),
+        });
+    });
+}
+
 /// Rail categories in presentation order, computed from the installed catalog. Empty groups are
 /// hidden (KDE Application Menu does the same) instead of rendering a fixed category list.
+/// The scan is memoized for one model generation and session, so repeated rail/flyout opens
+/// reuse the small category list instead of rescanning every application per category.
 #[must_use]
 pub fn start_visible_categories(
     model: &StartModel,
     session: &SessionCapabilities,
 ) -> Vec<StartCategory> {
+    let key = CategoryCacheKey {
+        model: model as *const StartModel,
+        applications: model.applications().as_ptr(),
+        generation: model.generation(),
+        session: *session,
+        application_count: model.applications().len(),
+        favorite_count: model.favorites().len(),
+    };
+    if category_cache_enabled() {
+        if let Some(categories) = cached_categories(key) {
+            return categories;
+        }
+    }
+    let categories = visible_categories_uncached(model, session);
+    if category_cache_enabled() {
+        remember_categories(key, &categories);
+    }
+    categories
+}
+
+fn visible_categories_uncached(
+    model: &StartModel,
+    session: &SessionCapabilities,
+) -> Vec<StartCategory> {
+    #[cfg(test)]
+    CATEGORY_SCAN_COUNT.with(|count| count.set(count.get() + 1));
     PRESENTATION_CATEGORIES
         .iter()
         .map(|(_, category)| *category)
         .filter(|category| start_category_visible(*category, model, session))
         .collect()
+}
+
+/// Test-only probe: enables the production cache path on this thread and counts full scans.
+#[cfg(test)]
+struct CategoryCacheProbe {
+    scans_at_start: u64,
+}
+
+#[cfg(test)]
+impl CategoryCacheProbe {
+    fn new() -> Self {
+        CATEGORY_CACHE.with(|cache| *cache.borrow_mut() = None);
+        CATEGORY_CACHE_TEST_ENABLED.with(|enabled| enabled.set(true));
+        Self {
+            scans_at_start: CATEGORY_SCAN_COUNT.with(|count| count.get()),
+        }
+    }
+
+    fn scans(&self) -> u64 {
+        CATEGORY_SCAN_COUNT.with(|count| count.get()) - self.scans_at_start
+    }
+}
+
+#[cfg(test)]
+impl Drop for CategoryCacheProbe {
+    fn drop(&mut self) {
+        CATEGORY_CACHE_TEST_ENABLED.with(|enabled| enabled.set(false));
+        CATEGORY_CACHE.with(|cache| *cache.borrow_mut() = None);
+    }
 }
 
 /// Rail, search field and flyout chrome. Runs after the app window, so it never filters the
@@ -316,10 +432,10 @@ pub fn start_selectable_window(
     first: usize,
     count: usize,
 ) -> Vec<bool> {
-    start_program_rows(model, category, query)
-        .iter()
-        .skip(first)
-        .take(count)
+    let total = start_program_row_count(model, category, query);
+    let end = first.saturating_add(count).min(total);
+    (first..end)
+        .filter_map(|index| start_program_row_at(model, category, query, index))
         .map(|row| row.is_selectable())
         .collect()
 }
@@ -331,7 +447,7 @@ pub fn start_application_for_slot(
     query: &str,
     slot: usize,
 ) -> Option<flamewm_api::DesktopAppId> {
-    match start_program_rows(model, category, query).get(slot)? {
+    match start_program_row_at(model, category, query, slot)? {
         ProgramRow::App(application) => Some(application.id.clone()),
         ProgramRow::Header(_) | ProgramRow::Session(_) => None,
     }
@@ -345,7 +461,7 @@ pub fn start_application_name_for_slot(
     query: &str,
     slot: usize,
 ) -> Option<String> {
-    match start_program_rows(model, category, query).get(slot)? {
+    match start_program_row_at(model, category, query, slot)? {
         ProgramRow::App(application) => Some(application.name.clone()),
         ProgramRow::Header(_) | ProgramRow::Session(_) => None,
     }
@@ -662,5 +778,315 @@ mod all_programs_rule_tests {
         assert_eq!(next_selectable_slot(&selectable, Some(3), -1), Some(1));
         assert_eq!(next_selectable_slot(&selectable, Some(1), -1), None);
         assert_eq!(next_selectable_slot(&[false, false], None, 1), None);
+    }
+}
+
+#[cfg(test)]
+mod category_cache_tests {
+    use super::*;
+    use crate::async_projection::tests::start_test_app;
+
+    fn two_apps() -> StartModel {
+        StartModel::new(vec![
+            start_test_app("org.example.calc", "Calculator", "Utility"),
+            start_test_app("org.example.chess", "Chess", "Game"),
+        ])
+    }
+
+    #[test]
+    fn unchanged_generation_reuses_the_cached_rail() {
+        let probe = CategoryCacheProbe::new();
+        let model = two_apps();
+        let session = SessionCapabilities::default();
+        let first = start_visible_categories(&model, &session);
+        assert_eq!(first, [StartCategory::Games, StartCategory::Utilities]);
+        assert_eq!(probe.scans(), 1);
+        for _ in 0..3 {
+            assert_eq!(start_visible_categories(&model, &session), first);
+        }
+        assert_eq!(
+            probe.scans(),
+            1,
+            "reopening the rail must not rescan applications"
+        );
+    }
+
+    #[test]
+    fn changed_generation_refreshes_the_cached_rail() {
+        let probe = CategoryCacheProbe::new();
+        let mut model = two_apps();
+        let session = SessionCapabilities::default();
+        assert_eq!(
+            start_visible_categories(&model, &session),
+            [StartCategory::Games, StartCategory::Utilities]
+        );
+        model.replace_applications(vec![start_test_app("org.example.gimp", "GIMP", "Graphics")]);
+        let refreshed = start_visible_categories(&model, &session);
+        assert_eq!(refreshed, [StartCategory::Graphics]);
+        assert_eq!(
+            probe.scans(),
+            2,
+            "a new generation must invalidate the rail"
+        );
+        assert_eq!(start_visible_categories(&model, &session), refreshed);
+        assert_eq!(probe.scans(), 2);
+    }
+
+    #[test]
+    fn favorites_only_change_refreshes_the_cached_rail() {
+        let probe = CategoryCacheProbe::new();
+        let mut model = two_apps();
+        let session = SessionCapabilities::default();
+        assert_eq!(
+            start_visible_categories(&model, &session),
+            [StartCategory::Games, StartCategory::Utilities]
+        );
+        model.set_favorites(vec!["org.example.calc".into()]);
+        assert_eq!(
+            start_visible_categories(&model, &session),
+            [
+                StartCategory::Favorites,
+                StartCategory::Games,
+                StartCategory::Utilities
+            ]
+        );
+        assert_eq!(
+            probe.scans(),
+            2,
+            "a favorites-only change must invalidate the rail"
+        );
+    }
+
+    #[test]
+    fn session_only_change_refreshes_the_cached_rail() {
+        let probe = CategoryCacheProbe::new();
+        let model = two_apps();
+        let session = SessionCapabilities::default();
+        assert_eq!(
+            start_visible_categories(&model, &session),
+            [StartCategory::Games, StartCategory::Utilities]
+        );
+        let session = SessionCapabilities {
+            lock: true,
+            ..SessionCapabilities::default()
+        };
+        assert_eq!(
+            start_visible_categories(&model, &session),
+            [
+                StartCategory::Games,
+                StartCategory::Utilities,
+                StartCategory::Power
+            ]
+        );
+        assert_eq!(
+            probe.scans(),
+            2,
+            "a session-only change must invalidate the rail"
+        );
+    }
+
+    #[test]
+    fn cached_rail_keeps_empty_hiding_and_flyout_row_indices() {
+        let probe = CategoryCacheProbe::new();
+        let model = two_apps();
+        let session = SessionCapabilities::default();
+        let first = start_visible_categories(&model, &session);
+        assert!(!first.contains(&StartCategory::Development));
+        assert_eq!(start_visible_categories(&model, &session), first);
+        assert_eq!(
+            crate::async_projection::start_flyout_row_index(
+                &model,
+                StartCategory::Games,
+                "",
+                &session
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            crate::async_projection::start_flyout_row_index(
+                &model,
+                StartCategory::Utilities,
+                "",
+                &session
+            ),
+            Some(1)
+        );
+        assert_eq!(probe.scans(), 1);
+    }
+
+    #[test]
+    fn cached_rail_does_not_stale_hover_generations() {
+        let probe = CategoryCacheProbe::new();
+        let model = two_apps();
+        let session = SessionCapabilities::default();
+        let visible = start_visible_categories(&model, &session);
+        assert_eq!(start_visible_categories(&model, &session), visible);
+        let mut note = crate::async_projection::StartViewNote::default();
+        assert!(note.note_start_view(StartView::Categories, StartCategory::Games, ""));
+        let before = note.hover_generation();
+        note.cancel_hover();
+        assert!(note.note_start_view(StartView::Categories, StartCategory::Games, ""));
+        assert!(
+            note.hover_generation() > before,
+            "a re-entry is still a newer hover generation"
+        );
+        assert_eq!(probe.scans(), 1);
+    }
+}
+
+#[cfg(test)]
+mod direct_access_tests {
+    use super::*;
+    use crate::async_projection::tests::start_test_app;
+
+    fn catalog() -> StartModel {
+        StartModel::new(vec![
+            start_test_app("org.example.calc", "Calculator", "Utility"),
+            start_test_app("org.example.archive", "Archive", "Utility"),
+            start_test_app("org.example.chess", "Chess", "Game"),
+            start_test_app("org.example.gimp", "GIMP", "Graphics"),
+        ])
+    }
+
+    fn name_at(
+        model: &StartModel,
+        category: StartCategory,
+        query: &str,
+        index: usize,
+    ) -> Option<String> {
+        match start_program_row_at(model, category, query, index)? {
+            ProgramRow::App(application) => Some(application.name.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn direct_access_reads_first_last_and_out_of_range_slots() {
+        let mut model = catalog();
+        model.view = StartView::AllPrograms;
+        let total = start_program_row_count(&model, StartCategory::All, "");
+        assert_eq!(total, 4);
+        assert_eq!(
+            name_at(&model, StartCategory::All, "", 0).as_deref(),
+            Some("Archive")
+        );
+        assert_eq!(
+            name_at(&model, StartCategory::All, "", total - 1).as_deref(),
+            Some("GIMP")
+        );
+        assert_eq!(name_at(&model, StartCategory::All, "", total), None);
+        assert_eq!(
+            start_application_name_for_slot(&model, StartCategory::All, "", 0).as_deref(),
+            Some("Archive")
+        );
+        assert_eq!(
+            start_application_name_for_slot(&model, StartCategory::All, "", total - 1).as_deref(),
+            Some("GIMP")
+        );
+        assert_eq!(
+            start_application_name_for_slot(&model, StartCategory::All, "", total),
+            None
+        );
+        assert_eq!(
+            start_application_for_slot(&model, StartCategory::All, "", total - 1)
+                .map(|id| id.as_str().to_owned())
+                .as_deref(),
+            Some("org.example.gimp")
+        );
+        assert_eq!(
+            start_application_for_slot(&model, StartCategory::All, "", total),
+            None
+        );
+    }
+
+    #[test]
+    fn direct_access_skips_hidden_entries_and_keeps_empty_categories_empty() {
+        let model = catalog();
+        assert_eq!(
+            start_program_row_count(&model, StartCategory::Development, ""),
+            0
+        );
+        assert!(start_program_row_at(&model, StartCategory::Development, "", 0).is_none());
+        assert_eq!(
+            start_application_name_for_slot(&model, StartCategory::Development, "", 0),
+            None
+        );
+        assert_eq!(start_program_row_count(&model, StartCategory::Games, ""), 1);
+        assert_eq!(
+            name_at(&model, StartCategory::Games, "", 0).as_deref(),
+            Some("Chess")
+        );
+        assert_eq!(name_at(&model, StartCategory::Games, "", 1), None);
+        assert_eq!(
+            start_application_name_for_slot(&model, StartCategory::Games, "", 0).as_deref(),
+            Some("Chess")
+        );
+        assert_eq!(
+            start_application_for_slot(&model, StartCategory::Games, "", 1),
+            None
+        );
+        assert_eq!(
+            name_at(&model, StartCategory::Utilities, "", 0).as_deref(),
+            Some("Archive")
+        );
+        assert_eq!(
+            name_at(&model, StartCategory::Utilities, "", 1).as_deref(),
+            Some("Calculator")
+        );
+        assert_eq!(name_at(&model, StartCategory::Utilities, "", 2), None);
+        assert!(start_program_row_at(&model, StartCategory::All, "", 0).is_none());
+        assert_eq!(
+            start_selectable_window(&model, StartCategory::Games, "", 0, 5),
+            [true]
+        );
+        assert_eq!(
+            start_selectable_window(&model, StartCategory::Development, "", 0, 5),
+            Vec::<bool>::new()
+        );
+    }
+
+    #[test]
+    fn direct_access_keeps_search_mode_indices_across_categories() {
+        let model = catalog();
+        // A non-empty query searches all categories, even when a different one is selected.
+        assert_eq!(
+            start_program_row_count(&model, StartCategory::Utilities, "chess"),
+            1
+        );
+        assert_eq!(
+            name_at(&model, StartCategory::Utilities, "chess", 0).as_deref(),
+            Some("Chess")
+        );
+        assert_eq!(
+            start_application_name_for_slot(&model, StartCategory::Utilities, "chess", 0)
+                .as_deref(),
+            Some("Chess")
+        );
+        assert_eq!(
+            start_application_for_slot(&model, StartCategory::Utilities, "chess", 1),
+            None
+        );
+        assert_eq!(
+            start_selectable_window(&model, StartCategory::Development, "chess", 0, 3),
+            [true]
+        );
+    }
+
+    #[test]
+    fn selectable_window_reads_only_its_window() {
+        let mut model = catalog();
+        model.view = StartView::AllPrograms;
+        assert_eq!(
+            start_selectable_window(&model, StartCategory::All, "", 1, 2),
+            [true, true]
+        );
+        assert_eq!(
+            start_selectable_window(&model, StartCategory::All, "", 3, usize::MAX),
+            [true]
+        );
+        assert_eq!(
+            start_selectable_window(&model, StartCategory::All, "", 4, 5),
+            Vec::<bool>::new()
+        );
     }
 }

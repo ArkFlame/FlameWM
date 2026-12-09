@@ -1,13 +1,12 @@
 //! Interactive lock loop: one override-redirect surface, keyboard and pointer
 //! keyboard grab, PAM and power actions on worker threads, the idle screensaver,
 //! and live control snapshots. Input that wakes the screen is consumed in the same turn.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,14 +15,14 @@ use flamewm_api::Rect;
 use flamewm_api::display::DisplaySnapshot;
 use flamewm_api::session::SessionCapabilities;
 use flamewm_control_dbus::{ControlSignal, ControlSignalClient};
-use flamewm_reactor::{FdAction, Reactor};
+use flamewm_reactor::{FdAction, Reactor, WakeDeadline};
 use flamewm_ui_x11::{
     ActionPhase, RuntimeImage, SurfaceConfig, SurfaceHandle, SurfaceInputMode, SurfaceRole,
     SurfaceRuntime, UiBackendError, run_surface_runtime_with_reactor_access,
 };
 
 use crate::document;
-use crate::native_time::local_now;
+use crate::native_time::{local_now, minute_timer_delay};
 use crate::pam::{self, Outcome};
 use crate::power::{self, Effect as PowerEffect, POWER_ORDER, PowerEvent, PowerUi, PowerView};
 use crate::preview::PreviewInput;
@@ -60,15 +59,16 @@ use crate::state::{Effect, Key, LockState, Status};
 use crate::view::LockView;
 use crate::x11::{KeyBatch, PointerState, Session};
 
-/// Idle tick interval. Keys, pointer events, control snapshots and worker results all
-/// wake the reactor themselves, so this timer only covers state the server does not
-/// announce: grab retries, screensaver phases, DPMS settling and the minute clock. The
-/// frame pacer adds its own wakes while the Ribbons animation runs.
-const TICK: Duration = Duration::from_secs(1);
-/// Minimum spacing of the grab and stacking safety nets, independent of the tick rate.
+/// Safety net for state the server does not announce: grab retries, screensaver phases
+/// and DPMS settling. Keys, pointer activity, control snapshots and worker results wake
+/// the reactor directly, so this interval is no longer the loop's cadence. The Ribbons
+/// frame pacer adds its own wakes while the animation runs.
+const SAFETY_NET: Duration = Duration::from_secs(10);
+/// Minimum spacing of the grab and stacking safety nets, independent of the wake rate.
 const HOUSEKEEPING: Duration = Duration::from_secs(1);
-/// Poll interval of the preview: pointer and keyboard are read by polling.
-const PREVIEW_POLL: Duration = Duration::from_millis(50);
+/// Preview safety net: input wakes the reactor directly; this only bounds SIGTERM and
+/// a stale keymask, so the preview never needs a 50 ms polling timer.
+const PREVIEW_SAFETY: Duration = Duration::from_secs(1);
 /// Primary mouse button in X core numbering.
 const BUTTON_PRIMARY: u32 = 1;
 
@@ -166,6 +166,11 @@ fn lock_on(
     let frame_pacer = FramePacer::start(wake_writer)?;
     let waker = frame_pacer.waker();
     power::fetch_capabilities_on_worker(power_tx.clone(), waker.clone());
+    let input_wakes = Rc::new(Cell::new(0));
+    let input_activity = Rc::new(Cell::new(false));
+    let reactor_wakes = Rc::new(Cell::new(0));
+    let clock_due = Rc::new(Cell::new(false));
+    let safety_due = Rc::new(Cell::new(false));
     let mut lock = LockLoop {
         waker,
         surfaces,
@@ -191,6 +196,12 @@ fn lock_on(
         frame_pacer,
         fallback_frames: None,
         last_tick: Instant::now(),
+        input_wakes: Rc::clone(&input_wakes),
+        input_activity: Rc::clone(&input_activity),
+        reactor_wakes: Rc::clone(&reactor_wakes),
+        clock_due: Rc::clone(&clock_due),
+        safety_due: Rc::clone(&safety_due),
+        wakes: WakeBookkeeping::default(),
         last_housekeeping: Instant::now(),
         last_pointer: None,
         pending_root_geometry: None,
@@ -214,30 +225,52 @@ fn lock_on(
     // the lock's security boundary is the shared keyboard grab.
 
     let mut reactor = Reactor::new().map_err(|error| format!("create reactor: {error}"))?;
+    // The frame cadence shares this reactor wake slot with the other idle/window timers;
+    // no pacer thread and no socket byte are needed while Ribbons runs.
+    lock.frame_pacer.attach(reactor.owned_wake_deadline());
     watch_control_signals(&mut reactor, control_signals);
     let key_fd = session.borrow().fd();
+    let input_counter = Rc::clone(&input_wakes);
+    let activity_counter = Rc::clone(&input_activity);
     reactor
         .register_raw_fd_with_action(key_fd, Interest::READ, move |_, _| {
-            let read = session.borrow_mut().read_keys();
+            let read = session.borrow_mut().drain_events();
+            if read.any {
+                input_counter.set(input_counter.get() + 1);
+            }
+            if read.pointer || read.raw_input || read.keys.presses > 0 {
+                activity_counter.set(true);
+            }
             let mut queue = keys.borrow_mut();
-            queue.keys.extend(read.keys);
-            queue.presses += read.presses;
+            queue.keys.extend(read.keys.keys);
+            queue.presses += read.keys.presses;
             FdAction::Continue
         })
         .map_err(|error| format!("watch keyboard events: {error}"))?;
     wake_reader
         .set_nonblocking(true)
         .map_err(|error| format!("frame pacer socket: {error}"))?;
+    let reactor_counter = Rc::clone(&reactor_wakes);
     reactor
         .register_raw_fd_with_action(wake_reader.as_raw_fd(), Interest::READ, move |_, _| {
             let mut sink = [0u8; 64];
-            while wake_reader.read(&mut sink).is_ok_and(|read| read > 0) {}
+            loop {
+                match wake_reader.read(&mut sink) {
+                    Ok(read) if read > 0 => reactor_counter.set(reactor_counter.get() + read),
+                    _ => break,
+                }
+            }
             FdAction::Continue
         })
         .map_err(|error| format!("watch frame pacer: {error}"))?;
+    let clock_flag = Rc::clone(&clock_due);
     reactor
-        .register_timer(TICK, true, || {})
-        .map_err(|error| format!("register lock tick: {error}"))?;
+        .register_timer(minute_timer_delay(), true, move || clock_flag.set(true))
+        .map_err(|error| format!("register minute clock: {error}"))?;
+    let safety_flag = Rc::clone(&safety_due);
+    reactor
+        .register_timer(SAFETY_NET, true, move || safety_flag.set(true))
+        .map_err(|error| format!("register lock safety net: {error}"))?;
 
     run_surface_runtime_with_reactor_access(
         runtime,
@@ -245,6 +278,8 @@ fn lock_on(
         move |event, _runtime| {
             // Power icons, the confirm strip and the Other list are action nodes; only
             // a primary press means a click. Queued here, applied in the tick.
+            input_wakes.set(input_wakes.get() + 1);
+            input_activity.set(true);
             if event.action.phase == ActionPhase::Press && event.action.button == BUTTON_PRIMARY {
                 clicks.borrow_mut().push(event.action.action);
             }
@@ -271,6 +306,29 @@ struct PaintKey {
     caps_lock: bool,
     settings_revision: u32,
     power_revision: u32,
+}
+
+/// Reactor wake counts the loop has consumed. A no-op reactor cycle has no new input
+/// and no worker result, so it can skip sampling X, the power reducer and the clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WakeBookkeeping {
+    seen_input: usize,
+    seen_reactor: usize,
+}
+
+impl WakeBookkeeping {
+    fn is_new(&self, input: usize, reactor: usize) -> bool {
+        self.seen_input != input || self.seen_reactor != reactor
+    }
+
+    fn input_is_new(&self, input: usize) -> bool {
+        self.seen_input != input
+    }
+
+    fn commit(&mut self, input: usize, reactor: usize) {
+        self.seen_input = input;
+        self.seen_reactor = reactor;
+    }
 }
 
 struct LockLoop {
@@ -302,6 +360,13 @@ struct LockLoop {
     frame_pacer: FramePacer,
     fallback_frames: Option<RibbonFrames>,
     last_tick: Instant,
+    /// Event-driven wake counters shared with the reactor callbacks.
+    input_wakes: Rc<Cell<usize>>,
+    input_activity: Rc<Cell<bool>>,
+    reactor_wakes: Rc<Cell<usize>>,
+    clock_due: Rc<Cell<bool>>,
+    safety_due: Rc<Cell<bool>>,
+    wakes: WakeBookkeeping,
     /// Last grab/stacking safety-net pass; see [`HOUSEKEEPING`].
     last_housekeeping: Instant,
     last_pointer: Option<PointerState>,
@@ -323,12 +388,78 @@ struct LockLoop {
     unlocked: bool,
 }
 
-/// Wakes the reactor about every [`FRAME_INTERVAL`] while the Ribbons animation runs.
-/// The tick has no reactor handle, so the wake travels over a socket pair the reactor
-/// watches. The pacer thread sleeps on a condvar while the animation is off.
+/// Ribbons frame cadence. The lock loop attaches a reactor [`WakeDeadline`], so frames
+/// share the idle/window wake source: no pacer thread and no socket byte per frame.
+/// The socket clone stays only for cross-thread worker results; `WakeDeadline` is
+/// process-local and cannot be moved to a worker.
 struct FramePacer {
-    running: Arc<(Mutex<bool>, Condvar)>,
     waker: Waker,
+    deadline: RefCell<Option<WakeDeadline>>,
+    running: Cell<bool>,
+    /// Test-only shim for `start()` callers without a reactor; never used in production.
+    #[cfg(test)]
+    legacy: TestFrameWaker,
+}
+
+#[cfg(test)]
+struct TestFrameWaker {
+    flag: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    started: Cell<bool>,
+}
+
+#[cfg(test)]
+impl TestFrameWaker {
+    fn new() -> Self {
+        Self {
+            flag: std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            started: Cell::new(false),
+        }
+    }
+
+    fn start(&self, waker: Waker) {
+        if self.started.replace(true) {
+            return;
+        }
+        let flag = std::sync::Arc::clone(&self.flag);
+        let _ = thread::Builder::new()
+            .name("flamewm-lock-frames-test".to_string())
+            .spawn(move || {
+                loop {
+                    let (on, changed) = &*flag;
+                    let mut guard = on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !*guard {
+                        guard = changed
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    drop(guard);
+                    thread::sleep(FRAME_INTERVAL);
+                    // A stop during the sleep parks again instead of waking once more.
+                    if !*on.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                        continue;
+                    }
+                    if !waker.wake() {
+                        return;
+                    }
+                }
+            });
+    }
+
+    fn set(&self, on: bool, waker: &Waker) {
+        let (flag, changed) = &*self.flag;
+        *flag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = on;
+        changed.notify_all();
+        if on {
+            self.start(waker.clone());
+        }
+    }
+}
+
+/// Next frame deadline while the animation runs; `None` parks dispatch without frame wakes.
+fn frame_deadline(running: bool, now: Instant) -> Option<Instant> {
+    running.then_some(now + FRAME_INTERVAL)
 }
 
 impl FramePacer {
@@ -336,49 +467,124 @@ impl FramePacer {
         writer
             .set_nonblocking(true)
             .map_err(|error| format!("frame pacer socket: {error}"))?;
-        let waker = Waker::new(writer);
-        let thread_waker = waker.clone();
-        let running = Arc::new((Mutex::new(false), Condvar::new()));
-        let shared = Arc::clone(&running);
-        thread::Builder::new()
-            .name("flamewm-lock-frames".to_string())
-            .spawn(move || {
-                let _ = flamewm_session_core::diagnostics::guard("frame-pacer", move || {
-                    let (flag, changed) = &*shared;
-                    loop {
-                        let mut on = flag.lock().unwrap_or_else(PoisonError::into_inner);
-                        while !*on {
-                            on = changed.wait(on).unwrap_or_else(PoisonError::into_inner);
-                        }
-                        drop(on);
-                        thread::sleep(FRAME_INTERVAL);
-                        // The animation may have stopped during the sleep. Going back to the
-                        // condvar without a wake avoids a needless reactor turn after the
-                        // last Ribbons frame; while running, the cadence is unchanged.
-                        if !*flag.lock().unwrap_or_else(PoisonError::into_inner) {
-                            continue;
-                        }
-                        if !thread_waker.wake() {
-                            return;
-                        }
-                    }
-                });
-            })
-            .map_err(|error| format!("frame pacer thread: {error}"))?;
-        Ok(Self { running, waker })
+        Ok(Self {
+            waker: Waker::new(writer),
+            deadline: RefCell::new(None),
+            running: Cell::new(false),
+            #[cfg(test)]
+            legacy: TestFrameWaker::new(),
+        })
     }
 
-    /// A clone of the loop's wake socket, for the loop and its worker threads.
+    /// Uses the reactor's shared wake slot instead of a pacer thread.
+    fn attach(&self, deadline: WakeDeadline) {
+        *self.deadline.borrow_mut() = Some(deadline);
+        self.rearm();
+    }
+
+    /// A clone of the loop's wake socket, for cross-thread worker results.
     fn waker(&self) -> Waker {
         self.waker.clone()
     }
 
     fn set_running(&self, on: bool) {
-        let (flag, changed) = &*self.running;
-        *flag.lock().unwrap_or_else(PoisonError::into_inner) = on;
-        changed.notify_all();
+        self.running.set(on);
+        if self.deadline.borrow().is_some() {
+            self.rearm();
+        }
+        #[cfg(test)]
+        {
+            if self.deadline.borrow().is_none() {
+                self.legacy.set(on, &self.waker);
+            }
+        }
+    }
+
+    fn rearm(&self) {
+        let at = frame_deadline(self.running.get(), Instant::now());
+        if let Some(deadline) = self.deadline.borrow().as_ref() {
+            deadline.set(at);
+        }
+    }
+
+    /// Re-arms after a painted frame, keeping the cadence anchored to the due time.
+    fn arm_next(&self, at: Instant) {
+        if self.running.get()
+            && let Some(deadline) = self.deadline.borrow().as_ref()
+        {
+            deadline.set(Some(at));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    #[test]
+    fn wake_counts_are_consumed_only_by_a_full_tick() {
+        let mut book = WakeBookkeeping::default();
+        assert!(!book.is_new(0, 0));
+        assert!(book.is_new(1, 0), "input wakes are work");
+        assert!(book.is_new(0, 3), "worker wakes are work");
+        assert!(book.is_new(2, 4), "several wakes coalesce into one turn");
+        book.commit(2, 4);
+        assert!(!book.is_new(2, 4));
+        assert!(book.is_new(2, 5));
+    }
+
+    #[test]
+    fn timer_flags_are_set_once_per_due_tick() {
+        let clock = Cell::new(false);
+        let safety = Cell::new(false);
+        clock.set(true);
+        assert!(clock.replace(false));
+        assert!(!clock.replace(false));
+        safety.set(true);
+        assert!(safety.replace(false));
+        assert!(!safety.replace(false));
+    }
+
+    #[test]
+    fn frame_deadline_only_exists_while_animating() {
+        let now = Instant::now();
+        assert_eq!(frame_deadline(false, now), None);
+        assert_eq!(frame_deadline(true, now), Some(now + FRAME_INTERVAL));
+    }
+
+    #[test]
+    fn frame_cadence_uses_reactor_deadline_without_socket_bytes() {
+        let mut reactor = Reactor::new().expect("reactor");
+        let (mut reader, writer) = UnixStream::pair().expect("socket pair");
+        reader.set_nonblocking(true).expect("nonblocking reader");
+        let pacer = FramePacer::start(writer).expect("pacer");
+        pacer.attach(reactor.owned_wake_deadline());
+        let due = || pacer.deadline.borrow().as_ref().and_then(WakeDeadline::get);
+        assert_eq!(due(), None, "idle animation must not arm a frame wake");
+
+        pacer.set_running(true);
+        let at = due().expect("running animation arms the deadline");
+        let now = Instant::now();
+        assert!(at >= now + FRAME_INTERVAL / 2 && at <= now + FRAME_INTERVAL);
+        let mut byte = [0u8; 1];
+        assert!(
+            matches!(reader.read(&mut byte), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "frame cadence must not write a socket byte"
+        );
+
+        let next = at + FRAME_INTERVAL;
+        pacer.arm_next(next);
+        assert_eq!(due(), Some(next));
+        pacer.set_running(false);
+        assert_eq!(due(), None, "stopped animation clears the deadline");
+        pacer.arm_next(next);
+        assert_eq!(
+            due(),
+            None,
+            "no-op frames cannot re-arm a stopped animation"
+        );
+    }
+}

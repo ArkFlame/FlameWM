@@ -163,6 +163,19 @@ fn monitor_scoped_start_transfer_and_unknown_surface_are_not_fail_open() {
 }
 
 #[test]
+fn route_event_takes_one_snapshot_handle_per_event() {
+    let router = include_str!("route.rs");
+    let origin = router
+        .split("pub(crate) fn route_event(")
+        .nth(1)
+        .and_then(|tail| tail.split("// Presses are queued").next())
+        .expect("route_event origin handling exists");
+    assert_eq!(origin.matches("self.shell.snapshot()").count(), 0);
+    assert_eq!(origin.matches("self.shell.snapshot_rc()").count(), 1);
+    assert!(origin.contains("snapshot.displays.generation"));
+}
+
+#[test]
 fn taskbar_settings_row_maps_to_general_settings_program_only() {
     assert_eq!(
         general_settings_launch("taskbar.menu.settings"),

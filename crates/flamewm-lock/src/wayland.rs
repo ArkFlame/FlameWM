@@ -9,8 +9,9 @@
 
 use std::os::unix::io::AsFd;
 use wayland_client::WEnum;
+use wayland_client::backend::ObjectId;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_buffer::WlBuffer;
+use wayland_client::protocol::wl_buffer::{Event as BufferEvent, WlBuffer};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
 use wayland_client::protocol::wl_output::WlOutput;
@@ -19,7 +20,7 @@ use wayland_client::protocol::wl_seat::{Event as SeatEvent, WlSeat};
 use wayland_client::protocol::wl_shm::{Format, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::{
     Event as LockSurfaceEvent, ExtSessionLockSurfaceV1,
@@ -85,8 +86,8 @@ pub struct LockClient {
     pub locked: bool,
     /// Set when the compositor refused or ended the lock.
     pub finished: bool,
-    /// Buffers and pools to keep alive while the compositor reads them.
-    retained: Vec<(WlBuffer, WlShmPool, std::fs::File)>,
+    /// Bounded shm arenas; each slot is reused only after the compositor releases it.
+    buffers: BufferCache,
     /// The lock state machine: password buffer, status, backoff.
     pub(crate) state: crate::state::LockState,
     /// Password decoding for keys the seat sends.
@@ -124,7 +125,7 @@ impl LockClient {
             configured: Vec::new(),
             locked: false,
             finished: false,
-            retained: Vec::new(),
+            buffers: BufferCache::default(),
             state: crate::state::LockState::default(),
             input: crate::seat::SeatInput::default(),
             outcomes: None,
@@ -226,14 +227,15 @@ impl LockClient {
         Ok((queue, qh))
     }
 
-    /// Attaches a freshly painted frame to `surface` and commits it.
+    /// Attaches a freshly painted frame to `surface` and commits it. `Ok(false)` means every
+    /// buffer is still held by the compositor, so the repaint is deferred until a release.
     fn present(
         &mut self,
         surface: &ConfiguredSurface,
         qh: &QueueHandle<Self>,
-    ) -> Result<(), LockError> {
+    ) -> Result<bool, LockError> {
         let shm = self.shm.clone().ok_or(LockError::NoGlobal)?;
-        let frame =
+        let mut frame =
             (self.frame)(&self.view, surface.width, surface.height).map_err(LockError::Paint)?;
         if frame.width != surface.width || frame.height != surface.height {
             return Err(LockError::Paint(format!(
@@ -241,51 +243,269 @@ impl LockClient {
                 frame.width, frame.height, surface.width, surface.height
             )));
         }
-        let (buffer, pool, file) =
-            self.shm_buffer(&shm, qh, &frame.pixels, surface.width, surface.height)?;
-        surface.surface.attach(Some(&buffer), 0, 0);
+        let Some(slot) = self
+            .buffers
+            .acquire(&shm, qh, surface.width, surface.height)?
+        else {
+            return Ok(false);
+        };
+        // `frame.pixels` is owned here: swapping channels in place avoids a second full-size
+        // RGBA -> ARGB copy on every repaint.
+        rgba_to_wl_argb8888(&mut frame.pixels);
+        if let Err(error) = self.buffers.write(&slot, &frame.pixels) {
+            self.buffers.release_acquired(&slot);
+            return Err(LockError::Protocol(format!("write shm buffer: {error}")));
+        }
+        surface.surface.attach(Some(&slot.buffer), 0, 0);
         surface
             .surface
             .damage_buffer(0, 0, surface.width as i32, surface.height as i32);
         surface.surface.commit();
-        // The pool must outlive the buffer upload; keep both until the client exits.
-        self.retained.push((buffer, pool, file));
+        Ok(true)
+    }
+}
+
+/// Number of buffers in one shm arena. Two are enough for a steady double-buffered repaint; the
+/// third absorbs a compositor that holds the previous frame while the next is painted. The pool
+/// never grows past this bound, so a slow compositor defers frames instead of leaking buffers.
+const BUFFERS_PER_ARENA: usize = 3;
+/// Distinct output geometries kept before an idle arena is recycled. Monitor hotplug can change
+/// the configured size repeatedly without growing this cache without limit.
+const MAX_BUFFER_ARENAS: usize = 4;
+
+/// A bounded set of recyclable protocol objects. A slot is reserved from `acquire` until the
+/// compositor's `release` event matches its token; a reserved slot is never handed out twice or
+/// overwritten while the compositor may still read it.
+#[derive(Debug)]
+struct SlotRing<T> {
+    tokens: Vec<T>,
+    reserved: Vec<bool>,
+    next: usize,
+}
+
+impl<T: PartialEq> SlotRing<T> {
+    fn new(tokens: Vec<T>) -> Self {
+        let len = tokens.len();
+        Self {
+            tokens,
+            reserved: vec![false; len],
+            next: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Reserves the next free slot. `None` means every slot is still held by the compositor.
+    fn acquire(&mut self) -> Option<usize> {
+        let len = self.reserved.len();
+        if len == 0 || self.reserved.iter().all(|&held| held) {
+            return None;
+        }
+        for step in 0..len {
+            let index = (self.next + step) % len;
+            if !self.reserved[index] {
+                self.reserved[index] = true;
+                self.next = (index + 1) % len;
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// Frees the slot whose token matches. Unknown or repeated releases cannot free a slot that
+    /// a newer frame has already reserved.
+    fn release(&mut self, token: &T) -> bool {
+        match self.tokens.iter().position(|held| held == token) {
+            Some(index) if self.reserved[index] => {
+                self.reserved[index] = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Frees a reserved slot when a write failed before the frame was committed.
+    fn release_index(&mut self, index: usize) -> bool {
+        if index < self.reserved.len() && self.reserved[index] {
+            self.reserved[index] = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_reserved(&self, index: usize) -> bool {
+        self.reserved[index]
+    }
+
+    fn all_free(&self) -> bool {
+        self.reserved.iter().all(|&held| !held)
+    }
+}
+
+/// One private shm file, one pool, and a fixed ring of buffers into disjoint offsets of it.
+struct BufferArena {
+    width: u32,
+    height: u32,
+    bytes_per_buffer: usize,
+    file: std::fs::File,
+    pool: WlShmPool,
+    buffers: Vec<WlBuffer>,
+    slots: SlotRing<ObjectId>,
+}
+
+impl BufferArena {
+    /// Releases the protocol objects and the shm mapping. Called only when every slot is free.
+    fn destroy(&self) {
+        for buffer in &self.buffers {
+            buffer.destroy();
+        }
+        self.pool.destroy();
+    }
+}
+
+struct AcquiredSlot {
+    arena: usize,
+    index: usize,
+    buffer: WlBuffer,
+}
+
+#[derive(Default)]
+struct BufferCache {
+    arenas: Vec<BufferArena>,
+    /// A repaint was skipped because every buffer was busy; a release must retry it.
+    deferred: bool,
+}
+
+impl BufferCache {
+    /// Reserves a buffer for `width` x `height`, reusing an existing arena for that geometry. At
+    /// the arena cap only a fully released arena is recycled; if nothing can be freed the frame
+    /// is deferred. The cache never grows past `MAX_BUFFER_ARENAS` * `BUFFERS_PER_ARENA`.
+    fn acquire(
+        &mut self,
+        shm: &WlShm,
+        qh: &QueueHandle<LockClient>,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<AcquiredSlot>, LockError> {
+        let mut arena = self
+            .arenas
+            .iter()
+            .position(|entry| entry.width == width && entry.height == height);
+        if arena.is_none() {
+            if self.arenas.len() < MAX_BUFFER_ARENAS {
+                self.arenas.push(Self::new_arena(shm, qh, width, height)?);
+                arena = Some(self.arenas.len() - 1);
+            } else if let Some(index) = self.arenas.iter().position(|entry| entry.slots.all_free())
+            {
+                // Only a fully released arena may be destroyed; its buffers no longer back a
+                // committed frame and no late release event can arrive for them.
+                self.arenas[index].destroy();
+                self.arenas[index] = Self::new_arena(shm, qh, width, height)?;
+                arena = Some(index);
+            }
+        }
+        let Some(index) = arena else {
+            self.deferred = true;
+            return Ok(None);
+        };
+        let entry = &mut self.arenas[index];
+        if let Some(slot) = entry.slots.acquire() {
+            return Ok(Some(AcquiredSlot {
+                arena: index,
+                index: slot,
+                buffer: entry.buffers[slot].clone(),
+            }));
+        }
+        self.deferred = true;
+        Ok(None)
+    }
+
+    fn new_arena(
+        shm: &WlShm,
+        qh: &QueueHandle<LockClient>,
+        width: u32,
+        height: u32,
+    ) -> Result<BufferArena, LockError> {
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| LockError::Paint("surface stride overflow".to_string()))?;
+        let per_buffer = usize::try_from(stride)
+            .ok()
+            .and_then(|stride| stride.checked_mul(height as usize))
+            .ok_or_else(|| LockError::Paint("surface buffer size overflow".to_string()))?;
+        let total = per_buffer
+            .checked_mul(BUFFERS_PER_ARENA)
+            .ok_or_else(|| LockError::Paint("shm pool size overflow".to_string()))?;
+        if stride > i32::MAX as u32 || total > i32::MAX as usize {
+            return Err(LockError::Paint("shm pool too large".to_string()));
+        }
+        let file = shm_file(total).map_err(|error| LockError::Protocol(error.to_string()))?;
+        let pool = shm.create_pool(file.as_fd(), total as i32, qh, ());
+        let mut buffers = Vec::with_capacity(BUFFERS_PER_ARENA);
+        let mut tokens = Vec::with_capacity(BUFFERS_PER_ARENA);
+        for index in 0..BUFFERS_PER_ARENA {
+            let buffer = pool.create_buffer(
+                (index * per_buffer) as i32,
+                width as i32,
+                height as i32,
+                stride as i32,
+                // `Argb8888` is little-endian B, G, R, A; `present` converts the painter's RGBA
+                // in place. Unlike `Abgr8888`, every compositor must offer this format.
+                Format::Argb8888,
+                qh,
+                (),
+            );
+            tokens.push(buffer.id());
+            buffers.push(buffer);
+        }
+        Ok(BufferArena {
+            width,
+            height,
+            bytes_per_buffer: per_buffer,
+            file,
+            pool,
+            buffers,
+            slots: SlotRing::new(tokens),
+        })
+    }
+
+    /// Writes converted ARGB8888 bytes into the reserved slot before the surface commits.
+    fn write(&mut self, slot: &AcquiredSlot, pixels: &[u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let arena = &self.arenas[slot.arena];
+        if pixels.len() != arena.bytes_per_buffer {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "shm frame size mismatch",
+            ));
+        }
+        let mut offset = (slot.index * arena.bytes_per_buffer) as u64;
+        let mut rest = pixels;
+        while !rest.is_empty() {
+            let written = arena.file.write_at(rest, offset)?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "short shm write",
+                ));
+            }
+            offset += written as u64;
+            rest = &rest[written..];
+        }
         Ok(())
     }
 
-    /// Fills an `wl_shm` pool with `pixels` and returns the buffer plus the resources to retain.
-    fn shm_buffer(
-        &mut self,
-        shm: &WlShm,
-        qh: &QueueHandle<Self>,
-        pixels: &[u8],
-        width: u32,
-        height: u32,
-    ) -> Result<(WlBuffer, WlShmPool, std::fs::File), LockError> {
-        let stride = (width * 4) as i32;
-        let pixels = rgba_to_wl_argb8888(pixels);
-        let len = pixels.len();
-        let file = shm_file(len).map_err(|error| LockError::Protocol(error.to_string()))?;
-        {
-            use std::io::Write;
-            let mut writer = &file;
-            writer
-                .write_all(&pixels)
-                .map_err(|error| LockError::Protocol(error.to_string()))?;
-        }
-        let pool = shm.create_pool(file.as_fd(), len as i32, qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            stride,
-            // `Argb8888` is little-endian, so its bytes are B, G, R, A: the painter's RGBA bytes are
-            // converted above. Unlike `Abgr8888`, this format is one every compositor must offer.
-            Format::Argb8888,
-            qh,
-            (),
-        );
-        Ok((buffer, pool, file))
+    fn release_acquired(&mut self, slot: &AcquiredSlot) {
+        self.arenas[slot.arena].slots.release_index(slot.index);
+    }
+
+    /// Handles `wl_buffer.release`: returns true when a reserved slot became free.
+    fn release(&mut self, buffer: &WlBuffer) -> bool {
+        let id = buffer.id();
+        self.arenas.iter_mut().any(|arena| arena.slots.release(&id))
     }
 }
 
@@ -299,14 +519,13 @@ fn minute_changed(shown: Option<(u8, u8)>, now: Option<crate::native_time::Local
     clock_minute(now) != shown
 }
 
-/// Reorders the painter's straight `R, G, B, A` bytes into the `B, G, R, A` bytes of `wl_shm`
-/// `Argb8888`. Writing them unchanged swaps red and blue on screen.
-fn rgba_to_wl_argb8888(rgba: &[u8]) -> Vec<u8> {
-    let mut out = rgba.to_vec();
-    for px in out.as_chunks_mut::<4>().0 {
+/// Reorders the painter's straight `R, G, B, A` bytes in place into the `B, G, R, A` bytes of
+/// `wl_shm` `Argb8888`. Writing them unchanged swaps red and blue on screen. The frame Vec is
+/// owned by `present`, so no second full-size copy is needed for the channel swap.
+fn rgba_to_wl_argb8888(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
-    out
 }
 
 /// A private, unlinked file for one shm buffer.
@@ -430,13 +649,22 @@ impl Dispatch<WlShmPool, ()> for LockClient {
 
 impl Dispatch<WlBuffer, ()> for LockClient {
     fn event(
-        _: &mut Self,
-        _: &WlBuffer,
-        _: wayland_client::protocol::wl_buffer::Event,
+        state: &mut Self,
+        buffer: &WlBuffer,
+        event: BufferEvent,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        match event {
+            BufferEvent::Release => {
+                if state.buffers.release(buffer) && state.buffers.deferred {
+                    // A frame was skipped while every buffer was busy. Now that one is free,
+                    // the next loop turn can present the newest state into it.
+                    state.dirty = true;
+                }
+            }
+        }
     }
 }
 
@@ -789,6 +1017,7 @@ impl LockClient {
 
     /// Repaints every configured surface from the current lock state.
     fn repaint(&mut self, qh: &QueueHandle<Self>) {
+        self.buffers.deferred = false;
         // Project the live state: the masked dots and the status line follow the keystrokes.
         let now = crate::native_time::local_now();
         self.shown_minute = clock_minute(now);
@@ -808,6 +1037,10 @@ impl LockClient {
         }
         for surface in surfaces {
             self.configured.push(surface);
+        }
+        // Skipping a frame is not a paint: keep the dirty flag so a release retries it.
+        if self.buffers.deferred {
+            self.dirty = true;
         }
     }
 
@@ -875,11 +1108,46 @@ mod tests {
 
     #[test]
     fn painter_rgba_bytes_become_wayland_argb8888_bytes() {
-        let rgba = [10_u8, 20, 30, 255, 1, 2, 3, 4];
+        let mut rgba = [10_u8, 20, 30, 255, 1, 2, 3, 4];
+        super::rgba_to_wl_argb8888(&mut rgba);
+        assert_eq!(rgba, [30, 20, 10, 255, 3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn the_slot_ring_never_hands_out_a_busy_buffer() {
+        let mut ring = super::SlotRing::new([10_u32, 11, 12].to_vec());
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.acquire(), Some(0));
+        assert_eq!(ring.acquire(), Some(1));
+        assert_eq!(ring.acquire(), Some(2));
         assert_eq!(
-            super::rgba_to_wl_argb8888(&rgba),
-            [30, 20, 10, 255, 3, 2, 1, 4]
+            ring.acquire(),
+            None,
+            "a bounded ring cannot grow while the compositor holds every buffer"
         );
+        assert_eq!(ring.len(), 3, "the bound holds across failed acquisitions");
+        assert!(!ring.release(&99), "an unknown release is ignored");
+        assert!(ring.release(&11), "release matches the protocol token");
+        assert_eq!(ring.acquire(), Some(1), "the released slot is reused");
+        assert!(
+            !ring.release(&11),
+            "a repeated release cannot free a slot a newer frame reserved"
+        );
+        assert!(ring.is_reserved(1));
+    }
+
+    #[test]
+    fn only_a_fully_released_arena_can_be_recycled() {
+        let mut ring = super::SlotRing::new([1_u32, 2].to_vec());
+        assert!(ring.all_free());
+        let first = ring.acquire().expect("first slot");
+        let second = ring.acquire().expect("second slot");
+        assert!(!ring.all_free());
+        assert!(ring.release_index(first));
+        assert!(!ring.all_free(), "one free slot among reserved is not idle");
+        assert!(!ring.release_index(first), "freeing twice has no effect");
+        assert!(ring.release_index(second));
+        assert!(ring.all_free());
     }
 
     #[test]

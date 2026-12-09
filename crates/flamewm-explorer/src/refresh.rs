@@ -3,14 +3,16 @@
 //! drained batch, so a burst (archive extraction, large copy) flushes its final event instead of
 //! firing once per `QUIET` mid-burst. A burst that never goes quiet (continuous `MODIFY` events)
 //! still repaints once per `MAX_WAIT` so the listing never freezes behind it.
+use std::ffi::OsStr;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use flamewm_desktop_core::watcher::{WatchEvent, WatchEventKind, reduce};
 use flamewm_integrations_linux::device_watch::stop_and_join;
 use inotify::{Inotify, WatchMask};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -45,6 +47,93 @@ pub fn should_fire(pending_since: Option<Instant>, now: Instant) -> bool {
 #[must_use]
 pub fn burst_forced(burst_start: Option<Instant>, now: Instant) -> bool {
     burst_start.is_some_and(|since| now.duration_since(since) >= MAX_WAIT)
+}
+
+/// Native event to the shared watcher contract. Cookie-bearing moves keep their pair identity;
+/// overflow and watch invalidation become rescan signals with no path.
+fn watch_event(event: &inotify::Event<&OsStr>) -> Option<WatchEvent> {
+    let kind = if event.mask.intersects(inotify::EventMask::Q_OVERFLOW) {
+        WatchEventKind::Overflow
+    } else if event.mask.intersects(
+        inotify::EventMask::IGNORED
+            | inotify::EventMask::DELETE_SELF
+            | inotify::EventMask::MOVE_SELF,
+    ) {
+        WatchEventKind::Invalidated
+    } else if event.mask.intersects(inotify::EventMask::MOVED_FROM) {
+        WatchEventKind::MoveFrom
+    } else if event.mask.intersects(inotify::EventMask::MOVED_TO) {
+        WatchEventKind::MoveTo
+    } else if event.mask.intersects(inotify::EventMask::CREATE) {
+        WatchEventKind::Create
+    } else if event.mask.intersects(inotify::EventMask::DELETE) {
+        WatchEventKind::Delete
+    } else if event.mask.intersects(
+        inotify::EventMask::MODIFY | inotify::EventMask::CLOSE_WRITE | inotify::EventMask::ATTRIB,
+    ) {
+        WatchEventKind::Modify
+    } else {
+        return None;
+    };
+    Some(WatchEvent {
+        kind,
+        path: event.name.map(PathBuf::from).unwrap_or_default(),
+        cookie: event.cookie,
+    })
+}
+
+/// What the reduced burst asks the UI to do. `Rescan` means the bounded reducer lost paths, so
+/// only a complete listing recovers the final filesystem state; `Touched` keeps the affected
+/// paths for an incremental consumer when no rescan is needed.
+#[derive(Debug, PartialEq, Eq)]
+enum RefreshPlan {
+    Rescan,
+    Touched(Vec<PathBuf>),
+}
+
+impl RefreshPlan {
+    fn apply(self, rescan: impl FnOnce(), apply_touched: impl FnOnce(&[PathBuf])) {
+        match self {
+            Self::Rescan => rescan(),
+            Self::Touched(paths) => apply_touched(&paths),
+        }
+    }
+}
+
+/// Append one drained inotify chunk to the pending burst. `read_any` counts raw events, including
+/// masks with no typed meaning, so the refresh cadence does not depend on event classification.
+fn drain_watch_chunk<E>(
+    pending: &mut Vec<WatchEvent>,
+    events: impl IntoIterator<Item = E>,
+    map: impl Fn(&E) -> Option<WatchEvent>,
+) -> bool {
+    let mut read_any = false;
+    for event in events {
+        read_any = true;
+        if let Some(typed) = map(&event) {
+            pending.push(typed);
+        }
+    }
+    read_any
+}
+
+fn plan_refresh(events: &[WatchEvent]) -> RefreshPlan {
+    let batch = reduce(events);
+    if batch.requires_rescan || batch.watcher_invalidated {
+        // The capped set is intentionally discarded: one authoritative listing wins.
+        return RefreshPlan::Rescan;
+    }
+    let mut paths = batch.touched;
+    for (from, to) in batch.renames {
+        paths.push(from);
+        paths.push(to);
+    }
+    if paths.is_empty() {
+        // An unmapped or empty burst keeps the old cadence with one full listing.
+        RefreshPlan::Rescan
+    } else {
+        RefreshPlan::Touched(paths)
+    }
 }
 
 /// Poll timeout in milliseconds: block indefinitely while idle, otherwise wake at the earlier of
@@ -92,6 +181,9 @@ impl DirWatch {
                 let mut pending: Option<Instant> = None;
                 // First batch of the current burst: bounds how long continuous churn may defer.
                 let mut burst_start: Option<Instant> = None;
+                // Typed events for the whole burst, held until the quiet/max-wait deadline so a
+                // rename split across buffers or wakeups still reaches the reducer as one pair.
+                let mut pending_events: Vec<WatchEvent> = Vec::new();
                 loop {
                     let now = Instant::now();
                     let timeout = poll_timeout_ms(pending, burst_start, now).map(|ms| Timespec {
@@ -125,11 +217,11 @@ impl DirWatch {
                         loop {
                             match inotify.read_events(&mut buffer) {
                                 Ok(events) => {
-                                    if events.into_iter().next().is_some() {
-                                        had_events = true;
-                                    } else {
+                                    if !drain_watch_chunk(&mut pending_events, events, watch_event)
+                                    {
                                         break;
                                     }
+                                    had_events = true;
                                 }
                                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                                 Err(_) => return,
@@ -149,7 +241,11 @@ impl DirWatch {
                     if should_fire(pending, now) || burst_forced(burst_start, now) {
                         pending = None;
                         burst_start = None;
-                        notify();
+                        let events = std::mem::take(&mut pending_events);
+                        // The app has no per-path listing API: `notify` requests one complete
+                        // listing either way. The plan keeps the cap decision explicit, so a
+                        // capped burst discards its touched set instead of applying it.
+                        plan_refresh(&events).apply(&notify, |_| notify());
                     }
                 }
             })?;
@@ -279,5 +375,131 @@ mod tests {
         );
         drop(watch);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capped_burst_gets_one_authoritative_rescan_and_no_touched_updates() {
+        let events: Vec<_> = (0..512)
+            .map(|index| WatchEvent {
+                kind: WatchEventKind::Create,
+                path: PathBuf::from(format!("new/{index}")),
+                cookie: 0,
+            })
+            .collect();
+        let plan = plan_refresh(&events);
+        assert_eq!(plan, RefreshPlan::Rescan);
+        let mut rescans = 0;
+        let mut applied = Vec::new();
+        plan.apply(|| rescans += 1, |paths| applied.extend_from_slice(paths));
+        assert_eq!(rescans, 1, "one authoritative listing for the whole burst");
+        assert!(applied.is_empty(), "touched must be ignored after a rescan");
+    }
+
+    #[test]
+    fn paired_rename_applies_both_paths_without_rescan() {
+        let from = PathBuf::from("old.txt");
+        let to = PathBuf::from("new.txt");
+        let events = [
+            WatchEvent {
+                kind: WatchEventKind::MoveFrom,
+                path: from.clone(),
+                cookie: 7,
+            },
+            WatchEvent {
+                kind: WatchEventKind::MoveTo,
+                path: to.clone(),
+                cookie: 7,
+            },
+        ];
+        let plan = plan_refresh(&events);
+        assert_eq!(plan, RefreshPlan::Touched(vec![from.clone(), to.clone()]));
+        plan.apply(
+            || panic!("paired rename must not rescan"),
+            |paths| assert_eq!(paths.to_vec(), vec![from, to]),
+        );
+    }
+
+    fn apply_plan(plan: RefreshPlan) -> (usize, Vec<PathBuf>) {
+        let mut rescans = 0;
+        let mut applied = Vec::new();
+        plan.apply(|| rescans += 1, |paths| applied.extend_from_slice(paths));
+        (rescans, applied)
+    }
+
+    #[test]
+    fn invalidated_and_mixed_rename_burst_discards_stale_notes_with_one_rescan() {
+        let invalidated = [
+            WatchEvent {
+                kind: WatchEventKind::MoveFrom,
+                path: PathBuf::from("old.txt"),
+                cookie: 3,
+            },
+            WatchEvent {
+                kind: WatchEventKind::MoveTo,
+                path: PathBuf::from("new.txt"),
+                cookie: 3,
+            },
+            WatchEvent {
+                kind: WatchEventKind::Invalidated,
+                path: PathBuf::new(),
+                cookie: 0,
+            },
+            WatchEvent {
+                kind: WatchEventKind::Create,
+                path: PathBuf::from("extra.txt"),
+                cookie: 0,
+            },
+        ];
+        let (rescans, applied) = apply_plan(plan_refresh(&invalidated));
+        assert_eq!(
+            rescans, 1,
+            "watch invalidation is one authoritative listing"
+        );
+        assert!(
+            applied.is_empty(),
+            "stale rename/touched notes must be dropped"
+        );
+
+        let mut overflowed = invalidated.to_vec();
+        overflowed[2].kind = WatchEventKind::Overflow;
+        let (rescans, applied) = apply_plan(plan_refresh(&overflowed));
+        assert_eq!(rescans, 1);
+        assert!(applied.is_empty());
+    }
+
+    #[test]
+    fn rename_split_across_chunks_still_pairs_from_one_pending_vec() {
+        let from = PathBuf::from("old.txt");
+        let to = PathBuf::from("new.txt");
+        let mut pending = Vec::new();
+        assert!(drain_watch_chunk(
+            &mut pending,
+            [
+                WatchEvent {
+                    kind: WatchEventKind::MoveFrom,
+                    path: from.clone(),
+                    cookie: 12,
+                },
+                WatchEvent {
+                    kind: WatchEventKind::Create,
+                    path: PathBuf::from("unrelated.txt"),
+                    cookie: 0,
+                },
+            ],
+            |event: &WatchEvent| Some(event.clone()),
+        ));
+        assert!(drain_watch_chunk(
+            &mut pending,
+            [WatchEvent {
+                kind: WatchEventKind::MoveTo,
+                path: to.clone(),
+                cookie: 12,
+            }],
+            |event: &WatchEvent| Some(event.clone()),
+        ));
+        assert_eq!(
+            plan_refresh(&pending),
+            RefreshPlan::Touched(vec![PathBuf::from("unrelated.txt"), from, to,])
+        );
     }
 }

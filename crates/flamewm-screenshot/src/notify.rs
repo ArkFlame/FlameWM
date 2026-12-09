@@ -1,8 +1,99 @@
-//! Post-capture notification through the freedesktop Notifications D-Bus API.
-//! `notify-send` is the existing desktop client; no resident helper or bus dependency is added.
+//! Post-capture notifications and the recording stop control through one direct D-Bus client
+//! on the session bus (freedesktop Notifications). No `notify-send`, `gdbus` or `dbus-monitor`
+//! subprocess is spawned.
 
 use std::path::Path;
-use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use flamewm_dbus_reactor::{
+    BusKind, BusPump, Message, MessageDisposition, MessageItem, MessageItemArray, MessageItemDict,
+    MessageType, Signature,
+};
+
+const NOTIFY_NAME: &str = "org.freedesktop.Notifications";
+const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
+const DBUS_NAME: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
+const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Builds an `org.freedesktop.Notifications.Notify` call. `actions` is a flat key/label list.
+fn notify_call(
+    summary: &str,
+    body: &str,
+    actions: &[&str],
+    expire_ms: i32,
+    urgency: Option<u8>,
+) -> Result<Message, String> {
+    let items: Vec<MessageItem> = actions
+        .iter()
+        .map(|action| MessageItem::Str((*action).to_owned()))
+        .collect();
+    let actions =
+        MessageItemArray::new(items, Signature::new("as").expect("valid action signature"))
+            .map_err(|error| format!("invalid action array: {error:?}"))?;
+    let mut hint_items = Vec::new();
+    if let Some(level) = urgency {
+        hint_items.push((
+            MessageItem::Str("urgency".to_owned()),
+            MessageItem::Variant(Box::new(MessageItem::Byte(level))),
+        ));
+    }
+    let hints = MessageItemDict::new(
+        hint_items,
+        Signature::new("s").expect("valid hint key signature"),
+        Signature::new("v").expect("valid hint value signature"),
+    )
+    .map_err(|error| format!("invalid hint dict: {error:?}"))?;
+    Ok(
+        Message::new_method_call(NOTIFY_NAME, NOTIFY_PATH, NOTIFY_NAME, "Notify")?
+            .append1("FlameWM")
+            .append1(0_u32)
+            .append1("")
+            .append1(summary)
+            .append1(body)
+            .append1(actions)
+            .append1(hints)
+            .append1(expire_ms),
+    )
+}
+
+fn close_call(id: u32) -> Result<Message, String> {
+    Ok(
+        Message::new_method_call(NOTIFY_NAME, NOTIFY_PATH, NOTIFY_NAME, "CloseNotification")?
+            .append1(id),
+    )
+}
+
+fn watch_actions_call() -> Result<Message, String> {
+    Ok(
+        Message::new_method_call(DBUS_NAME, DBUS_PATH, DBUS_NAME, "AddMatch")?.append1(
+            "type='signal',interface='org.freedesktop.Notifications',member='ActionInvoked'",
+        ),
+    )
+}
+
+/// `None` covers a missing daemon (no reply), an error reply, or a malformed reply.
+fn notification_id(reply: Option<&Message>) -> Option<u32> {
+    reply.and_then(|reply| reply.read1::<u32>().ok())
+}
+
+/// Only an `ActionInvoked` signal for our id with the `stop` key counts as a stop request.
+fn is_stop_action(message: &Message, id: u32) -> bool {
+    message.msg_type() == MessageType::Signal
+        && message
+            .interface()
+            .is_some_and(|iface| &*iface == NOTIFY_NAME)
+        && message
+            .member()
+            .is_some_and(|member| &*member == "ActionInvoked")
+        && message
+            .read2::<u32, &str>()
+            .is_ok_and(|(invoked, action)| invoked == id && action == "stop")
+}
 
 pub fn captured(saved: Option<&Path>, copied: bool) {
     let body = match (saved, copied) {
@@ -11,206 +102,216 @@ pub fn captured(saved: Option<&Path>, copied: bool) {
         (None, true) => "Copied to clipboard".to_owned(),
         (None, false) => return,
     };
-    // Notification service activation may block for seconds. Detach the short-lived
-    // client so capture/clipboard latency never depends on a notification daemon.
-    if let Err(error) = Command::new("notify-send")
-        .args(["--app-name=FlameWM", "--urgency=low", "--expire-time=3000"])
-        .arg("Screenshot captured")
-        .arg(body)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
+    let pump = match BusPump::connect(BusKind::Session) {
+        Ok(pump) => pump,
+        Err(error) => {
+            eprintln!("FlameWM: notification unavailable: {error}");
+            return;
+        }
+    };
+    let Ok(call) = notify_call("Screenshot captured", &body, &[], 3000, Some(0)) else {
+        return;
+    };
+    if let Err(error) = pump.send(call) {
         eprintln!("FlameWM: notification unavailable: {error}");
+        return;
     }
+    // Flush the queued call without waiting for a reply: notification service activation
+    // must never add latency to the capture/clipboard path.
+    let _ = pump.wait_ready(Duration::ZERO);
 }
 
 /// Visible "Stop recording" control: a persistent notification whose Stop action sets `stop`.
-/// `gdbus` sends the Notify call with its action; `dbus-monitor` watches `ActionInvoked` for that id.
-/// `notify-send` 0.8.8 drops actions before they reach the server, so it cannot carry this
-/// control. Without `gdbus` recording still ends at its duration.
+/// A single session-bus client sends Notify/CloseNotification and receives `ActionInvoked`.
 pub struct StopIndicator {
-    monitor: std::process::Child,
-    reader: Option<std::thread::JoinHandle<()>>,
-    id: u32,
+    shutdown: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
 }
 
-pub fn recording_indicator(
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> Option<StopIndicator> {
-    let mut monitor = Command::new("dbus-monitor")
-        .args([
-            "--session",
-            "interface='org.freedesktop.Notifications',member='ActionInvoked'",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let reply = Command::new("gdbus")
-        .args([
-            "call",
-            "--session",
-            "--dest",
-            NOTIFY_NAME,
-            "--object-path",
-            NOTIFY_PATH,
-        ])
-        .args(["--method", "org.freedesktop.Notifications.Notify"])
-        .args([
-            "FlameWM",
-            "uint32 0",
-            "",
-            "Recording screen",
-            "Press Stop recording to finish",
-        ])
-        .args(["['stop', 'Stop recording']", "{}", "int32 0"])
-        .output();
-    let id = reply
-        .ok()
-        .and_then(|output| parse_notify_reply(&String::from_utf8_lossy(&output.stdout)));
-    let Some(id) = id else {
-        let _ = monitor.kill();
-        let _ = monitor.wait();
-        return None;
-    };
-    let stdout = monitor.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        use std::io::BufRead;
-        let mut parser = ActionParser::default();
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Some((invoked, action)) = parser.feed(&line)
-                && invoked == id
-                && action == "stop"
-            {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                break;
-            }
-        }
-    });
+pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
+    let pump = BusPump::connect(BusKind::Session).ok()?;
+    let watch = watch_actions_call().ok()?;
+    pump.call(watch, REPLY_TIMEOUT).ok()?;
+    let notify = notify_call(
+        "Recording screen",
+        "Press Stop recording to finish",
+        &["stop", "Stop recording"],
+        0,
+        None,
+    )
+    .ok()?;
+    let reply = pump.call(notify, REPLY_TIMEOUT).ok();
+    let id = notification_id(reply.as_ref())?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker_shutdown = Arc::clone(&shutdown);
+    let reader = thread::spawn(move || listen_for_stop(pump, id, stop, worker_shutdown));
     Some(StopIndicator {
-        monitor,
+        shutdown,
         reader: Some(reader),
-        id,
     })
 }
 
-const NOTIFY_NAME: &str = "org.freedesktop.Notifications";
-const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
-
-/// Parses the `gdbus call` reply of Notify, for example `(uint32 5,)`.
-pub fn parse_notify_reply(text: &str) -> Option<u32> {
-    let rest = text.trim().strip_prefix("(uint32 ")?;
-    rest.split(',').next()?.trim().parse().ok()
-}
-
-/// Reads `dbus-monitor` output one line at a time. An `ActionInvoked` signal prints a header
-/// line followed by `uint32 <id>` and `string "<action>"` lines.
-#[derive(Default)]
-pub struct ActionParser {
-    armed: bool,
-    id: Option<u32>,
-}
-
-impl ActionParser {
-    pub fn feed(&mut self, line: &str) -> Option<(u32, String)> {
-        if line.starts_with("signal ") {
-            self.armed = line.contains("member=ActionInvoked");
-            self.id = None;
-            return None;
+/// Owns the connection for the whole recording. Stops on a matching action, on shutdown, or
+/// on I/O failure, then removes the notification as best effort.
+fn listen_for_stop(pump: BusPump, id: u32, stop: Arc<AtomicBool>, shutdown: Arc<AtomicBool>) {
+    while !shutdown.load(Ordering::Relaxed) {
+        if pump.wait_ready(POLL_INTERVAL).is_err() {
+            break;
         }
-        if !self.armed {
-            return None;
+        let mut invoked = false;
+        if pump
+            .on_ready(|message| {
+                if is_stop_action(message, id) {
+                    stop.store(true, Ordering::Relaxed);
+                    invoked = true;
+                    MessageDisposition::Handled
+                } else {
+                    MessageDisposition::Unhandled
+                }
+            })
+            .is_err()
+        {
+            break;
         }
-        let text = line.trim();
-        match self.id {
-            None => {
-                self.id = text.strip_prefix("uint32 ")?.trim().parse().ok();
-                None
-            }
-            Some(id) => {
-                let action = text
-                    .strip_prefix("string ")?
-                    .trim()
-                    .trim_matches('"')
-                    .to_owned();
-                self.armed = false;
-                self.id = None;
-                Some((id, action))
-            }
+        if invoked {
+            break;
         }
+    }
+    if let Ok(close) = close_call(id) {
+        let _ = pump.call(close, REPLY_TIMEOUT);
     }
 }
 
 impl Drop for StopIndicator {
     fn drop(&mut self) {
-        let _ = self.monitor.kill();
-        let _ = self.monitor.wait();
+        self.shutdown.store(true, Ordering::Relaxed);
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
-        // Remove the control once recording ends; best effort, the notification may already be gone.
-        let _ = Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                NOTIFY_NAME,
-                "--object-path",
-                NOTIFY_PATH,
-            ])
-            .args([
-                "--method",
-                "org.freedesktop.Notifications.CloseNotification",
-            ])
-            .arg(format!("uint32 {}", self.id))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
     }
 }
 
 #[cfg(test)]
-mod stop_control_tests {
-    use super::{ActionParser, parse_notify_reply};
+mod tests {
+    use super::*;
 
-    #[test]
-    fn notify_reply_yields_the_notification_id() {
-        assert_eq!(parse_notify_reply("(uint32 5,)\n"), Some(5));
-        assert_eq!(parse_notify_reply("(uint32 123456,)"), Some(123_456));
-        assert_eq!(parse_notify_reply("Error: no such method"), None);
-        assert_eq!(parse_notify_reply(""), None);
+    fn signal(id: u32, action: &str, interface: &str, member: &str) -> Message {
+        Message::new_signal(NOTIFY_PATH, interface, member)
+            .expect("valid signal")
+            .append2(id, action)
     }
 
-    fn feed_all(parser: &mut ActionParser, text: &str) -> Vec<(u32, String)> {
-        text.lines().filter_map(|line| parser.feed(line)).collect()
+    fn notify_reply() -> Message {
+        let mut call = Message::new_method_call(NOTIFY_NAME, NOTIFY_PATH, NOTIFY_NAME, "Notify")
+            .expect("valid call");
+        // A locally built call has serial 0; libdbus rejects a reply with reply_serial 0.
+        call.set_serial(1);
+        Message::new_method_return(&call)
+            .expect("method return")
+            .append1(42_u32)
     }
 
     #[test]
-    fn action_invoked_yields_id_and_key() {
-        let signal = "signal time=1 sender=:1.2 -> destination=(null destination) serial=2 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=ActionInvoked\n   uint32 5\n   string \"stop\"\n";
+    fn stop_action_requires_the_right_signal_id_and_key() {
+        let stop = signal(7, "stop", NOTIFY_NAME, "ActionInvoked");
+        assert!(is_stop_action(&stop, 7));
+        assert!(!is_stop_action(&stop, 8)); // stale notification id
+        assert!(!is_stop_action(
+            &signal(7, "other", NOTIFY_NAME, "ActionInvoked"),
+            7
+        ));
+        assert!(!is_stop_action(
+            &signal(7, "stop", NOTIFY_NAME, "NotificationClosed"),
+            7
+        ));
+        assert!(!is_stop_action(
+            &signal(7, "stop", DBUS_NAME, "ActionInvoked"),
+            7
+        ));
+    }
+
+    #[test]
+    fn method_calls_and_malformed_signals_are_ignored() {
+        let call = Message::new_method_call(NOTIFY_NAME, NOTIFY_PATH, NOTIFY_NAME, "ActionInvoked")
+            .expect("valid call");
+        assert!(!is_stop_action(&call, 7));
+        let malformed = Message::new_signal(NOTIFY_PATH, NOTIFY_NAME, "ActionInvoked")
+            .expect("valid signal")
+            .append1("stop");
+        assert!(!is_stop_action(&malformed, 7));
+    }
+
+    #[test]
+    fn absent_or_invalid_notify_reply_degrades_to_none() {
+        assert_eq!(notification_id(None), None); // no daemon answered
+        assert_eq!(notification_id(Some(&notify_reply())), Some(42));
+        let mut call = Message::new_method_call(NOTIFY_NAME, NOTIFY_PATH, NOTIFY_NAME, "Notify")
+            .expect("valid call");
+        call.set_serial(1);
+        let invalid = Message::new_method_return(&call)
+            .expect("method return")
+            .append1("not an id");
+        assert_eq!(notification_id(Some(&invalid)), None);
+    }
+
+    #[test]
+    fn notify_call_carries_all_freedesktop_arguments() {
+        let call = notify_call(
+            "Recording screen",
+            "Press Stop recording to finish",
+            &["stop", "Stop recording"],
+            3000,
+            Some(0),
+        )
+        .expect("valid Notify call");
+        let mut args = call.iter_init();
+        assert_eq!(args.get::<&str>(), Some("FlameWM"));
+        assert!(args.next());
+        assert_eq!(args.get::<u32>(), Some(0));
+        assert!(args.next());
+        assert_eq!(args.get::<&str>(), Some(""));
+        assert!(args.next());
+        assert_eq!(args.get::<&str>(), Some("Recording screen"));
+        assert!(args.next());
+        assert_eq!(args.get::<&str>(), Some("Press Stop recording to finish"));
+        assert!(args.next());
+        let actions = args.get::<Vec<String>>().expect("as action array");
+        assert_eq!(actions, ["stop".to_owned(), "Stop recording".to_owned()]);
+        assert!(args.next());
+        let MessageItem::Dict(hints) = args.get::<MessageItem>().expect("a{sv} hints") else {
+            panic!("hints must be a dict");
+        };
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].0, MessageItem::Str("urgency".to_owned()));
         assert_eq!(
-            feed_all(&mut ActionParser::default(), signal),
-            vec![(5, "stop".to_owned())]
+            hints[0].1,
+            MessageItem::Variant(Box::new(MessageItem::Byte(0)))
         );
+        assert!(args.next());
+        assert_eq!(args.get::<i32>(), Some(3000));
+        assert!(!args.next(), "Notify has exactly eight arguments");
     }
 
     #[test]
-    fn other_signals_and_bodies_are_ignored() {
-        let text = "signal time=1 sender=org.freedesktop.DBus -> destination=:1.1 serial=2 path=/org/freedesktop/DBus; interface=org.freedesktop.DBus; member=NameAcquired\n   string \":1.1\"\n\
-signal time=2 sender=:1.2 -> destination=(null destination) serial=3 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=NotificationClosed\n   uint32 5\n   uint32 2\n";
-        assert_eq!(feed_all(&mut ActionParser::default(), text), []);
-    }
+    fn close_and_watch_calls_carry_exact_arguments() {
+        let close = close_call(9).expect("valid CloseNotification call");
+        assert!(
+            close
+                .member()
+                .is_some_and(|member| &*member == "CloseNotification")
+        );
+        let mut args = close.iter_init();
+        assert_eq!(args.get::<u32>(), Some(9));
+        assert!(!args.next());
 
-    #[test]
-    fn a_stale_value_line_does_not_arm_the_parser() {
-        let text = "   uint32 9\n   string \"stop\"\n";
-        assert_eq!(feed_all(&mut ActionParser::default(), text), []);
+        let watch = watch_actions_call().expect("valid AddMatch call");
+        assert!(watch.member().is_some_and(|member| &*member == "AddMatch"));
+        let mut args = watch.iter_init();
+        assert_eq!(
+            args.get::<&str>(),
+            Some("type='signal',interface='org.freedesktop.Notifications',member='ActionInvoked'")
+        );
+        assert!(!args.next());
     }
 }

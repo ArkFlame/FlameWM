@@ -346,15 +346,19 @@ impl ShellLoop {
                     };
                     // The status popup installs the same glass backdrop as Start, whether or
                     // not Start was opened first.
-                    if let Some(settings) = self.settings_cache.as_ref() {
-                        let percents =
-                            crate::entry::settings_projection::surface_backdrop_percents(settings);
+                    if let Some(percents) = self
+                        .settings_cache
+                        .as_ref()
+                        .map(crate::entry::settings_projection::surface_backdrop_percents)
+                    {
                         let surface = if name == "usage" {
                             self.surfaces.usage
                         } else {
                             self.surfaces.media
                         };
-                        if let Err(error) = runtime.set_popup_backdrop(surface, Some(percents)) {
+                        if let Err(error) =
+                            self.set_popup_backdrop_cached(runtime, surface, percents)
+                        {
                             eprintln!(
                                 "flamewm-shell: {name} backdrop failed (nonfatal): {error:?}"
                             );

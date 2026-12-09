@@ -43,6 +43,11 @@ impl<C: Connection> Wm<'_, C> {
                 if event.count == 0
                     && let Some(client) = self.client_for(event.window)
                 {
+                    // A client-window repaint changes the sampled edge colours. Frame and
+                    // input-child exposes only repaint our own chrome; keep the drag cache.
+                    if event.window == client {
+                        self.client_edges.remove(&client);
+                    }
                     self.paint_chrome(client)?;
                     self.try_start_open(client)?;
                 }
@@ -533,6 +538,13 @@ impl<C: Connection> Wm<'_, C> {
             self.mark_work_area();
             self.reconcile_work_area()?;
             self.publish_workspace_metadata()?;
+            return Ok(());
+        }
+        if atom == self.atoms.wm_protocols {
+            // A client can add/remove WM_DELETE_WINDOW or WM_TAKE_FOCUS at runtime.
+            if let Some(state) = self.clients.get(&window) {
+                state.protocols.borrow_mut().take();
+            }
             return Ok(());
         }
         if window == self.conn.setup().roots[self.screen_num].root {

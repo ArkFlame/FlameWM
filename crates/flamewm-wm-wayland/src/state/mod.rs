@@ -13,6 +13,10 @@ pub(crate) use frame_pacing::{NestedFrame, nested_frame};
 mod outputs;
 mod process;
 mod redraw;
+pub(crate) use redraw::{
+    Invalidation, InvalidationBounds, InvalidationKind, InvalidationReason, InvalidationTarget,
+    RepaintScope, invalidation_is_noop, invalidation_scope,
+};
 mod resize_pacing;
 #[cfg(test)]
 mod tests;
@@ -21,10 +25,116 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Minimum spacing between nested-window paints (about one 60 Hz vblank).
 const WINIT_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Bounded wait for an unresponsive Wayland client to acknowledge a geometry configure.
+///
+/// Mirrors Sway's transaction timer (`transaction.c:874-904` sets it, `:775-793` recovers): the
+/// compositor never waits forever, and the old buffer stays valid until the ack or the deadline.
+pub(crate) const GEOMETRY_ACK_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// The configure values FlameWM derives from one model geometry update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GeometryKey {
+    size: (i32, i32),
+    activated: bool,
+    maximized: bool,
+    fullscreen: bool,
+    client_side: bool,
+}
+
+impl GeometryKey {
+    fn new(
+        size: (i32, i32),
+        activated: bool,
+        maximized: bool,
+        fullscreen: bool,
+        client_side: bool,
+    ) -> Self {
+        Self {
+            size,
+            activated,
+            maximized,
+            fullscreen,
+            client_side,
+        }
+    }
+}
+
+/// One supersedable geometry configure, with a bounded recovery deadline.
+///
+/// The last sent key suppresses identical configure round trips; a newer key replaces the waiting
+/// one instead of queueing a second transaction. No client resource is owned here, so a late ack or
+/// a destroyed surface cannot revive an old transaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GeometryTransaction {
+    sent_id: Option<WindowId>,
+    sent_key: Option<GeometryKey>,
+    waiting_id: Option<WindowId>,
+    serial: Option<u32>,
+    since: Option<Instant>,
+}
+
+impl GeometryTransaction {
+    /// True when this exact geometry was already sent to this window.
+    pub(crate) fn is_duplicate(&self, id: WindowId, key: GeometryKey) -> bool {
+        self.sent_id == Some(id) && self.sent_key == Some(key)
+    }
+
+    /// True while a configure is waiting for an ack or the recovery deadline.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.waiting_id.is_some()
+    }
+
+    pub(crate) fn waiting_id(&self) -> Option<WindowId> {
+        self.waiting_id
+    }
+
+    fn waiting_serial(&self) -> Option<u32> {
+        self.serial
+    }
+
+    /// Records a sent configure as the one outstanding transaction.
+    pub(crate) fn begin(&mut self, id: WindowId, key: GeometryKey, serial: u32, now: Instant) {
+        self.sent_id = Some(id);
+        self.sent_key = Some(key);
+        self.waiting_id = Some(id);
+        self.serial = Some(serial);
+        self.since = Some(now);
+    }
+
+    /// Records a state Smithay found already current, so no configure was sent.
+    pub(crate) fn note_current(&mut self, id: WindowId, key: GeometryKey) {
+        self.sent_id = Some(id);
+        self.sent_key = Some(key);
+    }
+
+    pub(crate) fn expired(&self, now: Instant) -> bool {
+        self.since
+            .is_some_and(|at| now.saturating_duration_since(at) >= GEOMETRY_ACK_TIMEOUT)
+    }
+
+    /// Completes the transaction, whether the client acked or the deadline elapsed.
+    pub(crate) fn finish(&mut self) {
+        self.waiting_id = None;
+        self.serial = None;
+        self.since = None;
+    }
+
+    /// Drops all record of a destroyed window, including a still-waiting configure.
+    pub(crate) fn forget(&mut self, id: WindowId) {
+        if self.waiting_id == Some(id) {
+            self.finish();
+        }
+        if self.sent_id == Some(id) {
+            self.sent_id = None;
+            self.sent_key = None;
+        }
+    }
+}
 
 use flamewm_platform::shortcuts::ShortcutRegistry;
 use flamewm_window_core::dock_reserve::{self, ReserveEdge};
@@ -229,6 +339,12 @@ pub struct State {
     pub pressed_hit: Option<Hit>,
     /// Window whose resize configure a grab deferred; sent once at the next paint.
     pub pending_configure: Option<WindowId>,
+    /// Outstanding geometry configure and the last one sent per window. While it waits, the
+    /// previous valid frame stays on screen instead of being rebuilt for a buffer that has not
+    /// arrived yet.
+    geometry_txn: GeometryTransaction,
+    /// One bounded recovery timer for the outstanding geometry configure.
+    geometry_timer_armed: Cell<bool>,
     /// Rounded snap-target preview, shown only while a move grab targets a snap; hidden on release.
     pub snap_preview: crate::snap_preview::SnapPreview,
     /// `showContentWhileDragging`: live window move (true) or a landing outline only (false).
@@ -277,6 +393,11 @@ pub struct State {
     /// Set by any change that can alter the shell's mirror (windows, focus, settings): the control
     /// service rebuilds and publishes the mirror only then, so pointer motion never pays for it.
     mirror_dirty: Cell<bool>,
+    /// Last accepted invalidation, with stable identity, old/new bounds, reason and revision
+    /// (unified invalidation model, §8.1). Identical work is coalesced until the next paint.
+    last_invalidation: RefCell<Option<Invalidation>>,
+    /// Monotonic revision assigned to each accepted invalidation.
+    invalidation_revision: Cell<u64>,
     /// 60/s repaint gate for pointer-driven resize motion (`resize_pacing`), and whether its
     /// trailing-edge timer is armed. `Copy` so the gate lives in a `Cell` beside the other flags.
     resize_pacing: Cell<resize_pacing::ResizePaintGate<()>>,
@@ -309,6 +430,12 @@ pub struct State {
     pub children: RefCell<Vec<Child>>,
     /// `com.arkflame.FlameWM1` service; installed after the loop exists (see `control::install`).
     pub control: Option<std::rc::Rc<crate::control::Service>>,
+    /// `wp_linux_drm_syncobj_v1` global, owned by the live scanout device. `None` in the nested
+    /// backend and whenever the primary card is gone.
+    #[cfg(feature = "drm")]
+    pub(crate) drm_syncobj: Option<smithay::wayland::drm_syncobj::DrmSyncobjState>,
+    #[cfg(feature = "drm")]
+    pub(crate) drm_syncobj_device: Option<smithay::backend::drm::DrmDeviceFd>,
 }
 
 impl State {
@@ -425,6 +552,8 @@ impl State {
             grab: None,
             pressed_hit: None,
             pending_configure: None,
+            geometry_txn: GeometryTransaction::default(),
+            geometry_timer_armed: Cell::new(false),
             snap_preview: Default::default(),
             show_content_while_dragging,
             snap_preview_enabled,
@@ -449,6 +578,8 @@ impl State {
             winit_frame_at: Cell::new(None),
             winit_frame_armed: Cell::new(false),
             mirror_dirty: Cell::new(true),
+            last_invalidation: RefCell::new(None),
+            invalidation_revision: Cell::new(0),
             resize_pacing: Cell::new(resize_pacing::ResizePaintGate::default()),
             resize_paint_timer_armed: Cell::new(false),
             startup_failure: Cell::new(None),
@@ -472,6 +603,10 @@ impl State {
                 .unwrap_or_default(),
             children: RefCell::new(Vec::new()),
             control: None,
+            #[cfg(feature = "drm")]
+            drm_syncobj: None,
+            #[cfg(feature = "drm")]
+            drm_syncobj_device: None,
         })
     }
 
@@ -836,6 +971,9 @@ impl State {
     pub fn flush_pending_configure(&mut self) {
         // Same once-per-frame point: apply a ring frame the resize pacing deferred.
         self.snap_preview.settle();
+        // A client that acked off the commit path still gets exactly one final paint; an
+        // unresponsive one is recovered by the bounded timer below.
+        self.settle_geometry_transaction(Instant::now());
         if self.grab.is_none() {
             // A finished (or cancelled) drag must not leave a trailing slot for the next one;
             // release already committed the final geometry and asked for its paint.
@@ -877,10 +1015,85 @@ impl State {
         })
     }
 
-    /// Pushes the model rectangle, state flags and server-side decoration mode to the client.
-    pub fn apply_geometry(&mut self, id: WindowId) {
-        let Some(managed) = self.model.get(id).cloned() else {
+    /// True while a geometry configure is waiting for its ack or recovery deadline. Control
+    /// commands use this to avoid rebuilding the scene for a buffer the client has not committed.
+    pub(crate) fn geometry_transaction_pending(&self) -> bool {
+        self.geometry_txn.is_waiting()
+    }
+
+    /// Records the one configure that is now outstanding and arms its bounded recovery timer.
+    fn note_geometry_configure(&mut self, id: WindowId, key: GeometryKey, serial: Serial) {
+        self.geometry_txn
+            .begin(id, key, u32::from(serial), Instant::now());
+        self.arm_geometry_timeout();
+    }
+
+    fn arm_geometry_timeout(&mut self) {
+        if self.geometry_timer_armed.replace(true) {
             return;
+        }
+        let inserted = self.loop_handle.insert_source(
+            smithay::reexports::calloop::timer::Timer::from_duration(GEOMETRY_ACK_TIMEOUT),
+            |_, (), state| {
+                state.geometry_timer_armed.set(false);
+                state.settle_geometry_transaction(Instant::now());
+                smithay::reexports::calloop::timer::TimeoutAction::Drop
+            },
+        );
+        if inserted.is_err() {
+            self.geometry_timer_armed.set(false);
+            // A timer that cannot be installed must not become an unbounded wait.
+            self.geometry_txn.finish();
+            self.request_redraw();
+        }
+    }
+
+    /// True when Smithay no longer lists the tracked serial as unacknowledged.
+    fn geometry_configure_acked(&self, id: WindowId, serial: Option<u32>) -> bool {
+        let Some(serial) = serial else {
+            return true;
+        };
+        let Some(surface) = self.toplevel(id) else {
+            return true;
+        };
+        with_states(surface.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .and_then(|data| data.lock().ok())
+                .is_some_and(|data| {
+                    !data
+                        .pending_configures()
+                        .iter()
+                        .any(|configure| u32::from(configure.serial) == serial)
+                })
+        })
+    }
+
+    /// Completes a geometry transaction on ack, surface destruction or the bounded deadline.
+    /// Final model state is already installed; only the deferred repaint happens here.
+    fn settle_geometry_transaction(&mut self, now: Instant) {
+        let Some(id) = self.geometry_txn.waiting_id() else {
+            return;
+        };
+        let serial = self.geometry_txn.waiting_serial();
+        let done = self.geometry_txn.expired(now)
+            || self.toplevel(id).is_none()
+            || self.geometry_configure_acked(id, serial);
+        if !done {
+            return;
+        }
+        self.geometry_txn.finish();
+        self.request_redraw();
+    }
+
+    /// Pushes the model rectangle, state flags and server-side decoration mode to the client.
+    ///
+    /// Returns `true` when a configure was sent and its repaint was deferred until ack/timeout.
+    pub fn apply_geometry(&mut self, id: WindowId) -> bool {
+        let Some(managed) = self.model.get(id).cloned() else {
+            self.geometry_txn.forget(id);
+            return false;
         };
         let activated = self.focused == Some(id);
         if let Some(window) = self.x11_window(id).cloned() {
@@ -914,11 +1127,25 @@ impl State {
             if current != target {
                 let _ = window.configure(target);
             }
-            return;
+            // X11 has no configure ack; its final state is applied on this call.
+            return false;
         }
         let Some(surface) = self.toplevel(id).cloned() else {
-            return;
+            self.geometry_txn.forget(id);
+            return false;
         };
+        let key = GeometryKey::new(
+            (managed.rect.w, managed.rect.h),
+            activated,
+            managed.mode == Mode::Maximized,
+            managed.mode == Mode::Fullscreen,
+            managed.client_side,
+        );
+        // Smithay still sends the mandatory initial configure; afterwards an identical key is a
+        // duplicate round trip, even when several callers apply the same model change in one turn.
+        if !surface.has_pending_changes() && self.geometry_txn.is_duplicate(id, key) {
+            return false;
+        }
         surface.with_pending_state(|state| {
             state.size = Some(Size::from((managed.rect.w, managed.rect.h)));
             state.decoration_mode = Some(decoration_mode_for(managed.client_side));
@@ -934,7 +1161,17 @@ impl State {
                 managed.mode == Mode::Fullscreen,
             );
         });
-        surface.send_pending_configure();
+        match surface.send_pending_configure() {
+            Some(serial) => {
+                self.note_geometry_configure(id, key, serial);
+                true
+            }
+            None => {
+                // Smithay coalesced this into a state the client already owes or has acked.
+                self.geometry_txn.note_current(id, key);
+                false
+            }
+        }
     }
 
     pub fn layer_initial_configure_sent(surface: &WlSurface) -> bool {
@@ -955,6 +1192,40 @@ impl State {
             return &data.compositor_state;
         }
         missing_client_compositor_state()
+    }
+
+    /// Advertise `wp_linux_drm_syncobj_v1` against the live scanout card. Called from the DRM paint
+    /// path, so renderer rebuild/resume automatically retargets imported timelines to the new fd.
+    #[cfg(feature = "drm")]
+    pub(crate) fn ensure_drm_syncobj(&mut self, device: &smithay::backend::drm::DrmDeviceFd) {
+        use smithay::wayland::drm_syncobj::DrmSyncobjState;
+        if self.drm_syncobj.is_none() {
+            let state = DrmSyncobjState::new::<State>(&self.display, device.clone());
+            self.drm_syncobj = Some(state);
+            self.drm_syncobj_device = Some(device.clone());
+        } else if self.drm_syncobj_device.as_ref() != Some(device) {
+            if let Some(state) = self.drm_syncobj.as_mut() {
+                state.update_device(device.clone());
+            }
+            self.drm_syncobj_device = Some(device.clone());
+        }
+    }
+
+    /// Withdraw the global when the scanout card is gone; clients must fall back to implicit sync.
+    #[cfg(feature = "drm")]
+    pub(crate) fn disable_drm_syncobj(&mut self) {
+        if let Some(state) = self.drm_syncobj.take() {
+            let global = state.into_global();
+            self.display.remove_global::<State>(global);
+        }
+        self.drm_syncobj_device = None;
+    }
+}
+
+#[cfg(feature = "drm")]
+impl smithay::wayland::drm_syncobj::DrmSyncobjHandler for State {
+    fn drm_syncobj_state(&mut self) -> Option<&mut smithay::wayland::drm_syncobj::DrmSyncobjState> {
+        self.drm_syncobj.as_mut()
     }
 }
 
@@ -1241,5 +1512,64 @@ mod missing_client_state_tests {
         let first = std::ptr::from_ref(missing_client_compositor_state());
         let second = std::ptr::from_ref(missing_client_compositor_state());
         assert_eq!(first, second);
+    }
+}
+
+#[cfg(test)]
+mod geometry_transaction_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{GEOMETRY_ACK_TIMEOUT, GeometryKey, GeometryTransaction};
+
+    #[test]
+    fn repeated_identical_geometry_is_suppressed_until_state_changes() {
+        let start = Instant::now();
+        let key = GeometryKey::new((800, 600), true, false, false, false);
+        let mut txn = GeometryTransaction::default();
+
+        assert!(!txn.is_duplicate(7, key));
+        txn.begin(7, key, 41, start);
+        assert!(txn.is_duplicate(7, key));
+        assert!(txn.is_waiting());
+        assert_eq!(txn.waiting_id(), Some(7));
+
+        // A second caller applying the same model state must not send another configure.
+        txn.note_current(7, key);
+        assert!(txn.is_duplicate(7, key));
+
+        let resized = GeometryKey::new((1024, 768), true, false, false, false);
+        assert!(!txn.is_duplicate(7, resized));
+        txn.begin(7, resized, 42, start);
+        assert!(txn.is_duplicate(7, resized));
+    }
+
+    #[test]
+    fn unacknowledged_configure_recovers_at_the_deadline() {
+        let start = Instant::now();
+        let key = GeometryKey::new((800, 600), false, true, false, false);
+        let mut txn = GeometryTransaction::default();
+        txn.begin(9, key, 43, start);
+
+        assert!(!txn.expired(start));
+        assert!(!txn.expired(start + GEOMETRY_ACK_TIMEOUT - Duration::from_millis(1)));
+        assert!(txn.expired(start + GEOMETRY_ACK_TIMEOUT));
+
+        txn.finish();
+        assert!(!txn.is_waiting());
+        assert_eq!(txn.waiting_id(), None);
+        // A late ack cannot revive the finished transaction or send a duplicate configure.
+        assert!(txn.is_duplicate(9, key));
+    }
+
+    #[test]
+    fn destroyed_window_drops_its_waiting_configure() {
+        let key = GeometryKey::new((640, 480), true, false, true, false);
+        let mut txn = GeometryTransaction::default();
+        txn.begin(11, key, 44, Instant::now());
+        assert!(txn.is_waiting());
+
+        txn.forget(11);
+        assert!(!txn.is_waiting());
+        assert!(!txn.is_duplicate(11, key));
     }
 }

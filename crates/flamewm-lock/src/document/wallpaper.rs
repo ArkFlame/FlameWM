@@ -158,10 +158,7 @@ fn cached_cover(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(index) = cache.iter().position(|(cached, _)| *cached == key) {
-            let (_, image) = cache.remove(index);
-            let result = image.clone();
-            cache.push((key, result.clone()));
-            return Some(result);
+            return Some(promote_cached(&mut cache, index, key));
         }
     }
     let natural = decode()?;
@@ -175,6 +172,19 @@ fn cached_cover(
     }
     cache.push((key, image.clone()));
     Some(image)
+}
+
+/// Moves a cache hit out and reinserts one clone as the newest entry. The returned image keeps
+/// the original raster allocation; only the retained copy is cloned, so a hit costs one deep copy
+/// of the full output raster rather than two.
+fn promote_cached<T: Clone>(
+    cache: &mut Vec<(OutputRasterKey, T)>,
+    index: usize,
+    key: OutputRasterKey,
+) -> T {
+    let (_, image) = cache.remove(index);
+    cache.push((key, image.clone()));
+    image
 }
 
 /// Drops the cached output-sized rasters after unlock. A later lock show decodes the same bytes
@@ -437,5 +447,51 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cache hit used to deep-clone the full output raster twice: once for the caller and again
+    /// for the reinserted cache entry. A tracked clone proves the hit costs exactly one copy.
+    #[test]
+    fn a_cache_hit_clones_the_raster_only_once() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(PartialEq)]
+        struct Tracked {
+            id: u32,
+            clones: Rc<Cell<usize>>,
+        }
+
+        impl Clone for Tracked {
+            fn clone(&self) -> Self {
+                self.clones.set(self.clones.get() + 1);
+                Self {
+                    id: self.id,
+                    clones: self.clones.clone(),
+                }
+            }
+        }
+
+        let key = OutputRasterKey {
+            source: "tracked".to_string(),
+            len: 12,
+            mtime_ns: 34,
+            width: 64,
+            height: 36,
+        };
+        let clones = Rc::new(Cell::new(0));
+        let mut cache = vec![(
+            key.clone(),
+            Tracked {
+                id: 7,
+                clones: clones.clone(),
+            },
+        )];
+        let hit = super::promote_cached(&mut cache, 0, key.clone());
+        assert_eq!(hit.id, 7);
+        assert_eq!(clones.get(), 1, "a hit must clone once, not twice");
+        assert_eq!(cache.len(), 1);
+        assert!(cache[0].0 == key, "the hit is reinserted as newest");
+        assert_eq!(cache[0].1.id, 7);
     }
 }

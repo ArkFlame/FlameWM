@@ -1,9 +1,19 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use flamewm_api::applications::DesktopApplication;
 use flamewm_api::{OutputId, PanelEdge, Rect};
 use flamewm_ui_core::style::ShellMetrics;
 use flamewm_ui_core::{PopoverDirection, anchor_popover};
 
 use crate::popup::work_area_for_panel;
+
+/// Globally unique model generation. Live models, clones and models at recycled addresses
+/// can never share one value, so projection caches keyed on it cannot go stale.
+static NEXT_MODEL_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_generation() -> u64 {
+    NEXT_MODEL_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartCategory {
@@ -289,7 +299,7 @@ impl<'a> StartModel {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct StartModel {
     applications: Vec<DesktopApplication>,
     entries: Vec<StartEntry>,
@@ -298,12 +308,29 @@ pub struct StartModel {
     /// Desktop application ids in the Favorites category, in the persisted order.
     favorites: Vec<String>,
     query: String,
-    /// Bumped on every application-set replacement so callers can key caches on it.
+    /// Fresh on every application-set or favorites change so callers can key caches on it.
     generation: u64,
     /// Current list presentation; changed by the start view events.
     pub view: StartView,
     /// Input: whether Start opens in All Programs (applied by `set_show_all_by_default`).
     pub show_all_by_default: bool,
+}
+
+impl Clone for StartModel {
+    fn clone(&self) -> Self {
+        // A clone is a new live model, so it gets a new generation instead of sharing one
+        // with its source (and potentially colliding with a later rebuild of the source).
+        Self {
+            applications: self.applications.clone(),
+            entries: self.entries.clone(),
+            sorted: self.sorted.clone(),
+            favorites: self.favorites.clone(),
+            query: self.query.clone(),
+            generation: fresh_generation(),
+            view: self.view,
+            show_all_by_default: self.show_all_by_default,
+        }
+    }
 }
 
 impl StartModel {
@@ -315,7 +342,7 @@ impl StartModel {
             sorted: Vec::new(),
             favorites: Vec::new(),
             query: String::new(),
-            generation: 0,
+            generation: fresh_generation(),
             view: StartView::Categories,
             show_all_by_default: false,
         };
@@ -351,7 +378,7 @@ impl StartModel {
             }
         }
         self.favorites = kept;
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = fresh_generation();
     }
 
     #[must_use]
@@ -465,7 +492,7 @@ impl StartModel {
     fn rebuild(&mut self) {
         self.entries = self.applications.iter().map(StartEntry::build).collect();
         self.sorted = sorted_indices(&self.entries);
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = fresh_generation();
     }
 
     /// Changes whenever the application set is replaced; equal values mean equal indices.
@@ -592,6 +619,20 @@ mod tests {
             icon_name: String::new(),
             categories: Vec::new(),
         }
+    }
+
+    #[test]
+    fn model_generations_are_unique_across_models_clones_and_mutations() {
+        let app = application("Editor");
+        let id = app.id.as_str().to_owned();
+        let first = StartModel::new(vec![app]);
+        let second = StartModel::new(vec![application("Editor")]);
+        let clone = first.clone();
+        let mut mutated = first.clone();
+        mutated.set_favorites(vec![id]);
+        assert_ne!(first.generation(), second.generation());
+        assert_ne!(first.generation(), clone.generation());
+        assert_ne!(clone.generation(), mutated.generation());
     }
 
     #[test]

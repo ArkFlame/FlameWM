@@ -75,6 +75,7 @@ fontdue.workspace = true
 # Real-hardware tty backend (logind session over D-Bus, udev, DRM/KMS, GBM, libinput). Needs the libinput,
 # libgbm and libdrm development files at build time only; selected at runtime with FLAMEWM_WAYLAND_BACKEND=drm.
 # No libseat: the session comes from systemd-logind, so the binary links only desktop-stock libraries.
+multi-gpu = ["drm", "smithay/renderer_multi"]
 drm = [
     "dep:dbus",
     "smithay/backend_drm",

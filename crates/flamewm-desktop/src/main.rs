@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,7 @@ use flamewm_desktop_core::selection::{
 };
 use flamewm_desktop_core::sticky_persistence;
 use flamewm_desktop_core::trash::{Trash, TrashLocation, TrashScope};
+use flamewm_desktop_core::watcher::{WatchBatch, WatchEvent, WatchEventKind, reduce};
 use flamewm_integrations_linux::icons::IconKey;
 use flamewm_profiler::{CounterPoint, MemoryGauge, ProfilePoint, report_window};
 use flamewm_reactor::{FdAction, Reactor};
@@ -760,6 +762,68 @@ fn register_workspace_signals(
     }
 }
 
+/// Native event to the shared watcher contract. Overflow and watch invalidation carry no path;
+/// move cookies survive so the reducer can keep a rename as one pair.
+fn watch_event(event: &inotify::Event<&OsStr>) -> Option<WatchEvent> {
+    let kind = if event.mask.intersects(inotify::EventMask::Q_OVERFLOW) {
+        WatchEventKind::Overflow
+    } else if event.mask.intersects(
+        inotify::EventMask::IGNORED
+            | inotify::EventMask::DELETE_SELF
+            | inotify::EventMask::MOVE_SELF,
+    ) {
+        WatchEventKind::Invalidated
+    } else if event.mask.intersects(inotify::EventMask::MOVED_FROM) {
+        WatchEventKind::MoveFrom
+    } else if event.mask.intersects(inotify::EventMask::MOVED_TO) {
+        WatchEventKind::MoveTo
+    } else if event.mask.intersects(inotify::EventMask::CREATE) {
+        WatchEventKind::Create
+    } else if event.mask.intersects(inotify::EventMask::DELETE) {
+        WatchEventKind::Delete
+    } else if event.mask.intersects(
+        inotify::EventMask::MODIFY | inotify::EventMask::CLOSE_WRITE | inotify::EventMask::ATTRIB,
+    ) {
+        WatchEventKind::Modify
+    } else {
+        return None;
+    };
+    Some(WatchEvent {
+        kind,
+        path: event.name.map(PathBuf::from).unwrap_or_default(),
+        cookie: event.cookie,
+    })
+}
+
+fn note_watch_path(path: &Path, note: impl Fn(&OsStr)) {
+    if let Some(name) = path.file_name() {
+        note(name);
+    }
+}
+
+/// A full re-check discards the capped `touched` set: the model rescan is the authority for final
+/// filesystem state, and launcher metadata restats every entry once `overflow` is noted. Without a
+/// rescan, only the touched names and both ends of paired renames are handed to the cache.
+fn apply_watch_batch(
+    batch: WatchBatch,
+    note: impl Fn(&OsStr),
+    full_rescan: impl FnOnce(),
+    dirty: &AtomicBool,
+) {
+    if batch.requires_rescan || batch.watcher_invalidated {
+        full_rescan();
+    } else {
+        for (from, to) in batch.renames {
+            note_watch_path(&from, &note);
+            note_watch_path(&to, &note);
+        }
+        for path in batch.touched {
+            note_watch_path(&path, &note);
+        }
+    }
+    dirty.store(true, Ordering::Release);
+}
+
 fn register_inotify(
     reactor: &mut Reactor,
     inotify: inotify::Inotify,
@@ -770,34 +834,40 @@ fn register_inotify(
         .register_fd_with_source_action(inotify, calloop::Interest::READ, move |_, source, _| {
             let mut buffer = [0u8; 4096];
             let mut changed = false;
+            let mut events = Vec::new();
             inotify_wakeup_counter().increment();
             loop {
                 match source.read_events(&mut buffer) {
-                    Ok(events) => {
-                        let mut events = events.peekable();
-                        if events.peek().is_none() {
+                    Ok(batch) => {
+                        let mut read_any = false;
+                        for event in batch {
+                            read_any = true;
+                            if let Some(typed) = watch_event(&event) {
+                                events.push(typed);
+                            }
+                        }
+                        if !read_any {
                             break;
                         }
                         changed = true;
-                        // Recording names lets the rescan reuse stat results for untouched
-                        // entries; an overflow dropped events, so every entry is re-checked.
-                        for event in events {
-                            if event.mask.intersects(inotify::EventMask::Q_OVERFLOW) {
-                                changed_paths.note_overflow();
-                            } else if let Some(name) = event.name {
-                                changed_paths.note(name);
-                            }
-                        }
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                     Err(_) => break,
                 }
             }
             if changed {
-                dirty.store(true, Ordering::Release);
+                // One reduce per drained burst: a rename split across 4 KiB buffers still pairs by
+                // cookie, and the dirty flag keeps one model rescan per burst.
+                let note_paths = Arc::clone(&changed_paths);
+                apply_watch_batch(
+                    reduce(&events),
+                    move |name| note_paths.note(name),
+                    || changed_paths.note_overflow(),
+                    &dirty,
+                );
             }
-            // Rearm until fd close/IGNORE/Q_OVERFLOW self-delete; level
-            // trigger keeps one rescan per burst via reduce below.
+            // Rearm until fd close/IGNORE/Q_OVERFLOW self-delete; level trigger keeps one
+            // authoritative rescan per burst.
             FdAction::Continue
         })
         .map_err(|error| format!("register inotify: {error}"))?;
@@ -1050,3 +1120,157 @@ mod rename_button_tests;
 #[cfg(test)]
 #[path = "tests/workspace_menu_lifetime_tests.rs"]
 mod workspace_menu_lifetime_tests;
+
+#[cfg(test)]
+mod watcher_reduce_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::atomic::AtomicUsize;
+
+    fn apply(events: &[WatchEvent]) -> (usize, Vec<OsString>, bool) {
+        let dirty = AtomicBool::new(false);
+        let names = Mutex::new(Vec::new());
+        let full = AtomicUsize::new(0);
+        apply_watch_batch(
+            reduce(events),
+            |name| names.lock().unwrap().push(name.to_os_string()),
+            || {
+                full.fetch_add(1, Ordering::Relaxed);
+            },
+            &dirty,
+        );
+        (
+            full.load(Ordering::Relaxed),
+            names.into_inner().unwrap(),
+            dirty.load(Ordering::Acquire),
+        )
+    }
+
+    #[test]
+    fn capped_burst_forces_one_full_rescan_and_ignores_touched() {
+        let events: Vec<_> = (0..512)
+            .map(|index| WatchEvent {
+                kind: WatchEventKind::Create,
+                path: PathBuf::from(format!("new/{index}")),
+                cookie: 0,
+            })
+            .collect();
+        let (full, names, dirty) = apply(&events);
+        assert_eq!(full, 1, "one authoritative recheck for the capped burst");
+        assert!(names.is_empty(), "touched must be ignored after a rescan");
+        assert!(dirty, "the model still rescans once for the burst");
+    }
+
+    #[test]
+    fn paired_rename_notes_both_ends_without_full_rescan() {
+        let events = [
+            WatchEvent {
+                kind: WatchEventKind::MoveFrom,
+                path: PathBuf::from("old.desktop"),
+                cookie: 11,
+            },
+            WatchEvent {
+                kind: WatchEventKind::MoveTo,
+                path: PathBuf::from("new.desktop"),
+                cookie: 11,
+            },
+        ];
+        let (full, names, dirty) = apply(&events);
+        assert_eq!(full, 0);
+        assert_eq!(
+            names,
+            vec![OsString::from("old.desktop"), OsString::from("new.desktop")]
+        );
+        assert!(dirty);
+    }
+
+    #[test]
+    fn overflow_event_forces_authoritative_recheck() {
+        let events = [WatchEvent {
+            kind: WatchEventKind::Overflow,
+            path: PathBuf::new(),
+            cookie: 0,
+        }];
+        let (full, names, dirty) = apply(&events);
+        assert_eq!(full, 1);
+        assert!(names.is_empty());
+        assert!(dirty);
+    }
+
+    #[test]
+    fn invalidated_and_mixed_rename_burst_discards_stale_notes_with_one_rescan() {
+        let events = [
+            WatchEvent {
+                kind: WatchEventKind::MoveFrom,
+                path: PathBuf::from("old.desktop"),
+                cookie: 3,
+            },
+            WatchEvent {
+                kind: WatchEventKind::MoveTo,
+                path: PathBuf::from("new.desktop"),
+                cookie: 3,
+            },
+            WatchEvent {
+                kind: WatchEventKind::Invalidated,
+                path: PathBuf::new(),
+                cookie: 0,
+            },
+            WatchEvent {
+                kind: WatchEventKind::Create,
+                path: PathBuf::from("extra.desktop"),
+                cookie: 0,
+            },
+        ];
+        let (full, names, dirty) = apply(&events);
+        assert_eq!(full, 1, "watch invalidation is one authoritative recheck");
+        assert!(
+            names.is_empty(),
+            "stale rename/touched notes must be dropped"
+        );
+        assert!(dirty);
+
+        let mut overflowed = events.to_vec();
+        overflowed[2].kind = WatchEventKind::Overflow;
+        let (full, names, dirty) = apply(&overflowed);
+        assert_eq!(full, 1);
+        assert!(names.is_empty());
+        assert!(dirty);
+    }
+
+    #[test]
+    fn unmatched_moves_across_wakeups_fall_back_to_both_endpoints() {
+        let dirty = AtomicBool::new(false);
+        let names = Mutex::new(Vec::new());
+        let full = AtomicUsize::new(0);
+        let note = |name: &OsStr| names.lock().unwrap().push(name.to_os_string());
+        let full_inc = || {
+            full.fetch_add(1, Ordering::Relaxed);
+        };
+        apply_watch_batch(
+            reduce(&[WatchEvent {
+                kind: WatchEventKind::MoveFrom,
+                path: PathBuf::from("old.desktop"),
+                cookie: 5,
+            }]),
+            &note,
+            &full_inc,
+            &dirty,
+        );
+        apply_watch_batch(
+            reduce(&[WatchEvent {
+                kind: WatchEventKind::MoveTo,
+                path: PathBuf::from("new.desktop"),
+                cookie: 5,
+            }]),
+            &note,
+            &full_inc,
+            &dirty,
+        );
+        assert_eq!(full.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            names.into_inner().unwrap(),
+            vec![OsString::from("old.desktop"), OsString::from("new.desktop")]
+        );
+        assert!(dirty.load(Ordering::Acquire));
+    }
+}

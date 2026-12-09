@@ -61,12 +61,16 @@ fn program_cache() -> &'static ProgramCache {
 }
 
 fn available_program(program: &str) -> Option<PathBuf> {
-    let mut cache = program_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cached) = cache.get(program) {
-        return cached.clone();
+    {
+        let cache = program_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cache.get(program) {
+            return cached.clone();
+        }
     }
+    // Resolve outside the lock: the PATH sweep stats every directory on the UI thread,
+    // so holding the cache mutex across it would block every other provider query.
     let found = std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
             .map(|directory| directory.join(program))
@@ -76,7 +80,10 @@ fn available_program(program: &str) -> Option<PathBuf> {
                 })
             })
     });
-    cache.insert(program.to_owned(), found.clone());
+    program_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(program.to_owned(), found.clone());
     found
 }
 

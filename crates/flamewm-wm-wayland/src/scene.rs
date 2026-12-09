@@ -8,6 +8,10 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point};
 use smithay::wayland::shell::wlr_layer::Layer;
 
+use smithay::output::Output;
+
+#[cfg(feature = "drm")]
+use crate::model::Managed;
 use crate::model::{Mode, WindowId};
 use crate::state::State;
 use crate::xwayland::Kind;
@@ -57,6 +61,17 @@ pub(crate) fn compose_front_to_back<T>(
 /// the same output, or it would deadlock on the map lock.
 pub(crate) fn walk_front_to_back<T>(
     state: &State,
+    visit: impl FnMut(SceneItem) -> Option<T>,
+) -> Option<T> {
+    walk_front_to_back_on(state, &state.output, visit)
+}
+
+/// Same traversal, but anchored on a specific output. The DRM presentation gate must use the
+/// order that output actually paints: a window fullscreen on another connector cannot make this
+/// one eligible for plane scanout.
+pub(crate) fn walk_front_to_back_on<T>(
+    state: &State,
+    output: &Output,
     mut visit: impl FnMut(SceneItem) -> Option<T>,
 ) -> Option<T> {
     macro_rules! emit {
@@ -76,7 +91,7 @@ pub(crate) fn walk_front_to_back<T>(
         .is_some_and(|window| window.mode == Mode::Fullscreen);
     // 1. Overlay layer surfaces always lead; Top layer surfaces follow unless fullscreen covers them.
     {
-        let map = layer_map_for_output(&state.output);
+        let map = layer_map_for_output(output);
         let groups: &[Layer] = if fullscreen_top {
             &[Layer::Overlay]
         } else {
@@ -125,7 +140,7 @@ pub(crate) fn walk_front_to_back<T>(
     // 3b. Under a fullscreen top window, the Top layers and docks that were held back.
     if fullscreen_top {
         {
-            let map = layer_map_for_output(&state.output);
+            let map = layer_map_for_output(output);
             for surface in map
                 .layers()
                 .rev()
@@ -152,7 +167,7 @@ pub(crate) fn walk_front_to_back<T>(
     }
     // 4. Background and Bottom layer surfaces, then 5. the desktop and other below windows.
     {
-        let map = layer_map_for_output(&state.output);
+        let map = layer_map_for_output(output);
         for surface in map
             .layers()
             .rev()
@@ -188,6 +203,50 @@ pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
         None
     });
     out
+}
+
+/// Front-to-back order for one output, used by the DRM presentation gate.
+#[cfg(feature = "drm")]
+pub(crate) fn front_to_back_on(state: &State, output: &Output) -> Vec<SceneItem> {
+    let mut out = Vec::new();
+    walk_front_to_back_on::<()>(state, output, |item| {
+        out.push(item);
+        None
+    });
+    out
+}
+
+/// The first managed owner on `output` when it is fullscreen, plus whether anything at all is
+/// painted above it. Overlay layers, unmanaged menus and tooltips, and popup trees all count: a
+/// fullscreen window on another connector is invisible here, so it cannot make this output
+/// eligible. Owned here because stack order is this module's contract.
+#[cfg(feature = "drm")]
+pub(crate) struct FullscreenTop<'a> {
+    pub id: WindowId,
+    pub window: &'a Managed,
+    pub occluded: bool,
+}
+
+#[cfg(feature = "drm")]
+pub(crate) fn fullscreen_top_on<'a>(
+    state: &'a State,
+    output: &Output,
+) -> Option<FullscreenTop<'a>> {
+    let mut above = false;
+    for item in front_to_back_on(state, output) {
+        match item {
+            SceneItem::Managed(id) => {
+                let window = state.model.get(id)?;
+                return (window.mode == Mode::Fullscreen).then_some(FullscreenTop {
+                    id,
+                    window,
+                    occluded: above,
+                });
+            }
+            _ => above = true,
+        }
+    }
+    None
 }
 
 #[cfg(test)]

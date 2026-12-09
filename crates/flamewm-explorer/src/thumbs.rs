@@ -86,16 +86,30 @@ impl ThumbKey {
 /// Source kind for a path: raster (png/jpg/jpeg/gif/webp), SVG, ICO or `.desktop`.
 /// PPM stays excluded: it is a development format, not a document a file manager previews.
 pub fn thumb_format(path: &Path) -> Option<ThumbFormat> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "svg" => Some(ThumbFormat::Svg),
-        "ico" | "cur" => Some(ThumbFormat::Ico),
-        "desktop" => Some(ThumbFormat::Desktop),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" => {
-            ImageSourceFormat::from_extension(path).map(ThumbFormat::Raster)
-        }
-        _ => None,
+    // Case-fold in place: this runs for every visible row (and again at decode time),
+    // so `to_ascii_lowercase` plus the decoder's own copy were two short String allocations per row.
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("svg") {
+        return Some(ThumbFormat::Svg);
     }
+    if ext.eq_ignore_ascii_case("ico") || ext.eq_ignore_ascii_case("cur") {
+        return Some(ThumbFormat::Ico);
+    }
+    if ext.eq_ignore_ascii_case("desktop") {
+        return Some(ThumbFormat::Desktop);
+    }
+    let raster = if ext.eq_ignore_ascii_case("png") {
+        ImageSourceFormat::Png
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        ImageSourceFormat::Jpeg
+    } else if ext.eq_ignore_ascii_case("gif") {
+        ImageSourceFormat::Gif
+    } else if ext.eq_ignore_ascii_case("webp") {
+        ImageSourceFormat::Webp
+    } else {
+        return None;
+    };
+    Some(ThumbFormat::Raster(raster))
 }
 
 fn read_uint(bytes: &[u8], at: usize, len: usize, big_endian: bool) -> Option<u32> {

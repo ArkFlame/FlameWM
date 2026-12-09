@@ -1,5 +1,8 @@
 //! SVG decode via resvg/usvg + tiny-skia. Alpha is preserved.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use crate::{RgbaImage, SvgColorScheme, check_size_limits, unpremultiply_swapped_in_place};
 
 /// Returns true when the SVG references a themeable color scheme.
@@ -92,13 +95,35 @@ fn sheet_css(scheme: &SvgColorScheme) -> String {
     css
 }
 
-fn render_inner(
+/// Parsed trees are immutable while rasterising; at most this many distinct
+/// byte/scheme pairs are kept per thread, oldest first, so the cache is bounded.
+const TREE_CACHE_CAP: usize = 8;
+
+thread_local! {
+    static TREES: RefCell<Vec<(Rc<[u8]>, Option<SvgColorScheme>, Rc<resvg::usvg::Tree>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Parses `bytes` once per exact byte/scheme pair. Rasterisation only borrows the
+/// tree, so later renders at other sizes reuse the same parse without changing pixels.
+fn cached_tree(
     bytes: &[u8],
-    width: u32,
-    height: u32,
     scheme: Option<&SvgColorScheme>,
-) -> Result<RgbaImage, String> {
-    check_size_limits(width, height)?;
+) -> Result<Rc<resvg::usvg::Tree>, String> {
+    let key_scheme = scheme.copied();
+    let hit = TREES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let index = cache.iter().position(|(cached, cached_scheme, _)| {
+            *cached_scheme == key_scheme && cached.as_ref() == bytes
+        })?;
+        let entry = cache.remove(index);
+        let tree = Rc::clone(&entry.2);
+        cache.push(entry); // Most recently used last.
+        Some(tree)
+    });
+    if let Some(tree) = hit {
+        return Ok(tree);
+    }
     let mut options = resvg::usvg::Options::default();
     if let Some(scheme) = scheme {
         options.style_sheet = Some(sheet_css(scheme));
@@ -110,6 +135,25 @@ fn render_inner(
     } else {
         resvg::usvg::Tree::from_data_nested(bytes, &options).map_err(|error| error.to_string())?
     };
+    let tree = Rc::new(tree);
+    TREES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= TREE_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((Rc::from(bytes), key_scheme, Rc::clone(&tree)));
+    });
+    Ok(tree)
+}
+
+fn render_inner(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    scheme: Option<&SvgColorScheme>,
+) -> Result<RgbaImage, String> {
+    check_size_limits(width, height)?;
+    let tree = cached_tree(bytes, scheme)?;
     let (svg_width, svg_height) = finite_size(&tree)?;
     // Supersample small taskbar/menu SVGs to preserve subpixel edges.
     // Larger images retain the original single-pass raster path.
@@ -171,6 +215,10 @@ mod tests {
     fn fixture(path: &str) -> Vec<u8> {
         let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
         std::fs::read(full).expect("SVG fixture")
+    }
+
+    fn clear_tree_cache() {
+        TREES.with(|cache| cache.borrow_mut().clear());
     }
 
     fn alpha_coverage(image: &RgbaImage) -> u32 {
@@ -285,6 +333,39 @@ mod tests {
         );
         assert!(count_near(&themed, [0xef, 0x40, 0x48], 32) > 200);
         assert!(count_near(&plain, [0x3d, 0xae, 0xe9], 32) > 200);
+    }
+
+    #[test]
+    fn tree_cache_reuses_exact_bytes_and_scheme_and_stays_bounded() {
+        clear_tree_cache();
+        let bytes = fixture(FIXTURE);
+        let scheme = SvgColorScheme::flame_default();
+        let first = render_with_color_scheme(&bytes, 16, 16, &scheme).unwrap();
+        assert_eq!(TREES.with(|cache| cache.borrow().len()), 1);
+        let again = render_with_color_scheme(&bytes, 24, 24, &scheme).unwrap();
+        assert_eq!(
+            TREES.with(|cache| cache.borrow().len()),
+            1,
+            "same bytes and scheme must reuse the parsed tree"
+        );
+        assert_eq!((again.width, again.height), (24, 24));
+        assert_eq!(
+            render_with_color_scheme(&bytes, 16, 16, &scheme)
+                .unwrap()
+                .pixels,
+            first.pixels,
+            "cache hits must not change pixels"
+        );
+        let mut other = scheme;
+        other.highlight = [1, 2, 3, 255];
+        render_with_color_scheme(&bytes, 16, 16, &other).unwrap();
+        assert_eq!(TREES.with(|cache| cache.borrow().len()), 2);
+        for i in 0..TREE_CACHE_CAP + 3 {
+            let mut varied = scheme;
+            varied.text = [i as u8, 0, 0, 255];
+            render_with_color_scheme(&bytes, 8, 8, &varied).unwrap();
+        }
+        assert!(TREES.with(|cache| cache.borrow().len()) <= TREE_CACHE_CAP);
     }
 
     #[test]

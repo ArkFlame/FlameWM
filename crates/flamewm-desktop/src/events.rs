@@ -305,7 +305,7 @@ pub(crate) fn handle_surface(
                 let bounds = rubber_bounds(state);
                 let point = pointer_point(action, bounds);
                 let rect = normalized_selection_rect(start, point, bounds);
-                state.selection.set_rubber(rect);
+                // `apply_rubber_hits` sets the rect and rescans only when it actually changes.
                 let moved = rect.width > 0 || rect.height > 0;
                 if !blank_release_keeps_selection(action.ctrl_down(), action.shift_down(), moved) {
                     apply_rubber_hits(document, state, rect)?;
@@ -569,17 +569,15 @@ pub(crate) fn apply_pending_rubber(
     state: &mut DesktopState,
 ) -> Result<(), String> {
     let Some(point) = state.rubber_pending.take() else {
+        rubber_scan_hit();
         return Ok(());
     };
     let Some(start) = state.selection_start else {
+        rubber_scan_hit();
         return Ok(());
     };
     let rect = normalized_selection_rect(start, point, rubber_bounds(state));
-    // Same rubber rect means same hit set and overlay: nothing to do.
-    if state.selection.rubber() == Some(rect) {
-        return Ok(());
-    }
-    state.selection.set_rubber(rect);
+    // Equal-rect no-op lives in `apply_rubber_hits`, so release and motion share one guard.
     apply_rubber_hits(document, state, rect)?;
     let visible = rubber_visible(
         point.x as f32 - start.x as f32,

@@ -132,8 +132,11 @@ pub fn project_panel_geometry(
     let capacity = crate::projection::task_slot_capacity_for_view(&view);
     let (rendered, overflow) =
         crate::projection::task_slot_split(slot_count, view.items.activities, capacity);
-    for index in 0..TASK_SLOT_COUNT {
-        document.visible(&format!("task-slot-{}", index + 1), index < rendered)?;
+    for (index, id) in crate::projection::PanelView::TASK_SLOT_IDS
+        .iter()
+        .enumerate()
+    {
+        document.visible(*id, index < rendered)?;
     }
     crate::projection::project_task_slots_extent(
         document,

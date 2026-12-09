@@ -711,11 +711,14 @@ impl ShellLoop {
     }
 
     /// Installs the Start popup backdrop percents; the snapshot itself is captured on each first show.
-    pub(super) fn apply_start_backdrop(&self, runtime: &mut SurfaceRuntime) {
-        let Some(settings) = self.settings_cache.as_ref() else {
+    pub(super) fn apply_start_backdrop(&mut self, runtime: &mut SurfaceRuntime) {
+        let percents = self
+            .settings_cache
+            .as_ref()
+            .map(crate::entry::settings_projection::surface_backdrop_percents);
+        let Some(percents) = percents else {
             return;
         };
-        let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);
         // The media and AI-usage popovers use the same frosted surface as Start and the
         // context menus; without it they were fully transparent glass-less rectangles.
         for (name, surface) in [
@@ -724,7 +727,7 @@ impl ShellLoop {
             ("media", self.surfaces.media),
             ("usage", self.surfaces.usage),
         ] {
-            if let Err(error) = runtime.set_popup_backdrop(surface, Some(percents)) {
+            if let Err(error) = self.set_popup_backdrop_cached(runtime, surface, percents) {
                 eprintln!("flamewm-shell: {name} backdrop failed (nonfatal): {error:?}");
             }
         }

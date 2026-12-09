@@ -26,8 +26,8 @@ fn partial_fill_clip(part: Rect, region: Option<Rect>) -> Option<Rect> {
 }
 
 use super::damage_plan::{
-    PixelRegion, RedrawPlan, RegionInput, command_bounds, diff_strips, plan_region_paint,
-    region_translucent,
+    DamagePaintPlan, PixelRegion, RedrawPlan, RegionInput, command_bounds, damage_buffer_from_base,
+    diff_strips, plan_damage_paint, plan_region_paint, region_translucent,
 };
 
 use flamewm_render_core::{ImageTreatment, PaintCommand};
@@ -73,6 +73,26 @@ use crate::native::coverage::{build_coverage, build_coverage_scaled};
 use crate::xshape::ClipRect;
 
 use flamewm_image_core::blur::BlurScratch;
+
+/// State written when `redraw` finishes. The Expose fast path may reuse the bound backbuffer only
+/// for a full frame; a region frame mixes old and new pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RedrawFinishPlan {
+    pub(crate) base_valid: bool,
+}
+
+/// Pure finish decision shared by the redraw write and its Expose regression test.
+pub(crate) fn redraw_finish_plan(used: RedrawPlan) -> RedrawFinishPlan {
+    RedrawFinishPlan {
+        base_valid: matches!(used, RedrawPlan::Full),
+    }
+}
+
+/// The exact latch write performed at the end of `redraw`, exposed so Expose tests drive the
+/// production path instead of restating the plan in a tautology.
+pub(crate) fn write_redraw_finish(latch: &mut bool, used: RedrawPlan) {
+    *latch = redraw_finish_plan(used).base_valid;
+}
 
 /// Fingerprint of retained scroll state for the paint cache key.
 /// Revision alone is not enough: scroll writes are light-touch.
@@ -262,6 +282,7 @@ impl X11App {
         let backdrop_unchanged = self.window_backdrop_unchanged();
         let mut plan = RedrawPlan::Full;
         let mut strips: Vec<PixelRegion> = Vec::new();
+        let mut draw_cost = 0u64;
         if !cache_valid {
             self.ensure_xft();
             let Some(layout) = self.layout.as_mut() else {
@@ -316,6 +337,9 @@ impl X11App {
                         .unwrap_or_default();
                 }
             }
+            // Real scene complexity for one command-replay pass, measured from the same rebuilt
+            // list the region painter will borrow; not a zero placeholder.
+            draw_cost = fresh.len() as u64;
             self.cached_paint = Some(CachedPaint {
                 commands: fresh,
                 revision: document.revision(),
@@ -340,26 +364,28 @@ impl X11App {
         // clears and repaints every pixel, so it is the safe fallback.
         let mut region_done = None;
         if let RedrawPlan::Region(region) = plan {
-            self.region_base_valid = false;
-            // Edge strips when only a rect moved (marquee); else the one bounding box.
-            if strips.is_empty() {
-                strips.push(region);
-            }
-            let mut total = 0;
-            let mut failed = None;
-            let last = strips.len() - 1;
-            for (index, strip) in strips.iter().enumerate() {
-                match unsafe { self.paint_region(*strip, document, scale, index == last) } {
-                    Ok(visits) => total += visits,
-                    Err(error) => {
-                        failed = Some(error);
-                        break;
+            // Real base freshness, real command count and the frame role feed the §8.6 cost model;
+            // it keeps precise rings, merges them, or sends the frame to the full painter.
+            let paint_plan = plan_damage_paint(
+                region,
+                strips,
+                (self.width, self.height),
+                damage_buffer_from_base(base_valid),
+                draw_cost,
+                interaction_only,
+                force_full,
+            );
+            match paint_plan {
+                DamagePaintPlan::Regions(regions) => {
+                    self.region_base_valid = false;
+                    match unsafe { self.paint_regions(&regions, document, scale, true) } {
+                        Ok(visits) => region_done = Some((plan, visits)),
+                        Err(error) => eprintln!("FLAMEWM_RENDER_REGION fallback reason={error}"),
                     }
                 }
-            }
-            match failed {
-                None => region_done = Some((plan, total)),
-                Some(error) => eprintln!("FLAMEWM_RENDER_REGION fallback reason={error}"),
+                // A final frame, stale base or cheaper full repaint goes through paint_full below,
+                // which always presents and restores the full-base latch.
+                DamagePaintPlan::Full => {}
             }
         }
         // Paranoid mode (FLAMEWM_PARANOID_DAMAGE=1): keep the region frame, then present a full repaint of
@@ -387,7 +413,10 @@ impl X11App {
         unsafe { self.bind_presented_backbuffer_as_window_background()? };
         self.presented_size = Some((self.width, self.height));
         if self.role == X11WindowRole::Desktop {
-            unsafe { self.publish_desktop_frame() };
+            // Incremental strips (cursor, marquee, selection toggles) repaint the same
+            // framebuffer in place; they must not publish a new desktop frame serial.
+            let incremental = matches!(&used, RedrawPlan::Region(_));
+            unsafe { self.publish_desktop_frame(incremental) };
         }
         // Single shape per changed frame, from retained commands.
         {
@@ -407,7 +436,7 @@ impl X11App {
         self.render_counters
             .record(used, (self.width, self.height), visits, true);
         self.record_window_backdrop_painted();
-        self.region_base_valid = true;
+        write_redraw_finish(&mut self.region_base_valid, used);
         Ok(())
     }
 }

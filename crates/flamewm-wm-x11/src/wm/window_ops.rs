@@ -55,13 +55,27 @@ impl<C: Connection> Wm<'_, C> {
             self.conn
                 .set_input_focus(FOCUS_REVERT_TO, client, CURRENT_TIME)?;
         }
-        if raise && (state.kind != WindowKind::Utility || state.transient_for.is_some()) {
+        // One root tree read after the raise serves both the layer check and the EWMH
+        // stacking list. Two QueryTree replies per focus were pure round-trip waste.
+        let do_raise =
+            raise && (state.kind != WindowKind::Utility || state.transient_for.is_some());
+        let tree = if do_raise {
             self.conn.configure_window(
                 state.frame,
                 &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
             )?;
             self.raise_docks_above_normal(client, state.frame)?;
-            self.enforce_stack_layers()?;
+            workspace_counters().query_tree.increment();
+            Some(self.conn.query_tree(self.screen().root)?.reply()?)
+        } else {
+            None
+        };
+        let mut restacked = false;
+        if let Some(tree) = tree.as_ref() {
+            restacked = self.enforce_stack_layers_from_tree(tree)?;
+        } else {
+            // focus_hover never restacks: only reveal strips are raised, as before.
+            self.raise_reveal_strips()?;
         }
         if delivery.send_take_focus {
             self.send_protocol(client, self.atoms.wm_take_focus)?;
@@ -70,7 +84,12 @@ impl<C: Connection> Wm<'_, C> {
         self.mru.touch(client);
         self.mark_windows();
         self.publish_active()?;
-        self.publish_client_list()?;
+        match tree.as_ref() {
+            Some(tree) => self.publish_client_list_from_tree(
+                super::stack_layer::tree_reusable(!restacked).then_some(tree),
+            )?,
+            None => self.publish_client_list()?,
+        }
         Ok(())
     }
 
@@ -94,8 +113,15 @@ impl<C: Connection> Wm<'_, C> {
         Ok(self.read_protocols(client)?.contains(&protocol))
     }
 
-    /// `WM_PROTOCOLS` in one round trip; callers checking several protocols read it once.
+    /// `WM_PROTOCOLS` in one round trip on first use, then from the per-client cache until
+    /// the client changes the property (`PropertyNotify` invalidates). Focus and close both
+    /// read it; without the cache every click-to-focus paid a synchronous `GetProperty`.
     fn read_protocols(&self, client: Window) -> Result<Vec<Atom>, ReplyError> {
+        if let Some(state) = self.clients.get(&client)
+            && let Some(cached) = state.protocols.borrow().as_ref()
+        {
+            return Ok(cached.to_vec());
+        }
         let reply = self
             .conn
             .get_property(
@@ -107,7 +133,11 @@ impl<C: Connection> Wm<'_, C> {
                 32,
             )?
             .reply()?;
-        Ok(reply.value32().map_or_else(Vec::new, Iterator::collect))
+        let protocols = reply.value32().map_or_else(Vec::new, Iterator::collect);
+        if let Some(state) = self.clients.get(&client) {
+            *state.protocols.borrow_mut() = Some(protocols.clone());
+        }
+        Ok(protocols)
     }
 
     /// Client close request from the keyboard, frame button or `_NET_CLOSE_WINDOW`. The afterimage
@@ -496,6 +526,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// `Super+J` / `Super+K`: focus the next/previous visible normal window in stack order.
     pub(super) fn cycle_window(&mut self, step: i32) -> Result<(), ReplyError> {
+        workspace_counters().query_tree.increment();
         let tree = self.conn.query_tree(self.screen().root)?.reply()?;
         let stack: Vec<Window> = tree
             .children

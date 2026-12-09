@@ -10,6 +10,7 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use wayland_client::backend::ObjectId;
 use wayland_client::globals::{BindError, GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_output::{self, WlOutput};
@@ -79,54 +80,167 @@ struct Frame {
     failed: bool,
 }
 
-/// Dispatch target for the connection: owns the frame under capture and the bound globals.
+/// Dispatch target for the connection: owns the frame under capture, the identity of the frame
+/// that may mutate it, and whether the connection is still usable. All three are cleared between
+/// captures so events queued for an earlier frame cannot leak into a later one.
+#[derive(Default)]
 struct Client {
     frame: Frame,
+    active_frame: Option<ObjectId>,
+    available: bool,
 }
 
-/// Captures the whole output on a native Wayland session.
+impl Client {
+    /// A newly connected session is usable until a protocol error invalidates it.
+    fn connected() -> Self {
+        Self {
+            available: true,
+            ..Self::default()
+        }
+    }
+
+    /// Prepares state for `id`; returns `false` when the session was invalidated.
+    fn begin_capture(&mut self, id: ObjectId) -> bool {
+        if !self.available {
+            return false;
+        }
+        self.frame = Frame::default();
+        self.active_frame = Some(id);
+        true
+    }
+
+    fn finish_capture(&mut self) {
+        self.frame = Frame::default();
+        self.active_frame = None;
+    }
+
+    fn invalidate(&mut self) {
+        self.available = false;
+        self.finish_capture();
+    }
+
+    fn accepts(&self, id: &ObjectId) -> bool {
+        self.active_frame.as_ref() == Some(id)
+    }
+}
+
+/// One Wayland connection, global list and bound screencopy objects, reused across captures.
+///
+/// Dropping this value releases the proxies and the connection. A dispatch error or invalid
+/// roundtrip clears its protocol state; `capture` then returns `Ok(None)` so the caller can use
+/// X11. Call `connect` again to recover after a compositor restart.
+pub struct Screencopy {
+    _conn: Connection,
+    _globals: GlobalList,
+    queue: EventQueue<Client>,
+    qh: QueueHandle<Client>,
+    client: Client,
+    manager: ZwlrScreencopyManagerV1,
+    output: WlOutput,
+    shm: WlShm,
+}
+
+impl Screencopy {
+    /// Connects once and binds the screencopy globals once.
+    ///
+    /// `Ok(None)` means no `WAYLAND_DISPLAY`, no usable registry/shm, or no screencopy output:
+    /// the caller falls back to X11. `Err` is a bind protocol error worth reporting.
+    pub fn connect() -> Result<Option<Self>, String> {
+        // `connect_to_env` reads WAYLAND_DISPLAY itself and fails when it is unset.
+        let Ok(conn) = Connection::connect_to_env() else {
+            return Ok(None);
+        };
+        let (globals, mut queue) = match registry_queue_init::<Client>(&conn) {
+            Ok(globals) => globals,
+            Err(error) => {
+                eprintln!(
+                    "flamewm-screenshot: wayland registry unavailable ({error}); falling back"
+                );
+                return Ok(None);
+            }
+        };
+        let qh = queue.handle();
+        let Some(manager) = bind_optional::<ZwlrScreencopyManagerV1>(&globals, &qh, 1..=3)? else {
+            return Ok(None);
+        };
+        let Some(output) = bind_optional::<WlOutput>(&globals, &qh, 1..=4)? else {
+            return Ok(None);
+        };
+        let shm: WlShm = match globals.bind(&qh, 1..=1, ()) {
+            Ok(shm) => shm,
+            Err(error) => {
+                eprintln!("flamewm-screenshot: wl_shm unavailable ({error}); falling back");
+                return Ok(None);
+            }
+        };
+        let mut client = Client::connected();
+        if let Err(error) = queue.roundtrip(&mut client) {
+            eprintln!("flamewm-screenshot: wayland roundtrip failed ({error}); falling back");
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            _conn: conn,
+            _globals: globals,
+            queue,
+            qh,
+            client,
+            manager,
+            output,
+            shm,
+        }))
+    }
+
+    /// Captures one full output on the existing connection.
+    ///
+    /// `Ok(None)` means this session was invalidated; the caller should use X11 or reconnect.
+    /// `Err` means screencopy exists but this capture failed and must be reported.
+    pub fn capture(&mut self) -> Result<Option<Image>, String> {
+        if !self.client.available {
+            return Ok(None);
+        }
+        let frame = self.manager.capture_output(1, &self.output, &self.qh, ());
+        if !self.client.begin_capture(frame.id()) {
+            return Ok(None);
+        }
+        let image = receive(
+            &mut self.queue,
+            &mut self.client,
+            &self.shm,
+            &self.qh,
+            &frame,
+        );
+        frame.destroy();
+        match image {
+            Ok(image) => {
+                self.client.finish_capture();
+                Ok(Some(image))
+            }
+            Err(error) => {
+                self.client.invalidate();
+                eprintln!("flamewm-screenshot: screencopy failed ({error}); clearing session");
+                Err(error)
+            }
+        }
+    }
+
+    /// False after an error cleared the connection's protocol state.
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        self.client.available
+    }
+}
+
+/// Captures the whole output with a short-lived session, for callers without a reusable handle.
 ///
 /// `Ok(None)` means the Wayland path is not available here (no `WAYLAND_DISPLAY`, a compositor
 /// that cannot complete registry/shm/roundtrip setup, or one that does not advertise screencopy
 /// or an output): the caller falls back to X11. `Err` means screencopy exists but its capture
 /// failed, which must be reported rather than silently replaced.
 pub fn capture_output() -> Result<Option<Image>, String> {
-    // `connect_to_env` reads WAYLAND_DISPLAY itself and fails when it is unset.
-    let Ok(conn) = Connection::connect_to_env() else {
-        return Ok(None);
-    };
-    let (globals, mut queue) = match registry_queue_init::<Client>(&conn) {
-        Ok(globals) => globals,
-        Err(error) => {
-            eprintln!("flamewm-screenshot: wayland registry unavailable ({error}); falling back");
-            return Ok(None);
-        }
-    };
-    let qh = queue.handle();
-    let Some(manager) = bind_optional::<ZwlrScreencopyManagerV1>(&globals, &qh, 1..=3)? else {
-        return Ok(None);
-    };
-    let Some(output) = bind_optional::<WlOutput>(&globals, &qh, 1..=4)? else {
-        return Ok(None);
-    };
-    let shm: WlShm = match globals.bind(&qh, 1..=1, ()) {
-        Ok(shm) => shm,
-        Err(error) => {
-            eprintln!("flamewm-screenshot: wl_shm unavailable ({error}); falling back");
-            return Ok(None);
-        }
-    };
-    let mut client = Client {
-        frame: Frame::default(),
-    };
-    if let Err(error) = queue.roundtrip(&mut client) {
-        eprintln!("flamewm-screenshot: wayland roundtrip failed ({error}); falling back");
-        return Ok(None);
+    match Screencopy::connect()? {
+        Some(mut session) => session.capture(),
+        None => Ok(None),
     }
-    let frame = manager.capture_output(1, &output, &qh, ());
-    let image = receive(&mut queue, &mut client, &shm, &qh, &frame)?;
-    frame.destroy();
-    Ok(Some(image))
 }
 
 /// Binds `I` if the compositor advertises it, `None` otherwise.
@@ -305,13 +419,17 @@ impl Dispatch<WlBuffer, ()> for Client {
 impl Dispatch<ZwlrScreencopyFrameV1, ()> for Client {
     fn event(
         state: &mut Self,
-        _: &ZwlrScreencopyFrameV1,
+        proxy: &ZwlrScreencopyFrameV1,
         event: zwlr_screencopy_frame_v1::Event,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         use zwlr_screencopy_frame_v1::Event;
+        // Late events from a previous capture must not mutate the current frame.
+        if !state.accepts(&proxy.id()) {
+            return;
+        }
         let frame = &mut state.frame;
         match event {
             Event::Buffer {
@@ -361,5 +479,43 @@ mod tests {
     #[test]
     fn a_short_buffer_is_rejected_not_read_past() {
         assert_eq!(xrgb_to_rgba(&[0; 7], 1, 2, false), None);
+    }
+
+    #[test]
+    fn reuse_clears_stale_frame_state_before_the_next_capture() {
+        let mut client = Client::connected();
+        let id = ObjectId::null();
+        assert!(client.begin_capture(id.clone()));
+        assert!(client.accepts(&id));
+        client.frame = Frame {
+            format: Some((4, 4, 16)),
+            buffer_seen: true,
+            buffer_done: true,
+            y_invert: true,
+            ready: true,
+            failed: false,
+        };
+        client.finish_capture();
+        assert!(!client.accepts(&id));
+        assert!(client.begin_capture(id));
+        assert_eq!(client.frame.format, None);
+        assert!(!client.frame.buffer_seen);
+        assert!(!client.frame.buffer_done);
+        assert!(!client.frame.y_invert);
+        assert!(!client.frame.ready);
+        assert!(!client.frame.failed);
+    }
+
+    #[test]
+    fn invalidation_blocks_later_captures_and_clears_frame_state() {
+        let mut client = Client::connected();
+        let id = ObjectId::null();
+        assert!(client.begin_capture(id.clone()));
+        client.frame.ready = true;
+        client.invalidate();
+        assert!(!client.available);
+        assert!(!client.accepts(&id));
+        assert!(!client.frame.ready);
+        assert!(!client.begin_capture(id));
     }
 }

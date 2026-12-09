@@ -5,7 +5,7 @@
 //! The parent writes one state word per line to the child's stdin (`listening`, `working`,
 //! `speaking`, `hide`) and reads `click` lines from its stdout.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::env;
 use std::io::{BufRead, BufReader, Write, stdin, stdout};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use flamewm_reactor::Reactor;
+use flamewm_reactor::{Reactor, ReactorHandle};
 use flamewm_ui_x11::{
     ActionPhase, SurfaceConfig, SurfaceEvent, SurfaceHandle, SurfaceInputMode, SurfaceRole,
     SurfaceRuntime, UiBackendError, UiTemplate, decode_document, run_surface_runtime_until,
@@ -121,6 +121,88 @@ struct Host {
     done: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FireAction {
+    Rearm,
+    Stop,
+}
+
+/// Pure frame-timer state. A hidden OSD has no registration and no pending frames;
+/// each fire re-arms only while visible, so an uncovered OSD pays one wake per frame
+/// and a covered OSD pays none after the one already-scheduled callback runs.
+#[derive(Debug, Default)]
+struct FrameTimer {
+    visible: bool,
+    armed: bool,
+    pending: u32,
+}
+
+impl FrameTimer {
+    fn show(&mut self) {
+        self.visible = true;
+    }
+
+    fn hide(&mut self) {
+        self.visible = false;
+        // The in-flight one-shot remains the sole registration owner: clearing
+        // `armed` here would let a show-before-fire start a second timer chain.
+        self.pending = 0;
+    }
+
+    /// True only when a timer must be registered; guards against duplicate arms.
+    fn arm(&mut self) -> bool {
+        if !self.visible || self.armed {
+            false
+        } else {
+            self.armed = true;
+            true
+        }
+    }
+
+    fn fire(&mut self) -> FireAction {
+        self.armed = false;
+        if !self.visible {
+            return FireAction::Stop;
+        }
+        self.pending = self.pending.saturating_add(1);
+        if self.arm() {
+            FireAction::Rearm
+        } else {
+            FireAction::Stop
+        }
+    }
+
+    fn take_pending(&mut self) -> u32 {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Registers one frame timer only while `state` says the OSD is visible and unarmed.
+fn arm_timer(
+    handle: &ReactorHandle,
+    state: &Rc<RefCell<FrameTimer>>,
+) -> Result<(), UiBackendError> {
+    if !state.borrow_mut().arm() {
+        return Ok(());
+    }
+    // The callback owns its own clones; the borrowed arguments stay available for
+    // the registration-error path below.
+    let callback_handle = handle.clone();
+    let callback_state = Rc::clone(state);
+    let result = handle.register_timer(Osd::frame_interval(), move || {
+        let rearm = callback_state.borrow_mut().fire() == FireAction::Rearm;
+        if rearm {
+            // No UI surface to report a registration error from a reactor callback.
+            let _ = arm_timer(&callback_handle, &callback_state);
+        }
+    });
+    if let Err(error) = result {
+        state.borrow_mut().armed = false;
+        return Err(error.to_string().into());
+    }
+    Ok(())
+}
+
 /// Child side: runs one overlay surface until it receives `hide` or stdin closes.
 pub fn run_host() -> Result<(), String> {
     flamewm_ui_x11::install_default_layout_measure();
@@ -157,13 +239,10 @@ pub fn run_host() -> Result<(), String> {
     });
 
     let mut reactor = Reactor::new().map_err(|error| error.to_string())?;
-    let pending_frames = Rc::new(Cell::new(0u32));
-    let frames = Rc::clone(&pending_frames);
-    reactor
-        .register_timer(Osd::frame_interval(), true, move || {
-            frames.set(frames.get().saturating_add(1));
-        })
-        .map_err(|error| error.to_string())?;
+    let handle = reactor.handle();
+    // No frame timer is registered until the first visible state arrives; hiding
+    // leaves at most one already-scheduled one-shot, which does nothing and stops.
+    let frames = Rc::new(RefCell::new(FrameTimer::default()));
 
     let host = Rc::new(RefCell::new(Host {
         osd: Osd::new(),
@@ -184,7 +263,7 @@ pub fn run_host() -> Result<(), String> {
             Ok(())
         },
         move |runtime: &mut SurfaceRuntime| {
-            tick(runtime, &mut tick_host.borrow_mut(), &pending_frames)
+            tick(runtime, &mut tick_host.borrow_mut(), &frames, &handle)
         },
         move |_runtime: &SurfaceRuntime| !stop_host.borrow().done,
     )
@@ -194,11 +273,13 @@ pub fn run_host() -> Result<(), String> {
 fn tick(
     runtime: &mut SurfaceRuntime,
     host: &mut Host,
-    pending_frames: &Cell<u32>,
+    frames: &Rc<RefCell<FrameTimer>>,
+    handle: &ReactorHandle,
 ) -> Result<(), UiBackendError> {
     for line in host.rx.try_iter().collect::<Vec<_>>() {
         if line == state_word(OsdState::Hidden) {
             host.osd.hide();
+            frames.borrow_mut().hide();
             host.done = true;
             return runtime.hide(host.surface);
         }
@@ -213,8 +294,13 @@ fn tick(
         host.osd.show(state);
         place(runtime, host.surface, state)?;
         runtime.show(host.surface)?;
+        frames.borrow_mut().show();
+        if let Err(error) = arm_timer(handle, frames) {
+            frames.borrow_mut().hide();
+            return Err(error);
+        }
     }
-    for _ in 0..pending_frames.replace(0) {
+    for _ in 0..frames.borrow_mut().take_pending() {
         host.osd.tick();
     }
     if host.osd.wants_timer() {
@@ -253,5 +339,53 @@ mod tests {
         assert_eq!(state_word(OsdState::Hidden), "hide");
         assert_eq!(parse_state("hide"), None);
         assert_eq!(parse_state("bogus"), None);
+    }
+
+    #[test]
+    fn hidden_osd_registers_no_timer_and_produces_no_wakes() {
+        let mut frames = FrameTimer::default();
+        assert!(!frames.arm(), "hidden OSD must not register a timer");
+        assert_eq!(frames.fire(), FireAction::Stop);
+        assert_eq!(frames.take_pending(), 0);
+    }
+
+    #[test]
+    fn show_before_the_late_fire_can_not_double_arm() {
+        let mut frames = FrameTimer::default();
+        frames.show();
+        assert!(frames.arm());
+        frames.hide();
+        frames.show();
+        assert!(!frames.arm(), "the in-flight one-shot is the sole owner");
+        assert_eq!(frames.fire(), FireAction::Rearm);
+        assert_eq!(frames.take_pending(), 1);
+    }
+
+    #[test]
+    fn show_hide_and_reshow_keep_the_frame_cadence_without_stray_wakes() {
+        let mut frames = FrameTimer::default();
+        frames.show();
+        assert!(frames.arm());
+        assert!(!frames.arm(), "one registration per show");
+        assert_eq!(frames.fire(), FireAction::Rearm);
+        assert_eq!(frames.take_pending(), 1);
+
+        frames.hide();
+        assert_eq!(frames.take_pending(), 0, "hidden frames are dropped");
+        assert_eq!(
+            frames.fire(),
+            FireAction::Stop,
+            "late callback must not re-arm"
+        );
+        assert_eq!(frames.take_pending(), 0);
+
+        frames.show();
+        assert!(frames.arm(), "reshow registers again");
+        assert_eq!(frames.fire(), FireAction::Rearm);
+        assert_eq!(
+            frames.take_pending(),
+            1,
+            "final visible frame is not missed"
+        );
     }
 }

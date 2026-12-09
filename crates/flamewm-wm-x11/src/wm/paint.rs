@@ -55,6 +55,11 @@ impl<C: Connection> Wm<'_, C> {
         )
     }
 
+    /// True while a resize session owns the client; its edge samples are cached for the drag.
+    fn is_resizing(&self, client: Window) -> bool {
+        matches!(self.session_of(client), InteractionSession::Resize(_))
+    }
+
     /// `PaintChrome` executor. During a move, a repaint inside the interval is deferred to
     /// `flush_deferred_chrome`; resize and release paint immediately so no exposed titlebar stays
     /// unpainted.
@@ -209,6 +214,15 @@ impl<C: Connection> Wm<'_, C> {
             // No band to paint; the frame keeps its flat background and the client covers it.
             return Ok(());
         }
+        // A compositing-manager overlay owns the ring; the frame band stays clear of it. Read the
+        // client's own edge pixels BEFORE borrowing the clients map (the cache is mutable).
+        let paint_ring = !self.outline_overlays.contains_key(&client);
+        let interactive = self.is_moving(client) || self.is_resizing(client);
+        let client_edges = if paint_ring {
+            self.client_edge_pixels(client, interactive)
+        } else {
+            None
+        };
         let Some((chrome_state, identity, icon, frame, outer)) =
             self.clients.get(&client).map(|state| {
                 (
@@ -245,14 +259,6 @@ impl<C: Connection> Wm<'_, C> {
             u32::from(screen.width_in_pixels),
             u32::from(screen.height_in_pixels),
         );
-        // A compositing-manager overlay owns the ring; the frame band stays clear of it. The
-        // client's own edge pixels are read before the chrome cache is borrowed.
-        let paint_ring = !self.outline_overlays.contains_key(&client);
-        let client_edges = if paint_ring {
-            self.client_edge_pixels(client)
-        } else {
-            None
-        };
         let runtime = self.chrome_runtimes.entry(client).or_default();
         runtime.scene_for(&identity, chrome_state, icon);
         if let Some(renderer) = self.renderer.as_ref() {
@@ -329,7 +335,11 @@ impl<C: Connection> Wm<'_, C> {
     /// painted column/row is its own first/last pixel. `None` when the client cannot be read
     /// (unmapped, obscured, or a driver that refuses `GetImage`); the ring then falls back to the
     /// frame's material.
-    fn client_edge_pixels(&self, client: Window) -> Option<crate::frame::chrome::ClientEdges> {
+    fn client_edge_pixels(
+        &mut self,
+        client: Window,
+        interactive: bool,
+    ) -> Option<crate::frame::chrome::ClientEdges> {
         let state = self.clients.get(&client)?;
         let band = u16::try_from(self.extents_for(client).inset).unwrap_or(0);
         let (width, height) = crate::frame::geometry_shape::client_area_size(
@@ -339,6 +349,20 @@ impl<C: Connection> Wm<'_, C> {
         );
         if width == 0 || height == 0 {
             return None;
+        }
+        // Labwc-style decoration cache: a pure move keeps the client rect, so one
+        // sample serves every paced repaint instead of three `GetImage` round trips.
+        let key = crate::frame::chrome::ClientEdgesKey {
+            width,
+            height,
+            band,
+        };
+        let cached = self.client_edges.get(&client).map(|(key, _)| *key);
+        if crate::frame::chrome::client_edges_reusable(cached, key, interactive) {
+            return self
+                .client_edges
+                .get(&client)
+                .map(|(_, edges)| (*edges).clone());
         }
         // One pixel inside the ring band, i.e. the client's outermost painted column/row.
         let column = |x: u16| -> Option<Vec<u8>> {
@@ -375,11 +399,15 @@ impl<C: Connection> Wm<'_, C> {
                 .ok()?;
             Some(bgrx_to_rgb(&reply.data))
         };
-        Some(crate::frame::chrome::ClientEdges {
+        let edges = crate::frame::chrome::ClientEdges {
             left: column(0)?,
             right: column(u16::try_from(width.saturating_sub(1)).ok()?)?,
             bottom: row(u16::try_from(height.saturating_sub(1)).ok()?)?,
-        })
+        };
+        if interactive {
+            self.client_edges.insert(client, (key, edges.clone()));
+        }
+        Some(edges)
     }
 
     /// Chrome tokens for the outline: the settings-derived tokens with the INTERNAL live tune

@@ -4,11 +4,14 @@
 //! through [`NotificationHistory::record`], which decides whether a transient popup may show.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::io::Write;
 
 use crate::notifications::{NotificationUrgency, NotificationView};
 
-/// Upper bound on distinct muted application names, so the mute set cannot grow without limit.
-pub const MAX_MUTED_APPS: usize = 256;
+/// Upper bound on distinct muted application names, so the mute set and its persisted lines stay
+/// bounded alongside the history entries in the same file. Mutes beyond the cap in a legacy file
+/// are dropped on decode (in file order) and the file is rewritten clean on the next save.
+pub const MAX_MUTED_APPS: usize = 64;
 
 /// One recorded notification. `seq` is a history-local key; freedesktop ids are reused and are
 /// therefore not used to address history entries.
@@ -51,22 +54,38 @@ pub struct NotificationHistory {
     revision: u64,
     /// Sum of [`entry_text_bytes`] over `entries`; kept in step by every mutation.
     text_bytes: usize,
+    /// Bumped by mutations that cannot be expressed as appended entry lines.
+    layout: u64,
+    /// Highest `seq` known to be on disk; newer entries are appended, not re-encoded.
+    saved_seq: u64,
+    /// Revision and layout last persisted by `save_file`.
+    saved_revision: u64,
+    saved_layout: u64,
+    /// Set for a torn or legacy file so the next save rewrites a clean snapshot.
+    needs_compaction: bool,
 }
 
-/// Text budget for all retained history entries. Oldest entries are evicted to stay under it.
+/// Persisted-text budget for retained entries. Oldest entries are evicted to stay under it.
+/// Counting the persisted (capped, escaped) bytes keeps eviction replay on decode faithful.
 pub const MAX_HISTORY_TEXT_BYTES: usize = 256 * 1024;
 
-/// Retained text of one entry: every string field that history keeps.
+/// Byte length of one field after the persistence cap and escaping, without allocating.
+fn escaped_bytes(value: &str, cap: usize) -> usize {
+    value
+        .chars()
+        .take(cap)
+        .map(|ch| match ch {
+            '\\' | '\t' | '\n' | '\r' => 2,
+            other => other.len_utf8(),
+        })
+        .sum()
+}
+
+/// Persisted size of one entry. Actions and icon names are not persisted, so they do not count.
 fn entry_text_bytes(view: &NotificationView) -> usize {
-    view.app_name.len()
-        + view.summary.len()
-        + view.body.len()
-        + view.icon_name.as_ref().map_or(0, String::len)
-        + view
-            .actions
-            .iter()
-            .map(|action| action.key.len() + action.label.len())
-            .sum::<usize>()
+    escaped_bytes(&view.app_name, MAX_PERSISTED_TEXT_CHARS)
+        + escaped_bytes(&view.summary, MAX_PERSISTED_TEXT_CHARS)
+        + escaped_bytes(&view.body, MAX_PERSISTED_TEXT_CHARS)
 }
 
 impl NotificationHistory {
@@ -81,6 +100,11 @@ impl NotificationHistory {
             muted_apps: BTreeSet::new(),
             revision: 0,
             text_bytes: 0,
+            layout: 0,
+            saved_seq: 0,
+            saved_revision: 0,
+            saved_layout: 0,
+            needs_compaction: false,
         }
     }
 
@@ -107,13 +131,17 @@ impl NotificationHistory {
         }
     }
 
-    fn push(&mut self, mut view: NotificationView, received_at_ms: u64) {
+    fn push(&mut self, view: NotificationView, received_at_ms: u64) {
+        let seq = self.next_seq;
+        self.push_with_seq(view, received_at_ms, seq);
+    }
+
+    /// Used by decode to replay the original key instead of allocating a new one.
+    fn push_with_seq(&mut self, mut view: NotificationView, received_at_ms: u64, seq: u64) {
         // History never renders images. The live toast keeps its own copy, so the decoded RGBA
         // payload (up to 1 MiB per entry) is dropped here instead of being retained per entry.
         view.image = None;
         let bytes = entry_text_bytes(&view);
-        let seq = self.next_seq;
-        self.next_seq += 1;
         while !self.entries.is_empty()
             && (self.entries.len() == self.capacity
                 || self.text_bytes + bytes > MAX_HISTORY_TEXT_BYTES)
@@ -126,6 +154,7 @@ impl NotificationHistory {
             received_at_ms,
             view,
         });
+        self.next_seq = self.next_seq.max(seq.saturating_add(1));
         self.revision += 1;
     }
 
@@ -143,6 +172,7 @@ impl NotificationHistory {
         if let Some(removed) = self.entries.remove(index) {
             self.text_bytes -= entry_text_bytes(&removed.view);
         }
+        self.layout += 1;
         self.revision += 1;
         true
     }
@@ -151,11 +181,12 @@ impl NotificationHistory {
         if !self.entries.is_empty() {
             self.entries.clear();
             self.text_bytes = 0;
+            self.layout += 1;
             self.revision += 1;
         }
     }
 
-    /// Bytes of retained text across all entries; never exceeds [`MAX_HISTORY_TEXT_BYTES`]
+    /// Bytes of persisted text across all entries; never exceeds [`MAX_HISTORY_TEXT_BYTES`]
     /// except for one entry that alone is larger than the budget.
     #[must_use]
     pub const fn text_bytes(&self) -> usize {
@@ -165,6 +196,7 @@ impl NotificationHistory {
     pub fn set_dnd(&mut self, enabled: bool) {
         if self.dnd != enabled {
             self.dnd = enabled;
+            self.layout += 1;
             self.revision += 1;
         }
     }
@@ -180,10 +212,12 @@ impl NotificationHistory {
         self.dnd
     }
 
-    /// Returns false when the mute set is full and `app_name` is not already muted.
+    /// Returns false when the mute set is full or `app_name` exceeds the persisted-name cap and
+    /// is not already muted.
     pub fn set_app_muted(&mut self, app_name: &str, muted: bool) -> bool {
         if !muted {
             if self.muted_apps.remove(app_name) {
+                self.layout += 1;
                 self.revision += 1;
             }
             return true;
@@ -191,10 +225,13 @@ impl NotificationHistory {
         if self.muted_apps.contains(app_name) {
             return true;
         }
-        if self.muted_apps.len() >= MAX_MUTED_APPS {
+        if self.muted_apps.len() >= MAX_MUTED_APPS
+            || app_name.chars().count() > MAX_PERSISTED_MUTE_CHARS
+        {
             return false;
         }
         self.muted_apps.insert(app_name.to_owned());
+        self.layout += 1;
         self.revision += 1;
         true
     }
@@ -245,6 +282,10 @@ pub const MAX_HISTORY_FILE_BYTES: u64 = 512 * 1024;
 const HISTORY_HEADER: &str = "flamewm-notification-history 1";
 /// Per-field character cap applied when persisting, bounding each record line.
 const MAX_PERSISTED_TEXT_CHARS: usize = 2048;
+/// Mute names are capped shorter so the whole mute set fits beside the entries in one file.
+const MAX_PERSISTED_MUTE_CHARS: usize = 255;
+/// Rewrite the snapshot once appended entry lines reach three quarters of the file cap.
+const HISTORY_COMPACT_BYTES: u64 = MAX_HISTORY_FILE_BYTES * 3 / 4;
 
 impl NotificationHistory {
     /// Serializes entries (oldest first), DND, and mutes as line-oriented, tab-separated text.
@@ -256,25 +297,19 @@ impl NotificationHistory {
         out.push_str(if self.dnd { "dnd\t1\n" } else { "dnd\t0\n" });
         for app in &self.muted_apps {
             out.push_str("mute\t");
-            out.push_str(&escape(app));
+            out.push_str(&escape(app, MAX_PERSISTED_MUTE_CHARS));
             out.push('\n');
         }
         for entry in &self.entries {
-            out.push_str("entry\t");
-            out.push_str(&entry.received_at_ms.to_string());
-            out.push('\t');
-            out.push_str(urgency_code(entry.view.urgency));
-            for field in [&entry.view.app_name, &entry.view.summary, &entry.view.body] {
-                out.push('\t');
-                out.push_str(&escape(field));
-            }
-            out.push('\n');
+            push_entry_line(&mut out, entry);
         }
         out
     }
 
-    /// Parses [`Self::encode`] output. Unknown or malformed lines are skipped. The newest
-    /// `capacity` entries and at most [`MAX_MUTED_APPS`] mutes survive.
+    /// Parses [`Self::encode`] output. Entry lines carry their original `seq` so replay retains
+    /// the same newest entries; legacy six-field lines are still accepted with fresh seqs.
+    /// Unknown or malformed lines are skipped. The newest `capacity` entries and at most
+    /// [`MAX_MUTED_APPS`] mutes survive; dropped lines flag `needs_compaction` for a clean rewrite.
     #[must_use]
     pub fn decode(text: &str, capacity: usize) -> Self {
         let mut history = Self::new(capacity);
@@ -282,39 +317,73 @@ impl NotificationHistory {
         if lines.next() != Some(HISTORY_HEADER) {
             return history;
         }
+        let decoded_view = |app: &str, summary: &str, body: &str, urgency| NotificationView {
+            id: 0,
+            app_name: unescape(app),
+            summary: unescape(summary),
+            body: unescape(body),
+            urgency,
+            progress: None,
+            actions: Vec::new(),
+            default_action: false,
+            image: None,
+            icon_name: None,
+        };
+        let mut dropped = false;
+        let mut entry_lines = 0;
         for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
                 ["dnd", value] => history.dnd = *value == "1",
                 ["mute", app] => {
-                    history.set_app_muted(&unescape(app), true);
+                    let app_name = unescape(app);
+                    if app_name.chars().count() > MAX_PERSISTED_MUTE_CHARS
+                        || !history.set_app_muted(&app_name, true)
+                    {
+                        dropped = true;
+                    }
                 }
+                ["entry", seq, received, urgency, app, summary, body] => {
+                    let (Ok(seq), Ok(received_at_ms), Some(urgency)) = (
+                        seq.parse::<u64>(),
+                        received.parse::<u64>(),
+                        parse_urgency(urgency),
+                    ) else {
+                        dropped = true;
+                        continue;
+                    };
+                    if seq == 0 {
+                        dropped = true;
+                        continue;
+                    }
+                    history.push_with_seq(
+                        decoded_view(app, summary, body, urgency),
+                        received_at_ms,
+                        seq,
+                    );
+                    entry_lines += 1;
+                }
+                // Legacy six-field lines have no key; replay assigns a fresh one.
                 ["entry", received, urgency, app, summary, body] => {
                     let (Ok(received_at_ms), Some(urgency)) =
                         (received.parse::<u64>(), parse_urgency(urgency))
                     else {
+                        dropped = true;
                         continue;
                     };
-                    history.push(
-                        NotificationView {
-                            id: 0,
-                            app_name: unescape(app),
-                            summary: unescape(summary),
-                            body: unescape(body),
-                            urgency,
-                            progress: None,
-                            actions: Vec::new(),
-                            default_action: false,
-                            image: None,
-                            icon_name: None,
-                        },
-                        received_at_ms,
-                    );
+                    history.push(decoded_view(app, summary, body, urgency), received_at_ms);
+                    entry_lines += 1;
                 }
-                _ => {}
+                _ => dropped = true,
             }
         }
+        // Entries evicted while replaying a legacy oversized file also leave stale lines.
+        dropped |= history.entries.len() < entry_lines;
+        history.needs_compaction = dropped;
         history.revision = 0;
+        history.saved_revision = 0;
+        history.saved_layout = history.layout;
+        history.saved_seq = history.next_seq.saturating_sub(1);
         history
     }
 
@@ -328,20 +397,108 @@ impl NotificationHistory {
             return Self::new(capacity);
         }
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::decode(&text, capacity),
-            Err(_) => Self::new(capacity),
+            Ok(text) => {
+                let mut history = Self::decode(&text, capacity);
+                // A torn final append is ignored by `decode`; rewrite before appending again.
+                // A bad header also decodes to an empty history and must be rewritten, otherwise
+                // appending to it would hide every subsequent record from the next load.
+                // Keep decode's flag for dropped lines (mute cap, malformed, evicted entries).
+                history.needs_compaction |= !text.starts_with(HISTORY_HEADER)
+                    || !text.ends_with('\n')
+                    || text.len() as u64 > MAX_HISTORY_FILE_BYTES;
+                history
+            }
+            Err(_) => {
+                // Non-UTF8 bytes cannot be decoded at all; never append to them.
+                let mut history = Self::new(capacity);
+                history.needs_compaction = true;
+                history
+            }
         }
     }
 
-    /// Writes atomically via a sibling temporary file and rename.
-    pub fn save_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+    /// Persists changes since the last save. Entry-only changes append one line per new entry;
+    /// other changes rewrite the snapshot atomically. A rewrite also happens for a missing,
+    /// torn, or nearly full file, so repeated appends stay bounded and the file stays loadable.
+    pub fn save_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        if self.revision == self.saved_revision {
+            return Ok(());
+        }
+        let len = std::fs::metadata(path).ok().map(|metadata| metadata.len());
+        let mut append = String::new();
+        if !self.needs_compaction && self.layout == self.saved_layout {
+            if let Some(len) = len {
+                if len <= HISTORY_COMPACT_BYTES {
+                    append = self.pending_entry_lines();
+                    if len + append.len() as u64 > MAX_HISTORY_FILE_BYTES {
+                        append.clear();
+                    }
+                }
+            }
+        }
+        if !append.is_empty() {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+            if let Err(error) = file.write_all(append.as_bytes()) {
+                self.needs_compaction = true;
+                return Err(error);
+            }
+            self.saved_seq = self.next_seq.saturating_sub(1);
+            self.saved_revision = self.revision;
+            return Ok(());
+        }
+        self.save_snapshot(path)
+    }
+
+    /// New entry lines, oldest first. Appended lines are understood by [`Self::decode`], and
+    /// eviction is replayed there through the same capacity and text caps as live history.
+    fn pending_entry_lines(&self) -> String {
+        let mut out = String::new();
+        for entry in &self.entries {
+            if entry.seq > self.saved_seq {
+                push_entry_line(&mut out, entry);
+            }
+        }
+        out
+    }
+
+    fn save_snapshot(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        let encoded = self.encode();
+        if encoded.len() as u64 > MAX_HISTORY_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "notification history exceeds file cap",
+            ));
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let temporary = path.with_extension("tmp");
-        std::fs::write(&temporary, self.encode())?;
-        std::fs::rename(&temporary, path)
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(encoded.as_bytes())?;
+        // Ordering: flush the temporary file before publishing it with rename; the target must
+        // never become visible with unwritten bytes. Verified here by inspection (no test seam).
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)?;
+        self.saved_seq = self.next_seq.saturating_sub(1);
+        self.saved_layout = self.layout;
+        self.saved_revision = self.revision;
+        self.needs_compaction = false;
+        Ok(())
     }
+}
+
+fn push_entry_line(out: &mut String, entry: &HistoryEntry) {
+    out.push_str("entry\t");
+    out.push_str(&entry.seq.to_string());
+    out.push('\t');
+    out.push_str(&entry.received_at_ms.to_string());
+    out.push('\t');
+    out.push_str(urgency_code(entry.view.urgency));
+    for field in [&entry.view.app_name, &entry.view.summary, &entry.view.body] {
+        out.push('\t');
+        out.push_str(&escape(field, MAX_PERSISTED_TEXT_CHARS));
+    }
+    out.push('\n');
 }
 
 fn urgency_code(urgency: NotificationUrgency) -> &'static str {
@@ -361,9 +518,9 @@ fn parse_urgency(code: &str) -> Option<NotificationUrgency> {
     }
 }
 
-fn escape(value: &str) -> String {
+fn escape(value: &str, cap: usize) -> String {
     let mut out = String::new();
-    for ch in value.chars().take(MAX_PERSISTED_TEXT_CHARS) {
+    for ch in value.chars().take(cap) {
         match ch {
             '\\' => out.push_str("\\\\"),
             '\t' => out.push_str("\\t"),
@@ -397,6 +554,17 @@ fn unescape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "flamewm-history-{name}-{}-{seq}",
+            std::process::id()
+        ))
+    }
 
     fn view(app: &str, summary: &str, urgency: NotificationUrgency) -> NotificationView {
         NotificationView {
@@ -531,7 +699,8 @@ mod tests {
     #[test]
     fn text_budget_evicts_oldest_and_counter_tracks_retained_entries() {
         let mut history = NotificationHistory::new(1000);
-        let summary = "x".repeat(8192);
+        // Escaped tabs cost two bytes each, so 100 fields genuinely exceed the 256 KiB budget.
+        let summary = "\t".repeat(8192);
         for index in 0..100u64 {
             let mut big = view("app", &summary, NotificationUrgency::Normal);
             big.body = format!("{index}");
@@ -637,6 +806,8 @@ mod tests {
         assert_eq!(restored.revision(), 0);
         let entries: Vec<_> = restored.entries().collect();
         assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].seq, 2);
+        assert_eq!(entries[1].seq, 1);
         assert_eq!(entries[1].received_at_ms, 1234);
         assert_eq!(entries[1].view.app_name, "chat\\x");
         assert_eq!(entries[1].view.summary, "line1\nline2");
@@ -680,6 +851,332 @@ mod tests {
         let loaded = NotificationHistory::load_file(&path, 5);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.entries().next().unwrap().view.summary, "saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_appends_keep_inode_and_revision_guard_skips_writes() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = test_dir("append");
+        let path = dir.join("history.tsv");
+        let mut history = NotificationHistory::new(8);
+        for index in 0..4u64 {
+            history.record(
+                view("app", &format!("m{index}"), NotificationUrgency::Normal),
+                index,
+            );
+            history.save_file(&path).expect("save");
+        }
+        let inode = std::fs::metadata(&path).expect("metadata").ino();
+        history.record(view("app", "last", NotificationUrgency::Normal), 4);
+        history.save_file(&path).expect("append");
+        assert_eq!(std::fs::metadata(&path).expect("metadata").ino(), inode);
+        history.save_file(&path).expect("unchanged save");
+        assert_eq!(std::fs::metadata(&path).expect("metadata").ino(), inode);
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(text.matches("entry\t").count(), 5);
+        let loaded = NotificationHistory::load_file(&path, 8);
+        let summaries: Vec<&str> = loaded
+            .entries()
+            .map(|entry| entry.view.summary.as_str())
+            .collect();
+        assert_eq!(summaries, ["last", "m3", "m2", "m1", "m0"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structural_changes_compact_without_replaying_appended_entries() {
+        let dir = test_dir("compact");
+        let path = dir.join("history.tsv");
+        let mut history = NotificationHistory::new(10);
+        history.set_dnd(true);
+        assert!(history.set_app_muted("spam", true));
+        for index in 0..3u64 {
+            history.record(
+                view("app", &format!("m{index}"), NotificationUrgency::Normal),
+                index,
+            );
+            history.save_file(&path).expect("append");
+        }
+        let oldest = history.entries().last().expect("oldest").seq;
+        assert!(history.remove(oldest));
+        history.save_file(&path).expect("compact");
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(text.matches("entry\t").count(), 2);
+        assert_eq!(text.matches("mute\t").count(), 1);
+        assert!(text.contains("dnd\t1"));
+        let loaded = NotificationHistory::load_file(&path, 10);
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.dnd());
+        assert!(loaded.is_app_muted("spam"));
+
+        history.record(view("app", "after", NotificationUrgency::Normal), 3);
+        history.save_file(&path).expect("append after compact");
+        let loaded = NotificationHistory::load_file(&path, 10);
+        let summaries: Vec<&str> = loaded
+            .entries()
+            .map(|entry| entry.view.summary.as_str())
+            .collect();
+        assert_eq!(summaries, ["after", "m2", "m1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appends_respect_file_cap_and_per_entry_field_cap() {
+        let dir = test_dir("caps");
+        let path = dir.join("history.tsv");
+        let mut history = NotificationHistory::new(200);
+        for index in 0..120u64 {
+            let mut entry = view("app", &format!("m{index}"), NotificationUrgency::Normal);
+            entry.body = "\t".repeat(4000);
+            history.record(entry, index);
+            history.save_file(&path).expect("save");
+            assert!(
+                std::fs::metadata(&path).expect("metadata").len() <= MAX_HISTORY_FILE_BYTES,
+                "file exceeded cap at {index}"
+            );
+        }
+        let text = std::fs::read_to_string(&path).expect("read");
+        for line in text.lines().filter(|line| line.starts_with("entry\t")) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 7);
+            assert!(fields[6].chars().count() <= MAX_PERSISTED_TEXT_CHARS * 2);
+        }
+        let loaded = NotificationHistory::load_file(&path, 200);
+        assert_eq!(
+            loaded
+                .entries()
+                .next()
+                .map(|entry| entry.view.summary.as_str()),
+            Some("m119")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn torn_tail_is_compacted_before_next_append() {
+        let dir = test_dir("torn");
+        let path = dir.join("history.tsv");
+        let mut history = NotificationHistory::new(10);
+        history.record(view("app", "first", NotificationUrgency::Normal), 1);
+        history.save_file(&path).expect("save");
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("open");
+            file.write_all(b"entry\t2\tn\tapp\ttorn")
+                .expect("torn tail");
+        }
+
+        let mut loaded = NotificationHistory::load_file(&path, 10);
+        assert_eq!(loaded.len(), 1);
+        loaded.record(view("app", "second", NotificationUrgency::Normal), 3);
+        loaded.save_file(&path).expect("repair");
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("torn"));
+        let restored = NotificationHistory::load_file(&path, 10);
+        let summaries: Vec<&str> = restored
+            .entries()
+            .map(|entry| entry.view.summary.as_str())
+            .collect();
+        assert_eq!(summaries, ["second", "first"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_header_and_non_utf8_files_are_compacted_before_first_append() {
+        let dir = test_dir("unreadable");
+        let path = dir.join("history.tsv");
+        std::fs::create_dir_all(&dir).expect("dir");
+
+        std::fs::write(&path, b"legacy header\n").expect("legacy file");
+        let mut loaded = NotificationHistory::load_file(&path, 10);
+        assert!(loaded.needs_compaction);
+        assert!(loaded.is_empty());
+        loaded.record(view("app", "first", NotificationUrgency::Normal), 1);
+        loaded.save_file(&path).expect("rewrite legacy file");
+        let text = std::fs::read_to_string(&path).expect("read legacy repair");
+        assert!(text.starts_with(HISTORY_HEADER));
+        assert!(text.contains("first"));
+        assert_eq!(NotificationHistory::load_file(&path, 10).len(), 1);
+
+        std::fs::write(&path, b"legacy\xff\n").expect("non-utf8 file");
+        let mut loaded = NotificationHistory::load_file(&path, 10);
+        assert!(loaded.needs_compaction);
+        assert!(loaded.is_empty());
+        loaded.record(view("app", "second", NotificationUrgency::Normal), 2);
+        loaded.save_file(&path).expect("rewrite non-utf8 file");
+        let text = std::fs::read_to_string(&path).expect("read utf8 repair");
+        assert!(text.starts_with(HISTORY_HEADER));
+        assert!(text.contains("second"));
+        assert_eq!(NotificationHistory::load_file(&path, 10).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maxed_mutes_still_fit_in_history_file() {
+        let dir = test_dir("max-mutes");
+        let path = dir.join("history.tsv");
+        let mut history = NotificationHistory::new(200);
+        for index in 0..MAX_MUTED_APPS {
+            let name: String = format!("app{index}")
+                .chars()
+                .chain("\t".chars().cycle())
+                .take(MAX_PERSISTED_MUTE_CHARS)
+                .collect();
+            assert!(history.set_app_muted(&name, true), "mute {index}");
+        }
+        assert!(!history.set_app_muted("one-more", true));
+        assert!(!history.set_app_muted(&"\t".repeat(MAX_PERSISTED_MUTE_CHARS + 1), true));
+        for index in 0..200u64 {
+            let mut entry = view("app", "\t", NotificationUrgency::Normal);
+            entry.body = "\t".repeat(MAX_PERSISTED_TEXT_CHARS);
+            history.record(entry, index);
+        }
+        history.save_file(&path).expect("save with maxed mutes");
+        assert!(
+            std::fs::metadata(&path).expect("metadata").len() <= MAX_HISTORY_FILE_BYTES,
+            "maxed mutes exceeded file cap"
+        );
+        let loaded = NotificationHistory::load_file(&path, 200);
+        for index in 0..MAX_MUTED_APPS {
+            let name: String = format!("app{index}")
+                .chars()
+                .chain("\t".chars().cycle())
+                .take(MAX_PERSISTED_MUTE_CHARS)
+                .collect();
+            assert!(loaded.is_app_muted(&name), "restored mute {index}");
+        }
+        assert!(!loaded.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_load_preserves_truncated_entry_eviction() {
+        let dir = test_dir("eviction-parity");
+        let path = dir.join("history.tsv");
+        let mut history = NotificationHistory::new(200);
+        for index in 0..150u64 {
+            let mut entry = view("app", &"x".repeat(4000), NotificationUrgency::Normal);
+            entry.body = format!("b{index}");
+            // Not persisted: must not drive live eviction away from replayed eviction.
+            entry.icon_name = Some("i".repeat(4096));
+            history.record(entry, index);
+        }
+        let live: Vec<u64> = history.entries().map(|entry| entry.seq).collect();
+        assert!(live.len() > 100, "eviction should use persisted sizes");
+
+        history.save_file(&path).expect("save");
+        let loaded = NotificationHistory::load_file(&path, 200);
+        let restored: Vec<u64> = loaded.entries().map(|entry| entry.seq).collect();
+        assert_eq!(restored, live);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_lines_under_valid_header_force_rewrite() {
+        let dir = test_dir("malformed-lines");
+        let path = dir.join("history.tsv");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let overlong = "\t".repeat(MAX_PERSISTED_MUTE_CHARS + 1);
+        let mut text = format!("{HISTORY_HEADER}\ndnd\t0\nmute\t{overlong}\n");
+        text.push_str("entry\tbad\tn\ta\tb\tc\nbogus\nentry\t1\tn\tapp\tkept\t\n");
+        std::fs::write(&path, text).expect("write malformed file");
+
+        let mut loaded = NotificationHistory::load_file(&path, 10);
+        assert!(
+            loaded.needs_compaction,
+            "dropped lines must trigger rewrite"
+        );
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded.is_app_muted(&overlong));
+        loaded.record(view("app", "after", NotificationUrgency::Normal), 2);
+        loaded.save_file(&path).expect("rewrite");
+        let rewritten = std::fs::read_to_string(&path).expect("read");
+        assert!(rewritten.starts_with(HISTORY_HEADER));
+        assert!(!rewritten.contains("bogus"));
+        assert!(!rewritten.contains(&overlong));
+        assert!(!NotificationHistory::load_file(&path, 10).needs_compaction);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_mutes_beyond_cap_are_dropped_and_compacted() {
+        let dir = test_dir("legacy-mutes");
+        let path = dir.join("history.tsv");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut text = format!("{HISTORY_HEADER}\ndnd\t0\n");
+        for index in 0..MAX_MUTED_APPS + 6 {
+            text.push_str(&format!("mute\tlegacy-{index:03}\n"));
+        }
+        text.push_str("entry\t1\tn\tapp\tsaved\t\n");
+        std::fs::write(&path, text).expect("write legacy file");
+
+        let mut loaded = NotificationHistory::load_file(&path, 20);
+        assert!(
+            loaded.needs_compaction,
+            "excess legacy mutes must trigger rewrite"
+        );
+        for index in 0..MAX_MUTED_APPS {
+            assert!(loaded.is_app_muted(&format!("legacy-{index:03}")));
+        }
+        let dropped = format!("legacy-{:03}", MAX_MUTED_APPS);
+        assert!(!loaded.is_app_muted(&dropped));
+        loaded.record(view("app", "after", NotificationUrgency::Normal), 2);
+        loaded.save_file(&path).expect("compact legacy mutes");
+        let rewritten = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(rewritten.matches("mute\t").count(), MAX_MUTED_APPS);
+        assert!(!rewritten.contains(&dropped));
+        let restored = NotificationHistory::load_file(&path, 20);
+        assert!(!restored.needs_compaction, "rewritten file must be clean");
+        assert!(restored.is_app_muted(&format!("legacy-{:03}", MAX_MUTED_APPS - 1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn four_byte_mute_names_at_cap_fit_in_history_file() {
+        let dir = test_dir("utf8-mutes");
+        let path = dir.join("history.tsv");
+        let mut history = NotificationHistory::new(200);
+        for index in 0..MAX_MUTED_APPS {
+            let name: String = format!("{index:02}")
+                .chars()
+                .chain("\u{1d11e}".chars().cycle())
+                .take(MAX_PERSISTED_MUTE_CHARS)
+                .collect();
+            assert_eq!(name.chars().count(), MAX_PERSISTED_MUTE_CHARS);
+            assert!(
+                name.len() > 1000,
+                "four-byte name must reach the worst case"
+            );
+            assert!(history.set_app_muted(&name, true));
+        }
+        for index in 0..60u64 {
+            let mut entry = view("app", "\u{1d11e}", NotificationUrgency::Normal);
+            entry.body = "\u{1d11e}".repeat(MAX_PERSISTED_TEXT_CHARS);
+            history.record(entry, index);
+        }
+        history.save_file(&path).expect("save four-byte mutes");
+        assert!(
+            std::fs::metadata(&path).expect("metadata").len() <= MAX_HISTORY_FILE_BYTES,
+            "four-byte mutes exceeded file cap"
+        );
+        let loaded = NotificationHistory::load_file(&path, 200);
+        assert!(!loaded.needs_compaction);
+        for index in 0..MAX_MUTED_APPS {
+            let name: String = format!("{index:02}")
+                .chars()
+                .chain("\u{1d11e}".chars().cycle())
+                .take(MAX_PERSISTED_MUTE_CHARS)
+                .collect();
+            assert!(loaded.is_app_muted(&name), "restored mute {index}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

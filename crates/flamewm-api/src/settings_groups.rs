@@ -1,8 +1,9 @@
 //! Progressive-disclosure switch groups (`docs/SETTINGS_PROGRESSIVE_DISCLOSURE.md`).
 //!
 //! One static table is the single owner of which keys belong to which `Custom <group>` switch and
-//! of each member's default. Switch off: every member resolves to its default while its stored
-//! value is kept. Switch on: the stored value applies.
+//! of each member's default. `GROUP_SWITCH_LOOKUP` is only a sorted index into it for fast group
+//! lookup; a unit test keeps the two in sync. Switch off: every member resolves to its default
+//! while its stored value is kept. Switch on: the stored value applies.
 
 use crate::settings::{DEFAULT_ACCENT, SettingValue, SettingsSnapshot};
 
@@ -249,13 +250,32 @@ pub fn dock_effective_snapshot(snapshot: &SettingsSnapshot) -> SettingsSnapshot 
     effective
 }
 
+/// Sorted index of group id to switch key, derived from [`SWITCH_GROUPS`]. Binary search compares
+/// at most four names instead of scanning all thirteen groups; a unit test keeps this table
+/// identical to the owner's `(name, switch)` pairs.
+static GROUP_SWITCH_LOOKUP: &[(&str, &str)] = &[
+    ("accent", "accentCustom"),
+    ("cursor", "cursorCustom"),
+    ("fonts", "fontsCustom"),
+    ("glass", "glassCustom"),
+    ("items", "itemsCustom"),
+    ("lockBackground", "lockBackgroundCustom"),
+    ("lockClock", "lockClockCustom"),
+    ("minimizeMaximize", "minimizeMaximizeCustom"),
+    ("outline", "customWindowOutline"),
+    ("panel", "panelCustom"),
+    ("screensaver", "screensaverCustom"),
+    ("surface", "surfaceCustom"),
+    ("windows", "windowsCustom"),
+];
+
 /// True when the group's switch is on. An absent switch is off; an unknown group is off.
 #[must_use]
 pub fn is_group_custom(snapshot: &SettingsSnapshot, group: &str) -> bool {
-    SWITCH_GROUPS
-        .iter()
-        .find(|candidate| candidate.name == group)
-        .is_some_and(|group| switch_on(snapshot, group.switch))
+    GROUP_SWITCH_LOOKUP
+        .binary_search_by(|(name, _)| (*name).cmp(group))
+        .ok()
+        .is_some_and(|index| switch_on(snapshot, GROUP_SWITCH_LOOKUP[index].1))
 }
 
 fn switch_on(snapshot: &SettingsSnapshot, switch: &str) -> bool {
@@ -339,6 +359,64 @@ mod tests {
         );
         assert!(is_group_custom(&snapshot, "surface"));
         assert!(!is_group_custom(&snapshot, "glass"));
+    }
+
+    #[test]
+    fn group_switch_lookup_is_sorted_unique_and_matches_the_owner() {
+        let mut expected: Vec<(&str, &str)> = SWITCH_GROUPS
+            .iter()
+            .map(|group| (group.name, group.switch))
+            .collect();
+        expected.sort_unstable_by_key(|(name, _)| *name);
+        assert!(
+            expected.windows(2).all(|pair| pair[0].0 != pair[1].0),
+            "duplicate group id breaks binary search"
+        );
+        assert_eq!(GROUP_SWITCH_LOOKUP, expected.as_slice());
+    }
+
+    #[test]
+    fn is_group_custom_matches_the_linear_scan_for_every_group_and_flag() {
+        let flags: [Option<SettingValue>; 5] = [
+            None,
+            Some(SettingValue::Boolean(false)),
+            Some(SettingValue::Boolean(true)),
+            Some(SettingValue::Integer(1)),
+            Some(SettingValue::Text("true".into())),
+        ];
+        for group in SWITCH_GROUPS {
+            for flag in &flags {
+                let mut snapshot = SettingsSnapshot::new(1);
+                if let Some(value) = flag {
+                    snapshot.values.insert(group.switch.into(), value.clone());
+                }
+                let linear = SWITCH_GROUPS
+                    .iter()
+                    .find(|candidate| candidate.name == group.name)
+                    .is_some_and(|candidate| switch_on(&snapshot, candidate.switch));
+                assert_eq!(
+                    is_group_custom(&snapshot, group.name),
+                    linear,
+                    "{} with {flag:?}",
+                    group.name
+                );
+            }
+        }
+        let mut all_on = SettingsSnapshot::new(1);
+        for switch in switch_keys() {
+            all_on
+                .values
+                .insert(switch.into(), SettingValue::Boolean(true));
+        }
+        for unknown in [
+            "weatherUnits",
+            "surfaceOpacity",
+            "surfaceCustom",
+            "Surface",
+            "",
+        ] {
+            assert!(!is_group_custom(&all_on, unknown), "{unknown}");
+        }
     }
 }
 

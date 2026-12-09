@@ -2,14 +2,49 @@
 
 use super::*;
 
+/// Work that justifies a full turn. A reactor cycle with none of it must not
+/// touch X, the power reducer or the clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TickWork {
+    wake: bool,
+    clock: bool,
+    safety: bool,
+    pending: bool,
+}
+
+impl TickWork {
+    fn is_noop(self) -> bool {
+        !(self.wake || self.clock || self.safety || self.pending)
+    }
+}
+
 impl LockLoop {
     /// One loop turn: wake the screen on input (consuming it), apply keys, clicks,
     /// PAM and power results, animate the screensaver, keep the grabs and stacking,
-    /// then repaint only when the projected content changed.
+    /// then repaint only when the projected content changed. Reactor cycles with no
+    /// new wake and no pending work end before any native or clock sampling.
     pub(super) fn tick(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
         if let Some(size) = runtime.take_root_geometry_changed() {
             self.pending_root_geometry = Some(size);
         }
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_tick);
+        let input_wakes = self.input_wakes.get();
+        let reactor_wakes = self.reactor_wakes.get();
+        let work = TickWork {
+            wake: self.wakes.is_new(input_wakes, reactor_wakes),
+            clock: self.clock_due.replace(false),
+            safety: self.safety_due.replace(false),
+            pending: self.pending_work(),
+        };
+        if work.is_noop() {
+            // Keep `last_tick`: the next full turn folds this idle span into `elapsed`.
+            return Ok(());
+        }
+        let input_wake = self.wakes.input_is_new(input_wakes);
+        self.wakes.commit(input_wakes, reactor_wakes);
+        self.last_tick = now;
+
         if let Some((width, height)) = self.pending_root_geometry
             && self.refresh_root_geometry(runtime, width, height)
         {
@@ -22,17 +57,13 @@ impl LockLoop {
             self.apply_display_snapshot(runtime, &snapshot);
         }
         self.sync_live_settings(runtime);
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(self.last_tick);
-        self.last_tick = now;
 
-        // XQueryPointer reads the socket into Xlib's queue, so the fd no longer signals for
-        // those events: drain the queue here, after the pointer poll, every turn.
-        let pointer = self.session.borrow().pointer();
-        let fresh = self.session.borrow_mut().read_keys();
-        let mut batch = std::mem::take(&mut *self.keys.borrow_mut());
-        batch.keys.extend(fresh.keys);
-        batch.presses += fresh.presses;
+        // XQueryPointer reads the socket into Xlib's queue. Input now wakes the reactor
+        // through the X descriptor, so sample it only for an input wake or a safety pass:
+        // an empty tick no longer makes a round trip or hides pending events.
+        let pointer = (work.wake && input_wake) || work.safety;
+        let pointer = pointer.then(|| self.session.borrow().pointer()).flatten();
+        let batch = std::mem::take(&mut *self.keys.borrow_mut());
         let clicks = std::mem::take(&mut *self.clicks.borrow_mut());
         let moved = matches!((pointer, self.last_pointer),
             (Some(current), Some(previous)) if current.moved_or_buttons_changed(&previous));
@@ -40,7 +71,8 @@ impl LockLoop {
             self.caps_lock = state.caps_lock();
             self.last_pointer = Some(state);
         }
-        let activity = moved || batch.presses > 0 || !clicks.is_empty();
+        let activity =
+            self.input_activity.replace(false) || moved || batch.presses > 0 || !clicks.is_empty();
         let consumed = if activity {
             self.wake(runtime)
         } else {
@@ -91,9 +123,13 @@ impl LockLoop {
             self.retry_background_restore(runtime);
         }
         self.animate(runtime, now);
+        // The frame cadence lives in the reactor's wake deadline. Re-arm to the next due
+        // frame after painting (or after an early wake) so there is no pacer thread to stop.
+        self.frame_pacer.arm_next(self.next_frame);
         // Stacking and the grab are safety nets, not per-frame work: at most once a second,
         // while the Ribbons animation wakes this loop at frame rate. Focus and keymap events
-        // re-grab immediately through `read_keys`, and a shown or rebuilt surface raises itself.
+        // re-grab immediately through `drain_events`, and a shown or rebuilt surface raises
+        // itself.
         if now.saturating_duration_since(self.last_housekeeping) >= HOUSEKEEPING {
             self.last_housekeeping = now;
             // A lost grab is retried; the lock is never dropped by a failed retry.
@@ -102,5 +138,69 @@ impl LockLoop {
         }
         self.repaint(runtime);
         Ok(())
+    }
+
+    /// Cheap, side-effect-free state that must be handled on the next full turn.
+    fn pending_work(&self) -> bool {
+        let keys = self.keys.borrow();
+        let clicks = self.clicks.borrow();
+        let control = self.control_signals.borrow();
+        !keys.keys.is_empty()
+            || keys.presses > 0
+            || !clicks.is_empty()
+            || !control.is_empty()
+            || self.pending_root_geometry.is_some()
+            || self.pending_display_snapshot.is_some()
+            || self.pending_auth_success
+            || self.background_stale
+            || self.display_on_pending
+            || self.ui_visibility_dirty
+            || self.live_typography_dirty
+            || self.live_background_dirty
+            || self.shown.is_none()
+            || self.saver.phase() != Phase::Visible
+            || self.frames.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_reactor_cycles_are_noops() {
+        assert!(TickWork::default().is_noop());
+        let idle = TickWork {
+            wake: false,
+            clock: false,
+            safety: false,
+            pending: false,
+        };
+        assert_eq!(idle, TickWork::default());
+        assert!(idle.is_noop());
+    }
+
+    #[test]
+    fn input_clock_safety_and_pending_state_each_force_a_turn() {
+        for work in [
+            TickWork {
+                wake: true,
+                ..TickWork::default()
+            },
+            TickWork {
+                clock: true,
+                ..TickWork::default()
+            },
+            TickWork {
+                safety: true,
+                ..TickWork::default()
+            },
+            TickWork {
+                pending: true,
+                ..TickWork::default()
+            },
+        ] {
+            assert!(!work.is_noop(), "{work:?} must not be skipped");
+        }
     }
 }

@@ -1,10 +1,12 @@
 //! Screen recording pipeline: one fixed-rate capture worker hands raw RGBA frames to the
 //! writer (ffmpeg stdin). The hand-off slot holds one frame. When the writer is busy the worker
-//! drops the new frame and skips missed ticks, so memory stays bounded and frames are never queued.
+//! skips the tick without capturing, so no capture work is spent on a frame the slot cannot
+//! accept; missed ticks are skipped too, keeping memory bounded and frames never queued.
 
 use crate::capture::{self, Image, Rect};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +30,39 @@ pub fn frame_period(fps: u32) -> Duration {
     Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
 }
 
+/// Owns the hand-off slot permit from before capture until the frame is accepted. Dropping it
+/// returns the permit, so a full channel, a disconnected writer, a source error or a panic can
+/// never leak the slot. Only a successful send disarms it; the writer returns it on receipt.
+struct PermitGuard {
+    permits: Arc<AtomicUsize>,
+    armed: bool,
+}
+
+impl PermitGuard {
+    /// `None` means the writer still owns the slot, so this tick must be skipped.
+    fn take(permits: &Arc<AtomicUsize>) -> Option<Self> {
+        permits
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .ok()
+            .map(|_| Self {
+                permits: Arc::clone(permits),
+                armed: true,
+            })
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.permits.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Records for `duration` (or until `stop` is set) at `fps`. `make_source` runs on the worker
 /// thread, so a source may own a non-`Send` resource such as an X connection.
 pub fn run<S, F>(
@@ -43,7 +78,12 @@ where
 {
     let period = frame_period(fps);
     let (tx, rx) = mpsc::sync_channel::<Image>(1);
+    // One permit represents the free hand-off slot. The worker claims it before capturing and
+    // the writer returns it after taking the frame, so capture is never spent on a frame that
+    // the slot cannot accept.
+    let permits = Arc::new(AtomicUsize::new(1));
     thread::scope(|scope| {
+        let worker_permits = Arc::clone(&permits);
         let worker = scope.spawn(move || -> Result<(u64, u64), String> {
             let mut source = make_source()?;
             let start = Instant::now();
@@ -54,12 +94,18 @@ where
                 if Instant::now() >= deadline || stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let frame = source.next_frame()?;
-                captured += 1;
-                match tx.try_send(frame) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => dropped += 1,
-                    Err(TrySendError::Disconnected(_)) => break,
+                if let Some(guard) = PermitGuard::take(&worker_permits) {
+                    let frame = source.next_frame()?;
+                    captured += 1;
+                    // The held permit guarantees the slot is free, so try_send cannot be Full.
+                    match tx.try_send(frame) {
+                        Ok(()) => guard.disarm(),
+                        Err(TrySendError::Full(_)) => dropped += 1,
+                        Err(TrySendError::Disconnected(_)) => break,
+                    }
+                } else {
+                    // The writer still owns the slot: drop this tick without capture work.
+                    dropped += 1;
                 }
                 next += period;
                 let now = Instant::now();
@@ -79,6 +125,9 @@ where
         let mut written = 0u64;
         let mut write_error = None;
         for frame in rx {
+            // The slot is free as soon as the writer takes the frame; hand the permit back
+            // before writing so one frame can be captured while this one is being encoded.
+            permits.fetch_add(1, Ordering::SeqCst);
             if let Err(e) = sink.write_all(&frame.rgba) {
                 write_error = Some(format!("encoder write failed: {e}"));
                 break;
@@ -158,16 +207,19 @@ fn crop_frame(image: Image, size: (u32, u32), rect: Rect) -> Result<Image, Strin
     image.crop(rect)
 }
 
-/// Repeated full-output screencopy for a recording. Each `next_frame` opens a short-lived
-/// Wayland connection, so no compositor state is shared across threads.
+/// Repeated full-output screencopy for a recording. One Wayland connection is bound once on
+/// the worker thread and reused for every frame.
 pub struct ScreencopyFrames {
     rect: Rect,
     size: (u32, u32),
+    session: crate::wayland::Screencopy,
 }
 
 impl FrameSource for ScreencopyFrames {
     fn next_frame(&mut self) -> Result<Image, String> {
-        let image = crate::wayland::capture_output()?
+        let image = self
+            .session
+            .capture()?
             .ok_or("Wayland screencopy became unavailable during recording")?;
         crop_frame(image, self.size, self.rect)
     }
@@ -197,19 +249,33 @@ pub fn frames(
     move || {
         Ok(match kind {
             SourceKind::X11 => Source::X11(x11_frames(rect)()?),
-            SourceKind::Screencopy => Source::Screencopy(ScreencopyFrames { rect, size }),
+            SourceKind::Screencopy => Source::Screencopy(ScreencopyFrames {
+                rect,
+                size,
+                session: crate::wayland::Screencopy::connect()?
+                    .ok_or("Wayland screencopy unavailable")?,
+            }),
         })
     }
 }
 
-/// Optional encoder check. Recording degrades with a message; screenshots never need it.
+/// No `ffmpeg -version` preflight: the real spawn is the availability check. Recording
+/// degrades with a message; screenshots never need it.
 pub fn ffmpeg_available() -> bool {
-    std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    true
+}
+
+/// Exact user-facing diagnostic for a missing ffmpeg binary, preserved from the preflight.
+pub fn ffmpeg_missing_message() -> &'static str {
+    "screen recording needs ffmpeg on PATH (not found); screenshots work without it"
+}
+
+/// Maps a real `ffmpeg` spawn failure to that same diagnostic and fallback.
+pub fn ffmpeg_spawn_error(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => ffmpeg_missing_message().to_owned(),
+        _ => format!("ffmpeg unavailable: {error}"),
+    }
 }
 
 /// ffmpeg arguments that read raw RGBA from stdin and encode to `ext`. The caller appends the output path.
@@ -422,6 +488,7 @@ mod tests {
         )
         .expect("recording");
         assert!(stats.written >= 5, "{stats:?}");
+        assert_eq!(stats.captured, stats.written, "{stats:?}");
         assert_eq!(stats.written as usize, sink.seen.len());
         assert!(
             sink.seen.windows(2).all(|w| w[1] == w[0].wrapping_add(1)),
@@ -431,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn slow_writer_drops_frames_instead_of_queueing() {
+    fn slow_writer_drops_ticks_without_wasting_captures() {
         let mut sink = Recorder {
             seen: Vec::new(),
             pause: Duration::from_millis(40),
@@ -446,19 +513,79 @@ mod tests {
         )
         .expect("recording");
         assert!(stats.dropped > 0, "{stats:?}");
-        assert!(stats.written < stats.captured, "{stats:?}");
-        // One slot plus one in the writer: the writer can never be more than two frames behind.
-        let gaps = sink
-            .seen
-            .windows(2)
-            .map(|w| w[1].wrapping_sub(w[0]))
-            .max()
-            .unwrap_or(1);
+        assert!(stats.dropped > stats.captured, "{stats:?}");
+        // A capture only happens when the slot is free, so none is grabbed just to be discarded.
+        assert_eq!(stats.captured, stats.written, "{stats:?}");
         assert!(
-            gaps >= 2,
-            "frames must be skipped, not delivered back to back: {:?}",
+            stats.written < 80,
+            "400 ms at 200 fps is 80 ticks: {stats:?}"
+        );
+        assert!(
+            sink.seen.windows(2).all(|w| w[1] == w[0].wrapping_add(1)),
+            "captures must be contiguous when none are wasted: {:?}",
             sink.seen
         );
+    }
+
+    #[test]
+    fn no_capture_is_attempted_while_the_slot_is_full() {
+        // The wall has room for 20 captures; 300 ms at 200 fps is 60 ticks, all of which the
+        // old capture-then-send loop would spend even though the slow writer rejects most.
+        struct Limited {
+            left: std::cell::Cell<u8>,
+        }
+        impl FrameSource for Limited {
+            fn next_frame(&mut self) -> Result<Image, String> {
+                let left = self.left.get();
+                assert!(left > 0, "capture attempted while the writer slot was full");
+                self.left.set(left - 1);
+                Ok(Image {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![left, 0, 0, 255],
+                })
+            }
+        }
+        let mut sink = Recorder {
+            seen: Vec::new(),
+            pause: Duration::from_millis(30),
+        };
+        let stop = AtomicBool::new(false);
+        let stats = run(
+            || {
+                Ok(Limited {
+                    left: std::cell::Cell::new(20),
+                })
+            },
+            &mut sink,
+            200,
+            Duration::from_millis(300),
+            &stop,
+        )
+        .expect("recording");
+        assert!(stats.captured <= 20, "{stats:?}");
+        assert!(stats.dropped > 0, "{stats:?}");
+        assert_eq!(stats.captured, stats.written, "{stats:?}");
+    }
+
+    #[test]
+    fn final_frame_is_flushed_when_recording_ends() {
+        let mut sink = Recorder {
+            seen: Vec::new(),
+            pause: Duration::ZERO,
+        };
+        let stop = AtomicBool::new(false);
+        let stats = run(
+            counter(Duration::ZERO),
+            &mut sink,
+            50,
+            Duration::from_millis(100),
+            &stop,
+        )
+        .expect("recording");
+        assert!(stats.written >= 3, "{stats:?}");
+        assert_eq!(stats.captured, stats.written, "{stats:?}");
+        assert_eq!(stats.written as usize, sink.seen.len());
     }
 
     #[test]
@@ -595,5 +722,56 @@ mod tests {
     #[test]
     fn unknown_format_is_rejected_before_encoding() {
         assert!(encoder_args("avi", 30, (64, 64), None).is_err());
+    }
+
+    #[test]
+    fn permit_guard_restores_on_full_disconnect_and_panic() {
+        let permits = Arc::new(AtomicUsize::new(1));
+        // Disconnected-style early break: the guard drops while still armed.
+        {
+            let Some(_guard) = PermitGuard::take(&permits) else {
+                panic!("free slot expected");
+            };
+            assert_eq!(permits.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(permits.load(Ordering::SeqCst), 1);
+        // Full-style path uses the same restore.
+        {
+            let Some(_guard) = PermitGuard::take(&permits) else {
+                panic!("free slot expected");
+            };
+        }
+        assert_eq!(permits.load(Ordering::SeqCst), 1);
+        // Successful send leaves the slot with the writer until it receives the frame.
+        {
+            let Some(guard) = PermitGuard::take(&permits) else {
+                panic!("free slot expected");
+            };
+            guard.disarm();
+        }
+        assert_eq!(permits.load(Ordering::SeqCst), 0);
+        // A panic in next_frame unwinds through the armed guard and restores the slot.
+        permits.store(1, Ordering::SeqCst);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(_guard) = PermitGuard::take(&permits) else {
+                panic!("free slot expected");
+            };
+            panic!("capture failed");
+        }));
+        assert!(result.is_err());
+        assert_eq!(permits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn missing_ffmpeg_spawn_error_keeps_the_exact_degrade_message() {
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "ffmpeg");
+        assert_eq!(
+            ffmpeg_spawn_error(&missing),
+            "screen recording needs ffmpeg on PATH (not found); screenshots work without it"
+        );
+        // No preflight process: the real spawn alone decides availability.
+        assert!(ffmpeg_available());
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "ffmpeg");
+        assert!(ffmpeg_spawn_error(&denied).starts_with("ffmpeg unavailable:"));
     }
 }

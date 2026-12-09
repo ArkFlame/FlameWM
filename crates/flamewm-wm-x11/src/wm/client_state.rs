@@ -1,5 +1,15 @@
 use super::*;
 
+/// Pure dedup decision for synthetic `ConfigureNotify`: only a payload the client
+/// has not already been sent is worth a `SendEvent` round trip and a client wakeup.
+#[must_use]
+pub(crate) fn notify_payload_changed(
+    last: Option<(i16, i16, u16, u16)>,
+    payload: (i16, i16, u16, u16),
+) -> bool {
+    last != Some(payload)
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn set_wm_state(&self, client: Window, state: u32) -> Result<(), ReplyError> {
         self.conn.change_property32(
@@ -134,13 +144,11 @@ impl<C: Connection> Wm<'_, C> {
         );
         // The client already holds exactly this geometry: a second identical event only
         // costs a server round trip and a client wakeup.
-        if state.notified.get() == Some(payload) {
+        if !notify_payload_changed(state.notified.get(), payload) {
             return Ok(());
         }
         configure_bump!(synthetic, synthetic_total);
         self.send_notify_event(client, payload.0, payload.1, payload.2, payload.3)?;
-        // Recorded only after the event was accepted, so a failed send is retried.
-        state.notified.set(Some(payload));
         Ok(())
     }
 
@@ -152,6 +160,15 @@ impl<C: Connection> Wm<'_, C> {
         width: u16,
         height: u16,
     ) -> Result<(), ReplyError> {
+        let Some(state) = self.clients.get(&client) else {
+            return Ok(());
+        };
+        // The interactive executor also emits NotifyClientRoot directly; one cache
+        // covers both paths so repeated drag frames cannot wake the client twice.
+        let payload = (x, y, width, height);
+        if !notify_payload_changed(state.notified.get(), payload) {
+            return Ok(());
+        }
         let event = ConfigureNotifyEvent {
             response_type: CONFIGURE_NOTIFY_EVENT,
             sequence: 0,
@@ -167,6 +184,8 @@ impl<C: Connection> Wm<'_, C> {
         };
         self.conn
             .send_event(false, client, EventMask::STRUCTURE_NOTIFY, event)?;
+        // Recorded only after the event was accepted, so a failed send is retried.
+        state.notified.set(Some(payload));
         Ok(())
     }
 
@@ -509,5 +528,19 @@ impl<C: Connection> Wm<'_, C> {
             .map_or_else(ClientSizeHints::default, |values| {
                 ClientSizeHints::parse(&values)
             })
+    }
+}
+
+#[cfg(test)]
+mod notify_dedup_tests {
+    use super::notify_payload_changed;
+
+    #[test]
+    fn identical_notify_payload_is_not_sent_twice() {
+        let payload = (10, 20, 300, 200);
+        assert!(notify_payload_changed(None, payload));
+        assert!(!notify_payload_changed(Some(payload), payload));
+        assert!(notify_payload_changed(Some((10, 21, 300, 200)), payload));
+        assert!(notify_payload_changed(Some((10, 20, 301, 200)), payload));
     }
 }

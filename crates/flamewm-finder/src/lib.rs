@@ -157,20 +157,6 @@ impl Palette {
     }
 }
 
-/// Merges pieces past `max` into the last slot, so every name fits the document's segment nodes.
-fn fold_pieces(mut pieces: Vec<(String, bool)>, max: usize) -> Vec<(String, bool)> {
-    if pieces.len() <= max {
-        return pieces;
-    }
-    let tail: String = pieces
-        .split_off(max - 1)
-        .into_iter()
-        .map(|(text, _)| text)
-        .collect();
-    pieces.push((tail, false));
-    pieces
-}
-
 struct Finder {
     home: String,
     index: Shared,
@@ -237,18 +223,26 @@ fn mark_for(entry: &Entry) -> String {
     }
 }
 
-fn meta_line(entry: &Entry, now: i64) -> String {
-    let age = format::relative_time(entry.modified, now);
-    let head = if entry.is_dir {
-        "Folder".to_owned()
+/// Builds the size/age line in `out`, which is cleared first. The middle dot is inserted in place,
+/// so a repeated row keeps the buffer it already allocated.
+fn meta_line_into(entry: &Entry, now: i64, out: &mut String) {
+    out.clear();
+    if entry.is_dir {
+        out.push_str("Folder");
     } else {
-        format::bytes(entry.size)
-    };
-    if age.is_empty() {
-        head
-    } else {
-        format!("{head} · {age}")
+        format::bytes_into(entry.size, out);
     }
+    let head = out.len();
+    format::relative_time_into(entry.modified, now, out);
+    if out.len() > head {
+        out.insert_str(head, " · ");
+    }
+}
+
+fn meta_line(entry: &Entry, now: i64) -> String {
+    let mut out = String::new();
+    meta_line_into(entry, now, &mut out);
+    out
 }
 
 fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::WindowBackdrop {
@@ -539,6 +533,32 @@ mod tests {
         assert_eq!(meta_line(&file, 1_000 + 120), "1.5 KB · 2m ago");
         let folder = Entry::new("/h/d".into(), true, 0, 0);
         assert_eq!(meta_line(&folder, 5), "Folder");
+    }
+
+    #[test]
+    fn meta_line_buffer_matches_previous_output_and_is_reused() {
+        let file = Entry::new("/h/a.txt".into(), false, 1536, 1_000);
+        let folder = Entry::new("/h/d".into(), true, 0, 0);
+        let mut buffer = String::with_capacity(32);
+        let mut capacity = buffer.capacity();
+        for row in 0..8 {
+            let expected = if row % 2 == 0 {
+                meta_line(&file, 1_000 + 120)
+            } else {
+                meta_line(&folder, 5)
+            };
+            meta_line_into(
+                if row % 2 == 0 { &file } else { &folder },
+                1_000 + 120,
+                &mut buffer,
+            );
+            assert_eq!(buffer, expected);
+            if row == 0 {
+                capacity = buffer.capacity();
+            }
+            assert_eq!(buffer.capacity(), capacity);
+        }
+        assert_eq!(buffer, "Folder");
     }
 
     #[test]

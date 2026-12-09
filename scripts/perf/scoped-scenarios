@@ -1,0 +1,445 @@
+#!/usr/bin/env bash
+# Repeatable 1-second SCOPED composition harness for FlameWM (lane 1 baseline/perf).
+#
+# One scenario, one private Xvfb + nested winit compositor, one-second profiler ticks.
+# Reports SHARES (which subsystem owns the sampled second), never total CPU as a verdict.
+# Uses only existing binaries: no cargo build, no sudo, no live desktop teardown, no python.
+#
+# Usage: scripts/perf/scoped-scenarios --scenario NAME [--samples N] [--out DIR] [--help]
+#   NAME = idle | pointer | marquee | x11-content | window-move | glass-on | glass-off
+# Env:   FLAMEWM_BIN_DIR (default: repo staged 0.2.13 bin dir), XTEST_BIN (optional input helper),
+#        DRAG_FROM=x,y and DRAG_TO=x,y (titlebar move coordinates), MOVE_SPEC (pointer spec).
+# Waits use a FIFO held open read-write + `read -rt`: no sleep binary, no polling child.
+set -Eeuo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+HERE="$(dirname "$SELF")"
+ROOT="$(cd "$HERE/../.." && pwd -P)"
+SCENARIO=pointer
+SAMPLES=3
+OUT=""
+STAGE="$ROOT/.target/stage/flamewm-0.2.13/usr/bin"
+
+usage() {
+  printf '%s\n' \
+    'Usage: scripts/perf/scoped-scenarios --scenario NAME [--samples N] [--out DIR]' \
+    'Scenarios: idle pointer marquee x11-content window-move glass-on glass-off' \
+    'Every run owns a private Xvfb + nested winit compositor; the host session is untouched.' \
+    'Writes raw compositor log, environment, per-PID deltas and parsed shares under --out.'
+}
+while (($#)); do
+  case "$1" in
+    --scenario) (($# >= 2)) || { echo '--scenario needs a name' >&2; exit 2; }; SCENARIO=$2; shift 2 ;;
+    --samples) (($# >= 2)) || { echo '--samples needs N' >&2; exit 2; }; SAMPLES=$2; shift 2 ;;
+    --out) (($# >= 2)) || { echo '--out needs a dir' >&2; exit 2; }; OUT=$2; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+case "$SCENARIO" in
+  idle|pointer|marquee|x11-content|window-move|glass-on|glass-off) ;;
+  *) echo "unknown scenario: $SCENARIO" >&2; exit 2 ;;
+esac
+[[ $SAMPLES =~ ^[1-9][0-9]*$ ]] || { echo '--samples must be a positive integer' >&2; exit 2; }
+
+BIN_DIR=${FLAMEWM_BIN_DIR:-$STAGE}
+COMP="$BIN_DIR/flamewm-wayland"
+TERM_BIN="$BIN_DIR/flamewm-terminal"
+DESK_BIN="$BIN_DIR/flamewm-desktop"  # candidate for the marquee icon grid
+[[ -x "$COMP" ]] || { echo "compositor not executable: $COMP" >&2; exit 2; }
+command -v Xvfb >/dev/null || { echo 'Xvfb unavailable' >&2; exit 2; }
+command -v timeout >/dev/null || { echo 'timeout unavailable' >&2; exit 2; }
+
+RUN="$(mktemp -d "${TMPDIR:-/tmp}/scoped-scenarios.XXXXXXXX")"
+OUT=${OUT:-$ROOT/docs/perf-loop/evidence/$(date -u +%Y%m%dT%H%M%SZ)-$SCENARIO}
+mkdir -p "$OUT" "$RUN/home/.config" "$RUN/rt" "$OUT/profiles"
+chmod 700 "$RUN/rt"
+LOG="$OUT/compositor.log"
+ENVFILE="$OUT/environment.txt"
+CPUFILE="$OUT/pid-cpu.txt"
+SUMMARY="$OUT/summary.md"
+EPOCHFILE="$OUT/tick-epochs.txt"
+: >"$LOG"
+printf '# tick epoch stamp file\n' >"$EPOCHFILE"
+
+# One FIFO for the whole run; a pipe (<(:)) hits EOF instantly and measures ~0 s.
+pause() { read -rt "${1:-0.1}" -u 9 2>/dev/null || true; }
+mkfifo "$RUN/wait"
+exec 9<>"$RUN/wait"
+
+xvfb_pid=''; comp_pid=''; client_pid=''; driver_pid=''; watch_pid=''
+cleanup() {
+  local p
+  touch "$RUN/stop_watch" 2>/dev/null || true
+  [[ -n "$watch_pid" ]] && kill -TERM "$watch_pid" 2>/dev/null || true
+  for p in "$driver_pid" "$client_pid" "$comp_pid" "$xvfb_pid"; do
+    [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true
+  done
+  for _ in {1..40}; do
+    local alive=0
+    for p in "$driver_pid" "$client_pid" "$comp_pid"; do
+      [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null && alive=1
+    done
+    (( alive )) || break
+    pause 0.05
+  done
+  for p in "$driver_pid" "$client_pid" "$comp_pid" "$xvfb_pid"; do
+    [[ -n "$p" ]] && kill -KILL "$p" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+  exec 9>&- 2>/dev/null || true
+  rm -rf "$RUN"
+}
+trap cleanup EXIT
+
+# Settings: glass on/off changes blur only; the compositor reads style from the shell.
+# Record the attempted toggle as a caveat, never claim a verified style change.
+CFG="$RUN/home/.config/flamewm/settings.toml"
+mkdir -p "$(dirname "$CFG")"
+case "$SCENARIO" in
+  glass-off) printf 'glassBlurPx = 0\nsurfaceBlur = 0\n' >"$CFG" ;;
+  glass-on)  printf 'glassBlurPx = 28\nsurfaceBlur = 1\n' >"$CFG" ;;
+esac
+
+{
+  echo "scenario=$SCENARIO samples=$SAMPLES date=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  echo "commit=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  echo "dirty_commit=$(git -C "$ROOT" status --porcelain 2>/dev/null | wc -l | tr -d ' ') uncommitted files at sample time"
+  echo "machine=$(uname -srm)"
+  echo "cpu=$(awk -F: '/^model name/{sub(/^[ \t]+/,"",$2);print $2;exit}' /proc/cpuinfo)"
+  echo "compositor=$COMP sha256=$(sha256sum "$COMP" | cut -d' ' -f1)"
+  echo "candidate_desktop=$DESK_BIN present=$([[ -x $DESK_BIN ]] && echo yes || echo no) sha256=$([[ -x $DESK_BIN ]] && sha256sum "$DESK_BIN" | cut -d' ' -f1 || echo none)"
+  echo "terminal=${TERM_BIN} present=$([[ -x $TERM_BIN ]] && echo yes || echo no)"
+  echo "backend=winit display=private-xvfb (no host session touched)"
+  echo "profiler=FLAMEWM_PROFILE_COMPOSE=1 FLAMEWM_PROFILE=1 interval=1s opt-in FAST_INTERVAL=1 top=16"
+} >"$ENVFILE"
+
+Xvfb -displayfd 3 -screen 0 1600x900x24 -nolisten tcp -noreset \
+  >"$OUT/xvfb.log" 2>&1 3>"$RUN/display" &
+xvfb_pid=$!
+display_num=''
+for _ in {1..200}; do
+  display_num="$(tr -d '[:space:]' <"$RUN/display" 2>/dev/null || true)"
+  [[ -n "$display_num" ]] && break
+  kill -0 "$xvfb_pid" 2>/dev/null || break
+  pause 0.05
+done
+[[ -n "$display_num" ]] || { echo 'private Xvfb did not start' >&2; tail -20 "$OUT/xvfb.log" >&2; exit 1; }
+echo "display=:$display_num" >>"$ENVFILE"
+
+# Marquee uses the repository-owned XTest helper. XTEST_BIN can point at a prebuilt
+# helper; otherwise the tiny cc build wrapper compiles scripts/perf/xinject_drag.c.
+# No cargo build, no installed binary, no host display.
+xtest=''
+if [[ "$SCENARIO" == marquee ]]; then
+  xtest=${XTEST_BIN:-}
+  [[ -n "$xtest" ]] || xtest="$("$HERE/build-input-helper")"
+  if [[ -z "$xtest" || ! -x "$xtest" ]]; then
+    { echo '# MARQUEE-UNDRIVABLE: no XTest helper could be built.'; } >"$SUMMARY"
+    echo "scoped-scenarios: MARQUEE-UNDRIVABLE; evidence=$OUT" >&2
+    exit 3
+  fi
+  echo "xtest_helper=$xtest sha256=$(sha256sum "$xtest" | cut -d' ' -f1)" >>"$ENVFILE"
+fi
+
+SOCK="wayland-scoped-$$"
+SOCK_PATH="$RUN/rt/$SOCK"
+MOVE=${MOVE_SPEC:-}
+case "$SCENARIO" in
+  pointer) MOVE=${MOVE:-0,0,1200,700,60,11000,16} ;;  # continuous motion from the second real tick
+  window-move) : ;; # DRAG spec below needs a mapped window with a titlebar at DRAG_FROM
+esac
+DRAGFROM=''
+if [[ "$SCENARIO" == window-move && -n ${DRAG_FROM:-} ]]; then
+  DRAGFROM="$DRAG_FROM,${DRAG_TO:-},60,3000,1000"
+fi
+
+# FLAMEWM_WAYLAND_AUTOSTART entries are program names only (split on ':'), so clients that need
+# arguments are launched here against the compositor's own XWayland display, as compose-scenario does.
+{
+  echo "script_move=${MOVE:-<none>} script_drag=${DRAGFROM:-<none>}"
+  echo "client=$([[ $SCENARIO == x11-content || $SCENARIO == glass-on || $SCENARIO == glass-off ]] && echo "$TERM_BIN -e terminal-pty-feed" || echo '<none>')"
+} >>"$ENVFILE"
+
+START_MS=$(date +%s%3N)
+env -u WAYLAND_DISPLAY -u XAUTHORITY \
+  DISPLAY=":$display_num" HOME="$RUN/home" XDG_RUNTIME_DIR="$RUN/rt" \
+  XDG_CONFIG_HOME="$RUN/home/.config" XDG_STATE_HOME="$RUN/home/.local/state" \
+  XDG_CACHE_HOME="$RUN/home/.cache" XDG_DATA_HOME="$RUN/home/.local/share" \
+  FLAMEWM_CONFIG_DIR="$RUN/home/.config" \
+  FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_WAYLAND_SOCKET="$SOCK" \
+  FLAMEWM_WAYLAND_AUTOSTART='' \
+  FLAMEWM_PROFILE_COMPOSE=1 FLAMEWM_PROFILE=1 FLAMEWM_PROFILE_DIR="$OUT/profiles" \
+  FLAMEWM_PROFILE_INTERVAL=1 FLAMEWM_PROFILE_FAST_INTERVAL=1 FLAMEWM_PROFILE_TOP=16 RUST_BACKTRACE=1 \
+  ${MOVE:+FLAMEWM_WAYLAND_SCRIPT_MOVE="$MOVE"} \
+  ${DRAGFROM:+FLAMEWM_WAYLAND_SCRIPT_DRAG="$DRAGFROM"} \
+  timeout --signal=TERM --kill-after=2s 40s "$COMP" >"$LOG" 2>&1 &
+comp_pid=$!
+
+# Tick epoch: stamp each one-second profiler tick with the wall-clock millisecond
+# when its line appeared, so the sample can select the tick overlapping the drag.
+tick_watch() {
+  local seen=0 count deadline=$(( SECONDS + 50 ))
+  while (( SECONDS < deadline )) && [[ ! -f "$RUN/stop_watch" ]]; do
+    count="$(rg -c '^FLAMEWM-WAYLAND-COMPOSE tick=' "$LOG" 2>/dev/null || true)"
+    count=${count:-0}
+    while (( seen < count )); do
+      seen=$(( seen + 1 ))
+      printf 'tick=%d epoch_ms=%s\n' "$seen" "$(date +%s%3N)" >>"$EPOCHFILE"
+    done
+    pause 0.05
+  done
+}
+tick_watch &
+watch_pid=$!
+
+for _ in {1..200}; do
+  [[ -S "$SOCK_PATH" ]] && break
+  kill -0 "$comp_pid" 2>/dev/null || break
+  pause 0.05
+done
+[[ -S "$SOCK_PATH" ]] || { echo 'compositor socket missing' >&2; tail -20 "$LOG" >&2; exit 1; }
+xwayland_display=''
+for _ in {1..200}; do
+  xwayland_display="$(sed -n 's/.*XWayland ready on DISPLAY=\(:[0-9][0-9]*\).*/\1/p' "$LOG" | tail -1)"
+  [[ -n "$xwayland_display" ]] && break
+  kill -0 "$comp_pid" 2>/dev/null || break
+  pause 0.05
+done
+[[ -n "$xwayland_display" ]] || { echo 'XWayland never ready' >&2; tail -20 "$LOG" >&2; exit 1; }
+echo "xwayland_display=$xwayland_display" >>"$ENVFILE"
+echo "command=FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_PROFILE_COMPOSE=1 $COMP" >>"$ENVFILE"
+
+# X11 app content stand-in: one terminal whose PTY receives repeated whole-line bursts.
+CLIENT_LOG="$OUT/client.log"
+case "$SCENARIO" in
+  x11-content|glass-on|glass-off)
+    [[ -x "$TERM_BIN" ]] || { echo "terminal not executable: $TERM_BIN" >&2; exit 2; }
+    FEED='while :; do yes | head -n 2000; done'
+    env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="$SOCK" DISPLAY="$xwayland_display" \
+      timeout --signal=TERM --kill-after=1s 20s "$TERM_BIN" -e bash -c "$FEED" \
+      >/dev/null 2>"$CLIENT_LOG" &
+    client_pid=$!
+    ready=0
+    for _ in {1..100}; do
+      grep -q '^FLAMEWM_RENDER_TEXT_BACKEND' "$CLIENT_LOG" 2>/dev/null && { ready=1; break; }
+      kill -0 "$client_pid" 2>/dev/null || break
+      pause 0.05
+    done
+    echo "client_ready=$ready" >>"$ENVFILE"
+    ;;
+  marquee)
+    # A real desktop client supplies the icon grid the marquee crosses; without it the
+    # nested compositor only has wallpaper and no selection work to attribute.
+    [[ -x "$DESK_BIN" ]] || { echo "desktop client not executable: $DESK_BIN" >&2; exit 2; }
+    DESK_LOG="$OUT/desktop.log"
+    env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="$SOCK" DISPLAY="$xwayland_display" \
+      FLAMEWM_PROFILE=1 FLAMEWM_PROFILE_DIR="$OUT/profiles" \
+      FLAMEWM_PROFILE_INTERVAL=1 FLAMEWM_PROFILE_FAST_INTERVAL=1 FLAMEWM_PROFILE_TOP=16 \
+      timeout --signal=TERM --kill-after=1s 25s "$DESK_BIN" >/dev/null 2>"$DESK_LOG" &
+    client_pid=$!
+    ready=0
+    for _ in {1..100}; do
+      grep -q 'FLAMEWM_RENDER_PROVIDER' "$DESK_LOG" 2>/dev/null && { ready=1; break; }
+      kill -0 "$client_pid" 2>/dev/null || break
+      pause 0.05
+    done
+    echo "desktop_ready=$ready desktop=$DESK_BIN" >>"$ENVFILE"
+    ;;
+esac
+
+# Per-PID snapshot helper, armed before the workload starts.
+mapfile -t PIDS < <(
+  { echo "$comp_pid"; pgrep -P "$comp_pid" 2>/dev/null || true; echo "$client_pid";
+    pgrep -P "$client_pid" 2>/dev/null || true;
+  } | sort -nu | rg '^[0-9]+$' || true
+)
+snap() {
+  local p rss ut st vol nv
+  for p in "${PIDS[@]}"; do
+    [[ -r "/proc/$p/stat" ]] || continue
+    rss=$(awk '/^VmRSS:/{print $2;exit}' "/proc/$p/status" 2>/dev/null || echo 0)
+    read -r ut st <<<"$(sed 's/^.*) //' "/proc/$p/stat" | awk '{print $12, $13}')"
+    vol=$(awk '/^voluntary_ctxt_switches:/{print $2;exit}' "/proc/$p/status" 2>/dev/null || echo 0)
+    nv=$(awk '/^nonvoluntary_ctxt_switches:/{print $2;exit}' "/proc/$p/status" 2>/dev/null || echo 0)
+    echo "$p $(cat "/proc/$p/comm" 2>/dev/null || echo gone) ${rss:-0} $(( ${ut:-0} + ${st:-0} )) $(( ${vol:-0} + ${nv:-0} ))"
+  done
+}
+
+# The first profiler report is anchored on the 10 s minimum interval, so the genuine
+# one-second windows start at ~10 s. Wait past it: no startup work enters the sample.
+if [[ -n "$MOVE" || -n "$DRAGFROM" ]]; then target=$(( START_MS + 10900 )); else target=$(( START_MS + 10200 )); fi
+while (( $(date +%s%3N) < target )); do pause 0.05; done
+
+# Bracket the one-second XTest drag itself with CPU snapshots: no idle seconds after
+# the drag are included in the sample window.
+XT_LOG="$OUT/xtest.log"
+if [[ "$SCENARIO" == marquee ]]; then
+  before=$(snap)
+  T0=$(date +%s%3N)
+  DISPLAY="$xwayland_display" "$xtest" marquee 160 150 1460 840 1000 8 12 \
+    >/dev/null 2>"$XT_LOG" &
+  driver_pid=$!
+  for _ in {1..40}; do
+    grep -q '^XTEST marquee ' "$XT_LOG" 2>/dev/null && break
+    kill -0 "$driver_pid" 2>/dev/null || break
+    pause 0.05
+  done
+  wait "$driver_pid" 2>/dev/null || true  # completion line precedes final XSync/XCloseDisplay
+  driver_pid=''
+  T1=$(date +%s%3N)
+  after=$(snap)
+  [[ -s "$XT_LOG" ]] && echo "xtest=$(head -1 "$XT_LOG")" >>"$ENVFILE"
+else
+  T0=$(date +%s%3N)
+  before=$(snap)
+  pause "$SAMPLES"
+  T1=$(date +%s%3N)
+  after=$(snap)
+fi
+sample_ms=$(( T1 - T0 ))
+sample_window=$(awk -v ms="$sample_ms" 'BEGIN { printf "%.3f", ms / 1000 }')
+echo "sample_start_epoch_ms=$T0 sample_end_epoch_ms=$T1 sample_elapsed_ms=$sample_ms" >>"$ENVFILE"
+{
+  echo "sample_window=${sample_window}s (elapsed_ms=$sample_ms; per-PID utime+stime ticks and voluntary+nonvoluntary ctxt)"
+  printf '%s\n' "$before" | sed 's/^/BEFORE /'
+  printf '%s\n' "$after" | sed 's/^/AFTER  /'
+  printf '%s\n' "$before" >"$RUN/before"
+  printf '%s\n' "$after" >"$RUN/after"
+} >>"$CPUFILE"
+awk 'NR==FNR {t[$1]=$4;w[$1]=$5;next} ($1 in t) {
+    d=$4-t[$1]; dw=$5-w[$1]; if(d<0)d=0; if(dw<0)dw=0;
+    ticks+=$4-t[$1]; wake+=$5-w[$1]; rows=rows sprintf("%s %s dticks=%d dctxt=%d\n",$1,$2,d,dw)
+  } END { printf "total_dticks=%d total_dctxt=%d\n%s",ticks,wake,rows }' "$RUN/before" "$RUN/after" >>"$CPUFILE"
+
+kill -TERM "$comp_pid" 2>/dev/null || true
+comp_pid=''
+pause 1.2  # flush the last compose tick to the log
+touch "$RUN/stop_watch" 2>/dev/null || true
+[[ -n "$watch_pid" ]] && kill -TERM "$watch_pid" 2>/dev/null || true
+wait "$watch_pid" 2>/dev/null || true
+watch_pid=''
+
+# Select the eligible 1-second tick whose epoch window overlaps the sampled window;
+# never pick a busier tick that happened before or after the workload.
+TICK="$(awk -v ds="$T0" -v de="$T1" '
+  FNR==NR {
+    if ($1 ~ /^tick=/ && $2 ~ /^epoch_ms=/) {
+      en=$1; sub(/^tick=/,"",en); e=$2; sub(/^epoch_ms=/,"",e); epoch[en]=e
+    }
+    next
+  }
+  function overlap(n) {
+    if (!(n in epoch)) return 0
+    # The stamped epoch is the END of a one-second profiler window: the report is
+    # printed after its second of work, not before it.
+    lo=(epoch[n] - 1000 > ds ? epoch[n] - 1000 : ds)
+    hi=(epoch[n] < de ? epoch[n] : de)
+    return (hi > lo ? hi - lo : 0)
+  }
+  /^FLAMEWM-WAYLAND-COMPOSE tick=/ {
+    flush(); n++; cur=n; active[cur]=0; incomp=0; have[cur]=0; ov[cur]=overlap(cur)
+    if ($0 ~ /share=wait:100\.0/) { active[cur]=0; have[cur]=1 }
+    next
+  }
+  /^COMPOSITION:$/ { incomp=1; next }
+  incomp && /^ / {
+    label=$1; share=$2; sub(/^share=/,"",share); sub(/%$/,"",share)
+    if (label=="wait") {
+      wall=$3; sub(/^wall=/,"",wall); sub(/ms$/,"",wall)
+      if (wall+0 <= 2000) have[cur]=1
+      row[cur]=row[cur] " wait share=" share "\n"; incomp=0
+    } else { active[cur]+=share; row[cur]=row[cur] " " label " share=" share "\n" }
+    next
+  }
+  incomp && NF { incomp=0 }
+  /^COUNTERS:$/ { incnt=1; next }
+  incnt && /^ / { cnt[cur]=cnt[cur] " " $0 "\n"; next }
+  incnt && NF { incnt=0 }
+  function flush() { if (n>0 && have[cur] && ov[cur]>0 && (!best || ov[cur]>ov[best])) best=cur }
+  END { flush(); if (!best) { print "NO_TICK"; exit }
+        printf "tick=%d epoch_ms=%s overlap_ms=%d\n", best, epoch[best], ov[best]
+        printf "%s", row[best]; if (best in cnt) printf "COUNTERS:\n%s", cnt[best] }
+' "$EPOCHFILE" "$LOG")"
+SELECTED="$(printf '%s\n' "$TICK" | head -1)"
+BLOCK="$(printf '%s\n' "$TICK" | tail -n +2)"
+
+{
+  echo "# scoped-scenarios: scenario=$SCENARIO"
+  echo ""
+  echo "- Raw compositor log: \`$LOG\`"
+  echo "- Per-PID deltas: \`$CPUFILE\`"
+  echo "- Environment: \`$ENVFILE\`"
+  echo "- Profiler files: \`$OUT/profiles/\`"
+  echo "- Tick epochs: \`$EPOCHFILE\`"
+  echo "- Shares are percent of one profiler second (self wall), not absolute CPU."
+  echo "- Per-PID window: ${sample_window}s (elapsed_ms=$sample_ms), bracketed around the workload."
+  echo "- X11 request counters: UNAVAILABLE (no CounterPoint instrumented in an owned X11 request path)."
+  echo "- Selected tick: $SELECTED"
+  eff="$(awk '/^INTERVAL_SECS=/{print; exit}' "$LOG")"
+  echo "- Effective profiler line in compositor log: ${eff:-none}"
+  if [[ "$eff" != "INTERVAL_SECS=1 TOP=16" ]]; then
+    echo '- Current binary does not honor the 1 s / TOP=16 opt-in; a rebuilt profiler is required.'
+  fi
+  echo ""
+  if [[ "$BLOCK" == NO_TICK ]]; then
+    echo 'VERDICT: NO-TICK (no eligible one-second COMPOSITION window captured).'
+  else
+    echo '## Composition shares (tick overlapping the sampled window)'
+    echo '```'
+    printf '%s\n' "$BLOCK" | grep -E 'share=|COUNTERS:' | sed -n '1,14p'
+    echo '```'
+    top3="$(printf '%s\n' "$BLOCK" | awk '$1 != "wait" && $2 ~ /^share=/ {
+        v=$2; sub(/^share=/,"",v); sub(/%$/,"",v); print v, $1 }' | sort -rn | head -3 |
+      awk '{ printf "%s(%s%%) ", $2, $1 }')"
+    echo "TOP3_AVOIDABLE: ${top3:-none} (wait is the parked loop, not avoidable work)"
+    if [[ -s "${XT_LOG:-}" ]]; then echo "ABSOLUTE_WORK: $(head -1 "$XT_LOG")"; fi
+    echo ''
+    echo 'Primitive labels are authoritative. Coarse category mapping:'
+    echo '`input` -> input; `render` -> raster+damage+copy (not separable inside that span);'
+    echo '`xwayland` -> app-content copy; `timer` -> wakeups; `wait` -> parked loop.'
+    echo 'No layout/blur share is claimed unless a label named for it appears in the block.'
+    echo ''
+    echo 'Per-PID deltas (separate metric: utime+stime ticks and context switches):'
+    echo '```'
+    awk '/^total_/ { print; next } /^[0-9]+ / { print }' "$CPUFILE"
+    echo '```'
+    if ! grep -q '^COUNTERS:' "$LOG"; then
+      echo 'No compositor COUNTERS rows in this tick: zero compositor CounterPoint increments.'
+    fi
+    desk_prof="$OUT/profiles/flamewm-desktop.profile.log"
+    if [[ "$SCENARIO" == marquee && -s "$desk_prof" ]]; then
+      desk_interval="$(awk -F= '/^INTERVAL_SECS=/{print $2; exit}' "$desk_prof")"
+      desk_interval=${desk_interval:-unknown}
+      echo ''
+      echo 'Desktop client (owns the icon grid and marquee selection) profile:'
+      echo "- Shares below are from its ${desk_interval}s report window (startup may be included), NOT the compositor's 1 s tick."
+      if [[ "$desk_interval" != 1 ]]; then
+        echo '- This binary reported INTERVAL_SECS!=1: the new opt-in short interval needs a rebuilt binary.'
+      fi
+      echo '```'
+      awk '/^COMPOSITION:/{on=1;next} on && /^ /{print;next} on && NF{exit}' "$desk_prof"
+      awk '/^COUNTERS:/{on=1;print "COUNTERS:";next} on && /^ /{print;next} on && NF{exit}' "$desk_prof"
+      echo '```'
+      desk_top3="$(awk '/^COMPOSITION:/{on=1;next} on && /^ / {
+          v=$2; sub(/^share=/,"",v); sub(/%$/,"",v); if ($1 != "wait") print v, $1 }' "$desk_prof" |
+        sort -rn | head -3 | awk '{ printf "%s(%s%%) ", $2, $1 }')"
+      echo "TOP3_DESKTOP: ${desk_top3:-none} (${desk_interval}s window; startup icon resolve may dominate)"
+    fi
+  fi
+  echo ''
+  echo '## Caveats'
+  echo '- Private Xvfb + nested winit: frame pacing differs from the live DRM session.'
+  echo '- The first profiler tick uses the interval floor and is excluded; the reported tick overlaps the sampled window.'
+  echo '- No cargo build, no live desktop teardown, no host processes signalled.'
+  case "$SCENARIO" in
+    pointer) echo '- FLAMEWM_WAYLAND_SCRIPT_MOVE calls state.on_motion directly, bypassing the backend input span and pointer_stats; a 0% input share is by construction.' ;;
+    marquee) echo '- XTest helper is locally built with cc (libX11/libXtst/libm); never installed or used on a host display.' ;;
+
+    window-move) echo '- SCRIPT_DRAG needs a titlebar at DRAG_FROM; check the log for "SCRIPT_DRAG".' ;;
+    glass-on|glass-off) echo '- settings.toml requests a blur toggle; the shell must confirm the applied style.' ;;
+  esac
+} >"$SUMMARY"
+
+printf 'scoped-scenarios: scenario=%s evidence=%s\n' "$SCENARIO" "$OUT"
+sed -n '1,20p' "$SUMMARY"

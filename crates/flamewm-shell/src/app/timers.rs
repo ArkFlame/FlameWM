@@ -154,15 +154,21 @@ impl ShellLoop {
                     // configured date visibility; every other tick writes only the time, so
                     // seconds mode does not format the unchanged date string once per second.
                     let write_date = date_changed || clock_forced;
+                    // One format for every panel: the clock setting is global, so a
+                    // multi-monitor tick used to format the same String once per panel.
+                    let time_text = (!write_date).then(|| projection::clock_time_text(clock, now));
                     for handle in self.surfaces.panel_handles() {
-                        runtime.with_document(handle, |document| {
-                            if write_date {
-                                projection::project_clock_at(document, now, clock)
-                            } else {
-                                projection::project_clock_time_at(document, now, clock)
-                            }
-                        })?;
-                        runtime.redraw(handle)?;
+                        let changed =
+                            runtime.with_document(handle, |document| match &time_text {
+                                Some(text) => {
+                                    self.clock_text_cache.set(document, "clock-time", text)
+                                }
+                                None => projection::project_clock_at(document, now, clock)
+                                    .map(|()| true),
+                            })?;
+                        if changed {
+                            runtime.redraw(handle)?;
+                        }
                     }
                 }
                 // Heap trim is gated to once per CLOCK_HEAP_TRIM_INTERVAL, so a seconds-mode

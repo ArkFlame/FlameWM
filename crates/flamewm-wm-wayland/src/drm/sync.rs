@@ -1,4 +1,89 @@
 use super::*;
+use smithay::backend::renderer::sync::Fence;
+use smithay::reexports::wayland_server::Resource as _;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::compositor::{add_blocker, with_states};
+use smithay::wayland::drm_syncobj::{DrmSyncPoint, DrmSyncPointSource, DrmSyncobjCachedState};
+
+thread_local! {
+    /// Sources generated during a commit, registered once the DRM loop is available.
+    static PENDING_SYNCOBJ: RefCell<Vec<(WlSurface, DrmSyncPoint, DrmSyncPointSource)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Called from the compositor commit handler. A committed acquire point becomes a Smithay
+/// transaction `Blocker`, so the buffer's pending state is applied only after the fence signals;
+/// the eventfd source is kept alive in the loop and released when it fires. If eventfd waits are
+/// unavailable we attach nothing and Smithay's implicit EGLFence path remains authoritative.
+pub(crate) fn on_commit(surface: &WlSurface) {
+    let Some(point) = with_states(surface, |states| {
+        let mut guard = states.cached_state.get::<DrmSyncobjCachedState>();
+        guard.current().acquire_point.clone()
+    }) else {
+        return;
+    };
+    if point.is_signaled() {
+        return;
+    }
+    let Ok((blocker, source)) = point.generate_blocker() else {
+        return;
+    };
+    add_blocker(surface, blocker);
+    PENDING_SYNCOBJ.with(|pending| pending.borrow_mut().push((surface.clone(), point, source)));
+}
+
+/// Registers queued commit blockers on the DRM loop. Per-output acquire bookkeeping is set here
+/// and retired by the source callback; the source itself is owned by calloop until it fires.
+pub(crate) fn drain_pending_sources(
+    surfaces: &mut [OutputSurface],
+    handle: &LoopHandle<'static, State>,
+    drm: &Rc<RefCell<Drm>>,
+    state: &State,
+) {
+    let pending = PENDING_SYNCOBJ.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+    for (surface, point, source) in pending {
+        let index = surfaces.iter().position(|out| {
+            crate::scene::fullscreen_top_on(state, &out.output)
+                .and_then(|top| state.window_wl_surface(top.id))
+                .as_ref()
+                == Some(&surface)
+        });
+        if let Some(out) = index.and_then(|index| surfaces.get_mut(index)) {
+            out.pending_acquire = Some(point);
+            out.syncobj_wait_registered = true;
+        }
+        let crtc = index.map(|index| u32::from(surfaces[index].crtc));
+        let again = Rc::clone(drm);
+        if let Err(error) = handle.insert_source(source, move |_, _, state| {
+            // Clone the handle before taking `&mut State`: the caller's immutable borrow of
+            // `state.display` would otherwise overlap with the mutable `blocker_cleared` argument.
+            let display = state.display.clone();
+            if let Some(client) = surface.client() {
+                State::client_compositor_state(&client).blocker_cleared(state, &display);
+            }
+            if let Some(crtc) = crtc {
+                if let Ok(mut d) = again.try_borrow_mut() {
+                    if let Some(out) = d
+                        .surfaces
+                        .iter_mut()
+                        .find(|out| u32::from(out.crtc) == crtc)
+                    {
+                        out.pending_acquire = None;
+                        out.syncobj_wait_registered = false;
+                    }
+                }
+            }
+            state.request_full_redraw();
+            Ok(())
+        }) {
+            eprintln!("flamewm-wayland: syncobj acquire source not armed: {error}");
+            if let Some(out) = index.and_then(|index| surfaces.get_mut(index)) {
+                out.pending_acquire = None;
+                out.syncobj_wait_registered = false;
+            }
+        }
+    }
+}
 
 /// Returns the decision and the new cumulative wait.
 pub(super) fn frame_sync_wait<B, F, E>(

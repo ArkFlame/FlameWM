@@ -103,6 +103,22 @@ impl ControlServer {
     }
 }
 
+/// Keys for the `SettingsChanged` mirror signal. An empty transaction is a no-op that changes no
+/// state and bumps no revision; cloning its (empty) key list and publishing two snapshot signals
+/// would only churn every subscriber. Non-empty applies keep the same payload and order.
+fn settings_signal_keys(request: &ControlRequest) -> Option<Vec<String>> {
+    match request {
+        ControlRequest::ApplySettings(transaction) if !transaction.is_empty() => Some(
+            transaction
+                .changes
+                .iter()
+                .map(|change| change.key.clone())
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 fn handle_call<E: EnginePorts>(
     dispatcher: &Dispatcher,
     host: &mut PlatformHost<E>,
@@ -132,16 +148,7 @@ fn handle_call<E: EnginePorts>(
             .map_err(to_flame_error)?;
         ended_lease = Some(*lease);
     }
-    let settings_keys = match &request {
-        ControlRequest::ApplySettings(transaction) => Some(
-            transaction
-                .changes
-                .iter()
-                .map(|change| change.key.clone())
-                .collect::<Vec<_>>(),
-        ),
-        _ => None,
-    };
+    let settings_keys = settings_signal_keys(&request);
     // Only the request *kind* is needed after dispatch; cloning the whole request (settings
     // transactions, shortcut maps, placements) copied every payload for a variant check.
     let shortcut_mutation = publishes_shortcuts_changed(&request);
@@ -670,6 +677,29 @@ mod tests {
         );
         assert!(
             collect_string_array(vec![WireValue::String("a".into()), WireValue::I32(3)]).is_err()
+        );
+    }
+
+    #[test]
+    fn empty_settings_apply_publishes_no_mirror_keys() {
+        use flamewm_api::settings::{SettingValue, SettingsChange, SettingsTransaction};
+        let empty = ControlRequest::ApplySettings(SettingsTransaction {
+            expected_revision: 3,
+            changes: Vec::new(),
+            reset_section: None,
+        });
+        assert!(settings_signal_keys(&empty).is_none());
+        let changed = ControlRequest::ApplySettings(SettingsTransaction {
+            expected_revision: 3,
+            changes: vec![SettingsChange {
+                key: "dock.autoHide".to_owned(),
+                value: Some(SettingValue::Boolean(true)),
+            }],
+            reset_section: None,
+        });
+        assert_eq!(
+            settings_signal_keys(&changed),
+            Some(vec!["dock.autoHide".to_owned()])
         );
     }
 

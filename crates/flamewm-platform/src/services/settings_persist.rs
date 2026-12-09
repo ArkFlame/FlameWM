@@ -15,18 +15,31 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
+use crate::settings::ProductSettings;
+
 /// Quiet period after the last scheduled change before the pending text is written.
 pub const SETTINGS_IDLE_DEBOUNCE: Duration = Duration::from_millis(300);
 /// Upper bound on how long a continuous drag may defer the first write.
 pub const SETTINGS_MAX_DEFER: Duration = Duration::from_secs(2);
 
-type Sink = Box<dyn FnMut(&str) -> FlameResult<()> + Send>;
+/// One pending write. The normal path carries an already-parsed, validated snapshot so
+/// persistence writes it without serializing, parsing it back, then serializing it again.
+/// Ad-hoc text callers still get clamp-on-write semantics, including out-of-range notices.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PersistPayload {
+    /// Already-parsed in-memory settings from the owner of the state.
+    Snapshot(ProductSettings),
+    /// Serialized settings text from an ad-hoc caller; clamped before it reaches disk.
+    Text(String),
+}
+
+type Sink = Box<dyn FnMut(PersistPayload) -> FlameResult<()> + Send>;
 
 enum Command {
-    /// Newest live text; written after the debounce window unless superseded.
-    Schedule(String),
-    /// Write this text now (superseding pending text) and reply with the outcome.
-    WriteNow(String, Sender<FlameResult<()>>),
+    /// Newest live state; written after the debounce window unless superseded.
+    Schedule(PersistPayload),
+    /// Write this state now (superseding pending state) and reply with the outcome.
+    WriteNow(PersistPayload, Sender<FlameResult<()>>),
     /// Write pending text now and reply with the outcome of that write or of an earlier
     /// background failure that has not been reported yet.
     Flush(Sender<FlameResult<()>>),
@@ -51,10 +64,13 @@ impl SettingsWriter {
         Self::with_sink(
             SETTINGS_IDLE_DEBOUNCE,
             SETTINGS_MAX_DEFER,
-            Box::new(move |text| {
-                let (snapshot, clamped) = crate::settings::ConfigStore::default()
-                    .parse_snapshot_clamped(text)
-                    .unwrap_or_default();
+            Box::new(move |payload| {
+                let (snapshot, clamped) = match payload {
+                    PersistPayload::Snapshot(snapshot) => (snapshot, false),
+                    PersistPayload::Text(text) => crate::settings::ConfigStore::default()
+                        .parse_snapshot_clamped(&text)
+                        .unwrap_or_default(),
+                };
                 if clamped {
                     eprintln!(
                         "flamewm: out-of-range settings values clamped to supported ranges; unknown keys preserved"
@@ -85,14 +101,26 @@ impl SettingsWriter {
         }
     }
 
-    /// Queues `text` for a debounced write. Never blocks on disk.
+    /// Queues serialized `text` for a debounced write. Never blocks on disk.
     pub fn schedule(&self, text: String) {
-        self.send(Command::Schedule(text));
+        self.send(Command::Schedule(PersistPayload::Text(text)));
     }
 
-    /// Writes `text` before returning. Any pending older text is discarded.
+    /// Queues an already-parsed snapshot for a debounced write. The text form is never built,
+    /// so the writer skips both the parse and the second serialization on this path.
+    pub fn schedule_snapshot(&self, snapshot: ProductSettings) {
+        self.send(Command::Schedule(PersistPayload::Snapshot(snapshot)));
+    }
+
+    /// Writes serialized `text` before returning. Any pending older state is discarded.
     pub fn write_now(&self, text: String) -> FlameResult<()> {
-        self.request(|reply| Command::WriteNow(text, reply))
+        self.request(|reply| Command::WriteNow(PersistPayload::Text(text), reply))
+    }
+
+    /// Writes an already-parsed snapshot before returning, with the same validation and
+    /// degraded-write reporting as the text path but without re-parsing serialized text.
+    pub fn write_now_snapshot(&self, snapshot: ProductSettings) -> FlameResult<()> {
+        self.request(|reply| Command::WriteNow(PersistPayload::Snapshot(snapshot), reply))
     }
 
     /// Writes any pending text before returning.
@@ -138,7 +166,7 @@ impl Drop for SettingsWriter {
 }
 
 fn run(rx: &Receiver<Command>, idle: Duration, max_defer: Duration, mut sink: Sink) {
-    let mut pending: Option<String> = None;
+    let mut pending: Option<PersistPayload> = None;
     let mut first_pending = Instant::now();
     let mut last_scheduled = first_pending;
     // Background failure not yet reported to a caller; surfaced by the next flush or write.
@@ -150,16 +178,16 @@ fn run(rx: &Receiver<Command>, idle: Duration, max_defer: Duration, mut sink: Si
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(command) => command,
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(text) = pending.take()
-                        && let Err(error) = sink(&text)
+                    if let Some(payload) = pending.take()
+                        && let Err(error) = sink(payload)
                     {
                         background_error = Some(error.message);
                     }
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    if let Some(text) = pending.take()
-                        && let Err(error) = sink(&text)
+                    if let Some(payload) = pending.take()
+                        && let Err(error) = sink(payload)
                     {
                         // No caller is left to receive this error once the channel is gone.
                         eprintln!(
@@ -178,23 +206,29 @@ fn run(rx: &Receiver<Command>, idle: Duration, max_defer: Duration, mut sink: Si
         };
 
         match command {
-            Command::Schedule(text) => {
+            Command::Schedule(payload) => {
+                // A repeat of the pending state carries no new information. Keeping the original
+                // deadline avoids resetting a debounce that is already running, so a burst of
+                // identical republishes cannot defer the write or churn the writer thread.
+                if pending.as_ref().is_some_and(|pending| pending == &payload) {
+                    continue;
+                }
                 let now = Instant::now();
                 if pending.is_none() {
                     first_pending = now;
                 }
                 last_scheduled = now;
-                pending = Some(text);
+                pending = Some(payload);
             }
-            Command::WriteNow(text, reply) => {
+            Command::WriteNow(payload, reply) => {
                 pending = None;
-                let result = sink(&text);
+                let result = sink(payload);
                 background_error = None;
                 let _ = reply.send(result);
             }
             Command::Flush(reply) => {
                 let result = match pending.take() {
-                    Some(text) => sink(&text),
+                    Some(payload) => sink(payload),
                     None => Ok(()),
                 };
                 let result = match (result, background_error.take()) {
@@ -218,8 +252,14 @@ mod tests {
 
     fn recording_sink(log: &Log) -> Sink {
         let log = Arc::clone(log);
-        Box::new(move |text| {
-            log.lock().expect("log").push(text.to_owned());
+        Box::new(move |payload| {
+            let text = match payload {
+                PersistPayload::Snapshot(snapshot) => {
+                    crate::settings::ConfigStore::serialize(&snapshot)
+                }
+                PersistPayload::Text(text) => text,
+            };
+            log.lock().expect("log").push(text);
             Ok(())
         })
     }
@@ -244,18 +284,42 @@ mod tests {
     }
 
     #[test]
+    fn identical_republish_does_not_restart_the_debounce() {
+        let log: Log = Arc::default();
+        let writer = SettingsWriter::with_sink(
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+            recording_sink(&log),
+        );
+        writer.schedule("same".to_owned());
+        std::thread::sleep(Duration::from_millis(100));
+        writer.schedule("same".to_owned());
+        // The first deadline still stands: a deduped no-op must not push the write to 300 ms.
+        // Assert at 250 ms: 50 ms past the real 200 ms deadline, 50 ms before the broken one.
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(*log.lock().expect("log"), vec!["same".to_owned()]);
+        writer.flush().expect("flush");
+        assert_eq!(
+            *log.lock().expect("log"),
+            vec!["same".to_owned()],
+            "the no-op did not queue a second write"
+        );
+    }
+
+    #[test]
     fn continuous_scheduling_is_bounded_by_max_defer() {
         let log: Log = Arc::default();
         let writer = SettingsWriter::with_sink(
             Duration::from_secs(5),
-            Duration::from_millis(60),
+            Duration::from_millis(100),
             recording_sink(&log),
         );
         writer.schedule("first".to_owned());
         std::thread::sleep(Duration::from_millis(30));
         writer.schedule("second".to_owned());
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(150));
         // Idle is 5s, so only the max-defer bound can have written; it writes the newest text.
+        // Assert at 180 ms: 80 ms past the 100 ms cap, 50 ms past a restarted 130 ms cap.
         assert_eq!(*log.lock().expect("log"), vec!["second".to_owned()]);
     }
 
@@ -459,5 +523,90 @@ mod tests {
             .expect("clamped reparse");
         assert!(clamped);
         assert_eq!(snapshot.taskbar_height, 72);
+    }
+
+    /// For an already-normalized snapshot the fast path is byte-identical to the old
+    /// serialize -> reparse -> serialize round trip, including unknown keys and omitted defaults.
+    #[test]
+    fn snapshot_payload_persists_byte_identical_settings_text() {
+        let scratch = ScratchDir::new("snapshot-bytes");
+        let snapshot = crate::settings::ConfigStore::default()
+            .parse_snapshot(
+                "revision=7\naccent=#112233\ntaskbarHeight=60\nfuture.feature=keep-me\n",
+            )
+            .expect("seed text");
+        let expected = crate::settings::ConfigStore::serialize(&snapshot);
+
+        let sync_path = scratch.0.join("sync.conf");
+        let writer = SettingsWriter::spawn(sync_path.clone());
+        writer
+            .write_now_snapshot(snapshot.clone())
+            .expect("snapshot write");
+        assert_eq!(
+            std::fs::read_to_string(&sync_path).expect("sync bytes"),
+            expected,
+            "write_now_snapshot changed the persisted bytes"
+        );
+
+        let debounced_path = scratch.0.join("debounced.conf");
+        let writer = SettingsWriter::spawn(debounced_path.clone());
+        writer.schedule_snapshot(snapshot);
+        writer.flush().expect("flush debounced snapshot");
+        assert_eq!(
+            std::fs::read_to_string(&debounced_path).expect("debounced bytes"),
+            expected,
+            "schedule_snapshot changed the persisted bytes"
+        );
+    }
+
+    /// The snapshot path deliberately skips parse-time legacy normalization: a caller holding
+    /// `renderAcceleration=gpu` with a stored cpu backend keeps that value on disk instead of
+    /// having the reparse migrate it away. Callers must pass an already-normalized snapshot.
+    #[test]
+    fn snapshot_payload_skips_legacy_parse_time_normalization() {
+        let scratch = ScratchDir::new("snapshot-no-normalization");
+        let path = scratch.0.join("settings.conf");
+        let writer = SettingsWriter::spawn(path.clone());
+        let snapshot = ProductSettings {
+            render_acceleration: "gpu".to_owned(),
+            render_backend: "cpu".to_owned(),
+            ..ProductSettings::default()
+        };
+        writer.write_now_snapshot(snapshot).expect("snapshot write");
+        let text = std::fs::read_to_string(&path).expect("written");
+        assert!(
+            text.contains("renderAcceleration=gpu\n"),
+            "legacy value must survive without a reparse: {text}"
+        );
+    }
+
+    /// Invalid input never yields a corrupt or missing settings file: malformed text falls back
+    /// to a valid default snapshot, and an invalid snapshot is reported once as a degraded write.
+    #[test]
+    fn invalid_payloads_never_write_corrupt_settings() {
+        let scratch = ScratchDir::new("invalid-payloads");
+        let text_path = scratch.0.join("text.conf");
+        let writer = SettingsWriter::spawn(text_path.clone());
+        writer
+            .write_now("this line has no equals sign".to_owned())
+            .expect("malformed text must not crash the writer");
+        let text = std::fs::read_to_string(&text_path).expect("fallback file written");
+        crate::settings::ConfigStore::default()
+            .parse_snapshot(&text)
+            .expect("fallback file must still be a valid settings file");
+        assert!(text.starts_with("revision="));
+
+        let snapshot_path = scratch.0.join("snapshot.conf");
+        let writer = SettingsWriter::spawn(snapshot_path.clone());
+        let mut snapshot = ProductSettings::default();
+        snapshot.taskbar_height = 200;
+        let error = writer
+            .write_now_snapshot(snapshot)
+            .expect_err("out-of-range snapshot must report a degraded write");
+        assert_eq!(error.code, ErrorCode::IoFailure);
+        assert!(
+            !snapshot_path.exists(),
+            "invalid snapshot must not be written"
+        );
     }
 }

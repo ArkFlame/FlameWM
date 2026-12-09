@@ -3,22 +3,34 @@
 use super::*;
 
 pub(super) fn apply_command(state: &mut State, command: Command) {
+    // Geometry commands push a configure. Its repaint belongs to the client's commit (or the
+    // bounded timeout), not to this bus turn, so no intermediate scene is built for a buffer that
+    // has not arrived. Other commands still repaint as before.
+    let geometry_command = matches!(
+        &command,
+        Command::Activate(_)
+            | Command::Minimize(_)
+            | Command::Restore(_)
+            | Command::Maximize(_)
+            | Command::MoveToWorkspace(_, _)
+            | Command::SetGeometry(_, _)
+            | Command::SwitchWithWindow { .. }
+    );
     match command {
         Command::Activate(id) => {
             state.model.reveal(id);
-            state.apply_geometry(id);
+            // `set_focus` applies geometry with the final activation bit; applying it here too
+            // would send a configure that is obsolete before the client can ack it.
             state.set_focus(Some(id));
         }
         Command::Minimize(id) => {
             state.model.minimize(id);
-            state.apply_geometry(id);
             if state.focused == Some(id) {
                 state.refocus();
             }
         }
         Command::Restore(id) => {
             state.model.restore(id);
-            state.apply_geometry(id);
             state.set_focus(Some(id));
         }
         Command::Maximize(id) => {
@@ -73,5 +85,7 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
             state.loop_signal.stop();
         }
     }
-    state.request_redraw();
+    if !geometry_command || !state.geometry_transaction_pending() {
+        state.request_redraw();
+    }
 }

@@ -1,19 +1,16 @@
 # cmp-app-rescan: runtime installed-app refresh
 
-## Slice 1 (landed)
+## Current state
 - `flamewm-applications`: `SharedApplicationCatalog` holds an `Arc` snapshot behind an `RwLock`.
-- `rescan_from_dirs` re-reads the dirs, swaps the snapshot, and returns a `CatalogDelta` (added / removed / changed desktop ids).
-- `shared_application_catalog()` and `rescan_installed_applications()` are the process-wide entry points.
-- `opener::startup_identity_for_target` now reads the shared snapshot instead of a process-lifetime `OnceLock`.
-- Tests: delta classification, unchanged-dir empty delta, pre-rescan snapshots stay valid.
+- `rescan_from_dirs` re-reads the dirs, swaps the snapshot, and returns a `CatalogDelta` (added / removed / changed desktop ids). `refresh_if_dirs_changed` stats the recorded dirs first and skips the read when unchanged.
+- No unconditional `rescan_installed_applications` entry point: it had no production caller and was removed. Installs and uninstalls are detected by the mtime-gated paths below.
 
-## Open (not in this slice)
-- No caller invokes `rescan_installed_applications` yet. Other consumers still discover once and cache:
-  `flamewm-wm-x11/src/runtime.rs`, `flamewm-x11-desktop` `ApplicationCatalogCache`, `flamewm-wm-wayland/src/control/service.rs`,
-  `flamewm-shell` dock (`dock_catalog`), `flamewm-finder` (one load per launch), `flamewm-explorer` MIME catalog.
-- Publishing: the shell receives `snapshot.applications` from upstream; which process owns the rescan trigger
-  (Start menu open, control action, or a user shortcut) and how the delta reaches that snapshot is an unsettled design decision.
-- No filesystem watcher; none is in the repository's existing plumbing for these dirs (`flamewm-desktop` inotify covers desktop icons only).
+## Refresh triggers in production
+- Launcher open (`crates/flamewm-shell/src/app/launcher_session.rs`) calls `refresh_if_dirs_changed` and replaces the Start model on a non-empty delta.
+- Opener lookup miss (`crates/flamewm-applications/src/opener.rs`) calls `refresh_installed_applications_if_changed` and retries the default handler.
+- Launch paths call `resolve_with_refresh` / `with_application_entry`, refreshing once on an id miss.
+- Dock, drag, finder and Wayland control call `ApplicationCatalog::discover`, which reuses a stat-gated snapshot (application dir and desktop-file mtimes). `discover_file_handlers` has its own cache so `NoDisplay` handlers stay visible to MIME choosers without entering Start.
 
-## Runtime
-- Not exercised. Behavior on a live session with a newly installed `.desktop` file is unverified.
+## Tests and limits
+- Unit tests cover dir-mtime gating, miss-then-refresh, delta classification, and discovery cache reuse/invalidation (including the separate handler cache).
+- No filesystem watcher and no logout. Runtime: last recorded launcher proof `0228b273` on private Xvfb; not re-run in this lane.

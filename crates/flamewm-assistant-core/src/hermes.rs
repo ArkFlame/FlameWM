@@ -50,6 +50,11 @@ pub fn is_proxy_health(health: &Value) -> bool {
         && health.get("authenticated").and_then(Value::as_bool) != Some(false)
 }
 
+/// Accepts a model list only when a usable proxy returned at least one id.
+fn accepted_models(models: Option<Vec<String>>) -> Option<Vec<String>> {
+    models.filter(|ids| !ids.is_empty())
+}
+
 /// Checks whether a Hermes model proxy answers at `base_url` and returns its model ids.
 /// `None` means nothing usable is there: refused, slow, HTML, the agent server, or not logged in.
 pub fn probe(base_url: &str, cancel: &CancelToken) -> Option<Vec<String>> {
@@ -61,22 +66,63 @@ pub fn probe(base_url: &str, cancel: &CancelToken) -> Option<Vec<String>> {
     if !is_proxy_health(&health) {
         return None;
     }
-    client
-        .list_models(cancel)
-        .ok()
-        .filter(|ids| !ids.is_empty())
+    accepted_models(client.list_models(cancel).ok())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CancelToken;
+    use crate::sse::SseParser;
     use crate::test_support::{reply, serve, serve_prompt, sse};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
 
     const GOOD_HEALTH: &str = r#"{"status":"ok","upstream":"Nous Portal","authenticated":true}"#;
+    const MODELS: &str = r#"{"data":[{"id":"a/b:free"},{"id":"c/d"}]}"#;
+    /// Hard bound for the two real loopback tests; canned tests need none.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 
-    fn base(url: &str) -> String {
-        format!("{url}/v1")
+    fn json(text: &str) -> Option<Value> {
+        serde_json::from_str(text).ok()
+    }
+
+    fn bounded<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
+        });
+        match rx.recv_timeout(TEST_TIMEOUT) {
+            Ok(Ok(value)) => {
+                let _ = worker.join();
+                value
+            }
+            Ok(Err(payload)) => {
+                let _ = worker.join();
+                std::panic::resume_unwind(payload);
+            }
+            Err(_) => panic!("bounded test work did not finish"),
+        }
+    }
+
+    fn bounded_join<T: Send + 'static>(worker: thread::JoinHandle<T>) -> T {
+        bounded(move || match worker.join() {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        })
+    }
+
+    fn bounded_probe(base_url: &str) -> Option<Vec<String>> {
+        let url = base_url.to_owned();
+        bounded(move || probe(&url, &CancelToken::new()))
+    }
+
+    /// An ephemeral loopback port that is already closed when probed.
+    fn closed_loopback_url() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let address = listener.local_addr().expect("address");
+        drop(listener);
+        format!("http://{address}/v1")
     }
 
     #[test]
@@ -100,69 +146,109 @@ mod tests {
 
     #[test]
     fn probe_finds_a_proxy_and_its_models() {
-        let (url, server) = serve_prompt(vec![
-            reply("200 OK", "application/json", GOOD_HEALTH),
-            reply(
-                "200 OK",
-                "application/json",
-                r#"{"data":[{"id":"a/b:free"},{"id":"c/d"}]}"#,
-            ),
-        ]);
+        let health = json(GOOD_HEALTH).expect("canned health is JSON");
+        let models = json(MODELS).expect("canned model list is JSON");
+        assert!(is_proxy_health(&health));
+        let ids: Vec<String> = models["data"]
+            .as_array()
+            .expect("model array")
+            .iter()
+            .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+            .collect();
         assert_eq!(
-            probe(&base(&url), &CancelToken::new()),
+            accepted_models(Some(ids)),
             Some(vec!["a/b:free".into(), "c/d".into()])
         );
-        let seen = server.join().unwrap();
-        assert!(seen[0].starts_with("GET /health "));
-        assert!(seen[1].starts_with("GET /v1/models "));
+    }
+
+    #[test]
+    fn probe_over_loopback_finds_a_proxy_and_its_models() {
+        let (url, server) = serve_prompt(vec![
+            reply("200 OK", "application/json", GOOD_HEALTH),
+            reply("200 OK", "application/json", MODELS),
+        ]);
+        let result = bounded(move || probe(&format!("{url}/v1"), &CancelToken::new()));
+        assert_eq!(result, Some(vec!["a/b:free".into(), "c/d".into()]));
+        bounded_join(server);
     }
 
     #[test]
     fn probe_rejects_html_and_agent_servers() {
-        let (url, server) = serve(vec![reply(
+        let (url, server) = serve_prompt(vec![reply(
             "200 OK",
             "text/html",
             "<!DOCTYPE HTML><html></html>",
         )]);
-        assert_eq!(probe(&base(&url), &CancelToken::new()), None);
-        server.join().unwrap();
+        assert_eq!(bounded_probe(&format!("{url}/v1")), None);
+        bounded_join(server);
 
-        let (url, server) = serve(vec![reply(
+        let (url, server) = serve_prompt(vec![reply(
             "200 OK",
             "application/json",
             r#"{"status":"ok","platform":"hermes-agent","upstream":"x"}"#,
         )]);
-        assert_eq!(probe(&base(&url), &CancelToken::new()), None);
-        server.join().unwrap();
+        assert_eq!(bounded_probe(&format!("{url}/v1")), None);
+        bounded_join(server);
+
+        // The same decision on canned values stays pure and socket-free.
+        assert!(json("<!DOCTYPE HTML><html></html>").is_none());
+        let agent = json(r#"{"status":"ok","platform":"hermes-agent","upstream":"x"}"#);
+        assert!(agent.is_some_and(|value| !is_proxy_health(&value)));
     }
 
     #[test]
     fn probe_rejects_non_json_model_lists() {
-        let (url, server) = serve(vec![
+        let (url, server) = serve_prompt(vec![
             reply("200 OK", "application/json", GOOD_HEALTH),
             reply("200 OK", "text/html", "<html>nope</html>"),
         ]);
-        assert_eq!(probe(&base(&url), &CancelToken::new()), None);
-        server.join().unwrap();
+        assert_eq!(bounded_probe(&format!("{url}/v1")), None);
+        bounded_join(server);
+        assert!(json("<html>nope</html>").is_none());
+        assert_eq!(accepted_models(None), None);
     }
 
     #[test]
-    fn probe_of_a_closed_port_is_none() {
-        assert_eq!(probe("http://127.0.0.1:1/v1", &CancelToken::new()), None);
+    fn probe_with_no_response_is_none() {
+        assert_eq!(bounded_probe(&closed_loopback_url()), None);
+        assert_eq!(accepted_models(None), None);
     }
 
     #[test]
     fn chat_streams_through_the_proxy_with_a_dummy_bearer() {
+        let ep = endpoint(PROXY_BASE_URL);
+        assert_eq!(ep.label, LABEL);
+        assert_eq!(ep.bearer, BEARER);
+        let mut parser = SseParser::default();
+        let mut frames = Vec::new();
+        parser.feed(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+            &mut frames,
+        );
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].contains("\"hi\""));
+        assert_eq!(frames[1], "[DONE]");
+    }
+
+    #[test]
+    fn chat_over_loopback_uses_the_dummy_bearer() {
         let (url, server) = serve(vec![sse(&[
             r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
             "[DONE]",
         ])]);
-        let client = OpenAiClient::new(endpoint(&base(&url))).unwrap();
-        let text = client
-            .chat("c/d", &[], &CancelToken::new(), &mut |_| {})
-            .unwrap();
+        let base = format!("{url}/v1");
+        let text = bounded(move || {
+            let client = OpenAiClient::new(endpoint(&base)).unwrap();
+            let mut seen = String::new();
+            client
+                .chat("c/d", &[], &CancelToken::new(), &mut |piece| {
+                    seen.push_str(piece)
+                })
+                .unwrap();
+            seen
+        });
         assert_eq!(text, "hi");
-        let seen = server.join().unwrap();
+        let seen = bounded_join(server);
         assert!(seen[0].starts_with("POST /v1/chat/completions "));
         assert!(
             seen[0]

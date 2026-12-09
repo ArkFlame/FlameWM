@@ -245,17 +245,23 @@ impl FontCache {
 
     /// Same policy for the advance table, whose entries are much smaller but just as cold.
     fn make_room_for_advance(&mut self) {
-        if self.advances.len() < CACHE_LIMIT {
-            return;
-        }
-        if let Some(key) = self
-            .advances
-            .iter()
-            .min_by_key(|(_, entry)| entry.used)
-            .map(|(key, _)| *key)
-        {
-            self.advances.remove(&key);
-        }
+        evict_for_advance(&mut self.advances);
+    }
+}
+
+/// Bounds the advance (measurement) table by entry count. Kept pure so the cap and coldest-entry
+/// eviction are testable without loading a font; each entry is fixed-size, so the count is a byte
+/// bound as well.
+fn evict_for_advance(advances: &mut FastMap<(char, u32), AdvanceEntry>) {
+    if advances.len() < CACHE_LIMIT {
+        return;
+    }
+    if let Some(key) = advances
+        .iter()
+        .min_by_key(|(_, entry)| entry.used)
+        .map(|(key, _)| *key)
+    {
+        advances.remove(&key);
     }
 }
 
@@ -1200,6 +1206,43 @@ mod tests {
         );
         assert!(glyphs.is_empty(), "no entries touched");
         assert_eq!(bytes, 0, "byte count untouched");
+    }
+
+    #[test]
+    fn advance_measurement_cache_stays_within_entry_cap() {
+        let mut advances = FastMap::default();
+        let px = 16.0f32.to_bits();
+        for index in 0..CACHE_LIMIT {
+            advances.insert(
+                ('a', index as u32),
+                AdvanceEntry {
+                    width: 1.0,
+                    used: index as u64,
+                },
+            );
+        }
+        // At the cap, another measured character must evict the coldest entry, not grow the table.
+        evict_for_advance(&mut advances);
+        assert_eq!(advances.len(), CACHE_LIMIT - 1);
+        assert!(
+            !advances.contains_key(&('a', 0)),
+            "coldest measurement evicted"
+        );
+        assert!(
+            advances.contains_key(&('a', 1)),
+            "recent measurements survive"
+        );
+        advances.insert(
+            ('b', px),
+            AdvanceEntry {
+                width: 2.0,
+                used: CACHE_LIMIT as u64,
+            },
+        );
+        assert!(
+            advances.len() <= CACHE_LIMIT,
+            "measurement table is bounded"
+        );
     }
 }
 

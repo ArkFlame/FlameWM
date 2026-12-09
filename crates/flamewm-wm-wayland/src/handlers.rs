@@ -25,14 +25,19 @@ use smithay::desktop::{
 use smithay::input::pointer::{CursorImageStatus, PointerHandle};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{
-    wl_buffer::WlBuffer, wl_output::WlOutput, wl_seat::WlSeat, wl_surface::WlSurface,
+    wl_buffer::WlBuffer,
+    wl_output::{Transform as WlTransform, WlOutput},
+    wl_seat::WlSeat,
+    wl_surface::WlSurface,
 };
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorHandler, CompositorState, SurfaceAttributes, TraversalAction, get_role, with_states,
+    CompositorHandler, CompositorState, RectangleKind, RegionAttributes, SubsurfaceCachedState,
+    SurfaceAttributes, SurfaceData, TraversalAction, get_children, get_role, with_states,
     with_surface_tree_upward,
 };
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
@@ -64,7 +69,9 @@ use smithay::wayland::shm::{ShmHandler, ShmState};
 use std::os::fd::OwnedFd;
 
 use crate::model::{Mode, ResizeEdge};
-use crate::state::{Grab, State};
+use crate::state::{
+    Grab, Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget, State,
+};
 
 /// Maps the xdg-shell edge onto the compositor's edge flags.
 ///
@@ -125,7 +132,7 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         // Read before `on_commit_buffer_handler`, which takes the buffer and damage out of the state.
-        let visible = commit_changes_pixels(surface);
+        let work = commit_changes_pixels(surface);
         // One role lookup serves the popup and layer branches below. The geometry reads are only
         // needed by the nested eager re-import and by layer re-layout, so the tty backend's
         // ordinary toplevel/cursor commits skip both surface-state reads.
@@ -137,6 +144,16 @@ impl CompositorHandler for State {
             None
         };
         on_commit_buffer_handler::<Self>(surface);
+        // Explicit sync: attach the timeline blocker before anything can import or paint the
+        // new buffer. With no global/client support this is a no-op and implicit sync stays in use.
+        #[cfg(feature = "drm")]
+        crate::drm::sync::on_commit(surface);
+        // Publish the current DMA-BUF feedback once per surface commit, never from
+        // `dmabuf_imported` (that hook is per buffer-params and would churn the memfd).
+        // The accessor is a no-op before `dmabuf::init` or after a failed refresh.
+        if let Some(snapshot) = crate::dmabuf::current_feedback_snapshot() {
+            crate::dmabuf::set_surface_feedback(surface, &snapshot);
+        }
         // One read for both the resize reimport and the layer re-layout below.
         let after = if tracks_geometry {
             buffer_geometry(surface)
@@ -146,7 +163,7 @@ impl CompositorHandler for State {
         // A repaint of a window the open switcher lists refreshes its preview (throttled there).
         // The switcher is closed almost always, so its check comes before the surface-to-window
         // lookup: that scan is O(toplevels + X11 windows) and commits are the hottest client path.
-        if visible
+        if work.visible()
             && let Some(control) = self.control.as_ref()
             && control.switcher_open()
             && let Some(id) = self.window_for_surface(surface)
@@ -200,16 +217,24 @@ impl CompositorHandler for State {
             }
         }
         // A commit that carries no new buffer, no damage and no frame request changes nothing on
-        // screen. Repainting for it is the idle wake storm this gate removes.
-        if visible {
-            // A client's pointer image changes only the cursor: repaint the cursor, not the scene.
-            if self.is_client_cursor_surface(surface) {
-                self.request_cursor_paint();
-            } else if !self.surface_is_hidden(surface) {
-                // A minimised or other-workspace window is not drawn: its commits (video,
-                // animation) must not rebuild the visible scene.
-                self.request_redraw();
-            }
+        // screen. Repainting for it is the idle wake storm this gate removes. Everything else is
+        // classified before invalidation: content-only commits rebuild the scene but leave the
+        // shell mirror (and the control service that publishes it) untouched; only structural
+        // invalidations elsewhere ask for a full repaint.
+        let is_cursor = self.is_client_cursor_surface(surface);
+        let is_hidden = !is_cursor && self.surface_is_hidden(surface);
+        let (kind, reason) = classify_commit(work, is_cursor, is_hidden, resized);
+        if kind != InvalidationKind::NoDamage {
+            let bounds = |geo: Option<(i32, i32, i32)>| geo.map(|(w, h, _)| (0, 0, w, h));
+            self.invalidate(Invalidation {
+                kind,
+                target: InvalidationTarget::Surface(surface.id()),
+                reason,
+                old_bounds: bounds(before),
+                new_bounds: bounds(after),
+                // Assigned by `State::invalidate` so duplicates cannot reuse a revision.
+                revision: 0,
+            });
         }
     }
 }
@@ -255,32 +280,245 @@ pub(crate) fn reimports_on_resize(
     matches!((before, after), (Some(b), Some(a)) if b != a)
 }
 
-/// True when this commit (or a subsurface in its tree) gives the output something to show: a new
-/// or removed buffer, surface damage, or a frame callback the client waits on. Must run before
+/// A region fingerprint: `None` (whole surface) must stay distinct from an empty region,
+/// because an empty input region blocks every pointer hit while `None` allows every hit.
+fn region_facts(region: &Option<RegionAttributes>) -> Option<Vec<(u8, i32, i32, i32, i32)>> {
+    region.as_ref().map(|region| {
+        region
+            .rects
+            .iter()
+            .map(|(kind, rect)| {
+                let kind = match kind {
+                    RectangleKind::Add => 0,
+                    RectangleKind::Subtract => 1,
+                };
+                (kind, rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
+            })
+            .collect()
+    })
+}
+
+fn transform_id(transform: WlTransform) -> u8 {
+    match transform {
+        WlTransform::Normal => 0,
+        WlTransform::_90 => 1,
+        WlTransform::_180 => 2,
+        WlTransform::_270 => 3,
+        WlTransform::Flipped => 4,
+        WlTransform::Flipped90 => 5,
+        WlTransform::Flipped180 => 6,
+        WlTransform::Flipped270 => 7,
+        // Non-exhaustive protocol enum: an unknown value is still a distinct state.
+        _ => 255,
+    }
+}
+
+/// The parts of committed surface state that change rendering or hit testing without an
+/// obvious buffer or damage entry. Smithay keeps these in `SurfaceAttributes::current` after
+/// the commit is applied, so a change is found by comparing with the last observed value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SurfaceFacts {
+    transform: u8,
+    scale: i32,
+    opaque: Option<Vec<(u8, i32, i32, i32, i32)>>,
+    input: Option<Vec<(u8, i32, i32, i32, i32)>>,
+    delta: Option<(i32, i32)>,
+    /// Subsurface location, applied by an ancestor's commit for synchronized children.
+    location: Option<(i32, i32)>,
+}
+
+/// Last committed facts for one surface. `None` means first sight: seed the snapshot without
+/// inventing work, so scanning a tree for the first time cannot trigger a spurious repaint.
+#[derive(Clone, Debug, Default)]
+struct SurfaceSeen {
+    facts: SurfaceFacts,
+    /// `None` when this surface was only visited as an ancestor of another commit: its direct
+    /// children were not read, so they must not be compared as a change on its next commit.
+    children: Option<Vec<ObjectId>>,
+}
+
+/// A surface first seen as an ancestor has no recorded child list; that is not a change.
+fn children_changed(previous: Option<&Vec<ObjectId>>, next: &[ObjectId]) -> bool {
+    previous.is_some_and(|previous| previous.as_slice() != next)
+}
+
+fn surface_facts(states: &SurfaceData) -> SurfaceFacts {
+    let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+    let attrs = attrs.current();
+    let mut subsurface = states.cached_state.get::<SubsurfaceCachedState>();
+    let location = subsurface.current().location;
+    SurfaceFacts {
+        transform: transform_id(attrs.buffer_transform),
+        scale: attrs.buffer_scale,
+        opaque: region_facts(&attrs.opaque_region),
+        input: region_facts(&attrs.input_region),
+        delta: attrs.buffer_delta.map(|delta| (delta.x, delta.y)),
+        location: Some((location.x, location.y)),
+    }
+}
+
+/// What a commit (or a subsurface in its tree) actually carries. Read before
 /// `on_commit_buffer_handler`, which drains the buffer and damage from the committed state.
-fn commit_changes_pixels(surface: &WlSurface) -> bool {
-    // A `Cell` lets the visit and the early-stop closures observe the same flag.
-    let visible = std::cell::Cell::new(false);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CommitPixels {
+    /// A new or removed buffer, or surface damage, is present. A new buffer with empty damage
+    /// is still content: Firefox/Chromium/Steam reuse damage-empty commits for full reuploads.
+    content: bool,
+    /// A client frame callback waits on this commit.
+    frame: bool,
+    /// An applied subsurface location, order or tree change.
+    children: bool,
+    /// Opaque/input region, transform, scale or buffer offset changed with no damage.
+    state: bool,
+}
+
+impl CommitPixels {
+    fn visible(self) -> bool {
+        self.content || self.frame || self.children || self.state
+    }
+}
+
+fn commit_changes_pixels(surface: &WlSurface) -> CommitPixels {
+    // A `Cell` lets the visit and the early-stop closures observe the same flags.
+    let found = std::cell::Cell::new(CommitPixels::default());
+
+    // Tree shape is read before the traversal: inside it Smithay holds the tree lock, so
+    // `get_children` there would deadlock. An added or removed subsurface can expose or hide
+    // pixels even when the commit itself carries no damage.
+    let children: Vec<ObjectId> = get_children(surface)
+        .iter()
+        .map(|child| child.id())
+        .collect();
+    with_states(surface, |states| {
+        let cell = states
+            .data_map
+            .get_or_insert(|| std::cell::RefCell::new(None::<SurfaceSeen>));
+        let mut record = cell.borrow_mut();
+        match record.as_mut() {
+            Some(seen) => {
+                if children_changed(seen.children.as_ref(), &children) {
+                    let mut value = found.get();
+                    value.children = true;
+                    found.set(value);
+                }
+                seen.children = Some(children);
+            }
+            None => {
+                *record = Some(SurfaceSeen {
+                    children: Some(children),
+                    ..Default::default()
+                });
+            }
+        }
+    });
+
     with_surface_tree_upward(
         surface,
         (),
         |_, _, ()| TraversalAction::DoChildren(()),
-        |child, states, ()| {
+        |_child, states, ()| {
             let mut guard = states.cached_state.get::<SurfaceAttributes>();
             let attrs = guard.current();
-            let shows = attrs.buffer.is_some()
-                || !attrs.damage.is_empty()
-                || !attrs.frame_callbacks.is_empty();
-            // A parent with children can move pixels without a buffer, damage or callback: an
-            // applied `wl_subsurface.set_position` (and every synchronized child state) takes
-            // effect on the parent's commit, and that commit carries none of the three itself.
-            // Surfaces without children (panels, X11 windows) keep the damage-only gate.
-            visible.set(visible.get() || shows || child != surface);
+            let mut seen = found.get();
+            seen.content |= attrs.buffer.is_some() || !attrs.damage.is_empty();
+            seen.frame |= !attrs.frame_callbacks.is_empty();
+            drop(guard);
+
+            let now = surface_facts(states);
+            let cell = states
+                .data_map
+                .get_or_insert(|| std::cell::RefCell::new(None::<SurfaceSeen>));
+            let mut record = cell.borrow_mut();
+            match record.as_mut() {
+                None => {
+                    *record = Some(SurfaceSeen {
+                        facts: now,
+                        ..Default::default()
+                    });
+                }
+                Some(previous) => {
+                    if previous.facts != now {
+                        if previous.facts.location != now.location {
+                            seen.children = true;
+                        }
+                        // A move of the whole surface's buffer offset is state work; a move
+                        // of one subsurface in its parent is tree work (subsurface sync).
+                        let without_location = SurfaceFacts {
+                            location: previous.facts.location,
+                            ..now.clone()
+                        };
+                        if without_location != previous.facts {
+                            seen.state = true;
+                        }
+                        previous.facts = now;
+                    }
+                }
+            }
+            found.set(seen);
+            // The processor sees the committed surface first, then its descendants. A
+            // descendant's own commit detects its state changes, so early stop is safe.
         },
-        // One visible surface is enough to answer; stopping prunes the rest of the subtree.
-        |_, _, ()| !visible.get(),
+        // Stop only when both content and callback are known; stopping on `children` alone
+        // would mislabel a parent's buffer commit as a subsurface-only change.
+        |_, _, ()| {
+            let seen = found.get();
+            !(seen.content && seen.frame)
+        },
     );
-    visible.get()
+    found.get()
+}
+
+/// Picks the narrowest invalidation for a commit from its actual work, role and visibility.
+/// A commit never becomes a shell change here: buffer geometry is a scene repaint, not a
+/// window geometry or mirror change. Hidden or offscreen surfaces carry no visible work.
+fn classify_commit(
+    work: CommitPixels,
+    is_cursor: bool,
+    is_hidden: bool,
+    resized: bool,
+) -> (InvalidationKind, InvalidationReason) {
+    if !work.visible() {
+        return (InvalidationKind::NoDamage, InvalidationReason::NoOp);
+    }
+    if is_hidden {
+        return (InvalidationKind::NoDamage, InvalidationReason::Hidden);
+    }
+    if is_cursor {
+        return (
+            InvalidationKind::CursorOnly,
+            InvalidationReason::CursorImage,
+        );
+    }
+    if resized {
+        // The mirror reports model window frames, not texture size: this is a scene repaint
+        // only and must not set `mirror_dirty` (control::after_dispatch gate).
+        return (
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationReason::GeometryChange,
+        );
+    }
+    if work.frame && !work.content && !work.children && !work.state {
+        return (
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationReason::FrameCallback,
+        );
+    }
+    if work.children && !work.content && !work.frame && !work.state {
+        return (
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationReason::SubsurfaceSync,
+        );
+    }
+    if work.state && !work.content && !work.frame && !work.children {
+        return (
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationReason::ProtocolState,
+        );
+    }
+    (
+        InvalidationKind::SurfaceLocalPixels,
+        InvalidationReason::BufferOrDamage,
+    )
 }
 
 delegate_compositor!(State);
@@ -321,6 +559,9 @@ impl DmabufHandler for State {
 }
 
 delegate_dmabuf!(State);
+
+#[cfg(feature = "drm")]
+smithay::delegate_drm_syncobj!(State);
 
 impl XdgShellHandler for State {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
@@ -895,5 +1136,174 @@ mod tests {
     #[test]
     fn a_none_edge_is_not_a_resize() {
         assert!(model_edges(E::None).is_none());
+    }
+
+    use super::{CommitPixels, children_changed, classify_commit, region_facts, transform_id};
+    use crate::state::{InvalidationKind, InvalidationReason};
+    use smithay::reexports::wayland_server::backend::ObjectId;
+    use smithay::reexports::wayland_server::protocol::wl_output::Transform as WlTransform;
+    use smithay::wayland::compositor::RegionAttributes;
+
+    /// A commit is never automatically a shell change; each kind of actual work stops at
+    /// its narrowest category.
+    #[test]
+    fn commit_work_maps_to_its_own_invalidation() {
+        let none = CommitPixels::default();
+        assert_eq!(
+            classify_commit(none, false, false, false),
+            (InvalidationKind::NoDamage, InvalidationReason::NoOp)
+        );
+        let content = CommitPixels {
+            content: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_commit(content, false, false, false),
+            (
+                InvalidationKind::SurfaceLocalPixels,
+                InvalidationReason::BufferOrDamage
+            )
+        );
+        let frame = CommitPixels {
+            frame: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_commit(frame, false, false, false),
+            (
+                InvalidationKind::SurfaceLocalPixels,
+                InvalidationReason::FrameCallback
+            )
+        );
+        let children = CommitPixels {
+            children: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_commit(children, false, false, false),
+            (
+                InvalidationKind::SurfaceLocalPixels,
+                InvalidationReason::SubsurfaceSync
+            )
+        );
+        let state = CommitPixels {
+            state: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_commit(state, false, false, false),
+            (
+                InvalidationKind::SurfaceLocalPixels,
+                InvalidationReason::ProtocolState
+            )
+        );
+        // A buffer resize changes a texture, not the model window frame: no mirror scope.
+        assert_eq!(
+            classify_commit(content, false, false, true),
+            (
+                InvalidationKind::SurfaceLocalPixels,
+                InvalidationReason::GeometryChange
+            )
+        );
+        // A cursor image is cursor-only even when a resize also committed a new buffer.
+        assert_eq!(
+            classify_commit(content, true, false, true),
+            (
+                InvalidationKind::CursorOnly,
+                InvalidationReason::CursorImage
+            )
+        );
+    }
+
+    /// Empty damage is not an empty commit: a buffer with no damage is a full reupload
+    /// (Firefox/Chromium/Steam), and a callback-only or region-only commit still owes work.
+    #[test]
+    fn meaningful_commits_with_empty_damage_are_not_dropped() {
+        let buffer_only = CommitPixels {
+            content: true,
+            ..Default::default()
+        };
+        assert!(buffer_only.visible());
+        assert_ne!(
+            classify_commit(buffer_only, false, false, false).0,
+            InvalidationKind::NoDamage
+        );
+        let callback_only = CommitPixels {
+            frame: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            classify_commit(callback_only, false, false, false).1,
+            InvalidationReason::NoOp
+        );
+        let region_only = CommitPixels {
+            state: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            classify_commit(region_only, false, false, false).1,
+            InvalidationReason::NoOp
+        );
+        let subsurface_position_only = CommitPixels {
+            children: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            classify_commit(subsurface_position_only, false, false, false).1,
+            InvalidationReason::NoOp
+        );
+        assert!(!CommitPixels::default().visible());
+    }
+
+    /// `None` means the whole surface is live; an empty region means no pixels or no input.
+    #[test]
+    fn region_fingerprint_keeps_none_distinct_from_empty() {
+        assert_eq!(region_facts(&None), None);
+        assert_eq!(
+            region_facts(&Some(RegionAttributes::default())),
+            Some(Vec::new())
+        );
+    }
+
+    /// A surface first seen as an ancestor has no child list recorded; treating that as a
+    /// tree change would repaint once for every subsurface tree on the first commit.
+    #[test]
+    fn unseen_child_list_is_not_a_tree_change() {
+        let one = vec![ObjectId::null()];
+        assert!(!children_changed(None, &one));
+        assert!(!children_changed(Some(&one), &one));
+        assert!(children_changed(Some(&one), &[]));
+    }
+
+    #[test]
+    fn transform_fingerprint_is_stable_and_distinct() {
+        assert_eq!(
+            transform_id(WlTransform::Normal),
+            transform_id(WlTransform::Normal)
+        );
+        assert_ne!(
+            transform_id(WlTransform::Normal),
+            transform_id(WlTransform::_90)
+        );
+        assert_ne!(
+            transform_id(WlTransform::_90),
+            transform_id(WlTransform::Flipped90)
+        );
+    }
+
+    /// Hidden and offscreen windows carry no visible work: their video and animation commits
+    /// must not rebuild the scene, and their frame callbacks are not answered while hidden.
+    #[test]
+    fn hidden_surface_commit_is_no_damage() {
+        let content = CommitPixels {
+            content: true,
+            frame: true,
+            children: true,
+            state: true,
+        };
+        assert_eq!(
+            classify_commit(content, false, true, true),
+            (InvalidationKind::NoDamage, InvalidationReason::Hidden)
+        );
     }
 }

@@ -538,6 +538,7 @@ impl<C: Connection> Wm<'_, C> {
             client_shape: None,
             input_layout: None,
             notified: std::cell::Cell::new(None),
+            protocols: std::cell::RefCell::new(None),
             frame_configured: None,
         };
         self.frame_to_client.insert(frame, window);
@@ -687,6 +688,7 @@ impl<C: Connection> Wm<'_, C> {
         self.managed_order.retain(|managed| *managed != window);
         self.frame_to_client.remove(&client.frame);
         self.chrome_runtimes.remove(&window);
+        self.client_edges.remove(&window);
         let removed = self.registry.remove_client(window);
         if let Some(renderer) = self.renderer.as_ref() {
             let mut renderer = renderer.borrow_mut();

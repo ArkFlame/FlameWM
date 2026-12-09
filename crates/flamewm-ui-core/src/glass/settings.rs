@@ -2,11 +2,50 @@
 //!
 //! Sibling of `glass.rs`; the facade re-exports this module so public paths stay unchanged.
 use super::*;
+use std::collections::BTreeMap;
+
+/// Cached appearances per thread, most recently used last. The key is the full persisted values
+/// map, never `revision`: a derived snapshot copies the values but carries a fresh revision. Keying
+/// on content also keeps an unrelated setting change from serving a stale appearance.
+const APPEARANCE_CACHE_CAP: usize = 8;
+
+thread_local! {
+    static APPEARANCE_CACHE: RefCell<Vec<(BTreeMap<String, SettingValue>, Appearance)>> =
+        RefCell::new(Vec::new());
+}
 
 /// Resolver input from the persisted glass settings. The glass keys are the only authority. Legacy
 /// `surfaceOpacity` / `surfaceBlurPercent` seed the glass values only when the glass key is absent.
+///
+/// Repeated projections over the same snapshot content reuse one appearance; the nine key lookups
+/// and hex parse below run only when that content changes.
 #[must_use]
 pub fn appearance_from_settings(snapshot: &SettingsSnapshot) -> Appearance {
+    let hit = APPEARANCE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let index = cache
+            .iter()
+            .position(|(values, _)| values == &snapshot.values)?;
+        let appearance = cache[index].1;
+        let entry = cache.remove(index);
+        cache.push(entry);
+        Some(appearance)
+    });
+    if let Some(appearance) = hit {
+        return appearance;
+    }
+    let appearance = appearance_uncached(snapshot);
+    APPEARANCE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= APPEARANCE_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((snapshot.values.clone(), appearance));
+    });
+    appearance
+}
+
+fn appearance_uncached(snapshot: &SettingsSnapshot) -> Appearance {
     let defaults = Appearance::default();
     let glass_opacity_percent = glass_opacity_from_settings(snapshot);
     let tint_rgb = tint_rgb_from_settings(snapshot);
@@ -248,5 +287,147 @@ fn percent_u8_key(snapshot: &SettingsSnapshot, key: &str) -> Option<u8> {
     match snapshot.values.get(key) {
         Some(SettingValue::Percent(value)) => Some(*value),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod appearance_cache_tests {
+    use super::*;
+
+    fn snapshot(revision: u64, pairs: &[(&str, SettingValue)]) -> SettingsSnapshot {
+        let mut snapshot = SettingsSnapshot::new(revision);
+        for (key, value) in pairs {
+            snapshot.values.insert((*key).into(), value.clone());
+        }
+        snapshot
+    }
+
+    fn cache_len() -> usize {
+        APPEARANCE_CACHE.with(|cache| cache.borrow().len())
+    }
+
+    fn cached_opacities() -> Vec<u8> {
+        APPEARANCE_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .iter()
+                .map(|(values, _)| match values.get("surfaceOpacity") {
+                    Some(SettingValue::Percent(value)) => *value,
+                    _ => u8::MAX,
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn equal_content_hits_cache_and_changed_content_invalidates_it() {
+        APPEARANCE_CACHE.with(|cache| cache.borrow_mut().clear());
+        let pairs: &[(&str, SettingValue)] = &[("surfaceOpacity", SettingValue::Percent(40))];
+        let first = appearance_from_settings(&snapshot(1, pairs));
+        assert_eq!(cache_len(), 1);
+
+        let derived = appearance_from_settings(&snapshot(2, pairs));
+        assert_eq!(derived, first);
+        assert_eq!(cache_len(), 1, "a new revision with equal content is a hit");
+
+        let changed = appearance_from_settings(&snapshot(
+            3,
+            &[("surfaceOpacity", SettingValue::Percent(80))],
+        ));
+        assert_ne!(changed, first);
+        assert_eq!(changed.glass_opacity_percent, 80);
+        assert_eq!(cache_len(), 2, "changed content must add a new entry");
+    }
+
+    #[test]
+    fn cache_stays_bounded() {
+        APPEARANCE_CACHE.with(|cache| cache.borrow_mut().clear());
+        for opacity in 0..20_u8 {
+            appearance_from_settings(&snapshot(
+                u64::from(opacity),
+                &[("surfaceOpacity", SettingValue::Percent(opacity))],
+            ));
+        }
+        assert!(cache_len() > 0 && cache_len() <= APPEARANCE_CACHE_CAP);
+    }
+
+    #[test]
+    fn eviction_removes_the_least_recently_used_content() {
+        APPEARANCE_CACHE.with(|cache| cache.borrow_mut().clear());
+        for opacity in 0..8_u8 {
+            appearance_from_settings(&snapshot(
+                1,
+                &[("surfaceOpacity", SettingValue::Percent(opacity))],
+            ));
+        }
+        assert_eq!(cached_opacities(), (0..8).collect::<Vec<_>>());
+
+        // Touch key 0 so key 1 becomes the least recently used entry.
+        appearance_from_settings(&snapshot(
+            1,
+            &[("surfaceOpacity", SettingValue::Percent(0))],
+        ));
+        assert_eq!(cached_opacities().last(), Some(&0));
+
+        appearance_from_settings(&snapshot(
+            1,
+            &[("surfaceOpacity", SettingValue::Percent(8))],
+        ));
+        let keys = cached_opacities();
+        assert!(keys.contains(&0), "touched key 0 must survive");
+        assert!(
+            !keys.contains(&1),
+            "least recently used key 1 must be evicted"
+        );
+        assert_eq!(cache_len(), APPEARANCE_CACHE_CAP);
+    }
+
+    #[test]
+    fn cached_appearance_matches_direct_resolution_in_every_glass_mode() {
+        APPEARANCE_CACHE.with(|cache| cache.borrow_mut().clear());
+        let cases: &[&[(&str, SettingValue)]] = &[
+            &[],
+            &[
+                ("appearance", SettingValue::Text("light".into())),
+                ("wallpaperMeanRgb", SettingValue::Integer(0x00a0_b1c2)),
+            ],
+            &[("reduceTransparency", SettingValue::Boolean(true))],
+            &[
+                ("highContrast", SettingValue::Boolean(true)),
+                ("appearance", SettingValue::Text("light".into())),
+            ],
+            &[
+                ("surfaceCustom", SettingValue::Boolean(true)),
+                ("surfaceColor", SettingValue::Text("#336699".into())),
+            ],
+            &[
+                ("glassCustom", SettingValue::Boolean(true)),
+                ("glassOpacityPercent", SettingValue::Percent(30)),
+                ("surfaceOpacity", SettingValue::Percent(80)),
+            ],
+            &[("glassBlurPx", SettingValue::Percent(12))],
+            &[
+                (
+                    "taskbarMaterialMode",
+                    SettingValue::Text("custom-tint".into()),
+                ),
+                ("taskbarCustomTint", SettingValue::Text("#ff8800".into())),
+                ("taskbarOpacityPercent", SettingValue::Percent(75)),
+            ],
+            &[
+                (
+                    "taskbarMaterialMode",
+                    SettingValue::Text("blur-only".into()),
+                ),
+                ("surfaceBlurPercent", SettingValue::Percent(50)),
+            ],
+        ];
+        for pairs in cases {
+            let snapshot = snapshot(1, pairs);
+            let direct = appearance_uncached(&snapshot);
+            // First call fills the cache; the second must take the hit path.
+            assert_eq!(appearance_from_settings(&snapshot), direct);
+            assert_eq!(appearance_from_settings(&snapshot), direct);
+        }
     }
 }

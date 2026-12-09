@@ -81,6 +81,7 @@ fn diff_rubber_hits(
         if hit == selection.selected().contains(&item.id) {
             continue;
         }
+        rubber_toggle_hit();
         if hit {
             selection.select(item.id.clone());
         } else {
@@ -96,17 +97,37 @@ pub(super) fn apply_rubber_hits(
     state: &mut DesktopState,
     rubber: Rect,
 ) -> Result<(), String> {
-    // Style is resolved only for items that actually toggle, not once per motion.
-    let settings = &state.settings;
-    diff_rubber_hits(
+    // Resolve the selection style once per update, not once per toggled item.
+    update_rubber_selection(
+        document,
         &state.rubber_items,
         &mut state.selection,
         rubber,
-        |slot, selected| {
-            let (fill_alpha, accent) = selection_style(settings);
-            sync_item_selection(document, slot, selected, fill_alpha, accent)
-        },
+        selection_style(&state.settings),
     )
+}
+
+/// Applies one rect against the frozen items. An equal rect is a complete no-op: its hit set,
+/// selection and overlay are already current, so repeated identical motion and a trailing release
+/// skip the full per-item scan instead of re-testing every tile.
+pub(super) fn update_rubber_selection(
+    document: &mut impl UiDocumentAccess,
+    items: &[RubberItem],
+    selection: &mut SelectionModel,
+    rect: Rect,
+    style: (u8, UiColor),
+) -> Result<(), String> {
+    if selection.rubber() == Some(rect) {
+        rubber_scan_hit();
+        rubber_noop_hit();
+        return Ok(());
+    }
+    selection.set_rubber(rect);
+    let (fill_alpha, accent) = style;
+    let _scan = rubber_scan_point().start();
+    diff_rubber_hits(items, selection, rect, |slot, selected| {
+        sync_item_selection(document, slot, selected, fill_alpha, accent)
+    })
 }
 
 fn selection_style(settings: &SettingsSnapshot) -> (u8, UiColor) {
@@ -131,10 +152,16 @@ fn sync_item_selection(
                 ..accent
             },
         )?;
-        document.border(slot, UiColor { a: 0xdd, ..accent })
+        rubber_write_hit();
+        document.border(slot, UiColor { a: 0xdd, ..accent })?;
+        rubber_write_hit();
+        Ok(())
     } else {
         document.background_clear(slot)?;
-        document.border_clear(slot)
+        rubber_write_hit();
+        document.border_clear(slot)?;
+        rubber_write_hit();
+        Ok(())
     }
 }
 
@@ -303,6 +330,283 @@ mod rubber_tests {
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
             ["item-001", "item-002"]
+        );
+    }
+
+    /// Counts document mutations, including no-op calls, so a motion that settles can be
+    /// distinguished from one that still rewrites every tile.
+    #[derive(Default)]
+    struct CountingDoc {
+        writes: usize,
+    }
+
+    impl UiDocumentAccess for CountingDoc {
+        fn text(&mut self, _id: &str, _text: String) -> Result<(), String> {
+            Ok(())
+        }
+        fn image_rgb8(&mut self, _id: &str, _image: RuntimeImage) -> Result<(), String> {
+            Ok(())
+        }
+        fn image_rgba8(&mut self, _id: &str, _image: RuntimeImage) -> Result<(), String> {
+            Ok(())
+        }
+        fn visible(&mut self, _id: &str, _visible: bool) -> Result<(), String> {
+            self.writes += 1;
+            Ok(())
+        }
+        fn toggle(
+            &mut self,
+            _track_id: &str,
+            _knob_id: &str,
+            _checked: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn position(&mut self, _id: &str, _left: f32, _top: f32) -> Result<(), String> {
+            self.writes += 1;
+            Ok(())
+        }
+        fn size(&mut self, _id: &str, _width: f32, _height: f32) -> Result<(), String> {
+            self.writes += 1;
+            Ok(())
+        }
+        fn background(&mut self, _id: &str, _color: UiColor) -> Result<(), String> {
+            self.writes += 1;
+            Ok(())
+        }
+        fn border(&mut self, _id: &str, _color: UiColor) -> Result<(), String> {
+            self.writes += 1;
+            Ok(())
+        }
+        fn foreground(&mut self, _id: &str, _color: UiColor) -> Result<(), String> {
+            Ok(())
+        }
+        fn background_clear(&mut self, _id: &str) -> Result<(), String> {
+            self.writes += 1;
+            Ok(())
+        }
+        fn border_clear(&mut self, _id: &str) -> Result<(), String> {
+            self.writes += 1;
+            Ok(())
+        }
+        fn foreground_clear(&mut self, _id: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn font_size(&mut self, _id: &str, _size: f32) -> Result<(), String> {
+            Ok(())
+        }
+        fn font_weight(&mut self, _id: &str, _weight: u16) -> Result<(), String> {
+            Ok(())
+        }
+        fn overflow(
+            &mut self,
+            _id: &str,
+            _x: flamewm_ui_document::Overflow,
+            _y: flamewm_ui_document::Overflow,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn layer(
+            &mut self,
+            _id: &str,
+            _layer: flamewm_ui_core::style::UiLayer,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn test_style() -> (u8, UiColor) {
+        (
+            51,
+            UiColor {
+                r: 61,
+                g: 91,
+                b: 255,
+                a: 51,
+            },
+        )
+    }
+
+    fn update(
+        document: &mut CountingDoc,
+        items: &[RubberItem],
+        selection: &mut SelectionModel,
+        rect: Rect,
+    ) {
+        update_rubber_selection(document, items, selection, rect, test_style())
+            .expect("rubber update");
+    }
+
+    #[test]
+    fn marquee_empty_and_filled_write_only_hit_tiles() {
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        let empty = Rect::new(199, 199, 1, 1);
+        let filled = Rect::new(0, 0, 200, 200);
+
+        update(&mut document, &items, &mut selection, empty);
+        assert!(selection.selected().is_empty());
+        assert_eq!(document.writes, 0, "empty marquee writes nothing");
+
+        update(&mut document, &items, &mut selection, filled);
+        assert_eq!(selection.selected().len(), 100);
+        assert_eq!(
+            document.writes, 200,
+            "one background and one border per hit tile"
+        );
+
+        update(&mut document, &items, &mut selection, empty);
+        assert!(selection.selected().is_empty());
+        assert_eq!(document.writes, 400, "clearing writes two props per tile");
+        eprintln!("BENCH marquee_empty_filled_writes={}", document.writes);
+    }
+
+    #[test]
+    fn marquee_fast_reversal_matches_hit_test_and_skips_stable_tiles() {
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        let mut stable_steps = 0usize;
+        let mut changed_steps = 0usize;
+
+        for step in (0..60).chain((0..60).rev()) {
+            let rect = Rect::new(step * 2, 0, 40, 20);
+            let before = document.writes;
+            update(&mut document, &items, &mut selection, rect);
+            match document.writes - before {
+                0 => stable_steps += 1,
+                n => {
+                    assert_eq!(n % 2, 0, "each tile takes a background and a border");
+                    changed_steps += 1;
+                }
+            }
+            let mut reference = SelectionModel::default();
+            reference.set_rubber(rect);
+            let expected =
+                reference.hit_test(items.iter().map(|item| (item.id.as_str(), item.rect)));
+            assert_eq!(selection.selected(), &expected, "step {step}");
+        }
+        assert!(
+            stable_steps > 0,
+            "a moving rect with an unchanged hit set must not write"
+        );
+        assert!(changed_steps > 0, "the sweep must cross real hits");
+        eprintln!(
+            "BENCH marquee_reversal_stable_steps={stable_steps} changed_steps={changed_steps}"
+        );
+    }
+
+    #[test]
+    fn marquee_repeated_identical_motion_writes_nothing() {
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        let rect = Rect::new(0, 0, 50, 50);
+
+        update(&mut document, &items, &mut selection, rect);
+        let settled = document.writes;
+        assert!(settled > 0);
+        for _ in 0..100 {
+            update(&mut document, &items, &mut selection, rect);
+        }
+        assert_eq!(
+            document.writes, settled,
+            "identical motion must not touch the document"
+        );
+        assert_eq!(selection.rubber(), Some(rect));
+        eprintln!("BENCH marquee_repeated_motion_writes_after_settle=0 total={settled}");
+    }
+
+    #[test]
+    fn marquee_noop_increments_noop_and_not_write_counter() {
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        let rect = Rect::new(0, 0, 50, 50);
+
+        crate::entry::profiling::rubber_probe_reset();
+        update(&mut document, &items, &mut selection, rect);
+        let first = crate::entry::profiling::rubber_probe_counts();
+        assert_eq!(first[0], 0, "first update performs a full hit scan");
+        assert_eq!(first[1], 0, "first update is not an equal-rect no-op");
+        assert!(first[2] > 0, "first sweep changes membership");
+        assert_eq!(first[3], document.writes as u64, "one counter per write");
+
+        let settled_writes = document.writes;
+        let settled_toggles = first[2];
+        update(&mut document, &items, &mut selection, rect);
+        let second = crate::entry::profiling::rubber_probe_counts();
+        assert_eq!(second[1], first[1] + 1, "equal rect increments noop once");
+        assert_eq!(second[0], first[0] + 1, "equal rect avoids one full scan");
+        assert_eq!(
+            second[2], settled_toggles,
+            "no-op must not change membership"
+        );
+        assert_eq!(second[3], settled_writes as u64, "no-op writes nothing");
+        eprintln!(
+            "BENCH marquee_counter_probe noop={} scan={} toggle={} write={}",
+            second[1], second[0], second[2], second[3]
+        );
+    }
+
+    #[test]
+    fn marquee_partial_overlap_toggles_only_crossed_tiles() {
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        // Preselect a strip; the new rect crosses some of it and leaves the rest alone.
+        for id in ["item-000", "item-001", "item-002", "item-010", "item-011"] {
+            selection.select(id);
+        }
+        let rect = Rect::new(35, 5, 20, 30);
+        let before = document.writes;
+        update(&mut document, &items, &mut selection, rect);
+
+        let mut reference = SelectionModel::default();
+        for id in ["item-000", "item-001", "item-002", "item-010", "item-011"] {
+            reference.select(id);
+        }
+        reference.set_rubber(rect);
+        let expected = reference.hit_test(items.iter().map(|item| (item.id.as_str(), item.rect)));
+        assert_eq!(selection.selected(), &expected);
+        assert!(expected.contains("item-001") && expected.contains("item-002"));
+        assert!(!expected.contains("item-000") && !expected.contains("item-010"));
+        assert_eq!(
+            document.writes - before,
+            6,
+            "three crossed tiles, two writes each"
+        );
+        eprintln!("BENCH marquee_overlap_writes={}", document.writes - before);
+    }
+
+    #[test]
+    fn marquee_release_on_applied_rect_keeps_selection_without_rewrite() {
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        let rect = Rect::new(0, 0, 40, 40);
+
+        update(&mut document, &items, &mut selection, rect);
+        let selected = selection.selected().clone();
+        let after_motion = document.writes;
+
+        // The release path calls `apply_rubber_hits` again with the final pointer rect.
+        update(&mut document, &items, &mut selection, rect);
+        assert_eq!(
+            document.writes, after_motion,
+            "release must not repeat the hit scan"
+        );
+        selection.clear_rubber();
+        assert_eq!(selection.rubber(), None);
+        assert_eq!(
+            selection.selected(),
+            &selected,
+            "final click keeps its selection"
+        );
+        eprintln!(
+            "BENCH marquee_release_extra_writes={}",
+            document.writes - after_motion
         );
     }
 }

@@ -6,15 +6,23 @@
 //! path cannot draw. A renderer without import support gets no global and the compositor keeps
 //! serving `wl_shm` alone.
 
+use std::collections::HashMap;
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::MetadataExt;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
-use smithay::backend::allocator::Format;
-use smithay::backend::allocator::Fourcc;
-use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::allocator::dmabuf::{Dmabuf, WeakDmabuf};
+use smithay::backend::allocator::{Buffer, Format, Fourcc, Modifier};
 use smithay::backend::egl::EGLDevice;
+use smithay::backend::renderer::gles::GlesTexture;
 use smithay::backend::renderer::glow::GlowRenderer;
 use smithay::backend::renderer::{ImportDma, ImportEgl};
-use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, ImportNotifier};
+use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::compositor::with_states;
+use smithay::wayland::dmabuf::{
+    DmabufFeedback, DmabufFeedbackBuilder, ImportNotifier, SurfaceDmabufFeedbackState,
+};
 
 use crate::state::State;
 
@@ -42,6 +50,218 @@ pub fn filter_formats(formats: impl IntoIterator<Item = Format>) -> Vec<Format> 
 /// The `dev_t` of a render node. Linux defines it as 64 bits on every supported target.
 type DevT = u64;
 
+/// Bound on retained imports: each entry pins a GL texture/EGLImage, so growth must be capped.
+const MAX_IMPORT_CACHE_ENTRIES: usize = 64;
+
+/// Identity and generation of one plane. `dev`/`ino` identify the dma-buf, its timestamps detect a
+/// replaced backing file, and offset/stride distinguish views of the same allocation.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct PlaneId {
+    dev: u64,
+    ino: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+    mtime: i64,
+    mtime_nsec: i64,
+    offset: u32,
+    stride: u32,
+}
+
+/// A texture is reusable only for the exact file, layout, format, device and generation it was
+/// imported from. `generation` is bumped when the renderer/render node is replaced.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct BufferKey {
+    planes: Vec<PlaneId>,
+    width: i32,
+    height: i32,
+    format: Fourcc,
+    modifier: Modifier,
+    y_inverted: bool,
+    device: DevT,
+    generation: u64,
+}
+
+impl BufferKey {
+    fn new(dmabuf: &Dmabuf, device: DevT, generation: u64) -> Option<Self> {
+        let format = dmabuf.format();
+        let size = dmabuf.size();
+        let planes = dmabuf
+            .handles()
+            .zip(dmabuf.offsets().zip(dmabuf.strides()))
+            .map(|(fd, (offset, stride))| {
+                let meta = metadata(fd)?;
+                Some(PlaneId {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    ctime: meta.ctime(),
+                    ctime_nsec: meta.ctime_nsec(),
+                    mtime: meta.mtime(),
+                    mtime_nsec: meta.mtime_nsec(),
+                    offset,
+                    stride,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if planes.is_empty() {
+            return None;
+        }
+        Some(Self {
+            planes,
+            width: size.w,
+            height: size.h,
+            format: format.code,
+            modifier: format.modifier,
+            y_inverted: dmabuf.y_inverted(),
+            device,
+            generation,
+        })
+    }
+}
+
+fn metadata(fd: BorrowedFd<'_>) -> Option<std::fs::Metadata> {
+    let file = std::fs::File::from(fd.try_clone_to_owned().ok()?);
+    file.metadata().ok()
+}
+
+/// A cached texture plus a weak guard: once the client destroys the buffer/its `Dmabuf`, the entry
+/// is dead and must not be handed out again. No strong `Dmabuf` is held, so release is not delayed.
+#[derive(Clone)]
+struct CachedImport<T> {
+    texture: T,
+    source: WeakDmabuf,
+    used: u64,
+}
+
+struct ImportCache<T> {
+    entries: HashMap<BufferKey, CachedImport<T>>,
+    capacity: usize,
+    clock: u64,
+}
+
+impl<T: Clone> ImportCache<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity,
+            clock: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn prune(&mut self) {
+        self.entries.retain(|_, entry| !entry.source.is_gone());
+    }
+
+    fn get(&mut self, key: &BufferKey) -> Option<T> {
+        self.prune();
+        let used = self.tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.used = used;
+        Some(entry.texture.clone())
+    }
+
+    fn insert(&mut self, key: BufferKey, texture: T, source: WeakDmabuf) {
+        if self.capacity == 0 {
+            return;
+        }
+        self.prune();
+        let used = self.tick();
+        self.entries.insert(
+            key,
+            CachedImport {
+                texture,
+                source,
+                used,
+            },
+        );
+        if self.len() > self.capacity {
+            let mut oldest: Vec<_> = self
+                .entries
+                .iter()
+                .map(|(key, entry)| (entry.used, key.clone()))
+                .collect();
+            oldest.sort_unstable_by_key(|(used, _)| *used);
+            for (_, key) in oldest.into_iter().take(self.len() - self.capacity) {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+}
+
+/// One global owner for the generation, per-device caches and diagnostics. An invalidate on the
+/// resume thread must clear textures cached by the import thread; thread-local state cannot do that.
+struct ImportState {
+    epoch: u64,
+    caches: HashMap<DevT, ImportCache<GlesTexture>>,
+    hits: u64,
+    misses: u64,
+    cross_gpu: u64,
+}
+
+impl ImportState {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            caches: HashMap::new(),
+            hits: 0,
+            misses: 0,
+            cross_gpu: 0,
+        }
+    }
+
+    fn cache_for(&mut self, device: DevT) -> &mut ImportCache<GlesTexture> {
+        self.caches
+            .entry(device)
+            .or_insert_with(|| ImportCache::new(MAX_IMPORT_CACHE_ENTRIES))
+    }
+}
+
+static IMPORT_STATE: OnceLock<Mutex<ImportState>> = OnceLock::new();
+
+fn lock_import_state() -> MutexGuard<'static, ImportState> {
+    IMPORT_STATE
+        .get_or_init(|| Mutex::new(ImportState::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Drops every cached texture and fences late imports from the previous renderer device. Called
+/// when the EGL/renderer setup changes or the render node is refreshed.
+pub fn invalidate_cache() {
+    let mut state = lock_import_state();
+    state.epoch = state.epoch.wrapping_add(1);
+    state.caches.clear();
+}
+
+/// Cumulative cache hits, misses and cross-GPU `Dmabuf::node()` hints. Node hints are metrics only.
+pub fn import_cache_stats() -> (u64, u64, u64) {
+    let state = lock_import_state();
+    (state.hits, state.misses, state.cross_gpu)
+}
+
+/// One-shot delta for the one-second profiler line; resets the counters under the cache lock.
+pub fn take_import_cache_stats() -> (u64, u64, u64) {
+    let mut state = lock_import_state();
+    let stats = (state.hits, state.misses, state.cross_gpu);
+    state.hits = 0;
+    state.misses = 0;
+    state.cross_gpu = 0;
+    stats
+}
+
 /// The default feedback: one main tranche on `main_device` with `formats`. Pure apart from the
 /// memfd smithay writes the format table into, so it builds without a GPU.
 pub fn default_feedback(
@@ -49,6 +269,82 @@ pub fn default_feedback(
     formats: Vec<Format>,
 ) -> Result<DmabufFeedback, std::io::Error> {
     DmabufFeedbackBuilder::new(main_device, formats).build()
+}
+
+/// Per-surface feedback: a `Scanout` preference tranche precedes the main rendering tranche, so
+/// clients can pick scanout-compatible buffers while compositing remains the fallback.
+pub fn scanout_feedback(
+    main_device: DevT,
+    render_formats: Vec<Format>,
+    scanout_device: DevT,
+    scanout_formats: Vec<Format>,
+) -> Result<DmabufFeedback, std::io::Error> {
+    DmabufFeedbackBuilder::new(main_device, filter_formats(render_formats))
+        .add_preference_tranche(
+            scanout_device,
+            Some(TrancheFlags::Scanout),
+            filter_formats(scanout_formats),
+        )
+        .build()
+}
+
+/// Applies feedback to a surface that requested it; surfaces without feedback stay on the global
+/// default. Callers keep the global feedback for every other client.
+pub fn set_surface_feedback(surface: &WlSurface, feedback: &DmabufFeedback) {
+    with_states(surface, |states| {
+        if let Some(state) = SurfaceDmabufFeedbackState::from_states(states) {
+            state.set_feedback(feedback);
+        }
+    });
+}
+
+/// Replaces the stored feedback with a Scanout-preference snapshot built from the live renderer.
+/// The DRM owner calls this after `init`/`refresh_feedback` once a plane format is known; on error
+/// the previous (default) snapshot stays in place. It does not bump the import generation: the
+/// renderer itself is unchanged, so cached textures remain valid.
+pub fn install_scanout_feedback(
+    renderer: &GlowRenderer,
+    scanout_device: DevT,
+    scanout_formats: Vec<Format>,
+) -> Result<(), std::io::Error> {
+    let Some(main) = main_device(renderer) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no render node for scanout feedback",
+        ));
+    };
+    let feedback = scanout_feedback(
+        main,
+        renderer.dmabuf_formats().into_iter().collect(),
+        scanout_device,
+        scanout_formats,
+    )?;
+    store_feedback_snapshot(feedback);
+    Ok(())
+}
+
+/// Current feedback for per-surface preference updates: the default global snapshot from `init`/
+/// `refresh_feedback`, or the Scanout snapshot installed by the DRM owner. `None` before `init`,
+/// after a failed init, and whenever a renderer rebuild invalidated the previous generation. The
+/// value is cheap to clone: `DmabufFeedback` is an `Arc`-backed immutable snapshot in Smithay 0.7.
+static FEEDBACK_SNAPSHOT: RwLock<Option<Arc<DmabufFeedback>>> = RwLock::new(None);
+
+/// Returns the current immutable feedback for a surface commit; handlers pass `&snapshot` directly
+/// to [`set_surface_feedback`]. A poisoned lock is reported as no snapshot, never as stale feedback.
+pub fn current_feedback_snapshot() -> Option<Arc<DmabufFeedback>> {
+    FEEDBACK_SNAPSHOT.read().ok()?.clone()
+}
+
+fn store_feedback_snapshot(feedback: DmabufFeedback) {
+    if let Ok(mut snapshot) = FEEDBACK_SNAPSHOT.write() {
+        *snapshot = Some(Arc::new(feedback));
+    }
+}
+
+fn clear_feedback_snapshot() {
+    if let Ok(mut snapshot) = FEEDBACK_SNAPSHOT.write() {
+        *snapshot = None;
+    }
 }
 
 /// The `dev_t` clients must use as the feedback's main device: the render node behind the
@@ -63,6 +359,8 @@ fn main_device(renderer: &GlowRenderer) -> Option<DevT> {
 /// when the renderer can import what it advertises. Each unsupported step is logged once, and the
 /// compositor keeps running on `wl_shm` for everything that cannot be offered.
 pub fn init(state: &mut State, renderer: &mut GlowRenderer) {
+    invalidate_cache();
+    clear_feedback_snapshot();
     if let Err(error) = renderer.bind_wl_display(&state.display) {
         eprintln!(
             "flamewm-wayland: dmabuf egl bind unavailable ({error}); EGL clients fall back to wl_shm"
@@ -80,6 +378,7 @@ pub fn init(state: &mut State, renderer: &mut GlowRenderer) {
     let count = formats.len();
     match default_feedback(device, formats) {
         Ok(feedback) => {
+            store_feedback_snapshot(feedback.clone());
             let global = state
                 .dmabuf_state
                 .create_global_with_default_feedback::<State>(&state.display, &feedback);
@@ -94,9 +393,13 @@ pub fn init(state: &mut State, renderer: &mut GlowRenderer) {
 
 /// Re-derives the default feedback of the global `init` created, after a renderer rebuild replaced
 /// the device and formats. Clients keep the same global; only its main device and formats change.
-/// A renderer with no usable formats or render node leaves the previous feedback in place and logs.
+/// Cached textures belong to the old renderer, so they are dropped before the new feedback is sent.
+/// The snapshot is cleared on every refresh; a renderer with no usable formats or render node leaves
+/// the global feedback in place and logs, but offers no snapshot for per-surface updates.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub fn refresh_feedback(state: &mut State, renderer: &GlowRenderer) {
+    invalidate_cache();
+    clear_feedback_snapshot();
     let Some(global) = state.dmabuf_global.as_ref() else {
         return;
     };
@@ -112,7 +415,10 @@ pub fn refresh_feedback(state: &mut State, renderer: &GlowRenderer) {
         return;
     }
     match default_feedback(device, formats) {
-        Ok(feedback) => state.dmabuf_state.set_default_feedback(global, &feedback),
+        Ok(feedback) => {
+            store_feedback_snapshot(feedback.clone());
+            state.dmabuf_state.set_default_feedback(global, &feedback);
+        }
         Err(error) => {
             eprintln!(
                 "flamewm-wayland: dmabuf feedback refresh failed ({error}); keeping previous feedback"
@@ -122,11 +428,51 @@ pub fn refresh_feedback(state: &mut State, renderer: &GlowRenderer) {
 }
 
 /// Answers one client import: a successful import tells the client the buffer is usable, and a
-/// failed one rejects it. The texture is dropped at once; the frame path imports each buffer again
-/// when it draws it.
+/// failed one rejects it. Imports are shared by file identity, layout, format, modifier, device and
+/// generation; the cached entry holds only a weak `Dmabuf`, so the client's release ordering and
+/// Smithay's buffer lifetime are unchanged.
 pub fn settle_import(renderer: &mut GlowRenderer, dmabuf: &Dmabuf, notifier: ImportNotifier) {
+    let device = main_device(renderer);
+    // One lock covers the generation and its per-device caches, so an invalidate on another
+    // thread cannot leave a texture cached under a fenced generation.
+    let (key, cached) = {
+        let mut state = lock_import_state();
+        let key = device.and_then(|device| BufferKey::new(dmabuf, device, state.epoch));
+        let cached = key
+            .as_ref()
+            .and_then(|key| state.cache_for(key.device).get(key));
+        (key, cached)
+    };
+    if cached.is_some() {
+        {
+            let mut state = lock_import_state();
+            state.hits = state.hits.wrapping_add(1);
+        }
+        let _ = notifier.successful::<State>();
+        return;
+    }
+    {
+        let mut state = lock_import_state();
+        state.misses = state.misses.wrapping_add(1);
+        #[cfg(feature = "drm")]
+        if let (Some(node_device), Some(device)) = (dmabuf.node().map(|node| node.dev_id()), device)
+        {
+            if node_device != device {
+                state.cross_gpu = state.cross_gpu.wrapping_add(1);
+            }
+        }
+    }
     match renderer.import_dmabuf(dmabuf, None) {
-        Ok(_texture) => {
+        Ok(texture) => {
+            if let Some(key) = key {
+                let mut state = lock_import_state();
+                // A renderer rebuild during import fenced this generation; discard the texture.
+                if state.epoch == key.generation {
+                    state
+                        .cache_for(key.device)
+                        .insert(key, texture, dmabuf.weak());
+                }
+            }
             let _ = notifier.successful::<State>();
         }
         Err(error) => {
@@ -146,13 +492,52 @@ pub fn settle_pending(state: &mut State, renderer: &mut GlowRenderer) {
 
 #[cfg(test)]
 mod tests {
-    use smithay::backend::allocator::Modifier;
+    use std::os::fd::OwnedFd;
+    use std::sync::Arc;
 
-    use super::{default_feedback, filter_formats};
+    use smithay::backend::allocator::Modifier;
+    use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+
+    use super::{
+        BufferKey, DmabufFeedback, ImportCache, clear_feedback_snapshot, current_feedback_snapshot,
+        default_feedback, filter_formats, invalidate_cache, lock_import_state, scanout_feedback,
+        store_feedback_snapshot,
+    };
     use smithay::backend::allocator::{Format, Fourcc};
 
     fn format(code: Fourcc, modifier: Modifier) -> Format {
         Format { code, modifier }
+    }
+
+    fn fd(path: &str) -> OwnedFd {
+        std::fs::File::open(path).unwrap().into()
+    }
+
+    fn dmabuf(fd: OwnedFd, code: Fourcc, modifier: Modifier) -> Dmabuf {
+        let mut builder = Dmabuf::builder((16, 16), code, modifier, DmabufFlags::empty());
+        assert!(builder.add_plane(fd, 0, 0, 64));
+        builder.build().unwrap()
+    }
+
+    // Restores the process-wide snapshot even if a test panics, so handlers cannot observe a
+    // stale feedback from this module's tests.
+    struct FeedbackSnapshotGuard(Option<Arc<DmabufFeedback>>);
+
+    impl FeedbackSnapshotGuard {
+        fn new() -> Self {
+            let prior = current_feedback_snapshot();
+            clear_feedback_snapshot();
+            Self(prior)
+        }
+    }
+
+    impl Drop for FeedbackSnapshotGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(feedback) => store_feedback_snapshot(feedback.as_ref().clone()),
+                None => clear_feedback_snapshot(),
+            }
+        }
     }
 
     #[test]
@@ -189,5 +574,128 @@ mod tests {
             format(Fourcc::Xrgb8888, Modifier::Linear),
         ]);
         assert!(default_feedback(0x0100_0080, formats).is_ok());
+    }
+
+    #[test]
+    fn scanout_feedback_builds_with_a_preference_tranche() {
+        let render = filter_formats([
+            format(Fourcc::Argb8888, Modifier::Linear),
+            format(Fourcc::Xrgb8888, Modifier::Linear),
+        ]);
+        let scanout = filter_formats([format(Fourcc::Argb8888, Modifier::Linear)]);
+        let default = default_feedback(0x0100_0080, render.clone()).unwrap();
+        let preferred = scanout_feedback(0x0100_0080, render, 0x0100_0100, scanout).unwrap();
+        assert_ne!(default, preferred);
+    }
+
+    #[test]
+    fn identical_buffers_share_one_cache_key() {
+        let a = dmabuf(fd("/dev/null"), Fourcc::Argb8888, Modifier::Linear);
+        let b = dmabuf(fd("/dev/null"), Fourcc::Argb8888, Modifier::Linear);
+        assert_eq!(
+            BufferKey::new(&a, 0x0100_0080, 0).unwrap(),
+            BufferKey::new(&b, 0x0100_0080, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn key_separates_file_layout_format_modifier_device_and_generation() {
+        let buffer = dmabuf(fd("/dev/null"), Fourcc::Argb8888, Modifier::Linear);
+        let base = BufferKey::new(&buffer, 0x0100_0080, 0).unwrap();
+        let other_file = dmabuf(fd("/dev/zero"), Fourcc::Argb8888, Modifier::Linear);
+        assert_ne!(base, BufferKey::new(&other_file, 0x0100_0080, 0).unwrap());
+
+        let other_format = dmabuf(fd("/dev/null"), Fourcc::Xrgb8888, Modifier::Linear);
+        assert_ne!(base, BufferKey::new(&other_format, 0x0100_0080, 0).unwrap());
+
+        let other_modifier = dmabuf(fd("/dev/null"), Fourcc::Argb8888, Modifier::from(1234));
+        assert_ne!(
+            base,
+            BufferKey::new(&other_modifier, 0x0100_0080, 0).unwrap()
+        );
+
+        assert_ne!(base, BufferKey::new(&buffer, 0x0100_0100, 0).unwrap());
+
+        let mut other_layout = base.clone();
+        other_layout.planes[0].offset = 4;
+        assert_ne!(base, other_layout);
+
+        invalidate_cache();
+        let generation = lock_import_state().epoch;
+        assert_ne!(
+            base.generation,
+            BufferKey::new(&buffer, 0x0100_0080, generation)
+                .unwrap()
+                .generation
+        );
+    }
+
+    #[test]
+    fn cache_reuses_live_buffer_and_evicts_on_destroy() {
+        let buffer = dmabuf(fd("/dev/null"), Fourcc::Argb8888, Modifier::Linear);
+        let key = BufferKey::new(&buffer, 0x0100_0080, 0).unwrap();
+        let mut cache = ImportCache::new(4);
+        cache.insert(key.clone(), 11, buffer.weak());
+        assert_eq!(cache.get(&key), Some(11));
+        drop(buffer);
+        assert_eq!(cache.get(&key), None);
+        cache.prune();
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn feedback_snapshot_is_absent_then_replaced_on_refresh() {
+        let _guard = FeedbackSnapshotGuard::new();
+        assert!(current_feedback_snapshot().is_none());
+
+        let render = filter_formats([
+            format(Fourcc::Argb8888, Modifier::Linear),
+            format(Fourcc::Xrgb8888, Modifier::Linear),
+        ]);
+        let initial = default_feedback(0x0100_0080, render.clone()).unwrap();
+        store_feedback_snapshot(initial.clone());
+        assert_eq!(current_feedback_snapshot().as_deref(), Some(&initial));
+
+        let refreshed = scanout_feedback(
+            0x0100_0080,
+            render,
+            0x0100_0100,
+            filter_formats([format(Fourcc::Argb8888, Modifier::Linear)]),
+        )
+        .unwrap();
+        assert_ne!(initial, refreshed);
+        store_feedback_snapshot(refreshed.clone());
+        let snapshot = current_feedback_snapshot().unwrap();
+        assert_eq!(&*snapshot, &refreshed);
+        assert_ne!(&*snapshot, &initial);
+    }
+
+    #[test]
+    fn cache_is_bounded_and_evicts_least_recently_used() {
+        let buffer = dmabuf(fd("/dev/null"), Fourcc::Argb8888, Modifier::Linear);
+        let mut cache = ImportCache::new(2);
+        let mut keys = Vec::new();
+        for texture in 0..3 {
+            let mut key = BufferKey::new(&buffer, 0x0100_0080, 0).unwrap();
+            key.planes[0].offset = texture;
+            cache.insert(key.clone(), texture, buffer.weak());
+            keys.push(key);
+        }
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&keys[0]), None);
+        assert_eq!(cache.get(&keys[1]), Some(1));
+        assert_eq!(cache.get(&keys[2]), Some(2));
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn invalidate_cache_clears_every_device_cache_and_bumps_epoch() {
+        let before = lock_import_state().epoch;
+        lock_import_state().cache_for(0x0100_0080);
+        invalidate_cache();
+        let state = lock_import_state();
+        assert!(state.caches.is_empty());
+        assert_ne!(state.epoch, before);
     }
 }

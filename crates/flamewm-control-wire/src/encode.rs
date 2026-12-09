@@ -1,14 +1,57 @@
 use super::*;
 use flamewm_api::clipboard::ClipboardHistoryEntry;
+use std::cell::RefCell;
 
-#[must_use]
-pub fn settings_dict(snapshot: &SettingsSnapshot) -> WireDict {
+/// Last encoded `SettingsSnapshotChanged` dict. The key is the full snapshot content: derived keys
+/// can change without a revision bump, so `revision` alone is not a valid cache key. One entry
+/// keeps the hot path bounded to consecutive applies of the same content.
+struct SettingsDictCache {
+    entry: Option<(SettingsSnapshot, WireDict)>,
+    misses: usize,
+}
+
+thread_local! {
+    static SETTINGS_DICT_CACHE: RefCell<SettingsDictCache> =
+        RefCell::new(SettingsDictCache { entry: None, misses: 0 });
+}
+
+fn build_settings_dict(snapshot: &SettingsSnapshot) -> WireDict {
     let mut out = WireDict::new();
     out.insert("revision".to_owned(), WireValue::U64(snapshot.revision));
     for (key, value) in &snapshot.values {
         out.insert(key.clone(), setting_wire_value(value));
     }
     out
+}
+
+#[must_use]
+pub fn settings_dict(snapshot: &SettingsSnapshot) -> WireDict {
+    SETTINGS_DICT_CACHE.with(|slot| {
+        let mut cache = slot.borrow_mut();
+        if let Some((cached, dict)) = cache.entry.as_ref() {
+            if cached == snapshot {
+                return dict.clone();
+            }
+        }
+        let dict = build_settings_dict(snapshot);
+        cache.entry = Some((snapshot.clone(), dict.clone()));
+        cache.misses += 1;
+        dict
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn settings_dict_cache_misses() -> usize {
+    SETTINGS_DICT_CACHE.with(|slot| slot.borrow().misses)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_settings_dict_cache() {
+    SETTINGS_DICT_CACHE.with(|slot| {
+        let mut cache = slot.borrow_mut();
+        cache.entry = None;
+        cache.misses = 0;
+    });
 }
 
 #[must_use]
@@ -699,4 +742,75 @@ pub(crate) fn clipboard_entry_value(entry: &ClipboardHistoryEntry) -> WireValue 
             WireValue::U64(u64::try_from(entry.len).unwrap_or(u64::MAX)),
         ),
     ]))
+}
+
+#[cfg(test)]
+mod settings_dict_cache_tests {
+    use super::*;
+    use flamewm_api::settings::SettingValue;
+
+    fn ordered(dict: &WireDict) -> Vec<(&str, WireValue)> {
+        dict.iter()
+            .map(|(key, value)| (key.as_str(), value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn unchanged_settings_content_reuses_cached_wire_items() {
+        reset_settings_dict_cache();
+        let mut snapshot = SettingsSnapshot::new(11);
+        snapshot
+            .values
+            .insert("Dark".to_owned(), SettingValue::Boolean(true));
+        let first = settings_dict(&snapshot);
+        assert_eq!(settings_dict_cache_misses(), 1);
+        let second = settings_dict(&snapshot);
+        assert_eq!(
+            settings_dict_cache_misses(),
+            1,
+            "identical content must be a cache hit"
+        );
+        assert_eq!(first, second);
+        assert_eq!(
+            ordered(&second),
+            vec![
+                ("Dark", WireValue::Bool(true)),
+                ("revision", WireValue::U64(11)),
+            ],
+            "D-Bus wire order, types and values must be unchanged on reuse"
+        );
+    }
+
+    #[test]
+    fn derived_key_change_without_revision_bump_reencodes() {
+        reset_settings_dict_cache();
+        let mut snapshot = SettingsSnapshot::new(7);
+        snapshot
+            .values
+            .insert("Dark".to_owned(), SettingValue::Boolean(false));
+        let before = settings_dict(&snapshot);
+        snapshot.values.insert(
+            "accentDerived".to_owned(),
+            SettingValue::Text("#D32F2F".to_owned()),
+        );
+        let after = settings_dict(&snapshot);
+        assert_eq!(
+            settings_dict_cache_misses(),
+            2,
+            "same revision but new derived key must miss the content cache"
+        );
+        assert_ne!(before, after);
+        assert_eq!(
+            ordered(&after),
+            vec![
+                ("Dark", WireValue::Bool(false)),
+                ("accentDerived", WireValue::String("#D32F2F".to_owned())),
+                ("revision", WireValue::U64(7)),
+            ],
+            "derived key must keep its exact wire type, value and ordering"
+        );
+        let again = settings_dict(&snapshot);
+        assert_eq!(settings_dict_cache_misses(), 2);
+        assert_eq!(again, after);
+    }
 }

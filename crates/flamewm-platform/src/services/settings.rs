@@ -171,12 +171,12 @@ impl SettingsService {
 
     fn persist_now(&self, candidate: &ProductSettings) -> FlameResult<()> {
         self.check_path()?;
-        self.writer.write_now(ConfigStore::serialize(candidate))
+        self.writer.write_now_snapshot(candidate.clone())
     }
 
     fn schedule_persist(&self, candidate: &ProductSettings) -> FlameResult<()> {
         self.check_path()?;
-        self.writer.schedule(ConfigStore::serialize(candidate));
+        self.writer.schedule_snapshot(candidate.clone());
         Ok(())
     }
 
@@ -810,6 +810,22 @@ mod debounce_and_effect_tests {
         let persisted = std::fs::read_to_string(&path).expect("flushed file");
         assert!(persisted.contains("revision=6\n"));
         assert!(persisted.contains("glassOpacityPercent=25\n"));
+        std::fs::remove_file(path).expect("remove test settings");
+    }
+
+    /// The service hands the parsed snapshot to the writer; for an already-normalized snapshot
+    /// the disk bytes are identical to serializing that in-memory state before the fast path.
+    #[test]
+    fn flushed_snapshot_is_byte_identical_to_serialized_in_memory_settings() {
+        let path = settings_path("flamewm-settings-snapshot-bytes");
+        let _ = std::fs::remove_file(&path);
+        let mut service = SettingsService::new(path.clone());
+        let mut port = AcceptingShortcutPort;
+        let transaction = slider(&service, "glassOpacityPercent", 42);
+        service.apply(&mut port, &transaction).expect("live apply");
+        service.flush().expect("flush");
+        let persisted = std::fs::read_to_string(&path).expect("flushed file");
+        assert_eq!(persisted, ConfigStore::serialize(service.current()));
         std::fs::remove_file(path).expect("remove test settings");
     }
 

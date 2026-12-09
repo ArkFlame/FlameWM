@@ -3,6 +3,9 @@
 
 use crate::capture::{Image, Rect, Result, decode_ximage_owned};
 use crate::region;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
@@ -188,6 +191,90 @@ fn put_image<C: Connection>(
     Ok(())
 }
 
+/// Waits for the X socket without exposing the native handle to callers. Only the connection
+/// implementation can reach its read end; the rest of this module deals in typed events.
+trait EventFd {
+    fn wait_readable(&self, timeout: Timespec) -> rustix::io::Result<usize>;
+}
+
+impl EventFd for x11rb::rust_connection::RustConnection {
+    fn wait_readable(&self, timeout: Timespec) -> rustix::io::Result<usize> {
+        let mut fds = [PollFd::new(self.stream(), PollFlags::IN)];
+        poll(&mut fds, Some(&timeout))
+    }
+}
+
+/// Overall bound on the Print-shortcut grab wait, and the cadence when the socket stays quiet.
+const GRAB_WAIT: Duration = Duration::from_millis(500);
+const GRAB_TICK: Duration = Duration::from_millis(25);
+
+/// How long the next socket wait may block: no further than the deadline or the next retry tick.
+fn grab_wait_budget(deadline: Instant, tick: Instant, now: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(remaining.min(tick.saturating_duration_since(now)))
+}
+
+fn key_release(event: &Event) -> bool {
+    matches!(event, Event::KeyRelease(_))
+}
+
+/// Repaint once at the end of a contiguous event batch, never once per motion event.
+fn paint_due(dirty: bool, has_next: bool) -> bool {
+    dirty && !has_next
+}
+
+fn try_keyboard_grab<C: Connection>(conn: &C, win: u32) -> Result<bool> {
+    Ok(conn
+        .grab_keyboard(false, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
+        .map_err(err)?
+        .reply()
+        .map_err(err)?
+        .status
+        == GrabStatus::SUCCESS)
+}
+
+/// A Print shortcut can launch us before the triggering key is released, leaving the keyboard
+/// grabbed by the previous owner. Wake on X traffic (a key release is the useful signal), retry
+/// on a slow tick, and stop at the deadline. Every event drained here is replayed to the modal
+/// loop so Escape, right-click, and the overlay's expose-driven state are never lost.
+fn wait_for_keyboard_grab<C: Connection + EventFd>(conn: &C, win: u32) -> Result<VecDeque<Event>> {
+    if try_keyboard_grab(conn, win)? {
+        return Ok(VecDeque::new());
+    }
+    let deadline = Instant::now() + GRAB_WAIT;
+    let mut tick = Instant::now() + GRAB_TICK;
+    let mut pending = VecDeque::new();
+    loop {
+        let mut released = false;
+        while let Some(event) = conn.poll_for_event().map_err(err)? {
+            released |= key_release(&event);
+            pending.push_back(event);
+        }
+        if released && try_keyboard_grab(conn, win)? {
+            return Ok(pending);
+        }
+        let now = Instant::now();
+        if now >= tick {
+            if try_keyboard_grab(conn, win)? {
+                return Ok(pending);
+            }
+            tick = now + GRAB_TICK;
+        }
+        let Some(budget) = grab_wait_budget(deadline, tick, Instant::now()) else {
+            return Err("cannot select region: X11 keyboard grab unavailable".into());
+        };
+        let timeout = Timespec::try_from(budget).map_err(err)?;
+        match conn.wait_readable(timeout) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(err(error)),
+        }
+    }
+}
+
 struct Overlay<'a, C: Connection> {
     conn: &'a C,
     win: u32,
@@ -201,9 +288,11 @@ struct Overlay<'a, C: Connection> {
     width: u16,
     height: u16,
     screen: usize,
+    /// Events drained while waiting for the keyboard grab, replayed before the modal loop.
+    pending: VecDeque<Event>,
 }
 
-impl<'a, C: Connection> Overlay<'a, C> {
+impl<'a, C: Connection + EventFd> Overlay<'a, C> {
     fn new(conn: &'a C, screen: usize, image: &Image, center: bool, dim: bool) -> Result<Self> {
         let root = &conn.setup().roots[screen];
         let width = u16::try_from(image.width).map_err(|_| "image too wide")?;
@@ -266,7 +355,8 @@ impl<'a, C: Connection> Overlay<'a, C> {
                         | EventMask::BUTTON_PRESS
                         | EventMask::BUTTON_RELEASE
                         | EventMask::POINTER_MOTION
-                        | EventMask::KEY_PRESS,
+                        | EventMask::KEY_PRESS
+                        | EventMask::KEY_RELEASE,
                 ),
         )
         .map_err(err)?;
@@ -278,7 +368,7 @@ impl<'a, C: Connection> Overlay<'a, C> {
         )
         .map_err(err)?;
         conn.flush().map_err(err)?;
-        let overlay = Self {
+        let mut overlay = Self {
             conn,
             win,
             original,
@@ -288,6 +378,7 @@ impl<'a, C: Connection> Overlay<'a, C> {
             width,
             height,
             screen,
+            pending: VecDeque::new(),
         };
         let pointer = conn
             .grab_pointer(
@@ -309,24 +400,13 @@ impl<'a, C: Connection> Overlay<'a, C> {
                 pointer.status
             ));
         }
-        // A Print shortcut can launch us before the triggering key is released.
-        // Retry rather than entering a modal UI with an ungrabbable Escape key. Tight first polls
-        // notice the release in a millisecond; the wait then backs off to the old 10 ms.
-        let mut wait = std::time::Duration::from_millis(1);
-        for _ in 0..50 {
-            let keyboard = conn
-                .grab_keyboard(false, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
-                .map_err(err)?
-                .reply()
-                .map_err(err)?;
-            if keyboard.status == GrabStatus::SUCCESS {
-                return Ok(overlay);
-            }
-            std::thread::sleep(wait);
-            wait = (wait * 2).min(std::time::Duration::from_millis(10));
-        }
-        Err("cannot select region: X11 keyboard grab unavailable".into())
+        let pending = wait_for_keyboard_grab(conn, win)?;
+        overlay.pending = pending;
+        Ok(overlay)
     }
+}
+
+impl<'a, C: Connection> Overlay<'a, C> {
     /// Composites the live selection into `work` before repainting the window. Restoring the
     /// previous rectangle from `backdrop` first means a shrinking or cancelled drag never leaves
     /// a stale bright patch, and an Expose repaint cannot show a dimmed selection.
@@ -590,7 +670,11 @@ fn draw_selection<C: Connection>(
 /// bright frame with a white border and a `W x H` label. Release confirms; Esc or a right click
 /// cancels. `full` is the whole output in its own pixels, and the returned rectangle is in those
 /// same pixels, so the caller crops the original frame even when the overlay is resampled.
-pub fn select_region<C: Connection>(conn: &C, screen: usize, full: &Image) -> Result<Option<Rect>> {
+pub fn select_region<C: Connection + EventFd>(
+    conn: &C,
+    screen: usize,
+    full: &Image,
+) -> Result<Option<Rect>> {
     let root = &conn.setup().roots[screen];
     let (root_w, root_h) = (
         u32::from(root.width_in_pixels),
@@ -598,7 +682,7 @@ pub fn select_region<C: Connection>(conn: &C, screen: usize, full: &Image) -> Re
     );
     let fitted = fit(full, root_w, root_h);
     let shown = fitted.as_ref().unwrap_or(full);
-    let o = Overlay::new(conn, screen, shown, false, true)?;
+    let mut o = Overlay::new(conn, screen, shown, false, true)?;
     let pens = make_pens(conn, screen, o.win)?;
     let bounds = Rect {
         x: 0,
@@ -610,7 +694,7 @@ pub fn select_region<C: Connection>(conn: &C, screen: usize, full: &Image) -> Re
     let mut shown_selection: Option<Rect> = None;
     let mut dirty = true;
     let mut ready = false;
-    let mut next: Option<Event> = None;
+    let mut next = o.pending.pop_front();
     let outcome = loop {
         let event = match next.take() {
             Some(event) => event,
@@ -651,8 +735,11 @@ pub fn select_region<C: Connection>(conn: &C, screen: usize, full: &Image) -> Re
             region::SelectionStep::Done(result) => break result,
         }
         // Coalesce pointer motion: repaint once when the queued events are drained.
-        next = conn.poll_for_event().map_err(err)?;
-        if next.is_none() && dirty {
+        next = match o.pending.pop_front() {
+            Some(event) => Some(event),
+            None => conn.poll_for_event().map_err(err)?,
+        };
+        if paint_due(dirty, next.is_some()) {
             let selection = state.live(bounds);
             draw_selection(conn, &o, &pens, shown_selection, selection)?;
             shown_selection = selection;
@@ -682,6 +769,34 @@ struct Stroke {
     tool: Tool,
     color: u32,
     points: Vec<Point>,
+}
+
+/// Freehand strokes keep at most this many points; past it they are decimated in place. The stroke
+/// remains a single undo entry, so history fidelity is unchanged.
+const MAX_FREEHAND_POINTS: usize = 4096;
+/// Skip motion nearer than 2 px: the 3 px pen (12 px redaction) cannot show the difference.
+const FREEHAND_STEP_SQ: i32 = 4;
+
+fn freehand_step(last: Point, p: Point) -> bool {
+    let dx = i32::from(p.x) - i32::from(last.x);
+    let dy = i32::from(p.y) - i32::from(last.y);
+    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) >= FREEHAND_STEP_SQ
+}
+
+fn bound_freehand(points: &mut Vec<Point>) {
+    let len = points.len();
+    if len <= MAX_FREEHAND_POINTS {
+        return;
+    }
+    let mut kept = Vec::with_capacity(1 + len / 2);
+    kept.push(points[0]);
+    for (index, point) in points[1..len - 1].iter().enumerate() {
+        if index % 2 == 0 {
+            kept.push(*point);
+        }
+    }
+    kept.push(points[len - 1]);
+    *points = kept;
 }
 
 fn draw<C: Connection>(conn: &C, dst: u32, gc: u32, s: &Stroke) -> Result<()> {
@@ -807,8 +922,12 @@ fn draw_bar<C: Connection>(conn: &C, window: u32, gc: u32, tool: Tool, color: u3
 
 /// Edit directly on the server pixmap; the final PNG reads that same pixmap.
 /// Arrow/rectangle/ellipse/pen/redaction all use one retained stroke history.
-pub fn annotate<C: Connection>(conn: &C, screen: usize, image: Image) -> Result<Option<Image>> {
-    let o = Overlay::new(conn, screen, &image, true, false)?;
+pub fn annotate<C: Connection + EventFd>(
+    conn: &C,
+    screen: usize,
+    image: Image,
+) -> Result<Option<Image>> {
+    let mut o = Overlay::new(conn, screen, &image, true, false)?;
     let mut strokes: Vec<Stroke> = Vec::new();
     let mut current: Option<Stroke> = None;
     let mut tool = Tool::Pen;
@@ -826,12 +945,15 @@ pub fn annotate<C: Connection>(conn: &C, screen: usize, image: Image) -> Result<
     o.repaint()?;
     draw_bar(conn, o.win, o.gc, tool, colors[color_index])?;
     conn.flush().map_err(err)?;
+    let mut dirty = false;
+    let mut next = o.pending.pop_front();
     loop {
-        match conn.wait_for_event().map_err(err)? {
-            Event::Expose(e) if e.window == o.win && e.count == 0 => {
-                o.repaint()?;
-                draw_bar(conn, o.win, o.gc, tool, colors[color_index])?;
-            }
+        let event = match next.take() {
+            Some(event) => event,
+            None => conn.wait_for_event().map_err(err)?,
+        };
+        match event {
+            Event::Expose(e) if e.window == o.win && e.count == 0 => dirty = true,
             Event::KeyPress(e) => {
                 match sym(conn, e.detail) {
                     0xff1b => return Ok(None),
@@ -853,8 +975,7 @@ pub fn annotate<C: Connection>(conn: &C, screen: usize, image: Image) -> Result<
                     }
                     _ => {}
                 }
-                o.repaint()?;
-                draw_bar(conn, o.win, o.gc, tool, colors[color_index])?;
+                dirty = true;
             }
             Event::ButtonPress(e) if e.event == o.win && e.detail == 1 && e.event_y >= 36 => {
                 current = Some(Stroke {
@@ -872,14 +993,17 @@ pub fn annotate<C: Connection>(conn: &C, screen: usize, image: Image) -> Result<
                         x: e.event_x.max(0),
                         y: e.event_y.max(36),
                     };
-                    if s.tool == Tool::Pen || s.tool == Tool::Blackout || s.points.len() < 2 {
-                        s.points.push(p);
+                    let freehand = matches!(s.tool, Tool::Pen | Tool::Blackout);
+                    if freehand || s.points.len() < 2 {
+                        let far = s.points.last().is_none_or(|last| freehand_step(*last, p));
+                        if !freehand || far {
+                            s.points.push(p);
+                        }
                     } else {
                         s.points[1] = p;
                     }
-                    o.repaint()?;
-                    draw(conn, o.win, o.gc, s)?;
-                    draw_bar(conn, o.win, o.gc, tool, colors[color_index])?;
+                    bound_freehand(&mut s.points);
+                    dirty = true;
                 }
             }
             Event::ButtonRelease(e) if e.event == o.win && e.detail == 1 => {
@@ -897,13 +1021,25 @@ pub fn annotate<C: Connection>(conn: &C, screen: usize, image: Image) -> Result<
                     } else {
                         s.points.push(p);
                     }
+                    bound_freehand(&mut s.points);
                     draw(conn, o.work, o.gc, &s)?;
                     strokes.push(s);
-                    o.repaint()?;
-                    draw_bar(conn, o.win, o.gc, tool, colors[color_index])?;
+                    dirty = true;
                 }
             }
             _ => {}
+        }
+        next = match o.pending.pop_front() {
+            Some(event) => Some(event),
+            None => conn.poll_for_event().map_err(err)?,
+        };
+        if paint_due(dirty, next.is_some()) {
+            o.repaint()?;
+            if let Some(s) = current.as_ref() {
+                draw(conn, o.win, o.gc, s)?;
+            }
+            draw_bar(conn, o.win, o.gc, tool, colors[color_index])?;
+            dirty = false;
         }
         conn.flush().map_err(err)?;
     }
@@ -912,6 +1048,116 @@ pub fn annotate<C: Connection>(conn: &C, screen: usize, image: Image) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use x11rb::protocol::xproto::{KeyPressEvent, KeyReleaseEvent};
+
+    #[test]
+    fn grab_wait_is_bounded_by_the_deadline_and_the_retry_tick() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(100);
+        let tick = now + Duration::from_millis(10);
+        assert_eq!(
+            grab_wait_budget(deadline, tick, now),
+            Some(Duration::from_millis(10))
+        );
+        assert_eq!(grab_wait_budget(deadline, tick, deadline), None);
+        // The deadline wins when it arrives before the next retry tick.
+        assert_eq!(
+            grab_wait_budget(tick, deadline, now),
+            Some(Duration::from_millis(10))
+        );
+    }
+
+    #[test]
+    fn only_a_key_release_wakes_the_grab_retry() {
+        let release = Event::KeyRelease(KeyReleaseEvent {
+            detail: 44,
+            ..Default::default()
+        });
+        let press = Event::KeyPress(KeyPressEvent {
+            detail: 44,
+            ..Default::default()
+        });
+        assert!(key_release(&release));
+        assert!(!key_release(&press));
+    }
+
+    #[test]
+    fn a_drained_key_press_is_replayed_instead_of_being_dropped() {
+        let mut pending = VecDeque::new();
+        pending.push_back(Event::KeyRelease(KeyReleaseEvent {
+            detail: 44,
+            ..Default::default()
+        }));
+        pending.push_back(Event::KeyPress(KeyPressEvent {
+            detail: 9,
+            ..Default::default()
+        }));
+        assert!(key_release(&pending.pop_front().expect("release first")));
+        // The later key press (Escape in the modal loop) is still queued for replay.
+        assert!(!key_release(pending.front().expect("press retained")));
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn every_buffered_event_is_consumed_before_the_fallback_poll() {
+        let mut pending = VecDeque::new();
+        for sequence in [11u16, 22, 33] {
+            pending.push_back(Event::KeyPress(KeyPressEvent {
+                detail: 9,
+                sequence,
+                ..Default::default()
+            }));
+        }
+        let mut polled = 0usize;
+        let mut seen = Vec::new();
+        let mut next = pending.pop_front();
+        while let Some(event) = next.take() {
+            if let Event::KeyPress(e) = event {
+                seen.push(e.sequence);
+            }
+            // Same refill as both modal loops: queued events first, socket only when empty.
+            next = match pending.pop_front() {
+                Some(event) => Some(event),
+                None => {
+                    polled += 1;
+                    None
+                }
+            };
+        }
+        assert_eq!(seen, [11, 22, 33]);
+        assert_eq!(polled, 1);
+    }
+
+    #[test]
+    fn a_batch_of_motion_repaints_once_at_the_boundary() {
+        assert!(!paint_due(true, true));
+        assert!(paint_due(true, false));
+        assert!(!paint_due(false, false));
+    }
+
+    #[test]
+    fn freehand_points_are_decimated_without_losing_the_stroke_ends() {
+        assert!(!freehand_step(
+            Point { x: 10, y: 10 },
+            Point { x: 11, y: 11 }
+        ));
+        assert!(freehand_step(
+            Point { x: 10, y: 10 },
+            Point { x: 13, y: 10 }
+        ));
+        let mut points: Vec<Point> = (0..MAX_FREEHAND_POINTS + 1)
+            .map(|x| Point { x: x as i16, y: 7 })
+            .collect();
+        let first = points[0];
+        let last = *points.last().expect("nonempty stroke");
+        bound_freehand(&mut points);
+        assert!(points.len() <= MAX_FREEHAND_POINTS);
+        // `Point` has no PartialEq without x11rb's extra-traits, so compare its fields.
+        let kept_first = points.first().expect("first point retained");
+        let kept_last = points.last().expect("last point retained");
+        assert_eq!((kept_first.x, kept_first.y), (first.x, first.y));
+        assert_eq!((kept_last.x, kept_last.y), (last.x, last.y));
+    }
 
     #[test]
     fn shade_halves_colour_and_keeps_alpha() {

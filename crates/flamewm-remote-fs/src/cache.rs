@@ -97,4 +97,19 @@ mod tests {
         c.put("k".into(), Vec::new(), c.generation());
         assert!(c.get("k").is_some());
     }
+
+    #[test]
+    fn bounded_growth_never_exceeds_the_cap() {
+        let mut c = ListCache::new(Duration::from_secs(60));
+        for i in 0..(MAX_ENTRIES * 2 + 1) {
+            let generation = c.generation();
+            c.put(format!("sftp://h/dir/{i}"), Vec::new(), generation);
+            assert!(
+                c.map.len() <= MAX_ENTRIES,
+                "cache grew to {} entries",
+                c.map.len()
+            );
+        }
+        assert_eq!(c.map.len(), MAX_ENTRIES);
+    }
 }

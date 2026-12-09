@@ -112,6 +112,13 @@ pub(crate) fn install_compose_dump(handle: &LoopHandle<'static, State>) {
             // The pointer path of the same second: motion coalescing, paint kinds and plane moves.
             let cursor = state.cursors.path().label();
             eprintln!("{}", crate::pointer_stats::take().line(ticks, cursor));
+            // Import-cache composition of the same second: hits, misses and cross-GPU imports.
+            let (hits, misses, cross_gpu) = crate::dmabuf::take_import_cache_stats();
+            if std::env::var_os("FLAMEWM_WAYLAND_DMABUF").is_some() {
+                eprintln!(
+                    "FLAMEWM-WAYLAND-DMABUF tick={ticks} hits={hits} misses={misses} cross_gpu={cross_gpu}"
+                );
+            }
             TimeoutAction::ToDuration(Duration::from_secs(1))
         },
     );

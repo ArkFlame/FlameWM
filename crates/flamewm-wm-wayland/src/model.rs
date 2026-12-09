@@ -219,6 +219,10 @@ pub struct WindowModel {
     work_areas: std::collections::BTreeMap<String, Rect>,
     /// Output name the primary accessor reads; empty until the shell names it.
     primary_output: String,
+    /// Monotonic token for every accepted stacking, geometry, workspace and decoration change.
+    /// The pointer hit cache keys on it, so any model mutation invalidates the cached classification
+    /// without re-hashing the whole window stack.
+    revision: u64,
 }
 
 impl Default for WindowModel {
@@ -240,13 +244,29 @@ impl WindowModel {
             edge_snap_px: flamewm_window_core::EDGE_THRESHOLD,
             work_areas: std::collections::BTreeMap::new(),
             primary_output: String::new(),
+            revision: 0,
         }
+    }
+
+    /// Bumped only by mutators that actually changed model state. A repeated no-op request keeps
+    /// the revision, so a stationary pointer keeps its cached hit.
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Revision of this model. Consumers cache derived state keyed by this value.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Applies `edgeSnap.enabled` and `edgeSnap.thresholdPx` (already validated to 4..=64).
     pub fn configure_edge_snap(&mut self, enabled: bool, threshold_px: i32) {
+        if self.edge_snap == enabled && self.edge_snap_px == threshold_px {
+            return;
+        }
         self.edge_snap = enabled;
         self.edge_snap_px = threshold_px;
+        self.bump_revision();
     }
 
     /// `(edgeSnap.enabled, edgeSnap.thresholdPx)` currently applied to pointer snap zones.
@@ -274,6 +294,7 @@ impl WindowModel {
         }
         self.titlebars = titlebars;
         self.window_margin = margin;
+        self.bump_revision();
         let primary = self.work_area();
         for window in &mut self.windows {
             window.titlebars = titlebars;
@@ -330,18 +351,27 @@ impl WindowModel {
             return;
         }
         self.work_areas.insert(output.to_owned(), work);
+        self.bump_revision();
     }
 
     /// Drops cached work areas for outputs no longer in `live`. Without this sweep a
     /// hot-plugged output keeps its entry forever; `live` always includes the primary
     /// output, so [`WindowModel::work_area`] keeps answering.
     pub fn retain_work_areas(&mut self, live: &[String]) {
+        let before = self.work_areas.len();
         self.work_areas.retain(|output, _| live.contains(output));
+        if self.work_areas.len() != before {
+            self.bump_revision();
+        }
     }
 
     /// Names the output whose work area the primary accessor reads.
     pub fn set_primary_output(&mut self, output: &str) {
+        if self.primary_output == output {
+            return;
+        }
         output.clone_into(&mut self.primary_output);
+        self.bump_revision();
     }
 
     /// Last-known work area of output `output`, `None` until the shell reports it.
@@ -377,8 +407,14 @@ impl WindowModel {
         if target >= self.count {
             return;
         }
-        if let Some(window) = self.get_mut(id) {
-            window.workspace = target;
+        if self
+            .get(id)
+            .is_some_and(|window| window.workspace != target)
+        {
+            if let Some(window) = self.get_mut(id) {
+                window.workspace = target;
+            }
+            self.bump_revision();
         }
     }
 
@@ -401,6 +437,7 @@ impl WindowModel {
         }
         let previous = self.current;
         self.current = plan.new_active.min(self.count - 1);
+        self.bump_revision();
         self.current != previous
     }
 
@@ -418,6 +455,7 @@ impl WindowModel {
         if count > self.count {
             // Growing cannot push a window or the visible workspace out of range.
             self.count = count;
+            self.bump_revision();
             return false;
         }
         self.count = count;
@@ -426,6 +464,7 @@ impl WindowModel {
         }
         let previous = self.current;
         self.current = self.current.min(count - 1);
+        self.bump_revision();
         self.current != previous
     }
 
@@ -476,6 +515,7 @@ impl WindowModel {
             fullscreen_restore_rect: rect,
             work: None,
         });
+        self.bump_revision();
     }
 
     /// Records the client's decoration negotiation. Returns true when the frame changed, so the
@@ -506,20 +546,29 @@ impl WindowModel {
                 Mode::Normal | Mode::Fullscreen => {}
             }
         }
+        self.bump_revision();
         true
     }
 
     pub fn remove(&mut self, id: WindowId) -> Option<Managed> {
         let index = self.windows.iter().position(|w| w.id == id)?;
         self.show_desktop_hidden.retain(|hidden| *hidden != id);
-        Some(self.windows.remove(index))
+        let removed = self.windows.remove(index);
+        self.bump_revision();
+        Some(removed)
     }
 
     pub fn raise(&mut self, id: WindowId) {
-        if let Some(index) = self.windows.iter().position(|w| w.id == id) {
-            let window = self.windows.remove(index);
-            self.windows.push(window);
+        let Some(index) = self.windows.iter().position(|w| w.id == id) else {
+            return;
+        };
+        // Raising a window already on top changes neither pixels nor hit classification.
+        if index + 1 == self.windows.len() {
+            return;
         }
+        let window = self.windows.remove(index);
+        self.windows.push(window);
+        self.bump_revision();
     }
 
     /// Visible (current workspace, not minimized) windows, topmost first.
@@ -671,6 +720,7 @@ impl WindowModel {
         } else {
             window.rect.h.saturating_sub(STEP_H).max(FLOOR_H)
         };
+        self.bump_revision();
     }
 
     /// `Super+Shift+arrows`: the keyboard nudge of X11 `move_active`, 40 px per press, which only
@@ -691,6 +741,7 @@ impl WindowModel {
         };
         window.rect.x = window.rect.x.saturating_add(dx);
         window.rect.y = window.rect.y.saturating_add(dy);
+        self.bump_revision();
     }
 
     /// `Super+V`: a floating window fills the work area, anything else returns to the remembered
@@ -725,18 +776,26 @@ impl WindowModel {
             return false;
         }
         self.current = target;
+        self.bump_revision();
         true
     }
 
     pub fn minimize(&mut self, id: WindowId) {
-        if let Some(window) = self.get_mut(id) {
-            window.minimized = true;
+        if self.get(id).is_some_and(|window| !window.minimized) {
+            if let Some(window) = self.get_mut(id) {
+                window.minimized = true;
+            }
+            self.bump_revision();
         }
     }
 
     pub fn restore(&mut self, id: WindowId) {
-        if let Some(window) = self.get_mut(id) {
-            window.minimized = false;
+        let was_minimized = self.get(id).is_some_and(|window| window.minimized);
+        if was_minimized {
+            if let Some(window) = self.get_mut(id) {
+                window.minimized = false;
+            }
+            self.bump_revision();
         }
         // A window already on top needs no remove-and-push churn in the stack vector.
         if self.windows.last().is_none_or(|window| window.id != id) {
@@ -757,7 +816,11 @@ impl WindowModel {
                 }
             }
             visible.reverse();
+            let changed = !visible.is_empty();
             self.show_desktop_hidden = visible;
+            if changed {
+                self.bump_revision();
+            }
         } else {
             let hidden = std::mem::take(&mut self.show_desktop_hidden);
             for id in hidden {
@@ -768,6 +831,14 @@ impl WindowModel {
 
     /// Sets the client rect (origin and size) of a managed window.
     pub fn set_rect(&mut self, id: WindowId, rect: Rect) {
+        // The live move path calls this on every sub-pixel step; an unchanged rect must not churn
+        // the revision, or a stationary pointer would lose its cached hit each event.
+        if !self
+            .get(id)
+            .is_some_and(|window| window.rect != rect || matches!(window.mode, Mode::Snapped(_)))
+        {
+            return;
+        }
         if let Some(window) = self.get_mut(id) {
             if matches!(window.mode, Mode::Snapped(_)) {
                 window.mode = Mode::Normal;
@@ -779,6 +850,7 @@ impl WindowModel {
                 window.restore = rect;
             }
         }
+        self.bump_revision();
     }
 
     /// Geometry for a snap preview. This uses the same frame-to-client conversion as commit.
@@ -804,6 +876,7 @@ impl WindowModel {
 
     /// Commits an activated move, restoring floating geometry when it left a layout.
     pub fn commit_move(&mut self, id: WindowId, rect: Rect) {
+        let known = self.get(id).is_some();
         if let Some(window) = self.get_mut(id) {
             window.mode = Mode::Normal;
             window.rect = rect;
@@ -811,16 +884,24 @@ impl WindowModel {
             window.maximize_restore_mode = Mode::Normal;
             window.maximize_restore_rect = rect;
         }
+        if known {
+            self.bump_revision();
+        }
     }
 
     /// Commits one snapped layout while retaining its floating restore geometry.
     /// Leaves a snapped layout for the floating rect it was snapped from (keyboard tiling Down).
     pub fn restore_floating(&mut self, id: WindowId) {
-        if let Some(window) = self.get_mut(id)
-            && let Mode::Snapped(_) = window.mode
-        {
-            window.mode = Mode::Normal;
-            window.rect = window.restore;
+        let snapped = matches!(
+            self.get(id).map(|window| window.mode),
+            Some(Mode::Snapped(_))
+        );
+        if snapped {
+            if let Some(window) = self.get_mut(id) {
+                window.mode = Mode::Normal;
+                window.rect = window.restore;
+            }
+            self.bump_revision();
         }
     }
 
@@ -836,6 +917,7 @@ impl WindowModel {
         window.mode = Mode::Snapped(target);
         window.snap_frame = snapped_frame(target, work, restore);
         window.rect = snapped_client(target, work, restore, titlebars, margin);
+        self.bump_revision();
     }
 
     /// Moves the edge the focused snapped tile shares with its neighbour one `step` toward
@@ -892,6 +974,7 @@ impl WindowModel {
                     client_from_frame(apply_window_margin(tile, work, margin), window.band_drawn());
             }
         }
+        self.bump_revision();
         Some(other)
     }
 
@@ -908,13 +991,18 @@ impl WindowModel {
         window.maximize_restore_rect = restore;
         window.mode = Mode::Maximized;
         window.rect = maximized_client(work, titlebars, margin);
+        self.bump_revision();
     }
 
     #[cfg(test)]
     pub fn resize_to(&mut self, id: WindowId, w: i32, h: i32) {
+        let known = self.get(id).is_some();
         if let Some(window) = self.get_mut(id) {
             window.rect.w = w.max(MIN_CLIENT_W);
             window.rect.h = h.max(MIN_CLIENT_H);
+        }
+        if known {
+            self.bump_revision();
         }
     }
 
@@ -946,6 +1034,7 @@ impl WindowModel {
             }
             Mode::Fullscreen => {}
         }
+        self.bump_revision();
     }
 
     /// Pulls floating windows whose frame left `output` (an unplugged or shrunk output) back inside
@@ -962,15 +1051,22 @@ impl WindowModel {
                 moved.push(window.id);
             }
         }
+        if !moved.is_empty() {
+            self.bump_revision();
+        }
         moved
     }
 
     /// Pulls one floating window back inside `output`; `true` when it moved.
     pub fn clamp_floating_window_into(&mut self, id: WindowId, output: Rect) -> bool {
-        match self.get_mut(id) {
+        let moved = match self.get_mut(id) {
             Some(window) if window.mode == Mode::Normal => Self::clamp_window_into(window, output),
             _ => false,
+        };
+        if moved {
+            self.bump_revision();
         }
+        moved
     }
 
     /// Moves a floating frame fully inside `output`, keeping the titlebar band above the client rect.
@@ -1049,6 +1145,7 @@ impl WindowModel {
             }
             Mode::Normal => {}
         }
+        self.bump_revision();
     }
 
     /// Explicit fullscreen on/off; idempotent. Returns whether the placement changed, so the
@@ -1057,7 +1154,7 @@ impl WindowModel {
         let Some(window) = self.get_mut(id) else {
             return false;
         };
-        match (window.mode, on) {
+        let changed = match (window.mode, on) {
             (Mode::Fullscreen, false) => {
                 window.mode = window.fullscreen_restore_mode;
                 window.rect = if window.mode == Mode::Normal {
@@ -1085,7 +1182,52 @@ impl WindowModel {
                 }
             }
             _ => false,
+        };
+        if changed {
+            self.bump_revision();
         }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_mutators_bump_revision_and_no_ops_do_not() {
+        let mut model = WindowModel::new(2);
+        model.add(1, Rect::new(0, 100, 600, 400), 0);
+        let before = model.revision();
+        model.set_rect(1, Rect::new(0, 100, 600, 400));
+        assert_eq!(model.revision(), before, "an unchanged rect is a no-op");
+        model.raise(1);
+        assert_eq!(
+            model.revision(),
+            before,
+            "raising the top window is a no-op"
+        );
+
+        model.set_rect(1, Rect::new(20, 120, 600, 400));
+        assert_ne!(model.revision(), before, "geometry bumps");
+        let before = model.revision();
+        model.minimize(1);
+        assert_ne!(model.revision(), before, "unmap bumps");
+        let before = model.revision();
+        model.restore(1);
+        assert_ne!(model.revision(), before, "map bumps");
+        let before = model.revision();
+        model.set_client_side(1, true);
+        assert_ne!(model.revision(), before, "decoration bumps");
+        let before = model.revision();
+        model.configure(false, 0);
+        assert_ne!(model.revision(), before, "global decoration change bumps");
+        let before = model.revision();
+        assert!(model.switch_workspace(1));
+        assert_ne!(model.revision(), before, "workspace change bumps");
+        let before = model.revision();
+        model.remove(1);
+        assert_ne!(model.revision(), before, "destroy bumps");
     }
 }
 

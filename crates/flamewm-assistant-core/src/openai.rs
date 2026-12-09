@@ -6,7 +6,7 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -21,7 +21,6 @@ pub const SYSTEM_PROMPT: &str =
 /// Most recent chat turns sent with each request.
 pub const HISTORY_TURNS: usize = 12;
 
-const POLL: Duration = Duration::from_millis(100);
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const MAX_MESSAGE_CHARS: usize = 160;
 
@@ -192,8 +191,19 @@ impl OpenAiClient {
             .stderr(Stdio::null())
             .spawn()
             .map_err(spawn_error)?;
-        let (rx, reader) = match read_stdout(&mut child) {
-            Ok(pair) => pair,
+        // `None` is an explicit EOF from the reader: the cancellation hook keeps a
+        // sender clone alive, so channel disconnect alone cannot end the blocking recv.
+        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
+        // Cancellation sends an empty chunk into the same channel, so the stream loop
+        // can block on `recv` instead of waking every 100 ms to poll the token.
+        let _cancel_hook = cancel.on_cancel({
+            let tx = tx.clone();
+            move || {
+                let _ = tx.send(Some(Vec::new()));
+            }
+        });
+        let reader = match read_stdout(&mut child, tx) {
+            Ok(reader) => reader,
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -204,59 +214,26 @@ impl OpenAiClient {
             let _ = stdin.write_all(curl_config(url, &self.endpoint.bearer, body).as_bytes());
         }
 
-        let mut pending = Vec::new();
-        let mut head: Option<Head> = None;
-        let mut json_mode: Option<bool> = None;
-        let mut json_body = Vec::new();
-        let mut error_body = Vec::new();
-        let mut sse = SseParser::default();
-        let mut frames = Vec::new();
-        let mut cancelled = false;
-        let mut halted = false;
-        loop {
-            if cancel.is_cancelled() {
-                cancelled = true;
-                break;
+        let state = match consume_stream(&rx, cancel, on_event) {
+            Ok(state) => state,
+            Err(error) => {
+                // A sink error (for example a streamed provider error) still owns teardown.
+                let _ = child.kill();
+                let _ = reader.join();
+                let _ = child.wait();
+                return Err(error);
             }
-            let chunk = match rx.recv_timeout(POLL) {
-                Ok(chunk) => chunk,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => break,
-            };
-            let part = if head.is_some() {
-                chunk
-            } else {
-                pending.extend_from_slice(&chunk);
-                match split_head(&mut pending) {
-                    Some(parsed) => {
-                        head = Some(parsed);
-                        std::mem::take(&mut pending)
-                    }
-                    None => continue,
-                }
-            };
-            let Some(current) = &head else { continue };
-            if current.status != 200 {
-                if error_body.len() < MAX_ERROR_BODY {
-                    error_body.extend_from_slice(&part);
-                }
-                continue;
-            }
-            if json_mode.is_none()
-                && let Some(&first) = part.iter().find(|b| !b.is_ascii_whitespace())
-            {
-                json_mode = Some(current.json || first == b'{');
-            }
-            if json_mode == Some(true) {
-                json_body.extend_from_slice(&part);
-                continue;
-            }
-            sse.feed(&part, &mut frames);
-            if drain(&mut frames, on_event)? {
-                halted = true;
-                break;
-            }
-        }
+        };
+        let StreamState {
+            cancelled,
+            halted,
+            head,
+            json_mode,
+            json_body,
+            error_body,
+            mut sse,
+            mut frames,
+        } = state;
 
         if cancelled || halted {
             let _ = child.kill();
@@ -291,6 +268,92 @@ impl OpenAiClient {
     }
 }
 
+/// Result of one HTTP/SSE body: enough for `exchange` to finish the request and for
+/// tests to drive the exact same parser with canned chunks over a channel.
+struct StreamState {
+    head: Option<Head>,
+    json_mode: Option<bool>,
+    json_body: Vec<u8>,
+    error_body: Vec<u8>,
+    cancelled: bool,
+    halted: bool,
+    sse: SseParser,
+    frames: Vec<String>,
+}
+
+/// Consumes response chunks until EOF, cancellation, or a sink that stops early.
+fn consume_stream(
+    rx: &mpsc::Receiver<Option<Vec<u8>>>,
+    cancel: &CancelToken,
+    on_event: &mut dyn FnMut(Event) -> Result<bool, AssistantError>,
+) -> Result<StreamState, AssistantError> {
+    let mut state = StreamState {
+        head: None,
+        json_mode: None,
+        json_body: Vec::new(),
+        error_body: Vec::new(),
+        cancelled: false,
+        halted: false,
+        sse: SseParser::default(),
+        frames: Vec::new(),
+    };
+    let mut pending = Vec::new();
+    loop {
+        if cancel.is_cancelled() {
+            state.cancelled = true;
+            break;
+        }
+        let chunk = match rx.recv() {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) | Err(_) => break,
+        };
+        let part = if state.head.is_some() {
+            chunk
+        } else {
+            pending.extend_from_slice(&chunk);
+            match split_head(&mut pending) {
+                Some(parsed) => {
+                    state.head = Some(parsed);
+                    std::mem::take(&mut pending)
+                }
+                None => continue,
+            }
+        };
+        let Some(current) = state.head else { continue };
+        if current.status != 200 {
+            if state.error_body.len() < MAX_ERROR_BODY {
+                state.error_body.extend_from_slice(&part);
+            }
+            continue;
+        }
+        if state.json_mode.is_none()
+            && let Some(&first) = part.iter().find(|b| !b.is_ascii_whitespace())
+        {
+            state.json_mode = Some(current.json || first == b'{');
+        }
+        if state.json_mode == Some(true) {
+            state.json_body.extend_from_slice(&part);
+            continue;
+        }
+        state.sse.feed(&part, &mut state.frames);
+        if drain(&mut state.frames, on_event)? {
+            state.halted = true;
+            break;
+        }
+    }
+    // The caller may finish the stream with `sse.finish`/`drain`; do it here too so
+    // a canned EOF never loses an unterminated final event. Both are idempotent.
+    if !state.cancelled
+        && !state.halted
+        && state.json_mode != Some(true)
+        && state.head.is_some_and(|head| head.status == 200)
+    {
+        state.sse.finish(&mut state.frames);
+        drain(&mut state.frames, on_event)?;
+    }
+    Ok(state)
+}
+
 /// `=https` for https URLs. `=http` only for loopback http URLs, which tests and the local proxy use.
 fn scheme_proto(url: &str) -> Result<&'static str, AssistantError> {
     if url.starts_with("https://") {
@@ -308,28 +371,31 @@ fn scheme_proto(url: &str) -> Result<&'static str, AssistantError> {
 }
 
 /// Starts a reader thread for curl's stdout. The thread ends when stdout closes.
+/// The caller owns `rx` and keeps one cloned sender for cancellation wakes.
 fn read_stdout(
     child: &mut Child,
-) -> Result<(mpsc::Receiver<Vec<u8>>, thread::JoinHandle<()>), AssistantError> {
+    tx: mpsc::Sender<Option<Vec<u8>>>,
+) -> Result<thread::JoinHandle<()>, AssistantError> {
     let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| AssistantError::Io("curl has no stdout".into()))?;
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let reader = thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
             match stdout.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).is_err() {
-                        break;
+                    if tx.send(Some(buf[..n].to_vec())).is_err() {
+                        return;
                     }
                 }
             }
         }
+        // The cancellation hook still holds a sender clone, so signal EOF explicitly.
+        let _ = tx.send(None);
     });
-    Ok((rx, reader))
+    Ok(reader)
 }
 
 /// Sends every complete SSE payload to the sink. Returns `true` when the sink or `[DONE]` stops.
@@ -348,6 +414,7 @@ fn drain(
     Ok(false)
 }
 
+#[derive(Clone, Copy)]
 struct Head {
     status: u16,
     json: bool,
@@ -418,10 +485,17 @@ fn stream_delta(data: &str) -> Result<Option<String>, AssistantError> {
     if let Some(message) = error_message(&value) {
         return Err(AssistantError::RunFailed(message));
     }
+    // Walk the needed fields directly. A typed `#[derive(Deserialize)]` chunk would
+    // avoid the Value tree entirely, but this crate has no serde-derive dependency;
+    // `get` also keeps the default-on error body and every token byte intact.
     Ok(value
-        .pointer("/choices/0/delta/content")
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("delta"))
+        .and_then(|delta| delta.get("content"))
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|content| !content.is_empty())
         .map(str::to_owned))
 }
 
@@ -697,6 +771,61 @@ mod tests {
     }
 
     #[test]
+    fn stream_delta_accumulates_unicode_tokens() {
+        let chunks = [
+            r#"{"choices":[{"delta":{"content":"Héllo "}}]}"#,
+            r#"{"choices":[{"delta":{"content":"🌍"}}]}"#,
+        ];
+        let mut text = String::new();
+        for chunk in chunks {
+            text.push_str(&stream_delta(chunk).unwrap().expect("token"));
+        }
+        assert_eq!(text, "Héllo 🌍");
+    }
+
+    #[test]
+    fn stream_delta_keeps_malformed_and_empty_chunks_quiet() {
+        assert_eq!(
+            stream_delta("not json").unwrap_err(),
+            AssistantError::Protocol("stream chunk is not JSON".into())
+        );
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":""}}]}"#,
+            r#"{"choices":[{"delta":{"role":"assistant"}}]}"#,
+            r#"{"choices":[]}"#,
+            r#"{}"#,
+        ] {
+            assert_eq!(stream_delta(chunk).unwrap(), None, "{chunk}");
+        }
+    }
+
+    #[test]
+    fn stream_delta_reports_the_short_error_body() {
+        assert_eq!(
+            stream_delta(r#"{"error":{"message":"quota exceeded\nlong detail"}}"#).unwrap_err(),
+            AssistantError::RunFailed("quota exceeded".into())
+        );
+        assert_eq!(
+            stream_delta(r#"{"error":"unauthorized"}"#).unwrap_err(),
+            AssistantError::RunFailed("unauthorized".into())
+        );
+    }
+
+    #[test]
+    fn stream_delta_ignores_later_choices_and_truncates_error() {
+        assert_eq!(
+            stream_delta(r#"{"choices":[{"delta":{}},{"delta":{"content":"wrong"}}]}"#).unwrap(),
+            None
+        );
+        let long = "x".repeat(MAX_MESSAGE_CHARS + 10);
+        let body = format!(r#"{{"error":{{"message":"{long}"}}}}"#);
+        assert_eq!(
+            stream_delta(&body).unwrap_err(),
+            AssistantError::RunFailed("x".repeat(MAX_MESSAGE_CHARS))
+        );
+    }
+
+    #[test]
     fn non_streaming_json_reply_is_one_delta() {
         let (url, server) = serve(vec![reply(
             "200 OK",
@@ -764,6 +893,43 @@ mod tests {
         assert_eq!(error, AssistantError::Cancelled);
         assert_eq!(deltas, 1);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_from_a_channel_signal_stops_after_one_piece() {
+        // No sockets and no clock: a canned head+event is fed over the same channel the
+        // production reader uses, and the sink signals the feeder to cancel after piece one.
+        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
+        let (signal_tx, signal_rx) = mpsc::channel::<()>();
+        let cancel = CancelToken::new();
+        let _hook = cancel.on_cancel({
+            let tx = tx.clone();
+            move || {
+                let _ = tx.send(Some(Vec::new()));
+            }
+        });
+        let feeder_cancel = cancel.clone();
+        let feeder = thread::spawn(move || {
+            tx.send(Some(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\n"
+                    .to_vec(),
+            ))
+            .unwrap();
+            signal_rx.recv().unwrap();
+            feeder_cancel.cancel();
+        });
+        let mut pieces = 0usize;
+        let state = consume_stream(&rx, &cancel, &mut |_| {
+            pieces += 1;
+            signal_tx.send(()).unwrap();
+            Ok(false)
+        })
+        .unwrap();
+        feeder.join().unwrap();
+        assert!(state.cancelled);
+        assert!(!state.halted);
+        assert_eq!(pieces, 1);
+        assert!(cancel.is_cancelled());
     }
 
     #[test]

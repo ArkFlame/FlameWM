@@ -319,8 +319,23 @@ impl<C: Connection> Wm<'_, C> {
     pub(super) fn handle_motion(&mut self, event: MotionNotifyEvent) -> Result<(), ReplyError> {
         self.probe_motion_entry(&event);
         // Root points during active session; route through controller reduce().
-        let source = resolve_frame_event_source(&self.registry, event.event, event.child);
-        let Some(client_id) = self.session_client().or_else(|| self.client_for(source)) else {
+        // One registry walk serves source, trace region and hover: a high-refresh
+        // pointer stream otherwise repeats the same hash lookups three times.
+        let target = self.registry.lookup_by_xid(event.child);
+        let source = target.map_or(event.event, |_| event.child);
+        let client_id = self.session_client().or_else(|| {
+            if let Some(hit) = target {
+                Some(hit.client)
+            } else if self.clients.contains_key(&source) {
+                Some(source)
+            } else {
+                self.frame_to_client
+                    .get(&source)
+                    .copied()
+                    .or_else(|| self.registry.lookup_by_xid(source).map(|hit| hit.client))
+            }
+        });
+        let Some(client_id) = client_id else {
             return Ok(());
         };
         let pointer = RootPoint::new(i32::from(event.root_x), i32::from(event.root_y));
@@ -368,11 +383,7 @@ impl<C: Connection> Wm<'_, C> {
                 "motion",
                 client_id,
                 source,
-                Some(
-                    self.registry
-                        .lookup_by_xid(source)
-                        .map_or(FrameRegion::Client, |target| target.region),
-                ),
+                Some(pointer_hit_region(target)),
                 frame_event,
                 pre,
                 None,
@@ -435,7 +446,7 @@ impl<C: Connection> Wm<'_, C> {
         // between adjacent children would otherwise reconfigure on every
         // crossing and sustain ConfigureNotify churn. (WM_NORMAL_HINTS
         // updates still relayout via handle_property; that path is rare.)
-        let hover = self.idle_hover(client_id, event.event_x, event.event_y, source);
+        let hover = self.idle_hover(client_id, event.event_x, event.event_y, target);
         let changed = if let Some(state) = self.clients.get_mut(&client_id) {
             let changed = state.hover_control != hover;
             state.hover_control = hover;
@@ -552,17 +563,14 @@ impl<C: Connection> Wm<'_, C> {
         client_id: Window,
         x: i16,
         y: i16,
-        source: Window,
+        target: Option<FrameEventTarget>,
     ) -> Option<FrameControl> {
-        let region = self
-            .registry
-            .lookup_by_xid(source)
-            .map(|target| target.region);
+        let region = pointer_hit_region(target);
         match region {
-            Some(FrameRegion::Control(control)) => Some(control),
+            FrameRegion::Control(control) => Some(control),
             // Resize strips report y relative to themselves, so the titlebar-band fallback would
             // mistake the bottom edge for the titlebar and light a control at the same x.
-            Some(FrameRegion::Resize(_)) => None,
+            FrameRegion::Resize(_) => None,
             _ => {
                 let state = self.clients.get(&client_id)?;
                 crate::frame::input::frame_control_fallback(
@@ -575,6 +583,12 @@ impl<C: Connection> Wm<'_, C> {
             }
         }
     }
+}
+
+/// Region from the one registry hit reused by trace and hover. A hit on an input child is
+/// authoritative; all other sources are client-area motion.
+fn pointer_hit_region(hit: Option<FrameEventTarget>) -> FrameRegion {
+    hit.map_or(FrameRegion::Client, |target| target.region)
 }
 
 /// An activated move inside a snap zone shows that zone's preview instead of following the
@@ -617,5 +631,18 @@ mod tests {
         assert!(!zone_preview_holds(true, SnapTarget::None, true));
         assert!(!zone_preview_holds(false, SnapTarget::LeftHalf, true));
         assert!(!zone_preview_holds(true, SnapTarget::LeftHalf, false));
+    }
+
+    #[test]
+    fn one_pointer_hit_drives_both_trace_region_and_hover() {
+        let hit = FrameEventTarget {
+            client: 7,
+            region: FrameRegion::Resize(ResizeEdges::right()),
+        };
+        assert_eq!(
+            pointer_hit_region(Some(hit)),
+            FrameRegion::Resize(ResizeEdges::right())
+        );
+        assert_eq!(pointer_hit_region(None), FrameRegion::Client);
     }
 }

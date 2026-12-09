@@ -22,6 +22,11 @@ pub struct RibbonFrames {
     width: u32,
     height: u32,
     started: Instant,
+    /// Reused render target. `render_rgba` overwrites every output pixel, so the raster never
+    /// needs a fresh zero-filled allocation per frame. The handoff is a clone because
+    /// `document::set_background` consumes the image's `Vec<u8>` (via `image_rgba8` ->
+    /// `replace_rgba8` -> `replace_image_for_node`); the scratch itself cannot be transferred.
+    scratch: Vec<u8>,
 }
 
 impl RibbonFrames {
@@ -49,6 +54,7 @@ impl RibbonFrames {
             width,
             height,
             started: now,
+            scratch: vec![0u8; width as usize * height as usize * 4],
         }
     }
 
@@ -56,13 +62,16 @@ impl RibbonFrames {
     pub fn frame(&mut self, now: Instant) -> RuntimeImage {
         let t = now.saturating_duration_since(self.started).as_secs_f64();
         self.ribbons.step_to(t);
-        let mut rgba = vec![0u8; self.width as usize * self.height as usize * 4];
-        self.rasterizer.render_rgba(&self.ribbons, &mut rgba);
+        self.rasterizer
+            .render_rgba(&self.ribbons, &mut self.scratch);
         RuntimeImage {
             source: "lock-ribbons".to_string(),
             width: self.width,
             height: self.height,
-            pixels: rgba,
+            // `set_background` owns the Vec, so the reusable raster is copied into a separate
+            // handoff buffer. Only one copy is made, and no raster is zero-filled or allocated
+            // again while the surface size stays the same.
+            pixels: self.scratch.clone(),
         }
     }
 }
@@ -161,6 +170,39 @@ mod tests {
                 .rasterizer
                 .quality(),
             Quality::Quarter
+        );
+    }
+
+    /// The render target is allocated once and reused for every frame; a 30 fps screensaver must
+    /// not allocate or zero-fill a full-surface raster each tick.
+    #[test]
+    fn the_scratch_raster_is_reused_across_frames() {
+        let now = Instant::now();
+        let mut frames = RibbonFrames::new(160, 90, &saver(), now);
+        let scratch = frames.scratch.as_ptr();
+        let capacity = frames.scratch.capacity();
+        for secs in [1u64, 2, 3, 4, 5, 10, 20] {
+            let image = frames.frame(now + Duration::from_secs(secs));
+            assert_eq!(image.pixels.len(), 160 * 90 * 4);
+            assert_eq!(frames.scratch.as_ptr(), scratch, "scratch was reallocated");
+            assert_eq!(frames.scratch.capacity(), capacity, "scratch grew");
+        }
+    }
+
+    /// `set_background` consumes the handed-off `Vec<u8>`, so the image must own its own pixels;
+    /// mutating it cannot corrupt the screensaver's reusable scratch for the next frame.
+    #[test]
+    fn the_handoff_image_does_not_alias_the_scratch() {
+        let now = Instant::now();
+        let mut frames = RibbonFrames::new(160, 90, &saver(), now);
+        let first = frames.frame(now + Duration::from_secs(1));
+        assert_ne!(first.pixels.as_ptr(), frames.scratch.as_ptr());
+        let mut mutated = first;
+        mutated.pixels.fill(0);
+        let second = frames.frame(now + Duration::from_secs(2));
+        assert_ne!(
+            second.pixels, mutated.pixels,
+            "a handed-off image must not alias the reusable raster"
         );
     }
 }

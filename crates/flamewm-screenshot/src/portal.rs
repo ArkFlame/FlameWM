@@ -29,8 +29,10 @@ const MEMBER: &str = "Screenshot";
 const RESPONSE_SUCCESS: u32 = 0;
 pub const RESPONSE_OTHER: u32 = 2;
 
-/// Bounds how long the service blocks in one bus wait before it re-checks the connection.
-const WAIT: Duration = Duration::from_millis(500);
+/// `dbus::Channel::read_write` casts its millisecond timeout to a C `int`; `u32::MAX` becomes `-1`,
+/// libdbus's "wait forever". The wait wakes on bus fd activity (activation calls, name-owner
+/// signals); only a connection failure ends the serve loop, and an idle bus costs zero wakeups.
+const WAIT_UNTIL_ACTIVITY: Duration = Duration::from_millis(u32::MAX as u64);
 
 /// The validated arguments of one `Screenshot` call.
 #[derive(Debug, PartialEq, Eq)]
@@ -299,12 +301,20 @@ fn dispatch(pump: &BusPump) -> Result<usize, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Blocks on the bus fd until libdbus has work, without a periodic timeout.
+fn wait_for_bus(pump: &BusPump) -> Result<(), String> {
+    pump.wait_ready(WAIT_UNTIL_ACTIVITY)
+        .map_err(|e| e.to_string())
+}
+
 /// Serves the backend until the bus connection fails.
 pub fn serve() -> Result<(), String> {
     let pump = BusPump::connect(BusKind::Session).map_err(|e| e.to_string())?;
     pump.own_name(BUS_NAME).map_err(|e| e.to_string())?;
+    // `own_name` may leave activation calls in libdbus's queue with a quiet fd; drain them once.
+    dispatch(&pump)?;
     loop {
-        pump.wait_ready(WAIT).map_err(|e| e.to_string())?;
+        wait_for_bus(&pump)?;
         dispatch(&pump)?;
     }
 }
@@ -561,13 +571,36 @@ mod tests {
     ) -> Result<(), String> {
         let pump = BusPump::connect_address(address).map_err(|e| e.to_string())?;
         pump.own_name(BUS_NAME).map_err(|e| e.to_string())?;
+        dispatch(&pump)?;
         let _ = ready.send(());
-        while stop.try_recv().is_err() {
-            pump.wait_ready(Duration::from_millis(20))
-                .map_err(|e| e.to_string())?;
+        loop {
+            wait_for_bus(&pump)?;
             dispatch(&pump)?;
+            if stop.try_recv().is_ok() {
+                return Ok(());
+            }
         }
-        Ok(())
+    }
+
+    /// Same loop as `run_backend`, but reports every bus wake so a test can prove idle is silent.
+    fn counting_backend(
+        address: String,
+        ready: mpsc::Sender<()>,
+        wake: mpsc::Sender<()>,
+        stop: mpsc::Receiver<()>,
+    ) -> Result<(), String> {
+        let pump = BusPump::connect_address(&address).map_err(|e| e.to_string())?;
+        pump.own_name(BUS_NAME).map_err(|e| e.to_string())?;
+        dispatch(&pump)?;
+        let _ = ready.send(());
+        loop {
+            wait_for_bus(&pump)?;
+            let _ = wake.send(());
+            dispatch(&pump)?;
+            if stop.try_recv().is_ok() {
+                return Ok(());
+            }
+        }
     }
 
     /// One method call to the backend; `Err` carries a D-Bus error reply or a transport failure.
@@ -666,6 +699,66 @@ mod tests {
         assert!(bus_call(&client, sc_iface, "OpenPipeWireRemote", &[]).is_err());
 
         let _ = stop_tx.send(());
+        // The backend now blocks on the bus fd; a final call wakes it so it can observe `stop`.
+        let _ = bus_call(&client, "org.freedesktop.DBus.Peer", "Ping", &[]);
+        backend
+            .join()
+            .expect("backend thread")
+            .expect("backend ran");
+    }
+
+    /// The sentinel must reach libdbus as -1, its unbounded wait, rather than a periodic tick.
+    #[test]
+    fn idle_wait_uses_libdbus_unbounded_timeout() {
+        assert_eq!(WAIT_UNTIL_ACTIVITY.as_millis() as i32, -1);
+    }
+
+    /// No messages means no wakeups; the first real bus activity wakes the loop and a prompt is
+    /// answered with response 2 before the loop parks again.
+    #[test]
+    fn no_message_idle_is_silent_and_prompt_is_refused() {
+        let dir = std::env::temp_dir().join(format!("flamewm-portal-idle-{}", std::process::id()));
+        let Some(daemon) = start_daemon(&dir) else {
+            eprintln!("skipped: dbus-daemon unavailable");
+            return;
+        };
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let address = daemon.address.clone();
+        let backend =
+            std::thread::spawn(move || counting_backend(address, ready_tx, wake_tx, stop_rx));
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("backend owns the name");
+        let client = BusPump::connect_address(&daemon.address).expect("client connects");
+
+        // Prime the loop and drain that wake before measuring idle, so name-acquired traffic from
+        // `own_name` cannot be mistaken for a periodic wakeup.
+        bus_call(&client, "org.freedesktop.DBus.Peer", "Ping", &[]).expect("prime");
+        while wake_rx.try_recv().is_ok() {}
+
+        assert!(
+            wake_rx.recv_timeout(Duration::from_millis(750)).is_err(),
+            "an idle bus must not wake the serve loop"
+        );
+
+        let prompt = vec![
+            MessageItem::ObjectPath(dbus_path("/org/freedesktop/portal/desktop/request/y")),
+            MessageItem::Str("org.example.App".into()),
+            MessageItem::Str(String::new()),
+            options(vec![("interactive", MessageItem::Bool(true))]),
+        ];
+        let items = bus_call(&client, INTERFACE, MEMBER, &prompt).expect("prompt");
+        assert_eq!(items[0], MessageItem::UInt32(RESPONSE_OTHER));
+        assert!(is_empty_results(&items[1]));
+        assert!(
+            wake_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+            "a prompt must wake the loop"
+        );
+
+        let _ = stop_tx.send(());
+        let _ = bus_call(&client, "org.freedesktop.DBus.Peer", "Ping", &[]);
         backend
             .join()
             .expect("backend thread")

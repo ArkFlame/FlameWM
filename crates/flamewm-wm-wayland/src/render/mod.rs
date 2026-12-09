@@ -34,6 +34,24 @@ mod backing_element;
 mod dock_backdrop;
 pub(crate) use dock_backdrop::backdrop_captures;
 pub(crate) mod stage_timers;
+
+/// Smithay `GpuManager`/`MultiRenderer` facade for multi-GPU setups; the single-GPU
+/// GlowRenderer path stays the default and is unchanged without the `drm` feature.
+#[cfg(feature = "drm")]
+pub(crate) mod multi_gpu;
+
+/// Whether the scene contains only client surfaces: the multi renderer cannot draw FlameWM's
+/// Glow-only chrome, backdrop or outline textures, so those frames stay on `GlowRenderer`.
+#[cfg(feature = "multi-gpu")]
+pub(crate) fn offload_scene_safe(state: &crate::state::State) -> bool {
+    let decorations = state.decorations.borrow();
+    decorations.parts.is_empty()
+        && decorations.desktop.is_none()
+        && decorations.surfaces.is_empty()
+        && decorations.docks.is_empty()
+        && decorations.rings.is_empty()
+}
+
 mod switcher_thumbs;
 mod titlebar;
 pub use switcher_thumbs::serve_switcher_thumbs;
@@ -119,47 +137,75 @@ enum SolidKey {
     BlueLight(i32, i32),
 }
 
+/// Upper bound on cached solid identities. A decorated window owns three keys (body plus two arc
+/// strips) and each output adds a lock-cover and a blue-light key. 128 leaves room for roughly forty
+/// decorated windows and many transient output sizes, while keeping this per-thread map small.
+const MAX_SOLID_SLOTS: usize = 128;
+
 /// Identity and commit counter of one stable solid, kept between scene builds.
 struct SolidSlot {
     id: Id,
     commit: CommitCounter,
     geometry: Rectangle<i32, Physical>,
     color: [f32; 4],
+    /// Monotonic stamp of the last `stable_solid` call for this key, used for LRU eviction.
+    last_used: u64,
+}
+
+/// The slot map and the access clock that stamps each `stable_solid` call.
+struct SolidSlotCache {
+    slots: HashMap<SolidKey, SolidSlot>,
+    seq: u64,
 }
 
 thread_local! {
     /// Stable solids, one slot per key. The compositor paints on one thread, as `WINIT_SCENE` does.
-    static SOLID_SLOTS: RefCell<HashMap<SolidKey, SolidSlot>> = RefCell::new(HashMap::new());
+    static SOLID_SLOTS: RefCell<SolidSlotCache> =
+        RefCell::new(SolidSlotCache { slots: HashMap::new(), seq: 0 });
 }
 
 /// A solid element that keeps its `Id` for as long as its key lives. The commit counter advances only
 /// when the geometry or colour differs from the last build, so an unchanged solid reports no damage;
-/// a changed one reports its whole rect, as a fresh element did before. Pixels are unchanged.
+/// a changed one reports its whole rect, as a fresh element did before. Pixels are unchanged. The
+/// cache is bounded: an evicted key is simply re-created on its next use by this same path.
 fn stable_solid(
     key: SolidKey,
     geometry: Rectangle<i32, Physical>,
     color: [f32; 4],
 ) -> SolidColorRenderElement {
-    SOLID_SLOTS.with(|slots| {
-        let mut slots = slots.borrow_mut();
-        let slot = slots.entry(key).or_insert_with(|| SolidSlot {
-            id: Id::new(),
-            commit: CommitCounter::default(),
-            geometry,
-            color,
-        });
-        if slot.geometry != geometry || slot.color != color {
-            slot.commit.increment();
-            slot.geometry = geometry;
-            slot.color = color;
+    SOLID_SLOTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.seq += 1;
+        let seq = cache.seq;
+        let slots = &mut cache.slots;
+        let (id, commit) = {
+            let slot = slots.entry(key).or_insert_with(|| SolidSlot {
+                id: Id::new(),
+                commit: CommitCounter::default(),
+                geometry,
+                color,
+                last_used: seq,
+            });
+            slot.last_used = seq;
+            if slot.geometry != geometry || slot.color != color {
+                slot.commit.increment();
+                slot.geometry = geometry;
+                slot.color = color;
+            }
+            (slot.id.clone(), slot.commit)
+        };
+        // Evict one least-recently-used slot per insertion past the bound. Re-creating an evicted
+        // key takes the same fresh-element path as its first use (new Id, default commit), with the
+        // same geometry and colour, so pixels - including the opaque lock cover - are unchanged.
+        if slots.len() > MAX_SOLID_SLOTS {
+            let lru = slots
+                .iter()
+                .min_by_key(|(_, slot)| slot.last_used)
+                .map(|(key, _)| *key)
+                .expect("a map past the bound has a slot");
+            slots.remove(&lru);
         }
-        SolidColorRenderElement::new(
-            slot.id.clone(),
-            geometry,
-            slot.commit,
-            color,
-            Kind::Unspecified,
-        )
+        SolidColorRenderElement::new(id, geometry, commit, color, Kind::Unspecified)
     })
 }
 
@@ -336,6 +382,96 @@ mod lock_cover_placeholder_tests {
         let rect = Rectangle::from_size(Size::<i32, Physical>::from((640, 480)));
         assert!(matches!(solid_lock_cover(rect), Elem::Solid(_)));
         assert_eq!(LOCK_COVER[3], 1.0);
+    }
+}
+
+#[cfg(test)]
+mod solid_slot_cache_tests {
+    use super::*;
+
+    fn reset() {
+        SOLID_SLOTS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.slots.clear();
+            cache.seq = 0;
+        });
+    }
+
+    fn rect() -> Rectangle<i32, Physical> {
+        Rectangle::from_size(Size::<i32, Physical>::from((640, 480)))
+    }
+
+    fn holds(key: SolidKey) -> bool {
+        SOLID_SLOTS.with(|cache| cache.borrow().slots.contains_key(&key))
+    }
+
+    #[test]
+    fn the_solid_slot_map_never_exceeds_its_bound() {
+        reset();
+        for n in 0..(MAX_SOLID_SLOTS as u64 + 64) {
+            let _ = stable_solid(SolidKey::Backdrop(n), rect(), CLEAR);
+        }
+        assert_eq!(
+            SOLID_SLOTS.with(|cache| cache.borrow().slots.len()),
+            MAX_SOLID_SLOTS,
+            "one eviction per insertion over the bound keeps the exact bound"
+        );
+        assert!(holds(SolidKey::Backdrop(MAX_SOLID_SLOTS as u64 + 63)));
+    }
+
+    #[test]
+    fn eviction_drops_the_least_recently_used_solid_not_an_fifo_oldest() {
+        reset();
+        for n in 0..(MAX_SOLID_SLOTS as u64) {
+            let _ = stable_solid(SolidKey::Backdrop(n), rect(), CLEAR);
+        }
+        // Make the oldest key fresh again before crossing the bound: key 1 is now the LRU.
+        let _ = stable_solid(SolidKey::Backdrop(0), rect(), CLEAR);
+        let _ = stable_solid(SolidKey::Backdrop(MAX_SOLID_SLOTS as u64), rect(), CLEAR);
+        assert!(holds(SolidKey::Backdrop(0)), "the touched key survives");
+        assert!(!holds(SolidKey::Backdrop(1)), "the true LRU is evicted");
+        assert!(holds(SolidKey::Backdrop(MAX_SOLID_SLOTS as u64)));
+    }
+
+    #[test]
+    fn an_evicted_lock_cover_keeps_its_opaque_pixels_and_reuse_signal() {
+        reset();
+        let key = SolidKey::LockCover(640, 480);
+        let first = stable_solid(key, rect(), LOCK_COVER);
+        let reused = stable_solid(key, rect(), LOCK_COVER);
+        let (id, commit) = SOLID_SLOTS.with(|cache| {
+            let cache = cache.borrow();
+            let slot = &cache.slots[&key];
+            (slot.id.clone(), slot.commit)
+        });
+        assert_eq!(
+            first.id(),
+            reused.id(),
+            "an unchanged key reuses its identity"
+        );
+        assert_eq!(
+            commit,
+            CommitCounter::default(),
+            "an unchanged cover has no new damage"
+        );
+
+        for n in 0..(MAX_SOLID_SLOTS as u64) {
+            let _ = stable_solid(SolidKey::Backdrop(n), rect(), CLEAR);
+        }
+        assert!(!holds(key), "the cover slot was reclaimed");
+        let recreated = stable_solid(key, rect(), LOCK_COVER);
+        let (geometry, color) = SOLID_SLOTS.with(|cache| {
+            let cache = cache.borrow();
+            let slot = &cache.slots[&key];
+            (slot.geometry, slot.color)
+        });
+        assert_eq!(geometry, rect(), "the recreated cover fills the same area");
+        assert_eq!(color, LOCK_COVER, "the recreated cover stays opaque black");
+        assert_ne!(
+            recreated.id(),
+            first.id(),
+            "a recreated slot gets a fresh identity"
+        );
     }
 }
 
@@ -1320,11 +1456,15 @@ pub fn serve_screencopy(
 const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
 fn send_frame_callbacks(state: &State) {
-    let time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u32);
+    // Frame callback `done` stamps and smithay's per-surface throttle both need a monotonic clock:
+    // `SurfaceFrameThrottlingState::update` subtracts the last stamp, so a wall-clock step backwards
+    // stalls throttled callbacks. Read the same CLOCK_MONOTONIC base `presentation_scale` reports
+    // through `wp_presentation`, keeping callbacks and presentation stamps on one clock for every
+    // output. Realtime ms since the epoch also wrapped this u32 stamp about every 49 days.
+    let time: Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
+        .now()
+        .into();
     let throttle = Some(Duration::from_millis(16));
-    let time = Duration::from_millis(u64::from(time));
     let output = &state.output;
     let scale = state.output_scale();
     // Same visible area the frame builder culls against, so a window whose elements are skipped

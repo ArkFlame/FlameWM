@@ -5,6 +5,7 @@ use crate::startup::{
     MAX_PAGEFLIP_RECOVERIES, PAGEFLIP_STALL, PAGEFLIP_STALL_WINDOW, StallAction, stall_action,
     stall_detail,
 };
+use smithay::desktop::layer_map_for_output;
 
 /// Paints through the shared compositor if it is not already in use.
 ///
@@ -152,6 +153,8 @@ pub(super) fn on_pageflip_stall(
                 out.frames.park();
                 out.frames.wake();
                 out.flip_queued_at = None;
+                out.vrr_enabled = false;
+                out.vrr_candidate = false;
                 if let Err(error) = out.compositor.reset_state() {
                     eprintln!(
                         "flamewm-wayland: reset failed on {}: {error}",
@@ -175,6 +178,9 @@ pub(super) fn on_primary_lost(state: &mut State, drm: &Rc<RefCell<Drm>>) {
     if let Ok(mut d) = drm.try_borrow_mut() {
         drop_outputs(&mut d, state);
     }
+    // No scanout device means no timeline importer: retire the protocol global so clients fall
+    // back to implicit sync instead of binding a global whose device is gone.
+    state.disable_drm_syncobj();
     eprintln!(
         "flamewm-wayland: primary GPU removed and not back after the settle window; stopping"
     );

@@ -8,6 +8,7 @@ pub mod clipboard_list;
 pub mod control_actions;
 pub mod cursor_theme;
 pub mod dock;
+pub mod effect_deps;
 pub mod focus_keys;
 pub mod icon_loader;
 pub mod launcher;

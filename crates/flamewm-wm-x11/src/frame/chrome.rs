@@ -279,6 +279,26 @@ fn titlebar_fill_pixels(
 /// One outline blit over the frame: `(x, y, width, height, rgba)`, the shared strip contract.
 pub type OutlineBlit = OutlineStrip;
 
+/// Geometry that determines which client pixels an edge sample describes. A pure move keeps
+/// this key; a resize (or an inset change) invalidates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClientEdgesKey {
+    pub width: u32,
+    pub height: u32,
+    pub band: u16,
+}
+
+/// Reuse a previous edge sample only during an interactive drag. Ordinary paints (hover,
+/// title/content changes, expose) keep re-reading pixels so a client repaint is reflected.
+#[must_use]
+pub fn client_edges_reusable(
+    cached: Option<ClientEdgesKey>,
+    key: ClientEdgesKey,
+    interactive: bool,
+) -> bool {
+    interactive && cached == Some(key)
+}
+
 /// The client's own outermost pixels, one column/row thick, straight RGBA. Read back from the
 /// client window so the ring composites over what the window actually drew instead of over the
 /// frame's material when no compositing manager can blend an overlay.
@@ -1123,5 +1143,21 @@ mod tests {
         assert!(result.is_err());
         // Style params reached the draw-target contract before display touch.
         assert_eq!(renderer.last_title_style(), Some((12.0, 600)));
+    }
+
+    #[test]
+    fn edge_sample_reused_only_for_same_geometry_during_drag() {
+        let key = ClientEdgesKey {
+            width: 320,
+            height: 240,
+            band: 2,
+        };
+        assert!(client_edges_reusable(Some(key), key, true));
+        assert!(!client_edges_reusable(None, key, true));
+        assert!(!client_edges_reusable(Some(key), key, false));
+        let resized = ClientEdgesKey { width: 321, ..key };
+        assert!(!client_edges_reusable(Some(key), resized, true));
+        let reinset = ClientEdgesKey { band: 3, ..key };
+        assert!(!client_edges_reusable(Some(key), reinset, true));
     }
 }

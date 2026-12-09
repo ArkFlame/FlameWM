@@ -13,12 +13,27 @@ const CURRENT_TIME: c_ulong = 0;
 const GRAB_MODE_ASYNC: c_int = 1;
 const GRAB_SUCCESS: c_int = 0;
 const KEY_PRESS: c_int = 2;
+const BUTTON_PRESS: c_int = 4;
+const BUTTON_RELEASE: c_int = 5;
+const MOTION_NOTIFY: c_int = 6;
 const FOCUS_OUT: c_int = 10;
 const KEYMAP_NOTIFY: c_int = 11;
 const MAPPING_NOTIFY: c_int = 34;
+/// X11 `GenericEvent`: XInput2 raw key/button/motion events arrive through this type.
+const GENERIC_EVENT: c_int = 35;
 const NOTIFY_NORMAL: c_int = 0;
 const FOCUS_CHANGE_MASK: c_long = 1 << 21;
 const KEYMAP_STATE_MASK: c_long = 1 << 14;
+const POINTER_MOTION_MASK: c_long = 1 << 6;
+const BUTTON_PRESS_MASK: c_long = 1 << 2;
+const BUTTON_RELEASE_MASK: c_long = 1 << 3;
+/// XI2 fake device id selecting all master keyboards and pointers.
+const XI_ALL_MASTER_DEVICES: c_int = 1;
+const XI_RAW_KEY_PRESS: c_int = 13;
+const XI_RAW_BUTTON_PRESS: c_int = 15;
+const XI_RAW_MOTION: c_int = 17;
+/// `(XI_LASTEVENT >> 3) + 1` bytes: covers every XI2 event type.
+const XI_MASK_LEN: usize = 5;
 const SHIFT_MASK: c_uint = 1 << 0;
 const CONTROL_MASK: c_uint = 1 << 2;
 const MOD1_MASK: c_uint = 1 << 3;
@@ -88,6 +103,14 @@ struct XFocusEvent {
 #[repr(C)]
 struct XEventBuffer([c_long; 24]);
 
+/// `XIEventMask` from XInput2.h: a device id and a bit mask of XI2 event types.
+#[repr(C)]
+struct XIEventMask {
+    deviceid: c_int,
+    mask_len: c_int,
+    mask: *const u8,
+}
+
 #[link(name = "X11")]
 unsafe extern "C" {
     fn XOpenDisplay(name: *const c_char) -> *mut Display;
@@ -132,6 +155,9 @@ unsafe extern "C" {
 
 type DpmsEnableFn = unsafe extern "C" fn(*mut Display) -> c_int;
 type DpmsForceLevelFn = unsafe extern "C" fn(*mut Display, u16) -> c_int;
+/// Resolved from libXi at run time; no build-time Xi dependency is added.
+type XiSelectEventsFn =
+    unsafe extern "C" fn(*mut Display, c_ulong, *const XIEventMask, c_int) -> c_int;
 
 /// DPMS entry points resolved from libXext at run time.
 #[derive(Clone, Copy)]
@@ -178,6 +204,31 @@ pub fn set_power(calls: &mut impl DpmsCalls, on: bool) -> bool {
     } else {
         calls.enable();
         calls.force_level(DPMS_MODE_OFF)
+    }
+}
+
+/// Resolves `XISelectEvents` without linking libXi at build time. `None` leaves the
+/// connection on core events only; the reactor still wakes on those.
+fn load_xi_select_events() -> Option<XiSelectEventsFn> {
+    // SAFETY: plain C library lookup with a NUL-terminated name; the handle stays open.
+    unsafe {
+        let handle = dlopen(c"libXi.so.6".as_ptr(), RTLD_NOW);
+        if handle.is_null() {
+            return None;
+        }
+        let symbol = dlsym(handle, c"XISelectEvents".as_ptr());
+        if symbol.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute::<*mut c_void, XiSelectEventsFn>(symbol))
+    }
+}
+
+/// Sets one XI2 event bit, matching `XISetMask` in XI2.h.
+fn set_xi_mask_bit(mask: &mut [u8; XI_MASK_LEN], event: c_int) {
+    let byte = (event as usize) / 8;
+    if byte < mask.len() {
+        mask[byte] |= 1 << (event % 8);
     }
 }
 
@@ -230,12 +281,24 @@ pub struct KeyBatch {
     pub presses: usize,
 }
 
+/// One event-driven drain of the lock's X connection. `any` is the reactor wake
+/// signal; `pointer` and `raw_input` distinguish activity from focus/keymap noise.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct InputBatch {
+    pub keys: KeyBatch,
+    pub pointer: bool,
+    pub raw_input: bool,
+    pub any: bool,
+}
+
 /// An owned connection that holds the keyboard grab while alive and samples pointer activity.
 pub struct Session {
     display: *mut Display,
     root: c_ulong,
     grabbed: bool,
     dpms: Option<Dpms>,
+    /// Raw key/button/motion selection, resolved at run time when libXi is present.
+    xi_select: Option<XiSelectEventsFn>,
     /// When the last event-driven re-grab ran; see [`REGRAB_SPACING`].
     last_regrab: Option<Instant>,
 }
@@ -262,15 +325,52 @@ impl Session {
         // SAFETY: `display` is a live connection checked non-null above.
         let root = unsafe { XDefaultRootWindow(display) };
         // SAFETY: display and root are live. Focus and keymap changes on the root tell the lock
-        // that the server may have dropped its grab; see `read_keys`.
-        unsafe { XSelectInput(display, root, FOCUS_CHANGE_MASK | KEYMAP_STATE_MASK) };
-        Ok(Self {
+        // that the server may have dropped its grab; pointer and button events turn pointer
+        // activity into a reactor wake instead of a per-tick XQueryPointer round trip.
+        unsafe {
+            XSelectInput(
+                display,
+                root,
+                FOCUS_CHANGE_MASK
+                    | KEYMAP_STATE_MASK
+                    | POINTER_MOTION_MASK
+                    | BUTTON_PRESS_MASK
+                    | BUTTON_RELEASE_MASK,
+            );
+        }
+        let mut session = Self {
             display,
             root,
             grabbed: false,
             dpms: Dpms::load(),
+            xi_select: load_xi_select_events(),
             last_regrab: None,
-        })
+        };
+        session.select_raw_input();
+        Ok(session)
+    }
+
+    /// Selects XI2 raw key presses, button presses and motion on the root. Unlike core
+    /// key events these arrive even for a preview with no grab, so the reactor can wake
+    /// on input and only then sample the keymask.
+    fn select_raw_input(&mut self) {
+        let Some(select) = self.xi_select else {
+            return;
+        };
+        let mut mask = [0u8; XI_MASK_LEN];
+        set_xi_mask_bit(&mut mask, XI_RAW_KEY_PRESS);
+        set_xi_mask_bit(&mut mask, XI_RAW_BUTTON_PRESS);
+        set_xi_mask_bit(&mut mask, XI_RAW_MOTION);
+        let watch = XIEventMask {
+            deviceid: XI_ALL_MASTER_DEVICES,
+            mask_len: XI_MASK_LEN as c_int,
+            mask: mask.as_ptr(),
+        };
+        // SAFETY: display and root are live; `watch.mask` points at the local array for
+        // the duration of the call and the signature matches libXi's XISelectEvents.
+        unsafe { select(self.display, self.root, &watch, 1) };
+        // SAFETY: display is live; the selection becomes visible to the server with a flush.
+        unsafe { XFlush(self.display) };
     }
 
     /// Descriptor readable when key events are pending.
@@ -300,22 +400,26 @@ impl Session {
         self.grabbed
     }
 
-    /// Drains pending events: the decoded key presses and the count of all key presses.
+    /// Drains the events that made the connection's descriptor readable. The reactor
+    /// calls this on readiness, so key presses and pointer activity are consumed once and
+    /// no timer has to poll `XQueryPointer` or `XQueryKeymap` to find them.
+    ///
     /// A focus change, keymap change or keyboard-mapping change re-asserts the grab at once,
-    /// rate-limited by [`REGRAB_SPACING`]; the per-tick retry covers any suppressed one.
-    pub fn read_keys(&mut self) -> KeyBatch {
-        let mut batch = KeyBatch::default();
+    /// rate-limited by [`REGRAB_SPACING`]; the safety-net retry covers any suppressed one.
+    pub fn drain_events(&mut self) -> InputBatch {
+        let mut batch = InputBatch::default();
         let mut reassert = false;
         // SAFETY: display is live; XNextEvent only runs while XPending reports events.
         unsafe {
             while XPending(self.display) > 0 {
                 let mut event = XEventBuffer([0; 24]);
                 XNextEvent(self.display, &raw mut event);
+                batch.any = true;
                 match event.0[0] as c_int {
                     KEY_PRESS => {
-                        batch.presses += 1;
+                        batch.keys.presses += 1;
                         let key = &*(event.0.as_ptr().cast::<XKeyEvent>());
-                        batch.keys.extend(decode_key(self.display, key));
+                        batch.keys.keys.extend(decode_key(self.display, key));
                     }
                     MAPPING_NOTIFY => {
                         // Xlib requires the keyboard map refreshed before keycodes decode again.
@@ -327,6 +431,10 @@ impl Session {
                         reassert |= focus_out_reasserts(focus.mode);
                     }
                     KEYMAP_NOTIFY => reassert = true,
+                    BUTTON_PRESS | BUTTON_RELEASE | MOTION_NOTIFY => batch.pointer = true,
+                    // XI2 raw events use GenericEvent; the cookie details are not needed
+                    // because their only role here is to wake the loop and sample the input.
+                    GENERIC_EVENT => batch.raw_input = true,
                     _ => {}
                 }
             }
@@ -339,8 +447,9 @@ impl Session {
         batch
     }
 
-    /// Current pointer position and modifier/button mask. Works without a pointer
-    /// event mask, so it sees motion and buttons while the grab reports no events.
+    /// Current pointer position and modifier/button mask. Called only after an input
+    /// wake or a safety-net pass; core pointer events and XI2 raw motion now provide
+    /// the wake that this sample used to poll for.
     #[must_use]
     pub fn pointer(&self) -> Option<PointerState> {
         let (mut root_return, mut child_return) = (0, 0);
@@ -368,6 +477,8 @@ impl Session {
     }
 
     /// Bitmap of the keys held down, one bit per keycode, read without any grab.
+    /// Sampled on reactor wake; an XI2 raw key press supplies that wake for previews,
+    /// which hold no keyboard grab and therefore receive no core key events.
     #[must_use]
     pub fn keymap(&self) -> [u8; 32] {
         let mut keys = [0 as c_char; 32];
@@ -552,5 +663,14 @@ mod tests {
             false
         }));
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn xi_mask_selects_raw_key_button_and_motion_bits() {
+        let mut mask = [0u8; XI_MASK_LEN];
+        set_xi_mask_bit(&mut mask, XI_RAW_KEY_PRESS);
+        set_xi_mask_bit(&mut mask, XI_RAW_BUTTON_PRESS);
+        set_xi_mask_bit(&mut mask, XI_RAW_MOTION);
+        assert_eq!(mask, [0x00, 0xa0, 0x02, 0x00, 0x00]);
     }
 }

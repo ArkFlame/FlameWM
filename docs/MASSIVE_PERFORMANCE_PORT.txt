@@ -1,0 +1,1808 @@
+````
+# FLAMEWM — EXTREME PERFORMANCE ENGINEERING AND UPSTREAM TECHNOLOGY PORTING DIRECTIVE
+
+## 1. PRIMARY OBJECTIVE
+
+Operate as an autonomous principal systems engineer and multi-agent orchestrator. Transform FlameWM into an exceptionally efficient desktop environment and window manager, prioritizing minimal CPU usage, minimal GPU overhead, low memory consumption, low input-to-display latency, and elimination of unnecessary work.
+
+The objective is not to introduce isolated optimizations. It is to establish a unified, damage-driven, event-driven, visibility-aware rendering and presentation architecture throughout FlameWM, Wayland, XWayland, and native X11.
+
+Target the responsiveness and resource efficiency associated with lightweight traditional window managers while retaining modern desktop functionality, graphical acceleration, application compatibility, and visual quality.
+
+Use established upstream implementations as engineering references. Read their actual source code, understand their architecture, identify applicable mechanisms, and implement FlameWM-native equivalents.
+
+Prioritize performance, correctness, maintainability, and compatibility over programming-language preference.
+
+Do not introduce another compositor as a mandatory runtime dependency. Do not blindly copy entire upstream subsystems.
+
+---
+
+# 2. UPSTREAM REFERENCE REPOSITORIES
+
+Ensure all these repositories are available locally:
+
+- `.vendor/jay`
+- `.vendor/gamescope`
+- `.vendor/labwc`
+- `.vendor/sway`
+- `.vendor/xwayland-satellite`
+
+Clone missing repositories:
+
+```bash
+mkdir -p .vendor
+
+test -d .vendor/jay || \
+  git clone https://github.com/mahkoh/jay.git .vendor/jay
+
+test -d .vendor/gamescope || \
+  git clone https://github.com/ValveSoftware/gamescope.git .vendor/gamescope
+
+test -d .vendor/labwc || \
+  git clone https://github.com/labwc/labwc.git .vendor/labwc
+
+test -d .vendor/sway || \
+  git clone https://github.com/swaywm/sway.git .vendor/sway
+
+test -d .vendor/xwayland-satellite || \
+  git clone https://github.com/Supreeeme/xwayland-satellite.git .vendor/xwayland-satellite
+````
+
+Preserve existing repositories, local changes, and previously downloaded references, including Smithay, Hyprland, KDE Plasma, COSMIC, IceWM, Xfwm4 and other projects when available.
+
+Record repository revisions and licenses. Respect source licensing when adapting code. Independently implement compatible architectural ideas when direct code reuse is unsuitable.
+
+Each subagent must identify exact upstream files, functions, and relevant commit revisions before implementing its assigned feature.
+
+The techniques below are research and implementation targets. Verify whether each upstream implements the exact mechanism, a related mechanism, or only provides the architectural inspiration. Do not invent upstream capabilities.
+
+# **3. JAY — RUST-BASED HIGH-PERFORMANCE RENDERING**
+
+Repository:\
+[https://github.com/mahkoh/jay](https://github.com/mahkoh/jay?utm_source=chatgpt.com)
+
+Release notes:\
+[https://github.com/mahkoh/jay/releases](https://github.com/mahkoh/jay/releases?utm_source=chatgpt.com)
+
+Configuration specification:\
+[https://github.com/mahkoh/jay/blob/master/toml-spec/spec/spec.generated.md](https://github.com/mahkoh/jay/blob/master/toml-spec/spec/spec.generated.md?utm_source=chatgpt.com)
+
+Jay is a primary Rust reference for GPU rendering, Vulkan, display scheduling, multi-GPU handling, DMA-BUF integration, and efficient composition.
+
+Discover actual implementation paths using:
+
+```
+git -C .vendor/jay ls-files src | \
+  rg -i 'vulkan|egl|gfx|render|drm|damage|sync|dmabuf|cursor|feedback|output|color'
+
+rg -n -i \
+  'direct.scanout|damage|instanc|render.only|modifier|timeline|explicit.sync|feedback' \
+  .vendor/jay/src
+```
+
+## **JAY-01 — Vulkan Rendering Backend**
+
+Assign a dedicated rendering subagent.
+
+Investigate:
+
+- Vulkan backend architecture.
+- Persistent Vulkan devices and queues.
+- GPU memory allocation strategies.
+- Reusable command buffers and command pools.
+- Descriptor allocation and reuse.
+- Persistent graphics pipelines.
+- Shader and pipeline caching.
+- Texture import and lifetime management.
+- Render target reuse.
+- Synchronization primitives.
+- GPU capability detection.
+- Graceful fallback to existing EGL/OpenGL rendering.
+
+Determine whether FlameWM can integrate an efficient Vulkan renderer through the current Smithay architecture without destabilizing the existing renderer.
+
+Implement the smallest viable abstraction that permits multiple accelerated rendering backends.
+
+Do not assume Vulkan is automatically faster than OpenGL.
+
+Benchmark equivalent workloads on both backends.
+
+Example:
+
+Moving a window should reuse its existing imported texture and existing pipeline. Only its transform, clipping, and damaged output regions should change.
+
+Avoid recreating textures, pipelines, descriptors, framebuffers, or GPU allocations for ordinary pointer movement.
+
+## **JAY-02 — Damage-Based Instanced Rendering**
+
+Study Jay's damage-aware rendering and draw batching.
+
+Investigate whether multiple damaged regions associated with the same texture can be rendered through instancing or another batched submission mechanism.
+
+Implement where beneficial:
+
+- Rendering only damaged rectangles.
+- Combining compatible draw operations.
+- Batching draw calls by texture and pipeline.
+- Reusable vertex/index buffers.
+- Reducing framebuffer and pipeline switches.
+- Avoiding repeated uniform uploads.
+- Avoiding rendering the same window multiple times unnecessarily.
+- Adaptive damage-region merging.
+
+Example:
+
+A desktop selection rectangle previously occupied region A and now occupies region B.
+
+The affected region is the changed fill and border geometry, not the entire desktop.
+
+For overlapping rectangles, compute the changed strips and any pixels whose appearance actually changed.
+
+Render only those affected areas.
+
+If several disjoint damage regions reference the same background texture, avoid issuing an independent expensive draw call for every rectangle when batching is cheaper.
+
+Never replace precise damage with a full-screen repaint unless the cost model, buffer age, or correctness requirements justify it.
+
+## **JAY-03 — Direct Scanout**
+
+Investigate DRM/KMS direct scanout and hardware display planes.
+
+Implement an eligibility system accounting for:
+
+- Fullscreen surface coverage.
+- Matching output dimensions.
+- Pixel formats.
+- DRM format modifiers.
+- Scaling restrictions.
+- Rotation and transforms.
+- Overlay compatibility.
+- Hardware cursor compatibility.
+- Color-management compatibility.
+- Buffer synchronization.
+- Output and GPU capabilities.
+- Occluding surfaces.
+- Screenshot and screencast requirements.
+
+When eligible, present the application's buffer directly through DRM/KMS without composing it into a new framebuffer.
+
+Example:
+
+A fullscreen game renders its own GPU buffer.
+
+Instead of sampling that buffer into FlameWM's framebuffer just to display the identical image, use the client buffer directly when permitted.
+
+If a notification appears, re-evaluate whether hardware planes can represent it. Otherwise fall back to GPU composition.
+
+Automatically restore direct scanout when the obstruction disappears.
+
+Use atomic test commits where appropriate. Never assume that a format advertised by a device is usable in every plane configuration.
+
+## **JAY-04 — Multi-GPU Rendering and Presentation**
+
+Investigate cross-device buffer import/export and render-only GPU support.
+
+Implement an explicit distinction between:
+
+- Client rendering GPU.
+- FlameWM rendering GPU.
+- Display-owning GPU.
+- DMA-BUF exporting device.
+- DMA-BUF importing device.
+
+Support:
+
+- Integrated GPU + dedicated GPU.
+- Multiple display GPUs.
+- PRIME configurations.
+- Render offloading.
+- Per-output GPU selection where viable.
+- Cross-device DMA-BUF import.
+- Independent per-output buffer compatibility.
+- Copy avoidance between GPUs.
+- Correct fallback when direct import fails.
+
+Example:
+
+A game renders on a dedicated GPU, while the laptop display is connected to an integrated GPU.
+
+Determine whether the display-owning GPU can directly import or scan out the application's buffer.
+
+Do not copy the frame through the compositor's primary GPU if that intermediate operation is unnecessary.
+
+Avoid mandatory CPU readback.
+
+Measure GPU-to-GPU copies, bandwidth, CPU overhead, and frame latency.
+
+## **JAY-05 — DMA-BUF Zero-Copy Buffer Lifecycle**
+
+Research:
+
+- DMA-BUF feedback.
+- Device-specific feedback.
+- Format/modifier negotiation.
+- Import compatibility.
+- Imported buffer caching.
+- Buffer ownership and lifetime.
+- Release synchronization.
+- Buffer identity tracking.
+
+Implement a unified import cache keyed by correct buffer identity, format, modifier, device, and relevant generation.
+
+Avoid:
+
+- Reimporting identical buffers every frame.
+- Uploading GPU buffers through CPU memory.
+- Creating duplicate textures for the same buffer.
+- Converting pixel formats unnecessarily.
+- Performing redundant GPU copies.
+- Keeping destroyed client buffers alive indefinitely.
+
+Example:
+
+Firefox submits a GPU-backed Wayland buffer.
+
+FlameWM imports it once where the applicable buffer lifecycle permits, reuses the import while valid, and releases it only after all relevant rendering and presentation operations finish.
+
+Do not introduce stale textures, use-after-free, or premature buffer release.
+
+## **JAY-06 — Explicit Synchronization and GPU Fences**
+
+Investigate timeline synchronization, DRM synchronization objects, acquire/release fences, and Wayland explicit synchronization.
+
+Support the appropriate protocols where the existing graphics stack permits.
+
+Requirements:
+
+- Do not globally block the compositor while waiting for one client buffer.
+- Avoid unnecessary glFinish/vkDeviceWaitIdle-style operations.
+- Wait only on the buffers actually required.
+- Preserve correct rendering and release ordering.
+- Integrate synchronization with asynchronous event processing.
+- Retain implicit-sync compatibility for older drivers and clients.
+
+Example:
+
+One application submits a buffer whose acquire synchronization has not completed.
+
+Other independent surfaces and outputs should continue operating.
+
+Present the last valid buffer when safe rather than globally stalling pointer updates and unrelated applications.
+
+## **JAY-07 — Hardware Cursor and Display Color Pipelines**
+
+Investigate:
+
+- Hardware cursor planes.
+- Cursor buffer reuse.
+- Cursor positioning without full scene repaint.
+- Atomic cursor updates.
+- DRM color transformation capabilities.
+- Hardware gamma/LUT operations.
+- Direct scanout compatibility with color processing.
+- Hardware scaling and transforms where supported.
+
+Example:
+
+Moving the mouse over an otherwise static desktop should ideally update only the hardware cursor position.
+
+It should not rebuild the scene, redraw every application, upload an unchanged cursor texture, or repaint the entire desktop.
+
+Provide a correct damage-based software cursor fallback.
+
+# **4. GAMESCOPE — ZERO-COPY, DRM PRESENTATION AND GAMING PERFORMANCE**
+
+Repository:\
+[https://github.com/ValveSoftware/gamescope](https://github.com/ValveSoftware/gamescope?utm_source=chatgpt.com)
+
+Primary source references:
+
+- `src/rendervulkan.cpp`
+- `src/wlserver.cpp`
+- `src/steamcompmgr.cpp`
+- `src/Backends/DRMBackend.cpp`
+- `src/main.cpp`
+
+[https://github.com/ValveSoftware/gamescope/blob/master/src/rendervulkan.cpp](https://github.com/ValveSoftware/gamescope/blob/master/src/rendervulkan.cpp?utm_source=chatgpt.com)\
+[https://github.com/ValveSoftware/gamescope/blob/master/src/wlserver.cpp](https://github.com/ValveSoftware/gamescope/blob/master/src/wlserver.cpp?utm_source=chatgpt.com)\
+[https://github.com/ValveSoftware/gamescope/blob/master/src/steamcompmgr.cpp](https://github.com/ValveSoftware/gamescope/blob/master/src/steamcompmgr.cpp?utm_source=chatgpt.com)\
+[https://github.com/ValveSoftware/gamescope/blob/master/src/Backends/DRMBackend.cpp](https://github.com/ValveSoftware/gamescope/blob/master/src/Backends/DRMBackend.cpp?utm_source=chatgpt.com)
+
+Gamescope is a primary reference for low-overhead gaming presentation, GPU composition, DRM/KMS flips, XWayland buffer acquisition, and fullscreen optimization.
+
+## **GAMESCOPE-01 — Zero-Copy XWayland Presentation**
+
+Investigate how Gamescope receives XWayland frames without introducing unnecessary intermediate X11 copying.
+
+Trace the entire pipeline:
+
+X11 application\
+→ XWayland\
+→ Wayland buffer\
+→ synchronization\
+→ renderer or hardware plane\
+→ presentation
+
+Audit FlameWM's equivalent pipeline.
+
+Find and eliminate:
+
+- Shared-memory copies of GPU-backed buffers.
+- Unnecessary X11 readback.
+- Duplicate texture imports.
+- Redundant intermediary framebuffers.
+- CPU conversion of GPU-rendered content.
+- Duplicate XDamage-driven work.
+- Unnecessary IPC messages.
+- Redundant presentation notifications.
+
+Example:
+
+An X11 game renders using GPU acceleration.
+
+Its rendered buffer should reach FlameWM with as few intermediate transfers as the graphics stack permits.
+
+FlameWM must not reconstruct the application's contents through X11 pixel reads if an appropriate GPU buffer is available.
+
+## **GAMESCOPE-02 — Asynchronous GPU Composition**
+
+Study Gamescope's Vulkan composition pipeline.
+
+Investigate:
+
+- Asynchronous GPU submissions.
+- Compute-based composition.
+- Graphics-versus-compute queue scheduling.
+- Persistent resources.
+- Reusable intermediate render targets.
+- GPU synchronization.
+- Overlap between independent operations.
+
+Only use asynchronous compute when supported and measurably beneficial.
+
+Do not introduce GPU contention or extra synchronization merely to claim asynchronous rendering.
+
+Example:
+
+A high-resolution video and desktop effects need composition.
+
+Prepare the required GPU work without unnecessarily blocking the compositor's main input and protocol-processing event loop.
+
+## **GAMESCOPE-03 — Hardware Overlay Plane Allocation**
+
+Implement or improve a display-plane eligibility and assignment system.
+
+Investigate:
+
+- Primary planes.
+- Overlay planes.
+- Cursor planes.
+- Hardware scaling.
+- YUV/video formats.
+- Color conversion.
+- Rotation.
+- Blending.
+- Atomic plane validation.
+- Plane bandwidth restrictions.
+
+Example:
+
+A video player occupies a large visible region while a taskbar remains visible.
+
+Where display hardware permits, present the video in a hardware plane and the remaining desktop through a separate plane.
+
+Avoid GPU sampling and compositing the video unnecessarily.
+
+Fall back cleanly if the display controller cannot represent the composition.
+
+## **GAMESCOPE-04 — Low-Latency Frame Queue Management**
+
+Research the handling of submitted frames, presentation eligibility, GPU completion, page flips, and frame deadlines.
+
+Implement:
+
+- Bounded presentation queues.
+- Backpressure.
+- Prevention of unnecessary queued frames.
+- Selection of eligible recent frames where allowed.
+- Correct tracking of outstanding buffers.
+- Accurate presentation feedback.
+- Per-output scheduling.
+
+Never silently discard required Wayland callbacks or release buffers before safe reuse.
+
+Example:
+
+An application produces 200 frames per second while the output refreshes at 60 Hz.
+
+Do not perform 200 full compositor render operations every second when only 60 distinct presentations are required.
+
+Preserve appropriate frame callback and presentation behavior.
+
+Keep input responsive.
+
+## **GAMESCOPE-05 — Variable Refresh Rate and Adaptive Sync**
+
+Investigate DRM/KMS VRR behavior and eligibility.
+
+Implement where supported:
+
+- Per-output VRR capability detection.
+- Configurable adaptive sync.
+- Fullscreen application eligibility.
+- Correct presentation timestamps.
+- Stable transitions between variable and fixed refresh.
+- Handling of low frame rates.
+- Multi-monitor compatibility.
+
+Do not enable tearing indiscriminately.
+
+Keep tearing and adaptive sync separately configurable.
+
+Example:
+
+A game fluctuating between 65 and 100 FPS on a compatible variable-refresh monitor should not require a fixed-rate compositor repaint loop to fill every refresh interval with identical content.
+
+## **GAMESCOPE-06 — Efficient Scaling and Filtering**
+
+Investigate:
+
+- Hardware plane scaling.
+- Nearest-neighbor filtering.
+- Bilinear filtering.
+- Shader-based scaling.
+- Cached sampling configurations.
+- Appropriate scaling quality selection.
+- Avoidance of unnecessary intermediate scaling passes.
+
+Example:
+
+A 1080p application is presented on a 1440p display.
+
+Perform exactly one required scaling operation where possible.
+
+Do not render to an unnecessary intermediate 1080p texture, scale to another texture, and then scale again during final composition.
+
+## **GAMESCOPE-07 — Fullscreen Gaming Fast Path**
+
+Create an explicit fullscreen optimization path that coordinates:
+
+- Direct scanout.
+- DMA-BUF compatibility.
+- VRR.
+- Explicit synchronization.
+- Hardware cursor.
+- Overlay eligibility.
+- Presentation scheduling.
+- Reduced unnecessary desktop activity.
+- Correct suspension or occlusion handling.
+
+When a fullscreen game is active, nonvisible wallpaper, desktop icons, taskbar animations, and hidden windows must not continuously invalidate the visible output.
+
+Preserve notifications, accessibility, screenshots, input handling, and normal recovery from fullscreen mode.
+
+Do not require users to launch Steam through a mandatory nested Gamescope session.
+
+# **5. LABWC — LIGHTWEIGHT STACKING, SCENE GRAPHS AND DESKTOP EFFICIENCY**
+
+Repository:\
+[https://github.com/labwc/labwc](https://github.com/labwc/labwc?utm_source=chatgpt.com)
+
+Primary source references:
+
+- `src/output.c`
+- `src/server.c`
+- `src/desktop.c`
+- `include/labwc.h`
+- `CONTRIBUTING.md`
+- `NEWS.md`
+
+[https://github.com/labwc/labwc/blob/master/src/output.c](https://github.com/labwc/labwc/blob/master/src/output.c?utm_source=chatgpt.com)\
+[https://github.com/labwc/labwc/blob/master/src/server.c](https://github.com/labwc/labwc/blob/master/src/server.c?utm_source=chatgpt.com)\
+[https://github.com/labwc/labwc/blob/master/src/desktop.c](https://github.com/labwc/labwc/blob/master/src/desktop.c?utm_source=chatgpt.com)\
+[https://github.com/labwc/labwc/blob/master/CONTRIBUTING.md](https://github.com/labwc/labwc/blob/master/CONTRIBUTING.md?utm_source=chatgpt.com)
+
+Discover additional scene, surface, view, decoration, input, and XWayland implementation files within the local repository.
+
+Labwc is particularly relevant because FlameWM is a traditional stacking desktop rather than exclusively a tiling compositor.
+
+## **LABWC-01 — Retained Scene Graph**
+
+Investigate the use of wlroots scene structures as an efficient representation of the desktop.
+
+Adapt the architectural principles to FlameWM's Rust and Smithay implementation.
+
+Implement a persistent scene with:
+
+- Stable surface identities.
+- Parent-child relationships.
+- Visibility.
+- Geometry.
+- Z-order.
+- Clipping.
+- Existing GPU resources.
+- Per-surface dirty state.
+- Per-output membership.
+- Surface damage.
+- Incremental transformations.
+
+Avoid rebuilding the entire render-element collection whenever one window, pointer, panel, icon, or selection changes.
+
+Example:
+
+Moving one window updates its existing scene node's position.
+
+It does not reconstruct every unrelated window, decoration, desktop item, panel item, and texture.
+
+Do not duplicate an existing Smithay mechanism if it already solves the same problem efficiently.
+
+## **LABWC-02 — Per-Output Damage Tracking**
+
+Research scene-output damage and commit behavior.
+
+Implement:
+
+- Independent damage histories for each output.
+- Output-local damage coordinates.
+- Transform-aware clipping.
+- Scale-aware damage.
+- Damage aggregation.
+- Buffer-age-aware damage reconstruction.
+- Minimal invalidation.
+- Idle output detection.
+
+Example:
+
+Two monitors are connected.
+
+A selection rectangle is moving on monitor A.
+
+Monitor B should not be repainted unless a surface or effect genuinely affecting monitor B changes.
+
+Eliminate global redraw flags that indiscriminately mark all displays dirty.
+
+## **LABWC-03 — Visibility and Occlusion Culling**
+
+Implement visibility-aware rendering and update decisions.
+
+Investigate:
+
+- Fully occluded windows.
+- Opaque regions.
+- Partially visible surfaces.
+- Clipping.
+- Output intersection.
+- Hidden and minimized windows.
+- Inactive workspaces.
+- Offscreen views.
+- Fullscreen occlusion.
+
+Example:
+
+A browser is playing an animation underneath an opaque fullscreen application.
+
+FlameWM should not import, render, and present hidden browser content unnecessarily.
+
+Use visibility information for appropriate scheduling, without violating client protocol requirements or preventing background application functionality.
+
+When the browser becomes visible, display its latest valid content immediately.
+
+## **LABWC-04 — Idle and Event-Driven Rendering**
+
+Eliminate unnecessary continuously running render timers.
+
+Implement:
+
+- Event-driven frame requests.
+- Output-specific wakeups.
+- Deduplicated redraw scheduling.
+- Idle compositor behavior.
+- Timers active only while needed.
+- Coalescing duplicate invalidation events.
+- No redraw when nothing visible changed.
+
+Example:
+
+A completely static desktop should not execute the full scene-rendering path at 60, 120, or 144 Hz simply because the monitor refreshes at that rate.
+
+Cursor movement should use the cursor-specific path whenever possible.
+
+## **LABWC-05 — Efficient Window Movement and Resizing**
+
+Investigate how lightweight stacking compositors separate interactive geometry changes from client content updates.
+
+Implement:
+
+- Incremental geometry updates.
+- Cached client textures.
+- Pointer-event coalescing where appropriate.
+- Minimal damage covering previous and new geometry.
+- Configure-event throttling based on actual client state.
+- Avoidance of redundant identical configure events.
+- Correct asynchronous resize behavior.
+
+Example:
+
+Dragging a window 3 pixels should reuse its existing client buffer.
+
+Only the old and new affected regions of the window and newly exposed content should require composition.
+
+Do not cause the application's content to rerender merely because its window moved.
+
+For resizing, preserve valid protocol behavior and responsiveness while avoiding unbounded configure-event backlogs.
+
+## **LABWC-06 — Decorations and Desktop Widget Caching**
+
+Investigate scene-based decorations and cached rendered elements.
+
+Apply to:
+
+- Title bars.
+- Borders.
+- Shadows.
+- Window buttons.
+- Taskbar.
+- Desktop icons.
+- Menus.
+- Tooltips.
+- Clock.
+- Workspace switcher.
+- Application launchers.
+
+Separate static content from dynamic state.
+
+Example:
+
+The clock changes once per minute.
+
+Only the clock's changed content region should be invalidated.
+
+Do not repaint or re-layout the entire taskbar, regenerate every icon, or notify XWayland that unrelated desktop content changed.
+
+Cache text shaping, icons, glyph atlases, gradients, borders, and shadows where appropriate.
+
+## **LABWC-07 — Lightweight XWayland Lifecycle**
+
+Investigate XWayland initialization, deferred startup, lifecycle, event processing, and related configuration.
+
+Implement or improve:
+
+- On-demand startup where appropriate.
+- Efficient idle behavior.
+- Correct child-process monitoring.
+- Minimal polling.
+- Event-driven X11 connection processing.
+- Correct startup and shutdown.
+- Preservation of active X11 applications.
+
+Research upstream XWayland protocol-filtering changes as case studies in reducing problematic event traffic.
+
+Do not disable protocols globally merely because an upstream workaround existed for one application.
+
+## **LABWC-08 — Efficient Pointer Hit Testing**
+
+Investigate scene-based input routing and hit testing.
+
+Optimize:
+
+- Topmost visible surface lookup.
+- Decoration hit testing.
+- Desktop icon selection.
+- Spatial indexing when justified.
+- Stable geometry caches.
+- Cached input regions.
+- Unnecessary allocation during pointer motion.
+- Repeated focus and enter/leave notifications.
+
+Example:
+
+Pointer motion within the same unchanged window should not perform expensive reconstruction of all desktop geometry.
+
+Nevertheless, hit-testing decisions must remain immediately correct after changes in stacking, geometry, modal state, popup state, or input regions.
+
+# **6. SWAY — FRAME SCHEDULING, TRANSACTIONS AND OUTPUT COORDINATION**
+
+Repository:\
+[https://github.com/swaywm/sway](https://github.com/swaywm/sway?utm_source=chatgpt.com)
+
+Primary source references:
+
+- `sway/desktop/output.c`
+- `sway/sway.5.scd`
+- `sway/sway-output.5.scd`
+
+[https://github.com/swaywm/sway/blob/master/sway/desktop/output.c](https://github.com/swaywm/sway/blob/master/sway/desktop/output.c?utm_source=chatgpt.com)\
+[https://github.com/swaywm/sway/blob/master/sway/sway.5.scd](https://github.com/swaywm/sway/blob/master/sway/sway.5.scd?utm_source=chatgpt.com)\
+[https://github.com/swaywm/sway/blob/master/sway/sway-output.5.scd](https://github.com/swaywm/sway/blob/master/sway/sway-output.5.scd?utm_source=chatgpt.com)
+
+Discover further implementation files:
+
+```
+git -C .vendor/sway ls-files | \
+  rg 'transaction|desktop/output|cursor|arrange|view|render|damage'
+```
+
+## **SWAY-01 — Deadline-Based Frame Scheduling**
+
+Study output repaint timing, maximum render time, presentation prediction, and per-view frame callback scheduling.
+
+Implement an output-aware scheduler that considers:
+
+- Actual refresh rate.
+- Predicted next presentation.
+- Recent CPU render preparation time.
+- GPU completion time where observable.
+- Safety margins.
+- Frame callback eligibility.
+- Output damage.
+- Pending presentation state.
+- Missed deadlines.
+
+Example:
+
+A 60 Hz display has approximately 16.67 ms between refreshes.
+
+A 144 Hz display has approximately 6.94 ms.
+
+Do not use the same unconditional fixed render timer for both.
+
+Schedule composition sufficiently early to meet the output's next presentation deadline while avoiding unnecessary early rendering and accumulated latency.
+
+## **SWAY-02 — Adaptive Render-Time Budget**
+
+Implement measured render budgets rather than arbitrary hardcoded timing assumptions.
+
+Track:
+
+- CPU scene preparation time.
+- Buffer import time.
+- GPU rendering duration.
+- Page-flip completion.
+- Scheduling jitter.
+- Recent missed deadlines.
+
+Use bounded adaptive margins, robust statistics, and conservative fallback.
+
+Avoid unstable oscillation and excessive latency.
+
+Example:
+
+A static desktop with a moving selection rectangle may require very little render preparation.
+
+A desktop displaying multiple high-resolution applications with transparency may require more.
+
+Adapt scheduling to the measured workload.
+
+## **SWAY-03 — Transactional Window Updates**
+
+Investigate Sway's transaction model, configure acknowledgements, and consistency between client and compositor state.
+
+Implement applicable transaction principles for:
+
+- Window resizing.
+- Window maximize/restore.
+- Fullscreen transitions.
+- Decoration geometry.
+- Output changes.
+- Layout changes.
+- Workspace changes.
+- Atomic visual state updates.
+
+Keep previous valid buffers available until new state is ready where protocol rules permit.
+
+Avoid incomplete window geometry transitions, redundant configure messages, and repeated intermediate scene reconstruction.
+
+Never indefinitely block the desktop waiting for an unresponsive client.
+
+Use bounded timeout and recovery behavior.
+
+## **SWAY-04 — Output-Local Frame Callback Scheduling**
+
+Investigate output and surface frame callback scheduling.
+
+Requirements:
+
+- Associate callbacks with relevant output presentation opportunities.
+- Avoid sending unnecessary callbacks to completely hidden surfaces.
+- Respect callback and buffer lifecycle requirements.
+- Handle clients spanning multiple displays.
+- Avoid duplicated callback scheduling.
+- Separate application submission cadence from compositor rendering cadence.
+- Maintain correct presentation feedback.
+
+Example:
+
+A browser is displayed on a 60 Hz monitor and a game runs on a 144 Hz monitor.
+
+The browser should not be driven by a global 144 Hz compositor repaint loop unnecessarily.
+
+## **SWAY-05 — High-Refresh Input Responsiveness**
+
+Investigate cursor and interactive window movement behavior.
+
+Separate:
+
+- Raw input processing frequency.
+- Gesture state updates.
+- Application input delivery.
+- Scene mutation.
+- Actual output presentation frequency.
+
+Coalesce redundant visual updates before presentation without dropping meaningful input events.
+
+Example:
+
+A 1000 Hz mouse produces 1000 motion events each second.
+
+FlameWM must process necessary input correctly but should not perform 1000 expensive complete desktop compositions every second.
+
+Maintain the latest visual position and present it efficiently at the next applicable output opportunity.
+
+## **SWAY-06 — Independent Multi-Monitor Presentation**
+
+Investigate output-specific repaint timers, state, and presentation.
+
+Implement independent output scheduling wherever backend constraints permit.
+
+Handle:
+
+- Different monitor refresh rates.
+- Different resolutions.
+- Different scaling factors.
+- Rotated monitors.
+- Different GPUs.
+- VRR and fixed-refresh combinations.
+- Window movement across monitor boundaries.
+- Monitor hotplug.
+- Suspend and resume.
+
+Example:
+
+A stationary 60 Hz monitor should not be forced to redraw because an application is animating on a separate 165 Hz monitor.
+
+GPU synchronization must not unnecessarily couple independent outputs.
+
+# **7. XWAYLAND SATELLITE — RUST-BASED X11/WAYLAND BRIDGE EFFICIENCY**
+
+Repository:\
+[https://github.com/Supreeeme/xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite?utm_source=chatgpt.com)
+
+Architecture:\
+[https://github.com/Supreeeme/xwayland-satellite/blob/main/ARCHITECTURE.md](https://github.com/Supreeeme/xwayland-satellite/blob/main/ARCHITECTURE.md?utm_source=chatgpt.com)
+
+Primary source areas:
+
+- `src/xstate`
+- `src/clientside`
+- `src/server`
+- `Cargo.toml`
+- `README.md`
+
+Study the separation between X11 window-management state, upstream Wayland client behavior, and the Wayland server-facing bridge.
+
+Do not automatically replace FlameWM's integrated XWayland implementation with another process.
+
+The objective is to adopt efficient protocol handling and eliminate unnecessary work, not reproduce satellite-specific window placement or stacking limitations.
+
+## **SATELLITE-01 — Minimal Buffer and Protocol Forwarding**
+
+Investigate how Wayland protocol objects and surface state are forwarded through the bridge.
+
+Determine whether FlameWM currently introduces unnecessary intermediate work.
+
+Optimize:
+
+- Buffer attachment handling.
+- Surface commit handling.
+- Surface damage propagation.
+- Frame callback tracking.
+- Buffer release forwarding.
+- Protocol object lifetime.
+- DMA-BUF advertisement and import.
+- Synchronization forwarding.
+- Surface role mapping.
+
+Example:
+
+An X11 application commits a changed buffer through XWayland.
+
+FlameWM should update the corresponding surface's state directly rather than broadcasting multiple redundant invalidations to unrelated desktop subsystems.
+
+Preserve atomic commit semantics.
+
+## **SATELLITE-02 — X11 Property Caching and Event Deduplication**
+
+Audit all X11 property reads and writes.
+
+Investigate upstream approaches to tracking X11 window state.
+
+Optimize:
+
+- Window titles.
+- Window classes.
+- EWMH state.
+- Geometry.
+- Desktop assignment.
+- Focus.
+- Window type.
+- Visibility.
+- Application identifiers.
+- PID information.
+- Transient relationships.
+
+Rules:
+
+- Cache stable properties.
+- Invalidate on relevant property changes.
+- Batch compatible X11 requests.
+- Avoid synchronous round trips during ordinary input.
+- Avoid repeated writes of identical property values.
+- Prevent X11-to-Wayland-to-X11 property feedback loops.
+- Do not globally refresh properties for unrelated windows.
+
+Example:
+
+An X11 application updates its title.
+
+Only the corresponding cached title, title-bar rendering, and relevant taskbar element should change.
+
+It must not trigger a global desktop redraw or enumerate every X11 window.
+
+## **SATELLITE-03 — Constant-Time Window-to-Surface Lookup**
+
+Audit every association between:
+
+- X11 XID.
+- Wayland surface ID.
+- Client identity.
+- Internal window ID.
+- Desktop model ID.
+- Output membership.
+- Renderer element identity.
+
+Replace repeated linear searches in hot paths with indexed lookup where justified.
+
+Maintain lifecycle-consistent mappings.
+
+Example:
+
+When XWayland submits damage for one surface, locate the corresponding window directly instead of scanning every managed application.
+
+Test object destruction, ID reuse, popup destruction, client disconnects, and remapping.
+
+## **SATELLITE-04 — Rootless XWayland Optimization**
+
+Investigate rootless XWayland surface management and the relationship between X11 windows and Wayland surfaces.
+
+Optimize:
+
+- Surface association.
+- Mapping and unmapping.
+- Popup and override-redirect windows.
+- Transient windows.
+- Focus.
+- Stacking.
+- Window movement.
+- Surface synchronization.
+- Reparenting-related handling where applicable.
+
+Preserve FlameWM's traditional desktop geometry and complete stacking-window-manager behavior.
+
+Do not adopt satellite-specific toplevel positioning assumptions that are incompatible with FlameWM.
+
+## **SATELLITE-05 — Fractional Scaling and Coordinate Conversion**
+
+Investigate handling of scaling between X11, Wayland, and physical outputs.
+
+Implement robust separation of:
+
+- X11 coordinates.
+- Logical desktop coordinates.
+- Surface-local coordinates.
+- Buffer coordinates.
+- Output-local coordinates.
+- Physical pixel coordinates.
+
+Cache transformations while their inputs remain unchanged.
+
+Avoid repeated rounding conversions that produce unstable geometry.
+
+Example:
+
+An X11 window moves between a 100% monitor and a 150% monitor.
+
+Do not produce repeated configure loops caused by converting geometry back and forth between inconsistent coordinate systems.
+
+Preserve correct pointer hit testing and damage-region transforms.
+
+## **SATELLITE-06 — Event Loop and IPC Optimization**
+
+Audit:
+
+- Polling loops.
+- Socket processing.
+- IPC wakeups.
+- X11 request flushing.
+- Wayland request flushing.
+- Duplicate work scheduling.
+- Synchronous waiting.
+- Repeated serial generation.
+- Unbounded message queues.
+- Lock contention.
+
+Implement event-driven dispatch with bounded processing budgets.
+
+Do not flush X11 requests individually when safe batching is possible.
+
+Do not spin waiting for a response.
+
+Never block the main compositor loop on disk access, logging, external commands, or unrelated IPC.
+
+## **SATELLITE-07 — Clipboard, Activation and Auxiliary Protocol Efficiency**
+
+Investigate and preserve:
+
+- Clipboard.
+- Primary selection.
+- Data-device handling.
+- Activation.
+- Window decorations.
+- Pointer constraints.
+- Relative pointer motion.
+- Startup notification.
+- Focus transitions.
+
+Identify redundant protocol forwarding and echo loops.
+
+Do not sacrifice compatibility to improve a benchmark.
+
+Ensure Steam, Firefox, Electron, Wine, Proton, legacy X11 applications, and native Wayland applications remain functional.
+
+# **8. FLAMEWM-SPECIFIC UNIFIED OPTIMIZATION SYSTEM**
+
+Assign a separate architecture subagent to coordinate integration across all five upstream research groups.
+
+Avoid implementing five competing damage systems, five frame schedulers, or multiple incompatible scene representations.
+
+Create one coherent system that extends existing FlameWM abstractions wherever possible.
+
+## **8.1 — Unified Invalidation Model**
+
+Introduce or improve distinct invalidation categories:
+
+- No damage.
+- Cursor-only damage.
+- Surface-local damage.
+- Geometry damage.
+- Decoration damage.
+- Overlay damage.
+- Output damage.
+- Structural scene changes.
+- Full repaint required.
+
+A surface commit is not automatically a structural scene change.
+
+A pointer event is not automatically an output repaint.
+
+An X11 property modification is not automatically a visible rendering change.
+
+A taskbar update is not automatically a desktop update.
+
+Every invalidation must identify what changed, why it changed, and which output or scene element actually needs work.
+
+## **8.2 — Selection Rectangle Fast Path**
+
+Treat this as a critical priority.
+
+Reproduce the reported CPU spike while dragging a desktop selection rectangle.
+
+Trace:
+
+Pointer input\
+→ desktop selection model\
+→ selected icons\
+→ scene/widget invalidation\
+→ X11 or Wayland surface updates\
+→ XWayland\
+→ compositor damage\
+→ GPU composition\
+→ DRM presentation
+
+Determine exactly which operations cause increased CPU usage.
+
+Investigate whether the desktop selection rectangle can be represented as a lightweight retained compositor overlay instead of repeatedly regenerating a large desktop surface.
+
+If applicable, implement:
+
+- One persistent rectangle scene element.
+- Geometry-only updates.
+- Cached border and fill resources.
+- Differential damage.
+- Changed selection-state tracking.
+- Minimal icon invalidation.
+- Efficient hit testing against cached icon geometry.
+- Coalesced visual updates before presentation.
+- Zero unnecessary X11 root-property updates.
+- No changes to unrelated application surfaces.
+- Correct alpha blending.
+- Native X11 fallback or equivalent optimized implementation.
+
+Example:
+
+Previous rectangle: (100,100) to (300,300).
+
+New rectangle: (100,100) to (305,302).
+
+Repaint the changed border/fill strips and any icons whose visual selection state changed.
+
+Do not repaint the entire 4K desktop.
+
+If moving the overlay into the native compositor is more efficient, preserve precise desktop selection semantics, input ownership, stacking, scaling, and native X11 parity.
+
+Do not turn this optimization into an unnecessary cross-process architecture rewrite.
+
+## **8.3 — Global Surface Update Optimization**
+
+Audit every surface commit path.
+
+Determine whether each commit actually changes:
+
+- Buffer.
+- Damage.
+- Geometry.
+- Opaque region.
+- Input region.
+- Transform.
+- Scale.
+- Visibility.
+- Surface tree.
+- Presentation requirements.
+
+Avoid expensive operations for unchanged state.
+
+Do not discard commits with meaningful protocol state merely because their pixel damage is empty.
+
+Special attention to Firefox, Electron, Chromium, Steam, Wine, Proton, GTK, Qt, and terminal applications.
+
+FlameWM cannot directly optimize Firefox's internal DOM layout, JavaScript execution, or WebRender implementation.
+
+It can optimize how Firefox's submitted buffers are imported, synchronized, clipped, scheduled, composited, and presented.
+
+Investigate when native Wayland operation eliminates unnecessary XWayland overhead without forcibly changing user configurations.
+
+## **8.4 — Desktop Frame Publication**
+
+Audit any mechanism publishing desktop frame serials, root X11 properties, shared frame state, or equivalent notifications.
+
+Avoid publishing unchanged state.
+
+Avoid treating cursor movement or a simple selection overlay update as a completely new desktop framebuffer.
+
+Ensure notifications are targeted to actual consumers and not broadcast unnecessarily.
+
+Prevent redundant producer/consumer update loops.
+
+## **8.5 — Blur, Transparency and Effects**
+
+Implement effect-specific dependency tracking.
+
+Investigate:
+
+- Backdrop caches.
+- Cached blur textures.
+- Region-local blur invalidation.
+- Background-generation tracking.
+- Damage expansion for blur sampling.
+- Persistent shadows.
+- Reusable masks.
+- Efficient transparency composition.
+- Avoiding capture of unrelated output regions.
+
+Example:
+
+Moving the pointer over a static blurred taskbar should not regenerate the entire taskbar backdrop.
+
+If underlying visible content changes, invalidate only the affected blur region with the necessary blur-radius expansion.
+
+Preserve existing visual fidelity.
+
+## **8.6 — Smart Damage Cost Model**
+
+Do not blindly assume that more precise damage always means faster rendering.
+
+Implement an adaptive strategy accounting for:
+
+- Number of damage rectangles.
+- Total damaged area.
+- Output area.
+- Texture sampling cost.
+- Draw calls.
+- GPU submission overhead.
+- Scene complexity.
+- Driver-specific behavior.
+- Overdraw.
+- Buffer age.
+
+Choose between:
+
+- No rendering.
+- Cursor-only updates.
+- Precise regional rendering.
+- Merged-region rendering.
+- Batched rendering.
+- Full composition.
+- Direct scanout.
+
+Example:
+
+Two small damaged rectangles should normally remain separate.
+
+Hundreds of overlapping rectangles covering most of an output may be cheaper to merge or repaint in one pass.
+
+Make decisions measurable and avoid expensive optimization algorithms that cost more than the work they eliminate.
+
+## **8.7 — Memory and Allocation Efficiency**
+
+Scout all hot paths for:
+
+- Allocations per pointer event.
+- Allocations per surface commit.
+- Allocations per frame.
+- Unnecessary Vec creation.
+- Unnecessary cloning.
+- String formatting.
+- Refcount churn.
+- Expensive hash lookups.
+- Repeated sorting.
+- Repeated geometry conversion.
+- Dynamic dispatch overhead where measurable.
+- Unnecessary serialization.
+- Repeated font loading.
+- Repeated texture creation.
+
+Prefer existing resource reuse, bounded caches, stable data structures, and incremental updates.
+
+Do not introduce unsafe Rust or complex custom allocators without demonstrated need.
+
+## **8.8 — X11 Native Backend Parity**
+
+Do not optimize Wayland while neglecting native X11.
+
+Audit native X11 rendering for:
+
+- XDamage.
+- XFixes regions.
+- XRender.
+- Present extension.
+- DRI3 where supported.
+- Partial window updates.
+- Cached pixmaps.
+- Buffered rendering.
+- X11 round trips.
+- Expose events.
+- Root-property notifications.
+- Event processing.
+- Window decoration redraws.
+- Desktop selection rendering.
+
+Investigate accelerated and nonaccelerated hardware configurations.
+
+Preserve native X11 functionality even when Wayland-specific optimization mechanisms have no equivalent.
+
+Use shared damage abstractions where that reduces code rather than introducing unnecessary backend coupling.
+
+# **9. FLAMEWM SOURCE ENTRY POINTS**
+
+Inspect the current repository rather than assuming paths and symbols remain unchanged.
+
+Prioritize these known architectural areas if present:
+
+Wayland:
+
+- `crates/flamewm-wm-wayland`
+- `handlers.rs`
+- `xwayland.rs`
+- `dmabuf.rs`
+- `drm/mod.rs`
+- `drm/events.rs`
+- `drm/acquire.rs`
+- `drm/sync.rs`
+- `state/redraw.rs`
+- `state/frame_pacing.rs`
+- `state/resize_pacing.rs`
+- `state/build_budget.rs`
+- `render/mod.rs`
+- `render/backdrop.rs`
+- `render/backing_element.rs`
+- `input/pointer.rs`
+- `cursor.rs`
+
+Desktop and shared rendering:
+
+- `flamewm-desktop/src/events.rs`
+- `flamewm-desktop/src/rubber.rs`
+- `flamewm-render-core/src/model/damage.rs`
+- `flamewm-render-core/src/model/interaction.rs`
+- `flamewm-render-core/src/model/document.rs`
+- `flamewm-render-x11/src/app/damage_plan.rs`
+- `flamewm-render-x11/src/render/paint_region.rs`
+- `flamewm-render-x11/src/render/present.rs`
+- `flamewm-render-x11/src/render/frame.rs`
+- `flamewm-render-x11/src/render/gpu.rs`
+- `flamewm-ui-x11`
+
+Investigate particular patterns:
+
+- `request_redraw`
+- `window_for_surface`
+- `mirror_dirty`
+- `scene_dirty`
+- `SurfaceDamage`
+- `CursorOnly`
+- `Full`
+- `diff_strips`
+- `publish_desktop_frame`
+- `rubber_pending`
+- `read32_many`
+
+Determine which existing partial-rendering and damage mechanisms are correct, which are incomplete, and which are bypassed by global invalidation.
+
+Prefer repairing the existing infrastructure over adding an independent replacement.
+
+Verify current Smithay version, features, and APIs against local source.
+
+Do not implement obsolete Smithay APIs copied from old online examples.
+
+# **10. MANDATORY AGGRESSIVE MULTI-AGENT ORCHESTRATION**
+
+The main agent is the orchestrator, not the only implementation agent.
+
+Launch an independent subagent for EACH feature ID described above.
+
+Do not assign one enormous task such as "optimize rendering" to a single subagent.
+
+Use feature-specific missions:
+
+- JAY-01: Vulkan backend.
+- JAY-02: Instanced damage rendering.
+- JAY-03: Direct scanout.
+- JAY-04: Multi-GPU.
+- JAY-05: DMA-BUF lifecycle.
+- JAY-06: Explicit synchronization.
+- JAY-07: Hardware cursor and color pipeline.
+
+Continue with every Gamescope, Labwc, Sway, Satellite, and FlameWM-specific feature.
+
+Also launch independent:
+
+- Whole-codebase performance scout.
+- GPU/DRM specialist.
+- Rust allocation and concurrency specialist.
+- Native X11 specialist.
+- XWayland profiler.
+- Visual regression specialist.
+- Compatibility specialist.
+- Independent implementation reviewer.
+
+Use the maximum practical concurrency supported by the available agent environment.
+
+If the runtime limits concurrent agents, maintain an active priority queue and immediately launch additional feature agents when slots become available.
+
+Do not fabricate parallel execution when the runtime cannot provide it.
+
+## **10.1 — Subagent Assignment Contract**
+
+Each feature agent receives:
+
+1. Feature ID and objective.
+2. Relevant upstream repository.
+3. Upstream source discovery instructions.
+4. Current FlameWM architecture information.
+5. Files and subsystem ownership boundaries.
+6. Reproduction steps.
+7. Required instrumentation.
+8. Performance hypotheses.
+9. Compatibility requirements.
+10. Acceptance tests.
+11. Known neighboring agent work.
+12. Instructions to report newly discovered optimization opportunities.
+
+Every subagent must operate through:
+
+SCOUT\
+→ SOURCE ANALYSIS\
+→ BASELINE\
+→ IMPLEMENT\
+→ TEST\
+→ PROFILE\
+→ REVIEW\
+→ REPORT
+
+Every report must include:
+
+- Exact upstream file and symbol references.
+- FlameWM files inspected.
+- FlameWM files modified.
+- Root cause.
+- Proposed and implemented optimization.
+- Before/after measurements where obtainable.
+- Correctness constraints.
+- Regression tests.
+- Remaining limitations.
+- Newly discovered optimization candidates.
+
+## **10.2 — Continue Existing Subagents**
+
+MANDATORY: Use the environment's existing "continue subagent" or equivalent persistent subagent session capability.
+
+Do not continuously create new agents for work already understood by an existing feature agent.
+
+OpenCode documentation:
+
+[https://opencode.ai/docs/tools/](https://opencode.ai/docs/tools/?utm_source=chatgpt.com)
+
+Inspect the installed tool schema. Preserve returned subagent session identifiers.
+
+Use the supported sessionID, task identifier, or equivalent continuation mechanism for the installed OpenCode version.
+
+Do not invent unsupported tool arguments.
+
+Keep a registry containing:
+
+- Feature ID.
+- Subagent session ID.
+- Current task.
+- Status.
+- Owned files.
+- Current repository revision.
+- Upstream references.
+- Implemented changes.
+- Test results.
+- Open issues.
+- Dependencies.
+- Last instructions.
+
+Continue agents when:
+
+- Another agent changes a shared abstraction.
+- Profiling identifies an additional bottleneck.
+- A review discovers a regression.
+- A dependency becomes available.
+- Upstream research identifies a better mechanism.
+- Integration produces a conflict.
+- The previously implemented optimization can be improved.
+- New test evidence contradicts earlier assumptions.
+
+Example continuation message:
+
+"Continue JAY-05 from your existing session. The damage tracker now uses output-local generations. Review your DMA-BUF import cache against the current implementation, inspect the newly changed render-element lifetime rules, repair any incompatibilities, rerun the original benchmarks, and report remaining unnecessary imports."
+
+Example continuation message:
+
+"Continue LABWC-02. The selection overlay implementation is merged. Profile the selection rectangle on dual monitors, verify no unrelated-output redraws, inspect any remaining global dirty flags, implement the root-cause fix, and rerun native Wayland and XWayland regression tests."
+
+If a persistent session genuinely cannot be resumed, create a replacement agent with the full relevant checkpoint, not a vague task description.
+
+## **10.3 — Parallel Editing Coordination**
+
+Parallel scouting is unrestricted.
+
+Parallel implementation requires explicit subsystem ownership.
+
+Prevent:
+
+- Multiple agents rewriting the same damage abstraction.
+- Conflicting renderer interfaces.
+- Duplicate caches.
+- Competing frame schedulers.
+- Accidental deletion of existing user changes.
+- Test suites being modified to hide failures.
+- Broken intermediate integrations.
+
+Use isolated worktrees, patches, or bounded file ownership when appropriate.
+
+The orchestrator must integrate shared foundational abstractions first and notify all affected agents using their continuation mechanism.
+
+Agents must re-read the current implementation before editing files another agent recently changed.
+
+# **11. INSTRUMENTATION AND BENCHMARKING**
+
+Establish a legitimate baseline before claiming improvements.
+
+Measure release builds where appropriate.
+
+Record:
+
+CPU:
+
+- FlameWM CPU usage.
+- XWayland CPU usage.
+- Combined desktop CPU usage.
+- CPU time consumed per presented frame.
+- CPU time consumed per pointer event.
+- Wakeups per second.
+- Context switches.
+- Main event-loop latency.
+- Allocations in hot paths.
+
+GPU:
+
+- GPU composition time.
+- Draw calls.
+- GPU submissions.
+- Texture imports.
+- Texture uploads.
+- GPU copies.
+- CPU readbacks.
+- Render target allocations.
+- Damaged pixels.
+- Actually rendered pixels.
+- Hardware-plane usage.
+- Direct scanout eligibility and success.
+- GPU utilization and power where available.
+
+Protocol:
+
+- X11 requests.
+- X11 round trips.
+- X11 property reads/writes.
+- Wayland surface commits.
+- Frame callbacks.
+- Configure events.
+- Duplicate state updates.
+- Buffer imports and releases.
+
+Presentation:
+
+- Presented frames.
+- Missed deadlines.
+- Input-to-presentation latency.
+- Frame pacing.
+- Presentation queue depth.
+- Page-flip latency.
+- Per-output scheduling.
+
+Use tools as appropriate:
+
+- perf
+- pidstat
+- top/htop
+- strace for targeted diagnostics
+- sysprof
+- flamegraphs
+- GPU-specific monitoring tools
+- DRM/debugfs diagnostics
+- existing FlameWM instrumentation
+- Smithay tracing
+- Wayland protocol diagnostics
+- automated screenshot comparisons
+
+Avoid using intrusive tracing measurements as the sole proof of normal-runtime performance.
+
+Instrumentation must be disabled or extremely cheap when not in use.
+
+Prefer counters, sampled timing, and bounded traces over verbose hot-path logging.
+
+# **12. REQUIRED TEST MATRIX**
+
+Test each relevant optimization against:
+
+1. Static desktop idle.
+2. Continuous mouse movement over static desktop.
+3. Rapid desktop selection rectangle movement.
+4. Selection rectangle overlapping desktop icons.
+5. Window dragging.
+6. Continuous resize.
+7. Rapid maximize and restore.
+8. Taskbar interactions.
+9. Window decorations.
+10. Firefox native Wayland.
+11. Firefox XWayland.
+12. Firefox scrolling.
+13. Firefox animated websites.
+14. Firefox video playback.
+15. Chromium and Electron.
+16. Steam client.
+17. Steam games.
+18. Wine/Proton games.
+19. Fullscreen applications.
+20. Windowed applications.
+21. Multiple overlapping opaque windows.
+22. Translucent windows.
+23. Blur/background effects.
+24. Menus and popups.
+25. Hidden and minimized applications.
+26. Multiple workspaces.
+27. 60 Hz monitors.
+28. High-refresh monitors.
+29. Mixed-refresh multi-monitor configurations.
+30. Fractional scaling.
+31. Rotated monitors.
+32. Integrated GPUs.
+33. Dedicated GPUs.
+34. Multi-GPU configurations.
+35. Software rendering fallback.
+36. Native X11 FlameWM.
+37. Native Wayland FlameWM.
+38. XWayland within FlameWM.
+39. Screenshot and screencast behavior.
+40. Suspend, resume, hotplug and session restart.
+
+Compare visually against the existing product.
+
+Check:
+
+- No flickering.
+- No stale regions.
+- No ghosting.
+- No missing damage.
+- No black textures.
+- No disappearing cursors.
+- No incorrect decoration updates.
+- No incorrect clipping.
+- No broken alpha blending.
+- No lost input.
+- No focus regressions.
+- No premature buffer release.
+- No broken fullscreen transitions.
+- No deadlocks.
+- No unbounded memory consumption.
+- No protocol violations.
+
+Test representative supported Ubuntu versions, including Ubuntu 24.04 LTS and 26.04 LTS, where environments are available.
+
+Verify actual installed driver, graphics-stack, kernel, compositor, protocol and package capabilities.
+
+Do not assume identical capabilities across Ubuntu releases.
+
+Do not claim a test passed on hardware or distributions that were not available.
+
+# **13. PERFORMANCE ACCEPTANCE CRITERIA**
+
+A. Static desktop:
+
+- No unnecessary full-scene composition.
+- No unnecessary XWayland activity originating from FlameWM.
+- Minimal wakeups.
+- Minimal CPU/GPU consumption.
+- No continuously running unnecessary animation timers.
+
+B. Selection rectangle:
+
+- Rendering work scales with changed regions and affected icons.
+- No full desktop redraw for ordinary rectangle movement unless a justified fallback is necessary.
+- No unnecessary application surface changes.
+- No unnecessary XWayland round trips.
+- No redraw of unrelated monitors.
+- No unnecessary texture regeneration.
+
+C. Pointer movement:
+
+- Hardware cursor path when supported.
+- Efficient software cursor fallback.
+- No complete scene rebuild.
+- No complete desktop repaint.
+- No redundant cursor upload.
+
+D. Normal applications:
+
+- Reuse imported buffers.
+- Correct damage propagation.
+- Correct frame callback scheduling.
+- No unnecessary buffer copying.
+- No work for fully hidden content unless protocol requirements or dependencies require it.
+
+E. Fullscreen applications:
+
+- Direct scanout when eligible.
+- Correct fallback.
+- Minimal composition overhead.
+- Appropriate VRR behavior.
+- No unnecessary background desktop rendering.
+
+F. General architecture:
+
+- One coherent damage and invalidation model.
+- Independent output scheduling.
+- Persistent scene and graphics resources.
+- No unnecessary synchronization barriers.
+- No unbounded queues.
+- No excessive allocation in hot paths.
+- No duplicated rendering infrastructure.
+- No unnecessary mandatory runtime dependencies.
+
+Do not invent percentage improvements.
+
+Report measured results per scenario.
+
+Treat every additional measurable reduction in unnecessary work as valuable, even if it is individually small.
+
+Reject optimizations that increase complexity without measurable benefit or an independently justified architectural advantage.
+
+# **14. CONTINUOUS AUTONOMOUS OPTIMIZATION LOOP**
+
+Do not terminate after implementing the features explicitly listed here.
+
+The feature list is the initial backlog, not the limit of the mission.
+
+Execute:
+
+```
+while credible_optimization_candidates_exist:
+    scout_entire_codebase()
+    profile_real_workloads()
+    inspect_upstream_references()
+    discover_new_candidates()
+    rank_by_impact_and_risk()
+    launch_or_continue_feature_subagents()
+    implement_root_cause_fixes()
+    coordinate_and_integrate()
+    run_correctness_tests()
+    run_visual_regression_tests()
+    benchmark_before_and_after()
+    reject_or_refine_regressions()
+    independently_review()
+    repeat()
+```
+
+Whenever an agent finds an additional optimization, immediately register it as a feature with its own ownership and acceptance criteria.
+
+Scout every relevant first-party FlameWM crate, not only the rendering crate.
+
+Investigate CPU consumption generated indirectly by:
+
+- Desktop models.
+- Settings.
+- Taskbar.
+- IPC.
+- Process monitoring.
+- Input.
+- Window management.
+- Accessibility.
+- Notifications.
+- Application launchers.
+- Fonts.
+- Wallpaper.
+- Icons.
+- Configuration reloads.
+- Logging.
+- Animations.
+- Background services.
+- File monitoring.
+
+Do not eliminate functionality to improve resource benchmarks.
+
+Do not introduce arbitrary FPS caps as a substitute for efficient rendering.
+
+Do not merely suppress visible symptoms while leaving the underlying unnecessary work intact.
+
+The orchestrator must continue agents after integration and send them actual profiling results, code changes, newly discovered dependencies, and review feedback.
+
+Run at least two independent post-integration scouting passes seeking additional optimization opportunities and regressions.
+
+Completion is permitted only when:
+
+- All applicable initial features have been investigated.
+- All worthwhile and feasible performance improvements have been implemented.
+- Unsupported or unsuitable mechanisms have documented rejection reasons.
+- Relevant code paths have been scanned.
+- Active feature agents have completed their work.
+- Independent reviewers have completed their checks.
+- Regression tests pass within available environments.
+- Visual correctness has been verified where possible.
+- Performance improvements have been measured wherever possible.
+- Subsequent scouting no longer produces credible, actionable optimization candidates within the available scope and evidence.
+- Remaining hardware-dependent or environment-dependent verification gaps are explicitly documented.
+
+Do not claim that no further optimization could ever exist.
+
+The objective is practical engineering convergence after aggressive exploration, implementation, profiling, and verification.
+
+Take ownership. Proceed autonomously. Start the subagents immediately.
+
+```
+
+**Reference verification:** Jay's rendering developments, Gamescope's Vulkan and DRM presentation architecture, Labwc's lightweight output management, Sway's frame scheduling, and XWayland Satellite's bridge architecture are grounded in their upstream documentation and source code. OpenCode also documents persistent subagent session continuation. <Cite refs={["turn237135552view4","turn338609663view1","turn920527513search0","turn187572043view3","turn237135552view0","turn196638419search2"]}/>
+
+**Risk:** Vulkan, zero-copy presentation, hardware overlays, and direct scanout depend on GPU, driver, buffer, and display-controller capabilities. The prompt requires capability detection, benchmarking, and safe fallbacks rather than assuming every technique improves every system.
+```

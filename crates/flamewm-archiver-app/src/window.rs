@@ -5,12 +5,14 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -32,6 +34,134 @@ const HEIGHT: u32 = 520;
 const ROWS: usize = 12;
 /// Width of the progress track in logical px; must match `.track` in `ui/archiver/archiver.css`.
 const TRACK_PX: f32 = 260.0;
+
+/// Node ids never change for a row: build them once instead of formatting three
+/// short strings per row on every paint.
+static ROW_IDS: OnceLock<Vec<(String, String, String)>> = OnceLock::new();
+
+fn row_ids(row: usize) -> &'static (String, String, String) {
+    ROW_IDS
+        .get_or_init(|| {
+            (0..ROWS)
+                .map(|index| {
+                    let id = format!("row-{index}");
+                    (id.clone(), format!("{id}-name"), format!("{id}-meta"))
+                })
+                .collect()
+        })
+        .get(row)
+        .expect("row id within ROWS")
+}
+
+/// Cached row text: keyed by exactly the fields the labels derive from. A progress
+/// repaint with an unchanged listing then touches no path formatting or size formatting.
+struct RowText {
+    path: PathBuf,
+    size: u64,
+    kind: Kind,
+    selected: bool,
+    name: String,
+    meta: String,
+}
+
+thread_local! {
+    static ROW_TEXT: RefCell<Vec<Option<RowText>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The header and footer strings a paint writes. Each label is keyed by exactly the state it
+/// derives from, so a progress repaint with the same archive, page and typed characters reuses
+/// its strings instead of formatting them again. One slot and one buffer per label keeps the
+/// storage bounded; a changed key clears and refills the existing buffer rather than allocating
+/// a new one. The archive path is part of the name key and progress is part of the percent key,
+/// so opening another archive or starting another job invalidates the affected labels.
+struct PaintText {
+    name_for: Option<PathBuf>,
+    name_create: bool,
+    name_ready: bool,
+    name: String,
+    page_for: Option<(usize, usize)>,
+    page: String,
+    percent_for: Option<u32>,
+    percent: String,
+    password_for: Option<(bool, usize)>,
+    password: String,
+}
+
+impl PaintText {
+    const fn new() -> Self {
+        Self {
+            name_for: None,
+            name_create: false,
+            name_ready: false,
+            name: String::new(),
+            page_for: None,
+            page: String::new(),
+            percent_for: None,
+            percent: String::new(),
+            password_for: None,
+            password: String::new(),
+        }
+    }
+
+    fn name(&mut self, archive: Option<&Path>, create: bool) -> &str {
+        if !self.name_ready || self.name_create != create || self.name_for.as_deref() != archive {
+            self.name_for = archive.map(Path::to_path_buf);
+            self.name_create = create;
+            self.name_ready = true;
+            self.name.clear();
+            match archive.and_then(Path::file_name) {
+                Some(file_name) => self.name.push_str(&file_name.to_string_lossy()),
+                None => self
+                    .name
+                    .push_str(if create { "New archive" } else { "No archive" }),
+            }
+        }
+        &self.name
+    }
+
+    fn page(&mut self, page: usize, pages: usize) -> &str {
+        let key = (page, pages);
+        if self.page_for != Some(key) {
+            self.page.clear();
+            let _ = write!(self.page, "Page {} / {pages}", page + 1);
+            self.page_for = Some(key);
+        }
+        &self.page
+    }
+
+    fn percent(&mut self, percent: u32) -> &str {
+        if self.percent_for != Some(percent) {
+            self.percent.clear();
+            let _ = write!(self.percent, "{percent}%");
+            self.percent_for = Some(percent);
+        }
+        &self.percent
+    }
+
+    /// Stars go straight into the reused buffer; only the character count of the typed
+    /// password is used, never its text.
+    fn password(&mut self, wrong: bool, chars: usize) -> &str {
+        let key = (wrong, chars);
+        if self.password_for != Some(key) {
+            self.password.clear();
+            self.password.push_str("Password");
+            if wrong {
+                self.password.push_str(" (wrong, try again)");
+            }
+            self.password.push_str(": ");
+            for _ in 0..chars {
+                self.password.push('*');
+            }
+            self.password.push_str("  Enter extracts, Backspace edits");
+            self.password_for = Some(key);
+        }
+        &self.password
+    }
+}
+
+thread_local! {
+    static PAINT_TEXT: RefCell<PaintText> = const { RefCell::new(PaintText::new()) };
+}
 
 /// What the window starts with.
 pub enum Start {
@@ -504,62 +634,68 @@ impl App {
     fn paint(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         let surface = surface_fill(&SettingsSnapshot::new(0));
         doc.background("archiver", UiColor::from_rgb(surface.rgb, surface.alpha))?;
-        let name = self
-            .archive
-            .as_deref()
-            .and_then(Path::file_name)
-            .map_or_else(
-                || {
-                    String::from(if self.create {
-                        "New archive"
-                    } else {
-                        "No archive"
-                    })
-                },
-                |name| name.to_string_lossy().into_owned(),
-            );
-        doc.text("archive-name", name)?;
-        doc.text("page", format!("Page {} / {}", self.page + 1, self.pages()))?;
+        let (fraction, percent) = progress_fraction(self.progress);
+        let pages = self.pages();
+        PAINT_TEXT.with(|cell| -> Result<(), String> {
+            let mut text = cell.borrow_mut();
+            doc.text_ref(
+                "archive-name",
+                text.name(self.archive.as_deref(), self.create),
+            )?;
+            doc.text_ref("page", text.page(self.page, pages))?;
+            Ok(())
+        })?;
         for row in 0..ROWS {
             let index = self.page * ROWS + row;
             let entry = self.entries.get(index);
-            let row_id = format!("row-{row}");
-            doc.visible(&row_id, entry.is_some())?;
+            let (row_id, name_id, meta_id) = row_ids(row);
+            doc.visible(row_id.as_str(), entry.is_some())?;
             if let Some(entry) = entry {
-                let mark = if self.selected.contains(&index) {
-                    "x"
-                } else {
-                    " "
-                };
-                doc.text(
-                    &format!("{row_id}-name"),
-                    format!("[{mark}] {}", entry.path.display()),
-                )?;
-                doc.text(&format!("{row_id}-meta"), entry_meta(entry))?;
+                let selected = self.selected.contains(&index);
+                ROW_TEXT.with(|cell| -> Result<(), String> {
+                    let mut cache = cell.borrow_mut();
+                    if cache.len() <= row {
+                        cache.resize_with(row + 1, || None);
+                    }
+                    let stale = cache[row].as_ref().is_none_or(|cached| {
+                        cached.path != entry.path
+                            || cached.size != entry.size
+                            || cached.kind != entry.kind
+                            || cached.selected != selected
+                    });
+                    if stale {
+                        let (name, meta) = row_text(entry, selected);
+                        cache[row] = Some(RowText {
+                            path: entry.path.clone(),
+                            size: entry.size,
+                            kind: entry.kind,
+                            selected,
+                            name,
+                            meta,
+                        });
+                    }
+                    let cached = cache[row].as_ref().expect("row text filled above");
+                    doc.text_ref(name_id.as_str(), &cached.name)?;
+                    doc.text_ref(meta_id.as_str(), &cached.meta)?;
+                    Ok(())
+                })?;
             }
         }
         doc.visible("list", !self.create)?;
         doc.visible("toolbar", !self.create)?;
-        let busy = self.job.is_some();
-        let (fraction, percent) = progress_fraction(self.progress);
-        doc.visible("progress", busy)?;
+        doc.visible("progress", self.job.is_some())?;
         doc.size("progress-fill", TRACK_PX * fraction, 6.0)?;
-        doc.text("progress-text", format!("{percent}%"))?;
-        match &self.password {
-            Some(prompt) => {
-                let hint = if prompt.wrong {
-                    " (wrong, try again)"
-                } else {
-                    ""
-                };
-                let stars = "*".repeat(prompt.typed.chars().count());
-                doc.text_ref(
+        PAINT_TEXT.with(|cell| -> Result<(), String> {
+            let mut text = cell.borrow_mut();
+            doc.text_ref("progress-text", text.percent(percent))?;
+            match &self.password {
+                Some(prompt) => doc.text_ref(
                     "status",
-                    &format!("Password{hint}: {stars}  Enter extracts, Backspace edits"),
-                )
+                    text.password(prompt.wrong, prompt.typed.chars().count()),
+                ),
+                None => doc.text_ref("status", &self.status),
             }
-            None => doc.text_ref("status", &self.status),
-        }
+        })
     }
 }
 
@@ -590,6 +726,15 @@ fn entry_meta(entry: &Entry) -> String {
     }
 }
 
+/// The two strings a row shows, derived only from fields captured in [`RowText`].
+fn row_text(entry: &Entry, selected: bool) -> (String, String) {
+    let mark = if selected { "x" } else { " " };
+    (
+        format!("[{mark}] {}", entry.path.display()),
+        entry_meta(entry),
+    )
+}
+
 /// `dir/name.tar.gz` extracts to `dir/name`, or `dir/name-2` and so on when that exists.
 /// The suffix list comes from the archive core so a new format never lands here twice.
 fn free_destination(archive: &Path) -> PathBuf {
@@ -613,6 +758,41 @@ fn free_destination(archive: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_ids_are_built_once_and_stay_stable() {
+        for row in 0..ROWS {
+            let ids = row_ids(row);
+            assert_eq!(ids.0, format!("row-{row}"));
+            assert_eq!(ids.1, format!("row-{row}-name"));
+            assert_eq!(ids.2, format!("row-{row}-meta"));
+        }
+        assert!(std::ptr::eq(row_ids(0), row_ids(0)));
+    }
+
+    #[test]
+    fn row_text_tracks_selection_kind_and_size() {
+        let entry = Entry {
+            path: PathBuf::from("dir/photo.png"),
+            size: 2048,
+            kind: Kind::File,
+            mode: None,
+            encrypted: false,
+        };
+        assert_eq!(
+            row_text(&entry, false),
+            ("[ ] dir/photo.png".into(), human_size(2048))
+        );
+        assert_eq!(
+            row_text(&entry, true),
+            ("[x] dir/photo.png".into(), human_size(2048))
+        );
+        let folder = Entry {
+            kind: Kind::Dir,
+            ..entry
+        };
+        assert_eq!(row_text(&folder, false).1, "folder");
+    }
 
     #[test]
     fn destination_strips_archive_suffixes() {
@@ -844,5 +1024,75 @@ mod tests {
             "empty must not submit"
         );
         assert!(app.password.is_some());
+    }
+
+    /// An unchanged repaint must not reformat a label: the same buffer and bytes come back.
+    #[test]
+    fn paint_labels_reuse_their_buffers() {
+        let mut text = PaintText::new();
+        let archive = Path::new("/nonexistent/a.zip");
+        assert_eq!(text.name(Some(archive), false), "a.zip");
+        let name_ptr = text.name(Some(archive), false).as_ptr();
+        assert_eq!(text.name(Some(archive), false).as_ptr(), name_ptr);
+        assert_eq!(text.name(Some(archive), false), "a.zip");
+
+        assert_eq!(text.page(0, 3), "Page 1 / 3");
+        let page_ptr = text.page(0, 3).as_ptr();
+        assert_eq!(text.page(0, 3).as_ptr(), page_ptr);
+        assert_eq!(text.page(1, 3), "Page 2 / 3");
+        assert_eq!(text.page(1, 3).as_ptr(), page_ptr);
+
+        assert_eq!(text.percent(25), "25%");
+        let percent_ptr = text.percent(25).as_ptr();
+        assert_eq!(text.percent(25).as_ptr(), percent_ptr);
+        assert_eq!(text.percent(26), "26%");
+        assert_eq!(text.percent(26).as_ptr(), percent_ptr);
+
+        assert_eq!(
+            text.password(false, 2),
+            "Password: **  Enter extracts, Backspace edits"
+        );
+        let password_ptr = text.password(false, 2).as_ptr();
+        assert_eq!(text.password(false, 2).as_ptr(), password_ptr);
+    }
+
+    /// Each key change is reflected exactly, including returning to an earlier key, and the
+    /// password label only ever sees a character count, never the typed password itself.
+    #[test]
+    fn paint_labels_follow_path_page_progress_and_password() {
+        let mut text = PaintText::new();
+        assert_eq!(text.name(None, false), "No archive");
+        assert_eq!(text.name(None, true), "New archive");
+        assert_eq!(
+            text.name(Some(Path::new("/nonexistent/a.zip")), false),
+            "a.zip"
+        );
+        assert_eq!(
+            text.name(Some(Path::new("/nonexistent/b.tar.gz")), false),
+            "b.tar.gz"
+        );
+        assert_eq!(text.name(None, false), "No archive");
+
+        assert_eq!(text.page(0, 1), "Page 1 / 1");
+        assert_eq!(text.page(4, 12), "Page 5 / 12");
+        assert_eq!(text.page(0, 1), "Page 1 / 1");
+
+        assert_eq!(text.percent(0), "0%");
+        assert_eq!(text.percent(37), "37%");
+        assert_eq!(text.percent(100), "100%");
+        assert_eq!(text.percent(0), "0%");
+
+        assert_eq!(
+            text.password(false, 0),
+            "Password:   Enter extracts, Backspace edits"
+        );
+        assert_eq!(
+            text.password(true, 4),
+            "Password (wrong, try again): ****  Enter extracts, Backspace edits"
+        );
+        assert_eq!(
+            text.password(false, 3),
+            "Password: ***  Enter extracts, Backspace edits"
+        );
     }
 }

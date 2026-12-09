@@ -85,56 +85,160 @@ pub enum Reply {
     },
 }
 
-/// Pixel count advertised by a container header, read without decoding pixels. `None` means the
-/// header is absent or malformed; the post-decode cap still applies in that case.
-fn declared_pixels(bytes: &[u8], format: ImageSourceFormat) -> Option<u64> {
+/// Raster size advertised by a container header, read without decoding pixels. `None` means the
+/// header is absent, malformed, or has no fixed binary size; the post-decode cap still applies.
+/// This is the only header probe: its dimensions feed both the pixel-bomb guard and the reduced
+/// decode target, so a load or prefetch never walks the same header twice.
+fn declared_dimensions(bytes: &[u8], format: ImageSourceFormat) -> Option<(u64, u64)> {
     match format {
         ImageSourceFormat::Png => {
+            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.get(12..16)? != &b"IHDR"[..] {
+                return None;
+            }
             // Signature, IHDR length and tag, then width and height as big-endian u32.
             let ihdr = bytes.get(16..24)?;
             let width = u32::from_be_bytes(ihdr[..4].try_into().ok()?);
             let height = u32::from_be_bytes(ihdr[4..].try_into().ok()?);
-            Some(u64::from(width) * u64::from(height))
+            Some((u64::from(width), u64::from(height)))
         }
         ImageSourceFormat::Gif => {
+            if !bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a") {
+                return None;
+            }
             // "GIF87a"/"GIF89a", then the logical screen as two little-endian u16.
             let screen = bytes.get(6..10)?;
             let width = u16::from_le_bytes([screen[0], screen[1]]);
             let height = u16::from_le_bytes([screen[2], screen[3]]);
-            Some(u64::from(width) * u64::from(height))
+            Some((u64::from(width), u64::from(height)))
         }
         ImageSourceFormat::Jpeg => {
+            if !bytes.starts_with(&[0xff, 0xd8]) {
+                return None;
+            }
             // Walk segments to the first frame header rather than trusting an earlier marker.
+            // `pos` points at the 0xff introducing a marker; fill 0xff bytes may precede its code.
+            // After the code is consumed, `pos` points at the two-byte segment length.
             let mut pos = 2usize;
             while bytes.get(pos) == Some(&0xff) {
                 while bytes.get(pos) == Some(&0xff) {
                     pos += 1;
                 }
-                let marker = *bytes.get(pos + 1)?;
+                let marker = *bytes.get(pos)?;
+                pos += 1;
                 match marker {
-                    0xc0 | 0xc1 => {
-                        let frame = bytes.get(pos + 5..pos + 9)?;
+                    0x01 | 0xd0..=0xd9 => {}
+                    0x00 | 0xda => return None,
+                    0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
+                        // SOF: length, precision, height, width; each dimension is big-endian u16.
+                        let frame = bytes.get(pos + 3..pos + 7)?;
                         let height = u16::from_be_bytes([frame[0], frame[1]]);
                         let width = u16::from_be_bytes([frame[2], frame[3]]);
-                        return Some(u64::from(width) * u64::from(height));
+                        return Some((u64::from(width), u64::from(height)));
                     }
-                    0x01 | 0xd0..=0xd9 => pos += 2,
                     _ => {
                         let length = usize::from(u16::from_be_bytes([
-                            *bytes.get(pos + 2)?,
-                            *bytes.get(pos + 3)?,
+                            *bytes.get(pos)?,
+                            *bytes.get(pos + 1)?,
                         ]));
                         if length < 2 {
                             return None;
                         }
-                        pos = pos.checked_add(2)?.checked_add(length)?;
+                        pos = pos.checked_add(length)?;
                     }
                 }
             }
             None
         }
-        ImageSourceFormat::Ppm | ImageSourceFormat::Svg | ImageSourceFormat::Webp => None,
+        ImageSourceFormat::Webp => {
+            if bytes.len() < 20 || &bytes[..4] != &b"RIFF"[..] || &bytes[8..12] != &b"WEBP"[..] {
+                return None;
+            }
+            let mut pos = 12usize;
+            while let Some(tag) = bytes.get(pos..pos.checked_add(4)?) {
+                let size = usize::try_from(u32::from_le_bytes(
+                    bytes.get(pos + 4..pos + 8)?.try_into().ok()?,
+                ))
+                .ok()?;
+                let payload_start = pos.checked_add(8)?;
+                let payload_end = payload_start.checked_add(size)?;
+                let payload = bytes.get(payload_start..payload_end)?;
+                match tag {
+                    b"VP8X" => {
+                        // Extended format: 24-bit canvas width/height minus one.
+                        let canvas = payload.get(4..10)?;
+                        let width = u32::from_le_bytes([canvas[0], canvas[1], canvas[2], 0]) + 1;
+                        let height = u32::from_le_bytes([canvas[3], canvas[4], canvas[5], 0]) + 1;
+                        return Some((u64::from(width), u64::from(height)));
+                    }
+                    b"VP8 " => {
+                        // Lossy frame: 3-byte tag, 3-byte start code, two 14-bit dimensions.
+                        let frame = payload.get(0..10)?;
+                        if frame.get(3..6)? != &[0x9d, 0x01, 0x2a][..] {
+                            return None;
+                        }
+                        let width = u16::from_le_bytes([frame[6], frame[7]]) & 0x3fff;
+                        let height = u16::from_le_bytes([frame[8], frame[9]]) & 0x3fff;
+                        return Some((u64::from(width), u64::from(height)));
+                    }
+                    b"VP8L" => {
+                        // Lossless frame: 0x2f, then 14-bit width-1 and height-1 bitfields.
+                        if payload.first() != Some(&0x2f) {
+                            return None;
+                        }
+                        let bits = payload.get(1..5)?;
+                        let width = 1 + u32::from(bits[0]) + (u32::from(bits[1] & 0x3f) << 8);
+                        let height = 1
+                            + (u32::from(bits[1] & 0xc0) >> 6)
+                            + (u32::from(bits[2]) << 2)
+                            + (u32::from(bits[3] & 0x0f) << 10);
+                        return Some((u64::from(width), u64::from(height)));
+                    }
+                    _ => {}
+                }
+                pos = payload_end;
+                if size % 2 == 1 {
+                    pos = pos.checked_add(1)?;
+                }
+            }
+            None
+        }
+        ImageSourceFormat::Ppm => {
+            let mut cursor = 0usize;
+            if ppm_header_token(bytes, &mut cursor)? != &b"P6"[..] {
+                return None;
+            }
+            let width = ppm_header_u32(ppm_header_token(bytes, &mut cursor)?)?;
+            let height = ppm_header_u32(ppm_header_token(bytes, &mut cursor)?)?;
+            Some((u64::from(width), u64::from(height)))
+        }
+        // SVG has no binary header; its natural size is read by the decoder itself.
+        ImageSourceFormat::Svg => None,
     }
+}
+
+/// Next whitespace-delimited PPM header token, skipping comments like the P6 decoder does.
+fn ppm_header_token<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
+    loop {
+        while *cursor < bytes.len() && bytes[*cursor].is_ascii_whitespace() {
+            *cursor += 1;
+        }
+        if bytes.get(*cursor) == Some(&b'#') {
+            while *cursor < bytes.len() && bytes[*cursor] != b'\n' {
+                *cursor += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let start = *cursor;
+    while *cursor < bytes.len() && !bytes[*cursor].is_ascii_whitespace() && bytes[*cursor] != b'#' {
+        *cursor += 1;
+    }
+    (*cursor > start).then(|| &bytes[start..*cursor])
+}
+
+fn ppm_header_u32(token: &[u8]) -> Option<u32> {
+    std::str::from_utf8(token).ok()?.parse().ok()
 }
 
 /// Reads and decodes one image file. Format comes from the magic bytes, then the extension.
@@ -150,19 +254,13 @@ pub fn decode_file(path: &Path) -> Result<RgbaImage, String> {
         ));
     }
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    // Probe the header once. The result rejects a pixel bomb before any allocation and supplies
-    // the dimensions for the reduced decode below; the post-decode guard alone is too late.
-    let declared = imagesize::blob_size(&bytes)
-        .ok()
-        .map(|size| (size.width as u64, size.height as u64));
-    if declared.is_some_and(|(width, height)| width.saturating_mul(height) > MAX_PIXELS) {
-        return Err("image has too many pixels to show".into());
-    }
     let format = ImageSourceFormat::from_magic(&bytes)
         .or_else(|| ImageSourceFormat::from_extension(path))
         .ok_or("unsupported image format")?;
-    // Decoders allocate directly from header dimensions: reject a bomb before it allocates.
-    if declared_pixels(&bytes, format).is_some_and(|pixels| pixels > MAX_PIXELS) {
+    // One header probe rejects a bomb before any allocation and supplies the reduced decode
+    // target. The post-decode guard below still covers headers the probe cannot read.
+    let declared = declared_dimensions(&bytes, format);
+    if declared.is_some_and(|(width, height)| width.saturating_mul(height) > MAX_PIXELS) {
         return Err("image has too many pixels to show".into());
     }
     let reduced = declared.and_then(|(width, height)| decode_target(width, height));
@@ -179,20 +277,39 @@ pub fn decode_file(path: &Path) -> Result<RgbaImage, String> {
 
 /// Copies `rect` of a `display`-sized view of `base`, nearest-neighbour. `base` may be the source
 /// itself (zoom above 100%) or a copy already scaled to `display` (zoom below 100%).
+///
+/// Convenience wrapper for one-off callers, which allocate their own run scratch. The decode
+/// worker uses [`crop_with_runs`] with a reused buffer so repeated View jobs do not reallocate.
 #[must_use]
 pub fn crop(base: &RgbaImage, display: (u32, u32), rect: Rect) -> Vec<u8> {
+    let mut runs = Vec::new();
+    crop_with_runs(base, display, rect, &mut runs)
+}
+
+/// Same crop as [`crop`], but reuses the caller's `runs` scratch instead of allocating one per
+/// call. Each entry is (source byte offset, byte length); there is at most one per output column,
+/// so the buffer stays bounded by the viewport width. `clear` keeps the allocation across jobs,
+/// removing the per-View-job run allocation from pan/zoom/resize. The output pixel Vec is still
+/// allocated per frame because it is handed to the UI as an owned reply.
+fn crop_with_runs(
+    base: &RgbaImage,
+    display: (u32, u32),
+    rect: Rect,
+    runs: &mut Vec<(usize, usize)>,
+) -> Vec<u8> {
     let bw = u64::from(base.width);
     let bh = u64::from(base.height);
     let dw = u64::from(display.0.max(1));
     let dh = u64::from(display.1.max(1));
     let row_len = rect.w as usize * 4;
     if rect.w == 0 || rect.h == 0 || base.width == 0 || base.height == 0 {
+        runs.clear();
         return Vec::new();
     }
     // Column mapping is the same for every row: walk it once and keep runs of adjacent source
     // columns. Identity and zoom-out crops become one run per row (a plain row copy), and a
     // nearest-neighbour upscale becomes one run per source column instead of one copy per pixel.
-    let mut runs: Vec<(usize, usize)> = Vec::new(); // (source byte offset, byte length)
+    runs.clear();
     let mut last_end = usize::MAX;
     for ox in 0..rect.w {
         let start = ((u64::from(rect.x + ox) * bw / dw).min(bw - 1) as usize) * 4;
@@ -210,7 +327,7 @@ pub fn crop(base: &RgbaImage, display: (u32, u32), rect: Rect) -> Vec<u8> {
     for oy in 0..rect.h {
         let sy = (u64::from(rect.y + oy) * bh / dh).min(bh - 1) as usize;
         let row = &base.pixels[sy * base.width as usize * 4..];
-        for &(start, len) in &runs {
+        for &(start, len) in runs.iter() {
             out[cursor..cursor + len].copy_from_slice(&row[start..start + len]);
             cursor += len;
         }
@@ -275,6 +392,9 @@ pub struct Worker {
     decode: Decode,
     /// The source scaled to a zoom below 100%, keyed by path and display size.
     reduced: Option<(PathBuf, (u32, u32), Arc<RgbaImage>)>,
+    /// Reused crop run scratch: bounded by viewport width, cleared per View job so pan/zoom/resize
+    /// frames do not reallocate the column-run list.
+    runs: Vec<(usize, usize)>,
 }
 
 impl Worker {
@@ -294,6 +414,7 @@ impl Worker {
             shared,
             decode,
             reduced: None,
+            runs: Vec::new(),
         }
     }
 
@@ -339,7 +460,7 @@ impl Worker {
     fn view(&mut self, path: &Path, display: (u32, u32), rect: Rect) -> Result<Vec<u8>, String> {
         let source = self.image(path)?;
         if display.0 >= source.width && display.1 >= source.height {
-            return Ok(crop(&source, display, rect));
+            return Ok(crop_with_runs(&source, display, rect, &mut self.runs));
         }
         // Zoomed out: scale once per display size, then crop 1:1 from the reduced copy.
         let full = rect.x == 0 && rect.y == 0 && rect.w == display.0 && rect.h == display.1;
@@ -366,7 +487,7 @@ impl Worker {
         }
         let reduced = self.reduced.as_ref().map(|(_, _, image)| Arc::clone(image));
         let reduced = reduced.ok_or("reduced image missing")?;
-        Ok(crop(&reduced, display, rect))
+        Ok(crop_with_runs(&reduced, display, rect, &mut self.runs))
     }
 }
 
@@ -566,8 +687,8 @@ mod tests {
 
     #[test]
     fn ppm_bomb_is_rejected_by_the_shared_decode_budget() {
-        // PPM has no binary header probe here, so the facade's check_size_limits is the backstop
-        // that must fire before a width * height * 4 allocation.
+        // The PPM header probe rejects the bomb before decode; the facade's check_size_limits is
+        // the backstop if a header is ever missed.
         assert_eq!(MAX_PIXELS, flamewm_image_core::MAX_DECODE_PIXELS);
         let dir = std::env::temp_dir().join(format!("imgv-ppm-bomb-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -575,6 +696,177 @@ mod tests {
         fs::write(&path, b"P6\n20000 20000\n255\n").unwrap();
         let error = decode_file(&path).expect_err("huge ppm is rejected");
         assert!(error.contains("pixel"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[0; 5]);
+        bytes
+    }
+
+    fn gif_header(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes
+    }
+
+    fn jpeg_frame(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08];
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes
+    }
+
+    fn webp_canvas(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        bytes.extend_from_slice(&[0; 4]); // flags and reserved
+        bytes.extend_from_slice(&width.saturating_sub(1).to_le_bytes()[..3]);
+        bytes.extend_from_slice(&height.saturating_sub(1).to_le_bytes()[..3]);
+        bytes
+    }
+
+    #[test]
+    fn one_header_probe_reads_dimensions_for_every_supported_binary_format() {
+        assert_eq!(
+            declared_dimensions(&png_header(16, 24), ImageSourceFormat::Png),
+            Some((16, 24))
+        );
+        assert_eq!(
+            declared_dimensions(&gif_header(4, 7), ImageSourceFormat::Gif),
+            Some((4, 7))
+        );
+        assert_eq!(
+            declared_dimensions(&jpeg_frame(16, 12), ImageSourceFormat::Jpeg),
+            Some((16, 12))
+        );
+        // Fill 0xff bytes before the marker, and an APP segment ahead of SOF, must still parse.
+        let mut filled = vec![0xff, 0xd8, 0xff, 0xff, 0xc0, 0x00, 0x11, 0x08];
+        filled.extend_from_slice(&12u16.to_be_bytes());
+        filled.extend_from_slice(&16u16.to_be_bytes());
+        assert_eq!(
+            declared_dimensions(&filled, ImageSourceFormat::Jpeg),
+            Some((16, 12))
+        );
+        let mut segmented = vec![
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0, 0, 0xff, 0xc0, 0x00, 0x11, 0x08,
+        ];
+        segmented.extend_from_slice(&12u16.to_be_bytes());
+        segmented.extend_from_slice(&16u16.to_be_bytes());
+        assert_eq!(
+            declared_dimensions(&segmented, ImageSourceFormat::Jpeg),
+            Some((16, 12))
+        );
+        assert_eq!(
+            declared_dimensions(&webp_canvas(3840, 2160), ImageSourceFormat::Webp),
+            Some((3840, 2160))
+        );
+        assert_eq!(
+            declared_dimensions(b"P6\n12 7\n255\n", ImageSourceFormat::Ppm),
+            Some((12, 7))
+        );
+        // VP8 and VP8L frames are read too, without an extended-format header.
+        let mut lossy = b"RIFF\0\0\0\0WEBPVP8 \x0a\0\0\0".to_vec();
+        lossy.extend_from_slice(&[0, 0, 0, 0x9d, 0x01, 0x2a, 16, 0, 9, 0]);
+        assert_eq!(
+            declared_dimensions(&lossy, ImageSourceFormat::Webp),
+            Some((16, 9))
+        );
+        let mut lossless = b"RIFF\0\0\0\0WEBPVP8L\x05\0\0\0".to_vec();
+        lossless.extend_from_slice(&[0x2f, 15, 0, 2, 0]);
+        assert_eq!(
+            declared_dimensions(&lossless, ImageSourceFormat::Webp),
+            Some((16, 9))
+        );
+        // SVG has no binary header; its natural size is read by the decoder itself.
+        assert_eq!(
+            declared_dimensions(b"<svg width=\"16\"/>", ImageSourceFormat::Svg),
+            None
+        );
+        // An extension fallback must not turn unrelated bytes into a header.
+        assert_eq!(
+            declared_dimensions(b"not a png at all", ImageSourceFormat::Png),
+            None
+        );
+    }
+
+    #[test]
+    fn header_probe_feeds_the_reduced_decode_target() {
+        let path = fixture("wide-16385x1.jpg");
+        let bytes = fs::read(&path).unwrap();
+        let (width, height) = declared_dimensions(&bytes, ImageSourceFormat::Jpeg).unwrap();
+        assert_eq!((width, height), (16385, 1));
+        let target = decode_target(width, height).expect("a 16k edge selects a reduced target");
+        assert_eq!(target, (4096, 1));
+        let image = decode_file(&path).expect("wide jpeg decodes");
+        assert_eq!((image.width, image.height), target);
+    }
+
+    #[test]
+    fn oversized_webp_jpeg_and_ppm_headers_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("imgv-bombs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bombs = [
+            (
+                "huge.webp",
+                webp_canvas(16_384, 16_384),
+                ImageSourceFormat::Webp,
+            ),
+            (
+                "huge.jpg",
+                jpeg_frame(40_000, 40_000),
+                ImageSourceFormat::Jpeg,
+            ),
+            (
+                "huge.ppm",
+                b"P6\n20000 20000\n255\n".to_vec(),
+                ImageSourceFormat::Ppm,
+            ),
+        ];
+        for (name, bytes, format) in bombs {
+            assert!(
+                declared_dimensions(&bytes, format)
+                    .is_some_and(|(w, h)| w.saturating_mul(h) > MAX_PIXELS)
+            );
+            let path = dir.join(name);
+            fs::write(&path, &bytes).unwrap();
+            let error = decode_file(&path).expect_err("pixel bomb is rejected");
+            assert!(error.contains("too many pixels"), "{error}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_file_keeps_the_same_rgba_output_as_the_direct_facade() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cases = [
+            (fixture("baseline-16x16.jpg"), ImageSourceFormat::Jpeg),
+            (fixture("first-frame-4x4.gif"), ImageSourceFormat::Gif),
+            (
+                root.join("../../assets/branding/flamewm-wordmark.png"),
+                ImageSourceFormat::Png,
+            ),
+            (
+                root.join("../../assets/branding/flamewm-wallpaper.webp"),
+                ImageSourceFormat::Webp,
+            ),
+        ];
+        for (path, format) in cases {
+            let bytes = fs::read(&path).unwrap();
+            let expected = decode_bytes(&bytes, format).unwrap();
+            assert_eq!(decode_file(&path).unwrap(), expected, "{}", path.display());
+        }
+        let dir = std::env::temp_dir().join(format!("imgv-output-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ppm = write_ppm(&dir, "sample.ppm");
+        let bytes = fs::read(&ppm).unwrap();
+        assert_eq!(
+            decode_file(&ppm).unwrap(),
+            decode_bytes(&bytes, ImageSourceFormat::Ppm).unwrap()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -700,6 +992,92 @@ mod tests {
                 .0
                 .iter()
                 .all(|px| *px == [9, 8, 7, 255])
+        );
+    }
+
+    #[test]
+    fn crop_with_runs_reuses_capacity_and_keeps_identical_pixels() {
+        let width = 16usize;
+        let height = 4usize;
+        let pixels: Vec<u8> = (0..width * height * 4)
+            .map(|v| (v as u32 * 37 + 11) as u8)
+            .collect();
+        let image = RgbaImage::from_rgba8(width as u32, height as u32, pixels).unwrap();
+        // Zoom-in: each source column maps to two output columns, so the run list holds one entry
+        // per source column (many runs) instead of collapsing to a single row copy.
+        let display = ((width * 2) as u32, height as u32);
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: display.0,
+            h: display.1,
+        };
+        let mut scratch: Vec<(usize, usize)> = Vec::new();
+        let first = crop_with_runs(&image, display, full, &mut scratch);
+        assert_eq!(
+            first,
+            crop(&image, display, full),
+            "matches the public crop"
+        );
+        let capacity = scratch.capacity();
+        assert!(
+            scratch.len() >= width && capacity >= scratch.len(),
+            "run list was recorded and allocated once"
+        );
+        // Repeated pan/zoom crops clear and refill the same allocation; pixels never change.
+        for step in 1..=3u32 {
+            let rect = Rect {
+                x: step,
+                y: step,
+                w: display.0 - step,
+                h: display.1 - step,
+            };
+            let got = crop_with_runs(&image, display, rect, &mut scratch);
+            assert_eq!(got, crop(&image, display, rect), "crop {step} is identical");
+            assert_eq!(
+                scratch.capacity(),
+                capacity,
+                "scratch capacity is reused, not reallocated"
+            );
+        }
+        // Alpha and colour survive a zoom-in crop through the reused buffer.
+        let solid = RgbaImage::from_rgba8(1, 1, vec![9, 8, 7, 255]).unwrap();
+        let mut scratch = Vec::new();
+        let up = crop_with_runs(
+            &solid,
+            (3, 3),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 3,
+                h: 3,
+            },
+            &mut scratch,
+        );
+        assert!(up.as_chunks::<4>().0.iter().all(|px| *px == [9, 8, 7, 255]));
+    }
+
+    #[test]
+    fn worker_view_reuses_crop_scratch_across_frames() {
+        let mut worker = Worker::new(decode_file);
+        let path = fixture("baseline-16x16.jpg");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
+        let first = worker.view(&path, (32, 32), rect).expect("zoom-in view");
+        let capacity = worker.runs.capacity();
+        assert!(capacity > 0, "View populated the worker crop scratch");
+        let second = worker
+            .view(&path, (32, 32), rect)
+            .expect("zoom-in view again");
+        assert_eq!(first, second, "repeated frames are pixel-identical");
+        assert_eq!(
+            worker.runs.capacity(),
+            capacity,
+            "worker reuses scratch across View jobs"
         );
     }
 
