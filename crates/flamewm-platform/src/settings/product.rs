@@ -464,7 +464,7 @@ impl Default for ProductSettings {
             avatar_image: String::new(),
             default_terminal: String::new(),
             start_favorites: String::new(),
-            assistant_enabled: true,
+            assistant_enabled: false,
             assistant_taskbar_icon: true,
             assistant_speech_to_text: false,
             assistant_text_to_speech: false,

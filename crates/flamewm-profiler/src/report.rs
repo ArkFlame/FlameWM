@@ -7,6 +7,7 @@
 use crate::memory::gauge_snapshot;
 use crate::process::{process_delta, smaps_rollup_kb, vmrss_fallback_kb};
 use crate::stats::{SpanAgg, by_highest_count, by_highest_total, by_slowest_single};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::OnceLock;
 
 static PROCESS_OVERRIDE: OnceLock<&'static str> = OnceLock::new();
@@ -269,6 +270,7 @@ fn append_to_profile_dir(text: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(&path)
     {
         use std::io::Write as _;

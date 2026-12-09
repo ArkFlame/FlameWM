@@ -13,6 +13,7 @@ pub mod log_limit;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -151,7 +152,6 @@ pub fn init_process(process_name: &str) {
 /// tests (avoids process-env mutation, which the workspace forbids).
 pub fn init_process_in(dir: &std::path::Path, process_name: &str, is_enabled: bool) {
     let dir = debug_dir_for(Some(dir.as_os_str().to_os_string()));
-    let _ = fs::create_dir_all(&dir);
     let file = file_for_process(process_name).map(|name| dir.join(name));
     let len = file
         .as_deref()
@@ -165,6 +165,7 @@ pub fn init_process_in(dir: &std::path::Path, process_name: &str, is_enabled: bo
     let (true, Some(path)) = (is_enabled, file) else {
         return;
     };
+    let _ = fs::create_dir_all(&dir);
     if let Ok(mut guard) = state().lock() {
         write_line(&path, &session_header(process_name), &mut guard);
     }
@@ -173,7 +174,12 @@ pub fn init_process_in(dir: &std::path::Path, process_name: &str, is_enabled: bo
 const CAP_MARKER: &str = "CAP reached 1MiB, dropping further lines";
 
 fn append_line(path: &std::path::Path, text: &str) {
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+    {
         let _ = writeln!(f, "{text}");
     }
 }
