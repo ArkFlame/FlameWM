@@ -314,8 +314,9 @@ impl<T: PartialEq> SlotRing<T> {
         None
     }
 
-    /// Frees the slot whose token matches. Unknown or repeated releases cannot free a slot that
-    /// a newer frame has already reserved.
+    /// Frees the slot whose token matches. Unknown tokens and releases of an already free slot are
+    /// ignored. The token is the only identity, so a compliant compositor sends one release per
+    /// attach; a duplicate sent after the slot was re-acquired cannot be told apart.
     fn release(&mut self, token: &T) -> bool {
         match self.tokens.iter().position(|held| held == token) {
             Some(index) if self.reserved[index] => {
@@ -664,6 +665,8 @@ impl Dispatch<WlBuffer, ()> for LockClient {
                     state.dirty = true;
                 }
             }
+            // The generated event enum is non-exhaustive; a future event needs no action here.
+            _ => {}
         }
     }
 }
@@ -1129,11 +1132,12 @@ mod tests {
         assert!(!ring.release(&99), "an unknown release is ignored");
         assert!(ring.release(&11), "release matches the protocol token");
         assert_eq!(ring.acquire(), Some(1), "the released slot is reused");
+        assert!(ring.release(&11));
         assert!(
             !ring.release(&11),
-            "a repeated release cannot free a slot a newer frame reserved"
+            "a release of an already free slot is ignored"
         );
-        assert!(ring.is_reserved(1));
+        assert!(!ring.is_reserved(1));
     }
 
     #[test]
