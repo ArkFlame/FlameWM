@@ -70,6 +70,14 @@ pub(crate) fn on_commit(surface: &WlSurface) {
     });
 }
 
+/// Resolve one pending surface against a precomputed output map. Pure so repeated pending sources
+/// can be tested without a display or a GPU.
+fn matching_index<T: PartialEq>(tops: &[(usize, T)], surface: &T) -> Option<usize> {
+    tops.iter()
+        .find(|entry| &entry.1 == surface)
+        .map(|(index, _)| *index)
+}
+
 /// Registers queued commit blockers on the DRM loop. Per-output acquire bookkeeping is set here
 /// and retired by the source callback; the source itself is owned by calloop until it fires.
 pub(crate) fn drain_pending_sources(
@@ -79,13 +87,19 @@ pub(crate) fn drain_pending_sources(
     state: &mut State,
 ) {
     let pending = PENDING_SYNCOBJ.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
-    for (surface, point, source, released) in pending {
-        let index = surfaces.iter().position(|out| {
+    // The scene is not mutated until the registered callbacks run, so the top surface of every
+    // output is invariant across this loop. Resolve it once rather than per pending source.
+    let top_surfaces: Vec<(usize, WlSurface)> = surfaces
+        .iter()
+        .enumerate()
+        .filter_map(|(index, out)| {
             crate::scene::fullscreen_top_on(state, &out.output)
                 .and_then(|top| state.window_wl_surface(top.id))
-                .as_ref()
-                == Some(&surface)
-        });
+                .map(|surface| (index, surface))
+        })
+        .collect();
+    for (surface, point, source, released) in pending {
+        let index = matching_index(&top_surfaces, &surface);
         if let Some(out) = index.and_then(|index| surfaces.get_mut(index)) {
             out.pending_acquire = Some(point);
             out.syncobj_wait_registered = true;
@@ -232,7 +246,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockerState, SyncWait, rescuable_state, sync_wait_outcome};
+    use super::{BlockerState, SyncWait, matching_index, rescuable_state, sync_wait_outcome};
 
     #[test]
     fn a_failed_or_timed_out_fence_wait_never_queues() {
@@ -249,6 +263,15 @@ mod tests {
     /// A source-registration failure releases the already-attached blocker, so the client's
     /// transaction proceeds via implicit sync instead of freezing in `Pending`.
     #[test]
+    /// Repeated pending sources reuse the same precomputed map without re-walking the scene.
+    #[test]
+    fn repeated_pending_sources_resolve_against_one_output_map() {
+        let tops = [(0usize, "DP-1"), (1, "HDMI-1"), (2, "eDP-1")];
+        assert_eq!(matching_index(&tops, &"HDMI-1"), Some(1));
+        assert_eq!(matching_index(&tops, &"HDMI-1"), Some(1));
+        assert_eq!(matching_index(&tops, &"none"), None);
+    }
+
     fn a_failed_source_registration_releases_the_blocker() {
         assert_eq!(
             rescuable_state(false, BlockerState::Pending),

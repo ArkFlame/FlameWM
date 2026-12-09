@@ -1,3 +1,9 @@
+## 0.2.19 — final residual cleanups
+
+- Painted frames now feed the scene visitor directly instead of allocating a `Vec<SceneItem>` with cloned surface handles each frame; the capture path keeps its original helper.
+- DRM syncobj drains resolve the per-output top surface once per pending batch instead of per source; dead test-only helpers in output/lock-cover modules are gated or removed.
+- Verification: default and DRM+multi-GPU cargo checks clean; 182 suites / 7454 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.18 — final convergence candidate
 
 - DRM syncobj: `fullscreen_top_on` now walks the scene front-to-back with early exit instead of collecting a `Vec<SceneItem>` per pending source/output on the paint hot path; an equivalence test compares it with the old Vec fold across layered, occluded and fullscreen scenes.

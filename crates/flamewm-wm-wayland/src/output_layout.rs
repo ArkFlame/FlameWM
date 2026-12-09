@@ -106,22 +106,8 @@ pub(crate) fn physical_size(logical: (i32, i32), percent: u16) -> (i32, i32) {
     (scale(logical.0), scale(logical.1))
 }
 
-/// Places outputs in one row, left to right in the given order, all at `y = 0`.
-#[cfg_attr(not(test), allow(dead_code))] // row origins now come from `origin_after`'s running sum
-pub(crate) fn arrange_row(logical_sizes: &[(i32, i32)]) -> Vec<Rect> {
-    let mut x = 0;
-    logical_sizes
-        .iter()
-        .map(|&(w, h)| {
-            let rect = Rect::new(x, 0, w, h);
-            x += w;
-            rect
-        })
-        .collect()
-}
-
-/// Origin of an output added after `placed` (logical sizes, in row order): the end of the row, as
-/// `arrange_row` would place it. With nothing placed this is the origin `(0, 0)`.
+/// Origin of an output added after `placed` (logical sizes, in row order): the end of the row.
+/// With nothing placed this is the origin `(0, 0)`.
 pub(crate) fn origin_after(placed: &[(i32, i32)], _next: (i32, i32)) -> (i32, i32) {
     // The row starts at x = 0 and each output advances it by its width, so the next origin is the
     // sum of the placed widths; building the whole row of `Rect`s for its last element was waste.
@@ -454,6 +440,20 @@ mod migration_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Test-only row builder: production places outputs with `origin_after`'s running sum, so this
+    // exists solely to turn logical sizes into concrete `Rect`s for layout assertions.
+    fn arrange_row(logical_sizes: &[(i32, i32)]) -> Vec<Rect> {
+        let mut x = 0;
+        logical_sizes
+            .iter()
+            .map(|&(w, h)| {
+                let rect = Rect::new(x, 0, w, h);
+                x += w;
+                rect
+            })
+            .collect()
+    }
 
     #[test]
     fn output_reads_its_own_key_then_the_legacy_wayland_0_key() {

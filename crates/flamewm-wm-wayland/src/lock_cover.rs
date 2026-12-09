@@ -7,7 +7,8 @@
 //! placeholder, and a dead locker leaves its placeholder in place. Desktop input gating is not
 //! here: `session_lock::windows_reachable` closes it for the whole lock, covered or not, so an
 //! uncovered output shows a cover, never the desktop.
-#![allow(dead_code)]
+// Inspection helpers below are `#[cfg(test)]`: only the production mutators are part of the live
+// surface, so no dead test-support methods are compiled into the binary.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -94,21 +95,24 @@ impl LockCover {
         self.covers.remove(output);
     }
 
-    /// How `output` is covered, if at all.
+    /// How `output` is covered, if at all. Test-only inspection of the production cover state.
+    #[cfg(test)]
     #[must_use]
     pub fn cover_for(&self, output: &str) -> Option<CoverKind> {
         self.covers.get(output).copied()
     }
 
     /// Whether every output has an opaque cover, a client surface or a placeholder. An empty
-    /// layout is never complete: nothing is shown.
+    /// layout is never complete: nothing is shown. Test-only inspection.
+    #[cfg(test)]
     #[must_use]
     pub fn is_complete(&self) -> bool {
         !self.outputs.is_empty() && self.outputs.iter().all(|o| self.covers.contains_key(o))
     }
 
     /// Whether every output got a real lock surface from the client. Placeholders keep the session
-    /// opaque but are not a finished lock handshake.
+    /// opaque but are not a finished lock handshake. Test-only inspection.
+    #[cfg(test)]
     #[must_use]
     pub fn all_surfaces(&self) -> bool {
         !self.outputs.is_empty()
@@ -118,7 +122,8 @@ impl LockCover {
                 .all(|o| self.covers.get(o) == Some(&CoverKind::Surface))
     }
 
-    /// Outputs in the layout without any opaque cover, in name order.
+    /// Outputs in the layout without any opaque cover, in name order. Test-only inspection.
+    #[cfg(test)]
     #[must_use]
     pub fn uncovered(&self) -> Vec<&str> {
         self.outputs
@@ -129,7 +134,8 @@ impl LockCover {
     }
 
     /// Outputs still waiting for a client lock surface, in name order. They are already covered by
-    /// an opaque placeholder, so they never show the desktop.
+    /// an opaque placeholder, so they never show the desktop. Test-only inspection.
+    #[cfg(test)]
     #[must_use]
     pub fn placeholder_outputs(&self) -> Vec<&str> {
         self.outputs
