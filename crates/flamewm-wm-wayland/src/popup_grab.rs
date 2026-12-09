@@ -122,7 +122,7 @@ impl State {
             return;
         };
         keyboard.unset_grab(self);
-        if self.pin_focus_to_lock() {
+        if self.pin_focus_to_lock() || self.pin_focus_to_exclusive_layer() {
             return;
         }
         let surface = self.focused.and_then(|id| self.window_wl_surface(id));

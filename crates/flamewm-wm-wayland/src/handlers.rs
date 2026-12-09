@@ -774,6 +774,11 @@ impl XdgShellHandler for State {
             surface.send_popup_done();
             return;
         }
+        // An exclusive layer surface (launcher, OSD) owns the keyboard: a menu grab would steal it.
+        if self.pin_focus_to_exclusive_layer() {
+            surface.send_popup_done();
+            return;
+        }
         let kind = PopupKind::Xdg(surface.clone());
         let Some(root) = find_popup_root_surface(&kind).ok() else {
             surface.send_popup_done();

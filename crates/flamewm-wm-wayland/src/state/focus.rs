@@ -1,4 +1,6 @@
 use super::*;
+use smithay::desktop::layer_map_for_output;
+use smithay::wayland::compositor::{SurfaceAttributes, get_parent, with_states};
 use smithay::wayland::shell::wlr_layer::{
     KeyboardInteractivity, Layer as WlrLayer, LayerSurface as WlrLayerSurface,
     LayerSurfaceCachedState,
@@ -49,6 +51,17 @@ pub(crate) fn layer_keyboard_on_commit(
     LayerKeyboard::Keep
 }
 
+/// Whether a layer may pin the keyboard: exclusive on Top or Overlay and actually mapped. A client
+/// that detaches its buffer keeps its layer role, and smithay keeps the role until destroy, so the
+/// role alone never proves a visible layer.
+pub(crate) fn pins_keyboard(
+    interactivity: KeyboardInteractivity,
+    layer: WlrLayer,
+    mapped: bool,
+) -> bool {
+    mapped && grabs_keyboard(interactivity, layer)
+}
+
 fn layer_keyboard_state(layer: &WlrLayerSurface) -> (KeyboardInteractivity, WlrLayer) {
     smithay::wayland::compositor::with_states(layer.wl_surface(), |states| {
         let mut cached = states.cached_state.get::<LayerSurfaceCachedState>();
@@ -57,16 +70,44 @@ fn layer_keyboard_state(layer: &WlrLayerSurface) -> (KeyboardInteractivity, WlrL
     })
 }
 
+/// The root of a press target: the layer surface itself for any subsurface inside it.
+fn layer_root_of(surface: &WlSurface) -> WlSurface {
+    let mut root = surface.clone();
+    while let Some(parent) = get_parent(&root) {
+        root = parent;
+    }
+    root
+}
+
 impl State {
-    /// The newest live layer that holds the keyboard exclusively, if any.
+    /// A layer is mapped when its output's layer map holds it and it has a committed buffer.
+    fn layer_is_mapped(&self, surface: &WlSurface) -> bool {
+        let has_buffer = with_states(surface, |states| {
+            states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .buffer
+                .is_some()
+        });
+        let out = self.output_handle_of(surface);
+        let in_map = layer_map_for_output(&out)
+            .layers()
+            .any(|layer| layer.layer_surface().wl_surface() == surface);
+        in_map && has_buffer
+    }
+
+    /// The newest live, mapped layer that holds the keyboard exclusively, if any.
     fn exclusive_layer_surface(&self) -> Option<WlSurface> {
         self.layer_shell
             .layer_surfaces()
             .rev()
             .filter(|layer| layer.alive())
             .find_map(|layer| {
+                let surface = layer.wl_surface();
                 let (interactivity, kind) = layer_keyboard_state(&layer);
-                grabs_keyboard(interactivity, kind).then(|| layer.wl_surface().clone())
+                pins_keyboard(interactivity, kind, self.layer_is_mapped(surface))
+                    .then(|| surface.clone())
             })
     }
 
@@ -107,6 +148,13 @@ impl State {
             return;
         };
         let holds = keyboard.current_focus().as_ref() == Some(surface);
+        // An unmapped layer (buffer detached) never takes or keeps the keyboard.
+        if !self.layer_is_mapped(surface) {
+            if holds {
+                self.release_layer_keyboard(surface);
+            }
+            return;
+        }
         let (interactivity, kind) = layer_keyboard_state(&layer);
         match layer_keyboard_on_commit(interactivity, kind, holds) {
             LayerKeyboard::Grant => {
@@ -123,20 +171,22 @@ impl State {
         if self.session_locked {
             return;
         }
-        let Some(surface) = press_focus else {
+        let Some(pressed) = press_focus else {
             return;
         };
-        let Some(layer) = self.live_layer_for(surface) else {
+        // A press can land on a subsurface of the layer; the layer root is what owns focus.
+        let root = layer_root_of(pressed);
+        let Some(layer) = self.live_layer_for(&root) else {
             return;
         };
         let (interactivity, _) = layer_keyboard_state(&layer);
-        if !takes_click_focus(interactivity) {
+        if !takes_click_focus(interactivity) || !self.layer_is_mapped(&root) {
             return;
         }
         if let Some(keyboard) = self.seat.get_keyboard()
-            && keyboard.current_focus().as_ref() != Some(surface)
+            && keyboard.current_focus().as_ref() != Some(&root)
         {
-            keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
+            keyboard.set_focus(self, Some(root), SERIAL_COUNTER.next_serial());
         }
     }
 
@@ -315,6 +365,26 @@ mod layer_keyboard_tests {
             layer_keyboard_on_commit(KeyboardInteractivity::None, WlrLayer::Top, false),
             LayerKeyboard::Keep
         );
+    }
+
+    #[test]
+    fn unmapped_exclusive_layer_never_pins_the_keyboard() {
+        // A launcher that detached its buffer still holds an exclusive role: it must not pin.
+        assert!(!pins_keyboard(
+            KeyboardInteractivity::Exclusive,
+            WlrLayer::Overlay,
+            false
+        ));
+        assert!(pins_keyboard(
+            KeyboardInteractivity::Exclusive,
+            WlrLayer::Overlay,
+            true
+        ));
+        assert!(!pins_keyboard(
+            KeyboardInteractivity::OnDemand,
+            WlrLayer::Overlay,
+            true
+        ));
     }
 
     #[test]
