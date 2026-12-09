@@ -47,6 +47,7 @@ pub mod power_sysfs;
 pub mod pulse;
 pub mod realtime;
 pub mod removable_mounts;
+pub mod sender_pin;
 pub mod themes;
 
 pub use absent_service::AbsentRetry;

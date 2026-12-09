@@ -229,6 +229,8 @@ pub struct NetworkManagerProvider {
     vpn_profiles: BTreeMap<String, vpn::VpnProfile>,
     /// UUIDs of active connections, filled from the root `ActiveConnections` probe.
     vpn_active: BTreeSet<String>,
+    /// The NetworkManager daemon's unique name. Only it may call the SecretAgent object.
+    secret_agent_owner: crate::sender_pin::OwnerPin,
 }
 
 impl NetworkManagerProvider {
@@ -252,6 +254,7 @@ impl NetworkManagerProvider {
             attempts: ConnectAttempts::default(),
             vpn_profiles: BTreeMap::new(),
             vpn_active: BTreeSet::new(),
+            secret_agent_owner: crate::sender_pin::OwnerPin::default(),
         }
     }
 
@@ -369,16 +372,26 @@ impl NetworkManagerProvider {
     pub fn on_ready(&mut self) -> FlameResult<usize> {
         let incoming = RefCell::new(Vec::new());
         let parse_error = RefCell::new(None);
-        let count = self.pump.on_ready_with_object_path(
+        let owner = &mut self.secret_agent_owner;
+        let bus: &BusPump = &self.pump;
+        let count = bus.on_ready_with_object_path(
             SECRET_AGENT_PATH,
-            |message| match parse_secret_agent_call(message) {
-                Ok(call) => {
-                    incoming.borrow_mut().push(Incoming::SecretAgent(call));
-                    MessageDisposition::Handled
+            |message| {
+                let sender = message.sender().map(|value| value.to_string());
+                if !owner.allows(sender.as_deref(), std::time::Instant::now(), || {
+                    crate::sender_pin::name_owner(bus, NETWORK_MANAGER_SERVICE)
+                }) {
+                    return MessageDisposition::Reply(crate::sender_pin::access_denied(message));
                 }
-                Err(error) => {
-                    *parse_error.borrow_mut() = Some(error);
-                    MessageDisposition::Handled
+                match parse_secret_agent_call(message) {
+                    Ok(call) => {
+                        incoming.borrow_mut().push(Incoming::SecretAgent(call));
+                        MessageDisposition::Handled
+                    }
+                    Err(error) => {
+                        *parse_error.borrow_mut() = Some(error);
+                        MessageDisposition::Handled
+                    }
                 }
             },
             |message| {

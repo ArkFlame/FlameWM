@@ -472,13 +472,9 @@ impl NotificationHistory {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temporary = path.with_extension("tmp");
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(encoded.as_bytes())?;
-        // Ordering: flush the temporary file before publishing it with rename; the target must
-        // never become visible with unwritten bytes. Verified here by inspection (no test seam).
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)?;
+        // Owner-only (0600) temporary file, fsynced, then renamed over the target: the target never
+        // becomes visible with unwritten bytes, and the history text is not readable by other users.
+        flamewm_api::safe_config::atomic_write_text(path, &encoded)?;
         self.saved_seq = self.next_seq.saturating_sub(1);
         self.saved_layout = self.layout;
         self.saved_revision = self.revision;
@@ -851,6 +847,25 @@ mod tests {
         let loaded = NotificationHistory::load_file(&path, 5);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.entries().next().unwrap().view.summary, "saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_file_is_owner_only_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_dir("mode");
+        let path = dir.join("notification-history.tsv");
+        let mut history = NotificationHistory::new(5);
+        history.record(view("app", "private", NotificationUrgency::Normal), 1);
+        history.save_file(&path).expect("save history");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

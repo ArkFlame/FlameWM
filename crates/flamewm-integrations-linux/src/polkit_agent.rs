@@ -15,6 +15,8 @@ use dbus::{Message, MessageType};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
 
+use crate::sender_pin::{OwnerPin, access_denied, name_owner};
+
 pub const AUTHORITY_DEST: &str = "org.freedesktop.PolicyKit1";
 pub const AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 pub const AUTHORITY_IFACE: &str = "org.freedesktop.PolicyKit1.Authority";
@@ -26,6 +28,7 @@ const UNREGISTER: &str = "UnregisterAuthenticationAgent";
 const BEGIN: &str = "BeginAuthentication";
 const CANCEL: &str = "CancelAuthentication";
 const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
+const LIMITS_EXCEEDED_ERR: &str = "org.freedesktop.DBus.Error.LimitsExceeded";
 /// polkit error names for `BeginAuthentication` outcomes (polkit `AuthenticationAgent` spec).
 const CANCELLED_ERR: &str = "org.freedesktop.PolicyKit1.Error.Cancelled";
 const FAILED_ERR: &str = "org.freedesktop.PolicyKit1.Error.Failed";
@@ -62,6 +65,9 @@ pub trait AuthPrompt {
 
 /// Default bound on prompt events the shell has not drained yet.
 pub const MAX_QUEUED_EVENTS: usize = 16;
+/// Most `BeginAuthentication` calls that may wait on a prompt at once. Calls past this are refused
+/// with `LimitsExceeded` before any prompt is shown.
+pub const MAX_PENDING_REQUESTS: usize = MAX_QUEUED_EVENTS;
 
 /// Typed event the shell drains from `PolkitEventQueue` and turns into UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,6 +385,13 @@ pub fn handle_agent_call(
         // The reply is deferred: `Handled` here, the real answer is queued by `finish`/`cancel`.
         BEGIN => {
             return match parse_begin(&message.get_items()) {
+                Ok(_) if sessions.len() >= MAX_PENDING_REQUESTS => {
+                    MessageDisposition::Reply(error_named(
+                        message,
+                        LIMITS_EXCEEDED_ERR,
+                        "too many pending authentication requests",
+                    ))
+                }
                 Ok(req) => match sessions.begin(prompt, req, Replies::for_call(message)) {
                     Ok(()) => MessageDisposition::Handled,
                     Err(error) => MessageDisposition::Reply(error_reply(message, &error)),
@@ -618,6 +631,19 @@ pub struct PolkitAgent {
     session_id: String,
     sessions: AgentSessions,
     queue: PolkitEventQueue,
+    /// The polkit daemon's unique name. Only it may send `BeginAuthentication`/`CancelAuthentication`.
+    authority: OwnerPin,
+}
+
+/// Whether `message` is a polkit request that must come from the authority.
+fn is_authority_request(message: &Message) -> bool {
+    message.msg_type() == MessageType::MethodCall
+        && message
+            .interface()
+            .is_some_and(|iface| iface.to_string() == AGENT_IFACE)
+        && message
+            .member()
+            .is_some_and(|member| matches!(member.to_string().as_str(), BEGIN | CANCEL))
 }
 
 impl PolkitAgent {
@@ -647,6 +673,7 @@ impl PolkitAgent {
             session_id: session_id.to_owned(),
             sessions: AgentSessions::default(),
             queue: PolkitEventQueue::default(),
+            authority: OwnerPin::default(),
         })
     }
 
@@ -664,11 +691,23 @@ impl PolkitAgent {
             pump,
             sessions,
             queue,
+            authority,
             ..
         } = self;
-        let visited = pump.on_ready_with_object_path(
+        let bus: &BusPump = pump;
+        let visited = bus.on_ready_with_object_path(
             AGENT_PATH,
-            |message| handle_agent_call(sessions, queue, message),
+            |message| {
+                let sender = message.sender().map(|value| value.to_string());
+                if is_authority_request(message)
+                    && !authority.allows(sender.as_deref(), Instant::now(), || {
+                        name_owner(bus, AUTHORITY_DEST)
+                    })
+                {
+                    return MessageDisposition::Reply(access_denied(message));
+                }
+                handle_agent_call(sessions, queue, message)
+            },
             |_| MessageDisposition::Unhandled,
         )?;
         sessions.expire(queue, Instant::now(), PROMPT_TIMEOUT);
@@ -1102,6 +1141,33 @@ mod tests {
             queue.drain().collect::<Vec<_>>(),
             vec![PolkitEvent::Show(first)]
         );
+    }
+
+    #[test]
+    fn pending_cap_refuses_begin_with_limits_exceeded_before_prompting() {
+        let mut sessions = AgentSessions::default();
+        let mut queue = PolkitEventQueue::with_capacity(MAX_PENDING_REQUESTS + 1);
+        for n in 0..MAX_PENDING_REQUESTS {
+            let cookie = format!("cap{n}");
+            let request = parse_begin(&begin_items(&cookie)).expect("parse");
+            sessions
+                .begin(&mut queue, request, replies(&cookie))
+                .expect("under cap");
+        }
+        queue.drain().for_each(drop);
+        let extra = call(BEGIN, &begin_items("cap-extra"));
+        match handle_agent_call(&mut sessions, &mut queue, &extra) {
+            MessageDisposition::Reply(mut reply) => {
+                let name = reply
+                    .as_result()
+                    .err()
+                    .and_then(|error| error.name().map(str::to_owned));
+                assert_eq!(name.as_deref(), Some(LIMITS_EXCEEDED_ERR));
+            }
+            _ => panic!("expected an error reply"),
+        }
+        assert_eq!(sessions.len(), MAX_PENDING_REQUESTS);
+        assert!(queue.is_empty());
     }
 
     #[test]

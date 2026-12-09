@@ -22,6 +22,7 @@ use flamewm_api::{FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
 
 use crate::bluetooth::{BLUEZ_SERVICE, address_from_path, device_name, device_props_message};
+use crate::sender_pin::{OwnerPin, access_denied, name_owner};
 
 pub const AGENT_MANAGER_IFACE: &str = "org.bluez.AgentManager1";
 pub const AGENT_MANAGER_PATH: &str = "/org/bluez";
@@ -450,6 +451,8 @@ pub struct BluetoothAgent {
     names: BTreeMap<String, String>,
     /// In-flight `GetAll` calls: reply serial to device path.
     lookups: BTreeMap<u32, String>,
+    /// The `BlueZ` daemon's unique name. Only it may call the agent object.
+    bluez: OwnerPin,
 }
 
 impl BluetoothAgent {
@@ -471,6 +474,7 @@ impl BluetoothAgent {
             prompts: PromptQueue::default(),
             names: BTreeMap::new(),
             lookups: BTreeMap::new(),
+            bluez: OwnerPin::default(),
         })
     }
 
@@ -548,10 +552,18 @@ impl BluetoothAgent {
             prompts,
             names,
             lookups,
+            bluez,
         } = self;
-        let visited = pump.on_ready_with_object_path(
+        let bus: &BusPump = pump;
+        let visited = bus.on_ready_with_object_path(
             AGENT_PATH,
-            |message| handle_agent_call(message, prompts, now),
+            |message| {
+                let sender = message.sender().map(|value| value.to_string());
+                if !bluez.allows(sender.as_deref(), now, || name_owner(bus, BLUEZ_SERVICE)) {
+                    return MessageDisposition::Reply(access_denied(message));
+                }
+                handle_agent_call(message, prompts, now)
+            },
             |message| take_name_reply(message, names, lookups),
         )?;
         self.resolve_names()?;
