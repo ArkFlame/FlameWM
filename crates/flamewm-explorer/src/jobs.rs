@@ -264,7 +264,7 @@ pub fn staging_count() -> usize {
     }
 }
 
-fn rename_into(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+pub(crate) fn rename_into(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
     let flags = if replace { RenameFlags::empty() } else { RenameFlags::NOREPLACE };
     renameat_with(CWD, from, CWD, to, flags).map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))
 }

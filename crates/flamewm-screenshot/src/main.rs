@@ -380,6 +380,24 @@ fn selection(
     }
 }
 
+/// Creates the output file exclusively (mode 0600) so that this process owns it. An existing
+/// file, including one that appears between a check and this call, is refused and left untouched.
+fn claim_output(path: &Path) -> Result<(), String> {
+    ensure_parent(path)?;
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(format!("output already exists: {}", path.display()))
+        }
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 fn record_video(
     rect: Rect,
     duration: u64,
@@ -389,22 +407,38 @@ fn record_video(
     source_kind: record::SourceKind,
     output_size: (u32, u32),
 ) -> Result<record::Stats, String> {
-    if path.exists() {
-        return Err(format!("output already exists: {}", path.display()));
-    }
-    ensure_parent(path)?;
+    // The claimed file is always one this process created, so every failure path below may
+    // remove it without risking a foreign file. ffmpeg overwrites that empty file with -y.
+    claim_output(path)?;
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-    let args = record::encoder_args(extension, fps, (rect.w, rect.h), audio_source)?;
-    let mut child = std::process::Command::new("ffmpeg")
+    let args = match record::encoder_args(extension, fps, (rect.w, rect.h), audio_source) {
+        Ok(args) => args,
+        Err(e) => {
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+    };
+    let mut child = match std::process::Command::new("ffmpeg")
         .args(args)
-        .arg("-n")
+        .arg("-y")
         .arg(path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| record::ffmpeg_spawn_error(&e))?;
-    let mut stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
+    {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = fs::remove_file(path);
+            return Err(record::ffmpeg_spawn_error(&e));
+        }
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(path);
+        return Err("ffmpeg stdin unavailable".into());
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let indicator = notify::recording_indicator(stop.clone());
     if indicator.is_none() {
@@ -823,6 +857,52 @@ mod tests {
         assert_eq!(options.output.as_deref(), Some(custom.as_path()));
         new_file(options.output.as_ref().unwrap(), b"custom").expect("custom path");
         assert_eq!(fs::read(&custom).unwrap(), b"custom");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_output_refuses_a_preexisting_file_and_leaves_it_untouched() {
+        let dir = scratch("claim");
+        let existing = dir.join("foreign.mp4");
+        fs::write(&existing, b"someone else's clip").unwrap();
+        let error = claim_output(&existing).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(fs::read(&existing).unwrap(), b"someone else's clip");
+
+        let fresh = dir.join("new/own.mp4");
+        claim_output(&fresh).expect("fresh claim");
+        assert_eq!(fs::read(&fresh).unwrap().len(), 0);
+        let mode = fs::metadata(&fresh).unwrap().permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_video_never_removes_a_preexisting_file() {
+        let dir = scratch("record-exists");
+        let existing = dir.join("clip.webm");
+        fs::write(&existing, b"keep me").unwrap();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 8,
+        };
+        let error = record_video(
+            rect,
+            1,
+            10,
+            &existing,
+            None,
+            record::SourceKind::X11,
+            (8, 8),
+        )
+        .unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(fs::read(&existing).unwrap(), b"keep me");
         let _ = fs::remove_dir_all(&dir);
     }
 

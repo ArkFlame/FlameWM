@@ -129,9 +129,15 @@ impl ExplorerApp {
     pub(crate) fn compress_selected(&mut self) {
         let paths=self.selected_files();
         if paths.is_empty() {return;}
-        // Ark requires either a filename or --autofilename; without it the dialog only shows an error.
-        match Command::new("ark").args(["--add","--autofilename","zip"]).args(&paths).spawn() {
-            Ok(_)=>self.model.status="Opened Ark compression dialog".into(),
+        // Same validation as every other archive call: refuses relative paths and option-like names.
+        let dir=self.model.tab().path().to_path_buf();
+        let archive=crate::archive::unique_archive_name(&dir,&crate::archive::default_archive_base(&paths),"zip");
+        let args=match crate::archive::compress_args(&archive,&paths) {
+            Ok(args)=>args,
+            Err(e)=>{self.model.status=e;return;}
+        };
+        match Command::new("ark").args(&args).spawn() {
+            Ok(_)=>self.model.status=format!("Compressing to {}",archive.display()),
             Err(e)=>self.model.status=format!("Ark unavailable: {e}"),
         }
     }

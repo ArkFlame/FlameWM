@@ -19,7 +19,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 
-use crate::jobs::{CancellationToken, TransferSink};
+use crate::jobs::{CancellationToken, TransferSink, rename_into};
 
 pub const ARK_INTERFACE: &str = "org.kde.ark.DndExtract";
 pub const ARK_METHOD: &str = "extractSelectedFilesTo";
@@ -228,19 +228,31 @@ fn join_reader(handle: &mut Option<thread::JoinHandle<String>>) -> String {
 }
 
 /// Name in `dir` that is not taken yet: `name`, then `name (2)`, `name (3)`, ...
+/// A dangling symlink counts as taken, because a rename would replace it.
 #[must_use]
 pub fn free_name(dir: &Path, name: &str) -> String {
-    if !dir.join(name).exists() {
-        return name.to_string();
-    }
+    free_name_from(dir, name, 1).map_or_else(|| name.to_string(), |(_, candidate)| candidate)
+}
+
+/// First free candidate whose counter is at least `from` (1 is the plain name).
+/// Returns the counter used, so a caller that loses a race can continue after it.
+fn free_name_from(dir: &Path, name: &str, from: u32) -> Option<(u32, String)> {
     let (stem, ext) = match name.rfind('.') {
         Some(index) if index > 0 => (&name[..index], &name[index..]),
         _ => (name, ""),
     };
-    (2_u32..=u32::MAX)
-        .map(|n| format!("{stem} ({n}){ext}"))
-        .find(|candidate| !dir.join(candidate).exists())
-        .unwrap_or_else(|| name.to_string())
+    (from..=u32::MAX)
+        .map(|n| {
+            (
+                n,
+                if n == 1 {
+                    name.to_string()
+                } else {
+                    format!("{stem} ({n}){ext}")
+                },
+            )
+        })
+        .find(|(_, candidate)| dir.join(candidate).symlink_metadata().is_err())
 }
 
 fn nonce() -> u128 {
@@ -271,9 +283,23 @@ fn commit(
         if !safe_file_name(&name) {
             continue;
         }
-        let final_name = free_name(dest, &name);
-        std::fs::rename(entry.path(), dest.join(&final_name))
-            .map_err(|error| ExtractError::Failed(format!("moving {name}: {error}")))?;
+        // NOREPLACE rename: a name taken after the check (racing writer, dangling
+        // symlink) yields EEXIST and the next free name is tried, never an overwrite.
+        let mut counter = 1;
+        let final_name = loop {
+            let Some((used, candidate)) = free_name_from(dest, &name, counter) else {
+                return Err(ExtractError::Failed(format!("no free name for {name}")));
+            };
+            match rename_into(&entry.path(), &dest.join(&candidate), false) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    counter = used + 1;
+                }
+                Err(error) => {
+                    return Err(ExtractError::Failed(format!("moving {name}: {error}")));
+                }
+            }
+        };
         created.push(final_name);
         sink.item_done();
     }
@@ -568,6 +594,36 @@ mod tests {
         std::fs::write(dir.join("a (2).txt"), b"").expect("seed");
         assert_eq!(free_name(&dir, "a.txt"), "a (3).txt");
         assert_eq!(free_name(&dir, ".hidden"), ".hidden");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dangling_symlink_at_target_name_is_not_replaced() {
+        let dir = temp_dir("dangling");
+        std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("a.txt")).expect("link");
+        assert_eq!(free_name(&dir, "a.txt"), "a (2).txt");
+
+        let stage = dir.join("stage");
+        std::fs::create_dir_all(&stage).expect("stage");
+        std::fs::write(stage.join("a.txt"), b"new").expect("seed");
+        let report =
+            commit(&stage, &dir, &CancellationToken::new(), &mut |_: u64| {}).expect("commit");
+        assert_eq!(report.created, vec!["a (2).txt".to_string()]);
+        let link = dir.join("a.txt").symlink_metadata().expect("link kept");
+        assert!(link.file_type().is_symlink());
+        assert_eq!(std::fs::read(dir.join("a (2).txt")).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn noreplace_rename_refuses_existing_target() {
+        let dir = temp_dir("noreplace");
+        std::fs::write(dir.join("from.txt"), b"src").expect("seed");
+        std::fs::write(dir.join("to.txt"), b"keep").expect("seed");
+        let err = rename_into(&dir.join("from.txt"), &dir.join("to.txt"), false)
+            .expect_err("must not replace");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.join("to.txt")).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
