@@ -101,8 +101,36 @@ pub fn append_record(path: &Path, record: &FailureRecord) -> io::Result<()> {
         }
     }
     rotate_if_oversized(path)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = open_log_no_follow(path)?;
     writeln!(file, "{}", record.to_log_line())
+}
+
+/// Opens the log for append and refuses to follow a symlink at its final component. The `/tmp`
+/// fallback is shared between local users, so a planted symlink must never redirect the append.
+/// The pre-check gives a clear error everywhere; on Linux x86_64 and aarch64 `O_NOFOLLOW` also
+/// closes the check-then-open window. New files are created mode 0600.
+fn open_log_no_follow(path: &Path) -> io::Result<fs::File> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to follow symlink at {}", path.display()),
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+        // Linux asm-generic value of O_NOFOLLOW (0o400000); other ABIs rely on the pre-check.
+        if cfg!(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) {
+            options.custom_flags(0o400_000);
+        }
+    }
+    options.open(path)
 }
 
 /// Move `path` to its `.1` sibling when the file has reached the size cap. An existing rotated
@@ -522,6 +550,74 @@ mod tests {
         assert!(line.contains("still_works=\"\""), "{line}");
         assert!(line.contains("degraded=\"\""), "{line}");
         assert!(line.ends_with("fallback_taken=false"), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn symlink_test_record() -> FailureRecord {
+        FailureRecord::at_now(
+            "pam",
+            FailureCode::SubsystemError,
+            "symlink probe",
+            BlastRadius::default(),
+            false,
+        )
+    }
+
+    /// A planted symlink at the log path must be refused, and its target must not be appended to.
+    #[cfg(unix)]
+    #[test]
+    fn append_record_refuses_a_planted_symlink_and_leaves_its_target_alone() {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-symlink-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep\n").expect("victim file");
+        let log = dir.join("session.log");
+        std::os::unix::fs::symlink(&victim, &log).expect("planted symlink");
+
+        let error = append_record(&log, &symlink_test_record())
+            .expect_err("a symlink at the log path must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "keep\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dangling symlink must not let the open create the target file either.
+    #[cfg(unix)]
+    #[test]
+    fn append_record_does_not_create_a_symlink_target() {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-symlink-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let target = dir.join("created-by-follow.txt");
+        let log = dir.join("session.log");
+        std::os::unix::fs::symlink(&target, &log).expect("planted symlink");
+
+        assert!(append_record(&log, &symlink_test_record()).is_err());
+        assert!(!target.exists(), "the symlink target must not be created");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new log is created private to its owner, never world-readable.
+    #[cfg(unix)]
+    #[test]
+    fn append_record_creates_the_log_mode_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("flamewm-log-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let log = dir.join("session.log");
+
+        append_record(&log, &symlink_test_record()).expect("append to fresh log");
+        let mode = std::fs::metadata(&log)
+            .expect("log metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

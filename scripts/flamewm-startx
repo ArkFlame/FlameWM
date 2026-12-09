@@ -2,7 +2,17 @@
 # flamewm-startx: start FlameWM from a console with startx/xinit, no display manager needed.
 # POSIX sh. Hands the shipped X11 session wrapper to startx as the client, so the
 # same fallback chain, failure record and logs apply as for a display-manager login.
+# Find the wrapper next to this script: installed layout is bin/ -> ../libexec/flamewm, source tree is scripts/.
+# Falls back to the packaged /usr path.
+self=$0
+case $self in */*) ;; *) self=$(command -v "$self" 2>/dev/null || printf '%s' "$self") ;; esac
+here=$(cd "$(dirname "$self")" 2>/dev/null && pwd -P) || here=
 WRAPPER=/usr/libexec/flamewm/flamewm-session-wrapper
+if [ -n "$here" ]; then
+    for cand in "$here/../libexec/flamewm/flamewm-session-wrapper" "$here/flamewm-session-wrapper"; do
+        if [ -x "$cand" ]; then WRAPPER=$cand; break; fi
+    done
+fi
 
 # Answer help before startx runs: startx would start an X server and hand --help to the wrapper.
 case "${1:-}" in

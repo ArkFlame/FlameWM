@@ -22,6 +22,7 @@ REF=
 DRY_RUN=0
 UNINSTALL=0
 YES=0
+ALLOW_UNVERIFIED=0
 NEED_SUDO=0
 PM=
 TMP=
@@ -32,14 +33,18 @@ die() { printf 'flamewm-install: error: %s\n' "$*" >&2; exit 1; }
 
 usage() {
     cat <<'EOF'
-usage: install.sh [--prefix DIR] [--ref TAG|BRANCH] [--dry-run] [--uninstall] [--yes] [-h]
+usage: install.sh [--prefix DIR] [--ref TAG|BRANCH] [--dry-run] [--uninstall] [--yes] [--allow-unverified] [-h]
 
-  --prefix DIR   install root (default /usr/local as root, otherwise ~/.local)
-  --ref REF      release tag or branch (default: latest release tag, else main)
-  --dry-run      print every action and change nothing
-  --uninstall    remove the files recorded in the install manifest under --prefix
-  --yes          do not prompt (implied when there is no terminal)
-  -h             show this help
+  --prefix DIR        install root (default /usr/local as root, otherwise ~/.local)
+  --ref REF           release tag or branch (default: latest release tag, else main)
+  --dry-run           print every action and change nothing
+  --uninstall         remove the files recorded in the install manifest under --prefix
+  --yes               do not prompt (implied when there is no terminal)
+  --allow-unverified  install a release .deb even when SHA256SUMS is missing or has no entry for it
+                      (default: refuse). A checksum that is present and mismatched always refuses.
+  -h                  show this help
+
+Source builds (no release .deb) must run as your user, not root: sudo is used only for install steps.
 EOF
 }
 
@@ -103,12 +108,14 @@ fetch_release() {
     say "release artifact $DEB from $REF"
     run curl -fsSL -o "$TMP/$DEB" "$base/$DEB"
     if [ "$DRY_RUN" = 1 ]; then
-        say "would verify $DEB against SHA256SUMS when published"
-    elif curl -fsSL -o "$TMP/SHA256SUMS" "$base/SHA256SUMS" 2>/dev/null; then
+        say "would verify $DEB against SHA256SUMS (refused when missing unless --allow-unverified)"
+    elif curl -fsSL -o "$TMP/SHA256SUMS" "$base/SHA256SUMS" 2>/dev/null && grep -qF "  $DEB" "$TMP/SHA256SUMS"; then
         (cd "$TMP" && grep -F "  $DEB" SHA256SUMS | sha256sum -c -) || die "checksum verification failed for $DEB"
         say "checksum verified"
+    elif [ "$ALLOW_UNVERIFIED" = 1 ]; then
+        say "warning: $DEB is not checksum-verified (no SHA256SUMS entry for $REF; --allow-unverified)"
     else
-        say "no SHA256SUMS published for $REF; $DEB is not checksum-verified"
+        die "no SHA256SUMS entry for $DEB in $REF; refusing to install an unverified package (pass --allow-unverified to override)"
     fi
 }
 
@@ -154,8 +161,8 @@ install_stage() {
         return
     fi
     if [ "$PREFIX" != /usr ]; then
-        # The session .desktop entries hard-code /usr paths; point them at PREFIX.
-        run find "$STAGE/usr/share" -name '*.desktop' -exec sed -i "s|/usr/|$PREFIX/|g" {} +
+        # The session .desktop entries and the dbus portal service hard-code /usr paths; point them at PREFIX.
+        run find "$STAGE/usr/share" \( -name '*.desktop' -o -name '*.service' \) -exec sed -i "s|/usr/|$PREFIX/|g" {} +
     fi
     find "$STAGE" \( -type f -o -type l \) >"$TMP/files"
     : >"$TMP/installed"
@@ -164,8 +171,9 @@ install_stage() {
         case $rel in
             usr/*) dst=$PREFIX/${rel#usr/} ;;
             etc/*)
-                if [ "$PREFIX" != /usr ]; then
-                    say "skipped $rel: system config needs /etc and root; copy it by hand if you want it"
+                # System config (e.g. the lock screen PAM stack) is installed whatever the prefix, but only as root.
+                if [ "$(id -u)" != 0 ]; then
+                    say "WARNING: $rel NOT installed (system config needs root). As root run: install -m 0644 $f /$rel"
                     continue
                 fi
                 dst=/$rel ;;
@@ -175,7 +183,10 @@ install_stage() {
         [ -x "$f" ] && mode=0755
         priv mkdir -p "$(dirname "$dst")"
         priv install -m "$mode" "$f" "$dst"
-        printf '%s\n' "$dst" >>"$TMP/installed"
+        case $dst in
+            "$PREFIX"/*) printf '%s\n' "$dst" >>"$TMP/installed" ;;
+            *) say "installed $dst (system config; not in the manifest, remove it by hand)" ;;
+        esac
     done <"$TMP/files"
     priv mkdir -p "$(dirname "$MANIFEST")"
     priv install -m 0644 "$TMP/installed" "$MANIFEST"
@@ -184,6 +195,14 @@ install_stage() {
 
 uninstall() {
     [ -f "$MANIFEST" ] || die "no install manifest at $MANIFEST; nothing to remove"
+    # Check every line before removing anything: only paths under PREFIX, and no '..' components.
+    while IFS= read -r path; do
+        case $path in *..*) die "refusing to remove $path: manifest entry contains '..'" ;; esac
+        case $path in
+            "$PREFIX"/*) ;;
+            *) die "refusing to remove $path: manifest entry is not under $PREFIX" ;;
+        esac
+    done <"$MANIFEST"
     while IFS= read -r path; do
         priv rm -f "$path"
     done <"$MANIFEST"
@@ -206,6 +225,7 @@ main() {
             --dry-run) DRY_RUN=1; shift ;;
             --uninstall) UNINSTALL=1; shift ;;
             --yes) YES=1; shift ;;
+            --allow-unverified) ALLOW_UNVERIFIED=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) usage >&2; die "unknown argument: $1" ;;
         esac
@@ -284,6 +304,10 @@ main() {
         run dpkg-deb -x "$TMP/$DEB" "$STAGE"
     else
         say "artifact: source ($REF)"
+        # The build runs build.rs and proc-macros from the clone; keep that out of root's hands.
+        if [ "$(id -u)" = 0 ] && [ "$DRY_RUN" = 0 ]; then
+            die "refusing to build as root: run install.sh as your user (sudo is used only for install steps), or use the release .deb"
+        fi
         confirm
         install_build_deps
         need git "install git"

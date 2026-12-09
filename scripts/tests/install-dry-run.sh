@@ -58,6 +58,16 @@ if sh "$INSTALL" --bogus >/dev/null 2>&1; then
     fail "unknown argument was accepted"
 fi
 
+usage_out=$(sh "$INSTALL" -h) || fail "install.sh -h exited non-zero"
+expect "--allow-unverified" "$usage_out"
+
+out=$(plan debian --ref v1.2.3 --allow-unverified) || fail "allow-unverified dry-run exited non-zero"
+expect "artifact: release (v1.2.3)" "$out"
+
+# flamewm-startx must answer help before it reaches startx or the wrapper.
+startx_out=$(sh "$ROOT/scripts/flamewm-startx" --help) || fail "flamewm-startx --help exited non-zero"
+expect "usage: flamewm-startx" "$startx_out"
+
 after=$(find "$WORK" | sort)
 [ "$before" = "$after" ] || fail "--dry-run changed the filesystem"
 [ ! -e "$WORK/prefix" ] || fail "--dry-run created the prefix"

@@ -49,7 +49,10 @@ impl Drop for PasswordBuffer {
     }
 }
 
-fn wipe(text: &mut String) {
+/// Overwrites a secret string's bytes before releasing its allocation. Shared by every type in the
+/// crate that holds typed secret text (the PAM answers, the reply buffers), so the wipe rule lives
+/// in one place. It only covers Rust-owned memory; copies made by libpam are out of its reach.
+pub(crate) fn wipe(text: &mut String) {
     // Overwrite the bytes in place before releasing the allocation.
     let mut bytes = std::mem::take(text).into_bytes();
     bytes.fill(0);

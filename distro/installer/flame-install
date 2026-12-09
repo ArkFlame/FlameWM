@@ -172,6 +172,8 @@ for f in "$TARGET"/etc/lightdm/lightdm.conf.d/*.conf "$TARGET"/etc/sudoers.d/*; 
     [[ -f "$f" ]] || continue
     if grep -q 'flamelive' "$f"; then run rm -f "$f"; fi
 done
+# Live-only polkit rule (installed counterpart of distro/overlay/etc/polkit-1/rules.d/40-flamede-live.rules).
+run rm -f "$TARGET/etc/polkit-1/rules.d/40-flamede-live.rules"
 if ((DRY)); then
     log "[dry-run] would remove account flamelive if present"
 elif chroot "$TARGET" id flamelive >/dev/null 2>&1; then

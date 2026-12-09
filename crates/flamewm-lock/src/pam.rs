@@ -1,7 +1,10 @@
 //! PAM authentication loaded with `dlopen`, so no build-time libpam dependency
 //! exists. Every failure path resolves to a non-unlocked outcome.
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
 use std::ptr;
+
+use crate::secret::wipe;
 
 pub const SERVICE: &str = "flamewm-lock";
 const LIBRARY_NAMES: [&str; 2] = ["libpam.so.0", "libpam.so"];
@@ -96,15 +99,12 @@ pub fn pam_failure_blast_radius() -> flamewm_session_core::diagnostics::BlastRad
 /// Appends one typed failure record for a PAM or session-lock backend failure. This is pure
 /// diagnostics: it never changes the lock decision and never writes the typed password.
 pub fn record_failure(stage: &str, cause: impl std::fmt::Display) {
-    use flamewm_session_core::diagnostics::{
-        FailureCode, FailureRecord, append_record, session_log_path,
-    };
-    let fallback = std::path::PathBuf::from("/tmp/flamewm-session.log");
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let log = session_log_path(
+    use flamewm_session_core::diagnostics::{FailureCode, FailureRecord, append_record};
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let log = failure_log_path(
         std::env::var_os("XDG_STATE_HOME").as_deref(),
         home.as_deref(),
-        &fallback,
+        current_uid(),
     );
     let record = FailureRecord::at_now(
         stage,
@@ -116,6 +116,19 @@ pub fn record_failure(stage: &str, cause: impl std::fmt::Display) {
     if let Err(error) = append_record(&log, &record) {
         eprintln!("flamewm-lock: failure record write failed: {error}");
     }
+}
+
+/// Where failure records go: the XDG or HOME session log, else the per-uid `/tmp` fallback. The
+/// fallback is per user so one local account cannot direct another user's records.
+#[must_use]
+pub fn failure_log_path(xdg_state_home: Option<&OsStr>, home: Option<&Path>, uid: u32) -> PathBuf {
+    let fallback = flamewm_session_core::diagnostics::fallback_log_path(uid);
+    flamewm_session_core::diagnostics::session_log_path(xdg_state_home, home, &fallback)
+}
+
+fn current_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { geteuid() }
 }
 
 /// Runs the transaction and maps every outcome to a lock decision.
@@ -233,9 +246,31 @@ impl Drop for DynamicPam {
     }
 }
 
+/// Typed answers handed to libpam through `appdata`. The password copy is wiped on drop. Residual
+/// risk, owned by libpam: the module may keep its own copy of the password it was given during the
+/// call, and `pam_end` does not scrub it. Rust cannot reach those bytes, so they are not wiped here.
 struct Answers {
     username: String,
     password: String,
+}
+
+impl Drop for Answers {
+    fn drop(&mut self) {
+        wipe(&mut self.password);
+        wipe(&mut self.username);
+    }
+}
+
+/// Reply strings built for one conversation call. libpam receives its own calloc'd copies, so
+/// these intermediates are wiped on every exit path, including the early `PAM_BUF_ERR` returns.
+struct Replies(Vec<Option<String>>);
+
+impl Drop for Replies {
+    fn drop(&mut self) {
+        for reply in self.0.iter_mut().flatten() {
+            wipe(reply);
+        }
+    }
 }
 
 struct LibPamSession<'a> {
@@ -307,32 +342,36 @@ unsafe extern "C" fn conversation(
         // SAFETY: `message` was checked non-null above.
         styles.push(unsafe { (*message).msg_style });
     }
-    let replies = match build_replies(&styles, &answers.password, &answers.username) {
-        Ok(replies) => replies,
-        Err(code) => return code,
-    };
+    let replies = Replies(
+        match build_replies(&styles, &answers.password, &answers.username) {
+            Ok(replies) => replies,
+            Err(code) => return code,
+        },
+    );
     // SAFETY: calloc returns zeroed memory; libpam releases it with free().
     let array =
         unsafe { calloc(count_usize, std::mem::size_of::<PamResponse>()) }.cast::<PamResponse>();
     if array.is_null() {
         return PAM_BUF_ERR;
     }
-    for (index, reply) in replies.iter().enumerate() {
+    for (index, reply) in replies.0.iter().enumerate() {
         let Some(text) = reply else { continue };
-        let bytes = text.as_bytes();
-        // SAFETY: allocates bytes.len() + 1 zeroed bytes for a NUL-terminated copy.
-        let buffer = unsafe { calloc(bytes.len() + 1, 1) }.cast::<c_char>();
+        let len = text.len();
+        // SAFETY: allocates len + 1 zeroed bytes for a NUL-terminated copy.
+        let buffer = unsafe { calloc(len + 1, 1) }.cast::<c_char>();
         if buffer.is_null() {
             // SAFETY: `array` and earlier buffers were allocated by calloc above.
             unsafe { free_responses(array, count_usize) };
             return PAM_BUF_ERR;
         }
-        // SAFETY: `buffer` has room for bytes.len() bytes; `array[index]` is in range.
+        // SAFETY: `buffer` has room for `len` bytes; `array[index]` is in range. `text` lives
+        // until `replies` is dropped at the end of this call, after libpam has its copy.
         unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.cast::<u8>(), bytes.len());
+            ptr::copy_nonoverlapping(text.as_ptr(), buffer.cast::<u8>(), len);
             (*array.add(index)).resp = buffer;
         }
     }
+    // `replies` (and every intermediate password string) is wiped when this function returns.
     // SAFETY: `responses` was checked non-null; libpam takes ownership of `array`.
     unsafe { *responses = array };
     PAM_SUCCESS
@@ -400,6 +439,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn calloc(count: usize, size: usize) -> *mut c_void;
     fn free(pointer: *mut c_void);
+    fn geteuid() -> u32;
 }
 
 #[cfg(test)]
@@ -500,6 +540,26 @@ mod tests {
             assert_eq!(run_flow(&mut session), Outcome::Denied);
             assert_eq!(session.ended_with, Some(PAM_AUTH_ERR));
         }
+    }
+
+    #[test]
+    fn failure_log_prefers_xdg_then_home_then_per_uid_fallback() {
+        assert_eq!(
+            failure_log_path(
+                Some(OsStr::new("/xdg/state")),
+                Some(Path::new("/home/a")),
+                1000
+            ),
+            PathBuf::from("/xdg/state/flamewm/session.log")
+        );
+        assert_eq!(
+            failure_log_path(None, Some(Path::new("/home/a")), 1000),
+            PathBuf::from("/home/a/.local/state/flamewm/session.log")
+        );
+        // No HOME and no XDG: never the shared fixed /tmp name, always the caller's uid.
+        let fallback = failure_log_path(None, None, 1234);
+        assert_eq!(fallback, PathBuf::from("/tmp/flamewm-session-1234.log"));
+        assert_ne!(fallback, PathBuf::from("/tmp/flamewm-session.log"));
     }
 
     #[test]
