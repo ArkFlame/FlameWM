@@ -358,32 +358,53 @@ pub(crate) struct FullscreenTop<'a> {
     pub occluded: bool,
 }
 
+/// Folds a front-to-back stream until its first managed owner. `feed` calls `emit` in order and
+/// stops as soon as `emit` returns `true`. No allocation and no visit below the first managed owner.
+#[cfg(any(feature = "drm", test))]
+fn first_managed_owner(
+    feed: impl FnOnce(&mut dyn FnMut(SceneItem) -> bool),
+) -> Option<(WindowId, bool)> {
+    let mut found = None;
+    let mut above = false;
+    feed(&mut |item| match item {
+        SceneItem::Managed(id) => {
+            found = Some((id, above));
+            true
+        }
+        _ => {
+            above = true;
+            false
+        }
+    });
+    found
+}
+
 #[cfg(feature = "drm")]
 pub(crate) fn fullscreen_top_on<'a>(
     state: &'a State,
     output: &Output,
 ) -> Option<FullscreenTop<'a>> {
-    let mut above = false;
-    for item in front_to_back_on(state, output) {
-        match item {
-            SceneItem::Managed(id) => {
-                let window = state.model.get(id)?;
-                return (window.mode == Mode::Fullscreen).then_some(FullscreenTop {
-                    id,
-                    window,
-                    occluded: above,
-                });
-            }
-            _ => above = true,
-        }
-    }
-    None
+    // This runs per pending syncobj source on the DRM paint hot path, so walk the scene directly
+    // instead of materialising `front_to_back_on`'s Vec of cloned surface handles. Same decision:
+    // the first managed owner decides, and anything above it marks the fullscreen window occluded.
+    let (id, occluded) = first_managed_owner(|emit| {
+        walk_front_to_back_on(state, output, |item| emit(item).then_some(()));
+    })?;
+    let window = state.model.get(id)?;
+    (window.mode == Mode::Fullscreen).then_some(FullscreenTop {
+        id,
+        window,
+        occluded,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PRIMARY_OUTPUT, PrimaryOutputs, compose_front_to_back, primary_output_index};
-    use crate::model::Rect;
+    use super::{
+        PRIMARY_OUTPUT, PrimaryOutputs, SceneItem, compose_front_to_back, first_managed_owner,
+        primary_output_index,
+    };
+    use crate::model::{Mode, Rect, WindowId};
 
     fn layout() -> Vec<(Rect, String)> {
         vec![
@@ -453,6 +474,65 @@ mod tests {
         assert!(cache.len() <= 256, "one eviction per insert over the bound");
         assert!(cache.contains(&299));
         assert!(!cache.contains(&0));
+    }
+
+    #[test]
+    fn fullscreen_top_query_matches_the_vec_walk_across_layered_and_fullscreen_scenes() {
+        // Reference: the old `front_to_back_on` + fold. Everything before the first managed owner
+        // counts as above it; a missing mode entry made the old query return None.
+        fn from_vec(
+            items: impl IntoIterator<Item = SceneItem>,
+            mode: impl Fn(WindowId) -> Option<Mode>,
+        ) -> Option<(WindowId, bool, bool)> {
+            let mut above = false;
+            for item in items {
+                if let SceneItem::Managed(id) = item {
+                    return mode(id).map(|m| (id, above, m == Mode::Fullscreen));
+                }
+                above = true;
+            }
+            None
+        }
+        let mode = |id: WindowId| match id {
+            1 | 3 => Some(Mode::Fullscreen),
+            2 => Some(Mode::Normal),
+            _ => None,
+        };
+        let scenes: Vec<Vec<SceneItem>> = vec![
+            vec![],
+            vec![SceneItem::Unmanaged(0)],
+            vec![SceneItem::Managed(1)],
+            vec![SceneItem::Unmanaged(0), SceneItem::Managed(1)],
+            vec![
+                SceneItem::Unmanaged(0),
+                SceneItem::Unmanaged(1),
+                SceneItem::Managed(2),
+            ],
+            vec![SceneItem::Managed(1), SceneItem::Unmanaged(0)],
+            vec![
+                SceneItem::Unmanaged(0),
+                SceneItem::Managed(2),
+                SceneItem::Managed(1),
+            ],
+            vec![SceneItem::Managed(9)],
+        ];
+        for (index, scene) in scenes.iter().enumerate() {
+            let old = from_vec(scene.iter().cloned(), mode);
+            // New path: the same early-stop fold the production query feeds from the scene walk.
+            // A synthetic Vec stands in for the walk here; production allocates no Vec. A direct
+            // no-allocation assertion would need a global allocator counting the whole test binary
+            // (including harness noise), so the non-allocating path is guaranteed by construction:
+            // `fullscreen_top_on` calls `walk_front_to_back_on` and `first_managed_owner` only.
+            let direct = first_managed_owner(|emit| {
+                for item in scene {
+                    if emit(item.clone()) {
+                        break;
+                    }
+                }
+            })
+            .and_then(|(id, occluded)| mode(id).map(|m| (id, occluded, m == Mode::Fullscreen)));
+            assert_eq!(old, direct, "scene {index}");
+        }
     }
 
     #[test]

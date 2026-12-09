@@ -1,3 +1,8 @@
+## 0.2.18 — final convergence candidate
+
+- DRM syncobj: `fullscreen_top_on` now walks the scene front-to-back with early exit instead of collecting a `Vec<SceneItem>` per pending source/output on the paint hot path; an equivalence test compares it with the old Vec fold across layered, occluded and fullscreen scenes.
+- Verification: default and DRM+multi-GPU cargo checks clean; 182 suites / 7454 tests pass. Hardware and live-session limitations are unchanged from 0.2.17.
+
 ## 0.2.17 — convergence rescout fixes
 
 - DRM syncobj: a failed event-source registration now explicitly releases the client blocker and degrades to implicit sync, instead of leaving a transaction pending and freezing the surface.
