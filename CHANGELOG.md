@@ -15,6 +15,13 @@ Unit and gate scope only. Runtime proof is UNVERIFIED for every item; no cargo o
 - Known open (medium): xdg-activation serial is not validated (no issued-serial ring); wlr-screencopy is exposed to all clients without consent. Known open (low-medium): ext-foreign-toplevel-list is unlocked for all clients. Test gap: e2e tests pass when a dependency is missing (`FLAMEWM_REQUIRE_E2E` pending). Scan gaps: shm truncated-pool SIGBUS, viewporter, cursor-shape, xdg-decoration, assistant hermes/openai, remote-fs decoder, conversion-core write path; shell crate spot-checked only.
 - Verification: unit and gate scope only for the items above; runtime proof is UNVERIFIED for every item. No cargo or git run in this writer pass.
 - Known open (low): `_NET_WM_STATE` and title reads are capped; `claim_compositor` leaks on the error path; unbounded reads of `.desktop`, mimeapps and frecency files; same-uid trust boundaries (hotkey capture, power actions, logout descendants). See `docs/ENGINEERING_LEDGER.md` section D4.
+- Security: the ARK AI assistant is off by default (`product.rs` `assistant_enabled` = false), matching the README (`f5c3c1805`).
+- Security: debug and profile logs are 0600 and no `.debug` directory is created while disabled (`f5c3c1805`).
+- Security: notification images are decoded only after admission and opened with O_NONBLOCK and O_NOFOLLOW, so FIFOs and symlinks cannot block or redirect the read (`1d12e0179`).
+- Robustness: notification action keys are capped at 64 and labels at 256 (`1d12e0179`).
+- Robustness: MPRIS tracks at most 32 players with strings capped at 256 characters; the Bluetooth name cache holds 64 entries and PIN text is capped at 32 (`1d12e0179`).
+- Known open: compiled-in shared ARK AI key (`assistant-core/src/ark.rs:8`, medium; rotation is user-owned); notification sender ownership and plaintext OTP history retention (low-medium); removable mount keying (low-medium). See ledger section D4.
+- Verification: unit scope only; runtime UNVERIFIED for every item above. No cargo or git run in this writer pass.
 
 ## 0.2.35-unreleased — post-tag corrections
 
