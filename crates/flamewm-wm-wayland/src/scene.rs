@@ -356,8 +356,11 @@ pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
     out
 }
 
-/// Front-to-back order for one output, used by the DRM presentation gate.
-#[cfg(feature = "drm")]
+/// Test-only oracle for the DRM visitor path: collect the walk into an owned Vec of scene items.
+/// No production caller after the multi-GPU visitor migration; keep this to check order and filter.
+/// The equivalence test drives the shared core with a synthetic scene because it has no live State.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn front_to_back_on(state: &State, output: &Output) -> Vec<SceneItem> {
     let mut out = Vec::new();
     front_to_back_feed_with::<()>(

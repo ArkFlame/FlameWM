@@ -1,3 +1,8 @@
+## 0.2.24 — test-only helper and popup buffer cleanup
+
+- The owned `front_to_back_on` Vec builder is now test-only after the multi-GPU visitor migration; translucent popup tiles use a pooled thread-local buffer like the occluder list.
+- Verification: default and DRM+multi-GPU cargo checks clean; 182 suites / 7473 tests pass. Hardware and live-session limitations unchanged.
+
 ## 0.2.23 — final hot-path allocations
 
 - Multi-GPU offload feeds the scene visitor directly instead of collecting a `Vec<SceneItem>` per DRM paint; occluder and subsurface-children lists use pooled thread-local buffers; invalidation records are moved instead of cloned; lock-screen text coverage is reclaimed on every lowering exit.
