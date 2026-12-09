@@ -589,6 +589,21 @@ pub(super) fn drop_outputs(d: &mut Drm, state: &mut State) {
     sync_pointer_layout(d, state);
 }
 
+/// Appends one output to the two rows that index each other: `layout_outputs[i]` names the output
+/// whose rect is `pointer_layout[i]`. An output without a mode has no rect, so it joins neither row;
+/// pushing a name alone would shift every later output's index onto the wrong rect.
+pub(super) fn push_layout_row(
+    layout_outputs: &mut Vec<String>,
+    pointer_layout: &mut Vec<crate::model::Rect>,
+    name: String,
+    rect: Option<crate::model::Rect>,
+) {
+    if let Some(rect) = rect {
+        layout_outputs.push(name);
+        pointer_layout.push(rect);
+    }
+}
+
 /// Rebuilds `State::pointer_layout` from the outputs the DRM backend drives: each logical rect at
 /// its current origin. `on_motion` clamps the pointer to this union.
 pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
@@ -620,14 +635,14 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     for out in &d.surfaces {
         let name = out.output.name();
         let scale = out.output.current_scale().fractional_scale();
-        if let Some(mode) = out.output.current_mode() {
+        let rect = out.output.current_mode().map(|mode| {
             let percent = (scale * 100.0).round() as u16;
             let (w, h) = crate::output_layout::logical_size((mode.size.w, mode.size.h), percent);
             let origin = out.output.current_location();
-            pointer_layout.push(crate::model::Rect::new(origin.x, origin.y, w, h));
-        }
+            crate::model::Rect::new(origin.x, origin.y, w, h)
+        });
         output_scales.push((name.clone(), scale));
-        layout_outputs.push(name);
+        push_layout_row(&mut layout_outputs, &mut pointer_layout, name, rect);
     }
     state.layout_outputs = layout_outputs;
     state.output_scales = output_scales;
@@ -640,6 +655,36 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     // enter/leave they get matches the output they now sit on.
     state.refresh_window_outputs();
     presentation_scale::notify_scale_change(state, &before);
+}
+
+#[cfg(test)]
+mod layout_row_tests {
+    use super::push_layout_row;
+    use crate::model::Rect;
+
+    /// A mode-less output between two live ones must not shift the later output's index.
+    #[test]
+    fn modeless_output_leaves_both_rows_and_later_indices_stay_aligned() {
+        let mut names: Vec<String> = Vec::new();
+        let mut rects: Vec<Rect> = Vec::new();
+        push_layout_row(
+            &mut names,
+            &mut rects,
+            "A".to_owned(),
+            Some(Rect::new(0, 0, 1920, 1080)),
+        );
+        push_layout_row(&mut names, &mut rects, "B".to_owned(), None);
+        push_layout_row(
+            &mut names,
+            &mut rects,
+            "C".to_owned(),
+            Some(Rect::new(1920, 0, 2560, 1440)),
+        );
+        assert_eq!(names.len(), rects.len());
+        let index = names.iter().position(|name| name == "C").unwrap();
+        assert_eq!(rects[index], Rect::new(1920, 0, 2560, 1440));
+        assert_eq!(names, ["A", "C"]);
+    }
 }
 
 /// Scanout formats for the primary plane, in the order [`build_output`] tries them.

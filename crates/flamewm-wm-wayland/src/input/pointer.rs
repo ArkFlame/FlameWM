@@ -727,6 +727,11 @@ impl State {
     /// emulation drops its oneshot lock this way) has no callback, so the next pointer update
     /// finds it gone and warps there.
     pub(crate) fn settle_lock_hint(&mut self) {
+        // Kill switch off: no warp, so a queued hint is dropped rather than kept for a later warp.
+        if !super::capture::clamp_enabled() {
+            self.lock_hint = None;
+            return;
+        }
         let Some((surface, _)) = self.lock_hint.as_ref() else {
             return;
         };
@@ -749,6 +754,10 @@ impl State {
     /// Returns `true` when the cursor moved. The hint is converted through the client rect (the
     /// surface origin, below any titlebar) and the stretch, and clamped into that rect in f64.
     fn warp_to_lock_hint(&mut self, surface: &WlSurface, hint: Point<f64, Logical>) -> bool {
+        // Kill switch off: the cursor is never warped, and no warped re-delivery follows.
+        if !super::capture::clamp_enabled() {
+            return false;
+        }
         let Some(id) = self.window_for_surface(surface) else {
             return false;
         };

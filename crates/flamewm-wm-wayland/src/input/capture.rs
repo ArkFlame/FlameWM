@@ -15,7 +15,7 @@ use smithay::wayland::pointer_constraints::with_pointer_constraint;
 
 use super::hit_cache::invalidate_managed_hit;
 use super::*;
-use crate::model::{Rect, WindowId};
+use crate::model::{Mode, Rect, WindowId};
 
 /// Output rect, layout row count and first layout row, the layout a cached capture was read under.
 pub(crate) type CaptureLayout = (Rect, usize, Option<Rect>);
@@ -44,8 +44,9 @@ thread_local! {
     static HIDDEN_CURSOR: RefCell<Option<WlSurface>> = const { RefCell::new(None) };
 }
 
-/// Kill switch: `FLAMEWM_POINTER_CAPTURE_CLAMP=0` turns the clamp and the warp off. Read once.
-fn clamp_enabled() -> bool {
+/// Kill switch: `FLAMEWM_POINTER_CAPTURE_CLAMP=0` turns the clamp, the lock-hint warp and the warped
+/// re-delivery off, restoring the behaviour from before commit 0118aaa62. Read once.
+pub(crate) fn clamp_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED
         .get_or_init(|| std::env::var("FLAMEWM_POINTER_CAPTURE_CLAMP").map_or(true, |v| v != "0"))
@@ -92,15 +93,43 @@ pub(crate) fn capture_point(cached: Option<Rect>, x: f64, y: f64) -> (f64, f64) 
     }
 }
 
-/// Capture state transition: capture applies only with the kill switch on, a window holding
-/// keyboard focus, and either an active lock or confine on its surface or a hidden cursor.
+/// Capture state transition: capture applies only with the kill switch on, the captured window
+/// owning the keyboard (`keyboard_owned`: the seat's focus surface is that window's surface, so a
+/// layer or popup holding the keyboard releases it), and either an active lock or confine on its
+/// surface or a hidden cursor the caller already judged allowed.
 pub(crate) fn capture_wanted(
     enabled: bool,
-    focused: bool,
+    keyboard_owned: bool,
     constrained: bool,
     hidden: bool,
 ) -> bool {
-    enabled && focused && (constrained || hidden)
+    enabled && keyboard_owned && (constrained || hidden)
+}
+
+/// A session lock holds the pointer while it is active or any lock surface exists. No window is
+/// captured then: windows behind the lock are unreachable and their pointer state must not leak.
+pub(crate) fn lock_blocks_capture(session_locked: bool, lock_surface_live: bool) -> bool {
+    session_locked || lock_surface_live
+}
+
+/// Whether a client's hidden cursor alone (no lock or confine) may capture the pointer. Only an
+/// X11 window that is fullscreen, or whose client rect covers at least 90% of its output, qualifies.
+/// Terminals, video players and password fields hide the cursor inside a normal window; those are
+/// never clamped. Real constraints (lock, confine) do not use this rule.
+pub(crate) fn hidden_capture_allowed(
+    is_x11: bool,
+    fullscreen: bool,
+    client: Rect,
+    output: Rect,
+) -> bool {
+    is_x11 && (fullscreen || covers_most_of(client, output))
+}
+
+/// Whether `client` covers at least 9/10 of `output`'s area, in exact integer arithmetic.
+fn covers_most_of(client: Rect, output: Rect) -> bool {
+    let output_area = i64::from(output.w.max(0)) * i64::from(output.h.max(0));
+    let client_area = i64::from(client.w.max(0)) * i64::from(client.h.max(0));
+    output_area > 0 && client_area * 10 >= output_area * 9
 }
 
 /// Whether a cached capture still answers for the live state. Any change of focus, window geometry
@@ -130,8 +159,40 @@ fn now_msec() -> u32 {
 impl State {
     /// Whether a constraint on `surface` may be active now: a managed window's constraint needs that
     /// window to hold keyboard focus.
+    /// Kill switch off restores the pre-0118aaa62 rule: constraints are not focus-gated.
     pub(crate) fn constraint_focus_allowed(&self, surface: &WlSurface) -> bool {
-        !surface_is_focus_gated(self, surface) || self.window_for_surface(surface) == self.focused
+        !clamp_enabled()
+            || !surface_is_focus_gated(self, surface)
+            || (self.window_for_surface(surface) == self.focused && self.keyboard_on(surface))
+    }
+
+    /// Whether the seat's keyboard focus is exactly `surface`. A layer or popup holding the
+    /// keyboard makes this false for the window underneath, which releases its capture.
+    fn keyboard_on(&self, surface: &WlSurface) -> bool {
+        self.seat
+            .get_keyboard()
+            .is_some_and(|keyboard| keyboard.current_focus().as_ref() == Some(surface))
+    }
+
+    /// Whether a hidden cursor may capture the window `id` now: X11 and fullscreen or near-full
+    /// output coverage (see `hidden_capture_allowed`).
+    fn hidden_capture_ok(&self, id: WindowId) -> bool {
+        let Some(window) = self.model.get(id) else {
+            return false;
+        };
+        hidden_capture_allowed(
+            self.x11_window(id).is_some(),
+            matches!(window.mode, Mode::Fullscreen),
+            window.rect,
+            self.output_rect_of(id),
+        )
+    }
+
+    /// Forgets the captured window and the hidden-cursor owner. Called when a session lock starts,
+    /// so no pre-lock capture or cursor ownership survives behind the lock screen.
+    pub(crate) fn clear_pointer_capture(&self) {
+        CAPTURED.with(|cell| *cell.borrow_mut() = None);
+        HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = None);
     }
 
     fn capture_layout(&self) -> CaptureLayout {
@@ -149,11 +210,16 @@ impl State {
     }
 
     fn compute_capture(&self) -> Option<Captured> {
+        if lock_blocks_capture(self.session_locked, self.lock_surface().is_some()) {
+            return None;
+        }
         let id = self.focused?;
         let surface = self.window_wl_surface(id)?;
-        let hidden = HIDDEN_CURSOR.with(|cell| cell.borrow().as_ref() == Some(&surface));
+        let owns_cursor = HIDDEN_CURSOR.with(|cell| cell.borrow().as_ref() == Some(&surface));
+        let hidden = owns_cursor && self.hidden_capture_ok(id);
         let constrained = self.constraint_active_on(&surface);
-        if !capture_wanted(clamp_enabled(), true, constrained, hidden) {
+        let keyboard_owned = self.keyboard_on(&surface);
+        if !capture_wanted(clamp_enabled(), keyboard_owned, constrained, hidden) {
             return None;
         }
         let rect = self.model.get(id)?.rect;
@@ -188,7 +254,8 @@ impl State {
                 self.focused,
                 self.model.revision(),
                 self.capture_layout(),
-            ) && (cap.hidden || self.constraint_active_on(&cap.surface));
+            ) && self.keyboard_on(&cap.surface)
+                && (cap.hidden || self.constraint_active_on(&cap.surface));
             Some(valid.then_some(cap.rect))
         });
         match fresh {
@@ -209,6 +276,9 @@ impl State {
     /// The client's cursor image arrived. A hidden image makes the pointer-focused client the owner
     /// of a captured cursor; a visible image (named or surface) releases it.
     pub(crate) fn on_client_cursor_image(&mut self) {
+        if !clamp_enabled() {
+            return;
+        }
         let owner = if matches!(self.client_cursor_status, CursorImageStatus::Hidden) {
             self.seat
                 .get_pointer()
@@ -227,6 +297,9 @@ impl State {
     /// Starts or re-syncs a capture at once: a pointer outside the captured rect is warped to its
     /// nearest inside point, then constraint sync runs for the pointer's current surface.
     pub(crate) fn apply_pointer_capture(&mut self) {
+        if !clamp_enabled() {
+            return;
+        }
         if let Some(rect) = self.refresh_capture() {
             let (x, y) = clamp_to_capture_rect(self.pointer.x, self.pointer.y, rect);
             let inside = Point::from((x, y));
@@ -249,6 +322,9 @@ impl State {
     /// The hidden-cursor owner is kept: it captures only while its own window is focused, so focus
     /// returning to that window captures again without a new cursor request.
     pub(crate) fn on_keyboard_focus_changed(&mut self, previous: Option<WindowId>) {
+        if !clamp_enabled() {
+            return;
+        }
         if let Some(pointer) = self.seat.get_pointer()
             && let Some(surface) = previous.and_then(|id| self.window_wl_surface(id))
         {
@@ -359,6 +435,78 @@ mod tests {
             !capture_wanted(true, false, true, true),
             "no focused window"
         );
+    }
+
+    #[test]
+    fn a_session_lock_or_its_surface_blocks_every_capture() {
+        assert!(lock_blocks_capture(true, false), "locked session");
+        assert!(lock_blocks_capture(false, true), "lock surface exists");
+        assert!(lock_blocks_capture(true, true));
+        assert!(!lock_blocks_capture(false, false));
+    }
+
+    #[test]
+    fn keyboard_held_elsewhere_releases_a_constraint_capture() {
+        // A layer or popup holding the keyboard means the window is not keyboard-owned: no capture,
+        // even with an active lock on its surface.
+        assert!(
+            !capture_wanted(true, false, true, false),
+            "lock, keyboard on a layer"
+        );
+        assert!(
+            !capture_wanted(true, false, false, true),
+            "hidden cursor, keyboard on a popup"
+        );
+        assert!(capture_wanted(true, true, true, false));
+    }
+
+    #[test]
+    fn hidden_cursor_alone_needs_x11_fullscreen_or_near_full_coverage() {
+        let out = Rect::new(0, 0, 1920, 1080);
+        // Fullscreen X11 window: captured.
+        assert!(hidden_capture_allowed(
+            true,
+            true,
+            Rect::new(0, 0, 800, 600),
+            out
+        ));
+        // X11 covering 1920x1000 of 1920x1080 (92.6%): captured.
+        assert!(hidden_capture_allowed(
+            true,
+            false,
+            Rect::new(0, 0, 1920, 1000),
+            out
+        ));
+        // Exactly 90% boundary is included: 1920x972 = 90%.
+        assert!(hidden_capture_allowed(
+            true,
+            false,
+            Rect::new(0, 0, 1920, 972),
+            out
+        ));
+        // Just under 90% (1920x971): a normal window, not captured.
+        assert!(!hidden_capture_allowed(
+            true,
+            false,
+            Rect::new(0, 0, 1920, 971),
+            out
+        ));
+        // A normal terminal or video window: never captured by a hidden cursor.
+        assert!(!hidden_capture_allowed(
+            true,
+            false,
+            Rect::new(100, 100, 900, 600),
+            out
+        ));
+        // Wayland windows never qualify on the hidden cursor alone.
+        assert!(!hidden_capture_allowed(false, true, out, out));
+        // Degenerate output cannot be covered.
+        assert!(!hidden_capture_allowed(
+            true,
+            false,
+            out,
+            Rect::new(0, 0, 0, 0)
+        ));
     }
 
     #[test]

@@ -484,8 +484,11 @@ pub const fn nested_frame(
     dump_pending: bool,
     locked: bool,
     host_draws_pointer: bool,
+    frame_owed: bool,
 ) -> NestedFrame {
-    if scene_dirty || dump_pending || locked || !host_draws_pointer {
+    // A frame-only commit owes its client a frame callback. Only a paint sends callbacks, so that
+    // debt paints even when the host draws the pointer and no pixels changed.
+    if scene_dirty || dump_pending || locked || frame_owed || !host_draws_pointer {
         NestedFrame::Paint
     } else {
         NestedFrame::Idle
@@ -646,22 +649,50 @@ mod tests {
     /// A host-drawn pointer with nothing else pending is the one case that spends no frame.
     #[test]
     fn idle_nested_opportunity_paints_nothing() {
-        assert_eq!(nested_frame(false, false, false, true), NestedFrame::Idle);
+        assert_eq!(
+            nested_frame(false, false, false, true, false),
+            NestedFrame::Idle
+        );
     }
 
-    /// Each of the four inputs on its own forces a paint, including a client cursor surface.
+    /// Each of the owed inputs on its own forces a paint, including a client cursor surface.
     #[test]
     fn every_owed_change_forces_a_nested_paint() {
-        assert_eq!(nested_frame(true, false, false, true), NestedFrame::Paint);
-        assert_eq!(nested_frame(false, true, false, true), NestedFrame::Paint);
-        assert_eq!(nested_frame(false, false, true, true), NestedFrame::Paint);
-        assert_eq!(nested_frame(false, false, false, false), NestedFrame::Paint);
+        assert_eq!(
+            nested_frame(true, false, false, true, false),
+            NestedFrame::Paint
+        );
+        assert_eq!(
+            nested_frame(false, true, false, true, false),
+            NestedFrame::Paint
+        );
+        assert_eq!(
+            nested_frame(false, false, true, true, false),
+            NestedFrame::Paint
+        );
+        assert_eq!(
+            nested_frame(false, false, false, false, false),
+            NestedFrame::Paint
+        );
+    }
+
+    /// A frame-only commit on a host-drawn pointer still paints, so its frame callback is sent.
+    /// This is the decision that stopped nested clients from stalling after a frame-only commit.
+    #[test]
+    fn frame_only_commit_paints_so_its_callback_is_sent() {
+        assert_eq!(
+            nested_frame(false, false, false, true, true),
+            NestedFrame::Paint
+        );
     }
 
     /// Several owed changes collapse to one paint, never to an idle frame.
     #[test]
     fn combined_nested_changes_still_paint_once() {
-        assert_eq!(nested_frame(true, true, true, false), NestedFrame::Paint);
+        assert_eq!(
+            nested_frame(true, true, true, false, true),
+            NestedFrame::Paint
+        );
     }
 
     /// The journal is per output: a slow output's samples cannot tighten a fast output's budget.

@@ -3,6 +3,7 @@
 use crate::clipboard::write_off_loop;
 use flamewm_wm_wayland::protocols::toplevel::ToplevelFacts;
 use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::renderer::buffer_has_alpha;
 use smithay::backend::renderer::utils::{
     import_surface, on_commit_buffer_handler, with_renderer_surface_state,
 };
@@ -38,9 +39,9 @@ use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorHandler, CompositorState, RectangleKind, RegionAttributes, SubsurfaceCachedState,
-    SurfaceAttributes, SurfaceData, TraversalAction, get_children, get_role, with_states,
-    with_surface_tree_upward,
+    BufferAssignment, CompositorHandler, CompositorState, RectangleKind, RegionAttributes,
+    SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, get_children, get_role,
+    with_states, with_surface_tree_upward,
 };
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::foreign_toplevel_list::{
@@ -144,7 +145,11 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         // Read before `on_commit_buffer_handler`, which takes the buffer and damage out of the state.
-        let work = commit_changes_pixels(surface);
+        let mut work = commit_changes_pixels(surface);
+        // A buffer that flips between alpha and opaque changes the opaque region smithay derives for
+        // this surface, and the cached occluders carry it. That is protocol-state work, so the commit
+        // takes the full build instead of the pixel-only game fast path.
+        work.state |= buffer_format_changed(surface);
         // One role lookup serves the popup and layer branches below. The geometry reads are only
         // needed by the nested eager re-import and by layer re-layout, so the tty backend's
         // ordinary toplevel/cursor commits skip both surface-state reads.
@@ -253,6 +258,11 @@ impl CompositorHandler for State {
         let is_hidden = !is_cursor && self.surface_is_hidden(surface);
         let (kind, reason) = classify_commit(work, is_cursor, is_hidden, resized);
         if kind != InvalidationKind::NoDamage {
+            // A frame-only commit ends in a cursor-scope request that the host-drawn nested path
+            // may skip, and only a paint sends frame callbacks. Owe that paint explicitly.
+            if reason == InvalidationReason::FrameCallback && self.backend.is_some() {
+                self.note_frame_only_commit();
+            }
             let bounds = |geo: Option<(i32, i32, i32)>| geo.map(|(w, h, _)| (0, 0, w, h));
             // Only a plain content commit of a window's own root surface may keep the cached scene: the
             // game fast path rebuilds that window's client elements alone. Anything else passes no window.
@@ -519,6 +529,38 @@ fn commit_changes_pixels(surface: &WlSurface) -> CommitPixels {
         },
     );
     found.get()
+}
+
+/// Alpha-ness of the last buffer a surface committed. Smithay's opaque region for a surface is
+/// the whole rectangle for an opaque buffer, so a format flip changes it without any region change.
+#[derive(Debug, Default)]
+struct BufferAlphaSeen(Option<bool>);
+
+/// True when this commit's new buffer differs in alpha-ness from the surface's previous buffer, or
+/// when that alpha cannot be read after a previous one was known. Both cases can change occluders,
+/// so the caller treats them as protocol-state work. A commit without a new buffer never changes it.
+fn buffer_format_changed(surface: &WlSurface) -> bool {
+    let assigned = with_states(surface, |states| {
+        let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+        let current = attrs.current();
+        let alpha = match current.buffer.as_ref() {
+            Some(BufferAssignment::NewBuffer(buffer)) => Some(buffer_has_alpha(buffer)),
+            _ => None,
+        };
+        alpha
+    });
+    let Some(now) = assigned else {
+        return false;
+    };
+    with_states(surface, |states| {
+        let cell = states
+            .data_map
+            .get_or_insert(|| std::cell::RefCell::new(BufferAlphaSeen::default()));
+        let mut seen = cell.borrow_mut();
+        let changed = seen.0.is_some_and(|previous| now != Some(previous));
+        seen.0 = now;
+        changed
+    })
 }
 
 /// Picks the narrowest invalidation for a commit from its actual work, role and visibility.

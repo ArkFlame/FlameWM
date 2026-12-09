@@ -175,6 +175,9 @@ impl SessionLockHandler for State {
                 }
             },
         );
+        // The pre-lock pointer capture and hidden-cursor owner end with the session they belong to.
+        // (Kept out of `enter_lock`: the capture state is private to `input::capture`.)
+        self.clear_pointer_capture();
         // Copies queued before the lock must never be served once the screen is covered.
         drain_pending_copies(&mut self.screencopy_pending, crate::screencopy::fail);
         self.refresh_cursor_status();
@@ -191,6 +194,8 @@ impl SessionLockHandler for State {
         // The keyboard still points at the destroyed lock surface; hand focus back or no client
         // receives keys until something else moves focus.
         self.refocus();
+        // Capture was off while locked: re-read it for the window that now holds the keyboard.
+        self.apply_pointer_capture();
         // A lock may have replaced the pointer; show the themed one again afterwards.
         self.cursor_status = CursorImageStatus::default_named();
         self.sync_host_cursor();

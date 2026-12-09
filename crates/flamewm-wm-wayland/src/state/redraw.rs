@@ -214,11 +214,18 @@ impl State {
     /// gains nothing from rebuilding the scene faster than a person can see it change, and a slow
     /// CPU pays for every rebuild; cursor-only motion is not gated and still tracks at input rate.
     fn paint_interval(&self) -> Duration {
+        // A pixel-only game fast-path request rebuilds one window's run only, so it may follow a
+        // higher output refresh. Every other scene rebuild keeps the 60/s ceiling.
+        let ceiling_mhz = if self.pixel_scene_window().is_some() {
+            360_000
+        } else {
+            60_000
+        };
         let refresh_mhz = self
             .output
             .current_mode()
             .map_or(60_000, |mode| mode.refresh)
-            .clamp(30_000, 60_000);
+            .clamp(30_000, ceiling_mhz);
         Duration::from_micros(1_000_000_000 / u64::try_from(refresh_mhz).unwrap_or(60_000))
     }
 
@@ -724,6 +731,23 @@ pub(crate) fn wake_overlaps(output: (i32, i32, i32, i32), bounds: &[(i32, i32, i
     })
 }
 
+/// Client pixels may reach past the model rect (shadows, blur halos, hanging subsurfaces). A pixel
+/// paint of a window must wake every output that its overflow can reach. No shadow bound is defined
+/// in this crate, so the margin is a safe fixed 64 px.
+pub(crate) const CLIENT_OVERFLOW_MARGIN: i32 = 64;
+
+/// A window's wake bounds `(x, y, w, h)` grown by [`CLIENT_OVERFLOW_MARGIN`] on every side. A rect
+/// without area stays without area, so an empty window still wakes nothing.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub(crate) fn overflow_wake_bounds(rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = rect;
+    if w <= 0 || h <= 0 {
+        return rect;
+    }
+    let m = CLIENT_OVERFLOW_MARGIN;
+    (x - m, y - m, w + 2 * m, h + 2 * m)
+}
+
 /// Scrub interval: while the fast path runs, one full scene build is forced at least this often.
 pub(crate) const FAST_PATH_SCRUB: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -779,6 +803,8 @@ pub(crate) fn merge_scene_request(log: PixelScene, context: Option<WindowId>) ->
 }
 
 thread_local! {
+    /// A nested frame-only commit owes its client a frame callback, which only a paint sends.
+    static FRAME_ONLY_OWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Origin of the pending scene request. Reset whenever the scene flag is taken.
     static SCENE_LOG: std::cell::Cell<PixelScene> = const { std::cell::Cell::new(PixelScene::Clean) };
     /// The window whose pixel commit is being invalidated right now. Set only inside `invalidate_commit`.
@@ -801,6 +827,19 @@ fn reset_scene_log() {
 }
 
 impl State {
+    /// Records that a frame-only commit is waiting for its frame callback. The next nested frame
+    /// paints even when the host draws the pointer, so `render_into` sends the callback.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn note_frame_only_commit(&self) {
+        FRAME_ONLY_OWED.with(|owed| owed.set(true));
+    }
+
+    /// Consumes the frame-only debt recorded by [`State::note_frame_only_commit`].
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn take_frame_only_owed(&self) -> bool {
+        FRAME_ONLY_OWED.with(|owed| owed.replace(false))
+    }
+
     /// Invalidates one commit. `window` is set only for a root-surface pixel commit that the fast path
     /// may reuse; every other invalidation passes `None`, which is exactly `invalidate`.
     pub(crate) fn invalidate_commit(
@@ -827,8 +866,9 @@ impl State {
         }
     }
 
-    /// True when nothing that needs a full build is active: no grab, lock, readback, dump, snap ring or
-    /// owed snap scrub. Each of these reads or draws scene state the cached list does not carry.
+    /// True when nothing that needs a full build is active: no grab, session lock, dump, pending
+    /// screencopy, visible snap preview or owed snap scrub. Each of these reads or draws scene state
+    /// the cached list does not carry.
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub(crate) fn game_fast_path_overlay_clear(&self) -> bool {
         self.grab.is_none()
@@ -892,15 +932,35 @@ impl State {
             return true;
         };
         let output = self.output_rect_on(name);
-        wake_overlaps(
-            (output.x, output.y, output.w, output.h),
-            &[(
-                managed.rect.x,
-                managed.rect.y,
-                managed.rect.w,
-                managed.rect.h,
-            )],
-        )
+        let window = overflow_wake_bounds((
+            managed.rect.x,
+            managed.rect.y,
+            managed.rect.w,
+            managed.rect.h,
+        ));
+        wake_overlaps((output.x, output.y, output.w, output.h), &[window])
+    }
+}
+
+#[cfg(test)]
+mod overflow_wake_tests {
+    use super::{overflow_wake_bounds, wake_overlaps};
+
+    #[test]
+    fn overflow_margin_wakes_a_neighbour_output_the_window_reaches_into() {
+        // Window spans x 1000..1800; the neighbour output starts 10 px past its model edge.
+        let window = (1000, 0, 800, 600);
+        let neighbour = (1810, 0, 1920, 1080);
+        assert!(!wake_overlaps(neighbour, &[window]));
+        assert!(wake_overlaps(neighbour, &[overflow_wake_bounds(window)]));
+        // Exactly at the margin edge (1800 + 64) nothing is reached.
+        let beyond = (1864, 0, 1920, 1080);
+        assert!(!wake_overlaps(beyond, &[overflow_wake_bounds(window)]));
+    }
+
+    #[test]
+    fn an_empty_window_stays_empty() {
+        assert_eq!(overflow_wake_bounds((5, 5, 0, 0)), (5, 5, 0, 0));
     }
 }
 

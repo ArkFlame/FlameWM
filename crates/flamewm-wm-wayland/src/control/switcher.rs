@@ -335,6 +335,10 @@ impl Service {
         if state.focused.is_some() {
             return;
         }
+        // A session lock or a live exclusive layer owns the keyboard: a popup must not take it.
+        if state.session_locked || state.keyboard_pinned_by_layer() {
+            return;
+        }
         let top = state
             .unmanaged
             .iter()

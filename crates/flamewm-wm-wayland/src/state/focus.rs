@@ -131,8 +131,16 @@ impl State {
             && keyboard.current_focus().as_ref() != Some(&surface)
         {
             keyboard.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
+            // The keyboard just left a window: its pointer capture must not outlive that.
+            self.apply_pointer_capture();
         }
         true
+    }
+
+    /// Read-only: whether a live exclusive layer holds the keyboard now. A lock is not a layer pin,
+    /// and nothing is moved. Used by policy that must not take keyboard focus under a pin.
+    pub(crate) fn keyboard_pinned_by_layer(&self) -> bool {
+        !self.session_locked && self.exclusive_layer_surface().is_some()
     }
 
     /// Applies a layer's keyboard request after its commit. Called once the layer has been
@@ -159,6 +167,7 @@ impl State {
         match layer_keyboard_on_commit(interactivity, kind, holds) {
             LayerKeyboard::Grant => {
                 keyboard.set_focus(self, Some(surface.clone()), SERIAL_COUNTER.next_serial());
+                self.apply_pointer_capture();
             }
             LayerKeyboard::Release => self.release_layer_keyboard(surface),
             LayerKeyboard::Keep => {}
@@ -198,6 +207,7 @@ impl State {
             && keyboard.current_focus().as_ref() != Some(&root)
         {
             keyboard.set_focus(self, Some(root), SERIAL_COUNTER.next_serial());
+            self.apply_pointer_capture();
         }
     }
 
@@ -222,6 +232,8 @@ impl State {
         let x11 = self.focused.and_then(|id| self.x11_window(id)).cloned();
         // An X11 window restored after a layer leaves needs X input focus too, not only seat focus.
         self.set_keyboard_focus_with_x11(previous, x11);
+        // The window owns the keyboard again: its capture policy is read afresh.
+        self.apply_pointer_capture();
     }
 
     /// Single focus authority: raises the window, activates it and moves keyboard focus.
@@ -232,12 +244,11 @@ impl State {
         if self.pin_focus_to_lock() {
             return;
         }
-        if self.pin_focus_to_exclusive_layer() {
-            // Keyboard stays on the layer, but the model remembers the activation so the window
-            // gets focus back when the layer goes away.
-            if id.is_some() {
-                self.focused = id;
-            }
+        // A live exclusive layer keeps the keyboard (and X input focus). The window still activates:
+        // the model records it, it is raised and its geometry applied, so shortcuts and the stack
+        // act on it and it regains the keyboard when the layer goes away.
+        let pinned = self.pin_focus_to_exclusive_layer();
+        if pinned && id.is_none() {
             return;
         }
         let previous = self.focused;
@@ -263,14 +274,17 @@ impl State {
         if focus_needs_restack(previous, id, stack_changed) {
             self.sync_xwayland_stacking();
         }
-        if let Some(keyboard) = keyboard {
-            let serial = SERIAL_COUNTER.next_serial();
-            keyboard.set_focus(self, surface, serial);
+        if !pinned {
+            if let Some(keyboard) = keyboard {
+                let serial = SERIAL_COUNTER.next_serial();
+                keyboard.set_focus(self, surface, serial);
+            }
+            if let Some(window) = id.and_then(|id| self.x11_window(id)).cloned() {
+                self.set_x11_input_focus(&window);
+            }
         }
-        if let Some(window) = id.and_then(|id| self.x11_window(id)).cloned() {
-            self.set_x11_input_focus(&window);
-        }
-        // Keyboard focus moved: the old window's lock or confine lets go and the pointer re-syncs now.
+        // The model focus moved (keyboard focus only when not pinned): the old window's lock or
+        // confine lets go, and the pointer re-syncs, releasing any capture the layer now holds.
         if previous != id {
             self.on_keyboard_focus_changed(previous);
         }
