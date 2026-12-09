@@ -130,17 +130,19 @@ impl State {
             // instant would only arm a redundant trailing frame. Request one only when no
             // frame is pending (a pressed-look cancel with no hover change, or a stale hit).
             if !self.redraw_pending() {
+                self.request_paint();
+                // Armed after the request: the boundary belongs to the scene flag this request raised,
+                // and `take_scene_dirty` ends the `dispatch_scene` sample at the paint that takes it.
                 if dispatched {
                     self.phase_action_at.set(dispatched_at);
                 }
-                self.request_paint();
             }
         } else {
             // Unknown events still repaint, but they took no WM action: no scene sample.
+            self.request_redraw();
             if dispatched {
                 self.phase_action_at.set(dispatched_at);
             }
-            self.request_redraw();
         }
     }
 

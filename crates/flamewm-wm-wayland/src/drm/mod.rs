@@ -880,6 +880,10 @@ impl Drm {
         out.frames.wake();
         out.flip_queued_at = None;
         out.flip_generation = None;
+        // The flip the watchdog guarded is gone: remove its timer so a later flip can arm its own.
+        if let Some(token) = out.stall_token.take() {
+            self.handle.remove(token);
+        }
         if let Err(error) = out.compositor.reset_state() {
             eprintln!("flamewm-wayland: retry escalation reset failed: {error}");
         }
@@ -1298,18 +1302,26 @@ impl Drm {
                 .unwrap();
             let timer = (crtc, generation);
             let again = Rc::clone(drm);
+            let recheck = retry_delay.max(Duration::from_millis(1));
             match self.handle.insert_source(
                 Timer::from_duration(retry_delay),
                 move |_, (), state| {
-                    if let Ok(mut d) = again.try_borrow_mut() {
-                        d.retry_scheduled = false;
-                        d.retry_token = None;
-                        if let Some(out) = d.surfaces.iter_mut().find(|out| {
-                            timer_generation_matches(timer, u32::from(out.crtc), out.generation)
-                        }) {
-                            out.retry_attempts = out.retry_attempts.saturating_add(1);
-                        }
+                    let mut d = match again.try_borrow_mut() {
+                        Ok(d) => d,
+                        // The device is borrowed on this thread, so the bookkeeping cannot run yet. Keep
+                        // this source alive and look again: dropping it here would leave `retry_scheduled`
+                        // stuck at true with no timer left to clear it.
+                        Err(_) => return TimeoutAction::ToDuration(recheck),
+                    };
+                    d.retry_scheduled = false;
+                    d.retry_token = None;
+                    if let Some(out) = d.surfaces.iter_mut().find(|out| {
+                        timer_generation_matches(timer, u32::from(out.crtc), out.generation)
+                    }) {
+                        out.retry_attempts = out.retry_attempts.saturating_add(1);
                     }
+                    // The borrow must end before `render_all`, which borrows the device itself.
+                    drop(d);
                     render_all(state, &again);
                     TimeoutAction::Drop
                 },

@@ -415,6 +415,7 @@ impl State {
             MotionPaint::Pointer => self.request_pointer_motion_paint(),
             MotionPaint::None => {}
         }
+        // The boundary stays armed for `take_scene_dirty`, which ends the `dispatch_scene` sample.
         // Only a grab branch or the common tail that actually set scene_dirty owes a sample.
         // Plain cursor motion is deliberately excluded: at device rate it would flood the ring
         // with samples for events that never reached the scene.

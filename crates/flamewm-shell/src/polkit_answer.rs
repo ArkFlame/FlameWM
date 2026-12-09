@@ -51,7 +51,10 @@ fn clear_active(cookie: &str) {
     });
 }
 
-fn cancel_running(cookie: &str) {
+/// Kills and reaps the running helper for `cookie`, if that cookie is the one being answered.
+/// Shared by the UI cancel and the bus dismiss (`PolkitDialog::remove`), so every way a prompt
+/// leaves the dialog stops its helper.
+pub(crate) fn cancel_running(cookie: &str) {
     ACTIVE_AUTH.with(|active| {
         if let Some(auth) = active
             .borrow_mut()
@@ -428,6 +431,65 @@ exec sleep 30
         assert_eq!(wait_calls(), 1, "cancelled helper must be reaped promptly");
         assert!(settled.borrow().is_empty(), "no second settle after cancel");
         assert_eq!(dialog.borrow().active().expect("next").cookie, "cookie-y");
+    }
+
+    /// A bus-side dismiss (`CancelAuthentication` after submit) must reap the running helper the
+    /// same way the UI cancel does, and must not let the helper settle the cookie afterwards.
+    #[test]
+    fn bus_dismiss_after_submit_reaps_helper_and_never_settles() {
+        use flamewm_reactor::child_pipe::{reset_wait_calls, wait_calls};
+
+        let dialog = dialog_with(&["cookie-x", "cookie-y"]);
+        dialog
+            .borrow_mut()
+            .active_mut()
+            .expect("active")
+            .input("hunter2");
+        let submission = dialog.borrow_mut().submit().expect("submission");
+        let settled = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&settled);
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(HANG).arg("sh");
+        let mut reactor = Reactor::new().expect("reactor");
+        reset_wait_calls();
+        start_with(
+            &reactor.handle(),
+            command,
+            "alice",
+            submission,
+            Duration::from_millis(200),
+            move |cookie, outcome| sink.borrow_mut().push((cookie.to_owned(), outcome)),
+        )
+        .expect("start");
+        reactor
+            .dispatch(Some(Duration::from_millis(50)))
+            .expect("dispatch");
+
+        dialog
+            .borrow_mut()
+            .apply(PolkitEvent::Dismiss("cookie-x".to_owned()));
+        assert_eq!(dialog.borrow().active().expect("next").cookie, "cookie-y");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wait_calls() == 0 && Instant::now() < deadline {
+            reactor
+                .dispatch(Some(Duration::from_millis(20)))
+                .expect("dispatch");
+        }
+        assert_eq!(
+            wait_calls(),
+            1,
+            "bus-dismissed helper must be reaped promptly"
+        );
+        // Let the answer timeout pass: a settle or a late kill would show up here.
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            reactor
+                .dispatch(Some(Duration::from_millis(20)))
+                .expect("dispatch");
+        }
+        assert!(settled.borrow().is_empty(), "no settle after bus dismiss");
+        assert_eq!(wait_calls(), 1, "no second reap after the answer timeout");
     }
 
     #[test]

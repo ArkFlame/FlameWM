@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_control_core::mutations::retryable_system_action;
@@ -83,6 +84,48 @@ fn execute_mutation(
     execute_with_calls(request, &mut |req| client.call(req))
 }
 
+/// Minimum spacing between bus connect attempts while the worker has no live
+/// connection. A mutation that arrives inside the window fails fast with
+/// `Unavailable` rather than blocking the worker on another connect.
+pub(crate) const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Lazily (re)built bus connection owned by the mutation worker.
+struct BusSlot<T> {
+    client: Option<T>,
+    last_attempt: Option<Instant>,
+}
+
+impl<T> BusSlot<T> {
+    fn new() -> Self {
+        Self {
+            client: None,
+            last_attempt: None,
+        }
+    }
+
+    /// Returns the live client. With none held, makes at most one connect
+    /// attempt, and only once `RECONNECT_INTERVAL` has passed since the last.
+    fn acquire(&mut self, now: Instant, connect: &mut dyn FnMut() -> FlameResult<T>) -> Option<&T> {
+        if self.client.is_none() {
+            let due = self
+                .last_attempt
+                .is_none_or(|at| now.saturating_duration_since(at) >= RECONNECT_INTERVAL);
+            if !due {
+                return None;
+            }
+            self.last_attempt = Some(now);
+            self.client = connect().ok();
+        }
+        self.client.as_ref()
+    }
+
+    /// Drops the connection after a transport failure; the next due `acquire`
+    /// rebuilds it.
+    fn discard(&mut self) {
+        self.client = None;
+    }
+}
+
 /// Thread-confined mutation dispatcher.
 ///
 /// The worker owns one `ControlClient` connection and never touches UI state:
@@ -98,9 +141,10 @@ pub struct MutationDispatcher {
 impl MutationDispatcher {
     fn spawn_worker(queue: Arc<ControlMutationQueue>, bus: BusKind) -> JoinHandle<()> {
         std::thread::spawn(move || {
-            let client = ControlClient::connect(bus).ok();
+            let mut slot: BusSlot<ControlClient> = BusSlot::new();
             while let Some(mutation) = queue.take_pending() {
-                let outcome = match &client {
+                let mut connect = || ControlClient::connect(bus);
+                let outcome = match slot.acquire(Instant::now(), &mut connect) {
                     Some(client) => execute_mutation(client, &mutation.request),
                     None => Err(ControlError {
                         name: flamewm_control_core::error_name(ErrorCode::Unavailable),
@@ -108,6 +152,13 @@ impl MutationDispatcher {
                         message: "mutation worker bus unavailable".to_owned(),
                     }),
                 };
+                // Unavailable from a call means the transport is gone; rebuild when next due.
+                if outcome
+                    .as_ref()
+                    .is_err_and(|error| error.code == ErrorCode::Unavailable)
+                {
+                    slot.discard();
+                }
                 let _ = queue.push_result(ControlMutationResult {
                     id: mutation.id,
                     lane: mutation.lane,
@@ -200,7 +251,58 @@ pub fn drain_queue_inline(queue: &ControlMutationQueue) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn bus_slot_connect_failure_is_rate_limited() {
+        let base = Instant::now();
+        let attempts = std::cell::Cell::new(0u32);
+        let mut slot: BusSlot<u32> = BusSlot::new();
+        let mut connect = || -> FlameResult<u32> {
+            attempts.set(attempts.get() + 1);
+            Err(FlameError::new(ErrorCode::Unavailable, "bus down"))
+        };
+        assert!(slot.acquire(base, &mut connect).is_none());
+        assert!(
+            slot.acquire(base + Duration::from_millis(999), &mut connect)
+                .is_none()
+        );
+        assert_eq!(attempts.get(), 1, "no second connect inside the interval");
+        assert!(
+            slot.acquire(base + RECONNECT_INTERVAL, &mut connect)
+                .is_none()
+        );
+        assert_eq!(attempts.get(), 2, "one attempt once the interval passed");
+    }
+
+    #[test]
+    fn bus_slot_reuses_healthy_client_and_rebuilds_after_discard() {
+        let base = Instant::now();
+        let attempts = std::cell::Cell::new(0u32);
+        let mut slot: BusSlot<u32> = BusSlot::new();
+        let mut connect = || -> FlameResult<u32> {
+            attempts.set(attempts.get() + 1);
+            Ok(attempts.get())
+        };
+        assert_eq!(slot.acquire(base, &mut connect), Some(&1));
+        assert_eq!(
+            slot.acquire(base + Duration::from_millis(10), &mut connect),
+            Some(&1)
+        );
+        assert_eq!(attempts.get(), 1, "healthy connection is reused");
+
+        slot.discard();
+        assert!(
+            slot.acquire(base + Duration::from_millis(20), &mut connect)
+                .is_none(),
+            "rebuild waits for the interval"
+        );
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(
+            slot.acquire(base + RECONNECT_INTERVAL, &mut connect),
+            Some(&2)
+        );
+        assert_eq!(attempts.get(), 2, "exactly one rebuild");
+    }
 
     fn inline_queue(capacity: usize) -> Arc<ControlMutationQueue> {
         Arc::new(ControlMutationQueue::new(capacity))

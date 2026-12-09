@@ -119,7 +119,9 @@ pub(super) fn on_pageflip_stall(
         return TimeoutAction::Drop;
     }
     let Some(queued_at) = d.surfaces[index].flip_queued_at else {
-        // No flip for this generation: drop the fired source without forgetting a live token.
+        // No flip for this generation: the fired source is dropped by the loop, so its token is stale.
+        // Forget it, or `arm_stall_watchdog` would refuse every later flip on this surface.
+        d.surfaces[index].stall_token = None;
         return TimeoutAction::Drop;
     };
     let elapsed = queued_at.elapsed();
@@ -327,6 +329,15 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                 stage_line(Stage::Drm, StageStatus::Ok, "session resumed");
                 finish_activation(state, drm);
                 render_all(state, drm);
+            } else {
+                // The DRM error handler removed the notifier and the failed resume never re-armed it.
+                // Restore only the notifier on the held fd: no rebuild and no `activate`, so master is
+                // not taken here. The device stays paused until a `Resume` with a fresh fd rebuilds it.
+                if let Err(error) = drm.borrow_mut().rearm_drm_notifier(drm) {
+                    eprintln!(
+                        "flamewm-wayland: drm notifier re-arm after failed resume failed: {error}"
+                    );
+                }
             }
         }
     }

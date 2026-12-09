@@ -176,10 +176,10 @@ impl State {
     /// Repaint only: the frame has to show new pixels (pointer motion moves the cursor), but nothing
     /// the shell mirror reports has changed.
     pub fn request_paint(&self) {
+        // The `dispatch_scene` boundary is NOT consumed here: a request only asks for a paint.
+        // It is consumed by `take_scene_dirty`, the paint that takes the scene flag and starts
+        // the scene rebuild, so the sample covers action dispatch through that handoff.
         self.scene_dirty.set(true);
-        // Observation only: the action boundary is consumed by the first paint that sets the
-        // scene dirty flag. A stale request cannot emit a sample on an unrelated later paint.
-        crate::profile::phase_finish("dispatch_scene", self.phase_action_at.take());
         self.request_cursor_paint();
     }
 
@@ -343,9 +343,15 @@ impl State {
     }
 
     /// Consumes the scene-change flag: true when the next paint must rebuild every element.
+    /// This is where the `dispatch_scene` probe ends: from the dispatched action to the paint
+    /// that takes the dirty flag and begins the scene rebuild. (The rebuild itself runs later in
+    /// the backend, so this sample does not include its duration.)
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub fn take_scene_dirty(&self) -> bool {
         let taken = self.scene_dirty.replace(false);
+        let (sample, rest) = consume_scene_boundary(taken, self.phase_action_at.take());
+        self.phase_action_at.set(rest);
+        crate::profile::phase_finish("dispatch_scene", sample);
         if taken {
             self.last_invalidation.borrow_mut().take();
         }
@@ -447,6 +453,40 @@ impl State {
 /// its paced repaint.
 pub(crate) const fn pointer_motion_needs_frame(host_draws: bool, resizing: bool) -> bool {
     resizing || !host_draws
+}
+
+/// Pure rule for the `dispatch_scene` probe. Returns `(sample_start, remaining_boundary)`:
+/// only a paint that actually took the scene flag ends the sample; a paint that found the flag
+/// clear keeps the boundary for the paint that will take it.
+pub(crate) fn consume_scene_boundary(
+    scene_taken: bool,
+    boundary: Option<Instant>,
+) -> (Option<Instant>, Option<Instant>) {
+    if scene_taken {
+        (boundary, None)
+    } else {
+        (None, boundary)
+    }
+}
+
+#[cfg(test)]
+mod scene_boundary_tests {
+    use super::consume_scene_boundary;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_clear_scene_flag_keeps_the_boundary_for_the_paint_that_takes_it() {
+        let at = Instant::now();
+        assert_eq!(consume_scene_boundary(false, Some(at)), (None, Some(at)));
+        assert_eq!(consume_scene_boundary(false, None), (None, None));
+    }
+
+    #[test]
+    fn the_paint_that_takes_the_scene_flag_ends_the_sample_once() {
+        let at = Instant::now() + Duration::from_millis(1);
+        assert_eq!(consume_scene_boundary(true, Some(at)), (Some(at), None));
+        assert_eq!(consume_scene_boundary(true, None), (None, None));
+    }
 }
 
 #[cfg(test)]

@@ -303,6 +303,8 @@ impl PolkitDialog {
     }
 
     fn remove(&mut self, cookie: &str) {
+        // A bus-side cancel after submit must stop the helper too, not only the UI cancel path.
+        crate::polkit_answer::cancel_running(cookie);
         if self
             .active
             .as_ref()
