@@ -1,3 +1,15 @@
+## Unreleased — security and robustness fixes
+
+Unit and gate scope only. Runtime proof is UNVERIFIED for every item; no cargo or git run in this writer pass.
+
+- Security: polkit, BlueZ and NetworkManager agents accept calls only from the service owner; polkit pending requests are capped; the history file is 0600 (`bbfee90f9`).
+- Security: DnD rename uses NOREPLACE and never replaces a symlink or racing file; compress goes through the guarded args; recording only removes a file it created (`3dfc170f0`).
+- Security: lock wipes its password copies; the failure log is per-uid and opened O_NOFOLLOW (`8231a7fec`).
+- Installer: root PAM, no root source build, checksum verification fails closed (opt-out with `--allow-unverified`), `.service` prefix rewrite, startx wrapper lookup, polkit live rule removal, bounded uninstall manifest (`8231a7fec`).
+- Robustness: child reaps on the shell loop and supervisor startup are bounded; device-watch stop pipe is CLOEXEC (`c03b173c1`).
+- Security: control signals are matched by sender; settings writes are bounded to what the reader accepts; app discovery skips symlinked dirs (`a81856f94`).
+- Known open (low): `_NET_WM_STATE` and title reads are capped; `claim_compositor` leaks on the error path; unbounded reads of `.desktop`, mimeapps and frecency files; same-uid trust boundaries (hotkey capture, power actions, logout descendants). See `docs/ENGINEERING_LEDGER.md` section D4.
+
 ## 0.2.35-unreleased — post-tag corrections
 
 - Correction to 0.2.34: the polkit cancel-after-submit reap was UI-path only until `3dc4bef13`; the bus-dismiss path now reaps too (unit tests only).
