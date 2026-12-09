@@ -1347,9 +1347,9 @@ restore_activation_environment() {
             log "D-Bus activation environment restore failed"
         fi
         systemd_restore_args=(--user call org.freedesktop.systemd1 /org/freedesktop/systemd1
-            org.freedesktop.systemd1.Manager UnsetAndSetEnvironment as
+            org.freedesktop.systemd1.Manager UnsetAndSetEnvironment asas
             "${#ACTIVATION_SNAPSHOT_KEYS[@]}")
-        systemd_restore_args+=("${ACTIVATION_SNAPSHOT_KEYS[@]}" as "$ACTIVATION_SNAPSHOT_SET_COUNT")
+        systemd_restore_args+=("${ACTIVATION_SNAPSHOT_KEYS[@]}" "$ACTIVATION_SNAPSHOT_SET_COUNT")
         if (( ACTIVATION_SNAPSHOT_SET_COUNT > 0 )); then
             systemd_restore_args+=("${ACTIVATION_SNAPSHOT_SET[@]}")
         fi

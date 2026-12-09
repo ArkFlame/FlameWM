@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_TRASH_ENTRIES: usize = 10_000;
 const MAX_INFO_BYTES: u64 = 64 * 1024;
+/// Bounded retries when a restore target appears between the name choice and the rename.
+const RESTORE_ATTEMPTS: u32 = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrashEntry {
@@ -176,8 +178,28 @@ pub fn restore(entry: &TrashEntry) -> io::Result<PathBuf> {
     if let Some(parent) = entry.original.parent() {
         fs::create_dir_all(parent)?;
     }
-    let destination = unique_destination(&entry.original);
-    fs::rename(&entry.stored, &destination)?;
+    let mut destination = unique_destination(&entry.original);
+    // NOREPLACE closes the check-then-rename race: a name that appeared after `unique_destination`
+    // is never overwritten. On EEXIST the next free numbered name is chosen and the rename retried,
+    // up to a bounded number of attempts.
+    let mut attempts = 0;
+    loop {
+        match crate::jobs::rename_into(&entry.stored, &destination, false) {
+            Ok(()) => break,
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists && attempts < RESTORE_ATTEMPTS =>
+            {
+                attempts += 1;
+                destination = unique_destination(&entry.original);
+            }
+            // Filesystems without RENAME_NOREPLACE: fall back to the check-then-rename used before.
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                fs::rename(&entry.stored, &destination)?;
+                break;
+            }
+            Err(err) => return Err(err),
+        }
+    }
     if let Err(error) = fs::remove_file(&entry.info)
         && error.kind() != io::ErrorKind::NotFound
     {
@@ -211,6 +233,20 @@ mod tests {
         assert_eq!(date, "2026-10-21T10:00:00");
         assert!(parse_trashinfo("[Trash Info]\nPath=relative\n").is_none());
         assert!(parse_trashinfo("Path=/x\n").is_none());
+    }
+
+    #[test]
+    fn noreplace_publish_refuses_an_existing_name() {
+        let base = temp_base("noreplace");
+        let stored = base.join("files").join("a.txt");
+        fs::write(&stored, b"trashed").unwrap();
+        let taken = base.join("taken.txt");
+        fs::write(&taken, b"keep").unwrap();
+        let err = crate::jobs::rename_into(&stored, &taken, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"keep");
+        assert!(stored.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -202,6 +202,31 @@ fn cancel_mid_extract_stops_and_removes_partial_file() {
 }
 
 #[test]
+fn cancelled_extract_keeps_the_existing_file_it_would_overwrite() {
+    let dir = Scratch::new("cancel-keeps-original");
+    let archive = dir.path().join("big.zip");
+    let payload = vec![7u8; 4 * 1024 * 1024];
+    make_zip(&archive, &[("big.bin", Some(&payload))]);
+    let out = dir.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("big.bin"), b"original").unwrap();
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    let mut sink = |p: Progress| {
+        if p.bytes_done > 0 {
+            trigger.cancel();
+        }
+    };
+    let err = extract(&archive, &out, &[], &cancel, &mut sink).unwrap_err();
+    assert!(matches!(err, ArchiveError::Cancelled), "got {err}");
+    assert_eq!(fs::read(out.join("big.bin")).unwrap(), b"original");
+    assert!(
+        !out.join(".big.bin.flamepart").exists(),
+        "temporary file left behind"
+    );
+}
+
+#[test]
 fn zip_symlink_entry_cannot_redirect_a_later_write() {
     let dir = Scratch::new("zip-symlink-escape");
     let outside = dir.path().join("outside");

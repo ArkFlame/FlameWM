@@ -1,7 +1,7 @@
 //! Extraction with path-safety, selection and progress.
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +10,13 @@ use crate::format::Format;
 use crate::progress::{CancelToken, Progress, Reporter, Summary, copy_tracked};
 use crate::safe_path;
 use crate::visit::{Entry, Kind, list, under_any, visit_with_password};
+
+/// Most entries one archive may list before extraction refuses it.
+const MAX_ENTRIES: usize = 1_000_000;
+/// Free space kept untouched on the destination filesystem while an archive expands.
+const SPACE_RESERVE: u64 = 64 * 1024 * 1024;
+/// Names tried for a temporary file beside one target before giving up.
+const TEMP_ATTEMPTS: u32 = 64;
 
 /// Extracts `archive` into `dest`. Encrypted zip entries need `extract_with_password`.
 ///
@@ -30,7 +37,9 @@ pub fn extract(
 
 /// Extracts `archive` like `extract`, unlocking encrypted zip entries with `password`.
 ///
-/// A selected encrypted entry without a password fails before any write.
+/// A selected encrypted entry without a password fails before any write. An archive with more
+/// than `MAX_ENTRIES` entries, or one whose expansion does not fit the destination's free space,
+/// fails with an error instead of filling the disk.
 pub fn extract_with_password(
     archive: &Path,
     dest: &Path,
@@ -61,7 +70,14 @@ pub fn extract_with_password(
 
     let mut entries_total = 0usize;
     let mut bytes_total = 0u64;
+    let mut listed = 0usize;
     for entry in list(archive)? {
+        listed += 1;
+        if listed > MAX_ENTRIES {
+            return Err(ArchiveError::Unsupported(format!(
+                "archive has more than {MAX_ENTRIES} entries"
+            )));
+        }
         let Some(rel) = safe_path::sanitize(&entry.path)? else {
             continue;
         };
@@ -79,16 +95,17 @@ pub fn extract_with_password(
     // Only a destination this call creates is removed again when the job does not finish, so a
     // cancel never deletes a directory the user already had.
     let created = !dest.exists();
+    let mut state = WriteState {
+        ready_parent: None,
+        space: SpaceBudget::unlimited(),
+    };
     if !nothing_selected {
         safe_path::reject_symlinks(dest, Path::new(""))?;
         fs::create_dir_all(dest)?;
+        state.space = SpaceBudget::new(available_bytes(dest)?);
     }
     let mut rep = Reporter::new(bytes_total, entries_total, cancel, sink);
     let mut summary = Summary::default();
-    // Last relative parent directory whose safety was checked and that exists. Archives stream
-    // entries of one directory together, so this removes a per-entry symlink walk and
-    // `create_dir_all` for all but the first file of every directory.
-    let mut ready_parent: Option<PathBuf> = None;
     let outcome = visit_with_password(archive, password, |entry: Entry, data: &mut dyn Read| {
         rep.check()?;
         let Some(rel) = safe_path::sanitize(&entry.path)? else {
@@ -97,15 +114,7 @@ pub fn extract_with_password(
         if !is_selected(&rel, &roots, nothing_selected) {
             return Ok(());
         }
-        extract_one(
-            dest,
-            &rel,
-            &entry,
-            data,
-            &mut rep,
-            &mut summary,
-            &mut ready_parent,
-        )?;
+        extract_one(dest, &rel, &entry, data, &mut rep, &mut summary, &mut state)?;
         rep.finish_entry();
         Ok(())
     });
@@ -128,6 +137,81 @@ fn is_selected(rel: &Path, roots: &[PathBuf], nothing_selected: bool) -> bool {
     }
 }
 
+/// Per-extraction write state: the last parent prepared, and the free-space budget.
+struct WriteState {
+    /// Last relative parent directory whose safety was checked and that exists. Archives stream
+    /// entries of one directory together, so this removes a per-entry symlink walk and
+    /// `create_dir_all` for all but the first file of every directory.
+    ready_parent: Option<PathBuf>,
+    space: SpaceBudget,
+}
+
+/// Bytes the destination can still take. `available` is the free space when extraction started;
+/// `written` counts every byte this extraction has written so far.
+#[derive(Clone, Copy, Debug)]
+struct SpaceBudget {
+    available: u64,
+    written: u64,
+}
+
+impl SpaceBudget {
+    fn new(available: u64) -> Self {
+        Self {
+            available,
+            written: 0,
+        }
+    }
+
+    fn unlimited() -> Self {
+        Self::new(u64::MAX)
+    }
+
+    fn headroom(&self) -> u64 {
+        headroom(self.written, self.available, SPACE_RESERVE)
+    }
+}
+
+/// Bytes that may still be written: free space minus the reserve minus what is already written.
+/// Saturates at zero, so a full or nearly full disk never underflows.
+fn headroom(written: u64, available: u64, reserve: u64) -> u64 {
+    available.saturating_sub(reserve).saturating_sub(written)
+}
+
+fn available_bytes(dest: &Path) -> io::Result<u64> {
+    let stat = rustix::fs::statvfs(dest)?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+fn no_space() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::StorageFull,
+        "archive needs more space than the destination has free",
+    )
+}
+
+/// Writes through the free-space budget, so an expanding entry stops at the limit mid-copy.
+struct BudgetWriter<'a> {
+    inner: &'a mut File,
+    space: &'a mut SpaceBudget,
+}
+
+impl Write for BudgetWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let room = self.space.headroom();
+        if room == 0 && !buf.is_empty() {
+            return Err(no_space());
+        }
+        let take = buf.len().min(usize::try_from(room).unwrap_or(usize::MAX));
+        let n = self.inner.write(&buf[..take])?;
+        self.space.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn extract_one(
     dest: &Path,
     rel: &Path,
@@ -135,18 +219,18 @@ fn extract_one(
     data: &mut dyn Read,
     rep: &mut Reporter<'_>,
     summary: &mut Summary,
-    ready_parent: &mut Option<PathBuf>,
+    state: &mut WriteState,
 ) -> Result<()> {
     match entry.kind {
         Kind::Dir => {
             safe_path::reject_symlinks(dest, rel)?;
             fs::create_dir_all(dest.join(rel))?;
             // Entries that follow usually live in this freshly checked directory.
-            *ready_parent = Some(rel.to_path_buf());
+            state.ready_parent = Some(rel.to_path_buf());
             summary.dirs += 1;
         }
         Kind::File => {
-            summary.bytes += write_file(dest, rel, data, entry.mode, rep, ready_parent)?;
+            summary.bytes += write_file(dest, rel, data, entry.size, entry.mode, rep, state)?;
             summary.files += 1;
         }
         Kind::Symlink | Kind::Other => summary.skipped += 1,
@@ -169,17 +253,43 @@ fn prepare_parent(dest: &Path, rel: &Path, ready_parent: &mut Option<PathBuf>) -
     Ok(())
 }
 
+/// Creates a brand-new temporary file beside `target` (`.<name>.flamepart`). `create_new` never
+/// opens an existing name, so a stale or planted temporary is never written through.
+fn create_temp(target: &Path) -> io::Result<(PathBuf, File)> {
+    let name = target
+        .file_name()
+        .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+    for attempt in 0..TEMP_ATTEMPTS {
+        let suffix = if attempt == 0 {
+            String::new()
+        } else {
+            format!(".{attempt}")
+        };
+        let temp = target.with_file_name(format!(".{name}{suffix}.flamepart"));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free temporary name beside the target",
+    ))
+}
+
 fn write_file(
     dest: &Path,
     rel: &Path,
     data: &mut dyn Read,
+    declared: u64,
     mode: Option<u32>,
     rep: &mut Reporter<'_>,
-    ready_parent: &mut Option<PathBuf>,
+    state: &mut WriteState,
 ) -> Result<u64> {
-    prepare_parent(dest, rel, ready_parent)?;
+    prepare_parent(dest, rel, &mut state.ready_parent)?;
     let target = dest.join(rel);
-    // Do not truncate a shared inode or open a device, FIFO, or other special node.
+    // Do not replace a shared inode or open a device, FIFO, or other special node.
     // This check does not protect against concurrent replacement or hard-link creation.
     match fs::symlink_metadata(&target) {
         Ok(meta) if !meta.is_file() || meta.nlink() > 1 => {
@@ -189,20 +299,45 @@ fn write_file(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    let mut out = File::create(&target)?;
-    match copy_tracked(data, &mut out, rep) {
-        Ok(n) => {
-            // Permission bits only: setuid/setgid/sticky are never restored from an archive.
-            if let Some(bits) = mode {
-                out.set_permissions(fs::Permissions::from_mode(bits & 0o777))?;
-            }
-            Ok(n)
+    // Refuse up front when the declared size cannot fit; `BudgetWriter` enforces it mid-copy.
+    if declared > state.space.headroom() {
+        return Err(ArchiveError::Io(no_space()));
+    }
+    // The entry is written to a private temporary file and renamed over the target only once it
+    // is complete. A cancel or failure therefore leaves an existing file of that name untouched.
+    let (temp, mut out) = create_temp(&target)?;
+    let copied = {
+        let mut sink = BudgetWriter {
+            inner: &mut out,
+            space: &mut state.space,
+        };
+        copy_tracked(data, &mut sink, rep)
+    };
+    let finished = copied.and_then(|n| -> Result<u64> {
+        // Permission bits only: setuid/setgid/sticky are never restored from an archive.
+        if let Some(bits) = mode {
+            out.set_permissions(fs::Permissions::from_mode(bits & 0o777))?;
         }
-        Err(err) => {
-            // Never leave a truncated file behind after a failure or cancel.
-            drop(out);
-            let _ = fs::remove_file(&target);
-            Err(err)
-        }
+        fs::rename(&temp, &target)?;
+        Ok(n)
+    });
+    if finished.is_err() {
+        // Only the temporary file goes; the target keeps whatever it held before.
+        let _ = fs::remove_file(&temp);
+    }
+    finished
+}
+
+#[cfg(test)]
+mod tests {
+    use super::headroom;
+
+    #[test]
+    fn headroom_keeps_reserve_and_counts_written_bytes() {
+        assert_eq!(headroom(0, 1000, 100), 900);
+        assert_eq!(headroom(300, 1000, 100), 600);
+        assert_eq!(headroom(950, 1000, 100), 0);
+        assert_eq!(headroom(0, 50, 100), 0);
+        assert_eq!(headroom(0, u64::MAX, 100), u64::MAX - 100);
     }
 }
