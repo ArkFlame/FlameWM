@@ -85,6 +85,61 @@ fn signal_worker() -> &'static SyncSender<SignalRequest> {
     })
 }
 
+/// Queued default-priority resets for spawned children; a full queue drops the newest request.
+const PRIORITY_QUEUE_CAP: usize = 64;
+
+/// One child whose inherited nice value and OOM shield must be put back to default.
+struct PriorityRequest {
+    program: String,
+    pid: u32,
+}
+
+/// One lazily started worker applies the resets in order, so the `/proc` writes of
+/// `reset_child_priority` never run on the compositor thread that spawned the child.
+fn priority_worker() -> &'static SyncSender<PriorityRequest> {
+    static WORKER: OnceLock<SyncSender<PriorityRequest>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<PriorityRequest>(PRIORITY_QUEUE_CAP);
+        let started = std::thread::Builder::new()
+            .name("flamewm-priority".to_owned())
+            .spawn(move || {
+                for request in receiver {
+                    if let Err(error) =
+                        flamewm_integrations_linux::realtime::reset_child_priority(request.pid)
+                    {
+                        eprintln!(
+                            "flamewm-wayland: {} priority not reset: {error}",
+                            request.program
+                        );
+                    }
+                }
+            });
+        if let Err(error) = started {
+            eprintln!("flamewm-wayland: priority worker unavailable: {error}");
+        }
+        sender
+    })
+}
+
+/// Queues the priority reset of a freshly spawned child. A full or unavailable queue is logged and the
+/// child keeps its inherited priority; the spawn itself never waits for the worker.
+fn queue_priority_reset(program: &str, pid: u32) {
+    let request = PriorityRequest {
+        program: program.to_owned(),
+        pid,
+    };
+    match priority_worker().try_send(request) {
+        Ok(()) => {}
+        Err(TrySendError::Full(dropped)) => eprintln!(
+            "flamewm-wayland: priority queue full ({PRIORITY_QUEUE_CAP}); {} priority not reset",
+            dropped.program
+        ),
+        Err(TrySendError::Disconnected(_)) => {
+            eprintln!("flamewm-wayland: priority queue unavailable; {program} priority not reset");
+        }
+    }
+}
+
 impl State {
     /// Starts a program. Once `XWayland` runs, children get `DISPLAY` and no `WAYLAND_DISPLAY`,
     /// so toolkits use X11 and reach the compositor through `XWayland`.
@@ -113,12 +168,9 @@ impl State {
         }
         match command.spawn() {
             Ok(child) => {
-                // Children inherit the shell's nice value and OOM shield; put them back to default.
-                if let Err(error) =
-                    flamewm_integrations_linux::realtime::reset_child_priority(child.id())
-                {
-                    eprintln!("flamewm-wayland: {program} priority not reset: {error}");
-                }
+                // Children inherit the shell's nice value and OOM shield; the reset is queued to the
+                // priority worker so the `/proc` I/O never delays the shortcut that spawned it.
+                queue_priority_reset(program, child.id());
                 self.watch_exit(&child);
                 self.children.borrow_mut().push(child);
             }

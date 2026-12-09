@@ -333,16 +333,116 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                 finish_activation(state, drm);
                 render_all(state, drm);
             } else {
-                // The DRM error handler removed the notifier and the failed resume never re-armed it.
-                // Restore only the notifier on the held fd: no rebuild and no `activate`, so master is
-                // not taken here. The device stays paused until a `Resume` with a fresh fd rebuilds it.
-                if let Err(error) = drm.borrow_mut().rearm_drm_notifier(drm) {
-                    eprintln!(
-                        "flamewm-wayland: drm notifier re-arm after failed resume failed: {error}"
-                    );
-                }
+                // The failed resume restored nothing, and the DRM error handler may have removed the
+                // notifier. Re-arm it and retry the kept-fd resume on the bounded schedule; every
+                // attempt runs only while this session is active, so master is never taken from another VT.
+                arm_kept_fd_retry(drm, 1);
             }
         }
+    }
+}
+
+/// Kept-fd resume attempts per activation, the first one included.
+const KEPT_FD_RESUME_ATTEMPTS: u32 = 5;
+
+/// Delay before the next kept-fd resume attempt after `failed` failed ones: 250 ms, 500 ms, 1 s, 2 s.
+/// `None` once [`KEPT_FD_RESUME_ATTEMPTS`] attempts have failed. Pure, so the bound is tested without
+/// a seat.
+pub(super) fn kept_fd_retry_delay(failed: u32) -> Option<Duration> {
+    if failed == 0 || failed >= KEPT_FD_RESUME_ATTEMPTS {
+        return None;
+    }
+    Some(Duration::from_millis(250 << (failed - 1)))
+}
+
+/// Re-arms the notifier on the held fd and schedules the next kept-fd attempt after `failed` failed ones.
+/// Nothing is scheduled once the budget is spent: the device stays paused and a loud line says so.
+fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
+    let handle = {
+        let mut d = drm.borrow_mut();
+        if let Err(error) = d.rearm_drm_notifier(drm) {
+            eprintln!("flamewm-wayland: drm notifier re-arm after failed resume failed: {error}");
+        }
+        d.handle.clone()
+    };
+    let Some(delay) = kept_fd_retry_delay(failed) else {
+        eprintln!(
+            "flamewm-wayland: ERROR session resume failed {failed} times on the kept fd; the display stays \
+             paused until a VT switch back to this session delivers a resume"
+        );
+        stage_line(Stage::Drm, StageStatus::Fail, "kept_fd_resume_exhausted");
+        return;
+    };
+    let again = Rc::clone(drm);
+    match handle.insert_source(Timer::from_duration(delay), move |_, (), state| {
+        on_kept_fd_retry(state, &again, failed);
+        TimeoutAction::Drop
+    }) {
+        Ok(_) => eprintln!(
+            "flamewm-wayland: session resume retry in {}ms detail=kept-fd attempt={}",
+            delay.as_millis(),
+            failed + 1
+        ),
+        Err(error) => {
+            eprintln!("flamewm-wayland: session resume retry could not be armed: {error}")
+        }
+    }
+}
+
+/// One scheduled kept-fd attempt. It acts only while the device is still paused and our session is
+/// active: a device a `ResumeDevice` already rebuilt is left alone, and a session logind took away
+/// is never touched, so master stays with whichever VT owns the seat.
+fn on_kept_fd_retry(state: &mut State, drm: &Rc<RefCell<Drm>>, failed: u32) {
+    let attempt = failed + 1;
+    let resumed = {
+        let mut d = drm.borrow_mut();
+        if !d.paused {
+            return;
+        }
+        if !d.session.is_active() {
+            eprintln!(
+                "flamewm-wayland: session resume retry attempt={attempt} skipped: session not active"
+            );
+            return;
+        }
+        match kept_fd_resume(&mut d, state, drm) {
+            Ok(()) => {
+                eprintln!(
+                    "flamewm-wayland: session resumed detail=kept-fd retry attempt={attempt}"
+                );
+                true
+            }
+            Err(error) => {
+                eprintln!(
+                    "flamewm-wayland: session resume retry attempt={attempt} failed: {error}"
+                );
+                false
+            }
+        }
+    };
+    if resumed {
+        stage_line(Stage::Drm, StageStatus::Ok, "session resumed");
+        finish_activation(state, drm);
+        render_all(state, drm);
+    } else {
+        arm_kept_fd_retry(drm, attempt);
+    }
+}
+
+#[cfg(test)]
+mod kept_fd_retry_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn kept_fd_retry_schedule_is_bounded_at_five_attempts() {
+        assert_eq!(kept_fd_retry_delay(0), None);
+        assert_eq!(kept_fd_retry_delay(1), Some(Duration::from_millis(250)));
+        assert_eq!(kept_fd_retry_delay(2), Some(Duration::from_millis(500)));
+        assert_eq!(kept_fd_retry_delay(3), Some(Duration::from_secs(1)));
+        assert_eq!(kept_fd_retry_delay(4), Some(Duration::from_secs(2)));
+        assert_eq!(kept_fd_retry_delay(5), None);
+        assert_eq!(kept_fd_retry_delay(6), None);
     }
 }
 
