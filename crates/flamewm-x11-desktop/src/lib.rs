@@ -48,6 +48,46 @@ pub mod shortcuts;
 
 pub const ICONIC_STATE: u32 = 3;
 
+/// Longest text property read from a client, in 32-bit words (16 KiB). Names and titles
+/// are client-controlled, so the server is asked for at most this many words.
+const TEXT_PROPERTY_WORDS: u32 = 4096;
+/// Longest atom or window list read from a client, in 32-bit words.
+const LIST_PROPERTY_WORDS: u32 = 1024;
+
+/// Drops an incomplete trailing UTF-8 sequence when a text property was truncated, so the
+/// kept prefix never ends in a replacement character cut from a multi-byte character.
+fn truncated_text(bytes: &[u8], truncated: bool) -> &[u8] {
+    if !truncated {
+        return bytes;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes,
+        Err(error) => &bytes[..error.valid_up_to()],
+    }
+}
+
+#[cfg(test)]
+mod truncated_text_tests {
+    use super::truncated_text;
+
+    #[test]
+    fn untruncated_bytes_pass_through() {
+        let bytes = "caf\u{e9}".as_bytes();
+        assert_eq!(truncated_text(bytes, false), bytes);
+    }
+
+    #[test]
+    fn truncation_drops_split_multibyte_tail() {
+        // "é" is two bytes; cut after its first byte.
+        let bytes = &"ab\u{e9}".as_bytes()[..3];
+        assert_eq!(truncated_text(bytes, true), b"ab");
+        assert_eq!(
+            truncated_text(&"ab\u{e9}".as_bytes()[..4], true),
+            "ab\u{e9}".as_bytes()
+        );
+    }
+}
+
 /// Root CARDINAL owned by the lock supervisor: 1 while the session is locked.
 /// A dedicated connection keeps the channel usable from the supervisor thread,
 /// which cannot borrow the WM's single-threaded connection.
@@ -200,20 +240,35 @@ impl X11Desktop {
     fn property32(&self, window: Window, name: &str) -> FlameResult<Vec<u32>> {
         let reply = self
             .conn
-            .get_property(false, window, self.atom(name), AtomEnum::ANY, 0, u32::MAX)
+            .get_property(
+                false,
+                window,
+                self.atom(name),
+                AtomEnum::ANY,
+                0,
+                LIST_PROPERTY_WORDS,
+            )
             .map_err(FlameError::io)?
             .reply()
             .map_err(FlameError::io)?;
         Ok(reply.value32().map_or_else(Vec::new, Iterator::collect))
     }
     fn property_bytes(&self, window: Window, name: &str) -> FlameResult<Vec<u8>> {
-        Ok(self
+        let reply = self
             .conn
-            .get_property(false, window, self.atom(name), AtomEnum::ANY, 0, u32::MAX)
+            .get_property(
+                false,
+                window,
+                self.atom(name),
+                AtomEnum::ANY,
+                0,
+                TEXT_PROPERTY_WORDS,
+            )
             .map_err(FlameError::io)?
             .reply()
-            .map_err(FlameError::io)?
-            .value)
+            .map_err(FlameError::io)?;
+        let truncated = reply.bytes_after > 0;
+        Ok(truncated_text(&reply.value, truncated).to_vec())
     }
     /// Returns `(window, parent)` for every descendant of the root in DFS
     /// preorder. Each tree level sends all `QueryTree` requests before reading
@@ -326,16 +381,16 @@ impl X11Desktop {
         atoms: &WindowAtoms,
     ) -> WindowReads<'_> {
         let geometry_target = if parent == self.root { window } else { parent };
-        let property = |atom: Atom| {
+        let property = |atom: Atom, words: u32| {
             self.conn
-                .get_property(false, window, atom, AtomEnum::ANY, 0, u32::MAX)
+                .get_property(false, window, atom, AtomEnum::ANY, 0, words)
         };
         WindowReads {
             window,
-            class: property(atoms.wm_class),
-            net_name: property(atoms.net_wm_name),
-            states: property(atoms.net_wm_state),
-            desktop: property(atoms.net_wm_desktop),
+            class: property(atoms.wm_class, TEXT_PROPERTY_WORDS),
+            net_name: property(atoms.net_wm_name, TEXT_PROPERTY_WORDS),
+            states: property(atoms.net_wm_state, LIST_PROPERTY_WORDS),
+            desktop: property(atoms.net_wm_desktop, 1),
             geometry: self.conn.get_geometry(geometry_target),
         }
     }
@@ -349,21 +404,21 @@ impl X11Desktop {
         reference: WindowRef,
     ) -> FlameResult<(flamewm_api::window::WindowSnapshot, bool)> {
         let window = reads.window;
-        let class_bytes = reads
+        let class_reply = reads
             .class
             .map_err(FlameError::io)?
             .reply()
-            .map_err(FlameError::io)?
-            .value;
+            .map_err(FlameError::io)?;
+        let class_bytes = truncated_text(&class_reply.value, class_reply.bytes_after > 0);
         let name_reply = reads
             .net_name
             .map_err(FlameError::io)
             .and_then(|cookie| cookie.reply().map_err(FlameError::io));
         let (title, name_named) = match name_reply {
-            Ok(reply) => (
-                shared::text_from_bytes(&reply.value),
-                !reply.value.is_empty(),
-            ),
+            Ok(reply) => {
+                let bytes = truncated_text(&reply.value, reply.bytes_after > 0);
+                (shared::text_from_bytes(bytes), !reply.value.is_empty())
+            }
             Err(_) => (self.text(window, "WM_NAME")?, false),
         };
         let named = !class_bytes.is_empty() || name_named;
@@ -519,7 +574,14 @@ pub fn apply_workspace_plan_to_root(
     let utf8 = intern("UTF8_STRING")?;
 
     let windows: Vec<Window> = conn
-        .get_property(false, root, client_list, AtomEnum::WINDOW, 0, u32::MAX)
+        .get_property(
+            false,
+            root,
+            client_list,
+            AtomEnum::WINDOW,
+            0,
+            LIST_PROPERTY_WORDS,
+        )
         .map_err(FlameError::io)?
         .reply()
         .map_err(FlameError::io)?

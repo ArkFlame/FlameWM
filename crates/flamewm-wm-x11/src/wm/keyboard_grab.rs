@@ -62,6 +62,9 @@ impl<C: Connection> Wm<'_, C> {
         }
         let grab = KeyboardGrab::begin(mode, outer, work, MIN_SIZE);
         let centre = grab.pointer();
+        // Record the grab before the warp: a failed warp must still leave it owned, so
+        // end_keyboard_grab ungrabs the keyboard instead of leaking it until WM exit.
+        self.kbd_grab = Some(ActiveKeyboardGrab { client, grab });
         self.conn.warp_pointer(
             x11rb::NONE,
             root,
@@ -72,7 +75,6 @@ impl<C: Connection> Wm<'_, C> {
             centre.x as i16,
             centre.y as i16,
         )?;
-        self.kbd_grab = Some(ActiveKeyboardGrab { client, grab });
         Ok(())
     }
 
