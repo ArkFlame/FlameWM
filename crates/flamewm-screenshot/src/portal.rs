@@ -204,13 +204,21 @@ fn capture_full_output() -> Result<Image, String> {
         }
         let outcome = match backend {
             Backend::Portal => Err("unavailable (no portal client)".into()),
-            Backend::Screencopy => match wayland::capture_output() {
-                Ok(Some(captured)) => {
+            Backend::Screencopy => match wayland::decide(wayland::capture_output()) {
+                wayland::Decision::Captured(captured) => {
                     image = Some(captured);
                     Ok(())
                 }
-                Ok(None) => Err("unavailable".into()),
-                Err(error) => Err(error),
+                wayland::Decision::Fallback => Err("unavailable".into()),
+                // A refused or broken screencopy stops the chain: the X11 root must never be read
+                // in its place (a locked session would expose hidden windows).
+                wayland::Decision::Refuse(error) => {
+                    attempts.push((backend, Err(error.to_string())));
+                    return Err(format!(
+                        "capture refused, X11 fallback blocked: {}",
+                        report_attempts(&attempts)
+                    ));
+                }
             },
             Backend::X11 => match capture::capture_root() {
                 Ok(captured) => {

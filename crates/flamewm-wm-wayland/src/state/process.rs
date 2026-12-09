@@ -61,7 +61,10 @@ fn signal_worker() -> &'static SyncSender<SignalRequest> {
                                 .env("MOZ_ENABLE_WAYLAND", "0");
                         }
                         None => {
-                            command.env("WAYLAND_DISPLAY", &request.socket);
+                            // No XWayland: a stale inherited DISPLAY must not point children at a dead X server.
+                            command
+                                .env_remove("DISPLAY")
+                                .env("WAYLAND_DISPLAY", &request.socket);
                         }
                     }
                     match flamewm_integrations_linux::realtime::spawn_user_program(&mut command) {
@@ -163,7 +166,10 @@ impl State {
                     .env("MOZ_ENABLE_WAYLAND", "0");
             }
             None => {
-                command.env("WAYLAND_DISPLAY", &self.socket_name);
+                // No XWayland: a stale inherited DISPLAY must not point children at a dead X server.
+                command
+                    .env_remove("DISPLAY")
+                    .env("WAYLAND_DISPLAY", &self.socket_name);
             }
         }
         match command.spawn() {

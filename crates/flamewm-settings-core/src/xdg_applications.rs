@@ -108,7 +108,11 @@ impl ApplicationSettings {
                 if !valid_desktop_id(&id) || entries.contains_key(&id) {
                     continue;
                 }
-                let text = fs::read_to_string(file.path())?;
+                // One dangling symlink, directory named *.desktop or non-UTF-8 file must not
+                // hide every other autostart entry.
+                let Ok(text) = fs::read_to_string(file.path()) else {
+                    continue;
+                };
                 let enabled = autostart_enabled(&text);
                 entries.insert(id.clone(), StartupEntry { id, text, enabled });
             }
@@ -527,11 +531,43 @@ pub fn set_value(
     Ok(result)
 }
 
-/// XDG autostart entries are enabled unless either disabling flag is set.
+/// Desktop name matched against `OnlyShowIn` / `NotShowIn` for autostart.
+const AUTOSTART_DESKTOP_NAME: &str = "FlameWM";
+
+/// XDG autostart entries are enabled unless a disabling flag is set, or the
+/// `OnlyShowIn` / `NotShowIn` lists exclude `FlameWM`.
 #[must_use]
 pub fn autostart_enabled(text: &str) -> bool {
     value(text, "Desktop Entry", "Hidden") != Some("true")
         && value(text, "Desktop Entry", "X-GNOME-Autostart-enabled") != Some("false")
+        && autostart_desktop_listed(text, "OnlyShowIn", "NotShowIn")
+}
+
+/// `OnlyShowIn` present and without `FlameWM` disables; `NotShowIn` with `FlameWM` disables.
+fn autostart_desktop_listed(text: &str, only_key: &str, not_key: &str) -> bool {
+    let only = desktop_list(text, only_key);
+    let not = desktop_list(text, not_key);
+    if !only.is_empty() && !list_names_flamewm(&only) {
+        return false;
+    }
+    !list_names_flamewm(&not)
+}
+
+/// Names of a `;`-separated desktop list. An empty list is no restriction, matching the
+/// launcher filter in flamewm-applications.
+fn desktop_list<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
+    value(text, "Desktop Entry", key)
+        .unwrap_or("")
+        .split(';')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn list_names_flamewm(names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(AUTOSTART_DESKTOP_NAME))
 }
 
 #[cfg(test)]
@@ -675,6 +711,60 @@ mod tests {
                 .ends_with(".tmp")
         }));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn autostart_honors_only_show_in_and_not_show_in_for_flamewm() {
+        let base = "[Desktop Entry]\nName=Example\nExec=example\n";
+        assert!(autostart_enabled(base));
+        assert!(autostart_enabled(&format!(
+            "{base}OnlyShowIn=GNOME;FlameWM;\n"
+        )));
+        assert!(!autostart_enabled(&format!(
+            "{base}OnlyShowIn=GNOME;KDE;\n"
+        )));
+        assert!(!autostart_enabled(&format!(
+            "{base}NotShowIn=flamewm;FlameWM;\n"
+        )));
+        assert!(autostart_enabled(&format!("{base}NotShowIn=GNOME;KDE;\n")));
+        assert!(autostart_enabled(&format!("{base}OnlyShowIn=;\n")));
+    }
+
+    #[test]
+    fn startup_entries_skip_unreadable_files_and_keep_the_rest() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("flamewm-autostart-{}-{unique}", std::process::id()));
+        let autostart = root.join("autostart");
+        fs::create_dir_all(&autostart).unwrap();
+        fs::write(
+            autostart.join("good.desktop"),
+            "[Desktop Entry]\nExec=good\n",
+        )
+        .unwrap();
+        fs::write(autostart.join("binary.desktop"), [0xff, 0xfe, 0x00]).unwrap();
+        fs::create_dir(autostart.join("dir.desktop")).unwrap();
+        std::os::unix::fs::symlink(
+            autostart.join("missing-target"),
+            autostart.join("dangling.desktop"),
+        )
+        .unwrap();
+        let settings = ApplicationSettings {
+            config_dirs: vec![root.clone()],
+            data_dirs: Vec::new(),
+            desktops: Vec::new(),
+        };
+        let ids: Vec<String> = settings
+            .startup_entries()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(ids, vec!["good.desktop".to_owned()]);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

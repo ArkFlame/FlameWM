@@ -27,6 +27,55 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::{
 
 use crate::capture::Image;
 
+/// A screencopy attempt that reached the compositor and did not produce pixels. `Ok(None)` from
+/// the capture functions is the separate "protocol not available" case and is never an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreencopyError {
+    /// The compositor refused the copy (frame `failed` event). Under a session lock this is the
+    /// expected answer, so it must never be replaced by a weaker capture source.
+    Refused(String),
+    /// The protocol exists but the capture broke part way (dispatch, buffer, read, session reuse).
+    Failed(String),
+}
+
+impl std::fmt::Display for ScreencopyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(reason) | Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<ScreencopyError> for String {
+    fn from(error: ScreencopyError) -> Self {
+        error.to_string()
+    }
+}
+
+/// What a capture chain may do after one screencopy attempt.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision<T> {
+    /// Screencopy produced pixels; use them.
+    Captured(T),
+    /// Screencopy is not available on this session (no Wayland display, no protocol, no output).
+    /// The X11 root is the documented fallback for that case only.
+    Fallback,
+    /// Screencopy exists but refused or broke. Every X11 root read would show XWayland windows
+    /// the compositor is hiding (for example while locked), so the chain must stop here.
+    Refuse(ScreencopyError),
+}
+
+/// Fail-closed policy for one screencopy result. Only the absence of the protocol may fall back to
+/// X11; any error from a reachable compositor refuses, so no caller can substitute the root.
+#[must_use]
+pub fn decide<T>(result: Result<Option<T>, ScreencopyError>) -> Decision<T> {
+    match result {
+        Ok(Some(image)) => Decision::Captured(image),
+        Ok(None) => Decision::Fallback,
+        Err(error) => Decision::Refuse(error),
+    }
+}
+
 /// Bytes per pixel of `Xrgb8888` / `Argb8888`.
 const BPP: usize = 4;
 
@@ -127,8 +176,8 @@ impl Client {
 /// One Wayland connection, global list and bound screencopy objects, reused across captures.
 ///
 /// Dropping this value releases the proxies and the connection. A dispatch error or invalid
-/// roundtrip clears its protocol state; `capture` then returns `Ok(None)` so the caller can use
-/// X11. Call `connect` again to recover after a compositor restart.
+/// roundtrip clears its protocol state; later `capture` calls return `Err` (never a silent X11
+/// fallback). Call `connect` again to recover after a compositor restart.
 pub struct Screencopy {
     _conn: Connection,
     _globals: GlobalList,
@@ -192,15 +241,19 @@ impl Screencopy {
 
     /// Captures one full output on the existing connection.
     ///
-    /// `Ok(None)` means this session was invalidated; the caller should use X11 or reconnect.
-    /// `Err` means screencopy exists but this capture failed and must be reported.
-    pub fn capture(&mut self) -> Result<Option<Image>, String> {
+    /// `Ok(Some)` is a frame. `Err` means screencopy exists but this capture failed, including a
+    /// session an earlier error already invalidated: the caller must not fall back to X11 then.
+    pub fn capture(&mut self) -> Result<Option<Image>, ScreencopyError> {
         if !self.client.available {
-            return Ok(None);
+            return Err(ScreencopyError::Failed(
+                "screencopy session was invalidated by an earlier error".into(),
+            ));
         }
         let frame = self.manager.capture_output(1, &self.output, &self.qh, ());
         if !self.client.begin_capture(frame.id()) {
-            return Ok(None);
+            return Err(ScreencopyError::Failed(
+                "screencopy session was invalidated by an earlier error".into(),
+            ));
         }
         let image = receive(
             &mut self.queue,
@@ -234,10 +287,11 @@ impl Screencopy {
 ///
 /// `Ok(None)` means the Wayland path is not available here (no `WAYLAND_DISPLAY`, a compositor
 /// that cannot complete registry/shm/roundtrip setup, or one that does not advertise screencopy
-/// or an output): the caller falls back to X11. `Err` means screencopy exists but its capture
-/// failed, which must be reported rather than silently replaced.
-pub fn capture_output() -> Result<Option<Image>, String> {
-    match Screencopy::connect()? {
+/// or an output). `Err` means screencopy exists but its capture was refused or failed; pass the
+/// result through [`decide`] and never substitute the X11 root for it.
+pub fn capture_output() -> Result<Option<Image>, ScreencopyError> {
+    let connected = Screencopy::connect().map_err(ScreencopyError::Failed)?;
+    match connected {
         Some(mut session) => session.capture(),
         None => Ok(None),
     }
@@ -267,13 +321,16 @@ fn receive(
     shm: &WlShm,
     qh: &QueueHandle<Client>,
     frame: &ZwlrScreencopyFrameV1,
-) -> Result<Image, String> {
+) -> Result<Image, ScreencopyError> {
+    let dispatch = |e: wayland_client::DispatchError| {
+        ScreencopyError::Failed(format!("wayland dispatch: {e}"))
+    };
     loop {
-        queue
-            .blocking_dispatch(client)
-            .map_err(|e| format!("wayland dispatch: {e}"))?;
+        queue.blocking_dispatch(client).map_err(dispatch)?;
         if client.frame.failed {
-            return Err("compositor refused the capture".into());
+            return Err(ScreencopyError::Refused(
+                "compositor refused the capture".into(),
+            ));
         }
         // Every announced format was unusable. Report once instead of spinning forever. On v3+
         // wait for buffer_done so a multi-format offer cannot fail on its first, unusable entry;
@@ -281,7 +338,9 @@ fn receive(
         if client.frame.format.is_none()
             && (client.frame.buffer_done || (frame.version() < 3 && client.frame.buffer_seen))
         {
-            return Err("unsupported compositor buffer format".into());
+            return Err(ScreencopyError::Failed(
+                "unsupported compositor buffer format".into(),
+            ));
         }
         let announced =
             client.frame.format.is_some() && (client.frame.buffer_done || frame.version() < 3);
@@ -289,9 +348,12 @@ fn receive(
             break;
         }
     }
-    let (width, height, stride) = client.frame.format.ok_or("no buffer announced")?;
+    let (width, height, stride) = client
+        .frame
+        .format
+        .ok_or_else(|| ScreencopyError::Failed("no buffer announced".into()))?;
     let size = u64::from(stride) * u64::from(height);
-    let file = temp_file(size)?;
+    let file = temp_file(size).map_err(ScreencopyError::Failed)?;
     let pool: WlShmPool = shm.create_pool(file.as_fd(), size as i32, qh, ());
     let buffer: WlBuffer = pool.create_buffer(
         0,
@@ -304,18 +366,18 @@ fn receive(
     );
     frame.copy(&buffer);
     while !client.frame.ready && !client.frame.failed {
-        queue
-            .blocking_dispatch(client)
-            .map_err(|e| format!("wayland dispatch: {e}"))?;
+        queue.blocking_dispatch(client).map_err(dispatch)?;
     }
     if client.frame.failed {
-        return Err("compositor failed the copy".into());
+        return Err(ScreencopyError::Refused(
+            "compositor failed the copy".into(),
+        ));
     }
     let mut raw = vec![0u8; size as usize];
     file.read_exact_at(&mut raw, 0)
-        .map_err(|e| format!("read capture: {e}"))?;
+        .map_err(|e| ScreencopyError::Failed(format!("read capture: {e}")))?;
     if !xrgb_to_rgba_in_place(&mut raw, width, height, client.frame.y_invert) {
-        return Err("capture size mismatch".into());
+        return Err(ScreencopyError::Failed("capture size mismatch".into()));
     }
     buffer.destroy();
     pool.destroy();
@@ -517,5 +579,37 @@ mod tests {
         assert!(!client.accepts(&id));
         assert!(!client.frame.ready);
         assert!(!client.begin_capture(id));
+    }
+
+    #[test]
+    fn missing_protocol_is_the_only_fallback() {
+        let result: Result<Option<u8>, ScreencopyError> = Ok(None);
+        assert_eq!(decide(result), Decision::Fallback);
+    }
+
+    #[test]
+    fn a_captured_frame_is_used_without_any_fallback() {
+        assert_eq!(decide(Ok(Some(7u8))), Decision::Captured(7));
+    }
+
+    #[test]
+    fn a_compositor_refusal_is_refused_not_replaced_by_x11() {
+        let refusal = ScreencopyError::Refused("compositor refused the capture".into());
+        let result: Result<Option<u8>, ScreencopyError> = Err(refusal.clone());
+        assert_eq!(decide(result), Decision::Refuse(refusal));
+    }
+
+    #[test]
+    fn a_broken_capture_is_refused_too() {
+        let failure = ScreencopyError::Failed("read capture: EIO".into());
+        let result: Result<Option<u8>, ScreencopyError> = Err(failure.clone());
+        assert_eq!(decide(result), Decision::Refuse(failure));
+    }
+
+    #[test]
+    fn a_refusal_converts_to_its_message_for_string_callers() {
+        let refusal = ScreencopyError::Refused("compositor refused the capture".into());
+        let text: String = refusal.into();
+        assert_eq!(text, "compositor refused the capture");
     }
 }

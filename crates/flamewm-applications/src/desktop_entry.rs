@@ -388,7 +388,7 @@ pub(super) fn try_exec_is_available(value: Option<&String>) -> bool {
     };
     let path = Path::new(program);
     if path.components().count() > 1 {
-        return path.is_file();
+        return is_executable_file(path);
     }
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
@@ -396,12 +396,21 @@ pub(super) fn try_exec_is_available(value: Option<&String>) -> bool {
     try_exec_in(&paths, program)
 }
 
+/// A regular file (or a symlink to one) with at least one execute bit. Non-executable files
+/// neither satisfy `TryExec` nor shadow a later PATH directory that holds an executable.
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
 fn try_exec_in(paths: &OsStr, program: &str) -> bool {
     let index = path_names(paths);
     let name = OsStr::new(program);
-    index.files.contains(name)
-        || (index.links.contains(name)
-            && std::env::split_paths(paths).any(|dir| dir.join(name).is_file()))
+    // The index only prefilters misses; a candidate name is confirmed by probing PATH in order.
+    (index.files.contains(name) || index.links.contains(name))
+        && std::env::split_paths(paths)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .any(|dir| is_executable_file(&dir.join(name)))
 }
 
 #[cfg(test)]
@@ -411,9 +420,14 @@ mod try_exec_path_index_tests {
     fn direct_names(dirs: &[PathBuf]) -> HashSet<OsString> {
         dirs.iter()
             .flat_map(|dir| fs::read_dir(dir).unwrap().flatten())
-            .filter(|entry| entry.path().is_file())
+            .filter(|entry| is_executable_file(&entry.path()))
             .map(|entry| entry.file_name())
             .collect()
+    }
+
+    fn make_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
@@ -430,9 +444,15 @@ mod try_exec_path_index_tests {
         fs::create_dir_all(&first).unwrap();
         fs::create_dir_all(&second).unwrap();
         fs::write(first.join("tool"), b"x").unwrap();
+        make_executable(&first.join("tool"));
         fs::write(first.join("other.svg"), b"x").unwrap();
+        // A non-executable earlier PATH hit must not shadow the executable in `second`.
+        fs::write(first.join("shadow"), b"x").unwrap();
+        fs::write(second.join("shadow"), b"x").unwrap();
+        make_executable(&second.join("shadow"));
         fs::create_dir(first.join("subdir")).unwrap();
         fs::write(second.join("second-tool"), b"x").unwrap();
+        make_executable(&second.join("second-tool"));
         std::os::unix::fs::symlink(first.join("tool"), second.join("linked-tool")).unwrap();
         std::os::unix::fs::symlink(&first, second.join("linked-dir")).unwrap();
         std::os::unix::fs::symlink(first.join("missing"), second.join("dangling")).unwrap();
@@ -445,6 +465,7 @@ mod try_exec_path_index_tests {
             "other.svg",
             "second-tool",
             "linked-tool",
+            "shadow",
             "subdir",
             "linked-dir",
             "dangling",
@@ -458,6 +479,11 @@ mod try_exec_path_index_tests {
                 );
             }
         }
+        assert!(try_exec_in(&paths, "shadow"), "later executable wins");
+        assert!(
+            !try_exec_in(&paths, "other.svg"),
+            "non-executable is not TryExec-able"
+        );
         let index = path_names(&paths);
         assert!(index.files.contains(OsStr::new("tool")));
         assert!(

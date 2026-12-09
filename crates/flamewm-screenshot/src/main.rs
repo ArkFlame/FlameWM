@@ -556,13 +556,16 @@ fn run(args: &[String]) -> Result<(), String> {
         let path = o
             .output
             .map_or_else(|| default_output("mp4", &o.name_template, o.mode, rect), Ok)?;
-        // One probe fixes the output geometry for the whole recording; a compositor failure is
-        // reported once and falls back to X11 instead of failing every frame.
-        let probe = match wayland::capture_output() {
-            Ok(image) => image,
-            Err(error) => {
-                eprintln!("FlameWM: screencopy probe failed ({error}); using X11 root");
-                None
+        // One probe fixes the output geometry for the whole recording. Only an absent screencopy
+        // protocol falls back to the X11 root; a refused or failed screencopy (for example a locked
+        // session) aborts before any frame is written, because the root would expose hidden windows.
+        let probe = match wayland::decide(wayland::capture_output()) {
+            wayland::Decision::Captured(image) => Some(image),
+            wayland::Decision::Fallback => None,
+            wayland::Decision::Refuse(error) => {
+                return Err(format!(
+                    "recording refused, no X11 root fallback after screencopy failed: {error}"
+                ));
             }
         };
         let source_kind = record::choose_source(probe.as_ref(), rect);
