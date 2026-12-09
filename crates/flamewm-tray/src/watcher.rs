@@ -32,6 +32,8 @@ const MAX_PIXMAP_BYTES: usize = 256 * 256 * 4;
 const MENU_INTERFACE: &str = "com.canonical.dbusmenu";
 /// Nesting bound while decoding a `GetLayout` reply; `parse_layout` applies the display bound.
 const MAX_LAYOUT_WIRE_DEPTH: usize = 32;
+/// Total dbusmenu nodes accepted from one `GetLayout` reply, across all depths.
+const MAX_LAYOUT_NODES: usize = 4096;
 
 /// `org.kde.StatusNotifierItem` methods the tray forwards on user input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,7 +246,8 @@ impl WatcherState {
             );
             return MessageDisposition::Unhandled;
         };
-        match self.registry.register_item(key.clone()) {
+        let registrant = sender.as_deref().unwrap_or_default();
+        match self.registry.register_item_from(key.clone(), registrant) {
             Ok(Registration::Added) => {
                 emit(
                     pump,
@@ -272,7 +275,7 @@ impl WatcherState {
             Ok(Registration::Known) => {}
             Err(_) => {
                 eprintln!(
-                    "flamewm-tray: skip StatusNotifierItem {}: item registry full",
+                    "flamewm-tray: skip StatusNotifierItem {}: item registry full or sender {registrant:?} at its item limit",
                     key.registry_string()
                 );
                 return MessageDisposition::Unhandled;
@@ -450,13 +453,20 @@ fn layout_reply(items: &[MessageItem]) -> Option<MenuNode> {
     let [MessageItem::UInt32(_), root] = items else {
         return None;
     };
-    menu_node(root, 0)
+    let mut budget = MAX_LAYOUT_NODES;
+    menu_node(root, 0, &mut budget)
 }
 
-fn menu_node(item: &MessageItem, depth: usize) -> Option<MenuNode> {
+/// Decodes one dbusmenu node. `budget` is the remaining node count for the whole reply, so a
+/// hostile wide tree is refused as a whole instead of allocating without limit.
+fn menu_node(item: &MessageItem, depth: usize, budget: &mut usize) -> Option<MenuNode> {
     if depth > MAX_LAYOUT_WIRE_DEPTH {
         return None;
     }
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
     let MessageItem::Struct(fields) = unwrap_variant(item) else {
         return None;
     };
@@ -466,7 +476,7 @@ fn menu_node(item: &MessageItem, depth: usize) -> Option<MenuNode> {
     let children = match unwrap_variant(children) {
         MessageItem::Array(array) => array
             .iter()
-            .map(|child| menu_node(child, depth + 1))
+            .map(|child| menu_node(child, depth + 1, budget))
             .collect::<Option<Vec<_>>>()?,
         _ => Vec::new(),
     };
@@ -810,5 +820,31 @@ mod tests {
             layout_reply(&[MessageItem::UInt32(3), MessageItem::Int32(1)]),
             None
         );
+    }
+
+    #[test]
+    fn layout_reply_refuses_trees_beyond_the_total_node_budget() {
+        let leaf = || {
+            MessageItem::Variant(Box::new(MessageItem::Struct(vec![
+                MessageItem::Int32(1),
+                array("a{sv}", vec![]),
+                array("av", vec![]),
+            ])))
+        };
+        let wide_root = MessageItem::Struct(vec![
+            MessageItem::Int32(0),
+            array("a{sv}", vec![]),
+            array("av", (0..MAX_LAYOUT_NODES).map(|_| leaf()).collect()),
+        ]);
+        // The root plus MAX_LAYOUT_NODES children is one node over the budget.
+        assert_eq!(layout_reply(&[MessageItem::UInt32(1), wide_root]), None);
+
+        let at_budget = MessageItem::Struct(vec![
+            MessageItem::Int32(0),
+            array("a{sv}", vec![]),
+            array("av", (0..MAX_LAYOUT_NODES - 1).map(|_| leaf()).collect()),
+        ]);
+        let node = layout_reply(&[MessageItem::UInt32(1), at_budget]).expect("fits budget");
+        assert_eq!(node.children.len(), MAX_LAYOUT_NODES - 1);
     }
 }

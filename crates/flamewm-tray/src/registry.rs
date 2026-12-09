@@ -7,6 +7,9 @@ use crate::item::{ItemKey, ItemProps};
 /// Hard cap on registered items; registrations beyond it are refused, not evicted.
 pub const MAX_ITEMS: usize = 64;
 pub const MAX_HOSTS: usize = 16;
+/// Hard cap on items a single calling bus connection may hold, so one client cannot fill
+/// the global table and starve the others.
+pub const MAX_ITEMS_PER_SENDER: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ItemState {
@@ -24,11 +27,15 @@ pub enum Registration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistryError {
     Full,
+    /// The calling connection already holds [`MAX_ITEMS_PER_SENDER`] items.
+    SenderFull,
 }
 
 #[derive(Debug, Default)]
 pub struct Registry {
     items: BTreeMap<ItemKey, ItemState>,
+    /// Calling bus name that registered each item; only items registered with a sender appear.
+    registrants: BTreeMap<ItemKey, String>,
     hosts: BTreeSet<String>,
     /// Bumped on every change a panel projection can show (item set, props).
     revision: u64,
@@ -46,6 +53,30 @@ impl Registry {
         self.items.insert(key, ItemState::default());
         self.revision += 1;
         Ok(Registration::Added)
+    }
+
+    /// Like [`Registry::register_item`], and also counts the item against `sender`'s
+    /// [`MAX_ITEMS_PER_SENDER`] budget. Re-registering a known item is still `Known`, never
+    /// refused by the sender cap.
+    pub fn register_item_from(
+        &mut self,
+        key: ItemKey,
+        sender: &str,
+    ) -> Result<Registration, RegistryError> {
+        if self.items.contains_key(&key) {
+            return Ok(Registration::Known);
+        }
+        let held = self
+            .registrants
+            .values()
+            .filter(|owner| owner.as_str() == sender)
+            .count();
+        if held >= MAX_ITEMS_PER_SENDER {
+            return Err(RegistryError::SenderFull);
+        }
+        let registration = self.register_item(key.clone())?;
+        self.registrants.insert(key, sender.to_owned());
+        Ok(registration)
     }
 
     pub fn set_owner(&mut self, key: &ItemKey, owner: &str) -> bool {
@@ -81,6 +112,7 @@ impl Registry {
             .collect();
         for key in &gone {
             self.items.remove(key);
+            self.registrants.remove(key);
         }
         if !gone.is_empty() {
             self.revision += 1;
@@ -257,5 +289,37 @@ mod tests {
         assert_eq!(registry.add_host(":9.9"), Err(RegistryError::Full));
         assert!(registry.remove_host(":1.3"));
         assert!(!registry.remove_host(":1.3"));
+    }
+
+    #[test]
+    fn one_sender_is_capped_without_blocking_others_or_known_items() {
+        let mut registry = Registry::default();
+        for index in 0..MAX_ITEMS_PER_SENDER {
+            let item = key(&format!("org.example.Tray{index}"));
+            assert_eq!(
+                registry.register_item_from(item, ":1.7"),
+                Ok(Registration::Added)
+            );
+        }
+        assert_eq!(
+            registry.register_item_from(key("org.example.Extra"), ":1.7"),
+            Err(RegistryError::SenderFull)
+        );
+        // Legitimate re-registration of an item the sender already holds is not refused.
+        assert_eq!(
+            registry.register_item_from(key("org.example.Tray0"), ":1.7"),
+            Ok(Registration::Known)
+        );
+        // Another connection still gets its own budget.
+        assert_eq!(
+            registry.register_item_from(key("org.example.Other"), ":1.8"),
+            Ok(Registration::Added)
+        );
+        // Losing the sender's bus name frees its budget.
+        assert_eq!(registry.remove_for_name("org.example.Tray1").len(), 1);
+        assert_eq!(
+            registry.register_item_from(key("org.example.Extra"), ":1.7"),
+            Ok(Registration::Added)
+        );
     }
 }

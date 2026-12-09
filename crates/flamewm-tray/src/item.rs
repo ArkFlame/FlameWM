@@ -189,6 +189,17 @@ fn take_text(props: &mut BTreeMap<String, PropValue>, key: &str) -> String {
     }
 }
 
+/// `IconName` is a freedesktop theme name, never a location. A name with a path separator or a
+/// URI scheme would make the shell load an arbitrary local or remote file, so it is dropped here
+/// and the item falls back to its pixmap or glyph.
+fn theme_icon_name(name: String) -> String {
+    if name.contains(['/', '\\', ':', '\0']) {
+        String::new()
+    } else {
+        name
+    }
+}
+
 impl ItemProps {
     #[must_use]
     pub fn from_props(props: &BTreeMap<String, PropValue>) -> Self {
@@ -225,7 +236,7 @@ impl ItemProps {
             id: take_text(&mut props, "Id"),
             title: take_text(&mut props, "Title"),
             status,
-            icon_name: take_text(&mut props, "IconName"),
+            icon_name: theme_icon_name(take_text(&mut props, "IconName")),
             tooltip_title,
             menu_path,
             item_is_menu,
@@ -237,6 +248,30 @@ impl ItemProps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_like_icon_names_are_dropped_and_theme_names_kept() {
+        for hostile in [
+            "/usr/share/pixmaps/evil.png",
+            "../../etc/x",
+            "file:///home/user/x.png",
+            "C:\\x.png",
+            "bad\0name",
+        ] {
+            let mut props = BTreeMap::new();
+            props.insert("IconName".to_owned(), PropValue::Str(hostile.to_owned()));
+            assert_eq!(ItemProps::from_props(&props).icon_name, "", "{hostile:?}");
+        }
+        let mut props = BTreeMap::new();
+        props.insert(
+            "IconName".to_owned(),
+            PropValue::Str("network-wireless-symbolic".to_owned()),
+        );
+        assert_eq!(
+            ItemProps::from_props(&props).icon_name,
+            "network-wireless-symbolic"
+        );
+    }
 
     #[test]
     fn plain_service_uses_default_path() {
