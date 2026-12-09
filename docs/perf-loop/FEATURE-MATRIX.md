@@ -5,7 +5,7 @@ Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (d
 | Feature | Status | Owner / note |
 | --- | --- | --- |
 | JAY-01 Vulkan backend | REJECTED | Canonical: pinned Smithay has no Vulkan renderer, `backend_vulkan` is instance/allocator only, ash is absent from Cargo.lock/cache and the workspace denies unsafe; earlier REOPENED audit row collapsed here |
-| JAY-04 multi-GPU | DONE | Wired: Drm `gpu`/`render_nodes`/`surface_signature` fields, `render::multi_gpu::refresh` and `offload_elements` (drm/mod.rs:1355); earlier "no renderer abstraction" rejection superseded; hardware unverified |
+| JAY-04 multi-GPU | DONE | Wired: Drm `gpu`/`render_nodes`/`surface_signature` fields, `render::multi_gpu::refresh` (drm/mod.rs:791) and `offload_elements` (drm/mod.rs:1355); earlier "no renderer abstraction" rejection superseded; hardware unverified |
 | JAY-02 damage batching/instancing | DONE | X11 render batched strips; render-core transform/scale smear; no Vulkan instancing |
 | JAY-03 direct scanout | DONE | DRM lane pure eligibility precheck; DrmCompositor atomic test remains authority; earlier combined REOPENED row collapsed into this and the GAMESCOPE/JAY-06 rows below |
 | JAY-05 DMA-BUF lifecycle | DONE | Bounded cache/snapshot and scanout feedback wired (`install_scanout_feedback` in drm/outputs.rs:477,560; `refresh_scanout_feedback` in drm/resume.rs:132); dmabuf.rs lane closed |
@@ -41,7 +41,7 @@ Status values: DONE (patch landed; gate evidence in LIVE-MATRIX.md), REJECTED (d
 | SATELLITE-07 clipboard/aux protocols | DONE | XWM lane; compatibility preserved |
 | 8.1 unified invalidation | DONE | Commit lane nine-kind Invalidation |
 | 8.2 selection rectangle fast path | DONE | Desktop marquee + batched X11 strips |
-| 8.3 global surface update | DONE | `CommitPixels` classification and `commit_changes_pixels` (handlers.rs:376-394) drive `CommitPixels`-gated refresh; earlier "launch now" row superseded |
+| 8.3 global surface update | DONE | `CommitPixels` classification and `commit_changes_pixels` (handlers.rs:408) drive `CommitPixels`-gated refresh; earlier "launch now" row superseded |
 | 8.4 desktop frame publication | DONE | Marquee + IPC lanes (serial suppression under review) |
 | 8.5 blur/effects | DONE | Shell effect dependency caches; per-dimension evidence in LIVE-MATRIX.md |
 | 8.6 smart damage cost model | DONE | `plan_damage_paint` call site (render-x11/src/app/render.rs:369) uses `choose_damage_strategy` (render-core/src/model/damage.rs:236); earlier "launch now" row superseded |

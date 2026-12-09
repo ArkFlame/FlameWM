@@ -806,7 +806,7 @@ impl Drm {
         sync::drain_pending_sources(&self.handle, state);
         // Client dmabufs queued by `DmabufHandler` are imported here, where the renderer is.
         crate::dmabuf::settle_pending(state, &mut self.renderer);
-        // Same per-paint stale-surface sweep as the nested path (`render/mod.rs:846`): a client
+        // Same per-paint stale-surface sweep as the nested path (`render/mod.rs:1375`): a client
         // that dies before its role-destroy callback keeps its home output otherwise. Only dead
         // keys are removed, so no live element, geometry or pixel changes. Precedent:
         // `.vendor/smithay-master/src/desktop/space/mod.rs:427` and

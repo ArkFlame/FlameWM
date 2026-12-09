@@ -34,7 +34,7 @@ Feature → session → ownership → status. Sessions are native OpenCode subag
 | independent reviewer | ses_dad27f847ffeooGDgMHzYs67E5 | read-only | active |
 | SWAY-03 transactional updates | ses_dad21d916ffepVV56KfkLR5uyo | wm-wayland state/mod.rs, focus.rs, control/** | complete (`GEOMETRY_ACK_TIMEOUT`, state/mod.rs:39) |
 | SATELLITE-04 rootless XWayland | ses_dad21b0e0ffeDkozg9SxSYmjV8 | wm-wayland/src/xwayland.rs | complete (`note_lifecycle` xwayland.rs:324, `lifecycle_transition` 658) |
-| 8.3 global surface updates | ses_dad218b14ffegJm9s2P25S39SI | wm-wayland handlers.rs, state/redraw.rs | complete (`CommitPixels`, handlers.rs:376-394) |
+| 8.3 global surface updates | ses_dad218b14ffegJm9s2P25S39SI | wm-wayland handlers.rs, state/redraw.rs | complete (`CommitPixels`, handlers.rs:408) |
 | 8.6 smart damage cost model | ses_dad2160f0ffeX3s46qTCh37n53 | render-core damage.rs/tests, render-x11 damage_plan.rs | complete (`choose_damage_strategy`, damage.rs:236; `plan_damage_paint`, render.rs:369) |
 
 Next slots: two independent post-integration rescans, final reviewer passes, release build.
