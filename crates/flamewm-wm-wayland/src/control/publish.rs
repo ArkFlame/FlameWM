@@ -25,6 +25,24 @@ pub(super) fn system_change(
     Some(snapshot)
 }
 
+/// Copies the window snapshots for the bus, blanking titles and app ids while the session is locked.
+///
+/// Reference, geometry, state, workspace and output stay intact so the shell can still lay out the
+/// taskbar and switcher; only the free-text names that identify the user's apps are removed.
+pub(super) fn windows_for_bus(windows: &[WindowSnapshot], locked: bool) -> Vec<WindowSnapshot> {
+    windows
+        .iter()
+        .cloned()
+        .map(|mut window| {
+            if locked {
+                window.title.clear();
+                window.app_id = DesktopAppId::default();
+            }
+            window
+        })
+        .collect()
+}
+
 /// Returns the panels snapshot to announce when it differs from the last one published.
 ///
 /// Panel edge, size and pins live in the same snapshot as the task strip, so an edge change must
@@ -76,9 +94,21 @@ impl Service {
     pub(super) fn publish_changes(&self) {
         // Compare through the mirror first: cloning every window snapshot on each quiet turn was
         // pure allocation, and the published copy is only needed once a change is known.
-        if *self.published.borrow() != self.mirror.borrow().windows {
+        // While the session is locked the bus sees blank titles and app ids; the comparison is
+        // against that same redacted view, so unlock is one change that resends the real names.
+        let locked = self.mirror.borrow().session_locked;
+        // Unlocked, compare without cloning: the copy only exists once a locked view is compared.
+        let changed = {
+            let mirror = self.mirror.borrow();
+            if locked {
+                *self.published.borrow() != windows_for_bus(&mirror.windows, true)
+            } else {
+                *self.published.borrow() != mirror.windows
+            }
+        };
+        if changed {
             let before = self.published.borrow().clone();
-            let windows = self.mirror.borrow().windows.clone();
+            let windows = windows_for_bus(&self.mirror.borrow().windows, locked);
             let revision = windows
                 .iter()
                 .map(|window| window.state_generation)
@@ -224,5 +254,56 @@ mod tests {
         restore_on_error(&cache, before, true);
         assert_eq!(*cache.borrow(), Some(snapshot.clone()));
         assert!(system_change(&mut cache.borrow_mut(), snapshot).is_none());
+    }
+
+    fn window(title: &str, app_id: &str) -> WindowSnapshot {
+        WindowSnapshot {
+            reference: WindowRef {
+                id: 7,
+                generation: 2,
+            },
+            title: title.to_owned(),
+            app_id: DesktopAppId::new(app_id),
+            outer_geometry: flamewm_api::Rect::default(),
+            restore_geometry: flamewm_api::Rect::default(),
+            state: flamewm_api::window::WindowState::Normal,
+            sticky: false,
+            focused: true,
+            workspace: flamewm_api::WorkspaceRef::default(),
+            output: OutputId::new("wayland-0"),
+            state_generation: 5,
+            unresponsive: false,
+            skip_taskbar: false,
+            attention: true,
+        }
+    }
+
+    #[test]
+    fn unlocked_windows_pass_to_the_bus_unchanged() {
+        let windows = vec![window("Secret mail", "thunderbird")];
+        assert_eq!(windows_for_bus(&windows, false), windows);
+    }
+
+    #[test]
+    fn locked_windows_lose_title_and_app_id_but_keep_structure() {
+        let windows = vec![window("Secret mail", "thunderbird")];
+        let redacted = windows_for_bus(&windows, true);
+        assert_eq!(redacted.len(), 1);
+        assert!(redacted[0].title.is_empty());
+        assert_eq!(redacted[0].app_id, DesktopAppId::default());
+        assert_eq!(redacted[0].reference, windows[0].reference);
+        assert_eq!(redacted[0].state, windows[0].state);
+        assert_eq!(redacted[0].state_generation, windows[0].state_generation);
+        assert_eq!(redacted[0].focused, windows[0].focused);
+        assert_eq!(redacted[0].attention, windows[0].attention);
+        assert_eq!(redacted[0].output, windows[0].output);
+    }
+
+    #[test]
+    fn unlock_restores_the_real_names_on_the_next_publish() {
+        let windows = vec![window("Terminal", "foot")];
+        let locked = windows_for_bus(&windows, true);
+        assert_ne!(locked, windows);
+        assert_eq!(windows_for_bus(&windows, false), windows);
     }
 }

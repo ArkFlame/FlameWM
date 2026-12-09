@@ -186,6 +186,14 @@ impl Service {
             .is_some_and(|switcher| !switcher.pending.is_empty())
     }
 
+    /// Closes an open switcher without activating anything. Used on lock, so the Alt release that
+    /// follows cannot commit a window switch.
+    pub(crate) fn cancel_switcher(&self) {
+        if self.switcher.borrow_mut().take().is_some() {
+            self.emit_switcher(None);
+        }
+    }
+
     /// On lock, drop pre-lock pixels and refuse captures and publishes until unlock.
     pub(crate) fn clear_switcher_thumbs(&self) {
         self.thumbs.borrow_mut().lock();

@@ -766,6 +766,11 @@ impl XdgShellHandler for State {
         // it topmost-first. A refused grab is dismissed here, except InvalidGrab, which smithay has
         // already answered with a protocol error. Only the single seat is used, so the WlSeat
         // argument is not looked up.
+        // While locked the keyboard belongs to the lock client: refuse the grab outright.
+        if !crate::session_lock::popup_grab_allowed(self.session_locked) {
+            surface.send_popup_done();
+            return;
+        }
         let kind = PopupKind::Xdg(surface.clone());
         let Some(root) = find_popup_root_surface(&kind).ok() else {
             surface.send_popup_done();

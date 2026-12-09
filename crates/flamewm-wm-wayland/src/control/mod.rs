@@ -91,6 +91,8 @@ pub struct Mirror {
     /// Revision of the workspace topology/active pair, advanced by the control service.
     pub workspace_revision: u64,
     pub pointer: (i32, i32),
+    /// Titles and app ids are redacted from published snapshots while the session is locked.
+    pub session_locked: bool,
 }
 
 impl Mirror {

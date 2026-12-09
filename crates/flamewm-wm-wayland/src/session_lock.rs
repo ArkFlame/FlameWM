@@ -155,6 +155,11 @@ impl SessionLockHandler for State {
         // supplies a surface for it. Windows stay unreachable throughout, covered or not.
         self.locked_outputs.clear();
         self.lock_cover = seed_cover(&self.layout_outputs, &self.output.name());
+        // A menu's xdg popup grab takes keys for its own client; smithay forwards them there and
+        // ignores set_focus while it lives, so the grab must end before the lock takes keys.
+        self.dismiss_popup_grab_for_lock();
+        // History holds text copied before the lock; it must not be listable or re-selectable now.
+        self.clear_clipboard_history();
         let control = self.control.clone();
         enter_lock(
             &mut self.session_locked,
@@ -164,6 +169,8 @@ impl SessionLockHandler for State {
             State::clear_keyboard_grab_slot,
             || {
                 if let Some(service) = control {
+                    // An open Alt+Tab would otherwise commit an Activate on the next Alt release.
+                    service.cancel_switcher();
                     service.clear_switcher_thumbs();
                 }
             },
@@ -171,10 +178,12 @@ impl SessionLockHandler for State {
         // Copies queued before the lock must never be served once the screen is covered.
         drain_pending_copies(&mut self.screencopy_pending, crate::screencopy::fail);
         self.refresh_cursor_status();
+        self.foreign_toplevel_lock_changed();
     }
 
     fn unlock(&mut self) {
         self.session_locked = false;
+        self.foreign_toplevel_lock_changed();
         if let Some(service) = &self.control {
             service.unlock_switcher_thumbs();
         }
@@ -261,6 +270,13 @@ pub fn screen_for<S>(session_locked: bool, lock_surface: Option<&S>) -> Screen<'
 /// client alone.
 #[must_use]
 pub const fn shortcuts_active(session_locked: bool) -> bool {
+    !session_locked
+}
+
+/// Whether a client may take an xdg popup grab. A held lock refuses them: a grabbed popup would
+/// own the keyboard, and the lock client must keep it.
+#[must_use]
+pub const fn popup_grab_allowed(session_locked: bool) -> bool {
     !session_locked
 }
 
@@ -442,6 +458,12 @@ mod tests {
         assert_eq!(grab, None);
         assert_eq!(decor_cursor, None);
         assert!(kbd_grab.is_none());
+    }
+
+    #[test]
+    fn a_held_lock_refuses_popup_grabs() {
+        assert!(!popup_grab_allowed(true));
+        assert!(popup_grab_allowed(false));
     }
 
     #[test]

@@ -24,6 +24,78 @@ mod resize_pacing;
 #[cfg(test)]
 mod tests;
 
+/// The facts `ext-foreign-toplevel-list` may show for a window: blank while the session is locked,
+/// so a same-session client cannot read titles or app ids off the lock screen.
+pub(crate) fn foreign_facts_visible(locked: bool, real: &ToplevelFacts) -> ToplevelFacts {
+    if locked {
+        ToplevelFacts::default()
+    } else {
+        real.clone()
+    }
+}
+
+/// Sends the fields of the visible facts that differ from what the client last saw, then one `done`.
+fn push_foreign_facts(
+    handle: &ForeignToplevelHandle,
+    sent: &mut ToplevelFacts,
+    real: &ToplevelFacts,
+    locked: bool,
+) {
+    let shown = foreign_facts_visible(locked, real);
+    let delta = diff_toplevel_facts(sent, &shown);
+    if delta.is_empty() {
+        return;
+    }
+    if delta.title {
+        handle.send_title(&shown.title);
+    }
+    if delta.app_id {
+        handle.send_app_id(&shown.app_id);
+    }
+    handle.send_done();
+    *sent = shown;
+}
+
+#[cfg(test)]
+mod foreign_redaction_tests {
+    use super::*;
+
+    fn facts(title: &str, app_id: &str) -> ToplevelFacts {
+        ToplevelFacts {
+            title: title.to_owned(),
+            app_id: app_id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn unlocked_facts_pass_through_unchanged() {
+        assert_eq!(
+            foreign_facts_visible(false, &facts("Firefox", "firefox")),
+            facts("Firefox", "firefox")
+        );
+    }
+
+    #[test]
+    fn locked_facts_are_blanked() {
+        assert_eq!(
+            foreign_facts_visible(true, &facts("Firefox", "firefox")),
+            ToplevelFacts::default()
+        );
+    }
+
+    #[test]
+    fn lock_then_unlock_produces_blank_then_real_delta() {
+        let real = facts("term", "foot");
+        let mut sent = foreign_facts_visible(false, &real);
+        let locked_shown = foreign_facts_visible(true, &real);
+        assert!(!diff_toplevel_facts(&sent, &locked_shown).is_empty());
+        sent = locked_shown;
+        let unlocked_shown = foreign_facts_visible(false, &real);
+        let delta = diff_toplevel_facts(&sent, &unlocked_shown);
+        assert!(delta.title && delta.app_id);
+    }
+}
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -404,7 +476,9 @@ pub struct State {
     surface_window_cache: RefCell<SurfaceWindowCache>,
     /// `ext-foreign-toplevel-list-v1` global; one handle per window, with the facts last sent.
     pub foreign_toplevels: ForeignToplevelListState,
-    pub foreign_toplevel_handles: HashMap<WindowId, (ForeignToplevelHandle, ToplevelFacts)>,
+    /// Per window: the handle, the facts last sent (blank while locked), and the real facts.
+    pub foreign_toplevel_handles:
+        HashMap<WindowId, (ForeignToplevelHandle, ToplevelFacts, ToplevelFacts)>,
     pub next_id: WindowId,
     pub focused: Option<WindowId>,
     pub shortcuts: Shortcuts,
@@ -811,35 +885,37 @@ impl State {
 
     /// Announces a new window to `ext-foreign-toplevel-list` clients.
     pub fn foreign_toplevel_open(&mut self, id: WindowId, facts: ToplevelFacts) {
+        let shown = foreign_facts_visible(self.session_locked, &facts);
         let handle = self
             .foreign_toplevels
-            .new_toplevel::<State>(facts.title.as_str(), facts.app_id.as_str());
+            .new_toplevel::<State>(shown.title.as_str(), shown.app_id.as_str());
         handle.send_done();
-        self.foreign_toplevel_handles.insert(id, (handle, facts));
+        self.foreign_toplevel_handles
+            .insert(id, (handle, shown, facts));
     }
 
     /// Sends only the fields that changed since the last announcement, then one `done`.
     pub fn foreign_toplevel_sync(&mut self, id: WindowId, facts: ToplevelFacts) {
-        let Some((handle, sent)) = self.foreign_toplevel_handles.get_mut(&id) else {
+        let locked = self.session_locked;
+        let Some((handle, sent, real)) = self.foreign_toplevel_handles.get_mut(&id) else {
             return;
         };
-        let delta = diff_toplevel_facts(sent, &facts);
-        if delta.is_empty() {
-            return;
+        *real = facts;
+        push_foreign_facts(handle, sent, real, locked);
+    }
+
+    /// Re-sends every foreign-toplevel handle after the session lock turned on or off, so titles
+    /// are blanked while locked and the real values come back on unlock. Call after the flag moves.
+    pub fn foreign_toplevel_lock_changed(&mut self) {
+        let locked = self.session_locked;
+        for (handle, sent, real) in self.foreign_toplevel_handles.values_mut() {
+            push_foreign_facts(handle, sent, real, locked);
         }
-        if delta.title {
-            handle.send_title(&facts.title);
-        }
-        if delta.app_id {
-            handle.send_app_id(&facts.app_id);
-        }
-        handle.send_done();
-        *sent = facts;
     }
 
     /// Tells `ext-foreign-toplevel-list` clients that a window is gone.
     pub fn foreign_toplevel_close(&mut self, id: WindowId) {
-        if let Some((handle, _)) = self.foreign_toplevel_handles.remove(&id) {
+        if let Some((handle, _, _)) = self.foreign_toplevel_handles.remove(&id) {
             self.foreign_toplevels.remove_toplevel(&handle);
         }
     }

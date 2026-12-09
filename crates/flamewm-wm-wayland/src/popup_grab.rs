@@ -97,6 +97,24 @@ impl State {
         }
     }
 
+    /// Ends the popup chain for a lock that is about to start. Popups get `popup_done` as on a
+    /// dismissal, the keyboard grab is removed, and keyboard focus is left empty: `new_surface`
+    /// gives it to the lock surface, and until then no client receives keys. Unlike
+    /// `dismiss_popup_grab` it never refocuses a window, which would hand keys to an app mid-lock.
+    pub(crate) fn dismiss_popup_grab_for_lock(&mut self) {
+        if let Some(mut state) = self.popup_grab.take() {
+            while let Some(next) = state.grab.ungrab(PopupUngrabStrategy::Topmost) {
+                if next == state.root {
+                    break;
+                }
+            }
+        }
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.unset_grab(self);
+            keyboard.set_focus(self, None, crate::state::next_serial());
+        }
+    }
+
     /// Removes the popup keyboard grab and hands focus back to the focused window. The grab's own
     /// focus handling would otherwise leave keys on a popup that no longer exists.
     fn restore_keyboard_focus(&mut self) {

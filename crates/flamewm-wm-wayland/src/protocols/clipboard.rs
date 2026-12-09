@@ -141,6 +141,13 @@ impl TextHistory {
     }
 }
 
+/// Whether clipboard history may be recorded, listed or re-selected. A held lock turns all three
+/// off: text copied before or during the lock is not reachable by same-UID clients.
+#[must_use]
+pub const fn history_visible(session_locked: bool) -> bool {
+    !session_locked
+}
+
 /// The preferred text mime type among those a selection offers, or None for a non-text selection.
 pub fn pick_text_mime(offered: &[String]) -> Option<&'static str> {
     TEXT_MIMES
@@ -391,6 +398,7 @@ impl State {
             return;
         }
         if ty == SelectionTarget::Clipboard
+            && history_visible(self.session_locked)
             && let Some(bytes) = self.compat.clipboard.slot(ty).bytes(mime)
         {
             // Shared with the slot: keeping history costs a refcount, not another copy of the text.
@@ -409,13 +417,21 @@ impl State {
 
 impl State {
     /// Clipboard history as the control surface lists it (ids and previews).
+    /// Empty while locked: the control surface lists whatever this returns, so a locked session
+    /// exposes no history to same-UID clients.
     pub(crate) fn clipboard_history(&self) -> Vec<ClipboardHistoryEntry> {
+        if !history_visible(self.session_locked) {
+            return Vec::new();
+        }
         self.compat.clipboard.history.summaries()
     }
 
     /// Makes history entry `id` the CLIPBOARD selection, served like a kept owner's text. False when
-    /// the id is unknown.
+    /// the id is unknown or the session is locked.
     pub(crate) fn select_clipboard_history(&mut self, id: u64) -> bool {
+        if !history_visible(self.session_locked) {
+            return false;
+        }
         let Some(bytes) = self.compat.clipboard.history.get(id) else {
             return false;
         };
@@ -444,6 +460,12 @@ pub fn write_off_loop(bytes: Arc<[u8]>, fd: OwnedFd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_lock_hides_clipboard_history() {
+        assert!(!history_visible(true));
+        assert!(history_visible(false));
+    }
 
     fn mimes(list: &[&str]) -> Vec<String> {
         list.iter().map(|m| (*m).to_owned()).collect()

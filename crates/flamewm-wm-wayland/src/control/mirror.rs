@@ -97,6 +97,7 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
         active_workspace: state.model.current_workspace(),
         workspace_revision,
         pointer,
+        session_locked: state.session_locked,
     }
 }
 
