@@ -14,7 +14,7 @@ use wayland_protocols::ext::session_lock::v1::server::{self as _session_lock, ex
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, Resource};
 
 use crate::wayland::session_lock::surface::{ExtLockSurfaceUserData, LockSurface, LockSurfaceAttributes};
-use crate::wayland::session_lock::{SessionLockHandler, SessionLockManagerState};
+use crate::wayland::session_lock::{may_unlock, SessionLockHandler, SessionLockManagerState};
 
 /// Surface role for ext-session-lock surfaces.
 const LOCK_SURFACE_ROLE: &str = "ext_session_lock_surface_v1";
@@ -179,11 +179,22 @@ where
                 lock_surface.send_configure();
             }
             Request::UnlockAndDestroy => {
-                // Ensure session is locked.
-                if !data.lock_status.load(Ordering::Relaxed) {
+                // Ensure session is locked. Protocol error: the offending client is disconnected.
+                let locked = data.lock_status.load(Ordering::Relaxed);
+                if !locked {
                     lock.post_error(Error::InvalidUnlock, "Session is not locked.");
+                    return;
                 }
 
+                // Only the object that holds the session may unlock it. Any other object is
+                // ignored and the lock stays in place.
+                let holder = state.lock_state().holder.clone();
+                let allowed = may_unlock(locked, holder.lock().unwrap().as_ref(), lock);
+                if !allowed {
+                    return;
+                }
+                *holder.lock().unwrap() = None;
+                data.lock_status.store(false, Ordering::Relaxed);
                 state.lock_state().locked_outputs.clear();
                 state.unlock();
             }

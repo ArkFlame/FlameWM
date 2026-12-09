@@ -28,7 +28,8 @@ pub struct LockedOutput {
 
 impl State {
     /// Creates the lock global. Every client may lock: a single-seat nested session has nobody to
-    /// arbitrate between, and the protocol itself refuses a second lock while one is held.
+    /// arbitrate between. Smithay refuses a second lock while a live holder owns the session, and
+    /// only that holder can unlock; a dead holder leaves the session locked and open to takeover.
     pub fn init_session_lock(&mut self) {
         self.session_lock = Some(crate::lock_global::install::<State>(&self.display));
     }

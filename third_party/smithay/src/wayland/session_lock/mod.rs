@@ -49,14 +49,14 @@
 //! ```
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use _session_lock::ext_session_lock_manager_v1::{ExtSessionLockManagerV1, Request};
 use _session_lock::ext_session_lock_v1::ExtSessionLockV1;
 use wayland_protocols::ext::session_lock::v1::server as _session_lock;
 use wayland_server::protocol::wl_output::WlOutput;
 use wayland_server::protocol::wl_surface::WlSurface;
-use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New};
+use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
 use crate::wayland::session_lock::surface::LockSurfaceConfigure;
 
@@ -72,6 +72,10 @@ const MANAGER_VERSION: u32 = 1;
 #[derive(Debug)]
 pub struct SessionLockManagerState {
     pub(crate) locked_outputs: Vec<WlOutput>,
+    /// The lock object that owns the session, recorded when the compositor confirms the lock.
+    /// Shared with every [`SessionLocker`] so confirmation can record it. Only this object may
+    /// unlock; a holder whose client died no longer blocks a takeover.
+    pub(crate) holder: Arc<Mutex<Option<ExtSessionLockV1>>>,
 }
 
 impl SessionLockManagerState {
@@ -92,6 +96,7 @@ impl SessionLockManagerState {
 
         Self {
             locked_outputs: Vec::new(),
+            holder: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -149,7 +154,15 @@ where
                 let lock_state = SessionLockState::new();
                 let lock_status = lock_state.lock_status.clone();
                 let lock = data_init.init(id, lock_state);
-                state.lock(SessionLocker::new(lock, lock_status));
+                let holder = state.lock_state().holder.clone();
+                // A live holder owns the session: refuse this request without touching the
+                // handler, so locked state, covers and focus stay exactly as they were.
+                let blocked = holder_blocks(holder.lock().unwrap().as_ref(), |h| h.is_alive());
+                if blocked {
+                    lock.finished();
+                    return;
+                }
+                state.lock(SessionLocker::new(lock, lock_status, holder));
             }
             Request::Destroy => (),
             _ => unreachable!(),
@@ -189,6 +202,7 @@ pub trait SessionLockHandler {
 pub struct SessionLocker {
     lock: Option<ExtSessionLockV1>,
     lock_status: Arc<AtomicBool>,
+    holder: Arc<Mutex<Option<ExtSessionLockV1>>>,
 }
 
 impl Drop for SessionLocker {
@@ -201,10 +215,15 @@ impl Drop for SessionLocker {
 }
 
 impl SessionLocker {
-    fn new(lock: ExtSessionLockV1, lock_status: Arc<AtomicBool>) -> Self {
+    fn new(
+        lock: ExtSessionLockV1,
+        lock_status: Arc<AtomicBool>,
+        holder: Arc<Mutex<Option<ExtSessionLockV1>>>,
+    ) -> Self {
         Self {
             lock: Some(lock),
             lock_status,
+            holder,
         }
     }
 
@@ -217,8 +236,55 @@ impl SessionLocker {
     pub fn lock(mut self) {
         if let Some(lock) = self.lock.take() {
             self.lock_status.store(true, Ordering::Relaxed);
+            *self.holder.lock().unwrap() = Some(lock.clone());
             lock.locked();
         }
+    }
+}
+
+/// Whether a recorded lock holder still blocks a new `lock` request. A holder whose object is
+/// gone (its client died) does not block, so a relocker can take over a fail-closed session.
+#[must_use]
+pub(crate) fn holder_blocks<H>(holder: Option<&H>, is_alive: impl FnOnce(&H) -> bool) -> bool {
+    holder.is_some_and(is_alive)
+}
+
+/// Whether `requester` may unlock: the session must be locked and `requester` must be the
+/// object that holds it. Any other object, locked or not, is ignored.
+#[must_use]
+pub(crate) fn may_unlock<H: PartialEq>(locked: bool, holder: Option<&H>, requester: &H) -> bool {
+    locked && holder == Some(requester)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{holder_blocks, may_unlock};
+
+    #[test]
+    fn second_lock_refused_while_holder_live() {
+        assert!(holder_blocks(Some(&1u32), |_| true));
+    }
+
+    #[test]
+    fn takeover_allowed_after_holder_dead() {
+        assert!(!holder_blocks(Some(&1u32), |_| false));
+        assert!(!holder_blocks::<u32>(None, |_| true));
+    }
+
+    #[test]
+    fn non_holder_unlock_ignored() {
+        assert!(!may_unlock(true, Some(&1u32), &2));
+        assert!(!may_unlock(true, None, &2));
+    }
+
+    #[test]
+    fn unlock_when_not_locked_ignored() {
+        assert!(!may_unlock(false, Some(&1u32), &1));
+    }
+
+    #[test]
+    fn holder_unlock_allowed() {
+        assert!(may_unlock(true, Some(&1u32), &1));
     }
 }
 

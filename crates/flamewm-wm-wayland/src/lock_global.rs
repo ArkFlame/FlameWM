@@ -9,8 +9,9 @@ use smithay::wayland::session_lock::SessionLockManagerState;
 
 /// Creates the session-lock global on `display`, admitting every client.
 ///
-/// A single-seat session has nobody to arbitrate between, and the protocol itself refuses a
-/// second lock while one is held, so the filter admits all clients.
+/// A single-seat session has nobody to arbitrate between. Smithay refuses a second lock while a
+/// live holder owns the session (answered with `finished`) and only the holder can unlock, so the
+/// filter admits all clients.
 #[must_use]
 pub fn install<D>(display: &DisplayHandle) -> SessionLockManagerState
 where

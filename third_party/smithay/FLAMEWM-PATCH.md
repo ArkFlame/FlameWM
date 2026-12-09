@@ -9,3 +9,15 @@ so a translucent FlameWM app can never show the scene beneath it. The patch crea
 client's visual, depth and a matching colormap when the client is depth 32; other windows are unchanged.
 
 Drop this patch when upstream smithay creates ARGB frames for ARGB clients.
+
+## Second patch: ext-session-lock holder tracking (`src/wayland/session_lock/{mod,lock}.rs`)
+
+Why: upstream confirms every `lock` request and honors `unlock_and_destroy` from any lock object, even
+after posting `invalid_unlock`, so any client could lock and unlock the session while the real locker
+was live. The patch records the confirmed lock object as the holder: a second `lock` while the holder
+is alive receives `finished` and never reaches the handler; only the holder's `unlock_and_destroy`
+unlocks; a dead holder does not block a new locker (fail-closed but recoverable).
+Decision helpers `holder_blocks` and `may_unlock` have unit tests; the protocol wiring has no
+end-to-end test (this vendored crate cannot run its own tests offline).
+
+Drop this patch when upstream enforces single-holder semantics.
