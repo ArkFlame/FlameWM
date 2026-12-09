@@ -113,9 +113,22 @@ pub(crate) struct RedrawCounters {
     pub(crate) paint_command_visits: u64,
     /// Shape-mask refresh calls that reached the XShape bridge.
     pub(crate) shape_calls: u64,
+    /// Frames planned or painted as a full repaint.
+    pub(crate) full_frames: u64,
+    /// Frames painted as a region.
+    pub(crate) region_frames: u64,
+    /// Planner decisions that chose Full only because the planning base was invalid.
+    pub(crate) base_invalid_plans: u64,
 }
 
 impl RedrawCounters {
+    /// Counts a planner input that was forced Full by the invalid base.
+    pub(crate) fn note_plan_input(&mut self, input: &RegionInput<'_>) {
+        if base_invalid_decides(input) {
+            self.base_invalid_plans += 1;
+        }
+    }
+
     /// Records one redraw. `visits` is the command count; `shape` marks a shape call.
     pub(crate) fn record(
         &mut self,
@@ -130,6 +143,11 @@ impl RedrawCounters {
             RedrawPlan::Region(region) => region.area(),
             RedrawPlan::Skip => 0,
         };
+        match plan {
+            RedrawPlan::Full => self.full_frames += 1,
+            RedrawPlan::Region(_) => self.region_frames += 1,
+            RedrawPlan::Skip => {}
+        }
         self.frames += 1;
         self.clip_area_px += area;
         self.copy_area_px += area;
@@ -297,7 +315,8 @@ pub(crate) struct RegionInput<'a> {
     pub(crate) interaction_only: bool,
     /// A Full repaint was latched for this redraw.
     pub(crate) full_latched: bool,
-    /// The backbuffer holds the last fully presented frame.
+    /// The backbuffer equals the last rebuilt command list (planning base, see
+    /// `planning_base_after_paint`). Region frames keep it true; the Expose latch is separate.
     pub(crate) base_valid: bool,
 }
 
@@ -370,20 +389,13 @@ pub(crate) fn plan_region_paint(input: RegionInput<'_>) -> RedrawPlan {
     if !region_supported_all(old, input.translucent) {
         return full("old_commands_ineligible");
     }
+    // The bounding box is not the damage: old+new overlay extents of a moving marquee can cover most
+    // of the viewport while the exact changed strips stay thin. The size gate therefore runs on the
+    // exact strip union in `plan_damage_paint`, which has the strips; this stage only names the box.
     let viewport_area = u64::from(input.viewport.0) * u64::from(input.viewport.1);
-    if region.area() * 2 > viewport_area {
-        if plan_debug_enabled() {
-            eprintln!(
-                "FLAMEWM_PLAN full reason=region_too_large area={} viewport={} rect={}x{}+{}+{}",
-                region.area(),
-                viewport_area,
-                region.width,
-                region.height,
-                region.x,
-                region.y
-            );
-        }
-        return RedrawPlan::Full;
+    // Kill switch (`FLAMEWM_REGION_BASE_LATCH=0`): restore the old bounding-box Full promotion.
+    if !region_base_latch_enabled() && region.area() * 2 > viewport_area {
+        return full("region_too_large");
     }
     if plan_debug_enabled() {
         eprintln!(
@@ -396,6 +408,73 @@ pub(crate) fn plan_region_paint(input: RegionInput<'_>) -> RedrawPlan {
         );
     }
     RedrawPlan::Region(region)
+}
+
+/// Planning base after a completed redraw. Every finished outcome leaves the backbuffer equal to the
+/// rebuilt command list: Full repaints it, Skip proves it already matches, and a Region paint writes
+/// exactly the strips that differ (a failed region paint falls back to Full before this point). So a
+/// Region frame keeps the base for the next diff. The Expose latch is separate and stays false after
+/// Region; a failed redraw returns early and never reaches this write.
+pub(crate) fn planning_base_after_paint(used: RedrawPlan) -> bool {
+    planning_base_after_paint_with(used, region_base_latch_enabled())
+}
+
+/// Pure form of [`planning_base_after_paint`]. With the latch off (`FLAMEWM_REGION_BASE_LATCH=0`) a
+/// Region paint invalidates the base again, which is the pre-latch behaviour.
+pub(crate) fn planning_base_after_paint_with(used: RedrawPlan, latch: bool) -> bool {
+    match used {
+        RedrawPlan::Full | RedrawPlan::Skip => true,
+        RedrawPlan::Region(_) => latch,
+    }
+}
+
+/// Kill switch parse: only the exact value `0` disables the base latch and the bounding-box gate.
+pub(crate) fn region_base_latch_from_env(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+/// `FLAMEWM_REGION_BASE_LATCH`, read once at startup; default on.
+pub(crate) fn region_base_latch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        region_base_latch_from_env(std::env::var("FLAMEWM_REGION_BASE_LATCH").ok().as_deref())
+    })
+}
+
+/// True when the planner's first Full reason is the invalid base: the same gate order as
+/// [`plan_region_paint`] (viewport, backdrops, latch, then base), so the count is exact.
+pub(crate) fn base_invalid_decides(input: &RegionInput<'_>) -> bool {
+    input.viewport_unchanged
+        && !input.backdrops
+        && !input.full_latched
+        && !input.base_valid
+        && input.old.is_some()
+}
+
+/// Gesture end for the desktop rubber band: the pressed node was released. Pure so the scrub
+/// trigger is testable; `redraw` forces exactly one Full on the frame where this holds.
+pub(crate) fn pointer_gesture_ended(
+    desktop: bool,
+    previous_active: Option<u32>,
+    active: Option<u32>,
+) -> bool {
+    desktop && previous_active.is_some() && active.is_none()
+}
+
+/// Prints the counters when `FLAMEWM_DEBUG_PLAN` is set, for before/after comparison.
+pub(crate) fn log_redraw_counters(counters: &RedrawCounters) {
+    if plan_debug_enabled() {
+        eprintln!(
+            "FLAMEWM_PLAN counters frames={} full={} region={} base_invalid={} clip_px={} copy_px={} visits={}",
+            counters.frames,
+            counters.full_frames,
+            counters.region_frames,
+            counters.base_invalid_plans,
+            counters.clip_area_px,
+            counters.copy_area_px,
+            counters.paint_command_visits
+        );
+    }
 }
 
 fn plan_debug_enabled() -> bool {
@@ -765,9 +844,9 @@ pub(crate) enum DamagePaintPlan {
     Full,
 }
 
-/// Real base freshness from the latch consumed by `redraw`. A completed Full (or Skip) repaint
-/// leaves a full base; a region paint leaves a mixed backbuffer, which must choose `Full` rather
-/// than extend the incremental chain.
+/// Real base freshness from the planning latch consumed by `redraw`. A completed Full, Skip or
+/// Region paint leaves the backbuffer equal to the rebuilt commands, so it is a fresh base; an
+/// unknown or failed base chooses `Full`.
 pub(crate) fn damage_buffer_from_base(base_valid: bool) -> DamageBuffer {
     if base_valid {
         DamageBuffer::fresh()
@@ -809,6 +888,27 @@ pub(crate) fn plan_damage_paint(
             .collect()
     };
     let output_area = u64::from(viewport.0) * u64::from(viewport.1);
+    // Half-viewport gate on the exact changed area (the strip union when strips exist). The
+    // bounding box is only the fallback when no exact strips were measured.
+    let exact_area: u64 = if strips.is_empty() {
+        region.area()
+    } else {
+        strips.iter().map(|strip| strip.area()).sum()
+    };
+    if exact_area * 2 > output_area {
+        if plan_debug_enabled() {
+            eprintln!(
+                "FLAMEWM_PLAN full reason=region_too_large area={exact_area} viewport={output_area} \
+                 rect={}x{}+{}+{} strips={}",
+                region.width,
+                region.height,
+                region.x,
+                region.y,
+                strips.len()
+            );
+        }
+        return DamagePaintPlan::Full;
+    }
     let strategy = choose_damage_strategy(DamageCostInput {
         rects: &rects,
         output_area,
@@ -1320,6 +1420,242 @@ mod region_tests {
             }),
             RedrawPlan::Full
         );
+    }
+
+    fn marquee_input<'a>(
+        old: &'a [PaintCommand],
+        new: &'a [PaintCommand],
+        base_valid: bool,
+    ) -> RegionInput<'a> {
+        RegionInput {
+            old: Some(old),
+            new,
+            scale: 1.0,
+            viewport: VIEW,
+            enabled: true,
+            viewport_unchanged: true,
+            backdrops: false,
+            translucent: true,
+            interaction_only: false,
+            full_latched: false,
+            base_valid,
+        }
+    }
+
+    /// Consecutive region frames chain: each Region paint leaves the planning base valid, so the
+    /// next motion frame plans Region instead of `base_invalid` Full. The Expose latch is checked in
+    /// render/present.rs (`expose_after_a_completed_region_redraw_repaints`).
+    #[test]
+    fn consecutive_region_frames_stay_region() {
+        let mut base_valid = true;
+        let mut old = vec![fill(10.0, 10.0, 20.0, 20.0, 128)];
+        for step in 1..=4 {
+            let new = vec![fill(10.0 + step as f32, 10.0, 20.0, 20.0, 128)];
+            let plan = plan_region_paint(marquee_input(&old, &new, base_valid));
+            assert!(
+                matches!(plan, RedrawPlan::Region(_)),
+                "motion frame {step} must stay Region, got {plan:?}"
+            );
+            base_valid = planning_base_after_paint(plan);
+            old = new;
+        }
+        assert!(base_valid, "the chain keeps a valid planning base");
+        assert_eq!(
+            plan_region_paint(marquee_input(&old, &old, false)),
+            RedrawPlan::Full,
+            "an unknown base still plans Full"
+        );
+    }
+
+    /// Expose and resize keep forcing Full even while the planning base is valid.
+    #[test]
+    fn expose_and_resize_still_force_full_after_region_frames() {
+        let old = vec![fill(10.0, 10.0, 20.0, 20.0, 128)];
+        let new = vec![fill(11.0, 10.0, 20.0, 20.0, 128)];
+        assert_eq!(
+            plan_region_paint(RegionInput {
+                full_latched: true,
+                ..marquee_input(&old, &new, true)
+            }),
+            RedrawPlan::Full,
+            "a latched Expose or resize repaint is Full"
+        );
+        assert_eq!(
+            plan_region_paint(RegionInput {
+                viewport_unchanged: false,
+                ..marquee_input(&old, &new, true)
+            }),
+            RedrawPlan::Full,
+            "a resized viewport is Full"
+        );
+    }
+
+    /// A marquee whose old and new boxes sit far apart: the bounding box covers the whole viewport,
+    /// but the exact changed strips are two small rects. The plan is Region and the strips stay
+    /// precise; only a strip union over half the viewport goes Full.
+    #[test]
+    fn large_marquee_bounding_box_plans_region_on_exact_strips() {
+        let old = vec![fill(0.0, 0.0, 10.0, 10.0, 128)];
+        let new = vec![fill(180.0, 90.0, 10.0, 10.0, 128)];
+        let plan = plan_region_paint(marquee_input(&old, &new, true));
+        let RedrawPlan::Region(region) = plan else {
+            panic!("large bounding box must still plan Region, got {plan:?}");
+        };
+        let strips = vec![
+            PixelRegion {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+            PixelRegion {
+                x: 180,
+                y: 90,
+                width: 10,
+                height: 10,
+            },
+        ];
+        assert_eq!(
+            plan_damage_paint(
+                region,
+                strips.clone(),
+                VIEW,
+                damage_buffer_from_base(true),
+                4,
+                false,
+                false,
+            ),
+            DamagePaintPlan::Regions(strips),
+            "thin exact strips stay precise"
+        );
+        let wide = vec![PixelRegion {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 60,
+        }];
+        assert_eq!(
+            plan_damage_paint(
+                region,
+                wide,
+                VIEW,
+                damage_buffer_from_base(true),
+                4,
+                false,
+                false,
+            ),
+            DamagePaintPlan::Full,
+            "exact damage over half the viewport still repaints in full"
+        );
+    }
+
+    #[test]
+    fn base_latch_kill_switch_parses_only_zero_as_off() {
+        assert!(region_base_latch_from_env(None), "default on");
+        assert!(region_base_latch_from_env(Some("1")));
+        assert!(region_base_latch_from_env(Some("")));
+        assert!(
+            !region_base_latch_from_env(Some("0")),
+            "=0 restores the old behaviour"
+        );
+    }
+
+    /// With the latch off a Region paint invalidates the base (old behaviour); Full and Skip always
+    /// leave a valid base.
+    #[test]
+    fn latch_off_restores_base_invalidation_after_region() {
+        let region = PixelRegion {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        assert!(!planning_base_after_paint_with(
+            RedrawPlan::Region(region),
+            false
+        ));
+        assert!(planning_base_after_paint_with(
+            RedrawPlan::Region(region),
+            true
+        ));
+        assert!(planning_base_after_paint_with(RedrawPlan::Full, false));
+        assert!(planning_base_after_paint_with(RedrawPlan::Skip, false));
+    }
+
+    /// Attribution follows the planner's gate order: only a clean input whose sole blocker is the
+    /// invalid base is counted.
+    #[test]
+    fn base_invalid_attribution_matches_the_planner_gate_order() {
+        let old = vec![fill(10.0, 10.0, 20.0, 20.0, 128)];
+        let new = vec![fill(11.0, 10.0, 20.0, 20.0, 128)];
+        let mut counters = RedrawCounters::default();
+        counters.note_plan_input(&marquee_input(&old, &new, false));
+        assert_eq!(counters.base_invalid_plans, 1);
+        counters.note_plan_input(&marquee_input(&old, &new, true));
+        counters.note_plan_input(&RegionInput {
+            full_latched: true,
+            ..marquee_input(&old, &new, false)
+        });
+        counters.note_plan_input(&RegionInput {
+            viewport_unchanged: false,
+            ..marquee_input(&old, &new, false)
+        });
+        assert_eq!(
+            counters.base_invalid_plans, 1,
+            "other Full reasons are not base_invalid"
+        );
+    }
+
+    /// The gesture-end scrub: the release frame plans Full once, and the next motion frame is back on
+    /// the Region chain because a Full paint leaves a valid base.
+    #[test]
+    fn gesture_end_scrub_forces_exactly_one_full() {
+        let old = vec![fill(10.0, 10.0, 20.0, 20.0, 128)];
+        let new = vec![fill(11.0, 10.0, 20.0, 20.0, 128)];
+        assert!(pointer_gesture_ended(true, Some(3), None));
+        assert!(
+            !pointer_gesture_ended(true, None, None),
+            "no press, no gesture end"
+        );
+        assert!(
+            !pointer_gesture_ended(true, Some(3), Some(3)),
+            "still pressed"
+        );
+        assert!(
+            !pointer_gesture_ended(false, Some(3), None),
+            "only the desktop scrubs"
+        );
+        let scrub = plan_region_paint(RegionInput {
+            full_latched: true,
+            ..marquee_input(&old, &new, true)
+        });
+        assert_eq!(scrub, RedrawPlan::Full);
+        let base = planning_base_after_paint(scrub);
+        let next = vec![fill(12.0, 10.0, 20.0, 20.0, 128)];
+        assert!(matches!(
+            plan_region_paint(marquee_input(&new, &next, base)),
+            RedrawPlan::Region(_)
+        ));
+    }
+
+    /// Counters separate Full and Region frames for before/after comparison.
+    #[test]
+    fn counters_split_full_and_region_frames() {
+        let mut counters = RedrawCounters::default();
+        let region = PixelRegion {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        counters.record(RedrawPlan::Full, (200, 100), 5, true);
+        counters.record(RedrawPlan::Region(region), (200, 100), 2, false);
+        counters.record(RedrawPlan::Region(region), (200, 100), 2, false);
+        counters.record(RedrawPlan::Skip, (200, 100), 0, false);
+        assert_eq!(counters.frames, 4);
+        assert_eq!(counters.full_frames, 1);
+        assert_eq!(counters.region_frames, 2);
+        assert_eq!(counters.clip_area_px, 20000 + 100 + 100);
     }
 
     /// A hover style that adds a command (for example a border) changes the command count. That

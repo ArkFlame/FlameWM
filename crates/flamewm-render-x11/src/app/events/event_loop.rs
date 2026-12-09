@@ -188,6 +188,7 @@ impl X11App {
                     let hover = self.hit_test(document, motion.x as f32, motion.y as f32);
                     let changed = hover != self.interaction.hover;
                     self.interaction.hover = hover;
+                    self.pointer_pos = Some((motion.x, motion.y));
                     // The cursor shape is a pure function of the hovered node: re-resolving it
                     // on every motion event is wasted work when the hover target did not move.
                     if changed {
@@ -270,9 +271,45 @@ impl X11App {
                         }
                     }
                 }
+                ENTER_NOTIFY => {
+                    // SAFETY: The discriminator identifies XCrossingEvent in this match arm.
+                    let crossing = unsafe { event.xcrossing };
+                    // Grab crossings are not pointer movement over an item; skip them like
+                    // the press/release path does, and let the next motion or retest settle hover.
+                    if crossing_tracks_hover(crossing.mode) {
+                        // Same hit-test/changed/repaint path as MOTION_NOTIFY, so a still pointer
+                        // resting on an item hovers as soon as the pointer enters the window.
+                        self.pointer_pos = Some((crossing.x, crossing.y));
+                        let hover = self.hit_test(document, crossing.x as f32, crossing.y as f32);
+                        let changed = hover != self.interaction.hover;
+                        self.interaction.hover = hover;
+                        if changed {
+                            self.update_cursor(document, hover);
+                        }
+                        if self.pointer_button.is_none() {
+                            if let Some(index) = hover {
+                                let mut event = action_event(
+                                    document.ui_scale(),
+                                    ActionPhase::Hover,
+                                    0,
+                                    (crossing.x, crossing.y),
+                                    true,
+                                    crossing.time as u64,
+                                    None,
+                                    crossing.state,
+                                );
+                                fire_node(on_action, document, &mut buffers, index, &mut event)?;
+                            }
+                        }
+                        if changed {
+                            self.mark_input_repaint();
+                        }
+                    }
+                }
                 LEAVE_NOTIFY => {
                     // SAFETY: The discriminator identifies XCrossingEvent in this match arm.
                     let crossing = unsafe { event.xcrossing };
+                    self.pointer_pos = None;
                     let left = self.interaction.hover.take();
                     self.set_cursor(CursorKind::Default);
                     if let Some(index) = left {
@@ -621,6 +658,7 @@ impl X11App {
                         self.mark_input_repaint();
                     }
                     self.interaction.hover = hover;
+                    self.pointer_pos = Some((button.x, button.y));
                     self.update_cursor(document, hover);
                 }
                 SELECTION_NOTIFY => {
@@ -670,5 +708,25 @@ impl X11App {
                 return Ok(());
             }
         }
+    }
+}
+
+/// Whether an EnterNotify/LeaveNotify `mode` should drive hover. Grab and ungrab crossings
+/// come from an implicit pointer grab (a press in progress), not from the pointer moving over
+/// an item, so they must not re-target hover.
+pub(crate) fn crossing_tracks_hover(mode: c_int) -> bool {
+    mode != NOTIFY_GRAB && mode != NOTIFY_UNGRAB
+}
+
+#[cfg(test)]
+mod crossing_hover_tests {
+    use super::*;
+
+    #[test]
+    fn normal_crossings_drive_hover_and_grab_crossings_do_not() {
+        assert!(crossing_tracks_hover(0)); // NotifyNormal
+        assert!(crossing_tracks_hover(3)); // NotifyWhileGrabbed: pointer is still over the window
+        assert!(!crossing_tracks_hover(NOTIFY_GRAB));
+        assert!(!crossing_tracks_hover(NOTIFY_UNGRAB));
     }
 }

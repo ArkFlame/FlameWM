@@ -372,8 +372,12 @@ pub(crate) struct X11App {
     pub(crate) region_paint: bool,
     /// A Full damage latch was consumed into the next redraw.
     pub(crate) region_force_full: bool,
-    /// The backbuffer holds the last fully presented frame (region base).
+    /// The backbuffer holds the last fully presented frame (region base). Expose-only latch: a
+    /// region paint clears it so Expose repaints instead of restoring a mixed backbuffer.
     pub(crate) region_base_valid: bool,
+    /// Planning base: the backbuffer equals the last rebuilt command list. Stays true across Region
+    /// frames so consecutive motion frames keep planning Region.
+    pub(crate) region_plan_base_valid: bool,
     /// This redraw was requested by input alone: no document damage and no revision change, so
     /// interaction is the only thing that can differ. Only then may an unchanged command list skip.
     pub(crate) skip_eligible: bool,
@@ -426,6 +430,9 @@ pub(crate) struct X11App {
     /// Initial stand-alone window stays unmapped until the first complete scene copy.
     initial_map_pending: bool,
     pub(crate) pointer_button: Option<u32>,
+    /// Last pointer position inside this window (window px). Re-tested after relayout/scroll so
+    /// hover follows the item under a still pointer. None when the pointer is outside.
+    pub(crate) pointer_pos: Option<(i32, i32)>,
     pub(crate) pointer_grabbed: bool,
     /// Input focus displaced when this popup took it (window, revert_to).
     pub(crate) saved_input_focus: Option<(Window, c_int)>,
@@ -869,6 +876,7 @@ impl X11App {
             ),
             region_force_full: false,
             region_base_valid: false,
+            region_plan_base_valid: false,
             skip_eligible: false,
             region_text_clip: None,
             input_repaint: false,
@@ -897,6 +905,7 @@ impl X11App {
             node_backdrops: Default::default(),
             initial_map_pending: initially_visible,
             pointer_button: None,
+            pointer_pos: None,
             pointer_grabbed: false,
             saved_input_focus: None,
             super_chord_used: false,
@@ -1238,6 +1247,7 @@ fn window_event_mask() -> std::ffi::c_long {
     EXPOSURE_MASK
         | STRUCTURE_NOTIFY_MASK
         | POINTER_MOTION_MASK
+        | ENTER_WINDOW_MASK
         | LEAVE_WINDOW_MASK
         | BUTTON_PRESS_MASK
         | BUTTON_RELEASE_MASK

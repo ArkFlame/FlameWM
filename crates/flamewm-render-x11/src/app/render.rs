@@ -27,7 +27,8 @@ fn partial_fill_clip(part: Rect, region: Option<Rect>) -> Option<Rect> {
 
 use super::damage_plan::{
     DamagePaintPlan, PixelRegion, RedrawPlan, RegionInput, command_bounds, damage_buffer_from_base,
-    plan_damage_paint, plan_region_paint, region_translucent, stroke_coverage_xor,
+    log_redraw_counters, plan_damage_paint, plan_region_paint, planning_base_after_paint,
+    pointer_gesture_ended, region_translucent, stroke_coverage_xor,
 };
 
 use flamewm_render_core::{ImageTreatment, PaintCommand};
@@ -277,8 +278,20 @@ impl X11App {
         // Before planning: an invalidated window backdrop must already count as changed.
         // SAFETY: redraw runs on the display thread; the snapshot is laid after the clear below.
         unsafe { self.refresh_window_backdrop() };
-        let force_full = std::mem::take(&mut self.region_force_full);
-        let base_valid = std::mem::take(&mut self.region_base_valid);
+        // Scrub: the rubber band's press-release frame repaints once in full so any stale pixel the
+        // incremental chain left behind is cleared. Consumed here, so it is exactly one Full.
+        let gesture_ended = pointer_gesture_ended(
+            self.role == X11WindowRole::Desktop,
+            self.cached_paint
+                .as_ref()
+                .and_then(|cached| cached.interaction.active),
+            self.interaction.active,
+        );
+        let force_full = std::mem::take(&mut self.region_force_full) || gesture_ended;
+        // The Expose latch (`region_base_valid`) is consumed here and rewritten at finish, exactly as
+        // before. Planning reads its own latch, which stays valid across Region frames.
+        std::mem::take(&mut self.region_base_valid);
+        let base_valid = std::mem::take(&mut self.region_plan_base_valid);
         let backdrop_unchanged = self.window_backdrop_unchanged();
         let mut plan = RedrawPlan::Full;
         let mut strips: Vec<PixelRegion> = Vec::new();
@@ -306,7 +319,7 @@ impl X11App {
                 self.surface_backdrop.is_some() || self.window_backdrop_pixmap.is_some(),
             );
             let previous = self.cached_paint.take();
-            plan = plan_region_paint(RegionInput {
+            let plan_input = RegionInput {
                 old: previous.as_ref().map(|cached| cached.commands.as_slice()),
                 new: &fresh,
                 scale,
@@ -330,7 +343,9 @@ impl X11App {
                 interaction_only,
                 full_latched: force_full,
                 base_valid,
-            });
+            };
+            self.render_counters.note_plan_input(&plan_input);
+            plan = plan_region_paint(plan_input);
             if let RedrawPlan::Region(region) = plan {
                 if let Some(old) = previous.as_ref() {
                     strips = stroke_coverage_xor(
@@ -361,6 +376,7 @@ impl X11App {
             // The backbuffer still holds exactly these commands, so it is still a valid base for a
             // later region paint (`base_valid` above was taken, not read).
             self.region_base_valid = true;
+            self.region_plan_base_valid = planning_base_after_paint(RedrawPlan::Skip);
             self.render_counters
                 .record(RedrawPlan::Skip, (self.width, self.height), 0, false);
             return Ok(());
@@ -386,7 +402,12 @@ impl X11App {
                     self.region_base_valid = false;
                     match unsafe { self.paint_regions(&regions, document, scale, true) } {
                         Ok(visits) => region_done = Some((plan, visits)),
-                        Err(error) => eprintln!("FLAMEWM_RENDER_REGION fallback reason={error}"),
+                        Err(error) => {
+                            // The Full fallback below repaints this frame; latching one more Full keeps
+                            // the next frame off the incremental chain as well.
+                            self.region_force_full = true;
+                            eprintln!("FLAMEWM_RENDER_REGION fallback reason={error}");
+                        }
                     }
                 }
                 // A final frame, stale base or cheaper full repaint goes through paint_full below,
@@ -441,8 +462,10 @@ impl X11App {
         }
         self.render_counters
             .record(used, (self.width, self.height), visits, true);
+        log_redraw_counters(&self.render_counters);
         self.record_window_backdrop_painted();
         write_redraw_finish(&mut self.region_base_valid, used);
+        self.region_plan_base_valid = planning_base_after_paint(used);
         Ok(())
     }
 }

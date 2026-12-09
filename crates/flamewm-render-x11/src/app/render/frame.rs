@@ -93,10 +93,35 @@ impl X11App {
         // Skipping an unchanged scene is only allowed when input was the sole cause. A document
         // revision bump or latched damage always repaints: the command list can compare equal while
         // the pixels behind a retained asset changed.
-        self.skip_eligible = input && !stale && !explicit_full && self.pending_damage.is_empty();
+        let input_only = input && !stale && !explicit_full && self.pending_damage.is_empty();
+        self.skip_eligible = input_only;
+        let retest = hover_retest_due(input_only, self.pointer_pos.is_some());
         self.pending_damage = SurfaceDamage::None;
         unsafe { self.redraw(document)? };
+        // Relayout, scroll, popup or document changes move the items under a still pointer.
+        // The redraw above has the new layout, so re-test the last pointer position once. If the
+        // hovered node changed, repaint once more with it. That second paint does not re-test,
+        // so a hover change cannot start a paint loop.
+        if retest && self.retest_hover_after_paint(document) {
+            self.skip_eligible = false;
+            unsafe { self.redraw(document)? };
+        }
         Ok(true)
+    }
+
+    /// Hit-tests the retained pointer position against the freshly laid-out scene. Updates the
+    /// hovered node and cursor; returns true only when the hovered node changed.
+    pub(crate) fn retest_hover_after_paint(&mut self, document: &RuntimeDocument) -> bool {
+        let Some((x, y)) = self.pointer_pos else {
+            return false;
+        };
+        let hover = self.hit_test(document, x as f32, y as f32);
+        if hover == self.interaction.hover {
+            return false;
+        }
+        self.interaction.hover = hover;
+        self.update_cursor(document, hover);
+        true
     }
 
     /// Depth-aware scene clear: transparent ARGB for ordinary surfaces, opaque black for the desktop.
@@ -120,5 +145,33 @@ impl X11App {
             )
         };
         Ok(())
+    }
+}
+
+/// A repaint not caused by pointer input alone (layout, scroll, popup, document or damage) may
+/// have moved the item under a resting pointer, so hover needs one re-test. An input-only repaint
+/// (a hover change itself) never re-tests, which keeps the loop bounded.
+pub(crate) fn hover_retest_due(input_only: bool, has_pointer: bool) -> bool {
+    has_pointer && !input_only
+}
+
+#[cfg(test)]
+mod hover_retest_tests {
+    use super::hover_retest_due;
+
+    #[test]
+    fn no_retest_without_a_pointer_inside_the_window() {
+        assert!(!hover_retest_due(false, false));
+        assert!(!hover_retest_due(true, false));
+    }
+
+    #[test]
+    fn relayout_or_scroll_repaint_with_a_resting_pointer_retests_once() {
+        assert!(hover_retest_due(false, true));
+    }
+
+    #[test]
+    fn input_only_repaint_never_retests_so_hover_changes_cannot_loop() {
+        assert!(!hover_retest_due(true, true));
     }
 }
