@@ -30,6 +30,9 @@ ui/
 @exec scripts/check-package-matrix
 @exec scripts/perf/scoped-scenarios
 @exec scripts/perf/build-input-helper
+@exec scripts/perf/matched-latency
+@exec scripts/perf/matched-marquee
+@exec scripts/perf/test-matched-latency.sh
 @exec scripts/tests/install-dry-run.sh
 @exec scripts/tests/measure-idle-steady-state.sh
 @exec scripts/tests/wayland-session-matrix.sh

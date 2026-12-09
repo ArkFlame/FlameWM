@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 
 
-EXCLUDED_DIRS = {".git", ".target", "target", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".agents", ".debug", ".codex", ".aws", ".performance", "theme-sources"}
+EXCLUDED_DIRS = {".git", ".target", "target", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".agents", ".debug", ".codex", ".aws", ".performance", "theme-sources", ".build"}
 EXCLUDED_SUFFIXES = {".pyc", ".pyo", ".swp", ".swo", ".log", ".pem", ".key", ".p12", ".pfx", ".token"}
 EXCLUDED_NAMES = {"id_rsa", "id_ed25519", "credentials", "credentials.json", "secrets.json"}
 
