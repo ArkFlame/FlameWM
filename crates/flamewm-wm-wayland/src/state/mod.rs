@@ -1168,9 +1168,13 @@ impl State {
         self.model.retain_work_areas(&names);
         let changed = changed_work_areas(&self.cached_work_areas, &current);
         self.cached_work_areas = current;
-        // A shrunk or unplugged output can leave the pointer past its edge; keep it on screen.
-        let output = self.output_rect();
-        let (px, py) = crate::model::clamp_point_into(self.pointer.x, self.pointer.y, output);
+        // A shrunk or unplugged output can leave the pointer past its edge; keep it on screen. Clamp
+        // against the whole layout, as pointer motion does, so a point on a secondary output stays.
+        let (px, py) = outputs::pointer_after_reflow(
+            (self.pointer.x, self.pointer.y),
+            &self.pointer_layout,
+            self.output_rect(),
+        );
         self.pointer = Point::from((px, py));
         self.pointer_hit = None;
         let mut fitted = Vec::new();

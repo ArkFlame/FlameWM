@@ -17,6 +17,19 @@ fn cached_output_index(names: &[String], handles: usize, name: &str) -> Option<u
         .filter(|&index| index < handles)
 }
 
+/// Pointer after a layout change. Uses the same layout-aware clamp as pointer motion, so a point on
+/// any output (secondary or at a negative origin) stays put. Only a point outside the whole layout
+/// moves, to the nearest pixel on it. With no stored layout the primary output is the layout.
+pub(crate) fn pointer_after_reflow(
+    pointer: (f64, f64),
+    stored: &[Rect],
+    primary: Rect,
+) -> (f64, f64) {
+    let primary = [primary];
+    let layout = crate::output_layout::pointer_layout(stored, &primary);
+    crate::output_layout::clamp_point_to_layout(pointer.0, pointer.1, layout)
+}
+
 impl State {
     pub fn output_rect(&self) -> Rect {
         Rect::new(0, 0, self.output_size.w, self.output_size.h)
@@ -230,9 +243,74 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::cached_output_index;
+    use super::{cached_output_index, pointer_after_reflow};
+    use crate::model::Rect;
 
     const PRIMARY: &str = "primary";
+
+    /// Primary 1920x1080 at the origin, secondary 1280x1024 to its right.
+    fn row_right() -> [Rect; 2] {
+        [Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 1280, 1024)]
+    }
+
+    /// Pointer on a secondary output must not snap to the primary when a panel resizes.
+    #[test]
+    fn pointer_on_secondary_output_stays_put() {
+        let row = row_right();
+        let primary = row[0];
+        assert_eq!(
+            pointer_after_reflow((2000.0, 500.0), &row, primary),
+            (2000.0, 500.0)
+        );
+        assert_eq!(
+            pointer_after_reflow((3199.0, 1023.0), &row, primary),
+            (3199.0, 1023.0)
+        );
+    }
+
+    /// A point outside every output moves to the nearest pixel of the layout.
+    #[test]
+    fn pointer_outside_all_outputs_is_clamped_to_layout() {
+        let row = row_right();
+        let primary = row[0];
+        assert_eq!(
+            pointer_after_reflow((3300.0, 500.0), &row, primary),
+            (3199.0, 500.0)
+        );
+        assert_eq!(
+            pointer_after_reflow((2500.0, -40.0), &row, primary),
+            (2500.0, 0.0)
+        );
+    }
+
+    /// A secondary placed left of the primary has a negative origin and must keep its points.
+    #[test]
+    fn negative_origin_output_is_part_of_the_layout() {
+        let row = [Rect::new(0, 0, 1920, 1080), Rect::new(-1280, 0, 1280, 1024)];
+        let primary = row[0];
+        assert_eq!(
+            pointer_after_reflow((-50.0, 20.0), &row, primary),
+            (-50.0, 20.0)
+        );
+        assert_eq!(
+            pointer_after_reflow((-2000.0, 20.0), &row, primary),
+            (-1280.0, 20.0)
+        );
+    }
+
+    /// With no stored layout the primary is the layout, as before the row existed.
+    #[test]
+    fn empty_stored_layout_falls_back_to_primary() {
+        let primary = Rect::new(0, 0, 1920, 1080);
+        assert_eq!(
+            pointer_after_reflow((2500.0, 20.0), &[], primary),
+            (1919.0, 20.0)
+        );
+        assert_eq!(
+            pointer_after_reflow((10.5, 20.0), &[], primary),
+            (10.5, 20.0)
+        );
+    }
 
     /// Real DRM row: `d.surfaces` puts the primary at index zero in BOTH rows, so the offset is zero
     /// even though `names.first()` is primary. The 0.2.21 first-name offset mapped the second
