@@ -466,10 +466,24 @@ const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 /// smithay sends when the last callback is strictly more than the throttle old, and timestamps have
 /// millisecond precision, so a full period could skip a vblank; the slack keeps one per vblank.
 fn refresh_throttle(output: &smithay::output::Output) -> Duration {
-    let millihertz = output
+    throttle_for_millihertz(output_millihertz(output))
+}
+
+/// The current refresh of `output` in millihertz, 60 Hz when no mode is set.
+fn output_millihertz(output: &smithay::output::Output) -> i32 {
+    output
         .current_mode()
-        .map_or(60_000, |mode| mode.refresh.max(1));
-    throttle_for_millihertz(millihertz)
+        .map_or(60_000, |mode| mode.refresh.max(1))
+}
+
+/// Frame-callback throttle for one toplevel: its occluded interval when covered, else its output's
+/// refresh pacing. Pure so the per-output choice is testable without a live output.
+fn toplevel_throttle(covered: bool, millihertz: i32) -> Option<Duration> {
+    Some(if covered {
+        OCCLUDED_FRAME_INTERVAL
+    } else {
+        throttle_for_millihertz(millihertz)
+    })
 }
 
 /// The throttle for a refresh in millihertz (`60_000` is 60 Hz). Split out so the arithmetic is testable.
@@ -687,17 +701,10 @@ pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
 /// primary output and always answered.
 pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: Option<&[Rect]>) {
     let time = callback_time();
-    let refresh = Some(refresh_throttle(&state.output));
     let output = &state.output;
-    // An uncovered window keeps the refresh pacing: a window revealed by a raise is never held
-    // behind a recent timestamp.
-    let throttle_for = |id: WindowId| {
-        if covered.contains(&id) {
-            Some(OCCLUDED_FRAME_INTERVAL)
-        } else {
-            refresh
-        }
-    };
+    // Each surface is answered against the output it is homed on, paced by that output's own
+    // refresh: `send_frames_surface_tree` only answers surfaces whose scan-out output equals the
+    // output passed in, so a secondary-output window must not be sent against the primary.
     for (id, top) in &state.toplevels {
         let Some(frame) = seen_frame(state, *id) else {
             continue;
@@ -706,11 +713,12 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: 
             continue;
         }
         let surface = top.wl_surface();
-        let throttle = throttle_for(*id);
-        send_frames_surface_tree(surface, output, time, throttle, |_, _| Some(output.clone()));
+        let on = state.output_handle_of(surface);
+        let throttle = toplevel_throttle(covered.contains(id), output_millihertz(&on));
+        send_frames_surface_tree(surface, &on, time, throttle, |_, _| Some(on.clone()));
         for (popup, _) in PopupManager::popups_for_surface(surface) {
-            send_frames_surface_tree(popup.wl_surface(), output, time, throttle, |_, _| {
-                Some(output.clone())
+            send_frames_surface_tree(popup.wl_surface(), &on, time, throttle, |_, _| {
+                Some(on.clone())
             });
         }
     }
@@ -718,16 +726,16 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: 
         if !answered(seen_frame(state, *id)?, answer) {
             return None;
         }
-        Some((throttle_for(*id), window.wl_surface()?))
+        Some((covered.contains(id), window.wl_surface()?))
     });
     let unmanaged_x11 = state
         .unmanaged
         .iter()
-        .filter_map(|entry| Some((refresh, entry.surface.wl_surface()?)));
-    for (throttle, surface) in managed_x11.chain(unmanaged_x11) {
-        send_frames_surface_tree(&surface, output, time, throttle, |_, _| {
-            Some(output.clone())
-        });
+        .filter_map(|entry| Some((false, entry.surface.wl_surface()?)));
+    for (is_covered, surface) in managed_x11.chain(unmanaged_x11) {
+        let on = state.output_handle_of(&surface);
+        let throttle = toplevel_throttle(is_covered, output_millihertz(&on));
+        send_frames_surface_tree(&surface, &on, time, throttle, |_, _| Some(on.clone()));
     }
     // Every output's layer shells, not only the primary's: a panel or background on a second output
     // (`state.output_handles`) needs its callbacks too. Each layer is sent against its own output, since
@@ -759,10 +767,34 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: 
 #[cfg(test)]
 mod tests {
     use super::{
-        answered, callback_time, layer_gets_callback, layer_outputs, throttle_for_millihertz,
+        OCCLUDED_FRAME_INTERVAL, answered, callback_time, layer_gets_callback, layer_outputs,
+        throttle_for_millihertz, toplevel_throttle,
     };
     use crate::model::Rect;
     use std::time::Duration;
+
+    /// A toplevel on a 144 Hz secondary is paced by that output's period, not the 60 Hz primary's,
+    /// and a covered toplevel keeps the occluded interval whatever its output's refresh.
+    #[test]
+    fn toplevel_throttle_is_per_output_and_occlusion_wins() {
+        assert_eq!(
+            toplevel_throttle(false, 144_000),
+            Some(throttle_for_millihertz(144_000))
+        );
+        assert_eq!(
+            toplevel_throttle(false, 60_000),
+            Some(throttle_for_millihertz(60_000))
+        );
+        assert!(toplevel_throttle(false, 144_000) < toplevel_throttle(false, 60_000));
+        assert_eq!(
+            toplevel_throttle(true, 144_000),
+            Some(OCCLUDED_FRAME_INTERVAL)
+        );
+        assert_eq!(
+            toplevel_throttle(true, 60_000),
+            Some(OCCLUDED_FRAME_INTERVAL)
+        );
+    }
 
     /// A secondary 144 Hz output is paced by its own vblank, not the 60 Hz primary's; 90% of a period.
     #[test]

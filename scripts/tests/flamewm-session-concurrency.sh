@@ -119,5 +119,16 @@ kill -TERM "$leader" 2>/dev/null; wait "$leader" 2>/dev/null
 session_leader_is "$leader" "$start"; rc=$?
 expect_eq 'reaped leader is refused' 1 "$rc"
 
+# ---- socket_path_fits: sun_path is 108 bytes including NUL, so at most 107 bytes -----------------
+d() { printf "%${1}s" '' | tr ' ' r; }   # d N -> N bytes of 'r'
+socket_path_fits "$(d 74)" "wayland-flame-$(printf '%018d' 0)"; rc=$?
+expect_eq 'path of exactly 107 bytes fits sun_path' 0 "$rc"
+socket_path_fits "$(d 75)" "wayland-flame-$(printf '%018d' 0)"; rc=$?
+expect_eq 'path of 108 bytes does not fit sun_path' 1 "$rc"
+expect_eq 'socket_path_bytes counts bytes (LC_ALL=C), dir plus slash plus name' 107 \
+    "$(socket_path_bytes "$(d 74)" "wayland-flame-$(printf '%018d' 0)")"
+socket_path_fits /run/user/1000 wayland-flame-12345-1234567890; rc=$?
+expect_eq 'typical /run/user/<uid> runtime dir with a real token fits' 0 "$rc"
+
 printf 'SUMMARY checks=%d passed=%d failed=%d\n' "$checks" "$passed" "$failed"
 (( failed == 0 ))

@@ -1,14 +1,18 @@
 //! Frame seam (S2) between a frame producer and a future stream owner (S3, PipeWire).
 //!
 //! `record.rs` produces `Image` frames through `FrameSource`. `feed_one` adapts one of those
-//! frames into a `FrameSink` without copying pixels: the sink receives a borrowed view. No
-//! PipeWire, no native dependency; the production path does not feed a sink yet.
+//! frames into a `FrameSink` without copying pixels: the sink receives a borrowed view. Delivery
+//! is gated on the session: the frame is pulled only while the session is `Started`, owned by the
+//! caller, and the screen is unlocked. No PipeWire, no native dependency; the production path does
+//! not feed a sink yet.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::os::fd::BorrowedFd;
 
 use crate::capture::Image;
 use crate::record::FrameSource;
+
+use super::session::{LockState, Refusal, SessionTable};
 
 /// A buffer layout a sink can accept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +21,15 @@ pub enum FrameFormat {
     ShmRgba8,
     /// A dmabuf with the given DRM format modifier.
     DmaBuf { modifier: u64 },
+}
+
+/// Picks the first format the producer lists (in its preference order) that the sink also
+/// offers. Producers list dmabuf before shm, so a zero-copy path wins when both sides support it.
+pub fn negotiate(producer: &[FrameFormat], sink: &[FrameFormat]) -> Option<FrameFormat> {
+    producer
+        .iter()
+        .copied()
+        .find(|format| sink.contains(format))
 }
 
 /// One frame, borrowed from the producer for the duration of `accept`.
@@ -80,22 +93,39 @@ pub trait FrameSink {
     fn accept(&mut self, frame: FrameRef<'_>) -> Result<(), SinkError>;
 }
 
+/// Who may receive a frame right now: one session of one caller, checked against the table and
+/// the lock state at the moment of delivery.
+pub struct Delivery<'a> {
+    pub table: &'a SessionTable,
+    pub handle: &'a str,
+    pub owner: &'a str,
+    pub lock: &'a dyn LockState,
+}
+
 /// Why `feed_one` did not deliver a frame.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FeedError {
+    /// The session no longer permits delivery (closed, foreign, not started, or locked). No frame
+    /// was pulled from the source.
+    Revoked(Refusal),
     Source(String),
     Sink(SinkError),
 }
 
-/// Pulls one frame from `source` and offers it to `sink` as RGBA8. The source is not touched
-/// unless the sink accepts that format, so a mismatch never costs a capture.
+/// Pulls one frame from `source` and offers it to `sink` as RGBA8. The session is checked first,
+/// then the format; the source is not touched unless both pass, so a revoked session or a format
+/// mismatch never costs a capture.
 pub fn feed_one<S: FrameSource + ?Sized>(
     source: &mut S,
     sink: &mut dyn FrameSink,
+    delivery: &Delivery<'_>,
 ) -> Result<(), FeedError> {
-    if !sink.format_offer().contains(&FrameFormat::ShmRgba8) {
-        return Err(FeedError::Sink(SinkError::NoCommonFormat));
-    }
+    delivery
+        .table
+        .delivery_allowed(delivery.handle, delivery.owner, delivery.lock)
+        .map_err(FeedError::Revoked)?;
+    negotiate(&[FrameFormat::ShmRgba8], &sink.format_offer())
+        .ok_or(FeedError::Sink(SinkError::NoCommonFormat))?;
     let image: Image = source.next_frame().map_err(FeedError::Source)?;
     let stride = image
         .width
@@ -109,7 +139,43 @@ pub fn feed_one<S: FrameSource + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screencast::session::{CaptureGate, CaptureRequest, GateDecision, SelectOpts};
     use std::os::fd::AsFd;
+
+    const OWNER: &str = ":1.20";
+    const APP: &str = "org.example.App";
+
+    struct Unlocked;
+    impl LockState for Unlocked {
+        fn locked(&self) -> bool {
+            false
+        }
+    }
+
+    struct Locked;
+    impl LockState for Locked {
+        fn locked(&self) -> bool {
+            true
+        }
+    }
+
+    struct Allow;
+    impl CaptureGate for Allow {
+        fn allow(&self, _req: &CaptureRequest) -> GateDecision {
+            GateDecision::Allow
+        }
+    }
+
+    /// A table with one `Started` session owned by `OWNER`.
+    fn started() -> (SessionTable, String) {
+        let mut table = SessionTable::default();
+        let handle = table.create(OWNER, APP).unwrap();
+        table
+            .select(&handle, OWNER, SelectOpts::parse(None, None, None).unwrap())
+            .unwrap();
+        table.start(&handle, OWNER, &Allow).unwrap();
+        (table, handle)
+    }
 
     /// Produces frames of a fixed size and counts how often it was pulled.
     struct Synthetic {
@@ -189,9 +255,16 @@ mod tests {
 
     #[test]
     fn rgba_frame_reaches_sink_unchanged() {
+        let (table, handle) = started();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: OWNER,
+            lock: &Unlocked,
+        };
         let mut source = Synthetic::new(2, 2, 0xAB);
         let mut sink = Recorder::offering(vec![FrameFormat::ShmRgba8]);
-        feed_one(&mut source, &mut sink).unwrap();
+        feed_one(&mut source, &mut sink, &delivery).unwrap();
         assert_eq!(source.pulled, 1);
         assert_eq!(sink.seen.len(), 1);
         let (w, h, stride, bytes) = &sink.seen[0];
@@ -201,10 +274,17 @@ mod tests {
 
     #[test]
     fn no_common_format_refuses_before_pulling_a_frame() {
+        let (table, handle) = started();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: OWNER,
+            lock: &Unlocked,
+        };
         let mut source = Synthetic::new(2, 2, 0);
         let mut sink = Recorder::offering(vec![FrameFormat::DmaBuf { modifier: 0 }]);
         assert_eq!(
-            feed_one(&mut source, &mut sink),
+            feed_one(&mut source, &mut sink, &delivery),
             Err(FeedError::Sink(SinkError::NoCommonFormat))
         );
         assert_eq!(source.pulled, 0);
@@ -213,11 +293,18 @@ mod tests {
 
     #[test]
     fn source_error_is_reported_not_swallowed() {
+        let (table, handle) = started();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: OWNER,
+            lock: &Unlocked,
+        };
         let mut source = Synthetic::new(2, 2, 0);
         source.fail = Some("screencopy unavailable");
         let mut sink = Recorder::offering(vec![FrameFormat::ShmRgba8]);
         assert_eq!(
-            feed_one(&mut source, &mut sink),
+            feed_one(&mut source, &mut sink, &delivery),
             Err(FeedError::Source("screencopy unavailable".into()))
         );
         assert!(sink.seen.is_empty());
@@ -225,12 +312,114 @@ mod tests {
 
     #[test]
     fn stopped_sink_reports_stopped() {
+        let (table, handle) = started();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: OWNER,
+            lock: &Unlocked,
+        };
         let mut source = Synthetic::new(1, 1, 0);
         let mut sink = Recorder::offering(vec![FrameFormat::ShmRgba8]);
         sink.stopped = true;
         assert_eq!(
-            feed_one(&mut source, &mut sink),
+            feed_one(&mut source, &mut sink, &delivery),
             Err(FeedError::Sink(SinkError::Stopped))
+        );
+    }
+
+    #[test]
+    fn locked_screen_delivers_nothing_and_pulls_nothing() {
+        let (table, handle) = started();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: OWNER,
+            lock: &Locked,
+        };
+        let mut source = Synthetic::new(2, 2, 0);
+        let mut sink = Recorder::offering(vec![FrameFormat::ShmRgba8]);
+        assert_eq!(
+            feed_one(&mut source, &mut sink, &delivery),
+            Err(FeedError::Revoked(Refusal::Locked))
+        );
+        assert_eq!(source.pulled, 0);
+        assert!(sink.seen.is_empty());
+    }
+
+    #[test]
+    fn closed_session_delivers_nothing() {
+        let (mut table, handle) = started();
+        table.close_all();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: OWNER,
+            lock: &Unlocked,
+        };
+        let mut source = Synthetic::new(2, 2, 0);
+        let mut sink = Recorder::offering(vec![FrameFormat::ShmRgba8]);
+        assert_eq!(
+            feed_one(&mut source, &mut sink, &delivery),
+            Err(FeedError::Revoked(Refusal::UnknownSession))
+        );
+        assert_eq!(source.pulled, 0);
+    }
+
+    #[test]
+    fn foreign_caller_delivers_nothing() {
+        let (table, handle) = started();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: ":1.99",
+            lock: &Unlocked,
+        };
+        let mut source = Synthetic::new(2, 2, 0);
+        let mut sink = Recorder::offering(vec![FrameFormat::ShmRgba8]);
+        assert_eq!(
+            feed_one(&mut source, &mut sink, &delivery),
+            Err(FeedError::Revoked(Refusal::UnknownSession))
+        );
+        assert_eq!(source.pulled, 0);
+    }
+
+    #[test]
+    fn unstarted_session_delivers_nothing() {
+        let mut table = SessionTable::default();
+        let handle = table.create(OWNER, APP).unwrap();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: OWNER,
+            lock: &Unlocked,
+        };
+        let mut source = Synthetic::new(2, 2, 0);
+        let mut sink = Recorder::offering(vec![FrameFormat::ShmRgba8]);
+        assert_eq!(
+            feed_one(&mut source, &mut sink, &delivery),
+            Err(FeedError::Revoked(Refusal::WrongPhase))
+        );
+        assert_eq!(source.pulled, 0);
+    }
+
+    #[test]
+    fn negotiation_prefers_the_producer_order_and_needs_a_match() {
+        let dma = FrameFormat::DmaBuf { modifier: 7 };
+        assert_eq!(
+            negotiate(&[dma, FrameFormat::ShmRgba8], &[FrameFormat::ShmRgba8, dma]),
+            Some(dma)
+        );
+        assert_eq!(
+            negotiate(&[dma, FrameFormat::ShmRgba8], &[FrameFormat::ShmRgba8]),
+            Some(FrameFormat::ShmRgba8)
+        );
+        assert_eq!(
+            negotiate(
+                &[FrameFormat::DmaBuf { modifier: 1 }],
+                &[FrameFormat::DmaBuf { modifier: 2 }]
+            ),
+            None
         );
     }
 

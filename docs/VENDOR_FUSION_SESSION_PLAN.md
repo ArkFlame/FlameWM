@@ -156,6 +156,20 @@ P5 `scripts/flamewm-session-wrapper` lines ~275-290 and ~299-303 (M1): in `find_
 ```
 and replace `export DISPLAY=:99` / `Xvfb :99` with `_d="$(first_free_x_display 99 120 /tmp)"` and use `$_d`.
 
+## Adversarial review follow-up (applied)
+
+- Token and attempt inheritance: only a chain child (`FLAMEWM_CHAIN_OWNER` equals the parent pid) keeps them;
+  anything else mints a fresh token and drops `FLAMEWM_SESSION_ATTEMPT`. The bus-wrap re-exec exports the owner.
+- Inherited `FLAMEWM_WAYLAND_SOCKET` is honoured only for a chain child.
+- `chain_descendants` in both scripts uses the exact NUL-entry match (no substring grep).
+- Safe-mode attach requires an affirmative `_NET_SUPPORTING_WM_CHECK: not found`; xprop timeouts skip the display.
+- Xvfb: `start_owned_xvfb` exports a display only when its lock names the Xvfb pid and the process is alive.
+- Signals to the session leader or group check its start time (`session_leader_is`); a reused pid is refused.
+- Residual, not closed: the activation-environment restore reads the manager state and then writes it; neither
+  systemd nor D-Bus has a compare-and-set, so a publish by another session inside that window can be overwritten.
+- Residual, not closed: `reap_session_group` runs after the leader is reaped; if the whole group exits and the
+  pgid is reused in that instant, the signal has no identity check.
+
 ## Next units
 
 1. Live two-session run (two logins, same UID) and a read frame: not done; the tests above are fake-session only.

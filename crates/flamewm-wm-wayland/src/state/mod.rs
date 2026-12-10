@@ -724,7 +724,7 @@ impl State {
         model.configure(titlebars, window_margin);
         let primary_name = output.name();
 
-        Ok(Self {
+        let mut state = Self {
             session_lock,
             locked_outputs,
             lock_cover: crate::lock_cover::LockCover::default(),
@@ -851,7 +851,11 @@ impl State {
             drm_syncobj: None,
             #[cfg(feature = "drm")]
             drm_syncobj_device: None,
-        })
+        };
+        // Arm the idle-off clock at startup so an untouched session still idles off.
+        #[cfg(feature = "drm")]
+        state.arm_idle_timer();
+        Ok(state)
     }
 
     /// Collects exited children. Called from the pidfd wake-up and before each spawn, so a child

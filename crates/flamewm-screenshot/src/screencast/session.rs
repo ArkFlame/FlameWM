@@ -1,21 +1,29 @@
 //! ScreenCast session state machine (S0) and the fail-closed consent and lock gate (S1).
 //!
-//! Pure logic: no D-Bus, no PipeWire, no lock-state source. The bus path in `portal.rs` does not
-//! call into this module yet; it keeps answering every ScreenCast call with response 2 until a
-//! stream owner exists (S4) and the interface is advertised (S5).
+//! Pure logic: no D-Bus, no PipeWire, no lock-state source. Every session is bound to the bus
+//! unique name that created it (its owner); a session handle is a random 128-bit object path, so
+//! a caller cannot name or reach another caller's session. The bus path in `screencast.rs` drives
+//! this table; no stream exists until S4.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::fmt;
 
+/// Most live sessions across all callers. Bounds what a misbehaving caller can pin.
+pub const MAX_SESSIONS: usize = 16;
+
+/// Object path prefix of every session handle this backend mints.
+pub const SESSION_PATH_PREFIX: &str = "/org/freedesktop/portal/desktop/session/flamewm/";
+
 /// Why a ScreenCast call is refused. Every refusal is portal response 2 with empty results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The handle names no live session.
+    /// The handle names no live session of this caller. Also used for a foreign caller, so a
+    /// probe cannot tell another caller's session apart from a missing one.
     UnknownSession,
-    /// `CreateSession` reused a live handle.
+    /// `create` was asked to reuse a live handle.
     DuplicateSession,
-    /// The app already owns a live session; one session (so one stream) per app.
+    /// The caller already owns a live session for this app_id.
     AppBusy,
     /// The call is not allowed in the session's current phase.
     WrongPhase,
@@ -27,6 +35,12 @@ pub enum Refusal {
     ConsentDeclined,
     /// The session is locked; nothing is captured while locked.
     Locked,
+    /// The caller has no bus identity, so it cannot own a session.
+    NoCaller,
+    /// The OS random source failed; no unguessable handle can be minted.
+    NoEntropy,
+    /// `MAX_SESSIONS` live sessions already exist.
+    TooManySessions,
 }
 
 impl fmt::Display for Refusal {
@@ -40,6 +54,9 @@ impl fmt::Display for Refusal {
             Self::NoConsentSource => f.write_str("no consent source"),
             Self::ConsentDeclined => f.write_str("capture declined"),
             Self::Locked => f.write_str("session is locked"),
+            Self::NoCaller => f.write_str("caller has no bus identity"),
+            Self::NoEntropy => f.write_str("no OS randomness for session handle"),
+            Self::TooManySessions => f.write_str("too many live sessions"),
         }
     }
 }
@@ -139,6 +156,7 @@ pub enum Phase {
 }
 
 struct Entry {
+    owner: String,
     app_id: String,
     phase: Phase,
 }
@@ -207,34 +225,60 @@ impl CaptureGate for ConsentGate<'_> {
     }
 }
 
-/// Live ScreenCast sessions keyed by handle.
+/// Live ScreenCast sessions keyed by their random handle. Every lookup takes the caller's bus
+/// name; a session answers only to the owner that created it.
 #[derive(Default)]
 pub struct SessionTable {
     sessions: HashMap<String, Entry>,
 }
 
 impl SessionTable {
-    /// Opens a session. An app may hold only one live session at a time.
-    pub fn create(&mut self, handle: &str, app_id: &str) -> Result<(), Refusal> {
-        if self.sessions.contains_key(handle) {
-            return Err(Refusal::DuplicateSession);
+    /// Opens a session for `owner` with a fresh random handle.
+    pub fn create(&mut self, owner: &str, app_id: &str) -> Result<String, Refusal> {
+        self.create_with_token(owner, app_id, random_token()?)
+    }
+
+    /// Opens a session whose handle is derived from `token`. `create` uses OS randomness; this
+    /// form exists so tests can name the handle.
+    pub fn create_with_token(
+        &mut self,
+        owner: &str,
+        app_id: &str,
+        token: [u8; 16],
+    ) -> Result<String, Refusal> {
+        if owner.is_empty() {
+            return Err(Refusal::NoCaller);
         }
-        if self.sessions.values().any(|entry| entry.app_id == app_id) {
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(Refusal::TooManySessions);
+        }
+        // One session per (caller, app_id). An empty app_id is still scoped to its caller, so two
+        // callers that both omit app_id never share a slot.
+        if self
+            .sessions
+            .values()
+            .any(|entry| entry.owner == owner && entry.app_id == app_id)
+        {
             return Err(Refusal::AppBusy);
         }
+        let handle = session_path(&token);
+        if self.sessions.contains_key(&handle) {
+            return Err(Refusal::DuplicateSession);
+        }
         self.sessions.insert(
-            handle.to_owned(),
+            handle.clone(),
             Entry {
+                owner: owner.to_owned(),
                 app_id: app_id.to_owned(),
                 phase: Phase::Created,
             },
         );
-        Ok(())
+        Ok(handle)
     }
 
     /// Records the options. Only valid before the session has been selected or started.
-    pub fn select(&mut self, handle: &str, opts: SelectOpts) -> Result<(), Refusal> {
-        let entry = self.entry_mut(handle)?;
+    pub fn select(&mut self, handle: &str, owner: &str, opts: SelectOpts) -> Result<(), Refusal> {
+        let entry = self.entry_mut(handle, owner)?;
         if entry.phase != Phase::Created {
             return Err(Refusal::WrongPhase);
         }
@@ -244,8 +288,13 @@ impl SessionTable {
 
     /// Asks the gate for one start. A denial leaves the session `Selected`, so the frontend can
     /// ask again; only an `Allow` moves it to `Started`.
-    pub fn start(&mut self, handle: &str, gate: &dyn CaptureGate) -> Result<SelectOpts, Refusal> {
-        let entry = self.entry_mut(handle)?;
+    pub fn start(
+        &mut self,
+        handle: &str,
+        owner: &str,
+        gate: &dyn CaptureGate,
+    ) -> Result<SelectOpts, Refusal> {
+        let entry = self.entry_mut(handle, owner)?;
         let Phase::Selected(opts) = entry.phase else {
             return Err(Refusal::WrongPhase);
         };
@@ -263,15 +312,20 @@ impl SessionTable {
         }
     }
 
-    /// Ends one session. Returns false when the handle was not live.
-    pub fn close(&mut self, handle: &str) -> bool {
-        self.sessions.remove(handle).is_some()
+    /// Ends one session of `owner`. Returns false when the handle was not live for that owner.
+    pub fn close(&mut self, handle: &str, owner: &str) -> bool {
+        if self.sessions.get(handle).is_some_and(|e| e.owner == owner) {
+            self.sessions.remove(handle);
+            true
+        } else {
+            false
+        }
     }
 
-    /// Ends every session of an app, for when its bus name disappears. Returns how many ended.
-    pub fn close_app(&mut self, app_id: &str) -> usize {
+    /// Ends every session of one caller, for when its bus name disappears. Returns how many ended.
+    pub fn close_owner(&mut self, owner: &str) -> usize {
         let before = self.sessions.len();
-        self.sessions.retain(|_, entry| entry.app_id != app_id);
+        self.sessions.retain(|_, entry| entry.owner != owner);
         before - self.sessions.len()
     }
 
@@ -282,8 +336,26 @@ impl SessionTable {
         count
     }
 
-    pub fn phase(&self, handle: &str) -> Option<Phase> {
-        self.sessions.get(handle).map(|entry| entry.phase)
+    /// Frame delivery check: the session must belong to `owner`, be `Started`, and the screen
+    /// must not be locked. Checked by the frame sink before every frame is pulled.
+    pub fn delivery_allowed(
+        &self,
+        handle: &str,
+        owner: &str,
+        lock: &dyn LockState,
+    ) -> Result<(), Refusal> {
+        let entry = self.entry(handle, owner)?;
+        if entry.phase != Phase::Started {
+            return Err(Refusal::WrongPhase);
+        }
+        if lock.locked() {
+            return Err(Refusal::Locked);
+        }
+        Ok(())
+    }
+
+    pub fn phase(&self, handle: &str, owner: &str) -> Option<Phase> {
+        self.entry(handle, owner).ok().map(|entry| entry.phase)
     }
 
     pub fn len(&self) -> usize {
@@ -294,9 +366,39 @@ impl SessionTable {
         self.sessions.is_empty()
     }
 
-    fn entry_mut(&mut self, handle: &str) -> Result<&mut Entry, Refusal> {
-        self.sessions.get_mut(handle).ok_or(Refusal::UnknownSession)
+    fn entry(&self, handle: &str, owner: &str) -> Result<&Entry, Refusal> {
+        self.sessions
+            .get(handle)
+            .filter(|entry| entry.owner == owner)
+            .ok_or(Refusal::UnknownSession)
     }
+
+    fn entry_mut(&mut self, handle: &str, owner: &str) -> Result<&mut Entry, Refusal> {
+        match self.sessions.get_mut(handle) {
+            Some(entry) if entry.owner == owner => Ok(entry),
+            _ => Err(Refusal::UnknownSession),
+        }
+    }
+}
+
+/// 128 bits from the OS random source. Fails closed: no fallback to a weaker source.
+fn random_token() -> Result<[u8; 16], Refusal> {
+    use std::io::Read;
+    let mut token = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut token))
+        .map_err(|_| Refusal::NoEntropy)?;
+    Ok(token)
+}
+
+/// `SESSION_PATH_PREFIX` followed by the 32 lowercase hex digits of `token`.
+fn session_path(token: &[u8; 16]) -> String {
+    use std::fmt::Write as _;
+    let mut path = String::from(SESSION_PATH_PREFIX);
+    for byte in token {
+        let _ = write!(path, "{byte:02x}");
+    }
+    path
 }
 
 #[cfg(test)]
@@ -304,9 +406,10 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    const OWNER: &str = ":1.10";
+    const OTHER_OWNER: &str = ":1.11";
     const APP: &str = "org.example.App";
-    const OTHER: &str = "org.example.Other";
-    const HANDLE: &str = "/org/freedesktop/portal/desktop/session/a";
+    const TOKEN: [u8; 16] = [0x11; 16];
 
     fn monitor_opts() -> SelectOpts {
         SelectOpts::parse(None, None, None).unwrap()
@@ -353,31 +456,39 @@ mod tests {
         Answer::new(Consent::Granted)
     }
 
-    fn session_in_selected(table: &mut SessionTable) {
-        table.create(HANDLE, APP).unwrap();
-        table.select(HANDLE, monitor_opts()).unwrap();
+    fn created(table: &mut SessionTable, owner: &str, token: [u8; 16]) -> String {
+        table.create_with_token(owner, APP, token).unwrap()
+    }
+
+    fn selected(table: &mut SessionTable) -> String {
+        let handle = created(table, OWNER, TOKEN);
+        table.select(&handle, OWNER, monitor_opts()).unwrap();
+        handle
     }
 
     #[test]
     fn phases_run_in_order_create_select_start() {
         let mut table = SessionTable::default();
-        table.create(HANDLE, APP).unwrap();
-        assert_eq!(table.phase(HANDLE), Some(Phase::Created));
-        table.select(HANDLE, monitor_opts()).unwrap();
-        assert_eq!(table.phase(HANDLE), Some(Phase::Selected(monitor_opts())));
+        let handle = created(&mut table, OWNER, TOKEN);
+        assert_eq!(table.phase(&handle, OWNER), Some(Phase::Created));
+        table.select(&handle, OWNER, monitor_opts()).unwrap();
+        assert_eq!(
+            table.phase(&handle, OWNER),
+            Some(Phase::Selected(monitor_opts()))
+        );
         let gate = ConsentGate {
             lock: &Unlocked,
             consent: &granting(),
         };
-        assert_eq!(table.start(HANDLE, &gate), Ok(monitor_opts()));
-        assert_eq!(table.phase(HANDLE), Some(Phase::Started));
+        assert_eq!(table.start(&handle, OWNER, &gate), Ok(monitor_opts()));
+        assert_eq!(table.phase(&handle, OWNER), Some(Phase::Started));
     }
 
     #[test]
     fn select_before_create_is_unknown_session() {
         let mut table = SessionTable::default();
         assert_eq!(
-            table.select(HANDLE, monitor_opts()),
+            table.select("/never/created", OWNER, monitor_opts()),
             Err(Refusal::UnknownSession)
         );
     }
@@ -385,84 +496,197 @@ mod tests {
     #[test]
     fn start_before_select_is_wrong_phase() {
         let mut table = SessionTable::default();
-        table.create(HANDLE, APP).unwrap();
-        assert_eq!(table.start(HANDLE, &FailClosed), Err(Refusal::WrongPhase));
+        let handle = created(&mut table, OWNER, TOKEN);
+        assert_eq!(
+            table.start(&handle, OWNER, &FailClosed),
+            Err(Refusal::WrongPhase)
+        );
     }
 
     #[test]
     fn second_select_and_second_start_are_wrong_phase() {
         let mut table = SessionTable::default();
-        session_in_selected(&mut table);
+        let handle = selected(&mut table);
         assert_eq!(
-            table.select(HANDLE, monitor_opts()),
+            table.select(&handle, OWNER, monitor_opts()),
             Err(Refusal::WrongPhase)
         );
         let gate = ConsentGate {
             lock: &Unlocked,
             consent: &granting(),
         };
-        table.start(HANDLE, &gate).unwrap();
-        assert_eq!(table.start(HANDLE, &gate), Err(Refusal::WrongPhase));
+        table.start(&handle, OWNER, &gate).unwrap();
+        assert_eq!(table.start(&handle, OWNER, &gate), Err(Refusal::WrongPhase));
     }
 
     #[test]
     fn duplicate_handle_is_refused() {
         let mut table = SessionTable::default();
-        table.create(HANDLE, APP).unwrap();
-        assert_eq!(table.create(HANDLE, OTHER), Err(Refusal::DuplicateSession));
+        created(&mut table, OWNER, TOKEN);
+        assert_eq!(
+            table.create_with_token(OWNER, "org.example.Other", TOKEN),
+            Err(Refusal::DuplicateSession)
+        );
     }
 
     #[test]
-    fn one_live_session_per_app() {
+    fn one_live_session_per_app_per_caller() {
         let mut table = SessionTable::default();
-        table.create(HANDLE, APP).unwrap();
-        assert_eq!(table.create("/handle/b", APP), Err(Refusal::AppBusy));
-        table.create("/handle/c", OTHER).unwrap();
+        created(&mut table, OWNER, TOKEN);
+        assert_eq!(
+            table.create_with_token(OWNER, APP, [0x22; 16]),
+            Err(Refusal::AppBusy)
+        );
+        table
+            .create_with_token(OTHER_OWNER, APP, [0x22; 16])
+            .unwrap();
         assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn empty_app_id_is_not_shared_across_callers() {
+        let mut table = SessionTable::default();
+        table.create_with_token(OWNER, "", [0x31; 16]).unwrap();
+        table
+            .create_with_token(OTHER_OWNER, "", [0x32; 16])
+            .unwrap();
+        assert_eq!(
+            table.create_with_token(OWNER, "", [0x33; 16]),
+            Err(Refusal::AppBusy)
+        );
+    }
+
+    #[test]
+    fn caller_without_identity_cannot_own_a_session() {
+        let mut table = SessionTable::default();
+        assert_eq!(
+            table.create_with_token("", APP, TOKEN),
+            Err(Refusal::NoCaller)
+        );
+        assert!(table.is_empty());
     }
 
     #[test]
     fn close_frees_the_app_slot() {
         let mut table = SessionTable::default();
-        table.create(HANDLE, APP).unwrap();
-        assert!(table.close(HANDLE));
-        assert!(!table.close(HANDLE));
-        table.create("/handle/b", APP).unwrap();
+        let handle = created(&mut table, OWNER, TOKEN);
+        assert!(table.close(&handle, OWNER));
+        assert!(!table.close(&handle, OWNER));
+        created(&mut table, OWNER, [0x44; 16]);
     }
 
     #[test]
     fn closed_session_cannot_be_selected_or_started() {
         let mut table = SessionTable::default();
-        session_in_selected(&mut table);
-        table.close(HANDLE);
+        let handle = selected(&mut table);
+        table.close(&handle, OWNER);
         assert_eq!(
-            table.select(HANDLE, monitor_opts()),
+            table.select(&handle, OWNER, monitor_opts()),
             Err(Refusal::UnknownSession)
         );
         assert_eq!(
-            table.start(HANDLE, &FailClosed),
+            table.start(&handle, OWNER, &FailClosed),
             Err(Refusal::UnknownSession)
         );
     }
 
     #[test]
-    fn close_app_drops_only_that_apps_sessions() {
+    fn foreign_caller_cannot_select_start_or_close() {
         let mut table = SessionTable::default();
-        table.create(HANDLE, APP).unwrap();
-        table.create("/handle/other", OTHER).unwrap();
-        assert_eq!(table.close_app(APP), 1);
-        assert_eq!(table.phase(HANDLE), None);
-        assert_eq!(table.phase("/handle/other"), Some(Phase::Created));
-        assert_eq!(table.close_app(APP), 0);
+        let handle = created(&mut table, OWNER, TOKEN);
+        assert_eq!(
+            table.select(&handle, OTHER_OWNER, monitor_opts()),
+            Err(Refusal::UnknownSession)
+        );
+        assert_eq!(
+            table.start(&handle, OTHER_OWNER, &FailClosed),
+            Err(Refusal::UnknownSession)
+        );
+        assert!(!table.close(&handle, OTHER_OWNER));
+        assert_eq!(table.phase(&handle, OTHER_OWNER), None);
+        assert_eq!(table.phase(&handle, OWNER), Some(Phase::Created));
+    }
+
+    #[test]
+    fn close_owner_drops_only_that_callers_sessions() {
+        let mut table = SessionTable::default();
+        let mine = created(&mut table, OWNER, TOKEN);
+        let theirs = created(&mut table, OTHER_OWNER, [0x55; 16]);
+        assert_eq!(table.close_owner(OWNER), 1);
+        assert_eq!(table.phase(&mine, OWNER), None);
+        assert_eq!(table.phase(&theirs, OTHER_OWNER), Some(Phase::Created));
+        assert_eq!(table.close_owner(OWNER), 0);
     }
 
     #[test]
     fn lock_transition_closes_every_session() {
         let mut table = SessionTable::default();
-        table.create(HANDLE, APP).unwrap();
-        table.create("/handle/other", OTHER).unwrap();
+        created(&mut table, OWNER, TOKEN);
+        created(&mut table, OTHER_OWNER, [0x55; 16]);
         assert_eq!(table.close_all(), 2);
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn session_cap_refuses_the_next_session() {
+        let mut table = SessionTable::default();
+        for i in 0..MAX_SESSIONS {
+            let owner = format!(":1.{i}");
+            table.create_with_token(&owner, APP, [i as u8; 16]).unwrap();
+        }
+        assert_eq!(
+            table.create_with_token(":1.999", APP, [0xee; 16]),
+            Err(Refusal::TooManySessions)
+        );
+    }
+
+    #[test]
+    fn handles_are_random_and_well_formed() {
+        let mut table = SessionTable::default();
+        let a = table.create(OWNER, "one").unwrap();
+        let b = table.create(OWNER, "two").unwrap();
+        assert_ne!(a, b);
+        for handle in [&a, &b] {
+            let tail = handle.strip_prefix(SESSION_PATH_PREFIX).unwrap();
+            assert_eq!(tail.len(), 32);
+            assert!(tail.bytes().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn handle_is_the_token_in_hex() {
+        let mut table = SessionTable::default();
+        let handle = created(&mut table, OWNER, [0xab; 16]);
+        assert_eq!(handle, format!("{SESSION_PATH_PREFIX}{}", "ab".repeat(16)));
+    }
+
+    #[test]
+    fn delivery_requires_started_unlocked_and_owner() {
+        let mut table = SessionTable::default();
+        let handle = selected(&mut table);
+        assert_eq!(
+            table.delivery_allowed(&handle, OWNER, &Unlocked),
+            Err(Refusal::WrongPhase)
+        );
+        let gate = ConsentGate {
+            lock: &Unlocked,
+            consent: &granting(),
+        };
+        table.start(&handle, OWNER, &gate).unwrap();
+        assert_eq!(table.delivery_allowed(&handle, OWNER, &Unlocked), Ok(()));
+        assert_eq!(
+            table.delivery_allowed(&handle, OWNER, &Locked),
+            Err(Refusal::Locked)
+        );
+        assert_eq!(
+            table.delivery_allowed(&handle, OTHER_OWNER, &Unlocked),
+            Err(Refusal::UnknownSession)
+        );
+        table.close(&handle, OWNER);
+        assert_eq!(
+            table.delivery_allowed(&handle, OWNER, &Unlocked),
+            Err(Refusal::UnknownSession)
+        );
     }
 
     #[test]
@@ -515,12 +739,15 @@ mod tests {
     #[test]
     fn fail_closed_denies_every_start_and_keeps_session_selected() {
         let mut table = SessionTable::default();
-        session_in_selected(&mut table);
+        let handle = selected(&mut table);
         assert_eq!(
-            table.start(HANDLE, &FailClosed),
+            table.start(&handle, OWNER, &FailClosed),
             Err(Refusal::NoConsentSource)
         );
-        assert_eq!(table.phase(HANDLE), Some(Phase::Selected(monitor_opts())));
+        assert_eq!(
+            table.phase(&handle, OWNER),
+            Some(Phase::Selected(monitor_opts()))
+        );
     }
 
     #[test]
@@ -531,27 +758,30 @@ mod tests {
             consent: &consent,
         };
         let mut table = SessionTable::default();
-        session_in_selected(&mut table);
-        assert_eq!(table.start(HANDLE, &gate), Err(Refusal::Locked));
+        let handle = selected(&mut table);
+        assert_eq!(table.start(&handle, OWNER, &gate), Err(Refusal::Locked));
         assert_eq!(consent.asked.get(), 0);
     }
 
     #[test]
     fn declined_start_is_refused_and_can_be_retried() {
         let mut table = SessionTable::default();
-        session_in_selected(&mut table);
+        let handle = selected(&mut table);
         let declined = Answer::new(Consent::Declined);
         let no = ConsentGate {
             lock: &Unlocked,
             consent: &declined,
         };
-        assert_eq!(table.start(HANDLE, &no), Err(Refusal::ConsentDeclined));
+        assert_eq!(
+            table.start(&handle, OWNER, &no),
+            Err(Refusal::ConsentDeclined)
+        );
         let yes = granting();
         let gate = ConsentGate {
             lock: &Unlocked,
             consent: &yes,
         };
-        assert!(table.start(HANDLE, &gate).is_ok());
+        assert!(table.start(&handle, OWNER, &gate).is_ok());
     }
 
     #[test]
@@ -562,12 +792,12 @@ mod tests {
             consent: &consent,
         };
         let mut table = SessionTable::default();
-        session_in_selected(&mut table);
-        table.start(HANDLE, &gate).unwrap();
-        table.close(HANDLE);
-        table.create(HANDLE, APP).unwrap();
-        table.select(HANDLE, monitor_opts()).unwrap();
-        table.start(HANDLE, &gate).unwrap();
+        let first = selected(&mut table);
+        table.start(&first, OWNER, &gate).unwrap();
+        table.close(&first, OWNER);
+        let second = created(&mut table, OWNER, [0x66; 16]);
+        table.select(&second, OWNER, monitor_opts()).unwrap();
+        table.start(&second, OWNER, &gate).unwrap();
         assert_eq!(consent.asked.get(), 2);
     }
 
@@ -583,10 +813,10 @@ mod tests {
             }
         }
         let mut table = SessionTable::default();
-        table.create(HANDLE, APP).unwrap();
+        let handle = created(&mut table, OWNER, TOKEN);
         let opts = SelectOpts::parse(Some(SOURCE_WINDOW), Some(2), None).unwrap();
-        table.select(HANDLE, opts).unwrap();
-        assert_eq!(table.start(HANDLE, &Capture), Ok(opts));
+        table.select(&handle, OWNER, opts).unwrap();
+        assert_eq!(table.start(&handle, OWNER, &Capture), Ok(opts));
     }
 
     #[test]
@@ -599,10 +829,14 @@ mod tests {
             }
         }
         let mut table = SessionTable::default();
-        table.create(HANDLE, APP).unwrap();
+        let handle = created(&mut table, OWNER, TOKEN);
         table
-            .select(HANDLE, SelectOpts::parse(None, Some(4), None).unwrap())
+            .select(
+                &handle,
+                OWNER,
+                SelectOpts::parse(None, Some(4), None).unwrap(),
+            )
             .unwrap();
-        assert!(table.start(HANDLE, &NotEmbedded).is_ok());
+        assert!(table.start(&handle, OWNER, &NotEmbedded).is_ok());
     }
 }

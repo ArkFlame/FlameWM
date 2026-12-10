@@ -108,16 +108,53 @@ impl State {
             self.output_power.enqueue(woke);
             self.request_redraw();
         }
-        if self.idle_timer.is_none()
-            && let Some(after) = self.idle_off_after
-        {
-            self.idle_timer = self
-                .loop_handle
-                .insert_source(Timer::from_duration(after), |_, _, state: &mut State| {
-                    idle_timer_fired(state)
-                })
-                .ok();
+        self.arm_idle_timer();
+    }
+
+    /// Starts the idle-off clock when it is enabled and not already running. Called at startup
+    /// and on input, so an untouched session still idles its outputs off.
+    pub(crate) fn arm_idle_timer(&mut self) {
+        if !idle_timer_needs_arming(self.idle_timer.is_some(), self.idle_off_after) {
+            return;
         }
+        let Some(after) = self.idle_off_after else {
+            return;
+        };
+        self.idle_timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(after), |_, _, state: &mut State| {
+                idle_timer_fired(state)
+            })
+            .ok();
+    }
+}
+
+/// Whether the idle timer must be inserted: enabled (`after` is set) and not already armed.
+pub(crate) fn idle_timer_needs_arming(armed: bool, after: Option<std::time::Duration>) -> bool {
+    !armed && after.is_some()
+}
+
+#[cfg(test)]
+mod idle_timer_arm_tests {
+    use super::idle_timer_needs_arming;
+    use std::time::Duration;
+
+    #[test]
+    fn idle_timer_arms_at_startup_when_enabled_and_not_armed() {
+        let after = Some(Duration::from_secs(60));
+        assert!(
+            idle_timer_needs_arming(false, after),
+            "startup arm with no input yet"
+        );
+        assert!(
+            !idle_timer_needs_arming(true, after),
+            "already armed: no re-insert per event"
+        );
+        assert!(
+            !idle_timer_needs_arming(false, None),
+            "feature off (0 minutes)"
+        );
+        assert!(!idle_timer_needs_arming(true, None));
     }
 }
 

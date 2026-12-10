@@ -9,6 +9,7 @@
 //!
 //! The bus is driven through `flamewm-dbus-reactor::BusPump`, the owner of D-Bus I/O.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -78,12 +79,24 @@ pub fn parse_request(items: &[MessageItem]) -> Result<Request, String> {
 
 /// The reply body `(u response, a{sv} results)`. `uri` is present only on success.
 pub fn reply_items(response: u32, uri: Option<&str>) -> Result<Vec<MessageItem>, String> {
-    let entries = uri.map_or_else(Vec::new, |uri| {
-        vec![(
-            MessageItem::Str("uri".into()),
-            MessageItem::Variant(Box::new(MessageItem::Str(uri.into()))),
-        )]
-    });
+    let entries = uri.map_or_else(Vec::new, |uri| vec![("uri", MessageItem::Str(uri.into()))]);
+    reply_dict(response, entries)
+}
+
+/// The reply body `(u response, a{sv} results)` for any `(key, value)` results.
+pub fn reply_dict(
+    response: u32,
+    entries: Vec<(&str, MessageItem)>,
+) -> Result<Vec<MessageItem>, String> {
+    let entries: Vec<(MessageItem, MessageItem)> = entries
+        .into_iter()
+        .map(|(key, value)| {
+            (
+                MessageItem::Str(key.into()),
+                MessageItem::Variant(Box::new(value)),
+            )
+        })
+        .collect();
     let dict = MessageItemDict::new(entries, signature("s")?, signature("v")?)
         .map_err(|e| format!("results dictionary: {e:?}"))?;
     let results = MessageItem::Dict(dict);
@@ -275,14 +288,11 @@ fn answer(request: &Request) -> (u32, Option<String>) {
     }
 }
 
-fn handle(message: &Message) -> MessageDisposition {
-    let is_screencast = message
-        .interface()
-        .zip(message.member())
-        .is_some_and(|(i, m)| screencast::is_call(&i, &m));
-    if is_screencast {
-        eprintln!("flamewm-screenshot portal: {}", screencast::REFUSAL);
-        return reply(message, RESPONSE_OTHER, None);
+/// Messages on the portal object: ScreenCast calls first, then Screenshot.
+fn handle(message: &Message, screencast: &RefCell<screencast::Backend>) -> MessageDisposition {
+    let screencast_answer = screencast.borrow_mut().answer(message);
+    if let Some(screencast_answer) = screencast_answer {
+        return screencast_reply(message, screencast_answer);
     }
     let is_screenshot = message.interface().is_some_and(|i| &*i == INTERFACE)
         && message.member().is_some_and(|m| &*m == MEMBER);
@@ -297,6 +307,52 @@ fn handle(message: &Message) -> MessageDisposition {
         }
     };
     reply(message, response, uri.as_deref())
+}
+
+/// Messages on session object paths: `Session.Close` for a handle this backend minted.
+fn handle_session(
+    message: &Message,
+    screencast: &RefCell<screencast::Backend>,
+) -> MessageDisposition {
+    let screencast_answer = screencast.borrow_mut().answer(message);
+    match screencast_answer {
+        Some(screencast_answer) => screencast_reply(message, screencast_answer),
+        None => MessageDisposition::Unhandled,
+    }
+}
+
+/// Turns one ScreenCast answer into its reply. Refusals are response 2 with no results.
+fn screencast_reply(message: &Message, answer: screencast::Answer) -> MessageDisposition {
+    use screencast::Answer;
+    match answer {
+        Answer::Created(session) => reply_entries(
+            message,
+            RESPONSE_SUCCESS,
+            vec![("session_handle", MessageItem::Str(session))],
+        ),
+        Answer::Ok => reply_entries(message, RESPONSE_SUCCESS, Vec::new()),
+        Answer::Refused => reply_entries(message, RESPONSE_OTHER, Vec::new()),
+        // `Session.Close` returns nothing: an empty method return.
+        Answer::Closed => MessageDisposition::Reply(message.method_return()),
+    }
+}
+
+fn reply_entries(
+    message: &Message,
+    response: u32,
+    entries: Vec<(&str, MessageItem)>,
+) -> MessageDisposition {
+    match reply_dict(response, entries) {
+        Ok(items) => {
+            let mut reply = message.method_return();
+            reply.append_items(&items);
+            MessageDisposition::Reply(reply)
+        }
+        Err(error) => {
+            eprintln!("flamewm-screenshot portal: reply: {error}");
+            MessageDisposition::Unhandled
+        }
+    }
 }
 
 /// Builds the method return `(response, results)` for one call.
@@ -315,9 +371,13 @@ fn reply(message: &Message, response: u32, uri: Option<&str>) -> MessageDisposit
 }
 
 /// Dispatches the portal calls queued on `pump`; the caller owns the wait loop.
-fn dispatch(pump: &BusPump) -> Result<usize, String> {
-    pump.on_ready_with_object_path(OBJECT_PATH, handle, |_| MessageDisposition::Unhandled)
-        .map_err(|e| e.to_string())
+fn dispatch(pump: &BusPump, screencast: &RefCell<screencast::Backend>) -> Result<usize, String> {
+    pump.on_ready_with_object_path(
+        OBJECT_PATH,
+        |message| handle(message, screencast),
+        |message| handle_session(message, screencast),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Blocks on the bus fd until libdbus has work, without a periodic timeout.
@@ -330,11 +390,12 @@ fn wait_for_bus(pump: &BusPump) -> Result<(), String> {
 pub fn serve() -> Result<(), String> {
     let pump = BusPump::connect(BusKind::Session).map_err(|e| e.to_string())?;
     pump.own_name(BUS_NAME).map_err(|e| e.to_string())?;
+    let screencast = RefCell::new(screencast::Backend::new());
     // `own_name` may leave activation calls in libdbus's queue with a quiet fd; drain them once.
-    dispatch(&pump)?;
+    dispatch(&pump, &screencast)?;
     loop {
         wait_for_bus(&pump)?;
-        dispatch(&pump)?;
+        dispatch(&pump, &screencast)?;
     }
 }
 
@@ -597,11 +658,12 @@ mod tests {
     ) -> Result<(), String> {
         let pump = BusPump::connect_address(address).map_err(|e| e.to_string())?;
         pump.own_name(BUS_NAME).map_err(|e| e.to_string())?;
-        dispatch(&pump)?;
+        let screencast = RefCell::new(screencast::Backend::new());
+        dispatch(&pump, &screencast)?;
         let _ = ready.send(());
         loop {
             wait_for_bus(&pump)?;
-            dispatch(&pump)?;
+            dispatch(&pump, &screencast)?;
             if stop.try_recv().is_ok() {
                 return Ok(());
             }
@@ -617,12 +679,13 @@ mod tests {
     ) -> Result<(), String> {
         let pump = BusPump::connect_address(&address).map_err(|e| e.to_string())?;
         pump.own_name(BUS_NAME).map_err(|e| e.to_string())?;
-        dispatch(&pump)?;
+        let screencast = RefCell::new(screencast::Backend::new());
+        dispatch(&pump, &screencast)?;
         let _ = ready.send(());
         loop {
             wait_for_bus(&pump)?;
             let _ = wake.send(());
-            dispatch(&pump)?;
+            dispatch(&pump, &screencast)?;
             if stop.try_recv().is_ok() {
                 return Ok(());
             }
@@ -648,6 +711,32 @@ mod tests {
         matches!(item, MessageItem::Dict(dict) if dict.clone().into_vec().is_empty())
     }
 
+    /// The string under `key` in a results dictionary, unwrapping any variant layers.
+    fn results_str(item: &MessageItem, key: &str) -> Option<String> {
+        let MessageItem::Dict(dict) = item else {
+            return None;
+        };
+        dict.clone()
+            .into_vec()
+            .into_iter()
+            .find_map(|(name, value)| {
+                let (MessageItem::Str(name), MessageItem::Variant(value)) = (name, value) else {
+                    return None;
+                };
+                if name != key {
+                    return None;
+                }
+                let mut inner = *value;
+                while let MessageItem::Variant(next) = inner {
+                    inner = *next;
+                }
+                match inner {
+                    MessageItem::Str(text) => Some(text),
+                    _ => None,
+                }
+            })
+    }
+
     #[test]
     fn screencast_and_interactive_screenshot_calls_are_refused_over_the_bus() {
         let dir = std::env::temp_dir().join(format!("flamewm-portal-e2e-{}", std::process::id()));
@@ -666,50 +755,62 @@ mod tests {
 
         let handle =
             MessageItem::ObjectPath(dbus_path("/org/freedesktop/portal/desktop/request/x"));
-        let session =
-            MessageItem::ObjectPath(dbus_path("/org/freedesktop/portal/desktop/session/x"));
         let app = MessageItem::Str("org.example.App".into());
         let sc_iface = screencast::INTERFACE;
-        // Sequence a frontend runs: CreateSession, SelectSources, Start. Each must get a prompt
-        // response 2 with empty results, never a timeout.
-        let sequence: [(&str, Vec<MessageItem>); 3] = [
-            (
-                "CreateSession",
-                vec![
-                    handle.clone(),
-                    session.clone(),
-                    app.clone(),
-                    options(vec![]),
-                ],
-            ),
-            (
-                "SelectSources",
-                vec![
-                    handle.clone(),
-                    session.clone(),
-                    app.clone(),
-                    options(vec![]),
-                ],
-            ),
-            (
-                "Start",
-                vec![
-                    handle.clone(),
-                    session.clone(),
-                    app.clone(),
-                    MessageItem::Str(String::new()),
-                    options(vec![]),
-                ],
-            ),
+
+        // CreateSession mints the session handle; the owner's SelectSources is accepted on it.
+        let created = bus_call(
+            &client,
+            sc_iface,
+            "CreateSession",
+            &[handle.clone(), app.clone(), options(vec![])],
+        )
+        .expect("CreateSession");
+        assert_eq!(created[0], MessageItem::UInt32(RESPONSE_SUCCESS));
+        let session = results_str(&created[1], "session_handle").expect("session_handle");
+        assert!(session.starts_with("/org/freedesktop/portal/desktop/session/flamewm/"));
+        let session = MessageItem::ObjectPath(dbus_path(&session));
+        let selected = bus_call(
+            &client,
+            sc_iface,
+            "SelectSources",
+            &[
+                handle.clone(),
+                session.clone(),
+                app.clone(),
+                options(vec![]),
+            ],
+        )
+        .expect("SelectSources");
+        assert_eq!(selected[0], MessageItem::UInt32(RESPONSE_SUCCESS));
+
+        // Start is refused (no stream owner) with no streams, never a timeout.
+        let start_args = [
+            handle.clone(),
+            session.clone(),
+            app.clone(),
+            MessageItem::Str(String::new()),
+            options(vec![]),
         ];
-        for (member, args) in &sequence {
-            let items = bus_call(&client, sc_iface, member, args).expect(member);
-            assert_eq!(items[0], MessageItem::UInt32(RESPONSE_OTHER), "{member}");
-            assert!(
-                is_empty_results(&items[1]),
-                "{member} must carry no streams"
-            );
-        }
+        let started = bus_call(&client, sc_iface, "Start", &start_args).expect("Start");
+        assert_eq!(started[0], MessageItem::UInt32(RESPONSE_OTHER));
+        assert!(is_empty_results(&started[1]), "Start must carry no streams");
+
+        // A second caller cannot select on the owner's session: response 2, nothing changes.
+        let stranger = BusPump::connect_address(&daemon.address).expect("second client");
+        let foreign = bus_call(
+            &stranger,
+            sc_iface,
+            "SelectSources",
+            &[
+                handle.clone(),
+                session.clone(),
+                app.clone(),
+                options(vec![]),
+            ],
+        )
+        .expect("foreign SelectSources");
+        assert_eq!(foreign[0], MessageItem::UInt32(RESPONSE_OTHER));
 
         // Interactive Screenshot is refused with response 2 before any capture is attempted.
         let interactive = vec![

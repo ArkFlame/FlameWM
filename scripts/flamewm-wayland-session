@@ -1173,6 +1173,20 @@ if [[ "$runtime_status" == fail ]]; then
     log "        Wayland socket and the XWayland lock file may be unusable."
 fi
 
+# The compositor binds $XDG_RUNTIME_DIR/$SOCKET_NAME as an AF_UNIX address. sun_path holds 108 bytes
+# including the trailing NUL, so the path may be at most 107 bytes. A longer path makes bind() fail
+# deep inside the compositor with no useful message, so refuse here with the cause and the fix.
+SUN_PATH_MAX=107
+socket_path_len="$(socket_path_bytes "${XDG_RUNTIME_DIR:-}" "$SOCKET_NAME")"
+if [[ -d "${XDG_RUNTIME_DIR:-}" ]] && ! socket_path_fits "${XDG_RUNTIME_DIR:-}" "$SOCKET_NAME"; then
+    stage socket fail 78 "reason=path_too_long,bytes=$socket_path_len,limit=$SUN_PATH_MAX,path=$XDG_RUNTIME_DIR"
+    log "ERROR: the Wayland socket path is $socket_path_len bytes; the UNIX socket limit is $SUN_PATH_MAX."
+    log "       Set XDG_RUNTIME_DIR to a shorter directory (usually /run/user/$(id -u)), then start again."
+    printf 'flamewm-wayland-session: socket path too long (%s > %s bytes): %s/%s\n' \
+        "$socket_path_len" "$SUN_PATH_MAX" "${XDG_RUNTIME_DIR:-unset}" "$SOCKET_NAME" >&2
+    exit 78
+fi
+
 # An inherited DISPLAY/WAYLAND_DISPLAY belongs to whoever started us (a greeter, a nested host,
 # ssh -X). They never select the backend — that is decided above — but they must not survive into the
 # compositor's environment either:

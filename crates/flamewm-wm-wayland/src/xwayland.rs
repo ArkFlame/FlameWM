@@ -421,27 +421,30 @@ impl Props {
         // the X server refuses the claim.
         let root = self.conn.setup().roots[0].root;
         let owner = self.conn.generate_id()?;
-        self.conn
-            .create_window(
-                0,
-                owner,
-                root,
-                0,
-                0,
-                1,
-                1,
-                0,
-                WindowClass::INPUT_ONLY,
-                0,
-                &CreateWindowAux::new(),
-            )?
-            .check()?;
-        self.conn
-            .set_selection_owner(owner, selection, 0_u32)?
-            .check()?;
+        // No `check()` on the create/claim pair: X orders requests on one connection, so the
+        // owner read below is queued behind them and its single reply is the verification. A
+        // refused create or claim leaves `actual != owner`, and any X error for the refused
+        // request reaches the event pump. Three blocking round trips at startup became one.
+        self.conn.create_window(
+            0,
+            owner,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new(),
+        )?;
+        self.conn.set_selection_owner(owner, selection, 0_u32)?;
         let actual = self.conn.get_selection_owner(selection)?.reply()?.owner;
         if actual != owner {
-            self.conn.destroy_window(owner)?.check()?;
+            // Fire and forget, as `unwatch_window` does: a blocking `check()` here could wait on
+            // XWayland while XWayland waits on this thread.
+            let _ = self.conn.destroy_window(owner);
+            let _ = self.conn.flush();
             return Ok(false);
         }
         self._compositor_owner = Some(owner);

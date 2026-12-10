@@ -106,3 +106,11 @@ session_leader_is() {
     [[ -n "$now" && "$now" == "$2" ]]
 }
 # END leader-identity
+
+# BEGIN socket-path-length
+# socket_path_bytes DIR NAME -> prints the byte length of "DIR/NAME" (LC_ALL=C, so bytes not characters).
+# socket_path_fits DIR NAME -> 0 when that path fits sun_path: 108 bytes including the NUL, so at most 107.
+# Used by flamewm-wayland-session before the compositor binds $XDG_RUNTIME_DIR/$SOCKET_NAME.
+socket_path_bytes() { ( export LC_ALL=C; p="$1/$2"; printf '%s' "${#p}" ); }
+socket_path_fits() { (( $(socket_path_bytes "$1" "$2") <= 107 )); }
+# END socket-path-length
