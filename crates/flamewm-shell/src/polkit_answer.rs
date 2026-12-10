@@ -598,7 +598,7 @@ exec sleep 30
         // Accept and hold the connection without ever writing a prompt.
         std::thread::spawn(move || {
             let (_held, _) = listener.accept().expect("accept");
-            thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(10));
         });
 
         let settled = Rc::new(RefCell::new(Vec::new()));
