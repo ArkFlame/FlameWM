@@ -5,12 +5,14 @@
 //! through a `wl_shm` pool backed by an unlinked temporary file: the client writes nothing, reads
 //! the file after `ready`, so no `unsafe` mapping is needed.
 
-use std::fs::OpenOptions;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use std::fs::{File, OpenOptions};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use wayland_client::backend::ObjectId;
+use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{BindError, GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_output::{self, WlOutput};
@@ -25,7 +27,7 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::{
     self, ZwlrScreencopyManagerV1,
 };
 
-use crate::capture::Image;
+use crate::capture::{Image, Rect};
 
 /// A screencopy attempt that reached the compositor and did not produce pixels. `Ok(None)` from
 /// the capture functions is the separate "protocol not available" case and is never an error.
@@ -187,27 +189,24 @@ pub struct Screencopy {
     manager: ZwlrScreencopyManagerV1,
     output: WlOutput,
     shm: WlShm,
+    /// Recycled RGBA buffer for region captures, handed back through [`Screencopy::recycle`].
+    spare: Vec<u8>,
 }
 
 impl Screencopy {
     /// Connects once and binds the screencopy globals once.
     ///
-    /// `Ok(None)` means no `WAYLAND_DISPLAY`, no usable registry/shm, or no screencopy output:
-    /// the caller falls back to X11. `Err` is a bind protocol error worth reporting.
+    /// `Ok(None)` means no configured Wayland connection, shm or screencopy output.
+    /// Connection, registry and bind errors do not permit reading the X11 root.
     pub fn connect() -> Result<Option<Self>, String> {
-        // `connect_to_env` reads WAYLAND_DISPLAY itself and fails when it is unset.
-        let Ok(conn) = Connection::connect_to_env() else {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_SOCKET").is_none()
+        {
             return Ok(None);
-        };
-        let (globals, mut queue) = match registry_queue_init::<Client>(&conn) {
-            Ok(globals) => globals,
-            Err(error) => {
-                eprintln!(
-                    "flamewm-screenshot: wayland registry unavailable ({error}); falling back"
-                );
-                return Ok(None);
-            }
-        };
+        }
+        let conn = Connection::connect_to_env().map_err(|e| format!("wayland connection: {e}"))?;
+        let (globals, queue) =
+            registry_queue_init::<Client>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
         let qh = queue.handle();
         let Some(manager) = bind_optional::<ZwlrScreencopyManagerV1>(&globals, &qh, 1..=3)? else {
             return Ok(None);
@@ -222,20 +221,16 @@ impl Screencopy {
                 return Ok(None);
             }
         };
-        let mut client = Client::connected();
-        if let Err(error) = queue.roundtrip(&mut client) {
-            eprintln!("flamewm-screenshot: wayland roundtrip failed ({error}); falling back");
-            return Ok(None);
-        }
         Ok(Some(Self {
             _conn: conn,
             _globals: globals,
             queue,
             qh,
-            client,
+            client: Client::connected(),
             manager,
             output,
             shm,
+            spare: Vec::new(),
         }))
     }
 
@@ -244,6 +239,80 @@ impl Screencopy {
     /// `Ok(Some)` is a frame. `Err` means screencopy exists but this capture failed, including a
     /// session an earlier error already invalidated: the caller must not fall back to X11 then.
     pub fn capture(&mut self) -> Result<Option<Image>, ScreencopyError> {
+        self.capture_until(&AtomicBool::new(false))
+    }
+
+    /// Wait for compositor approval without reading the raw frame back into userspace.
+    fn probe(&mut self) -> Result<(u32, u32), ScreencopyError> {
+        self.capture_with(&AtomicBool::new(false), |_, (w, h, _), _| Ok((w, h)))?
+            .ok_or_else(|| ScreencopyError::Failed("recording probe cancelled".into()))
+    }
+
+    pub fn capture_until(&mut self, stop: &AtomicBool) -> Result<Option<Image>, ScreencopyError> {
+        self.capture_with(stop, |file, (width, height, len), y_invert| {
+            let mut raw = vec![0u8; len];
+            file.read_exact_at(&mut raw, 0)
+                .map_err(|e| ScreencopyError::Failed(format!("read capture: {e}")))?;
+            if !xrgb_to_rgba_in_place(&mut raw, width, height, y_invert) {
+                return Err(ScreencopyError::Failed("capture size mismatch".into()));
+            }
+            Ok(Image {
+                width,
+                height,
+                rgba: raw,
+            })
+        })
+    }
+
+    /// Captures only `rect` (output coordinates) of a frame whose size must equal `expected`.
+    ///
+    /// The compositor still fills the whole shm frame, but only the selected rows are read back,
+    /// into a buffer recycled through [`Screencopy::recycle`]. The outer `Err` is a broken session;
+    /// the inner `Err` is a geometry or region mismatch that leaves the session usable, as the
+    /// full-frame path plus `crop` reported it.
+    pub fn capture_region_until(
+        &mut self,
+        stop: &AtomicBool,
+        rect: Rect,
+        expected: (u32, u32),
+    ) -> Result<Option<Result<Image, String>>, ScreencopyError> {
+        let spare = std::mem::take(&mut self.spare);
+        self.capture_with(stop, move |file, (width, height, _), y_invert| {
+            if (width, height) != expected {
+                return Ok(Err(
+                    "screencopy output geometry changed during recording".into()
+                ));
+            }
+            if !region_within((width, height), rect) {
+                return Ok(Err(
+                    "recording region is outside the screencopy output".into()
+                ));
+            }
+            read_region_with(
+                |dst, offset| {
+                    file.read_exact_at(dst, offset)
+                        .map_err(|e| ScreencopyError::Failed(format!("read capture: {e}")))
+                },
+                (width, height),
+                rect,
+                spare,
+                y_invert,
+            )
+            .map(Ok)
+        })
+    }
+
+    /// Hands back a frame's RGBA buffer once its pixels have been consumed, so the next region
+    /// capture reuses its allocation instead of allocating a fresh frame.
+    pub fn recycle(&mut self, image: Image) {
+        keep_larger(&mut self.spare, image.rgba);
+    }
+
+    fn capture_with<T>(
+        &mut self,
+        stop: &AtomicBool,
+        readback: impl FnOnce(&File, (u32, u32, usize), bool) -> Result<T, ScreencopyError>,
+    ) -> Result<Option<T>, ScreencopyError> {
         if !self.client.available {
             return Err(ScreencopyError::Failed(
                 "screencopy session was invalidated by an earlier error".into(),
@@ -261,12 +330,14 @@ impl Screencopy {
             &self.shm,
             &self.qh,
             &frame,
+            stop,
+            readback,
         );
         frame.destroy();
         match image {
             Ok(image) => {
                 self.client.finish_capture();
-                Ok(Some(image))
+                Ok(image)
             }
             Err(error) => {
                 self.client.invalidate();
@@ -285,16 +356,22 @@ impl Screencopy {
 
 /// Captures the whole output with a short-lived session, for callers without a reusable handle.
 ///
-/// `Ok(None)` means the Wayland path is not available here (no `WAYLAND_DISPLAY`, a compositor
-/// that cannot complete registry/shm/roundtrip setup, or one that does not advertise screencopy
-/// or an output). `Err` means screencopy exists but its capture was refused or failed; pass the
-/// result through [`decide`] and never substitute the X11 root for it.
+/// `Ok(None)` means the Wayland path is not available here. `Err` means setup or capture
+/// was refused or failed; pass the result through [`decide`] and never substitute the X11 root.
 pub fn capture_output() -> Result<Option<Image>, ScreencopyError> {
     let connected = Screencopy::connect().map_err(ScreencopyError::Failed)?;
     match connected {
         Some(mut session) => session.capture(),
         None => Ok(None),
     }
+}
+
+pub fn probe_output() -> Result<Option<(Screencopy, (u32, u32))>, ScreencopyError> {
+    let Some(mut session) = Screencopy::connect().map_err(ScreencopyError::Failed)? else {
+        return Ok(None);
+    };
+    let size = session.probe()?;
+    Ok(Some((session, size)))
 }
 
 /// Binds `I` if the compositor advertises it, `None` otherwise.
@@ -315,18 +392,20 @@ where
 }
 
 /// Drives one capture: announces the buffer, copies into a shm file, waits for `ready`.
-fn receive(
+fn receive<T>(
     queue: &mut EventQueue<Client>,
     client: &mut Client,
     shm: &WlShm,
     qh: &QueueHandle<Client>,
     frame: &ZwlrScreencopyFrameV1,
-) -> Result<Image, ScreencopyError> {
-    let dispatch = |e: wayland_client::DispatchError| {
-        ScreencopyError::Failed(format!("wayland dispatch: {e}"))
-    };
+    stop: &AtomicBool,
+    readback: impl FnOnce(&File, (u32, u32, usize), bool) -> Result<T, ScreencopyError>,
+) -> Result<Option<T>, ScreencopyError> {
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        queue.blocking_dispatch(client).map_err(dispatch)?;
+        if !dispatch_until(queue, client, stop, deadline)? {
+            return Ok(None);
+        }
         if client.frame.failed {
             return Err(ScreencopyError::Refused(
                 "compositor refused the capture".into(),
@@ -352,9 +431,9 @@ fn receive(
         .frame
         .format
         .ok_or_else(|| ScreencopyError::Failed("no buffer announced".into()))?;
-    let size = u64::from(stride) * u64::from(height);
-    let file = temp_file(size).map_err(ScreencopyError::Failed)?;
-    let pool: WlShmPool = shm.create_pool(file.as_fd(), size as i32, qh, ());
+    let len = frame_len(width, height, stride)?;
+    let file = temp_file(len as u64).map_err(ScreencopyError::Failed)?;
+    let pool: WlShmPool = shm.create_pool(file.as_fd(), len as i32, qh, ());
     let buffer: WlBuffer = pool.create_buffer(
         0,
         width as i32,
@@ -364,28 +443,155 @@ fn receive(
         qh,
         (),
     );
+    pool.destroy();
     frame.copy(&buffer);
-    while !client.frame.ready && !client.frame.failed {
-        queue.blocking_dispatch(client).map_err(dispatch)?;
-    }
-    if client.frame.failed {
-        return Err(ScreencopyError::Refused(
-            "compositor failed the copy".into(),
+    let result = (|| {
+        while !client.frame.ready && !client.frame.failed {
+            if !dispatch_until(queue, client, stop, deadline)? {
+                return Ok(None);
+            }
+        }
+        if client.frame.failed {
+            return Err(ScreencopyError::Refused(
+                "compositor failed the copy".into(),
+            ));
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        readback(&file, (width, height, len), client.frame.y_invert).map(Some)
+    })();
+    buffer.destroy();
+    result
+}
+
+fn frame_len(width: u32, height: u32, stride: u32) -> Result<usize, ScreencopyError> {
+    if width == 0 || height == 0 || width.checked_mul(4) != Some(stride) {
+        return Err(ScreencopyError::Failed(
+            "invalid screencopy buffer layout".into(),
         ));
     }
-    let mut raw = vec![0u8; size as usize];
-    file.read_exact_at(&mut raw, 0)
-        .map_err(|e| ScreencopyError::Failed(format!("read capture: {e}")))?;
-    if !xrgb_to_rgba_in_place(&mut raw, width, height, client.frame.y_invert) {
-        return Err(ScreencopyError::Failed("capture size mismatch".into()));
+    crate::capture::bounded_frame_len(stride as usize, height).map_err(ScreencopyError::Failed)
+}
+
+/// Byte offset of the first pixel of output row `row` of a rect at `(x, y)` in a frame with `stride`
+/// bytes per row. With `y_invert` the compositor stores rows bottom-up, so output row `y + row`
+/// lives at source row `height - 1 - (y + row)`. The caller has already checked the rect fits.
+#[must_use]
+fn region_row_offset(stride: usize, height: u32, x: u32, y: u32, row: u32, y_invert: bool) -> u64 {
+    let out_row = u64::from(y) + u64::from(row);
+    let source = if y_invert {
+        u64::from(height) - 1 - out_row
+    } else {
+        out_row
+    };
+    source * stride as u64 + u64::from(x) * BPP as u64
+}
+
+/// Reads the `rect` rows of an `Xrgb8888` frame through `read_at` (offset, destination) and converts
+/// them to RGBA in `buf`. The result equals `crop` of the whole-frame conversion, byte for byte.
+fn read_region_with(
+    mut read_at: impl FnMut(&mut [u8], u64) -> Result<(), ScreencopyError>,
+    (width, height): (u32, u32),
+    rect: Rect,
+    mut buf: Vec<u8>,
+    y_invert: bool,
+) -> Result<Image, ScreencopyError> {
+    let stride = width as usize * BPP;
+    let row_bytes = rect.w as usize * BPP;
+    let total = row_bytes * rect.h as usize;
+    buf.clear();
+    buf.resize(total, 0);
+    for row in 0..rect.h {
+        let offset = region_row_offset(stride, height, rect.x as u32, rect.y as u32, row, y_invert);
+        let at = row as usize * row_bytes;
+        let dst = &mut buf[at..at + row_bytes];
+        read_at(&mut *dst, offset)?;
+        for pixel in dst.as_chunks_mut::<BPP>().0.iter_mut() {
+            pixel.swap(0, 2);
+            pixel[3] = 0xff;
+        }
     }
-    buffer.destroy();
-    pool.destroy();
     Ok(Image {
-        width,
-        height,
-        rgba: raw,
+        width: rect.w,
+        height: rect.h,
+        rgba: buf,
     })
+}
+
+/// True when `rect` is non-empty and lies wholly inside a `(width, height)` frame.
+#[must_use]
+fn region_within((width, height): (u32, u32), rect: Rect) -> bool {
+    rect.w > 0
+        && rect.h > 0
+        && rect.x >= 0
+        && rect.y >= 0
+        && i64::from(rect.x) + i64::from(rect.w) <= i64::from(width)
+        && i64::from(rect.y) + i64::from(rect.h) <= i64::from(height)
+}
+
+/// Keeps whichever buffer has the larger allocation, so recycling never shrinks a warm buffer.
+fn keep_larger(spare: &mut Vec<u8>, candidate: Vec<u8>) {
+    if candidate.capacity() > spare.capacity() {
+        *spare = candidate;
+    }
+}
+
+/// Wait for a batch of events without getting stuck behind a silent compositor.
+fn dispatch_until(
+    queue: &mut EventQueue<Client>,
+    client: &mut Client,
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Result<bool, ScreencopyError> {
+    let failed = |e| ScreencopyError::Failed(format!("wayland I/O: {e}"));
+    while !stop.load(Ordering::Relaxed) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ScreencopyError::Failed("screencopy timed out".into()));
+        }
+        if queue
+            .dispatch_pending(client)
+            .map_err(|e| ScreencopyError::Failed(format!("wayland dispatch: {e}")))?
+            != 0
+        {
+            return Ok(true);
+        }
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let flags = match queue.flush() {
+            Ok(()) => PollFlags::IN,
+            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                PollFlags::IN | PollFlags::OUT
+            }
+            Err(e) => return Err(failed(e)),
+        };
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: remaining
+                .min(Duration::from_millis(25))
+                .subsec_nanos()
+                .into(),
+        };
+        let mut fds = [PollFd::from_borrowed_fd(guard.connection_fd(), flags)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(_)
+                if fds[0]
+                    .revents()
+                    .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) =>
+            {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(failed(e)),
+                }
+            }
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(ScreencopyError::Failed(format!("wayland poll: {e}"))),
+        }
+    }
+    Ok(false)
 }
 
 /// A temporary file for the shm pool, unlinked at once: it lives while the descriptors do.
@@ -521,6 +727,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_layout_is_bounded_before_allocating_shared_memory() {
+        assert_eq!(frame_len(7680, 4320, 30720).unwrap(), 132_710_400);
+        assert!(frame_len(0, 1, 0).is_err());
+        assert!(frame_len(1, 1, 8).is_err());
+        assert!(frame_len(u32::MAX, 1, 4).is_err());
+        assert!(frame_len(8192, 8192, 32768).is_err());
+    }
+
+    #[test]
     fn xrgb_rows_become_rgba_with_opaque_alpha() {
         // One pixel: B=10, G=20, R=30, X=0 in memory.
         let rgba = xrgb_to_rgba(&[10, 20, 30, 0], 1, 1, false).unwrap();
@@ -536,6 +751,146 @@ mod tests {
         assert_eq!(&flipped[..4], &[2, 2, 2, 0xff]);
         let straight = xrgb_to_rgba(&src, 1, 2, false).unwrap();
         assert_eq!(&straight[..4], &[1, 1, 1, 0xff]);
+    }
+
+    /// Region reads must equal `Image::crop` of the whole-frame conversion for every rect and
+    /// row order, and must reuse a recycled buffer without leaking its old contents.
+    #[test]
+    fn region_read_matches_full_frame_crop() {
+        let (width, height) = (5u32, 4u32);
+        let frame: Vec<u8> = (0..(width * height * 4) as usize)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        let rects = [
+            Rect {
+                x: 0,
+                y: 0,
+                w: 5,
+                h: 4,
+            },
+            Rect {
+                x: 1,
+                y: 0,
+                w: 3,
+                h: 2,
+            },
+            Rect {
+                x: 0,
+                y: 3,
+                w: 5,
+                h: 1,
+            },
+            Rect {
+                x: 4,
+                y: 1,
+                w: 1,
+                h: 3,
+            },
+        ];
+        let mut spare = vec![0xee; 200];
+        for y_invert in [false, true] {
+            let full = Image {
+                width,
+                height,
+                rgba: xrgb_to_rgba(&frame, width, height, y_invert).unwrap(),
+            };
+            for rect in rects {
+                let expected = full.clone().crop(rect).unwrap();
+                let read = read_region_with(
+                    |dst, offset| {
+                        let at = offset as usize;
+                        dst.copy_from_slice(&frame[at..at + dst.len()]);
+                        Ok(())
+                    },
+                    (width, height),
+                    rect,
+                    std::mem::take(&mut spare),
+                    y_invert,
+                )
+                .unwrap();
+                assert_eq!((read.width, read.height), (expected.width, expected.height));
+                assert_eq!(read.rgba, expected.rgba, "{rect:?} invert={y_invert}");
+                spare = read.rgba;
+            }
+        }
+    }
+
+    #[test]
+    fn region_row_offsets_follow_row_order() {
+        // 3 pixels wide: stride 12. Rect starts at column 1, row 0.
+        assert_eq!(region_row_offset(12, 3, 1, 0, 0, false), 4);
+        assert_eq!(region_row_offset(12, 3, 1, 0, 1, false), 16);
+        // Bottom-up storage: output row 0 is source row 2.
+        assert_eq!(region_row_offset(12, 3, 1, 0, 0, true), 28);
+        assert_eq!(region_row_offset(12, 3, 1, 0, 1, true), 16);
+    }
+
+    #[test]
+    fn region_bounds_reject_empty_negative_and_overflowing_rects() {
+        let size = (4, 3);
+        assert!(region_within(
+            size,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 3
+            }
+        ));
+        assert!(region_within(
+            size,
+            Rect {
+                x: 3,
+                y: 2,
+                w: 1,
+                h: 1
+            }
+        ));
+        assert!(!region_within(
+            size,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 1
+            }
+        ));
+        assert!(!region_within(
+            size,
+            Rect {
+                x: -1,
+                y: 0,
+                w: 1,
+                h: 1
+            }
+        ));
+        assert!(!region_within(
+            size,
+            Rect {
+                x: 4,
+                y: 0,
+                w: 1,
+                h: 1
+            }
+        ));
+        assert!(!region_within(
+            size,
+            Rect {
+                x: 0,
+                y: 2,
+                w: 1,
+                h: 2
+            }
+        ));
+    }
+
+    #[test]
+    fn recycling_keeps_the_larger_allocation() {
+        let mut spare = Vec::with_capacity(64);
+        keep_larger(&mut spare, Vec::with_capacity(16));
+        assert!(spare.capacity() >= 64);
+        keep_larger(&mut spare, Vec::with_capacity(256));
+        assert!(spare.capacity() >= 256);
     }
 
     #[test]

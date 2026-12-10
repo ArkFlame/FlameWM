@@ -1125,10 +1125,11 @@ make_private_runtime_dir() {
 pid_alive() { [[ -n "${1:-}" ]] && kill -s 0 "$1" 2>/dev/null; }
 run_bounded() {
     local seconds="$1"; shift
+    # 9>&- : a bounded child never inherits the activation-environment lock (see activation-lock).
     if command -v timeout >/dev/null 2>&1; then
-        timeout "$seconds" "$@"
+        timeout "$seconds" "$@" 9>&-
     else
-        "$@"
+        "$@" 9>&-
     fi
 }
 
@@ -1538,6 +1539,34 @@ ACTIVATION_SNAPSHOT_SET_COUNT=0
 # PUBLISHED = the value this session wrote. Restore is compare-and-restore against these.
 declare -gA ACTIVATION_SNAPSHOT_VAL=()
 declare -gA ACTIVATION_PUBLISHED=()
+# BEGIN activation-lock
+# Per-UID transaction lock for the shared activation environment. Two bash launchers of one UID that
+# snapshot, publish or restore concurrently can otherwise restore another session's baseline. fd 9 is held
+# only inside this process; every bounded child closes it (run_bounded), so a lingering child can never
+# keep the lock. Without flock(1) the call succeeds unlocked, as before the lock existed.
+ACTIVATION_LOCK_HELD=0
+ACTIVATION_LOCK_WAIT_S="${ACTIVATION_LOCK_WAIT_S:-5}"
+activation_lock_acquire() { # -> 0 when held or when flock is unavailable; 1 on timeout or open failure
+    local dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}" lock
+    (( ACTIVATION_LOCK_HELD )) && return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    lock="$dir/flamewm-activation-env.$(id -u).lock"
+    ( exec 9>>"$lock" ) 2>/dev/null || return 1
+    exec 9>>"$lock" || return 1
+    if flock -w "$ACTIVATION_LOCK_WAIT_S" 9; then
+        ACTIVATION_LOCK_HELD=1
+        return 0
+    fi
+    exec 9>&-
+    return 1
+}
+activation_lock_release() {
+    (( ACTIVATION_LOCK_HELD )) || return 0
+    exec 9>&-
+    ACTIVATION_LOCK_HELD=0
+}
+# END activation-lock
+
 activation_snapshot() {
     local environment entry key
     local -A manager_environment=()
@@ -1560,6 +1589,19 @@ activation_snapshot() {
 }
 
 restore_activation_environment() {
+    local rc
+    (( ACTIVATION_SNAPSHOT_READY )) || return 0
+    if ! activation_lock_acquire; then
+        log "activation environment restore skipped: lock unavailable"
+        return 1
+    fi
+    _restore_activation_environment_locked
+    rc=$?
+    activation_lock_release
+    return "$rc"
+}
+
+_restore_activation_environment_locked() {
     local key cur action value entry
     local dbus_restore_ok=1 systemd_restore_ok=1
     local -A manager_now=()
@@ -1628,16 +1670,21 @@ restore_activation_environment_on_exit() {
 envsync_publish() {
     if ! command -v dbus-update-activation-environment >/dev/null 2>&1; then
         stage envsync skip 0 "dbus_update_activation_environment_missing"
+    elif ! activation_lock_acquire; then
+        stage envsync skip 0 "activation_environment=lock_unavailable,continuing"
     elif activation_snapshot "${activation_keys[@]}"; then
         trap restore_activation_environment_on_exit EXIT
         if run_bounded 5 dbus-update-activation-environment --systemd "${activation_vars[@]}" >/dev/null 2>&1; then
             # Remember exactly what this session wrote: restore only puts back values that are still ours.
             for key in "${activation_vars[@]}"; do ACTIVATION_PUBLISHED[$key]="${!key:-}"; done
+            activation_lock_release
             stage envsync ok 0 "activation_environment=synced,vars=${activation_vars[*]// /+},wayland_display=${WAYLAND_DISPLAY:-none},display=${DISPLAY:-none}"
         else
+            activation_lock_release
             stage envsync fail 0 "activation_environment=failed,continuing"
         fi
     else
+        activation_lock_release
         stage envsync skip 0 "activation_environment=snapshot_unavailable,continuing"
     fi
 }

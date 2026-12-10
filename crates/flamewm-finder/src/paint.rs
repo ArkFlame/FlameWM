@@ -251,7 +251,7 @@ impl Finder {
         let (kind, count) = match item {
             Item::Entry(position) => {
                 // Borrow the entry for this row instead of cloning its two strings per paint.
-                let Some(entry) = view.entries.get(*position) else {
+                let Some(entry) = self.ranked_entry(view, *position) else {
                     return doc.visible(id, false);
                 };
                 let count = search::segments_into(
@@ -343,7 +343,7 @@ impl Finder {
         let Some(Item::Entry(position)) = item else {
             return doc.visible(id, false);
         };
-        let Some(entry) = view.entries.get(*position) else {
+        let Some(entry) = self.ranked_entry(view, *position) else {
             return doc.visible(id, false);
         };
         doc.visible(id, true)?;
@@ -433,13 +433,17 @@ impl Finder {
     }
 
     pub(super) fn paint_preview(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let Some(entry) = self.selected_entry() else {
+        let view = self.view();
+        let Some(Item::Entry(position)) = self.selected_item() else {
+            return Ok(());
+        };
+        let Some(entry) = self.ranked_entry(&view, position) else {
             return Ok(());
         };
         doc.text_ref("preview-name", entry.name())?;
-        doc.text("preview-meta", meta_line(&entry, now_secs()))?;
+        doc.text("preview-meta", meta_line(entry, now_secs()))?;
         let lines = match &self.preview {
-            Some(Preview::Text(lines)) => lines.as_slice(),
+            Some((cached, Preview::Text(lines))) if cached == entry => lines.as_slice(),
             _ => &[],
         };
         doc.visible("preview-empty", lines.is_empty())?;
@@ -461,7 +465,7 @@ impl Finder {
         let Some(Item::Entry(position)) = self.selected_item() else {
             return Ok(());
         };
-        let Some(entry) = view.entries.get(position) else {
+        let Some(entry) = self.ranked_entry(&view, position) else {
             return Ok(());
         };
         doc.text_ref("details-name", entry.name())?;
@@ -515,16 +519,19 @@ impl Finder {
     }
 
     pub(super) fn paint_duplicates(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let summary = match self.groups.len() {
+        let view = self.view();
+        let groups = if view.revision == self.groups_revision {
+            self.groups.as_slice()
+        } else {
+            &[]
+        };
+        let summary = match groups.len() {
             0 => String::new(),
             1 => "1 group".to_owned(),
             n => format!("{n} groups"),
         };
         doc.text("dups-sub", summary)?;
-        doc.visible("dups-empty", self.groups.is_empty())?;
-        // One read guard for the whole sheet: the old path re-locked and cloned an `Entry`
-        // (two strings) per row and again per parent line.
-        let view = self.view();
+        doc.visible("dups-empty", groups.is_empty())?;
         // One reused buffer for the four ids of every group row.
         let mut id = String::with_capacity(16);
         for slot in 0..DUPLICATE_SLOTS {
@@ -532,7 +539,7 @@ impl Finder {
             id.push_str("dup-");
             write_slot(&mut id, slot, None);
             let base = id.len();
-            let Some(group) = self.groups.get(slot) else {
+            let Some(group) = groups.get(slot) else {
                 doc.visible(&id, false)?;
                 continue;
             };

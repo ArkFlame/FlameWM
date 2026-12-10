@@ -30,9 +30,23 @@ fn weather_pick_is_accepted_by_real_settings_store_and_enables_feed() {
     use flamewm_api::settings::{SettingValue, SettingsChange, SettingsTransaction};
     use flamewm_platform::services::settings::SettingsService;
 
-    let dir = std::env::temp_dir().join(format!("flamewm-weather-pick-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut service = SettingsService::new(dir.join("settings.conf"));
+    // Unique per run: a pid-only name collides with a leftover dir from an earlier process that
+    // reused the pid, and the debounced settings writer can write into it after cleanup.
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "flamewm-weather-pick-{}-{nanos}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let mut service = SettingsService::new(dir.0.join("settings.conf"));
     let initial = service.snapshot().revision;
     service
         .apply(
@@ -68,7 +82,8 @@ fn weather_pick_is_accepted_by_real_settings_store_and_enables_feed() {
     let applied = service
         .apply(&mut AcceptingShortcuts, transaction)
         .expect("real store accepts the pick");
-    let _ = std::fs::remove_dir_all(&dir);
+    // Let the debounced writer finish before the guard removes the directory.
+    service.flush().expect("settings flush");
 
     let feed = flamewm_weather::weather::WeatherSettings::from_snapshot(&applied);
     assert!(feed.enabled);

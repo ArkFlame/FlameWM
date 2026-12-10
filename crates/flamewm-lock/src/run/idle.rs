@@ -47,6 +47,23 @@ impl LockLoop {
         }
     }
 
+    /// Points the reactor's one-shot saver deadline at the next phase change, or clears it
+    /// when none is pending. Called after every full turn, so input resets and phase
+    /// entries re-derive the deadline from the counters they just updated.
+    pub(super) fn arm_saver_deadline(&self, now: Instant) {
+        if let Some(deadline) = self.saver_deadline.as_ref() {
+            deadline.set(self.saver.time_to_next_phase().map(|left| now + left));
+        }
+    }
+
+    /// True once the armed saver deadline has passed; the reactor wakes the loop for it.
+    pub(super) fn saver_due(&self, now: Instant) -> bool {
+        self.saver_deadline
+            .as_ref()
+            .and_then(WakeDeadline::get)
+            .is_some_and(|at| now >= at)
+    }
+
     /// Retries DPMS on until the server accepts it; a refused call is logged, never fatal.
     pub(super) fn settle_display(&mut self) {
         if !self.display_on_pending {

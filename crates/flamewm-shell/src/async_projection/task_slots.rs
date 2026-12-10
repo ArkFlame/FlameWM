@@ -1,4 +1,12 @@
 //! Taskbar task-slot projection, task icon resolution and icon priming.
+use std::rc::Rc;
+
+use flamewm_api::applications::DesktopApplication;
+use flamewm_api::panels::{PanelsSnapshot, TaskEntry, TaskEntryKind, TaskProgressEntry};
+use flamewm_api::window::WindowSnapshot;
+use flamewm_api::{OutputId, TaskEntryId, WindowRef};
+use flamewm_shell_core::TaskVisualState;
+
 use super::*;
 
 pub(super) const TASK_LINE_IDLE: UiColor = UiColor {
@@ -8,30 +16,15 @@ pub(super) const TASK_LINE_IDLE: UiColor = UiColor {
     a: 255,
 };
 
-pub(super) fn task_states(view: PanelView<'_>) -> Vec<flamewm_shell_core::TaskVisualState> {
-    let snapshot = view.snapshot;
-    flamewm_shell_core::task_visual_states_on_output_and_workspace(
-        &snapshot.panels,
-        &snapshot.windows,
-        &snapshot.applications,
-        view.panel.map(|panel| &panel.output),
-        snapshot
-            .workspaces
-            .as_ref()
-            .map(|workspaces| workspaces.active_index),
-    )
-}
-
 /// Icon lookup name for one task slot. A window with no desktop entry of
 /// its own resolves through a desktop entry whose `StartupWMClass` matches
 /// its WM_CLASS-derived name; otherwise the state's name is used unchanged.
-pub(super) fn task_icon_name(
-    cache: &mut TaskIconCache,
-    state: &flamewm_shell_core::TaskVisualState,
-    applications: &[flamewm_api::applications::DesktopApplication],
+fn task_icon_name(
+    resolved: &mut Vec<ResolvedTaskIcon>,
+    state: &TaskVisualState,
+    applications: &[DesktopApplication],
 ) -> String {
-    if let Some(entry) = cache
-        .resolved
+    if let Some(entry) = resolved
         .iter()
         .find(|entry| entry.app_id == state.app_id && entry.icon_in == state.icon_name)
     {
@@ -46,8 +39,8 @@ pub(super) fn task_icon_name(
         desktop_icon_for_wm_class(applications, &state.icon_name)
             .unwrap_or_else(|| state.icon_name.clone())
     };
-    cache.resolved.retain(|entry| entry.app_id != state.app_id);
-    cache.resolved.push(ResolvedTaskIcon {
+    resolved.retain(|entry| entry.app_id != state.app_id);
+    resolved.push(ResolvedTaskIcon {
         app_id: state.app_id.clone(),
         icon_in: state.icon_name.clone(),
         icon_out: icon_out.clone(),
@@ -56,46 +49,219 @@ pub(super) fn task_icon_name(
 }
 
 /// One resolved task icon, keyed by `app_id` and the state icon it came from.
-pub(super) struct ResolvedTaskIcon {
+struct ResolvedTaskIcon {
     app_id: DesktopAppId,
     icon_in: String,
     icon_out: String,
 }
 
-/// Task icon resolutions valid for one applications list. `sync` drops every
-/// entry when the list's icon-relevant fields differ from the last refresh.
-/// Owned by the caller (app state), passed to each task-slot projection.
+/// Retained task projection for one panel document.
 #[derive(Default)]
 pub struct TaskIconCache {
-    /// (id, `icon_name`, `startup_wm_class`) of the list the entries were built from.
-    applications: Vec<(DesktopAppId, String, String)>,
+    applications: Vec<(DesktopAppId, String, String, String)>,
     resolved: Vec<ResolvedTaskIcon>,
+    content: TaskContent,
+    applied: Option<AppliedTasks>,
 }
 
 impl TaskIconCache {
-    fn sync(&mut self, applications: &[flamewm_api::applications::DesktopApplication]) {
+    fn sync_applications(&mut self, applications: &[DesktopApplication]) -> bool {
         let unchanged = self.applications.len() == applications.len()
-            && self
-                .applications
-                .iter()
-                .zip(applications)
-                .all(|((id, icon, wm_class), app)| {
-                    *id == app.id && *icon == app.icon_name && *wm_class == app.startup_wm_class
-                });
+            && self.applications.iter().zip(applications).all(
+                |((id, name, icon, wm_class), app)| {
+                    *id == app.id
+                        && *name == app.name
+                        && *icon == app.icon_name
+                        && *wm_class == app.startup_wm_class
+                },
+            );
         if unchanged {
-            return;
+            return false;
         }
         self.applications = applications
             .iter()
             .map(|app| {
                 (
                     app.id.clone(),
+                    app.name.clone(),
                     app.icon_name.clone(),
                     app.startup_wm_class.clone(),
                 )
             })
             .collect();
         self.resolved.clear();
+        true
+    }
+
+    pub fn apply_task_icon_result(
+        &self,
+        document: &mut impl UiDocumentAccess,
+        slot: u8,
+        name: &str,
+        size: (u32, u32),
+        generation: u64,
+        raster: IconRaster,
+    ) -> Result<bool, String> {
+        let Some(applied) = &self.applied else {
+            return Ok(false);
+        };
+        if applied.layout.loader_generation != Some(generation)
+            || size != (applied.layout.icon_px, applied.layout.icon_px)
+            || !applied
+                .slots
+                .get(usize::from(slot))
+                .and_then(Option::as_ref)
+                .is_some_and(|slot| slot.row.icon == name)
+        {
+            return Ok(false);
+        }
+        paint_raster(
+            document,
+            &icon_node_id_for_target(IconTarget::TaskSlot(slot)),
+            raster,
+        )?;
+        Ok(true)
+    }
+}
+
+#[derive(Default)]
+struct TaskContent {
+    generation: u64,
+    output: Option<OutputId>,
+    workspace: Option<usize>,
+    entries: Vec<TaskEntry>,
+    windows: Vec<WindowSnapshot>,
+    rows: HashMap<TaskEntryId, Rc<TaskRow>>,
+}
+
+fn same_window(left: &WindowSnapshot, right: &WindowSnapshot) -> bool {
+    left.reference == right.reference
+        && left.output == right.output
+        && left.workspace.index == right.workspace.index
+        && left.sticky == right.sticky
+        && left.skip_taskbar == right.skip_taskbar
+        && left.state == right.state
+        && left.focused == right.focused
+        && left.unresponsive == right.unresponsive
+        && left.attention == right.attention
+}
+
+fn window_index(windows: &[WindowSnapshot], changed: bool) -> HashMap<WindowRef, &WindowSnapshot> {
+    if !changed {
+        return HashMap::new();
+    }
+    windows
+        .iter()
+        .map(|window| (window.reference, window))
+        .collect()
+}
+
+impl TaskContent {
+    fn sync(
+        &mut self,
+        view: PanelView<'_>,
+        applications_changed: bool,
+        resolved: &mut Vec<ResolvedTaskIcon>,
+    ) {
+        let snapshot = view.snapshot;
+        let output = view.panel.map(|panel| &panel.output);
+        let workspace = snapshot
+            .workspaces
+            .as_ref()
+            .map(|workspaces| workspaces.active_index);
+        let filter_changed = self.output.as_ref() != output || self.workspace != workspace;
+        let windows_changed = self.windows.len() != snapshot.windows.len()
+            || !self
+                .windows
+                .iter()
+                .zip(&snapshot.windows)
+                .all(|(a, b)| same_window(a, b));
+        let entries_changed = self.entries != snapshot.panels.tasks;
+        if !applications_changed && !filter_changed && !windows_changed && !entries_changed {
+            return;
+        }
+
+        let old_entries: HashMap<_, _> = self
+            .entries
+            .iter()
+            .map(|entry| (&entry.id, entry))
+            .collect();
+        let old_windows = window_index(&self.windows, windows_changed);
+        let windows = window_index(&snapshot.windows, windows_changed);
+        let mut changed = PanelsSnapshot {
+            revision: snapshot.panels.revision,
+            panels: Vec::new(),
+            tasks: Vec::new(),
+            pinned_apps: Vec::new(),
+        };
+        if entries_changed {
+            let live: std::collections::HashSet<_> = snapshot
+                .panels
+                .tasks
+                .iter()
+                .map(|entry| &entry.id)
+                .collect();
+            self.rows.retain(|id, _| live.contains(id));
+        }
+        let mut rows_changed = false;
+        for entry in &snapshot.panels.tasks {
+            let window = match entry.kind {
+                TaskEntryKind::PinnedSlot { window } => window,
+                TaskEntryKind::Window { window } => Some(window),
+            };
+            let same_entry = old_entries
+                .get(&entry.id)
+                .is_some_and(|old| old.app_id == entry.app_id && old.kind == entry.kind);
+            let window_unchanged = !windows_changed
+                || window.is_none_or(|window| {
+                    match (old_windows.get(&window), windows.get(&window)) {
+                        (Some(old), Some(new)) => same_window(old, new),
+                        (None, None) => true,
+                        _ => false,
+                    }
+                });
+            if applications_changed || filter_changed || !same_entry || !window_unchanged {
+                rows_changed |= self.rows.remove(&entry.id).is_some();
+                changed.tasks.push(entry.clone());
+            }
+        }
+        if !changed.tasks.is_empty() {
+            for state in flamewm_shell_core::task_visual_states_on_output_and_workspace(
+                &changed,
+                &snapshot.windows,
+                &snapshot.applications,
+                output,
+                workspace,
+            ) {
+                let row = TaskRow {
+                    label: crate::projection::task_label(snapshot, &state).to_owned(),
+                    icon: task_icon_name(resolved, &state, &snapshot.applications),
+                    running: state.running,
+                    focused: state.focused,
+                    line: if state.unresponsive {
+                        Some(crate::projection::TASK_NOT_RESPONDING)
+                    } else if state.attention {
+                        Some(crate::projection::TASK_ATTENTION)
+                    } else {
+                        (!state.focused).then_some(TASK_LINE_IDLE)
+                    },
+                    id: state.id,
+                };
+                self.rows.insert(row.id.clone(), Rc::new(row));
+                rows_changed = true;
+            }
+        }
+        if entries_changed {
+            self.entries.clone_from(&snapshot.panels.tasks);
+        }
+        if windows_changed {
+            self.windows.clone_from(&snapshot.windows);
+        }
+        self.output = output.cloned();
+        self.workspace = workspace;
+        if entries_changed || rows_changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 }
 
@@ -143,11 +309,42 @@ pub fn task_icon_prime_still_armed(
     armed && !(task_state_count > 0 && loader_present && projection_ok)
 }
 
-/// `WindowsChanged` -> task slots only. Resolves task visual states (cheap
-/// in-memory join, no fetch) and projects labels/icon/visibility/background
-/// and the status-line geometry for the 8 task slots. Pager, tray, and
-/// geometry nodes are untouched, so a focus-only window update never
-/// reprojects the full panel.
+#[derive(PartialEq)]
+struct TaskLayout {
+    capacity: usize,
+    activities: bool,
+    vertical: bool,
+    scale: f32,
+    accent: UiColor,
+    icon_px: u32,
+    loader_generation: Option<u64>,
+}
+
+struct TaskRow {
+    id: TaskEntryId,
+    label: String,
+    icon: String,
+    running: bool,
+    focused: bool,
+    line: Option<UiColor>,
+}
+
+struct TaskSlot {
+    row: Rc<TaskRow>,
+    progress: Option<u8>,
+    request_dropped: bool,
+}
+
+struct AppliedTasks {
+    generation: u64,
+    layout: TaskLayout,
+    progress: Vec<TaskProgressEntry>,
+    slots: [Option<TaskSlot>; TASK_SLOT_COUNT],
+    rendered: usize,
+    overflow: usize,
+}
+
+/// Reconcile stable task entries into the retained positional panel slots.
 pub fn project_task_slots_async(
     document: &mut impl UiDocumentAccess,
     view: PanelView<'_>,
@@ -155,81 +352,148 @@ pub fn project_task_slots_async(
     icon_cache: &mut TaskIconCache,
 ) -> Result<(), String> {
     let _span = crate::runtime::shell_span("shell.tasks.project").start();
-    bump_task_view_epoch();
     let snapshot = view.snapshot;
-    let states = task_states(view);
-    let capacity = crate::projection::task_slot_capacity_for_view(&view);
-    let (rendered, overflow) =
-        crate::projection::task_slot_split(states.len(), view.items.activities, capacity);
-    icon_cache.sync(&snapshot.applications);
-    // Task-slot nodes only: labels, icons, line visibility, backgrounds,
-    // slot visibility. Pager/tray/geometry untouched.
-    let (mut slot_id, mut icon_id, mut label_id, mut line_id, mut progress_id) = (
-        String::new(),
-        String::new(),
-        String::new(),
-        String::new(),
-        String::new(),
-    );
-    for index in 0..TASK_SLOT_COUNT {
-        let n = index + 1;
-        slot_id.clear();
-        let _ = write!(slot_id, "task-slot-{n}");
-        icon_id.clear();
-        let _ = write!(icon_id, "task-slot-{n}-icon");
-        label_id.clear();
-        let _ = write!(label_id, "task-slot-{n}-label");
-        line_id.clear();
-        let _ = write!(line_id, "task-slot-{n}-line");
-        progress_id.clear();
-        let _ = write!(progress_id, "task-slot-{n}-progress");
-        crate::projection::project_task_progress(
-            document,
-            &progress_id,
-            states.get(index).map(|state| &state.id),
-            view.task_progress,
-        )?;
-        if let Some(state) = states.get(index) {
-            let label = crate::projection::task_label(snapshot, state);
-            document.text_ref(&label_id, label)?;
-            let px = crate::projection::task_icon_device_px(view.output);
-            schedule_visible(
-                document,
-                &icon_id,
-                &mut loader.as_deref_mut(),
-                IconTarget::TaskSlot(index as u8),
-                &task_icon_name(icon_cache, state, &snapshot.applications),
-                px,
-                px,
-            )?;
-            document.visible(&line_id, state.running)?;
-            document.background_clear(&slot_id)?;
-            let line = if state.unresponsive {
-                crate::projection::TASK_NOT_RESPONDING
-            } else if state.attention {
-                crate::projection::TASK_ATTENTION
-            } else if state.focused {
-                crate::projection::task_accent()
-            } else {
-                TASK_LINE_IDLE
-            };
-            document.background(&line_id, line)?;
-            crate::projection::project_task_line(document, &line_id, state.focused)?;
-        } else {
-            document.text(&label_id, String::new())?;
-            document.visible(&line_id, false)?;
-            document.background_clear(&slot_id)?;
-            crate::projection::project_task_line(document, &line_id, false)?;
-        }
-        document.visible(&slot_id, index < rendered)?;
+    let applications_changed = icon_cache.sync_applications(&snapshot.applications);
+    icon_cache
+        .content
+        .sync(view, applications_changed, &mut icon_cache.resolved);
+    let layout = TaskLayout {
+        capacity: crate::projection::task_slot_capacity_for_view(&view),
+        activities: view.items.activities,
+        vertical: crate::projection::taskbar_is_vertical(&view),
+        scale: crate::taskbar_scale::factor(),
+        accent: crate::projection::task_accent(),
+        icon_px: crate::projection::task_icon_device_px(view.output),
+        loader_generation: loader.as_ref().map(|loader| loader.generation()),
+    };
+    let generation = icon_cache.content.generation;
+    if icon_cache.applied.as_ref().is_some_and(|old| {
+        old.generation == generation
+            && old.layout == layout
+            && old.progress == view.task_progress
+            && !old.slots.iter().flatten().any(|slot| slot.request_dropped)
+    }) {
+        return Ok(());
     }
-    crate::projection::project_task_slots_extent(
-        document,
-        rendered + usize::from(overflow > 0),
-        crate::projection::taskbar_is_vertical(&view),
-    )?;
-    crate::projection::project_task_overflow(document, overflow)?;
-    document.visible("task-slot-insert", view.items.activities)?;
+
+    // Do not trust the previous applied state after a partial document error.
+    let old = icon_cache.applied.take();
+    let old_layout = old.as_ref().map(|old| &old.layout);
+    let scale_changed = old_layout.is_none_or(|old| old.scale != layout.scale);
+    let (rendered, overflow) = crate::projection::task_slot_split(
+        icon_cache.content.rows.len(),
+        layout.activities,
+        layout.capacity,
+    );
+    let mut slots: [Option<TaskSlot>; TASK_SLOT_COUNT] = std::array::from_fn(|_| None);
+    let mut rows = icon_cache
+        .content
+        .entries
+        .iter()
+        .filter_map(|entry| icon_cache.content.rows.get(&entry.id));
+    for (index, (slot, slot_id)) in slots.iter_mut().zip(PanelView::TASK_SLOT_IDS).enumerate() {
+        let old_slot = old.as_ref().and_then(|old| old.slots[index].as_ref());
+        let previous = old_slot.map(|slot| slot.row.as_ref());
+        let row = rows.next();
+        let current = row.map(Rc::as_ref);
+        let task_id = current.map(|row| &row.id);
+        let progress = task_id
+            .and_then(|id| view.task_progress.iter().find(|entry| &entry.task_id == id))
+            .map(|entry| entry.progress.percent());
+        if scale_changed || old_slot.and_then(|slot| slot.progress) != progress {
+            crate::projection::project_task_progress(
+                document,
+                &format!("{slot_id}-progress"),
+                task_id,
+                view.task_progress,
+            )?;
+        }
+        let label = current.map_or("", |row| row.label.as_str());
+        if old.is_none() || previous.map_or("", |row| row.label.as_str()) != label {
+            document.text_ref(&format!("{slot_id}-label"), label)?;
+        }
+        let icon = current.map(|row| row.icon.as_str());
+        let binding_changed = previous.map(|row| row.icon.as_str()) != icon
+            || old_layout.is_none_or(|old| {
+                old.icon_px != layout.icon_px || old.loader_generation != layout.loader_generation
+            });
+        let mut request_dropped = false;
+        if binding_changed || old_slot.is_some_and(|slot| slot.request_dropped) {
+            let icon_id = format!("{slot_id}-icon");
+            if let Some(name) = icon {
+                let px = layout.icon_px;
+                if let Some(hit) = cached_image(name, px, px) {
+                    paint_raster(document, &icon_id, hit)?;
+                } else {
+                    if binding_changed {
+                        document.image_rgb8(&icon_id, empty_image(px, px))?;
+                        fallback_counter().increment();
+                    }
+                    if let Some(loader) = loader.as_deref_mut() {
+                        let target = IconTarget::TaskSlot(index as u8);
+                        loader.request(target, name, px, px);
+                        request_counter().increment();
+                        request_dropped = !loader.is_pending(target, name, px, px);
+                    }
+                }
+            } else if previous.is_some() {
+                document.image_reset(&icon_id)?;
+            }
+        }
+        let running = current.is_some_and(|row| row.running);
+        let focused = current.is_some_and(|row| row.focused);
+        if old.is_none() || previous.is_some_and(|row| row.running) != running {
+            document.visible(&format!("{slot_id}-line"), running)?;
+        }
+        let old_line = previous
+            .zip(old_layout)
+            .map(|(row, layout)| row.line.unwrap_or(layout.accent));
+        if let Some(line) = current.map(|row| row.line.unwrap_or(layout.accent)) {
+            if old_line != Some(line) {
+                document.background(&format!("{slot_id}-line"), line)?;
+            }
+        }
+        if scale_changed || previous.is_some_and(|row| row.focused) != focused {
+            crate::projection::project_task_line(document, &format!("{slot_id}-line"), focused)?;
+        }
+        if old.is_none() {
+            document.background_clear(slot_id)?;
+        }
+        if old
+            .as_ref()
+            .is_none_or(|old| (index < old.rendered) != (index < rendered))
+        {
+            document.visible(slot_id, index < rendered)?;
+        }
+        *slot = row.map(|row| TaskSlot {
+            row: Rc::clone(row),
+            progress,
+            request_dropped,
+        });
+    }
+    let extent = rendered + usize::from(overflow > 0);
+    if scale_changed
+        || old.as_ref().is_none_or(|old| {
+            old.layout.vertical != layout.vertical
+                || old.rendered + usize::from(old.overflow > 0) != extent
+        })
+    {
+        crate::projection::project_task_slots_extent(document, extent, layout.vertical)?;
+    }
+    if old.as_ref().is_none_or(|old| old.overflow != overflow) {
+        crate::projection::project_task_overflow(document, overflow)?;
+    }
+    if old_layout.is_none_or(|old| old.activities != layout.activities) {
+        document.visible("task-slot-insert", layout.activities)?;
+    }
+    icon_cache.applied = Some(AppliedTasks {
+        generation,
+        layout,
+        progress: view.task_progress.to_vec(),
+        slots,
+        rendered,
+        overflow,
+    });
     Ok(())
 }
 
@@ -334,6 +598,7 @@ mod tests {
         use flamewm_api::window::{WindowSnapshot, WindowState};
         use flamewm_api::{DesktopAppId, OutputId, Rect, TaskEntryId, WindowRef, WorkspaceRef};
         let _guard = icon_test_lock().lock();
+        let _scale = crate::taskbar_scale::test_lock();
         let window = |id: u64, unresponsive: bool| WindowSnapshot {
             reference: WindowRef::new(id, 1),
             title: String::new(),
@@ -362,7 +627,7 @@ mod tests {
                 order_index: id as usize,
             }
         };
-        let snapshot = ShellSnapshot {
+        let mut snapshot = ShellSnapshot {
             panels: PanelsSnapshot {
                 revision: 1,
                 panels: vec![PanelSnapshot {
@@ -379,16 +644,28 @@ mod tests {
             windows: vec![window(1, true), window(2, false)],
             ..ShellSnapshot::default()
         };
-        let changed = crate::runtime::ChangedDomains {
-            windows: true,
-            ..Default::default()
-        };
-        let doc = project_changed(PanelView::first(&snapshot), changed);
+        let mut doc = FakeDoc::default();
+        let mut cache = TaskIconCache::default();
+        project_task_slots_async(&mut doc, PanelView::first(&snapshot), None, &mut cache).unwrap();
         assert_eq!(
             doc.fills.get("task-slot-1-line"),
             Some(&crate::projection::TASK_NOT_RESPONDING)
         );
         assert_eq!(doc.fills.get("task-slot-2-line"), Some(&TASK_LINE_IDLE));
+
+        let first_id = &snapshot.panels.tasks[0].id;
+        let first = Rc::clone(&cache.content.rows[first_id]);
+        snapshot.windows[1].focused = true;
+        doc = FakeDoc::default();
+        project_task_slots_async(&mut doc, PanelView::first(&snapshot), None, &mut cache).unwrap();
+        assert!(Rc::ptr_eq(&first, &cache.content.rows[first_id]));
+        assert_eq!(doc.fills.len(), 1);
+        assert_eq!(
+            doc.fills.get("task-slot-2-line"),
+            Some(&crate::projection::task_accent())
+        );
+        assert!(doc.texts.is_empty());
+        assert!(doc.images.is_empty());
     }
 
     #[test]
@@ -622,6 +899,72 @@ mod tests {
             second.texts.get("task-slot-1-label").map(String::as_str),
             Some("second-app")
         );
+    }
+
+    #[test]
+    fn task_projection_reuses_rows_for_reorder_and_skips_unchanged_content() {
+        let _guard = icon_test_lock().lock();
+        let _scale = crate::taskbar_scale::test_lock();
+        let mut snapshot = ShellSnapshot::default();
+        snapshot.panels.tasks = ["editor", "browser", "terminal"]
+            .into_iter()
+            .enumerate()
+            .map(|(order_index, app)| TaskEntry {
+                id: TaskEntryId::new(app),
+                app_id: DesktopAppId::new(app),
+                kind: TaskEntryKind::PinnedSlot { window: None },
+                order_index,
+            })
+            .collect();
+        let mut cache = TaskIconCache::default();
+        let mut doc = FakeDoc::default();
+        project_task_slots_async(&mut doc, PanelView::first(&snapshot), None, &mut cache).unwrap();
+        let retained = Rc::clone(&cache.content.rows[&TaskEntryId::new("editor")]);
+        let generation = cache.content.generation;
+
+        doc = FakeDoc::default();
+        snapshot.panels.revision += 1;
+        project_task_slots_async(&mut doc, PanelView::first(&snapshot), None, &mut cache).unwrap();
+        assert_eq!(cache.content.generation, generation);
+        assert!(doc.texts.is_empty());
+        assert!(doc.images.is_empty());
+        assert!(doc.visible.is_empty());
+        assert!(doc.fills.is_empty());
+        assert!(doc.sizes.is_empty());
+        assert!(doc.positions.is_empty());
+
+        snapshot.panels.tasks.swap(0, 1);
+        project_task_slots_async(&mut doc, PanelView::first(&snapshot), None, &mut cache).unwrap();
+        assert_ne!(cache.content.generation, generation);
+        assert!(Rc::ptr_eq(
+            &retained,
+            &cache.applied.as_ref().unwrap().slots[1]
+                .as_ref()
+                .unwrap()
+                .row,
+        ));
+        assert_eq!(doc.texts.len(), 2);
+        assert_eq!(doc.texts["task-slot-1-label"], "browser");
+        assert_eq!(doc.texts["task-slot-2-label"], "editor");
+        assert_eq!(doc.images, ["task-slot-1-icon", "task-slot-2-icon"]);
+        assert!(doc.visible.is_empty());
+        assert!(doc.fills.is_empty());
+        assert!(doc.sizes.is_empty());
+
+        let applied = cache.applied.as_mut().unwrap();
+        applied.layout.loader_generation = Some(7);
+        let px = applied.layout.icon_px;
+        let image = IconRaster::from(sized_test_image("editor", px));
+        assert!(!cache
+            .apply_task_icon_result(&mut doc, 0, "editor", (px, px), 7, image.clone())
+            .unwrap());
+        assert!(!cache
+            .apply_task_icon_result(&mut doc, 1, "editor", (px, px), 6, image.clone())
+            .unwrap());
+        assert!(cache
+            .apply_task_icon_result(&mut doc, 1, "editor", (px, px), 7, image)
+            .unwrap());
+        assert_eq!(doc.images.len(), 3);
     }
 
     #[test]

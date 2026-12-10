@@ -1,6 +1,8 @@
 //! Notification image hint validation, decoding and icon downscaling.
 
-use dbus::arg::messageitem::MessageItem;
+use std::sync::{Arc, Weak, mpsc};
+
+use dbus::arg::{ArgType, Iter};
 
 use super::*;
 
@@ -33,41 +35,275 @@ pub fn image_data_within_caps(
     stride >= min_stride && byte_len <= MAX_IMAGE_BYTES && byte_len == stride.saturating_mul(height)
 }
 
-/// Validates the `(iiibiiay)` header and payload type before copying any bytes, then
-/// downscales. Invalid or oversized images are dropped without an error.
-pub(super) fn image_data_hint(value: &MessageItem) -> Option<NotificationImage> {
-    let MessageItem::Struct(fields) = value else {
-        return None;
-    };
-    let [
-        MessageItem::Int32(width),
-        MessageItem::Int32(height),
-        MessageItem::Int32(rowstride),
-        MessageItem::Bool(_),
-        MessageItem::Int32(bits),
-        MessageItem::Int32(channels),
-        MessageItem::Array(data),
-    ] = fields.as_slice()
-    else {
-        return None;
-    };
-    if !image_data_within_caps(*width, *height, *rowstride, *bits, *channels, data.len()) {
-        return None;
-    }
-    let bytes = data
-        .iter()
-        .map(|item| match item {
-            MessageItem::Byte(byte) => Some(*byte),
-            _ => None,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RawImage<B> {
+    width: u32,
+    height: u32,
+    channels: usize,
+    stride: usize,
+    bytes: B,
+}
+
+impl<'a> RawImage<&'a [u8]> {
+    /// Validates the header and borrows the fixed byte array without materializing its items.
+    pub(super) fn read(value: &mut Iter<'a>) -> Option<Self> {
+        if value.signature() != "(iiibiiay)" {
+            return None;
+        }
+        let mut fields = value.recurse(ArgType::Struct)?;
+        let width = fields.read::<i32>().ok()?;
+        let height = fields.read::<i32>().ok()?;
+        let stride = fields.read::<i32>().ok()?;
+        let _alpha = fields.read::<bool>().ok()?;
+        let bits = fields.read::<i32>().ok()?;
+        let channels = fields.read::<i32>().ok()?;
+        let bytes = fields.get::<&[u8]>()?;
+        image_data_within_caps(width, height, stride, bits, channels, bytes.len()).then_some(Self {
+            width: width as u32,
+            height: height as u32,
+            channels: channels as usize,
+            stride: stride as usize,
+            bytes,
         })
-        .collect::<Option<Vec<u8>>>()?;
-    downscale_to_icon(
-        u32::try_from(*width).ok()?,
-        u32::try_from(*height).ok()?,
-        usize::try_from(*channels).ok()?,
-        usize::try_from(*rowstride).ok()?,
-        &bytes,
-    )
+    }
+}
+
+impl<B: AsRef<[u8]>> RawImage<B> {
+    pub(super) fn decode(self) -> Option<NotificationImage> {
+        downscale_to_icon(
+            self.width,
+            self.height,
+            self.channels,
+            self.stride,
+            self.bytes.as_ref(),
+        )
+    }
+}
+
+const MAX_IMAGE_JOBS: usize = 8;
+const MAX_IMAGE_JOBS_PER_SENDER: usize = 2;
+
+struct ImageJob {
+    id: u32,
+    ticket: Weak<()>,
+    sender: Option<String>,
+    raw: Option<RawImage<Vec<u8>>>,
+    path: Option<String>,
+}
+
+struct ImageResult {
+    id: u32,
+    ticket: Weak<()>,
+    sender: Option<String>,
+    image: Option<NotificationImage>,
+}
+
+#[derive(Default)]
+pub(super) struct ImageWorker {
+    channels: Option<(mpsc::SyncSender<ImageJob>, mpsc::Receiver<ImageResult>)>,
+    // Includes results not yet consumed; keys disappear when the last job finishes.
+    pending: BTreeMap<Option<String>, usize>,
+}
+
+impl ImageWorker {
+    pub(super) fn has_work(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        id: u32,
+        sender: Option<&str>,
+        raw: Option<RawImage<&[u8]>>,
+        path: Option<&str>,
+    ) -> Option<Arc<()>> {
+        if (raw.is_none() && path.is_none())
+            || self.pending.values().sum::<usize>() >= MAX_IMAGE_JOBS
+        {
+            return None;
+        }
+        let sender = sender.map(str::to_owned);
+        if self.pending.get(&sender).copied().unwrap_or(0) >= MAX_IMAGE_JOBS_PER_SENDER {
+            return None;
+        }
+        if self.channels.is_none() {
+            let (jobs, work) = mpsc::sync_channel::<ImageJob>(MAX_IMAGE_JOBS);
+            let (finished, results) = mpsc::sync_channel(MAX_IMAGE_JOBS);
+            let _worker = std::thread::Builder::new()
+                .name("flamewm-notification-image".to_owned())
+                .spawn(move || {
+                    while let Ok(job) = work.recv() {
+                        let image = if job.ticket.strong_count() == 0 {
+                            None
+                        } else {
+                            job.raw
+                                .and_then(RawImage::decode)
+                                .or_else(|| job.path.as_deref().and_then(image_path_hint))
+                        };
+                        if finished
+                            .send(ImageResult {
+                                id: job.id,
+                                ticket: job.ticket,
+                                sender: job.sender,
+                                image,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            self.channels = Some((jobs, results));
+        }
+
+        let ticket = Arc::new(());
+        self.channels
+            .as_ref()?
+            .0
+            .try_send(ImageJob {
+                id,
+                ticket: Arc::downgrade(&ticket),
+                sender: sender.clone(),
+                raw: raw.map(|raw| RawImage {
+                    width: raw.width,
+                    height: raw.height,
+                    channels: raw.channels,
+                    stride: raw.stride,
+                    bytes: raw.bytes.to_vec(),
+                }),
+                path: path.map(str::to_owned),
+            })
+            .ok()?;
+        *self.pending.entry(sender).or_default() += 1;
+        Some(ticket)
+    }
+
+    pub(super) fn apply_ready(
+        &mut self,
+        notifications: &mut BTreeMap<u32, Notification>,
+        updates: &mut VecDeque<NotificationUiUpdate>,
+    ) {
+        let Some((_, results)) = &self.channels else {
+            return;
+        };
+        loop {
+            let result = match results.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.channels = None;
+                    self.pending.clear();
+                    break;
+                }
+            };
+            if let Some(count) = self.pending.get_mut(&result.sender) {
+                *count -= 1;
+                if *count == 0 {
+                    self.pending.remove(&result.sender);
+                }
+            }
+            let Some(active) = notifications.get_mut(&result.id) else {
+                continue;
+            };
+            if !active
+                .image_ticket
+                .as_ref()
+                .is_some_and(|ticket| result.ticket.as_ptr() == Arc::as_ptr(ticket))
+            {
+                continue;
+            }
+            active.image_ticket = None;
+            if let Some(image) = result.image {
+                active.view.image = Some(image);
+                let view = active.view.clone();
+                push_update(updates, notifications, NotificationUiUpdate::Upsert(view));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn worker_decodes_and_bounds_outstanding_jobs_per_sender() {
+        let mut worker = ImageWorker::default();
+        let raw = RawImage {
+            width: 1,
+            height: 1,
+            stride: 4,
+            channels: 4,
+            bytes: &[1, 2, 3, 255][..],
+        };
+        let ticket = worker.submit(1, Some(":1.10"), Some(raw), None).unwrap();
+        let second = worker.submit(2, Some(":1.10"), Some(raw), None).unwrap();
+        assert!(worker.submit(3, Some(":1.10"), Some(raw), None).is_none());
+        let other = worker.submit(4, Some(":1.11"), Some(raw), None).unwrap();
+
+        let (_, results) = worker.channels.as_ref().unwrap();
+        let result = results.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(result.id, 1);
+        assert_eq!(result.image.unwrap().rgba, [1, 2, 3, 255]);
+        assert_eq!(result.ticket.as_ptr(), Arc::as_ptr(&ticket));
+        drop((second, other));
+    }
+
+    #[test]
+    fn stale_result_does_not_replace_the_current_image_or_leave_sender_state() {
+        let (jobs, _) = mpsc::sync_channel(1);
+        let (finished, results) = mpsc::channel();
+        let mut worker = ImageWorker {
+            channels: Some((jobs, results)),
+            pending: BTreeMap::from([(None, 2)]),
+        };
+        let stale = Arc::new(());
+        let current = Arc::new(());
+        let mut notifications = BTreeMap::from([(
+            1,
+            Notification {
+                view: NotificationView {
+                    id: 1,
+                    app_name: String::new(),
+                    summary: String::new(),
+                    body: String::new(),
+                    urgency: NotificationUrgency::Normal,
+                    progress: None,
+                    actions: Vec::new(),
+                    default_action: false,
+                    icon_name: None,
+                    image: None,
+                },
+                sender: None,
+                image_ticket: Some(Arc::clone(&current)),
+                expires_at: None,
+                resident: false,
+            },
+        )]);
+        let mut updates = VecDeque::new();
+        let result = |ticket: &Arc<()>| ImageResult {
+            id: 1,
+            sender: None,
+            ticket: Arc::downgrade(ticket),
+            image: Some(NotificationImage {
+                width: 1,
+                height: 1,
+                rgba: vec![1, 2, 3, 255],
+            }),
+        };
+        finished.send(result(&stale)).ok().unwrap();
+        worker.apply_ready(&mut notifications, &mut updates);
+        assert!(updates.is_empty());
+        assert!(worker.has_work());
+
+        finished.send(result(&current)).ok().unwrap();
+        worker.apply_ready(&mut notifications, &mut updates);
+        assert!(!worker.has_work());
+        assert!(
+            matches!(updates.front(), Some(NotificationUiUpdate::Upsert(view)) if view.image.is_some())
+        );
+    }
 }
 
 #[cfg(test)]
@@ -210,7 +446,7 @@ pub(super) fn image_path_hint(reference: &str) -> Option<NotificationImage> {
     }
     // Symlinks are resolved first, so a legitimately linked icon still decodes. An unresolvable
     // path (missing, dangling, looping) or a resolved target that is not a regular file is refused.
-    // O_NONBLOCK stops a FIFO swapped in after this check from blocking the reactor in open(2),
+    // O_NONBLOCK stops a FIFO swapped in after this check from blocking the worker in open(2),
     // and O_NOFOLLOW refuses a symlink swapped in at the resolved final component. The file type
     // is then checked again on the opened descriptor, so the checked object is the one that is read.
     let canonical = std::fs::canonicalize(&path).ok()?;

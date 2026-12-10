@@ -7,7 +7,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::hash::BuildHasher;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fontdue::{Font, FontSettings};
 
@@ -90,8 +91,9 @@ impl SharedBuffers {
         pen_x: f32,
         baseline_y: f32,
     ) -> Option<TextMask> {
+        let style = TextStyle::new(size, 1.0, None)?;
         let (x, y, width, height) =
-            rasterize_text_mask(&mut self.coverage, text, size, pen_x, baseline_y)?;
+            rasterize_text_mask(&mut self.coverage, text, &style, pen_x, baseline_y)?;
         Some(TextMask {
             x,
             y,
@@ -104,7 +106,9 @@ impl SharedBuffers {
     /// Returns the coverage buffer of a mask made by [`Self::text_mask`] so the
     /// next rasterization clears and refills it instead of allocating a new one.
     pub fn reclaim(&mut self, mask: TextMask) {
-        self.coverage = mask.coverage;
+        if mask.coverage.capacity() <= REUSABLE_COVERAGE_CAP {
+            self.coverage = mask.coverage;
+        }
     }
 
     /// Reusable coverage capacity, observable so capacity reuse can be tested.
@@ -118,6 +122,7 @@ impl SharedBuffers {
 /// until the painter returns it with [`reclaim_coverage`]; the cap stops a repaint sequence from
 /// retaining coverage without limit.
 const COVERAGE_POOL_CAP: usize = 16;
+const REUSABLE_COVERAGE_CAP: usize = 1024 * 1024;
 
 thread_local! {
     static COVERAGE_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
@@ -131,6 +136,9 @@ fn take_coverage() -> Vec<u8> {
 /// Returns a finished mask's coverage to the pool so the next [`text_mask`] refills it instead of
 /// allocating. Buffers beyond [`COVERAGE_POOL_CAP`] are dropped.
 pub fn reclaim_coverage(coverage: Vec<u8>) {
+    if coverage.capacity() > REUSABLE_COVERAGE_CAP {
+        return;
+    }
     COVERAGE_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         if pool.len() < COVERAGE_POOL_CAP {
@@ -162,6 +170,67 @@ struct AdvanceEntry {
 /// limit. Coverage dominates each entry, so this counts coverage bytes.
 const GLYPH_BYTE_CAP: usize = 8 * 1024 * 1024;
 
+const SHAPED_SLOTS: u64 = 256;
+const SHAPED_TEXT_CAP: usize = 512;
+const SHAPED_MASK_CAP: usize = 16 * 1024;
+const FALLBACK_FACE_CAP: usize = 32;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RunKey {
+    size: u32,
+    scale: u32,
+    language: Option<Arc<str>>,
+}
+
+type GlyphKey = (char, RunKey);
+
+/// Software text settings. Size is logical; scale converts it to device pixels. An omitted
+/// language leaves fontconfig's default language selection unchanged.
+pub struct TextStyle {
+    key: RunKey,
+    px: f32,
+}
+
+impl TextStyle {
+    /// Rejects invalid pixel sizes and language tags that cannot be used as pattern values.
+    #[must_use]
+    pub fn new(size: f32, scale: f32, language: Option<&str>) -> Option<Self> {
+        let px = size * scale;
+        if size <= 0.0 || scale <= 0.0 || px <= 0.0 || !px.is_finite() {
+            return None;
+        }
+        if let Some(tag) = language {
+            if tag.len() > 63
+                || !tag.split('-').all(|part| {
+                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            key: RunKey {
+                size: size.to_bits(),
+                scale: scale.to_bits(),
+                language: language.map(Arc::from),
+            },
+            px,
+        })
+    }
+}
+
+struct ShapedRun {
+    origins: Arc<Vec<f32>>,
+    // Relative to a rounded pen at (0, 0); position is not part of the cache key.
+    mask: OnceLock<TextMask>,
+}
+
+struct ShapedEntry {
+    key: RunKey,
+    text: Box<str>,
+    run: Arc<ShapedRun>,
+}
+
 struct FontCache {
     /// The chosen UI face. Characters it lacks are drawn from `faces` (see [`FontCache::face_index`]).
     font: Font,
@@ -169,16 +238,18 @@ struct FontCache {
     faces: Vec<Font>,
     /// Which `faces` entry a file opened as, so one face serves every character it covers.
     face_files: HashMap<std::path::PathBuf, usize>,
-    /// The face index that draws each character `font` lacks; `None` when no installed face has it.
-    fallbacks: FastMap<char, Option<usize>>,
-    glyphs: FastMap<(char, u32), GlyphEntry>,
+    /// Face indices for characters `font` lacks, including misses, scoped to a text style.
+    fallbacks: FastMap<GlyphKey, Option<usize>>,
+    glyphs: FastMap<GlyphKey, GlyphEntry>,
     /// Coverage bytes held by `glyphs`, kept in sync on insert, eviction and trim.
     glyph_bytes: usize,
     /// Advance widths of characters measured but never painted. Layout measures every word of a
     /// line (and every candidate line) through `advance`; without this table each measure re-scales
     /// the same glyph in `fontdue` and re-rasterizes nothing. Entries are fixed-size and capped by
     /// `CACHE_LIMIT`, so this table is already byte-bounded.
-    advances: FastMap<(char, u32), AdvanceEntry>,
+    advances: FastMap<GlyphKey, AdvanceEntry>,
+    /// Bounded direct-mapped table scoped to this loaded font generation.
+    shaped: FastMap<u64, ShapedEntry>,
     /// Monotonic use counter shared by both tables; wrapping only costs eviction order.
     uses: u64,
 }
@@ -187,7 +258,7 @@ struct FontCache {
 /// be tested without parsing a font. Callers keep ownership of the table and its byte count; this
 /// function only restores the invariant that `incoming` bytes fit under both caps.
 fn evict_for_glyph(
-    glyphs: &mut FastMap<(char, u32), GlyphEntry>,
+    glyphs: &mut FastMap<GlyphKey, GlyphEntry>,
     glyph_bytes: &mut usize,
     incoming: usize,
 ) -> bool {
@@ -198,7 +269,7 @@ fn evict_for_glyph(
         let Some(key) = glyphs
             .iter()
             .min_by_key(|(_, entry)| entry.used)
-            .map(|(key, _)| *key)
+            .map(|(key, _)| key.clone())
         else {
             break;
         };
@@ -219,6 +290,7 @@ impl FontCache {
             fallbacks: FastMap::default(),
             glyphs: FastMap::default(),
             advances: FastMap::default(),
+            shaped: FastMap::default(),
             uses: 0,
             glyph_bytes: 0,
         }
@@ -227,28 +299,34 @@ impl FontCache {
     /// The face that draws `c`: `None` is the chosen font, `Some(i)` is `faces[i]`. A character the chosen font
     /// maps to glyph 0 (.notdef, drawn as an empty box) is looked up once among the installed fonts; a character
     /// no installed font maps stays on the chosen font and draws as before.
-    fn face_index(&mut self, c: char) -> Option<usize> {
-        if self.font.lookup_glyph_index(c) != 0 {
+    fn face_index(&mut self, key: &GlyphKey) -> Option<usize> {
+        let (c, style) = key;
+        if self.font.lookup_glyph_index(*c) != 0 {
             return None;
         }
-        if let Some(found) = self.fallbacks.get(&c) {
+        if let Some(found) = self.fallbacks.get(key) {
             return *found;
         }
-        let found = self.load_fallback(c);
+        let found = self.load_fallback(*c, style.language.as_deref());
         if self.fallbacks.len() >= CACHE_LIMIT {
             self.fallbacks.clear();
         }
-        self.fallbacks.insert(c, found);
+        self.fallbacks.insert(key.clone(), found);
         found
     }
 
     /// Opens the installed face fontconfig names for `c` (once per file) and reports its index when it really maps `c`.
-    fn load_fallback(&mut self, c: char) -> Option<usize> {
-        let file = fallback_font_file(c)?;
+    fn load_fallback(&mut self, c: char, language: Option<&str>) -> Option<usize> {
+        let file = fallback_font_file(c, language)?;
         let index = match self.face_files.get(&file) {
             Some(index) => *index,
             None => {
                 let font = load_font_file(&file)?;
+                if self.faces.len() >= FALLBACK_FACE_CAP {
+                    self.fallbacks.clear();
+                    self.face_files.clear();
+                    self.faces.clear();
+                }
                 self.faces.push(font);
                 self.face_files.insert(file, self.faces.len() - 1);
                 self.faces.len() - 1
@@ -284,14 +362,14 @@ impl FontCache {
 /// Bounds the advance (measurement) table by entry count. Kept pure so the cap and coldest-entry
 /// eviction are testable without loading a font; each entry is fixed-size, so the count is a byte
 /// bound as well.
-fn evict_for_advance(advances: &mut FastMap<(char, u32), AdvanceEntry>) {
+fn evict_for_advance(advances: &mut FastMap<GlyphKey, AdvanceEntry>) {
     if advances.len() < CACHE_LIMIT {
         return;
     }
     if let Some(key) = advances
         .iter()
         .min_by_key(|(_, entry)| entry.used)
-        .map(|(key, _)| *key)
+        .map(|(key, _)| key.clone())
     {
         advances.remove(&key);
     }
@@ -365,8 +443,13 @@ pub fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
 
 /// File of an installed monospace face that has `c`, asked from fontconfig as a charset pattern. The answer is the
 /// closest face fontconfig can find; the caller still checks that the face really maps `c`.
-fn fallback_font_file(c: char) -> Option<std::path::PathBuf> {
-    let answer = fc_match_output("%{file}\n", &format!("monospace:charset={:x}", c as u32))?;
+fn fallback_font_file(c: char, language: Option<&str>) -> Option<std::path::PathBuf> {
+    use std::fmt::Write as _;
+    let mut pattern = format!("monospace:charset={:x}", c as u32);
+    if let Some(language) = language {
+        let _ = write!(pattern, ":lang={language}");
+    }
+    let answer = fc_match_output("%{file}\n", &pattern)?;
     let file = answer.lines().next()?.trim();
     (!file.is_empty()).then(|| std::path::PathBuf::from(file))
 }
@@ -560,19 +643,19 @@ fn find_font() -> Option<Font> {
 /// layout width (`advance_width`) all go through the same shaping walk, so they cannot disagree.
 struct Run<'a> {
     cache: &'a mut FontCache,
-    px: f32,
+    style: &'a TextStyle,
 }
 
 impl Run<'_> {
     fn glyph(&mut self, c: char) -> Arc<GlyphMask> {
-        let key = (c, self.px.to_bits());
+        let key = (c, self.style.key.clone());
         let tick = self.cache.tick();
         if let Some(entry) = self.cache.glyphs.get_mut(&key) {
             entry.used = tick;
             return Arc::clone(&entry.mask);
         }
-        let face = self.cache.face_index(c);
-        let (metrics, coverage) = self.cache.face(face).rasterize(c, self.px);
+        let face = self.cache.face_index(&key);
+        let (metrics, coverage) = self.cache.face(face).rasterize(c, self.style.px);
         let glyph = Arc::new(GlyphMask {
             advance: metrics.advance_width,
             left: metrics.xmin,
@@ -599,7 +682,7 @@ impl Run<'_> {
     fn kern(&self, left: char, right: char) -> f32 {
         self.cache
             .font
-            .horizontal_kern(left, right, self.px)
+            .horizontal_kern(left, right, self.style.px)
             .unwrap_or(0.0)
     }
 
@@ -608,7 +691,7 @@ impl Run<'_> {
     /// they never paint; a painted glyph already carries its advance, so its cache entry answers
     /// here too and the two paths can never disagree.
     fn advance(&mut self, c: char) -> f32 {
-        let key = (c, self.px.to_bits());
+        let key = (c, self.style.key.clone());
         let tick = self.cache.tick();
         if let Some(entry) = self.cache.glyphs.get_mut(&key) {
             entry.used = tick;
@@ -618,28 +701,83 @@ impl Run<'_> {
             entry.used = tick;
             return entry.width;
         }
-        let face = self.cache.face_index(c);
-        let width = self.cache.face(face).metrics(c, self.px).advance_width;
+        let face = self.cache.face_index(&key);
+        let width = self
+            .cache
+            .face(face)
+            .metrics(c, self.style.px)
+            .advance_width;
         self.cache.make_room_for_advance();
         self.cache
             .advances
             .insert(key, AdvanceEntry { width, used: tick });
         width
     }
+
+    fn shape(&mut self, text: &str) -> Option<Arc<ShapedRun>> {
+        if text.len() > SHAPED_TEXT_CAP {
+            return None;
+        }
+        let key = &self.style.key;
+        let hash = self.cache.shaped.hasher().hash_one((key, text));
+        let slot = (hash ^ (hash >> 32)) % SHAPED_SLOTS;
+        if let Some(entry) = self.cache.shaped.get(&slot) {
+            if entry.key == *key && entry.text.as_ref() == text {
+                return Some(Arc::clone(&entry.run));
+            }
+        }
+        let run = Arc::new(ShapedRun {
+            origins: Arc::new(shape_origins(text, self)),
+            mask: OnceLock::new(),
+        });
+        self.cache.shaped.insert(
+            slot,
+            ShapedEntry {
+                key: self.style.key.clone(),
+                text: text.into(),
+                run: Arc::clone(&run),
+            },
+        );
+        Some(run)
+    }
+
+    fn mask(&mut self, text: &str, coverage: &mut Vec<u8>) -> (i32, i32, u32, u32) {
+        let shaped = self.shape(text);
+        if let Some(mask) = shaped.as_ref().and_then(|shaped| shaped.mask.get()) {
+            coverage.clear();
+            coverage.extend_from_slice(&mask.coverage);
+            return (mask.x, mask.y, mask.width, mask.height);
+        }
+
+        let origins = shaped.as_ref().map(|shaped| shaped.origins.as_slice());
+        let (x, y, width, height) = compose_mask(coverage, text, origins, self);
+        if let Some(shaped) = shaped
+            && coverage.len() <= SHAPED_MASK_CAP
+        {
+            let _ = shaped.mask.set(TextMask {
+                x,
+                y,
+                width,
+                height,
+                coverage: coverage.clone(),
+            });
+        }
+        (x, y, width, height)
+    }
 }
 
-/// Runs `f` with the font at `px` pixels, or returns `None` when no font is usable.
-fn with_run<R>(px: f32, f: impl FnOnce(&mut Run<'_>) -> R) -> Option<R> {
+/// Runs `f` with the font at the given style, or returns `None` when no font is usable.
+fn with_run<R>(style: &TextStyle, f: impl FnOnce(&mut Run<'_>) -> R) -> Option<R> {
     let mut guard = FONT.lock().ok()?;
     if guard.is_none() {
         let font = find_font();
         *guard = Some(font.map(FontCache::new));
     }
     let cache = guard.as_mut()?.as_mut()?;
-    Some(f(&mut Run { cache, px }))
+    Some(f(&mut Run { cache, style }))
 }
 
-/// Releases the rasterized glyph bitmaps and advance tables, keeping the parsed font.
+/// Releases glyph bitmaps, advances and shaped runs, keeping the parsed fonts.
 ///
 /// Font bitmaps dominate the subsystem's resident memory once a session has painted many sizes,
 /// and an idle desktop never asks for them again. Call this from an idle handler; the next paint
@@ -654,8 +792,10 @@ pub fn trim_caches() -> bool {
     cache.glyphs.clear();
     cache.glyph_bytes = 0;
     cache.advances.clear();
+    cache.shaped.clear();
     cache.glyphs.shrink_to_fit();
     cache.advances.shrink_to_fit();
+    cache.shaped.shrink_to_fit();
     true
 }
 
@@ -685,10 +825,22 @@ pub fn cache_stats() -> Option<(usize, usize)> {
 
 /// Visits each inkable glyph of `text` with its fractional pen origin, in paint order.
 /// Whitespace advances the pen but has no bitmap, so it is skipped instead of rasterized. The
-/// pen is accumulated in f32; nothing is rounded per glyph. Walking the run twice (bounds, then
-/// blit) keeps both passes identical without allocating an origins array and a glyph array per
-/// painted line.
-fn for_each_glyph(text: &str, run: &mut Run<'_>, mut visit: impl FnMut(f32, &GlyphMask)) {
+/// pen is accumulated in f32; nothing is rounded per glyph. Long runs that bypass the shape
+/// cache stream their origins so paint does not need an extra array proportional to their length.
+fn for_each_glyph(
+    text: &str,
+    origins: Option<&[f32]>,
+    run: &mut Run<'_>,
+    mut visit: impl FnMut(f32, &GlyphMask),
+) {
+    if let Some(origins) = origins {
+        for (character, &origin) in text.chars().zip(origins) {
+            if !character.is_whitespace() {
+                visit(origin, run.glyph(character).as_ref());
+            }
+        }
+        return;
+    }
     let mut pen = 0.0f32;
     let mut prev: Option<char> = None;
     for character in text.chars() {
@@ -706,45 +858,34 @@ fn for_each_glyph(text: &str, run: &mut Run<'_>, mut visit: impl FnMut(f32, &Gly
     }
 }
 
-/// Pen origin of every char plus the run end (`len = chars + 1`), accumulated in f32 exactly as
-/// [`for_each_glyph`] does, but from advances only: no glyph is rasterized or cached.
-fn shape_origins(text: &str, run: &mut Run<'_>) -> Vec<f32> {
-    let mut origins = Vec::with_capacity(text.len() + 1);
+/// Visits each char boundary, including the run end, without rasterizing glyphs.
+fn walk_origins(text: &str, run: &mut Run<'_>, mut visit: impl FnMut(usize, f32)) -> f32 {
     let mut pen = 0.0f32;
     let mut prev: Option<char> = None;
+    let mut index = 0;
     for character in text.chars() {
         if let Some(left) = prev {
             pen += run.kern(left, character);
         }
-        origins.push(pen);
+        visit(index, pen);
         pen += run.advance(character);
         prev = Some(character);
+        index += 1;
     }
-    origins.push(pen);
-    origins
+    visit(index, pen);
+    pen
 }
 
-/// Final pen of `text`, accumulated in the exact order [`for_each_glyph`] uses, with no allocation.
-fn advance_pen(text: &str, run: &mut Run<'_>) -> f32 {
-    let mut pen = 0.0f32;
-    let mut prev: Option<char> = None;
-    for character in text.chars() {
-        if let Some(left) = prev {
-            pen += run.kern(left, character);
-        }
-        pen += run.advance(character);
-        prev = Some(character);
-    }
-    pen
+fn shape_origins(text: &str, run: &mut Run<'_>) -> Vec<f32> {
+    let mut origins = Vec::with_capacity(text.chars().count() + 1);
+    walk_origins(text, run, |_, pen| origins.push(pen));
+    origins
 }
 
 /// Advance width of `text` at `size` px, in fractional px. `None` when no font is installed.
 #[must_use]
 pub fn advance_width(text: &str, size: f32) -> Option<f32> {
-    if size <= 0.0 {
-        return None;
-    }
-    with_run(size, |run| advance_pen(text, run))
+    TextStyle::new(size, 1.0, None)?.advance_width(text)
 }
 
 /// Caret x of every char boundary in `text` at `size` px, relative to the run origin.
@@ -753,10 +894,11 @@ pub fn advance_width(text: &str, size: f32) -> Option<f32> {
 /// `None` when no font is installed.
 #[must_use]
 pub fn caret_positions(text: &str, size: f32) -> Option<Vec<f32>> {
-    if size <= 0.0 {
-        return None;
-    }
-    with_run(size, |run| shape_origins(text, run))
+    TextStyle::new(size, 1.0, None)?.caret_positions(text)
+}
+
+pub(crate) fn shared_caret_positions(text: &str, size: f32) -> Option<Arc<Vec<f32>>> {
+    TextStyle::new(size, 1.0, None)?.shared_carets(text)
 }
 
 /// Char index whose caret boundary is nearest to `x` (run-relative px), clamped to the run.
@@ -764,35 +906,55 @@ pub fn caret_positions(text: &str, size: f32) -> Option<Vec<f32>> {
 /// Inverse of [`caret_positions`]: `char_index_at(t, s, caret_positions(t, s)[k])` is `k`.
 #[must_use]
 pub fn char_index_at(text: &str, size: f32, x: f32) -> Option<usize> {
-    if size <= 0.0 {
-        return None;
+    TextStyle::new(size, 1.0, None)?.char_index_at(text, x)
+}
+
+impl TextStyle {
+    /// Advance width in device pixels.
+    #[must_use]
+    pub fn advance_width(&self, text: &str) -> Option<f32> {
+        with_run(self, |run| match run.shape(text) {
+            Some(shaped) => shaped.origins.last().copied().unwrap_or_default(),
+            None => walk_origins(text, run, |_, _| {}),
+        })
     }
-    // Walk the pen once, keeping the nearest caret: hit-testing a pointer move must not build (or
-    // rasterize) the whole shaped run like the old `caret_positions`-and-index path did.
-    with_run(size, |run| {
-        let mut best = 0usize;
-        let mut best_distance = f32::INFINITY;
-        let mut pen = 0.0f32;
-        let mut prev: Option<char> = None;
-        let mut index = 0usize;
-        for character in text.chars() {
-            if let Some(left) = prev {
-                pen += run.kern(left, character);
+
+    fn shared_carets(&self, text: &str) -> Option<Arc<Vec<f32>>> {
+        with_run(self, |run| match run.shape(text) {
+            Some(shaped) => Arc::clone(&shaped.origins),
+            None => Arc::new(shape_origins(text, run)),
+        })
+    }
+
+    /// Caret boundaries in device pixels.
+    #[must_use]
+    pub fn caret_positions(&self, text: &str) -> Option<Vec<f32>> {
+        Some(Arc::unwrap_or_clone(self.shared_carets(text)?))
+    }
+
+    /// Index of the caret nearest to `x` device pixels.
+    #[must_use]
+    pub fn char_index_at(&self, text: &str, x: f32) -> Option<usize> {
+        with_run(self, |run| {
+            let mut best = 0;
+            let mut best_distance = f32::INFINITY;
+            let mut visit = |index, pen: f32| {
+                let distance = (pen - x).abs();
+                if distance < best_distance {
+                    best = index;
+                    best_distance = distance;
+                }
+            };
+            if let Some(shaped) = run.shape(text) {
+                for (index, &pen) in shaped.origins.iter().enumerate() {
+                    visit(index, pen);
+                }
+            } else {
+                walk_origins(text, run, visit);
             }
-            let distance = (pen - x).abs();
-            if distance < best_distance {
-                best = index;
-                best_distance = distance;
-            }
-            pen += run.advance(character);
-            prev = Some(character);
-            index += 1;
-        }
-        if (pen - x).abs() < best_distance {
-            best = index;
-        }
-        best
-    })
+            best
+        })
+    }
 }
 
 /// Rasterizes `text` at `size` pixels with its baseline at (`pen_x`, `baseline_y`).
@@ -801,20 +963,28 @@ pub fn char_index_at(text: &str, size: f32, x: f32) -> Option<usize> {
 /// layout matches a proportional font.
 #[must_use]
 pub fn text_mask(text: &str, size: f32, pen_x: f32, baseline_y: f32) -> Option<TextMask> {
-    let mut coverage = take_coverage();
-    let Some((x, y, width, height)) =
-        rasterize_text_mask(&mut coverage, text, size, pen_x, baseline_y)
-    else {
-        reclaim_coverage(coverage);
-        return None;
-    };
-    Some(TextMask {
-        x,
-        y,
-        width,
-        height,
-        coverage,
-    })
+    TextStyle::new(size, 1.0, None)?.text_mask(text, pen_x, baseline_y)
+}
+
+impl TextStyle {
+    /// Rasterizes at the given device-pixel pen and baseline.
+    #[must_use]
+    pub fn text_mask(&self, text: &str, pen_x: f32, baseline_y: f32) -> Option<TextMask> {
+        let mut coverage = take_coverage();
+        let Some((x, y, width, height)) =
+            rasterize_text_mask(&mut coverage, text, self, pen_x, baseline_y)
+        else {
+            reclaim_coverage(coverage);
+            return None;
+        };
+        Some(TextMask {
+            x,
+            y,
+            width,
+            height,
+            coverage,
+        })
+    }
 }
 
 /// Fills a caller-owned `coverage` buffer (clearing and reusing its capacity)
@@ -823,71 +993,81 @@ pub fn text_mask(text: &str, size: f32, pen_x: f32, baseline_y: f32) -> Option<T
 fn rasterize_text_mask(
     coverage: &mut Vec<u8>,
     text: &str,
-    size: f32,
+    style: &TextStyle,
     pen_x: f32,
     baseline_y: f32,
 ) -> Option<(i32, i32, u32, u32)> {
-    if size <= 0.0 || text.is_empty() {
+    if text.is_empty() {
         return None;
     }
-    with_run(size, |run| {
-        let (mut min_x, mut min_y) = (i32::MAX, i32::MAX);
-        let (mut max_x, mut max_y) = (i32::MIN, i32::MIN);
-        let mut inked = false;
-        for_each_glyph(text, &mut *run, |origin, glyph| {
-            // Each origin rounds once on its own; the pen itself never accumulates rounding.
-            if glyph.width == 0 || glyph.height == 0 {
-                return;
-            }
-            inked = true;
-            let left = origin.round() as i32 + glyph.left;
-            let top = -glyph.top;
-            min_x = min_x.min(left);
-            min_y = min_y.min(top);
-            max_x = max_x.max(left + glyph.width as i32);
-            max_y = max_y.max(top + glyph.height as i32);
-        });
-        if !inked {
-            coverage.clear();
-            return (pen_x.round() as i32, baseline_y.round() as i32, 0, 0);
-        }
-
-        let width = (max_x - min_x).max(0) as u32;
-        let height = (max_y - min_y).max(0) as u32;
-        coverage.clear();
-        coverage.resize(width as usize * height as usize, 0u8);
-
-        for_each_glyph(text, &mut *run, |origin, glyph| {
-            if glyph.width == 0 || glyph.height == 0 {
-                return;
-            }
-            let base_x = origin.round() as i32 + glyph.left - min_x;
-            let base_y = -glyph.top - min_y;
-            for row in 0..glyph.height {
-                let y = base_y + row as i32;
-                if y < 0 || y >= height as i32 {
-                    continue;
-                }
-                let src = &glyph.coverage[row * glyph.width..(row + 1) * glyph.width];
-                let dst_start = y as usize * width as usize + base_x.max(0) as usize;
-                let skip = (-base_x).max(0) as usize;
-                let span = glyph.width.saturating_sub(skip);
-                if span == 0 {
-                    continue;
-                }
-                let dst_end = (dst_start + span).min(coverage.len());
-                let take = dst_end - dst_start;
-                coverage[dst_start..dst_end].copy_from_slice(&src[skip..skip + take]);
-            }
-        });
-
+    with_run(style, |run| {
+        let (x, y, width, height) = run.mask(text, coverage);
         (
-            pen_x.round() as i32 + min_x,
-            baseline_y.round() as i32 + min_y,
+            pen_x.round() as i32 + x,
+            baseline_y.round() as i32 + y,
             width,
             height,
         )
     })
+}
+
+fn compose_mask(
+    coverage: &mut Vec<u8>,
+    text: &str,
+    origins: Option<&[f32]>,
+    run: &mut Run<'_>,
+) -> (i32, i32, u32, u32) {
+    let (mut min_x, mut min_y) = (i32::MAX, i32::MAX);
+    let (mut max_x, mut max_y) = (i32::MIN, i32::MIN);
+    let mut inked = false;
+    for_each_glyph(text, origins, run, |origin, glyph| {
+        // Each origin rounds once on its own; the pen itself never accumulates rounding.
+        if glyph.width == 0 || glyph.height == 0 {
+            return;
+        }
+        inked = true;
+        let left = origin.round() as i32 + glyph.left;
+        let top = -glyph.top;
+        min_x = min_x.min(left);
+        min_y = min_y.min(top);
+        max_x = max_x.max(left + glyph.width as i32);
+        max_y = max_y.max(top + glyph.height as i32);
+    });
+    if !inked {
+        coverage.clear();
+        return (0, 0, 0, 0);
+    }
+
+    let width = (max_x - min_x).max(0) as u32;
+    let height = (max_y - min_y).max(0) as u32;
+    coverage.clear();
+    coverage.resize(width as usize * height as usize, 0u8);
+
+    for_each_glyph(text, origins, run, |origin, glyph| {
+        if glyph.width == 0 || glyph.height == 0 {
+            return;
+        }
+        let base_x = origin.round() as i32 + glyph.left - min_x;
+        let base_y = -glyph.top - min_y;
+        for row in 0..glyph.height {
+            let y = base_y + row as i32;
+            if y < 0 || y >= height as i32 {
+                continue;
+            }
+            let src = &glyph.coverage[row * glyph.width..(row + 1) * glyph.width];
+            let dst_start = y as usize * width as usize + base_x.max(0) as usize;
+            let skip = (-base_x).max(0) as usize;
+            let span = glyph.width.saturating_sub(skip);
+            if span == 0 {
+                continue;
+            }
+            let dst_end = (dst_start + span).min(coverage.len());
+            let take = dst_end - dst_start;
+            coverage[dst_start..dst_end].copy_from_slice(&src[skip..skip + take]);
+        }
+    });
+
+    (min_x, min_y, width, height)
 }
 
 #[cfg(test)]
@@ -911,6 +1091,122 @@ mod tests {
 
     fn any_font() -> bool {
         test_font().is_some()
+    }
+
+    #[test]
+    fn shaped_runs_reuse_only_identical_text_and_style_in_one_font_generation() {
+        let font = test_font().expect("font");
+        let mut cache = FontCache::new(font.clone());
+        let style = TextStyle::new(12.0, 2.0, Some("ja")).expect("style");
+        let text = "AV To";
+        let mut run = Run {
+            cache: &mut cache,
+            style: &style,
+        };
+        let original = run.shape(text).expect("cached run");
+        assert!(Arc::ptr_eq(&original, &run.shape(text).expect("hit")));
+        assert!(run.cache.glyphs.is_empty(), "shaping does not rasterize");
+        assert!(!Arc::ptr_eq(
+            &original,
+            &run.shape("To AV").expect("other text")
+        ));
+        for (size, scale, language) in [
+            (24.0, 2.0, "ja"),
+            (12.0, 1.0, "ja"),
+            (12.0, 2.0, "en"),
+            (24.0, 1.0, "ja"),
+        ] {
+            let style = TextStyle::new(size, scale, Some(language)).expect("style");
+            let mut run = Run {
+                cache: &mut cache,
+                style: &style,
+            };
+            assert!(!Arc::ptr_eq(
+                &original,
+                &run.shape(text).expect("other style")
+            ));
+        }
+        let mut next_generation = FontCache::new(font.clone());
+        let mut run = Run {
+            cache: &mut next_generation,
+            style: &style,
+        };
+        let fresh = run.shape(text).expect("fresh generation");
+        assert!(!Arc::ptr_eq(&original, &fresh));
+        assert_eq!(original.origins, fresh.origins);
+    }
+
+    #[test]
+    fn repeated_mask_reuses_coverage_and_skips_glyph_cache() {
+        let mut cache = FontCache::new(test_font().expect("font").clone());
+        let style = TextStyle::new(24.0, 1.0, None).expect("style");
+        let mut run = Run {
+            cache: &mut cache,
+            style: &style,
+        };
+        let mut coverage = Vec::new();
+        let text = "AV To";
+        let expected = compose_mask(&mut coverage, text, None, &mut run);
+        let expected_bytes = coverage.clone();
+        assert_eq!(run.mask(text, &mut coverage), expected);
+        assert_eq!(coverage, expected_bytes);
+
+        run.cache.glyphs.clear();
+        run.cache.glyph_bytes = 0;
+        let ptr = coverage.as_ptr();
+        assert_eq!(run.mask(text, &mut coverage), expected);
+        assert_eq!(coverage, expected_bytes);
+        assert_eq!(coverage.as_ptr(), ptr, "the caller's allocation is reused");
+        assert!(
+            run.cache.glyphs.is_empty(),
+            "the warm mask skips glyph lookups"
+        );
+    }
+
+    #[test]
+    fn shaped_cache_bounds_entries_text_and_mask_bytes() {
+        let mut cache = FontCache::new(test_font().expect("font").clone());
+        let style = TextStyle::new(64.0, 1.0, None).expect("style");
+        let mut run = Run {
+            cache: &mut cache,
+            style: &style,
+        };
+        for i in 0..SHAPED_SLOTS * 2 {
+            assert!(run.shape(&format!("label {i}")).is_some());
+        }
+        assert!(run.cache.shaped.len() <= SHAPED_SLOTS as usize);
+        assert!(run.shape(&"W".repeat(SHAPED_TEXT_CAP + 1)).is_none());
+        let text = "W".repeat(100);
+        let shaped = run.shape(&text).expect("small text");
+        let mut coverage = Vec::new();
+        run.mask(&text, &mut coverage);
+        assert!(coverage.len() > SHAPED_MASK_CAP);
+        assert!(
+            shaped.mask.get().is_none(),
+            "large coverage is not retained"
+        );
+    }
+
+    #[test]
+    fn fallback_hits_respect_size_scale_and_language() {
+        let mut cache = FontCache::new(test_font().expect("font").clone());
+        let character = '\u{10fffd}';
+        assert_eq!(cache.font.lookup_glyph_index(character), 0);
+        for (index, (size, scale, language)) in [
+            (12.0, 1.0, "ja"),
+            (24.0, 1.0, "ja"),
+            (12.0, 2.0, "ja"),
+            (12.0, 1.0, "en"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let style = TextStyle::new(size, scale, Some(language)).expect("style");
+            cache.fallbacks.insert((character, style.key), Some(index));
+        }
+        for (key, expected) in cache.fallbacks.clone() {
+            assert_eq!(cache.face_index(&key), expected);
+        }
     }
 
     #[test]
@@ -962,6 +1258,9 @@ mod tests {
 
     #[test]
     fn coverage_pool_is_bounded() {
+        COVERAGE_POOL.with(|pool| pool.borrow_mut().clear());
+        reclaim_coverage(Vec::with_capacity(REUSABLE_COVERAGE_CAP + 1));
+        assert_eq!(pooled_coverage_buffers(), 0);
         for _ in 0..COVERAGE_POOL_CAP + 8 {
             reclaim_coverage(Vec::new());
         }
@@ -1037,7 +1336,7 @@ mod tests {
                     .horizontal_kern(chars[i - 1], c, px)
                     .unwrap_or(0.0);
             }
-            let face = cache.face_index(c);
+            let face = cache.face_index(&glyph_key(c, px.to_bits()));
             sum += cache.face(face).metrics(c, px).advance_width;
         }
         sum
@@ -1107,8 +1406,7 @@ mod tests {
         );
     }
 
-    /// Reference nearest-caret search for the shaped origins; `char_index_at` streams the same
-    /// comparison without allocating.
+    /// Reference nearest-caret search for the shaped origins.
     fn nearest_caret(origins: &[f32], x: f32) -> usize {
         let mut best = 0usize;
         let mut best_distance = f32::INFINITY;
@@ -1129,8 +1427,6 @@ mod tests {
         }
         for size in [13.0f32, 16.0] {
             for text in sample_strings() {
-                // Shaping once per string: `char_index_at` now streams the pen instead of
-                // re-shaping the whole run, so this stays linear per call.
                 let carets = caret_positions(&text, size).expect("carets");
                 for (index, &x) in carets.iter().enumerate() {
                     assert_eq!(
@@ -1209,6 +1505,17 @@ mod tests {
         }
     }
 
+    fn glyph_key(character: char, size: u32) -> GlyphKey {
+        (
+            character,
+            RunKey {
+                size,
+                scale: 1.0f32.to_bits(),
+                language: None,
+            },
+        )
+    }
+
     #[test]
     fn glyph_cache_evicts_coldest_entry_first() {
         let mut glyphs = FastMap::default();
@@ -1217,14 +1524,17 @@ mod tests {
         for (ch, used) in [('a', 10u64), ('b', 20), ('c', 30)] {
             let entry = fake_glyph(4, used);
             bytes += entry.mask.coverage.len();
-            glyphs.insert((ch, px), entry);
+            glyphs.insert(glyph_key(ch, px), entry);
         }
         // One byte over the cap once the payload is counted: a single eviction must restore it.
         let incoming = GLYPH_BYTE_CAP - bytes + 1;
         assert!(evict_for_glyph(&mut glyphs, &mut bytes, incoming));
-        assert!(!glyphs.contains_key(&('a', px)), "coldest entry evicted");
-        assert!(glyphs.contains_key(&('b', px)));
-        assert!(glyphs.contains_key(&('c', px)));
+        assert!(
+            !glyphs.contains_key(&glyph_key('a', px)),
+            "coldest entry evicted"
+        );
+        assert!(glyphs.contains_key(&glyph_key('b', px)));
+        assert!(glyphs.contains_key(&glyph_key('c', px)));
         assert_eq!(bytes, 8, "byte count drops by the evicted coverage");
         assert!(bytes + incoming <= GLYPH_BYTE_CAP, "byte cap restored");
     }
@@ -1237,12 +1547,15 @@ mod tests {
         for (index, used) in [('a', 1u64), ('b', 2), ('c', 3), ('d', 4)] {
             let entry = fake_glyph(3, used);
             bytes += entry.mask.coverage.len();
-            glyphs.insert((index, px), entry);
+            glyphs.insert(glyph_key(index, px), entry);
         }
         let incoming = GLYPH_BYTE_CAP - 5; // only 5 bytes of cached coverage may remain
         assert!(evict_for_glyph(&mut glyphs, &mut bytes, incoming));
         assert_eq!(glyphs.len(), 1, "three cold entries evicted");
-        assert!(glyphs.contains_key(&('d', px)), "hottest entry survives");
+        assert!(
+            glyphs.contains_key(&glyph_key('d', px)),
+            "hottest entry survives"
+        );
         assert_eq!(bytes, 3);
         assert!(bytes + incoming <= GLYPH_BYTE_CAP);
     }
@@ -1254,12 +1567,15 @@ mod tests {
         for index in 0..CACHE_LIMIT {
             let entry = fake_glyph(1, index as u64);
             bytes += entry.mask.coverage.len();
-            glyphs.insert(('a', index as u32), entry);
+            glyphs.insert(glyph_key('a', index as u32), entry);
         }
         assert!(evict_for_glyph(&mut glyphs, &mut bytes, 1));
         assert_eq!(glyphs.len(), CACHE_LIMIT - 1, "entry cap restored");
-        assert!(!glyphs.contains_key(&('a', 0)), "lowest tick evicted");
-        assert!(glyphs.contains_key(&('a', 1)));
+        assert!(
+            !glyphs.contains_key(&glyph_key('a', 0)),
+            "lowest tick evicted"
+        );
+        assert!(glyphs.contains_key(&glyph_key('a', 1)));
         assert_eq!(bytes, CACHE_LIMIT - 1);
     }
 
@@ -1281,7 +1597,7 @@ mod tests {
         let px = 16.0f32.to_bits();
         for index in 0..CACHE_LIMIT {
             advances.insert(
-                ('a', index as u32),
+                glyph_key('a', index as u32),
                 AdvanceEntry {
                     width: 1.0,
                     used: index as u64,
@@ -1292,15 +1608,15 @@ mod tests {
         evict_for_advance(&mut advances);
         assert_eq!(advances.len(), CACHE_LIMIT - 1);
         assert!(
-            !advances.contains_key(&('a', 0)),
+            !advances.contains_key(&glyph_key('a', 0)),
             "coldest measurement evicted"
         );
         assert!(
-            advances.contains_key(&('a', 1)),
+            advances.contains_key(&glyph_key('a', 1)),
             "recent measurements survive"
         );
         advances.insert(
-            ('b', px),
+            glyph_key('b', px),
             AdvanceEntry {
                 width: 2.0,
                 used: CACHE_LIMIT as u64,
@@ -1381,20 +1697,26 @@ mod preferred_family_tests {
         let primary =
             Font::from_bytes(&bundled[..], FontSettings::default()).expect("bundled font");
         let mut cache = super::FontCache::new(primary);
+        let style = super::TextStyle::new(16.0, 1.0, None).expect("style");
+        let key = |character| (character, style.key.clone());
         assert_eq!(
             cache.font.lookup_glyph_index('\u{2801}'),
             0,
             "premise: the bundled face has no braille"
         );
         assert_eq!(
-            cache.face_index('a'),
+            cache.face_index(&key('a')),
             None,
             "mapped text stays on the chosen face"
         );
         // No installed face maps a plane-16 private codepoint, so it keeps the chosen face and draws as before.
-        assert_eq!(cache.face_index('\u{10fffd}'), None);
-        let found = cache.face_index('\u{2801}');
-        assert_eq!(found, cache.face_index('\u{2801}'), "the answer is cached");
+        assert_eq!(cache.face_index(&key('\u{10fffd}')), None);
+        let found = cache.face_index(&key('\u{2801}'));
+        assert_eq!(
+            found,
+            cache.face_index(&key('\u{2801}')),
+            "the answer is cached"
+        );
         match found {
             Some(index) => {
                 let face = cache.face(Some(index));

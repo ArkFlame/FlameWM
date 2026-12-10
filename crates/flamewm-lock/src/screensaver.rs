@@ -67,6 +67,23 @@ impl Screensaver {
         }
     }
 
+    /// Time left until the next phase change, measured from the current idle or active
+    /// counters. `None` when no change is pending: `DisplayOff`, or the timer for the
+    /// current phase is "never". The lock loop turns this into a one-shot wake deadline,
+    /// so the phase change needs no polling timer. Zero means the change is already due.
+    #[must_use]
+    pub fn time_to_next_phase(&self) -> Option<Duration> {
+        match self.phase {
+            Phase::Visible => {
+                minutes(self.config.after_lock_minutes).map(|after| after.saturating_sub(self.idle))
+            }
+            Phase::RibbonsActive => {
+                minutes(self.config.display_off_minutes).map(|off| off.saturating_sub(self.active))
+            }
+            Phase::DisplayOff => None,
+        }
+    }
+
     /// Records one input. Returns `true` when the input woke the screen and must
     /// not reach the lock UI; `false` when the input is an ordinary input.
     pub fn input(&mut self) -> bool {
@@ -182,6 +199,45 @@ mod tests {
         assert!(!saver.input());
         assert_eq!(saver.tick(minute()), None, "idle restarted by the input");
         assert_eq!(saver.tick(minute()), Some(Phase::RibbonsActive));
+    }
+
+    #[test]
+    fn deadline_counts_down_to_the_phase_change() {
+        let mut saver = Screensaver::new(config(SaverMode::Ribbons, 2, 3));
+        assert_eq!(saver.time_to_next_phase(), Some(Duration::from_secs(120)));
+        saver.tick(minute());
+        assert_eq!(saver.time_to_next_phase(), Some(minute()));
+        assert_eq!(saver.tick(minute()), Some(Phase::RibbonsActive));
+        assert_eq!(saver.time_to_next_phase(), Some(minute() * 3));
+        saver.tick(minute());
+        assert_eq!(saver.time_to_next_phase(), Some(minute() * 2));
+        assert_eq!(saver.tick(minute() * 2), Some(Phase::DisplayOff));
+        assert_eq!(
+            saver.time_to_next_phase(),
+            None,
+            "DisplayOff has no deadline"
+        );
+    }
+
+    #[test]
+    fn deadline_is_none_when_the_timer_is_never() {
+        let saver = Screensaver::new(config(SaverMode::Ribbons, 0, 1));
+        assert_eq!(saver.time_to_next_phase(), None);
+        let mut ribbons = Screensaver::new(config(SaverMode::Ribbons, 1, 0));
+        ribbons.tick(minute());
+        assert_eq!(
+            ribbons.time_to_next_phase(),
+            None,
+            "0 display-off runs forever"
+        );
+    }
+
+    #[test]
+    fn input_restores_the_full_deadline() {
+        let mut saver = Screensaver::new(config(SaverMode::Ribbons, 2, 0));
+        saver.tick(minute());
+        assert!(!saver.input());
+        assert_eq!(saver.time_to_next_phase(), Some(minute() * 2));
     }
 
     #[test]

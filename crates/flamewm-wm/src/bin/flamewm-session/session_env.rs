@@ -213,7 +213,7 @@ impl SessionRegistry {
     }
 
     /// Values published by other sessions that are still alive. When two live sessions claim the
-    /// same key the newer one (higher pid) wins. Entries of dead sessions are removed.
+    /// same key the newer one (higher pid) wins. Dead entries are left for startup cleanup.
     pub(super) fn other_claims(&self) -> BTreeMap<String, String> {
         self.other_claims_with(proc_alive, proc_starttime)
     }
@@ -223,7 +223,7 @@ impl SessionRegistry {
         live: impl Fn(u32) -> bool,
         starttime: impl Fn(u32) -> Option<u64>,
     ) -> BTreeMap<String, String> {
-        let (alive, _) = self.partition(live, starttime);
+        let (alive, _) = self.partition(live, starttime, false);
         let peers: Vec<(u32, String)> = alive
             .into_iter()
             .filter(|(pid, _)| *pid != self.pid)
@@ -232,8 +232,8 @@ impl SessionRegistry {
     }
 
     /// Start-of-session cleanup: removes the files of dead sessions and returns the `KEY=VALUE`
-    /// assignments they published, minus any a live session still claims. Runs before the capture,
-    /// so a crashed session's values are not recorded as this session's `previous`.
+    /// assignments they published, minus any a live session still claims. The caller filters these
+    /// from the captured restore baseline.
     pub(super) fn prune_dead(&self) -> Vec<String> {
         self.prune_dead_with(proc_alive, proc_starttime)
     }
@@ -243,16 +243,16 @@ impl SessionRegistry {
         live: impl Fn(u32) -> bool,
         starttime: impl Fn(u32) -> Option<u64>,
     ) -> Vec<String> {
-        let (alive, dead) = self.partition(live, starttime);
+        let (alive, dead) = self.partition(live, starttime, true);
         unclaimed_assignments(&alive, &dead)
     }
 
-    /// Reads every registry file and splits them into (alive, dead) by the injected checks. Dead
-    /// files are unlinked here.
+    /// Reads every registry file and splits them into (alive, dead) by the injected checks.
     fn partition(
         &self,
         live: impl Fn(u32) -> bool,
         starttime: impl Fn(u32) -> Option<u64>,
+        prune: bool,
     ) -> (Vec<(u32, String)>, Vec<(u32, String)>) {
         let mut alive = Vec::new();
         let mut dead = Vec::new();
@@ -263,7 +263,9 @@ impl SessionRegistry {
             if entry_alive(pid, &text, &live, &starttime) {
                 alive.push((pid, text));
             } else {
-                let _ = fs::remove_file(&path);
+                if prune {
+                    let _ = fs::remove_file(&path);
+                }
                 dead.push((pid, text));
             }
         }
@@ -414,20 +416,9 @@ impl ActivationEnvironmentSnapshot {
         {
             return Err("busctl unavailable".to_owned());
         }
-        let output = output_bounded(
-            Command::new("systemctl").args(["--user", "show-environment"]),
-            PRE_WM_COMMAND_LIMIT,
-        )
-        .map_err(|_| "systemctl user environment unavailable".to_owned())?;
-        if !output.status.success() {
-            return Err(format!(
-                "systemctl show-environment exited with {}",
-                output.status
-            ));
-        }
         Ok(Self::from_show_environment(
             keys,
-            &String::from_utf8_lossy(&output.stdout),
+            &current_user_environment()?,
         ))
     }
 
@@ -439,11 +430,10 @@ impl ActivationEnvironmentSnapshot {
             "/org/freedesktop/systemd1".to_owned(),
             "org.freedesktop.systemd1.Manager".to_owned(),
             "UnsetAndSetEnvironment".to_owned(),
-            "as".to_owned(),
+            "asas".to_owned(),
             self.keys.len().to_string(),
         ];
         arguments.extend(self.keys.iter().cloned());
-        arguments.push("as".to_owned());
         arguments.push(self.previous.len().to_string());
         arguments.extend(self.previous.iter().cloned());
         arguments
@@ -665,13 +655,7 @@ pub(super) fn sync_activation_environment(
     let inherited = env::vars().collect::<BTreeMap<_, _>>();
     let assignments = activation_assignments(environment, &inherited);
     let keys = activation_assignment_keys(&assignments);
-    // Dead sessions are pruned before the capture: a crashed session's values still sit in the user
-    // manager and must not be recorded as this session's `previous`.
     let registry = SessionRegistry::from_runtime_dir();
-    let dead = registry
-        .as_ref()
-        .map(SessionRegistry::prune_dead)
-        .unwrap_or_default();
     let mut snapshot = match ActivationEnvironmentSnapshot::capture(keys) {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -681,6 +665,12 @@ pub(super) fn sync_activation_environment(
             return None;
         }
     };
+    // A crashed session's values may still be in the manager. Keep the registry evidence if the
+    // capture fails, and otherwise exclude those values from this session's restore baseline.
+    let dead = registry
+        .as_ref()
+        .map(SessionRegistry::prune_dead)
+        .unwrap_or_default();
     snapshot
         .previous
         .retain(|assignment| !dead.contains(assignment));
@@ -819,7 +809,7 @@ mod competing_session_tests {
     }
 
     #[test]
-    fn registry_reports_live_peers_and_prunes_dead_ones() {
+    fn registry_peer_lookup_preserves_dead_entries_until_startup_prunes_them() {
         let dir = env::temp_dir().join(format!("flamewm-activation-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let me = SessionRegistry {
@@ -843,6 +833,8 @@ mod competing_session_tests {
             claims.get("XDG_SESSION_TYPE").map(String::as_str),
             Some("x11")
         );
+        assert!(dir.join("4000000000.env").exists());
+        assert_eq!(me.prune_dead(), vec!["DISPLAY=:9".to_owned()]);
         assert!(!dir.join("4000000000.env").exists());
 
         me.withdraw();

@@ -306,6 +306,31 @@ fn warm_candidates_hit_memo_without_new_miss() {
 }
 
 #[test]
+fn repeated_unresolvable_name_is_negatively_cached() {
+    let index = IconLookupIndex::new(
+        Vec::new(),
+        vec!["hicolor".to_owned()],
+        HashMap::new(),
+        HashMap::new(),
+        9,
+    );
+    let first = index.candidates("no-such-icon-anywhere", 32);
+    assert!(first.is_empty(), "nothing resolves in an empty index");
+    let (_, cold_misses) = index.stats();
+    for _ in 0..4 {
+        assert!(index.candidates("no-such-icon-anywhere", 32).is_empty());
+    }
+    let (hits, misses) = index.stats();
+    assert_eq!(misses, cold_misses, "a miss is memoized, never re-resolved");
+    assert_eq!(hits, 4, "each repeat of the miss is served from the memo");
+    assert_eq!(
+        index.memo_len(),
+        1,
+        "the empty result occupies one memo slot"
+    );
+}
+
+#[test]
 fn needs_rebuild_bumps_generation_when_watch_mtime_is_stale() {
     let root = fixture_root("rebuild-gen", line!());
     fs::create_dir_all(&root).expect("watch root");

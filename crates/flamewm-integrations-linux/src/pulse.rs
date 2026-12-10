@@ -20,10 +20,10 @@ use pulse::time::MonotonicTs;
 use pulse::volume::{ChannelVolumes, Volume};
 
 const APPLICATION_NAME: &str = "FlameWM";
+/// Parks the retry timer until a connection schedules the real delay.
 const RETRY_TIMER_SEED: Duration = Duration::from_secs(86_400);
-/// Keep-alive probe once the fast reconnect backoff is exhausted. Without it the adapter stops
-/// retrying permanently, so a backend started later in the session is never picked up. The first
-/// probe stays at 5 s, then backs off exponentially up to 60 s; a successful connection resets it.
+/// Keep-alive probe once the fast reconnect backoff is exhausted (see `PulseController`): the first
+/// probe is 5 s, then exponential up to 60 s, reset by a successful connection.
 const STREAM_TEXT_MAX_CHARS: usize = 128;
 
 type SnapshotCallback = dyn FnMut(AudioSnapshot) + Send + 'static;
@@ -335,20 +335,14 @@ fn install_context_locked(
         ) {
             return;
         }
-        let should_reconcile = {
-            let mut controller = lock(&subscription_controller);
-            controller.subscription_event(generation)
-                && controller.take_reconcile_intent(generation).is_some()
-        };
-        if should_reconcile {
-            request_reconcile(
-                &subscription_context,
-                &subscription_controller,
-                &subscription_snapshot,
-                &subscription_timer,
-                generation,
-            );
-        }
+        // The gate inside `request_reconcile` coalesces bursts into one rerun.
+        request_reconcile(
+            &subscription_context,
+            &subscription_controller,
+            &subscription_snapshot,
+            &subscription_timer,
+            generation,
+        );
     })));
 
     context
@@ -407,6 +401,47 @@ fn context_state_changed(
     }
 }
 
+/// Everything one reconcile pass needs, cloned into each libpulse list callback. Weak handles mean
+/// a callback that outlives the adapter does nothing.
+#[derive(Clone)]
+struct Reconciler {
+    context: Weak<RefCell<Option<Context>>>,
+    controller: Arc<Mutex<PulseController>>,
+    on_snapshot: Arc<Mutex<Box<SnapshotCallback>>>,
+    timer: Weak<RefCell<Option<PulseTimer>>>,
+    generation: u64,
+}
+
+impl Reconciler {
+    fn abort(&self) {
+        lock(&self.controller).reconcile_aborted(self.generation);
+    }
+
+    /// Publishes the completed lists, then runs one more pass if triggers arrived meanwhile.
+    fn finish(&self, endpoints: Vec<AudioEndpointSnapshot>, streams: Vec<AudioStreamSnapshot>) {
+        let server_generation = lock(&self.controller).server_generation();
+        let applied = lock(&self.controller).reconcile(
+            endpoints,
+            streams,
+            self.generation,
+            server_generation,
+        );
+        if applied {
+            emit_snapshot(&self.controller, &self.on_snapshot);
+        }
+        let rerun = lock(&self.controller).take_pending_reconcile(self.generation);
+        if rerun {
+            request_reconcile(
+                &self.context,
+                &self.controller,
+                &self.on_snapshot,
+                &self.timer,
+                self.generation,
+            );
+        }
+    }
+}
+
 fn request_reconcile(
     context_slot: &Weak<RefCell<Option<Context>>>,
     controller: &Arc<Mutex<PulseController>>,
@@ -414,29 +449,38 @@ fn request_reconcile(
     timer: &Weak<RefCell<Option<PulseTimer>>>,
     generation: u64,
 ) {
-    if lock(controller).generation() != generation {
+    let reconciler = Reconciler {
+        context: context_slot.clone(),
+        controller: Arc::clone(controller),
+        on_snapshot: Arc::clone(on_snapshot),
+        timer: timer.clone(),
+        generation,
+    };
+    let started = lock(controller).request_reconcile(generation);
+    if !started {
         return;
     }
     let Some(context_slot) = context_slot.upgrade() else {
+        reconciler.abort();
         return;
     };
     let Some(introspector) = introspector(&context_slot) else {
+        reconciler.abort();
         return;
     };
-    let sink_context = Rc::downgrade(&context_slot);
-    let sink_controller = Arc::clone(controller);
-    let sink_snapshot = Arc::clone(on_snapshot);
-    let sink_timer = timer.clone();
+    let server_reconciler = reconciler.clone();
     let _operation = introspector.get_server_info(move |server| {
         let Some(sink_name) = server.default_sink_name.as_ref() else {
-            mark_disconnected(&sink_controller, &sink_snapshot, &sink_timer, generation);
+            mark_disconnected(
+                &server_reconciler.controller,
+                &server_reconciler.on_snapshot,
+                &server_reconciler.timer,
+                server_reconciler.generation,
+            );
             return;
         };
         request_audio_lists(
-            &sink_context,
-            &sink_controller,
-            &sink_snapshot,
-            generation,
+            &server_reconciler,
             sink_name.to_string(),
             server
                 .default_source_name
@@ -448,20 +492,16 @@ fn request_reconcile(
 }
 
 fn request_audio_lists(
-    context_slot: &Weak<RefCell<Option<Context>>>,
-    controller: &Arc<Mutex<PulseController>>,
-    on_snapshot: &Arc<Mutex<Box<SnapshotCallback>>>,
-    generation: u64,
+    reconciler: &Reconciler,
     default_sink_name: String,
     default_source_name: String,
 ) {
-    if lock(controller).generation() != generation {
-        return;
-    }
-    let Some(context_slot) = context_slot.upgrade() else {
+    let Some(context_slot) = reconciler.context.upgrade() else {
+        reconciler.abort();
         return;
     };
     let Some(introspector) = introspector(&context_slot) else {
+        reconciler.abort();
         return;
     };
     let state = Arc::new(Mutex::new(ReconcileState {
@@ -471,35 +511,15 @@ fn request_audio_lists(
         streams: Vec::new(),
         pending: 3,
     }));
-    request_sink_list(
-        &introspector,
-        Arc::clone(&state),
-        Arc::clone(controller),
-        Arc::clone(on_snapshot),
-        generation,
-    );
-    request_source_list(
-        &introspector,
-        Arc::clone(&state),
-        Arc::clone(controller),
-        Arc::clone(on_snapshot),
-        generation,
-    );
-    request_stream_list(
-        &introspector,
-        state,
-        Arc::clone(controller),
-        Arc::clone(on_snapshot),
-        generation,
-    );
+    request_sink_list(&introspector, Arc::clone(&state), reconciler.clone());
+    request_source_list(&introspector, Arc::clone(&state), reconciler.clone());
+    request_stream_list(&introspector, state, reconciler.clone());
 }
 
 fn request_sink_list(
     introspector: &pulse::context::introspect::Introspector,
     state: Arc<Mutex<ReconcileState>>,
-    controller: Arc<Mutex<PulseController>>,
-    on_snapshot: Arc<Mutex<Box<SnapshotCallback>>>,
-    generation: u64,
+    reconciler: Reconciler,
 ) {
     let _operation = introspector.get_sink_info_list(move |result| match result {
         ListResult::Item(info) => {
@@ -519,16 +539,14 @@ fn request_sink_list(
                 is_default,
             });
         }
-        _ => complete_audio_list(&state, &controller, &on_snapshot, generation),
+        _ => complete_audio_list(&state, &reconciler),
     });
 }
 
 fn request_source_list(
     introspector: &pulse::context::introspect::Introspector,
     state: Arc<Mutex<ReconcileState>>,
-    controller: Arc<Mutex<PulseController>>,
-    on_snapshot: Arc<Mutex<Box<SnapshotCallback>>>,
-    generation: u64,
+    reconciler: Reconciler,
 ) {
     let _operation = introspector.get_source_info_list(move |result| match result {
         ListResult::Item(info) => {
@@ -548,16 +566,14 @@ fn request_source_list(
                 is_default,
             });
         }
-        _ => complete_audio_list(&state, &controller, &on_snapshot, generation),
+        _ => complete_audio_list(&state, &reconciler),
     });
 }
 
 fn request_stream_list(
     introspector: &pulse::context::introspect::Introspector,
     state: Arc<Mutex<ReconcileState>>,
-    controller: Arc<Mutex<PulseController>>,
-    on_snapshot: Arc<Mutex<Box<SnapshotCallback>>>,
-    generation: u64,
+    reconciler: Reconciler,
 ) {
     let _operation = introspector.get_sink_input_info_list(move |result| match result {
         ListResult::Item(info) => lock(&state).streams.push(stream_snapshot_from_proplist(
@@ -568,16 +584,11 @@ fn request_stream_list(
             info.mute,
             |key| info.proplist.get_str(key),
         )),
-        _ => complete_audio_list(&state, &controller, &on_snapshot, generation),
+        _ => complete_audio_list(&state, &reconciler),
     });
 }
 
-fn complete_audio_list(
-    state: &Arc<Mutex<ReconcileState>>,
-    controller: &Arc<Mutex<PulseController>>,
-    on_snapshot: &Arc<Mutex<Box<SnapshotCallback>>>,
-    generation: u64,
-) {
+fn complete_audio_list(state: &Arc<Mutex<ReconcileState>>, reconciler: &Reconciler) {
     let completed = {
         let mut state = lock(state);
         state.pending = state.pending.saturating_sub(1);
@@ -589,10 +600,7 @@ fn complete_audio_list(
         })
     };
     if let Some((endpoints, streams)) = completed {
-        let server_generation = lock(controller).server_generation();
-        if lock(controller).reconcile(endpoints, streams, generation, server_generation) {
-            emit_snapshot(controller, on_snapshot);
-        }
+        reconciler.finish(endpoints, streams);
     }
 }
 

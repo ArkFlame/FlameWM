@@ -317,6 +317,23 @@ impl State {
         super::resize_pacing::frame_period(ceiling_mhz)
     }
 
+    /// Output frame clock hook: called once per completed flip with the flip instant. It becomes
+    /// the vblank grid anchor for every paced repaint, and a trailing paint whose deadline already
+    /// passed is served on this flip instead of waiting for the armed timer. Coalesced: a flip with
+    /// nothing due costs one gate write and no redraw request.
+    #[allow(dead_code)] // Called by the drm flip hook once docs/fusion/hunks/resize-pacing.md lands.
+    pub fn note_output_flip(&self, at: std::time::Instant) {
+        let mut gate = self.resize_pacing.get();
+        gate.note_output_flip(at);
+        let due = gate.take_due(at).is_some();
+        self.resize_pacing.set(gate);
+        if due {
+            self.redraw_dirty.set(true);
+            self.request_winit_frame();
+            self.ping_drm();
+        }
+    }
+
     /// Pings the tty backend; a closed source only reports an error, which is nothing the
     /// compositor can act on. The ping coalesces in the kernel.
     fn ping_drm(&self) {

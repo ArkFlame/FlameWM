@@ -51,6 +51,7 @@ fn pack_rows(
     bpp: usize,
     masks: [u32; 3],
     little: bool,
+    dim: bool,
 ) -> Result<()> {
     let source_stride = (image.width as usize)
         .checked_mul(4)
@@ -82,20 +83,25 @@ fn pack_rows(
     for (row, pixels) in source.chunks_exact(source_stride).enumerate() {
         let row_offset = row * stride;
         for (column, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
-            let red = if exact[0] {
-                u32::from(pixel[0]) << shifts[0]
+            let [r, g, b] = if dim {
+                [pixel[0] / 2, pixel[1] / 2, pixel[2] / 2]
             } else {
-                pack_color(pixel[0], masks[0])
+                [pixel[0], pixel[1], pixel[2]]
+            };
+            let red = if exact[0] {
+                u32::from(r) << shifts[0]
+            } else {
+                pack_color(r, masks[0])
             };
             let green = if exact[1] {
-                u32::from(pixel[1]) << shifts[1]
+                u32::from(g) << shifts[1]
             } else {
-                pack_color(pixel[1], masks[1])
+                pack_color(g, masks[1])
             };
             let blue = if exact[2] {
-                u32::from(pixel[2]) << shifts[2]
+                u32::from(b) << shifts[2]
             } else {
-                pack_color(pixel[2], masks[2])
+                pack_color(b, masks[2])
             };
             let value = red | green | blue;
             let offset = row_offset + column * pixel_bytes;
@@ -120,6 +126,7 @@ fn put_image<C: Connection>(
     pixmap: u32,
     gc: u32,
     image: &Image,
+    dim: bool,
 ) -> Result<()> {
     let root = &conn.setup().roots[screen];
     let visual = root
@@ -173,6 +180,7 @@ fn put_image<C: Connection>(
             bpp,
             masks,
             little,
+            dim,
         )?;
         conn.put_image(
             ImageFormat::Z_PIXMAP,
@@ -298,14 +306,20 @@ impl<'a, C: Connection + EventFd> Overlay<'a, C> {
         let width = u16::try_from(image.width).map_err(|_| "image too wide")?;
         let height = u16::try_from(image.height).map_err(|_| "image too tall")?;
         let original = conn.generate_id().map_err(err)?;
-        let backdrop = conn.generate_id().map_err(err)?;
+        let backdrop = if dim {
+            conn.generate_id().map_err(err)?
+        } else {
+            original
+        };
         let work = conn.generate_id().map_err(err)?;
         let gc = conn.generate_id().map_err(err)?;
         let win = conn.generate_id().map_err(err)?;
         conn.create_pixmap(root.root_depth, original, root.root, width, height)
             .map_err(err)?;
-        conn.create_pixmap(root.root_depth, backdrop, root.root, width, height)
-            .map_err(err)?;
+        if dim {
+            conn.create_pixmap(root.root_depth, backdrop, root.root, width, height)
+                .map_err(err)?;
+        }
         conn.create_pixmap(root.root_depth, work, root.root, width, height)
             .map_err(err)?;
         conn.create_gc(
@@ -316,13 +330,10 @@ impl<'a, C: Connection + EventFd> Overlay<'a, C> {
                 .graphics_exposures(0),
         )
         .map_err(err)?;
-        put_image(conn, screen, original, gc, image)?;
+        put_image(conn, screen, original, gc, image, false)?;
         if dim {
             // `backdrop` is always the dim frame; `original` always keeps the bright frame.
-            put_image(conn, screen, backdrop, gc, &shade(image))?;
-        } else {
-            conn.copy_area(original, backdrop, gc, 0, 0, 0, 0, width, height)
-                .map_err(err)?;
+            put_image(conn, screen, backdrop, gc, image, true)?;
         }
         conn.copy_area(backdrop, work, gc, 0, 0, 0, 0, width, height)
             .map_err(err)?;
@@ -477,7 +488,9 @@ impl<C: Connection> Drop for Overlay<'_, C> {
         let _ = self.conn.destroy_window(self.win);
         let _ = self.conn.free_gc(self.gc);
         let _ = self.conn.free_pixmap(self.work);
-        let _ = self.conn.free_pixmap(self.backdrop);
+        if self.backdrop != self.original {
+            let _ = self.conn.free_pixmap(self.backdrop);
+        }
         let _ = self.conn.free_pixmap(self.original);
         let _ = self.conn.flush();
     }
@@ -495,23 +508,6 @@ fn sym<C: Connection>(conn: &C, keycode: u8) -> u32 {
 const LABEL_H: i32 = 18;
 const GLYPH_W: u32 = 6;
 
-/// Pixel-wise 50% shade of a frame: the backdrop that makes the selected rectangle stand out.
-#[must_use]
-pub fn shade(image: &Image) -> Image {
-    let rgba = image
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|px| [px[0] / 2, px[1] / 2, px[2] / 2, px[3]])
-        .collect();
-    Image {
-        width: image.width,
-        height: image.height,
-        rgba,
-    }
-}
-
 /// Nearest-neighbour resample to `width` x `height`, or `None` when the frame already has that
 /// size or its bytes do not match its geometry. The overlay is root-sized, so a denser output is
 /// shown resampled while the selection still maps back onto the original pixels.
@@ -521,11 +517,14 @@ pub fn fit(image: &Image, width: u32, height: u32) -> Option<Image> {
         return None;
     }
     let (sw, sh) = (image.width as usize, image.height as usize);
-    if sw == 0 || sh == 0 || image.rgba.len() != sw * sh * 4 {
+    if image.rgba.len()
+        != crate::capture::bounded_frame_len(sw.checked_mul(4)?, image.height).ok()?
+    {
         return None;
     }
     let (dw, dh) = (width as usize, height as usize);
-    let mut rgba = Vec::with_capacity(dw * dh * 4);
+    let mut rgba =
+        Vec::with_capacity(crate::capture::bounded_frame_len(dw.checked_mul(4)?, height).ok()?);
     for y in 0..dh {
         let row = (y * sh / dh) * sw * 4;
         for x in 0..dw {
@@ -680,15 +679,16 @@ pub fn select_region<C: Connection + EventFd>(
         u32::from(root.width_in_pixels),
         u32::from(root.height_in_pixels),
     );
-    let fitted = fit(full, root_w, root_h);
-    let shown = fitted.as_ref().unwrap_or(full);
-    let mut o = Overlay::new(conn, screen, shown, false, true)?;
+    let mut o = {
+        let fitted = fit(full, root_w, root_h);
+        Overlay::new(conn, screen, fitted.as_ref().unwrap_or(full), false, true)?
+    };
     let pens = make_pens(conn, screen, o.win)?;
     let bounds = Rect {
         x: 0,
         y: 0,
-        w: shown.width,
-        h: shown.height,
+        w: u32::from(o.width),
+        h: u32::from(o.height),
     };
     let mut state = region::SelectionState::default();
     let mut shown_selection: Option<Rect> = None;
@@ -751,8 +751,7 @@ pub fn select_region<C: Connection + EventFd>(
     if pens.text != 0 {
         let _ = conn.free_gc(pens.text);
     }
-    Ok(outcome
-        .map(|r| region::scale_rect(r, (shown.width, shown.height), (full.width, full.height))))
+    Ok(outcome.map(|r| region::scale_rect(r, (bounds.w, bounds.h), (full.width, full.height))))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -928,6 +927,7 @@ pub fn annotate<C: Connection + EventFd>(
     image: Image,
 ) -> Result<Option<Image>> {
     let mut o = Overlay::new(conn, screen, &image, true, false)?;
+    drop(image);
     let mut strokes: Vec<Stroke> = Vec::new();
     let mut current: Option<Stroke> = None;
     let mut tool = Tool::Pen;
@@ -1160,13 +1160,27 @@ mod tests {
     }
 
     #[test]
-    fn shade_halves_colour_and_keeps_alpha() {
+    fn dimmed_rows_halve_colour_without_changing_source() {
         let image = Image {
             width: 1,
             height: 1,
             rgba: vec![200, 100, 51, 255],
         };
-        assert_eq!(shade(&image).rgba, vec![100, 50, 25, 255]);
+        let mut packed = [0; 4];
+        pack_rows(
+            &image,
+            &mut packed,
+            0,
+            1,
+            4,
+            32,
+            [0x00ff_0000, 0x0000_ff00, 0x0000_00ff],
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(packed, [0, 100, 50, 25]);
+        assert_eq!(image.rgba, [200, 100, 51, 255]);
     }
 
     #[test]
@@ -1234,7 +1248,11 @@ mod tests {
             height: 4,
             rgba: vec![200u8, 100, 50, 255].repeat(16),
         };
-        let dimmed = shade(&full);
+        let layout = [0x0000_00ff, 0x0000_ff00, 0x00ff_0000];
+        let mut shown = vec![0; 64];
+        let mut bright = vec![0; 64];
+        pack_rows(&full, &mut shown, 0, 4, 16, 32, layout, true, true).unwrap();
+        pack_rows(&full, &mut bright, 0, 4, 16, 32, layout, true, false).unwrap();
         let bounds = Rect {
             x: 0,
             y: 0,
@@ -1243,20 +1261,16 @@ mod tests {
         };
         let selection = region::confirm((1, 1), (3, 3), bounds).expect("usable drag");
         // Mirrors `Overlay::paint_selection`: restore the bright frame inside the selection.
-        let mut shown = dimmed;
         for y in selection.y..selection.y + selection.h as i32 {
             for x in selection.x..selection.x + selection.w as i32 {
                 let at = (y as usize * 4 + x as usize) * 4;
-                shown.rgba[at..at + 4].copy_from_slice(&full.rgba[at..at + 4]);
+                shown[at..at + 4].copy_from_slice(&bright[at..at + 4]);
             }
         }
         let inside = (1 * 4 + 1) * 4;
         let outside = 0;
-        assert_eq!(
-            &shown.rgba[inside..inside + 4],
-            &full.rgba[inside..inside + 4]
-        );
-        assert_ne!(shown.rgba[outside], full.rgba[outside]);
+        assert_eq!(&shown[inside..inside + 4], &bright[inside..inside + 4]);
+        assert_ne!(shown[outside], bright[outside]);
     }
 
     #[test]
@@ -1290,6 +1304,7 @@ mod memory_tests {
                 32,
                 [0x00ff_0000, 0x0000_ff00, 0x0000_00ff],
                 little,
+                false,
             )
             .unwrap();
             let mut batched = Vec::new();
@@ -1304,6 +1319,7 @@ mod memory_tests {
                     32,
                     [0x00ff_0000, 0x0000_ff00, 0x0000_00ff],
                     little,
+                    false,
                 )
                 .unwrap();
                 batched.extend(buffer);
@@ -1341,6 +1357,7 @@ mod memory_tests {
             16,
             [0xf800, 0x07e0, 0x001f],
             true,
+            false,
         )
         .unwrap();
         assert_eq!(output, [0x00, 0xf8, 0x1f, 0x00]);

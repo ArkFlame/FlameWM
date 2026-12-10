@@ -76,6 +76,20 @@ impl App {
         }
     }
 
+    /// Drops the keyboard modes a focus change would strand: an open context menu, an inline rename (cancelled, the
+    /// old name stays) and every pane's find bar. The key release that would end them goes to another window, so
+    /// nothing here waits for it. The grid is re-fitted because a rename holds the tab strip open.
+    pub fn focus_lost(&mut self) {
+        self.menu = None;
+        self.rename = None;
+        for tab in &mut self.tabs {
+            for pane in tab.root.leaves_mut() {
+                pane.search = None;
+            }
+        }
+        self.sync_grid();
+    }
+
     /// Enter on a typed `/theme` line, outside full-screen programs.
     fn theme_command_submitted(&self, event: &UiKeyEvent) -> bool {
         let enter = matches!(

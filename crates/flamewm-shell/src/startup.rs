@@ -1100,7 +1100,22 @@ fn attach_control_bus_async(
                         attempt.saturating_add(1),
                     );
                 }
-                Err(_) => return flamewm_reactor::FdAction::Continue,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    return flamewm_reactor::FdAction::Continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The worker died before sending a result (panic). Its wake end then reads EOF
+                    // forever, so keeping this source would spin the loop. Retire it and re-arm.
+                    applied.set(true);
+                    eprintln!(
+                        "flamewm-shell: session control bus recovery worker ended without a result"
+                    );
+                    let _ = arm_bus_retry_attempt(
+                        &wake_reactor,
+                        Rc::clone(&wake_state),
+                        attempt.saturating_add(1),
+                    );
+                }
             }
             flamewm_reactor::FdAction::Remove
         })
@@ -1114,27 +1129,42 @@ fn register_signal_source(
     state: &Rc<RefCell<ShellLoop>>,
     client: ControlSignalClient,
 ) -> Result<(), String> {
-    // Leak the client for process lifetime: its pump fd must stay open for the reactor
-    // registration, and the reactor never owns the descriptor.
-    let client: &'static ControlSignalClient = Box::leak(Box::new(client));
+    // The source's closure owns the client through `slot`. The reactor never owns the fd, so the
+    // client must outlive the registration. On failure the client is retired, not leaked: it
+    // moves out of the slot before the source is removed and a zero-delay timer drops it after
+    // calloop has deregistered the fd. A bus re-attach therefore no longer leaks one connection
+    // per failure.
     let watch = client.watch();
+    let slot: Rc<RefCell<Option<ControlSignalClient>>> = Rc::new(RefCell::new(Some(client)));
     let signal_state = Rc::clone(state);
     let retry_reactor = reactor.clone();
     let retry_state = Rc::clone(state);
     reactor
         .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
-            match client.on_ready(|signal: ControlSignal| {
-                signal_state.borrow_mut().note_signal(&signal);
-            }) {
+            let outcome = {
+                let guard = slot.borrow();
+                let Some(client) = guard.as_ref() else {
+                    return flamewm_reactor::FdAction::Remove;
+                };
+                client.on_ready(|signal: ControlSignal| {
+                    signal_state.borrow_mut().note_signal(&signal);
+                })
+            };
+            match outcome {
                 Ok(_) => flamewm_reactor::FdAction::Continue,
                 Err(error) => {
                     eprintln!("flamewm-shell: control signal source failed: {error}");
+                    let retired = slot.borrow_mut().take();
                     // The fd is level-triggered: a dead bus would keep it readable and spin the
                     // loop. Drop the source and re-attach through the bounded bus retry chain,
                     // which opens a fresh client and re-registers this source on success.
                     if let Err(error) = arm_bus_retry(&retry_reactor, Rc::clone(&retry_state)) {
                         eprintln!("flamewm-shell: control bus re-attach not armed: {error}");
                     }
+                    let mut retired = retired;
+                    let _ = retry_reactor.register_timer(std::time::Duration::ZERO, move || {
+                        retired.take();
+                    });
                     flamewm_reactor::FdAction::Remove
                 }
             }

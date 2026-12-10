@@ -106,8 +106,8 @@ Usage: flamewm-screenshot [--region|--full|--screen|--active|--window] [OPTIONS]
 Notes: Full, screen and region captures use compositor screencopy when available,\n\
 so native Wayland windows are visible. --window/--active select X11\n\
 windows only: on a native Wayland session use --region or --screen.\n\
-Recording uses screencopy for the probed output when the selected rect fits\n\
-it, otherwise the X11 root (where native Wayland windows are black).\n";
+Recording uses screencopy when available and requires the selection to fit\n\
+its output. Without screencopy, recordings use the X11 root.\n";
 
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut o = Options::default();
@@ -319,7 +319,10 @@ fn default_output(
     Ok(dir.join(name))
 }
 
-fn new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn new_file(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<(), String>,
+) -> Result<(), String> {
     ensure_parent(path)?;
     // create_new guards user data against accidental overwrite and symlink tricks.
     let mut f = OpenOptions::new()
@@ -328,7 +331,7 @@ fn new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .mode(0o600)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Err(e) = f.write_all(bytes).and_then(|()| f.flush()) {
+    if let Err(e) = write(&mut f).and_then(|()| f.flush().map_err(|e| e.to_string())) {
         let _ = fs::remove_file(path);
         return Err(format!("write {}: {e}", path.display()));
     }
@@ -398,18 +401,33 @@ fn claim_output(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Removes the file this process claimed unless `keep` is set. Covers early returns and panics,
+/// so a failed or interrupted recording never leaves a partial file behind.
+struct PartialOutput<'a> {
+    path: &'a Path,
+    keep: bool,
+}
+
+impl Drop for PartialOutput<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
 fn record_video(
     rect: Rect,
     duration: u64,
     fps: u32,
     path: &Path,
     audio_source: Option<&str>,
-    source_kind: record::SourceKind,
-    output_size: (u32, u32),
+    make_source: impl FnOnce() -> Result<record::Source, String> + Send,
 ) -> Result<record::Stats, String> {
     // The claimed file is always one this process created, so every failure path below may
     // remove it without risking a foreign file. ffmpeg overwrites that empty file with -y.
     claim_output(path)?;
+    let mut partial = PartialOutput { path, keep: false };
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     let args = match record::encoder_args(extension, fps, (rect.w, rect.h), audio_source) {
         Ok(args) => args,
@@ -424,7 +442,6 @@ fn record_video(
         .arg(path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
         .spawn()
     {
         Ok(child) => child,
@@ -433,55 +450,48 @@ fn record_video(
             return Err(record::ffmpeg_spawn_error(&e));
         }
     };
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_file(path);
-        return Err("ffmpeg stdin unavailable".into());
-    };
-    let stop = Arc::new(AtomicBool::new(false));
-    let indicator = notify::recording_indicator(stop.clone());
-    if indicator.is_none() {
-        eprintln!("FlameWM: stop indicator unavailable; recording ends after {duration} s");
-    }
-    let recorded = record::run(
-        record::frames(source_kind, rect, output_size),
-        &mut stdin,
-        fps,
-        Duration::from_secs(duration),
-        &stop,
-    );
-    // Closing stdin lets ffmpeg finish the container; a failed run leaves no partial file.
-    drop(stdin);
-    drop(indicator);
-    let mut diagnostics = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut stderr, &mut diagnostics);
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let outcome = match recorded {
-        Ok(stats) if status.success() => Ok(stats),
-        Ok(_) => Err(format!(
-            "recording failed: ffmpeg exited {status}: {}",
-            diagnostics.trim()
-        )),
-        Err(error) => Err(error),
-    };
-    if outcome.is_err() {
-        let _ = fs::remove_file(path);
-    }
+    // The modal selection is already closed. Stderr is inherited so no unread pipe can
+    // deadlock ffmpeg or build an unbounded log buffer here.
+    let recorded = (|| -> Result<record::Stats, String> {
+        let stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
+        let mut stdin = record::EncoderInput::new(stdin).map_err(|e| e.to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let indicator = notify::recording_indicator(Arc::clone(&stop));
+        if indicator.is_none() {
+            eprintln!("FlameWM: stop indicator unavailable; recording ends after {duration} s");
+        }
+        let result = record::run(
+            make_source,
+            &mut stdin,
+            fps,
+            Duration::from_secs(duration),
+            &stop,
+        );
+        drop(stdin); // EOF lets ffmpeg finish the container.
+        drop(indicator);
+        result
+    })();
+    let status = record::finish_encoder(&mut child, recorded.is_ok()).map_err(|e| e.to_string());
+    let outcome = recorded.and_then(|stats| {
+        let status = status?;
+        if status.success() {
+            Ok(stats)
+        } else {
+            Err(format!("recording failed: ffmpeg exited {status}"))
+        }
+    });
+    partial.keep = outcome.is_ok();
     outcome
 }
 
 /// Encodes, saves, copies and announces one finished capture. Shared by the X11 and Wayland paths.
 fn save_capture(o: Options, rect: capture::Rect, captured: capture::Image) -> Result<(), String> {
-    let bytes = captured.png()?;
     let mut saved = None;
     if o.save {
         let path = o
             .output
             .map_or_else(|| default_output("png", &o.name_template, o.mode, rect), Ok)?;
-        new_file(&path, &bytes)?;
+        new_file(&path, |file| captured.write_png(file))?;
         println!("{}", path.display());
         saved = Some(path);
     }
@@ -496,7 +506,7 @@ fn save_capture(o: Options, rect: capture::Rect, captured: capture::Image) -> Re
                 std::process::id(),
                 flamewm_api::clock::unix_nanos()
             ));
-            new_file(&temporary_path, &bytes)?;
+            new_file(&temporary_path, |file| captured.write_png(file))?;
             &temporary_path
         };
         clipboard::spawn_owner(path, temporary)?;
@@ -524,7 +534,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let o = parse(args)?;
     // Full-output, region and window-mode captures use screencopy when available: the X11 root
     // never holds native Wayland windows. Recording probes once and crops screencopy frames when
-    // the selection fits; otherwise it falls back to the X11 root (see --help).
+    // the selection fits; X11 is used only when screencopy is unavailable (see --help).
     if o.record.is_none() && !o.annotate && matches!(o.mode, Mode::Full | Mode::Screen) {
         if o.delay > Duration::ZERO {
             std::thread::sleep(o.delay);
@@ -553,14 +563,15 @@ fn run(args: &[String]) -> Result<(), String> {
         Err(e) => return Err(e),
     };
     if let Some(duration) = o.record {
+        drop(full_image);
         let path = o
             .output
             .map_or_else(|| default_output("mp4", &o.name_template, o.mode, rect), Ok)?;
         // One probe fixes the output geometry for the whole recording. Only an absent screencopy
         // protocol falls back to the X11 root; a refused or failed screencopy (for example a locked
         // session) aborts before any frame is written, because the root would expose hidden windows.
-        let probe = match wayland::decide(wayland::capture_output()) {
-            wayland::Decision::Captured(image) => Some(image),
+        let probe = match wayland::decide(wayland::probe_output()) {
+            wayland::Decision::Captured(probe) => Some(probe),
             wayland::Decision::Fallback => None,
             wayland::Decision::Refuse(error) => {
                 return Err(format!(
@@ -568,18 +579,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 ));
             }
         };
-        let source_kind = record::choose_source(probe.as_ref(), rect);
-        let output_size = probe
-            .as_ref()
-            .map_or((0, 0), |image| (image.width, image.height));
+        let make_source = record::frames(rect, probe)?;
         let stats = record_video(
             rect,
             duration,
             o.fps,
             &path,
             o.audio_source.as_deref(),
-            source_kind,
-            output_size,
+            make_source,
         )?;
         eprintln!(
             "FlameWM: {} frames written, {} captured, {} dropped",
@@ -773,9 +780,12 @@ mod tests {
     fn new_file_creates_missing_directories_and_never_overwrites() {
         let dir = scratch("create");
         let path = dir.join("missing/nested/shot.png");
-        new_file(&path, b"one").expect("creates parents");
+        new_file(&path, |file| {
+            file.write_all(b"one").map_err(|e| e.to_string())
+        })
+        .expect("creates parents");
         assert_eq!(fs::read(&path).unwrap(), b"one");
-        let again = new_file(&path, b"two").unwrap_err();
+        let again = new_file(&path, |_| panic!("must not write an existing file")).unwrap_err();
         assert!(again.contains("shot.png"), "{again}");
         assert_eq!(
             fs::read(&path).unwrap(),
@@ -790,9 +800,51 @@ mod tests {
         let dir = scratch("blocked");
         let blocker = dir.join("not-a-dir");
         fs::write(&blocker, b"file").unwrap();
-        let error = new_file(&blocker.join("shot.png"), b"x").unwrap_err();
+        let error = new_file(&blocker.join("shot.png"), |_| Ok(())).unwrap_err();
         assert!(error.contains("not-a-dir"), "{error}");
         assert_eq!(fs::read(&blocker).unwrap(), b"file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_file_removes_a_partial_encode() {
+        let dir = scratch("partial");
+        let path = dir.join("shot.png");
+        let error = new_file(&path, |file| {
+            file.write_all(b"partial").map_err(|e| e.to_string())?;
+            Err("encode failed".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("encode failed"), "{error}");
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_output_guard_removes_claimed_file_on_unwind_and_keeps_success() {
+        let dir = scratch("partial-guard");
+        let failed = dir.join("failed.mp4");
+        fs::write(&failed, b"partial").unwrap();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _partial = PartialOutput {
+                path: &failed,
+                keep: false,
+            };
+            panic!("encoder crashed");
+        }));
+        assert!(unwound.is_err());
+        assert!(
+            !failed.exists(),
+            "a panicking recording must not leave a partial file"
+        );
+
+        let kept = dir.join("kept.mp4");
+        fs::write(&kept, b"done").unwrap();
+        drop(PartialOutput {
+            path: &kept,
+            keep: true,
+        });
+        assert_eq!(fs::read(&kept).unwrap(), b"done");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -842,7 +894,10 @@ mod tests {
         let dir = scratch("saves");
         let shots = dir.join("Screenshots");
         for name in ["first.png", "second.png"] {
-            new_file(&shots.join(name), name.as_bytes()).expect("save");
+            new_file(&shots.join(name), |file| {
+                file.write_all(name.as_bytes()).map_err(|e| e.to_string())
+            })
+            .expect("save");
         }
         assert!(
             created_dirs().lock().expect("cache lock").contains(&shots),
@@ -850,7 +905,10 @@ mod tests {
         );
 
         let first = shots.join("first.png");
-        let error = new_file(&first, b"overwrite").unwrap_err();
+        let error = new_file(&first, |file| {
+            file.write_all(b"overwrite").map_err(|e| e.to_string())
+        })
+        .unwrap_err();
         assert!(error.contains("first.png"), "{error}");
         assert_eq!(fs::read(&first).unwrap(), b"first.png");
 
@@ -858,7 +916,10 @@ mod tests {
         let options = parse(&["--output".into(), custom.to_string_lossy().into_owned()]).unwrap();
         assert!(options.save);
         assert_eq!(options.output.as_deref(), Some(custom.as_path()));
-        new_file(options.output.as_ref().unwrap(), b"custom").expect("custom path");
+        new_file(options.output.as_ref().unwrap(), |file| {
+            file.write_all(b"custom").map_err(|e| e.to_string())
+        })
+        .expect("custom path");
         assert_eq!(fs::read(&custom).unwrap(), b"custom");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -894,15 +955,9 @@ mod tests {
             w: 8,
             h: 8,
         };
-        let error = record_video(
-            rect,
-            1,
-            10,
-            &existing,
-            None,
-            record::SourceKind::X11,
-            (8, 8),
-        )
+        let error = record_video(rect, 1, 10, &existing, None, || {
+            Err("source must not be opened for an existing file".to_string())
+        })
         .unwrap_err();
         assert!(error.contains("already exists"), "{error}");
         assert_eq!(fs::read(&existing).unwrap(), b"keep me");

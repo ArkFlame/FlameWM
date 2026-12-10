@@ -30,17 +30,15 @@ impl ShellLoop {
         if self.task_icon_prime_armed {
             self.ensure_loader();
             let snapshot = self.shell.snapshot();
-            let task_state_count = flamewm_shell_core::task_visual_states_on_output_and_workspace(
+            let task_state_count = flamewm_shell_core::task_slot_count_on_output_and_workspace(
                 &snapshot.panels,
                 &snapshot.windows,
-                &snapshot.applications,
-                snapshot.panels.panels.first().map(|panel| &panel.output),
+                None,
                 snapshot
                     .workspaces
                     .as_ref()
                     .map(|workspaces| workspaces.active_index),
-            )
-            .len();
+            );
             let loader_present = self.icon_loader.is_some();
             if async_projection::task_icon_prime_should_run(
                 self.task_icon_prime_armed,
@@ -48,34 +46,35 @@ impl ShellLoop {
                 loader_present,
             ) {
                 let mut loader = self.icon_loader.as_mut();
-                let icon_cache = &mut self.task_icon_cache;
+                let icon_caches = &mut self.task_icon_caches;
                 let changed = flamewm_shell::runtime::ChangedDomains {
                     windows: true,
                     ..Default::default()
                 };
                 let items =
                     crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref());
-                let panel_handles = self.surfaces.panel_handles();
-                let mut projection_ok = true;
-                for handle in panel_handles {
-                    let result = runtime.with_document(handle, |document| {
-                        async_projection::project_panel_for_changed(
-                            document,
-                            PanelView::first(snapshot)
-                                .with_items(items)
-                                .with_task_progress(&self.task_progress),
-                            loader.as_deref_mut(),
-                            icon_cache,
-                            changed,
-                        )
-                    });
-                    if let Err(error) = result {
-                        eprintln!(
-                            "flamewm-shell: task icon prime projection failed (stage=task-slots, states={task_state_count}): {error:?}"
-                        );
-                        projection_ok = false;
-                    }
+                let result = projection::for_each_panel_record(
+                    snapshot,
+                    self.surfaces.panel_outputs(),
+                    |handle, view| {
+                        runtime.with_document(handle, |document| {
+                            async_projection::project_panel_for_changed(
+                                document,
+                                view.with_items(items)
+                                    .with_task_progress(&self.task_progress),
+                                loader.as_deref_mut(),
+                                icon_caches.entry(handle).or_default(),
+                                changed,
+                            )
+                        })
+                    },
+                );
+                if let Err(error) = &result {
+                    eprintln!(
+                        "flamewm-shell: task icon prime projection failed (stage=task-slots, states={task_state_count}): {error:?}"
+                    );
                 }
+                let projection_ok = result.is_ok();
                 eprintln!(
                     "flamewm-shell: task icon prime ran (stage=task-slots, states={task_state_count}, ok={projection_ok})"
                 );

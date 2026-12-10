@@ -211,6 +211,8 @@ fn run() -> Result<(), String> {
             }) as Box<dyn FnMut() -> UiWakeDrain>,
         )
     });
+    // Output pulled off the session channel and held per tab between wakes, so one tab's flood cannot starve others.
+    let wake_backlog = std::cell::RefCell::new(wake::OutputBacklog::default());
     run_with_controller_events_role_and_two_readable_fds(
         doc,
         UiWindowConfig {
@@ -261,6 +263,10 @@ fn run() -> Result<(), String> {
                     true
                 }
                 UiControllerEvent::Drag(drag) => app.drag(drag),
+                UiControllerEvent::FocusLost => {
+                    app.focus_lost();
+                    true
+                }
                 UiControllerEvent::Visibility { obscured } => {
                     let shown = !*obscured;
                     let was = event_visible.replace(shown);
@@ -295,8 +301,10 @@ fn run() -> Result<(), String> {
             let _wake = flamewm_profiler::start("terminal.wake");
             // ARK extractions that finished since the last wake are pasted here, on the UI thread.
             let drops_changed = app.poll_ark_drops();
+            let mut backlog = wake_backlog.borrow_mut();
             wake::drain_and_commit(
                 &mut app,
+                &mut backlog,
                 &events,
                 settings_changed || drops_changed,
                 |app| {

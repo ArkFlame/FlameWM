@@ -3,7 +3,16 @@
 //! window outside the plane it scans out, or that changes the pixels the buffer shows, must drop the
 //! frame to composition. KWin's equivalent is `Effect::blocksDirectScanout` (plugins/blur) checked in
 //! scene/workspacescene.cpp, which vetoes scanout for any effect that paints over the window.
-#![cfg_attr(not(test), allow(dead_code))] // wiring hunk H3 in docs/fusion/vendor-fullscreen-scout.md
+
+/// Whether a mapped layer-shell surface, given as its output-local geometry `(x, y, w, h)`, is visible
+/// on an output of `out_w` x `out_h` logical pixels. An unmapped layer has no geometry at all (the
+/// caller passes nothing), and a zero-area or fully off-output layer does not paint over the window,
+/// so neither may veto scanout. A hidden panel must not block a fullscreen game.
+#[must_use]
+pub fn layer_intersects_output(geometry: (i32, i32, i32, i32), out_w: i32, out_h: i32) -> bool {
+    let (x, y, w, h) = geometry;
+    w > 0 && h > 0 && out_w > 0 && out_h > 0 && x < out_w && y < out_h && x + w > 0 && y + h > 0
+}
 
 /// Overlay state on one output, gathered by the caller from shell, layer map and popups.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,6 +52,36 @@ pub fn veto_reason(overlays: Overlays) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_visible_layer_geometry_intersects_the_output() {
+        assert!(layer_intersects_output((0, 0, 1920, 32), 1920, 1080));
+        assert!(
+            !layer_intersects_output((0, 0, 0, 32), 1920, 1080),
+            "zero width is hidden"
+        );
+        assert!(
+            !layer_intersects_output((0, 1080, 1920, 32), 1920, 1080),
+            "below the output"
+        );
+        assert!(
+            !layer_intersects_output((-40, 0, 40, 32), 1920, 1080),
+            "fully left of it"
+        );
+        assert!(
+            layer_intersects_output((-10, 0, 40, 32), 1920, 1080),
+            "partly on the output"
+        );
+    }
+
+    #[test]
+    fn hidden_panel_does_not_veto_a_fullscreen_game() {
+        let hidden_panel = Overlays {
+            top_layer_intersects: layer_intersects_output((0, 0, 0, 0), 1920, 1080),
+            ..Overlays::default()
+        };
+        assert_eq!(veto_reason(hidden_panel), None);
+    }
 
     #[test]
     fn no_overlay_keeps_scanout() {

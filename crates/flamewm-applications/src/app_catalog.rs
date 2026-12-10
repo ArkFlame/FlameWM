@@ -1,4 +1,7 @@
 use super::*;
+use std::os::unix::fs::MetadataExt;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::time::Instant;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WindowApplicationIdentity {
@@ -43,41 +46,13 @@ impl ApplicationCatalog {
 
     /// MIME choosers must also see `NoDisplay` and other-desktop handlers.
     /// This does not expose those entries in Start or the application menu.
-    /// Handlers have their own cache so a menu discovery cannot hide their entries.
+    /// Handlers have their own view of the same parsed data.
     pub fn discover_file_handlers() -> FlameResult<std::sync::Arc<Self>> {
         Self::from_cached_dirs(&xdg_application_dirs(), true)
     }
 
-    /// Cached discovery over `dirs`. Stamps are taken before parsing: a change during the
-    /// parse forces another refresh on the next call, just like the shared catalog.
-    fn from_cached_dirs(dirs: &[PathBuf], handlers: bool) -> FlameResult<std::sync::Arc<Self>> {
-        let cache = discovery_cache(handlers);
-        let snapshot = cache
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(cached) = snapshot {
-            // A hit clones only the catalog Arc, never a DesktopEntry or the recorded PathBufs.
-            if let Some(catalog) = cached.reuse_if_unchanged(dirs) {
-                return Ok(catalog);
-            }
-        }
-        note_discovery_read();
-        // The refresh walk and parse stay outside the lock: a change would otherwise
-        // serialize every caller behind the first directory sweep on the UI thread.
-        // Taken before the walk so a change during the parse forces a refresh next call.
-        let validated = std::time::Instant::now();
-        let stamps = discovery_stamps(dirs);
-        let catalog = std::sync::Arc::new(Self::from_dirs_with_visibility(dirs, handlers)?);
-        *cache
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(std::sync::Arc::new(CachedDiscovery {
-                stamps,
-                catalog: std::sync::Arc::clone(&catalog),
-                validated: std::sync::Mutex::new(Some(validated)),
-            }));
-        Ok(catalog)
+    fn from_cached_dirs(dirs: &[PathBuf], handlers: bool) -> FlameResult<Arc<Self>> {
+        discover_views(dirs, handlers)
     }
 
     pub fn from_dirs(dirs: &[PathBuf]) -> FlameResult<Self> {
@@ -85,38 +60,23 @@ impl ApplicationCatalog {
     }
 
     pub(super) fn from_dirs_with_visibility(dirs: &[PathBuf], handlers: bool) -> FlameResult<Self> {
-        let mut entries = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for dir in dirs {
-            if !dir.is_dir() {
-                continue;
-            }
-            let mut files = Vec::new();
-            collect_desktop_files(dir, &mut files)?;
-            files.sort();
-            for path in files {
-                let id = desktop_id(dir, &path);
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                // One unreadable or malformed launcher must not abort discovery.
-                match parse_desktop_entry(&path, id, handlers) {
-                    Ok(Some(entry)) => entries.push(entry),
-                    Ok(None) => {}
-                    Err(error) => eprintln!("skip desktop entry {}: {error}", path.display()),
-                }
-            }
-        }
-        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut parsed = ParsedEntries::new();
+        CatalogInputs::scan(dirs)?.update_parsed(&mut parsed);
+        Ok(Self::from_entries(catalog_entries(&parsed, handlers)))
+    }
+
+    fn from_entries(entries: Vec<DesktopEntry>) -> Self {
         let mut catalog = Self {
             applications: entries,
             ..Self::default()
         };
         catalog.rebuild_indexes();
-        Ok(catalog)
+        catalog
     }
 
     pub(super) fn rebuild_indexes(&mut self) {
+        #[cfg(test)]
+        SEARCH_INDEX_BUILDS.with(|reads| reads.set(reads.get() + 1));
         self.by_wm_class.clear();
         self.by_stem.clear();
         self.by_exec.clear();
@@ -227,9 +187,7 @@ impl ApplicationCatalog {
     }
 }
 
-/// Metadata behind one recorded path. Length catches an in-place edit that preserves mtime;
-/// `own` uses `symlink_metadata` so a symlink target swap changes the stamp, and `target`
-/// tracks the file a symlink resolves to.
+/// Track both the symlink and its destination so replacing either invalidates the stamp.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct PathStamp {
     own: Option<FileStamp>,
@@ -239,185 +197,234 @@ struct PathStamp {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
+    device: u64,
+    inode: u64,
     modified: Option<std::time::SystemTime>,
+    changed: (i64, i64),
     len: u64,
 }
 
-/// State that produced a discovery snapshot. Directory stamps catch added, removed and
-/// renamed launchers; file stamps catch edits to an existing launcher in place. Roots
-/// detect an XDG environment change between calls.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct DiscoveryStamps {
+impl From<fs::Metadata> for FileStamp {
+    fn from(meta: fs::Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            modified: meta.modified().ok(),
+            changed: if meta.is_dir() {
+                (0, 0)
+            } else {
+                (meta.ctime(), meta.ctime_nsec())
+            },
+            len: meta.len(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct CatalogInputs {
     roots: Vec<PathBuf>,
     dirs: Vec<(PathBuf, PathStamp)>,
-    files: Vec<(PathBuf, PathStamp)>,
+    files: BTreeMap<DesktopAppId, (PathBuf, PathStamp)>,
 }
 
-/// How long a cache hit may skip re-statting existing `.desktop` files. Directory stamps are
-/// still checked on every hit, so added, removed or renamed launchers appear at once; an
-/// in-place edit of an existing launcher is picked up within this window.
-const FILE_REVALIDATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+impl CatalogInputs {
+    fn scan(dirs: &[PathBuf]) -> FlameResult<Self> {
+        let mut inputs = Self {
+            roots: dirs.to_vec(),
+            ..Self::default()
+        };
+        for root in dirs {
+            let stamp = path_stamp(root);
+            if !root.is_dir() {
+                inputs.dirs.push((root.clone(), stamp));
+                continue;
+            }
+            let mut files = Vec::new();
+            collect_desktop_tree(root, &mut files, &mut |dir| {
+                let stamp = if dir == root {
+                    stamp.clone()
+                } else {
+                    path_stamp(dir)
+                };
+                inputs.dirs.push((dir.to_owned(), stamp));
+            })?;
+            files.sort();
+            for path in files {
+                inputs
+                    .files
+                    .entry(desktop_id(root, &path))
+                    .or_insert_with(|| {
+                        let stamp = path_stamp(&path);
+                        (path, stamp)
+                    });
+            }
+        }
+        Ok(inputs)
+    }
+
+    fn update_parsed(&self, cache: &mut ParsedEntries) {
+        cache.retain(|id, entry| {
+            self.files
+                .get(id)
+                .is_some_and(|(path, stamp)| entry.path == *path && entry.stamp == *stamp)
+        });
+        for (id, (path, stamp)) in &self.files {
+            if cache.contains_key(id) {
+                continue;
+            }
+            #[cfg(test)]
+            PARSE_READS.with(|reads| reads.set(reads.get() + 1));
+            match read_parsed_desktop_entry(path, id.clone()) {
+                Ok(parsed) => {
+                    cache.insert(
+                        id.clone(),
+                        CachedEntry {
+                            path: path.clone(),
+                            stamp: stamp.clone(),
+                            parsed,
+                        },
+                    );
+                }
+                Err(error) => eprintln!("skip desktop entry {}: {error}", path.display()),
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
-struct CachedDiscovery {
-    stamps: DiscoveryStamps,
-    catalog: std::sync::Arc<ApplicationCatalog>,
-    /// Monotonic instant of the last file-stamp check; `None` forces the next hit to re-stat.
-    validated: std::sync::Mutex<Option<std::time::Instant>>,
+struct CachedEntry {
+    path: PathBuf,
+    stamp: PathStamp,
+    parsed: Option<ParsedDesktopEntry>,
 }
 
-impl CachedDiscovery {
-    /// The cached catalog when `dirs` still match the snapshot, else `None`. Directory stamps
-    /// are checked on every call; file stamps only when the window has lapsed.
-    fn reuse_if_unchanged(&self, dirs: &[PathBuf]) -> Option<std::sync::Arc<ApplicationCatalog>> {
-        if self.stamps.roots.as_slice() != dirs || !stamps_entries_unchanged(&self.stamps.dirs) {
-            return None;
-        }
-        let checked = std::time::Instant::now();
-        let fresh = self
-            .validated
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some_and(|at| checked.duration_since(at) < FILE_REVALIDATE_WINDOW);
-        if !fresh {
-            // Files are stat'd outside the lock; only the timestamp update is locked.
-            if !stamps_entries_unchanged(&self.stamps.files) {
-                return None;
+type ParsedEntries = BTreeMap<DesktopAppId, CachedEntry>;
+
+fn catalog_entries(cache: &ParsedEntries, handlers: bool) -> Vec<DesktopEntry> {
+    cache
+        .values()
+        .filter_map(|cached| match cached.parsed.as_ref()?.entry(handlers) {
+            Ok(entry) => entry.cloned(),
+            Err(error) => {
+                eprintln!("skip desktop entry {}: {error}", cached.path.display());
+                None
             }
-            *self
-                .validated
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(checked);
+        })
+        .collect()
+}
+
+const FILE_REVALIDATE_WINDOW: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Default)]
+struct CatalogRefresh {
+    inputs: Option<CatalogInputs>,
+    parsed: ParsedEntries,
+    validated: Option<Instant>,
+    views: [Option<Arc<ApplicationCatalog>>; 2],
+    dirty_views: [bool; 2],
+}
+
+impl CatalogRefresh {
+    fn view(
+        &mut self,
+        dirs: &[PathBuf],
+        handlers: bool,
+        file_window: Duration,
+        force: bool,
+    ) -> FlameResult<Arc<ApplicationCatalog>> {
+        let checked = Instant::now();
+        let files_fresh = self
+            .validated
+            .is_some_and(|at| checked.duration_since(at) < file_window);
+        if force
+            || !self.inputs.as_ref().is_some_and(|inputs| {
+                inputs.roots == dirs
+                    && inputs.dirs.iter().all(stamp_unchanged)
+                    && (files_fresh || inputs.files.values().all(stamp_unchanged))
+            })
+        {
+            #[cfg(test)]
+            DISCOVERY_READS.with(|reads| reads.set(reads.get() + 1));
+            let inputs = CatalogInputs::scan(dirs)?;
+            inputs.update_parsed(&mut self.parsed);
+            self.inputs = Some(inputs);
+            self.dirty_views.fill(true);
+            self.validated = Some(checked);
+        } else if !files_fresh {
+            self.validated = Some(checked);
         }
-        Some(std::sync::Arc::clone(&self.catalog))
+        let slot = usize::from(handlers);
+        let view = &mut self.views[slot];
+        if self.dirty_views[slot] {
+            let entries = catalog_entries(&self.parsed, handlers);
+            if view.as_ref().is_none_or(|old| old.applications != entries) {
+                *view = Some(Arc::new(ApplicationCatalog::from_entries(entries)));
+            }
+            self.dirty_views[slot] = false;
+        }
+        Ok(Arc::clone(view.as_ref().expect("catalog view initialized")))
     }
 }
 
 fn path_stamp(path: &Path) -> PathStamp {
-    let Ok(own) = std::fs::symlink_metadata(path) else {
+    #[cfg(test)]
+    STAT_CALLS.with(|reads| reads.set(reads.get() + 1));
+    let Ok(own) = fs::symlink_metadata(path) else {
         return PathStamp::default();
     };
-    let own_stamp = FileStamp {
-        modified: own.modified().ok(),
-        len: own.len(),
-    };
     let is_symlink = own.file_type().is_symlink();
-    let target = if is_symlink {
-        std::fs::metadata(path).ok().map(|meta| FileStamp {
-            modified: meta.modified().ok(),
-            len: meta.len(),
-        })
-    } else {
-        None
-    };
-    let link = is_symlink
-        .then(|| std::fs::read_link(path))
-        .and_then(|result| result.ok());
     PathStamp {
-        own: Some(own_stamp),
-        target,
-        link,
+        own: Some(own.into()),
+        target: is_symlink
+            .then(|| fs::metadata(path).ok())
+            .flatten()
+            .map(Into::into),
+        link: is_symlink.then(|| fs::read_link(path).ok()).flatten(),
     }
 }
 
-/// Walks the same tree as `collect_desktop_files`, but records mtimes instead of parsing.
-/// This runs only on a refresh; a hit uses `stamps_unchanged` and never calls `read_dir`.
-fn discovery_stamps(dirs: &[PathBuf]) -> DiscoveryStamps {
-    fn visit(dir: &Path, stamps: &mut DiscoveryStamps) {
-        stamps.dirs.push((dir.to_path_buf(), path_stamp(dir)));
-        let Ok(items) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for item in items.flatten() {
-            let path = item.path();
-            let is_dir = match item.file_type() {
-                Ok(kind) if !kind.is_symlink() => kind.is_dir(),
-                _ => path.is_dir(),
-            };
-            if is_dir {
-                visit(&path, stamps);
-            } else if path.extension().and_then(|v| v.to_str()) == Some("desktop") {
-                let stamp = path_stamp(&path);
-                stamps.files.push((path, stamp));
-            }
-        }
-    }
-
-    let mut stamps = DiscoveryStamps {
-        roots: dirs.to_vec(),
-        ..DiscoveryStamps::default()
-    };
-    for dir in dirs {
-        visit(dir, &mut stamps);
-    }
-    stamps
+fn stamp_unchanged((path, stamp): &(PathBuf, PathStamp)) -> bool {
+    path_stamp(path).eq(stamp)
 }
 
-/// Re-stats the paths behind a cached snapshot and compares in place. A new launcher changes
-/// its parent directory's mtime, so no walk and no PathBuf clone is needed on a hit.
-fn stamps_unchanged(dirs: &[PathBuf], cached: &DiscoveryStamps) -> bool {
-    cached.roots.as_slice() == dirs
-        && stamps_entries_unchanged(&cached.dirs)
-        && stamps_entries_unchanged(&cached.files)
+fn discovery_cache() -> &'static Arc<Mutex<CatalogRefresh>> {
+    static CACHE: OnceLock<Arc<Mutex<CatalogRefresh>>> = OnceLock::new();
+    CACHE.get_or_init(Arc::default)
 }
 
-fn stamps_entries_unchanged(entries: &[(PathBuf, PathStamp)]) -> bool {
-    entries
-        .iter()
-        .all(|(path, stamp)| path_stamp(path).eq(stamp))
-}
-
-fn discovery_cache(
-    handlers: bool,
-) -> &'static std::sync::RwLock<Option<std::sync::Arc<CachedDiscovery>>> {
-    static NORMAL: std::sync::OnceLock<std::sync::RwLock<Option<std::sync::Arc<CachedDiscovery>>>> =
-        std::sync::OnceLock::new();
-    static HANDLERS: std::sync::OnceLock<
-        std::sync::RwLock<Option<std::sync::Arc<CachedDiscovery>>>,
-    > = std::sync::OnceLock::new();
-    if handlers {
-        HANDLERS.get_or_init(|| std::sync::RwLock::new(None))
-    } else {
-        NORMAL.get_or_init(|| std::sync::RwLock::new(None))
-    }
+fn discover_views(dirs: &[PathBuf], handlers: bool) -> FlameResult<Arc<ApplicationCatalog>> {
+    discovery_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .view(dirs, handlers, FILE_REVALIDATE_WINDOW, false)
 }
 
 #[cfg(test)]
-static DISCOVERY_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-fn note_discovery_read() {
-    DISCOVERY_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+thread_local! {
+    static DISCOVERY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PARSE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STAT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SEARCH_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-
-#[cfg(not(test))]
-fn note_discovery_read() {}
 
 #[cfg(test)]
 fn reset_discovery_caches() {
-    for handlers in [false, true] {
-        *discovery_cache(handlers)
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-    DISCOVERY_READS.store(0, std::sync::atomic::Ordering::Relaxed);
+    *discovery_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = CatalogRefresh::default();
+    DISCOVERY_READS.with(|reads| reads.set(0));
+    PARSE_READS.with(|reads| reads.set(0));
+    STAT_CALLS.with(|reads| reads.set(0));
+    SEARCH_INDEX_BUILDS.with(|reads| reads.set(0));
 }
 
 /// Forces the next hit on each cache to re-stat files, as if the window had lapsed.
 #[cfg(test)]
 fn expire_file_windows() {
-    for handlers in [false, true] {
-        let snapshot = discovery_cache(handlers)
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(cached) = snapshot {
-            *cached
-                .validated
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        }
-    }
+    discovery_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .validated = None;
 }
 
 #[must_use]
@@ -542,44 +549,67 @@ impl ApplicationCatalog {
 /// Application catalog that can be re-read at runtime; readers take cheap `Arc` snapshots.
 #[derive(Debug)]
 pub struct SharedApplicationCatalog {
-    pub(super) current: std::sync::RwLock<std::sync::Arc<ApplicationCatalog>>,
-    /// Recursive stamps taken before the last read; `None` until one is recorded.
-    /// Same authority as the `discover()` cache so nested installs are visible to all readers.
-    pub(super) stamps: std::sync::Mutex<Option<std::sync::Arc<DiscoveryStamps>>>,
+    current: RwLock<Arc<ApplicationCatalog>>,
+    refresh: Arc<Mutex<CatalogRefresh>>,
+}
+
+/// A coalesced batch from a catalog filesystem watcher.
+#[derive(Debug, Clone, Copy)]
+pub enum CatalogWatchInvalidation<'a> {
+    /// Changed paths, including both paths of a rename, expressed relative to the same
+    /// working directory as the watched roots (or absolute if the roots are absolute).
+    Paths(&'a [PathBuf]),
+    /// Events were lost; neither the tree listing nor parsed entries can be trusted.
+    Overflow,
 }
 
 impl SharedApplicationCatalog {
     #[must_use]
     pub fn new(catalog: ApplicationCatalog) -> Self {
         Self {
-            current: std::sync::RwLock::new(std::sync::Arc::new(catalog)),
-            stamps: std::sync::Mutex::new(None),
+            current: RwLock::new(Arc::new(catalog)),
+            refresh: Arc::default(),
         }
     }
 
     #[must_use]
-    pub fn current(&self) -> std::sync::Arc<ApplicationCatalog> {
+    pub fn current(&self) -> Arc<ApplicationCatalog> {
         self.current
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    /// Re-reads `dirs`, swaps the snapshot in, and reports what changed.
+    /// Re-enumerates `dirs`, reusing unchanged parsed entries.
     pub fn rescan_from_dirs(&self, dirs: &[PathBuf]) -> FlameResult<CatalogDelta> {
-        // Stamps are taken before the read: a change during the read forces the next refresh.
-        let stamps = discovery_stamps(dirs);
-        let next = ApplicationCatalog::from_dirs(dirs)?;
-        let mut guard = self
-            .current
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.refresh(dirs, true)
+    }
+
+    /// Marks a watcher batch dirty for the next refresh. Readers keep their old snapshot
+    /// until a successful refresh publishes a new one.
+    pub fn invalidate_from_watch(&self, event: CatalogWatchInvalidation<'_>) {
+        let mut refresh = self.refresh.lock().unwrap_or_else(PoisonError::into_inner);
+        match event {
+            CatalogWatchInvalidation::Paths(paths) if paths.is_empty() => return,
+            CatalogWatchInvalidation::Paths(paths) => {
+                refresh
+                    .parsed
+                    .retain(|_, entry| !paths.iter().any(|path| entry.path.starts_with(path)));
+            }
+            CatalogWatchInvalidation::Overflow => refresh.parsed.clear(),
+        }
+        refresh.inputs = None;
+    }
+
+    fn refresh(&self, dirs: &[PathBuf], force: bool) -> FlameResult<CatalogDelta> {
+        let mut refresh = self.refresh.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = refresh.view(dirs, false, Duration::ZERO, force)?;
+        let mut guard = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        if Arc::ptr_eq(&guard, &next) {
+            return Ok(CatalogDelta::default());
+        }
         let delta = guard.delta_to(&next);
-        *guard = std::sync::Arc::new(next);
-        *self
-            .stamps
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(stamps));
+        *guard = next;
         Ok(delta)
     }
 
@@ -587,18 +617,7 @@ impl SharedApplicationCatalog {
     /// last read, including nested dirs. Unchanged inputs return an empty delta without
     /// reading any `.desktop` file.
     pub fn refresh_if_dirs_changed(&self, dirs: &[PathBuf]) -> FlameResult<CatalogDelta> {
-        let seen = self
-            .stamps
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if seen
-            .as_deref()
-            .is_some_and(|stamps| stamps_unchanged(dirs, stamps))
-        {
-            return Ok(CatalogDelta::default());
-        }
-        self.rescan_from_dirs(dirs)
+        self.refresh(dirs, false)
     }
 }
 
@@ -621,14 +640,11 @@ fn shared_catalog_cell() -> &'static std::sync::OnceLock<SharedApplicationCatalo
 #[must_use]
 pub fn shared_application_catalog() -> &'static SharedApplicationCatalog {
     shared_catalog_cell().get_or_init(|| {
-        let dirs = cached_application_dirs();
-        let stamps = discovery_stamps(dirs);
-        let shared =
-            SharedApplicationCatalog::new(ApplicationCatalog::from_dirs(dirs).unwrap_or_default());
-        *shared
-            .stamps
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(stamps));
+        let shared = SharedApplicationCatalog {
+            current: RwLock::default(),
+            refresh: Arc::clone(discovery_cache()),
+        };
+        let _ = shared.refresh_if_dirs_changed(cached_application_dirs());
         shared
     })
 }
@@ -755,7 +771,7 @@ mod discovery_cache_tests {
     }
 
     fn reads() -> usize {
-        DISCOVERY_READS.load(std::sync::atomic::Ordering::Relaxed)
+        DISCOVERY_READS.with(std::cell::Cell::get)
     }
 
     #[test]
@@ -831,8 +847,7 @@ mod discovery_cache_tests {
             names(&ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover")),
             ["First"]
         );
-        // Same-length name keeps the recorded (modified,len) stamp identical while the mtime
-        // is pinned back; a length change is covered by the dedicated test below.
+        // An in-place update is deferred inside the file revalidation window.
         write_entry(&root, "Other");
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -922,7 +937,8 @@ mod discovery_cache_tests {
         let dirs = vec![root.clone()];
         let menu = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("menu");
         let handlers = ApplicationCatalog::from_cached_dirs(&dirs, true).expect("handlers");
-        assert_eq!(reads(), 2, "menu and handlers parse independently");
+        assert_eq!(reads(), 1, "menu and handlers share the tree scan");
+        assert_eq!(PARSE_READS.with(std::cell::Cell::get), 2);
         assert_eq!(names(&menu), ["Visible"]);
         assert!(names(&handlers).contains(&"Hidden".to_owned()));
         let menu_again = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("menu");
@@ -930,7 +946,7 @@ mod discovery_cache_tests {
         assert!(std::sync::Arc::ptr_eq(&menu, &menu_again));
         assert!(std::sync::Arc::ptr_eq(&handlers, &handlers_again));
         assert!(!std::sync::Arc::ptr_eq(&menu_again, &handlers_again));
-        assert_eq!(reads(), 2, "both caches are reused");
+        assert_eq!(reads(), 1, "both views are reused");
         assert_eq!(names(&menu_again), ["Visible"]);
         assert!(names(&handlers_again).contains(&"Hidden".to_owned()));
         std::fs::remove_dir_all(&root).expect("cleanup");
@@ -1115,5 +1131,177 @@ mod discovery_cache_tests {
                 .is_empty()
         );
         std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn watch_rename_reparses_only_affected_entries_and_overflow_revalidates_all() {
+        PARSE_READS.with(|reads| reads.set(0));
+        let root = temp_dir();
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let from = nested.join("before.desktop");
+        fs::write(&from, desktop_entry_bytes("Move Me")).unwrap();
+        write_entry(&root, "Stable");
+        let dirs = std::slice::from_ref(&root);
+        let shared = SharedApplicationCatalog::new(ApplicationCatalog::default());
+        shared.refresh_if_dirs_changed(dirs).unwrap();
+        assert_eq!(PARSE_READS.with(std::cell::Cell::get), 2);
+
+        let to = root.join("renamed");
+        fs::rename(&nested, &to).unwrap();
+        shared.invalidate_from_watch(CatalogWatchInvalidation::Paths(&[nested, to]));
+        let delta = shared.refresh_if_dirs_changed(dirs).unwrap();
+        assert_eq!(delta.removed, [DesktopAppId::new("nested-before.desktop")]);
+        assert_eq!(delta.added, [DesktopAppId::new("renamed-before.desktop")]);
+        assert_eq!(PARSE_READS.with(std::cell::Cell::get), 3);
+        let current = shared.current();
+        assert!(current.search("nested-before").is_empty());
+        assert_eq!(current.search("renamed-before").len(), 1);
+        assert!(shared.refresh_if_dirs_changed(dirs).unwrap().is_empty());
+        assert!(Arc::ptr_eq(&current, &shared.current()));
+
+        shared.invalidate_from_watch(CatalogWatchInvalidation::Overflow);
+        assert!(shared.refresh_if_dirs_changed(dirs).unwrap().is_empty());
+        assert_eq!(PARSE_READS.with(std::cell::Cell::get), 5);
+        assert!(Arc::ptr_eq(&current, &shared.current()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn same_mtime_replacement_invalidates_parsed_entry() {
+        let root = temp_dir();
+        let path = root.join("sample.desktop");
+        fs::write(&path, desktop_entry_bytes("First")).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        let dirs = std::slice::from_ref(&root);
+        let shared = SharedApplicationCatalog::new(ApplicationCatalog::default());
+        shared.refresh_if_dirs_changed(dirs).unwrap();
+
+        let replacement = root.join("replacement.tmp");
+        fs::write(&replacement, desktop_entry_bytes("Other")).unwrap();
+        fs::File::open(&replacement)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        fs::rename(replacement, &path).unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_ne!(before.ino(), after.ino());
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+
+        let delta = shared.refresh_if_dirs_changed(dirs).unwrap();
+        assert_eq!(delta.changed, [desktop_id(&root, &path)]);
+        assert_eq!(names(&shared.current()), ["Other"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn stat_calls() -> usize {
+        STAT_CALLS.with(std::cell::Cell::get)
+    }
+
+    fn search_index_builds() -> usize {
+        SEARCH_INDEX_BUILDS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn hit_inside_window_stats_only_directories_not_every_desktop_file() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_discovery_caches();
+        let root = temp_dir();
+        for index in 0..5 {
+            std::fs::write(
+                root.join(format!("app-{index}.desktop")),
+                desktop_entry_bytes(&format!("App{index}")),
+            )
+            .expect("write entry");
+        }
+        let dirs = vec![root.clone()];
+        ApplicationCatalog::from_cached_dirs(&dirs, false).expect("cold discover");
+        assert_eq!(reads(), 1);
+
+        STAT_CALLS.with(|reads| reads.set(0));
+        ApplicationCatalog::from_cached_dirs(&dirs, false).expect("hit");
+        assert_eq!(
+            stat_calls(),
+            1,
+            "a hit inside the file window stats only the one root directory"
+        );
+
+        expire_file_windows();
+        STAT_CALLS.with(|reads| reads.set(0));
+        ApplicationCatalog::from_cached_dirs(&dirs, false).expect("lapsed hit");
+        assert_eq!(
+            stat_calls(),
+            1 + 5,
+            "a lapsed window stats the root plus each of the five files exactly once"
+        );
+        assert_eq!(reads(), 1, "unchanged files are never re-parsed");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_index_is_built_once_per_catalog_generation() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_discovery_caches();
+        let root = temp_dir();
+        let path = write_entry(&root, "First");
+        let dirs = vec![root.clone()];
+
+        let first = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("cold");
+        assert_eq!(search_index_builds(), 1, "cold build indexes once");
+        for _ in 0..3 {
+            assert_eq!(names_for_search(&first, "first"), ["First"]);
+        }
+        let hit = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("hit");
+        assert!(std::sync::Arc::ptr_eq(&first, &hit));
+        assert_eq!(search_index_builds(), 1, "searches and hits never re-index");
+
+        // Same bytes and length, new mtime: the file is re-parsed but the entries are equal,
+        // so the existing generation (and its search index) is kept.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .expect("bump mtime");
+        expire_file_windows();
+        let unchanged = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("refresh");
+        assert!(std::sync::Arc::ptr_eq(&first, &unchanged));
+        assert_eq!(
+            search_index_builds(),
+            1,
+            "equal entries keep the generation"
+        );
+
+        write_entry(&root, "Second");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(SystemTime::now() + Duration::from_secs(10))
+            .expect("bump mtime again");
+        expire_file_windows();
+        let next = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("new generation");
+        assert_eq!(
+            search_index_builds(),
+            2,
+            "a new generation builds exactly one new index"
+        );
+        assert_eq!(names_for_search(&next, "second"), ["Second"]);
+        assert!(names_for_search(&next, "first").is_empty());
+        assert_eq!(search_index_builds(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn names_for_search(catalog: &ApplicationCatalog, query: &str) -> Vec<String> {
+        catalog
+            .search(query)
+            .into_iter()
+            .map(|app| app.name)
+            .collect()
     }
 }

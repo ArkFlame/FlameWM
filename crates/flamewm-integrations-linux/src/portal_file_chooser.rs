@@ -134,8 +134,32 @@ impl PortalFileChooser {
             NEXT_HANDLE_TOKEN.fetch_add(1, Ordering::Relaxed)
         );
         let expected_request_path = self.expected_request_path(&handle_token)?;
-        self.add_response_match(&expected_request_path)?;
         let options = options(&handle_token)?;
+        self.add_response_match(&expected_request_path)?;
+        // Every AddMatch is paired with a RemoveMatch on every exit path; a leaked rule would
+        // otherwise accumulate on the long-lived connection once per chooser call.
+        let outcome = self.call_and_wait(
+            parent_window,
+            title,
+            &options,
+            &expected_request_path,
+            &accept,
+        );
+        self.remove_response_match(&expected_request_path);
+        outcome
+    }
+
+    fn call_and_wait<A>(
+        &self,
+        parent_window: &str,
+        title: &str,
+        options: &MessageItem,
+        expected_request_path: &str,
+        accept: &A,
+    ) -> FlameResult<Option<PathBuf>>
+    where
+        A: Fn(&str) -> FlameResult<PathBuf>,
+    {
         let mut retry = AbsentRetry::PORTAL;
         let reply = loop {
             let call = method_call(
@@ -157,11 +181,13 @@ impl PortalFileChooser {
             }
         };
         let request_path = one_object_path(&reply.get_items(), "portal OpenFile handle")?;
-        if request_path != expected_request_path {
-            self.add_response_match(&request_path)?;
+        if request_path == expected_request_path {
+            return self.wait_for_response(&request_path, accept);
         }
-
-        self.wait_for_response(&request_path, &accept)
+        self.add_response_match(&request_path)?;
+        let outcome = self.wait_for_response(&request_path, accept);
+        self.remove_response_match(&request_path);
+        outcome
     }
 
     fn expected_request_path(&self, handle_token: &str) -> FlameResult<String> {
@@ -174,18 +200,32 @@ impl PortalFileChooser {
     }
 
     fn add_response_match(&self, request_path: &str) -> FlameResult<()> {
-        let match_rule = format!(
-            "type='signal',path='{request_path}',interface='{REQUEST_INTERFACE}',member='{RESPONSE}'"
-        );
         let add_match = method_call(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
             "org.freedesktop.DBus",
             "AddMatch",
         )?
-        .append1(match_rule);
+        .append1(response_match_rule(request_path));
         self.pump.send_with_reply(add_match, self.timeout)?;
         Ok(())
+    }
+
+    /// Best-effort `RemoveMatch` for a rule added by [`Self::add_response_match`]. A failure here
+    /// cannot change the chooser result, so it is only dropped.
+    fn remove_response_match(&self, request_path: &str) {
+        let Ok(remove_match) = method_call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "RemoveMatch",
+        ) else {
+            return;
+        };
+        let _ = self.pump.send_with_reply(
+            remove_match.append1(response_match_rule(request_path)),
+            self.timeout,
+        );
     }
 
     fn wait_for_response<A>(&self, request_path: &str, accept: &A) -> FlameResult<Option<PathBuf>>
@@ -205,6 +245,11 @@ impl PortalFileChooser {
             })?;
             if let Some(result) = result {
                 return result;
+            }
+            // A closed peer leaves the fd readable forever, so `wait_ready` would return at once on
+            // every pass and spin until the deadline. Fail now instead.
+            if !self.pump.is_connected() {
+                return Err(bus_closed_error());
             }
             let now = Instant::now();
             if now >= deadline {
@@ -320,6 +365,17 @@ fn validate_parent_window(parent_window: &str) -> FlameResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Match rule shared by `AddMatch` and `RemoveMatch`, so the two always name the same rule.
+fn response_match_rule(request_path: &str) -> String {
+    format!(
+        "type='signal',path='{request_path}',interface='{REQUEST_INTERFACE}',member='{RESPONSE}'"
+    )
+}
+
+fn bus_closed_error() -> FlameError {
+    FlameError::unavailable("session D-Bus closed while waiting for the portal FileChooser")
 }
 
 fn is_response_signal(message: &Message, request_path: &str) -> bool {
@@ -479,6 +535,28 @@ fn one_object_path(items: &[MessageItem], context: &str) -> FlameResult<String> 
 mod tests {
     use super::*;
     use std::path::Path;
+
+    // REGRESSION: AddMatch and RemoveMatch must name the same rule, or the removal is a no-op and
+    // every chooser call leaks one match rule on the connection.
+    #[test]
+    fn add_and_remove_name_the_same_response_rule() {
+        let path = "/org/freedesktop/portal/desktop/request/1_2/flamewm_wallpaper_7";
+        let rule = response_match_rule(path);
+        assert_eq!(
+            rule,
+            format!(
+                "type='signal',path='{path}',interface='org.freedesktop.portal.Request',member='Response'"
+            )
+        );
+        assert_eq!(response_match_rule(path), rule);
+    }
+
+    #[test]
+    fn closed_bus_is_reported_as_unavailable_not_a_timeout() {
+        let error = bus_closed_error();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(error.message.contains("closed"));
+    }
 
     #[test]
     fn missing_portal_maps_to_one_clear_message_and_keeps_other_errors() {

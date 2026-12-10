@@ -228,6 +228,47 @@ impl Switcher {
             .as_ref()
             .map(|session| (session.windows.as_slice(), session.selected))
     }
+
+    /// Drops listed windows that no longer exist (destroyed or unmapped mid-switch). The Desktop row
+    /// is never pruned. The highlight stays on its window when that window survives; otherwise it
+    /// clamps into the shorter list. The session closes when no real window is
+    /// left, so the Desktop row alone never keeps the overlay open.
+    pub(crate) fn prune(&mut self, alive: impl Fn(Window) -> bool) -> PruneOutcome {
+        let Some(session) = self.session.as_mut() else {
+            return PruneOutcome::Unchanged;
+        };
+        let before = session.windows.len();
+        let highlighted = session.windows.get(session.selected).copied();
+        let old_selected = session.selected;
+        session
+            .windows
+            .retain(|&window| window == DESKTOP_ENTRY || alive(window));
+        if session.windows.len() == before {
+            return PruneOutcome::Unchanged;
+        }
+        if session
+            .windows
+            .iter()
+            .all(|&window| window == DESKTOP_ENTRY)
+        {
+            self.session = None;
+            return PruneOutcome::Closed;
+        }
+        let session = self.session.as_mut().expect("checked above");
+        session.selected = highlighted
+            .and_then(|id| session.windows.iter().position(|&known| known == id))
+            .unwrap_or_else(|| old_selected.min(session.windows.len() - 1));
+        PruneOutcome::Changed
+    }
+}
+
+/// What `Switcher::prune` changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PruneOutcome {
+    Unchanged,
+    Changed,
+    /// No real window is left; the session closed.
+    Closed,
 }
 
 /// Maps a keysym to the switcher action it performs while the switcher is open.
@@ -300,6 +341,49 @@ mod desktop_row_tests {
         assert_eq!(switcher.view().map(|(_, s)| s), Some(2));
         switcher.advance(Step::Next);
         assert_eq!(switcher.commit(), Some(0x10));
+    }
+
+    #[test]
+    fn prune_keeps_highlight_on_its_window_by_identity() {
+        // List [10, 20, 30, Desktop]; highlight on 30 (index 2). 10 disappears, so 30 moves to
+        // index 1 and stays highlighted, even though the index it had is now the Desktop row's.
+        let mut switcher = Switcher::default();
+        switcher.open(switcher_list(vec![0x10, 0x20, 0x30]), Step::Next);
+        switcher.advance(Step::Next);
+        assert_eq!(switcher.view().map(|(_, s)| s), Some(2));
+        assert_eq!(switcher.prune(|w| w != 0x10), PruneOutcome::Changed);
+        assert_eq!(switcher.view(), Some((&[0x20, 0x30, DESKTOP_ENTRY][..], 1)));
+        assert_eq!(switcher.commit(), Some(0x30));
+    }
+
+    #[test]
+    fn prune_clamps_highlight_when_its_window_is_gone() {
+        let mut switcher = Switcher::default();
+        switcher.open(vec![0x10, 0x20, 0x30], Step::Prev);
+        assert_eq!(switcher.view().map(|(_, s)| s), Some(2));
+        assert_eq!(switcher.prune(|w| w != 0x30), PruneOutcome::Changed);
+        assert_eq!(switcher.view(), Some((&[0x10, 0x20][..], 1)));
+        assert_eq!(switcher.commit(), Some(0x20));
+    }
+
+    #[test]
+    fn prune_never_removes_the_desktop_row_and_closes_when_only_it_is_left() {
+        let mut switcher = Switcher::default();
+        switcher.open(switcher_list(vec![0x10, 0x20]), Step::Next);
+        assert_eq!(switcher.prune(|_| false), PruneOutcome::Closed);
+        assert!(
+            !switcher.is_open(),
+            "the Desktop row alone never keeps the overlay open"
+        );
+        assert_eq!(switcher.prune(|_| false), PruneOutcome::Unchanged);
+    }
+
+    #[test]
+    fn prune_without_changes_reports_unchanged() {
+        let mut switcher = Switcher::default();
+        switcher.open(switcher_list(vec![0x10, 0x20]), Step::Next);
+        assert_eq!(switcher.prune(|_| true), PruneOutcome::Unchanged);
+        assert_eq!(switcher.view(), Some((&[0x10, 0x20, DESKTOP_ENTRY][..], 1)));
     }
 }
 
@@ -639,6 +723,11 @@ impl<C: Connection> Wm<'_, C> {
         if !self.switcher.is_open() {
             return 0;
         }
+        // Windows unmanaged since the last turn (destroyed or unmapped) leave the list first, so
+        // no capture or commit ever names them.
+        if !self.prune_switcher_gone() {
+            return 0;
+        }
         self.switcher_budget.begin_turn();
         let clients = &self.clients;
         let iconic = |window: Window| clients.get(&window).is_some_and(|state| state.minimized);
@@ -720,6 +809,25 @@ impl<C: Connection> Wm<'_, C> {
             self.restore_minimized(target)?;
         }
         self.focus(target)
+    }
+
+    /// Drops windows unmanaged while the switcher is open. Returns `false` once the session has
+    /// closed (no real window left), so the caller stops working on it. Publishes only on change.
+    fn prune_switcher_gone(&mut self) -> bool {
+        let clients = &self.clients;
+        match self.switcher.prune(|window| clients.contains_key(&window)) {
+            PruneOutcome::Unchanged => true,
+            PruneOutcome::Changed => {
+                self.publish_switcher();
+                true
+            }
+            PruneOutcome::Closed => {
+                // The pump has no error channel. The hold is taken before the ungrab, so a failed
+                // ungrab is not retried here; the error is dropped rather than stopping the WM.
+                let _ = self.end_switcher_session();
+                false
+            }
+        }
     }
 
     /// Desktop row: shows the desktop through the reversible show-desktop toggle, which hides the

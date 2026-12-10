@@ -120,6 +120,8 @@ enum Loaded {
     Files,
     /// The live watcher changed the shared index.
     Changed,
+    /// A preview load finished: its generation, the entry and the content.
+    Preview(u64, Entry, Preview),
 }
 
 /// Text and accent colours for the current glass tint.
@@ -178,10 +180,13 @@ struct Finder {
     navigating: bool,
     placeholder: usize,
     overlay: Overlay,
-    preview: Option<Preview>,
+    preview: Option<(Entry, Preview)>,
+    /// Asks the preview worker for the selected entry's content, off the UI thread.
+    preview_loader: preview::Loader,
     /// The user's list or grid choice for search results. The home view is always tiles.
     grid: bool,
     groups: Vec<Vec<usize>>,
+    groups_revision: u64,
     theme: SettingsSnapshot,
     palette: Palette,
     pid_file: PathBuf,
@@ -340,6 +345,22 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
         .map(|dir| dir.join("frecency.tsv"));
     let (mut index_reader, mut index_writer) = nonblocking_pair()?;
     let (sender, receiver) = mpsc::sync_channel::<Loaded>(1);
+    let (mut preview_reader, mut preview_writer) = nonblocking_pair()?;
+    let (preview_loader, preview_job) = preview::channel();
+    app.preview_loader = preview_loader;
+    let preview_sender = sender.clone();
+    std::thread::spawn(move || {
+        flamewm_integrations_linux::background::lower_current_thread();
+        // Each answer is for the newest request only; the window drops the rest by generation.
+        preview_job.run(|(generation, entry, content)| {
+            if preview_sender
+                .send(Loaded::Preview(generation, entry, content))
+                .is_ok()
+            {
+                let _ = preview_writer.write(&[1]);
+            }
+        });
+    });
     let walk_cache = cache_file.map(Path::to_path_buf);
     let roots = index::default_roots(env::var_os("HOME"));
     let worker_index = shared;
@@ -384,12 +405,30 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                 let _ = index_writer.write(&[1]);
             }
         }
-        let mut fresh = index::walk(
-            &roots,
-            index::MAX_ENTRIES,
-            index::MAX_DEPTH,
-            index::WALK_BUDGET,
-        );
+        // Watches are armed before the walk reaches each folder, so a file created while the walk
+        // runs is seen by the first watcher batch instead of being missed until a restart.
+        let mut session = match watch::Session::new(&roots) {
+            Ok(session) => Some(session),
+            Err(error) => {
+                eprintln!("flamewm-finder: live index updates unavailable: {error}");
+                None
+            }
+        };
+        let mut fresh = match session.as_mut() {
+            Some(session) => index::walk_watched(
+                &roots,
+                index::MAX_ENTRIES,
+                index::MAX_DEPTH,
+                index::WALK_BUDGET,
+                |dir| session.watch_dir(dir),
+            ),
+            None => index::walk(
+                &roots,
+                index::MAX_ENTRIES,
+                index::MAX_DEPTH,
+                index::WALK_BUDGET,
+            ),
+        };
         if let Some(path) = &walk_cache {
             let _ = index::save_cache(path, &fresh);
         }
@@ -398,8 +437,11 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
         if sender.send(Loaded::Files).is_ok() {
             let _ = index_writer.write(&[1]);
         }
+        let Some(session) = session else {
+            return;
+        };
         // The watcher keeps the shared index current for the life of the window.
-        let result = watch::run(worker_index, roots, move || {
+        let result = session.run(worker_index, roots, move || {
             if sender.try_send(Loaded::Changed).is_ok() {
                 let _ = index_writer.write(&[1]);
             }
@@ -418,6 +460,14 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
     let _index_registration = reactor
         .register_raw_fd_with_action(index_reader.as_raw_fd(), Interest::READ, move |_, _| {
             match drain(&mut index_reader) {
+                UiWakeDrain::Keep => FdAction::Continue,
+                UiWakeDrain::Retire => FdAction::Remove,
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    let _preview_registration = reactor
+        .register_raw_fd_with_action(preview_reader.as_raw_fd(), Interest::READ, move |_, _| {
+            match drain(&mut preview_reader) {
                 UiWakeDrain::Keep => FdAction::Continue,
                 UiWakeDrain::Retire => FdAction::Remove,
             }
@@ -455,7 +505,8 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                 UiControllerEvent::Key(key) => app.key(key, doc),
                 UiControllerEvent::Resized { .. }
                 | UiControllerEvent::Drag(_)
-                | UiControllerEvent::Visibility { .. } => Ok(()),
+                | UiControllerEvent::Visibility { .. }
+                | UiControllerEvent::FocusLost => Ok(()),
             }
         },
         move |doc| {
@@ -469,6 +520,9 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                     Loaded::Cached => app.accept_cached(),
                     Loaded::Files => app.accept_index(),
                     Loaded::Changed => app.accept_changes(),
+                    Loaded::Preview(generation, entry, content) => {
+                        app.accept_preview(generation, entry, content);
+                    }
                 }
                 changed = true;
             }

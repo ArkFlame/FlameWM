@@ -14,9 +14,6 @@
 //! Tokens carry the generation they were issued in. A token from before a reset or cancel, or for
 //! a frame that was superseded, is `Stale` and must not touch the output.
 
-// Dead until the async-fence hunk (docs/fusion/hunks/async-fence.md) is wired into paint and vblank.
-#![allow(dead_code)]
-
 /// A vblank sequence number of one CRTC (the kernel's flip sequence).
 pub(crate) type Vblank = u64;
 
@@ -39,12 +36,14 @@ pub(crate) struct FenceToken {
 }
 
 impl FenceToken {
+    #[cfg_attr(not(test), allow(dead_code))] // Read by diagnostics and tests only.
     pub(crate) fn frame(self) -> u64 {
         self.frame
     }
 }
 
 /// What one poll of the sync_file fd reported, already reduced to the four cases that matter.
+#[cfg_attr(not(test), allow(dead_code))] // `DeviceLost` has no producer: calloop reports errors as `error`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FencePoll {
     /// Readable: the fence has signaled.
@@ -69,6 +68,7 @@ pub(crate) fn classify_readiness(readable: bool, error: bool) -> FencePoll {
 
 /// Maps an errno from an export or poll call. Only device-gone errnos reset anything; interrupts
 /// are retried as pending; every other errno drops this one frame.
+#[cfg_attr(not(test), allow(dead_code))] // Export errors arrive as smithay errors, not errnos.
 pub(crate) fn classify_errno(errno: i32) -> FencePoll {
     match errno {
         ENODEV | ENXIO | EIO | ESHUTDOWN => FencePoll::DeviceLost,
@@ -77,7 +77,17 @@ pub(crate) fn classify_errno(errno: i32) -> FencePoll {
     }
 }
 
+/// Whether `decision` ends the watch of the frame in flight. Only terminal outcomes remove the
+/// source and repaint the output; `Wait`, `Retry` and the stale or idle answers keep the state.
+pub(crate) fn is_terminal(decision: Decision) -> bool {
+    matches!(
+        decision,
+        Decision::Present | Decision::Errored | Decision::Lost
+    )
+}
+
 /// What the caller must do after an event.
+#[cfg_attr(not(test), allow(dead_code))] // `Retry`, `Late` and `Idle` come from the vblank-driven path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Decision {
     /// Fence signaled: the commit already references it, the flip happens on the target vblank.
@@ -123,11 +133,13 @@ impl FenceTracker {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // Test and diagnostic accessor.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
     /// The target vblank of the frame in flight, if any.
+    #[cfg_attr(not(test), allow(dead_code))] // Test accessor; production keys on the watch token.
     pub(crate) fn pending_target(&self) -> Option<Vblank> {
         self.pending.map(|pending| pending.target)
     }
@@ -182,6 +194,9 @@ impl FenceTracker {
 
     /// Reports a page-flip vblank with sequence `seq`. The frame is late only when the vblank is at
     /// or after its target, so a fence that signals before the target is never treated as late.
+    /// Mode A commits only on `Present`, so no flip is in flight for a watched output and this is
+    /// not driven by production code; it stays the tested model for a Mode B commit.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn on_vblank(&mut self, seq: Vblank) -> Decision {
         let Some(pending) = self.pending else {
             return Decision::Idle;
@@ -232,6 +247,31 @@ mod tests {
         for errno in [22, 12, 1] {
             assert_eq!(classify_errno(errno), FencePoll::Errored, "errno {errno}");
         }
+    }
+
+    #[test]
+    fn only_terminal_outcomes_end_the_watch() {
+        assert!(is_terminal(Decision::Present));
+        assert!(is_terminal(Decision::Errored));
+        assert!(is_terminal(Decision::Lost));
+        assert!(!is_terminal(Decision::Wait));
+        assert!(!is_terminal(Decision::Stale));
+        assert!(!is_terminal(Decision::Retry { target: 2 }));
+    }
+
+    #[test]
+    fn a_late_watch_event_after_begin_is_wait_not_repaint() {
+        // A spurious readiness keeps the watch: Pending is swallowed by the source, and a
+        // `Wait` decision from the tracker must never end it.
+        let mut t = FenceTracker::new(DEFAULT_MAX_LATE_RETRIES);
+        let token = t.begin(1, 1);
+        let decision = t.on_fence_event(token, FencePoll::Pending);
+        assert_eq!(decision, Decision::Wait);
+        assert!(!is_terminal(decision));
+        assert_eq!(
+            t.on_fence_event(token, FencePoll::Signaled),
+            Decision::Present
+        );
     }
 
     #[test]

@@ -869,7 +869,8 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
                 UiControllerEvent::Key(key) => app.key(key),
                 UiControllerEvent::Drag(_)
                 | UiControllerEvent::Resized { .. }
-                | UiControllerEvent::Visibility { .. } => {}
+                | UiControllerEvent::Visibility { .. }
+                | UiControllerEvent::FocusLost => {}
             }
             app.paint(doc)
         },

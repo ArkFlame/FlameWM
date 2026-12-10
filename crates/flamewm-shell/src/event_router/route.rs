@@ -691,6 +691,20 @@ impl ShellLoop {
             self.shell.dispatch("popover.close");
             return Ok(true);
         }
+        if action == START_MENU_PROPERTIES_ACTION {
+            if let Some(flamewm_shell::ContextMenuKind::StartApp(app)) =
+                self.context_menu.as_ref().map(|menu| menu.kind.clone())
+            {
+                // Resolve the entry's .desktop path through the shared catalog (refresh on miss).
+                if let Err(error) = flamewm_applications::with_application_entry(&app, |entry| {
+                    flamewm_applications::open_properties(entry.path())
+                }) {
+                    eprintln!("flamewm-shell: open properties {}: {error:?}", app.as_str());
+                }
+            }
+            self.shell.dispatch("context.menu.close");
+            return Ok(true);
+        }
         if action == START_MENU_FAVORITE_ACTION {
             if let Some(flamewm_shell::ContextMenuKind::StartApp(app)) =
                 self.context_menu.as_ref().map(|menu| menu.kind.clone())
@@ -746,6 +760,30 @@ impl ShellLoop {
                 self.shell
                     .open_start_app_context_scoped(app, Some(pointer), interaction.clone());
                 self.close_quick_control_nonfatal();
+                return self.apply_controls(runtime);
+            }
+            return Ok(());
+        }
+        if let Some(slot) = slot_of(action, "launcher.app.") {
+            // Launcher row: Secondary opens the same favorite/Properties menu as a Start row.
+            if !self.surfaces.is_launcher_open() {
+                return Ok(());
+            }
+            let Ok(origin) = runtime.surface_device_rect(event.surface) else {
+                return Ok(());
+            };
+            let pointer = flamewm_api::Point::new(
+                origin.x as i32 + event.action.x as i32,
+                origin.y as i32 + event.action.y as i32,
+            );
+            let index = self.launcher.window().start + slot;
+            if let Some(app) = self
+                .launcher
+                .app_at(&self.start_model, index)
+                .map(|application| application.id.clone())
+            {
+                self.shell
+                    .open_start_app_context_scoped(app, Some(pointer), interaction.clone());
                 return self.apply_controls(runtime);
             }
             return Ok(());

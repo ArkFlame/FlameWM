@@ -18,16 +18,16 @@ pub(super) struct StyleRun {
 #[derive(Debug)]
 pub(super) enum History {
     Plain(Line),
-    /// One style across the line: shell and build output, where a `runs` boxed slice would be pure overhead.
+    /// One style across the line: shell and build output, where a `runs` list would be pure overhead.
     Uniform {
-        text: Box<str>,
+        text: String,
         fg: Color,
         bg: Color,
         attrs: u16,
     },
     Packed {
-        text: Box<str>,
-        runs: Box<[StyleRun]>,
+        text: String,
+        runs: Vec<StyleRun>,
     },
 }
 
@@ -38,71 +38,140 @@ fn packed_cost(text_len: usize, runs: usize) -> usize {
     text_len + runs * size_of::<StyleRun>()
 }
 
+/// Upper bound on each kind of retained buffer. Past it an evicted buffer is freed, so an idle pool holds at most
+/// this many of each kind.
+const FREE_LIMIT: usize = 64;
+
+/// A pooled buffer is reused only when its capacity covers the request without more than double it, so a reused
+/// line charges close to its exact cost and a tiny request never keeps a huge buffer alive.
+fn fits(capacity: usize, need: usize) -> bool {
+    capacity >= need && capacity <= need.saturating_mul(2).max(16)
+}
+
+/// Buffers of evicted scrollback lines, kept for the next capture. A full scrollback evicts one line per captured
+/// line, so reusing those buffers makes steady-state output allocate no line storage. Each kind is capped at
+/// `FREE_LIMIT`.
+#[derive(Debug, Default)]
+pub(super) struct FreeList {
+    texts: Vec<String>,
+    runs: Vec<Vec<StyleRun>>,
+    cells: Vec<Line>,
+}
+
+impl FreeList {
+    /// Takes back the buffers of an evicted line. The line itself is consumed and its non-reused parts are dropped.
+    pub(super) fn reclaim(&mut self, history: History) {
+        match history {
+            History::Plain(line) => {
+                if self.cells.len() < FREE_LIMIT {
+                    self.cells.push(line);
+                }
+            }
+            History::Uniform { text, .. } => {
+                if self.texts.len() < FREE_LIMIT {
+                    self.texts.push(text);
+                }
+            }
+            History::Packed { text, runs } => {
+                if self.texts.len() < FREE_LIMIT {
+                    self.texts.push(text);
+                }
+                if self.runs.len() < FREE_LIMIT {
+                    self.runs.push(runs);
+                }
+            }
+        }
+    }
+
+    /// An empty string with room for `need` bytes, reused when a pooled one fits.
+    fn text(&mut self, need: usize) -> String {
+        match self.texts.pop() {
+            Some(mut text) if fits(text.capacity(), need) => {
+                text.clear();
+                text
+            }
+            _ => String::with_capacity(need),
+        }
+    }
+
+    /// An empty run list with room for `need` runs, reused when a pooled one fits.
+    fn runs(&mut self, need: usize) -> Vec<StyleRun> {
+        match self.runs.pop() {
+            Some(mut runs) if fits(runs.capacity(), need) => {
+                runs.clear();
+                runs
+            }
+            _ => Vec::with_capacity(need),
+        }
+    }
+
+    /// An empty cell line with room for `need` cells, reused when a pooled one fits.
+    fn cells(&mut self, need: usize) -> Line {
+        match self.cells.pop() {
+            Some(mut cells) if fits(cells.capacity(), need) => {
+                cells.clear();
+                cells
+            }
+            _ => Vec::with_capacity(need),
+        }
+    }
+}
+
 impl History {
-    /// Packs `line` (already trimmed, see `history_len`) into the smaller of the three forms. Borrowed so the live row's buffer is reused.
-    pub(super) fn pack(line: &[Cell]) -> Self {
-        let mut text = String::with_capacity(line.len());
-        // The run list is built only when a second style appears: ordinary output is one style per line, so the
-        // common case allocates no `Vec` at all, and the trailing run stays in `style`/`len` until the end.
-        let mut runs: Vec<StyleRun> = Vec::new();
+    /// Packs `line` (already trimmed, see `history_len`) into the smaller of the three forms, drawing buffers from
+    /// `free`. The form is decided from one counting pass before any buffer is taken, so each buffer is allocated
+    /// (or reused) at its exact size.
+    pub(super) fn pack_in(line: &[Cell], free: &mut FreeList) -> Self {
+        let mut text_len: usize = 0;
+        let mut groups: usize = 0;
         let mut style: Option<(Color, Color, u16)> = None;
-        let mut len = 0_u32;
         for cell in line {
-            text.push(cell.ch);
+            text_len += cell.ch.len_utf8();
             let next = (cell.fg, cell.bg, cell.attrs);
-            match style {
-                Some(current) if current == next => len += 1,
-                Some(current) => {
-                    if runs.is_empty() {
-                        runs.reserve(8);
-                    }
-                    runs.push(StyleRun {
-                        len,
-                        fg: current.0,
-                        bg: current.1,
-                        attrs: current.2,
-                    });
-                    style = Some(next);
-                    len = 1;
-                }
-                None => {
-                    style = Some(next);
-                    len = 1;
-                }
+            if style != Some(next) {
+                groups += 1;
+                style = Some(next);
             }
         }
-        // One style across the whole line: shell and build output, stored as text with no run list.
-        if runs.is_empty() {
-            if let Some(current) = style {
-                let packed = packed_cost(text.len(), 1);
-                if packed < std::mem::size_of_val(line) {
-                    return Self::Uniform {
-                        text: text.into_boxed_str(),
-                        fg: current.0,
-                        bg: current.1,
-                        attrs: current.2,
-                    };
-                }
-            }
-            return Self::Plain(line.to_vec());
+        // A line with no cells or a single style packs as text alone; several styles add one run per group.
+        let cost = packed_cost(text_len, groups.max(1));
+        if cost >= std::mem::size_of_val(line) {
+            let mut cells = free.cells(line.len());
+            cells.extend_from_slice(line);
+            return Self::Plain(cells);
         }
-        if let Some(current) = style {
-            runs.push(StyleRun {
-                len,
+        let mut text = free.text(text_len);
+        text.extend(line.iter().map(|cell| cell.ch));
+        match style {
+            Some(current) if groups == 1 => Self::Uniform {
+                text,
                 fg: current.0,
                 bg: current.1,
                 attrs: current.2,
-            });
-        }
-        let packed = packed_cost(text.len(), runs.len());
-        if packed < std::mem::size_of_val(line) {
-            Self::Packed {
-                text: text.into_boxed_str(),
-                runs: runs.into_boxed_slice(),
+            },
+            _ => {
+                let mut runs = free.runs(groups);
+                for cell in line {
+                    let next = (cell.fg, cell.bg, cell.attrs);
+                    match runs.last_mut() {
+                        Some(run) if (run.fg, run.bg, run.attrs) == next => run.len += 1,
+                        _ => runs.push(StyleRun {
+                            len: 1,
+                            fg: next.0,
+                            bg: next.1,
+                            attrs: next.2,
+                        }),
+                    }
+                }
+                Self::Packed { text, runs }
             }
-        } else {
-            Self::Plain(line.to_vec())
         }
+    }
+
+    /// `pack_in` with a throwaway pool, for tests that inspect the packed form directly.
+    #[cfg(test)]
+    pub(super) fn pack(line: &[Cell]) -> Self {
+        Self::pack_in(line, &mut FreeList::default())
     }
 
     /// The line's cells, borrowed when stored plain and decoded otherwise.
@@ -258,5 +327,46 @@ mod tests {
         // Eight plain cells would cost more than the packed three-character line.
         assert!(history.charged_bytes() < std::mem::size_of_val(full.as_slice()));
         assert_eq!(history.cells().as_slice(), kept);
+    }
+
+    #[test]
+    fn an_evicted_text_buffer_is_reused_by_the_next_pack() {
+        let mut free = FreeList::default();
+        let first: Line = "first line"
+            .chars()
+            .map(|c| cell(c, Color::Default, 0))
+            .collect();
+        let second: Line = "other text"
+            .chars()
+            .map(|c| cell(c, Color::Default, 0))
+            .collect();
+        let evicted = History::pack_in(&first, &mut free);
+        let evicted_ptr = match &evicted {
+            History::Uniform { text, .. } => text.as_ptr(),
+            other => panic!("expected uniform, got {other:?}"),
+        };
+        free.reclaim(evicted);
+        let reused = History::pack_in(&second, &mut free);
+        match &reused {
+            History::Uniform { text, .. } => {
+                assert_eq!(text.as_ptr(), evicted_ptr, "the evicted buffer is reused");
+            }
+            other => panic!("expected uniform, got {other:?}"),
+        }
+        assert_eq!(*reused.cells(), second);
+        assert!(free.texts.is_empty(), "the pooled buffer was taken");
+    }
+
+    #[test]
+    fn the_free_list_holds_at_most_free_limit_buffers_per_kind() {
+        let mut free = FreeList::default();
+        let line: Line = "abcdefgh"
+            .chars()
+            .map(|c| cell(c, Color::Default, 0))
+            .collect();
+        for _ in 0..FREE_LIMIT * 3 {
+            free.reclaim(History::pack(&line));
+        }
+        assert_eq!(free.texts.len(), FREE_LIMIT);
     }
 }

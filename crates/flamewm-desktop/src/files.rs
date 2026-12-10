@@ -206,6 +206,7 @@ pub(crate) fn entry_row_id(action: EntryMenuAction) -> &'static str {
         EntryMenuAction::Rename => "menu-row-rename",
         EntryMenuAction::CreateShortcut => "menu-row-shortcut",
         EntryMenuAction::Convert => "menu-row-convert",
+        EntryMenuAction::Properties => "menu-row-properties",
         EntryMenuAction::Delete => "menu-row-delete",
     }
 }

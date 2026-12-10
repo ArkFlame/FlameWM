@@ -28,14 +28,15 @@
 //! before it renders or submits again. `anvil` does exactly that in `anvil/src/udev.rs:1641-1643`
 //! (`PrimaryPlaneElement::Swapchain(element) => element.sync.wait()`).
 //!
-//! This backend waits on the frame's `SyncPoint` (`PrimarySwapchainElement::sync`,
-//! `frame_result.rs:435`) instead of queueing straight away, and it does so *bounded*: an `EGLFence`
-//! is waited on with `EGLFence::client_wait(Some(budget), false)`
-//! (`smithay-0.7.0/src/backend/egl/fence.rs:157`), so the compositor thread can never block on a dead
-//! GPU forever. If the fence does not signal, the frame is **not** queued: the output is deferred
-//! (`state::sync_wait_decision` -> `SyncWait::Defer`, then `SyncWait::Fail`) and the bounded retry
-//! re-plans it. Skipping this wait is what produces the repeated buffer/IO errors that end in a
-//! wedged pipeline and a black screen.
+//! The frame's `SyncPoint` (`PrimarySwapchainElement::sync`, `frame_result.rs:435`) is never waited
+//! on by the compositor thread (RENDER_PATH_V2 S3, `docs/fusion/hunks/async-fence.md` Mode A). An
+//! unsignaled `EGLFence` is exported as a sync_file (`EGLFence::export`) and watched by a calloop
+//! source (`sync::watch_render_fence`); the frame is **not** queued until the fence is ready, because
+//! an atomic commit cannot be retracted once it carries a fence. When the source fires, the output
+//! repaints through the planner at its FrameClock deadline. Only an unexportable fence keeps the
+//! bounded legacy `EGLFence::client_wait` (`sync::frame_sync_wait`). Skipping the fence entirely is
+//! what produces the repeated buffer/IO errors that end in a wedged pipeline and a black screen.
+//! A late fence is not a device loss: nothing resets on lateness.
 //!
 //! # Input
 //!
@@ -166,9 +167,19 @@ mod allocator;
 mod events;
 use events::*;
 mod fence_tracker;
+use fence_tracker::{FencePoll, FenceToken, FenceTracker, is_terminal};
+mod commit_errno;
+mod edid;
+mod failed_scanout;
+mod flip_ts;
 mod frame_clock;
+mod vrr;
+// `sync::render_budget` is a function and this is a module: separate namespaces. Call sites that
+// mean the function say `sync::render_budget(...)`; the estimator is `render_budget::RenderBudget`.
+pub(crate) mod cursor_plane;
 mod frame_timing;
 mod gpu_select;
+mod render_budget;
 mod resume;
 use resume::*;
 
@@ -257,6 +268,25 @@ const fn callback_owes_paint(scoped: bool, affected: bool, owed: bool) -> bool {
 /// their callbacks owed instead of being answered against a dark CRTC.
 fn needs_answer_list(wake_scoped: bool, asleep: &[bool]) -> bool {
     wake_scoped || asleep.iter().any(|&off| off)
+}
+
+/// The output rectangles a frame-callback answer names, or `None` to answer every window. Shared by the
+/// full paint and the callback-only answer so both name the same outputs.
+fn frame_answer(
+    state: &State,
+    surfaces: &[OutputSurface],
+    wake_scoped: bool,
+    asleep: &[bool],
+    callbacks: &[bool],
+) -> Option<Vec<crate::model::Rect>> {
+    needs_answer_list(wake_scoped, asleep).then(|| {
+        surfaces
+            .iter()
+            .zip(callbacks.iter())
+            .filter(|(_, woken)| **woken)
+            .map(|(out, _)| state.output_rect_on(&out.output.name()))
+            .collect()
+    })
 }
 
 /// Per-output awake flags: the outputs a full-scene change may wake.
@@ -350,6 +380,9 @@ struct ScanoutEligibility {
     /// The switcher overlay is drawn by the shell client, outside the scene walk. While it is open
     /// the fullscreen window is not the top of what the user sees, so scanout drops to composition.
     no_switcher_overlay: bool,
+    /// First overlay reason from `scanout_overlay_veto` (lock cover, top layer, popup, OSD), gathered
+    /// per output. Any `Some` drops scanout on the same frame.
+    overlay_veto: Option<&'static str>,
 }
 
 /// Reasons a fullscreen buffer cannot be scanned out directly, in the same order as jay's
@@ -384,6 +417,9 @@ fn scanout_eligible(candidate: ScanoutEligibility) -> Result<(), &'static str> {
     }
     if !candidate.unfiltered {
         return Err("colour_postprocess");
+    }
+    if let Some(reason) = candidate.overlay_veto {
+        return Err(reason);
     }
     if !candidate.no_switcher_overlay {
         return Err("switcher_overlay");
@@ -544,20 +580,17 @@ fn vrr_decision(support: Option<VrrSupport>, eligible: bool) -> bool {
     eligible && matches!(support, Some(VrrSupport::Supported))
 }
 
-/// Ineligibility must persist this long before a fullscreen game leaves direct scanout (and VRR).
-pub(super) const SCANOUT_HOLD: Duration = Duration::from_millis(500);
-/// Consecutive eligible frames required before the fast path is re-entered.
+/// Consecutive eligible frames required before the fast path is re-entered. Only re-entry is
+/// debounced: any ineligibility leaves direct scanout on the same frame.
 pub(super) const SCANOUT_ENTER_FRAMES: u32 = 8;
 
-/// Holds the scanout decision across short interruptions, such as a menu or notification drawn over
-/// a fullscreen game. Leaving the fast path needs ineligibility to persist for [`SCANOUT_HOLD`];
-/// re-entering needs [`SCANOUT_ENTER_FRAMES`] consecutive eligible frames. Pure: time is passed in.
-/// Holding "scanout" only grants the plane permission; Smithay still composites whenever the element
-/// list is not a single covering buffer, so a held decision never scans out an overlaid frame.
+/// Any ineligibility composites on this frame: overlay, lock, capture, colour/zoom, transform or
+/// output change. Only re-entry is debounced by [`SCANOUT_ENTER_FRAMES`]. Pure: `now` is accepted
+/// so the call site stays stable. Smithay still composites whenever the element list is not a single
+/// covering buffer, so a held decision never scans out an overlaid frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ScanoutHysteresis {
     held: bool,
-    ineligible_since: Option<Instant>,
     eligible_frames: u32,
 }
 
@@ -566,27 +599,20 @@ impl ScanoutHysteresis {
         self.held
     }
 
-    /// Feeds one frame's raw eligibility and returns the held decision for that frame.
-    pub(super) fn update(&mut self, eligible: bool, now: Instant) -> bool {
-        if eligible == self.held {
-            self.ineligible_since = None;
+    /// Feeds one frame's raw eligibility and returns the decision for that frame.
+    pub(super) fn update(&mut self, eligible: bool, _now: Instant) -> bool {
+        if !eligible {
+            self.held = false;
             self.eligible_frames = 0;
-            return self.held;
+            return false;
         }
-        if eligible {
-            self.ineligible_since = None;
-            self.eligible_frames += 1;
-            if self.eligible_frames >= SCANOUT_ENTER_FRAMES {
-                self.held = true;
-                self.eligible_frames = 0;
-            }
-        } else {
+        if self.held {
+            return true;
+        }
+        self.eligible_frames += 1;
+        if self.eligible_frames >= SCANOUT_ENTER_FRAMES {
+            self.held = true;
             self.eligible_frames = 0;
-            let since = *self.ineligible_since.get_or_insert(now);
-            if now.saturating_duration_since(since) >= SCANOUT_HOLD {
-                self.held = false;
-                self.ineligible_since = None;
-            }
         }
         self.held
     }
@@ -623,38 +649,128 @@ mod scanout_hysteresis_tests {
     }
 
     #[test]
-    fn short_overlay_keeps_the_held_decision() {
+    fn ineligible_frame_leaves_scanout_at_once() {
         let base = Instant::now();
         let mut state = ScanoutHysteresis::default();
         enter(&mut state, base);
-        assert!(state.update(false, at(base, 1_000)));
-        assert!(state.update(false, at(base, 1_100)));
-        assert!(state.update(false, at(base, 1_499)));
-        // The overlay leaves before the hold expires: the timer resets.
-        assert!(state.update(true, at(base, 1_550)));
-        assert!(state.update(false, at(base, 2_000)));
-        assert!(state.update(false, at(base, 2_499)));
+        // Any ineligibility composites on the same frame: no hold window.
+        assert!(!state.update(false, at(base, 1_000)));
+        assert!(!state.held());
     }
 
     #[test]
-    fn overlay_persisting_past_the_hold_leaves_scanout() {
+    fn re_entry_needs_consecutive_eligible_frames_again() {
         let base = Instant::now();
         let mut state = ScanoutHysteresis::default();
         enter(&mut state, base);
-        assert!(state.update(false, at(base, 1_000)));
-        assert!(!state.update(false, at(base, 1_000 + SCANOUT_HOLD.as_millis() as u64)));
-        assert!(!state.held());
-        // Eligible again: re-entry still needs the consecutive count.
-        assert!(!state.update(true, at(base, 2_000)));
+        assert!(!state.update(false, at(base, 1_000)));
+        for frame in 0..SCANOUT_ENTER_FRAMES - 1 {
+            assert!(!state.update(true, at(base, 2_000 + u64::from(frame))));
+        }
+        assert!(state.update(true, at(base, 2_100)));
+        assert!(state.held());
     }
 }
 
 /// Derive the precheck facts from the current scene and output state. No plane is touched here:
 /// Smithay's atomic test commit still decides whether a candidate can actually be scanned out.
+/// The pointer as the compositor shows it this pass, from the cursor's render elements. The image is the
+/// union of the element rectangles (empty when the pointer is hidden or has no image), and its identity
+/// follows the status: a surface's protocol id, or a hash of the named shape. A locked pointer is hidden
+/// by `CursorSnapshot::new`, so locked motion plans no work.
+fn pointer_snapshot<E: smithay::backend::renderer::element::Element>(
+    state: &State,
+    elements: &[E],
+) -> cursor_plane::CursorSnapshot {
+    use smithay::backend::renderer::element::Element;
+    let scale = state.output_scale();
+    let geometry = elements
+        .iter()
+        .map(|element| element.geometry(smithay::utils::Scale::from(scale)))
+        .reduce(|a, b| a.merge(b));
+    let image = geometry.map(|geometry| cursor_plane::CursorImage {
+        id: cursor_image_id(&state.cursor_status),
+        width: geometry.size.w,
+        height: geometry.size.h,
+        scale_milli: (scale * 1000.0).round() as u32,
+    });
+    let origin = geometry.map_or((0, 0), |geometry| (geometry.loc.x, geometry.loc.y));
+    cursor_plane::CursorSnapshot::new(image, origin, true, pointer_locked(state))
+}
+
+/// Identity of the pointer shape: a surface's protocol id, or a hash of the named cursor.
+fn cursor_image_id(status: &smithay::input::pointer::CursorImageStatus) -> u64 {
+    use smithay::input::pointer::CursorImageStatus;
+    use std::hash::{Hash, Hasher};
+    match status {
+        CursorImageStatus::Surface(surface) => {
+            u64::from(smithay::reexports::wayland_server::Resource::id(surface).protocol_id())
+        }
+        other => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            format!("{other:?}").hash(&mut hasher);
+            hasher.finish() | (1 << 63)
+        }
+    }
+}
+
+/// Whether a pointer constraint currently locks the pointer on the focused surface.
+fn pointer_locked(state: &State) -> bool {
+    // `MotionConstraint` is private to `input`; its Debug name is the only handle this module can read.
+    state
+        .motion_constraint()
+        .is_some_and(|(_, constraint)| format!("{constraint:?}") == "Locked")
+}
+
+/// Identity of the direct-scanout candidate on `output`: the fullscreen window's buffer surface on
+/// plane 0, over the output rectangle. `None` when no window is a scanout candidate.
+fn scanout_key(state: &State, output: &Output) -> Option<failed_scanout::ScanoutKey> {
+    let top = crate::scene::fullscreen_top_on(state, output)?;
+    let surface = state.window_wl_surface(top.id)?;
+    let rect = state.output_rect_on(&output.name());
+    Some(failed_scanout::ScanoutKey {
+        buffer: u64::from(smithay::reexports::wayland_server::Resource::id(&surface).protocol_id()),
+        plane: 0,
+        geometry: (rect.x, rect.y, rect.w, rect.h),
+    })
+}
+
 fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
     let top = crate::scene::fullscreen_top_on(state, output);
     let output_rect = state.output_rect_on(&output.name());
+    // Overlay facts that never appear as scene elements. Popups, menus and OSDs are already
+    // inside `unoccluded` (the scene walk), so they are reported false here to avoid double counting.
+    let top_layer_intersects = {
+        let map = smithay::desktop::layer_map_for_output(output);
+        // Only mapped layers (`layer_geometry` is `None` for an unmapped one) that are visible on this
+        // output count: a hidden or zero-size panel must not veto a fullscreen game.
+        map.layers().any(|layer| {
+            matches!(
+                layer.layer(),
+                smithay::wayland::shell::wlr_layer::Layer::Top
+                    | smithay::wayland::shell::wlr_layer::Layer::Overlay
+            ) && map.layer_geometry(layer).is_some_and(|geo| {
+                crate::scanout_overlay_veto::layer_intersects_output(
+                    (geo.loc.x, geo.loc.y, geo.size.w, geo.size.h),
+                    output_rect.w,
+                    output_rect.h,
+                )
+            })
+        })
+    };
+    let overlay_veto =
+        crate::scanout_overlay_veto::veto_reason(crate::scanout_overlay_veto::Overlays {
+            switcher_open: state
+                .control
+                .as_ref()
+                .is_some_and(|control| control.switcher_open()),
+            lock_cover_active: state.session_locked,
+            top_layer_intersects,
+            notification_or_osd: false,
+            popup_visible: false,
+        });
     ScanoutEligibility {
+        overlay_veto,
         topmost_is_buffer: top
             .as_ref()
             .and_then(|top| state.window_wl_surface(top.id))
@@ -699,29 +815,58 @@ fn refresh_interval(output: &Output) -> Duration {
         })
 }
 
-/// Render budget a clock-driven retry reserves before the vblank it targets. A fixed reserve
-/// until the render journal is fed into the clock; the clock clamps it to two vblanks.
-const RETRY_RENDER_BUDGET: Duration = Duration::from_millis(4);
-
 fn saturating_ns(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Flip clock mode for an output: its current refresh in millihertz. Fixed until the VRR range
-/// reaches this seam; a VRR output is still paced on the refresh it is driven at.
-fn clock_mode(output: &Output) -> frame_clock::Mode {
-    let refresh_mhz = output
+/// Flip clock mode for an output. VRR bounds apply only when the connector is VRR capable and the
+/// CRTC has VRR enabled (`drm::vrr`); otherwise the clock is fixed on the current mode refresh.
+fn clock_mode(
+    output: &Output,
+    vrr_capable: bool,
+    vrr_enabled: bool,
+    edid_hz: Option<(u32, u32)>,
+) -> frame_clock::Mode {
+    let mode_refresh_mhz = output
         .current_mode()
         .and_then(|mode| u32::try_from(mode.refresh).ok())
         .filter(|&refresh| refresh > 0)
         .unwrap_or(60_000);
-    frame_clock::Mode::Fixed { refresh_mhz }
+    vrr::clock_mode(&vrr::VrrInputs {
+        connector_vrr_capable: Some(u64::from(vrr_capable)),
+        crtc_vrr_enabled: Some(u64::from(vrr_enabled)),
+        mode_refresh_mhz,
+        edid_hz,
+    })
+}
+
+/// Measures `CLOCK_REALTIME - CLOCK_MONOTONIC` in ns, back to back, for rebasing realtime flip stamps.
+fn realtime_offset_now() -> i64 {
+    let to_ns = |t: rustix::time::Timespec| {
+        i128::from(t.tv_sec) * i128::from(flip_ts::NS_PER_SEC) + i128::from(t.tv_nsec)
+    };
+    let real = to_ns(rustix::time::clock_gettime(rustix::time::ClockId::Realtime));
+    let mono = to_ns(rustix::time::clock_gettime(
+        rustix::time::ClockId::Monotonic,
+    ));
+    i64::try_from(real - mono).unwrap_or(0)
 }
 
 /// Keeps the clock's mode in step with the output's mode. A changed mode drops the clock phase
 /// (`FrameClock::set_mode`), so the fallback applies until the next real flip.
 fn sync_frame_clock(out: &mut OutputSurface) {
-    out.frame_clock.set_mode(clock_mode(&out.output));
+    let vrr_capable = matches!(out.vrr_support, Some(VrrSupport::Supported));
+    out.frame_clock.set_mode(clock_mode(
+        &out.output,
+        vrr_capable,
+        out.vrr_enabled,
+        out.edid_hz,
+    ));
+    // Render budget bounds follow the vblank of the mode the output runs in now (2 ms floor,
+    // 2 vblanks ceiling). Samples are kept across a refresh change.
+    let interval = Duration::from_nanos(out.frame_clock.interval_ns());
+    out.render_budget
+        .set_bounds(Duration::from_millis(2), interval.saturating_mul(2));
 }
 
 /// Feeds one real flip completion into the output's vblank clock. Only a presented flip with
@@ -731,11 +876,24 @@ fn feed_frame_clock(out: &mut OutputSurface, vblank: Option<DrmEventMetadata>, o
     let Some(meta) = vblank else {
         return;
     };
-    let DrmEventTime::Monotonic(time) = meta.time else {
+    // A realtime stamp is rebased to monotonic with the offset measured once per output.
+    let ts_ns = match meta.time {
+        DrmEventTime::Monotonic(time) => Some(saturating_ns(time)),
+        DrmEventTime::Realtime(time) => {
+            let realtime_ns = time
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, saturating_ns);
+            let offset = *out
+                .realtime_offset_ns
+                .get_or_insert_with(realtime_offset_now);
+            flip_ts::realtime_to_monotonic(realtime_ns, offset)
+        }
+    };
+    let Some(ts_ns) = ts_ns.filter(|&ts| ts != 0) else {
         return;
     };
-    let ts_ns = saturating_ns(time);
-    out.frame_clock.on_flip(u64::from(meta.sequence), ts_ns);
+    // The DRM vblank sequence is 32-bit and wraps: unwrap it against the last accepted flip.
+    out.frame_clock.on_flip_u32(meta.sequence, ts_ns);
     out.flip_epoch = Some((observed, ts_ns));
 }
 
@@ -766,7 +924,7 @@ fn clock_retry_delay(
 fn clock_retry_at(out: &OutputSurface, now: Instant) -> Option<Instant> {
     let now_ns = flip_clock_now_ns(out, now)?;
     let safety = Duration::from_nanos(out.frame_clock.interval_ns() / 4);
-    let delay = clock_retry_delay(&out.frame_clock, now_ns, RETRY_RENDER_BUDGET, safety)?;
+    let delay = clock_retry_delay(&out.frame_clock, now_ns, out.render_budget.budget(), safety)?;
     Some(now + delay)
 }
 
@@ -995,12 +1153,33 @@ struct OutputSurface {
     last_present: Option<Instant>,
     /// Per-CRTC vblank clock, fed by real flip metadata in `on_vblank` (render path v2 S1).
     frame_clock: frame_clock::FrameClock,
+    /// Adaptive render-time estimate for clock-driven retries, fed by each paint's wall time.
+    render_budget: render_budget::RenderBudget,
     /// Last observed flip timestamp (flip clock ns) and the wall instant it was observed at.
     flip_epoch: Option<(Instant, u64)>,
+    /// `CLOCK_REALTIME - CLOCK_MONOTONIC` in ns, measured on the first realtime-stamped flip. `None` until then.
+    realtime_offset_ns: Option<i64>,
+    /// Direct-scanout candidates the kernel refused; cleared on modeset and hotplug.
+    failed_scanout: failed_scanout::FailedScanoutCache,
+    /// The pointer as this output last showed it; `cursor_plane::plan_update` diffs against it.
+    cursor_snapshot: Option<cursor_plane::CursorSnapshot>,
     /// The primary-plane rung that succeeded at init, reused after resume to rebuild feedback.
     scanout_rung: Option<ScanoutRung>,
     /// Earliest vblank this output may present; late reschedules never push it out.
     frame_target: Option<Instant>,
+    /// Tracks the one frame whose GPU fence is watched on the loop instead of waited on (Mode A).
+    render_fence: FenceTracker,
+    /// The calloop source of the watched render fence. `Some` while this output waits for its GPU:
+    /// it is not painted over, and the source is removed by its readiness or by the surface cancel.
+    render_watch: Option<RegistrationToken>,
+    /// One-shot repaint of a watched output at its planned deadline, armed when its fence is ready.
+    fence_repaint: Option<RegistrationToken>,
+    /// Long bound on a live fence watch (`HUNG_FENCE_GUARD`). Removed when the watch resolves.
+    render_fence_guard: Option<RegistrationToken>,
+    /// When the live fence watch is considered hung. Moved by each new watch; `None` once it resolves.
+    render_fence_deadline: Option<Instant>,
+    /// The connector's EDID monitor range in whole Hz, read once at build (`drm::edid`). Feeds the VRR range.
+    edid_hz: Option<(u32, u32)>,
     /// Last-good and pending connector state (mode, VRR, power). The rollback path restores the
     /// known-good state after a failed modeset; see `drm/rollback.rs`.
     rollback: rollback::Rollback<DrmMode>,
@@ -1146,6 +1325,207 @@ fn cancel_surface_timers(handle: &LoopHandle<'static, State>, out: &mut OutputSu
     }
     if let Some(token) = out.refresh_token.take() {
         handle.remove(token);
+    }
+    // A watched fence source owns its fd: removing it closes the fd exactly once. The tracker's
+    // cancel makes any token still held by a caller stale.
+    if let Some(token) = out.render_watch.take() {
+        handle.remove(token);
+    }
+    if let Some(token) = out.fence_repaint.take() {
+        handle.remove(token);
+    }
+    out.render_fence_deadline = None;
+    if let Some(token) = out.render_fence_guard.take() {
+        handle.remove(token);
+    }
+    out.render_fence.cancel();
+}
+
+/// Watches the render fence of one frame on the loop and returns its source token. The tracker
+/// begins a token for this output's generation. Only one watch exists per output: `draw_pass`
+/// never paints a watched output, so nothing supersedes a live watch.
+fn arm_render_fence_watch(
+    handle: &LoopHandle<'static, State>,
+    drm: &Rc<RefCell<Drm>>,
+    tracker: &mut FenceTracker,
+    crtc: u32,
+    generation: u64,
+    fence: OwnedFd,
+) -> Result<RegistrationToken, String> {
+    let token = tracker.begin(0, 0);
+    let again = Rc::clone(drm);
+    match watch_render_fence(handle, fence, move |state, poll| {
+        on_render_fence(state, &again, crtc, generation, token, poll);
+    }) {
+        Ok(watch) => Ok(watch),
+        Err(error) => {
+            tracker.cancel();
+            Err(error)
+        }
+    }
+}
+
+/// Readiness of a watched render fence. The source has already removed itself, so a terminal
+/// outcome only clears the output's token and repaints through the planner, which queues the frame
+/// at its FrameClock deadline and only if the fence is signaled. A fence that errored drops the
+/// frame; neither outcome is device evidence, so nothing resets. A callback whose generation or
+/// token no longer matches is stale and changes nothing.
+fn on_render_fence(
+    state: &mut State,
+    drm: &Rc<RefCell<Drm>>,
+    crtc: u32,
+    generation: u64,
+    token: FenceToken,
+    poll: FencePoll,
+) {
+    let Ok(mut guard) = drm.try_borrow_mut() else {
+        // The device is borrowed on this thread: re-deliver the same readiness on the next loop turn
+        // instead of dropping it, which would leave this output waiting on a removed source.
+        let again = Rc::clone(drm);
+        let redeliver = Timer::from_duration(Duration::from_millis(1));
+        let _ = state
+            .loop_handle
+            .insert_source(redeliver, move |_, (), state| {
+                on_render_fence(state, &again, crtc, generation, token, poll);
+                TimeoutAction::Drop
+            });
+        return;
+    };
+    let d = &mut *guard;
+    let Some(out) = d
+        .surfaces
+        .iter_mut()
+        .find(|out| u32::from(out.crtc) == crtc && out.generation == generation)
+    else {
+        return;
+    };
+    if !is_terminal(out.render_fence.on_fence_event(token, poll)) {
+        return;
+    }
+    out.render_watch = None;
+    // The guard source stays registered; clearing its deadline makes it drop itself when it fires.
+    out.render_fence_deadline = None;
+    out.frames.wake();
+    arm_fence_repaint(&d.handle, drm, out);
+}
+
+/// Bound on one watched render fence. A fence still unsignaled after this long is a stalled GPU job,
+/// not a dead device: the watch is dropped and the output repaints once. Never a DRM reset.
+const HUNG_FENCE_GUARD: Duration = Duration::from_secs(2);
+
+/// Arms the long-bound guard for a live fence watch. One guard per watch; the guard is removed when the
+/// watch resolves normally, so it only fires for a fence that never signaled.
+fn arm_hung_fence_guard(
+    handle: &LoopHandle<'static, State>,
+    drm: &Rc<RefCell<Drm>>,
+    out: &mut OutputSurface,
+) {
+    // One persistent guard per output: a new watch only moves the deadline. The live source checks it
+    // when it fires, so a frame costs no timer insert or remove.
+    out.render_fence_deadline = Some(Instant::now() + HUNG_FENCE_GUARD);
+    if out.render_fence_guard.is_some() {
+        return;
+    }
+    let crtc = u32::from(out.crtc);
+    let generation = out.generation;
+    let again = Rc::clone(drm);
+    match handle.insert_source(
+        Timer::from_duration(HUNG_FENCE_GUARD),
+        move |_, (), _state| {
+            let Ok(mut guard) = again.try_borrow_mut() else {
+                return TimeoutAction::ToDuration(Duration::from_millis(1));
+            };
+            let d = &mut *guard;
+            let Some(out) = d
+                .surfaces
+                .iter_mut()
+                .find(|out| u32::from(out.crtc) == crtc && out.generation == generation)
+            else {
+                return TimeoutAction::Drop;
+            };
+            let now = Instant::now();
+            match out.render_fence_deadline {
+                // Every watch resolved since the last arm: nothing left to guard.
+                None => {
+                    out.render_fence_guard = None;
+                    TimeoutAction::Drop
+                }
+                // A newer watch moved the deadline out: wait out the rest of its bound.
+                Some(deadline) if deadline > now => {
+                    TimeoutAction::ToDuration(deadline.saturating_duration_since(now))
+                }
+                Some(_) => {
+                    // This source has fired: its token is spent.
+                    out.render_fence_guard = None;
+                    out.render_fence_deadline = None;
+                    if let Some(watch) = out.render_watch.take() {
+                        d.handle.remove(watch);
+                        out.render_fence.cancel();
+                        eprintln!(
+                            "flamewm-wayland: render fence unsignaled after {}s on {}; dropping the watch and repainting once (no device reset)",
+                            HUNG_FENCE_GUARD.as_secs(),
+                            out.output.name()
+                        );
+                        out.frames.wake();
+                        arm_fence_repaint(&d.handle, &again, out);
+                    }
+                    TimeoutAction::Drop
+                }
+            }
+        },
+    ) {
+        Ok(token) => out.render_fence_guard = Some(token),
+        Err(error) => eprintln!("flamewm-wayland: hung-fence guard unavailable: {error}"),
+    }
+}
+
+/// Repaints a watched output at its planned deadline: the frame's target when one is planned, else
+/// the next FrameClock vblank. A one-shot timer owned by the output (`fence_repaint`), removed by the
+/// surface cancel. No retry budget is spent here, so a slow GPU never escalates to a device reset.
+fn arm_fence_repaint(
+    handle: &LoopHandle<'static, State>,
+    drm: &Rc<RefCell<Drm>>,
+    out: &mut OutputSurface,
+) {
+    if out.fence_repaint.is_some() {
+        return;
+    }
+    let now = Instant::now();
+    let deadline = out
+        .frame_target
+        .or_else(|| clock_next_vblank_at(out, now))
+        .unwrap_or(now);
+    let delay = deadline
+        .saturating_duration_since(now)
+        .max(Duration::from_millis(1));
+    let crtc = u32::from(out.crtc);
+    let generation = out.generation;
+    let again = Rc::clone(drm);
+    match handle.insert_source(Timer::from_duration(delay), move |_, (), state| {
+        let Ok(mut d) = again.try_borrow_mut() else {
+            // Keep the source alive: its token stays recorded until it actually fires.
+            return TimeoutAction::ToDuration(Duration::from_millis(1));
+        };
+        let mut render = false;
+        if let Some(out) = d
+            .surfaces
+            .iter_mut()
+            .find(|out| u32::from(out.crtc) == crtc)
+        {
+            render =
+                timer_generation_matches((crtc, generation), u32::from(out.crtc), out.generation);
+            if render {
+                out.fence_repaint = None;
+            }
+        }
+        drop(d);
+        if render {
+            render_all(state, &again);
+        }
+        TimeoutAction::Drop
+    }) {
+        Ok(token) => out.fence_repaint = Some(token),
+        Err(error) => eprintln!("flamewm-wayland: fence repaint timer unavailable: {error}"),
     }
 }
 
@@ -1576,14 +1956,28 @@ impl Drm {
         }
         // Only `Draw` is a reason to build elements: a `Deferred` output has a frame in flight and
         // is planned again by its vblank, and an `Idle` one has nothing to do.
-        let wanted = self
+        let decisions: Vec<FrameDecision> = self
             .surfaces
             .iter()
             .zip(callbacks.iter())
-            .any(|(out, &callback)| {
-                out.frames.plan(has_callback && callback, self.paused) == FrameDecision::Draw
-            });
-        if !wanted {
+            .map(|(out, &callback)| out.frames.plan(has_callback && callback, self.paused))
+            .collect();
+        if !decisions.contains(&FrameDecision::Draw) {
+            // Callback-only outputs are answered here: no scene build, no render, no queue, and no
+            // presentation feedback is collected (none is owed without a flip). Deferred and idle
+            // outputs are left alone, exactly as before.
+            if decisions.contains(&FrameDecision::CallbackOnly) {
+                let answering: Vec<bool> = decisions
+                    .iter()
+                    .map(|decision| *decision == FrameDecision::CallbackOnly)
+                    .collect();
+                let answer = frame_answer(state, &self.surfaces, wake_scoped, &asleep, &answering);
+                send_frame_callbacks(
+                    state,
+                    self.occluded.as_deref().unwrap_or_default(),
+                    answer.as_deref(),
+                );
+            }
             return;
         }
 
@@ -1629,11 +2023,33 @@ impl Drm {
             state.pointer,
             state.output_scale(),
         );
+        // The pointer as it is now, before the snap ring joins the list: the ring is not the pointer.
+        let pointer_next = pointer_snapshot(state, cursor.as_slice());
         // The snap ring rides right after the cursor, so a ring move is a cursor-only paint.
         render::append_snap_preview(state, &mut self.renderer, &mut cursor);
         let cached = self.scene.take();
         // Same rule as `scene_build`: a cached scene and no scene change makes this a cursor-only paint.
         let cursor_only = cached.is_some() && !scene_dirty;
+        // Cursor routing: each output plans its pointer change. Only a cursor-only paint can be idle, since
+        // a scene change repaints every output anyway. An idle output is not repainted, so pointer motion
+        // that changes nothing on it costs no composition. A plane move or reload stays a cursor-only paint,
+        // so the cached game scene is reused and never recomposed.
+        if cursor_only {
+            let path = state.cursors.path();
+            for (index, out) in self.surfaces.iter_mut().enumerate() {
+                let previous = out.cursor_snapshot.unwrap_or(pointer_next);
+                let plan = cursor_plane::plan_update(path, &previous, &pointer_next);
+                out.cursor_snapshot = Some(pointer_next);
+                // An output still owed a callback or a retry keeps its paint: skipping it would stall the
+                // client waiting on that frame callback.
+                if plan == cursor_plane::CursorPlan::Idle
+                    && !callbacks.get(index).copied().unwrap_or(true)
+                    && !out.frames.needs_retry
+                {
+                    out.frames.dirty = false;
+                }
+            }
+        }
         // Game fast path: the window's new client elements, with their absolute range in the cached list.
         // A replacement of another length cannot be spliced in place, so it falls back to the full build.
         let mut fast = fast_window.and_then(|id| {
@@ -1794,6 +2210,8 @@ impl Drm {
                         // pass from re-applying VRR to the fresh atomic state.
                         out.vrr_enabled = false;
                         out.vrr_candidate = false;
+                        // A modeset makes every earlier scanout refusal stale.
+                        out.failed_scanout.clear();
                         if let Err(error) = out.compositor.reset_state() {
                             eprintln!(
                                 "flamewm-wayland: reset failed on {}: {error}",
@@ -1922,15 +2340,7 @@ impl Drm {
         // Built from the surfaces the callbacks were pushed for, so the two lists line up by construction.
         // A full mirror answers everything only while every output is awake. With an output asleep the
         // answer names the awake outputs, so a window homed on the dark one keeps its callback owed.
-        let answer: Option<Vec<crate::model::Rect>> =
-            needs_answer_list(wake_scoped, &asleep).then(|| {
-                self.surfaces
-                    .iter()
-                    .zip(callbacks.iter())
-                    .filter(|(_, woken)| **woken)
-                    .map(|(out, _)| state.output_rect_on(&out.output.name()))
-                    .collect()
-            });
+        let answer = frame_answer(state, &self.surfaces, wake_scoped, &asleep, &callbacks);
         send_frame_callbacks(
             state,
             self.occluded.as_deref().unwrap_or_default(),
@@ -1990,6 +2400,11 @@ impl Drm {
             if asleep.get(index).copied().unwrap_or(false) {
                 continue;
             }
+            // A frame is waiting on this output's GPU fence. Its watch repaints the output when the
+            // fence is ready, so nothing paints over the buffer the GPU is still writing.
+            if out.render_watch.is_some() {
+                continue;
+            }
             // `Deferred` is not a reason to paint: a frame is still in flight, so this output is
             // re-planned by the vblank that clears `queued`, and painting now would queue over it.
             // `callbacks` is the per-output share of the global callback debt prepared in `paint`.
@@ -2016,17 +2431,25 @@ impl Drm {
             // applied until its acquire timeline signals, so every buffer reaching render_frame is
             // already safe to scan out. No per-frame cached-state poll or early deferral here.
             let candidate = scanout_candidate(state, &out.output);
-            let eligible = match scanout_eligible(candidate) {
-                Ok(()) => {
-                    note_stats(|stats| stats.scanout_eligible += 1);
-                    true
-                }
-                Err(reason) => {
-                    note_rejection(reason);
-                    false
+            let candidate_key = scanout_key(state, &out.output);
+            let eligible = if candidate_key.is_some_and(|key| out.failed_scanout.contains(&key)) {
+                // The kernel already refused this exact candidate: composite instead of asking again.
+                note_rejection("failed_scanout_cached");
+                false
+            } else {
+                match scanout_eligible(candidate) {
+                    Ok(()) => {
+                        note_stats(|stats| stats.scanout_eligible += 1);
+                        true
+                    }
+                    Err(reason) => {
+                        note_rejection(reason);
+                        false
+                    }
                 }
             };
-            // The held decision drives both the plane permission and VRR, so a brief overlay keeps both.
+            // The decision drives both the plane permission and VRR. Ineligibility drops both on this
+            // frame; only re-entry waits for SCANOUT_ENTER_FRAMES.
             let scanout = out.scanout_hold.update(eligible, now);
             let flags = frame_flags(cursor_path, scanout);
             if scanout {
@@ -2111,18 +2534,57 @@ impl Drm {
                                         }
                                     }
                                 }
-                                let budget = render_budget(
+                                let paint_elapsed = render_started.elapsed();
+                                // Feeds the per-output adaptive retry budget (the clock's render reserve).
+                                out.render_budget.record(paint_elapsed);
+                                let budget = sync::render_budget(
                                     &mut out.frames.render_times,
-                                    render_started.elapsed(),
+                                    paint_elapsed,
                                     refresh_interval(&out.output),
                                 );
+                                // Mode A: an unsignaled GPU fence is watched on the loop, never waited on. The
+                                // frame is not queued (an atomic commit cannot be retracted once it carries a
+                                // fence); the output repaints when the fence is ready, at its planned deadline.
+                                if let FenceGate::Watch(fence) = fence_gate(&result) {
+                                    deferred += 1;
+                                    match arm_render_fence_watch(
+                                        &self.handle,
+                                        drm,
+                                        &mut out.render_fence,
+                                        u32::from(out.crtc),
+                                        out.generation,
+                                        fence,
+                                    ) {
+                                        Ok(watch) => {
+                                            out.render_watch = Some(watch);
+                                            arm_hung_fence_guard(&self.handle, drm, out);
+                                            out.frames.wake();
+                                        }
+                                        Err(error) => {
+                                            // No loop source: the bounded retry repaints this output instead.
+                                            eprintln!(
+                                                "flamewm-wayland: render fence watch not armed on {}: {error}",
+                                                out.output.name()
+                                            );
+                                            out.frames.defer_sync(0);
+                                        }
+                                    }
+                                    // This output's frame is decided: the Glow fallback must not render again.
+                                    continue;
+                                }
+                                // Ready or legacy: `frame_sync_wait` returns at once when nothing is outstanding;
+                                // only an unexportable fence still blocks, bounded by `budget`.
                                 let (decision, waited) =
                                     frame_sync_wait(&result, already_waited, budget);
                                 match decision {
-                                    SyncWait::Wait => match out.compositor.queue_frame(Some(
+                                    SyncWait::Wait => {
+                                        // Read after the bounded wait: a signaled frame carries no in-fence.
+                                        let carried_in_fence = sync::in_fence_carried(&result);
+                                        match out.compositor.queue_frame(Some(
                                         presentation_scale::collect_feedback(state, &out.output),
                                     )) {
                                         Ok(()) => {
+                                            commit_errno::note_queued();
                                             crate::profile::phase_between(
                                                 "scene_flip",
                                                 scene_ready,
@@ -2142,7 +2604,23 @@ impl Drm {
                                             }
                                         }
                                         Err(error) => {
-                                            out.frames.fail();
+                                            // A frame that still carried an unsignaled fence gets one fence-free retry
+                                            // (`RetryWithoutInFence`), then the fence is disabled device-wide.
+                                            let errno = commit_errno::frame_errno(&error);
+                                            let retried = commit_errno::fence_state().retry_pending;
+                                            let action =
+                                                commit_errno::decide(errno, carried_in_fence, retried);
+                                            commit_errno::note_action(action);
+                                            match action {
+                                                // Device gone: a counted failure, so the bounded retry escalates.
+                                                commit_errno::CommitAction::DeviceLost => out.frames.fail(),
+                                                // VT not master or a refused commit: skip the frame, keep the output.
+                                                _ => out.frames.defer_sync(0),
+                                            }
+                                            eprintln!(
+                                                "flamewm-wayland: commit errno={errno:?} action={action:?} output={}",
+                                                out.output.name()
+                                            );
                                             last_error = Some(format!(
                                                 "queue_frame {}: {error}",
                                                 out.output.name()
@@ -2152,7 +2630,8 @@ impl Drm {
                                                 out.output.name()
                                             );
                                         }
-                                    },
+                                    }
+                                    }
                                     SyncWait::Defer | SyncWait::Fail => {
                                         if decision == SyncWait::Fail {
                                             wedged += 1;
@@ -2171,6 +2650,10 @@ impl Drm {
                                 test_failed = true;
                                 if scanout {
                                     note_rejection("atomic_test_failed");
+                                    // Remember the refused candidate so the next frame does not offer it again.
+                                    if let Some(key) = candidate_key {
+                                        out.failed_scanout.record(key);
+                                    }
                                 }
                                 eprintln!(
                                     "flamewm-wayland: render rejected on {} detail=test-failed",
@@ -2356,6 +2839,11 @@ impl Drm {
             .handle
             .insert_source(input_backend, move |event, (), state| {
                 input::handle_input(state, &input_drm, event);
+                // Paint runs only from vblank, and an output that is off has none: commit a queued DPMS
+                // wake here, or it waits until some other output paints.
+                if state.output_power.has_pending() {
+                    outputs::commit_power(&mut input_drm.borrow_mut(), state);
+                }
             })
         {
             eprintln!(
@@ -2486,15 +2974,15 @@ impl Drm {
                     out.rollback.begin(completed);
                     out.rollback.commit_succeeded();
                 }
-                if let Some(token) = self.surfaces[index].stall_token.take() {
-                    self.handle.remove(token);
-                }
+                // The stall source is not removed per flip: it stays registered and, when it fires, reads
+                // `flip_queued_at` and re-arms for the rest of the window of the newest flip
+                // (`on_pageflip_stall`). A flip with no pending watchdog costs no insert or remove.
                 if let Some(feedback) = feedback {
                     let time = match vblank.map(|m| m.time) {
                         Some(DrmEventTime::Monotonic(time)) => Some(time),
                         _ => None,
                     };
-                    let sequence = vblank.map_or(0, |m| m.sequence);
+                    let sequence = vblank.map(|m| m.sequence);
                     presentation_scale::presented_on_vblank(
                         feedback,
                         &self.surfaces[index].output,
@@ -2722,9 +3210,17 @@ mod tests {
             no_screencopy: true,
             unfiltered: true,
             no_switcher_overlay: true,
+            overlay_veto: None,
         };
         assert_eq!(scanout_eligible(eligible), Ok(()));
         let cases = [
+            (
+                ScanoutEligibility {
+                    overlay_veto: Some("lock_cover"),
+                    ..eligible
+                },
+                "lock_cover",
+            ),
             (
                 ScanoutEligibility {
                     topmost_is_buffer: false,

@@ -5,7 +5,7 @@
 //! the arrows and Return drive the popup. Up and Down wrap at the ends (APG menu; KDE Plasma menus
 //! wrap too). Every open row menu (task, workspace, overflow, taskbar, start app, tray) has rows.
 
-use super::START_MENU_FAVORITE_ACTION;
+use super::{START_MENU_FAVORITE_ACTION, START_MENU_PROPERTIES_ACTION};
 use crate::runtime::{ContextMenuKind, ContextMenuState, ShellSnapshot};
 use crate::taskbar::context_menu::{
     task_menu_for_entry, taskbar_menu, workspace_menu, TASK_OVERFLOW_MENU_ROWS,
@@ -45,8 +45,11 @@ pub(crate) fn menu_row_actions(
             .iter()
             .map(|row| taskbar_row_action(row.id))
             .collect(),
-        // One row, shown as "Add" or "Remove" for the current favorite state.
-        ContextMenuKind::StartApp(_) => vec![START_MENU_FAVORITE_ACTION.to_owned()],
+        // Favorite toggle ("Add" or "Remove" for the current state), then Properties.
+        ContextMenuKind::StartApp(_) => vec![
+            START_MENU_FAVORITE_ACTION.to_owned(),
+            START_MENU_PROPERTIES_ACTION.to_owned(),
+        ],
         ContextMenuKind::TrayItem { rows, .. } => tray_row_actions(rows.len()),
     }
 }

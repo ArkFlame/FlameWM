@@ -547,9 +547,15 @@ impl<C: Connection> Wm<'_, C> {
         let Some(state) = self.clients.get_mut(&client) else {
             return Ok(());
         };
+        let work = floating_rect_work(state.outer, rect);
         state.set_outer(rect);
         state.placement.current = RootRect::from_legacy(rect);
         state.placement.floating_restore = state.placement.current;
+        // An unchanged rect (a resize tick that landed on the same pixels, a snap to the current
+        // place) owes no configure, relayout, chrome paint or redraw: the client already shows it.
+        if !work.geometry_changed {
+            return Ok(());
+        }
         self.apply_frame_geometry(client)?;
         self.layout_input_children(client)?;
         self.paint_chrome(client)?;
@@ -709,6 +715,19 @@ impl<C: Connection> Wm<'_, C> {
     }
 }
 
+/// Work one floating rect application owes: a frame/client configure, relayout, chrome paint and
+/// redraw only when the outer rect actually moves or resizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FloatingRectWork {
+    geometry_changed: bool,
+}
+
+fn floating_rect_work(current: Rect, next: Rect) -> FloatingRectWork {
+    FloatingRectWork {
+        geometry_changed: current != next,
+    }
+}
+
 /// Centre of a frame outer rect, in root coordinates.
 fn rect_centre(outer: Rect) -> (i32, i32) {
     (
@@ -772,5 +791,31 @@ mod directional_focus_tests {
             height: 60,
         };
         assert_eq!(rect_centre(outer), (60, 50));
+    }
+
+    #[test]
+    fn unchanged_floating_rect_owes_no_geometry_work() {
+        let rect = Rect {
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 200,
+        };
+        // A resize tick that lands on the current pixels: zero configure/paint/redraw work.
+        assert!(!floating_rect_work(rect, rect).geometry_changed);
+    }
+
+    #[test]
+    fn moved_or_resized_floating_rect_owes_geometry_work() {
+        let rect = Rect {
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 200,
+        };
+        let moved = Rect { x: 11, ..rect };
+        let resized = Rect { width: 301, ..rect };
+        assert!(floating_rect_work(rect, moved).geometry_changed);
+        assert!(floating_rect_work(rect, resized).geometry_changed);
     }
 }

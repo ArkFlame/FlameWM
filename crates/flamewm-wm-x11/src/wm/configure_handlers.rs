@@ -292,18 +292,27 @@ impl<C: Connection> Wm<'_, C> {
         if !plan.noop {
             configure_bump!(request_accepted, request_accepted_total);
             let mode = controller.placement.mode;
+            let outer = crate::client::root_to_rect(plan.frame);
+            // A request that restates the current outer rect (a stack-only or same-size configure)
+            // owes no frame/client configure; the state and session still track the request.
+            let geometry_changed = self
+                .clients
+                .get(&client_id)
+                .is_none_or(|state| state.outer != outer);
             if let Some(state) = self.clients.get_mut(&client_id) {
                 state.placement.mode = mode;
                 state.placement.current = plan.frame;
                 if mode == PlacementMode::Floating {
                     state.placement.floating_restore = plan.frame;
                 }
-                state.outer = crate::client::root_to_rect(plan.frame);
+                state.outer = outer;
             }
             if let Some(session) = self.sessions.get_mut(&client_id) {
                 session.placement.current = plan.frame;
             }
-            self.apply_frame_geometry(client_id)?;
+            if geometry_changed {
+                self.apply_frame_geometry(client_id)?;
+            }
         }
         self.send_configure_notify(client_id)?;
         emit_configure_summary();

@@ -42,22 +42,24 @@ pub(crate) fn ring_style(accent: u32) -> RingOverlay {
 /// One root-space piece of an outline: `(x, y, w, h)`.
 pub(crate) type Piece = (i32, i32, i32, i32);
 
-/// `a` minus `b` as at most four disjoint pieces (top, bottom, left, right bands of `a`).
-fn subtract_piece(a: Piece, b: Piece) -> Vec<Piece> {
+/// Appends `a` minus `b` to `out` as at most four disjoint pieces (top, bottom, left, right bands
+/// of `a`). Appends nothing when `a` is degenerate; never allocates on its own.
+fn subtract_into(a: Piece, b: Piece, out: &mut Vec<Piece>) {
     let (ax0, ay0, ax1, ay1) = (a.0, a.1, a.0 + a.2, a.1 + a.3);
     if a.2 <= 0 || a.3 <= 0 {
-        return Vec::new();
+        return;
     }
     if b.2 <= 0 || b.3 <= 0 {
-        return vec![a];
+        out.push(a);
+        return;
     }
     let (bx0, by0, bx1, by1) = (b.0, b.1, b.0 + b.2, b.1 + b.3);
     let (ix0, iy0) = (ax0.max(bx0), ay0.max(by0));
     let (ix1, iy1) = (ax1.min(bx1), ay1.min(by1));
     if ix0 >= ix1 || iy0 >= iy1 {
-        return vec![a];
+        out.push(a);
+        return;
     }
-    let mut out = Vec::with_capacity(4);
     if ay0 < iy0 {
         out.push((ax0, ay0, a.2, iy0 - ay0));
     }
@@ -70,7 +72,39 @@ fn subtract_piece(a: Piece, b: Piece) -> Vec<Piece> {
     if ix1 < ax1 {
         out.push((ix1, iy0, ax1 - ix1, iy1 - iy0));
     }
-    out
+}
+
+/// Replaces every piece from `start` to the end of `out` with that piece minus `cut`, in place.
+/// The survivors are appended after the old tail, then the old tail is drained, so no scratch
+/// vector is allocated and the order matches a plain `flat_map` over the pieces.
+fn subtract_from_tail(out: &mut Vec<Piece>, start: usize, cut: Piece) {
+    let end = out.len();
+    for i in start..end {
+        let piece = out[i];
+        subtract_into(piece, cut, out);
+    }
+    out.drain(start..end);
+}
+
+/// Stroke damage between two outlines into `out`, which is cleared first and keeps its capacity:
+/// the exact symmetric difference, `old \ new` plus `new \ old`. A per-motion caller reuses one
+/// `out` buffer, so a steady stream of motions allocates nothing once the buffer has grown.
+pub(crate) fn stroke_damage_into(old: &[Piece], new: &[Piece], out: &mut Vec<Piece>) {
+    out.clear();
+    for &o in old {
+        let start = out.len();
+        out.push(o);
+        for &c in new {
+            subtract_from_tail(out, start, c);
+        }
+    }
+    for &n in new {
+        let start = out.len();
+        out.push(n);
+        for &c in old {
+            subtract_from_tail(out, start, c);
+        }
+    }
 }
 
 /// Stroke damage between two outlines: the exact symmetric difference, `old \ new` plus
@@ -78,23 +112,8 @@ fn subtract_piece(a: Piece, b: Piece) -> Vec<Piece> {
 /// damage through this one function, so the regions are computed the same way everywhere. A hide
 /// passes `new = &[]` and gets the old outline back whole; a first show passes `old = &[]`.
 pub(crate) fn stroke_damage(old: &[Piece], new: &[Piece]) -> Vec<Piece> {
-    fn minus(piece: Piece, cut: &[Piece]) -> Vec<Piece> {
-        let mut left = vec![piece];
-        for &c in cut {
-            left = left
-                .into_iter()
-                .flat_map(|p| subtract_piece(p, c))
-                .collect();
-        }
-        left
-    }
     let mut out = Vec::new();
-    for &o in old {
-        out.extend(minus(o, new));
-    }
-    for &n in new {
-        out.extend(minus(n, old));
-    }
+    stroke_damage_into(old, new, &mut out);
     out
 }
 
@@ -221,6 +240,12 @@ pub(crate) struct RingPaint {
     layout: Option<RingLayout>,
     /// Exact perimeter strips of `key`, drawn only when `layout` is `None`.
     strips: Vec<Strip>,
+    /// Root-relative pieces of `key` (origin `(0, 0)`), computed once per geometry change. A move
+    /// only adds its origin, so per-motion damage never recomputes the layout.
+    pieces: Vec<Piece>,
+    /// Geometry rebuilds: each change of `key`. A move keeps the same size and adds none.
+    #[cfg(test)]
+    pub(crate) piece_builds: u32,
     /// Raster passes: each tile set or exact strip set built. The tests assert the resize budget.
     #[cfg(test)]
     pub(crate) rasters: u32,
@@ -236,6 +261,11 @@ impl RingPaint {
         self.key = Some((style, w, h));
         self.layout = None;
         self.strips.clear();
+        self.pieces = ring_pieces(style, w, h, (0, 0));
+        #[cfg(test)]
+        {
+            self.piece_builds += 1;
+        }
         if w <= 0 || h <= 0 || w > MAX_SIDE || h > MAX_SIDE {
             return;
         }
@@ -290,15 +320,29 @@ impl RingPaint {
         self.corners.clear();
         self.layout = None;
         self.strips.clear();
+        self.pieces.clear();
     }
 
-    /// Root-space `(x, y, w, h)` of every piece with the ring at `origin`. These are the only areas
-    /// it occupies, so they bound its damage. Empty while no ring is set.
-    pub(crate) fn rects(&self, origin: (i32, i32)) -> Vec<Piece> {
-        match self.key {
-            Some((style, w, h)) => ring_pieces(style, w, h, origin),
-            None => Vec::new(),
+    /// Root-space `(x, y, w, h)` of every piece with the ring at `origin`, written into `out`
+    /// (cleared first). These are the only areas it occupies, so they bound its damage. Empty
+    /// while no ring is set. Reads the cached pieces: no layout is computed here.
+    pub(crate) fn rects_into(&self, origin: (i32, i32), out: &mut Vec<Piece>) {
+        out.clear();
+        if self.key.is_none() {
+            return;
         }
+        out.extend(
+            self.pieces
+                .iter()
+                .map(|&(x, y, w, h)| (origin.0 + x, origin.1 + y, w, h)),
+        );
+    }
+
+    /// Allocating form of [`Self::rects_into`].
+    pub(crate) fn rects(&self, origin: (i32, i32)) -> Vec<Piece> {
+        let mut out = Vec::with_capacity(self.pieces.len());
+        self.rects_into(origin, &mut out);
+        out
     }
 
     /// The ring as overlay elements, with its origin at `origin` in root-local logical pixels.
@@ -909,5 +953,66 @@ mod tests {
         let before = preview.pieces();
         assert!(!preview.show(FRAME));
         assert!(preview.damage_since(&before).is_empty());
+    }
+
+    /// A one-pixel move changes exactly the stroke pixels that differ, and the damage buffer agrees
+    /// pixel for pixel with the brute-force symmetric difference.
+    #[test]
+    fn a_one_pixel_move_damages_only_the_changed_stroke_pixels() {
+        let style = ring_style(0x00ff_ffff);
+        let old = ring_pieces(style, 60, 40, (10, 10));
+        let new = ring_pieces(style, 60, 40, (11, 10));
+        let mut damage = Vec::new();
+        stroke_damage_into(&old, &new, &mut damage);
+        let (mut changed, mut damaged) = (0, 0);
+        for y in 0..60 {
+            for x in 0..90 {
+                let want = covers(&old, x, y) != covers(&new, x, y);
+                changed += i64::from(want);
+                damaged += i64::from(covers(&damage, x, y));
+                assert_eq!(covers(&damage, x, y), want, "pixel {x},{y}");
+            }
+        }
+        assert_eq!(damaged, changed);
+        assert!(
+            changed > 0 && changed <= 2 * 40 * 2 * 2,
+            "only the left and right strips change, got {changed} pixels"
+        );
+    }
+
+    /// The reusable buffer yields the same pieces as the allocating form on every motion.
+    #[test]
+    fn stroke_damage_into_matches_stroke_damage_across_motions() {
+        let style = ring_style(0x00ff_ffff);
+        let mut out = Vec::new();
+        for step in 1..50 {
+            let before = ring_pieces(style, 60, 40, (step - 1, 3));
+            let after = ring_pieces(style, 60, 40, (step, 3));
+            stroke_damage_into(&before, &after, &mut out);
+            assert_eq!(out, stroke_damage(&before, &after), "step {step}");
+        }
+    }
+
+    /// Moves reuse the cached pieces: one geometry build serves every move at the same size, and
+    /// the cached pieces offset to exactly what the layout computes at the new origin.
+    #[test]
+    fn ring_paint_caches_pieces_so_a_move_rebuilds_nothing() {
+        let style = ring_style(0x00ff_ffff);
+        let mut paint = RingPaint::default();
+        let mut out = Vec::new();
+        for x in 0..100 {
+            paint.set(style, 60, 40);
+            paint.rects_into((x, 5), &mut out);
+            assert_eq!(out, ring_pieces(style, 60, 40, (x, 5)), "move {x}");
+        }
+        assert_eq!(
+            paint.piece_builds, 1,
+            "one geometry build serves every move"
+        );
+        paint.set(style, 61, 40);
+        assert_eq!(paint.piece_builds, 2, "a resize rebuilds once");
+        paint.clear();
+        paint.rects_into((0, 0), &mut out);
+        assert!(out.is_empty(), "a cleared ring has no pieces");
     }
 }

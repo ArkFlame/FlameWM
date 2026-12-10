@@ -249,3 +249,33 @@ fn start_app_menu_shows_the_row_matching_the_favorite_state() {
     assert!(TASK_MENU_HTML.contains("id=\"context-start-add\""));
     assert!(TASK_MENU_HTML.contains("id=\"context-start-remove\""));
 }
+
+#[test]
+fn start_app_menu_projects_properties_row_and_markup() {
+    let state = crate::ContextMenuState {
+        kind: crate::ContextMenuKind::StartApp(flamewm_api::DesktopAppId::new("org.example.calc")),
+        revision: 0,
+        output: None,
+        interaction: None,
+        anchor: None,
+    };
+    let mut recorder = Recorder::default();
+    project_context_menu(
+        &mut recorder,
+        &ShellSnapshot::default(),
+        &SettingsSnapshot::new(0),
+        Some(&state),
+        &[],
+        Some(1),
+    )
+    .expect("projection");
+    // Properties is a second row beside the favorite toggle, and it is projected for the highlight.
+    assert!(recorder
+        .writes
+        .contains(&("visible", "context-start-properties".to_owned())));
+    assert!(recorder
+        .writes
+        .contains(&("attribute", "context-start-properties".to_owned())));
+    assert!(TASK_MENU_HTML.contains("id=\"context-start-properties\""));
+    assert!(TASK_MENU_HTML.contains("data-action=\"start.menu.properties\""));
+}

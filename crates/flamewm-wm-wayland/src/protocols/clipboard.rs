@@ -315,6 +315,11 @@ impl State {
         let Ok((reader, writer)) = std::io::pipe() else {
             return;
         };
+        // Nonblocking: a readiness event with nothing to read must never block the compositor loop.
+        let reader = OwnedFd::from(reader);
+        if set_nonblocking(&reader).is_err() {
+            return;
+        }
         let writer = OwnedFd::from(writer);
         let requested = match ty {
             SelectionTarget::Clipboard => {
@@ -355,14 +360,21 @@ impl State {
         let read = handle.insert_source(
             Generic::new(reader, Interest::READ, Mode::Level),
             move |_, reader, state: &mut State| {
-                // One read per readiness event: the fd is readable, so this returns without blocking.
+                // A selection replaced or cleared since this request is not kept: stop reading now.
+                if !state.compat.clipboard.slot(ty).is_current(generation) {
+                    if let Some(token) = timer_token.take() {
+                        state.loop_handle.remove(token);
+                    }
+                    return Ok(PostAction::Remove);
+                }
+                // One read per readiness event; the fd is nonblocking, so a spurious wakeup returns at once.
                 let outcome = match rustix::io::read(&**reader, &mut chunk) {
                     Ok(0) => Some(Some(std::mem::take(&mut bytes))),
                     Ok(n) => {
                         bytes.extend_from_slice(&chunk[..n]);
                         (bytes.len() > MAX_TEXT_BYTES).then_some(None)
                     }
-                    Err(error) if error == rustix::io::Errno::INTR => {
+                    Err(error) if error == Errno::INTR || error == Errno::AGAIN => {
                         return Ok(PostAction::Continue);
                     }
                     Err(_) => Some(None),
@@ -665,6 +677,16 @@ mod tests {
         drop(held);
         assert_eq!(LIVE.load(Ordering::Acquire), 0);
         assert!(WriterSlot::acquire(&LIVE, MAX_PASTE_WRITERS).is_some());
+    }
+
+    #[test]
+    fn nonblocking_reader_returns_again_instead_of_blocking() {
+        let (reader, _writer) = std::io::pipe().expect("pipe");
+        let reader = OwnedFd::from(reader);
+        set_nonblocking(&reader).expect("nonblocking");
+        let mut buf = [0_u8; 8];
+        let error = rustix::io::read(&reader, &mut buf).expect_err("no data written yet");
+        assert_eq!(error, Errno::AGAIN);
     }
 
     #[test]

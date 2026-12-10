@@ -152,12 +152,7 @@ fn passes_filters(entry: &Entry, query: &Query) -> bool {
         if entry.is_dir {
             return false;
         }
-        let ext = entry.lower.get(entry.name_at..).and_then(|name| {
-            name.rfind('.')
-                .filter(|&dot| dot > 0)
-                .map(|dot| &name[dot + 1..])
-        });
-        match ext {
+        match entry.extension() {
             Some(ext) if query.types.iter().any(|wanted| wanted == ext) => {}
             _ => return false,
         }
@@ -269,7 +264,7 @@ pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>)
         matches.push(pos);
         let candidate = Candidate {
             score: value,
-            path: entry.path.as_str(),
+            path: &entry.path,
             index: pos,
         };
         if best.len() < DISPLAY_LIMIT {
@@ -669,7 +664,7 @@ mod tests {
         ]);
         let hits = rank(&idx, &Query::parse("in:/h/work a", "/h"), NOW);
         assert_eq!(hits.total, 1);
-        assert_eq!(idx.entries[hits.indices[0]].path, "/h/work/a.txt");
+        assert_eq!(idx.entries[hits.indices[0]].path.as_ref(), "/h/work/a.txt");
     }
 
     #[test]
@@ -679,7 +674,10 @@ mod tests {
             entry("/h/new/data.csv", false, NOW - 60),
         ]);
         let hits = rank(&idx, &Query::parse("data", "/h"), NOW);
-        assert_eq!(idx.entries[hits.indices[0]].path, "/h/new/data.csv");
+        assert_eq!(
+            idx.entries[hits.indices[0]].path.as_ref(),
+            "/h/new/data.csv"
+        );
     }
 
     #[test]

@@ -36,7 +36,6 @@ impl Default for PulseStatus {
 pub enum PulseIntent {
     SetVolume(AudioVolumeAction),
     SetMute(AudioMuteAction),
-    Reconcile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +64,9 @@ pub struct PulseController {
     reconnect_pending: bool,
     slow_retry_attempts: u8,
     backoff: BackoffConfig,
+    /// One list reconcile is outstanding against the server; new triggers only mark it pending.
+    reconcile_in_flight: bool,
+    /// A trigger arrived while a reconcile was in flight; one rerun covers the whole burst.
     reconcile_pending: bool,
 }
 
@@ -82,6 +84,8 @@ impl PulseController {
     pub fn connect_started(&mut self) {
         self.generation = self.generation.saturating_add(1).max(1);
         self.status.state = PulseState::Connecting;
+        self.reconcile_in_flight = false;
+        self.reconcile_pending = false;
     }
 
     pub fn ready(&mut self, captured_generation: u64) -> bool {
@@ -99,6 +103,7 @@ impl PulseController {
         self.generation = self.generation.saturating_add(1).max(1);
         self.server_generation = self.server_generation.saturating_add(1).max(1);
         self.status = PulseStatus::default();
+        self.reconcile_in_flight = false;
         self.reconcile_pending = false;
         self.reconnect_pending = true;
     }
@@ -120,24 +125,39 @@ impl PulseController {
             endpoints,
             streams,
         };
-        self.reconcile_pending = false;
+        self.reconcile_in_flight = false;
         true
     }
 
-    pub fn subscription_event(&mut self, captured_generation: u64) -> bool {
-        if captured_generation != self.generation || self.reconcile_pending {
+    /// Gate for every reconcile trigger (subscription event, ready, write acknowledgement).
+    /// Returns `true` when the caller must start a list query now. While one is in flight the
+    /// trigger only marks a rerun, so an event burst costs one extra reconcile, not one per event.
+    pub fn request_reconcile(&mut self, captured_generation: u64) -> bool {
+        if captured_generation != self.generation {
             return false;
         }
-        self.reconcile_pending = true;
+        if self.reconcile_in_flight {
+            self.reconcile_pending = true;
+            return false;
+        }
+        self.reconcile_in_flight = true;
+        self.reconcile_pending = false;
         true
     }
 
-    pub fn take_reconcile_intent(&mut self, captured_generation: u64) -> Option<PulseIntent> {
-        if captured_generation != self.generation || !self.reconcile_pending {
-            return None;
+    /// Consumes the rerun mark set by triggers that arrived during the last reconcile.
+    pub fn take_pending_reconcile(&mut self, captured_generation: u64) -> bool {
+        if captured_generation != self.generation {
+            return false;
         }
-        self.reconcile_pending = false;
-        Some(PulseIntent::Reconcile)
+        std::mem::take(&mut self.reconcile_pending)
+    }
+
+    /// Releases the in-flight gate when a started reconcile can no longer complete.
+    pub fn reconcile_aborted(&mut self, captured_generation: u64) {
+        if captured_generation == self.generation {
+            self.reconcile_in_flight = false;
+        }
     }
 
     pub fn set_volume(&self, action: AudioVolumeAction) -> FlameResult<PulseIntent> {
@@ -268,17 +288,62 @@ mod tests {
         );
     }
 
+    // REGRESSION: a burst of sink events used to start one full reconcile per event because the
+    // intent was taken right after the pending mark. A burst during flight must cost one rerun.
     #[test]
-    fn subscription_burst_coalesces_to_one_reconcile() {
+    fn subscription_burst_coalesces_into_one_rerun() {
         let mut pulse = PulseController::default();
         pulse.connect_started();
         let generation = pulse.generation();
-        assert!(pulse.subscription_event(generation));
-        assert!(!pulse.subscription_event(generation));
-        assert_eq!(
-            pulse.take_reconcile_intent(generation),
-            Some(PulseIntent::Reconcile)
+        let server_generation = pulse.server_generation();
+        assert!(
+            pulse.request_reconcile(generation),
+            "first event starts a query"
         );
+        assert!(
+            !pulse.request_reconcile(generation),
+            "event during flight is coalesced"
+        );
+        assert!(!pulse.request_reconcile(generation));
+        assert!(pulse.reconcile(Vec::new(), Vec::new(), generation, server_generation));
+        assert!(
+            pulse.take_pending_reconcile(generation),
+            "burst leaves one rerun"
+        );
+        assert!(
+            !pulse.take_pending_reconcile(generation),
+            "rerun is consumed once"
+        );
+        assert!(
+            pulse.request_reconcile(generation),
+            "rerun starts a fresh query"
+        );
+    }
+
+    // REGRESSION: a reconcile whose callbacks never complete must not wedge the gate forever.
+    #[test]
+    fn aborted_reconcile_releases_the_gate() {
+        let mut pulse = PulseController::default();
+        pulse.connect_started();
+        let generation = pulse.generation();
+        assert!(pulse.request_reconcile(generation));
+        assert!(!pulse.request_reconcile(generation));
+        pulse.reconcile_aborted(generation);
+        assert!(pulse.request_reconcile(generation));
+    }
+
+    #[test]
+    fn new_connection_drops_an_in_flight_reconcile() {
+        let mut pulse = PulseController::default();
+        pulse.connect_started();
+        let old_generation = pulse.generation();
+        assert!(pulse.request_reconcile(old_generation));
+        pulse.connect_started();
+        assert!(
+            !pulse.take_pending_reconcile(old_generation),
+            "stale generation"
+        );
+        assert!(pulse.request_reconcile(pulse.generation()));
     }
 
     #[test]

@@ -161,6 +161,21 @@ pub(crate) fn handle_menu_action(
         "entry.rename" => {
             open_rename(document, state)?;
         }
+        "entry.properties" => {
+            let path = state
+                .menu
+                .as_ref()
+                .and_then(|menu| menu.selected_id.as_ref())
+                .and_then(|id| state.model.items().find(|item| &item.id == id))
+                .map(|item| item.path.clone());
+            state.menu = None;
+            sync_menu(document, state)?;
+            if let Some(path) = path
+                && let Err(error) = flamewm_applications::open_properties(&path)
+            {
+                report_action_failure("open properties", format!("{error:?}"));
+            }
+        }
         "entry.delete" => {
             let path = state
                 .menu

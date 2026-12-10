@@ -58,24 +58,37 @@ thread_local! {
     static UNSCOPED_MEASURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static MEASURE_HOOK: std::cell::Cell<Option<MeasureFn<'static>>> =
         const { std::cell::Cell::new(None) };
+    /// Token of the scoped measure installed on this thread; 0 when none is installed.
+    static MEASURE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Source of fresh tokens. A token is never handed out twice on a thread: it names one install.
+    static NEXT_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
 /// Runs `f` with `measure` as the layout measure on this thread, then restores the previous one.
 ///
 /// Backends (for example Xft on X11) install the measure that matches their paint. Outside any
-/// call, layout uses the render-core fontdue model.
+/// call, layout uses the render-core fontdue model. Every install gets a new generation token, so
+/// layout results cached under one install are never returned under another, even when the
+/// closure reuses a stack address or the backend's fonts or scale changed in between.
 pub fn with_measure<R>(measure: MeasureFn<'_>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<MeasureFn<'static>>);
+    struct Restore(Option<MeasureFn<'static>>, u64);
     impl Drop for Restore {
         fn drop(&mut self) {
             MEASURE_HOOK.with(|slot| slot.set(self.0));
+            MEASURE_GENERATION.with(|slot| slot.set(self.1));
         }
     }
     // SAFETY: the reference is stored only until `Restore` drops at the end of this call, and
     // `f` runs strictly inside that span. Nothing reads the slot after the borrow ends.
     let erased: MeasureFn<'static> = unsafe { std::mem::transmute(measure) };
+    let generation = NEXT_GENERATION.with(|next| {
+        let token = next.get();
+        next.set(token + 1);
+        token
+    });
     let previous = MEASURE_HOOK.with(|slot| slot.replace(Some(erased)));
-    let _restore = Restore(previous);
+    let previous_generation = MEASURE_GENERATION.with(|slot| slot.replace(generation));
+    let _restore = Restore(previous, previous_generation);
     f()
 }
 
@@ -166,10 +179,125 @@ pub fn layout_text_weighted(
     )
 }
 
+/// Entries kept per thread in the layout cache. Paint re-lays every text node each frame, so the
+/// working set is the visible text of one frame plus recent edits; 256 covers a full desktop.
+pub const LAYOUT_CACHE_CAPACITY: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LayoutKey {
+    text: String,
+    size_bits: u32,
+    weight: u16,
+    avail_bits: u32,
+    wrap: TextWrap,
+    break_anywhere: bool,
+    overflow: TextOverflow,
+    measure: MeasureSource,
+}
+
+/// Which measure produced a cached layout. Scoped measures are named by their install token, never
+/// by an address, so a freed closure's address cannot alias a later one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MeasureSource {
+    Scoped(u64),
+    Default,
+    Fontdue,
+}
+
+#[derive(Default)]
+struct LayoutCache {
+    entries: std::collections::HashMap<LayoutKey, (u64, TextLayout)>,
+    clock: u64,
+}
+
+thread_local! {
+    static LAYOUT_CACHE: std::cell::RefCell<LayoutCache> =
+        std::cell::RefCell::new(LayoutCache::default());
+    static LAYOUT_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Identity of the measure in effect. A scoped measure is a pure function of its inputs for the
+/// duration of its install, and fonts and scale only change between installs, so its token is a
+/// sound key. The process default is set once and never replaced, so one variant covers it.
+fn measure_source() -> MeasureSource {
+    match MEASURE_GENERATION.with(std::cell::Cell::get) {
+        0 if DEFAULT_MEASURE.get().is_some() => MeasureSource::Default,
+        0 => MeasureSource::Fontdue,
+        generation => MeasureSource::Scoped(generation),
+    }
+}
+
+/// Number of uncached layout passes run on this thread. A cache hit does not increment it.
+#[must_use]
+pub fn layout_pass_count() -> u64 {
+    LAYOUT_PASSES.with(std::cell::Cell::get)
+}
+
+/// Empties this thread's layout cache. Tests use it to start from a known state.
+pub fn clear_layout_cache() {
+    LAYOUT_CACHE.with(|cache| *cache.borrow_mut() = LayoutCache::default());
+}
+
 /// [`layout_text_weighted`] plus CSS `text-overflow`. `Ellipsis` only affects a `NoWrap` run
 /// wider than `avail_width`; it is cut on char boundaries so the result plus `…` fits.
+///
+/// Results are memoized per thread in a bounded LRU keyed on the full input (text content, size,
+/// weight, available width, wrap, overflow, and the measure's install token or source), so
+/// unchanged text is not re-shaped on every paint.
 #[must_use]
 pub fn layout_styled(
+    text: &str,
+    font_size: f32,
+    weight: u16,
+    avail_width: f32,
+    wrap: TextWrap,
+    break_anywhere: bool,
+    overflow: TextOverflow,
+) -> TextLayout {
+    let key = LayoutKey {
+        text: text.to_owned(),
+        size_bits: font_size.to_bits(),
+        weight,
+        avail_bits: avail_width.to_bits(),
+        wrap,
+        break_anywhere,
+        overflow,
+        measure: measure_source(),
+    };
+    LAYOUT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.clock += 1;
+        let now = cache.clock;
+        if let Some((stamp, layout)) = cache.entries.get_mut(&key) {
+            *stamp = now;
+            return layout.clone();
+        }
+        LAYOUT_PASSES.with(|count| count.set(count.get() + 1));
+        let layout = layout_styled_uncached(
+            text,
+            font_size,
+            weight,
+            avail_width,
+            wrap,
+            break_anywhere,
+            overflow,
+        );
+        if cache.entries.len() >= LAYOUT_CACHE_CAPACITY {
+            if let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(key, _)| key.clone())
+            {
+                cache.entries.remove(&oldest);
+            }
+        }
+        cache.entries.insert(key, (now, layout.clone()));
+        layout
+    })
+}
+
+fn layout_styled_uncached(
     text: &str,
     font_size: f32,
     weight: u16,
@@ -324,25 +452,23 @@ fn push_chunks(
     let mut cuts: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
     cuts.push(text.len());
     // Without a backend measure the caret model and the line measure are the same render-core
-    // shaping, so one O(n) caret walk decides every split. A backend measure (Xft) rounds each
+    // shaping, so one set of caret positions decides every split. A backend measure (Xft) rounds each
     // whole-string call and need not agree with that model by a fraction of a pixel: a
     // shrink-wrapped box is re-laid at exactly the width it was measured with, so a caret that
     // claims the last glyph does not fit would drop it onto a second line even though the
     // measured line fits. With a backend installed, measure the exact candidate string instead.
-    let boundaries = measure_hook().is_none().then(|| {
-        glyphs::caret_positions(text, font_size).unwrap_or_else(|| {
-            (0..cuts.len())
-                .map(|i| i as f32 * char_width(font_size))
-                .collect()
-        })
-    });
+    let has_backend = measure_hook().is_some();
+    let boundaries = (!has_backend)
+        .then(|| glyphs::shared_caret_positions(text, font_size))
+        .flatten();
     let usable = avail_width.is_finite() && avail_width > 0.0;
     let chars = cuts.len() - 1;
     let mut start = 0usize;
     for end in 1..=chars {
         let width = match &boundaries {
             Some(boundaries) => boundaries[end] - boundaries[start],
-            None => text_width(&text[cuts[start]..cuts[end]], font_size, weight),
+            None if has_backend => text_width(&text[cuts[start]..cuts[end]], font_size, weight),
+            None => end as f32 * char_width(font_size) - start as f32 * char_width(font_size),
         };
         let fit = usable && fits(width, avail_width);
         if !fit && end - start > 1 {
@@ -736,5 +862,117 @@ mod tests {
         assert!(fits(10.0, 10.0));
         assert!(fits(10.0 + FIT_EPSILON_PX / 2.0, 10.0));
         assert!(!fits(10.0 + 0.5, 10.0));
+    }
+
+    /// Work counter: unchanged text must be shaped once, not once per paint.
+    #[test]
+    fn repeated_identical_layout_hits_cache_after_one_pass() {
+        clear_layout_cache();
+        let before = layout_pass_count();
+        for _ in 0..60 {
+            let laid = layout_styled(
+                "Recycle Bin",
+                13.0,
+                REGULAR_WEIGHT,
+                120.0,
+                TextWrap::Wrap,
+                false,
+                TextOverflow::Clip,
+            );
+            assert_eq!(laid.lines.len(), 1);
+        }
+        assert_eq!(layout_pass_count() - before, 1);
+    }
+
+    #[test]
+    fn changed_width_or_text_is_a_new_pass() {
+        clear_layout_cache();
+        let before = layout_pass_count();
+        let a = layout_styled(
+            "same",
+            13.0,
+            400,
+            100.0,
+            TextWrap::Wrap,
+            false,
+            TextOverflow::Clip,
+        );
+        let b = layout_styled(
+            "same",
+            13.0,
+            400,
+            50.0,
+            TextWrap::Wrap,
+            false,
+            TextOverflow::Clip,
+        );
+        let c = layout_styled(
+            "other",
+            13.0,
+            400,
+            100.0,
+            TextWrap::Wrap,
+            false,
+            TextOverflow::Clip,
+        );
+        let _ = (a, b, c);
+        assert_eq!(layout_pass_count() - before, 3);
+    }
+
+    #[test]
+    fn cache_is_bounded_and_evicts_least_recently_used() {
+        clear_layout_cache();
+        let hot = "hot";
+        layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);
+        for i in 0..(LAYOUT_CACHE_CAPACITY * 2) {
+            layout_text(&format!("cold {i}"), 13.0, 1000.0, TextWrap::NoWrap, false);
+            // Keep `hot` recent so it survives eviction.
+            layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);
+        }
+        let len = LAYOUT_CACHE.with(|cache| cache.borrow().entries.len());
+        assert!(len <= LAYOUT_CACHE_CAPACITY);
+        let before = layout_pass_count();
+        layout_text(hot, 13.0, 1000.0, TextWrap::NoWrap, false);
+        assert_eq!(layout_pass_count() - before, 0);
+    }
+
+    /// Regression: a layout cached under one scoped measure must never answer for another, even
+    /// when both see identical text, size, width and wrap.
+    #[test]
+    fn scoped_measures_never_share_cached_layouts() {
+        clear_layout_cache();
+        let narrow = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
+        let wide = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 2.0;
+        let width_under = |measure: MeasureFn<'_>| {
+            with_measure(measure, || {
+                layout_text("fonts differ", 13.0, 10_000.0, TextWrap::NoWrap, false).lines[0].width
+            })
+        };
+        let a = width_under(&narrow);
+        let b = width_under(&wide);
+        assert!(
+            b > a * 3.9,
+            "narrow {a} wide {b}: wide measure answered from narrow cache"
+        );
+    }
+
+    /// A nested install gets its own generation and the outer one is restored on exit, so the
+    /// outer scope keeps its cache hits and never sees the inner measure's results.
+    #[test]
+    fn nested_measure_restores_outer_generation() {
+        clear_layout_cache();
+        let outer = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
+        let inner = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 2.0;
+        with_measure(&outer, || {
+            let before = layout_pass_count();
+            let first = layout_text("nested", 13.0, 10_000.0, TextWrap::NoWrap, false);
+            let inner_width = with_measure(&inner, || {
+                layout_text("nested", 13.0, 10_000.0, TextWrap::NoWrap, false).lines[0].width
+            });
+            let again = layout_text("nested", 13.0, 10_000.0, TextWrap::NoWrap, false);
+            assert_eq!(again.lines[0].width, first.lines[0].width);
+            assert!(inner_width > first.lines[0].width * 3.9);
+            assert_eq!(layout_pass_count() - before, 2);
+        });
     }
 }

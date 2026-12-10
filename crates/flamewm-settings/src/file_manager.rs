@@ -20,13 +20,35 @@ fn current_with(settings: &ApplicationSettings) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-pub fn current() -> String {
-    // Resolved through the shared facade: the same `mimeapps.list` precedence the rest of the
-    // desktop uses, without spawning `xdg-mime` on every Settings refresh.
+/// One `mimeapps.list` read through the shared facade: the same precedence the rest of the
+/// desktop uses, without spawning `xdg-mime`. Blocking file I/O: run it on a probe worker.
+pub fn probe() -> Result<String, String> {
     ApplicationSettings::from_environment()
         .map_err(|e| e.to_string())
         .and_then(|settings| current_with(&settings))
-        .unwrap_or_else(|_| "FlameWM Explorer".into())
+}
+
+/// Synchronous label for the user's explicit toggle path only. Refreshes use [`worker`].
+pub fn current() -> String {
+    probe().unwrap_or_else(|_| "FlameWM Explorer".into())
+}
+
+/// Applies one finished probe to the projected label. Returns `true` only when the label moved.
+/// A missing or failed result leaves `label` as the last good value.
+pub(crate) fn apply_probe(label: &mut String, result: Option<Result<String, String>>) -> bool {
+    match result {
+        Some(Ok(next)) if next != *label => {
+            *label = next;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Background owner of the default-file-manager label. Results are `Result` so a failed read
+/// keeps the caller's last-good label instead of replacing it with the fallback.
+pub(crate) fn worker() -> crate::probe_worker::ProbeWorker<Result<String, String>> {
+    crate::probe_worker::ProbeWorker::new("settings-file-manager", probe)
 }
 
 fn toggle_with(settings: &ApplicationSettings, current: &str) -> Result<String, String> {
@@ -107,5 +129,22 @@ mod tests {
                 .contains("text/plain=editor.desktop;")
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_or_missing_probe_keeps_the_last_good_label() {
+        let mut label = "Dolphin".to_owned();
+        assert!(!apply_probe(&mut label, None));
+        assert!(!apply_probe(
+            &mut label,
+            Some(Err("mimeapps.list: EIO".into()))
+        ));
+        assert_eq!(
+            label, "Dolphin",
+            "a transient failure must not empty or reset the label"
+        );
+        assert!(!apply_probe(&mut label, Some(Ok("Dolphin".into()))));
+        assert!(apply_probe(&mut label, Some(Ok("FlameWM Explorer".into()))));
+        assert_eq!(label, "FlameWM Explorer");
     }
 }

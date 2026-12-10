@@ -418,6 +418,8 @@ pub(crate) struct X11App {
     pub(crate) pending_window_resize: Option<(u32, u32)>,
     /// Latest VisibilityNotify verdict (`true` = fully obscured), dispatched once per loop turn.
     pub(crate) pending_visibility: Option<bool>,
+    /// A FocusOut that is a real focus loss (not a grab), dispatched once per loop turn.
+    pub(crate) pending_focus_lost: bool,
     /// When a throttled live window backdrop refresh is due.
     pub(crate) backdrop_deadline: Option<std::time::Instant>,
     /// Reused ARGB upload target for text shadows: (pixmap, capacity width, capacity height, bytes).
@@ -433,6 +435,9 @@ pub(crate) struct X11App {
     /// Last pointer position inside this window (window px). Re-tested after relayout/scroll so
     /// hover follows the item under a still pointer. None when the pointer is outside.
     pub(crate) pointer_pos: Option<(i32, i32)>,
+    /// Hover change found by a post-layout re-test, owed to the owners on the next event-loop
+    /// turn (that turn holds the action callback). Folded with `HoverChange::then`.
+    pub(crate) pending_hover: flamewm_render_core::hover::HoverChange,
     pub(crate) pointer_grabbed: bool,
     /// Input focus displaced when this popup took it (window, revert_to).
     pub(crate) saved_input_focus: Option<(Window, c_int)>,
@@ -894,6 +899,7 @@ impl X11App {
             published_window_material: None,
             pending_window_resize: None,
             pending_visibility: None,
+            pending_focus_lost: false,
             backdrop_deadline: None,
             shadow_pixmap: None,
             shadow_images: Default::default(),
@@ -906,6 +912,7 @@ impl X11App {
             initial_map_pending: initially_visible,
             pointer_button: None,
             pointer_pos: None,
+            pending_hover: Default::default(),
             pointer_grabbed: false,
             saved_input_focus: None,
             super_chord_used: false,
@@ -1254,6 +1261,7 @@ fn window_event_mask() -> std::ffi::c_long {
         | KEY_PRESS_MASK
         | KEY_RELEASE_MASK
         | VISIBILITY_CHANGE_MASK
+        | FOCUS_CHANGE_MASK
 }
 
 #[cfg(test)]

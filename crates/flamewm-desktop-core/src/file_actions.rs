@@ -73,6 +73,7 @@ pub enum EntryMenuAction {
     Rename,
     CreateShortcut,
     Convert,
+    Properties,
     Delete,
 }
 
@@ -84,6 +85,7 @@ impl EntryMenuAction {
             Self::Rename => "Rename",
             Self::CreateShortcut => "Create Shortcut",
             Self::Convert => "Convert",
+            Self::Properties => "Properties",
             Self::Delete => "Move to Trash",
         }
     }
@@ -98,6 +100,7 @@ pub fn entry_context_menu(is_trash: bool, convertible: bool) -> Vec<EntryMenuAct
     if convertible {
         rows.push(EntryMenuAction::Convert);
     }
+    rows.push(EntryMenuAction::Properties);
     rows.push(EntryMenuAction::Delete);
     rows
 }
@@ -250,6 +253,7 @@ mod tests {
                 EntryMenuAction::Rename,
                 EntryMenuAction::CreateShortcut,
                 EntryMenuAction::Convert,
+                EntryMenuAction::Properties,
                 EntryMenuAction::Delete
             ]
         );

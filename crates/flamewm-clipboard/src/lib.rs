@@ -41,6 +41,11 @@ use x11rb::{CURRENT_TIME, NONE};
 
 /// Upper bound for one `get_files` call, across all targets and INCR chunks.
 const GET_TIMEOUT: Duration = Duration::from_millis(500);
+/// Largest value one read keeps, whole or summed across INCR chunks. A bigger value is refused.
+const MAX_READ_BYTES: usize = 1 << 20;
+/// Request length in 32-bit units: enough to see one byte past the cap, so an oversize value is
+/// detected through `bytes_after` instead of being pulled in full.
+const READ_UNITS: u32 = (MAX_READ_BYTES / 4 + 1) as u32;
 const DATA_PROPERTY: &str = "FLAMEWM_CLIPBOARD_DATA";
 const UTF8_STRING: &str = "UTF8_STRING";
 const STRING: &str = "STRING";
@@ -238,6 +243,9 @@ impl Requester {
             return Ok(None);
         }
         let reply = self.take_property(AtomEnum::ANY)?;
+        if reply.bytes_after != 0 {
+            return Ok(None);
+        }
         if reply.type_ != self.incr {
             return Ok(Some(reply.value));
         }
@@ -253,25 +261,41 @@ impl Requester {
             if ready.is_none() {
                 return Ok(None);
             }
-            let chunk = self.take_property(AtomEnum::ANY)?.value;
+            let reply = self.take_property(AtomEnum::ANY)?;
+            if reply.bytes_after != 0 {
+                return Ok(None);
+            }
+            let chunk = reply.value;
             if chunk.is_empty() {
                 return Ok(Some(data));
             }
-            data.extend_from_slice(&chunk);
+            if !accumulate(&mut data, &chunk) {
+                return Ok(None);
+            }
         }
     }
 
-    /// Reads and deletes the data property. Offset 0 with a large length returns the whole value.
+    /// Reads and deletes the data property. Asks for at most `READ_UNITS`; the caller refuses a reply
+    /// whose `bytes_after` is nonzero, because that value is larger than the cap.
     fn take_property(
         &self,
         ty: impl Into<Atom>,
     ) -> Result<x11rb::protocol::xproto::GetPropertyReply, String> {
         self.conn
-            .get_property(true, self.window, self.data, ty, 0, 1 << 24)
+            .get_property(true, self.window, self.data, ty, 0, READ_UNITS)
             .map_err(err)?
             .reply()
             .map_err(err)
     }
+}
+
+/// Appends one INCR chunk unless the total would pass `MAX_READ_BYTES`. False means refuse the value.
+fn accumulate(data: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    if data.len() + chunk.len() > MAX_READ_BYTES {
+        return false;
+    }
+    data.extend_from_slice(chunk);
+    true
 }
 
 /// Waits for an event matching `wanted` or returns `None` at `deadline`. Never blocks forever.
@@ -343,6 +367,21 @@ mod tests {
     #[test]
     fn unreachable_display_fails_instead_of_claiming_clipboard() {
         assert!(serve_png(Some(":no-such-display-999"), PNG).is_err());
+    }
+
+    #[test]
+    fn accumulate_refuses_a_value_past_the_cap() {
+        let mut data = vec![0_u8; MAX_READ_BYTES - 4];
+        assert!(accumulate(&mut data, &[1, 2, 3, 4]));
+        assert_eq!(data.len(), MAX_READ_BYTES);
+        assert!(!accumulate(&mut data, &[9]));
+        assert_eq!(data.len(), MAX_READ_BYTES, "a refused chunk is not kept");
+    }
+
+    #[test]
+    fn read_request_asks_for_one_byte_past_the_cap() {
+        assert!(READ_UNITS as usize * 4 > MAX_READ_BYTES);
+        assert!((READ_UNITS as usize - 1) * 4 <= MAX_READ_BYTES);
     }
 
     #[test]

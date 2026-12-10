@@ -1,10 +1,13 @@
 //! Pointer input: motion, hit routing, focus-follows-mouse, and axis scrolling.
 
 use std::cell::{Cell, RefCell};
+use std::time::Duration;
 
 use super::hit_cache::{cached_managed_hit, invalidate_managed_hit};
 use super::*;
 use smithay::input::pointer::{CursorIcon, PointerHandle, RelativeMotionEvent};
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
 use smithay::utils::Serial;
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
@@ -56,6 +59,9 @@ thread_local! {
     /// the implicit grab reads this mirror instead.
     static PRESSED_BUTTONS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     static PENDING_SCROLL: RefCell<PendingScroll> = RefCell::new(PendingScroll::default());
+    /// libinput microsecond time of the newest relative report. The batch keeps only the millisecond
+    /// age, so the exact `utime` for `zwp_relative_pointer_v1` is read here when the batch is sent.
+    static RELATIVE_UTIME_USEC: Cell<u64> = const { Cell::new(0) };
     /// Surfaces that were handed a pointer constraint and may still hold one. Smithay reports
     /// creation (`new_constraint`) but never destruction, so an entry can outlive its constraint;
     /// `prune_constraint_surfaces` drops those on each focus change. Empty means no surface holds a
@@ -83,6 +89,13 @@ fn record_constraint_surface(surface: &WlSurface) {
             surfaces.push(surface.clone());
         }
     });
+}
+
+/// The cursor position hint a compositor release keeps queued. Only a lock that survives the release
+/// keeps its hint, for the client's own destroy to apply later; a lock the release destroyed (oneshot)
+/// takes its hint with it, so focus loss never warps. Pure so the rule is testable without a fixture.
+pub(super) fn hint_kept_after_release<H>(hint: Option<H>, lock_survives: bool) -> Option<H> {
+    hint.filter(|_| lock_survives)
 }
 
 /// Drops recorded surfaces whose constraint is gone (destroyed clients), keeping the gate tight.
@@ -296,7 +309,8 @@ impl State {
         let delta = relative_delta(self.raw_pointer, location);
         self.raw_pointer = location;
         if let Some((surface, MotionConstraint::Locked)) = constrained.as_ref() {
-            self.send_relative_motion(surface, delta, delta, time);
+            // Scripted and XWayland motion carries only the millisecond time; libinput reports use the batch path.
+            self.send_relative_motion(surface, delta, delta, u64::from(time) * 1000);
             // No WM scene action: do not leave a scene boundary for a later unrelated paint.
             self.phase_action_at.take();
             // The locked pointer does not move on screen, so the cached hit under it is still
@@ -575,7 +589,7 @@ impl State {
         let client = self.client_space_location(focus.as_ref(), location);
         // Axis events from this turn reach clients before any motion this focus update sends.
         self.flush_pending_axis();
-        self.deliver_pointer_focus(location, focus, Some(client), time, true);
+        self.deliver_pointer_focus(location, focus, Some(client), time);
     }
 
     /// Focus sync from a resolved target. Its `client_point` is the point the hit test used, so
@@ -587,7 +601,7 @@ impl State {
         time: u32,
     ) {
         self.flush_pending_axis();
-        self.deliver_pointer_focus(location, target.focus, target.client_point, time, true);
+        self.deliver_pointer_focus(location, target.focus, target.client_point, time);
     }
 
     /// Re-resolves which surface is under the cursor and delivers focus there, without sending a
@@ -607,6 +621,13 @@ impl State {
         // A captured-cursor owner that changed inside smithay's pointer dispatch re-syncs here,
         // outside it (see `capture_resync_pending`).
         let resynced = self.drain_capture_resync();
+        // smithay has no destroy callback for a pointer lock, so an unlock with no following motion is
+        // seen only by polling. Settling here (every paint and loop turn) applies a queued hint at the
+        // first turn after the unlock; it reports a paint only when it actually moved the cursor.
+        let before_hint = self.pointer;
+        self.settle_lock_hint();
+        let hint_moved = self.pointer != before_hint;
+        let resynced = resynced || hint_moved;
         let key = (self.model.revision(), self.focus_revision.surfaces);
         // The idle path stops at the compare: the gate inputs below are only read after a change.
         if self.focus_revision.resolved == key || !refocus_enabled() {
@@ -633,18 +654,19 @@ impl State {
     }
 
     /// Syncs constraints, then delivers the motion. `client` is the client-space point for `focus`
-    /// (`None`: the output point is the client point). A release that warps the cursor to a lock
-    /// hint (`warp_to_lock_hint`) changes `self.pointer` under this call: the client must then get
-    /// the warped point, with focus re-resolved there, or it and the compositor cursor disagree.
-    /// The warped delivery runs with `may_warp` off, so one motion syncs at most twice.
+    /// (`None`: the output point is the client point). Constraint syncs never move the cursor, so the
+    /// point delivered here is the point the cursor is at.
     fn deliver_pointer_focus(
         &mut self,
         location: Point<f64, Logical>,
         focus: Option<(WlSurface, Point<f64, Logical>)>,
         client: Option<Point<f64, Logical>>,
         time: u32,
-        may_warp: bool,
     ) {
+        // Relative motion collected before a focus or constraint change reaches the surface it was
+        // collected for, before that surface's leave/enter. Non-libinput callers (warp, hover refocus,
+        // keyboard-driven capture) reach here without the `handle_input` flush, so flush here too.
+        self.flush_relative_motion();
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -657,14 +679,7 @@ impl State {
         let origin_moved = DELIVERED_ORIGIN.with(|last| last.replace(origin)) != origin;
         // Constraint sync reads only the surfaces it is given, never the pointer's current focus,
         // so it runs before motion takes ownership of `focus`.
-        let warped =
-            self.sync_pointer_constraints(&pointer, previous, focus.as_ref(), client_location);
-        if warped && may_warp {
-            let at = self.pointer;
-            let target = self.pointer_target(at);
-            self.pointer_hit = target.managed_hit;
-            return self.deliver_pointer_focus(at, target.focus, target.client_point, time, false);
-        }
+        self.sync_pointer_constraints(&pointer, previous, focus.as_ref(), client_location);
         // The same surface at the same client point with the same origin is what the pointer
         // already delivered: a repeated axis or clamped motion would only resend an empty frame.
         let same_location = pointer.current_location() == client_location;
@@ -782,36 +797,90 @@ impl State {
         &mut self,
         delta: Point<f64, Logical>,
         unaccel: Point<f64, Logical>,
-        time: u32,
+        time_usec: u64,
     ) {
+        let time = u32::try_from(time_usec / 1000).unwrap_or(u32::MAX);
         if matches!(
             self.motion_constraint(),
             Some((_, MotionConstraint::Locked))
         ) {
             self.raw_pointer = locked_raw_step(self.raw_pointer, delta);
         }
+        // The batch is for the surface that holds motion now. A report for another surface, or one
+        // that has waited past the age bound, sends the batch it joins first (order and recipient).
+        // The flush reads the usec time of the batch it sends, so it runs before this report's is set.
+        let target = self.relative_target();
+        if self.relative_motion.must_send_before(target.as_ref(), time) {
+            self.flush_relative_motion();
+        }
+        RELATIVE_UTIME_USEC.with(|cell| cell.set(time_usec));
+        let starts_batch = !self.relative_motion.is_pending();
         self.relative_motion
-            .push((delta.x, delta.y), (unaccel.x, unaccel.y), time);
+            .push((delta.x, delta.y), (unaccel.x, unaccel.y), time, target);
+        if starts_batch {
+            self.arm_relative_timer();
+        }
     }
 
-    /// Sends the pending relative batch to the focused surface as one `relative_motion` plus frame.
-    /// Relative motion goes to the focus whatever its constraint (zwp_relative_pointer_v1 is
-    /// independent of lock and confine). A no-op when nothing is pending; with no focus the batch has
-    /// no recipient and is dropped, as an unfocused report always was.
-    pub(crate) fn flush_relative_motion(&mut self) {
-        let Some(((dx, dy), (ux, uy), time)) = self.relative_motion.take() else {
-            return;
-        };
-        let focus = self
-            .motion_constraint()
+    /// Arms the age bound for the batch that a report just started. The timer flushes the batch after
+    /// `RELATIVE_MAX_AGE_MS` of loop time whether or not a paint or another report follows, so raw
+    /// delta delivery never waits for the render loop. It requests no paint: it only sends the batch.
+    /// `flush_relative_motion` cancels it, so a batch that flushes early leaves no timer behind.
+    fn arm_relative_timer(&mut self) {
+        let generation = self.relative_motion.generation();
+        let timer = Timer::from_duration(Duration::from_millis(u64::from(
+            crate::state::RELATIVE_MAX_AGE_MS,
+        )));
+        let inserted = self
+            .loop_handle
+            .insert_source(timer, move |_, _, state: &mut State| {
+                // This source is the one firing: calloop drops it on `Drop`, so only the token is forgotten.
+                state.relative_motion.take_timer();
+                // A batch taken since this timer was armed is a different batch; it must not be flushed early.
+                if state.relative_motion.generation() == generation
+                    && state.relative_motion.is_pending()
+                {
+                    state.flush_relative_motion();
+                }
+                TimeoutAction::Drop
+            });
+        match inserted {
+            Ok(token) => self.relative_motion.arm_timer(token),
+            Err(error) => eprintln!("flamewm-wayland: relative motion age timer failed: {error}"),
+        }
+    }
+
+    /// The surface relative motion goes to: the constraint's surface, else the pointer focus. It is
+    /// independent of lock and confine (zwp_relative_pointer_v1 ignores them).
+    fn relative_target(&self) -> Option<WlSurface> {
+        self.motion_constraint()
             .map(|(surface, _)| surface)
             .or_else(|| {
                 self.seat
                     .get_pointer()
                     .and_then(|pointer| pointer.current_focus())
-            });
-        if let Some(surface) = focus {
-            self.send_relative_motion(&surface, Point::from((dx, dy)), Point::from((ux, uy)), time);
+            })
+    }
+
+    /// Sends the pending relative batch as one `relative_motion` plus frame, to the surface it was
+    /// collected for. A no-op when nothing is pending; a batch whose surface has since been destroyed
+    /// is dropped, as an unfocused report always was.
+    pub(crate) fn flush_relative_motion(&mut self) {
+        // The age timer of this batch is cancelled here, whether the batch flushes now or is empty.
+        if let Some(token) = self.relative_motion.take_timer() {
+            self.loop_handle.remove(token);
+        }
+        let Some(((dx, dy), (ux, uy), _time_ms, target)) = self.relative_motion.take() else {
+            return;
+        };
+        let utime = RELATIVE_UTIME_USEC.with(Cell::get);
+        if let Some(surface) = target.filter(|surface| surface.is_alive()) {
+            self.send_relative_motion(
+                &surface,
+                Point::from((dx, dy)),
+                Point::from((ux, uy)),
+                utime,
+            );
         }
     }
 
@@ -877,7 +946,7 @@ impl State {
         surface: &WlSurface,
         delta: Point<f64, Logical>,
         unaccel: Point<f64, Logical>,
-        time: u32,
+        utime: u64,
     ) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
@@ -888,7 +957,8 @@ impl State {
             delta,
             // The unaccelerated device delta, as zwp_relative_pointer_v1 defines `dx_unaccel`.
             delta_unaccel: unaccel,
-            utime: u64::from(time) * 1000,
+            // Exact libinput microseconds, not the millisecond batch time scaled back up.
+            utime,
         };
         pointer.relative_motion(self, focus, &event);
         pointer.frame(self);
@@ -959,25 +1029,23 @@ impl State {
 
     /// Activates or deactivates the pointer constraints of the surfaces the pointer left or entered.
     /// Smithay sends `locked`/`confined` only when asked, so the compositor owns this policy.
-    /// Returns `true` when a release warped the cursor to a lock hint.
     fn sync_pointer_constraints(
         &mut self,
         pointer: &PointerHandle<Self>,
         previous: Option<WlSurface>,
         next: Option<&(WlSurface, Point<f64, Logical>)>,
         location: Point<f64, Logical>,
-    ) -> bool {
+    ) {
         // Every constraint lookup below is answered by `false` when no surface holds one, so a
         // constraint-free seat (the common case) pays nothing per motion.
         if !constraints_possible() {
-            return false;
+            return;
         }
         let focus_changed = previous.as_ref() != next.map(|(surface, _)| surface);
-        let warped = self.sync_constraints_for_focus(pointer, previous, next, location);
+        self.sync_constraints_for_focus(pointer, previous, next, location);
         if focus_changed {
             prune_constraints(pointer);
         }
-        warped
     }
 
     /// The constraint transitions for one motion: release on focus loss, activate or deactivate on
@@ -988,19 +1056,18 @@ impl State {
         previous: Option<WlSurface>,
         next: Option<&(WlSurface, Point<f64, Logical>)>,
         location: Point<f64, Logical>,
-    ) -> bool {
-        let mut warped = false;
+    ) {
         if let Some(old) = previous.filter(|old| next.is_none_or(|(new, _)| new != old)) {
-            warped |= self.release_constraint(&old, pointer);
+            self.release_constraint(&old, pointer);
         }
         let Some((surface, origin)) = next else {
-            return warped;
+            return;
         };
         let local = location - *origin;
         let Some((active, contains)) = with_pointer_constraint(surface, pointer, |c| {
             c.map(|c| (c.is_active(), c.region().map(|r| region_hit(r, local))))
         }) else {
-            return warped;
+            return;
         };
         // A managed window's constraint is wanted only while that window holds keyboard focus.
         let wanted = constraint_wanted(true, contains) && self.constraint_focus_allowed(surface);
@@ -1013,50 +1080,60 @@ impl State {
                 });
                 self.refresh_capture();
             }
-            Some(false) => warped |= self.release_constraint(surface, pointer),
+            Some(false) => self.release_constraint(surface, pointer),
             None => {}
         }
-        warped
     }
 
-    /// Deactivates an active constraint on `surface`. A lock that carries a cursor position hint
-    /// (zwp_locked_pointer_v1 `set_cursor_position_hint`, which Xwayland's warp emulation sends) warps
-    /// the compositor cursor to that hint on unlock, as the protocol specifies. The hint is read before
-    /// `deactivate`, because a oneshot lock is destroyed by it.
-    /// Returns `true` when the release warped the cursor to a lock hint.
+    /// Deactivates an active constraint on `surface` because the compositor released it (focus
+    /// left the surface, the pointer left its region, or keyboard focus moved away). Such a release
+    /// never warps the cursor: the client did not unlock. A committed cursor position hint stays
+    /// queued only while the lock itself survives, so the client's own destroy can still apply it
+    /// (`settle_lock_hint`). A oneshot lock is destroyed by `deactivate`, so its hint is dropped.
     pub(super) fn release_constraint(
         &mut self,
         surface: &WlSurface,
         pointer: &PointerHandle<Self>,
-    ) -> bool {
+    ) {
+        // A batch collected under this lock is delivered under it, before the lock is released.
+        self.flush_relative_motion();
+        let mut deactivated = false;
         let hint = with_pointer_constraint(surface, pointer, |c| {
             let c = c.filter(|c| c.is_active())?;
+            deactivated = true;
             let hint = match &*c {
                 PointerConstraint::Locked(locked) => locked.cursor_position_hint(),
                 PointerConstraint::Confined(_) => None,
             };
             c.deactivate();
-            hint
-        });
-        self.refresh_capture();
-        match hint {
-            Some(hint) => {
-                self.lock_hint = None;
-                self.warp_to_lock_hint(surface, hint)
-            }
-            None => {
-                // The lock moved raw_pointer without moving the cursor; the next motion must start
-                // from the cursor, not from that drift.
-                self.raw_pointer = self.pointer;
-                false
+            Some(hint)
+        })
+        .flatten();
+        if deactivated {
+            let lock_survives = with_pointer_constraint(surface, pointer, |c| c.is_some());
+            match hint_kept_after_release(hint, lock_survives) {
+                Some(hint) => self.lock_hint = Some((surface.clone(), hint)),
+                None if self
+                    .lock_hint
+                    .as_ref()
+                    .is_some_and(|(queued, _)| queued == surface) =>
+                {
+                    self.lock_hint = None;
+                }
+                None => {}
             }
         }
+        self.refresh_capture();
+        // The lock may have moved raw_pointer without moving the cursor; the next motion must start
+        // from the cursor, not from that drift.
+        self.raw_pointer = self.pointer;
     }
 
     /// Applies a committed lock hint once its lock no longer exists. A lock that is merely inactive
-    /// (pointer elsewhere) still exists and keeps the hint; a destroyed one (Xwayland's warp
-    /// emulation drops its oneshot lock this way) has no callback, so the next pointer update
-    /// finds it gone and warps there.
+    /// (pointer elsewhere) still exists and keeps the hint. A lock the client destroyed (its unlock,
+    /// which has no callback in smithay) is found gone by the next pointer update, and the hint warps
+    /// the cursor there, but only while its surface still holds pointer focus: an unlock that happens
+    /// after focus moved away drops the hint rather than warping into an unfocused window.
     pub(crate) fn settle_lock_hint(&mut self) {
         // Kill switch off: no warp, so a queued hint is dropped rather than kept for a later warp.
         if !super::capture::clamp_enabled() {
@@ -1077,7 +1154,9 @@ impl State {
         let Some((surface, hint)) = self.lock_hint.take() else {
             return;
         };
-        self.warp_to_lock_hint(&surface, hint);
+        if pointer.current_focus().as_ref() == Some(&surface) {
+            self.warp_to_lock_hint(&surface, hint);
+        }
     }
 
     /// Moves the compositor cursor to a lock's position hint. The hint is surface-local in the
@@ -1085,7 +1164,7 @@ impl State {
     /// Returns `true` when the cursor moved. The hint is converted through the client rect (the
     /// surface origin, below any titlebar) and the stretch, and clamped into that rect in f64.
     fn warp_to_lock_hint(&mut self, surface: &WlSurface, hint: Point<f64, Logical>) -> bool {
-        // Kill switch off: the cursor is never warped, and no warped re-delivery follows.
+        // Kill switch off: the cursor is never warped.
         if !super::capture::clamp_enabled() {
             return false;
         }
@@ -1349,13 +1428,7 @@ impl State {
             // A popup or layer can map or unmap without moving the pointer or bumping the model,
             // so every axis frame re-hit-tests the live scene as before.
             let target = self.target_for(location);
-            self.deliver_pointer_focus(
-                location,
-                target.focus,
-                target.client_point,
-                frame.time,
-                true,
-            );
+            self.deliver_pointer_focus(location, target.focus, target.client_point, frame.time);
         }
         pointer.axis(self, frame);
         pointer.frame(self);
@@ -1955,46 +2028,235 @@ mod constraint_gate_tests {
 }
 
 #[cfg(test)]
+mod relative_order_tests {
+    //! Ordering of the relative batch against non-motion input, focus and constraint changes. The
+    //! sources are read directly, as `capture.rs` does, so the order of calls is what is asserted.
+
+    /// The body of the function whose signature starts with `signature`, up to its closing brace.
+    fn body_of(source: &str, signature: &str) -> String {
+        let start = source.find(signature).expect("signature present");
+        // A free function starts at column 0 and ends at a column-0 brace; a method ends at the
+        // four-space brace. Ending a free function at the first indented brace would cut it inside
+        // its first `if` block.
+        let terminator = if source[..start].ends_with('\n') {
+            "\n}\n"
+        } else {
+            "\n    }\n"
+        };
+        let end = source[start..].find(terminator).expect("body end") + start;
+        source[start..end].to_string()
+    }
+
+    fn at(body: &str, needle: &str) -> usize {
+        body.find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` missing"))
+    }
+
+    /// Offset of the dispatch match in a body: the `match` on the event, or, if its spelling moves,
+    /// the first `InputEvent::` arm. Either way it is the first point where non-motion input is handled.
+    fn dispatch_at(body: &str) -> usize {
+        body.find("match event")
+            .or_else(|| body.find("InputEvent::PointerMotion"))
+            .unwrap_or_else(|| panic!("libinput dispatch missing"))
+    }
+
+    #[test]
+    fn libinput_non_motion_input_flushes_relative_motion_first() {
+        let drm = include_str!("../drm/input.rs");
+        let handle = body_of(drm, "pub(super) fn handle_input(");
+        let flush_gate = at(&handle, "must_flush_before(is_motion)");
+        assert!(flush_gate < dispatch_at(&handle));
+        assert!(flush_gate < at(&handle, "InputEvent::Keyboard {"));
+        let flush = body_of(drm, "pub(super) fn flush_pending_motion(");
+        assert!(flush.contains("state.flush_relative_motion()"));
+    }
+
+    #[test]
+    fn focus_delivery_flushes_relative_motion_before_constraint_sync() {
+        let pointer = include_str!("pointer.rs");
+        let deliver = body_of(pointer, "fn deliver_pointer_focus(");
+        assert!(
+            at(&deliver, "flush_relative_motion()") < at(&deliver, "sync_pointer_constraints(")
+        );
+        assert!(at(&deliver, "flush_relative_motion()") < at(&deliver, "pointer.motion("));
+    }
+
+    #[test]
+    fn lock_release_and_keyboard_focus_flush_before_the_lock_ends() {
+        let pointer = include_str!("pointer.rs");
+        let capture = include_str!("capture.rs");
+        let release = body_of(pointer, "pub(super) fn release_constraint(");
+        assert!(at(&release, "flush_relative_motion()") < at(&release, "c.deactivate()"));
+        let keyboard = body_of(capture, "pub(crate) fn on_keyboard_focus_changed(");
+        assert!(at(&keyboard, "flush_relative_motion()") < at(&keyboard, "release_constraint"));
+    }
+
+    #[test]
+    fn relative_batch_sends_the_exact_libinput_microseconds() {
+        let pointer = include_str!("pointer.rs");
+        let drm = include_str!("../drm/input.rs");
+        let flush = body_of(pointer, "pub(crate) fn flush_relative_motion(");
+        assert!(flush.contains("RELATIVE_UTIME_USEC.with(Cell::get)"));
+        assert!(
+            !flush.contains("* 1000"),
+            "no millisecond scaling on the batch path"
+        );
+        assert!(drm.contains("state.on_device_report(delta, unaccel, event.time());"));
+    }
+
+    #[test]
+    fn a_settled_lock_hint_is_applied_by_the_loop_without_a_motion() {
+        let pointer = include_str!("pointer.rs");
+        let refocus = body_of(pointer, "pub(crate) fn refocus_under_cursor(");
+        assert!(
+            at(&refocus, "settle_lock_hint()") < at(&refocus, "focus_revision.resolved == key")
+        );
+    }
+}
+
+#[cfg(test)]
 mod relative_coalescer_tests {
-    use super::RelativeCoalescer;
+    use super::{RelativeCoalescer, hint_kept_after_release};
+    use crate::state::RELATIVE_MAX_AGE_MS;
+
+    type Coalescer = RelativeCoalescer<u32>;
 
     #[test]
     fn empty_coalescer_flushes_nothing() {
-        let mut coalescer = RelativeCoalescer::default();
+        let mut coalescer = Coalescer::default();
         assert_eq!(coalescer.take(), None);
+        assert!(!coalescer.must_send_before(Some(&1), 5));
     }
 
     #[test]
     fn batch_keeps_every_count_of_a_high_rate_burst() {
         // 8000 Hz for one millisecond: 8 reports of one count each, plus a second axis.
-        let mut coalescer = RelativeCoalescer::default();
+        let mut coalescer = Coalescer::default();
         for step in 0..8 {
-            coalescer.push((1.0, -2.0), (1.0, -2.0), 100 + step);
+            coalescer.push((1.0, -2.0), (1.0, -2.0), 100 + step, Some(7));
         }
-        let (delta, unaccel, time) = coalescer.take().expect("pending batch");
+        let (delta, unaccel, time, target) = coalescer.take().expect("pending batch");
         assert_eq!(delta, (8.0, -16.0));
         assert_eq!(unaccel, (8.0, -16.0));
         assert_eq!(time, 107, "the batch carries the newest report's time");
+        assert_eq!(target, Some(7));
     }
 
     #[test]
     fn unaccelerated_sum_is_independent_of_the_accelerated_one() {
-        let mut coalescer = RelativeCoalescer::default();
-        coalescer.push((3.0, 0.0), (1.0, 0.0), 1);
-        coalescer.push((5.0, 0.0), (2.0, 0.0), 2);
-        let (delta, unaccel, _) = coalescer.take().expect("pending batch");
+        let mut coalescer = Coalescer::default();
+        coalescer.push((3.0, 0.0), (1.0, 0.0), 1, Some(7));
+        coalescer.push((5.0, 0.0), (2.0, 0.0), 2, Some(7));
+        let (delta, unaccel, _, _) = coalescer.take().expect("pending batch");
         assert_eq!(delta, (8.0, 0.0));
         assert_eq!(unaccel, (3.0, 0.0));
     }
 
     #[test]
+    fn signs_survive_the_sum() {
+        let mut coalescer = Coalescer::default();
+        coalescer.push((-2.0, 3.0), (-1.0, 4.0), 1, Some(7));
+        coalescer.push((1.0, -5.0), (0.5, -6.0), 2, Some(7));
+        let (delta, unaccel, _, _) = coalescer.take().expect("pending batch");
+        assert_eq!(delta, (-1.0, -2.0));
+        assert_eq!(unaccel, (-0.5, -2.0));
+    }
+
+    #[test]
     fn take_empties_the_batch() {
-        let mut coalescer = RelativeCoalescer::default();
-        coalescer.push((4.0, 4.0), (4.0, 4.0), 9);
+        let mut coalescer = Coalescer::default();
+        coalescer.push((4.0, 4.0), (4.0, 4.0), 9, Some(7));
         assert!(coalescer.take().is_some());
         assert_eq!(coalescer.take(), None);
-        coalescer.push((1.0, 0.0), (1.0, 0.0), 10);
-        assert_eq!(coalescer.take().map(|(d, _, _)| d), Some((1.0, 0.0)));
+        coalescer.push((1.0, 0.0), (1.0, 0.0), 10, Some(8));
+        assert_eq!(
+            coalescer.take().map(|(d, _, _, t)| (d, t)),
+            Some(((1.0, 0.0), Some(8)))
+        );
+    }
+
+    #[test]
+    fn a_report_for_another_surface_flushes_the_batch_first() {
+        let mut coalescer = Coalescer::default();
+        coalescer.push((2.0, 0.0), (2.0, 0.0), 10, Some(7));
+        assert!(
+            coalescer.must_send_before(Some(&8), 10),
+            "focus moved: flush first"
+        );
+        assert!(
+            !coalescer.must_send_before(Some(&7), 10),
+            "same surface joins the batch"
+        );
+    }
+
+    #[test]
+    fn a_batch_older_than_the_bound_is_sent_before_the_next_report() {
+        let mut coalescer = Coalescer::default();
+        coalescer.push((1.0, 0.0), (1.0, 0.0), 100, Some(7));
+        assert!(!coalescer.must_send_before(Some(&7), 100 + RELATIVE_MAX_AGE_MS - 1));
+        assert!(coalescer.must_send_before(Some(&7), 100 + RELATIVE_MAX_AGE_MS));
+    }
+
+    #[test]
+    fn every_take_advances_the_generation_so_an_old_timer_is_stale() {
+        let mut coalescer = Coalescer::default();
+        coalescer.push((1.0, 0.0), (1.0, 0.0), 100, Some(7));
+        let armed = coalescer.generation();
+        assert!(coalescer.take().is_some());
+        assert_ne!(
+            coalescer.generation(),
+            armed,
+            "a flushed batch must not match its timer"
+        );
+        coalescer.push((1.0, 0.0), (1.0, 0.0), 110, Some(7));
+        assert_ne!(
+            coalescer.generation(),
+            armed,
+            "a new batch is not the armed one"
+        );
+    }
+
+    #[test]
+    fn a_pending_flag_tracks_only_the_current_batch() {
+        let mut coalescer = Coalescer::default();
+        assert!(!coalescer.is_pending());
+        coalescer.push((1.0, 0.0), (1.0, 0.0), 100, Some(7));
+        assert!(coalescer.is_pending());
+        coalescer.take();
+        assert!(
+            !coalescer.is_pending(),
+            "a taken batch leaves nothing for the timer to flush"
+        );
+    }
+
+    #[test]
+    fn a_compositor_release_keeps_the_hint_only_while_the_lock_survives() {
+        // Focus loss on a persistent lock: the hint waits for the client's own unlock.
+        assert_eq!(
+            hint_kept_after_release(Some((4.0, 5.0)), true),
+            Some((4.0, 5.0))
+        );
+        // Focus loss on a oneshot lock: deactivate destroys it, so no warp is ever owed.
+        assert_eq!(hint_kept_after_release(Some((4.0, 5.0)), false), None);
+        // No hint committed: nothing to keep either way.
+        assert_eq!(hint_kept_after_release::<(f64, f64)>(None, true), None);
+    }
+
+    #[test]
+    fn the_age_check_survives_a_wrapping_timestamp() {
+        let mut coalescer = Coalescer::default();
+        coalescer.push((1.0, 0.0), (1.0, 0.0), u32::MAX - 1, Some(7));
+        assert!(!coalescer.must_send_before(Some(&7), 1));
+        assert!(coalescer.must_send_before(Some(&7), 3));
+    }
+
+    #[test]
+    fn the_batch_keeps_the_target_of_its_first_report() {
+        let mut coalescer = Coalescer::default();
+        coalescer.push((1.0, 0.0), (1.0, 0.0), 1, Some(7));
+        coalescer.push((1.0, 0.0), (1.0, 0.0), 2, Some(7));
+        let (_, _, time, target) = coalescer.take().expect("pending batch");
+        assert_eq!((time, target), (2, Some(7)));
     }
 }
 

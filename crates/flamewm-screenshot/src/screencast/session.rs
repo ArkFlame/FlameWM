@@ -8,9 +8,16 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 /// Most live sessions across all callers. Bounds what a misbehaving caller can pin.
 pub const MAX_SESSIONS: usize = 16;
+
+/// How long a session may sit without a call (or, once `Started`, without a delivered frame that
+/// `touch` recorded) before it is ended. A live caller that never calls `Start` must not pin its
+/// slot forever, and a started stream whose consumer went away must not keep capturing. Streams
+/// also end with their owner or with a lock transition.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Most live sessions one caller may hold, whatever its app_ids. Stops one caller from taking
 /// every global slot by opening sessions under distinct app_ids.
@@ -47,6 +54,8 @@ pub enum Refusal {
     TooManySessions,
     /// The caller already holds `MAX_SESSIONS_PER_CALLER` live sessions.
     TooManySessionsForCaller,
+    /// No stream owner could open a stream for the started session.
+    StreamUnavailable,
 }
 
 impl fmt::Display for Refusal {
@@ -64,6 +73,7 @@ impl fmt::Display for Refusal {
             Self::NoEntropy => f.write_str("no OS randomness for session handle"),
             Self::TooManySessions => f.write_str("too many live sessions"),
             Self::TooManySessionsForCaller => f.write_str("caller has too many live sessions"),
+            Self::StreamUnavailable => f.write_str("no stream owner"),
         }
     }
 }
@@ -166,6 +176,8 @@ struct Entry {
     owner: String,
     app_id: String,
     phase: Phase,
+    /// Last call that moved this session (create, select or start).
+    touched: Instant,
 }
 
 /// What a start asks the gate to approve.
@@ -286,6 +298,7 @@ impl SessionTable {
                 owner: owner.to_owned(),
                 app_id: app_id.to_owned(),
                 phase: Phase::Created,
+                touched: Instant::now(),
             },
         );
         Ok(handle)
@@ -298,6 +311,7 @@ impl SessionTable {
             return Err(Refusal::WrongPhase);
         }
         entry.phase = Phase::Selected(opts);
+        entry.touched = Instant::now();
         Ok(())
     }
 
@@ -310,6 +324,7 @@ impl SessionTable {
         gate: &dyn CaptureGate,
     ) -> Result<SelectOpts, Refusal> {
         let entry = self.entry_mut(handle, owner)?;
+        entry.touched = Instant::now();
         let Phase::Selected(opts) = entry.phase else {
             return Err(Refusal::WrongPhase);
         };
@@ -342,6 +357,36 @@ impl SessionTable {
         let before = self.sessions.len();
         self.sessions.retain(|_, entry| entry.owner != owner);
         before - self.sessions.len()
+    }
+
+    /// Ends every session idle for `idle` or longer, `Started` ones included. A started session
+    /// stays alive only while its stream owner calls `touch` on delivered frames. Returns how many
+    /// ended. `now` is a parameter so tests need no sleep.
+    pub fn expire_idle(&mut self, now: Instant, idle: Duration) -> usize {
+        let before = self.sessions.len();
+        self.sessions
+            .retain(|_, entry| now.saturating_duration_since(entry.touched) < idle);
+        before - self.sessions.len()
+    }
+
+    /// Records activity on a `Started` session (a delivered frame), resetting its idle clock.
+    pub fn touch(&mut self, handle: &str, owner: &str) -> Result<(), Refusal> {
+        let entry = self.entry_mut(handle, owner)?;
+        if entry.phase != Phase::Started {
+            return Err(Refusal::WrongPhase);
+        }
+        entry.touched = Instant::now();
+        Ok(())
+    }
+
+    /// Handles of every `Started` session, whatever its owner. The stream owner tears down any
+    /// stream whose handle is not in this list.
+    pub fn live_started(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|(_, entry)| entry.phase == Phase::Started)
+            .map(|(handle, _)| handle.clone())
+            .collect()
     }
 
     /// Ends every session, for a lock transition. Returns how many ended.
@@ -579,6 +624,57 @@ mod tests {
             Err(Refusal::NoCaller)
         );
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn idle_sessions_expire_including_started_ones() {
+        let mut table = SessionTable::default();
+        let idle = created(&mut table, OWNER, TOKEN);
+        let started = created(&mut table, OTHER_OWNER, [0x44; 16]);
+        table.select(&started, OTHER_OWNER, monitor_opts()).unwrap();
+        let gate = ConsentGate {
+            lock: &Unlocked,
+            consent: &granting(),
+        };
+        table.start(&started, OTHER_OWNER, &gate).unwrap();
+        let later = Instant::now() + IDLE_TIMEOUT * 2;
+        assert_eq!(table.expire_idle(later, IDLE_TIMEOUT), 2);
+        assert_eq!(table.phase(&idle, OWNER), None);
+        assert_eq!(table.phase(&started, OTHER_OWNER), None);
+        assert!(table.live_started().is_empty());
+    }
+
+    #[test]
+    fn touched_started_session_survives_the_sweep() {
+        let mut table = SessionTable::default();
+        let started = created(&mut table, OWNER, TOKEN);
+        table.select(&started, OWNER, monitor_opts()).unwrap();
+        let gate = ConsentGate {
+            lock: &Unlocked,
+            consent: &granting(),
+        };
+        table.start(&started, OWNER, &gate).unwrap();
+        table.touch(&started, OWNER).unwrap();
+        assert_eq!(table.expire_idle(Instant::now(), IDLE_TIMEOUT), 0);
+        assert_eq!(table.live_started(), vec![started.clone()]);
+        // Touch is refused for a foreign caller and for a session that is not started.
+        assert_eq!(
+            table.touch(&started, OTHER_OWNER),
+            Err(Refusal::UnknownSession)
+        );
+        let unstarted = created(&mut table, OTHER_OWNER, [0x45; 16]);
+        assert_eq!(
+            table.touch(&unstarted, OTHER_OWNER),
+            Err(Refusal::WrongPhase)
+        );
+    }
+
+    #[test]
+    fn fresh_sessions_survive_the_expiry_sweep() {
+        let mut table = SessionTable::default();
+        created(&mut table, OWNER, TOKEN);
+        assert_eq!(table.expire_idle(Instant::now(), IDLE_TIMEOUT), 0);
+        assert_eq!(table.len(), 1);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop_entry::{desktop_entry_labels, select_localized};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
@@ -686,4 +687,66 @@ fn identity_near_collision_names_stay_exact() {
             .find_by_window_identity(&WindowApplicationIdentity::new("", "", ""))
             .is_none()
     );
+}
+
+#[test]
+fn locale_preference_orders_language_then_lc_messages_then_lang() {
+    let env = |name: &str| match name {
+        "LANGUAGE" => Some("de_DE:fr".to_owned()),
+        "LC_MESSAGES" => Some("it_IT.UTF-8".to_owned()),
+        "LANG" => Some("en_US.UTF-8".to_owned()),
+        _ => None,
+    };
+    assert_eq!(
+        locale_preference_from_env(&env),
+        vec!["de_DE", "fr", "it_IT.UTF-8"]
+    );
+    let c_locale = |name: &str| (name == "LANG").then(|| "C".to_owned());
+    assert!(locale_preference_from_env(&c_locale).is_empty());
+}
+
+#[test]
+fn localized_key_candidates_degrade_from_modifier_and_territory() {
+    assert_eq!(
+        localized_key_candidates("sr_RS.UTF-8@latin"),
+        vec!["sr_RS@latin", "sr_RS", "sr@latin", "sr"]
+    );
+    assert_eq!(localized_key_candidates("fr_FR"), vec!["fr_FR", "fr"]);
+    assert!(localized_key_candidates("").is_empty());
+}
+
+#[test]
+fn desktop_details_pick_localized_name_and_comment_without_exec() {
+    let dir = std::env::temp_dir().join(format!("flamewm-details-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("sample.desktop");
+    fs::write(
+        &path,
+        "[Desktop Entry]\nType=Application\nName=Files\nName[de]=Dateien\nComment=Browse\nComment[de_DE]=Durchsuchen\nExec=/bin/false %U\nIcon=folder\n",
+    )
+    .expect("write");
+    // Name resolution depends on the process env; the pure selector is asserted directly.
+    let labels = desktop_entry_labels(
+        "[Desktop Entry]\nName=Files\nName[de]=Dateien\nComment[de_DE]=Durchsuchen\n",
+        "Name",
+    );
+    let locales = vec!["de_DE".to_owned()];
+    assert_eq!(
+        select_localized(&labels, "Name", &locales).as_deref(),
+        Some("Dateien")
+    );
+    assert_eq!(
+        select_localized(&labels, "Name", &[]).as_deref(),
+        Some("Files")
+    );
+    let text = fs::read_to_string(&path).expect("read");
+    let details = parse_desktop_details_with_locales(&text, &locales);
+    assert_eq!(details.name, "Dateien");
+    assert_eq!(details.comment, "Durchsuchen");
+    assert_eq!(details.exec, "/bin/false %U");
+    assert_eq!(details.icon, "folder");
+    let english = parse_desktop_details_with_locales(&text, &[]);
+    assert_eq!(english.name, "Files");
+    assert_eq!(english.comment, "Browse");
+    let _ = fs::remove_dir_all(&dir);
 }

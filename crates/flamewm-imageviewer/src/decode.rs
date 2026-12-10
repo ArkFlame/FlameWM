@@ -242,7 +242,23 @@ fn ppm_header_u32(token: &[u8]) -> Option<u32> {
 }
 
 /// Reads and decodes one image file. Format comes from the magic bytes, then the extension.
+#[cfg(test)]
 pub fn decode_file(path: &Path) -> Result<RgbaImage, String> {
+    decode_file_until(path, &|| false)
+}
+
+fn check_not_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    if cancelled() {
+        return Err("decode cancelled".into());
+    }
+    Ok(())
+}
+
+/// [`decode_file`] with cancellation checked before the read, after it and before the codec runs.
+/// A cancelled decode returns early, so a prefetch of an image the user has left never allocates
+/// its full raster.
+pub fn decode_file_until(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<RgbaImage, String> {
+    check_not_cancelled(cancelled)?;
     let meta = fs::metadata(path).map_err(|error| error.to_string())?;
     if !meta.is_file() {
         return Err("not a regular file".into());
@@ -254,6 +270,7 @@ pub fn decode_file(path: &Path) -> Result<RgbaImage, String> {
         ));
     }
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    check_not_cancelled(cancelled)?;
     let format = ImageSourceFormat::from_magic(&bytes)
         .or_else(|| ImageSourceFormat::from_extension(path))
         .ok_or("unsupported image format")?;
@@ -264,6 +281,7 @@ pub fn decode_file(path: &Path) -> Result<RgbaImage, String> {
         return Err("image has too many pixels to show".into());
     }
     let reduced = declared.and_then(|(width, height)| decode_target(width, height));
+    check_not_cancelled(cancelled)?;
     let image = match reduced {
         // Reduce at decode time: never build a full 100 MP RGBA just to scale it down afterwards.
         Some((width, height)) => decode_bytes_at(&bytes, format, width, height, ScaleFilter::Area)?,
@@ -335,8 +353,8 @@ fn crop_with_runs(
     out
 }
 
-/// Decodes one file. Injected so tests can hold a decode open.
-pub type Decode = fn(&Path) -> Result<RgbaImage, String>;
+/// Decodes one file, polling `cancelled` at each stage. Injected so tests can hold a decode open.
+pub type Decode = fn(&Path, &dyn Fn() -> bool) -> Result<RgbaImage, String>;
 
 /// Decoded images and the prefetch queue, shared by the view worker and its prefetch thread.
 #[derive(Default)]
@@ -344,6 +362,9 @@ struct Shared {
     /// Most recently used last.
     cache: Vec<(PathBuf, Arc<RgbaImage>)>,
     active: Option<PathBuf>,
+    /// Bumped whenever the active image changes; an in-flight prefetch started under an older
+    /// epoch is cancelled unless it now belongs to the active image.
+    epoch: u64,
     /// Neighbour prefetches not started yet. A `Load` drops them: they belong to the old image.
     queued: VecDeque<PathBuf>,
     /// The prefetch decode in progress, if any.
@@ -426,6 +447,7 @@ impl Worker {
         if state.active.as_deref() != Some(path) {
             // A large decoded image must not stay resident after the user navigates on.
             state.cache.retain(|(cached, _)| cached == path);
+            state.epoch += 1;
             self.reduced = None;
         }
         state.active = Some(path.to_path_buf());
@@ -452,7 +474,7 @@ impl Worker {
             return Ok(image);
         }
         drop(state);
-        let image = Arc::new((self.decode)(path)?);
+        let image = Arc::new((self.decode)(path, &|| false)?);
         lock(&self.shared.0).insert(path, Arc::clone(&image));
         Ok(image)
     }
@@ -499,8 +521,17 @@ impl Drop for Worker {
     }
 }
 
+/// Whether an in-flight prefetch of `path`, started at `epoch`, should stop. It stops once the
+/// active image has changed and `path` is not the new active image: its pixels would be freed
+/// unused. A prefetch of the new active image keeps going, because `Worker::image` waits on it.
+fn prefetch_cancelled(state: &Mutex<Shared>, path: &Path, epoch: u64) -> bool {
+    let state = lock(state);
+    state.epoch != epoch && state.active.as_deref() != Some(path)
+}
+
 /// Prefetch thread body. A decode runs to completion once started, so a `Load` never waits for a
-/// queued prefetch; it waits only for the decode of the very image it asks for.
+/// queued prefetch; it waits only for the decode of the very image it asks for. Cancellation is
+/// cooperative: a prefetch of an image the user has navigated away from stops at its next stage.
 fn prefetch_loop(shared: &SharedState, decode: Decode) {
     let (state, ready) = &**shared;
     loop {
@@ -518,9 +549,10 @@ fn prefetch_loop(shared: &SharedState, decode: Decode) {
             continue;
         }
         guard.decoding = Some(path.clone());
+        let epoch = guard.epoch;
         drop(guard);
-        // A prefetch that fails is silent: the image is simply decoded again when opened.
-        let decoded = decode(&path);
+        // A prefetch that fails or is cancelled is silent: the image is decoded again when opened.
+        let decoded = decode(&path, &|| prefetch_cancelled(state, &path, epoch));
         let mut guard = lock(state);
         guard.decoding = None;
         if let Ok(image) = decoded {
@@ -532,7 +564,7 @@ fn prefetch_loop(shared: &SharedState, decode: Decode) {
 
 /// Worker loop. Returns when the UI side drops its sender.
 pub fn run(jobs: &Receiver<Job>, replies: &Sender<Reply>, wake: &mut UnixStream) {
-    let mut worker = Worker::new(decode_file);
+    let mut worker = Worker::new(decode_file_until);
     let mut load: Option<Job> = None;
     let mut view: Option<Job> = None;
     let mut listing: Option<PathBuf> = None;
@@ -650,7 +682,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let first = write_ppm(&dir, "first.ppm");
         let second = write_ppm(&dir, "second.ppm");
-        let mut worker = Worker::new(decode_file);
+        let mut worker = Worker::new(decode_file_until);
         worker.activate(&first);
         worker.image(&first).expect("first ppm decodes");
         worker.activate(&second);
@@ -659,6 +691,37 @@ mod tests {
         assert!(worker.reduced.is_none());
         drop(state);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_decode_stops_before_reading_pixels() {
+        let dir = std::env::temp_dir().join(format!("imgv-cancel-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = write_ppm(&dir, "cancel.ppm");
+        let error = decode_file_until(&path, &|| true).expect_err("cancelled decode fails");
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(decode_file_until(&path, &|| false).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefetch_is_cancelled_only_after_the_active_image_moved_away() {
+        let state = Mutex::new(Shared::default());
+        let (a, b, c) = (Path::new("a.jpg"), Path::new("b.jpg"), Path::new("c.jpg"));
+        {
+            let mut guard = lock(&state);
+            guard.active = Some(a.to_path_buf());
+            guard.epoch = 1;
+        }
+        // Started under the current epoch: keep going.
+        assert!(!prefetch_cancelled(&state, b, 1));
+        // The user moved to C: the neighbour B is stale and stops.
+        lock(&state).active = Some(c.to_path_buf());
+        lock(&state).epoch = 2;
+        assert!(prefetch_cancelled(&state, b, 1));
+        // The prefetch of the image that became active is kept: Worker::image waits for it.
+        lock(&state).active = Some(b.to_path_buf());
+        assert!(!prefetch_cancelled(&state, b, 1));
     }
 
     #[test]
@@ -1059,7 +1122,7 @@ mod tests {
 
     #[test]
     fn worker_view_reuses_crop_scratch_across_frames() {
-        let mut worker = Worker::new(decode_file);
+        let mut worker = Worker::new(decode_file_until);
         let path = fixture("baseline-16x16.jpg");
         let rect = Rect {
             x: 0,
@@ -1083,7 +1146,7 @@ mod tests {
 
     #[test]
     fn zoomed_out_view_reduces_then_crops_exact_size() {
-        let mut worker = Worker::new(decode_file);
+        let mut worker = Worker::new(decode_file_until);
         let path = fixture("baseline-16x16.jpg");
         let out = worker
             .view(
@@ -1103,7 +1166,7 @@ mod tests {
 
     #[test]
     fn cache_keeps_the_active_image_when_prefetching_past_capacity() {
-        let mut worker = Worker::new(decode_file);
+        let mut worker = Worker::new(decode_file_until);
         // CMYK and progressive JPEGs are unsupported, so use four generated 1x1 PPM files.
         let dir = std::env::temp_dir().join(format!("imgv-cache-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -1136,7 +1199,7 @@ mod tests {
     static STALE_DECODES: AtomicUsize = AtomicUsize::new(0);
 
     /// Decodes normally, but `gate.ppm` and `held.ppm` stay in progress until their gate opens.
-    fn gated_decode(path: &Path) -> Result<RgbaImage, String> {
+    fn gated_decode(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<RgbaImage, String> {
         match path.file_name().and_then(|name| name.to_str()) {
             Some("gate.ppm") => {
                 GATE_ENTERED.store(true, Ordering::SeqCst);
@@ -1152,7 +1215,8 @@ mod tests {
             }
             _ => {}
         }
-        decode_file(path)
+        // Cancellation is forwarded, so a gated prefetch still observes its cancel flag.
+        decode_file_until(path, cancelled)
     }
 
     fn wait_for(flag: &AtomicBool) {

@@ -4,9 +4,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use dbus::arg::messageitem::MessageItem;
+use dbus::arg::{ArgType, Array, Iter};
 use dbus::strings::ErrorName;
 use dbus::{Message, MessageType};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
@@ -25,6 +28,7 @@ const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
 const NAME_OWNER_CHANGED: &str = "NameOwnerChanged";
 const NAME_LOST: &str = "NameLost";
 const MAX_NOTIFICATIONS: usize = 64;
+const MAX_NOTIFICATIONS_PER_SENDER: usize = 16;
 const MAX_UI_UPDATES: usize = 256;
 const MAX_TEXT_BYTES: usize = 8192;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(6);
@@ -32,6 +36,10 @@ const LOW_URGENCY_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const HISTORY_CAPACITY: usize = 200;
 const HISTORY_FILE: &str = "flamewm/notification-history.tsv";
+const HISTORY_SAVE_INTERVAL: Duration = Duration::from_millis(250);
+/// Back-off before retrying a failed history save, so a full or read-only disk is not hammered.
+const HISTORY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const IMAGE_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// Action buttons shown per toast or row; the `default` action is not counted here.
 pub const MAX_VISIBLE_ACTIONS: usize = 3;
 pub const DEFAULT_ACTION_KEY: &str = "default";
@@ -96,7 +104,7 @@ pub struct NotificationView {
     pub default_action: bool,
     /// Decoded `image-data` hint, already downscaled to `NOTIFICATION_ICON_EDGE`.
     pub image: Option<NotificationImage>,
-    /// Icon-theme name from `image-path`, `app_icon`, or `desktop-entry`, in that order.
+    /// Fallback icon-theme name from `image-path`, `app_icon`, or `desktop-entry`, in that order.
     pub icon_name: Option<String>,
 }
 
@@ -118,9 +126,11 @@ pub enum NotificationUiUpdate {
     Reset(Vec<NotificationView>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Notification {
     view: NotificationView,
+    sender: Option<String>,
+    image_ticket: Option<Arc<()>>,
     expires_at: Option<Instant>,
     /// Resident notifications stay on screen after one of their actions is invoked.
     resident: bool,
@@ -164,7 +174,7 @@ fn retries_name(state: ProviderState, name_freed: bool) -> bool {
 
 /// A nonblocking freedesktop notification owner. It declines the well-known name when another
 /// desktop owns it, but replaces a stale owner on a FlameWM session. UI consumers drain typed
-/// updates and drive `expire` from `next_deadline`.
+/// updates and service `next_deadline` by calling `expire`.
 pub struct NotificationProvider {
     pump: BusPump,
     state: ProviderState,
@@ -175,12 +185,28 @@ pub struct NotificationProvider {
     history: NotificationHistory,
     history_path: Option<PathBuf>,
     persisted_revision: u64,
+    history_deadline: Option<Instant>,
+    image_deadline: Option<Instant>,
+    images: ImageWorker,
 }
 
 /// `$XDG_STATE_HOME/flamewm/notification-history.tsv`, falling back to `~/.local/state`.
 fn history_path() -> Option<PathBuf> {
     flamewm_api::paths::xdg_dir("XDG_STATE_HOME", ".local/state")
         .map(|base| base.join(HISTORY_FILE))
+}
+
+/// Arms a debounced save: when `dirty` and no save is already due, the deadline is `interval`
+/// after `now`. Later changes before it fires join the same deadline, so a burst writes once.
+fn arm_save_deadline(
+    deadline: &mut Option<Instant>,
+    dirty: bool,
+    now: Instant,
+    interval: Duration,
+) {
+    if dirty {
+        deadline.get_or_insert(now + interval);
+    }
 }
 
 /// Single coalesced expiry deadline over the active toasts. `None` for an empty or fully
@@ -205,6 +231,9 @@ impl NotificationProvider {
             history: NotificationHistory::new(HISTORY_CAPACITY),
             history_path: None,
             persisted_revision: 0,
+            history_deadline: None,
+            image_deadline: None,
+            images: ImageWorker::default(),
         })
     }
 
@@ -225,6 +254,9 @@ impl NotificationProvider {
             history,
             history_path,
             persisted_revision,
+            history_deadline: None,
+            image_deadline: None,
+            images: ImageWorker::default(),
         })
     }
 
@@ -234,31 +266,47 @@ impl NotificationProvider {
         &self.history
     }
 
+    /// Mutations are debounced: the save runs at the history deadline, so a burst of clicks writes
+    /// once. `stop` and `Drop` flush anything still pending.
     pub fn set_dnd(&mut self, enabled: bool) {
         self.history.set_dnd(enabled);
-        self.persist_history();
+        self.schedule_history_save(Instant::now());
     }
 
     /// Returns false when the mute set is full and `app_name` cannot be added.
     pub fn set_app_muted(&mut self, app_name: &str, muted: bool) -> bool {
         let applied = self.history.set_app_muted(app_name, muted);
-        self.persist_history();
+        self.schedule_history_save(Instant::now());
         applied
     }
 
     pub fn remove_history_entry(&mut self, seq: u64) -> bool {
         let removed = self.history.remove(seq);
-        self.persist_history();
+        self.schedule_history_save(Instant::now());
         removed
     }
 
     pub fn clear_history(&mut self) {
         self.history.clear();
-        self.persist_history();
+        self.schedule_history_save(Instant::now());
     }
 
-    /// Saves history when it changed since the last save. Failure is reported, never fatal.
+    /// Arms the coalesced history deadline when there is unsaved history.
+    fn schedule_history_save(&mut self, now: Instant) {
+        let dirty =
+            self.history_path.is_some() && self.history.revision() != self.persisted_revision;
+        arm_save_deadline(
+            &mut self.history_deadline,
+            dirty,
+            now,
+            HISTORY_SAVE_INTERVAL,
+        );
+    }
+
+    /// Saves history when it changed since the last save. A failure is reported, never fatal, and
+    /// is retried after `HISTORY_RETRY_INTERVAL` rather than dropped.
     fn persist_history(&mut self) {
+        self.history_deadline = None;
         let revision = self.history.revision();
         if revision == self.persisted_revision {
             return;
@@ -271,6 +319,7 @@ impl NotificationProvider {
             Ok(()) => self.persisted_revision = revision,
             Err(error) => {
                 eprintln!("flamewm-notifications: saving notification history failed: {error}");
+                self.history_deadline = Some(Instant::now() + HISTORY_RETRY_INTERVAL);
             }
         }
     }
@@ -311,7 +360,7 @@ impl NotificationProvider {
     }
 
     fn add_owner_match(&self) -> FlameResult<()> {
-        let rule = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
+        let rule = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.Notifications'";
         let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "AddMatch")
             .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
             .append1(rule.to_owned());
@@ -323,6 +372,7 @@ impl NotificationProvider {
     }
 
     pub fn stop(&mut self) -> FlameResult<()> {
+        self.persist_history();
         let owned = self.state == ProviderState::Owned;
         self.state = ProviderState::Stopped;
         self.close_all_toasts();
@@ -357,6 +407,7 @@ impl NotificationProvider {
         let updates = &mut self.updates;
         let next_id = &mut self.next_id;
         let history = &mut self.history;
+        let images = &mut self.images;
         let count = self.pump.on_ready(|message| {
             handle_message(
                 message,
@@ -365,18 +416,19 @@ impl NotificationProvider {
                 updates,
                 next_id,
                 history,
+                images,
                 &mut signals,
                 &mut name_freed,
                 Instant::now(),
             )
         })?;
+        self.schedule_history_save(Instant::now());
         for signal in signals {
             self.pump.send(signal)?;
         }
-        self.persist_history();
         if was_owned && self.state == ProviderState::Unavailable {
             // Another connection took the name. We no longer serve it, so toasts we showed are
-            // closed, and their timers go with them (next_deadline reads only active toasts).
+            // closed, and their expiry timers go with them.
             self.close_all_toasts();
         }
         if retries_name(self.state, name_freed) {
@@ -386,6 +438,7 @@ impl NotificationProvider {
                 eprintln!("flamewm-integrations: notification name retry failed: {error}");
             }
         }
+        self.apply_images(Instant::now());
         Ok(count)
     }
 
@@ -401,23 +454,27 @@ impl NotificationProvider {
         }
     }
 
-    /// Removes expired entries and emits the standard `NotificationClosed` signal.
+    /// Services provider deadlines and emits `NotificationClosed` for expired entries.
     pub fn expire(&mut self, now: Instant) -> FlameResult<usize> {
+        if self.history_deadline.is_some_and(|at| at <= now) {
+            self.persist_history();
+        }
         // Most turns are D-Bus activity with no toast due; skip the scan and the
         // id Vec until the earliest deadline actually passes.
-        if self.next_deadline().is_none_or(|deadline| deadline > now) {
-            return Ok(0);
-        }
-        let expired: Vec<_> = self
-            .notifications
-            .iter()
-            .filter_map(|(&id, notification)| {
-                notification
-                    .expires_at
-                    .is_some_and(|deadline| deadline <= now)
-                    .then_some(id)
-            })
-            .collect();
+        let expired: Vec<_> =
+            if earliest_deadline(self.notifications.values()).is_some_and(|at| at <= now) {
+                self.notifications
+                    .iter()
+                    .filter_map(|(&id, notification)| {
+                        notification
+                            .expires_at
+                            .is_some_and(|at| at <= now)
+                            .then_some(id)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         for id in &expired {
             self.notifications.remove(id);
             self.push_update(NotificationUiUpdate::Close {
@@ -427,7 +484,16 @@ impl NotificationProvider {
             self.pump
                 .send(closed_signal(*id, NotificationCloseReason::Expired))?;
         }
+        if self.image_deadline.is_some_and(|at| at <= now) {
+            self.apply_images(now);
+        }
         Ok(expired.len())
+    }
+
+    fn apply_images(&mut self, now: Instant) {
+        self.images
+            .apply_ready(&mut self.notifications, &mut self.updates);
+        self.image_deadline = self.images.has_work().then(|| now + IMAGE_POLL_INTERVAL);
     }
 
     /// Dismiss one active notification from the UI and report the standard close reason.
@@ -471,6 +537,10 @@ impl NotificationProvider {
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
         earliest_deadline(self.notifications.values())
+            .into_iter()
+            .chain(self.history_deadline)
+            .chain(self.image_deadline)
+            .min()
     }
 
     #[must_use]
@@ -497,6 +567,13 @@ impl NotificationProvider {
     }
 }
 
+impl Drop for NotificationProvider {
+    fn drop(&mut self) {
+        self.notifications.clear();
+        self.persist_history();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_message(
     message: &Message,
@@ -505,30 +582,24 @@ fn handle_message(
     updates: &mut VecDeque<NotificationUiUpdate>,
     next_id: &mut u32,
     history: &mut NotificationHistory,
+    images: &mut ImageWorker,
     signals: &mut Vec<Message>,
     name_freed: &mut bool,
     now: Instant,
 ) -> MessageDisposition {
     if message.msg_type() == MessageType::Signal
+        && message.sender().as_deref() == Some(DBUS_SERVICE)
         && message.interface().is_some_and(|v| v == DBUS_INTERFACE)
         && message.path().is_some_and(|v| v == DBUS_PATH)
     {
-        let items = message.get_items();
         if message.member().is_some_and(|v| v == NAME_LOST) {
-            if let [MessageItem::Str(name)] = items.as_slice() {
-                if name == NOTIFICATIONS_SERVICE {
-                    *state = name_state_after(*state, NameEvent::Lost);
-                }
+            if message.read1::<&str>().ok() == Some(NOTIFICATIONS_SERVICE) {
+                *state = name_state_after(*state, NameEvent::Lost);
             }
             return MessageDisposition::Handled;
         }
         if message.member().is_some_and(|v| v == NAME_OWNER_CHANGED) {
-            if let [
-                MessageItem::Str(name),
-                MessageItem::Str(old_owner),
-                MessageItem::Str(new_owner),
-            ] = items.as_slice()
-            {
+            if let Ok((name, old_owner, new_owner)) = message.read3::<&str, &str, &str>() {
                 if name == NOTIFICATIONS_SERVICE {
                     *state = name_state_after(
                         *state,
@@ -562,7 +633,7 @@ fn handle_message(
         );
     }
     match message.member().map(|member| member.to_string()).as_deref() {
-        Some("GetCapabilities") if message.get_items().is_empty() => {
+        Some("GetCapabilities") if message.iter_init().arg_type() == ArgType::Invalid => {
             // Only what is implemented: body text is plain (markup stripped), and the shell
             // renders action buttons. No `body-markup`, `icon-static` or `persistence`.
             MessageDisposition::Reply(
@@ -571,7 +642,7 @@ fn handle_message(
                     .append1(vec!["actions".to_owned(), "body".to_owned()]),
             )
         }
-        Some("GetServerInformation") if message.get_items().is_empty() => {
+        Some("GetServerInformation") if message.iter_init().arg_type() == ArgType::Invalid => {
             MessageDisposition::Reply(
                 message
                     .method_return()
@@ -581,7 +652,15 @@ fn handle_message(
                     .append1("1.2"),
             )
         }
-        Some("Notify") => notify(message, notifications, updates, next_id, history, now),
+        Some("Notify") => notify(
+            message,
+            notifications,
+            updates,
+            next_id,
+            history,
+            images,
+            now,
+        ),
         Some("CloseNotification") => close_notification(message, notifications, updates, signals),
         Some(_) => error_reply(
             message,
@@ -596,25 +675,46 @@ fn handle_message(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn notify(
     message: &Message,
     notifications: &mut BTreeMap<u32, Notification>,
     updates: &mut VecDeque<NotificationUiUpdate>,
     next_id: &mut u32,
     history: &mut NotificationHistory,
+    images: &mut ImageWorker,
     now: Instant,
 ) -> MessageDisposition {
-    let items = message.get_items();
-    let [
-        MessageItem::Str(app_name),
-        MessageItem::UInt32(replaces_id),
-        MessageItem::Str(app_icon),
-        MessageItem::Str(summary),
-        MessageItem::Str(body),
-        MessageItem::Array(actions),
-        MessageItem::Dict(hints),
-        MessageItem::Int32(timeout),
-    ] = items.as_slice()
+    let mut args = message.iter_init();
+    let mut read_metadata = || {
+        let app_name = args.read::<&str>().ok()?;
+        let replaces_id = args.read::<u32>().ok()?;
+        let app_icon = args.read::<&str>().ok()?;
+        let summary = args.read::<&str>().ok()?;
+        let body = args.read::<&str>().ok()?;
+        if args.arg_type() != ArgType::Array || args.signature() != "as" {
+            return None;
+        }
+        let actions = args.read::<Array<&str, Iter<'_>>>().ok()?;
+        if args.arg_type() != ArgType::Array || args.signature() != "a{sv}" {
+            return None;
+        }
+        let hints = args.recurse(ArgType::Array)?;
+        args.next();
+        let timeout = args.read::<i32>().ok()?;
+        (args.arg_type() == ArgType::Invalid).then_some((
+            app_name,
+            replaces_id,
+            app_icon,
+            summary,
+            body,
+            actions,
+            hints,
+            timeout,
+        ))
+    };
+    let Some((app_name, replaces_id, app_icon, summary, body, actions, hints, timeout)) =
+        read_metadata()
     else {
         return error_reply(
             message,
@@ -629,11 +729,15 @@ fn notify(
             "notification text exceeds the supported limit",
         );
     }
-    let parsed = parse_hints(hints);
+    let parsed = parse::parse_hints(hints);
     let urgency = parsed.urgency;
-    let (actions, default_action) = parse_actions(actions);
+    let (actions, default_action) = parse::parse_actions(actions);
     // Replacing an active toast keeps it on screen and is not a new history entry.
-    let replacing = *replaces_id != 0 && notifications.contains_key(replaces_id);
+    let sender = message.sender();
+    let sender = sender.as_deref();
+    let replacing = notifications
+        .get(&replaces_id)
+        .is_some_and(|active| active.sender.as_deref() == sender);
     let decision = if replacing {
         PopupDecision::Show
     } else {
@@ -641,47 +745,34 @@ fn notify(
     };
     let mut view = NotificationView {
         id: 0,
-        app_name: app_name.clone(),
+        app_name: app_name.to_owned(),
         summary: sanitize_markup(summary),
         body: sanitize_markup(body),
         urgency,
         progress: parsed.progress,
         actions,
         default_action,
-        image: parsed.image.clone(),
-        icon_name: if parsed.image.is_some() {
-            None
-        } else {
-            icon_name_for(&parsed, app_icon)
-        },
+        image: None,
+        icon_name: icon_name_for(&parsed, app_icon),
     };
-    // An absolute image-path is opened and decoded only when this notification will be shown.
-    // Suppressed (DND, muted) and over-cap messages never touch the filesystem. A repeat that
-    // would coalesce needs the decoded icon for its match, so it is decoded when text matches.
-    if decision == PopupDecision::Show
-        && parsed.image.is_none()
-        && parsed.image_path.is_some()
-        && (replacing
-            || notifications.len() < MAX_NOTIFICATIONS
-            || duplicate_text_exists(notifications, &view))
-    {
-        if let Some(image) = parsed.image_path.as_deref().and_then(image_path_hint) {
-            view.image = Some(image);
-            view.icon_name = None;
-        }
-    }
     // A repeat of the same content without an explicit target coalesces into the
     // active toast instead of consuming another bounded slot. Explicit replaces_id
     // stays authoritative and is handled by `replacing` above.
     let coalesce_id = if decision == PopupDecision::Show && !replacing {
-        duplicate_id(notifications, &view)
+        duplicate_id(notifications, &view, sender)
     } else {
         None
     };
     if decision == PopupDecision::Show
         && !replacing
         && coalesce_id.is_none()
-        && notifications.len() >= MAX_NOTIFICATIONS
+        && (notifications.len() >= MAX_NOTIFICATIONS
+            || (sender.is_some()
+                && notifications
+                    .values()
+                    .filter(|active| active.sender.as_deref() == sender)
+                    .count()
+                    >= MAX_NOTIFICATIONS_PER_SENDER))
     {
         return error_reply(
             message,
@@ -690,7 +781,7 @@ fn notify(
         );
     }
     let id = if replacing {
-        *replaces_id
+        replaces_id
     } else if let Some(id) = coalesce_id {
         id
     } else {
@@ -709,11 +800,26 @@ fn notify(
         history.record(view.clone(), epoch_millis());
     }
     if decision == PopupDecision::Show {
+        let path = parsed
+            .image_path
+            .filter(|path| path.len() <= 4096)
+            .map(str::trim)
+            .filter(|path| path.starts_with('/') || path.starts_with("file://"));
+        if coalesce_id.is_some() {
+            // An exact repeat keeps the icon already decoded for this toast, so a full worker queue
+            // or a slow decode does not blank it. The new decode replaces it when it finishes.
+            view.image = notifications
+                .get(&id)
+                .and_then(|active| active.view.image.clone());
+        }
+        let image_ticket = images.submit(id, sender, parsed.image, path);
         notifications.insert(
             id,
             Notification {
                 view: view.clone(),
-                expires_at: expiration(*timeout, urgency).map(|duration| now + duration),
+                sender: sender.map(str::to_owned),
+                image_ticket,
+                expires_at: expiration(timeout, urgency).map(|duration| now + duration),
                 resident: parsed.resident,
             },
         );
@@ -736,24 +842,36 @@ fn close_notification(
     updates: &mut VecDeque<NotificationUiUpdate>,
     signals: &mut Vec<Message>,
 ) -> MessageDisposition {
-    let items = message.get_items();
-    let [MessageItem::UInt32(id)] = items.as_slice() else {
+    let mut args = message.iter_init();
+    let Ok(id) = args.read::<u32>() else {
         return error_reply(
             message,
             "org.freedesktop.DBus.Error.InvalidArgs",
             "invalid CloseNotification arguments",
         );
     };
-    if notifications.remove(id).is_some() {
+    if args.arg_type() != ArgType::Invalid {
+        return error_reply(
+            message,
+            "org.freedesktop.DBus.Error.InvalidArgs",
+            "invalid CloseNotification arguments",
+        );
+    }
+    let sender = message.sender();
+    if notifications
+        .get(&id)
+        .is_some_and(|active| active.sender.as_deref() == sender.as_deref())
+    {
+        notifications.remove(&id);
         push_update(
             updates,
             notifications,
             NotificationUiUpdate::Close {
-                id: *id,
+                id,
                 reason: NotificationCloseReason::Closed,
             },
         );
-        signals.push(closed_signal(*id, NotificationCloseReason::Closed));
+        signals.push(closed_signal(id, NotificationCloseReason::Closed));
     }
     MessageDisposition::Reply(message.method_return())
 }
@@ -822,33 +940,15 @@ impl<'a> DuplicateKey<'a> {
 }
 
 /// Id of the active toast whose content matches `view`, for coalescing repeats.
-/// Decoded image bytes are intentionally excluded: icon identity is already carried by
-/// `icon_name`, and text metadata is enough to recognize a repeated notification.
+/// Uses sender and presentation metadata so coalescing never depends on decode completion.
 fn duplicate_id(
     notifications: &BTreeMap<u32, Notification>,
     view: &NotificationView,
+    sender: Option<&str>,
 ) -> Option<u32> {
     let key = DuplicateKey::of(view);
-    notifications
-        .iter()
-        .find_map(|(&id, active)| (DuplicateKey::of(&active.view) == key).then_some(id))
-}
-
-/// True when an active toast has the same text and actions as `view`, ignoring icon identity.
-/// Used to decide whether a deferred image-path decode is needed before coalescing.
-fn duplicate_text_exists(
-    notifications: &BTreeMap<u32, Notification>,
-    view: &NotificationView,
-) -> bool {
-    let key = DuplicateKey {
-        icon_name: None,
-        ..DuplicateKey::of(view)
-    };
-    notifications.values().any(|active| {
-        DuplicateKey {
-            icon_name: None,
-            ..DuplicateKey::of(&active.view)
-        } == key
+    notifications.iter().find_map(|(&id, active)| {
+        (active.sender.as_deref() == sender && DuplicateKey::of(&active.view) == key).then_some(id)
     })
 }
 
@@ -864,17 +964,19 @@ fn closed_signal(id: u32, reason: NotificationCloseReason) -> Message {
 
 /// Icon-theme names are plain names; absolute paths and URIs are not decoded here.
 fn icon_name_hint(name: &str) -> Option<String> {
+    if name.len() > 255 {
+        return None;
+    }
     let name = name.trim();
-    (!name.is_empty() && !name.contains('/') && name.len() <= 255).then(|| name.to_owned())
+    (!name.is_empty() && !name.contains('/')).then(|| name.to_owned())
 }
 
-fn icon_name_for(parsed: &Hints, app_icon: &str) -> Option<String> {
+fn icon_name_for(parsed: &Hints<'_>, app_icon: &str) -> Option<String> {
     parsed
         .image_path
-        .as_deref()
         .and_then(icon_name_hint)
         .or_else(|| icon_name_hint(app_icon))
-        .or_else(|| parsed.desktop_entry.as_deref().and_then(icon_name_hint))
+        .or_else(|| parsed.desktop_entry.and_then(icon_name_hint))
 }
 
 fn action_invoked_signal(id: u32, key: &str) -> Message {

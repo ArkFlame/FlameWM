@@ -79,7 +79,19 @@ pub fn project_background(
         WallpaperPresentation::Image(raster) => {
             project_wallpaper_image(document, &mut stamp, raster)?;
         }
-        _ => *stamp = None,
+        _ if stamp.is_some() => {
+            // Keep the node's image revision advancing. Resetting the override would let the
+            // next wallpaper reuse the revision of an old renderer pixmap at the same size.
+            document.image_rgba8_shared(
+                "desktop-wallpaper-selection",
+                String::new(),
+                1,
+                1,
+                Arc::new(vec![0; 4]),
+            )?;
+            *stamp = None;
+        }
+        _ => {}
     }
     Ok(())
 }

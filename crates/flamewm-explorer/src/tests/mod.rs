@@ -4,13 +4,18 @@
         let dir=std::env::temp_dir().join(format!("flamewm-vanished-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(&dir).unwrap();
         for i in 0..FIRST_BATCH+64 {fs::write(dir.join(format!("file-{i}")),b"").unwrap();}
+        // Names already buffered by readdir are still yielded after their files are removed; the stream
+        // must neither error nor stop early, and the first batch stays exactly FIRST_BATCH rows.
         let mut rows=0;
+        let mut first=None;
         assert!(list_directory_streamed(&dir,true,|batch|{
+            first.get_or_insert(batch.len());
             rows+=batch.len();
             for entry in fs::read_dir(&dir).unwrap() {fs::remove_file(entry.unwrap().path()).unwrap();}
             true
         }).unwrap());
-        assert_eq!(rows,FIRST_BATCH);
+        assert_eq!(first,Some(FIRST_BATCH));
+        assert!(rows>=FIRST_BATCH && rows<=FIRST_BATCH+64,"rows={rows}");
         fs::remove_dir_all(dir).unwrap();
     }
     #[test] fn streamed_scan_cancels_even_when_every_entry_is_hidden() {

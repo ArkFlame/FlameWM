@@ -28,6 +28,7 @@ pub fn project_context_menu(
         "context-taskbar-task-manager",
         "context-start-add",
         "context-start-remove",
+        "context-start-properties",
     ] {
         document.visible(id, false)?;
     }
@@ -92,8 +93,8 @@ pub fn project_context_menu(
             }
         }
         crate::ContextMenuKind::StartApp(app) => {
-            // One row shown for the current state, like the pin/unpin pair; the shown row is the
-            // highlighted one, so the hidden pair member is cleared.
+            // Row 0 is the favorite toggle for the current state (the hidden pair member is
+            // cleared); row 1 is Properties. The keyboard highlight selects between them.
             let favorite = start_favorites.iter().any(|id| id == app.as_str());
             let (shown, hidden) = if favorite {
                 ("context-start-remove", "context-start-add")
@@ -102,8 +103,14 @@ pub fn project_context_menu(
             };
             document.visible(shown, true)?;
             document.visible(hidden, false)?;
-            mark_menu_row(document, shown, true)?;
+            document.visible("context-start-properties", true)?;
+            mark_menu_row(document, shown, overflow_highlight != Some(1))?;
             mark_menu_row(document, hidden, false)?;
+            mark_menu_row(
+                document,
+                "context-start-properties",
+                overflow_highlight == Some(1),
+            )?;
         }
     }
     Ok(())

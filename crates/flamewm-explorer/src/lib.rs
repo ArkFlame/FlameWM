@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
+use std::ops::Range;
 
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -21,6 +22,7 @@ pub mod columns;
 pub mod ops;
 pub mod places;
 pub mod prefs;
+pub mod probe;
 pub mod remote;
 pub mod properties;
 pub mod refresh;
@@ -57,12 +59,15 @@ pub struct Entry {
     pub symlink: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
-    /// A folder the current user cannot list or enter (drawn with a lock badge). Set by the lister.
+    /// A folder the current user cannot list or enter (drawn with a lock badge). Set by the fill.
     pub locked: bool,
+    /// True for a row the lister typed from readdir alone: size, time, lock and symlink target are
+    /// still unknown. `fill_entry_facts` clears it with one stat of the row.
+    pub facts_pending: bool,
 }
 impl Entry {
     #[must_use] pub fn new(path: PathBuf, name: String, directory: bool, symlink: bool, size: u64, modified: Option<SystemTime>) -> Self {
-        Self { path, name, directory, symlink, size, modified, locked: false }
+        Self { path, name, directory, symlink, size, modified, locked: false, facts_pending: false }
     }
     /// Case-insensitive name order with `name.to_lowercase()` semantics, without keeping a
     /// lowercase copy per entry: ASCII names fold bytewise, only the rare non-ASCII pair allocates.
@@ -107,9 +112,13 @@ fn lower_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
 }
 
+/// Rows per worker batch of the metadata fill; each batch is one stat per row.
+pub const FACTS_BATCH: usize = 512;
+
 /// Streams a directory in readdir order as batches of at most `FIRST_BATCH`, then `LATER_BATCH` rows.
+/// Each row is typed from readdir (`d_type`) with no stat; its size, time, lock and symlink target
+/// stay pending (`facts_pending`) until `fill_entry_facts_cancellable` runs over the listing.
 /// `emit` returns false to stop early (a newer request superseded this one); the call then returns `Ok(false)`.
-/// Concatenating the batches and sorting with `sort_listing` gives exactly `list_directory`'s result.
 pub fn list_directory_streamed(dir: &Path, show_hidden: bool, mut emit: impl FnMut(Vec<Entry>) -> bool) -> io::Result<bool> {
     list_directory_streamed_cancellable(dir, show_hidden, &mut emit, || false)
 }
@@ -117,7 +126,6 @@ pub fn list_directory_streamed(dir: &Path, show_hidden: bool, mut emit: impl FnM
 /// Like `list_directory_streamed`, but checks for cancellation even when all entries are hidden.
 pub fn list_directory_streamed_cancellable(dir: &Path, show_hidden: bool, mut emit: impl FnMut(Vec<Entry>) -> bool, mut cancelled: impl FnMut() -> bool) -> io::Result<bool> {
     let mut batch = Vec::with_capacity(FIRST_BATCH);
-    let my_uid = access::current_ids().0;
     let mut total = 0usize;
     for (index, item) in fs::read_dir(dir)?.enumerate() {
         if index % 64 == 0 && cancelled() { return Ok(false); }
@@ -130,27 +138,13 @@ pub fn list_directory_streamed_cancellable(dir: &Path, show_hidden: bool, mut em
         if !show_hidden && name.starts_with('.') { continue; }
         let name = name.into_owned();
         let path = dir.join(&os_name);
-        let entry = match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                let symlink = meta.file_type().is_symlink();
-                let directory = meta.is_dir() || (symlink && path.is_dir());
-                let mut entry = Entry::new(path, name, directory, symlink, meta.len(), meta.modified().ok());
-                if directory && !symlink {
-                    use std::os::unix::fs::MetadataExt;
-                    entry.locked = access::blocks_user(meta.mode(), meta.uid(), my_uid);
-                }
-                entry
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            // The directory can be listed but not searched (no x bit), so its children cannot be
-            // stat'ed. Keep the row, typed from readdir, and mark it locked instead of failing the listing.
-            Err(_) => {
-                let directory = item.file_type().is_ok_and(|kind| kind.is_dir());
-                let mut entry = Entry::new(path, name, directory, false, 0, None);
-                entry.locked = directory;
-                entry
-            }
-        };
+        // Folder-ness comes from the d_type that readdir already returned. A symlink's target type
+        // is resolved by the fill, so a symlinked folder sorts as a file until its facts land.
+        let file_type = item.file_type();
+        let symlink = file_type.as_ref().is_ok_and(fs::FileType::is_symlink);
+        let directory = file_type.is_ok_and(|kind| kind.is_dir());
+        let mut entry = Entry::new(path, name, directory, symlink, 0, None);
+        entry.facts_pending = true;
         batch.push(entry);
         total += 1;
         let limit = if total <= FIRST_BATCH { FIRST_BATCH } else { LATER_BATCH };
@@ -161,9 +155,56 @@ pub fn list_directory_streamed_cancellable(dir: &Path, show_hidden: bool, mut em
     Ok(!(!batch.is_empty() && !emit(batch)))
 }
 
+/// Fills the facts of one pending row with a single `symlink_metadata` stat: size, modified time,
+/// symlink flag and target folder-ness, and the lock state of a folder the user cannot enter.
+/// A row that cannot be stat'ed keeps its readdir type; a folder is then marked locked.
+pub fn fill_entry_facts(entry: &mut Entry, my_uid: u32) {
+    use std::os::unix::fs::MetadataExt;
+    entry.facts_pending = false;
+    let Ok(meta) = fs::symlink_metadata(&entry.path) else {
+        entry.locked = entry.directory;
+        return;
+    };
+    let symlink = meta.file_type().is_symlink();
+    entry.symlink = symlink;
+    entry.size = meta.len();
+    entry.modified = meta.modified().ok();
+    entry.directory = if symlink { entry.path.is_dir() } else { meta.is_dir() };
+    entry.locked = entry.directory && !symlink && access::blocks_user(meta.mode(), meta.uid(), my_uid);
+}
+
+/// Fills pending rows of `entries` in visible-first order. `visible` is read before every batch, so a
+/// scroll retargets the fill: rows of the visible window come first, then the rest in listing order.
+/// `emit` receives each batch as `(index, filled row)`. Returns `Ok(false)` when `cancelled` fired or
+/// `emit` returned false; `true` once no pending row is left. Every batch fills at least one row.
+pub fn fill_entry_facts_cancellable(entries: &mut [Entry], mut visible: impl FnMut() -> Range<usize>, mut emit: impl FnMut(Vec<(usize, Entry)>) -> bool, mut cancelled: impl FnMut() -> bool) -> bool {
+    let my_uid = access::current_ids().0;
+    let mut rest = 0usize;
+    loop {
+        if cancelled() { return false; }
+        let window = visible();
+        let start = window.start.min(entries.len());
+        let end = window.end.min(entries.len()).max(start);
+        let mut picked: Vec<usize> = (start..end).filter(|&i| entries[i].facts_pending).take(FACTS_BATCH).collect();
+        while rest < entries.len() && picked.len() < FACTS_BATCH {
+            if entries[rest].facts_pending && !(start..end).contains(&rest) { picked.push(rest); }
+            rest += 1;
+        }
+        if picked.is_empty() { return true; }
+        let mut filled = Vec::with_capacity(picked.len());
+        for index in picked {
+            fill_entry_facts(&mut entries[index], my_uid);
+            filled.push((index, entries[index].clone()));
+        }
+        if !emit(filled) { return false; }
+    }
+}
+
+/// Complete listing with every row's facts filled, sorted in the shared order.
 pub fn list_directory(dir: &Path, show_hidden: bool, sort: SortBy) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     list_directory_streamed(dir, show_hidden, |batch| { entries.extend(batch); true })?;
+    fill_entry_facts_cancellable(&mut entries, || 0..0, |_| true, || false);
     sort_listing(&mut entries, sort);
     Ok(entries)
 }
@@ -214,6 +255,23 @@ impl Tab {
     /// Replaces the listing; the filtered-count cache is invalidated.
     pub fn set_entries(&mut self, items: Vec<Entry>) { self.entries=items; self.revision+=1; }
     pub fn extend_entries(&mut self, items: Vec<Entry>) { self.entries.extend(items); self.revision+=1; }
+    /// Installs facts the worker filled for rows of this listing. A `(index, row)` lands on its index
+    /// when the path still matches; rows that moved since the batch was cut are found by path in one pass.
+    pub fn apply_facts(&mut self, facts: Vec<(usize, Entry)>) {
+        let mut moved = std::collections::HashMap::new();
+        for (index, fact) in facts {
+            match self.entries.get_mut(index) {
+                Some(row) if row.path == fact.path => *row = fact,
+                _ => { moved.insert(fact.path.clone(), fact); }
+            }
+        }
+        if !moved.is_empty() {
+            for row in &mut self.entries {
+                if let Some(fact) = moved.remove(&row.path) { *row = fact; }
+            }
+        }
+        self.revision+=1;
+    }
     pub fn clear_entries(&mut self) { self.entries.clear(); self.revision+=1; }
     /// Frees the listing of a hidden tab (capacity included). Path, selection and scroll are kept.
     pub fn release_entries(&mut self) { self.entries=Vec::new(); self.revision+=1; }
@@ -521,6 +579,12 @@ impl Explorer {
         let tab=self.tab_mut();
         if first { tab.clear_entries(); }
         tab.extend_entries(items);
+        true
+    }
+    /// Installs a worker's fill batch for the current local listing; stale generations are dropped.
+    pub fn apply_facts(&mut self, generation:u64, dir:&Path, facts:Vec<(usize,Entry)>) -> bool {
+        if generation!=self.generation || self.tab().path()!=dir { return false; }
+        self.tab_mut().apply_facts(facts);
         true
     }
     /// Ends a streamed remote listing; false when the listing is stale.

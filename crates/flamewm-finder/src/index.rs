@@ -3,10 +3,11 @@
 //! last walk is cached on disk so the next launch can search before the new walk finishes.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -19,24 +20,38 @@ pub const WALK_BUDGET: Duration = Duration::from_secs(20);
 pub const RECENT_LIMIT: usize = 50;
 
 const CACHE_HEADER: &str = "flamewm-finder-index 1";
+const MAX_CACHE_RECORD_BYTES: u64 = 8192;
 const SKIPPED_DIRS: [&str; 3] = ["node_modules", "target", "__pycache__"];
 
 /// Source of [`Index::revision`]: monotonic for the life of the process.
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(0);
 
+/// Device and inode survive renames; multiple searchable paths can refer to the same file.
+pub(super) type FileId = (u64, u64);
+type RecentKey = (Reverse<i64>, Arc<str>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileVersion {
+    id: FileId,
+    changed: (i64, i64),
+    modified_nsec: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    pub path: String,
+    pub path: Arc<str>,
     /// Lowercase copy of `path`, used for matching.
     pub lower: String,
     /// Byte offset of the file name inside `lower`.
     pub name_at: usize,
+    extension_at: Option<usize>,
     /// Number of `/` separators in `path` (capped at `u32::MAX`). Ranking subtracts it, so it is
     /// folded once here instead of rescanning every path on each keystroke.
     pub depth: u32,
     pub is_dir: bool,
     pub size: u64,
     pub modified: i64,
+    pub(super) version: Option<FileVersion>,
 }
 
 impl Entry {
@@ -44,21 +59,42 @@ impl Entry {
     pub fn new(path: String, is_dir: bool, size: u64, modified: i64) -> Self {
         let lower = path.to_lowercase();
         let name_at = lower.rfind('/').map_or(0, |slash| slash + 1);
+        let extension_at = lower[name_at..]
+            .rfind('.')
+            .filter(|&dot| dot > 0)
+            .map(|dot| name_at + dot + 1);
         let depth = u32::try_from(path.matches('/').count()).unwrap_or(u32::MAX);
         Self {
-            path,
+            path: Arc::from(path),
             lower,
             name_at,
+            extension_at,
             depth,
             is_dir,
             size,
             modified,
+            version: None,
         }
     }
 
     #[must_use]
     pub fn name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+
+    #[must_use]
+    pub fn extension(&self) -> Option<&str> {
+        self.extension_at.map(|at| &self.lower[at..])
+    }
+
+    pub(super) fn file_id(&self) -> Option<FileId> {
+        self.version
+            .filter(|_| !self.is_dir)
+            .map(|version| version.id)
+    }
+
+    fn file_values(&self) -> (Option<FileVersion>, u64, i64) {
+        (self.version, self.size, self.modified)
     }
 }
 
@@ -73,58 +109,187 @@ pub struct Index {
     pub doc_paths: Vec<String>,
     /// Indices of `doc_paths` that are in `entries`, in the same order.
     pub docs: Vec<usize>,
-    /// Changes whenever [`Index::finish`] rebuilds the derived views. Every new index and every
-    /// watcher commit gets a fresh number, so a cached rank result can be reused only against the
-    /// exact entry list it was computed from.
+    /// Cached rankings and their positions are valid only for this revision.
     pub revision: u64,
+    positions: BTreeMap<Arc<str>, usize>,
+    newest: BTreeSet<RecentKey>,
+    aliases: BTreeSet<(FileId, usize)>,
 }
 
 impl Index {
     #[must_use]
     pub fn new(entries: Vec<Entry>, truncated: bool) -> Self {
         let mut index = Self {
-            entries,
+            entries: Vec::with_capacity(entries.len().min(MAX_ENTRIES)),
             truncated,
             ..Self::default()
         };
-        index.finish();
+        for entry in entries {
+            index.upsert(entry);
+        }
+        index.publish();
         index
     }
 
     /// Replaces the recently used documents and resolves them against the entries.
-    pub fn set_docs(&mut self, paths: Vec<String>) {
+    pub fn set_docs(&mut self, mut paths: Vec<String>) {
+        paths.truncate(crate::recent_docs::MAX_DOCS);
         self.doc_paths = paths;
-        self.finish();
+        self.publish();
     }
 
-    /// Recomputes the newest-files and recent-document views after `entries` changed.
-    pub fn finish(&mut self) {
-        // A process-wide counter, not a per-index one: the worker replaces the whole index (cached
-        // listing, then fresh walk), and each replacement must invalidate the window's cached rank.
+    /// Publishes the bounded views after all mutations in a batch.
+    pub(super) fn publish(&mut self) {
         self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
-        let entries = &self.entries;
-        let wanted: HashSet<&str> = self.doc_paths.iter().map(String::as_str).collect();
-        let (heap, positions) = collect_views(entries, &wanted);
-        let newest = |&a: &usize, &b: &usize| {
-            entries[b]
-                .modified
-                .cmp(&entries[a].modified)
-                .then_with(|| entries[a].path.cmp(&entries[b].path))
+        self.recent.clear();
+        self.recent.extend(
+            self.newest
+                .iter()
+                .take(RECENT_LIMIT)
+                .map(|(_, path)| self.positions[path]),
+        );
+        self.docs.clear();
+        self.docs.extend(
+            self.doc_paths
+                .iter()
+                .filter_map(|path| self.positions.get(path.as_str()).copied())
+                .take(RECENT_LIMIT),
+        );
+    }
+
+    fn forget(&mut self, pos: usize) {
+        let entry = &self.entries[pos];
+        if !entry.is_dir {
+            self.newest
+                .remove(&(Reverse(entry.modified), Arc::clone(&entry.path)));
+        }
+        if let Some(id) = entry.file_id() {
+            self.aliases.remove(&(id, pos));
+        }
+    }
+
+    pub(super) fn upsert(&mut self, mut entry: Entry) -> bool {
+        let pos = match self.positions.get_key_value(entry.path.as_ref()) {
+            Some((key, &pos)) => {
+                entry.path = Arc::clone(key);
+                pos
+            }
+            None if self.len() == MAX_ENTRIES => {
+                return !std::mem::replace(&mut self.truncated, true);
+            }
+            None => self.len(),
         };
-        let mut recent: Vec<usize> = Vec::with_capacity(RECENT_LIMIT);
-        recent.extend(heap.into_iter().map(|(_, _, index)| index));
-        recent.sort_unstable_by(newest);
-        // Doc paths are resolved during the same bounded pass as the newest files: a watcher
-        // commit no longer allocates one vector of every non-directory index or scans entries
-        // a second time. Paths, order and the RECENT_LIMIT cap are unchanged.
-        let docs: Vec<usize> = self
-            .doc_paths
+        let mut changed = false;
+        // All indexed aliases share the last observed values. Inspect one before walking aliases.
+        if let Some(id) = entry.file_id() {
+            let aliases = self.aliases.range((id, 0)..=(id, usize::MAX));
+            if aliases
+                .clone()
+                .next()
+                .is_some_and(|&(_, alias)| self.entries[alias].file_values() != entry.file_values())
+            {
+                for &(_, alias) in aliases {
+                    if alias == pos {
+                        continue;
+                    }
+                    let other = &mut self.entries[alias];
+                    if other.modified != entry.modified {
+                        self.newest
+                            .remove(&(Reverse(other.modified), Arc::clone(&other.path)));
+                        self.newest
+                            .insert((Reverse(entry.modified), Arc::clone(&other.path)));
+                    }
+                    (other.version, other.size, other.modified) = entry.file_values();
+                    changed = true;
+                }
+            }
+        }
+        if self.entries.get(pos) == Some(&entry) {
+            return changed;
+        }
+        if pos != self.len() {
+            self.forget(pos);
+        }
+        if !entry.is_dir {
+            self.newest
+                .insert((Reverse(entry.modified), Arc::clone(&entry.path)));
+        }
+        if let Some(id) = entry.file_id() {
+            self.aliases.insert((id, pos));
+        }
+        if pos == self.len() {
+            self.positions.insert(Arc::clone(&entry.path), pos);
+            self.entries.push(entry);
+        } else {
+            self.entries[pos] = entry;
+        }
+        true
+    }
+
+    pub(super) fn remove(&mut self, path: &str) -> bool {
+        let Some(pos) = self.positions.remove(path) else {
+            return false;
+        };
+        self.forget(pos);
+        self.entries.swap_remove(pos);
+        if let Some(moved) = self.entries.get(pos) {
+            *self.positions.get_mut(moved.path.as_ref()).unwrap() = pos;
+            if let Some(id) = moved.file_id() {
+                self.aliases.remove(&(id, self.entries.len()));
+                self.aliases.insert((id, pos));
+            }
+        }
+        true
+    }
+
+    pub(super) fn remove_tree(&mut self, path: &str) -> bool {
+        let mut changed = self.remove(path);
+        let prefix = format!("{}/", path.trim_end_matches('/'));
+        loop {
+            let key = self.descendants(&prefix).next().cloned();
+            let Some(key) = key else { break };
+            changed |= self.remove(&key);
+        }
+        changed
+    }
+
+    fn descendants<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a Arc<str>> {
+        self.positions
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .map(|(key, _)| key)
+            .take_while(move |key| key.starts_with(prefix))
+    }
+
+    /// Subtree scans can stage only rows that fit after the direct changes. The removal trees
+    /// must be disjoint and no other removal may be nested inside one of them.
+    pub(super) fn scan_room(&self, removals: &[(&str, bool)], upserts: &[Entry]) -> usize {
+        let freed: usize = removals
             .iter()
-            .filter_map(|path| positions.get(path.as_str()).copied())
-            .take(RECENT_LIMIT)
-            .collect();
-        self.recent = recent;
-        self.docs = docs;
+            .map(|&(path, tree)| {
+                usize::from(self.positions.contains_key(path))
+                    + if tree {
+                        self.descendants(&format!("{}/", path.trim_end_matches('/')))
+                            .count()
+                    } else {
+                        0
+                    }
+            })
+            .sum();
+        // The coalesced removals are sorted. A direct upsert cannot be below a removed tree.
+        let added = upserts
+            .iter()
+            .filter(|entry| {
+                let path = entry.path.as_ref();
+                !self.positions.contains_key(path)
+                    || removals
+                        .binary_search_by(|(removed, _)| removed.cmp(&path))
+                        .is_ok()
+            })
+            .count();
+        (MAX_ENTRIES - self.len() + freed).saturating_sub(added)
     }
 
     #[must_use]
@@ -136,42 +301,6 @@ impl Index {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-}
-
-/// One bounded pass over `entries`. The heap keeps at most `RECENT_LIMIT` file keys, and the map
-/// only grows for the few paths in `wanted`, so a commit over 250k entries allocates ~1.6 KiB of
-/// heap keys instead of a ~2 MiB vector of every file index plus a second full scan for documents.
-///
-/// The key is the reverse of the newest-files comparator: largest modified is smallest, then
-/// lexicographically smallest path is smallest. The heap's maximum is therefore the first key to
-/// evict. `index` only breaks exact ties and never changes the resulting paths or order.
-fn collect_views<'a>(
-    entries: &'a [Entry],
-    wanted: &HashSet<&str>,
-) -> (
-    BinaryHeap<(Reverse<i64>, &'a str, usize)>,
-    HashMap<&'a str, usize>,
-) {
-    let mut heap = BinaryHeap::with_capacity(RECENT_LIMIT);
-    let mut positions = HashMap::with_capacity(wanted.len());
-    // Checked once, not per entry: an empty document list must not hash every path.
-    let lookup_docs = !wanted.is_empty();
-    for (index, entry) in entries.iter().enumerate() {
-        if lookup_docs && wanted.contains(entry.path.as_str()) {
-            positions.insert(entry.path.as_str(), index);
-        }
-        if entry.is_dir {
-            continue;
-        }
-        let key = (Reverse(entry.modified), entry.path.as_str(), index);
-        if heap.len() < RECENT_LIMIT {
-            heap.push(key);
-        } else if heap.peek().is_some_and(|worst| key < *worst) {
-            heap.pop();
-            heap.push(key);
-        }
-    }
-    (heap, positions)
 }
 
 /// True for names the index never stores: hidden entries and dependency folders.
@@ -192,32 +321,30 @@ fn entry_values(is_dir: bool, meta: &fs::Metadata) -> (u64, i64) {
     (size, modified)
 }
 
-fn entry_from(text: &str, is_dir: bool, meta: &fs::Metadata) -> Entry {
+fn entry_owned(text: String, meta: &fs::Metadata) -> Entry {
+    let is_dir = meta.is_dir();
     let (size, modified) = entry_values(is_dir, meta);
-    Entry::new(text.to_owned(), is_dir, size, modified)
-}
-
-/// Same entry without the `&str -> String` copy: the walk already owns its path text.
-fn entry_owned(text: String, is_dir: bool, meta: Option<fs::Metadata>) -> Entry {
-    let (size, modified) = meta
-        .as_ref()
-        .map_or((0, 0), |meta| entry_values(is_dir, meta));
-    Entry::new(text, is_dir, size, modified)
+    let mut entry = Entry::new(text, is_dir, size, modified);
+    entry.version = Some(FileVersion {
+        id: (meta.dev(), meta.ino()),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+        modified_nsec: meta.mtime_nsec(),
+    });
+    entry
 }
 
 /// The entry for one path, with the same exclusions as [`walk`]. Symlinks are never indexed.
 #[must_use]
 pub fn stat(path: &Path) -> Option<Entry> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    let file_type = meta.file_type();
-    if file_type.is_symlink() || !accept_name(path.file_name()?.to_str()?) {
+    if !accept_name(path.file_name()?.to_str()?) {
         return None;
     }
     let text = path.to_str()?;
     if text.contains(['\t', '\n']) {
         return None;
     }
-    Some(entry_from(text, file_type.is_dir(), &meta))
+    let meta = fs::symlink_metadata(path).ok()?;
+    (!meta.is_symlink()).then(|| entry_owned(text.to_owned(), &meta))
 }
 
 /// The index shared by the window and its watcher. The worker is the only writer; the window
@@ -238,7 +365,35 @@ impl Shared {
 /// Walks `roots` breadth-first. Stops at `max_entries`, `max_depth` or `budget`, whichever comes first.
 #[must_use]
 pub fn walk(roots: &[PathBuf], max_entries: usize, max_depth: usize, budget: Duration) -> Index {
-    let deadline = Instant::now() + budget;
+    walk_watched(roots, max_entries, max_depth, budget, |_| {})
+}
+
+/// [`walk`] that also calls `visit` for every folder it reads, before reading it.
+#[must_use]
+pub fn walk_watched(
+    roots: &[PathBuf],
+    max_entries: usize,
+    max_depth: usize,
+    budget: Duration,
+    visit: impl FnMut(&Path),
+) -> Index {
+    let (entries, truncated) = walk_entries(
+        roots,
+        max_entries.min(MAX_ENTRIES),
+        max_depth,
+        Instant::now() + budget,
+        visit,
+    );
+    Index::new(entries, truncated)
+}
+
+pub(super) fn walk_entries(
+    roots: &[PathBuf],
+    max_entries: usize,
+    max_depth: usize,
+    deadline: Instant,
+    mut visit_dir: impl FnMut(&Path),
+) -> (Vec<Entry>, bool) {
     let mut queue: VecDeque<(PathBuf, usize)> =
         roots.iter().map(|root| (root.clone(), 0)).collect();
     let mut entries = Vec::new();
@@ -248,6 +403,7 @@ pub fn walk(roots: &[PathBuf], max_entries: usize, max_depth: usize, budget: Dur
             truncated = true;
             break;
         }
+        visit_dir(&dir);
         let Ok(read) = fs::read_dir(&dir) else {
             continue;
         };
@@ -267,10 +423,10 @@ pub fn walk(roots: &[PathBuf], max_entries: usize, max_depth: usize, budget: Dur
             if !accept_name(name) {
                 continue;
             }
-            let Ok(file_type) = item.file_type() else {
+            let Ok(meta) = item.metadata() else {
                 continue;
             };
-            if file_type.is_symlink() {
+            if meta.is_symlink() {
                 continue;
             }
             // Append the already-decoded name to the parent: `DirEntry::path()` would
@@ -285,19 +441,17 @@ pub fn walk(roots: &[PathBuf], max_entries: usize, max_depth: usize, budget: Dur
             if text.contains(['\t', '\n']) {
                 continue;
             }
-            let is_dir = file_type.is_dir();
-            let meta = item.metadata().ok();
-            if is_dir && depth + 1 < max_depth {
+            if meta.is_dir() && depth + 1 < max_depth {
                 queue.push_back((PathBuf::from(text.as_str()), depth + 1));
             }
-            entries.push(entry_owned(text, is_dir, meta));
+            entries.push(entry_owned(text, &meta));
             if entries.len() >= max_entries {
                 truncated = true;
                 break 'walk;
             }
         }
     }
-    Index::new(entries, truncated)
+    (entries, truncated)
 }
 
 /// Groups of two or more files with the same name and size, largest first, at most `limit` groups.
@@ -354,20 +508,28 @@ pub fn cache_path(cache_home: Option<OsString>, home: Option<OsString>) -> Optio
 pub fn load_cache(path: &Path) -> Option<Index> {
     let file = fs::File::open(path).ok()?;
     let mut reader = io::BufReader::new(file);
-    // One reused line buffer: `lines()` allocated a String per entry, and a full cache holds
-    // hundreds of thousands of lines per launch.
+    // Reuse the line buffer and reject oversized records before allocating for their contents.
     let mut line = String::new();
-    if reader.read_line(&mut line).ok()? == 0 || line.trim_end_matches(['\n', '\r']) != CACHE_HEADER
+    if (&mut reader)
+        .take(MAX_CACHE_RECORD_BYTES)
+        .read_line(&mut line)
+        .ok()?
+        == 0
+        || line.trim_end_matches(['\n', '\r']) != CACHE_HEADER
     {
         return None;
     }
     let mut entries = Vec::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line).ok()? == 0 {
+        let read = (&mut reader)
+            .take(MAX_CACHE_RECORD_BYTES)
+            .read_line(&mut line)
+            .ok()?;
+        if read == 0 {
             break;
         }
-        if entries.len() >= MAX_ENTRIES {
+        if read as u64 == MAX_CACHE_RECORD_BYTES || entries.len() >= MAX_ENTRIES {
             return None;
         }
         let record = line.trim_end_matches(['\n', '\r']);
@@ -427,7 +589,7 @@ mod tests {
             .map(|group| {
                 group
                     .iter()
-                    .map(|i| index.entries[*i].path.as_str())
+                    .map(|i| index.entries[*i].path.as_ref())
                     .collect()
             })
             .collect();
@@ -487,7 +649,7 @@ mod tests {
     }
 
     /// The pre-heap algorithm, kept as a test oracle: collect every non-directory index, select
-    /// the 50th, truncate, then sort. `finish` must return the same indices for distinct paths.
+    /// the 50th, truncate, then sort. The maintained view must return the same indices.
     fn oracle_recent(entries: &[Entry]) -> Vec<usize> {
         let newest = |&a: &usize, &b: &usize| {
             entries[b]
@@ -530,19 +692,12 @@ mod tests {
     }
 
     #[test]
-    fn docs_keep_full_scan_semantics_in_the_bounded_pass() {
+    fn docs_keep_order_and_skip_missing_paths() {
         let entries = vec![
             entry("/h/old.txt", false, 1),
             entry("/h/dir", true, 99),
             entry("/h/new.txt", false, 5),
         ];
-        let wanted: HashSet<&str> = ["/h/dir", "/h/new.txt"].into_iter().collect();
-        let (heap, positions) = collect_views(&entries, &wanted);
-        assert_eq!(heap.len(), 2);
-        // Directories count for document resolution even though they are skipped by `recent`.
-        assert_eq!(positions.get("/h/dir"), Some(&1));
-        assert_eq!(positions.get("/h/new.txt"), Some(&2));
-
         let mut index = Index::new(entries, false);
         index.set_docs(vec![
             "/h/dir".into(),
@@ -555,14 +710,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_doc_paths_skip_lookup_and_keep_recent() {
+    fn empty_doc_paths_keep_recent() {
         let entries: Vec<Entry> = (0..512)
             .map(|i| entry(&format!("/h/f{i:03}.txt"), false, i as i64))
             .collect();
-        let wanted: HashSet<&str> = HashSet::new();
-        let (_, positions) = collect_views(&entries, &wanted);
-        assert!(positions.is_empty());
-
         let mut index = Index::new(entries, false);
         index.set_docs(vec!["/h/f511.txt".into()]);
         let recent = index.recent.clone();
@@ -573,25 +724,35 @@ mod tests {
     }
 
     #[test]
-    fn recent_and_heap_stay_bounded_for_100k_entries() {
+    fn recent_view_stays_bounded_for_100k_entries() {
         const N: usize = 100_000;
         let entries: Vec<Entry> = (0..N)
             .map(|i| entry(&format!("/h/f{i:06}.txt"), i % 1_000 == 0, i as i64))
             .collect();
-        let wanted: HashSet<&str> = ["/h/f099999.txt"].into_iter().collect();
-        let (heap, positions) = collect_views(&entries, &wanted);
-        assert_eq!(heap.len(), RECENT_LIMIT);
-        assert!(
-            heap.capacity() <= RECENT_LIMIT,
-            "heap capacity {} exceeds {RECENT_LIMIT}",
-            heap.capacity()
-        );
-        assert_eq!(positions.get("/h/f099999.txt"), Some(&(N - 1)));
-
         let index = Index::new(entries, false);
         let expected: Vec<usize> = (N - RECENT_LIMIT..N).rev().collect();
         assert_eq!(index.recent, expected);
         assert!(index.recent.capacity() <= RECENT_LIMIT);
+    }
+
+    #[test]
+    fn incremental_mutations_keep_positions_docs_and_recent_consistent() {
+        let mut index = Index::new(
+            (0..64)
+                .map(|i| entry(&format!("/h/proj{i}"), false, i))
+                .collect(),
+            false,
+        );
+        index.set_docs(vec!["/h/proj63".into(), "/h/proj1".into()]);
+        assert!(index.remove_tree("/h/proj1"));
+        assert!(index.upsert(entry("/h/proj2", false, 100)));
+        assert!(!index.upsert(entry("/h/proj2", false, 100)));
+        index.publish();
+        assert_eq!(index.docs, [1]); // The last entry filled the removed slot.
+        assert_eq!(index.entries[index.docs[0]].path.as_ref(), "/h/proj63");
+        assert_eq!(index.recent, oracle_recent(&index.entries));
+        assert_eq!(index.len(), 63);
+        assert!(index.positions.contains_key("/h/proj10"));
     }
 
     #[test]
@@ -615,7 +776,7 @@ mod tests {
         let paths: Vec<&str> = full
             .entries
             .iter()
-            .map(|entry| entry.path.as_str())
+            .map(|entry| entry.path.as_ref())
             .collect();
         assert!(paths.contains(&root.join("visible/a.txt").to_str().unwrap()));
         assert!(paths.contains(&root.join("visible/deep/b.txt").to_str().unwrap()));
@@ -638,6 +799,12 @@ mod tests {
         save_cache(&path, &index).unwrap();
         let loaded = load_cache(&path).unwrap();
         assert_eq!(loaded.entries, index.entries);
+        fs::write(
+            &path,
+            format!("{CACHE_HEADER}\nf\t0\t0\t/{}", "x".repeat(8192)),
+        )
+        .unwrap();
+        assert!(load_cache(&path).is_none());
         fs::write(&path, "something else\n").unwrap();
         assert!(load_cache(&path).is_none());
         let _ = fs::remove_dir_all(&dir);

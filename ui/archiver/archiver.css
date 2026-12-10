@@ -29,6 +29,10 @@ body { position:relative; width:100%; height:100%; margin:0; overflow:hidden; fo
 .name { flex-grow:1; width:0px; min-width:0px; font-size:var(--fs-md); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .meta { color:var(--muted); font-size:var(--fs-sm); white-space:nowrap; flex-grow:0; }
 
+/* Empty start: centred in the list area until an archive is opened (archiver-app toggles #empty). */
+.empty { position:absolute; left:14px; right:14px; top:88px; bottom:40px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; }
+.empty-title { font-size:var(--fs-lg); font-weight:600; }
+
 /* Footer: status text, and the progress group only while a job runs (archiver-app toggles #progress). */
 .footer { position:absolute; left:14px; right:14px; bottom:8px; height:24px; display:flex; flex-direction:row; align-items:center; gap:10px; }
 .status { flex-grow:1; width:0px; min-width:0px; color:var(--muted); font-size:var(--fs-sm); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }

@@ -1,6 +1,71 @@
 use super::*;
 
+/// Delivers a hover change: `leave` gets `inside == false`, `enter` gets `inside == true`.
+/// Returns whether any owner handled one of the two notifications.
+pub(crate) fn fire_hover_change<F>(
+    on_action: &mut F,
+    document: &mut RuntimeDocument,
+    buffers: &mut ActionBuffers,
+    change: flamewm_render_core::hover::HoverChange,
+    pointer: (i32, i32),
+    time_ms: u64,
+) -> Result<bool, String>
+where
+    F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
+{
+    let scale = document.ui_scale();
+    let mut fired = false;
+    if let Some(left) = change.leave {
+        let mut event = action_event(
+            scale,
+            ActionPhase::Hover,
+            0,
+            pointer,
+            false,
+            time_ms,
+            None,
+            0,
+        );
+        fired |= fire_node(on_action, document, buffers, left, &mut event)?;
+    }
+    if let Some(entered) = change.enter {
+        let mut event = action_event(
+            scale,
+            ActionPhase::Hover,
+            0,
+            pointer,
+            true,
+            time_ms,
+            None,
+            0,
+        );
+        fired |= fire_node(on_action, document, buffers, entered, &mut event)?;
+    }
+    Ok(fired)
+}
+
 impl X11App {
+    /// Takes the hover change queued by a post-layout re-test and delivers it. Returns true when a
+    /// change was delivered, so the caller repaints the owners' response once.
+    pub(crate) fn flush_pending_hover<F>(
+        &mut self,
+        document: &mut RuntimeDocument,
+        on_action: &mut F,
+        buffers: &mut ActionBuffers,
+    ) -> Result<bool, String>
+    where
+        F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
+    {
+        let pending = std::mem::take(&mut self.pending_hover);
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        let pointer = self.pointer_pos.unwrap_or((0, 0));
+        fire_hover_change(on_action, document, buffers, pending, pointer, 0)?;
+        self.mark_input_repaint();
+        Ok(true)
+    }
+
     pub(crate) unsafe fn event_loop<F>(
         &mut self,
         document: &mut RuntimeDocument,
@@ -85,6 +150,15 @@ impl X11App {
                     // SAFETY: type_ selects the XVisibilityEvent variant of the union.
                     let state = unsafe { event.xvisibility.state };
                     self.pending_visibility = Some(state == VISIBILITY_FULLY_OBSCURED);
+                }
+                FOCUS_OUT => {
+                    // SAFETY: type_ selects the XFocusChangeEvent variant of the union.
+                    let focus = unsafe { event.xfocus };
+                    // Grab transitions (pointer or keyboard grab, menus) are not focus loss, and focus
+                    // moving into a child window of ours is not loss either.
+                    if focus_out_is_focus_loss(focus.mode, focus.detail) {
+                        self.pending_focus_lost = true;
+                    }
                 }
                 MAP_NOTIFY => {
                     // Native presenter: MapNotify advances Painted -> Mapped.
@@ -186,7 +260,8 @@ impl X11App {
                         motion = unsafe { queued.xmotion };
                     }
                     let hover = self.hit_test(document, motion.x as f32, motion.y as f32);
-                    let changed = hover != self.interaction.hover;
+                    let previous_hover = self.interaction.hover;
+                    let changed = hover != previous_hover;
                     self.interaction.hover = hover;
                     self.pointer_pos = Some((motion.x, motion.y));
                     // The cursor shape is a pure function of the hovered node: re-resolving it
@@ -248,6 +323,21 @@ impl X11App {
                             self.mark_input_repaint();
                         }
                     } else {
+                        // The node the pointer left gets its leave before the new node's hover,
+                        // so a list owner clears the stale row on the surface that painted it.
+                        if changed {
+                            fire_hover_change(
+                                on_action,
+                                document,
+                                &mut buffers,
+                                flamewm_render_core::hover::HoverChange {
+                                    leave: previous_hover,
+                                    enter: None,
+                                },
+                                (motion.x, motion.y),
+                                motion.time as u64,
+                            )?;
+                        }
                         // Hover is a *pointer-position* event, not only an enter event.
                         // Radial controls can cross distinct polar sectors while hit-testing
                         // the same retained node. Dispatch on each motion and let semantic
@@ -688,7 +778,26 @@ impl X11App {
             let queue_empty = unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) } <= 0;
             if queue_empty {
                 unsafe { self.redraw_if_dirty(document)? };
+                // A post-layout re-test may have moved hover: deliver it, then repaint once for
+                // the owners' response. The repaint is input-only, so it cannot re-test again.
+                if self.flush_pending_hover(document, on_action, &mut buffers)? {
+                    unsafe { self.redraw_if_dirty(document)? };
+                }
                 unsafe { self.flush_pending_window_resize(document, on_action)? };
+            }
+            if std::mem::take(&mut self.pending_focus_lost) {
+                let focus_lost = ActionEvent {
+                    action: WINDOW_FOCUS_LOST_ACTION.to_string(),
+                    phase: flamewm_render_core::ActionPhase::Release,
+                    button: 0,
+                    modifiers: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    inside: true,
+                    time_ms: 0,
+                    text: None,
+                };
+                on_action(&focus_lost, document)?;
             }
             if let Some(obscured) = self.pending_visibility.take() {
                 let visibility = ActionEvent {
@@ -718,6 +827,12 @@ pub(crate) fn crossing_tracks_hover(mode: c_int) -> bool {
     mode != NOTIFY_GRAB && mode != NOTIFY_UNGRAB
 }
 
+/// Whether a FocusOut is a real loss of keyboard focus. Grab modes (NotifyGrab, NotifyWhileGrabbed)
+/// are temporary pointer/keyboard grabs, and NotifyInferior means focus went to a child window.
+pub(crate) fn focus_out_is_focus_loss(mode: c_int, detail: c_int) -> bool {
+    mode != NOTIFY_GRAB && mode != NOTIFY_WHILE_GRABBED && detail != NOTIFY_INFERIOR
+}
+
 #[cfg(test)]
 mod crossing_hover_tests {
     use super::*;
@@ -728,5 +843,13 @@ mod crossing_hover_tests {
         assert!(crossing_tracks_hover(3)); // NotifyWhileGrabbed: pointer is still over the window
         assert!(!crossing_tracks_hover(NOTIFY_GRAB));
         assert!(!crossing_tracks_hover(NOTIFY_UNGRAB));
+    }
+
+    #[test]
+    fn focus_out_ignores_grabs_and_inferior_focus_moves() {
+        assert!(focus_out_is_focus_loss(0, 0)); // NotifyNormal, NotifyAncestor: real loss
+        assert!(!focus_out_is_focus_loss(NOTIFY_GRAB, 0));
+        assert!(!focus_out_is_focus_loss(NOTIFY_WHILE_GRABBED, 0));
+        assert!(!focus_out_is_focus_loss(0, NOTIFY_INFERIOR));
     }
 }

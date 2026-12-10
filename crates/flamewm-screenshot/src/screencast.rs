@@ -2,10 +2,12 @@
 //!
 //! Precedent: `.vendor/cosmic-epoch/xdg-desktop-portal-cosmic/src/screencast.rs` serves the same
 //! calls (`CreateSession`, `SelectSources`, `Start`) and streams frames through `PipeWire`. `FlameWM` has no
-//! `PipeWire` stream owner yet (`docs/backlog/remaining-audit.md`, decision D-portal), so `Start` is
-//! always refused with response 2 (other failure) and empty results. `CreateSession` and
-//! `SelectSources` drive the real session table (`session`, S0), so the frontend gets honest
-//! session handles and phase errors. No stream is ever created.
+//! `PipeWire` stream owner wired to the wire yet (`docs/backlog/remaining-audit.md`, decision D-portal), so
+//! `Start` is still refused with response 2 (other failure) and empty results: `Answer` has no
+//! variant that carries a node id. `CreateSession` and `SelectSources` drive the real session
+//! table (`session`, S0), so the frontend gets honest session handles and phase errors. The start
+//! path itself (lock, consent, stream open) is real and tested; a started stream is torn down
+//! before the refusal is sent, so no stream runs unreported.
 //!
 //! `session` (S0, S1) holds the state machine and the fail-closed gate, `frame_sink` (S2) holds the
 //! frame seam. `docs/VENDOR_FUSION_PORTAL_PLAN.md` has the slice order; the interface is not
@@ -14,10 +16,18 @@
 
 mod frame_sink;
 mod session;
+mod stream;
+
+use std::collections::HashMap;
 
 use flamewm_dbus_reactor::{Message, MessageItem, MessageItemDict, MessageType};
 
-use session::{FailClosed, Refusal, SelectOpts, SessionTable};
+use crate::record::FrameSource;
+use frame_sink::{Delivery, FeedError, feed_one};
+use session::{
+    ConsentGate, ConsentSource, FailClosed, LockState, Refusal, SelectOpts, SessionTable,
+};
+use stream::{NoConnection, StreamBackend, StreamTable};
 
 pub const INTERFACE: &str = "org.freedesktop.impl.portal.ScreenCast";
 pub const MEMBERS: [&str; 3] = ["CreateSession", "SelectSources", "Start"];
@@ -27,6 +37,16 @@ pub const SESSION_INTERFACE: &str = "org.freedesktop.impl.portal.Session";
 /// Match rule for `NameOwnerChanged`. Added once at startup; a caller whose unique name vanishes
 /// ends all its sessions, which frees its slots under `session::MAX_SESSIONS`.
 pub const OWNER_WATCH_RULE: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
+/// Match rule for the screensaver's lock state. The caller adds it at startup next to
+/// `OWNER_WATCH_RULE`; without it no lock transition reaches the backend.
+pub const SCREENSAVER_RULE: &str =
+    "type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'";
+/// Screensaver interfaces whose `ActiveChanged(b)` drives the capture lock.
+pub const SCREENSAVER_INTERFACES: [&str; 2] =
+    ["org.freedesktop.ScreenSaver", "org.gnome.ScreenSaver"];
+/// `org.freedesktop.impl.portal.Request`: the object a reply-owing call is answered on. `Close`
+/// on it cancels the call.
+pub const REQUEST_INTERFACE: &str = "org.freedesktop.impl.portal.Request";
 
 /// True when `(interface, member)` is one of the `ScreenCast` calls this backend answers.
 pub fn is_call(interface: &str, member: &str) -> bool {
@@ -69,34 +89,196 @@ pub fn from_bus_daemon(sender: Option<&str>) -> bool {
     sender == Some(BUS_DAEMON)
 }
 
-/// The ScreenCast surface: one session table, keyed by handle and bound to the caller's bus name.
+/// Capture lock as the backend sees it. `locker` is the peer whose `ActiveChanged(true)` set it:
+/// only that peer may clear it from the bus, so a bystander cannot re-open capture.
 #[derive(Default)]
+struct LockWatch {
+    locked: bool,
+    locker: Option<String>,
+}
+
+impl LockState for LockWatch {
+    fn locked(&self) -> bool {
+        self.locked
+    }
+}
+
+/// The ScreenCast surface: one session table, keyed by handle and bound to the caller's bus name,
+/// plus the consent source every start asks and the stream owner that holds each started
+/// session's stream.
 pub struct Backend {
     table: SessionTable,
+    /// The per-start consent answer. `None` keeps `FailClosed`: no start without a consent source.
+    consent: Option<Box<dyn ConsentSource>>,
+    lock: LockWatch,
+    streams: StreamTable,
+    /// Request object path -> (owner, session) for the call that created or moved the session.
+    requests: HashMap<String, (String, String)>,
+}
+
+impl Default for Backend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Backend {
+    /// Fail-closed: no consent source and no PipeWire connection, so no stream can open.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            table: SessionTable::default(),
+            consent: None,
+            lock: LockWatch::default(),
+            streams: StreamTable::new(Box::new(NoConnection)),
+            requests: HashMap::new(),
+        }
     }
 
-    /// Answers one call, or `None` when the message is not a ScreenCast or Session.Close call.
-    /// A call without a sender is refused: no identity means no session.
+    /// A backend with a consent source and a stream owner wired in.
+    pub fn wired(consent: Box<dyn ConsentSource>, streams: Box<dyn StreamBackend>) -> Self {
+        Self {
+            consent: Some(consent),
+            streams: StreamTable::new(streams),
+            ..Self::new()
+        }
+    }
+
+    /// Trusted lock source (in-process compositor). Locking ends every session and stream; the
+    /// unlock clears the state. Returns how many sessions ended.
+    pub fn set_locked(&mut self, locked: bool) -> usize {
+        self.lock.locked = locked;
+        self.lock.locker = None;
+        if locked { self.lock_transition() } else { 0 }
+    }
+
+    /// One `ActiveChanged(active)` from a screensaver peer. Locking is accepted from any peer,
+    /// which fails closed (a spoofed lock only ends captures). Unlocking is accepted only from the
+    /// peer that locked. Returns how many sessions ended.
+    pub fn screensaver_changed(&mut self, sender: &str, active: bool) -> usize {
+        if active {
+            self.lock.locked = true;
+            self.lock.locker = Some(sender.to_owned());
+            return self.lock_transition();
+        }
+        if self.lock.locked && self.lock.locker.as_deref() == Some(sender) {
+            self.lock.locked = false;
+            self.lock.locker = None;
+        }
+        0
+    }
+
+    /// Ends idle sessions (unstarted for `IDLE_TIMEOUT`, or started without a delivered frame for
+    /// that long) and their streams. Runs on every call; a portal timer may also call it. Returns
+    /// how many sessions ended.
+    pub fn sweep(&mut self, now: std::time::Instant) -> usize {
+        let ended = self.table.expire_idle(now, session::IDLE_TIMEOUT);
+        self.reconcile();
+        ended
+    }
+
+    /// Brings the stream set and request map in line with the session table. Every path that
+    /// ends a session funnels through here, so no stream outlives its session. Returns how many
+    /// streams stopped.
+    fn reconcile(&mut self) -> usize {
+        let live = self.table.live_started();
+        let stopped = self.streams.retain_live(&live);
+        let table = &self.table;
+        self.requests
+            .retain(|_, (owner, session)| table.phase(session, owner).is_some());
+        stopped
+    }
+
+    /// Ends one session of `owner` and its stream. False when the handle was not live for `owner`.
+    fn end_session(&mut self, owner: &str, session: &str) -> bool {
+        let closed = self.table.close(session, owner);
+        self.reconcile();
+        closed
+    }
+
+    /// `org.freedesktop.impl.portal.Request.Close`: cancels the call that created or moved the
+    /// session. A started session ends with its stream. Only the session's owner may cancel it;
+    /// anyone else gets the same error as an unknown request.
+    pub fn request_close(&mut self, request: &str, owner: &str) -> Answer {
+        let Some((request_owner, session)) = self.requests.get(request).cloned() else {
+            return unknown_request();
+        };
+        if request_owner != owner {
+            return unknown_request();
+        }
+        self.requests.remove(request);
+        if self.end_session(owner, &session) {
+            Answer::Closed
+        } else {
+            unknown_request()
+        }
+    }
+
+    /// Delivers one frame from `source` into the stream of `session` for `owner`. The frame is
+    /// pulled only if the session still permits delivery; a revoked session tears its stream down
+    /// and nothing is pulled. A delivered frame resets the session's idle clock.
+    pub fn pump<S: FrameSource + ?Sized>(
+        &mut self,
+        source: &mut S,
+        session: &str,
+        owner: &str,
+    ) -> Result<(), FeedError> {
+        let result = {
+            let Self {
+                table,
+                lock,
+                streams,
+                ..
+            } = self;
+            let Some(ring) = streams.ring_mut(session) else {
+                return Err(FeedError::Revoked(Refusal::UnknownSession));
+            };
+            let delivery = Delivery {
+                table: &*table,
+                handle: session,
+                owner,
+                lock: &*lock,
+            };
+            feed_one(source, ring, &delivery)
+        };
+        match &result {
+            Ok(()) => {
+                let _ = self.table.touch(session, owner);
+            }
+            Err(FeedError::Revoked(_)) => {
+                self.reconcile();
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Answers one call, or `None` when the message is not a ScreenCast, Session.Close or
+    /// Request.Close call. A call without a sender is refused: no identity means no session.
     pub fn answer(&mut self, message: &Message) -> Option<Answer> {
         let interface = message.interface()?;
         let member = message.member()?;
         let interface: &str = &interface;
         let member: &str = &member;
+        // Lifetime: idle sessions and their streams end after IDLE_TIMEOUT.
+        self.sweep(std::time::Instant::now());
         let owner = message.sender().map(|name| name.to_string());
+        if interface == REQUEST_INTERFACE && member == "Close" {
+            let request = message.path().map(|path| (&*path).to_owned())?;
+            return Some(match owner.as_deref() {
+                Some(owner) => self.request_close(&request, owner),
+                None => unknown_request(),
+            });
+        }
         if interface == SESSION_INTERFACE && member == "Close" {
             let session = message.path().map(|path| (&*path).to_owned())?;
             if !session.starts_with(session::SESSION_PATH_PREFIX) {
                 return None;
             }
             // A non-owner (or unknown handle) gets the same error: no probe can tell them apart.
-            let closed = owner
-                .as_deref()
-                .is_some_and(|owner| self.table.close(&session, owner));
+            let closed = match owner.as_deref() {
+                Some(owner) => self.end_session(owner, &session),
+                None => false,
+            };
             return Some(if closed {
                 Answer::Closed
             } else {
@@ -133,15 +315,20 @@ impl Backend {
     /// `CreateSession(o handle, s app_id, a{sv} options)`.
     fn create(&mut self, owner: &str, items: &[MessageItem]) -> Answer {
         let [
-            MessageItem::ObjectPath(_),
+            MessageItem::ObjectPath(request),
             MessageItem::Str(app_id),
             MessageItem::Dict(_),
         ] = items
         else {
             return refuse("CreateSession", "unexpected arguments");
         };
+        let request = (&**request).to_owned();
         match self.table.create(owner, app_id) {
-            Ok(session) => Answer::Created(session),
+            Ok(session) => {
+                self.requests
+                    .insert(request, (owner.to_owned(), session.clone()));
+                Answer::Created(session)
+            }
             Err(refusal) => refuse("CreateSession", &refusal.to_string()),
         }
     }
@@ -149,7 +336,7 @@ impl Backend {
     /// `SelectSources(o handle, o session_handle, s app_id, a{sv} options)`.
     fn select(&mut self, owner: &str, items: &[MessageItem]) -> Answer {
         let [
-            MessageItem::ObjectPath(_),
+            MessageItem::ObjectPath(request),
             MessageItem::ObjectPath(session),
             MessageItem::Str(_),
             MessageItem::Dict(options),
@@ -157,18 +344,20 @@ impl Backend {
         else {
             return refuse("SelectSources", "unexpected arguments");
         };
+        let request = (&**request).to_owned();
         let session = (&**session).to_owned();
         let parsed = select_opts(options);
         let result = parsed.and_then(|opts| self.table.select(&session, owner, opts));
         match result {
-            Ok(()) => Answer::Ok,
+            Ok(()) => {
+                self.requests.insert(request, (owner.to_owned(), session));
+                Answer::Ok
+            }
             Err(refusal) => refuse("SelectSources", &refusal.to_string()),
         }
     }
 
-    /// `Start(o handle, o session_handle, s app_id, s parent_window, a{sv} options)`. Every start
-    /// is refused until a stream owner exists (S3/S4): the gate is `FailClosed`, so the session
-    /// never reaches `Started` and no streams are ever returned.
+    /// `Start(o handle, o session_handle, s app_id, s parent_window, a{sv} options)`.
     fn start(&mut self, owner: &str, items: &[MessageItem]) -> Answer {
         let [
             MessageItem::ObjectPath(_),
@@ -181,30 +370,91 @@ impl Backend {
             return refuse("Start", "unexpected arguments");
         };
         let session = (&**session).to_owned();
-        match self.table.start(&session, owner, &FailClosed) {
-            Ok(_) => {
-                // Unreachable with FailClosed. Undo the transition so no started session exists
-                // without a stream, then refuse.
-                self.table.close(&session, owner);
-                refuse("Start", "no stream owner")
+        match self.start_session(owner, &session) {
+            Ok(node) => {
+                // `Answer` has no variant that carries a node id yet (portal.rs matches it
+                // exhaustively and is outside this slice). A stream that cannot be reported must
+                // not run, so undo the start and refuse.
+                self.end_session(owner, &session);
+                refuse(
+                    "Start",
+                    &format!("stream {node} opened but the reply cannot carry it yet"),
+                )
             }
             Err(refusal) => refuse("Start", &format!("{refusal}; {REFUSAL}")),
         }
     }
 
-    /// Ends every session, for a lock transition. Returns how many ended.
+    /// The start path: lock check, consent for this one start, the session transition, then the
+    /// stream. Returns the node id of the opened stream; the session is `Started` with that stream
+    /// until it ends. A failed stream open leaves no session behind.
+    fn start_session(&mut self, owner: &str, session: &str) -> Result<u32, Refusal> {
+        let Self {
+            table,
+            consent,
+            lock,
+            streams,
+            ..
+        } = self;
+        if lock.locked() {
+            return Err(Refusal::Locked);
+        }
+        let opts = match consent.as_deref() {
+            Some(source) => {
+                let gate = ConsentGate {
+                    lock: &*lock,
+                    consent: source,
+                };
+                table.start(session, owner, &gate)?
+            }
+            None => table.start(session, owner, &FailClosed)?,
+        };
+        match streams.open(session, opts) {
+            Ok(node) => Ok(node),
+            Err(_) => {
+                table.close(session, owner);
+                Err(Refusal::StreamUnavailable)
+            }
+        }
+    }
+
+    /// Ends every session, for a lock transition. Returns how many ended. Streams end with them.
     pub fn lock_transition(&mut self) -> usize {
-        self.table.close_all()
+        let ended = self.table.close_all();
+        self.reconcile();
+        ended
     }
 
     /// Ends every session of `owner`, for when its bus name disappears. Returns how many ended.
     pub fn owner_vanished(&mut self, owner: &str) -> usize {
-        self.table.close_owner(owner)
+        let ended = self.table.close_owner(owner);
+        self.reconcile();
+        ended
     }
 
     /// Feeds a bus signal to the backend. A `NameOwnerChanged` that reports a unique name gone
-    /// ends that caller's sessions; every other message is ignored here.
+    /// ends that caller's sessions; a screensaver `ActiveChanged` drives the capture lock; every
+    /// other message is ignored here.
     pub fn observe_signal(&mut self, message: &Message) {
+        let sender = message.sender().map(|name| name.to_string());
+        if message.msg_type() == MessageType::Signal {
+            if let (Some(interface), Some(member)) = (message.interface(), message.member()) {
+                let interface: &str = &interface;
+                let member: &str = &member;
+                if let Some(active) =
+                    screensaver_active_change(interface, member, &message.get_items())
+                {
+                    if let Some(sender) = sender.as_deref() {
+                        let ended = self.screensaver_changed(sender, active);
+                        eprintln!(
+                            "flamewm-screenshot portal: screen {}; ended {ended} session(s)",
+                            if active { "locked" } else { "unlocked" }
+                        );
+                    }
+                    return;
+                }
+            }
+        }
         let is_owner_signal = message.msg_type() == MessageType::Signal
             && message
                 .interface()
@@ -212,7 +462,6 @@ impl Backend {
             && message
                 .member()
                 .is_some_and(|member| &*member == "NameOwnerChanged");
-        let sender = message.sender().map(|name| name.to_string());
         if !is_owner_signal || !from_bus_daemon(sender.as_deref()) {
             return;
         }
@@ -224,6 +473,29 @@ impl Backend {
                 );
             }
         }
+    }
+}
+
+fn unknown_request() -> Answer {
+    Answer::Error {
+        name: UNKNOWN_OBJECT,
+        text: "unknown request",
+    }
+}
+
+/// `ActiveChanged(b)` from a screensaver interface: `Some(true)` when the screen locks,
+/// `Some(false)` when it unlocks. Any other member, interface or body is `None`.
+pub fn screensaver_active_change(
+    interface: &str,
+    member: &str,
+    items: &[MessageItem],
+) -> Option<bool> {
+    if member != "ActiveChanged" || !SCREENSAVER_INTERFACES.contains(&interface) {
+        return None;
+    }
+    match items {
+        [MessageItem::Bool(active)] => Some(*active),
+        _ => None,
     }
 }
 
@@ -243,6 +515,7 @@ pub fn name_owner_lost(items: &[MessageItem]) -> Option<String> {
 
 #[cfg(test)]
 mod owner_tests {
+    use super::tests::{create_items, select_call_items, start_call_items};
     use super::*;
 
     fn signal(name: &str, old: &str, new: &str) -> Vec<MessageItem> {
@@ -340,6 +613,313 @@ mod owner_tests {
         assert_eq!(backend.owner_vanished(":1.1"), 2);
         assert_eq!(backend.table.len(), 1);
         assert_eq!(backend.owner_vanished(":1.1"), 0);
+    }
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    const OWNER: &str = ":1.60";
+    const CREATE_REQUEST: &str = "/org/freedesktop/portal/desktop/request/x";
+
+    /// Grants every start.
+    struct Grant;
+    impl session::ConsentSource for Grant {
+        fn decide(&self, _req: &session::CaptureRequest) -> session::Consent {
+            session::Consent::Granted
+        }
+    }
+
+    /// Declines every start.
+    struct Decline;
+    impl session::ConsentSource for Decline {
+        fn decide(&self, _req: &session::CaptureRequest) -> session::Consent {
+            session::Consent::Declined
+        }
+    }
+
+    /// Every stream the backend destroyed, in order.
+    #[derive(Clone, Default)]
+    struct Destroyed(Rc<RefCell<Vec<String>>>);
+
+    struct FakeStreams {
+        destroyed: Destroyed,
+        next: u32,
+    }
+
+    impl StreamBackend for FakeStreams {
+        fn create(&mut self, _handle: &str, _opts: SelectOpts) -> Result<u32, stream::StreamError> {
+            self.next += 1;
+            Ok(self.next)
+        }
+
+        fn destroy(&mut self, handle: &str) {
+            self.destroyed.0.borrow_mut().push(handle.to_owned());
+        }
+    }
+
+    /// A frame source that always yields one 2x2 RGBA frame.
+    struct Solid;
+
+    impl FrameSource for Solid {
+        fn next_frame(&mut self) -> Result<crate::capture::Image, String> {
+            Ok(crate::capture::Image {
+                width: 2,
+                height: 2,
+                rgba: vec![7; 16],
+            })
+        }
+    }
+
+    fn wired(consent: Box<dyn session::ConsentSource>, destroyed: &Destroyed) -> Backend {
+        Backend::wired(
+            consent,
+            Box::new(FakeStreams {
+                destroyed: destroyed.clone(),
+                next: 40,
+            }),
+        )
+    }
+
+    /// Creates and selects one session for `owner`, returning its handle.
+    fn selected(backend: &mut Backend, owner: &str, app: &str) -> String {
+        let Answer::Created(session) = backend.create(owner, &create_items(app)) else {
+            panic!("create must succeed");
+        };
+        assert_eq!(
+            backend.select(owner, &select_call_items(&session)),
+            Answer::Ok
+        );
+        session
+    }
+
+    /// Creates, selects and starts one session for `owner`, returning its handle.
+    fn started(backend: &mut Backend, owner: &str, app: &str) -> String {
+        let session = selected(backend, owner, app);
+        backend
+            .start_session(owner, &session)
+            .expect("start must open a stream");
+        session
+    }
+
+    #[test]
+    fn a_declined_start_opens_no_stream_and_stays_selected() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Decline), &destroyed);
+        let session = selected(&mut backend, OWNER, "org.example.Declined");
+        assert_eq!(
+            backend.start_session(OWNER, &session),
+            Err(Refusal::ConsentDeclined)
+        );
+        assert!(backend.streams.is_empty());
+        assert!(matches!(
+            backend.table.phase(&session, OWNER),
+            Some(session::Phase::Selected(_))
+        ));
+    }
+
+    #[test]
+    fn no_consent_source_means_no_stream_even_with_a_stream_owner() {
+        let destroyed = Destroyed::default();
+        let mut backend = Backend::wired(
+            Box::new(Decline),
+            Box::new(FakeStreams {
+                destroyed: destroyed.clone(),
+                next: 0,
+            }),
+        );
+        backend.consent = None;
+        let session = selected(&mut backend, OWNER, "org.example.NoConsent");
+        assert_eq!(
+            backend.start_session(OWNER, &session),
+            Err(Refusal::NoConsentSource)
+        );
+        assert!(backend.streams.is_empty());
+    }
+
+    #[test]
+    fn failed_stream_open_leaves_no_started_session() {
+        let mut backend = Backend::wired(Box::new(Grant), Box::new(stream::NoConnection));
+        let session = selected(&mut backend, OWNER, "org.example.NoPipe");
+        assert_eq!(
+            backend.start_session(OWNER, &session),
+            Err(Refusal::StreamUnavailable)
+        );
+        assert_eq!(backend.table.phase(&session, OWNER), None);
+        assert!(backend.streams.is_empty());
+    }
+
+    #[test]
+    fn a_start_reply_is_refused_and_its_stream_is_torn_down() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Grant), &destroyed);
+        let session = selected(&mut backend, OWNER, "org.example.Reply");
+        assert_eq!(
+            backend.start(OWNER, &start_call_items(&session)),
+            Answer::Refused
+        );
+        assert!(backend.streams.is_empty());
+        assert_eq!(destroyed.0.borrow().as_slice(), [session.clone()]);
+        assert_eq!(backend.table.phase(&session, OWNER), None);
+    }
+
+    #[test]
+    fn locking_revokes_every_started_stream_and_session() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Grant), &destroyed);
+        let session = started(&mut backend, OWNER, "org.example.Lock");
+        assert!(backend.streams.contains(&session));
+        assert_eq!(backend.screensaver_changed(":1.61", true), 1);
+        assert!(backend.streams.is_empty());
+        assert_eq!(backend.table.phase(&session, OWNER), None);
+        assert_eq!(destroyed.0.borrow().as_slice(), [session.clone()]);
+    }
+
+    #[test]
+    fn only_the_peer_that_locked_can_unlock() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Grant), &destroyed);
+        backend.screensaver_changed(":1.62", true);
+        backend.screensaver_changed(":1.99", false);
+        let session = selected(&mut backend, OWNER, "org.example.Unlock");
+        assert_eq!(backend.start_session(OWNER, &session), Err(Refusal::Locked));
+        backend.screensaver_changed(":1.62", false);
+        assert!(backend.start_session(OWNER, &session).is_ok());
+    }
+
+    #[test]
+    fn trusted_lock_source_also_revokes_and_clears() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Grant), &destroyed);
+        let session = started(&mut backend, OWNER, "org.example.Trusted");
+        assert_eq!(backend.set_locked(true), 1);
+        assert!(backend.streams.is_empty());
+        assert_eq!(backend.set_locked(false), 0);
+        let again = selected(&mut backend, OWNER, "org.example.Trusted2");
+        assert!(backend.start_session(OWNER, &again).is_ok());
+        assert_eq!(
+            destroyed.0.borrow().len(),
+            1,
+            "{session} was torn down once"
+        );
+    }
+
+    #[test]
+    fn request_close_cancels_the_call_and_its_stream() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Grant), &destroyed);
+        let Answer::Created(session) = backend.create(OWNER, &create_items("org.example.Cancel"))
+        else {
+            panic!("create must succeed");
+        };
+        assert_eq!(
+            backend.select(OWNER, &select_call_items(&session)),
+            Answer::Ok
+        );
+        backend.start_session(OWNER, &session).unwrap();
+        assert_eq!(backend.request_close(CREATE_REQUEST, OWNER), Answer::Closed);
+        assert!(backend.streams.is_empty());
+        assert_eq!(backend.table.phase(&session, OWNER), None);
+        // The request is gone: a second cancel names nothing.
+        assert!(matches!(
+            backend.request_close(CREATE_REQUEST, OWNER),
+            Answer::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn request_close_from_another_caller_is_refused() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Grant), &destroyed);
+        let Answer::Created(session) = backend.create(OWNER, &create_items("org.example.Foreign"))
+        else {
+            panic!("create must succeed");
+        };
+        assert_eq!(
+            backend.select(OWNER, &select_call_items(&session)),
+            Answer::Ok
+        );
+        backend.start_session(OWNER, &session).unwrap();
+        assert!(matches!(
+            backend.request_close(CREATE_REQUEST, ":1.63"),
+            Answer::Error { .. }
+        ));
+        assert!(backend.streams.contains(&session));
+        assert!(destroyed.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn idle_started_stream_is_torn_down_by_the_sweep() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Grant), &destroyed);
+        let session = started(&mut backend, OWNER, "org.example.Idle");
+        let later = Instant::now() + session::IDLE_TIMEOUT * 2;
+        assert_eq!(backend.sweep(later), 1);
+        assert!(backend.streams.is_empty());
+        assert_eq!(destroyed.0.borrow().as_slice(), [session.clone()]);
+    }
+
+    #[test]
+    fn a_vanished_owner_takes_its_stream_down() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Grant), &destroyed);
+        started(&mut backend, OWNER, "org.example.Gone");
+        assert_eq!(backend.owner_vanished(OWNER), 1);
+        assert!(backend.streams.is_empty());
+    }
+
+    #[test]
+    fn pump_delivers_only_into_a_live_stream() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Grant), &destroyed);
+        let session = started(&mut backend, OWNER, "org.example.Pump");
+        assert!(backend.pump(&mut Solid, &session, OWNER).is_ok());
+        assert_eq!(backend.streams.ring_mut(&session).unwrap().len(), 1);
+        // A foreign caller pulls nothing and does not disturb the owner's stream.
+        assert_eq!(
+            backend.pump(&mut Solid, &session, ":1.64"),
+            Err(FeedError::Revoked(Refusal::UnknownSession))
+        );
+        assert!(backend.streams.contains(&session));
+        // A lock revokes the stream, so the next pull is refused before any capture.
+        backend.screensaver_changed(":1.65", true);
+        assert_eq!(
+            backend.pump(&mut Solid, &session, OWNER),
+            Err(FeedError::Revoked(Refusal::UnknownSession))
+        );
+    }
+
+    #[test]
+    fn only_screensaver_active_changed_with_a_bool_drives_the_lock() {
+        let on = [MessageItem::Bool(true)];
+        assert_eq!(
+            screensaver_active_change("org.freedesktop.ScreenSaver", "ActiveChanged", &on),
+            Some(true)
+        );
+        assert_eq!(
+            screensaver_active_change(
+                "org.gnome.ScreenSaver",
+                "ActiveChanged",
+                &[MessageItem::Bool(false)]
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            screensaver_active_change("org.example.Other", "ActiveChanged", &on),
+            None
+        );
+        assert_eq!(
+            screensaver_active_change("org.freedesktop.ScreenSaver", "WakeUpScreen", &[]),
+            None
+        );
+        assert_eq!(
+            screensaver_active_change(
+                "org.freedesktop.ScreenSaver",
+                "ActiveChanged",
+                &[MessageItem::Str("1".into())]
+            ),
+            None
+        );
     }
 }
 
@@ -539,7 +1119,7 @@ mod tests {
         }
     }
 
-    fn create_items(app_id: &str) -> Vec<MessageItem> {
+    pub(super) fn create_items(app_id: &str) -> Vec<MessageItem> {
         vec![
             MessageItem::ObjectPath(dbus_path("/org/freedesktop/portal/desktop/request/x")),
             MessageItem::Str(app_id.into()),
@@ -547,7 +1127,7 @@ mod tests {
         ]
     }
 
-    fn select_call_items(session: &str) -> Vec<MessageItem> {
+    pub(super) fn select_call_items(session: &str) -> Vec<MessageItem> {
         vec![
             MessageItem::ObjectPath(dbus_path("/org/freedesktop/portal/desktop/request/y")),
             MessageItem::ObjectPath(dbus_path(session)),
@@ -556,7 +1136,7 @@ mod tests {
         ]
     }
 
-    fn start_call_items(session: &str) -> Vec<MessageItem> {
+    pub(super) fn start_call_items(session: &str) -> Vec<MessageItem> {
         vec![
             MessageItem::ObjectPath(dbus_path("/org/freedesktop/portal/desktop/request/z")),
             MessageItem::ObjectPath(dbus_path(session)),

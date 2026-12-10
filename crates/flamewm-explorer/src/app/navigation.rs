@@ -316,7 +316,9 @@ impl ExplorerApp {
             else {self.download_and_open(url);}
             return;
         }
-        if path.is_dir() {self.navigate(path.to_path_buf());return;}
+        // A row of the current listing already carries its folder flag: no stat on the UI thread for it.
+        let listed=self.model.tab().entries.iter().find(|entry|entry.path==path).map(|entry|entry.directory);
+        if listed.unwrap_or_else(|| crate::probe::is_dir(path)) {self.navigate(path.to_path_buf());return;}
         // A .desktop file is not executed as a shell script. XDG application handlers own launch policy.
         if is_archive(path) {
             match Command::new("ark").arg(path).spawn() {

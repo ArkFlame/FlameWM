@@ -1,7 +1,7 @@
 //! `UPower` `DisplayDevice` source and CPU-usage sampling for the battery menu.
 //!
 //! The system-bus connection is fail-soft: when `UPower` or the system bus is absent the provider
-//! publishes `ServiceAvailability::Unavailable`. The sysfs/uevent fallback is not implemented.
+//! publishes `ServiceAvailability::Unavailable`. The integration can still use its sysfs cache.
 
 use dbus::arg::messageitem::MessageItem;
 use dbus::{Message, MessageType};
@@ -152,6 +152,7 @@ pub struct PowerProvider {
     pump: Option<BusPump>,
     dormant: DormantWatch,
     pending_get_all: Option<u32>,
+    refresh_needed: bool,
     snapshot: PowerSnapshot,
     cpu: CpuSampler,
     menu_open: bool,
@@ -176,6 +177,7 @@ impl PowerProvider {
             pump,
             dormant,
             pending_get_all: None,
+            refresh_needed: false,
             snapshot,
             cpu: CpuSampler::default(),
             menu_open: false,
@@ -196,33 +198,23 @@ impl PowerProvider {
         let rule = format!(
             "type='signal',sender='{UPOWER_SERVICE}',interface='{PROPERTIES_INTERFACE}',path='{UPOWER_DISPLAY_DEVICE}',member='{PROPERTIES_CHANGED}'"
         );
-        let add_match = Message::new_method_call(
+        let subscribed = Message::new_method_call(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
             "org.freedesktop.DBus",
             "AddMatch",
         )
-        .map(|message| message.append1(rule));
-        let get_all = Message::new_method_call(
-            UPOWER_SERVICE,
-            UPOWER_DISPLAY_DEVICE,
-            PROPERTIES_INTERFACE,
-            GET_ALL,
-        )
-        .map(|message| message.append1(UPOWER_DEVICE_INTERFACE.to_owned()));
-        let sent = match (add_match, get_all) {
-            (Ok(add_match), Ok(get_all)) => pump.send(add_match).and_then(|_| pump.send(get_all)),
-            _ => Err(FlameError::invalid("UPower message construction failed")),
-        };
-        match sent {
-            Ok(serial) => self.pending_get_all = Some(serial),
-            Err(_) => self.mark_unavailable(),
+        .is_ok_and(|message| pump.send(message.append1(rule)).is_ok());
+        self.refresh_needed = subscribed;
+        if !subscribed || self.flush_refresh().is_err() {
+            self.mark_unavailable();
         }
     }
 
     pub fn stop(&mut self) {
         self.started = false;
         self.pending_get_all = None;
+        self.refresh_needed = false;
         self.clear_cpu();
     }
 
@@ -266,10 +258,42 @@ impl PowerProvider {
                         self.apply_properties(items.first());
                     }
                 }
-                Event::Changed { items } => self.apply_properties(items.get(1)),
+                Event::Changed { items } if self.started => self.apply_change(&items),
+                Event::Changed { .. } => {}
             }
         }
+        self.flush_refresh()?;
         Ok(count)
+    }
+
+    fn apply_change(&mut self, items: &[MessageItem]) {
+        self.apply_properties(items.get(1));
+        if let Some(MessageItem::Array(names)) = items.get(2) {
+            self.refresh_needed |= names.iter().any(|name| {
+                matches!(name, MessageItem::Str(name)
+                    if matches!(name.as_str(), "Percentage" | "State" | "IsPresent" | "EnergyRate"))
+            });
+        }
+    }
+
+    /// One read per drained burst, with at most one read in flight.
+    fn flush_refresh(&mut self) -> FlameResult<()> {
+        if self.pending_get_all.is_some() || !std::mem::take(&mut self.refresh_needed) {
+            return Ok(());
+        }
+        let Some(pump) = self.pump.as_ref() else {
+            return Ok(());
+        };
+        let message = Message::new_method_call(
+            UPOWER_SERVICE,
+            UPOWER_DISPLAY_DEVICE,
+            PROPERTIES_INTERFACE,
+            GET_ALL,
+        )
+        .map_err(|_| FlameError::invalid("UPower message construction failed"))?
+        .append1(UPOWER_DEVICE_INTERFACE.to_owned());
+        self.pending_get_all = Some(pump.send(message)?);
+        Ok(())
     }
 
     /// Enables or disables the 1s CPU sampling lifecycle. Closing clears the published sample.
@@ -510,6 +534,7 @@ mod tests {
             pump: None,
             dormant: DormantWatch::new().expect("pair"),
             pending_get_all: None,
+            refresh_needed: false,
             snapshot: PowerSnapshot::default(),
             cpu: CpuSampler::default(),
             menu_open: false,
@@ -530,6 +555,35 @@ mod tests {
                 .collect(),
         )
         .expect("dict")
+    }
+
+    #[test]
+    fn invalidations_coalesce_without_delaying_changed_values() {
+        let mut provider = test_provider();
+        let change = |invalidated: &str| {
+            [
+                MessageItem::Str(UPOWER_DEVICE_INTERFACE.to_owned()),
+                props(vec![("Percentage", MessageItem::Double(70.0))]),
+                MessageItem::new_array(vec![MessageItem::Str(invalidated.to_owned())])
+                    .expect("invalidations"),
+            ]
+        };
+        provider.apply_change(&change("IconName"));
+        assert_eq!(provider.snapshot().percent, 70);
+        assert!(!provider.refresh_needed);
+
+        provider.pending_get_all = Some(1);
+        provider.apply_change(&change("EnergyRate"));
+        provider.apply_change(&change("State"));
+        provider.flush_refresh().expect("wait for the pending read");
+        assert_eq!(provider.pending_get_all, Some(1));
+        assert!(provider.refresh_needed);
+
+        provider.pending_get_all = None;
+        provider
+            .flush_refresh()
+            .expect("consume the refresh intent");
+        assert!(!provider.refresh_needed);
     }
 
     fn rate_after(state: u32, rate: Option<f64>) -> Option<u32> {

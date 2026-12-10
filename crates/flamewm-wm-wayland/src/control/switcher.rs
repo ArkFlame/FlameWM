@@ -204,11 +204,25 @@ fn prune_gone(switcher: &mut Switcher, exists: impl Fn(WindowId) -> bool) {
         });
 }
 
+/// The switcher opens only on an unlocked session: a lock shows no window titles and no previews.
+const fn switcher_may_open(session_locked: bool) -> bool {
+    !session_locked
+}
+
+/// True while the list still names a real window. The Desktop row alone is not a target.
+fn switcher_has_window(order: &[WindowId]) -> bool {
+    order.iter().any(|id| *id != DESKTOP_ENTRY)
+}
+
 impl Service {
     /// Alt+Tab (`reverse` for Alt+Shift+Tab): the first press opens the switcher on the visible
     /// windows; each further press advances the highlight, and a further press shows the card at
     /// once. Nothing is focused until Alt is released.
     pub fn switcher_step(&self, state: &mut State, reverse: bool) {
+        // A locked session shows no window list and no previews, so nothing may open over it.
+        if !switcher_may_open(state.session_locked) {
+            return;
+        }
         let mut slot = self.switcher.borrow_mut();
         let mut thumbs = self.thumbs.borrow_mut();
         let immediate = match slot.as_mut() {
@@ -353,10 +367,40 @@ impl Service {
         !switcher.dirty.is_empty()
     }
 
+    /// Drops listed windows the model no longer holds and republishes only when the list changed.
+    /// Closes the overlay when no real window is left (the Desktop row alone never keeps it open).
+    fn prune_switcher_gone(&self, exists: impl Fn(WindowId) -> bool) {
+        let mut slot = self.switcher.borrow_mut();
+        let Some(switcher) = slot.as_mut() else {
+            return;
+        };
+        let before = switcher.order.clone();
+        prune_gone(switcher, |id| id == DESKTOP_ENTRY || exists(id));
+        if switcher.order == before {
+            return;
+        }
+        if !switcher_has_window(&switcher.order) {
+            *slot = None;
+            drop(slot);
+            self.emit_switcher(None, false);
+            return;
+        }
+        let mut thumbs = self.thumbs.borrow_mut();
+        let view = switcher.view(&mut thumbs);
+        drop(thumbs);
+        drop(slot);
+        self.emit_switcher(Some(view), false);
+    }
+
     /// Alt released: commits the highlighted window and closes the switcher overlay.
     pub(super) fn finish_switcher_if_released(&self, state: &mut State) {
         // Runs after every loop dispatch, input at 1 kHz included: with no switcher open there
         // is nothing to finish, so skip the xkb modifier-state lock entirely.
+        if self.switcher.borrow().is_none() {
+            return;
+        }
+        // A window destroyed mid-switch leaves the list at once, not only at the next Tab or release.
+        self.prune_switcher_gone(|id| state.model.get(id).is_some());
         if self.switcher.borrow().is_none() {
             return;
         }
@@ -731,5 +775,40 @@ mod thumb_tests {
         assert!(switcher.order.is_empty());
         assert!(switcher.pending.is_empty());
         assert_eq!(switcher.selected, 0);
+    }
+
+    #[test]
+    fn highlighted_desktop_row_keeps_its_highlight_when_a_window_goes() {
+        // Desktop highlighted (index 2). Window 10 is destroyed: the Desktop row moves to index 1.
+        let mut switcher = switcher_over(&[10, 20, DESKTOP_ENTRY], 2);
+        prune_gone(&mut switcher, |id| id != 10);
+        assert_eq!(switcher.order, vec![20, DESKTOP_ENTRY]);
+        assert_eq!(switcher.order.get(switcher.selected), Some(&DESKTOP_ENTRY));
+    }
+
+    #[test]
+    fn switcher_opens_only_while_unlocked() {
+        assert!(switcher_may_open(false));
+        assert!(!switcher_may_open(true), "a locked session shows no list");
+    }
+
+    #[test]
+    fn desktop_row_alone_is_not_a_switcher_target() {
+        assert!(!switcher_has_window(&[]));
+        assert!(!switcher_has_window(&[DESKTOP_ENTRY]));
+        assert!(switcher_has_window(&[5, DESKTOP_ENTRY]));
+    }
+
+    #[test]
+    fn locked_cache_refuses_previews_for_the_whole_lock() {
+        let mut cache = ThumbCache::default();
+        cache.lock();
+        assert!(!cache.store(9, thumb(0, 2, 2)));
+        assert!(cache.wire(9).is_none());
+        cache.unlock();
+        assert!(
+            cache.wire(9).is_none(),
+            "nothing stored during the lock comes back"
+        );
     }
 }

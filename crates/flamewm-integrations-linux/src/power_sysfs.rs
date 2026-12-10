@@ -263,11 +263,12 @@ impl SysfsPower {
         let next = if fresh.present {
             self.absent_reads = 0;
             fresh
-        } else if self.snapshot.present
+        } else if !self.event_driven
+            && self.snapshot.present
             && fresh.available == ServiceAvailability::Available
             && self.absent_reads + 1 < ABSENT_READS_TO_HIDE
         {
-            // Transient absence: keep the last battery for one more poll.
+            // Only hold an absence if another timed read will confirm it.
             self.absent_reads += 1;
             self.snapshot
         } else {
@@ -555,6 +556,22 @@ mod tests {
         assert!(poller.poll(t2));
         assert!(!poller.snapshot().present);
         assert_eq!(poller.snapshot().available, ServiceAvailability::Available);
+    }
+
+    #[test]
+    fn event_driven_removal_updates_cache_without_another_wakeup() {
+        let sysfs = FakeSysfs::new("event-removal");
+        sysfs.device("BAT0", &[("type", "Battery"), ("capacity", "80")]);
+        let mut power = SysfsPower::new(sysfs.root.clone());
+        let now = Instant::now();
+        assert!(power.poll(now));
+
+        power.set_event_driven(true);
+        sysfs.remove("BAT0");
+        assert!(power.poll(now));
+        assert!(!power.snapshot().present);
+        assert_eq!(power.next_poll_in(now), None);
+        assert!(!power.is_due(now + POLL_INTERVAL));
     }
 
     /// Idle wakeup budget: the battery poll is the only periodic source of an otherwise idle

@@ -92,9 +92,10 @@ button:active { background:var(--pressed-fill); }
 .progress-cancel { width:80px; height:28px; border-radius:6px; flex-grow:0; }
 
 /* Shared modal for Properties, conflicts and confirmations. */
-.dialog { position:absolute; left:300px; top:150px; width:460px; padding:16px; display:flex; flex-direction:column; gap:8px; background:var(--menu); border:1px solid var(--line); border-radius:10px; }
+.dialog { position:absolute; left:300px; top:150px; width:460px; padding:16px; display:flex; flex-direction:column; gap:8px; background:var(--menu); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
 .dialog-title { font-size:16px; color:var(--text); }
-.dialog-line { font-size:12px; color:var(--muted); }
+/* Long values (paths, Exec lines) wrap inside the 428px body instead of pushing the buttons out. */
+.dialog-line { font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
 .dialog-actions { display:flex; flex-direction:row; justify-content:flex-end; gap:6px; padding-top:8px; }
 .dialog-button { height:31px; padding:0 12px; border-radius:6px; }
 .dialog-button:hover { background:var(--hover-fill); }

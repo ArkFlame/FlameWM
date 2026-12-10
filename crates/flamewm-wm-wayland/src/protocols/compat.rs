@@ -231,8 +231,10 @@ impl State {
     fn publish_idle_inhibition(&mut self) {
         let set = &mut self.compat.idle_inhibitors;
         let any = set.is_inhibited(|held| held.is_alive());
+        let was = self.output_power.idle_inhibited();
         self.output_power.set_idle_inhibited(any);
         crate::idle_notify::set_inhibited(self, any);
+        crate::idle_notify::on_inhibit_changed(self, was, any);
     }
 }
 

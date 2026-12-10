@@ -444,6 +444,10 @@ impl ExplorerApp {
                 // Rows of a load in progress; the final `Scanned` replaces them with the complete sorted listing.
                 if self.pending_navigation.is_none() {self.model.append_scan(generation,&path,first,entries);}
             },
+            WorkerResult::Facts{generation,path,entries}=>{
+                // Lazy metadata for the rows already on screen; the worker sends it after `Scanned`.
+                if self.pending_navigation.is_none() {self.model.apply_facts(generation,&path,entries);}
+            },
             WorkerResult::Scanned{generation,path,entries}=>{
                 let matches_pending=self.pending_navigation.as_ref().is_some_and(|(g,tab,candidate)|*g==generation && *tab==self.model.active && candidate.path()==path);
                 if matches_pending {

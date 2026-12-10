@@ -1,0 +1,202 @@
+//! Commit-path errno policy for `DrmCompositor::queue_frame` failures. Pure: the caller extracts the
+//! errno and whether the frame carried an in-fence, then acts on the returned [`CommitAction`].
+//!
+//! * `EACCES`: this process is not DRM master (VT switched away, or the session paused). The frame is
+//!   dropped and the output retried later. No teardown, no failure count.
+//! * `EPERM` with an in-fence: the kernel refused the fence. Retry once without it, and if that also
+//!   fails, stop using in-fences on this device.
+//! * `ENODEV`, `ENXIO`, `EIO`, `ESHUTDOWN`: the device is gone. The existing bounded retry and
+//!   escalation (`escalate_retry`, `quiesce`) is the teardown path.
+//! * Anything else: drop this frame and retry on the next pass.
+
+use std::sync::Mutex;
+
+use smithay::backend::drm::DrmError;
+use smithay::backend::drm::compositor::FrameError;
+
+/// `EPERM`.
+pub(crate) const EPERM: i32 = 1;
+/// `EACCES`.
+pub(crate) const EACCES: i32 = 13;
+/// `ENXIO`.
+const ENXIO: i32 = 6;
+/// `EIO`.
+const EIO: i32 = 5;
+/// `ENODEV`.
+const ENODEV: i32 = 19;
+/// `ESHUTDOWN`.
+const ESHUTDOWN: i32 = 108;
+
+/// What the caller must do with a failed commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommitAction {
+    /// Skip this frame, retry on a later pass without counting a failure.
+    DropFrame,
+    /// Queue the same frame again without its in-fence (first `EPERM` with a fence).
+    RetryWithoutInFence,
+    /// Stop passing in-fences on this device; drop the frame.
+    DisableInFence,
+    /// Device gone: count the failure so the bounded retry escalates to a rebuild.
+    DeviceLost,
+}
+
+/// The OS errno under a `queue_frame` failure, when smithay wrapped one (`DrmError::Access`). Test
+/// rejections and other smithay errors carry none.
+#[must_use]
+pub(crate) fn frame_errno<A, B, F>(error: &FrameError<A, B, F>) -> Option<i32>
+where
+    A: std::error::Error + Send + Sync + 'static,
+    B: std::error::Error + Send + Sync + 'static,
+    F: std::error::Error + Send + Sync + 'static,
+{
+    match error {
+        FrameError::DrmError(DrmError::Access(access)) => access.source.raw_os_error(),
+        _ => None,
+    }
+}
+
+/// Decides the action for one failed commit.
+///
+/// `errno` is `None` when the error carries no OS errno (smithay test rejections, for example).
+/// `in_fence` says the frame was queued with an in-fence; `retried` says this frame was already
+/// re-queued without one.
+#[must_use]
+pub(crate) fn decide(errno: Option<i32>, in_fence: bool, retried: bool) -> CommitAction {
+    match errno {
+        Some(EACCES) => CommitAction::DropFrame,
+        Some(EPERM) if in_fence && !retried => CommitAction::RetryWithoutInFence,
+        Some(EPERM) if in_fence => CommitAction::DisableInFence,
+        Some(ENODEV | ENXIO | EIO | ESHUTDOWN) => CommitAction::DeviceLost,
+        _ => CommitAction::DropFrame,
+    }
+}
+
+/// Device-wide in-fence policy, updated by the commit path after each failed `queue_frame`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FenceState {
+    /// `EPERM` persisted after the fence-free retry: the kernel refuses in-fences here. Permanent.
+    pub disabled: bool,
+    /// The next frame must be queued with a signaled sync point (no in-fence). Cleared by a successful queue.
+    pub retry_pending: bool,
+}
+
+impl FenceState {
+    /// True when frames must be waited on before queueing, so smithay exports no `IN_FENCE_FD`.
+    #[must_use]
+    pub(crate) fn must_wait(self) -> bool {
+        self.disabled || self.retry_pending
+    }
+
+    /// The state after one commit action. Only the two in-fence actions change it.
+    #[must_use]
+    pub(crate) fn after(self, action: CommitAction) -> FenceState {
+        match action {
+            CommitAction::RetryWithoutInFence => FenceState {
+                retry_pending: true,
+                ..self
+            },
+            CommitAction::DisableInFence => FenceState {
+                disabled: true,
+                retry_pending: true,
+            },
+            CommitAction::DropFrame | CommitAction::DeviceLost => self,
+        }
+    }
+
+    /// The state after a successful `queue_frame`: the fence-free retry is over.
+    #[must_use]
+    pub(crate) fn after_queued(self) -> FenceState {
+        FenceState {
+            retry_pending: false,
+            ..self
+        }
+    }
+}
+
+static FENCE_STATE: Mutex<FenceState> = Mutex::new(FenceState {
+    disabled: false,
+    retry_pending: false,
+});
+
+/// The current device-wide in-fence policy.
+pub(crate) fn fence_state() -> FenceState {
+    FENCE_STATE
+        .lock()
+        .map_or(FenceState::default(), |state| *state)
+}
+
+/// Records the action taken for a failed commit.
+pub(crate) fn note_action(action: CommitAction) {
+    if let Ok(mut state) = FENCE_STATE.lock() {
+        *state = state.after(action);
+    }
+}
+
+/// Records a successful `queue_frame`.
+pub(crate) fn note_queued() {
+    if let Ok(mut state) = FENCE_STATE.lock() {
+        *state = state.after_queued();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fence_retry_then_disable_then_recover_on_queue() {
+        let start = FenceState::default();
+        assert!(!start.must_wait());
+        let retry = start.after(CommitAction::RetryWithoutInFence);
+        assert!(retry.must_wait() && !retry.disabled);
+        assert!(!retry.after_queued().must_wait());
+        let disabled = retry.after(CommitAction::DisableInFence);
+        assert!(disabled.disabled && disabled.must_wait());
+        // A successful queue ends the retry, but a refused fence stays refused.
+        assert!(disabled.after_queued().disabled);
+        assert_eq!(start.after(CommitAction::DropFrame), start);
+        assert_eq!(start.after(CommitAction::DeviceLost), start);
+    }
+
+    #[test]
+    fn eacces_is_a_dropped_frame_never_a_teardown() {
+        assert_eq!(decide(Some(EACCES), false, false), CommitAction::DropFrame);
+        assert_eq!(decide(Some(EACCES), true, true), CommitAction::DropFrame);
+    }
+
+    #[test]
+    fn eperm_with_fence_retries_once_then_disables_the_fence() {
+        assert_eq!(
+            decide(Some(EPERM), true, false),
+            CommitAction::RetryWithoutInFence
+        );
+        assert_eq!(
+            decide(Some(EPERM), true, true),
+            CommitAction::DisableInFence
+        );
+    }
+
+    #[test]
+    fn eperm_without_fence_is_only_a_dropped_frame() {
+        assert_eq!(decide(Some(EPERM), false, false), CommitAction::DropFrame);
+    }
+
+    #[test]
+    fn only_device_gone_errnos_are_device_lost() {
+        for errno in [ENODEV, ENXIO, EIO, ESHUTDOWN] {
+            assert_eq!(
+                decide(Some(errno), false, false),
+                CommitAction::DeviceLost,
+                "errno {errno}"
+            );
+        }
+        for errno in [22, 16, 12] {
+            assert_eq!(
+                decide(Some(errno), false, false),
+                CommitAction::DropFrame,
+                "errno {errno}"
+            );
+        }
+        assert_eq!(decide(None, false, false), CommitAction::DropFrame);
+    }
+}

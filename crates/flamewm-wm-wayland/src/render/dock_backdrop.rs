@@ -461,6 +461,12 @@ pub(crate) fn refresh_dock_backdrops(
         state.decorations.borrow_mut().drop_docks();
         return Ok(());
     }
+    // An opaque fullscreen cover hides every Dock on this output (scene walk skips them), so no
+    // Dock capture is read. Sites rebuild from scratch once the cover ends.
+    if crate::scene::backdrop_hidden_by_cover(state) {
+        state.decorations.borrow_mut().drop_docks();
+        return Ok(());
+    }
     let material = current_dock_material();
     let mut decorations = state.decorations.borrow_mut();
     let mut sites = if material.needs_backdrop() && !glass_flat() {

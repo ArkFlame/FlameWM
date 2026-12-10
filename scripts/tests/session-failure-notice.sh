@@ -109,5 +109,25 @@ grep -q 'FAILURE reason=invalid_backend exit=2' "$H/.cache/flamewm/wayland-sessi
 check "early: FAILURE line persisted to wayland-session.log" $?
 grep -q 'invalid_backend' "$ARGS" 2>/dev/null; check "early: graphical notice names invalid_backend" $?
 
+# 7. Installed layout: every usr/libexec/flamewm helper from packaging/install-manifest.txt is copied to a
+#    package-shaped directory (no checkout paths). A marker injected into the installed recovery proves the
+#    failure notice ran from that installed copy, not from scripts/ in the checkout.
+new_case installed
+INSTALL="$H/usr/libexec/flamewm"; mkdir -p "$INSTALL"
+while read -r src dst _; do
+    case "$dst" in usr/libexec/flamewm/*) cp "$ROOT/$src" "$INSTALL/${dst##*/}" ;; esac
+done < <(grep -v '^#' "$ROOT/packaging/install-manifest.txt" | grep -v '^[[:space:]]*$')
+sed -i "2i printf installed >\"$H/installed-recovery.marker\"" "$INSTALL/flamewm-session-recovery"
+[[ -x "$INSTALL/flamewm-session-concurrency.sh" && -x "$INSTALL/flamewm-session-systemd.sh" ]]
+check "installed: concurrency and systemd helpers are staged" $?
+env -i PATH="$FAKEBIN:/usr/bin:/bin" HOME="$H" XDG_CACHE_HOME="$H/.cache" \
+    FLAMEWM_RECOVERY_TTY=/dev/null FLAMEWM_RECOVERY_TIMEOUT_S=0 \
+    DISPLAY=:99 FLAMEWM_RECOVERY_GUI_SYNC=1 \
+    bash "$INSTALL/flamewm-wayland-session" --backend=bogus >"$H/wrap.out" 2>&1
+RC=$?
+[[ "$RC" == 2 ]]; check "installed: wrapper exits 2 on invalid backend (got $RC)" $?
+[[ -e "$H/installed-recovery.marker" ]]; check "installed: failure notice ran from the installed helper" $?
+grep -q 'invalid_backend' "$ARGS" 2>/dev/null; check "installed: graphical notice names invalid_backend" $?
+
 printf 'SUMMARY checks=%d passed=%d failed=%d\n' "$checks" "$passed" "$failed"
 (( failed == 0 ))

@@ -2,6 +2,7 @@ pub mod backdrop;
 pub mod codec;
 pub mod glyphs;
 pub mod hash;
+pub mod hover;
 pub mod layout;
 pub mod lower;
 pub mod model;

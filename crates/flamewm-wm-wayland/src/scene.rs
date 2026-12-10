@@ -246,6 +246,45 @@ fn hides_everything_below(covering: Option<WindowId>, id: WindowId) -> bool {
     covering == Some(id)
 }
 
+/// Decision behind `backdrop_hidden_by_cover`, pure so it is testable without a live `State`. The
+/// cover is opaque only when it is the first painted owner: `top` is the first managed item of the
+/// front-to-back walk, with `true` when anything (overlay layer, menu, popup) is painted above it.
+fn opaque_cover_on<T: PartialEq>(covering: Option<T>, top: Option<(T, bool)>) -> bool {
+    match (covering, top) {
+        (Some(cover), Some((first, false))) => cover == first,
+        _ => false,
+    }
+}
+
+/// Whether nothing on `state.output` reads the desktop layer or the Dock beneath it: an opaque
+/// fullscreen window covers the whole output with nothing painted above it, and the lock client
+/// and the switcher are not on screen. Those two always keep the backdrop, as does any overlay.
+pub(crate) fn backdrop_hidden_by_cover(state: &State) -> bool {
+    if state.session_locked
+        || state
+            .control
+            .as_ref()
+            .is_some_and(|control| control.switcher_open())
+    {
+        return false;
+    }
+    let output = &state.output;
+    let covering = covering_fullscreen(state, output);
+    let mut above = false;
+    let mut top = None;
+    walk_front_to_back_on(state, output, |item| match item {
+        SceneItem::Managed(id) => {
+            top = Some(id);
+            Some(())
+        }
+        _ => {
+            above = true;
+            None
+        }
+    });
+    opaque_cover_on(covering, top.map(|id| (id, above)))
+}
+
 fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem) -> bool) {
     macro_rules! emit {
         ($item:expr) => {
@@ -464,6 +503,20 @@ mod tests {
         front_to_back_feed_with, primary_output_index,
     };
     use crate::model::{Mode, Rect, WindowId};
+
+    #[test]
+    fn a_cover_is_opaque_only_when_it_is_the_first_painted_owner() {
+        use super::opaque_cover_on;
+        // The fullscreen window is the first managed owner with nothing above it: opaque.
+        assert!(opaque_cover_on(Some(7u32), Some((7, false))));
+        // An overlay layer, menu, tooltip or popup above it (`above == true`) keeps the backdrop.
+        assert!(!opaque_cover_on(Some(7u32), Some((7, true))));
+        // A managed window stacked above the fullscreen one (a dialog) is not the cover.
+        assert!(!opaque_cover_on(Some(7u32), Some((9, false))));
+        // No fullscreen window on this output, or nothing managed at all: no cover.
+        assert!(!opaque_cover_on(None, Some((7, false))));
+        assert!(!opaque_cover_on(Some(7u32), None));
+    }
 
     fn layout() -> Vec<(Rect, String)> {
         vec![

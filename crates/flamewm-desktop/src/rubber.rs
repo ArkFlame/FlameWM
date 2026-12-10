@@ -18,26 +18,25 @@ pub(super) struct RubberItem {
     gesture: Rc<GestureIndex>,
 }
 
-/// The band whose hit set the selection currently equals. `selected_len` detects a selection change
-/// made outside the band (a removed item, a click), which invalidates the basis.
+/// The band whose hit set the selection currently equals. `revision` is the selection's revision
+/// after the band was applied; any change made outside the band (a removed item, a click, a swap)
+/// bumps it and invalidates the basis in O(1).
 #[derive(Clone, Copy)]
 struct AppliedBand {
     rect: Rect,
-    selected_len: usize,
-    /// Order-independent fingerprint of the selected ids (see `selection_fingerprint`).
-    fingerprint: u64,
+    revision: u64,
 }
 
-/// Order-independent fingerprint of the selected ids: a wrapping sum of per-id hashes. It costs
-/// O(selected), not O(items), and changes when any id is swapped for another, not only when the
-/// count changes.
-fn selection_fingerprint(selection: &SelectionModel) -> u64 {
-    use std::hash::{Hash, Hasher};
-    selection.selected().iter().fold(0_u64, |acc, id| {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        id.hash(&mut hasher);
-        acc.wrapping_add(hasher.finish())
-    })
+#[cfg(test)]
+thread_local! {
+    /// Steps that had no basis and so visited every item. Work-count tests read it.
+    static FULL_PASSES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Records one full pass over every item (test builds only; a no-op in the shipped binary).
+fn note_full_pass() {
+    #[cfg(test)]
+    FULL_PASSES.with(|count| count.set(count.get() + 1));
 }
 
 /// Spatial bucket index over one frozen snapshot. Positions index the snapshot's `Vec<RubberItem>`.
@@ -65,13 +64,12 @@ impl GestureIndex {
         }
     }
 
-    /// The basis, only while the selection is exactly the one the band was applied to: same size
-    /// and same fingerprint. A same-size swap (one id for another) changes the fingerprint.
+    /// The basis, only while the selection is unchanged since the band was applied. Any mutation of
+    /// the selection (including a same-size swap of one id for another) bumps its revision.
     fn applied_for(&self, selection: &SelectionModel) -> Option<AppliedBand> {
-        self.applied.get().filter(|applied| {
-            applied.selected_len == selection.selected().len()
-                && applied.fingerprint == selection_fingerprint(selection)
-        })
+        self.applied
+            .get()
+            .filter(|applied| applied.revision == selection.revision())
     }
 
     /// Positions of items whose buckets `old` or `new` touches, each once, ascending. Every item
@@ -177,24 +175,44 @@ pub(super) fn end_rubber_gesture(state: &mut DesktopState) {
 /// Moves the selection to `rubber`'s hit set, flipping only the items whose membership changed.
 /// `on_toggle(item, selected)` runs once per changed item and is the only place visuals mutate.
 ///
-/// With a valid basis (the band last applied, same selection size) only the items in the buckets of
-/// the old and new rect are visited: any other item intersects neither, so its membership is
+/// With a valid basis (the band last applied, selection unchanged since) only the items in the buckets
+/// of the old and new rect are visited: any other item intersects neither, so its membership is
 /// unchanged. Without a basis (gesture start, layout change, selection changed by someone else)
-/// every item is tested once and the basis is rebuilt.
+/// every item is tested once and the basis is rebuilt. Production reads the basis once in
+/// `update_rubber_selection`; this entry point is the test harness for the same step.
+#[cfg(test)]
 fn diff_rubber_hits(
     items: &[RubberItem],
     selection: &mut SelectionModel,
     rubber: Rect,
-    mut on_toggle: impl FnMut(&RubberItem, bool) -> Result<(), String>,
+    on_toggle: impl FnMut(&RubberItem, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     // Every item of a snapshot shares its index; no items means no hit can change.
     let Some(first) = items.first() else {
         return Ok(());
     };
+    let basis = first.gesture.applied_for(selection);
+    diff_from_basis(items, selection, rubber, basis, on_toggle)
+}
+
+/// [`diff_rubber_hits`] with the basis already read by the caller, so a motion checks it once.
+fn diff_from_basis(
+    items: &[RubberItem],
+    selection: &mut SelectionModel,
+    rubber: Rect,
+    basis: Option<AppliedBand>,
+    mut on_toggle: impl FnMut(&RubberItem, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let Some(first) = items.first() else {
+        return Ok(());
+    };
     let index = Rc::clone(&first.gesture);
-    let touched = match index.applied_for(selection) {
+    let touched = match basis {
         Some(applied) => index.touched(applied.rect, rubber),
-        None => (0..items.len() as u32).collect(),
+        None => {
+            note_full_pass();
+            (0..items.len() as u32).collect()
+        }
     };
     let mut outcome = Ok(());
     for position in touched {
@@ -218,8 +236,7 @@ fn diff_rubber_hits(
     // everything.
     index.applied.set(outcome.is_ok().then(|| AppliedBand {
         rect: rubber,
-        selected_len: selection.selected().len(),
-        fingerprint: selection_fingerprint(selection),
+        revision: selection.revision(),
     }));
     outcome
 }
@@ -259,17 +276,14 @@ pub(super) fn update_rubber_selection(
     let Some(first) = items.first() else {
         return Ok(());
     };
-    if first
-        .gesture
-        .applied_for(selection)
-        .is_some_and(|applied| applied.rect == rect)
-    {
+    let basis = first.gesture.applied_for(selection);
+    if basis.is_some_and(|applied| applied.rect == rect) {
         rubber_scan_hit();
         rubber_noop_hit();
         return Ok(());
     }
     let _scan = rubber_scan_point().start();
-    diff_rubber_hits(items, selection, rect, |item, selected| {
+    diff_from_basis(items, selection, rect, basis, |item, selected| {
         if let Err(error) = sync_item_selection(document, item.slot, selected, accent) {
             *visuals = None;
             return Err(error);
@@ -1465,6 +1479,43 @@ mod rubber_tests {
         assert_eq!(selection.selected(), &reference_hits(&items, rect));
         assert!(!selection.selected().contains("item-099"));
         assert!(selection.selected().contains("item-000"));
+    }
+
+    #[test]
+    fn a_motion_costs_no_full_pass_and_an_outside_change_costs_exactly_one() {
+        let items = wide_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        FULL_PASSES.with(|count| count.set(0));
+
+        update(
+            &mut document,
+            &items,
+            &mut selection,
+            Rect::new(0, 0, 50, 50),
+        );
+        assert_eq!(FULL_PASSES.with(Cell::get), 1, "gesture start has no basis");
+        let mut last = Rect::new(0, 0, 50, 50);
+        for step in 1..60_i32 {
+            last = Rect::new(step, step % 7, 50, 50);
+            update(&mut document, &items, &mut selection, last);
+        }
+        assert_eq!(
+            FULL_PASSES.with(Cell::get),
+            1,
+            "every motion step reuses the basis and visits only nearby items"
+        );
+        update(&mut document, &items, &mut selection, last);
+        assert_eq!(FULL_PASSES.with(Cell::get), 1, "an equal rect is a no-op");
+
+        selection.select("item-127");
+        update(&mut document, &items, &mut selection, last);
+        assert_eq!(
+            FULL_PASSES.with(Cell::get),
+            2,
+            "one change outside the band costs exactly one full pass"
+        );
+        assert_eq!(selection.selected(), &reference_hits(&items, last));
     }
 
     #[test]

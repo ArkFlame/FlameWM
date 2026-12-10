@@ -248,10 +248,9 @@ fn activation_snapshot_restores_only_touched_systemd_keys() {
     );
     let args = snapshot.busctl_arguments();
     assert_eq!(args[5], "UnsetAndSetEnvironment");
-    assert_eq!(args[6], "as");
+    assert_eq!(args[6], "asas");
     assert_eq!(args[7], "5");
-    assert_eq!(args[13], "as");
-    assert_eq!(args[14], "5");
+    assert_eq!(args[13], "5");
     assert!(!args.iter().any(|arg| arg.starts_with("KDE_")));
     assert!(!args.contains(&"UNRELATED=value".to_owned()));
 }

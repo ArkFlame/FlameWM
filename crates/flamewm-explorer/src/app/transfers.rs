@@ -1,33 +1,70 @@
 use super::super::*;
 use std::collections::{HashMap, HashSet};
 
+/// Facts for the transfer guard. A path that `listed` already carries takes its folder flag from the
+/// listing and never calls `stat`; every other path calls `stat` exactly once. `stat` returns
+/// `Some(is_dir)` for an existing path. Facts come back in `paths` order.
+pub(crate) fn source_facts_from(paths:&[PathBuf], listed:&[crate::Entry], mut stat:impl FnMut(&Path)->Option<bool>) -> Vec<ops::Source> {
+    let wanted:HashSet<&Path>=paths.iter().map(PathBuf::as_path).collect();
+    let mut known:HashMap<&Path,bool>=HashMap::with_capacity(paths.len());
+    if !wanted.is_empty() {
+        for entry in listed {
+            let path=entry.path.as_path();
+            if wanted.contains(path) {known.insert(path,entry.directory);}
+        }
+    }
+    paths.iter().map(|path|{
+        let dir_flag=match known.get(path.as_path()) {
+            Some(&directory)=>Some(directory),
+            None=>stat(path),
+        };
+        ops::Source{path:path.clone(),exists:dir_flag.is_some(),is_dir:dir_flag.unwrap_or(false)}
+    }).collect()
+}
+
+#[cfg(test)]
+mod source_facts_tests {
+    use super::*;
+
+    #[test]
+    fn listed_rows_cost_no_stat_and_each_unlisted_path_costs_one() {
+        let listed=vec![
+            crate::Entry::new(PathBuf::from("/l/dir"),"dir".into(),true,false,0,None),
+            crate::Entry::new(PathBuf::from("/l/file"),"file".into(),false,false,3,None),
+        ];
+        let paths=vec![
+            PathBuf::from("/l/dir"),
+            PathBuf::from("/l/file"),
+            PathBuf::from("/elsewhere/a"),
+            PathBuf::from("/elsewhere/b"),
+        ];
+        let mut calls=Vec::new();
+        let facts=source_facts_from(&paths,&listed,|path|{
+            calls.push(path.to_path_buf());
+            (path.ends_with("a")).then_some(true)
+        });
+        assert_eq!(calls,vec![PathBuf::from("/elsewhere/a"),PathBuf::from("/elsewhere/b")]);
+        assert_eq!(facts.len(),4);
+        assert!(facts[0].exists && facts[0].is_dir);
+        assert!(facts[1].exists && !facts[1].is_dir);
+        assert!(facts[2].exists && facts[2].is_dir);
+        assert!(!facts[3].exists);
+    }
+}
+
 impl ExplorerApp {
     /// Filesystem facts for the transfer guard. Sources that are rows of the current listing already
     /// carry their type, so a normal drag/drop selection costs no per-source `symlink_metadata` on the
     /// UI thread (which blocks on a slow mount); only paths from outside the listing are stat'ed.
     pub(crate) fn source_facts(&self, paths:&[PathBuf]) -> Vec<ops::Source> {
-        let entries=&self.model.tab().entries;
-        let wanted:HashSet<&Path>=paths.iter().map(PathBuf::as_path).collect();
-        let mut known:HashMap<&Path,bool>=HashMap::with_capacity(paths.len());
-        if !wanted.is_empty() {
-            for entry in entries {
-                let path=entry.path.as_path();
-                if wanted.contains(path) {known.insert(path,entry.directory);}
-            }
-        }
-        paths.iter().map(|path|{
-            if let Some(&directory)=known.get(path.as_path()) {
-                ops::Source{path:path.clone(),exists:true,is_dir:directory}
-            } else {
-                let meta=fs::symlink_metadata(path).ok();
-                ops::Source{path:path.clone(),exists:meta.is_some(),is_dir:meta.as_ref().is_some_and(std::fs::Metadata::is_dir)}
-            }
-        }).collect()
+        source_facts_from(paths,&self.model.tab().entries,|path|{
+            crate::probe::symlink_metadata(path).ok().map(|meta|meta.is_dir())
+        })
     }
     /// Folder drops (row drags and external drops) confirm first, with the same validator and dialog as paste.
     pub(crate) fn confirm_drop(&mut self,sources:Vec<PathBuf>,directory:PathBuf,force_copy:bool) {
         if self.refuse_if_busy() {return;}
-        let writable=fs::metadata(&directory).is_ok_and(|m|m.is_dir() && !m.permissions().readonly());
+        let writable=crate::probe::metadata(&directory).is_ok_and(|m|m.is_dir() && !m.permissions().readonly());
         let kind=if force_copy {ops::Kind::Copy} else {ops::Kind::Move};
         let sources=match ops::validate(kind,&self.source_facts(&sources),Some(&directory),writable) {
             Verdict::Run(sources)=>sources,
@@ -117,7 +154,7 @@ impl ExplorerApp {
         if sources.is_empty() {self.model.status="Select files first".into();return;}
         if sources.iter().any(|s|remote::is_remote(s)) {self.model.status="Duplicate is not available in remote folders yet".into();return;}
         let directory=self.model.tab().path().to_path_buf();
-        let writable=fs::metadata(&directory).is_ok_and(|m|m.is_dir() && !m.permissions().readonly());
+        let writable=crate::probe::metadata(&directory).is_ok_and(|m|m.is_dir() && !m.permissions().readonly());
         match ops::validate(ops::Kind::Copy,&self.source_facts(&sources),Some(&directory),writable) {
             Verdict::Run(sources)=>self.send_transfer(sources,directory,false,Conflict::Duplicate),
             Verdict::NoOp=>{},
@@ -134,7 +171,7 @@ impl ExplorerApp {
             self.start_remote_copy(sources,directory);
             return;
         }
-        let writable=fs::metadata(&directory).is_ok_and(|m|m.is_dir() && !m.permissions().readonly());
+        let writable=crate::probe::metadata(&directory).is_ok_and(|m|m.is_dir() && !m.permissions().readonly());
         let kind=if move_it {ops::Kind::Move} else {ops::Kind::Copy};
         // Redundant transfers (move into its own folder, missing sources) are dropped without a popup.
         let sources=match ops::validate(kind,&self.source_facts(&sources),Some(&directory),writable) {
@@ -154,11 +191,11 @@ impl ExplorerApp {
                 sources.iter().filter(|s|s.file_name().is_some_and(|n|{
                     let name=n.to_string_lossy();
                     // Hidden rows are not listed, so only they still need a real stat.
-                    if name.starts_with('.') {fs::symlink_metadata(directory.join(n)).is_ok()}
+                    if name.starts_with('.') {crate::probe::symlink_metadata(&directory.join(n)).is_ok()}
                     else {existing.contains(name.as_ref())}
                 })).count()
             } else {
-                sources.iter().filter(|s|s.file_name().is_some_and(|n|fs::symlink_metadata(directory.join(n)).is_ok())).count()
+                sources.iter().filter(|s|s.file_name().is_some_and(|n|crate::probe::symlink_metadata(&directory.join(n)).is_ok())).count()
             }
         };
         if count>0 {self.dialog=Some(Dialog::Conflicts{sources,directory,move_it,count});return;}

@@ -616,11 +616,16 @@ fn closing_a_tab_reaps_every_leaf() {
     assert_eq!(pids.len(), 3);
     app.close_tab(0);
     assert!(app.tabs.is_empty());
+    // Teardown runs on a detached hangup thread (`PtyProcess::retire`), so the reap lands
+    // asynchronously. Wait for each child to leave /proc within a bounded deadline instead of
+    // sampling once, which flaked under a loaded test run.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     for pid in pids {
-        assert!(
-            !PathBuf::from(format!("/proc/{pid}")).exists(),
-            "child {pid} was not reaped"
-        );
+        let proc_entry = PathBuf::from(format!("/proc/{pid}"));
+        while proc_entry.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!proc_entry.exists(), "child {pid} was not reaped");
     }
 }
 
@@ -781,6 +786,30 @@ fn second_tab_shrinks_grid_by_exactly_the_strip_and_closing_restores_it() {
     assert_eq!(app.strip_rows(), 0);
     assert_eq!(app.grid_rows, single);
     assert_eq!(app.frame().len(), single);
+}
+
+#[test]
+fn focus_loss_clears_menu_rename_and_find_bars_and_refits_the_strip() {
+    let mut app = test_app();
+    app.open_tab(cat()).expect("tab");
+    let single = app.grid_rows;
+    // A rename on a single tab forces the strip open; losing focus must give that row back.
+    app.rename = Some(Rename {
+        tab: 0,
+        text: "half".into(),
+    });
+    app.menu = Some((1, 1));
+    app.focused_pane_mut().expect("pane").search = Some(Default::default());
+    app.sync_grid();
+    assert_eq!(app.strip_rows(), 1);
+
+    app.focus_lost();
+
+    assert!(app.rename.is_none());
+    assert!(app.menu.is_none());
+    assert!(app.focused_pane().expect("pane").search.is_none());
+    assert_eq!(app.strip_rows(), 0, "single tab takes no strip row again");
+    assert_eq!(app.grid_rows, single);
 }
 
 #[test]
@@ -1275,4 +1304,30 @@ fn a_divider_moves_one_cell_and_stops_at_both_minimums() {
 fn a_divider_is_left_alone_when_the_split_cannot_hold_two_minimum_panes() {
     assert_eq!(move_divider(0.5, 3, 1, 2), 0.5);
     assert_eq!(move_divider(0.5, 3, -1, 2), 0.5);
+}
+
+#[test]
+fn output_that_writes_and_scrolls_rebuilds_only_the_exposed_and_edited_rows() {
+    let mut app = test_app();
+    app.open_tab(cat()).expect("tab");
+    let id = app.tabs[0].focused;
+    let rows = app.frame().len();
+    // Fill the viewport and then some, so the grid is full and the next line scrolls a captured row.
+    let filler: Vec<u8> = (0..rows + 5)
+        .flat_map(|index| format!("row {index}\r\n").into_bytes())
+        .collect();
+    app.session_event(SessionEvent::Output { id, bytes: filler });
+    app.frame();
+    // One output chunk: write a line at the bottom, then newline (scroll by one).
+    app.session_event(SessionEvent::Output {
+        id,
+        bytes: b"tail\r\n".to_vec(),
+    });
+    app.frame();
+    let rebuilt = app.pane_runs[&id].rebuilt;
+    // Exposed bottom row, the edited row and the cursor row: never the whole viewport.
+    assert!(
+        rebuilt <= 3 && rebuilt < rows,
+        "a write+scroll batch rebuilt {rebuilt} of {rows} rows"
+    );
 }

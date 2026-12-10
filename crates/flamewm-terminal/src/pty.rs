@@ -32,7 +32,9 @@ pub struct PtySize {
 }
 
 pub struct PtyProcess {
-    child: Child,
+    /// `None` once the child has been handed to a teardown thread by [`PtyProcess::kill`] or `Drop`.
+    child: Option<Child>,
+    pid: u32,
     master: File,
     writer: Sender<Vec<u8>>,
     reader: Option<File>,
@@ -86,6 +88,7 @@ impl PtyProcess {
             .custom_flags(rustix::fs::OFlags::NOCTTY.bits() as i32)
             .open(slave_path)?;
         let child = spawn_child(launch, &slave)?;
+        let pid = child.id();
         drop(slave);
         let reader = master.try_clone()?;
         let mut writable = master.try_clone()?;
@@ -104,7 +107,8 @@ impl PtyProcess {
                 }
             })?;
         Ok(Self {
-            child,
+            child: Some(child),
+            pid,
             master,
             writer,
             reader: Some(reader),
@@ -166,21 +170,49 @@ impl PtyProcess {
     /// and waiting for the child to exit before the master closes keeps one signal the shell can
     /// finish on (Terminator's `_wait_for_shell_exit` documents the same mechanism). The child is
     /// always reaped, so no zombie survives inside a still-running terminal.
+    ///
+    /// Never blocks the caller: the wait runs on a detached teardown thread (see [`PtyProcess::retire`]).
     pub fn kill(&mut self) {
-        let _ = hangup_then_reap(&mut self.child);
+        self.retire();
     }
 
     #[must_use]
     pub fn id(&self) -> u32 {
-        self.child.id()
+        self.pid
+    }
+
+    /// Moves the child into a detached teardown thread, which hangs it up, waits out the grace, kills
+    /// it if it stays, and reaps it. The thread also owns a clone of the master, so the master does
+    /// not hang up before the child has exited. The UI thread (tab and pane close, `Drop`) never waits
+    /// on a child: a child stuck in uninterruptible I/O (a package installer) used to freeze the
+    /// whole window manager on the final unbounded `wait`.
+    fn retire(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let pid = self.pid;
+        let keep_master = self.master.try_clone().ok();
+        let spawned = std::thread::Builder::new()
+            .name("flamewm-terminal-hangup".into())
+            .spawn(move || {
+                let _keep_master = keep_master;
+                let _ = hangup_then_reap(&mut child);
+            });
+        if spawned.is_err() {
+            // No thread could be started: the child is dropped unreaped and stays a zombie until
+            // this process exits. Kill it so it cannot keep running without a terminal.
+            if let Some(child_pid) = rustix::process::Pid::from_raw(pid as i32) {
+                let _ = rustix::process::kill_process(child_pid, rustix::process::Signal::KILL);
+            }
+        }
     }
 }
 
 impl Drop for PtyProcess {
     fn drop(&mut self) {
         // Always go through the hangup path: it reaps a child that already exited as well, so no
-        // zombie is left behind when a tab closes while the terminal keeps running.
-        let _ = hangup_then_reap(&mut self.child);
+        // zombie is left behind when a tab closes while the terminal keeps running. Non-blocking.
+        self.retire();
     }
 }
 
@@ -430,7 +462,13 @@ mod tests {
         process.write(vec![0x03]).expect("queue Ctrl+C");
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
-            if let Some(status) = process.child.try_wait().expect("child status") {
+            if let Some(status) = process
+                .child
+                .as_mut()
+                .expect("child still owned")
+                .try_wait()
+                .expect("child status")
+            {
                 break Some(status);
             }
             if Instant::now() >= deadline {
@@ -487,6 +525,48 @@ mod tests {
             status.signal(),
             Some(9),
             "a hung-up child is killed after the grace"
+        );
+    }
+
+    /// Closing a tab must not wait for a child that ignores SIGHUP: the grace and the kill run on
+    /// the teardown thread, and the child is still reaped afterwards.
+    #[test]
+    fn closing_a_terminal_whose_child_ignores_hangup_does_not_block_the_caller() {
+        let launch = Launch {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "trap '' HUP; echo ready; while :; do sleep 0.05; done".into(),
+            ],
+            cwd: None,
+        };
+        let mut process = PtyProcess::spawn(&launch, size()).expect("spawn stubborn pty child");
+        let mut reader = process.take_reader().expect("reader");
+        let mut output = Vec::new();
+        let mut buffer = [0_u8; 256];
+        while !String::from_utf8_lossy(&output).contains("ready") {
+            match read_chunk(&mut reader, &mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => output.extend_from_slice(&buffer[..count]),
+            }
+        }
+        let pid = process.id();
+        let started = Instant::now();
+        process.kill();
+        drop(process);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "kill blocked the caller for {:?}",
+            started.elapsed()
+        );
+        let proc_entry = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while proc_entry.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !proc_entry.exists(),
+            "the teardown thread did not reap pid {pid}"
         );
     }
 }

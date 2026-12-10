@@ -71,7 +71,7 @@ impl ShellLoop {
         }
         let progress_changed = self.take_task_progress_due(std::time::Instant::now());
         let mut projection_changed = changed;
-        if progress_changed {
+        if progress_changed || changed.panels || changed.applications {
             projection_changed.windows = true;
         }
         // F10: display geometry change may arrive without a panels dirty
@@ -232,12 +232,13 @@ impl ShellLoop {
         stage: &str,
     ) -> bool {
         let loader = &mut self.icon_loader;
-        let icon_cache = &mut self.task_icon_cache;
+        let icon_caches = &mut self.task_icon_caches;
         let items = crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref());
         let panel_outputs = self.surfaces.panel_outputs();
         // Redraw only needs the handles; keep them instead of cloning the whole
         // (handle, output id) list so the projection can consume the original.
         let redraw_handles: Vec<_> = panel_outputs.iter().map(|(handle, _)| *handle).collect();
+        icon_caches.retain(|handle, _| redraw_handles.contains(handle));
         let projected =
             projection::for_each_panel_record(snapshot, panel_outputs, |handle, view| {
                 runtime.with_document(handle, |document| {
@@ -246,7 +247,7 @@ impl ShellLoop {
                         view.with_items(items)
                             .with_task_progress(&self.task_progress),
                         loader.as_mut(),
-                        icon_cache,
+                        icon_caches.entry(handle).or_default(),
                         changed,
                     )
                 })
@@ -380,7 +381,7 @@ impl ShellLoop {
             windows: true,
             ..Default::default()
         };
-        // A resynced panel is a fresh template document; its cached clock text no longer applies.
+        // Newly created panels start with fresh template documents.
         self.clock_text_cache.clear();
         self.project_panels_partial(runtime, snapshot, changed, "resync-partial");
         // A panel created or resynced here starts from the template: project the tray again.

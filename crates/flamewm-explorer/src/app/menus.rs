@@ -128,28 +128,77 @@ impl ExplorerApp {
 
     /// "Extract here": runs the native extractor on a worker with no dialog; the UI hears the outcome
     /// through `WorkerResult::ExtractedHere`.
+    /// Runs as a job like copy and move: the shared progress snapshot drives the task bar, Cancel and Escape
+    /// stop it through the job token, and the outcome arrives as `WorkerResult::ExtractedHere`.
     pub(crate) fn start_extract_here(&mut self,archive:PathBuf) {
-        let Some((tx,mut wake))=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?))) else {
+        if self.refuse_if_busy() {return;}
+        let Some((tx,wake))=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?))) else {
             self.model.status="Extract unavailable".into();
             return;
         };
         let name=archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.progress=None;
+        self.activity=None;
+        self.busy=true;
         self.model.status=format!("Extracting {name}…");
+        let cancel=self.cancel.clone();
+        let mut reporter=progress::Reporter::connected(JobId::next(),cancel.clone(),snapshot_sink(&tx,&wake));
+        let mut wake=wake;
         aux_pool().submit(move||{
-            let outcome=crate::archive::extract_here(&archive);
+            reporter.announce(JobState::Counting);
+            let (mut bytes,mut entries,mut started)=(0u64,0usize,false);
+            let outcome=crate::archive::extract_here(&archive,&cancel,&mut |p:flamewm_archiver::Progress|{
+                if !started {
+                    started=true;
+                    reporter.set_totals(p.bytes_total,p.entries_total as u64);
+                    reporter.announce(JobState::Running);
+                }
+                reporter.add_bytes(p.bytes_done.saturating_sub(bytes));
+                for _ in entries..p.entries_done {reporter.finish_item();}
+                bytes=p.bytes_done;
+                entries=p.entries_done;
+            });
+            let state=match &outcome {
+                Ok(_)=>JobState::Completed,
+                Err(error) if error==crate::archive::EXTRACT_CANCELLED=>JobState::Cancelled,
+                Err(_)=>JobState::Failed,
+            };
+            reporter.finish(state);
             if tx.send(WorkerResult::ExtractedHere(outcome)).is_ok() {let _=wake.write_all(&[1]);}
         });
     }
 
-    /// Reports the finished extraction and refreshes the folder so the extracted files appear.
+    /// Reports the finished extraction: status line, folder refresh on success, and a desktop
+    /// notification for completion or failure. A cancel is only reported in the status line.
     pub(crate) fn extract_here_finished(&mut self,outcome:Result<PathBuf,String>) {
+        self.finish_task_progress();
+        self.busy=false;
+        self.cancel=CancellationToken::new();
+        self.progress=None;
         match outcome {
             Ok(dest)=>{
                 let name=dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 self.model.status=format!("Extracted to {name}");
+                self.activity=Some(self.model.status.clone());
                 self.scan();
+                Self::notify_desktop("Extraction complete",&format!("Extracted to {name}"));
             },
-            Err(error)=>self.model.status=format!("Extract failed: {error}"),
+            Err(error) if error==crate::archive::EXTRACT_CANCELLED=>{
+                self.model.status=error.clone();
+                self.activity=Some(error);
+            },
+            Err(error)=>{
+                Self::notify_desktop("Extraction failed",&error);
+                self.model.status=format!("Extract failed: {error}");
+                self.activity=Some(self.model.status.clone());
+            },
+        }
+    }
+
+    /// Desktop notification through the same `notify-send` path the file-operation jobs use.
+    fn notify_desktop(title:&str,body:&str) {
+        if let Err(e)=Command::new("notify-send").arg("--app-name=FlameWM Explorer").arg(title).arg(body).spawn() {
+            eprintln!("flamewm-explorer: notification unavailable: {e}");
         }
     }
 

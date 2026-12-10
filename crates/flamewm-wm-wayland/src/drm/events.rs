@@ -239,6 +239,9 @@ pub(super) fn on_drm_event(
                 None
             };
             d.on_vblank(state, crtc, drm, vblank);
+            // Resize pacing anchors its vblank grid on the panel's last flip (docs/fusion/hunks/resize-pacing.md).
+            // Not gated on the flip-trace sample: the anchor must track flips even with telemetry off.
+            state.note_output_flip(std::time::Instant::now());
             if let Some((seq, tv)) = sample {
                 if let Some(out) = d.surfaces.iter().find(|out| out.crtc == crtc) {
                     let path = if out.scanout_hold.held() {
@@ -681,33 +684,39 @@ fn covered_throttled_ids(state: &State, covered: &[WindowId]) -> Vec<WindowId> {
         .map(|(id, _)| *id)
         .chain(state.x11.iter().map(|(id, _)| *id))
         .collect();
-    let previous = COVER_STREAKS.with(|cell| cell.borrow().clone());
-    let mut next = HashMap::new();
-    let mut throttled = Vec::new();
-    for id in ids {
-        let is_covered = covered.contains(&id);
-        let Some(window) = state.model.get(id) else {
-            continue;
-        };
-        let facts = ThrottleFacts {
-            covered: is_covered,
-            fullscreen: window.mode == Mode::Fullscreen
-                || window.fullscreen_phase != FullscreenPhase::Windowed,
-            focused: state.focused == Some(id),
-            overlay_above: is_covered
-                && (popups_open || layer_overlaps_frame(state, window.frame())),
-        };
-        let streak = previous.get(&id).copied().unwrap_or(0);
-        let (is_throttled, streak) = covered_throttle_step(facts, streak);
-        if streak > 0 {
-            next.insert(id, streak);
+    // Updated in place: no clone of the previous map per pass. Entries of windows that are gone drop out
+    // first, then each visited window is rewritten (or removed when its streak ends).
+    COVER_STREAKS.with(|cell| {
+        let mut streaks = cell.borrow_mut();
+        streaks.retain(|id, _| ids.contains(id));
+        let mut throttled = Vec::new();
+        for id in ids {
+            let is_covered = covered.contains(&id);
+            let Some(window) = state.model.get(id) else {
+                streaks.remove(&id);
+                continue;
+            };
+            let facts = ThrottleFacts {
+                covered: is_covered,
+                fullscreen: window.mode == Mode::Fullscreen
+                    || window.fullscreen_phase != FullscreenPhase::Windowed,
+                focused: state.focused == Some(id),
+                overlay_above: is_covered
+                    && (popups_open || layer_overlaps_frame(state, window.frame())),
+            };
+            let streak = streaks.get(&id).copied().unwrap_or(0);
+            let (is_throttled, streak) = covered_throttle_step(facts, streak);
+            if streak > 0 {
+                streaks.insert(id, streak);
+            } else {
+                streaks.remove(&id);
+            }
+            if is_throttled {
+                throttled.push(id);
+            }
         }
-        if is_throttled {
-            throttled.push(id);
-        }
-    }
-    COVER_STREAKS.with(|cell| *cell.borrow_mut() = next);
-    throttled
+        throttled
+    })
 }
 
 /// Whether a Top or Overlay layer surface on any layout output overlaps `frame` (layout coordinates).
@@ -739,6 +748,22 @@ fn callback_time() -> Duration {
     smithay::utils::Clock::<smithay::utils::Monotonic>::new()
         .now()
         .into()
+}
+
+/// How one window is answered this pass. `None`: skipped (seen, but this pass does not wake its output).
+/// `Some(true)`: hidden (other workspace, minimised, over no output). A hidden client still gets its
+/// callback at the occluded cadence, so it stays live without rendering per refresh. `Some(false)`:
+/// seen and answered at its output's refresh.
+fn pass_answer(state: &State, id: WindowId, answer: Option<&[Rect]>) -> Option<bool> {
+    pass_plan(seen_frame(state, id), answer)
+}
+
+/// The pure half of `pass_answer`: `seen` is `seen_frame`'s answer for the window.
+fn pass_plan(seen: Option<Option<Rect>>, answer: Option<&[Rect]>) -> Option<bool> {
+    match seen {
+        None => Some(true),
+        Some(frame) => answered(frame, answer).then_some(false),
+    }
 }
 
 /// The frame a window is seen at this pass. `None`: hidden (another workspace, minimised, or over no
@@ -861,7 +886,42 @@ pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
             owed.push(None);
         }
     }
+    // Layer shells on every output and session-lock surfaces. A layer on an otherwise-idle secondary
+    // output owes its callback too, so that output is woken for it; its rect is the output's own.
+    for layer_output in layer_outputs(&state.output, state.output_handles.as_slice()) {
+        let name = layer_output.name();
+        let owes = layer_map_for_output(layer_output)
+            .layers()
+            .any(|layer| owes_frame_callback(layer.layer_surface().wl_surface()));
+        let rect = state.output_rect_on(&name);
+        owed.extend(owed_output_frame(
+            output_callbacks_allowed(state, &name),
+            owes,
+            rect,
+        ));
+    }
+    for locked in &state.locked_outputs {
+        let owes = owes_frame_callback(locked.surface.wl_surface());
+        let rect = state.output_rect_on(&locked.output_name);
+        owed.extend(owed_output_frame(
+            output_callbacks_allowed(state, &locked.output_name),
+            owes,
+            rect,
+        ));
+    }
     owed
+}
+
+/// The wake frame a layer or lock surface adds: its output's rect when the output may receive
+/// callbacks and the surface owes one, else nothing. Pure so the rule is testable without outputs.
+fn owed_output_frame(powered_on: bool, owes: bool, rect: Rect) -> Option<Option<Rect>> {
+    (powered_on && owes).then_some(Some(rect))
+}
+
+/// Whether an output's layer shells and lock surfaces may get callbacks: powered on, or with no power
+/// state tracked for it (a powered-off output gets none).
+fn output_callbacks_allowed(state: &State, name: &str) -> bool {
+    state.output_power.applied_mode(name).is_none() || state.output_power.frame_allowed(name)
 }
 
 /// Sends the frame callbacks this pass owes. `answer` is the set of output rects a scoped paint woke
@@ -877,33 +937,37 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: 
     // refresh: `send_frames_surface_tree` only answers surfaces whose scan-out output equals the
     // output passed in, so a secondary-output window must not be sent against the primary.
     for (id, top) in &state.toplevels {
-        let Some(frame) = seen_frame(state, *id) else {
+        let Some(hidden) = pass_answer(state, *id, answer) else {
             continue;
         };
-        if !answered(frame, answer) {
-            continue;
-        }
         let surface = top.wl_surface();
         let on = state.output_handle_of(surface);
-        let throttle = toplevel_throttle(throttled.contains(id), output_millihertz(&on));
-        send_frames_surface_tree(surface, &on, time, throttle, |_, _| Some(on.clone()));
+        let throttle = toplevel_throttle(hidden || throttled.contains(id), output_millihertz(&on));
+        // Only a surface that owes a callback is visited: smithay stamps its throttle `last` on every
+        // surface it walks, so an unowed visit would push back the next owed callback.
+        if has_pending_frame_callback(surface) {
+            send_frames_surface_tree(surface, &on, time, throttle, |_, _| Some(on.clone()));
+        }
         for (popup, _) in PopupManager::popups_for_surface(surface) {
-            send_frames_surface_tree(popup.wl_surface(), &on, time, throttle, |_, _| {
-                Some(on.clone())
-            });
+            if has_pending_frame_callback(popup.wl_surface()) {
+                send_frames_surface_tree(popup.wl_surface(), &on, time, throttle, |_, _| {
+                    Some(on.clone())
+                });
+            }
         }
     }
     let managed_x11 = state.x11.iter().filter_map(|(id, window)| {
-        if !answered(seen_frame(state, *id)?, answer) {
-            return None;
-        }
-        Some((throttled.contains(id), window.wl_surface()?))
+        let hidden = pass_answer(state, *id, answer)?;
+        Some((hidden || throttled.contains(id), window.wl_surface()?))
     });
     let unmanaged_x11 = state
         .unmanaged
         .iter()
         .filter_map(|entry| Some((false, entry.surface.wl_surface()?)));
     for (is_covered, surface) in managed_x11.chain(unmanaged_x11) {
+        if !has_pending_frame_callback(&surface) {
+            continue;
+        }
         let on = state.output_handle_of(&surface);
         let throttle = toplevel_throttle(is_covered, output_millihertz(&on));
         send_frames_surface_tree(&surface, &on, time, throttle, |_, _| Some(on.clone()));
@@ -915,22 +979,39 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: 
     // the outputs it woke (`answer`). Each map lock is scoped to its loop body.
     for layer_output in layer_outputs(output, state.output_handles.as_slice()) {
         let layer_name = layer_output.name();
-        let powered_on = state.output_power.applied_mode(&layer_name).is_none()
-            || state.output_power.frame_allowed(&layer_name);
+        let powered_on = output_callbacks_allowed(state, &layer_name);
         if !layer_gets_callback(powered_on, state.output_rect_on(&layer_name), answer) {
             continue;
         }
         let layer_refresh = Some(refresh_throttle(layer_output));
         let map = layer_map_for_output(layer_output);
         for layer in map.layers() {
-            send_frames_surface_tree(
-                layer.layer_surface().wl_surface(),
-                layer_output,
-                time,
-                layer_refresh,
-                |_, _| Some(layer_output.clone()),
-            );
+            let surface = layer.layer_surface().wl_surface();
+            if !has_pending_frame_callback(surface) {
+                continue;
+            }
+            send_frames_surface_tree(surface, layer_output, time, layer_refresh, |_, _| {
+                Some(layer_output.clone())
+            });
         }
+    }
+    // Session-lock surfaces: the locker draws on each locked output and needs its callbacks while locked.
+    // Gated like the layers above (powered, and answered by this pass), paced by its own output.
+    for locked in &state.locked_outputs {
+        let lock_output = state.output_handle_ref(&locked.output_name);
+        let powered_on = output_callbacks_allowed(state, &locked.output_name);
+        let rect = state.output_rect_on(&locked.output_name);
+        if !layer_gets_callback(powered_on, rect, answer) {
+            continue;
+        }
+        let surface = locked.surface.wl_surface();
+        if !has_pending_frame_callback(surface) {
+            continue;
+        }
+        let lock_refresh = Some(refresh_throttle(lock_output));
+        send_frames_surface_tree(surface, lock_output, time, lock_refresh, |_, _| {
+            Some(lock_output.clone())
+        });
     }
     render::send_cursor_frame(state, time);
 }
@@ -1123,17 +1204,55 @@ mod tests {
         assert!(second >= first, "monotonic clock never steps backwards");
         assert!(first > std::time::Duration::ZERO);
     }
+
+    /// A layer or lock surface wakes its own output only when that output is powered and the surface owes
+    /// a callback; a powered-off output or a surface owing nothing wakes nothing.
+    #[test]
+    fn layer_and_lock_surfaces_wake_only_their_powered_owing_output() {
+        let rect = Rect {
+            x: 1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        assert_eq!(super::owed_output_frame(true, true, rect), Some(Some(rect)));
+        assert_eq!(super::owed_output_frame(true, false, rect), None);
+        assert_eq!(
+            super::owed_output_frame(false, true, rect),
+            None,
+            "powered off"
+        );
+    }
 }
 
 #[cfg(test)]
 mod cover_throttle_tests {
     use super::{
         COVER_GRACE_FRAMES, ThrottleFacts, covered_by_opaque_above, covered_throttle_step,
+        pass_plan,
     };
     use crate::model::Rect;
 
     const BIG: Rect = Rect::new(0, 0, 1000, 800);
     const SMALL: Rect = Rect::new(100, 100, 200, 200);
+
+    #[test]
+    fn hidden_window_is_answered_every_pass_for_liveness() {
+        // Hidden (seen = None) is answered even by a scoped pass that woke no output for it.
+        let elsewhere = [Rect::new(5000, 5000, 10, 10)];
+        assert_eq!(pass_plan(None, Some(&elsewhere)), Some(true));
+        assert_eq!(pass_plan(None, None), Some(true));
+    }
+
+    #[test]
+    fn visible_window_follows_the_scoped_answer() {
+        let woken = [SMALL];
+        assert_eq!(pass_plan(Some(Some(BIG)), Some(&woken)), Some(false));
+        let elsewhere = [Rect::new(5000, 5000, 10, 10)];
+        assert_eq!(pass_plan(Some(Some(BIG)), Some(&elsewhere)), None);
+        // An unknown window is always answered.
+        assert_eq!(pass_plan(Some(None), Some(&elsewhere)), Some(false));
+    }
 
     fn covered_facts() -> ThrottleFacts {
         ThrottleFacts {

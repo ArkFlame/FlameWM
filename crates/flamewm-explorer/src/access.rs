@@ -484,15 +484,17 @@ mod tests {
         fs::write(outer.join("a.txt"), b"x").unwrap();
         // Read without search: readdir works, but stat of each child is refused.
         fs::set_permissions(&outer, fs::Permissions::from_mode(0o400)).unwrap();
-        let mut names = Vec::new();
+        let mut rows = Vec::new();
         let result = crate::list_directory_streamed(&outer, true, |batch| {
-            names.extend(
-                batch
-                    .into_iter()
-                    .map(|entry| (entry.name, entry.directory, entry.locked)),
-            );
+            rows.extend(batch);
             true
         });
+        // The lock badge is a fill fact: the streamed rows are typed, then the fill stats each one.
+        crate::fill_entry_facts_cancellable(&mut rows, || 0..0, |_| true, || false);
+        let mut names: Vec<(String, bool, bool)> = rows
+            .into_iter()
+            .map(|entry| (entry.name, entry.directory, entry.locked))
+            .collect();
         fs::set_permissions(&outer, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(
             result.is_ok(),

@@ -53,6 +53,7 @@ mod location;
 mod nav;
 mod nodes;
 mod pager;
+mod probe_worker;
 mod render_backend_row;
 mod search_field;
 mod sliders;
@@ -149,6 +150,10 @@ pub struct SettingsApplication<T: ControlTransport> {
     /// Index of the installed application offered by the Startup picker.
     startup_pick: usize,
     file_manager_label: String,
+    /// Background `mimeapps.list` read behind `file_manager_label`; refreshes never read it inline.
+    file_manager_probe: probe_worker::ProbeWorker<Result<String, String>>,
+    /// Background Rendering "Check" child; `render_probe` shows its line once it lands.
+    render_probe_worker: probe_worker::ProbeWorker<String>,
     /// Planned arrangement sent to the WM; persisted only when its transaction is kept.
     pending_arrangement: Option<display_layout::Arrangement>,
     /// Pointer drag on a canvas node, between press and release.

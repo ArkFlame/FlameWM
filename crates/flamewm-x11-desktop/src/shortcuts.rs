@@ -5,9 +5,11 @@
 //! can be tested with fakes. The X side effects live behind [`GrabBackend`];
 //! [`XGrabBackend`] is the only implementation that touches the server.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use flamewm_api::shortcuts::{ACTION_KEYBOARD_MOVE, ACTION_KEYBOARD_RESIZE, KeyBinding};
+use flamewm_api::shortcuts::{
+    ACTION_KEYBOARD_MOVE, ACTION_KEYBOARD_RESIZE, ACTION_WINDOW_CLOSE, KeyBinding,
+};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
@@ -332,7 +334,7 @@ pub trait GrabBackend {
 #[derive(Debug, Default)]
 pub struct ShortcutGrabs {
     active: Vec<Entry>,
-    staged: Option<Vec<Entry>>,
+    staged: Option<Vec<Vec<Entry>>>,
     /// Set when a failed commit could not re-establish the previous grabs.
     degraded: bool,
 }
@@ -381,46 +383,42 @@ impl ShortcutGrabs {
             backend.ungrab(entry.grab);
         }
         let mut granted: Vec<Entry> = Vec::new();
-        let mut skipped: BTreeSet<String> = BTreeSet::new();
-        for entry in next {
-            if skipped.contains(&entry.action) {
-                continue;
-            }
-            if !entry.server_grab {
-                granted.push(entry);
-                continue;
-            }
-            match backend.grab(entry.grab) {
-                Ok(()) => granted.push(entry),
-                Err(error) if entry.optional || error.code == ErrorCode::Conflict => {
-                    eprintln!(
-                        "flamewm: shortcut for {} was not grabbed: {}",
-                        entry.action, error.message
-                    );
-                    // A binding is all-or-nothing across its NumLock/CapsLock variants.
-                    let (dropped, kept): (Vec<_>, Vec<_>) =
-                        granted.into_iter().partition(|g| g.action == entry.action);
-                    for dropped_entry in dropped.iter().filter(|g| g.server_grab) {
-                        backend.ungrab(dropped_entry.grab);
-                    }
-                    granted = kept;
-                    skipped.insert(entry.action);
+        for binding in next {
+            let start = granted.len();
+            for entry in binding {
+                if !entry.server_grab {
+                    granted.push(entry);
+                    continue;
                 }
-                Err(error) => {
-                    for granted_entry in granted.iter().filter(|g| g.server_grab) {
-                        backend.ungrab(granted_entry.grab);
-                    }
-                    let restored = self.regrab_active(backend);
-                    return Err(match restored {
-                        Ok(()) => error,
-                        Err(restore_error) => {
-                            self.degraded = true;
-                            FlameError::new(
-                                error.code,
-                                format!("{}; {}", error.message, restore_error.message),
-                            )
+                match backend.grab(entry.grab) {
+                    Ok(()) => granted.push(entry),
+                    Err(error) if entry.optional || error.code == ErrorCode::Conflict => {
+                        eprintln!(
+                            "flamewm: shortcut for {} was not grabbed: {}",
+                            entry.action, error.message
+                        );
+                        // Drop this chord's variants, not other chords for the same action.
+                        for dropped in granted.drain(start..).filter(|g| g.server_grab) {
+                            backend.ungrab(dropped.grab);
                         }
-                    });
+                        break;
+                    }
+                    Err(error) => {
+                        for granted_entry in granted.iter().filter(|g| g.server_grab) {
+                            backend.ungrab(granted_entry.grab);
+                        }
+                        let restored = self.regrab_active(backend);
+                        return Err(match restored {
+                            Ok(()) => error,
+                            Err(restore_error) => {
+                                self.degraded = true;
+                                FlameError::new(
+                                    error.code,
+                                    format!("{}; {}", error.message, restore_error.message),
+                                )
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -464,8 +462,8 @@ impl ShortcutGrabs {
 fn build_staged(
     desired: &BTreeMap<String, KeyBinding>,
     lookup: &dyn KeycodeLookup,
-) -> FlameResult<Vec<Entry>> {
-    let mut staged: Vec<Entry> = Vec::new();
+) -> FlameResult<Vec<Vec<Entry>>> {
+    let mut staged = Vec::new();
     let mut owners: BTreeMap<Grab, (String, u32)> = BTreeMap::new();
     for (action, binding) in desired {
         let Some(value) = binding.0.as_deref() else {
@@ -486,15 +484,28 @@ fn build_staged(
             );
             continue;
         }
-        for entry in entries {
+        for entry in &entries {
             if let Some((other, _)) = owners.insert(entry.grab, (action.clone(), chord.keysym)) {
                 return Err(FlameError::new(
                     ErrorCode::Conflict,
                     format!("shortcut for {action} conflicts with {other}"),
                 ));
             }
-            staged.push(entry);
         }
+        staged.push(entries);
+    }
+    // Match Wayland: Alt+F4 closes only when no configured binding owns the chord.
+    let fallback = parse_binding("Alt+F4")?;
+    if let Ok(entries) = resolve(ACTION_WINDOW_CLOSE, fallback, lookup)
+        && entries.iter().all(|entry| {
+            !owners.contains_key(&entry.grab)
+                && !owners.contains_key(&Grab {
+                    sync: true,
+                    ..entry.grab
+                })
+        })
+    {
+        staged.push(entries);
     }
     Ok(staged)
 }
@@ -591,6 +602,7 @@ mod tests {
             map.insert(keysym_for_name("F4").unwrap(), vec![70]);
             map.insert(keysym_for_name("a").unwrap(), vec![38]);
             map.insert(keysym_for_name("A").unwrap(), vec![38]);
+            map.insert(keysym_for_name("q").unwrap(), vec![24]);
             Self(map)
         }
     }
@@ -663,7 +675,10 @@ mod tests {
         assert_eq!(grabs.action_for_key(133, 0), Some("Start"));
         assert!(backend.held.iter().all(|grab| grab.keycode != 133));
         assert!(backend.held.contains(&base_grab(38, MOD_SUPER)));
-        assert_eq!(backend.grab_calls, 4);
+        // Super+a x4 lock variants, plus the Alt+F4 fallback x4 that build_staged always
+        // stages when no configured binding owns it. The bare Super binding adds none.
+        assert_eq!(backend.grab_calls, 8);
+        assert!(backend.held.contains(&base_grab(70, MOD_ALT)));
     }
 
     #[test]
@@ -754,14 +769,18 @@ mod tests {
         let lookup = FakeLookup::standard();
         let mut backend = FakeBackend::default();
         let mut grabs = ShortcutGrabs::new();
-        install(&mut grabs, &mut backend, &[("WindowClose", "Alt+F4")]);
+        install(
+            &mut grabs,
+            &mut backend,
+            &[(ACTION_WINDOW_CLOSE, "Super+Q")],
+        );
 
         grabs
             .prepare(&desired(&[("WindowClose", "Ctrl+Super+Up")]), &lookup)
             .unwrap();
         grabs.commit(&mut backend).unwrap();
 
-        assert!(!backend.held.contains(&base_grab(70, MOD_ALT)));
+        assert!(!backend.held.contains(&base_grab(24, MOD_SUPER)));
         assert!(
             backend
                 .held
@@ -771,7 +790,8 @@ mod tests {
             grabs.action_for_key(111, MOD_CONTROL | MOD_SUPER),
             Some("WindowClose")
         );
-        assert_eq!(grabs.action_for_key(70, MOD_ALT), None);
+        assert_eq!(grabs.action_for_key(24, MOD_SUPER), None);
+        assert_eq!(grabs.action_for_key(70, MOD_ALT), Some(ACTION_WINDOW_CLOSE));
     }
 
     #[test]
@@ -877,15 +897,66 @@ mod tests {
     }
 
     #[test]
-    fn lock_state_does_not_prevent_dispatch() {
+    fn default_alt_f4_is_grabbed_alongside_super_q() {
         let mut backend = FakeBackend::default();
         let mut grabs = ShortcutGrabs::new();
-        install(&mut grabs, &mut backend, &[("WindowClose", "Alt+F4")]);
+        install(
+            &mut grabs,
+            &mut backend,
+            &[(ACTION_WINDOW_CLOSE, "Super+Q")],
+        );
+        for locks in [0, MOD_LOCK, MOD_NUM_LOCK, LOCK_BITS] {
+            assert!(backend.held.contains(&base_grab(70, MOD_ALT | locks)));
+            assert_eq!(
+                grabs.action_for_key(70, MOD_ALT | locks),
+                Some(ACTION_WINDOW_CLOSE)
+            );
+        }
         assert_eq!(
-            grabs.action_for_key(70, MOD_ALT | MOD_NUM_LOCK),
-            Some("WindowClose")
+            grabs.action_for_key(24, MOD_SUPER),
+            Some(ACTION_WINDOW_CLOSE)
         );
         assert_eq!(grabs.action_for_key(70, 0), None);
+        assert_eq!(grabs.action_for_key(70, MOD_ALT | MOD_SHIFT), None);
+    }
+
+    #[test]
+    fn configured_alt_f4_takes_precedence() {
+        let mut backend = FakeBackend::default();
+        let mut grabs = ShortcutGrabs::new();
+        install(
+            &mut grabs,
+            &mut backend,
+            &[
+                (ACTION_WINDOW_CLOSE, "Super+Q"),
+                (ACTION_KEYBOARD_MOVE, "alt+f4"),
+            ],
+        );
+        assert_eq!(
+            grabs.action_for_key(70, MOD_ALT),
+            Some(ACTION_KEYBOARD_MOVE)
+        );
+        assert_eq!(backend.grab_calls, 8);
+    }
+
+    #[test]
+    fn fallback_conflict_does_not_remove_configured_close_chord() {
+        let mut backend = FakeBackend {
+            fail_on: Some(base_grab(70, MOD_ALT | MOD_LOCK)),
+            ..FakeBackend::default()
+        };
+        let mut grabs = ShortcutGrabs::new();
+        install(
+            &mut grabs,
+            &mut backend,
+            &[(ACTION_WINDOW_CLOSE, "Super+Q")],
+        );
+        assert!(!backend.held.iter().any(|grab| grab.keycode == 70));
+        assert_eq!(grabs.action_for_key(70, MOD_ALT), None);
+        assert_eq!(
+            grabs.action_for_key(24, MOD_SUPER),
+            Some(ACTION_WINDOW_CLOSE)
+        );
     }
 
     #[test]
@@ -1032,7 +1103,11 @@ mod tests {
             eprintln!("{entry:?}");
         }
 
-        for entry in grabs.active() {
+        for entry in grabs
+            .active()
+            .iter()
+            .filter(|entry| entry.action != ACTION_WINDOW_CLOSE)
+        {
             assert_eq!(entry.grab.keycode, d, "both bindings grab the d key");
             let stripped = entry.grab.modifiers & !LOCK_BITS;
             let expected = match entry.action.as_str() {

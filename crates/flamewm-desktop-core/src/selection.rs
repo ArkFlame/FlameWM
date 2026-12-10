@@ -2,11 +2,23 @@ use std::collections::BTreeSet;
 
 use flamewm_api::Rect;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct SelectionModel {
     selected: BTreeSet<String>,
     border_opacity: u8,
     rubber: Option<Rect>,
+    /// Bumped by every mutation of `selected`. A rubber basis records it, so "the selection is still
+    /// the one the band last applied" is one integer compare instead of a pass over the ids.
+    revision: u64,
+}
+
+/// Equality is the selection itself; `revision` is bookkeeping and never makes two models differ.
+impl PartialEq for SelectionModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.selected == other.selected
+            && self.border_opacity == other.border_opacity
+            && self.rubber == other.rubber
+    }
 }
 
 impl Default for SelectionModel {
@@ -15,6 +27,7 @@ impl Default for SelectionModel {
             selected: BTreeSet::new(),
             border_opacity: 60,
             rubber: None,
+            revision: 0,
         }
     }
 }
@@ -25,8 +38,15 @@ impl SelectionModel {
         self.border_opacity
     }
 
+    /// Changes whenever the selected ids change. Compare, never interpret.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn select(&mut self, id: impl Into<String>) {
         self.selected.insert(id.into());
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Right-click targets one entry: discard any rubber multi-selection and
@@ -34,14 +54,17 @@ impl SelectionModel {
     pub fn select_exclusive(&mut self, id: impl Into<String>) {
         self.selected.clear();
         self.selected.insert(id.into());
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn deselect(&mut self, id: &str) {
         self.selected.remove(id);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn clear(&mut self) {
         self.selected.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     #[must_use]

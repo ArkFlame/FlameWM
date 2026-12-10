@@ -47,13 +47,10 @@ impl ShellLoop {
         if results.is_empty() {
             return;
         }
-        // Exact-target completion: worker result -> wake -> reactor ->
-        // verify (key + generation + view epoch) -> cache -> mutate the
-        // matching image node on every per-output panel, then redraw each
-        // surface. The slot binding is shared because each output projects
-        // the same task model and image key.
-        let mut need_panel = false;
+        let mut dirty_panels = Vec::new();
         let mut need_submenu = false;
+        // Each panel projects its own task-icon edge; only panels at this result's edge may
+        // take it (no cross-scale paint). Tray slots use the tray edge.
         let panel_edges: Vec<(flamewm_ui_x11::SurfaceHandle, u32)> = {
             let snapshot = self.shell.snapshot();
             self.surfaces
@@ -99,8 +96,6 @@ impl ShellLoop {
             };
             match surface {
                 DependentSurface::Panel => {
-                    // Each panel projects its own icon edge; only panels at
-                    // this result's edge may take it (no cross-scale paint).
                     for (handle, task_edge) in &panel_edges {
                         // Tray slots project at the tray edge, not the task-slot edge.
                         let edge = match res.target {
@@ -111,14 +106,27 @@ impl ShellLoop {
                             continue;
                         }
                         let applied = runtime.with_document(*handle, |document| {
+                            if let IconTarget::TaskSlot(slot) = res.target {
+                                return match self.task_icon_caches.get(handle) {
+                                    Some(cache) => cache.apply_task_icon_result(
+                                        document,
+                                        slot,
+                                        &res.name,
+                                        (res.width, res.height),
+                                        res.generation,
+                                        image.clone(),
+                                    ),
+                                    None => Ok(false),
+                                };
+                            }
                             if apply(document)? {
                                 Ok(true)
                             } else {
                                 async_projection::apply_cached_binding(document, res.target, edge)
                             }
                         });
-                        if matches!(applied, Ok(true)) {
-                            need_panel = true;
+                        if matches!(applied, Ok(true)) && !dirty_panels.contains(handle) {
+                            dirty_panels.push(*handle);
                         }
                     }
                 }
@@ -163,10 +171,8 @@ impl ShellLoop {
                 }
             }
         }
-        if need_panel {
-            for handle in self.surfaces.panel_handles() {
-                let _ = runtime.redraw(handle);
-            }
+        for handle in dirty_panels {
+            let _ = runtime.redraw(handle);
         }
         if need_submenu {
             let _ = runtime.redraw(self.surfaces.start_flyout);

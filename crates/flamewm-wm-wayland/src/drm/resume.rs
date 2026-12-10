@@ -8,6 +8,8 @@ pub(super) fn kept_fd_resume(
 ) -> Result<(), Box<dyn Error>> {
     d.device.activate(false)?;
     d.resume_input();
+    // Power writes are allowed again: one redraw drains any DPMS wake queued while the seat was away.
+    state.request_redraw();
     for out in &mut d.surfaces {
         out.frames.wake();
         out.retry_attempts = 0;
@@ -131,6 +133,8 @@ pub(super) fn rebuild(
     d.paused = false;
     d.retry_scheduled = false;
     d.resume_input();
+    // Power writes are allowed again: one redraw drains any DPMS wake queued while the seat was away.
+    state.request_redraw();
     let handle = d.handle.clone();
     let again = Rc::clone(drm);
     // The replacement device needs its own event source. Remove the old one first: it owns the old

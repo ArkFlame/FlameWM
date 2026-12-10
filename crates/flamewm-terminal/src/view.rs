@@ -336,10 +336,12 @@ impl RunCache {
             // the index, which renumbers the selection, so that case rebuilds. A scrolled-back window also rebuilds:
             // its top row moves from the live grid into packed scrollback, whose trimmed trailing cells no longer
             // match a row shaped from the live line.
+            // Rows edited in the same batch are not a reason to rebuild everything: `changed` already holds them at
+            // their post-scroll positions (the damage bitmap rotates with the content), and the partial path below
+            // marks exactly those rows, so output that writes and scrolls repaints the exposed and edited rows only.
             if shift > 0
                 && shift < rows
                 && options.view_offset == 0
-                && self.changed.is_empty()
                 && self
                     .top
                     .is_some_and(|old| old.checked_add(shift) == Some(top))

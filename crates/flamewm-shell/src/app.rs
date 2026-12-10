@@ -196,7 +196,8 @@ pub(crate) struct ShellLoop {
     /// slots it just projected and only needs the style pass.
     pub(crate) settings_full_reprojection: bool,
     pub(crate) icon_loader: Option<IconLoader>,
-    pub(crate) task_icon_cache: async_projection::TaskIconCache,
+    pub(crate) task_icon_caches:
+        std::collections::HashMap<flamewm_ui_x11::SurfaceHandle, async_projection::TaskIconCache>,
     pub(crate) loader_root: std::path::PathBuf,
     pub(crate) start_view: StartViewNote,
     /// Flyout projection/mapping identity: a stale mapped flyout is unmapped before the next
@@ -359,7 +360,7 @@ impl ShellLoop {
             settings_projection_pending: false,
             settings_full_reprojection: false,
             icon_loader: None,
-            task_icon_cache: Default::default(),
+            task_icon_caches: Default::default(),
             loader_root,
             start_view: StartViewNote::default(),
             start_flyout_note: StartFlyoutNote::default(),

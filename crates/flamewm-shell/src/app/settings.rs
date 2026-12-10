@@ -263,7 +263,7 @@ impl ShellLoop {
             let loader = &mut self.icon_loader;
             let items =
                 crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref());
-            let icon_cache = &mut self.task_icon_cache;
+            let icon_caches = &mut self.task_icon_caches;
             let _ = projection::for_each_panel_record(
                 shell_snapshot,
                 self.surfaces.panel_outputs(),
@@ -274,7 +274,7 @@ impl ShellLoop {
                             view.with_items(items)
                                 .with_task_progress(&self.task_progress),
                             loader.as_mut(),
-                            icon_cache,
+                            icon_caches.entry(handle).or_default(),
                             task_changed,
                         )
                     })

@@ -2,22 +2,22 @@
 
 use std::time::Duration;
 
-use dbus::arg::messageitem::MessageItem;
+use dbus::arg::{ArgType, Iter};
 
 use super::*;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Hints {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Hints<'a> {
     pub(super) urgency: NotificationUrgency,
     pub(super) progress: Option<u8>,
     pub(super) transient: bool,
     pub(super) resident: bool,
-    pub(super) image: Option<NotificationImage>,
-    pub(super) image_path: Option<String>,
-    pub(super) desktop_entry: Option<String>,
+    pub(super) image: Option<RawImage<&'a [u8]>>,
+    pub(super) image_path: Option<&'a str>,
+    pub(super) desktop_entry: Option<&'a str>,
 }
 
-pub(super) fn parse_hints(hints: &dbus::arg::messageitem::MessageItemDict) -> Hints {
+pub(super) fn parse_hints(mut hints: Iter<'_>) -> Hints<'_> {
     let mut parsed = Hints {
         urgency: NotificationUrgency::Normal,
         progress: None,
@@ -27,25 +27,44 @@ pub(super) fn parse_hints(hints: &dbus::arg::messageitem::MessageItemDict) -> Hi
         image_path: None,
         desktop_entry: None,
     };
-    for (key, value) in hints.clone().into_vec() {
-        let MessageItem::Str(key) = key else { continue };
-        let value = unwrap_variant(value);
-        match (key.as_str(), value) {
-            ("urgency", MessageItem::Byte(0)) => parsed.urgency = NotificationUrgency::Low,
-            ("urgency", MessageItem::Byte(1)) => parsed.urgency = NotificationUrgency::Normal,
-            ("urgency", MessageItem::Byte(2)) => parsed.urgency = NotificationUrgency::Critical,
-            ("value", MessageItem::Int32(value)) if (0..=100).contains(&value) => {
-                parsed.progress = Some(value as u8);
+    while let Some(mut entry) = hints.recurse(ArgType::DictEntry) {
+        hints.next();
+        let Ok(key) = entry.read::<&str>() else {
+            continue;
+        };
+        let Some(mut value) = entry.recurse(ArgType::Variant) else {
+            continue;
+        };
+        while let Some(inner) = value.recurse(ArgType::Variant) {
+            value = inner;
+        }
+        match key {
+            "urgency" => match value.get::<u8>() {
+                Some(0) => parsed.urgency = NotificationUrgency::Low,
+                Some(1) => parsed.urgency = NotificationUrgency::Normal,
+                Some(2) => parsed.urgency = NotificationUrgency::Critical,
+                _ => {}
+            },
+            "value" => {
+                if let Some(progress) = value.get::<i32>().filter(|v| (0..=100).contains(v)) {
+                    parsed.progress = Some(progress as u8);
+                }
             }
-            ("transient", MessageItem::Bool(value)) => parsed.transient = value,
-            ("resident", MessageItem::Bool(value)) => parsed.resident = value,
-            ("image-data" | "image_data" | "icon_data", value @ MessageItem::Struct(_)) => {
-                parsed.image = image_data_hint(&value);
+            "transient" => parsed.transient = value.get().unwrap_or(parsed.transient),
+            "resident" => parsed.resident = value.get().unwrap_or(parsed.resident),
+            "image-data" | "image_data" | "icon_data" if value.arg_type() == ArgType::Struct => {
+                parsed.image = RawImage::read(&mut value);
             }
-            ("image-path" | "image_path", MessageItem::Str(path)) => {
-                parsed.image_path = Some(path);
+            "image-path" | "image_path" => {
+                if let Some(path) = value.get::<&str>() {
+                    parsed.image_path = Some(path);
+                }
             }
-            ("desktop-entry", MessageItem::Str(entry)) => parsed.desktop_entry = Some(entry),
+            "desktop-entry" => {
+                if let Some(name) = value.get::<&str>() {
+                    parsed.desktop_entry = Some(name);
+                }
+            }
             // `x-canonical-private-synchronous`, `sound-*`, and unknown hints are ignored.
             _ => {}
         }
@@ -55,12 +74,14 @@ pub(super) fn parse_hints(hints: &dbus::arg::messageitem::MessageItemDict) -> Hi
 
 /// Parses the flat `(key, label, key, label, ...)` array. Returns at most
 /// `MAX_VISIBLE_ACTIONS` visible actions and whether a `default` action was present.
-pub(super) fn parse_actions(items: &[MessageItem]) -> (Vec<NotificationAction>, bool) {
+pub(super) fn parse_actions<'a>(
+    mut items: impl Iterator<Item = &'a str>,
+) -> (Vec<NotificationAction>, bool) {
     let mut actions = Vec::new();
     let mut default_action = false;
-    for pair in items.as_chunks::<2>().0 {
-        let (MessageItem::Str(key), MessageItem::Str(label)) = (&pair[0], &pair[1]) else {
-            continue;
+    while let Some(key) = items.next() {
+        let Some(label) = items.next() else {
+            break;
         };
         if key == DEFAULT_ACTION_KEY {
             default_action = true;
@@ -69,9 +90,16 @@ pub(super) fn parse_actions(items: &[MessageItem]) -> (Vec<NotificationAction>, 
             && key.len() <= MAX_ACTION_KEY_BYTES
         {
             actions.push(NotificationAction {
-                key: key.clone(),
-                label: truncate_to_bytes(sanitize_markup(label), MAX_ACTION_LABEL_BYTES),
+                key: key.to_owned(),
+                label: cap_text(
+                    &sanitize_markup(cap_text(label, MAX_TEXT_BYTES)),
+                    MAX_ACTION_LABEL_BYTES,
+                )
+                .to_owned(),
             });
+        }
+        if default_action && actions.len() == MAX_VISIBLE_ACTIONS {
+            break;
         }
     }
     (actions, default_action)
@@ -83,13 +111,13 @@ pub(super) const MAX_ACTION_KEY_BYTES: usize = 64;
 /// Longest action label kept, in bytes, cut on a character boundary.
 pub(super) const MAX_ACTION_LABEL_BYTES: usize = 256;
 
-fn truncate_to_bytes(mut text: String, max: usize) -> String {
+fn cap_text(text: &str, max: usize) -> &str {
     if text.len() > max {
         let mut end = max;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        text.truncate(end);
+        return &text[..end];
     }
     text
 }
@@ -173,13 +201,6 @@ pub(super) fn push_decoded(out: &mut String, text: &str) {
         }
     }
     out.push_str(rest);
-}
-
-pub(super) fn unwrap_variant(value: MessageItem) -> MessageItem {
-    match value {
-        MessageItem::Variant(value) => unwrap_variant(*value),
-        value => value,
-    }
 }
 
 /// Spec `expire_timeout`: 0 never expires, -1 uses the server default, otherwise milliseconds.

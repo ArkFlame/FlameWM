@@ -129,7 +129,7 @@ impl Application {
             window: (WIDTH as f32, HEIGHT as f32),
             message: "Monitoring active · updates every second".into(),
             actions,
-            window_visible: true,
+            window_visible: false,
         }
     }
     pub(super) fn accept(&mut self, snapshot: model::Snapshot) {

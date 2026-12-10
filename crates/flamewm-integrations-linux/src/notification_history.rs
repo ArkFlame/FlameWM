@@ -4,7 +4,12 @@
 //! through [`NotificationHistory::record`], which decides whether a transient popup may show.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use rustix::fs::{Mode, OFlags};
 
 use crate::notifications::{NotificationUrgency, NotificationView};
 
@@ -287,6 +292,18 @@ const MAX_PERSISTED_MUTE_CHARS: usize = 255;
 /// Rewrite the snapshot once appended entry lines reach three quarters of the file cap.
 const HISTORY_COMPACT_BYTES: u64 = MAX_HISTORY_FILE_BYTES * 3 / 4;
 
+fn open_history(path: &Path, access: OFlags) -> Option<File> {
+    let fd = rustix::fs::open(
+        path,
+        access | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = File::from(fd);
+    let metadata = file.metadata().ok()?;
+    (metadata.is_file() && metadata.uid() == rustix::process::geteuid().as_raw()).then_some(file)
+}
+
 impl NotificationHistory {
     /// Serializes entries (oldest first), DND, and mutes as line-oriented, tab-separated text.
     #[must_use]
@@ -332,7 +349,7 @@ impl NotificationHistory {
         let mut dropped = false;
         let mut entry_lines = 0;
         for line in lines {
-            let fields: Vec<&str> = line.split('\t').collect();
+            let fields: Vec<&str> = line.splitn(8, '\t').collect();
             match fields.as_slice() {
                 ["dnd", value] => history.dnd = *value == "1",
                 ["mute", app] => {
@@ -390,31 +407,34 @@ impl NotificationHistory {
     /// Loads from `path`. A missing, oversized, or unreadable file yields an empty history.
     #[must_use]
     pub fn load_file(path: &std::path::Path, capacity: usize) -> Self {
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return Self::new(capacity);
-        };
-        if metadata.len() > MAX_HISTORY_FILE_BYTES {
-            return Self::new(capacity);
-        }
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let mut history = Self::decode(&text, capacity);
-                // A torn final append is ignored by `decode`; rewrite before appending again.
-                // A bad header also decodes to an empty history and must be rewritten, otherwise
-                // appending to it would hide every subsequent record from the next load.
-                // Keep decode's flag for dropped lines (mute cap, malformed, evicted entries).
-                history.needs_compaction |= !text.starts_with(HISTORY_HEADER)
-                    || !text.ends_with('\n')
-                    || text.len() as u64 > MAX_HISTORY_FILE_BYTES;
-                history
+        if let Some(file) = open_history(path, OFlags::RDONLY) {
+            let mut bytes = Vec::new();
+            if file
+                .take(MAX_HISTORY_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_ok()
+                && bytes.len() as u64 <= MAX_HISTORY_FILE_BYTES
+            {
+                // Invalid UTF-8 damages only the bytes it touches: lossy decoding keeps every
+                // intact line, instead of discarding the whole file and rewriting it empty later.
+                let text = String::from_utf8_lossy(&bytes);
+                let text: &str = &text;
+                let complete = text.ends_with('\n');
+                let valid = if complete {
+                    text
+                } else {
+                    text.rsplit_once('\n').map_or("", |(prefix, _)| prefix)
+                };
+                let mut history = Self::decode(valid, capacity);
+                history.needs_compaction |= !complete
+                    || valid.lines().next() != Some(HISTORY_HEADER)
+                    || std::str::from_utf8(&bytes).is_err();
+                return history;
             }
-            Err(_) => {
-                // Non-UTF8 bytes cannot be decoded at all; never append to them.
-                let mut history = Self::new(capacity);
-                history.needs_compaction = true;
-                history
-            }
         }
+        let mut history = Self::new(capacity);
+        history.needs_compaction = true;
+        history
     }
 
     /// Persists changes since the last save. Entry-only changes append one line per new entry;
@@ -424,27 +444,30 @@ impl NotificationHistory {
         if self.revision == self.saved_revision {
             return Ok(());
         }
-        let len = std::fs::metadata(path).ok().map(|metadata| metadata.len());
-        let mut append = String::new();
         if !self.needs_compaction && self.layout == self.saved_layout {
-            if let Some(len) = len {
-                if len <= HISTORY_COMPACT_BYTES {
-                    append = self.pending_entry_lines();
-                    if len + append.len() as u64 > MAX_HISTORY_FILE_BYTES {
-                        append.clear();
+            if let Some(mut file) = open_history(path, OFlags::WRONLY | OFlags::APPEND) {
+                let metadata = file.metadata()?;
+                if metadata.mode() & 0o777 == 0o600
+                    && metadata.nlink() == 1
+                    && (1..=HISTORY_COMPACT_BYTES).contains(&metadata.len())
+                {
+                    let append = self.pending_entry_lines();
+                    if !append.is_empty()
+                        && metadata.len() + append.len() as u64 <= MAX_HISTORY_FILE_BYTES
+                    {
+                        if let Err(error) = file
+                            .write_all(append.as_bytes())
+                            .and_then(|()| file.sync_data())
+                        {
+                            self.needs_compaction = true;
+                            return Err(error);
+                        }
+                        self.saved_seq = self.next_seq.saturating_sub(1);
+                        self.saved_revision = self.revision;
+                        return Ok(());
                     }
                 }
             }
-        }
-        if !append.is_empty() {
-            let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-            if let Err(error) = file.write_all(append.as_bytes()) {
-                self.needs_compaction = true;
-                return Err(error);
-            }
-            self.saved_seq = self.next_seq.saturating_sub(1);
-            self.saved_revision = self.revision;
-            return Ok(());
         }
         self.save_snapshot(path)
     }
@@ -829,6 +852,30 @@ mod tests {
         assert_eq!(summaries, ["m4", "m3", "m2"]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn invalid_utf8_line_keeps_intact_entries_and_flags_rewrite() {
+        let dir = test_dir("utf8");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("history.tsv");
+        let mut bytes = format!("{HISTORY_HEADER}\n").into_bytes();
+        bytes.extend_from_slice(b"entry\t1\t1\tn\tmail\tfirst\t\n");
+        bytes.extend_from_slice(b"entry\t2\t2\tn\tmail\tbad\xff\xfe\t\n");
+        bytes.extend_from_slice(b"entry\t3\t3\tn\tmail\tthird\t\n");
+        std::fs::write(&path, &bytes).expect("write history");
+
+        let loaded = NotificationHistory::load_file(&path, 8);
+        let summaries: Vec<&str> = loaded
+            .entries()
+            .map(|entry| entry.view.summary.as_str())
+            .collect();
+        assert_eq!(summaries.len(), 3, "no intact entry is discarded");
+        assert_eq!(summaries[0], "third");
+        assert_eq!(summaries[2], "first");
+        assert!(loaded.needs_compaction, "a damaged file is rewritten clean");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn decode_rejects_unknown_header() {
         let restored = NotificationHistory::decode("other-format\nentry\t1\tn\ta\tb\tc\n", 5);
@@ -867,6 +914,32 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_does_not_follow_symlinks_or_append_to_public_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = test_dir("private");
+        let target = dir.join("target.tsv");
+        let link = dir.join("history.tsv");
+        let mut history = NotificationHistory::new(4);
+        history.record(view("mail", "first", NotificationUrgency::Normal), 1);
+        history.save_file(&target).unwrap();
+        let original = std::fs::read_to_string(&target).unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(NotificationHistory::load_file(&link, 4).is_empty());
+
+        history.record(view("mail", "second", NotificationUrgency::Normal), 2);
+        history.save_file(&link).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+        assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
+
+        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o644)).unwrap();
+        history.record(view("mail", "third", NotificationUrgency::Normal), 3);
+        history.save_file(&link).unwrap();
+        assert_eq!(std::fs::metadata(&link).unwrap().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

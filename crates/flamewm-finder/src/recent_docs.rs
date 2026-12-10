@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 /// Most local paths kept from the file.
-const MAX_DOCS: usize = 200;
+pub(super) const MAX_DOCS: usize = 200;
 
 /// Starts `load` on its own thread and returns at once. The receiver yields the list when the file
 /// has been read, so a slow or stalled file never blocks the caller. Precedent: the imageviewer

@@ -193,6 +193,7 @@ pub(crate) fn is_menu_action(action: &str) -> bool {
             | "rename.cancel"
             | "entry.shortcut"
             | "entry.convert"
+            | "entry.properties"
             | "entry.delete"
             | "confirm.trash"
             | "confirm.cancel"

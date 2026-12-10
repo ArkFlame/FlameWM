@@ -11,7 +11,7 @@ pub struct SampleGate {
 impl Default for SampleGate {
     fn default() -> Self {
         Self {
-            visible: Mutex::new(true),
+            visible: Mutex::new(false),
             changed: Condvar::new(),
         }
     }
@@ -65,13 +65,13 @@ mod tests {
     #[test]
     fn visible_gate_never_blocks() {
         let gate = SampleGate::default();
+        gate.set_visible(true);
         assert!(gate.wait_visible(|| true));
     }
 
     #[test]
     fn obscured_sampler_sleeps_until_uncovered_then_resumes() {
         let gate = Arc::new(SampleGate::default());
-        gate.set_visible(false);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = {
             let gate = Arc::clone(&gate);

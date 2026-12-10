@@ -3,11 +3,12 @@
 //! one read form one batch: they are applied to the shared index under a single write lock, and
 //! `on_change` runs once for the batch.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 
@@ -27,31 +28,11 @@ fn watch_flags() -> WatchFlags {
         | WatchFlags::MOVED_FROM
         | WatchFlags::MOVED_TO
         | WatchFlags::CLOSE_WRITE
+        | WatchFlags::ATTRIB
         | WatchFlags::DELETE_SELF
         | WatchFlags::MOVE_SELF
         | WatchFlags::ONLYDIR
         | WatchFlags::DONT_FOLLOW
-}
-
-/// True when `path` is `prefix` itself or lies below it, compared by whole path components.
-fn is_under(path: &Path, prefix: &Path) -> bool {
-    path.starts_with(prefix)
-}
-
-/// True when `path` equals one of `roots` or lies below one of them. Checks the path and each of
-/// its ancestors with a hash lookup, so a commit costs O(depth) per entry instead of O(roots).
-/// Matches whole components only: `/a/proj` is not under `/a/pro`.
-fn under_any(path: &str, roots: &HashSet<&str>) -> bool {
-    if roots.is_empty() {
-        return false;
-    }
-    if roots.contains(path) {
-        return true;
-    }
-    path.bytes()
-        .enumerate()
-        .filter(|&(_, byte)| byte == b'/')
-        .any(|(at, _)| roots.contains(if at == 0 { "/" } else { &path[..at] }))
 }
 
 struct Event {
@@ -60,36 +41,41 @@ struct Event {
     name: Option<String>,
 }
 
-enum Op {
-    Upsert(Entry),
-    Remove,
+struct Change {
+    reload: bool,
+    tree: bool,
 }
 
-/// Changes gathered from one read. The last operation on a path wins; removed folders take
-/// their whole subtree.
+/// Resolve final state once per path, after collecting events. An affected subtree subsumes its
+/// children's events, including events queued against watches at its old location.
 #[derive(Default)]
 struct Batch {
-    ops: HashMap<String, Op>,
-    trees: Vec<String>,
+    paths: BTreeMap<String, Change>,
     overflow: bool,
-    truncated: bool,
 }
 
 impl Batch {
-    fn upsert(&mut self, entry: Entry) {
-        self.ops.insert(entry.path.clone(), Op::Upsert(entry));
+    fn record(&mut self, path: String, reload: bool, tree: bool) {
+        let change = self.paths.entry(path).or_insert(Change { reload, tree });
+        change.reload = reload;
+        change.tree |= tree;
     }
+}
 
-    fn remove(&mut self, path: String) {
-        self.ops.insert(path, Op::Remove);
-    }
+fn beneath(path: &Path, roots: &HashSet<&str>, include_self: bool) -> bool {
+    !roots.is_empty()
+        && path
+            .ancestors()
+            .skip(usize::from(!include_self))
+            .any(|ancestor| ancestor.to_str().is_some_and(|text| roots.contains(text)))
+}
 
-    fn remove_tree(&mut self, path: String) {
-        let root = Path::new(&path);
-        self.ops.retain(|key, _| !is_under(Path::new(key), root));
-        self.ops.insert(path.clone(), Op::Remove);
-        self.trees.push(path);
-    }
+fn depth(path: &Path, roots: &[PathBuf]) -> Option<usize> {
+    roots
+        .iter()
+        .filter_map(|root| path.strip_prefix(root).ok())
+        .map(|relative| relative.components().count())
+        .min()
 }
 
 #[derive(Default)]
@@ -123,28 +109,24 @@ impl Watcher {
             self.watch(fd, root);
         }
         for entry in entries.iter().filter(|entry| entry.is_dir) {
-            self.watch(fd, Path::new(&entry.path));
-        }
-    }
-
-    /// Indexes a folder created while watching, and watches the folders under it.
-    fn scan(&mut self, fd: &OwnedFd, dir: &Path, batch: &mut Batch, budget: usize) {
-        let found = index::walk(
-            &[dir.to_path_buf()],
-            budget,
-            index::MAX_DEPTH,
-            index::WALK_BUDGET,
-        );
-        batch.truncated |= found.truncated;
-        for entry in found.entries {
-            if entry.is_dir {
-                self.watch(fd, Path::new(&entry.path));
+            let path = Path::new(&*entry.path);
+            if depth(path, roots).is_some_and(|depth| depth < index::MAX_DEPTH) {
+                self.watch(fd, path);
             }
-            batch.upsert(entry);
         }
     }
 
-    fn collect(&mut self, fd: &OwnedFd, batch: &mut Batch, budget: usize, event: Event) {
+    fn unwatch(&mut self, fd: &OwnedFd, mut remove: impl FnMut(&Path) -> bool) {
+        self.dirs.retain(|&wd, path| {
+            if !remove(path) {
+                return true;
+            }
+            let _ = inotify::remove_watch(fd.as_fd(), wd);
+            false
+        });
+    }
+
+    fn collect(&mut self, batch: &mut Batch, event: Event) {
         if event.flags.contains(ReadFlags::QUEUE_OVERFLOW) {
             batch.overflow = true;
             return;
@@ -153,7 +135,7 @@ impl Watcher {
             self.dirs.remove(&event.wd);
             return;
         }
-        let Some(dir) = self.dirs.get(&event.wd).cloned() else {
+        let Some(dir) = self.dirs.get(&event.wd) else {
             return;
         };
         if event
@@ -161,7 +143,8 @@ impl Watcher {
             .intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF)
         {
             if let Some(text) = dir.to_str() {
-                batch.remove_tree(text.to_owned());
+                // The old watch may have moved with its inode. Reconcile the pathname instead.
+                batch.record(text.to_owned(), true, true);
             }
             return;
         }
@@ -172,29 +155,97 @@ impl Watcher {
             return;
         }
         let path = dir.join(&name);
-        let Some(text) = path.to_str().map(str::to_owned) else {
+        let Some(text) = path.to_str().filter(|text| !text.contains(['\t', '\n'])) else {
             return;
         };
-        if event
+        let removed = event
             .flags
-            .intersects(ReadFlags::DELETE | ReadFlags::MOVED_FROM)
-        {
-            batch.remove_tree(text.clone());
+            .intersects(ReadFlags::DELETE | ReadFlags::MOVED_FROM);
+        let created = event
+            .flags
+            .intersects(ReadFlags::CREATE | ReadFlags::MOVED_TO);
+        let updated = event
+            .flags
+            .intersects(ReadFlags::CLOSE_WRITE | ReadFlags::ATTRIB);
+        if removed || created || updated {
+            batch.record(
+                text.to_owned(),
+                !removed,
+                (removed || created) && event.flags.contains(ReadFlags::ISDIR),
+            );
         }
-        if event
-            .flags
-            .intersects(ReadFlags::CREATE | ReadFlags::MOVED_TO | ReadFlags::CLOSE_WRITE)
-        {
-            match index::stat(&path) {
-                Some(entry) if entry.is_dir => {
-                    self.watch(fd, &path);
-                    batch.upsert(entry);
-                    self.scan(fd, &path, batch, budget);
-                }
-                Some(entry) => batch.upsert(entry),
-                None => batch.remove(text),
+    }
+
+    fn commit(&mut self, fd: &OwnedFd, shared: &Shared, roots: &[PathBuf], batch: Batch) -> bool {
+        let trees: HashSet<&str> = batch
+            .paths
+            .iter()
+            .filter(|(_, change)| change.tree)
+            .map(|(path, _)| path.as_str())
+            .collect();
+        if !trees.is_empty() {
+            self.unwatch(fd, |path| beneath(path, &trees, true));
+        }
+        let mut removals = Vec::new();
+        let mut upserts = Vec::new();
+        let mut scans = Vec::new();
+        let deadline = Instant::now() + index::WALK_BUDGET;
+        for (text, change) in &batch.paths {
+            let path = Path::new(text);
+            if beneath(path, &trees, false) {
+                continue;
+            }
+            let Some(depth) = depth(path, roots).filter(|&depth| depth <= index::MAX_DEPTH) else {
+                continue;
+            };
+            let entry = change.reload.then(|| index::stat(path)).flatten();
+            if change.tree || entry.is_none() {
+                removals.push((text.as_str(), change.tree));
+            }
+            if change.tree
+                && depth < index::MAX_DEPTH
+                && entry.as_ref().is_some_and(|entry| entry.is_dir)
+            {
+                scans.push((path.to_path_buf(), index::MAX_DEPTH - depth));
+            }
+            if let Some(entry) = entry.filter(|_| depth != 0) {
+                upserts.push(entry);
             }
         }
+        let mut truncated = false;
+        let mut room = if scans.is_empty() {
+            0
+        } else {
+            shared.read().scan_room(&removals, &upserts)
+        };
+        for (path, depth) in scans {
+            let (entries, limited) = index::walk_entries(&[path], room, depth, deadline, |dir| {
+                self.watch(fd, dir);
+            });
+            room -= entries.len();
+            upserts.extend(entries);
+            truncated |= limited;
+        }
+        if removals.is_empty() && upserts.is_empty() && !truncated {
+            return false;
+        }
+        let mut index = shared.write();
+        let mut changed = truncated && !index.truncated;
+        index.truncated |= truncated;
+        for (path, tree) in removals {
+            changed |= if tree {
+                index.remove_tree(path)
+            } else {
+                index.remove(path)
+            };
+        }
+        for entry in upserts {
+            changed |= index.upsert(entry);
+        }
+        if changed {
+            index.publish();
+        }
+        changed
     }
 
     /// Reads one batch of events, applies it, and reports whether the index changed.
@@ -205,17 +256,17 @@ impl Watcher {
         shared: &Shared,
         roots: &[PathBuf],
     ) -> io::Result<bool> {
-        let mut events = vec![next_event(reader)?];
-        while events.len() < MAX_EVENTS_PER_STEP && !reader.is_buffer_empty() {
-            events.push(next_event(reader)?);
-        }
-        let budget = index::MAX_ENTRIES.saturating_sub(shared.read().len());
         let mut batch = Batch::default();
-        for event in events {
-            self.collect(fd, &mut batch, budget, event);
+        self.collect(&mut batch, next_event(reader)?);
+        for _ in 1..MAX_EVENTS_PER_STEP {
+            if reader.is_buffer_empty() {
+                break;
+            }
+            self.collect(&mut batch, next_event(reader)?);
         }
         if batch.overflow {
             // The kernel dropped events, so the index is rebuilt from a fresh walk.
+            self.unwatch(fd, |_| true);
             let docs = shared.read().doc_paths.clone();
             let mut fresh = index::walk(
                 roots,
@@ -228,7 +279,7 @@ impl Watcher {
             *shared.write() = fresh;
             return Ok(true);
         }
-        Ok(commit(shared, batch))
+        Ok(self.commit(fd, shared, roots, batch))
     }
 }
 
@@ -239,63 +290,47 @@ fn next_event<Fd: AsFd>(reader: &mut inotify::Reader<'_, Fd>) -> io::Result<Even
         flags: event.events(),
         name: event
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned()),
+            .and_then(|name| name.to_str().ok().map(str::to_owned)),
     })
 }
 
-/// Applies a batch to the shared index. Returns false when nothing changed.
-fn commit(shared: &Shared, batch: Batch) -> bool {
-    if batch.ops.is_empty() && batch.trees.is_empty() && !batch.truncated {
-        return false;
-    }
-    let mut upserts = Vec::new();
-    let mut touched: HashSet<String> = HashSet::new();
-    for (path, op) in batch.ops {
-        match op {
-            Op::Upsert(entry) => {
-                touched.insert(path);
-                upserts.push(entry);
-            }
-            Op::Remove => {
-                touched.insert(path);
-            }
-        }
-    }
-    let trees: HashSet<&str> = batch.trees.iter().map(String::as_str).collect();
-    let mut index = shared.write();
-    if !touched.is_empty() || !trees.is_empty() {
-        index
-            .entries
-            .retain(|entry| !touched.contains(&entry.path) && !under_any(&entry.path, &trees));
-    }
-    let room = index::MAX_ENTRIES.saturating_sub(index.len());
-    if upserts.len() > room {
-        upserts.truncate(room);
-        index.truncated = true;
-    }
-    index.entries.extend(upserts);
-    index.truncated |= batch.truncated;
-    index.finish();
-    true
+/// The inotify descriptor and its watches. Created before the initial walk so that changes made
+/// while the walk runs are queued in the kernel and applied by the first batch.
+pub struct Session {
+    fd: OwnedFd,
+    watcher: Watcher,
 }
 
-/// Runs the watcher until the kernel fails the descriptor. `on_change` runs after each batch that
-/// changed the index. Blocks the calling thread, which is meant to be the index worker.
-pub fn run(shared: Shared, roots: Vec<PathBuf>, mut on_change: impl FnMut()) -> io::Result<()> {
-    let fd = inotify::init(CreateFlags::CLOEXEC)?;
-    let mut watcher = Watcher::default();
-    // Register watches straight from the shared index instead of cloning up to `MAX_ENTRIES`
-    // entries (and their two strings each) only to read the directory paths: this runs once, and
-    // the worker thread is the only writer after the initial walk.
-    {
-        let index = shared.read();
-        watcher.watch_all(&fd, &roots, &index.entries);
+impl Session {
+    /// Opens the descriptor and watches the roots.
+    pub fn new(roots: &[PathBuf]) -> io::Result<Self> {
+        let fd = inotify::init(CreateFlags::CLOEXEC)?;
+        let mut watcher = Watcher::default();
+        for root in roots {
+            watcher.watch(&fd, root);
+        }
+        Ok(Self { fd, watcher })
     }
-    let mut buffer = [MaybeUninit::<u8>::uninit(); BUFFER_BYTES];
-    let mut reader = inotify::Reader::new(&fd, &mut buffer);
-    loop {
-        if watcher.step(&fd, &mut reader, &shared, &roots)? {
-            on_change();
+
+    /// Watches one folder the walk has read. Folders beyond the budget stay unwatched.
+    pub fn watch_dir(&mut self, dir: &Path) {
+        self.watcher.watch(&self.fd, dir);
+    }
+
+    /// Runs the watcher until the kernel fails the descriptor. `on_change` runs after each batch
+    /// that changed the index. Blocks the calling thread, which is meant to be the index worker.
+    pub fn run(
+        mut self,
+        shared: Shared,
+        roots: Vec<PathBuf>,
+        mut on_change: impl FnMut(),
+    ) -> io::Result<()> {
+        let mut buffer = [MaybeUninit::<u8>::uninit(); BUFFER_BYTES];
+        let mut reader = inotify::Reader::new(&self.fd, &mut buffer);
+        loop {
+            if self.watcher.step(&self.fd, &mut reader, &shared, &roots)? {
+                on_change();
+            }
         }
     }
 }
@@ -334,7 +369,7 @@ mod tests {
             .read()
             .entries
             .iter()
-            .map(|e| e.path.clone())
+            .map(|e| e.path.to_string())
             .collect();
         paths.sort();
         paths
@@ -399,20 +434,132 @@ mod tests {
     #[test]
     fn subtree_check_matches_whole_components_only() {
         let roots: HashSet<&str> = ["/home/a/proj"].into_iter().collect();
-        assert!(under_any("/home/a/proj", &roots));
-        assert!(under_any("/home/a/proj/src/main.rs", &roots));
-        assert!(!under_any("/home/a/project", &roots));
-        assert!(!under_any("/home/a/proj2/x", &roots));
-        assert!(!under_any("/home/a", &roots));
-        let root: HashSet<&str> = ["/"].into_iter().collect();
-        assert!(under_any("/anything/at/all", &root));
-        assert!(!under_any("/anything", &HashSet::new()));
+        assert!(beneath(Path::new("/home/a/proj"), &roots, true));
+        assert!(!beneath(Path::new("/home/a/proj"), &roots, false));
+        assert!(beneath(
+            Path::new("/home/a/proj/src/main.rs"),
+            &roots,
+            false
+        ));
+        assert!(!beneath(Path::new("/home/a/project"), &roots, true));
     }
 
     #[test]
     fn an_empty_batch_reports_no_change() {
-        let shared = Shared::default();
-        assert!(!commit(&shared, Batch::default()));
+        let fd = inotify::init(CreateFlags::CLOEXEC).unwrap();
+        assert!(!Watcher::default().commit(&fd, &Shared::default(), &[], Batch::default()));
+    }
+
+    #[test]
+    fn coalesced_events_publish_once_and_skip_no_op_revisions() {
+        let root = scratch("coalesce");
+        let (fd, mut watcher, shared, roots) = setup(&root);
+        let wd = *watcher
+            .dirs
+            .iter()
+            .find(|(_, path)| *path == &root)
+            .unwrap()
+            .0;
+        let file = root.join("notes.txt");
+        fs::write(&file, "new").unwrap();
+        for changed in [true, false] {
+            let revision = shared.read().revision;
+            let mut batch = Batch::default();
+            for flags in [ReadFlags::CREATE, ReadFlags::CLOSE_WRITE, ReadFlags::ATTRIB] {
+                watcher.collect(
+                    &mut batch,
+                    Event {
+                        wd,
+                        flags,
+                        name: Some("notes.txt".into()),
+                    },
+                );
+            }
+            assert_eq!(batch.paths.len(), 1);
+            assert_eq!(watcher.commit(&fd, &shared, &roots, batch), changed);
+            assert_eq!(shared.read().revision != revision, changed);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rename_retains_identity_and_writes_refresh_hard_link_aliases() {
+        let root = scratch("identity");
+        let original = root.join("original.txt");
+        let alias = root.join("alias.txt");
+        let renamed = root.join("renamed.txt");
+        fs::write(&original, "old").unwrap();
+        fs::hard_link(&original, &alias).unwrap();
+        let (fd, mut watcher, shared, roots) = setup(&root);
+        let original_id = shared
+            .read()
+            .entries
+            .iter()
+            .find(|entry| entry.path.as_ref() == original.to_str().unwrap())
+            .unwrap()
+            .file_id();
+        let mut buffer = [MaybeUninit::<u8>::uninit(); BUFFER_BYTES];
+        let mut reader = inotify::Reader::new(&fd, &mut buffer);
+
+        fs::rename(&original, &renamed).unwrap();
+        assert!(watcher.step(&fd, &mut reader, &shared, &roots).unwrap());
+        assert!(!paths(&shared).contains(&original.to_string_lossy().into_owned()));
+        fs::write(&renamed, "updated").unwrap();
+        assert!(watcher.step(&fd, &mut reader, &shared, &roots).unwrap());
+        for path in [&alias, &renamed] {
+            let view = shared.read();
+            let entry = view
+                .entries
+                .iter()
+                .find(|entry| entry.path.as_ref() == path.to_str().unwrap())
+                .unwrap();
+            assert_eq!(entry.size, 7);
+            assert!(original_id.is_some());
+            assert_eq!(entry.file_id(), original_id);
+        }
+
+        fs::remove_file(&renamed).unwrap();
+        fs::write(&renamed, "replacement").unwrap();
+        assert!(watcher.step(&fd, &mut reader, &shared, &roots).unwrap());
+        let view = shared.read();
+        assert_eq!(
+            view.entries
+                .iter()
+                .find(|entry| entry.name() == "alias.txt")
+                .unwrap()
+                .size,
+            7
+        );
+        let replacement = view
+            .entries
+            .iter()
+            .find(|entry| entry.name() == "renamed.txt")
+            .unwrap();
+        assert_ne!(replacement.file_id(), original_id);
+        assert_eq!(replacement.size, 11);
+        drop(view);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn directory_rename_retires_old_paths_and_watches_the_destination() {
+        let root = scratch("directory-rename");
+        let docs = root.join("docs");
+        fs::write(docs.join("old.txt"), "x").unwrap();
+        let (fd, mut watcher, shared, roots) = setup(&root);
+        let mut buffer = [MaybeUninit::<u8>::uninit(); BUFFER_BYTES];
+        let mut reader = inotify::Reader::new(&fd, &mut buffer);
+        let moved = root.join("moved");
+        fs::rename(docs, &moved).unwrap();
+        assert!(watcher.step(&fd, &mut reader, &shared, &roots).unwrap());
+        assert!(paths(&shared).contains(&moved.join("old.txt").to_string_lossy().into_owned()));
+        assert!(!paths(&shared).iter().any(|path| path.contains("/docs")));
+
+        let new = moved.join("new.txt");
+        fs::write(&new, "x").unwrap();
+        assert!(watcher.step(&fd, &mut reader, &shared, &roots).unwrap());
+        assert!(paths(&shared).contains(&new.to_string_lossy().into_owned()));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -429,6 +576,42 @@ mod tests {
             !watcher.watch(&fd, &root.join("docs")),
             "a full budget refuses new watches"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn walk_arms_one_watch_per_folder_and_catches_changes_made_during_it() {
+        let root = scratch("armed");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        let roots = vec![root.clone()];
+        let mut session = Session::new(&roots).unwrap();
+        let mut visits = 0;
+        let shared = Shared::default();
+        *shared.write() = index::walk_watched(
+            &roots,
+            index::MAX_ENTRIES,
+            index::MAX_DEPTH,
+            index::WALK_BUDGET,
+            |dir| {
+                visits += 1;
+                session.watch_dir(dir);
+            },
+        );
+        // Work count: root, docs, a and a/b are each read once and each gets one watch.
+        assert_eq!(visits, 4);
+        assert_eq!(session.watcher.dirs.len(), 4);
+
+        // A file created after the walk is queued by the kernel and applied by the first step.
+        fs::write(root.join("a/b/late.txt"), "x").unwrap();
+        let mut buffer = [MaybeUninit::<u8>::uninit(); BUFFER_BYTES];
+        let mut reader = inotify::Reader::new(&session.fd, &mut buffer);
+        assert!(
+            session
+                .watcher
+                .step(&session.fd, &mut reader, &shared, &roots)
+                .unwrap()
+        );
+        assert!(paths(&shared).iter().any(|p| p.ends_with("late.txt")));
         fs::remove_dir_all(root).unwrap();
     }
 }

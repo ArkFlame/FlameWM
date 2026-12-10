@@ -358,7 +358,7 @@ pub fn run(start: Start) -> Result<(), String> {
         })
         .map_err(|error| error.to_string())?;
     match start {
-        Start::Empty => app.set_status("Open an archive from the file manager", false),
+        Start::Empty => app.set_status("Ready", false),
         Start::Browse(path) => app.open(&path)?,
         Start::Create { out, inputs } => app.start_create(out, inputs)?,
     }
@@ -405,7 +405,9 @@ pub fn run(start: Start) -> Result<(), String> {
                     app.resize(*width, *height);
                     app.paint(doc)
                 }
-                UiControllerEvent::Drag(_) | UiControllerEvent::Visibility { .. } => Ok(()),
+                UiControllerEvent::Drag(_)
+                | UiControllerEvent::Visibility { .. }
+                | UiControllerEvent::FocusLost => Ok(()),
             }
         },
         move |doc| wake_window.borrow_mut().drain(doc),
@@ -836,8 +838,10 @@ impl App {
                 })?;
             }
         }
-        doc.visible("list", !self.create)?;
-        doc.visible("toolbar", !self.create)?;
+        let idle_empty = self.archive.is_none() && !self.create && self.job.is_none();
+        doc.visible("empty", idle_empty)?;
+        doc.visible("list", !self.create && !idle_empty)?;
+        doc.visible("toolbar", !self.create && !idle_empty)?;
         doc.visible("page", !layout.compact)?;
         let (prev, next, selected, all) = if layout.compact {
             ("<", ">", "Selected", "All")

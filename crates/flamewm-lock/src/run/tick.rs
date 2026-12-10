@@ -9,13 +9,22 @@ struct TickWork {
     wake: bool,
     clock: bool,
     safety: bool,
+    /// The screensaver's one-shot phase deadline has passed.
+    saver: bool,
     pending: bool,
 }
 
 impl TickWork {
     fn is_noop(self) -> bool {
-        !(self.wake || self.clock || self.safety || self.pending)
+        !(self.wake || self.clock || self.safety || self.saver || self.pending)
     }
+}
+
+/// Whether the grab and stacking safety pass is due at `now`. Kept pure so the idle
+/// re-assert gate is testable without an X server.
+#[must_use]
+fn housekeeping_due(last: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last) >= HOUSEKEEPING
 }
 
 impl LockLoop {
@@ -35,6 +44,7 @@ impl LockLoop {
             wake: self.wakes.is_new(input_wakes, reactor_wakes),
             clock: self.clock_due.replace(false),
             safety: self.safety_due.replace(false),
+            saver: self.saver_due(now),
             pending: self.pending_work(),
         };
         if work.is_noop() {
@@ -130,12 +140,14 @@ impl LockLoop {
         // while the Ribbons animation wakes this loop at frame rate. Focus and keymap events
         // re-grab immediately through `drain_events`, and a shown or rebuilt surface raises
         // itself.
-        if now.saturating_duration_since(self.last_housekeeping) >= HOUSEKEEPING {
+        if housekeeping_due(self.last_housekeeping, now) {
             self.last_housekeeping = now;
             // A lost grab is retried; the lock is never dropped by a failed retry.
             self.session.borrow_mut().try_grab();
             keep_lock_step("raise lock surfaces", || self.raise_surfaces(runtime));
         }
+        // Every full turn re-derives the phase deadline from the counters it just updated.
+        self.arm_saver_deadline(Instant::now());
         self.repaint(runtime);
         Ok(())
     }
@@ -174,6 +186,7 @@ mod tests {
             wake: false,
             clock: false,
             safety: false,
+            saver: false,
             pending: false,
         };
         assert_eq!(idle, TickWork::default());
@@ -196,11 +209,42 @@ mod tests {
                 ..TickWork::default()
             },
             TickWork {
+                saver: true,
+                ..TickWork::default()
+            },
+            TickWork {
                 pending: true,
                 ..TickWork::default()
             },
         ] {
             assert!(!work.is_noop(), "{work:?} must not be skipped");
         }
+    }
+
+    #[test]
+    fn idle_safety_turn_still_reasserts_grab_and_stacking() {
+        // Idle: no input, no clock edge, no pending work. Only the safety timer wakes the loop.
+        let idle_safety = TickWork {
+            safety: true,
+            ..TickWork::default()
+        };
+        assert!(
+            !idle_safety.is_noop(),
+            "the idle safety timer must start a full turn"
+        );
+        let last = Instant::now();
+        assert!(
+            !housekeeping_due(last, last + HOUSEKEEPING / 2),
+            "grab re-assert is rate-limited inside one housekeeping interval"
+        );
+        assert!(
+            housekeeping_due(last, last + SAFETY_NET),
+            "the grab re-assert fires on the idle safety timer"
+        );
+        assert!(
+            SAFETY_NET <= Duration::from_secs(10),
+            "the safety net must not be lengthened"
+        );
+        assert!(SAFETY_NET >= HOUSEKEEPING);
     }
 }

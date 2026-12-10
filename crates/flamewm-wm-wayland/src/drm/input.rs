@@ -137,10 +137,12 @@ pub(super) fn handle_input(
                 (event.delta_x(), event.delta_y()).into();
             let unaccel: smithay::utils::Point<f64, smithay::utils::Logical> =
                 (event.delta_x_unaccel(), event.delta_y_unaccel()).into();
-            // Relative reports join the state's batch; the paint (`Drm::paint` -> `apply_motion`) sends
-            // them as one event per frame. Under a lock the absolute batch is still queued and ignored
-            // by `apply_motion`, which keeps the wake and the flush in one place.
-            state.on_device_report(delta, unaccel, event.time_msec());
+            // Relative reports join the state's batch. The batch is sent by its age timer
+            // (`RELATIVE_MAX_AGE_MS` after its first report, armed in `on_device_report`), when it
+            // changes surface, or at the next flush point (`apply_motion`, non-motion input). The timer
+            // needs no paint, so a deferred flip never holds game motion for a frame. Under a lock the
+            // absolute batch is still queued and ignored by `apply_motion`.
+            state.on_device_report(delta, unaccel, event.time());
             // Accumulate; the paint that draws the cursor applies the batch (`Drm::paint`). Requesting
             // only a cursor repaint keeps the scene untouched until that paint decides what changed.
             if let Ok(mut d) = drm.try_borrow_mut() {

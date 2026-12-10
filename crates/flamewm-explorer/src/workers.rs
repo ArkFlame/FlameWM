@@ -120,6 +120,20 @@ pub(crate) fn run_transfer(
         else if report.failed>0 {JobState::PartiallyFailed} else {JobState::Completed});
     report
 }
+/// Rows on screen as listing indices (start, end), written by the UI on every projection. The metadata
+/// fill reads it before each batch, so the rows the user is looking at get their facts first.
+static FACT_WINDOW_START:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+static FACT_WINDOW_END:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+
+/// Publishes the row window the UI is showing; the fill worker reads it.
+pub(crate) fn set_fact_window(start:usize,end:usize) {
+    FACT_WINDOW_START.store(start,std::sync::atomic::Ordering::Relaxed);
+    FACT_WINDOW_END.store(end,std::sync::atomic::Ordering::Relaxed);
+}
+fn visible_fact_window()->std::ops::Range<usize> {
+    FACT_WINDOW_START.load(std::sync::atomic::Ordering::Relaxed)..FACT_WINDOW_END.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Streams each listing as sorted batches (first rows paint early), then sends the complete sorted listing.
 /// A newer queued scan abandons the current one while reading, including hidden-only directories.
 pub(crate) fn scan_worker(rx:Receiver<WorkerJob>, result:Sender<WorkerResult>, mut wake:UnixStream) {
@@ -134,6 +148,10 @@ pub(crate) fn scan_worker(rx:Receiver<WorkerJob>, result:Sender<WorkerResult>, m
         let WorkerJob::Scan{generation,path,hidden,sort,stream}=job else {continue};
         let mut all=Vec::new();
         let mut first=true;
+        // A newer queued job cancels this scan and any metadata fill still running for it.
+        let mut newer_job=||{
+            if let Ok(newer)=rx.try_recv() { next=Some(newer); true } else { false }
+        };
         let streamed=list_directory_streamed_cancellable(&path,hidden,|mut batch|{
             // The worker sorts in the exact display order, so the UI thread installs the listing
             // without re-sorting it (and a live refresh sends one complete listing, no batches).
@@ -146,15 +164,26 @@ pub(crate) fn scan_worker(rx:Receiver<WorkerJob>, result:Sender<WorkerResult>, m
                 all.extend(batch);
             }
             true
-        },||{
-            if let Ok(newer)=rx.try_recv() { next=Some(newer); true } else { false }
-        });
+        },&mut newer_job);
         match streamed {
             Ok(false)=>{},
             Ok(true)=>{
                 view::sort_entries(&mut all,sort);
-                send_wake(&mut wake,&result,WorkerResult::Scanned{generation,entries:Ok(all),path});
-            },
+                // Size and Modified orders, and a live refresh (which merges rows by equality), need every
+                // row's facts before the listing is final. A name listing ships its rows now and fills the rest.
+                let eager=!stream||matches!(sort.column,Column::Size|Column::Modified);
+                if eager {
+                    if !fill_entry_facts_cancellable(&mut all,||0..usize::MAX,|_|true,&mut newer_job) { continue; }
+                    send_wake(&mut wake,&result,WorkerResult::Scanned{generation,entries:Ok(all),path});
+                } else {
+                    send_wake(&mut wake,&result,WorkerResult::Scanned{generation,entries:Ok(all.clone()),path:path.clone()});
+                    // Visible-first: the window the UI last projected fills before the rest of the folder.
+                    fill_entry_facts_cancellable(&mut all,visible_fact_window,|facts|{
+                        send_wake(&mut wake,&result,WorkerResult::Facts{generation,path:path.clone(),entries:facts});
+                        true
+                    },&mut newer_job);
+                }
+            }
             Err(error)=>send_wake(&mut wake,&result,WorkerResult::Scanned{generation,entries:Err(error),path}),
         }
     }

@@ -119,8 +119,12 @@ impl X11App {
         if hover == self.interaction.hover {
             return false;
         }
+        // The owners never saw this move: queue its leave/enter for the event loop, which holds
+        // the action callback and delivers it once per change (no re-test, no polling).
+        let change = flamewm_render_core::hover::hover_transition(self.interaction.hover, hover);
         self.interaction.hover = hover;
         self.update_cursor(document, hover);
+        self.pending_hover = self.pending_hover.then(change);
         true
     }
 

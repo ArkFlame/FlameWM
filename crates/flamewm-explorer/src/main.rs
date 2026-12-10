@@ -16,7 +16,7 @@ use std::time::{Duration,Instant};
 
 use flamewm_clipboard::{Clipboard,FileOp};
 use flamewm_explorer::clipboard::{resolve_paste,settle_cut};
-use flamewm_explorer::{prefs,AddressTarget,BatchReport,Entry,Explorer,Place,PlaceGroup,SidebarRow,sidebar_rows,fill_sidebar_rows,ROW_SLOTS,add_bookmark,display_location,home_dir,is_archive,list_directory_streamed_cancellable,parse_address,places};
+use flamewm_explorer::{prefs,AddressTarget,BatchReport,Entry,Explorer,Place,PlaceGroup,SidebarRow,sidebar_rows,fill_sidebar_rows,ROW_SLOTS,add_bookmark,display_location,home_dir,is_archive,list_directory_streamed_cancellable,fill_entry_facts_cancellable,parse_address,places};
 use flamewm_explorer::view::{self,Column,ColumnSort};
 use flamewm_explorer::thumbs::{self,Lookup,ThumbKey,Thumbnails,THUMB_SIZE};
 use flamewm_explorer::columns::{Divider,Widths};
@@ -187,6 +187,8 @@ enum WorkerResult {
     Scanned {generation:u64,path:PathBuf,entries:std::io::Result<Vec<Entry>>},
     /// One sorted batch of a local listing still being read; `first` restarts the rows of a fresh load.
     ScanBatch {generation:u64,path:PathBuf,first:bool,entries:Vec<Entry>},
+    /// Filled metadata (size, time, lock, symlink target) for rows of a listing already shown.
+    Facts {generation:u64,path:PathBuf,entries:Vec<(usize,Entry)>},
     /// One throttled job snapshot from the worker that owns the transfer.
     Progress(Box<progress::Snapshot>),
     /// Recursive size of a folder shown in Properties; `path` identifies the dialog it belongs to.
@@ -398,9 +400,19 @@ fn run()->Result<(),String>{
     let _=std::thread::Builder::new().name("flamewm-explorer-trim".into())
         .spawn(||{std::thread::sleep(std::time::Duration::from_secs(10));flamewm_ui_x11::release_free_heap();});
     let args=std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.iter().any(|a|matches!(a.to_string_lossy().as_ref(),"--help"|"-h")) {println!("FlameWM Explorer — usage: flamewm-explorer [DIRECTORY]");return Ok(());}
-    let path=args.first().map_or_else(home_dir, PathBuf::from);
-    let directory=if path.is_dir(){path}else if path.is_file(){path.parent().unwrap_or(Path::new("/")).to_path_buf()}else{return Err(format!("not a directory: {}",path.display()));};
+    if args.iter().any(|a|matches!(a.to_string_lossy().as_ref(),"--help"|"-h")) {println!("FlameWM Explorer — usage: flamewm-explorer [DIRECTORY] | --properties PATH");return Ok(());}
+    // `--properties PATH` opens the folder holding PATH and the Properties dialog for PATH (desktop Properties row).
+    let properties_target=match args.first().map(|a|a.to_string_lossy().into_owned()).as_deref() {
+        Some("--properties")=>args.get(1).map(PathBuf::from),
+        _=>None,
+    };
+    let path=match &properties_target {
+        Some(target)=>target.clone(),
+        None=>args.first().map_or_else(home_dir, PathBuf::from),
+    };
+    let directory=if properties_target.is_some() {
+        path.parent().unwrap_or(Path::new("/")).to_path_buf()
+    } else if path.is_dir(){path}else if path.is_file(){path.parent().unwrap_or(Path::new("/")).to_path_buf()}else{return Err(format!("not a directory: {}",path.display()));};
     let directory=fs::canonicalize(&directory).map_err(|e|e.to_string())?;
     let (tx,jobs)=mpsc::channel();
     let (scan_tx,scans)=mpsc::channel();
@@ -456,6 +468,7 @@ fn run()->Result<(),String>{
         app.show_type=saved.show_type;
         app.widths=Widths{modified:saved.col_modified as f32,size:saved.col_size as f32,kind:saved.col_kind as f32}.clamped();
     }
+    if let Some(target)=properties_target {app.borrow_mut().open_properties(target);}
     app.borrow().project(&mut doc)?;
     // Present-but-unmounted devices arrive from lsblk on a worker, and the udev watch follows;
     // both start after the first paint so device enumeration never delays the window.
@@ -494,6 +507,7 @@ fn run()->Result<(),String>{
                 UiControllerEvent::Key(_)=>"explorer.event.key",
                 UiControllerEvent::Drag(_)=>"explorer.event.other",
                 UiControllerEvent::Visibility{..}=>"explorer.event.other",
+                UiControllerEvent::FocusLost=>"explorer.event.other",
             });
             match event {
                 UiControllerEvent::Action(action)=>{
@@ -530,6 +544,7 @@ fn run()->Result<(),String>{
                 // Enter/over/leave do not change the list layout.
                 UiControllerEvent::Drag(_)=>{},
                 UiControllerEvent::Visibility{obscured}=>app.visibility(*obscured),
+                UiControllerEvent::FocusLost=>{},
             }
             // A row dragged out of the window starts the XDND drag here, once the event is handled.
             if let Some(paths)=app.file_drag_out.take()

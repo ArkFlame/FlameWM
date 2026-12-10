@@ -115,6 +115,9 @@ impl ChildPipe {
             .ok_or_else(|| io::Error::other("child stdout missing"))?;
         let flags = fcntl_getfl(stdout.as_fd()).map_err(io::Error::from)?;
         fcntl_setfl(stdout.as_fd(), flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
+        // Stdin is nonblocking too: a full pipe must answer WouldBlock, never park the event loop.
+        let flags = fcntl_getfl(stdin.as_fd()).map_err(io::Error::from)?;
+        fcntl_setfl(stdin.as_fd(), flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
         Ok(Self {
             transport: Transport::Process {
                 pid: child.id(),
@@ -176,30 +179,39 @@ impl ChildPipe {
         })
     }
 
-    /// Writes `line` plus a newline to the peer's stdin (or socket).
+    /// Writes `line` plus a newline to the peer's stdin (or socket). Never blocks.
     ///
-    /// Typical (short) process lines are staged into a stack buffer so the line and its newline
-    /// leave in a single write instead of two. The pipe is unbuffered, so no flush is needed.
+    /// The process stdin is nonblocking. A line plus its newline must fit `PIPE_BUF` (4096 bytes on
+    /// Linux): the kernel then accepts it in one atomic write or refuses it with `WouldBlock`, so no
+    /// partial line can reach the peer. Longer lines are refused with `InvalidInput`.
     ///
     /// # Errors
-    /// Returns `BrokenPipe` after [`close_stdin`](Self::close_stdin), or the write error.
+    /// Returns `BrokenPipe` after [`close_stdin`](Self::close_stdin), `WouldBlock` when the peer's
+    /// input pipe is full, `InvalidInput` for an oversized line, or the write error.
     pub fn write_line(&mut self, line: &str) -> io::Result<()> {
-        // Longer lines fall back to two writes rather than copying a large payload.
-        const STACK_LINE_MAX: usize = 512;
+        // POSIX guarantees a pipe write of at most PIPE_BUF bytes is all-or-nothing.
+        const PIPE_LINE_MAX: usize = 4096;
 
         match &mut self.transport {
             Transport::Process { stdin, .. } => {
                 let stdin = stdin.as_mut().ok_or_else(stdin_closed)?;
                 let bytes = line.as_bytes();
-                if bytes.len() < STACK_LINE_MAX {
-                    let mut buf = [0u8; STACK_LINE_MAX];
-                    let len = bytes.len();
-                    buf[..len].copy_from_slice(bytes);
-                    buf[len] = b'\n';
-                    stdin.write_all(&buf[..=len])
-                } else {
-                    stdin.write_all(bytes)?;
-                    stdin.write_all(b"\n")
+                let len = bytes.len();
+                if len + 1 > PIPE_LINE_MAX {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "line exceeds the atomic pipe write size",
+                    ));
+                }
+                let mut buf = [0u8; PIPE_LINE_MAX];
+                buf[..len].copy_from_slice(bytes);
+                buf[len] = b'\n';
+                match stdin.write(&buf[..=len])? {
+                    written if written == len + 1 => Ok(()),
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "partial line write to child stdin",
+                    )),
                 }
             }
             Transport::Socket { stream, write_open } => {
@@ -308,6 +320,37 @@ impl ChildPipe {
     /// still collect its status.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.wait_within(REAP_LIMIT)
+    }
+
+    /// Closes stdin and reaps the child only if it has already exited. Never sleeps, so it is the
+    /// call for the event-loop thread. `Ok(None)` means the child still runs: the pipe keeps it and
+    /// the drop hands it to the detached reaper, which kills and reaps it after its grace period.
+    ///
+    /// # Errors
+    /// Returns the `try_wait` error, or `NotFound` after an earlier successful reap.
+    pub fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.close_stdin();
+        if self.reaped {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "child already reaped",
+            ));
+        }
+        let status = match &mut self.transport {
+            Transport::Socket { .. } => ExitStatus::from_raw(0),
+            Transport::Process { child, .. } => {
+                let child = child.as_mut().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "child already released")
+                })?;
+                match child.try_wait()? {
+                    Some(status) => status,
+                    None => return Ok(None),
+                }
+            }
+        };
+        self.reaped = true;
+        WAIT_CALLS.with(|count| count.set(count.get() + 1));
+        Ok(Some(status))
     }
 
     /// [`wait`](Self::wait) with an explicit deadline.
@@ -443,6 +486,30 @@ mod tests {
         true
     }
 
+    /// `try_reap` is the event-loop reap: a running child returns `Ok(None)` at once (no sleep),
+    /// and an exited child is reaped exactly once.
+    #[test]
+    fn try_reap_never_blocks_and_reaps_once_the_child_exited() {
+        let mut pipe = ChildPipe::spawn(&mut sh("sleep 5")).expect("spawn");
+        let started = Instant::now();
+        assert!(matches!(pipe.try_reap(), Ok(None)));
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "try_reap must not sleep on a running child"
+        );
+        ChildPipe::kill_pid(pipe.pid()).expect("kill");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = pipe.try_reap().expect("try_reap") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "killed child never reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!status.success());
+        assert!(pipe.try_reap().is_err(), "second reap must refuse");
+    }
+
     /// A directory under the system temp dir, removed on drop. Holds a test's listening socket.
     struct TempDir(PathBuf);
 
@@ -530,6 +597,31 @@ mod tests {
             pipe.wait().expect_err("already reaped").kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    /// A child that never reads stdin must not park the event loop: once the pipe is full,
+    /// `write_line` answers `WouldBlock` promptly, and an oversized line is refused outright.
+    #[test]
+    fn full_stdin_pipe_returns_would_block_without_blocking() {
+        let mut pipe = ChildPipe::spawn(&mut sh("sleep 30")).expect("spawn");
+        let line = "x".repeat(1000);
+        let started = Instant::now();
+        let mut refused = None;
+        for _ in 0..1024 {
+            if let Err(error) = pipe.write_line(&line) {
+                refused = Some(error.kind());
+                break;
+            }
+        }
+        assert_eq!(refused, Some(io::ErrorKind::WouldBlock));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "write_line blocked"
+        );
+        let oversized = pipe.write_line(&"y".repeat(4096)).expect_err("oversized");
+        assert_eq!(oversized.kind(), io::ErrorKind::InvalidInput);
+        assert!(pipe.kill().is_ok());
+        drop(pipe);
     }
 
     #[test]

@@ -41,7 +41,7 @@ Pass over the 29 rows that ea985abf left unclassified. Checked against origin/ma
 
 ## wl-portal: ScreenCast surface and interactive Screenshot (slice note)
 
-- Landed: `org.freedesktop.impl.portal.ScreenCast` is registered in `packaging/xdg-desktop-portal/flamewm.portal` and routed in `flamewm-portals.conf`. `flamewm-screenshot/src/screencast.rs` answers CreateSession, SelectSources and Start with response 2 and no streams. Precedent: `.vendor/cosmic-epoch/xdg-desktop-portal-cosmic/src/screencast.rs` (PipeWire-backed; idea only, no code copied).
+- Landed: `flamewm-screenshot/src/screencast.rs` serves the ScreenCast surface on the portal object. It is NOT advertised in `packaging/xdg-desktop-portal/flamewm.portal` (Interfaces = Screenshot only) and not routed in `flamewm-portals.conf`; `check-portal-routing.sh` enforces this. CreateSession and SelectSources drive the session table (response 0); Start is always refused (response 2) and no streams exist. Unstarted sessions expire after `IDLE_TIMEOUT` (300 s). Precedent: `.vendor/cosmic-epoch/xdg-desktop-portal-cosmic/src/screencast.rs` (PipeWire-backed; idea only, no code copied).
 - Remaining (blocked by D-portal): a PipeWire stream owner for real ScreenCast frames.
 - Remaining: interactive Screenshot (`interactive=true`) is still refused with response 2. Precedent (cosmic) uses a dedicated selection dialog; FlameWM has no owner for a Wayland selection surface yet, so region and window choice needs that decision first.
 ## Reconcile e2a43969..20614c7c (docs only)

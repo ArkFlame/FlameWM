@@ -174,6 +174,12 @@ impl PowerRegistry {
         self.pending.extend(applies);
     }
 
+    /// True while queued commits wait for the backend. The DRM scheduler checks this so a wake
+    /// queued while every output is gated still reaches `commit_power`.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Drains the commits queued since the last call, in the order they were issued.
     pub fn take_pending(&mut self) -> Vec<Apply> {
         std::mem::take(&mut self.pending)
@@ -372,6 +378,18 @@ pub fn idle_step(idle_for: Duration, after: Duration, inhibited: bool) -> IdleSt
     } else {
         IdleStep::Off
     }
+}
+
+/// Time left until the idle-off deadline, measured from the last input. Zero when already due, so a
+/// release that arrives after the deadline turns outputs off at once.
+pub fn release_delay(idle_for: Duration, after: Duration) -> Duration {
+    after.saturating_sub(idle_for)
+}
+
+/// True only on the edge where the last idle inhibitor goes away. That is the one moment an idle
+/// timer must be rescheduled; inhibitors appearing never wake or re-arm anything.
+pub fn inhibit_released(was: bool, now: bool) -> bool {
+    was && !now
 }
 
 /// Whether the idle timer must be inserted now: idle-off is enabled, no timer is armed, and some
@@ -781,5 +799,43 @@ mod tests {
         );
         assert_eq!(PowerMode::Off.wire(), 0);
         assert_eq!(PowerMode::On.wire(), 1);
+    }
+
+    #[test]
+    fn release_delay_is_remaining_idle_time_and_zero_when_due() {
+        let after = Duration::from_secs(600);
+        assert_eq!(
+            release_delay(Duration::from_secs(100), after),
+            Duration::from_secs(500)
+        );
+        assert_eq!(release_delay(after, after), Duration::ZERO);
+        assert_eq!(
+            release_delay(Duration::from_secs(3600), after),
+            Duration::ZERO,
+            "long video playback: release turns off immediately"
+        );
+    }
+
+    #[test]
+    fn inhibit_release_is_an_edge_not_a_level() {
+        assert!(inhibit_released(true, false));
+        assert!(!inhibit_released(false, true), "appearing is not a release");
+        assert!(!inhibit_released(true, true), "still inhibited");
+        assert!(!inhibit_released(false, false));
+    }
+
+    #[test]
+    fn has_pending_tracks_queued_wake_while_outputs_are_gated() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Idle)
+            .unwrap();
+        reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
+        assert!(!reg.has_pending());
+        let woke = reg.input_activity();
+        reg.enqueue(woke);
+        assert!(reg.has_pending(), "input wake is queued for commit_power");
+        assert!(!reg.frame_allowed("DP-1"), "frames stay gated until commit");
+        reg.take_pending();
+        assert!(!reg.has_pending());
     }
 }

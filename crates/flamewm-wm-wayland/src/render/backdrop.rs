@@ -1128,6 +1128,13 @@ pub(crate) fn refresh_desktop_backdrop(
         state.decorations.borrow_mut().drop_desktop();
         return Ok(());
     }
+    // An opaque fullscreen window covers this output: nothing beneath it is painted, so the capture
+    // has no reader. The capture is dropped, not kept, because desktop commits are not tracked while
+    // covered; the first frame after the game ends recaptures.
+    if crate::scene::backdrop_hidden_by_cover(state) {
+        state.decorations.borrow_mut().drop_desktop();
+        return Ok(());
+    }
     let consumer_regions = desktop_consumer_regions(state);
     if consumer_regions.is_empty() {
         state.decorations.borrow_mut().drop_desktop();

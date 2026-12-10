@@ -1,10 +1,15 @@
 //! Linux procfs sampler. All filesystem reads run off the X11/UI thread.
 //! PID plus process start-time is the authority for selecting a live process.
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
+
+use rustix::io::Errno;
+use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
 
 #[derive(Clone, Debug, Default)]
 pub struct Process {
@@ -28,7 +33,7 @@ pub struct Process {
     ticks: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Snapshot {
     pub processes: Vec<Process>,
     pub cores: Vec<f64>,
@@ -76,10 +81,6 @@ pub struct Sampler {
     /// Highest-CPU processes of the last sample, ascending. Read `/proc/<pid>/stat` every tick.
     /// A sorted `Vec` is probed by the pid walk with one forward index and no hashing.
     hot: Vec<u32>,
-    /// While set, `collect` replays `last` and reads no `/proc` file: a hidden window needs no sample.
-    hidden: bool,
-    /// Snapshot of the last visible sample, replayed while hidden.
-    last: Option<Snapshot>,
 }
 
 /// Processes re-read every tick because they carry the most CPU. Others are re-read on a rotating
@@ -178,7 +179,6 @@ fn cpu_ticks(line: &str) -> Option<Cpu> {
 /// `net/dev` are a few kilobytes per sample, so their capacity is kept instead of allocating a
 /// fresh `String` on every tick. A failed or partial read yields the empty string.
 fn read_text<'a>(buf: &'a mut String, path: &str) -> &'a str {
-    use std::io::Read;
     buf.clear();
     match fs::File::open(path) {
         Ok(mut file) => {
@@ -355,19 +355,13 @@ fn page_size_bytes() -> u64 {
 /// `/proc/<pid>/status` carries the real UID within its first lines; the bounded read lets the
 /// kernel skip generating the VM, signal and cgroup counters the sampler never looks at.
 const STATUS_PREFIX: usize = 2048;
-/// Reads at most `limit` bytes of a procfs file into the reused `buf`. `None` when unreadable.
-fn read_proc_prefix<'a>(buf: &'a mut Vec<u8>, path: &str, limit: usize) -> Option<&'a [u8]> {
-    use std::io::Read;
+/// Reads one procfs file into the reused buffer, optionally bounded by a byte limit.
+fn read_proc<'a>(buf: &'a mut Vec<u8>, file: &mut fs::File, limit: usize) -> Option<&'a [u8]> {
     buf.clear();
-    let mut file = fs::File::open(path).ok()?;
     let mut chunk = [0_u8; 2048];
-    let chunk_len = chunk.len();
-    loop {
-        let room = limit.saturating_sub(buf.len());
-        if room == 0 {
-            break;
-        }
-        match file.read(&mut chunk[..room.min(chunk_len)]) {
+    while buf.len() < limit {
+        let len = (limit - buf.len()).min(chunk.len());
+        match file.read(&mut chunk[..len]) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -376,9 +370,9 @@ fn read_proc_prefix<'a>(buf: &'a mut Vec<u8>, path: &str, limit: usize) -> Optio
     }
     Some(buf.as_slice())
 }
-/// Reads a whole procfs file into the reused `buf`, e.g. `stat` or `cmdline`.
-fn read_proc<'a>(buf: &'a mut Vec<u8>, path: &str) -> Option<&'a [u8]> {
-    read_proc_prefix(buf, path, usize::MAX)
+
+fn read_proc_prefix<'a>(buf: &'a mut Vec<u8>, path: &str, limit: usize) -> Option<&'a [u8]> {
+    read_proc(buf, &mut fs::File::open(path).ok()?, limit)
 }
 /// Writes `/proc/<pid>/<leaf>` into the sampler's reused path buffer: no `format!` per read.
 fn proc_path<'a>(path: &'a mut String, pid: u32, leaf: &str) -> &'a str {
@@ -389,8 +383,8 @@ fn proc_path<'a>(path: &'a mut String, pid: u32, leaf: &str) -> &'a str {
 /// mtime of a procfs file as `(secs, nanos)` since the Unix epoch. Procfs sets it when the task
 /// is created, so it is a stable identity token for a pid; `None` means the entry is gone.
 /// Probed only where a static refresh was already due: one `stat` replaces two file reads.
-fn stat_mtime(path: &str) -> Option<(u64, u64)> {
-    let modified = fs::metadata(path).ok()?.modified().ok()?;
+fn stat_mtime(file: &fs::File) -> Option<(u64, u64)> {
+    let modified = file.metadata().ok()?.modified().ok()?;
     let since = modified.duration_since(UNIX_EPOCH).ok()?;
     Some((since.as_secs(), u64::from(since.subsec_nanos())))
 }
@@ -412,11 +406,13 @@ pub fn parse_uid(status: &str) -> u32 {
 /// argument separators included) become spaces, and at most 180 chars are kept. Empty when the
 /// read fails, so the caller falls back to the bracketed name.
 fn command_into(scratch: &mut Vec<u8>, path: &mut String, text: &mut String, pid: u32) {
+    const COMMAND_CHARS: usize = 180;
     text.clear();
-    let Some(bytes) = read_proc(scratch, proc_path(path, pid, "cmdline")) else {
+    let Some(bytes) = read_proc_prefix(scratch, proc_path(path, pid, "cmdline"), COMMAND_CHARS * 4)
+    else {
         return;
     };
-    for ch in String::from_utf8_lossy(bytes).chars().take(180) {
+    for ch in String::from_utf8_lossy(bytes).chars().take(COMMAND_CHARS) {
         text.push(if ch.is_control() { ' ' } else { ch });
     }
 }
@@ -513,18 +509,7 @@ fn uptime_text(text: &str) -> String {
         )
 }
 impl Sampler {
-    /// Hidden windows stop sampling. Turning it back on resumes with a fresh sample whose CPU and
-    /// network rates span the whole hidden interval, which is the correct average.
-    pub fn set_hidden(&mut self, hidden: bool) {
-        self.hidden = hidden;
-    }
-
     pub fn collect(&mut self) -> Snapshot {
-        if self.hidden
-            && let Some(last) = &self.last
-        {
-            return last.clone();
-        }
         if self.user_cache.is_none() {
             self.user_cache = Some(user_names());
         }
@@ -533,6 +518,8 @@ impl Sampler {
             memory(read_text(&mut self.text, "/proc/meminfo"));
         let load = load_summary(read_text(&mut self.text, "/proc/loadavg"));
         let uptime = uptime_text(read_text(&mut self.text, "/proc/uptime"));
+        let (rx, tx) = parse_net_dev(read_text(&mut self.text, "/proc/net/dev"));
+        let sampled = Instant::now();
         let mut result = Snapshot {
             mem_total,
             mem_used,
@@ -605,8 +592,6 @@ impl Sampler {
         assign_depths(&mut self.parents, &mut result.processes);
         hot_pids_into(&mut self.hot, &mut self.ranked, &result.processes);
         result.tasks = result.processes.len();
-        let (rx, tx) = parse_net_dev(read_text(&mut self.text, "/proc/net/dev"));
-        let sampled = Instant::now();
         if let Some((prev_rx, prev_tx, at)) = self.prev_net {
             let seconds = sampled.duration_since(at).as_secs_f64();
             if seconds > 0.0 {
@@ -618,7 +603,6 @@ impl Sampler {
         self.prev_global = Some(now);
         // Hand the fresh counters to `prev_cores` and keep the old buffer as next sample's scratch.
         std::mem::swap(&mut self.prev_cores, &mut self.cores);
-        self.last = Some(result.clone());
         result
     }
 
@@ -644,7 +628,8 @@ impl Sampler {
             cached.seen = tick;
             return Some(last);
         }
-        let bytes = read_proc(&mut self.scratch, proc_path(&mut self.path, pid, "stat"))?;
+        let mut stat = fs::File::open(proc_path(&mut self.path, pid, "stat")).ok()?;
+        let bytes = read_proc(&mut self.scratch, &mut stat, usize::MAX)?;
         // One probe for the whole due path: the name reuse, the CPU counters and the static
         // fields all live in this entry, so a rotating read costs one map lookup instead of three.
         let cached = self.tasks.entry(pid).or_default();
@@ -669,10 +654,11 @@ impl Sampler {
         // setuid or same-comm exec cannot stay stale for more than 20 ticks.
         let hard_due = tick.saturating_sub(cached.refreshed) >= STATIC_REFRESH_TICKS * 4;
         let mtime = if !known || hard_due {
-            stat_mtime(&self.path)
+            stat_mtime(&stat)
         } else {
             cached.stat_mtime
         };
+        drop(stat);
         let identity_changed = !known || cached.stat_mtime != mtime;
         let stale = identity_changed || hard_due || cached.name != task.name;
         if stale {
@@ -769,11 +755,26 @@ pub fn assign_depths(parents: &mut HashMap<u32, u32>, processes: &mut [Process])
 
 /// Refuse PID reuse between display and process operation. No shell expansion is possible.
 pub fn check_identity(pid: u32, start: u64) -> bool {
-    let path = format!("/proc/{pid}/stat");
-    let Ok(stat) = fs::read(path) else {
-        return false;
-    };
-    parse_stat_bytes(pid, &stat, 0, None).is_some_and(|current| current.start == start)
+    // Identity checks run on the kill and renice paths, so they reuse one path and one read buffer
+    // per thread instead of allocating a `format!` string and a `Vec` for every call.
+    thread_local! {
+        static IDENTITY_SCRATCH: RefCell<(String, Vec<u8>)> =
+            RefCell::new((String::with_capacity(32), Vec::with_capacity(STATUS_PREFIX)));
+    }
+    // One `stat` line is far below this; the bound only stops a pathological read.
+    const STAT_LIMIT: usize = 4096;
+    IDENTITY_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let (path, buf) = &mut *scratch;
+        let path = proc_path(path, pid, "stat");
+        let Ok(mut file) = fs::File::open(path) else {
+            return false;
+        };
+        let Some(stat) = read_proc(buf, &mut file, STAT_LIMIT) else {
+            return false;
+        };
+        parse_stat_bytes(pid, stat, 0, None).is_some_and(|current| current.start == start)
+    })
 }
 
 pub fn change_nice(pid: u32, start: u64, nice: i32) -> Result<(), String> {
@@ -793,54 +794,101 @@ pub fn change_nice(pid: u32, start: u64, nice: i32) -> Result<(), String> {
 }
 
 pub fn terminate(pid: u32, start: u64) -> Result<(), String> {
-    if pid <= 1 || !check_identity(pid, start) {
-        return Err("Process exited or PID changed".into());
+    terminate_with(pid, start, |pid| pidfd_open(pid, PidfdFlags::empty()))
+}
+
+fn terminate_with(
+    pid: u32,
+    start: u64,
+    open: impl FnOnce(Pid) -> rustix::io::Result<std::os::fd::OwnedFd>,
+) -> Result<(), String> {
+    let changed = || "Process exited or PID changed".to_owned();
+    let target = i32::try_from(pid)
+        .ok()
+        .filter(|&pid| pid > 1)
+        .and_then(Pid::from_raw)
+        .ok_or_else(changed)?;
+    if !check_identity(pid, start) {
+        return Err(changed());
     }
-    // Requires an explicit confirmation by the user and is subject to normal OS permissions.
-    let output = std::process::Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(sanitize(&String::from_utf8_lossy(&output.stderr), 180))
+
+    match open(target) {
+        Ok(pidfd) => {
+            // Open first, then check again: a successful signal uses the pinned identity,
+            // even if the numeric PID is recycled after this check.
+            if !check_identity(pid, start) {
+                return Err(changed());
+            }
+            match pidfd_send_signal(&pidfd, Signal::TERM) {
+                Err(Errno::NOSYS) => {}
+                result => return result.map_err(|error| error.to_string()),
+            }
+        }
+        Err(Errno::NOSYS) => {}
+        Err(error) => return Err(error.to_string()),
     }
+
+    // Old kernels lack pidfds. Keep the remaining numeric-PID race as small as possible.
+    if !check_identity(pid, start) {
+        return Err(changed());
+    }
+    kill_process(target, Signal::TERM).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn hidden_sampler_replays_last_snapshot_without_sampling() {
-        let mut sampler = Sampler::default();
-        let first = sampler.collect();
-        let tick = sampler.tick;
-        sampler.set_hidden(true);
-        let replay = sampler.collect();
-        assert_eq!(
-            sampler.tick, tick,
-            "hidden collect must not advance the sampler"
-        );
-        assert_eq!(replay.processes.len(), first.processes.len());
-        assert_eq!(replay.tasks, first.tasks);
-        assert_eq!(replay.mem_total, first.mem_total);
-        sampler.set_hidden(false);
-        sampler.collect();
-        assert_eq!(sampler.tick, tick + 1, "visible collect resumes sampling");
+    fn check_identity_accepts_only_the_live_start_time_and_reuses_buffers() {
+        let pid = std::process::id();
+        let text = fs::read_to_string("/proc/self/stat").unwrap();
+        let start = parse_stat(pid, &text, 0).expect("self stat").start;
+        // Two calls on one thread exercise the reused path and read buffers.
+        assert!(check_identity(pid, start));
+        assert!(check_identity(pid, start));
+        assert!(!check_identity(pid, start.wrapping_add(1)));
+        assert!(!check_identity(u32::MAX - 1, start));
     }
+
     #[test]
-    fn hidden_sampler_without_history_takes_one_sample() {
-        let mut sampler = Sampler::default();
-        sampler.set_hidden(true);
-        sampler.collect();
-        assert_eq!(
-            sampler.tick, 1,
-            "first hidden collect seeds the replay snapshot"
-        );
-        sampler.collect();
-        assert_eq!(sampler.tick, 1, "later hidden collects replay it");
+    fn pidfd_unavailable_rechecks_identity_before_fallback() {
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = child_start(pid);
+        let result = terminate_with(pid, start, |_| {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            Err(Errno::NOSYS)
+        });
+        assert_eq!(result, Err("Process exited or PID changed".into()));
+    }
+
+    #[test]
+    fn terminate_refuses_stale_identity_and_signals_the_matching_child() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = child_start(pid);
+        let stale = terminate(pid, start ^ 1);
+        let valid = terminate(pid, start);
+        // Closing stdin also lets the child exit if signaling failed.
+        let status = child.wait().unwrap();
+        assert_eq!(stale, Err("Process exited or PID changed".into()));
+        assert_eq!(valid, Ok(()));
+        assert_eq!(status.signal(), Some(Signal::TERM.as_raw()));
+        assert!(terminate(1, 0).is_err());
+        assert!(terminate(u32::MAX, 0).is_err());
+    }
+
+    fn child_start(pid: u32) -> u64 {
+        let stat = fs::read(format!("/proc/{pid}/stat")).unwrap();
+        parse_stat_bytes(pid, &stat, 0, None).unwrap().start
     }
     #[test]
     fn cpu_percent_is_zero_without_elapsed_ticks() {
@@ -1009,6 +1057,20 @@ mod tests {
     #[test]
     fn can_sample_procfs_without_panicking_on_exiting_tasks() {
         let _ = Sampler::default().collect();
+    }
+    #[test]
+    fn proc_prefix_caps_the_read_and_reuses_the_buffer() {
+        let mut buf = Vec::with_capacity(64);
+        let ptr = buf.as_ptr();
+        assert_eq!(
+            read_proc_prefix(&mut buf, "/proc/self/status", 5),
+            Some(b"Name:".as_slice())
+        );
+        assert_eq!(
+            read_proc_prefix(&mut buf, "/proc/self/status", 4),
+            Some(b"Name".as_slice())
+        );
+        assert_eq!(buf.as_ptr(), ptr);
     }
     #[test]
     fn discovery_is_periodic_and_known_tasks_are_sampled_between_scans() {

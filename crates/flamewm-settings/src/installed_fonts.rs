@@ -64,6 +64,8 @@ pub(crate) struct InstalledFont {
 pub(crate) enum ScanSource {
     Fontconfig,
     Directories,
+    /// No worker delivered a scan (thread could not start, or it died). Shown as-is; never retried on the UI thread.
+    Unavailable,
 }
 
 /// One picker scan: what is really installed, and the list the picker shows (installed plus defaults and current).
@@ -364,6 +366,16 @@ pub(crate) fn resolve_active_family(configured: &str, installed: &[InstalledFont
     }
 }
 
+/// The scan installed when no worker could deliver one. Empty on purpose: the UI thread never runs the
+/// synchronous fallback, and the picker keeps the configured family selectable.
+pub(crate) fn unavailable_scan(current: &str) -> FontScan {
+    FontScan {
+        installed: Vec::new(),
+        picker: merge_fonts(&[], current),
+        source: ScanSource::Unavailable,
+    }
+}
+
 /// The status line under the picker: where the list came from and whether the chosen family is in use.
 pub(crate) fn status_text(scan: &FontScan, active: &ActiveFamily) -> String {
     let count = scan.installed.len();
@@ -371,6 +383,9 @@ pub(crate) fn status_text(scan: &FontScan, active: &ActiveFamily) -> String {
         ScanSource::Fontconfig => format!("{count} families from fontconfig"),
         ScanSource::Directories => {
             format!("{count} families from font folders (fc-list unavailable)")
+        }
+        ScanSource::Unavailable => {
+            "font list unavailable (background scan failed); use Rescan fonts".to_owned()
         }
     };
     match active {
@@ -748,5 +763,21 @@ mod tests {
         let job = FontScanJob::start_with(|| panic!("scanner failed")).expect("worker spawns");
         let _ = job.result.recv_timeout(Duration::from_secs(5));
         assert!(job.poll().is_err());
+    }
+
+    #[test]
+    fn unavailable_scan_is_empty_keeps_current_family_and_says_so() {
+        let scan = unavailable_scan("Inter");
+        assert!(scan.installed.is_empty());
+        assert_eq!(scan.source, ScanSource::Unavailable);
+        assert!(scan.picker.iter().any(|font| font.family == "Inter"));
+        let text = status_text(
+            &scan,
+            &ActiveFamily::Fallback {
+                wanted: "Inter".to_owned(),
+            },
+        );
+        assert!(text.contains("Rescan fonts"), "{text}");
+        assert!(!text.contains("fontconfig"), "{text}");
     }
 }

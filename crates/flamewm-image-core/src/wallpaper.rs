@@ -56,11 +56,27 @@ pub fn decode_file_composed(
 
 /// Decodes `path` without consulting the decode cache.
 pub fn decode_file_uncached(path: &Path) -> Result<RgbaImage, String> {
+    decode_file_checked(path, &|| false)
+}
+
+pub(crate) fn decode_file_checked(
+    path: &Path,
+    cancelled: &impl Fn() -> bool,
+) -> Result<RgbaImage, String> {
+    check_cancelled(cancelled)?;
     let bytes = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    check_cancelled(cancelled)?;
     let format = ImageSourceFormat::from_extension(path)
         .ok_or_else(|| format!("unsupported wallpaper format: {}", path.display()))?;
     crate::decode_bytes(&bytes, format)
         .map_err(|message| format!("decode {}: {message}", path.display()))
+}
+
+pub(crate) fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<(), String> {
+    if cancelled() {
+        return Err("wallpaper load cancelled".into());
+    }
+    Ok(())
 }
 
 /// Composes `natural` onto a `width` x `height` canvas. Returns `None` for zero-sized inputs or
@@ -123,6 +139,17 @@ pub fn compose_region(
     fit: WallpaperFit,
     rect: (i32, i32, u32, u32),
 ) -> Option<RgbaImage> {
+    compose_region_until(natural, root_w, root_h, fit, rect, &|| false)
+}
+
+pub(crate) fn compose_region_until(
+    natural: &RgbaImage,
+    root_w: u32,
+    root_h: u32,
+    fit: WallpaperFit,
+    rect: (i32, i32, u32, u32),
+    cancelled: &impl Fn() -> bool,
+) -> Option<RgbaImage> {
     let (width, height) = (rect.2, rect.3);
     // Validate before allocation, preserving the previous rejection semantics.
     let x0 = u32::try_from(rect.0).ok()?;
@@ -141,10 +168,21 @@ pub fn compose_region(
         .checked_mul(4)?;
     // The emit callback writes every pixel exactly once: grow into an exact-capacity buffer
     // instead of zero-filling the whole raster only to overwrite it.
+    if cancelled() {
+        return None;
+    }
     let mut pixels = Vec::with_capacity(length);
-    emit_region(natural, root_w, root_h, fit, rect, |_, _, pixel| {
-        pixels.extend_from_slice(pixel);
-    })?;
+    emit_region(
+        natural,
+        root_w,
+        root_h,
+        fit,
+        rect,
+        cancelled,
+        |_, _, pixel| {
+            pixels.extend_from_slice(pixel);
+        },
+    )?;
     debug_assert_eq!(pixels.len(), length);
     Some(RgbaImage {
         width,
@@ -169,6 +207,22 @@ pub fn compose_region_into(
     canvas: &mut RgbaImage,
     dest: (u32, u32),
 ) -> Option<()> {
+    compose_region_into_until(natural, (root_w, root_h), fit, rect, canvas, dest, &|| {
+        false
+    })
+}
+
+/// Like [`compose_region_into`], but can stop between rows, leaving a partial destination.
+pub fn compose_region_into_until(
+    natural: &RgbaImage,
+    root: (u32, u32),
+    fit: WallpaperFit,
+    rect: (i32, i32, u32, u32),
+    canvas: &mut RgbaImage,
+    dest: (u32, u32),
+    cancelled: &impl Fn() -> bool,
+) -> Option<()> {
+    let (root_w, root_h) = root;
     if root_w == 0 || root_h == 0 || natural.width == 0 || natural.height == 0 {
         return None;
     }
@@ -189,10 +243,32 @@ pub fn compose_region_into(
     if canvas.pixels.len() != required {
         return None;
     }
-    emit_region(natural, root_w, root_h, fit, rect, |ix, iy, pixel| {
-        let index = (dest.1 as usize + iy) * stride + (dest.0 as usize + ix) * 4;
-        canvas.pixels[index..index + 4].copy_from_slice(pixel);
-    })
+    if root == (natural.width, natural.height) {
+        let source_stride = root_w as usize * 4;
+        let row_bytes = width as usize * 4;
+        for row in 0..height as usize {
+            if cancelled() {
+                return None;
+            }
+            let source = (y0 as usize + row) * source_stride + x0 as usize * 4;
+            let target = (dest.1 as usize + row) * stride + dest.0 as usize * 4;
+            canvas.pixels[target..target + row_bytes]
+                .copy_from_slice(&natural.pixels[source..source + row_bytes]);
+        }
+        return Some(());
+    }
+    emit_region(
+        natural,
+        root_w,
+        root_h,
+        fit,
+        rect,
+        cancelled,
+        |ix, iy, pixel| {
+            let index = (dest.1 as usize + iy) * stride + (dest.0 as usize + ix) * 4;
+            canvas.pixels[index..index + 4].copy_from_slice(pixel);
+        },
+    )
 }
 
 /// The single source of the pixel-sampling logic for owned contiguous regions
@@ -203,9 +279,10 @@ fn emit_region(
     root_h: u32,
     fit: WallpaperFit,
     rect: (i32, i32, u32, u32),
+    cancelled: &impl Fn() -> bool,
     mut emit: impl FnMut(usize, usize, &[u8]),
 ) -> Option<()> {
-    if root_w == 0 || root_h == 0 || natural.width == 0 || natural.height == 0 {
+    if cancelled() || root_w == 0 || root_h == 0 || natural.width == 0 || natural.height == 0 {
         return None;
     }
     let (rx, ry, width, height) = rect;
@@ -222,6 +299,9 @@ fn emit_region(
     match layer(natural, root_w, root_h, fit)? {
         Layer::Tiled => {
             for (j, y) in (y0..y0 + height).enumerate() {
+                if cancelled() {
+                    return None;
+                }
                 // The row wraps once; the column then advances and wraps without a per-pixel `%`.
                 let row_base = (u64::from(y) % nh) * nw;
                 let mut sx = u64::from(x0) % nw;
@@ -252,6 +332,9 @@ fn emit_region(
                 .map(|x| tap_at(&columns, i64::from(x) - origin_x, sw as usize))
                 .collect();
             for (j, y) in (y0..y0 + height).enumerate() {
+                if cancelled() {
+                    return None;
+                }
                 let row = tap_at(&rows, i64::from(y) - origin_y, sh as usize);
                 for (i, column) in column_taps.iter().copied().enumerate() {
                     match (row, column) {
@@ -434,6 +517,41 @@ fn blit(canvas: &mut RgbaImage, source: &RgbaImage, dx: i64, dy: i64) {
 mod region_tests {
     use super::*;
     use crate::scale::{ScaleFilter, scale_rgba};
+
+    #[test]
+    fn region_composition_stops_between_rows() {
+        let natural = RgbaImage {
+            width: 2,
+            height: 2,
+            pixels: [10, 20, 30, 255].repeat(4),
+        };
+        for size in [(2, 2), (3, 3)] {
+            let mut output = solid(size.0, size.1, BACKGROUND).expect("canvas");
+            let checks = std::cell::Cell::new(0);
+            let cancelled = || {
+                checks.set(checks.get() + 1);
+                checks.get() >= size.0
+            };
+            assert_eq!(
+                compose_region_into_until(
+                    &natural,
+                    size,
+                    WallpaperFit::Stretch,
+                    (0, 0, size.0, size.1),
+                    &mut output,
+                    (0, 0),
+                    &cancelled,
+                ),
+                None,
+            );
+            let (first, remaining) = output.pixels.split_at(size.0 as usize * 4);
+            assert_eq!(first, [10, 20, 30, 255].repeat(size.0 as usize));
+            assert_eq!(
+                remaining,
+                BACKGROUND.repeat((size.0 * (size.1 - 1)) as usize),
+            );
+        }
+    }
 
     const FITS: [WallpaperFit; 5] = [
         WallpaperFit::Fill,

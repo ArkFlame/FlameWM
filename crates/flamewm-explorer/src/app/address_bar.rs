@@ -15,9 +15,10 @@ impl ExplorerApp {
     /// Enter on a local address: a folder is opened, a file opens its folder with the file selected,
     /// and a missing path reports "No such folder" in the status line.
     pub(crate) fn commit_local_address(&mut self, path: PathBuf) {
-        if path.is_dir() {
+        // Bounded: a hung mount reads as missing instead of freezing the address commit.
+        if crate::probe::is_dir(&path) {
             self.navigate(path);
-        } else if path.is_file() {
+        } else if crate::probe::is_file(&path) {
             self.open_containing(path);
         } else {
             self.model.status = format!("No such folder: {}", path.display());

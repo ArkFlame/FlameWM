@@ -18,9 +18,33 @@ pub struct DesktopEntry {
 /// `Name` is independent of Exec/TryExec and `OnlyShowIn`. A shortcut whose
 /// target is not currently runnable still has a meaningful name on the desktop.
 /// Localized translations fall back to the unqualified Name key.
+/// Display label for a desktop launcher, localized per [`localized_key_candidates`].
 #[must_use]
 pub fn desktop_file_display_name(path: &Path) -> Option<String> {
+    desktop_file_localized_value(path, "Name")
+}
+
+/// Localized `Comment` for the Properties dialog. Same locale rules as the display name.
+#[must_use]
+pub fn desktop_file_comment(path: &Path) -> Option<String> {
+    desktop_file_localized_value(path, "Comment")
+}
+
+/// Reads `[Desktop Entry]` and returns the value for `key`, preferring the
+/// `key[locale]` variant chosen from the process environment. Never executes anything.
+fn desktop_file_localized_value(path: &Path, key: &str) -> Option<String> {
     let source = fs::read_to_string(path).ok()?;
+    let labels = desktop_entry_labels(&source, key);
+    let env = |name: &str| std::env::var(name).ok();
+    let locales = locale_preference_from_env(&env);
+    select_localized(&labels, key, &locales)
+}
+
+/// Collects `key` and `key[locale]` values from the `[Desktop Entry]` group. Empty values are ignored.
+pub(crate) fn desktop_entry_labels(
+    source: &str,
+    key: &str,
+) -> std::collections::BTreeMap<String, String> {
     let mut in_entry = false;
     let mut labels = std::collections::BTreeMap::new();
     for line in source
@@ -34,32 +58,93 @@ pub fn desktop_file_display_name(path: &Path) -> Option<String> {
         if !in_entry || line.starts_with('#') {
             continue;
         }
-        if let Some((key, value)) = line.split_once('=')
-            && (key == "Name" || key.starts_with("Name[") && key.ends_with(']'))
-            && !value.trim().is_empty()
-        {
-            labels.insert(key.to_owned(), value.trim().to_owned());
+        let Some((raw_key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let raw_key = raw_key.trim();
+        let matches_key = raw_key == key
+            || raw_key
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with('[') && rest.ends_with(']'));
+        let value = value.trim();
+        if matches_key && !value.is_empty() {
+            labels.insert(raw_key.to_owned(), value.to_owned());
         }
     }
-    // XDG locale selection: LC_MESSAGES, then LANG; @modifier and territory
-    // variants degrade to the language before the unconditional Name.
-    let locale = std::env::var("LC_MESSAGES")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("LANG").ok())
-        .unwrap_or_default();
-    let locale = locale.split('.').next().unwrap_or("");
-    let locale_no_modifier = locale.split('@').next().unwrap_or(locale);
-    let language = locale_no_modifier
-        .split('_')
-        .next()
-        .unwrap_or(locale_no_modifier);
-    [locale, locale_no_modifier, language]
-        .into_iter()
-        .filter(|locale| !locale.is_empty())
-        .map(|locale| format!("Name[{locale}]"))
-        .find_map(|key| labels.get(&key).cloned())
-        .or_else(|| labels.get("Name").cloned())
+    labels
+}
+
+/// Locale preference list in XDG/gettext order: `LANGUAGE` (colon-separated),
+/// then `LC_MESSAGES`, then `LANG`. Empty, `C` and `POSIX` entries are skipped.
+/// The first set variable wins for the non-LANGUAGE tiers, matching gettext.
+#[must_use]
+pub fn locale_preference_from_env(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut raw = Vec::new();
+    if let Some(language) = env("LANGUAGE").filter(|value| !value.is_empty()) {
+        raw.extend(language.split(':').map(str::to_owned));
+    }
+    let base = env("LC_MESSAGES")
+        .filter(|value| !value.is_empty())
+        .or_else(|| env("LANG").filter(|value| !value.is_empty()));
+    raw.extend(base);
+    let mut locales = Vec::new();
+    for value in raw {
+        let value = value.trim();
+        if value.is_empty() || value == "C" || value == "POSIX" {
+            continue;
+        }
+        locales.push(value.to_owned());
+    }
+    locales
+}
+
+/// XDG lookup candidates for one locale string, most specific first:
+/// `lang_COUNTRY@MODIFIER`, `lang_COUNTRY`, `lang@MODIFIER`, `lang`. The encoding (`.UTF-8`) is dropped.
+#[must_use]
+pub fn localized_key_candidates(locale: &str) -> Vec<String> {
+    let (base, modifier) = match locale.split_once('@') {
+        Some((base, modifier)) => (base, Some(modifier)),
+        None => (locale, None),
+    };
+    let base = base.split('.').next().unwrap_or("");
+    let (language, country) = match base.split_once('_') {
+        Some((language, country)) => (language, Some(country)),
+        None => (base, None),
+    };
+    if language.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push = |value: String| {
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    };
+    if let (Some(country), Some(modifier)) = (country, modifier) {
+        push(format!("{language}_{country}@{modifier}"));
+    }
+    if let Some(country) = country {
+        push(format!("{language}_{country}"));
+    }
+    if let Some(modifier) = modifier {
+        push(format!("{language}@{modifier}"));
+    }
+    push(language.to_owned());
+    out
+}
+
+/// Picks the first `key[candidate]` present across the locale preference list, else the unqualified `key`.
+pub(crate) fn select_localized(
+    labels: &std::collections::BTreeMap<String, String>,
+    key: &str,
+    locales: &[String],
+) -> Option<String> {
+    locales
+        .iter()
+        .flat_map(|locale| localized_key_candidates(locale))
+        .map(|candidate| format!("{key}[{candidate}]"))
+        .find_map(|name| labels.get(&name).cloned())
+        .or_else(|| labels.get(key).cloned())
 }
 
 impl DesktopEntry {
@@ -123,11 +208,26 @@ impl DesktopEntry {
 /// Deepest directory level the desktop-entry scan descends into below an applications root.
 pub(super) const MAX_DESKTOP_SCAN_DEPTH: usize = 8;
 
-pub(super) fn collect_desktop_files(dir: &Path, files: &mut Vec<PathBuf>) -> FlameResult<()> {
-    collect_desktop_files_at(dir, files, 0)
+#[cfg(test)]
+fn collect_desktop_files(dir: &Path, files: &mut Vec<PathBuf>) -> FlameResult<()> {
+    collect_desktop_tree(dir, files, &mut |_| {})
 }
 
-fn collect_desktop_files_at(dir: &Path, files: &mut Vec<PathBuf>, depth: usize) -> FlameResult<()> {
+pub(super) fn collect_desktop_tree(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    visit: &mut impl FnMut(&Path),
+) -> FlameResult<()> {
+    collect_desktop_files_at(dir, files, visit, 0)
+}
+
+fn collect_desktop_files_at(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    visit: &mut impl FnMut(&Path),
+    depth: usize,
+) -> FlameResult<()> {
+    visit(dir);
     for item in fs::read_dir(dir).map_err(|error| {
         FlameError::new(
             ErrorCode::IoFailure,
@@ -162,7 +262,7 @@ fn collect_desktop_files_at(dir: &Path, files: &mut Vec<PathBuf>, depth: usize) 
                 );
                 continue;
             }
-            collect_desktop_files_at(&path, files, depth + 1)?;
+            collect_desktop_files_at(&path, files, visit, depth + 1)?;
         } else if path.extension().and_then(|v| v.to_str()) == Some("desktop") {
             files.push(path);
         }
@@ -239,12 +339,36 @@ pub struct DesktopFileDetails {
     pub actions: Vec<DesktopActionDetails>,
 }
 
-/// Pure parser behind [`desktop_file_details`].
+/// Pure parser behind [`desktop_file_details`], localized with the process locale environment.
 #[must_use]
 pub fn parse_desktop_details(text: &str) -> DesktopFileDetails {
+    let env = |name: &str| std::env::var(name).ok();
+    let locales = locale_preference_from_env(&env);
+    parse_desktop_details_with_locales(text, &locales)
+}
+
+/// Parser with an explicit locale preference list (see [`locale_preference_from_env`]).
+/// `Name` and `Comment` pick `key[locale]` first and fall back to the unqualified key.
+/// `Exec` is kept as text only and is never run.
+#[must_use]
+pub fn parse_desktop_details_with_locales(text: &str, locales: &[String]) -> DesktopFileDetails {
     let mut sections = desktop_sections(text);
     let entry = sections.remove("Desktop Entry").unwrap_or_default();
     let get = |key: &str| entry.get(key).cloned().unwrap_or_default();
+    let localized = |key: &str| {
+        let labels: std::collections::BTreeMap<String, String> = entry
+            .iter()
+            .filter(|(raw, value)| {
+                !value.is_empty()
+                    && (raw.as_str() == key
+                        || raw
+                            .strip_prefix(key)
+                            .is_some_and(|rest| rest.starts_with('[') && rest.ends_with(']')))
+            })
+            .map(|(raw, value)| (raw.clone(), value.clone()))
+            .collect();
+        select_localized(&labels, key, locales).unwrap_or_default()
+    };
     let actions = list_value(entry.get("Actions"))
         .into_iter()
         .map(|id| {
@@ -261,8 +385,8 @@ pub fn parse_desktop_details(text: &str) -> DesktopFileDetails {
         })
         .collect();
     DesktopFileDetails {
-        name: get("Name"),
-        comment: get("Comment"),
+        name: localized("Name"),
+        comment: localized("Comment"),
         exec: get("Exec"),
         try_exec: get("TryExec"),
         icon: get("Icon"),
@@ -289,6 +413,38 @@ pub(super) fn parse_desktop_entry(
     id: DesktopAppId,
     handlers: bool,
 ) -> FlameResult<Option<DesktopEntry>> {
+    let Some(parsed) = read_parsed_desktop_entry(path, id)? else {
+        return Ok(None);
+    };
+    Ok(parsed.entry(handlers)?.cloned())
+}
+
+#[derive(Debug)]
+pub(super) struct ParsedDesktopEntry {
+    visibility: BTreeMap<String, String>,
+    entry: FlameResult<Option<DesktopEntry>>,
+}
+
+impl ParsedDesktopEntry {
+    pub(super) fn entry(&self, handlers: bool) -> FlameResult<Option<&DesktopEntry>> {
+        if (!handlers
+            && (is_true(self.visibility.get("NoDisplay"))
+                || !desktop_environment_matches(&self.visibility)))
+            || !try_exec_is_available(self.visibility.get("TryExec"))
+        {
+            return Ok(None);
+        }
+        self.entry
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(Clone::clone)
+    }
+}
+
+pub(super) fn read_parsed_desktop_entry(
+    path: &Path,
+    id: DesktopAppId,
+) -> FlameResult<Option<ParsedDesktopEntry>> {
     let text = fs::read_to_string(path).map_err(|error| {
         FlameError::new(ErrorCode::IoFailure, format!("read desktop entry: {error}"))
     })?;
@@ -297,18 +453,23 @@ pub(super) fn parse_desktop_entry(
         .unwrap_or_default();
     if values.get("Type").map_or("Application", String::as_str) != "Application"
         || is_true(values.get("Hidden"))
-        || (!handlers && is_true(values.get("NoDisplay")))
+        || !values.contains_key("Exec")
     {
         return Ok(None);
     }
-    if (!handlers && !desktop_environment_matches(&values))
-        || !try_exec_is_available(values.get("TryExec"))
-    {
-        return Ok(None);
-    }
-    if !values.contains_key("Exec") {
-        return Ok(None);
-    }
+    let visibility = ["NoDisplay", "OnlyShowIn", "NotShowIn", "TryExec"]
+        .into_iter()
+        .filter_map(|key| values.remove_entry(key))
+        .collect();
+    let entry = build_desktop_entry(path, id, values);
+    Ok(Some(ParsedDesktopEntry { visibility, entry }))
+}
+
+fn build_desktop_entry(
+    path: &Path,
+    id: DesktopAppId,
+    mut values: BTreeMap<String, String>,
+) -> FlameResult<Option<DesktopEntry>> {
     // Move the parsed values into the entry instead of cloning them. `values` is
     // dropped at the end of this function, so a clone would keep two heap copies
     // of every field alive during the scan.

@@ -176,8 +176,9 @@ pub fn visible_row_count_for_kind(
             workspaces.map_or(0, |snapshot| workspace_menu(snapshot, *index).len())
         }
         crate::ContextMenuKind::Taskbar => taskbar_menu().len(),
-        // Two rows, one shown: "Add to favorites" or "Remove from favorites".
-        crate::ContextMenuKind::StartApp(_) => 1,
+        // Two rows: the favorite toggle ("Add to favorites" or "Remove from favorites") and
+        // "Properties".
+        crate::ContextMenuKind::StartApp(_) => 2,
         crate::ContextMenuKind::TrayItem { rows, .. } => {
             rows.len().min(crate::tray_host::TRAY_MENU_ROWS)
         }
@@ -226,7 +227,8 @@ mod taskbar_menu_tests {
             .into_iter()
             .filter(|line| !line.contains("data-action=\"task.overflow."))
             .collect();
-        assert_eq!(rows.len(), 10);
+        // Pin, unpin, close, favorite add/remove, Properties, workspace x3, settings, task manager.
+        assert_eq!(rows.len(), 11);
         assert_eq!(tray.len(), crate::tray_host::TRAY_MENU_ROWS);
         for line in rows {
             assert!(

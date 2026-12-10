@@ -4,6 +4,10 @@
 //! actually uses. Presentation feedback is reported right after each frame is submitted, on the
 //! monotonic clock; the nested host window has no vblank timestamp to report.
 
+#[cfg(feature = "drm")]
+use std::cell::RefCell;
+#[cfg(feature = "drm")]
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -30,6 +34,32 @@ use crate::state::State;
 pub const PRESENTATION_CLOCK_ID: u32 = 1;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "drm")]
+thread_local! {
+    /// Last raw kernel vblank counter per output, with its extended 64-bit value. Kept per CRTC so
+    /// each output's sequence is its own and never regresses across the u32 wrap.
+    static VBLANK_SEQUENCE: RefCell<HashMap<String, (u32, u64)>> = RefCell::new(HashMap::new());
+}
+
+/// Extends a 32-bit kernel vblank counter to a 64-bit one across wrap-around. `last` is the previous
+/// `(raw, extended)` pair for the same output, `None` for the first sample. A forward step (including
+/// across `u32::MAX` to 0) adds its distance. A backward step is a counter reset, not a real rewind:
+/// it advances by one so the sequence stays strictly increasing and never jumps forward by ~2^32.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))] // live only on the drm backend
+pub fn extend_sequence(last: Option<(u32, u64)>, raw: u32) -> u64 {
+    match last {
+        None => u64::from(raw),
+        Some((prev_raw, prev_ext)) => {
+            let forward = raw.wrapping_sub(prev_raw);
+            if forward < 0x8000_0000 {
+                prev_ext.wrapping_add(u64::from(forward))
+            } else {
+                prev_ext.wrapping_add(1)
+            }
+        }
+    }
+}
 
 /// Registers both globals. The managers only own their globals, so they are not kept.
 pub fn init(display: &DisplayHandle) {
@@ -246,17 +276,36 @@ pub fn buffer_scale(scale: f64) -> i32 {
 /// client a lie about presentation and keep its pipeline drawing off screen.
 pub fn collect_feedback(state: &State, output: &Output) -> OutputPresentationFeedback {
     let mut feedback = OutputPresentationFeedback::new(output);
+    // A hidden window's feedback is taken (so it never piles up on the surface) into a scratch set that is
+    // dropped: it was never presented, so nothing may report it. `new` allocates nothing until a take.
+    let mut discarded = OutputPresentationFeedback::new(output);
     for (id, top) in &state.toplevels {
+        let surface = top.wl_surface();
         if state.model.is_hidden(*id) {
+            take_tree(surface, output, &mut discarded);
+            take_popups(surface, output, &mut discarded);
             continue;
         }
-        let surface = top.wl_surface();
         // A window on another output is presented on that output's flip, not this one.
         if !on_output(state, surface, output) {
             continue;
         }
         take_tree(surface, output, &mut feedback);
         take_popups(surface, output, &mut feedback);
+    }
+    // X11 windows are presented like toplevels (their wl_surface is the commit target); they had no feedback before.
+    for (id, window) in &state.x11 {
+        let Some(surface) = window.wl_surface() else {
+            continue;
+        };
+        if state.model.is_hidden(*id) {
+            take_tree(&surface, output, &mut discarded);
+            continue;
+        }
+        if !on_output(state, &surface, output) {
+            continue;
+        }
+        take_tree(&surface, output, &mut feedback);
     }
     for layer in layer_map_for_output(output).layers() {
         let surface = layer.layer_surface().wl_surface();
@@ -308,20 +357,37 @@ fn monotonic_now() -> Duration {
     Clock::<Monotonic>::new().now().into()
 }
 
-#[cfg(feature = "drm")]
 /// Reports the collected feedback as presented at the DRM vblank that completed its flip.
 ///
 /// `time` is the kernel's `CLOCK_MONOTONIC` flip time; a realtime-stamped device has none, so the
-/// clock is read instead. `sequence` is the kernel's vblank counter for the CRTC.
+/// clock is read instead. `sequence` is the kernel's 32-bit vblank counter for the CRTC, `None` when
+/// the flip completed without a vblank event. Only a real vblank earns the vblank flags; without one
+/// the feedback carries no flags and the last extended sequence, never a forged zero.
+#[cfg(feature = "drm")]
 pub fn presented_on_vblank(
     feedback: OutputPresentationFeedback,
     output: &Output,
     time: Option<Duration>,
-    sequence: u32,
+    sequence: Option<u32>,
 ) {
-    let kind = vblank_kind(time.is_some());
+    let key = output.name();
+    let (seq, kind) = match sequence {
+        Some(raw) => {
+            let seq = VBLANK_SEQUENCE.with(|cell| {
+                let mut map = cell.borrow_mut();
+                let next = extend_sequence(map.get(&key).copied(), raw);
+                map.insert(key, (raw, next));
+                next
+            });
+            (seq, vblank_kind(time.is_some()))
+        }
+        None => {
+            let last = VBLANK_SEQUENCE.with(|cell| cell.borrow().get(&key).map(|&(_, ext)| ext));
+            (last.unwrap_or(0), wp_presentation_feedback::Kind::empty())
+        }
+    };
     let time = vblank_time(time, monotonic_now());
-    report(feedback, output, time, u64::from(sequence), kind);
+    report(feedback, output, time, seq, kind);
 }
 
 #[cfg(feature = "drm")]
@@ -389,6 +455,31 @@ mod tests {
             | wp_presentation_feedback::Kind::HwCompletion;
         assert_eq!(vblank_kind(true), hw);
         assert_eq!(vblank_kind(false), wp_presentation_feedback::Kind::Vsync);
+    }
+
+    #[test]
+    fn sequence_starts_at_the_raw_counter() {
+        assert_eq!(extend_sequence(None, 7), 7);
+        assert_eq!(extend_sequence(None, u32::MAX), u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn sequence_keeps_counting_across_the_u32_wrap() {
+        let last = Some((u32::MAX - 1, 10_000_000_000));
+        assert_eq!(extend_sequence(last, u32::MAX), 10_000_000_001);
+        // Wrap to zero is one more vblank, not a rewind to 0 and not a 2^32 jump.
+        assert_eq!(
+            extend_sequence(Some((u32::MAX, 10_000_000_001)), 0),
+            10_000_000_002
+        );
+        assert_eq!(extend_sequence(Some((0, 4_294_967_296)), 3), 4_294_967_299);
+    }
+
+    #[test]
+    fn sequence_never_regresses_on_a_counter_reset() {
+        // A backward step is treated as one vblank forward, never as a 2^32-sized forward jump.
+        assert_eq!(extend_sequence(Some((500, 900)), 499), 901);
+        assert_eq!(extend_sequence(Some((500, 900)), 500), 900);
     }
 
     #[test]

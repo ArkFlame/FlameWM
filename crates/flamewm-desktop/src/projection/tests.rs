@@ -442,6 +442,7 @@ fn document_layers_order_wallpaper_below_item_below_menu_below_modal() {
 struct VisibilityProbe {
     hidden: Vec<String>,
     shown: Vec<String>,
+    pixels: Option<Arc<Vec<u8>>>,
 }
 
 #[test]
@@ -462,20 +463,35 @@ fn default_and_custom_image_presentations_project_independent_of_setting_text() 
     assert!(probe.shown.contains(&"desktop-watermark".to_owned()));
     assert!(!probe.hidden.contains(&"desktop-watermark".to_owned()));
 
-    let mut reset = VisibilityProbe::default();
-    project_background(&mut reset, &WallpaperPresentation::DefaultBlackWatermark)
+    let retired = Arc::downgrade(probe.pixels.as_ref().expect("projected pixels"));
+    drop(image);
+    project_background(&mut probe, &WallpaperPresentation::DefaultBlackWatermark)
         .expect("project reset fallback");
     assert!(
-        reset
+        probe
             .hidden
             .contains(&"desktop-wallpaper-selection".to_owned())
     );
-    assert!(reset.shown.contains(&"desktop-watermark".to_owned()));
+    assert!(
+        retired.upgrade().is_none(),
+        "hidden wallpaper pixels are released",
+    );
 }
 
 impl UiDocumentAccess for VisibilityProbe {
     noop_document_common!();
     fn image_rgba8(&mut self, _: &str, _: RuntimeImage) -> Result<(), String> {
+        Ok(())
+    }
+    fn image_rgba8_shared(
+        &mut self,
+        _: &str,
+        _: String,
+        _: u32,
+        _: u32,
+        pixels: Arc<Vec<u8>>,
+    ) -> Result<(), String> {
+        self.pixels = Some(pixels);
         Ok(())
     }
     fn visible(&mut self, id: &str, visible: bool) -> Result<(), String> {

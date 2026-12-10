@@ -59,10 +59,12 @@ use crate::state::{Effect, Key, LockState, Status};
 use crate::view::LockView;
 use crate::x11::{KeyBatch, PointerState, Session};
 
-/// Safety net for state the server does not announce: grab retries, screensaver phases
-/// and DPMS settling. Keys, pointer activity, control snapshots and worker results wake
-/// the reactor directly, so this interval is no longer the loop's cadence. The Ribbons
-/// frame pacer adds its own wakes while the animation runs.
+/// Safety net for state the server does not announce: grab and stacking re-asserts, and
+/// DPMS settling. It stays at 10 s and must never be lengthened: it is the only idle
+/// re-assert of the keyboard grab. Screensaver phase changes have their own one-shot
+/// deadline (see `LockLoop::arm_saver_deadline`) and do not wait for this interval. Keys,
+/// pointer activity, control snapshots and worker results wake the reactor directly. The
+/// Ribbons frame pacer adds its own wakes while the animation runs.
 const SAFETY_NET: Duration = Duration::from_secs(10);
 /// Minimum spacing of the grab and stacking safety nets, independent of the wake rate.
 const HOUSEKEEPING: Duration = Duration::from_secs(1);
@@ -201,6 +203,7 @@ fn lock_on(
         reactor_wakes: Rc::clone(&reactor_wakes),
         clock_due: Rc::clone(&clock_due),
         safety_due: Rc::clone(&safety_due),
+        saver_deadline: None,
         wakes: WakeBookkeeping::default(),
         last_housekeeping: Instant::now(),
         last_pointer: None,
@@ -228,6 +231,8 @@ fn lock_on(
     // The frame cadence shares this reactor wake slot with the other idle/window timers;
     // no pacer thread and no socket byte are needed while Ribbons runs.
     lock.frame_pacer.attach(reactor.owned_wake_deadline());
+    lock.saver_deadline = Some(reactor.owned_wake_deadline());
+    lock.arm_saver_deadline(Instant::now());
     watch_control_signals(&mut reactor, control_signals);
     let key_fd = session.borrow().fd();
     let input_counter = Rc::clone(&input_wakes);
@@ -364,6 +369,9 @@ struct LockLoop {
     reactor_wakes: Rc<Cell<usize>>,
     clock_due: Rc<Cell<bool>>,
     safety_due: Rc<Cell<bool>>,
+    /// One-shot reactor deadline for the next screensaver phase change; set after the
+    /// reactor exists. `None` means no phase change is pending.
+    saver_deadline: Option<WakeDeadline>,
     wakes: WakeBookkeeping,
     /// Last grab/stacking safety-net pass; see [`HOUSEKEEPING`].
     last_housekeeping: Instant,

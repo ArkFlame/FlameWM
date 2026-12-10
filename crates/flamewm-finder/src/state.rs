@@ -29,8 +29,10 @@ impl Finder {
             placeholder: 0,
             overlay: Overlay::None,
             preview: None,
+            preview_loader: preview::Loader::default(),
             grid: false,
             groups: Vec::new(),
+            groups_revision: 0,
             theme,
             palette,
             pid_file,
@@ -59,6 +61,9 @@ impl Finder {
         self.rerank();
         self.selected = 0;
         self.first = 0;
+        if self.overlay == Overlay::Preview {
+            self.refresh_preview();
+        }
     }
 
     /// Recomputes the results for the current query, keeping the selection where it is.
@@ -230,10 +235,55 @@ impl Finder {
             && (self.grid || self.query.is_empty())
     }
 
+    pub(super) fn ranked_entry<'a>(&self, view: &'a Index, position: usize) -> Option<&'a Entry> {
+        if view.revision != self.hits_revision {
+            return None;
+        }
+        view.entries.get(position)
+    }
+
     pub(super) fn selected_entry(&self) -> Option<Entry> {
         match self.selected_item()? {
-            Item::Entry(position) => self.view().entries.get(position).cloned(),
+            Item::Entry(position) => self.ranked_entry(&self.view(), position).cloned(),
             _ => None,
+        }
+    }
+
+    /// Points the preview at the selected entry. The content is read by the preview worker, so this
+    /// only issues a request; the shown preview is replaced when the answer arrives.
+    fn refresh_preview(&mut self) {
+        let entry = {
+            let view = self.view();
+            let entry = match self.selected_item() {
+                Some(Item::Entry(position)) => self.ranked_entry(&view, position),
+                _ => None,
+            };
+            entry.cloned()
+        };
+        match entry {
+            None => {
+                self.preview_loader.request(None);
+                self.preview = None;
+            }
+            Some(entry) => {
+                if self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|(shown, _)| *shown == entry)
+                {
+                    return;
+                }
+                if self.preview_loader.request(Some(&entry)) {
+                    self.preview = None;
+                }
+            }
+        }
+    }
+
+    /// A preview worker answer. Stale answers, for an entry no longer selected, are dropped.
+    pub(super) fn accept_preview(&mut self, generation: u64, entry: Entry, content: Preview) {
+        if self.preview_loader.accept(generation, &entry) {
+            self.preview = Some((entry, content));
         }
     }
 
@@ -250,9 +300,7 @@ impl Finder {
             self.first = self.selected + 1 - ROW_SLOTS;
         }
         if self.overlay == Overlay::Preview {
-            self.preview = self
-                .selected_entry()
-                .map(|entry| preview::load(Path::new(&entry.path), entry.is_dir));
+            self.refresh_preview();
         }
     }
 
@@ -279,10 +327,26 @@ impl Finder {
     /// duplicates list is recomputed because its positions may have moved.
     pub(super) fn accept_changes(&mut self) {
         self.rerank();
-        if self.overlay == Overlay::Duplicates {
-            let groups = index::duplicate_groups(&self.view(), DUPLICATE_SLOTS);
-            self.groups = groups;
+        match self.overlay {
+            Overlay::Duplicates => self.refresh_groups(),
+            Overlay::Preview => self.refresh_preview(),
+            _ => {}
         }
+    }
+
+    fn refresh_groups(&mut self) {
+        let (groups, revision) = {
+            let view = self.view();
+            if view.revision == self.groups_revision {
+                return;
+            }
+            (
+                index::duplicate_groups(&view, DUPLICATE_SLOTS),
+                view.revision,
+            )
+        };
+        self.groups = groups;
+        self.groups_revision = revision;
     }
 
     /// Tab opens the actions for the selected file or app; Tab again closes the sheet.
@@ -345,9 +409,7 @@ impl Finder {
             return;
         }
         if overlay == Overlay::Preview {
-            self.preview = self
-                .selected_entry()
-                .map(|entry| preview::load(Path::new(&entry.path), entry.is_dir));
+            self.refresh_preview();
         }
         self.overlay = overlay;
     }
@@ -363,11 +425,11 @@ impl Finder {
             return;
         };
         let target = if reveal {
-            Path::new(&entry.path)
+            Path::new(&*entry.path)
                 .parent()
                 .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
         } else {
-            PathBuf::from(&entry.path)
+            PathBuf::from(&*entry.path)
         };
         self.open_path(&target);
     }
@@ -390,8 +452,7 @@ impl Finder {
         match id {
             "help" => self.overlay = Overlay::Help,
             "duplicates" => {
-                let groups = index::duplicate_groups(&self.view(), DUPLICATE_SLOTS);
-                self.groups = groups;
+                self.refresh_groups();
                 self.overlay = Overlay::Duplicates;
             }
             "setup" => self.overlay = Overlay::Setup,

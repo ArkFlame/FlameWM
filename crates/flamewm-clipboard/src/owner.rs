@@ -2,6 +2,7 @@
 //! another client claims the selection (`SelectionClear`) or the connection dies.
 
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use x11rb::NONE;
 use x11rb::connection::{Connection, RequestConnection};
@@ -14,10 +15,13 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::{err, intern};
+use crate::{err, intern, next_event};
 
 const TICK_PROPERTY: &str = "_FLAMEWM_CLIPBOARD_TIME";
 const MAX_CHUNK: usize = 64 * 1024;
+/// Time allowed for the server timestamp round trip and the SetSelectionOwner check. A server that
+/// never answers fails the claim instead of hanging the caller.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Starts the owner thread and returns once it owns `selection` (CLIPBOARD or PRIMARY), or failed.
 pub(crate) fn spawn(
@@ -116,13 +120,14 @@ fn run(
     conn.change_property8(PropMode::REPLACE, window, tick, AtomEnum::STRING, b"1")
         .map_err(err)?;
     conn.flush().map_err(err)?;
-    let owner_time = loop {
-        if let Event::PropertyNotify(e) = conn.wait_for_event().map_err(err)?
-            && e.window == window
-            && e.atom == tick
-        {
-            break e.time;
-        }
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let owner_time = match next_event(
+        &conn,
+        deadline,
+        |event| matches!(event, Event::PropertyNotify(p) if p.window == window && p.atom == tick),
+    )? {
+        Some(Event::PropertyNotify(note)) => note.time,
+        _ => return Err("clipboard owner setup timed out".to_owned()),
     };
     conn.set_selection_owner(window, selection, owner_time)
         .map_err(err)?
@@ -160,12 +165,21 @@ fn run(
         match conn.wait_for_event().map_err(err)? {
             Event::SelectionClear(e) if e.selection == selection => return Ok(()),
             Event::SelectionRequest(req) if req.selection == selection => {
-                answer(&conn, &served, &req, &mut pending)?;
+                // One bad requestor (vanished window, odd property) is refused alone; it must not end
+                // the owner and drop CLIPBOARD for everyone.
+                if let Err(error) = answer(&conn, &served, &req, &mut pending) {
+                    eprintln!("flamewm: clipboard owner refused a request: {error}");
+                }
                 conn.flush().map_err(err)?;
             }
             Event::DestroyNotify(e) => pending.retain(|t| t.window != e.window),
             Event::PropertyNotify(note) if note.state == Property::DELETE => {
-                send_next_chunk(&conn, served.chunk, &mut pending, note.window, note.atom)?;
+                if let Err(error) =
+                    send_next_chunk(&conn, served.chunk, &mut pending, note.window, note.atom)
+                {
+                    eprintln!("flamewm: clipboard owner INCR step failed: {error}");
+                }
+                conn.flush().map_err(err)?;
             }
             _ => {}
         }
@@ -211,6 +225,9 @@ fn answer(
             conn.change_property8(PropMode::REPLACE, req.requestor, property, *ty, data)
                 .map_err(err)?;
         } else {
+            // One live transfer per (window, property): a repeated request replaces the older one, so
+            // the next chunk is never written to a stale transfer.
+            pending.retain(|t| !(t.window == req.requestor && t.property == property));
             // Subscribe before announcing INCR so the requestor's delete cannot race us.
             conn.change_window_attributes(
                 req.requestor,

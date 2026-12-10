@@ -257,10 +257,10 @@ fn capture_full_output() -> Result<Image, String> {
 
 /// Captures, encodes and saves one PNG; returns its `file://` URI.
 fn capture_to_file() -> Result<String, String> {
-    let bytes = capture_full_output()?.png()?;
+    let image = capture_full_output()?;
     let name = format!("Screenshot-{}.png", flamewm_api::clock::unix_nanos());
     let path = output_dir()?.join(name);
-    crate::new_file(&path, &bytes)?;
+    crate::new_file(&path, |file| image.write_png(file))?;
     Ok(file_uri(&path))
 }
 

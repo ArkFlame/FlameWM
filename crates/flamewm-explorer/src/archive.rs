@@ -2,6 +2,10 @@
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use crate::jobs::CancellationToken;
 
 /// Finds an executable named `ark` in a PATH-style list. Relative PATH entries are ignored.
 #[must_use]
@@ -153,24 +157,84 @@ pub fn extract_here_destination(archive: &Path, dir: &Path, top_level: &[OsStrin
         .unwrap_or(first)
 }
 
+/// Status text of a cancelled "Extract here"; the UI compares against it to stay silent in notifications.
+pub const EXTRACT_CANCELLED: &str = "Extraction cancelled";
+
+/// Message for an encrypted archive. The explorer has no password prompt yet, so the user is pointed at Ark.
+pub const ENCRYPTED_MESSAGE: &str = "Archive is encrypted: a password is needed, and Extract here cannot ask for one yet. Open it in Ark.";
+
 /// Extracts every entry of `archive` into its own folder, with the archiver's path-safety and caps.
-/// Encrypted zips fail with a message instead of prompting; no dialog is shown.
-pub fn extract_here(archive: &Path) -> Result<PathBuf, String> {
+/// `cancel` stops the job; `progress` receives archiver snapshots (bytes and entries). Encrypted
+/// archives fail with `ENCRYPTED_MESSAGE` instead of prompting. A cancelled or failed run removes
+/// only a destination it created itself (the archiver's rule).
+pub fn extract_here(
+    archive: &Path,
+    cancel: &CancellationToken,
+    progress: &mut dyn FnMut(flamewm_archiver::Progress),
+) -> Result<PathBuf, String> {
     let dir = archive
         .parent()
         .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
-    let entries = flamewm_archiver::list(archive).map_err(|error| error.to_string())?;
+    let entries = flamewm_archiver::list(archive).map_err(|error| archive_text(&error))?;
     let paths: Vec<PathBuf> = entries.into_iter().map(|entry| entry.path).collect();
-    let dest = extract_here_destination(archive, &dir, &top_level_names(&paths));
-    flamewm_archiver::extract(
-        archive,
-        &dest,
-        &[],
-        &flamewm_archiver::CancelToken::new(),
-        &mut |_| {},
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(dest)
+    let top = top_level_names(&paths);
+    let dest = extract_here_destination(archive, &dir, &top);
+    // Extracting in place writes straight into the archive's folder; a failed run must not leave a
+    // half-written tree there, so its top-level names are removed again (they were all absent before).
+    let in_place = dest == dir;
+    // The archiver polls its own token, so a watcher forwards the job's cancel intent to it.
+    let token = flamewm_archiver::CancelToken::new();
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::SeqCst) {
+                if cancel.is_cancelled() {
+                    token.cancel();
+                    break;
+                }
+                std::thread::sleep(CANCEL_WATCH);
+            }
+        });
+        let result = flamewm_archiver::extract(archive, &dest, &[], &token, progress);
+        finished.store(true, Ordering::SeqCst);
+        match result {
+            Ok(_) => Ok(dest.clone()),
+            Err(error) => {
+                if in_place {
+                    discard_in_place_output(&dir, &top);
+                }
+                Err(archive_text(&error))
+            }
+        }
+    })
+}
+
+/// Removes what a failed in-place extraction wrote: each top-level name under `dir`, without following
+/// symlinks. Only called when every name was absent before the run (see `extract_here_destination`).
+pub fn discard_in_place_output(dir: &Path, top_level: &[OsString]) {
+    for name in top_level {
+        let path = dir.join(name);
+        if let Ok(meta) = path.symlink_metadata() {
+            let _ = if meta.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+        }
+    }
+}
+
+/// Cancel-watch period: bounds how long a cancel takes to reach the archiver.
+const CANCEL_WATCH: Duration = Duration::from_millis(20);
+
+/// User-facing text for an archiver failure. Encryption and cancellation get their own wording.
+#[must_use]
+pub fn archive_text(error: &flamewm_archiver::ArchiveError) -> String {
+    match error {
+        flamewm_archiver::ArchiveError::PasswordRequired => ENCRYPTED_MESSAGE.to_owned(),
+        flamewm_archiver::ArchiveError::Cancelled => EXTRACT_CANCELLED.to_owned(),
+        other => other.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -215,6 +279,19 @@ mod tests {
     }
 
     #[test]
+    fn archiver_errors_map_to_encryption_and_cancel_wording() {
+        assert_eq!(
+            archive_text(&flamewm_archiver::ArchiveError::PasswordRequired),
+            ENCRYPTED_MESSAGE
+        );
+        assert_eq!(
+            archive_text(&flamewm_archiver::ArchiveError::Cancelled),
+            EXTRACT_CANCELLED
+        );
+        assert!(archive_text(&flamewm_archiver::ArchiveError::WrongPassword).contains("password"));
+    }
+
+    #[test]
     fn extract_here_menu_item_is_in_explorer_menu_markup() {
         let html = include_str!("../../../ui/explorer/explorer.html");
         assert!(html.contains(r#"id="menu-extracthere""#));
@@ -256,6 +333,64 @@ mod tests {
         assert_eq!(
             extract_here_destination(&archive, &dir, &names),
             dir.join("bundle (2)")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_in_place_extract_removes_its_top_level_output_only() {
+        let root = std::env::temp_dir().join(format!("flamewm-discard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("folder");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(dir.join("tree/inner")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("precious.txt"), b"keep").unwrap();
+        std::fs::write(dir.join("tree/inner/partial.bin"), b"half").unwrap();
+        std::fs::write(dir.join("unrelated.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        let names = [
+            OsString::from("tree"),
+            OsString::from("single.txt"),
+            OsString::from("link"),
+        ];
+        std::fs::write(dir.join("single.txt"), b"partial").unwrap();
+
+        discard_in_place_output(&dir, &names);
+
+        assert!(!dir.join("tree").exists(), "partial folder is removed");
+        assert!(!dir.join("single.txt").exists(), "partial file is removed");
+        assert!(
+            dir.join("link").symlink_metadata().is_err(),
+            "symlink itself is removed"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("precious.txt")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(std::fs::read(dir.join("unrelated.txt")).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_here_destinations_stay_unique_across_repeated_runs() {
+        let dir = std::env::temp_dir().join(format!("flamewm-unique-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("pack.zip");
+        let names = [OsString::from("pack"), OsString::from("readme.txt")];
+        // A clashing top-level name forces a new folder; each run must pick a name nobody holds yet.
+        std::fs::write(dir.join("readme.txt"), b"keep").unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let next = extract_here_destination(&archive, &dir, &names);
+            assert!(next.symlink_metadata().is_err(), "{next:?} must be free");
+            std::fs::create_dir(&next).unwrap();
+            seen.push(next);
+        }
+        assert_eq!(
+            seen,
+            vec![dir.join("pack"), dir.join("pack (2)"), dir.join("pack (3)")]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

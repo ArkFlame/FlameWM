@@ -370,14 +370,73 @@ pub fn scanout_feedback(
         .build()
 }
 
-/// Applies feedback to a surface that requested it; surfaces without feedback stay on the global
-/// default. Callers keep the global feedback for every other client.
-pub fn set_surface_feedback(surface: &WlSurface, feedback: &DmabufFeedback) {
+/// The snapshot a surface last received. Weak, so it neither keeps an old snapshot alive nor lets a
+/// reused allocation look like the current one.
+#[derive(Default)]
+struct SurfaceFeedbackSeen(Option<std::sync::Weak<DmabufFeedback>>);
+
+/// True when `seen` names the very snapshot `current` (pointer identity, not content).
+fn snapshot_already_applied<T>(seen: Option<&std::sync::Weak<T>>, current: &Arc<T>) -> bool {
+    seen.is_some_and(|previous| std::sync::Weak::ptr_eq(previous, &Arc::downgrade(current)))
+}
+
+/// Applies the global feedback snapshot to a surface that requested feedback; surfaces without it
+/// stay on the global default. Per-commit feedback publish. Smithay's `set_feedback` rebuilds and resends the table, so it runs
+/// only when the global snapshot changed since this surface last got it. A surface without a feedback
+/// object is skipped and records nothing, so a later object still receives the current snapshot.
+pub fn publish_surface_feedback(surface: &WlSurface) {
+    let Some(snapshot) = current_feedback_snapshot() else {
+        return;
+    };
     with_states(surface, |states| {
-        if let Some(state) = SurfaceDmabufFeedbackState::from_states(states) {
-            state.set_feedback(feedback);
+        let Some(state) = SurfaceDmabufFeedbackState::from_states(states) else {
+            return;
+        };
+        let cell = states
+            .data_map
+            .get_or_insert(|| std::cell::RefCell::new(SurfaceFeedbackSeen::default()));
+        let mut seen = cell.borrow_mut();
+        if snapshot_already_applied(seen.0.as_ref(), &snapshot) {
+            return;
         }
+        state.set_feedback(&snapshot);
+        seen.0 = Some(Arc::downgrade(&snapshot));
     });
+}
+
+#[cfg(test)]
+mod surface_feedback_seen_tests {
+    use super::snapshot_already_applied;
+    use std::sync::Arc;
+
+    #[test]
+    fn unchanged_snapshot_is_skipped_and_a_new_one_is_applied() {
+        let first = Arc::new(1_u32);
+        let second = Arc::new(1_u32);
+        assert!(
+            !snapshot_already_applied(None, &first),
+            "first sight applies"
+        );
+        let seen = Arc::downgrade(&first);
+        assert!(
+            snapshot_already_applied(Some(&seen), &first),
+            "same Arc is skipped"
+        );
+        assert!(
+            !snapshot_already_applied(Some(&seen), &second),
+            "equal content in a new Arc is a new snapshot"
+        );
+    }
+
+    #[test]
+    fn a_dropped_snapshot_never_matches_a_reused_allocation() {
+        let old = Arc::new(7_u32);
+        let seen = Arc::downgrade(&old);
+        // The Weak keeps the allocation reserved, so a new Arc cannot alias the old pointer.
+        let new = Arc::new(7_u32);
+        assert!(!snapshot_already_applied(Some(&seen), &new));
+        drop(old);
+    }
 }
 
 /// How long a scanout candidate must persist before its preference is announced. Short bursts stay
@@ -604,6 +663,13 @@ impl FeedbackState {
     }
 
     fn note_composited(&mut self, output: ScanoutOutput, now: Duration) {
+        // A changed identity (transform, geometry) for the hinted output id is a hard invalidation:
+        // the advertised hint describes a stale output and must not wait for the drop hold.
+        if let Some(hint) = self.hint_output {
+            if hint.id == output.id && hint != output {
+                self.clear_hint();
+            }
+        }
         let mut hold = self.holds.get(&output).copied().unwrap_or_default();
         let edge = hold.sample(now, false);
         if edge == HoldEdge::Dropped && self.hint_output == Some(output) {
@@ -1421,6 +1487,29 @@ mod tests {
         assert_eq!(state.primary_output, Some(resized));
         assert!(state.hint_output.is_none());
         assert!(!state.hold_active(resized));
+        assert_eq!(state.preferred_transform(), Transform::Normal);
+    }
+
+    #[test]
+    fn composited_frame_on_changed_identity_drops_stale_hint_immediately() {
+        let mut state = FeedbackState::new();
+        state.set_default(
+            default_feedback(
+                0x0100_0080,
+                vec![format(Fourcc::Argb8888, Modifier::Linear)],
+            )
+            .unwrap(),
+        );
+        let old = output(7, Transform::_90, 1920, 1080);
+        run(&mut state, old, true, 0, 512);
+        assert!(state.install(old, Arc::new(preferred_feedback())));
+        assert_eq!(state.preferred_transform(), Transform::_90);
+
+        // The output was reconfigured and only composited frames arrive: no drop hold may apply.
+        let changed = output(7, Transform::_270, 1920, 1080);
+        state.note_composited(changed, ms(528));
+        assert!(state.hint_output.is_none());
+        assert_eq!(state.snapshot, state.default_snapshot);
         assert_eq!(state.preferred_transform(), Transform::Normal);
     }
 

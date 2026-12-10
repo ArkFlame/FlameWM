@@ -318,23 +318,97 @@ impl GeometryTransaction {
     }
 }
 
+/// Longest a relative report may wait in the batch, in libinput milliseconds. A slow paint or a
+/// deferred flip must not hold game motion for a whole frame, so a dispatch that finds the batch
+/// this old sends it first.
+pub(crate) const RELATIVE_MAX_AGE_MS: u32 = 4;
+
 /// Sums high-rate relative reports (1000 to 8000 Hz mice) between two flushes. Summing is exact for
 /// device counts, so a batch carries the same total delta and unaccelerated delta as its reports
 /// one by one; only the number of `relative_motion` sends shrinks. The time is the newest report's.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct RelativeCoalescer {
+///
+/// The batch also remembers the surface it was collected for (`target`). A report for a different
+/// surface, or one that arrives after `RELATIVE_MAX_AGE_MS`, must flush the batch first, so motion
+/// keeps its order against focus changes and is never sent to a surface it was not meant for.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RelativeCoalescer<T> {
     delta: (f64, f64),
     unaccel: (f64, f64),
     time: u32,
+    first_time: u32,
     pending: bool,
+    target: Option<T>,
+    /// Bumped by every `take`, so a timer armed for an earlier batch recognises itself as stale.
+    generation: u32,
+    /// The age-bound timer armed for the pending batch, removed when the batch flushes.
+    timer: Option<RegistrationToken>,
 }
 
-/// One flushed batch: the summed delta, the summed unaccelerated delta and the newest time.
-pub(crate) type RelativeBatch = ((f64, f64), (f64, f64), u32);
+/// One flushed batch: the summed delta, the summed unaccelerated delta, the newest time and the
+/// surface the batch was collected for.
+pub(crate) type RelativeBatch<T> = ((f64, f64), (f64, f64), u32, Option<T>);
 
-impl RelativeCoalescer {
-    /// Adds one device report to the pending batch.
-    pub(crate) fn push(&mut self, delta: (f64, f64), unaccel: (f64, f64), time: u32) {
+impl<T> Default for RelativeCoalescer<T> {
+    fn default() -> Self {
+        Self {
+            delta: (0.0, 0.0),
+            unaccel: (0.0, 0.0),
+            time: 0,
+            first_time: 0,
+            pending: false,
+            target: None,
+            generation: 0,
+            timer: None,
+        }
+    }
+}
+
+impl<T: PartialEq> RelativeCoalescer<T> {
+    /// Whether a report for `target` at `time` must flush the pending batch before it joins: the
+    /// batch is for another surface, or it has waited `RELATIVE_MAX_AGE_MS` already. `false` when
+    /// nothing is pending.
+    pub(crate) fn must_send_before(&self, target: Option<&T>, time: u32) -> bool {
+        self.pending
+            && (self.target.as_ref() != target
+                || time.wrapping_sub(self.first_time) >= RELATIVE_MAX_AGE_MS)
+    }
+}
+
+impl<T> RelativeCoalescer<T> {
+    /// Whether reports are waiting for the next flush.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    /// The current batch generation. A timer captures it when armed and does nothing once it differs.
+    pub(crate) fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Records the age-bound timer armed for the pending batch.
+    pub(crate) fn arm_timer(&mut self, token: RegistrationToken) {
+        self.timer = Some(token);
+    }
+
+    /// Forgets the armed timer and returns its token. The caller removes it from the loop, or, when
+    /// the timer itself is the one firing, lets calloop drop it and only forgets the token.
+    pub(crate) fn take_timer(&mut self) -> Option<RegistrationToken> {
+        self.timer.take()
+    }
+
+    /// Adds one device report to the pending batch. The first report fixes the batch's target and
+    /// start time; callers flush first when `must_send_before` says so.
+    pub(crate) fn push(
+        &mut self,
+        delta: (f64, f64),
+        unaccel: (f64, f64),
+        time: u32,
+        target: Option<T>,
+    ) {
+        if !self.pending {
+            self.first_time = time;
+            self.target = target;
+        }
         self.delta.0 += delta.0;
         self.delta.1 += delta.1;
         self.unaccel.0 += unaccel.0;
@@ -345,12 +419,17 @@ impl RelativeCoalescer {
 
     /// Takes the pending batch, leaving the coalescer empty. `None` when nothing arrived since the
     /// last take, so an idle flush sends nothing.
-    pub(crate) fn take(&mut self) -> Option<RelativeBatch> {
+    pub(crate) fn take(&mut self) -> Option<RelativeBatch<T>> {
         if !self.pending {
             return None;
         }
-        let batch = (self.delta, self.unaccel, self.time);
-        *self = Self::default();
+        let batch = (self.delta, self.unaccel, self.time, self.target.take());
+        // The generation advances and the timer slot survives: a flush removes the timer itself.
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            timer: self.timer,
+            ..Self::default()
+        };
         Some(batch)
     }
 }
@@ -419,7 +498,7 @@ use smithay::output::{Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::ping::Ping;
 use smithay::reexports::calloop::{
-    Interest, LoopHandle, LoopSignal, Mode as CalloopMode, PostAction,
+    Interest, LoopHandle, LoopSignal, Mode as CalloopMode, PostAction, RegistrationToken,
 };
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::{
@@ -655,7 +734,7 @@ pub struct State {
     geometry_timer_armed: Cell<bool>,
     /// Relative pointer reports since the last frame flush. Sent to the focus as one
     /// `zwp_relative_pointer` event per frame (`input::flush_relative_motion`).
-    pub(crate) relative_motion: RelativeCoalescer,
+    pub(crate) relative_motion: RelativeCoalescer<WlSurface>,
     /// Rounded snap-target preview, shown only while a move grab targets a snap; hidden on release.
     pub snap_preview: crate::snap_preview::SnapPreview,
     /// The desktop selection rubber band the desktop client asked for over the control bus.

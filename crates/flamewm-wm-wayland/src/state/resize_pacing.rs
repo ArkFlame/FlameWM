@@ -96,6 +96,9 @@ pub(super) struct ResizePaintGate<T: Copy> {
     interval: Duration,
     last_paint: Option<Instant>,
     trailing: Option<(Instant, T)>,
+    /// Latest completed output flip, from the output frame clock. Survives `clear`: it describes
+    /// the panel, not the drag. `None` until the first flip is reported.
+    output_flip: Option<Instant>,
 }
 
 impl<T: Copy> Default for ResizePaintGate<T> {
@@ -104,6 +107,7 @@ impl<T: Copy> Default for ResizePaintGate<T> {
             interval: RESIZE_PAINT_INTERVAL,
             last_paint: None,
             trailing: None,
+            output_flip: None,
         }
     }
 }
@@ -157,11 +161,25 @@ impl<T: Copy> ResizePaintGate<T> {
         self.last_paint = None;
     }
 
-    /// Grid anchor for vblank alignment: the last admitted paint. Once a true flip timestamp is
-    /// plumbed in, it replaces this anchor without changing the callers.
+    /// Records a completed output flip. Every later vblank grid is anchored on it, so paced
+    /// repaints land on the panel's own frame clock instead of a free-running timer phase.
+    pub(super) fn note_output_flip(&mut self, at: Instant) {
+        self.output_flip = Some(at);
+    }
+
+    /// True once the output frame clock has reported a flip, so the trailing edge can be
+    /// driven by flips rather than by a fixed-delay timer.
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))] // Read by tests; the flip hook needs no branch on it.
+    pub(super) fn frame_driven(&self) -> bool {
+        self.output_flip.is_some()
+    }
+
+    /// Grid anchor for vblank alignment: the last completed output flip when known, otherwise the
+    /// last admitted paint (before the first flip, nothing better is known).
     #[must_use]
     pub(super) fn anchor(&self) -> Option<Instant> {
-        self.last_paint
+        self.output_flip.or(self.last_paint)
     }
 
     /// Timer deadline for a queued trailing paint. A scene rebuild (`scene_dirty`) snaps onto the
@@ -384,5 +402,45 @@ mod tests {
             "144 Hz must exceed the old 60/s ceiling, got {paints}"
         );
         assert!(paints <= 144, "144 Hz ceiling exceeded: {paints}");
+    }
+
+    #[test]
+    fn output_flip_becomes_the_vblank_grid_anchor() {
+        let start = Instant::now();
+        let period = frame_period(60_000);
+        let period_ns = period.as_nanos();
+        let mut gate = ResizePaintGate::<()>::default();
+        gate.set_interval(period);
+        let flip = start + Duration::from_millis(3);
+        gate.note_output_flip(flip);
+        assert!(gate.frame_driven());
+        assert!(matches!(gate.note(start, ()), PaintDecision::Now));
+        let PaintDecision::Wait(due) = gate.note(start + Duration::from_millis(1), ()) else {
+            panic!("a motion inside the interval must wait");
+        };
+        let target = gate.wait_target(due, true);
+        assert!(target >= due && target < due + period);
+        // The scene paint lands on the panel phase of the flip, not on the last paint's phase.
+        assert_eq!(target.duration_since(flip).as_nanos() % period_ns, 0);
+    }
+
+    #[test]
+    fn flip_serves_a_passed_trailing_paint_exactly_once_and_idle_flips_cost_nothing() {
+        let start = Instant::now();
+        let period = frame_period(60_000);
+        let mut gate = ResizePaintGate::<u32>::default();
+        gate.set_interval(period);
+        // Idle flip: no trailing payload, so no slot is consumed and nothing is due.
+        gate.note_output_flip(start);
+        assert_eq!(gate.take_due(start), None);
+        assert!(matches!(gate.note(start, 1), PaintDecision::Now));
+        let PaintDecision::Wait(due) = gate.note(start + Duration::from_millis(1), 2) else {
+            panic!("a motion inside the interval must wait");
+        };
+        // A flip before the deadline does not serve it; the flip at or after it does, once.
+        assert_eq!(gate.take_due(start + Duration::from_millis(2)), None);
+        gate.note_output_flip(due + Duration::from_micros(10));
+        assert_eq!(gate.take_due(due + Duration::from_micros(10)), Some(2));
+        assert_eq!(gate.take_due(due + Duration::from_micros(10)), None);
     }
 }

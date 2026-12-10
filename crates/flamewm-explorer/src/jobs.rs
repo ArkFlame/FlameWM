@@ -956,6 +956,26 @@ mod tests {
     }
 
     #[test]
+    fn cancel_mid_merge_stops_and_leaves_no_partial_child() {
+        let scratch = Scratch::new("merge-cancel");
+        let src = scratch.path().join("src/album");
+        fs::create_dir_all(&src).unwrap();
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            fs::write(src.join(name), vec![7_u8; 4096]).unwrap();
+        }
+        let dest = scratch.path().join("dest");
+        fs::create_dir_all(dest.join("album")).unwrap();
+        let cancel = CancellationToken::new();
+        // The first written chunk cancels the job: the file in flight is discarded and no sibling starts.
+        let outcome = transfer_batch_with(std::slice::from_ref(&src), &dest, false, Conflict::KeepBoth,
+            &cancel, &mut |_: u64| cancel.cancel());
+        assert!(outcome.cancelled, "{outcome:?}");
+        assert_eq!(fs::read_dir(dest.join("album")).unwrap().count(), 0, "no partial child may remain");
+        assert_eq!(staging_left(&dest.join("album")), 0);
+        assert_eq!(fs::read_dir(&src).unwrap().count(), 3, "copy leaves the source untouched");
+    }
+
+    #[test]
     fn keep_both_inside_a_merged_folder_renames_only_the_conflicting_file() {
         let scratch = Scratch::new("merge-keep");
         let src = scratch.path().join("src/docs");

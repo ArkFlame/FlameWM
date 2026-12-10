@@ -304,8 +304,14 @@ class StageLayoutTests(unittest.TestCase):
         destdir = self.root / "pkgdir"
         result = self.stage("--stage", str(destdir), "--libexecdir", "/usr/lib/flamewm", "--pam", str(pam))
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        for helper in ("flamewm-session-wrapper", "flamewm-wayland-session", "flamewm-desktop-services"):
+        for helper in ("flamewm-session-wrapper", "flamewm-wayland-session", "flamewm-session-recovery",
+                       "flamewm-desktop-services"):
             self.assertTrue(os.access(destdir / "usr/lib/flamewm" / helper, os.X_OK), helper)
+        # Sourced helpers: the wrapper fails closed (exit 78) without the concurrency helper.
+        for helper in ("flamewm-session-concurrency.sh", "flamewm-session-systemd.sh"):
+            self.assertTrue(os.access(destdir / "usr/lib/flamewm" / helper, os.R_OK), helper)
+        for helper in self.manifest_helpers():
+            self.assertTrue((destdir / "usr/lib/flamewm" / helper).is_file(), helper)
         self.assertFalse((destdir / "usr/libexec").exists())
         self.assertFalse((destdir / "DEBIAN").exists())
         self.assertIn("Exec=/usr/lib/flamewm/flamewm-session-wrapper\n",
@@ -316,10 +322,27 @@ class StageLayoutTests(unittest.TestCase):
         self.assertTrue((destdir / "usr/bin/flamewm-terminal").samefile(destdir / "usr/bin/flamewm-apps"))
         self.assertFalse((self.root / ".target/dist").exists())
 
+    def manifest_helpers(self):
+        """Every install-manifest destination under usr/libexec/flamewm/ (the session helpers and bridge)."""
+        names = []
+        for line in (ROOT / "packaging/install-manifest.txt").read_text(encoding="utf-8").splitlines():
+            fields = line.split("#", 1)[0].split()
+            if len(fields) == 2 and fields[1].startswith("usr/libexec/flamewm/"):
+                names.append(fields[1][len("usr/libexec/flamewm/"):])
+        return names
+
+    def test_manifest_declares_the_full_session_helper_set(self):
+        helpers = self.manifest_helpers()
+        for needed in ("flamewm-session-wrapper", "flamewm-wayland-session", "flamewm-session-recovery",
+                       "flamewm-session-concurrency.sh", "flamewm-session-systemd.sh", "flamewm-desktop-services"):
+            self.assertIn(needed, helpers)
+
     def test_default_stage_keeps_the_debian_layout(self):
         destdir = self.root / "pkgdir"
         result = self.stage("--stage", str(destdir))
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        for helper in self.manifest_helpers():
+            self.assertTrue((destdir / "usr/libexec/flamewm" / helper).is_file(), helper)
         self.assertTrue((destdir / "usr/libexec/flamewm/flamewm-session-wrapper").is_file())
         self.assertEqual((destdir / "usr/share/xsessions/flamewm.desktop").read_bytes(),
                          (ROOT / "packaging/flamewm-session.desktop").read_bytes())

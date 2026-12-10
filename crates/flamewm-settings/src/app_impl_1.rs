@@ -46,6 +46,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
             render_probe: None,
             startup_pick: 0,
             file_manager_label: "FlameWM Explorer".into(),
+            file_manager_probe: file_manager::worker(),
+            render_probe_worker: crate::probe_worker::ProbeWorker::new(
+                "settings-gpu-probe",
+                render_backend_row::run_probe_child,
+            ),
             xdg_cache: std::cell::RefCell::new(xdg_cache::XdgCache::default()),
         }
     }
@@ -68,7 +73,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // their files once instead of trusting a projection from before the change.
         self.xdg_cache.borrow_mut().clear();
         self.client.refresh_all().map_err(control_error)?;
-        self.file_manager_label = file_manager::current();
+        // Background read; `poll_background` projects the label when it lands.
+        self.file_manager_probe.request();
         self.sync_cursor_theme();
         self.reconcile_pages();
         self.prepare_font_scan();
@@ -506,7 +512,17 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // move to the uncover frame.
         let jobs_changed = self.poll_theme_jobs();
         let fonts_changed = self.poll_font_scan();
-        if (jobs_changed || fonts_changed)
+        // A failed read keeps the last-good label; only a successful, different label is projected.
+        let label_changed =
+            file_manager::apply_probe(&mut self.file_manager_label, self.file_manager_probe.poll());
+        let gpu_changed = match self.render_probe_worker.poll() {
+            Some(note) => {
+                self.render_probe = Some(note);
+                true
+            }
+            None => false,
+        };
+        if (jobs_changed || fonts_changed || label_changed || gpu_changed)
             && !self.obscured
             && let Err(error) = self.sync(document)
         {
@@ -971,10 +987,17 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 return Err("Vulkan is not built into this version".to_owned());
             }
             SettingsAction::RenderBackendCheck => {
-                self.render_probe = Some(render_backend_row::run_probe_child());
+                // The child may take up to 10 s; the UI thread only queues it.
+                self.render_probe = Some(if self.render_probe_worker.request() {
+                    "GPU check: running".to_owned()
+                } else {
+                    "GPU check: could not start a worker thread".to_owned()
+                });
             }
             SettingsAction::FileManagerCycle => {
                 self.file_manager_label = file_manager::toggle()?;
+                // Any read that started before the write must not overwrite the new label.
+                self.file_manager_probe.cancel();
             }
             SettingsAction::StartupToggle(slot) => {
                 startup_page::toggle(slot)?;

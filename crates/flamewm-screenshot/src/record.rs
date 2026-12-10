@@ -4,7 +4,11 @@
 //! accept; missed ticks are skipped too, keeping memory bounded and frames never queued.
 
 use crate::capture::{self, Image, Rect};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use std::io;
 use std::io::Write;
+use std::process::{Child, ChildStdin, ExitStatus};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TrySendError};
@@ -14,6 +18,13 @@ use std::time::{Duration, Instant};
 /// Produces one frame per call. Implemented by X11 capture and by synthetic sources in tests.
 pub trait FrameSource {
     fn next_frame(&mut self) -> Result<Image, String>;
+
+    fn next_frame_until(&mut self, _: &AtomicBool) -> Result<Option<Image>, String> {
+        self.next_frame().map(Some)
+    }
+
+    /// Takes back a frame after the writer consumed it, so its buffer can be reused.
+    fn recycle(&mut self, _image: Image) {}
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -27,7 +38,7 @@ pub struct Stats {
 }
 
 pub fn frame_period(fps: u32) -> Duration {
-    Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
+    Duration::from_nanos((1_000_000_000 / u64::from(fps.max(1))).max(1))
 }
 
 /// Owns the hand-off slot permit from before capture until the frame is accepted. Dropping it
@@ -76,14 +87,21 @@ where
     S: FrameSource,
     F: FnOnce() -> Result<S, String> + Send,
 {
+    if duration.is_zero() || stop.load(Ordering::Relaxed) {
+        return Ok(Stats::default());
+    }
     let period = frame_period(fps);
     let (tx, rx) = mpsc::sync_channel::<Image>(1);
     // One permit represents the free hand-off slot. The worker claims it before capturing and
     // the writer returns it after taking the frame, so capture is never spent on a frame that
     // the slot cannot accept.
     let permits = Arc::new(AtomicUsize::new(1));
+    let pipeline_stop = AtomicBool::new(false);
     thread::scope(|scope| {
+        let pipeline_stop = &pipeline_stop;
         let worker_permits = Arc::clone(&permits);
+        // Frames the writer has encoded travel back here so the worker can reuse their buffers.
+        let (return_tx, return_rx) = mpsc::channel::<Image>();
         let worker = scope.spawn(move || -> Result<(u64, u64), String> {
             let mut source = make_source()?;
             let start = Instant::now();
@@ -91,11 +109,16 @@ where
             let mut next = start;
             let (mut captured, mut dropped) = (0u64, 0u64);
             loop {
-                if Instant::now() >= deadline || stop.load(Ordering::Relaxed) {
+                if Instant::now() >= deadline || pipeline_stop.load(Ordering::Relaxed) {
                     break;
                 }
+                while let Ok(used) = return_rx.try_recv() {
+                    source.recycle(used);
+                }
                 if let Some(guard) = PermitGuard::take(&worker_permits) {
-                    let frame = source.next_frame()?;
+                    let Some(frame) = source.next_frame_until(pipeline_stop)? else {
+                        break;
+                    };
                     captured += 1;
                     // The held permit guarantees the slot is free, so try_send cannot be Full.
                     match tx.try_send(frame) {
@@ -110,7 +133,14 @@ where
                 next += period;
                 let now = Instant::now();
                 if next > now {
-                    thread::sleep(next - now);
+                    let wake = next.min(deadline);
+                    while !pipeline_stop.load(Ordering::Relaxed) {
+                        let remaining = wake.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        thread::park_timeout(remaining);
+                    }
                 } else {
                     // Capture ran late: skip the ticks already missed instead of bursting to catch up.
                     while next <= now {
@@ -124,7 +154,18 @@ where
 
         let mut written = 0u64;
         let mut write_error = None;
-        for frame in rx {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let frame = match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(frame) => frame,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             // The slot is free as soon as the writer takes the frame; hand the permit back
             // before writing so one frame can be captured while this one is being encoded.
             permits.fetch_add(1, Ordering::SeqCst);
@@ -133,7 +174,12 @@ where
                 break;
             }
             written += 1;
+            // Encoding is done with the pixels; a failed send only means the worker already exited.
+            let _ = return_tx.send(frame);
         }
+        pipeline_stop.store(true, Ordering::Relaxed);
+        drop(rx);
+        worker.thread().unpark();
         let worker_result = worker
             .join()
             .map_err(|_| "capture worker panicked".to_owned())?;
@@ -147,6 +193,89 @@ where
             dropped,
         })
     })
+}
+
+/// An encoder that stops consuming a frame must not strand the capture worker on a full pipe.
+pub struct EncoderInput(ChildStdin);
+
+impl EncoderInput {
+    pub fn new(stdin: ChildStdin) -> io::Result<Self> {
+        let flags = fcntl_getfl(&stdin)?;
+        fcntl_setfl(&stdin, flags | OFlags::NONBLOCK)?;
+        Ok(Self(stdin))
+    }
+}
+
+impl Write for EncoderInput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+
+    fn write_all(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !bytes.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "ffmpeg input stalled",
+                ));
+            }
+            match self.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let timeout = Timespec {
+                        tv_sec: remaining.as_secs() as _,
+                        tv_nsec: remaining.subsec_nanos().into(),
+                    };
+                    let mut fds = [PollFd::new(&self.0, PollFlags::OUT)];
+                    match poll(&mut fds, Some(&timeout)) {
+                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// After EOF allow the encoder to flush, but kill and reap it on failure or a stalled exit.
+pub fn finish_encoder(child: &mut Child, flush: bool) -> io::Result<ExitStatus> {
+    if flush {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) if Instant::now() < deadline => {
+                    thread::park_timeout(Duration::from_millis(25));
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let status = child.wait()?;
+    if flush {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "ffmpeg did not finish",
+        ))
+    } else {
+        Ok(status)
+    }
 }
 
 /// Grabs `rect` from the X11 root window on the worker's own connection.
@@ -171,44 +300,22 @@ pub fn x11_frames(rect: Rect) -> impl FnOnce() -> Result<X11Frames, String> + Se
     }
 }
 
-/// Backend for a recording. Chosen once from a probe frame so every frame of one recording uses
-/// the same geometry and no per-frame fallback can mix two coordinate systems.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SourceKind {
-    X11,
-    Screencopy,
-}
-
-/// A screencopy frame fits the requested rectangle only when the rectangle lies inside the
-/// probed output. Otherwise the X11 root stays the source (with its documented Wayland limit).
-#[must_use]
-pub fn choose_source(probe: Option<&Image>, rect: Rect) -> SourceKind {
-    let fits = probe.is_some_and(|image| {
-        rect.w > 0
-            && rect.h > 0
-            && rect.x >= 0
-            && rect.y >= 0
-            && i64::from(rect.x) + i64::from(rect.w) <= i64::from(image.width)
-            && i64::from(rect.y) + i64::from(rect.h) <= i64::from(image.height)
-    });
-    if fits {
-        SourceKind::Screencopy
+/// The X11 root is only an option in the absence of screencopy, not after a geometry mismatch.
+fn check_screencopy_rect((width, height): (u32, u32), rect: Rect) -> Result<(), String> {
+    if rect.w > 0
+        && rect.h > 0
+        && rect.x >= 0
+        && rect.y >= 0
+        && i64::from(rect.x) + i64::from(rect.w) <= i64::from(width)
+        && i64::from(rect.y) + i64::from(rect.h) <= i64::from(height)
+    {
+        Ok(())
     } else {
-        SourceKind::X11
+        Err("recording region is outside the screencopy output".into())
     }
 }
 
-/// Crops one compositor frame to the recording rectangle, rejecting geometry drift so frames
-/// from two different outputs are never fed to one encoder.
-fn crop_frame(image: Image, size: (u32, u32), rect: Rect) -> Result<Image, String> {
-    if (image.width, image.height) != size {
-        return Err("screencopy output geometry changed during recording".into());
-    }
-    image.crop(rect)
-}
-
-/// Repeated full-output screencopy for a recording. One Wayland connection is bound once on
-/// the worker thread and reused for every frame.
+/// Repeated full-output screencopy on the same connection that approved the recording probe.
 pub struct ScreencopyFrames {
     rect: Rect,
     size: (u32, u32),
@@ -217,11 +324,18 @@ pub struct ScreencopyFrames {
 
 impl FrameSource for ScreencopyFrames {
     fn next_frame(&mut self) -> Result<Image, String> {
-        let image = self
-            .session
-            .capture()?
-            .ok_or("Wayland screencopy became unavailable during recording")?;
-        crop_frame(image, self.size, self.rect)
+        self.next_frame_until(&AtomicBool::new(false))?
+            .ok_or_else(|| "Wayland screencopy cancelled".into())
+    }
+
+    fn next_frame_until(&mut self, stop: &AtomicBool) -> Result<Option<Image>, String> {
+        self.session
+            .capture_region_until(stop, self.rect, self.size)?
+            .transpose()
+    }
+
+    fn recycle(&mut self, image: Image) {
+        self.session.recycle(image);
     }
 }
 
@@ -238,25 +352,31 @@ impl FrameSource for Source {
             Self::Screencopy(source) => source.next_frame(),
         }
     }
+
+    fn next_frame_until(&mut self, stop: &AtomicBool) -> Result<Option<Image>, String> {
+        match self {
+            Self::X11(source) => source.next_frame_until(stop),
+            Self::Screencopy(source) => source.next_frame_until(stop),
+        }
+    }
 }
 
-/// Builds the chosen source on the worker thread.
+/// Transfers the approved Wayland source or opens an X11 connection on the capture worker.
 pub fn frames(
-    kind: SourceKind,
     rect: Rect,
-    size: (u32, u32),
-) -> impl FnOnce() -> Result<Source, String> + Send {
-    move || {
-        Ok(match kind {
-            SourceKind::X11 => Source::X11(x11_frames(rect)()?),
-            SourceKind::Screencopy => Source::Screencopy(ScreencopyFrames {
-                rect,
-                size,
-                session: crate::wayland::Screencopy::connect()?
-                    .ok_or("Wayland screencopy unavailable")?,
-            }),
-        })
+    probe: Option<(crate::wayland::Screencopy, (u32, u32))>,
+) -> Result<impl FnOnce() -> Result<Source, String> + Send, String> {
+    if let Some((_, size)) = &probe {
+        check_screencopy_rect(*size, rect)?;
     }
+    Ok(move || match probe {
+        None => x11_frames(rect)().map(Source::X11),
+        Some((session, size)) => Ok(Source::Screencopy(ScreencopyFrames {
+            rect,
+            size,
+            session,
+        })),
+    })
 }
 
 /// No `ffmpeg -version` preflight: the real spawn is the availability check. Recording
@@ -337,7 +457,7 @@ pub fn encoder_args(
         "gif" => args.extend(
             [
                 "-filter_complex",
-                "[0:v]split[a][b];[a]palettegen[p];[b][p]paletteuse",
+                "[0:v]split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1",
             ]
             .map(str::to_owned),
         ),
@@ -394,82 +514,70 @@ mod tests {
     fn frame_period_is_fixed_and_never_zero() {
         assert_eq!(frame_period(30), Duration::from_nanos(33_333_333));
         assert_eq!(frame_period(0), Duration::from_secs(1));
+        assert_eq!(frame_period(u32::MAX), Duration::from_nanos(1));
     }
 
     #[test]
-    fn recording_uses_screencopy_only_for_a_rect_inside_the_probed_output() {
-        let probe = Image {
-            width: 100,
-            height: 50,
-            rgba: Vec::new(),
-        };
+    fn recording_rejects_rects_outside_the_probed_output() {
+        let probe = (100, 50);
         let inside = Rect {
             x: 10,
             y: 5,
             w: 20,
             h: 10,
         };
-        assert_eq!(choose_source(Some(&probe), inside), SourceKind::Screencopy);
-        assert_eq!(choose_source(None, inside), SourceKind::X11);
-        assert_eq!(
-            choose_source(
-                Some(&probe),
-                Rect {
-                    x: 90,
-                    y: 5,
-                    w: 20,
-                    h: 10
-                }
-            ),
-            SourceKind::X11
-        );
-        assert_eq!(
-            choose_source(
-                Some(&probe),
-                Rect {
-                    x: -1,
-                    y: 5,
-                    w: 2,
-                    h: 2
-                }
-            ),
-            SourceKind::X11
-        );
-        assert_eq!(
-            choose_source(
-                Some(&probe),
-                Rect {
-                    x: 1,
-                    y: 1,
-                    w: 0,
-                    h: 2
-                }
-            ),
-            SourceKind::X11
-        );
+        assert!(check_screencopy_rect(probe, inside).is_ok());
+        for rect in [
+            Rect { x: 90, ..inside },
+            Rect { x: -1, ..inside },
+            Rect { w: 0, ..inside },
+        ] {
+            assert!(check_screencopy_rect(probe, rect).is_err());
+        }
+    }
+
+    /// Source that counts frames handed back after encoding.
+    struct Recycling {
+        next: u8,
+        recycled: Arc<AtomicUsize>,
+    }
+
+    impl FrameSource for Recycling {
+        fn next_frame(&mut self) -> Result<Image, String> {
+            thread::sleep(Duration::from_millis(5));
+            let value = self.next;
+            self.next = self.next.wrapping_add(1);
+            Ok(Image {
+                width: 1,
+                height: 1,
+                rgba: vec![value, 0, 0, 255],
+            })
+        }
+
+        fn recycle(&mut self, image: Image) {
+            assert_eq!(image.rgba.len(), 4);
+            self.recycled.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     #[test]
-    fn screencopy_frames_crop_the_probe_geometry_and_reject_drift() {
-        let frame = Image {
-            width: 3,
-            height: 3,
-            rgba: (0..9u8).flat_map(|v| [v, v, v, 255]).collect(),
+    fn encoded_frames_are_returned_to_the_source_for_reuse() {
+        let recycled = Arc::new(AtomicUsize::new(0));
+        let make = {
+            let recycled = Arc::clone(&recycled);
+            move || Ok(Recycling { next: 0, recycled })
         };
-        let rect = Rect {
-            x: 1,
-            y: 1,
-            w: 2,
-            h: 2,
+        let mut sink = Recorder {
+            seen: Vec::new(),
+            pause: Duration::ZERO,
         };
-        let cropped = crop_frame(frame.clone(), (3, 3), rect).expect("crop");
-        assert_eq!((cropped.width, cropped.height), (2, 2));
-        assert_eq!(&cropped.rgba[..4], &[4, 4, 4, 255]);
-        let error = match crop_frame(frame, (4, 3), rect) {
-            Ok(_) => panic!("geometry drift must be rejected"),
-            Err(error) => error,
-        };
-        assert!(error.contains("geometry changed"), "{error}");
+        let stop = AtomicBool::new(false);
+        let duration = Duration::from_millis(150);
+        let stats = run(make, &mut sink, 100, duration, &stop).expect("recording");
+        let returned = recycled.load(Ordering::SeqCst) as u64;
+        assert!(stats.written >= 3, "{stats:?}");
+        assert!(returned >= 1, "no frame was recycled: {stats:?}");
+        assert!(returned <= stats.written, "{returned} > {stats:?}");
     }
 
     #[test]
@@ -596,7 +704,7 @@ mod tests {
         };
         let stop = AtomicBool::new(true);
         let stats = run(
-            counter(Duration::ZERO),
+            || -> Result<Counter, String> { panic!("must not open a cancelled source") },
             &mut sink,
             30,
             Duration::from_secs(10),
@@ -605,6 +713,41 @@ mod tests {
         .expect("stop");
         assert_eq!(stats, Stats::default());
         assert_eq!(sink.seen, []);
+    }
+
+    #[test]
+    fn user_stop_cancels_a_capture_in_flight() {
+        struct Pending<'a>(&'a AtomicBool);
+        impl FrameSource for Pending<'_> {
+            fn next_frame(&mut self) -> Result<Image, String> {
+                panic!("expected a cancellable capture");
+            }
+
+            fn next_frame_until(
+                &mut self,
+                cancelled: &AtomicBool,
+            ) -> Result<Option<Image>, String> {
+                self.0.store(true, Ordering::Relaxed);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !cancelled.load(Ordering::Relaxed) {
+                    if Instant::now() >= deadline {
+                        return Err("capture was never cancelled".into());
+                    }
+                    thread::park_timeout(Duration::from_millis(25));
+                }
+                Ok(None)
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let stats = run(
+            || Ok(Pending(&stop)),
+            &mut Vec::new(),
+            1,
+            Duration::from_secs(30),
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(stats, Stats::default());
     }
 
     #[test]
@@ -705,7 +848,8 @@ mod tests {
             .join(" ");
         assert!(webm.contains("libvpx-vp9") && webm.contains("realtime"));
         let gif = encoder_args("gif", 15, (640, 480), None).unwrap().join(" ");
-        assert!(gif.contains("palettegen") && gif.contains("-framerate 15"));
+        assert!(gif.contains("palettegen=stats_mode=single") && gif.contains("paletteuse=new=1"));
+        assert!(gif.contains("-framerate 15"));
         assert!(!gif.contains("libx264"));
     }
 

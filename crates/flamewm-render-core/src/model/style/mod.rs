@@ -163,7 +163,7 @@ pub enum ImageTreatment {
     SymbolicForeground,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextWrap {
     #[default]
     NoWrap,
@@ -171,7 +171,7 @@ pub enum TextWrap {
 }
 
 /// CSS `text-overflow`: `Ellipsis` truncates a single-line overflowing run and appends U+2026.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextOverflow {
     #[default]
     Clip,

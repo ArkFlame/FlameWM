@@ -1,8 +1,8 @@
 use super::*;
 use crate::dmabuf::ScanoutOutput;
-use flamewm_wm_wayland::output_power::{Capability, HwWrite, IdleStep, PowerProperty, idle_step};
+use flamewm_wm_wayland::output_power::{Capability, HwWrite, PowerProperty, idle_timer_wanted};
 use smithay::backend::allocator::Modifier;
-use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::drm::control::{AtomicCommitFlags, ResourceHandle, atomic, property};
 
 /// Power mechanism of one output, probed once when it comes up. The connector `DPMS` property is
@@ -43,6 +43,17 @@ fn property_and_value<T: ResourceHandle>(
         let info = device.get_property(*prop).ok()?;
         (info.name().to_str().ok()? == wanted).then_some((*prop, *value))
     })
+}
+
+/// The connector's EDID monitor range in whole Hz, from its `EDID` blob. A missing property, an empty
+/// blob, a read error or a panel without a range descriptor all give `None`, so VRR keeps its fallback.
+pub(super) fn connector_edid_hz(device: &DrmDevice, conn: connector::Handle) -> Option<(u32, u32)> {
+    let (_, blob) = property_and_value(device, conn, "EDID")?;
+    if blob == 0 {
+        return None;
+    }
+    let bytes = device.get_property_blob(blob).ok()?;
+    super::edid::vertical_range_hz(&bytes).ok().flatten()
 }
 
 /// Writes one power change to `out` as an atomic commit. Returns whether the kernel accepted it.
@@ -114,68 +125,25 @@ impl State {
     /// Starts the idle-off clock when it is enabled and not already running. Called at startup
     /// and on input, so an untouched session still idles its outputs off.
     pub(crate) fn arm_idle_timer(&mut self) {
-        if !idle_timer_needs_arming(self.idle_timer.is_some(), self.idle_off_after) {
+        // No timer when idle-off is disabled, one is already armed, or every output is already off
+        // (or cannot be powered): such a timer would wake the loop only to do nothing.
+        if !idle_timer_wanted(
+            self.idle_timer.is_some(),
+            self.idle_off_after,
+            self.output_power.has_idle_candidates(),
+        ) {
             return;
         }
+        // `after` is set whenever a timer is wanted; `idle_timer_wanted` already requires it.
         let Some(after) = self.idle_off_after else {
             return;
         };
         self.idle_timer = self
             .loop_handle
             .insert_source(Timer::from_duration(after), |_, _, state: &mut State| {
-                idle_timer_fired(state)
+                crate::idle_notify::fire_idle_timer(state)
             })
             .ok();
-    }
-}
-
-/// Whether the idle timer must be inserted: enabled (`after` is set) and not already armed.
-pub(crate) fn idle_timer_needs_arming(armed: bool, after: Option<std::time::Duration>) -> bool {
-    !armed && after.is_some()
-}
-
-#[cfg(test)]
-mod idle_timer_arm_tests {
-    use super::idle_timer_needs_arming;
-    use std::time::Duration;
-
-    #[test]
-    fn idle_timer_arms_at_startup_when_enabled_and_not_armed() {
-        let after = Some(Duration::from_secs(60));
-        assert!(
-            idle_timer_needs_arming(false, after),
-            "startup arm with no input yet"
-        );
-        assert!(
-            !idle_timer_needs_arming(true, after),
-            "already armed: no re-insert per event"
-        );
-        assert!(
-            !idle_timer_needs_arming(false, None),
-            "feature off (0 minutes)"
-        );
-        assert!(!idle_timer_needs_arming(true, None));
-    }
-}
-
-/// Idle timer elapsed: turn idle outputs off, or wait for the remaining idle time or inhibitor.
-fn idle_timer_fired(state: &mut State) -> TimeoutAction {
-    let Some(after) = state.idle_off_after else {
-        state.idle_timer = None;
-        return TimeoutAction::Drop;
-    };
-    let inhibited = state.output_power.idle_inhibited();
-    match idle_step(state.idle_last_input.elapsed(), after, inhibited) {
-        IdleStep::Wait(rest) | IdleStep::Recheck(rest) => TimeoutAction::ToDuration(rest),
-        IdleStep::Off => {
-            let off = state.output_power.idle_timeout();
-            if !off.is_empty() {
-                state.output_power.enqueue(off);
-                state.request_redraw();
-            }
-            state.idle_timer = None;
-            TimeoutAction::Drop
-        }
     }
 }
 
@@ -781,19 +749,50 @@ pub(super) fn build_output(
     }
     // The pointer path is decided once, by the first output that comes up: its cursor plane (if any)
     // decides hardware, `FLAMEWM_CURSOR` overrides. Logged once so the path is visible at startup.
-    let cursor_planes = compositor.surface().planes().cursor.len();
-    if let Some((path, reason)) = state.cursors.decide_path(
+    // The probe reads this CRTC's cursor plane: presence, ARGB8888 support and the device cursor size.
+    let cursor_info = compositor.surface().planes().cursor.first();
+    let cursor_probe = super::cursor_plane::CursorPlaneProbe {
+        plane_present: cursor_info.is_some(),
+        formats: cursor_info
+            .map(|plane| plane.formats.iter().map(|f| f.code as u32).collect())
+            .unwrap_or_default(),
+        device_cursor_size: {
+            let size = d.device.cursor_size();
+            (size.w, size.h)
+        },
+    };
+    let cursor_verdict = super::cursor_plane::probe_verdict(&cursor_probe);
+    let hardware_capable = matches!(
+        cursor_verdict,
+        super::cursor_plane::CursorPlaneVerdict::Hardware { .. }
+    );
+    let (cursor_path, cursor_reason) = super::cursor_plane::path_for(
         std::env::var(crate::cursor::CURSOR_ENV).ok().as_deref(),
-        cursor_planes > 0,
-    ) {
+        cursor_verdict,
+    );
+    let cursor_planes = compositor.surface().planes().cursor.len();
+    // `decide_path` records the path once; the probe verdict feeds it, and the log reports the probe reason.
+    if state
+        .cursors
+        .decide_path(
+            std::env::var(crate::cursor::CURSOR_ENV).ok().as_deref(),
+            hardware_capable,
+        )
+        .is_some()
+    {
         eprintln!(
-            "flamewm-wayland: cursor output={} path={} reason={reason} cursor_planes={cursor_planes}",
+            "flamewm-wayland: cursor output={} path={} reason={cursor_reason} cursor_planes={cursor_planes}",
             output.name(),
-            path.label(),
+            cursor_path.label(),
         );
     }
     let generation = d.next_surface_generation();
-    let frame_clock = super::frame_clock::FrameClock::new(super::clock_mode(&output));
+    let edid_hz = connector_edid_hz(&d.device, conn);
+    let frame_clock =
+        super::frame_clock::FrameClock::new(super::clock_mode(&output, false, false, edid_hz));
+    let render_budget = super::render_budget::RenderBudget::for_vblank(
+        std::time::Duration::from_nanos(frame_clock.interval_ns()),
+    );
     Ok(OutputSurface {
         connector: conn,
         crtc,
@@ -819,10 +818,22 @@ pub(super) fn build_output(
         refresh_token: None,
         last_present: None,
         frame_clock,
+        render_budget,
         flip_epoch: None,
+        realtime_offset_ns: None,
+        failed_scanout: Default::default(),
+        cursor_snapshot: None,
         scanout_rung: Some(rung),
         scanout_hold: ScanoutHysteresis::default(),
         frame_target: None,
+        render_fence: super::fence_tracker::FenceTracker::new(
+            super::fence_tracker::DEFAULT_MAX_LATE_RETRIES,
+        ),
+        render_watch: None,
+        fence_repaint: None,
+        render_fence_guard: None,
+        render_fence_deadline: None,
+        edid_hz,
         rollback: super::rollback::Rollback::new(),
         lease: super::lease::ModeLease::new(),
         // smithay's `PlaneInfo` carries formats, zpos and size hints but not the plane's

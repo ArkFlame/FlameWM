@@ -43,6 +43,8 @@ const TASKBAR_SURFACE_ACTION: &str = "taskbar.surface";
 
 /// Row action of the Start application context menu (add/remove favorite).
 const START_MENU_FAVORITE_ACTION: &str = "start.menu.favorite";
+/// Row action of the Start application context menu (opens the desktop entry Properties).
+const START_MENU_PROPERTIES_ACTION: &str = "start.menu.properties";
 
 const TASKBAR_MENU_SETTINGS_ACTION: &str = "taskbar.menu.settings";
 

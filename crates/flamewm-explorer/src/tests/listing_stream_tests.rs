@@ -3,7 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::view::{self, Column, ColumnSort};
-use crate::{Entry, FIRST_BATCH, SortBy, list_directory, list_directory_streamed, sort_listing};
+use crate::{
+    Entry, FIRST_BATCH, SortBy, Tab, fill_entry_facts_cancellable, list_directory,
+    list_directory_streamed, sort_listing,
+};
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -69,6 +72,8 @@ fn streamed_batches_sort_to_the_bulk_listing_order() {
                 sizes[0], FIRST_BATCH,
                 "first rows must come from a small first batch"
             );
+            // The streamed rows carry only readdir facts; the fill completes them before the equality check.
+            fill_entry_facts_cancellable(&mut streamed, || 0..0, |_| true, || false);
             sort_listing(&mut streamed, sort);
             assert_eq!(
                 paths(&streamed),
@@ -117,6 +122,149 @@ fn superseded_stream_stops_at_the_next_batch() {
     .unwrap();
     assert!(!finished, "a stopped stream reports it did not finish");
     assert_eq!(calls, 1, "no batch is read after the stop request");
+}
+
+/// Counts the stats a fill performs: the streamed listing itself must stat nothing, so only the
+/// rows the fill visits pay one `symlink_metadata` each.
+#[test]
+fn streamed_rows_are_typed_from_readdir_and_completed_by_the_fill() {
+    let scratch = Scratch::new("typed");
+    populate(scratch.path(), 40);
+    let mut rows = Vec::new();
+    list_directory_streamed(scratch.path(), true, |batch| {
+        rows.extend(batch);
+        true
+    })
+    .unwrap();
+    assert_eq!(
+        rows.len(),
+        2 + 1 + 40,
+        "two folders, one hidden file, forty files"
+    );
+    assert!(
+        rows.iter()
+            .all(|e| e.facts_pending && e.size == 0 && e.modified.is_none())
+    );
+    let folders: Vec<&str> = rows
+        .iter()
+        .filter(|e| e.directory)
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(folders.len(), 2, "folders come from d_type: {folders:?}");
+
+    let mut filled = 0usize;
+    let finished = fill_entry_facts_cancellable(
+        &mut rows,
+        || 0..0,
+        |batch| {
+            filled += batch.len();
+            true
+        },
+        || false,
+    );
+    assert!(finished);
+    assert_eq!(
+        filled,
+        rows.len(),
+        "every pending row is filled exactly once"
+    );
+    assert!(rows.iter().all(|e| !e.facts_pending));
+    let probe = rows.iter().find(|e| e.name == "file-00001.log").unwrap();
+    assert_eq!(probe.size, 37, "size comes from the fill's stat");
+    assert!(probe.modified.is_some());
+
+    let mut again = 0usize;
+    assert!(fill_entry_facts_cancellable(
+        &mut rows,
+        || 0..0,
+        |batch| {
+            again += batch.len();
+            true
+        },
+        || false
+    ));
+    assert_eq!(again, 0, "a completed listing does no further stats");
+}
+
+#[test]
+fn visible_rows_are_filled_before_the_rest_of_the_folder() {
+    let scratch = Scratch::new("visible");
+    populate(scratch.path(), 1_000);
+    let mut rows = Vec::new();
+    list_directory_streamed(scratch.path(), true, |batch| {
+        rows.extend(batch);
+        true
+    })
+    .unwrap();
+    let total = rows.len();
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let finished = fill_entry_facts_cancellable(
+        &mut rows,
+        || 900..910,
+        |batch| {
+            batches.push(batch.iter().map(|(index, _)| *index).collect());
+            true
+        },
+        || false,
+    );
+    assert!(finished);
+    assert_eq!(
+        batches[0][..10],
+        (900..910).collect::<Vec<usize>>()[..],
+        "window leads the first batch"
+    );
+    assert_eq!(batches[0][10], 0, "then the rest in listing order");
+    let filled: usize = batches.iter().map(Vec::len).sum();
+    assert_eq!(filled, total, "each row is statted exactly once");
+    assert!(batches.iter().all(|b| b.len() <= crate::FACTS_BATCH));
+}
+
+#[test]
+fn a_superseded_fill_stops_before_its_first_stat() {
+    let scratch = Scratch::new("fillcancel");
+    populate(scratch.path(), 200);
+    let mut rows = Vec::new();
+    list_directory_streamed(scratch.path(), true, |batch| {
+        rows.extend(batch);
+        true
+    })
+    .unwrap();
+    let mut emitted = 0usize;
+    let finished = fill_entry_facts_cancellable(
+        &mut rows,
+        || 0..0,
+        |_| {
+            emitted += 1;
+            true
+        },
+        || true,
+    );
+    assert!(!finished, "a cancelled fill reports it did not finish");
+    assert_eq!(emitted, 0, "no batch is filled after the stop request");
+    assert!(rows.iter().all(|e| e.facts_pending));
+}
+
+#[test]
+fn applied_facts_land_by_index_or_by_path() {
+    let scratch = Scratch::new("apply");
+    populate(scratch.path(), 6);
+    let mut rows = Vec::new();
+    list_directory_streamed(scratch.path(), true, |batch| {
+        rows.extend(batch);
+        true
+    })
+    .unwrap();
+    let mut tab = Tab::new(scratch.path().to_path_buf());
+    tab.set_entries(rows.clone());
+    let mut filled = rows.clone();
+    fill_entry_facts_cancellable(&mut filled, || 0..0, |_| true, || false);
+    // Row 0's fact arrives under index 2 (the row moved): it must still land on its own path.
+    let moved = filled[0].clone();
+    tab.apply_facts(vec![(2, moved.clone()), (1, filled[1].clone())]);
+    assert_eq!(tab.entries[0].path, moved.path);
+    assert!(!tab.entries[0].facts_pending);
+    assert!(!tab.entries[1].facts_pending);
+    assert!(tab.entries[2].facts_pending, "row 2 was not in the batch");
 }
 
 #[test]

@@ -129,7 +129,7 @@ pub fn run() -> Result<(), String> {
     let worker_gate = Arc::clone(&gate);
     // Mirrors the gate: the worker needs the state without blocking to decide whether a visibility
     // nudge means "stop now" (hidden) or "sample now" (shown).
-    let hidden = Arc::new(AtomicBool::new(false));
+    let hidden = Arc::new(AtomicBool::new(true));
     let worker_hidden = Arc::clone(&hidden);
     // One sampler exists only while this window is open; never a permanent desktop daemon.
     let worker = std::thread::Builder::new()
@@ -146,7 +146,6 @@ pub fn run() -> Result<(), String> {
                 if worker_hidden.load(Ordering::Relaxed) {
                     continue;
                 }
-                sampler.set_hidden(worker_hidden.load(Ordering::Relaxed));
                 let snapshot = sampler.collect();
                 // The hide can also land *during* the walk, after the flag check above. A sample
                 // completed once the window is obscured must not write the wake socket: that is
@@ -293,6 +292,7 @@ pub fn run() -> Result<(), String> {
                     app.paint(doc)
                 }
                 UiControllerEvent::Drag(_) => Ok(()),
+                UiControllerEvent::FocusLost => Ok(()),
                 UiControllerEvent::Visibility { obscured } => {
                     hidden.store(*obscured, Ordering::Relaxed);
                     visibility_gate.set_visible(!*obscured);

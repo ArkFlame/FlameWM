@@ -24,6 +24,8 @@ pub struct X11Config {
 pub const WINDOW_RESIZE_ACTION: &str = "__flamewm.window.resize";
 /// Window visibility change (every role). `x` is 1.0 when fully obscured, else 0.0.
 pub const WINDOW_VISIBILITY_ACTION: &str = "__flamewm.window.visibility";
+/// Window lost keyboard focus (every role). Emitted on X FocusOut with a real focus change only.
+pub const WINDOW_FOCUS_LOST_ACTION: &str = "__flamewm.window.focus_lost";
 
 /// Reserved action names for XDND drop-target events. `x`/`y` carry the window-relative
 /// pointer position. The drop payload is percent-encoded `text/uri-list` in `text`.

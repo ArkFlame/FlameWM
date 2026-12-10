@@ -49,6 +49,8 @@ pub struct Screen {
     alt: Vec<Line>,
     alt_active: bool,
     scrollback: VecDeque<History>,
+    /// Buffers of evicted scrollback lines, reused by the next capture.
+    history_free: history::FreeList,
     scrollback_limit: usize,
     row: usize,
     col: usize,
@@ -107,6 +109,7 @@ impl Screen {
             alt: vec![blank_line(cols, Color::Default); rows],
             alt_active: false,
             scrollback: VecDeque::new(),
+            history_free: history::FreeList::default(),
             scrollback_limit,
             row: 0,
             col: 0,
@@ -264,20 +267,25 @@ impl Screen {
             &mut self.scrollback,
             self.scrollback_limit,
             &mut self.scrollback_drops,
+            &mut self.history_free,
             history,
         );
     }
 
-    /// Field-wise scrollback push, so a caller holding a borrow of a grid can still record history.
+    /// Field-wise scrollback push, so a caller holding a borrow of a grid can still record history. An evicted line
+    /// returns its buffers to `free` for the next capture.
     fn push_history_into(
         scrollback: &mut std::collections::VecDeque<History>,
         limit: usize,
         drops: &mut u64,
+        free: &mut history::FreeList,
         history: History,
     ) {
         scrollback.push_back(history);
         if scrollback.len() > limit {
-            scrollback.pop_front();
+            if let Some(evicted) = scrollback.pop_front() {
+                free.reclaim(evicted);
+            }
             *drops = drops.saturating_add(1);
         }
     }
@@ -370,11 +378,14 @@ impl Screen {
                     // One drain, packing each departing top line into scrollback as it leaves. The drain borrows only
                     // the primary grid, so the drops need no temporary list of removed lines.
                     for line in self.primary.drain(0..shift) {
+                        let packed =
+                            History::pack_in(&line[..history_len(&line)], &mut self.history_free);
                         Self::push_history_into(
                             &mut self.scrollback,
                             self.scrollback_limit,
                             &mut self.scrollback_drops,
-                            History::pack(&line[..history_len(&line)]),
+                            &mut self.history_free,
+                            packed,
                         );
                     }
                     self.primary
@@ -470,13 +481,15 @@ impl Screen {
                 self.dirty_rows[top..=bottom].rotate_left(1);
             }
             let row = &mut grid[bottom];
-            let packed = capture.then(|| History::pack(&row[..history_len(row)]));
+            let packed =
+                capture.then(|| History::pack_in(&row[..history_len(row)], &mut self.history_free));
             row.fill(blank);
             if let Some(history) = packed {
                 Self::push_history_into(
                     &mut self.scrollback,
                     self.scrollback_limit,
                     &mut self.scrollback_drops,
+                    &mut self.history_free,
                     history,
                 );
             }

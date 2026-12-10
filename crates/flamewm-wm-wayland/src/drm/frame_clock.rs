@@ -28,6 +28,9 @@ const NS_TIMES_MHZ: u64 = 1_000_000_000_000;
 const MIN_REFRESH_MHZ: u32 = 1_000;
 /// Render estimates are clamped to this many vblanks.
 const RENDER_CLAMP_VBLANKS: u64 = 2;
+/// A fixed-mode flip whose timestamp misses the predicted grid point by more than a quarter
+/// vblank counts as a drift resync: the grid re-anchors on it, and the event is recorded.
+const DRIFT_RESYNC_DIVISOR: u64 = 4;
 
 /// Output mode as the clock sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +96,7 @@ pub(crate) struct FrameClock {
     mode: Mode,
     anchor: Option<Flip>,
     missed: u64,
+    resyncs: u64,
 }
 
 impl FrameClock {
@@ -101,7 +105,14 @@ impl FrameClock {
             mode: mode.normalized(),
             anchor: None,
             missed: 0,
+            resyncs: 0,
         }
+    }
+
+    /// Fixed-mode flips whose timestamp drifted off the predicted grid point by more than a
+    /// quarter vblank (panel clock drift, timestamp jump). Lifetime count, kept across mode changes.
+    pub(crate) fn drift_resyncs(&self) -> u64 {
+        self.resyncs
     }
 
     pub(crate) fn mode(&self) -> Mode {
@@ -137,8 +148,35 @@ impl FrameClock {
         }
         let missed = seq - prev.seq - 1;
         self.missed += missed;
+        if missed == 0 {
+            if let Mode::Fixed { .. } = self.mode {
+                let step = self.interval_ns();
+                let predicted = prev.ts_ns.saturating_add(step);
+                let drift = ts_ns.abs_diff(predicted);
+                if drift > step / DRIFT_RESYNC_DIVISOR {
+                    self.resyncs += 1;
+                }
+            }
+        }
         self.anchor = Some(Flip { seq, ts_ns });
         FlipOutcome::Advanced { missed }
+    }
+
+    /// Records a flip whose sequence is the DRM 32-bit vblank counter. The counter wraps at 2^32;
+    /// the sequence is unwrapped against the last accepted flip, so a wrap is an advance, not a
+    /// stale flip. Behind-the-anchor values (delta <= 0 in wrapping i32 arithmetic) are stale.
+    pub(crate) fn on_flip_u32(&mut self, seq: u32, ts_ns: u64) -> FlipOutcome {
+        let widened = match self.anchor {
+            None => u64::from(seq),
+            Some(prev) => {
+                let delta = seq.wrapping_sub(prev.seq as u32) as i32;
+                if delta <= 0 {
+                    return FlipOutcome::Stale;
+                }
+                prev.seq.wrapping_add(u64::from(delta as u32))
+            }
+        };
+        self.on_flip(widened, ts_ns)
     }
 
     /// Applies a mode. A different mode drops the phase: a modeset restarts the CRTC sequence,
@@ -523,5 +561,122 @@ mod tests {
         assert_eq!(c.last_flip(), None);
         c.on_flip(1, 0);
         assert_eq!(c.next_vblank(MS), Some(16_666_666));
+    }
+
+    #[test]
+    fn vrr_deadline_is_last_flip_plus_min_interval_not_a_grid() {
+        // 144 Hz max: min interval 6_944_444. Any `now` yields the same pattern, never a grid point.
+        let mut c = vrr(48_000, 144_000);
+        c.on_flip(1, 1_000_003);
+        let min_gap = 6_944_444u64;
+        for now in [
+            1_000_003u64,
+            2_000_000,
+            1_000_003 + 3 * MS,
+            1_000_003 + min_gap + 7,
+        ] {
+            let n = c.next_vblank(now).unwrap();
+            assert_eq!(n, (1_000_003 + min_gap).max(now), "now={now}");
+        }
+        // Not projected on a fixed grid from the anchor: a late `now` is returned as is.
+        let late = 1_000_003 + 2 * min_gap + 5;
+        assert_eq!(c.next_vblank(late), Some(late));
+    }
+
+    #[test]
+    fn vrr_rate_ranges_for_59_94_60_75_144() {
+        // A 59.94..144 range: the shortest gap follows 144, the forced refresh follows 59.94.
+        let c = vrr(59_940, 144_000);
+        assert_eq!(c.interval_ns(), 6_944_444);
+        let mut d = vrr(59_940, 60_000);
+        d.on_flip(1, 0);
+        // The forced refresh is 1e12/59940 = 16_683_350; a 60 Hz-ceiling render cannot pass it.
+        let p = d.plan(MS, 2 * MS, 0);
+        assert_eq!(p.present_at_ns, 16_666_666);
+        let q = d.plan(16_000_000, 2 * MS, 0);
+        assert_eq!(q.present_at_ns, 16_683_350);
+    }
+
+    #[test]
+    fn vrr_render_fits_inside_range_is_not_late() {
+        let mut c = vrr(48_000, 144_000);
+        c.on_flip(1, 0);
+        let p = c.plan(7 * MS, 3 * MS, MS);
+        assert!(!p.late);
+        assert!(p.present_at_ns <= 20_833_333);
+        assert!(p.render_start_ns >= 7 * MS);
+    }
+
+    #[test]
+    fn u32_sequence_wrap_is_an_advance_not_stale() {
+        let mut c = fixed(60_000);
+        let v = c.interval_ns();
+        assert_eq!(c.on_flip_u32(u32::MAX - 1, 0), FlipOutcome::Anchored);
+        assert_eq!(
+            c.on_flip_u32(u32::MAX, v),
+            FlipOutcome::Advanced { missed: 0 }
+        );
+        assert_eq!(c.on_flip_u32(0, 2 * v), FlipOutcome::Advanced { missed: 0 });
+        assert_eq!(c.on_flip_u32(2, 4 * v), FlipOutcome::Advanced { missed: 1 });
+        assert_eq!(c.missed_flips(), 1);
+        assert_eq!(c.last_flip().unwrap().seq, (u32::MAX as u64) + 3);
+    }
+
+    #[test]
+    fn u32_stale_and_reversed_flips_across_wrap_are_ignored() {
+        let mut c = fixed(60_000);
+        c.on_flip_u32(u32::MAX - 1, 0);
+        c.on_flip_u32(1, MS);
+        let before = c.last_flip();
+        // Older than the anchor (wrapped backwards by more than half the range): stale.
+        assert_eq!(c.on_flip_u32(u32::MAX - 5, 2 * MS), FlipOutcome::Stale);
+        // Same sequence again: stale.
+        assert_eq!(c.on_flip_u32(1, 3 * MS), FlipOutcome::Stale);
+        // Timestamp reversed: stale.
+        assert_eq!(c.on_flip_u32(2, MS / 2), FlipOutcome::Stale);
+        assert_eq!(c.last_flip(), before);
+    }
+
+    #[test]
+    fn half_range_delta_is_treated_as_stale_not_a_huge_skip() {
+        let mut c = fixed(60_000);
+        c.on_flip_u32(10, 0);
+        assert_eq!(
+            c.on_flip_u32(10u32.wrapping_add(1 << 31), MS),
+            FlipOutcome::Stale
+        );
+        assert_eq!(c.missed_flips(), 0);
+    }
+
+    #[test]
+    fn drift_beyond_quarter_vblank_counts_as_resync() {
+        let mut c = fixed(60_000);
+        let v = c.interval_ns();
+        c.on_flip(1, 0);
+        c.on_flip(2, v); // on grid
+        assert_eq!(c.drift_resyncs(), 0);
+        c.on_flip(3, 2 * v + v / 2); // half a vblank late: resync, re-anchored
+        assert_eq!(c.drift_resyncs(), 1);
+        assert_eq!(c.next_vblank(2 * v + v / 2), Some(3 * v + v / 2));
+    }
+
+    #[test]
+    fn small_jitter_is_not_counted_as_resync() {
+        let mut c = fixed(144_000);
+        let v = c.interval_ns();
+        c.on_flip(1, 0);
+        for seq in 2..=500u64 {
+            c.on_flip(seq, (seq - 1) * v + (seq % 3) * 20_000);
+        }
+        assert_eq!(c.drift_resyncs(), 0);
+    }
+
+    #[test]
+    fn vrr_flips_never_count_as_resync() {
+        let mut c = vrr(48_000, 144_000);
+        c.on_flip(1, 0);
+        c.on_flip(2, 3 * MS);
+        c.on_flip(3, 40 * MS);
+        assert_eq!(c.drift_resyncs(), 0);
     }
 }

@@ -1,4 +1,5 @@
 //! One UI dispatch: parse the session output queued since the last wake, in arrival order, then commit one frame.
+use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::mpsc::Receiver;
 
@@ -12,19 +13,97 @@ pub const ALL_TABS_CLOSED: &str = "all tabs closed";
 /// (for example `cat` of a large file) cannot hold keyboard and pointer input behind it.
 pub const OUTPUT_BUDGET: usize = 256 * 1024;
 
-/// Parses queued session events in order until the queue is empty or `OUTPUT_BUDGET` bytes are parsed, then calls
-/// `commit` once if anything changed. `changed` carries changes made outside the channel (settings). An empty
-/// queue commits immediately, so a single keystroke echo is not delayed.
+/// The tab an event belongs to; `None` for ticks.
+fn tab_of(event: &SessionEvent) -> Option<u64> {
+    match event {
+        SessionEvent::Output { id, .. } | SessionEvent::Exited { id } => Some(*id),
+        SessionEvent::Tick => None,
+    }
+}
+
+/// Session events pulled off the channel and held per tab, in arrival order within each tab. The channel is one
+/// FIFO shared by every tab, so without this a flooding tab would hold every other tab's output behind it for the
+/// whole budget. Events without a tab (ticks) are served first.
+#[derive(Default)]
+pub struct OutputBacklog {
+    /// One queue per tab, in first-seen order. A queue is removed as soon as it empties.
+    tabs: Vec<(u64, VecDeque<SessionEvent>)>,
+    global: VecDeque<SessionEvent>,
+    /// Slot of the tab served next.
+    next: usize,
+}
+
+impl OutputBacklog {
+    /// Moves every event waiting on the channel into its tab's queue.
+    pub fn fill(&mut self, events: &Receiver<SessionEvent>) {
+        while let Ok(event) = events.try_recv() {
+            let Some(id) = tab_of(&event) else {
+                self.global.push_back(event);
+                continue;
+            };
+            match self.tabs.iter_mut().find(|(tab, _)| *tab == id) {
+                Some((_, queue)) => queue.push_back(event),
+                None => self.tabs.push((id, VecDeque::from([event]))),
+            }
+        }
+    }
+
+    /// The next event in round-robin order across tabs. Each tab's own events stay in arrival order.
+    pub fn next_event(&mut self) -> Option<SessionEvent> {
+        if let Some(event) = self.global.pop_front() {
+            return Some(event);
+        }
+        if self.tabs.is_empty() {
+            return None;
+        }
+        if self.next >= self.tabs.len() {
+            self.next = 0;
+        }
+        let slot = self.next;
+        let event = self.tabs[slot].1.pop_front()?;
+        if self.tabs[slot].1.is_empty() {
+            // The next tab has moved into this slot, so the rotation resumes at the same index.
+            self.tabs.remove(slot);
+            self.next = slot;
+        } else {
+            self.next = slot + 1;
+        }
+        Some(event)
+    }
+
+    /// Events held and not yet applied.
+    pub fn len(&self) -> usize {
+        self.global.len()
+            + self
+                .tabs
+                .iter()
+                .map(|(_, queue)| queue.len())
+                .sum::<usize>()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Parses queued session events until the backlog is empty or `OUTPUT_BUDGET` bytes are parsed, then calls `commit`
+/// once if anything changed. Tabs take turns one event at a time, so a flood in one tab cannot starve another tab's
+/// output. `changed` carries changes made outside the channel (settings). An empty queue commits immediately, so a
+/// single keystroke echo is not delayed.
 pub fn drain_and_commit(
     app: &mut App,
+    backlog: &mut OutputBacklog,
     events: &Receiver<SessionEvent>,
     changed: bool,
     commit: impl FnOnce(&mut App) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut changed = changed;
     let mut parsed = 0;
+    backlog.fill(events);
     while parsed < OUTPUT_BUDGET {
-        let Ok(event) = events.try_recv() else { break };
+        let Some(event) = backlog.next_event() else {
+            break;
+        };
         changed = true;
         if let SessionEvent::Output { bytes, .. } = &event {
             parsed += bytes.len();
@@ -33,7 +112,7 @@ pub fn drain_and_commit(
             return Err(ALL_TABS_CLOSED.to_owned());
         }
     }
-    if parsed >= OUTPUT_BUDGET {
+    if !backlog.is_empty() {
         // The wake socket was drained before this call, so one byte cannot block; it re-dispatches the rest.
         let _ = app.wake.write(&[1]);
     }
@@ -113,7 +192,7 @@ mod tests {
         let (mut app, tx, rx, _peer, id) = app_with_tab();
         tx.send(output(id, b"a")).unwrap();
         let frames = Cell::new(0);
-        drain_and_commit(&mut app, &rx, false, |_| {
+        drain_and_commit(&mut app, &mut OutputBacklog::default(), &rx, false, |_| {
             frames.set(frames.get() + 1);
             Ok(())
         })
@@ -127,7 +206,7 @@ mod tests {
     fn an_empty_queue_commits_nothing() {
         let (mut app, _tx, rx, _peer, _id) = app_with_tab();
         let frames = Cell::new(0);
-        drain_and_commit(&mut app, &rx, false, |_| {
+        drain_and_commit(&mut app, &mut OutputBacklog::default(), &rx, false, |_| {
             frames.set(frames.get() + 1);
             Ok(())
         })
@@ -143,7 +222,7 @@ mod tests {
             tx.send(output(id, &[*byte])).unwrap();
         }
         let frames = Cell::new(0);
-        drain_and_commit(&mut app, &rx, false, |_| {
+        drain_and_commit(&mut app, &mut OutputBacklog::default(), &rx, false, |_| {
             frames.set(frames.get() + 1);
             Ok(())
         })
@@ -162,26 +241,87 @@ mod tests {
             tx.send(output(id, &chunk)).unwrap();
         }
         let frames = Cell::new(0);
-        drain_and_commit(&mut app, &rx, false, |_| {
+        let mut backlog = OutputBacklog::default();
+        drain_and_commit(&mut app, &mut backlog, &rx, false, |_| {
             frames.set(frames.get() + 1);
             Ok(())
         })
         .unwrap();
         assert_eq!(frames.get(), 1);
-        let remaining = std::iter::from_fn(|| rx.try_recv().ok()).count();
+        let remaining = backlog.len();
         assert!(
             remaining > 0 && remaining < chunks,
             "some output parsed, the rest queued: {remaining}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "channel fully pulled into the backlog"
         );
         let mut byte = [0_u8; 1];
         peer.read_exact(&mut byte).expect("wake re-armed");
     }
 
     #[test]
+    fn backlog_serves_tabs_round_robin_and_keeps_each_tabs_order() {
+        let (events_tx, events_rx) = mpsc::channel();
+        for byte in 0..3_u8 {
+            events_tx.send(output(1, &[byte])).unwrap();
+        }
+        for byte in 10..12_u8 {
+            events_tx.send(output(2, &[byte])).unwrap();
+        }
+        events_tx.send(SessionEvent::Tick).unwrap();
+        let mut backlog = OutputBacklog::default();
+        backlog.fill(&events_rx);
+        assert_eq!(backlog.len(), 6, "tick and five outputs held");
+        let served: Vec<SessionEvent> = std::iter::from_fn(|| backlog.next_event()).collect();
+        assert_eq!(
+            served,
+            vec![
+                SessionEvent::Tick,
+                output(1, &[0]),
+                output(2, &[10]),
+                output(1, &[1]),
+                output(2, &[11]),
+                output(1, &[2]),
+            ]
+        );
+        assert!(backlog.is_empty());
+    }
+
+    #[test]
+    fn a_flooding_tab_does_not_hold_another_tabs_output_behind_it() {
+        let (mut app, tx, rx, _peer, flood_id) = app_with_tab();
+        app.open_tab(Launch {
+            program: "/bin/cat".into(),
+            args: Vec::new(),
+            cwd: None,
+        })
+        .expect("second cat tab");
+        let quiet_id = app.tabs[1].id;
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..8 {
+            tx.send(output(flood_id, &chunk)).unwrap();
+        }
+        tx.send(output(quiet_id, b"b")).unwrap();
+        let mut backlog = OutputBacklog::default();
+        drain_and_commit(&mut app, &mut backlog, &rx, false, |_| Ok(())).unwrap();
+        assert_eq!(
+            screen_text(&app, quiet_id),
+            "b",
+            "the quiet tab's output lands in the first dispatch"
+        );
+        assert!(
+            backlog.len() > 0,
+            "the flood is still queued past the budget"
+        );
+    }
+
+    #[test]
     fn settings_change_commits_without_output() {
         let (mut app, _tx, rx, _peer, _id) = app_with_tab();
         let frames = Cell::new(0);
-        drain_and_commit(&mut app, &rx, true, |_| {
+        drain_and_commit(&mut app, &mut OutputBacklog::default(), &rx, true, |_| {
             frames.set(frames.get() + 1);
             Ok(())
         })

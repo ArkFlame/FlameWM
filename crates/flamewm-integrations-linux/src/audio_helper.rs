@@ -299,32 +299,38 @@ fn read_events(
             Err(_) => decoder = SnapshotDecoder::default(),
         }
     }
-    // stdout closed: the helper exited (idle timeout or crash). Reap it now instead of at the
-    // next request. A newer session has a different id and is left alone.
-    let status = {
+    // stdout closed: the helper exited (idle timeout or crash), or closed its own stdout. This
+    // reader thread takes the child of its own session only (a newer session has a different id
+    // and is left alone), kills it so the wait is bounded, and collects the status here. The
+    // status is always known, so a crash always arms the retry window; no detached reaper thread
+    // is needed and no request can race the exit.
+    let child = {
         let mut process = lock(process);
-        let status = if process
+        if process
             .session
             .as_ref()
             .is_some_and(|session| session.id == id)
         {
-            process
-                .session
-                .take()
-                .and_then(|session| retire(session.child))
+            process.session.take().map(|session| session.child)
         } else {
             None
-        };
-        // A backend that died mid-session must not be respawned at once on the next request.
-        if status.is_some_and(|status| !status.success()) {
-            schedule_retry(&mut process);
         }
-        status
     };
-    // A backend that died mid-session must hide the controls; an idle exit is a normal success.
-    if status.is_some_and(|status| !status.success()) {
-        publish_unavailable(callback, process);
+    let Some(mut child) = child else {
+        return;
+    };
+    let _ = child.kill();
+    let Ok(status) = child.wait() else {
+        return;
+    };
+    // An idle exit is a normal success and hides nothing.
+    if status.success() {
+        return;
     }
+    // A backend that died mid-session must not be respawned at once on the next request, and its
+    // controls must be hidden.
+    schedule_retry(&mut lock(process));
+    publish_unavailable(callback, process);
 }
 
 /// Reap the helper if it has already exited. Returns its status when it was collected.
@@ -345,10 +351,21 @@ fn reap_exited(process: &mut Process) -> Option<ExitStatus> {
     }
 }
 
-/// Stop and collect a helper that is no longer usable. Returns its status when collected.
+/// Stop and collect a helper that is no longer usable. Returns its status when it is already
+/// collected. `retire` runs under the process mutex, so a child stuck in uninterruptible I/O must
+/// not hold that lock in `wait`: an exit that is not yet visible goes to a detached reaper.
 fn retire(mut child: Child) -> Option<ExitStatus> {
     let _ = child.kill();
-    child.wait().ok()
+    if let Ok(Some(status)) = child.try_wait() {
+        return Some(status);
+    }
+    // If no thread can start, the child is dropped unreaped (it was already killed) and is collected at exit.
+    let _ = thread::Builder::new()
+        .name("audio-helper-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    None
 }
 
 /// Publish Unavailable with the last seen generations so the host accepts the state change

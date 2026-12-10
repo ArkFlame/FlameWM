@@ -166,6 +166,8 @@ pub enum UiControllerEvent {
     Visibility {
         obscured: bool,
     },
+    /// The window lost keyboard focus (real focus loss only, not grabs or child-window focus).
+    FocusLost,
 }
 
 const TYPED_KEY_ACTION: &str = "__flamewm.ui.key";
@@ -230,6 +232,9 @@ fn controller_event(event: &flamewm_render_core::ActionEvent) -> UiControllerEve
         return UiControllerEvent::Visibility {
             obscured: event.x > 0.5,
         };
+    }
+    if event.action == flamewm_render_x11::WINDOW_FOCUS_LOST_ACTION {
+        return UiControllerEvent::FocusLost;
     }
     if event.action == TYPED_KEY_ACTION
         && let Some(payload) = event.text.as_deref()
@@ -640,6 +645,25 @@ mod tests {
                 height: 1
             },
             "a zero height clamps to 1 so the window never reports an empty size"
+        );
+    }
+
+    #[test]
+    fn focus_lost_action_translates_to_focus_lost_event() {
+        let focus_lost = flamewm_render_core::ActionEvent {
+            action: flamewm_render_x11::WINDOW_FOCUS_LOST_ACTION.into(),
+            phase: flamewm_render_core::ActionPhase::Release,
+            button: 0,
+            modifiers: 0,
+            x: 0.0,
+            y: 0.0,
+            inside: true,
+            time_ms: 0,
+            text: None,
+        };
+        assert_eq!(
+            super::controller_event(&focus_lost),
+            super::UiControllerEvent::FocusLost
         );
     }
 

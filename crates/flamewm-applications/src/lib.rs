@@ -5,7 +5,8 @@ mod opener;
 pub mod terminal;
 use browser_secrets::*;
 pub use directory_open::{
-    DirectoryHandler, DirectorySpawner, decide_directory_handler, open_directory, route_directory,
+    DirectoryHandler, DirectorySpawner, decide_directory_handler, open_directory, open_properties,
+    route_directory,
 };
 use flamewm_api::applications::{ApplicationLaunchOptions, DesktopApplication};
 use flamewm_api::{DesktopAppId, ErrorCode, FlameError, FlameResult};

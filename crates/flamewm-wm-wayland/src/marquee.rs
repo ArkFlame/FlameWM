@@ -16,7 +16,7 @@ use smithay::backend::renderer::glow::GlowRenderer;
 
 use crate::model::Rect;
 use crate::render::Elem;
-use crate::snap_preview::{Piece, RingPaint, ring_style, stroke_damage};
+use crate::snap_preview::{Piece, RingPaint, ring_style, stroke_damage_into};
 use crate::xwayland::Kind as WindowKind;
 
 /// Accent of the rubber band: the same colour the snap preview uses.
@@ -107,11 +107,11 @@ impl MarqueeLayer {
     }
 
     /// Stroke damage from the outline `before` (captured with [`Self::ring_rects`] earlier) to the
-    /// ring now shown. A move, resize, show or hide all use the shared [`stroke_damage`], so the
-    /// old-minus-new and new-minus-old regions are computed in one place.
+    /// ring now shown, written into the caller's reused `out` (see [`stroke_damage_into`]). A move,
+    /// resize, show or hide all use the shared stroke damage, so the regions are computed in one place.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn stroke_damage_since(&self, before: &[Piece], desktop: (i32, i32)) -> Vec<Piece> {
-        stroke_damage(before, &self.ring_rects(desktop))
+    pub fn stroke_damage_since(&self, before: &[Piece], desktop: (i32, i32), out: &mut Vec<Piece>) {
+        stroke_damage_into(before, &self.ring_rects(desktop), out);
     }
 
     /// The ring as overlay elements, placed over `desktop` (the desktop window origin). Empty
@@ -285,7 +285,8 @@ mod tests {
         layer.show(rect);
         let before = layer.ring_rects((0, 0));
         layer.show(Rect { x: 7, y: 3, ..rect });
-        let damage = layer.stroke_damage_since(&before, (0, 0));
+        let mut damage = Vec::new();
+        layer.stroke_damage_since(&before, (0, 0), &mut damage);
         let after = layer.ring_rects((0, 0));
         for y in -2..100 {
             for x in -2..140 {
@@ -302,7 +303,8 @@ mod tests {
         layer.show(RECT);
         let before = layer.ring_rects((0, 0));
         assert!(layer.hide());
-        let damage = layer.stroke_damage_since(&before, (0, 0));
+        let mut damage = Vec::new();
+        layer.stroke_damage_since(&before, (0, 0), &mut damage);
         let area: i64 = before
             .iter()
             .map(|&(_, _, w, h)| i64::from(w) * i64::from(h))
@@ -312,7 +314,9 @@ mod tests {
             .map(|&(_, _, w, h)| i64::from(w) * i64::from(h))
             .sum();
         assert_eq!(damage_area, area, "hide damages the old ring, no more");
-        assert!(layer.stroke_damage_since(&[], (0, 0)).is_empty());
+        let mut none = Vec::new();
+        layer.stroke_damage_since(&[], (0, 0), &mut none);
+        assert!(none.is_empty());
     }
 
     #[test]

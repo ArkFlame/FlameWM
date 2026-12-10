@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
-use std::io::Cursor;
+use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -85,6 +85,14 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+/// Limit one raw buffer to 128 MiB (enough for an 8K UHD RGBA frame).
+pub fn bounded_frame_len(stride: usize, height: u32) -> Result<usize> {
+    stride
+        .checked_mul(height as usize)
+        .filter(|&len| (1..=128 * 1024 * 1024).contains(&len))
+        .ok_or_else(|| "capture exceeds the raw-frame size limit".into())
+}
+
 impl Image {
     /// Region selection already owns the full-screen capture. Compact into that
     /// same allocation rather than duplicating the selected pixels in another Vec.
@@ -122,27 +130,23 @@ impl Image {
                 .copy_within(start..start + row_bytes, row * row_bytes);
         }
         self.rgba.truncate(bytes);
-        // Large crop reductions should not pin an entire desktop frame while
-        // writing PNG; keep capacity for near-full selections to avoid churn.
-        if bytes < self.rgba.capacity() / 2 {
-            self.rgba.shrink_to_fit();
-        }
         self.width = rect.w;
         self.height = rect.h;
         Ok(self)
     }
-    pub fn png(&self) -> Result<Vec<u8>> {
-        let mut output = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(Cursor::new(&mut output), self.width, self.height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-            writer
-                .write_image_data(&self.rgba)
-                .map_err(|e| e.to_string())?;
+    pub fn write_png(&self, output: impl Write) -> Result<()> {
+        let stride = self.width.checked_mul(4).ok_or("PNG row overflow")? as usize;
+        if self.rgba.len() != bounded_frame_len(stride, self.height)? {
+            return Err("invalid capture buffer length".into());
         }
-        Ok(output)
+        let mut encoder = png::Encoder::new(output, self.width, self.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+        let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
+        stream.write_all(&self.rgba).map_err(|e| e.to_string())?;
+        stream.finish().map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())
     }
 }
 
@@ -442,7 +446,7 @@ fn grab_shm<C: Connection>(
         .find(|p| p.depth == root_info.root_depth && p.bits_per_pixel == 32)
         .map(|p| p.scanline_pad)
         .ok_or("shm needs a 32-bpp root format")?;
-    let len = image_stride(rect.w, pad) * rect.h as usize;
+    let len = bounded_frame_len(image_stride(rect.w, pad), rect.h)?;
     let reuse = matches!(&state.segment, Some(s) if s.len >= len);
     if !reuse {
         if let Some(old) = state.segment.take() {
@@ -524,6 +528,7 @@ pub fn grab<C: Connection>(conn: &C, screen: usize, requested: Rect) -> Result<I
     let rect = requested
         .intersect(root_bounds(conn, screen))
         .ok_or("capture rectangle offscreen")?;
+    bounded_frame_len(rect.w as usize * 4, rect.h)?;
     let root = conn.setup().roots[screen].root;
     let reply = conn
         .get_image(
@@ -829,10 +834,13 @@ mod tests {
             height: 1,
             rgba: vec![0xef, 0x40, 0x48, 255],
         };
-        let encoded = img.png().unwrap();
+        let mut encoded = Vec::new();
+        img.write_png(&mut encoded).unwrap();
         assert!(encoded.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(encoded.len() > 32);
-        let mut reader = png::Decoder::new(Cursor::new(encoded)).read_info().unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(encoded))
+            .read_info()
+            .unwrap();
         let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
         let frame = reader.next_frame(&mut decoded).unwrap();
         assert_eq!((frame.width, frame.height), (1, 1));
@@ -847,7 +855,9 @@ mod tests {
             height: 1,
             rgba: vec![0; 4],
         };
-        assert!(img.png().is_err());
+        let mut encoded = Vec::new();
+        assert!(img.write_png(&mut encoded).is_err());
+        assert!(encoded.is_empty());
     }
     #[test]
     fn fast_8bit_path_matches_general_scaling() {

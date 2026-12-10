@@ -3,15 +3,6 @@
 use super::*;
 use flamewm_api::settings::SettingsChange;
 
-/// The font scan held in `slot`, taken on first use. Borrows only the field, so the filter text and the page can
-/// be read or written alongside it.
-fn ensure_font_scan<'a>(
-    slot: &'a mut Option<installed_fonts::FontScan>,
-    current: &str,
-) -> &'a installed_fonts::FontScan {
-    slot.get_or_insert_with(|| installed_fonts::scan_installed_fonts(current))
-}
-
 impl<T: ControlTransport> SettingsApplication<T> {
     pub(crate) fn start_file_chooser(&mut self, target: ChooserTarget) -> Result<(), String> {
         if self.wallpaper_chooser.is_some() {
@@ -584,8 +575,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// Steps `fontFamily` through every installed family (`step` 1 = next, -1 = previous), wrapping.
     pub(crate) fn step_font_family(&mut self, step: i8) -> Result<(), String> {
         let current = self.text_setting("fontFamily")?;
-        let families =
-            installed_fonts::family_names(&ensure_font_scan(&mut self.font_scan, &current).picker);
+        let Some(scan) = self.font_scan.as_ref() else {
+            self.prepare_font_scan();
+            return Err("installed fonts are still scanning".to_owned());
+        };
+        let families = installed_fonts::family_names(&scan.picker);
         let next = installed_fonts::step_family(&families, &current, step)
             .ok_or_else(|| "no installed font families found".to_owned())?
             .to_owned();
@@ -599,10 +593,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.font_page = 0;
     }
 
-    /// The filtered picker rows for the current scan and filter. Scans once when no scan is held.
+    /// The filtered picker rows for the current scan and filter. Never scans on the UI thread: with no
+    /// scan held it starts the background job and returns no rows until `poll_font_scan` installs it.
     fn font_picker_rows(&mut self) -> Result<Vec<installed_fonts::PickerRow>, String> {
-        let current = self.text_setting("fontFamily")?;
-        let scan = ensure_font_scan(&mut self.font_scan, &current);
+        let Some(scan) = self.font_scan.as_ref() else {
+            self.prepare_font_scan();
+            return Ok(Vec::new());
+        };
         Ok(installed_fonts::picker_rows(&scan.picker, &self.font_query))
     }
 
@@ -619,8 +616,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
         });
         match job {
             Some(job) => self.font_scan_job = Some(job),
-            // No worker thread: a synchronous scan is still correct, just not off the UI thread.
-            None => self.font_scan = Some(installed_fonts::scan_installed_fonts(&current)),
+            // No worker thread: never scan on the UI thread. The page reports the unavailable list
+            // and "Rescan fonts" is the retry, so a spawn failure cannot stall the event loop.
+            None => self.font_scan = Some(installed_fonts::unavailable_scan(&current)),
         }
     }
 
@@ -643,11 +641,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.font_scan = Some(scan);
                 true
             }
-            // The worker died without a result: scan now so the picker is never stuck on "Scanning".
+            // The worker died without a result: show the unavailable list instead of leaving "Scanning"
+            // forever, and do not rescan here. "Rescan fonts" starts a new worker explicitly.
             Err(()) => {
                 self.font_scan_job = None;
                 let current = self.configured_font_family();
-                self.font_scan = Some(installed_fonts::scan_installed_fonts(&current));
+                self.font_scan = Some(installed_fonts::unavailable_scan(&current));
                 true
             }
         }
@@ -655,9 +654,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     /// Runs a fresh bounded scan now (fontconfig, then the font folders) and returns to the first page.
     pub(crate) fn rescan_fonts(&mut self) -> Result<(), String> {
-        let current = self.text_setting("fontFamily")?;
-        self.font_scan = Some(installed_fonts::scan_installed_fonts(&current));
+        self.text_setting("fontFamily")?;
+        self.font_scan = None;
+        self.font_scan_job = None;
         self.font_page = 0;
+        self.prepare_font_scan();
         Ok(())
     }
 

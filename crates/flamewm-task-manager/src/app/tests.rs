@@ -209,25 +209,19 @@ fn hidden_sampler_never_arms_the_channel_timer() {
     );
 }
 #[test]
-fn hidden_flag_reaches_the_sampler_before_every_collect() {
-    // The sampler's own hidden flag is the replay switch: the worker must mirror the window
-    // state into it before each /proc walk, so a hidden window never reads /proc and a shown
-    // window resumes with a fresh sample.
+fn worker_checks_visibility_before_collecting() {
     let source = include_str!("../lib.rs");
     let production = source
         .split("\n#[cfg(test)]")
         .next()
         .expect("task-manager production source");
-    let mirror = production
-        .find("sampler.set_hidden(worker_hidden.load(Ordering::Relaxed))")
-        .expect("worker must mirror window visibility into the sampler");
     let collect = production
         .find("sampler.collect()")
         .expect("worker sampler collect");
-    assert!(
-        mirror < collect,
-        "hidden state must be set before the sampler walks /proc"
-    );
+    let gate = production[..collect]
+        .rfind("worker_gate.wait_visible")
+        .expect("worker must wait for visibility before collecting");
+    assert!(production[gate..collect].contains("if worker_hidden.load(Ordering::Relaxed)"));
 }
 #[test]
 fn hidden_flag_is_rechecked_after_the_sample_walk() {

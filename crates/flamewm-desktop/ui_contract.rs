@@ -36,6 +36,7 @@ pub const REQUIRED_MENU_POPUP_IDS: &[&str] = &[
     "menu-row-rename",
     "menu-row-shortcut",
     "menu-row-convert",
+    "menu-row-properties",
     "menu-row-delete",
     "menu-row-empty-trash",
     "widget-menu",

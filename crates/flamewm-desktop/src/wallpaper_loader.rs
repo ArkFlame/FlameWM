@@ -7,12 +7,13 @@ use std::thread::{self, JoinHandle};
 
 use flamewm_api::Rect;
 use flamewm_api::background::WallpaperFit;
-use flamewm_integrations_linux::icons::{IconOrigin, Rgba8Raster};
-
-use crate::entry::wallpaper_fit;
-
-use flamewm_image_core::wallpaper::DEFAULT_WALLPAPER_PATH;
-use flamewm_image_core::{RgbaImage, wallpaper::BACKGROUND};
+use flamewm_image_core::RgbaImage;
+use flamewm_image_core::decode_cache::{
+    decode_file_cached_until, decode_file_composed_cached_until,
+};
+use flamewm_image_core::wallpaper::{
+    BACKGROUND, DEFAULT_WALLPAPER_PATH, compose_region_into_until,
+};
 
 /// Decoded wallpaper pixels. The buffer is shared with the UI document so only one copy is retained.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,20 +86,14 @@ impl WallpaperRequest {
         self.path == other.path
             && self.fit == other.fit
             && self.share == other.share
-            && self.monitors == other.monitors
+            && (self.share || self.monitors == other.monitors)
     }
-}
-
-#[derive(Debug)]
-enum LoadResult {
-    Image(Rgba8Raster),
-    Failure(String),
 }
 
 #[derive(Debug)]
 struct WallpaperCompletion {
     request: WallpaperRequest,
-    result: LoadResult,
+    result: Result<WallpaperRaster, WallpaperDiagnostic>,
 }
 
 #[derive(Debug)]
@@ -147,6 +142,7 @@ pub struct WallpaperLoader {
     /// Inputs that produced the image in `state`. A repeat of the same path/fit/monitors/share
     /// reuses that decoded raster instead of decoding and uploading the same pixels again.
     applied: Option<WallpaperRequest>,
+    requested: Option<WallpaperRequest>,
 }
 
 impl WallpaperLoader {
@@ -171,8 +167,7 @@ impl WallpaperLoader {
             wake: Condvar::new(),
         });
         let worker_control = Arc::clone(&control);
-        let packaged_root = packaged_root.into();
-        let worker_root = packaged_root.clone();
+        let worker_root = packaged_root.into();
         let worker = thread::Builder::new()
             .name("flamewm-wallpaper-loader".to_owned())
             .spawn(move || {
@@ -189,6 +184,7 @@ impl WallpaperLoader {
             next_generation: 0,
             state: WallpaperState::default(),
             applied: None,
+            requested: None,
         })
     }
 
@@ -213,12 +209,12 @@ impl WallpaperLoader {
         if state.shutdown {
             return Err(LoaderClosed);
         }
-        if let Some(pending) = state.pending.as_ref()
-            && pending.same_inputs(&request)
+        if let Some(requested) = self.requested.as_ref()
+            && requested.same_inputs(&request)
         {
-            return Ok(pending.generation);
+            return Ok(requested.generation);
         }
-        if state.pending.is_none()
+        if self.requested.is_none()
             && let Some(applied) = self.applied.as_ref()
             && applied.generation == self.state.generation
             && applied.same_inputs(&request)
@@ -227,6 +223,7 @@ impl WallpaperLoader {
         }
         self.next_generation = request.generation;
         state.latest_generation = request.generation;
+        self.requested = Some(request.clone());
         state.pending = Some(request);
         state.completion = None;
         state.stale_generation = None;
@@ -247,10 +244,7 @@ impl WallpaperLoader {
         state.completion = None;
         state.stale_generation = None;
         self.applied = None;
-        // A solid fill covers the wallpaper: release the process-local decoded raster so no
-        // full-resolution copy stays resident while nothing can show it. The next image request
-        // re-reads the on-disk cache and produces identical pixels.
-        flamewm_image_core::decode_cache::release_shared_raster();
+        self.requested = None;
         drop(state);
         self.state = WallpaperState {
             generation,
@@ -264,38 +258,30 @@ impl WallpaperLoader {
     /// here; failures leave the previous valid presentation in place and expose a diagnostic.
     pub fn poll(&mut self) -> PollOutcome {
         let mut worker_state = self.control.lock();
-        if let Some(stale_generation) = worker_state.stale_generation.take() {
-            return PollOutcome::Stale {
-                generation: stale_generation,
-            };
-        }
+        let stale = worker_state.stale_generation.take();
         let Some(completion) = worker_state.completion.take() else {
-            return PollOutcome::Idle;
+            return stale.map_or(PollOutcome::Idle, |generation| PollOutcome::Stale {
+                generation,
+            });
         };
-        if completion.request.generation != worker_state.latest_generation {
-            worker_state.stale_generation = Some(completion.request.generation);
-            return PollOutcome::Stale {
-                generation: completion.request.generation,
-            };
-        }
         let generation = completion.request.generation;
+        if generation != worker_state.latest_generation {
+            return PollOutcome::Stale { generation };
+        }
+        drop(worker_state);
+        self.requested = None;
         let WallpaperCompletion { request, result } = completion;
         match result {
-            LoadResult::Image(image) => {
+            Ok(image) => {
                 self.state = WallpaperState {
                     generation,
-                    presentation: WallpaperPresentation::Image(WallpaperRaster {
-                        source: image.source,
-                        width: image.width,
-                        height: image.height,
-                        pixels: Arc::new(image.pixels),
-                    }),
+                    presentation: WallpaperPresentation::Image(image),
                     diagnostic: None,
                 };
                 self.applied = Some(request);
                 PollOutcome::Applied { generation }
             }
-            LoadResult::Failure(message) => {
+            Err(diagnostic) => {
                 self.state.generation = generation;
                 // A first load that cannot decode must never leave the default black
                 // watermark on screen: paint the theme's solid fallback instead. A wallpaper
@@ -306,11 +292,7 @@ impl WallpaperLoader {
                 ) {
                     self.state.presentation = WallpaperPresentation::Solid(DEFAULT_SOLID);
                 }
-                self.state.diagnostic = Some(WallpaperDiagnostic {
-                    generation,
-                    path: request.path,
-                    message,
-                });
+                self.state.diagnostic = Some(diagnostic);
                 PollOutcome::Failed { generation }
             }
         }
@@ -358,7 +340,9 @@ impl WallpaperLoader {
             self.control.wake.notify_one();
         }
         let _ = worker.join();
-        flamewm_image_core::decode_cache::release_shared_raster();
+        self.state = WallpaperState::default();
+        self.applied = None;
+        self.requested = None;
     }
 }
 
@@ -389,20 +373,14 @@ fn wallpaper_worker(
             }
             state.pending.take()
         };
-        let Some(mut request) = request else {
+        let Some(request) = request else {
             continue;
         };
-        let result = load_wallpaper(
-            &request.path,
-            request.fit,
-            target,
-            &request.monitors,
-            request.share,
-            &packaged_root,
-        );
-        if is_default_wallpaper(&request.path) {
-            request.path = packaged_root.join(DEFAULT_WALLPAPER_PATH);
-        }
+        let cancelled = || {
+            let state = control.lock();
+            state.shutdown || request.generation != state.latest_generation
+        };
+        let result = load_wallpaper(&request, target, &packaged_root, &cancelled);
         let mut state = control.lock();
         if state.shutdown {
             return;
@@ -421,53 +399,39 @@ fn wallpaper_worker(
     }
 }
 
-fn load_wallpaper(
-    path: &Path,
-    fit: WallpaperFit,
-    target: (u32, u32),
-    monitors: &[Rect],
-    share: bool,
-    packaged_root: &Path,
-) -> LoadResult {
-    let decoded = if is_default_wallpaper(path) {
-        decode_default(packaged_root, fit, target, monitors, share)
-    } else {
-        decode_custom(path, fit, target, monitors, share)
-    };
-    decoded.map_or_else(LoadResult::Failure, LoadResult::Image)
-}
-
 fn is_default_wallpaper(path: &Path) -> bool {
     path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty()
 }
 
-fn decode_default(
+fn load_wallpaper(
+    request: &WallpaperRequest,
+    target: (u32, u32),
     packaged_root: &Path,
-    fit: WallpaperFit,
-    target: (u32, u32),
-    monitors: &[Rect],
-    share: bool,
-) -> Result<Rgba8Raster, String> {
-    let default_path = packaged_root.join(DEFAULT_WALLPAPER_PATH);
-    decode_bytes_at(&default_path, fit, target, monitors, share).map_err(|error| {
-        format!(
-            "packaged default wallpaper {} unavailable: {error}",
-            default_path.display()
-        )
+    cancelled: &impl Fn() -> bool,
+) -> Result<WallpaperRaster, WallpaperDiagnostic> {
+    let packaged = is_default_wallpaper(&request.path);
+    let path = if packaged {
+        packaged_root.join(DEFAULT_WALLPAPER_PATH)
+    } else {
+        request.path.clone()
+    };
+    let result = if packaged || is_supported_wallpaper(&path) {
+        decode_bytes_at(&path, request, target, cancelled)
+    } else {
+        Err(format!("unsupported wallpaper format: {}", path.display()))
+    };
+    result.map_err(|message| WallpaperDiagnostic {
+        generation: request.generation,
+        message: if packaged {
+            format!(
+                "packaged default wallpaper {} unavailable: {message}",
+                path.display()
+            )
+        } else {
+            message
+        },
+        path,
     })
-}
-
-fn decode_custom(
-    path: &Path,
-    fit: WallpaperFit,
-    target: (u32, u32),
-    monitors: &[Rect],
-    share: bool,
-) -> Result<Rgba8Raster, String> {
-    if !is_supported_wallpaper(path) {
-        return Err(format!("unsupported wallpaper format: {}", path.display()));
-    }
-    decode_bytes_at(path, fit, target, monitors, share)
 }
 
 fn is_supported_wallpaper(path: &Path) -> bool {
@@ -488,26 +452,29 @@ fn is_supported_wallpaper(path: &Path) -> bool {
 /// the natural image and keeps its scoped decode/compose path.
 fn decode_bytes_at(
     path: &Path,
-    fit: WallpaperFit,
+    request: &WallpaperRequest,
     target: (u32, u32),
-    monitors: &[Rect],
-    share: bool,
-) -> Result<Rgba8Raster, String> {
-    let full_root = share || monitors.is_empty() || single_full_root_output(monitors, target);
+    cancelled: &impl Fn() -> bool,
+) -> Result<WallpaperRaster, String> {
+    let WallpaperRequest {
+        fit,
+        monitors,
+        share,
+        ..
+    } = request;
+    let full_root = *share || monitors.is_empty() || single_full_root_output(monitors, target);
     let image = if full_root {
-        flamewm_image_core::wallpaper::decode_file_composed(path, target.0, target.1, fit)?
+        decode_file_composed_cached_until(path, target.0, target.1, *fit, cancelled)?
     } else {
-        let natural = flamewm_image_core::wallpaper::decode_file(path)?;
-        compose_decoded(natural, target, monitors, fit, share)
+        let natural = decode_file_cached_until(path, cancelled)?;
+        compose_per_monitor(&natural, target, monitors, *fit, cancelled)
             .ok_or_else(|| format!("wallpaper {} has no composable size", path.display()))?
     };
-    Ok(Rgba8Raster {
+    Ok(WallpaperRaster {
         source: path.to_string_lossy().into_owned(),
         width: image.width,
         height: image.height,
-        pixels: image.pixels,
-        origin: IconOrigin::ExplicitPath,
-        fallback_reason: None,
+        pixels: Arc::new(image.pixels),
     })
 }
 
@@ -520,32 +487,16 @@ fn single_full_root_output(monitors: &[Rect], target: (u32, u32)) -> bool {
         && u32::try_from(only.height).ok() == Some(target.1))
 }
 
-/// Consume the decoded pixels directly when no placement or scaling is necessary.
-/// Otherwise, avoid the extra root canvas for the single-full-output case.
-fn compose_decoded(
-    natural: RgbaImage,
-    target: (u32, u32),
-    monitors: &[Rect],
-    fit: WallpaperFit,
-    share: bool,
-) -> Option<RgbaImage> {
-    let full_root = share || monitors.is_empty() || single_full_root_output(monitors, target);
-    if full_root && target.0 != 0 && target.1 != 0 && (natural.width, natural.height) == target {
-        return Some(natural);
-    }
-    if full_root {
-        wallpaper_fit::compose(&natural, target.0, target.1, fit)
-    } else {
-        compose_per_monitor(&natural, target, monitors, fit)
-    }
-}
-
 fn compose_per_monitor(
     natural: &RgbaImage,
     target: (u32, u32),
     monitors: &[Rect],
     fit: WallpaperFit,
+    cancelled: &impl Fn() -> bool,
 ) -> Option<RgbaImage> {
+    if cancelled() {
+        return None;
+    }
     let (width, height) = target;
     flamewm_image_core::check_size_limits(width, height).ok()?;
     let root = Rect::new(
@@ -554,33 +505,63 @@ fn compose_per_monitor(
         i32::try_from(width).ok()?,
         i32::try_from(height).ok()?,
     );
+    let rects: Vec<_> = monitors
+        .iter()
+        .filter_map(|monitor| monitor.intersection(root))
+        .collect();
+    if rects.is_empty() {
+        return None;
+    }
     let mut canvas = RgbaImage {
         width,
         height,
         pixels: vec![0; usize::try_from(width.checked_mul(height)?.checked_mul(4)?).ok()?],
     };
-    for pixel in canvas.pixels.as_chunks_mut::<4>().0 {
-        pixel.copy_from_slice(&BACKGROUND);
+    let stride = width as usize * 4;
+    for row in canvas.pixels.chunks_exact_mut(stride) {
+        if cancelled() {
+            return None;
+        }
+        for pixel in row.as_chunks_mut::<4>().0 {
+            *pixel = BACKGROUND;
+        }
     }
-    let mut composed = false;
-    for monitor in monitors {
-        let Some(rect) = monitor.intersection(root) else {
+    // A disjoint output can serve as the fitted raster for another output of the same size.
+    // Overlaps may have overwritten source pixels, so preserve paint order and resample there.
+    let disjoint = rects.iter().enumerate().all(|(i, rect)| {
+        rects[..i]
+            .iter()
+            .all(|other| rect.intersection(*other).is_none())
+    });
+    for (i, rect) in rects.iter().enumerate() {
+        if disjoint
+            && let Some(source) = rects[..i]
+                .iter()
+                .find(|prev| (prev.width, prev.height) == (rect.width, rect.height))
+        {
+            let row_bytes = rect.width as usize * 4;
+            for y in 0..rect.height as usize {
+                if cancelled() {
+                    return None;
+                }
+                let src = (source.y as usize + y) * stride + source.x as usize * 4;
+                let dst = (rect.y as usize + y) * stride + rect.x as usize * 4;
+                canvas.pixels.copy_within(src..src + row_bytes, dst);
+            }
             continue;
-        };
-        // Compose directly into the root image instead of allocating a full
-        // second RGBA image for each output and then copying its rows.
-        flamewm_image_core::wallpaper::compose_region_into(
+        }
+        let size = (rect.width as u32, rect.height as u32);
+        compose_region_into_until(
             natural,
-            rect.width as u32,
-            rect.height as u32,
+            size,
             fit,
-            (0, 0, rect.width as u32, rect.height as u32),
+            (0, 0, size.0, size.1),
             &mut canvas,
             (rect.x as u32, rect.y as u32),
+            cancelled,
         )?;
-        composed = true;
     }
-    composed.then_some(canvas)
+    Some(canvas)
 }
 
 #[cfg(test)]
@@ -588,6 +569,29 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use crate::entry::wallpaper_fit;
+
+    /// Consume the decoded pixels directly when no placement or scaling is necessary.
+    /// Otherwise, avoid the extra root canvas for the single-full-output case.
+    fn compose_decoded(
+        natural: RgbaImage,
+        target: (u32, u32),
+        monitors: &[Rect],
+        fit: WallpaperFit,
+        share: bool,
+    ) -> Option<RgbaImage> {
+        let full_root = share || monitors.is_empty() || single_full_root_output(monitors, target);
+        if full_root && target.0 != 0 && target.1 != 0 && (natural.width, natural.height) == target
+        {
+            return Some(natural);
+        }
+        if full_root {
+            wallpaper_fit::compose(&natural, target.0, target.1, fit)
+        } else {
+            compose_per_monitor(&natural, target, monitors, fit, &|| false)
+        }
+    }
 
     #[test]
     fn default_mode_ignores_saved_custom_path() {
@@ -683,14 +687,50 @@ mod tests {
             pixels,
         };
         let monitors = [Rect::new(0, 0, 2, 2), Rect::new(2, 0, 2, 2)];
-        let independent = compose_per_monitor(&natural, (4, 2), &monitors, WallpaperFit::Fill)
-            .expect("monitor canvas");
+        let independent =
+            compose_per_monitor(&natural, (4, 2), &monitors, WallpaperFit::Fill, &|| false)
+                .expect("monitor canvas");
         let shared =
             wallpaper_fit::compose(&natural, 4, 2, WallpaperFit::Fill).expect("shared canvas");
         let red_at = |image: &RgbaImage, x: usize| image.pixels[x * 4];
         assert_eq!(red_at(&independent, 0), 60);
         assert_eq!(red_at(&independent, 2), 60);
         assert_eq!(red_at(&shared, 2), 120);
+    }
+
+    #[test]
+    fn equal_size_outputs_match_independent_sampling_with_and_without_overlap() {
+        let natural = RgbaImage {
+            width: 2,
+            height: 1,
+            pixels: vec![10, 20, 30, 255, 100, 110, 120, 128],
+        };
+        for second_x in [2, 3] {
+            let monitors = [Rect::new(0, 0, 3, 2), Rect::new(second_x, 0, 3, 2)];
+            let outputs = [(0, 0, 3, 2), (second_x, 0, 3, 2)];
+            for fit in [
+                WallpaperFit::Fill,
+                WallpaperFit::Fit,
+                WallpaperFit::Stretch,
+                WallpaperFit::Center,
+                WallpaperFit::Tile,
+            ] {
+                let expected = flamewm_image_core::wallpaper::compose_outputs_region(
+                    &natural,
+                    (6, 2),
+                    &outputs,
+                    fit,
+                    (0, 0, 6, 2),
+                )
+                .expect("independent output samples");
+                let composed = compose_per_monitor(&natural, (6, 2), &monitors, fit, &|| false)
+                    .expect("desktop canvas");
+                assert_eq!(
+                    composed.pixels, expected.pixels,
+                    "{fit:?}, second_x={second_x}",
+                );
+            }
+        }
     }
 
     #[test]
@@ -741,6 +781,11 @@ mod tests {
         let first = loader
             .request_layout(&path, WallpaperFit::Fill, &[], true)
             .expect("first request");
+        assert_eq!(
+            loader.request_layout(&path, WallpaperFit::Fill, &[Rect::new(0, 0, 1, 1)], true),
+            Ok(first),
+            "a shared canvas ignores output topology even before its completion is polled",
+        );
         wait_applied(&mut loader, first);
         let WallpaperPresentation::Image(presented) = loader.state().presentation.clone() else {
             panic!("image expected");
@@ -760,7 +805,7 @@ mod tests {
         let refit = loader
             .request_layout(&path, WallpaperFit::Fit, &[], true)
             .expect("refit request");
-        assert!(refit > first, "a different fit decodes again");
+        assert!(refit > first, "a different fit requests a new composition");
         wait_applied(&mut loader, refit);
         loader.shutdown();
         let _ = fs::remove_file(path);
@@ -907,6 +952,10 @@ mod tests {
             .expect("request first wallpaper");
         wait_applied(&mut loader, first_generation);
         let previous = loader.state().presentation.clone();
+        let WallpaperPresentation::Image(image) = &previous else {
+            panic!("image expected");
+        };
+        let retired = Arc::downgrade(&image.pixels);
         let second_generation = loader
             .request_layout(&second, WallpaperFit::Fill, &[], true)
             .expect("request second wallpaper");
@@ -915,9 +964,39 @@ mod tests {
         // worker may have decoded already, but the UI-turn state must still show the old image.
         assert_eq!(loader.state().presentation, previous);
         wait_applied(&mut loader, second_generation);
+        drop(previous);
+        assert!(retired.upgrade().is_none());
         loader.shutdown();
         let _ = fs::remove_file(first);
         let _ = fs::remove_file(second);
+    }
+
+    #[test]
+    fn coalesced_stale_wake_does_not_hide_the_ready_generation() {
+        let mut loader = WallpaperLoader::new(1, 1, packaged_root()).expect("start loader");
+        let request = WallpaperRequest {
+            generation: 2,
+            path: PathBuf::from("new.ppm"),
+            fit: WallpaperFit::Fill,
+            monitors: Vec::new(),
+            share: true,
+        };
+        {
+            let mut state = loader.control.lock();
+            state.latest_generation = request.generation;
+            state.stale_generation = Some(1);
+            state.completion = Some(WallpaperCompletion {
+                request,
+                result: Ok(WallpaperRaster {
+                    source: "new.ppm".into(),
+                    width: 1,
+                    height: 1,
+                    pixels: Arc::new(vec![0, 0, 0, 255]),
+                }),
+            });
+        }
+        assert_eq!(loader.poll(), PollOutcome::Applied { generation: 2 });
+        assert_eq!(loader.poll(), PollOutcome::Idle);
     }
 
     #[test]

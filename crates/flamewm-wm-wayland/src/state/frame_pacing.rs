@@ -9,6 +9,9 @@ pub enum FrameDecision {
     Idle,
     /// Paint now.
     Draw,
+    /// Only a client frame callback is owed: nothing is dirty, so no render and no queue. The
+    /// callback is answered without touching the GPU or KMS.
+    CallbackOnly,
     /// A frame is already in flight. The request is kept, and the vblank that clears `queued`
     /// plans this output again, so a request made while queued is deferred, never lost.
     Deferred,
@@ -19,18 +22,21 @@ pub enum FrameDecision {
 /// Free of GPU, loop and session state so the rules are testable on a machine without DRM:
 /// * paused wins over everything — a paused session paints nothing at all;
 /// * a queued frame defers the request to its vblank;
-/// * otherwise a paint happens only for a dirty output or an outstanding client frame callback,
-///   so an idle compositor issues zero paints and needs no periodic timer.
+/// * a dirty output paints; an output owing only a frame callback is answered with
+///   [`FrameDecision::CallbackOnly`], which renders and queues nothing;
+/// * otherwise nothing happens, so an idle compositor issues zero paints and needs no periodic timer.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub fn plan_frame(queued: bool, dirty: bool, has_callback: bool, paused: bool) -> FrameDecision {
     if paused {
         return FrameDecision::Idle;
     }
-    let wanted = dirty || has_callback;
-    match (queued, wanted) {
-        (true, true) => FrameDecision::Deferred,
-        (true | false, false) => FrameDecision::Idle,
-        (false, true) => FrameDecision::Draw,
+    match (queued, dirty, has_callback) {
+        // A frame in flight owns the output; its vblank replans the request.
+        (true, true, _) | (true, false, true) => FrameDecision::Deferred,
+        (true, false, false) => FrameDecision::Idle,
+        (false, true, _) => FrameDecision::Draw,
+        (false, false, true) => FrameDecision::CallbackOnly,
+        (false, false, false) => FrameDecision::Idle,
     }
 }
 
@@ -519,6 +525,22 @@ mod tests {
             plan_frame(true, true, false, false),
             FrameDecision::Deferred
         );
+        assert_eq!(
+            plan_frame(true, false, true, false),
+            FrameDecision::Deferred
+        );
+        assert_eq!(plan_frame(false, false, true, true), FrameDecision::Idle);
+    }
+
+    /// A callback owed on a clean output is answered without a render: `CallbackOnly`, never `Draw`.
+    /// A dirty output with a callback still draws once, and a callback that arrives during a flip waits.
+    #[test]
+    fn callback_only_answers_without_drawing() {
+        assert_eq!(
+            plan_frame(false, false, true, false),
+            FrameDecision::CallbackOnly
+        );
+        assert_eq!(plan_frame(false, true, true, false), FrameDecision::Draw);
         assert_eq!(
             plan_frame(true, false, true, false),
             FrameDecision::Deferred

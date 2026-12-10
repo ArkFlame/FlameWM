@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::RgbaImage;
-use crate::wallpaper::{WallpaperFit, compose};
+use crate::wallpaper::{WallpaperFit, check_cancelled, compose, compose_region_until};
 
 const MAGIC: &[u8; 8] = b"FWRGBA01";
 const HEADER_LEN: usize = 16;
@@ -29,11 +29,22 @@ const MAX_CACHE_ENTRIES: usize = 256;
 
 /// Decodes `path` to natural-size straight RGBA8, reusing a cached raster when its key matches.
 pub fn decode_file_cached(path: &Path) -> Result<RgbaImage, String> {
+    decode_file_cached_until(path, &|| false)
+}
+
+/// Reads or decodes a natural raster, checking cancellation between I/O and codec stages.
+pub fn decode_file_cached_until(
+    path: &Path,
+    cancelled: &impl Fn() -> bool,
+) -> Result<RgbaImage, String> {
+    check_cancelled(cancelled)?;
     let entry = entry_for(path);
     if let Some(image) = entry.as_deref().and_then(read_entry) {
+        check_cancelled(cancelled)?;
         return Ok(image);
     }
-    let image = crate::wallpaper::decode_file_uncached(path)?;
+    let image = crate::wallpaper::decode_file_checked(path, cancelled)?;
+    check_cancelled(cancelled)?;
     if let Some(entry) = entry.as_deref() {
         write_entry(entry, &image);
     }
@@ -50,13 +61,56 @@ pub fn decode_file_composed_cached(
     height: u32,
     fit: WallpaperFit,
 ) -> Result<RgbaImage, String> {
+    decode_composed(path, width, height, fit, &|| false, |natural| {
+        compose(&natural, width, height, fit)
+    })
+}
+
+/// Reuses the composed cache and stops superseded work between decode stages and output rows.
+pub fn decode_file_composed_cached_until(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fit: WallpaperFit,
+    cancelled: &impl Fn() -> bool,
+) -> Result<RgbaImage, String> {
+    crate::check_size_limits(width, height)?;
+    decode_composed(path, width, height, fit, cancelled, |natural| {
+        if (natural.width, natural.height) == (width, height) {
+            Some(natural)
+        } else {
+            compose_region_until(
+                &natural,
+                width,
+                height,
+                fit,
+                (0, 0, width, height),
+                cancelled,
+            )
+        }
+    })
+}
+
+fn decode_composed(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fit: WallpaperFit,
+    cancelled: &impl Fn() -> bool,
+    compose: impl FnOnce(RgbaImage) -> Option<RgbaImage>,
+) -> Result<RgbaImage, String> {
+    check_cancelled(cancelled)?;
     let entry = entry_for(path).map(|base| composed_entry(&base, width, height, fit));
     if let Some(image) = entry.as_deref().and_then(read_entry) {
+        check_cancelled(cancelled)?;
         return Ok(image);
     }
-    let natural = crate::wallpaper::decode_file_uncached(path)?;
-    let composed = compose(&natural, width, height, fit)
-        .ok_or_else(|| format!("wallpaper {} has no composable size", path.display()))?;
+    let natural = crate::wallpaper::decode_file_checked(path, cancelled)?;
+    check_cancelled(cancelled)?;
+    let composed = compose(natural);
+    check_cancelled(cancelled)?;
+    let composed =
+        composed.ok_or_else(|| format!("wallpaper {} has no composable size", path.display()))?;
     if let Some(entry) = entry.as_deref() {
         write_entry(entry, &composed);
     }

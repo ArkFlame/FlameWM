@@ -25,6 +25,7 @@ fn routed_action(action: EntryMenuAction) -> &'static str {
         EntryMenuAction::Rename => "entry.rename",
         EntryMenuAction::CreateShortcut => "entry.shortcut",
         EntryMenuAction::Convert => "entry.convert",
+        EntryMenuAction::Properties => "entry.properties",
         EntryMenuAction::Delete => "entry.delete",
     }
 }
@@ -38,6 +39,7 @@ fn entry_menu_rows_follow_file_convertibility_and_trash() {
             EntryMenuAction::Rename,
             EntryMenuAction::CreateShortcut,
             EntryMenuAction::Convert,
+            EntryMenuAction::Properties,
             EntryMenuAction::Delete,
         ]
     );
@@ -47,6 +49,7 @@ fn entry_menu_rows_follow_file_convertibility_and_trash() {
         [
             EntryMenuAction::Rename,
             EntryMenuAction::CreateShortcut,
+            EntryMenuAction::Properties,
             EntryMenuAction::Delete,
         ]
     );
@@ -76,6 +79,7 @@ fn every_entry_row_has_a_popup_node_and_a_routed_action() {
         EntryMenuAction::Rename,
         EntryMenuAction::CreateShortcut,
         EntryMenuAction::Convert,
+        EntryMenuAction::Properties,
         EntryMenuAction::Delete,
     ] {
         let id = entry_row_id(action);
@@ -91,7 +95,7 @@ fn every_entry_row_has_a_popup_node_and_a_routed_action() {
             "menu-popup.html must author {authored}"
         );
     }
-    assert_eq!(ENTRY_ROW_IDS.len(), 5);
+    assert_eq!(ENTRY_ROW_IDS.len(), 6);
 }
 
 #[test]

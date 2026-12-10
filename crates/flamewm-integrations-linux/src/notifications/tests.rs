@@ -53,12 +53,61 @@ fn losing_the_name_then_its_release_retries_reacquisition() {
     );
 }
 
-fn hints(items: Vec<(String, MessageItem)>) -> dbus::arg::messageitem::MessageItemDict {
-    let dict = MessageItem::from_dict(items.into_iter().map(Ok::<_, ()>)).unwrap();
-    let MessageItem::Dict(dict) = dict else {
-        panic!("dictionary")
-    };
-    dict
+#[test]
+fn history_saves_are_debounced_to_one_deadline_per_burst() {
+    let start = Instant::now();
+    let interval = Duration::from_millis(250);
+    let mut deadline = None;
+
+    // A clean history never arms a save.
+    arm_save_deadline(&mut deadline, false, start, interval);
+    assert_eq!(deadline, None);
+
+    // The first change arms it; later changes in the burst keep the first deadline.
+    arm_save_deadline(&mut deadline, true, start, interval);
+    assert_eq!(deadline, Some(start + interval));
+    arm_save_deadline(
+        &mut deadline,
+        true,
+        start + Duration::from_millis(100),
+        interval,
+    );
+    assert_eq!(deadline, Some(start + interval));
+}
+
+#[test]
+fn exact_repeat_keeps_the_decoded_icon_of_the_live_toast() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    inbox.notify("app", "same", 1);
+    let id = *inbox.notifications.keys().next().expect("first toast");
+    inbox.notifications.get_mut(&id).unwrap().view.image = Some(NotificationImage {
+        width: 1,
+        height: 1,
+        rgba: vec![9, 9, 9, 255],
+    });
+    // The repeat carries no image hint, so nothing new is queued; the decoded icon must survive.
+    inbox.notify("app", "same", 1);
+    assert_eq!(inbox.notifications.len(), 1, "exact repeat coalesces");
+    assert_eq!(
+        inbox.notifications[&id]
+            .view
+            .image
+            .as_ref()
+            .map(|image| image.rgba.clone()),
+        Some(vec![9, 9, 9, 255]),
+        "the coalesced toast keeps its decoded icon"
+    );
+}
+
+fn item_message(item: MessageItem) -> Message {
+    let mut message = Message::new_signal(NOTIFICATIONS_PATH, NOTIFICATIONS_INTERFACE, "Test")
+        .expect("test message");
+    message.append_items(&[item]);
+    message
+}
+
+fn hints(items: Vec<(String, MessageItem)>) -> Message {
+    item_message(MessageItem::from_dict(items.into_iter().map(Ok::<_, ()>)).unwrap())
 }
 
 #[test]
@@ -70,7 +119,7 @@ fn urgency_progress_and_timeout_hints_are_bounded() {
         ("resident".to_owned(), MessageItem::Bool(true)),
     ]);
     assert_eq!(
-        parse_hints(&dict),
+        parse_hints(dict.iter_init().recurse(ArgType::Array).unwrap()),
         Hints {
             urgency: NotificationUrgency::Critical,
             progress: Some(55),
@@ -82,7 +131,10 @@ fn urgency_progress_and_timeout_hints_are_bounded() {
         }
     );
     let out_of_range = hints(vec![("value".to_owned(), MessageItem::Int32(101))]);
-    assert_eq!(parse_hints(&out_of_range).progress, None);
+    assert_eq!(
+        parse_hints(out_of_range.iter_init().recurse(ArgType::Array).unwrap()).progress,
+        None
+    );
     assert_eq!(
         expiration(i32::MAX, NotificationUrgency::Normal),
         Some(MAX_TIMEOUT)
@@ -132,14 +184,16 @@ fn image_data_hint_rejects_oversized_and_mismatched_payloads() {
                 .expect("bytes"),
         ])
     };
-    let accepted = image_data_hint(&image(2, 2, 8, 16)).expect("2x2 RGBA");
+    let decode =
+        |item| RawImage::read(&mut item_message(item).iter_init()).and_then(RawImage::decode);
+    let accepted = decode(image(2, 2, 8, 16)).expect("2x2 RGBA");
     assert_eq!(
         (accepted.width, accepted.height, accepted.rgba.len()),
         (2, 2, 16)
     );
-    assert!(image_data_hint(&image(513, 1, 2052, 2052)).is_none());
-    assert!(image_data_hint(&image(2, 2, 8, 15)).is_none());
-    assert!(image_data_hint(&MessageItem::Str("x".to_owned())).is_none());
+    assert!(decode(image(513, 1, 2052, 2052)).is_none());
+    assert!(decode(image(2, 2, 8, 15)).is_none());
+    assert!(decode(MessageItem::Str("x".to_owned())).is_none());
 }
 
 #[test]
@@ -151,12 +205,12 @@ fn icon_name_precedence_is_image_path_then_app_icon_then_desktop_entry() {
         resident: false,
         image: None,
         image_path: None,
-        desktop_entry: Some("org.example.App".to_owned()),
+        desktop_entry: Some("org.example.App"),
     };
     assert_eq!(icon_name_for(&base, "mail").as_deref(), Some("mail"));
     let with_path = Hints {
-        image_path: Some("camera-photo".to_owned()),
-        ..base.clone()
+        image_path: Some("camera-photo"),
+        ..base
     };
     assert_eq!(
         icon_name_for(&with_path, "mail").as_deref(),
@@ -164,8 +218,8 @@ fn icon_name_precedence_is_image_path_then_app_icon_then_desktop_entry() {
     );
     assert_eq!(icon_name_for(&base, "").as_deref(), Some("org.example.App"));
     let absolute = Hints {
-        image_path: Some("/tmp/x.png".to_owned()),
-        ..base.clone()
+        image_path: Some("/tmp/x.png"),
+        ..base
     };
     assert_eq!(icon_name_for(&absolute, "mail").as_deref(), Some("mail"));
 }
@@ -261,13 +315,9 @@ fn image_path_decodes_a_bounded_png_downscaled_once() {
 #[test]
 fn action_keys_and_labels_are_length_bounded() {
     let long_key = "k".repeat(MAX_ACTION_KEY_BYTES + 1);
-    let items = vec![
-        MessageItem::Str(long_key),
-        MessageItem::Str("dropped".to_owned()),
-        MessageItem::Str("ok".to_owned()),
-        MessageItem::Str("é".repeat(200)),
-    ];
-    let (actions, default_action) = parse_actions(&items);
+    let label = "é".repeat(200);
+    let (actions, default_action) =
+        parse_actions([long_key.as_str(), "dropped", "ok", label.as_str()].into_iter());
     assert!(!default_action);
     assert_eq!(actions.len(), 1, "over-long key is dropped, not truncated");
     assert_eq!(actions[0].key, "ok");
@@ -315,19 +365,9 @@ fn close_reason_codes_match_the_spec() {
 #[test]
 fn actions_parse_pairs_with_default_and_visible_cap() {
     let items = [
-        MessageItem::Str("default".to_owned()),
-        MessageItem::Str("Open".to_owned()),
-        MessageItem::Str("reply".to_owned()),
-        MessageItem::Str("Reply".to_owned()),
-        MessageItem::Str("a".to_owned()),
-        MessageItem::Str("A".to_owned()),
-        MessageItem::Str("b".to_owned()),
-        MessageItem::Str("B".to_owned()),
-        MessageItem::Str("c".to_owned()),
-        MessageItem::Str("C".to_owned()),
-        MessageItem::Str("dangling".to_owned()),
+        "default", "Open", "reply", "Reply", "a", "A", "b", "B", "c", "C", "dangling",
     ];
-    let (actions, default_action) = parse_actions(&items);
+    let (actions, default_action) = parse_actions(items.into_iter());
     assert!(default_action);
     let keys: Vec<_> = actions.iter().map(|action| action.key.as_str()).collect();
     assert_eq!(keys, ["reply", "a", "b"]);
@@ -429,6 +469,8 @@ fn id_allocation_wraps_without_reusing_live_ids() {
                 image: None,
                 icon_name: None,
             },
+            sender: None,
+            image_ticket: None,
             expires_at: None,
             resident: false,
         },
@@ -466,6 +508,8 @@ fn next_deadline_coalesces_to_one_earliest_expiry_or_none() {
             1,
             Notification {
                 view: view.clone(),
+                sender: None,
+                image_ticket: None,
                 expires_at: None,
                 resident: false,
             },
@@ -474,6 +518,8 @@ fn next_deadline_coalesces_to_one_earliest_expiry_or_none() {
             2,
             Notification {
                 view: view.clone(),
+                sender: None,
+                image_ticket: None,
                 expires_at: Some(far),
                 resident: false,
             },
@@ -482,6 +528,8 @@ fn next_deadline_coalesces_to_one_earliest_expiry_or_none() {
             3,
             Notification {
                 view,
+                sender: None,
+                image_ticket: None,
                 expires_at: Some(near),
                 resident: false,
             },
@@ -507,6 +555,8 @@ fn ui_queue_overflow_resets_to_authoritative_active_state() {
                 image: None,
                 icon_name: None,
             },
+            sender: None,
+            image_ticket: None,
             expires_at: None,
             resident: false,
         },
@@ -544,6 +594,15 @@ fn close_signal_carries_id_and_standard_reason() {
 }
 
 fn notify_call(app: &str, summary: &str, urgency: u8) -> Message {
+    notify_call_with(app, summary, 0, [("urgency", MessageItem::Byte(urgency))])
+}
+
+fn notify_call_with<'a>(
+    app: &str,
+    summary: &str,
+    replaces_id: u32,
+    hints: impl IntoIterator<Item = (&'a str, MessageItem)>,
+) -> Message {
     let mut call = Message::new_method_call(
         NOTIFICATIONS_SERVICE,
         NOTIFICATIONS_PATH,
@@ -552,18 +611,16 @@ fn notify_call(app: &str, summary: &str, urgency: u8) -> Message {
     )
     .expect("notify call");
     let hints = MessageItem::from_dict(
-        vec![Ok::<_, ()>((
-            "urgency".to_owned(),
-            MessageItem::Byte(urgency),
-        ))]
-        .into_iter(),
+        hints
+            .into_iter()
+            .map(|(key, value)| Ok::<_, ()>((key.to_owned(), value))),
     )
     .expect("hints");
     // Replies need a non-zero serial, which a real bus assigns on send.
     call.set_serial(1);
     call.append_items(&[
         MessageItem::Str(app.to_owned()),
-        MessageItem::UInt32(0),
+        MessageItem::UInt32(replaces_id),
         MessageItem::Str(String::new()),
         MessageItem::Str(summary.to_owned()),
         MessageItem::Str(String::new()),
@@ -579,6 +636,7 @@ struct Inbox {
     updates: VecDeque<NotificationUiUpdate>,
     next_id: u32,
     history: NotificationHistory,
+    images: ImageWorker,
 }
 
 impl Inbox {
@@ -588,17 +646,23 @@ impl Inbox {
             updates: VecDeque::new(),
             next_id: 1,
             history,
+            images: ImageWorker::default(),
         }
     }
 
     fn notify(&mut self, app: &str, summary: &str, urgency: u8) -> MessageDisposition {
+        self.call(&notify_call(app, summary, urgency))
+    }
+
+    fn call(&mut self, call: &Message) -> MessageDisposition {
         handle_message(
-            &notify_call(app, summary, urgency),
+            call,
             &mut ProviderState::Owned,
             &mut self.notifications,
             &mut self.updates,
             &mut self.next_id,
             &mut self.history,
+            &mut self.images,
             &mut Vec::new(),
             &mut false,
             Instant::now(),
@@ -690,6 +754,7 @@ fn transient_skips_history_and_markup_is_stripped_on_notify() {
             &mut inbox.updates,
             &mut inbox.next_id,
             &mut inbox.history,
+            &mut inbox.images,
             &mut Vec::new(),
             &mut false,
             Instant::now(),
@@ -725,24 +790,26 @@ fn duplicate_id_matches_only_exact_content() {
     };
     let notification = |view| Notification {
         view,
+        sender: None,
+        image_ticket: None,
         expires_at: None,
         resident: false,
     };
     let active = BTreeMap::from([(7, notification(view.clone()))]);
-    assert_eq!(duplicate_id(&active, &view), Some(7));
+    assert_eq!(duplicate_id(&active, &view, None), Some(7));
     let mut different = view.clone();
     different.summary = "other".to_owned();
-    assert_eq!(duplicate_id(&active, &different), None);
+    assert_eq!(duplicate_id(&active, &different, None), None);
     different = view.clone();
     different.urgency = NotificationUrgency::Critical;
-    assert_eq!(duplicate_id(&active, &different), None);
+    assert_eq!(duplicate_id(&active, &different, None), None);
     different = view.clone();
     different.actions.push(NotificationAction {
         key: "open".to_owned(),
         label: "Open".to_owned(),
     });
-    assert_eq!(duplicate_id(&active, &different), None);
-    assert_eq!(duplicate_id(&BTreeMap::new(), &view), None);
+    assert_eq!(duplicate_id(&active, &different, None), None);
+    assert_eq!(duplicate_id(&BTreeMap::new(), &view, None), None);
 }
 
 #[test]
@@ -778,4 +845,59 @@ fn duplicate_bypasses_the_active_queue_cap() {
         "a duplicate must not be refused by the full queue"
     );
     assert_eq!(inbox.notifications.len(), MAX_NOTIFICATIONS);
+}
+
+#[test]
+fn suppressed_and_over_cap_notifications_do_not_submit_images() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let image_call = || {
+        notify_call_with(
+            "mail",
+            "with icon",
+            0,
+            [(
+                "image-data",
+                MessageItem::Struct(vec![
+                    MessageItem::Int32(1),
+                    MessageItem::Int32(1),
+                    MessageItem::Int32(4),
+                    MessageItem::Bool(true),
+                    MessageItem::Int32(8),
+                    MessageItem::Int32(4),
+                    MessageItem::from(&[255_u8, 0, 0, 255][..]),
+                ]),
+            )],
+        )
+    };
+    inbox.history.set_dnd(true);
+    assert!(notify_id(inbox.call(&image_call())).is_some());
+    assert!(!inbox.images.has_work());
+    assert!(inbox.history.entries().next().unwrap().view.image.is_none());
+
+    inbox.history.set_dnd(false);
+    for index in 0..MAX_NOTIFICATIONS {
+        assert!(notify_id(inbox.notify("mail", &index.to_string(), 1)).is_some());
+    }
+    assert!(notify_id(inbox.call(&image_call())).is_none());
+    assert!(!inbox.images.has_work());
+}
+
+#[test]
+fn sender_quota_does_not_block_other_connections_or_same_sender_replacements() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let send = |inbox: &mut Inbox, sender: &str, summary: &str, replaces_id| {
+        let mut call = notify_call_with("mail", summary, replaces_id, []);
+        call.set_sender(Some(dbus::strings::BusName::new(sender).unwrap()));
+        notify_id(inbox.call(&call))
+    };
+    let first = send(&mut inbox, ":1.10", "first", 0).unwrap();
+    for index in 1..MAX_NOTIFICATIONS_PER_SENDER {
+        assert!(send(&mut inbox, ":1.10", &index.to_string(), 0).is_some());
+    }
+    assert!(send(&mut inbox, ":1.10", "over quota", 0).is_none());
+    assert_eq!(send(&mut inbox, ":1.10", "first", 0), Some(first));
+    let other = send(&mut inbox, ":1.11", "first", first).unwrap();
+    assert_ne!(other, first);
+    assert_eq!(send(&mut inbox, ":1.10", "replacement", first), Some(first));
+    assert_eq!(inbox.notifications[&other].view.summary, "first");
 }

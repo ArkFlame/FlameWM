@@ -14,6 +14,7 @@ flamewm-control-dbus = { path = "../flamewm-control-dbus" }
 flamewm-ui-core = { path = "../flamewm-ui-core" }
 flamewm-ui-document = { path = "../flamewm-ui-document" }
 flamewm-ui-x11 = { path = "../flamewm-ui-x11" }
+rustix = { workspace = true, features = ["use-libc"] }
 
 [build-dependencies]
 flamewm-render-compiler = { path = "../flamewm-render-compiler" }

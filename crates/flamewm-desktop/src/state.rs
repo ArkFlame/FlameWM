@@ -16,11 +16,12 @@ pub(crate) const BLANK_ROW_IDS: [&str; 6] = [
     "menu-row-settings",
 ];
 
-pub(crate) const ENTRY_ROW_IDS: [&str; 5] = [
+pub(crate) const ENTRY_ROW_IDS: [&str; 6] = [
     "menu-row-empty-trash",
     "menu-row-rename",
     "menu-row-shortcut",
     "menu-row-convert",
+    "menu-row-properties",
     "menu-row-delete",
 ];
 

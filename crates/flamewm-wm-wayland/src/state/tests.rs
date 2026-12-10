@@ -145,8 +145,11 @@ fn idle_and_paused_never_paint() {
     assert_eq!(paused.plan(true, true), FrameDecision::Idle);
     assert_eq!(paused.plan(false, true), FrameDecision::Idle);
     assert_eq!(plan_frame(true, true, true, true), FrameDecision::Idle);
-    // A callback alone is enough to want a frame when the session is ours.
-    assert_eq!(plan_frame(false, false, true, false), FrameDecision::Draw);
+    // A callback alone is answered, but not painted, when the session is ours.
+    assert_eq!(
+        plan_frame(false, false, true, false),
+        FrameDecision::CallbackOnly
+    );
 }
 
 /// A resume resets scanout, so every output has to be repainted in full.

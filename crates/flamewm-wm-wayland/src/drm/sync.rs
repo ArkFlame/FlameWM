@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// source stays. Any other outcome removes the source, which closes the fd exactly once.
 /// The caller keeps the returned token and removes the source with `handle.remove` when it
 /// supersedes or drops the frame.
-#[allow(dead_code)] // Wired by docs/fusion/hunks/async-fence.md.
 pub(crate) fn watch_render_fence<F>(
     handle: &LoopHandle<'static, State>,
     fence: OwnedFd,
@@ -212,6 +211,77 @@ where
         );
     }
     sync_wait_outcome(wait.map_err(|_| ()), waited, budget.as_millis())
+}
+
+/// How one rendered frame waits for its GPU, decided without blocking the loop.
+pub(super) enum FenceGate {
+    /// Nothing to wait for (no sync needed, direct scan-out, or the fence already signaled): queue.
+    Ready,
+    /// The fence is unsignaled: a dup of it, owned by a calloop source. Do not queue; the watch
+    /// wakes the loop when the GPU finishes and the output is repainted then.
+    Watch(OwnedFd),
+    /// No exportable fence (no native fence support, or an unexpected fence type): the bounded
+    /// legacy [`frame_sync_wait`] decides this frame only.
+    Legacy,
+}
+
+/// Classifies a rendered frame into a [`FenceGate`]. Never blocks: the only kernel call is the
+/// fence export, which returns a new fd per call so the commit side keeps its own reference.
+pub(super) fn fence_gate<B, F, E>(result: &RenderFrameResult<'_, B, F, E>) -> FenceGate
+where
+    B: Buffer,
+    F: Framebuffer,
+{
+    if !result.needs_sync() {
+        return FenceGate::Ready;
+    }
+    let PrimaryPlaneElement::Swapchain(element) = &result.primary_element else {
+        return FenceGate::Ready;
+    };
+    let sync: &SyncPoint = &element.sync;
+    if sync.is_reached() {
+        return FenceGate::Ready;
+    }
+    // After a refused in-fence, frames are waited on instead of queued unsignaled, so smithay exports none.
+    if commit_errno::fence_state().must_wait() {
+        return FenceGate::Legacy;
+    }
+    let Some(fence) = sync.get::<EGLFence>() else {
+        return FenceGate::Legacy;
+    };
+    // A zero-timeout poll: a fence the GPU signaled since smithay last looked is ready now. Queuing it
+    // here avoids a watch and the second paint pass that a watch repaint would cost.
+    if matches!(fence.client_wait(Some(Duration::ZERO), false), Ok(true)) {
+        return FenceGate::Ready;
+    }
+    match fence.export() {
+        Ok(fd) => FenceGate::Watch(fd),
+        Err(error) => {
+            eprintln!(
+                "flamewm-wayland: render fence export failed, legacy wait this frame: {error}"
+            );
+            FenceGate::Legacy
+        }
+    }
+}
+
+/// True when the frame about to be queued still carries an unsignaled native fence. Smithay's
+/// `DrmCompositor::queue_frame` exports that fence into `IN_FENCE_FD` itself (its `build_planes` reads
+/// the element's sync point), so this is the in-fence the kernel sees. Called right before the queue,
+/// after the bounded wait, so a signaled frame reports `false` and carries no in-fence.
+pub(super) fn in_fence_carried<B, F, E>(result: &RenderFrameResult<'_, B, F, E>) -> bool
+where
+    B: Buffer,
+    F: Framebuffer,
+{
+    if commit_errno::fence_state().disabled || !result.needs_sync() {
+        return false;
+    }
+    let PrimaryPlaneElement::Swapchain(element) = &result.primary_element else {
+        return false;
+    };
+    let sync: &SyncPoint = &element.sync;
+    !sync.is_reached() && sync.get::<EGLFence>().is_some()
 }
 
 /// Pure decision for a fence wait. `Ok(true)` is the only signaled case; a timeout is charged at

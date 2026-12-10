@@ -378,9 +378,8 @@ impl CompositorHandler for State {
         // Publish the current DMA-BUF feedback once per surface commit, never from
         // `dmabuf_imported` (that hook is per buffer-params and would churn the memfd).
         // The accessor is a no-op before `dmabuf::init` or after a failed refresh.
-        if let Some(snapshot) = crate::dmabuf::current_feedback_snapshot() {
-            crate::dmabuf::set_surface_feedback(surface, &snapshot);
-        }
+        // Skipped per commit when the global snapshot is the one this surface already holds.
+        crate::dmabuf::publish_surface_feedback(surface);
         // Preferred buffer transform follows the debounced scanout hint; keep the client's own
         // buffer scale. Smithay ignores surfaces below version 6 and caches identical state.
         with_states(surface, |states| {
@@ -467,7 +466,9 @@ impl CompositorHandler for State {
         let is_cursor = self.is_client_cursor_surface(surface);
         let is_hidden = !is_cursor && self.surface_is_hidden(surface);
         let (kind, reason) = classify_commit(work, is_cursor, is_hidden, resized);
-        if kind != InvalidationKind::NoDamage {
+        // NOTE for the DRM integrator (drm/, not owned here): a tty frame-only commit now requests no
+        // paint, so frame callbacks for it are answered by the tty frame path itself, not by a paint.
+        if commit_needs_invalidation(kind, reason, self.backend.is_some()) {
             // A frame-only commit ends in a cursor-scope request that the host-drawn nested path
             // may skip, and only a paint sends frame callbacks. Owe that paint explicitly.
             if reason == InvalidationReason::FrameCallback && self.backend.is_some() {
@@ -771,6 +772,20 @@ fn buffer_format_changed(surface: &WlSurface) -> bool {
         seen.0 = now;
         changed
     })
+}
+
+/// Whether a classified commit reaches the invalidation path. A tty frame-only commit (no pixels, only
+/// a frame callback) requests no paint: its callback is answered by the tty frame path. The nested
+/// backend keeps the cursor-scope request, because only a host-drawn paint sends its callback.
+fn commit_needs_invalidation(
+    kind: InvalidationKind,
+    reason: InvalidationReason,
+    nested: bool,
+) -> bool {
+    if kind == InvalidationKind::NoDamage {
+        return false;
+    }
+    !(reason == InvalidationReason::FrameCallback && !nested)
 }
 
 /// Picks the narrowest invalidation for a commit from its actual work, role and visibility.
@@ -1807,6 +1822,27 @@ mod tests {
 
     /// A commit is never automatically a shell change; each kind of actual work stops at
     /// its narrowest category.
+    #[test]
+    fn tty_frame_only_commit_requests_no_paint_but_nested_keeps_it() {
+        use super::commit_needs_invalidation;
+        let frame = (
+            InvalidationKind::CursorOnly,
+            InvalidationReason::FrameCallback,
+        );
+        assert!(!commit_needs_invalidation(frame.0, frame.1, false));
+        assert!(commit_needs_invalidation(frame.0, frame.1, true));
+        let content = (
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationReason::BufferOrDamage,
+        );
+        assert!(commit_needs_invalidation(content.0, content.1, false));
+        assert!(!commit_needs_invalidation(
+            InvalidationKind::NoDamage,
+            InvalidationReason::NoOp,
+            true
+        ));
+    }
+
     #[test]
     fn commit_work_maps_to_its_own_invalidation() {
         let none = CommitPixels::default();

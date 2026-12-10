@@ -155,6 +155,20 @@ pub fn open_directory(directory: &Path) -> FlameResult<()> {
     route_directory(&handler, directory, &explorer_binary(), &mut SystemSpawner)
 }
 
+/// Opens the Properties dialog for a desktop item in `FlameWM`'s explorer (`--properties PATH`).
+/// Reads only; the target is never executed.
+pub fn open_properties(path: &Path) -> FlameResult<()> {
+    let mut command = Command::new(explorer_binary());
+    command.arg("--properties").arg(path);
+    spawn_with_startup(
+        &mut command,
+        "FlameWM Explorer",
+        "system-file-manager",
+        "flamewm-explorer",
+        true,
+    )
+}
+
 /// Dispatch a resolved handler through a spawner; the testable core of `open_directory`.
 pub fn route_directory(
     handler: &DirectoryHandler,

@@ -537,6 +537,7 @@ mod tests {
                 height: 24,
             },
             UiControllerEvent::Visibility { obscured: true },
+            UiControllerEvent::FocusLost,
         ];
         for event in events {
             let expected = event.clone();

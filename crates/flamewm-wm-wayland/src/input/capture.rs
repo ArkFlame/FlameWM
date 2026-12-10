@@ -350,6 +350,8 @@ impl State {
     /// The hidden-cursor owner is kept: it captures only while its own window is focused, so focus
     /// returning to that window captures again without a new cursor request.
     pub(crate) fn on_keyboard_focus_changed(&mut self, previous: Option<WindowId>) {
+        // Motion collected before the keyboard moved is sent before the lock it may belong to ends.
+        self.flush_relative_motion();
         if !clamp_enabled() {
             return;
         }

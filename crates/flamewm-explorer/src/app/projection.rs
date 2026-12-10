@@ -54,10 +54,23 @@ struct ChooserIds { choice:String, label:String, icon:String }
 /// Every template id the projection writes, built once per process. The projection runs on each
 /// input and glide frame, so the roughly one thousand `format!("…-{slot}")` calls it made per frame
 /// were the largest steady-state allocation source in the explorer window.
+/// Body line slots in the shared dialog. Properties of a `.desktop` file need about fifteen
+/// lines; each slot in `explorer.html` (`dialog-line-N`) is shown only while its line has text.
+pub(crate) const DIALOG_LINE_SLOTS:usize=16;
+/// Longest body line the dialog shows; longer values end with an ellipsis instead of overflowing.
+const DIALOG_LINE_CHARS:usize=140;
+
+fn clip_dialog_line(text:String)->String {
+    if text.chars().count()<=DIALOG_LINE_CHARS {return text;}
+    let mut clipped:String=text.chars().take(DIALOG_LINE_CHARS-1).collect();
+    clipped.push('…');
+    clipped
+}
+
 struct IdTables {
     sidebar:Vec<SidebarIds>, rows:Vec<SlotIds>, tabs:Vec<String>, menus:Vec<String>,
     col_sep:[String;3], col_grip:[String;3], sort_asc:[String;4], sort_desc:[String;4],
-    crumbs:Vec<String>, crumb_seps:Vec<String>, dialog_lines:[String;4], dialog_buttons:[String;4],
+    crumbs:Vec<String>, crumb_seps:Vec<String>, dialog_lines:[String;DIALOG_LINE_SLOTS], dialog_buttons:[String;4],
     chooser:Vec<ChooserIds>,
 }
 thread_local! {
@@ -383,13 +396,22 @@ impl ExplorerApp {
             "copy"|"cut"|"trash"|"duplicate"=>self.context_on_entry && selected.is_some(),
             "open"|"openwith"|"rename"|"properties"=>self.context_on_entry && !many && selected.is_some(),
             // Offered only for a local regular file whose format has at least one conversion target.
-            "convert"=>self.context_on_entry && !many && selected.is_some_and(|p|!remote::is_remote(p) && p.is_file() && !flamewm_conversion_core::conversion::offered_formats(p).is_empty()),
-            "setwallpaper"=>self.context_on_entry && !many && selected.is_some_and(|p|!remote::is_remote(p) && p.is_file() && thumbs::thumb_format(p).is_some_and(crate::thumbs::ThumbFormat::is_image)),
+            "convert"=>self.context_on_entry && !many && selected.is_some_and(|p|!remote::is_remote(p) && self.listed_is_file(p) && !flamewm_conversion_core::conversion::offered_formats(p).is_empty()),
+            "setwallpaper"=>self.context_on_entry && !many && selected.is_some_and(|p|!remote::is_remote(p) && self.listed_is_file(p) &&thumbs::thumb_format(p).is_some_and(crate::thumbs::ThumbFormat::is_image)),
             "opencontaining"=>searching && self.context_on_entry && !many && selected.is_some(),
             "restore"=>in_trash && self.context_on_entry && selected.is_some(),
             "hidden"|"showtype"|"connect"=>self.menu_overflow,
             _=>false,
         }}
+    }
+
+    /// Listed fact: the row at `path` is a folder. Reads the lister's row, never the filesystem.
+    fn listed_is_dir(&self,path:&Path)->bool {
+        self.model.tab().entries.iter().any(|entry|entry.path==path && entry.directory)
+    }
+    /// Listed fact: the row at `path` is not a folder (a file, or a symlink the fill has not resolved).
+    fn listed_is_file(&self,path:&Path)->bool {
+        self.model.tab().entries.iter().any(|entry|entry.path==path && !entry.directory)
     }
 
     pub(crate) fn project(&self, doc:&mut impl UiDocumentAccess)->Result<(),String>{
@@ -406,6 +428,8 @@ impl ExplorerApp {
         self.theme.project(doc)?;
         let ids=IdTables::get();
         let tab=self.model.tab();
+        // The metadata fill starts with the rows on screen; the window is the listing index range shown.
+        super::super::workers::set_fact_window(tab.scroll,tab.scroll+ROW_SLOTS);
         // The path bar always shows the folder; search text belongs to the search field only.
         match self.edit {
             Some(EditMode::Path)=>doc.text_ref("address-text",&self.field.display())?,
@@ -568,7 +592,7 @@ impl ExplorerApp {
         let ghost=self.row_drag.as_ref().filter(|drag|drag.dragging);
         doc.visible("drag-ghost",ghost.is_some())?;
         if let Some(drag)=ghost {
-            let folder=drag.source.is_dir();
+            let folder=self.listed_is_dir(&drag.source);
             doc.text("drag-ghost-label",drag.source.file_name().unwrap_or_default().to_string_lossy().into_owned())?;
             doc.visible("drag-ghost-folder",folder)?;
             doc.visible("drag-ghost-file",!folder)?;
@@ -974,13 +998,17 @@ impl ExplorerApp {
         doc.background("dialog",self.theme.menu())?;
         // Keep the modal inside small windows: its CSS width (460px) and fixed top are clamped to the window.
         let dialog_w=460f32.min(self.window.0-16.0).max(1.0);
-        doc.size("dialog",dialog_w,200.0)?;
-        doc.position("dialog",((self.window.0-dialog_w)/2.0).max(0.0),150f32.min((self.window.1-200.0).max(8.0)))?;
         let (title,lines,buttons)=Self::dialog_model(dialog);
+        // Title, gaps and actions take about 96px; each visible body line about 20px (a wrapped line grows, so the budget is generous).
+        let shown=lines.len().min(DIALOG_LINE_SLOTS);
+        let dialog_h=(96.0+20.0*shown as f32).min((self.window.1-16.0).max(96.0));
+        doc.size("dialog",dialog_w,dialog_h)?;
+        doc.position("dialog",((self.window.0-dialog_w)/2.0).max(0.0),150f32.min((self.window.1-dialog_h).max(8.0)))?;
         let ids=IdTables::get();
         doc.text("dialog-title",title)?;
-        for (i,line) in (0..4).zip(lines.into_iter().chain(std::iter::repeat(String::new()))) {
-            doc.text(&ids.dialog_lines[i],line)?;
+        for (i,line) in (0..DIALOG_LINE_SLOTS).zip(lines.into_iter().chain(std::iter::repeat(String::new()))) {
+            doc.visible(&ids.dialog_lines[i],i<shown)?;
+            doc.text(&ids.dialog_lines[i],clip_dialog_line(line))?;
         }
         for (i,label) in buttons.iter().enumerate() {
             doc.visible(&ids.dialog_buttons[i],label.is_some())?;
