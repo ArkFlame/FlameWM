@@ -225,6 +225,19 @@ pub(super) enum FenceGate {
     Legacy,
 }
 
+/// Opt-in switch for the loop-watched render fence (`FLAMEWM_ASYNC_FENCE=1`). Off by default.
+pub(super) fn async_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FLAMEWM_ASYNC_FENCE").is_ok_and(|v| v == "1"))
+}
+
+/// Opt-in switch for the vblank-planner render hold (`FLAMEWM_PACING=1`). Off by default: a held frame
+/// waits for a computed deadline, and until that is proven on real hardware a dirty output renders at once.
+pub(super) fn pacing_hold_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FLAMEWM_PACING").is_ok_and(|v| v == "1"))
+}
+
 /// Classifies a rendered frame into a [`FenceGate`]. Never blocks: the only kernel call is the
 /// fence export, which returns a new fd per call so the commit side keeps its own reference.
 pub(super) fn fence_gate<B, F, E>(result: &RenderFrameResult<'_, B, F, E>) -> FenceGate
@@ -244,6 +257,12 @@ where
     }
     // After a refused in-fence, frames are waited on instead of queued unsignaled, so smithay exports none.
     if commit_errno::fence_state().must_wait() {
+        return FenceGate::Legacy;
+    }
+    // The loop-watched fence repaints instead of queuing the rendered frame, so a GPU slower than the
+    // deadline can keep re-watching and present seconds apart (user report: pointer updating every ~4 s).
+    // The bounded legacy wait is the default until the watch is proven on real hardware.
+    if !async_fence_enabled() {
         return FenceGate::Legacy;
     }
     let Some(fence) = sync.get::<EGLFence>() else {

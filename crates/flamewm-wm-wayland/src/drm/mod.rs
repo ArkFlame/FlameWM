@@ -2576,7 +2576,9 @@ impl Drm {
             };
             // Only an output owed a paint is planned; an idle output costs nothing here.
             let wanted = out.frames.dirty && !out.frames.queued && !self.paused;
-            if let Some(flip_now) = flip_clock_now_ns(out, now).filter(|_| wanted && !vrr) {
+            if let Some(flip_now) = flip_clock_now_ns(out, now)
+                .filter(|_| wanted && !vrr && sync::pacing_hold_enabled())
+            {
                 let interval_ns = out.frame_clock.interval_ns().max(1);
                 let input = pacing::PacingInput {
                     now_ns: flip_now,
