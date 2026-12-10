@@ -95,6 +95,12 @@ impl MarqueeLayer {
         self.shown.is_some()
     }
 
+    /// The shown rect, or `None` while hidden. A cached scene keeps the key it was built with, so it
+    /// can tell whether its ring slice still shows the band.
+    pub(crate) fn shown_rect(&self) -> Option<Rect> {
+        self.shown
+    }
+
     /// Root-space rectangles `(x, y, w, h)` of the ring pieces when the band sits over `desktop`.
     /// These are the only areas the overlay occupies, so they are the only areas it can damage.
     /// Empty while hidden. Test-only geometry: the damage a frame can see is exactly these rects.

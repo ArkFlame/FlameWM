@@ -33,6 +33,7 @@ use smithay::wayland::shell::wlr_layer::Layer;
 
 mod backdrop;
 mod backing_element;
+mod blur;
 mod dock_backdrop;
 pub(crate) use dock_backdrop::backdrop_captures;
 pub(crate) mod stage_timers;
@@ -111,6 +112,8 @@ struct SceneCache {
     host_draws_pointer: bool,
     cursor_len: usize,
     elements: Vec<Elem>,
+    /// The rubber band's slice, so a band move splices it instead of rebuilding the scene.
+    ring: SceneRing,
 }
 
 thread_local! {
@@ -740,11 +743,22 @@ pub(crate) struct ClientRun {
 pub(crate) struct SceneRuns {
     pub(crate) runs: Vec<ClientRun>,
     pub(crate) sampled: bool,
+    /// Absolute index range of the rubber band's elements. Empty when no band was emitted (hidden,
+    /// locked, or no desktop slot in this walk).
+    pub(crate) ring: std::ops::Range<usize>,
 }
 
 thread_local! {
     /// Set only for the duration of `build_elements_recorded`; the walk notes into it.
     static SCENE_RUNS: RefCell<Option<SceneRuns>> = const { RefCell::new(None) };
+}
+
+fn note_ring(start: usize, end: usize) {
+    SCENE_RUNS.with(|slot| {
+        if let Some(recorded) = slot.borrow_mut().as_mut() {
+            recorded.ring = start..end;
+        }
+    });
 }
 
 fn note_client_run(id: crate::model::WindowId, start: usize, end: usize) {
@@ -778,6 +792,108 @@ pub(crate) fn relative_run(run: ClientRun, cursor_len: usize) -> ClientRun {
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub(crate) fn absolute_run(run: ClientRun, cursor_len: usize) -> std::ops::Range<usize> {
     cursor_len + run.start..cursor_len + run.end
+}
+
+/// What the rubber band looked like when a scene was built: its shown rect and the desktop origin it
+/// sits over. A cached scene compares it with the band now, so a move, resize or hide splices only the ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RingKey {
+    pub(crate) rect: crate::model::Rect,
+    pub(crate) origin: (i32, i32),
+}
+
+/// The rubber band's slice of a cached scene. `span` is stored relative to the end of the cursor slice,
+/// like [`ClientRun`]; it is empty when no band element was built. `key` is `None` while hidden.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SceneRing {
+    pub(crate) span: std::ops::Range<usize>,
+    pub(crate) key: Option<RingKey>,
+}
+
+/// What a cached scene needs for the band as it is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RingPlan {
+    /// The cached slice already shows the band as it is now.
+    Keep,
+    /// Only the band changed (moved, resized, shown or hidden): its elements are rebuilt and spliced
+    /// over the cached slice, and every later run shifts with the length change.
+    Splice,
+    /// The band appeared where the cached scene holds no slice: only a full build can place it.
+    Full,
+}
+
+/// The band as it must be drawn now. `None` while hidden or under the session lock, the same
+/// condition the scene walk uses to emit it.
+pub(crate) fn ring_key(state: &State) -> Option<RingKey> {
+    let rect = state.desktop_marquee.shown_rect()?;
+    (!state.session_locked).then(|| RingKey {
+        rect,
+        origin: crate::marquee::desktop_origin(state),
+    })
+}
+
+/// The band's elements now, as the scene walk would emit them. Empty while [`ring_key`] is `None`.
+pub(crate) fn ring_elements(state: &State, renderer: &mut GlowRenderer) -> Vec<Elem> {
+    if ring_key(state).is_none() {
+        return Vec::new();
+    }
+    state.desktop_marquee.elements(
+        renderer,
+        state.output_scale(),
+        crate::marquee::desktop_origin(state),
+    )
+}
+
+/// The plan for a cached scene's band slice given the band now. Equal keys keep the slice. A change
+/// with a slice to replace, or a band that is going away, splices. A band appearing without a slice
+/// needs a full build, because only the walk knows where the desktop layer starts.
+pub(crate) fn ring_plan(cached: &SceneRing, now: Option<RingKey>) -> RingPlan {
+    if cached.key == now {
+        RingPlan::Keep
+    } else if now.is_none() || !cached.span.is_empty() {
+        RingPlan::Splice
+    } else {
+        RingPlan::Full
+    }
+}
+
+/// Converts an absolute span (as recorded) into one relative to the end of the cursor slice.
+pub(crate) fn relative_span(
+    span: std::ops::Range<usize>,
+    cursor_len: usize,
+) -> std::ops::Range<usize> {
+    span.start.saturating_sub(cursor_len)..span.end.saturating_sub(cursor_len)
+}
+
+/// Replaces the band slice of a cached list with `replacement` in place. The prefix (cursor and
+/// everything before the band) and the suffix keep their elements and so their element `Id`s. Runs
+/// that start at or after the band's end move by the change in length. `ring.span` and `ring.key`
+/// are updated to match.
+pub(crate) fn splice_ring<T>(
+    elements: &mut Vec<T>,
+    cursor_len: usize,
+    ring: &mut SceneRing,
+    runs: &mut [ClientRun],
+    replacement: Vec<T>,
+    now: Option<RingKey>,
+) {
+    let old = cursor_len + ring.span.start..cursor_len + ring.span.end;
+    debug_assert!(old.end <= elements.len(), "band slice past the cached list");
+    let new_len = replacement.len();
+    let grown = new_len as isize - old.len() as isize;
+    elements.splice(old, replacement).for_each(drop);
+    if grown != 0 {
+        for run in runs.iter_mut().filter(|run| run.start >= ring.span.end) {
+            run.start = shift_offset(run.start, grown);
+            run.end = shift_offset(run.end, grown);
+        }
+    }
+    ring.span = ring.span.start..ring.span.start + new_len;
+    ring.key = now;
+}
+
+fn shift_offset(value: usize, delta: isize) -> usize {
+    usize::try_from(value as isize + delta).unwrap_or(0)
 }
 
 /// A managed window's client elements, appended to `out` in the walk's order: the rounded or translucent
@@ -889,6 +1005,154 @@ mod client_run_tests {
         assert_eq!(absolute_run(stored, 2), 10..14);
         // The cursor slice grew by three: the same run now sits 13..17.
         assert_eq!(absolute_run(stored, 5), 13..17);
+    }
+}
+
+#[cfg(test)]
+mod ring_slice_tests {
+    use super::{
+        ClientRun, RingKey, RingPlan, SCENE_RUNS, SceneRing, SceneRuns, absolute_run, note_ring,
+        relative_span, ring_plan, splice_ring,
+    };
+    use crate::model::Rect;
+
+    const BAND: Rect = Rect {
+        x: 10,
+        y: 20,
+        w: 200,
+        h: 100,
+    };
+
+    fn key(rect: Rect) -> Option<RingKey> {
+        Some(RingKey {
+            rect,
+            origin: (0, 0),
+        })
+    }
+
+    #[test]
+    fn a_hidden_band_records_an_empty_span() {
+        // Nothing noted (hidden or locked: the walk never reaches the band) leaves the default span.
+        SCENE_RUNS.with(|slot| *slot.borrow_mut() = Some(SceneRuns::default()));
+        let recorded = SCENE_RUNS.with(|slot| slot.borrow_mut().take()).unwrap();
+        assert!(recorded.ring.is_empty());
+        assert_eq!(SceneRing::default().key, None);
+    }
+
+    #[test]
+    fn a_drawn_band_records_its_absolute_span() {
+        SCENE_RUNS.with(|slot| *slot.borrow_mut() = Some(SceneRuns::default()));
+        note_ring(4, 6);
+        let recorded = SCENE_RUNS.with(|slot| slot.borrow_mut().take()).unwrap();
+        assert_eq!(recorded.ring, 4..6);
+        // Outside a recording a note is dropped, so a capture never writes a stale span.
+        note_ring(9, 12);
+        assert!(SCENE_RUNS.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn the_plan_keeps_an_unchanged_band_and_splices_a_moved_or_hidden_one() {
+        let cached = SceneRing {
+            span: 0..3,
+            key: key(BAND),
+        };
+        assert_eq!(ring_plan(&cached, key(BAND)), RingPlan::Keep);
+        let moved = Rect { x: 15, ..BAND };
+        assert_eq!(ring_plan(&cached, key(moved)), RingPlan::Splice);
+        assert_eq!(ring_plan(&cached, None), RingPlan::Splice, "hide");
+    }
+
+    #[test]
+    fn a_band_that_appears_without_a_slot_needs_a_full_build() {
+        let none = SceneRing::default();
+        assert_eq!(ring_plan(&none, key(BAND)), RingPlan::Full);
+        assert_eq!(ring_plan(&none, None), RingPlan::Keep);
+    }
+
+    #[test]
+    fn a_band_splice_keeps_prefix_and_suffix_ids_and_shifts_later_runs() {
+        // Cursor 1,2 · band 10,11,12 · window 20..23 (its run sits behind the band).
+        let mut elements = vec![1, 2, 10, 11, 12, 20, 21, 22, 23];
+        let mut ring = SceneRing {
+            span: relative_span(2..5, 2),
+            key: key(BAND),
+        };
+        let mut runs = [ClientRun {
+            id: 7,
+            start: 3,
+            end: 7,
+        }];
+        assert_eq!(absolute_run(runs[0], 2), 5..9);
+
+        // Shrink the band to two elements: the window run moves one slot forward.
+        splice_ring(
+            &mut elements,
+            2,
+            &mut ring,
+            &mut runs,
+            vec![30, 31],
+            key(BAND),
+        );
+        assert_eq!(elements, vec![1, 2, 30, 31, 20, 21, 22, 23]);
+        assert_eq!(ring.span, 0..2);
+        assert_eq!(absolute_run(runs[0], 2), 4..8);
+        assert_eq!(&elements[absolute_run(runs[0], 2)], &[20, 21, 22, 23]);
+
+        // Grow it to four: the run moves two slots back.
+        splice_ring(
+            &mut elements,
+            2,
+            &mut ring,
+            &mut runs,
+            vec![40, 41, 42, 43],
+            key(BAND),
+        );
+        assert_eq!(elements, vec![1, 2, 40, 41, 42, 43, 20, 21, 22, 23]);
+        assert_eq!(&elements[absolute_run(runs[0], 2)], &[20, 21, 22, 23]);
+
+        // Same length: prefix, suffix and runs are untouched.
+        splice_ring(
+            &mut elements,
+            2,
+            &mut ring,
+            &mut runs,
+            vec![50, 51, 52, 53],
+            key(BAND),
+        );
+        assert_eq!(&elements[..2], &[1, 2]);
+        assert_eq!(&elements[6..], &[20, 21, 22, 23]);
+        assert_eq!(absolute_run(runs[0], 2), 6..10);
+    }
+
+    #[test]
+    fn a_hide_splices_the_band_out_and_a_later_run_follows_it() {
+        let mut elements = vec![1, 2, 10, 11, 12, 20, 21, 22, 23];
+        let mut ring = SceneRing {
+            span: relative_span(2..5, 2),
+            key: key(BAND),
+        };
+        let mut runs = [ClientRun {
+            id: 7,
+            start: 3,
+            end: 7,
+        }];
+        splice_ring(&mut elements, 2, &mut ring, &mut runs, Vec::new(), None);
+        assert_eq!(elements, vec![1, 2, 20, 21, 22, 23]);
+        assert!(ring.span.is_empty());
+        assert_eq!(ring.key, None);
+        assert_eq!(&elements[absolute_run(runs[0], 2)], &[20, 21, 22, 23]);
+    }
+
+    #[test]
+    fn a_splice_with_the_cursor_slice_at_another_length_keeps_the_band() {
+        // The cursor grew by one between the build and the splice: the band's relative span still maps it.
+        let mut elements = vec![1, 2, 3, 10, 11, 12, 20];
+        let mut ring = SceneRing {
+            span: relative_span(2..5, 2),
+            key: key(BAND),
+        };
+        splice_ring(&mut elements, 3, &mut ring, &mut [], vec![30], key(BAND));
+        assert_eq!(elements, vec![1, 2, 3, 30, 20]);
     }
 }
 
@@ -1264,14 +1528,18 @@ fn scene_elements_with(
             }
             // The desktop rubber band joins the scene at the desktop layer (inside the walk, so it is
             // above the wallpaper and icons and below every window, panel and popup).
-            let mut marquee_pending =
-                marquee_in_scene(state.desktop_marquee.is_visible(), state.session_locked);
+            // A backdrop capture never carries the band: the blurred desktop under a window then
+            // does not change when the band moves, so a move never has to recapture backdrops.
+            let mut marquee_pending = !capture
+                && marquee_in_scene(state.desktop_marquee.is_visible(), state.session_locked);
             let marquee_elements = |renderer: &mut GlowRenderer, out: &mut Vec<Elem>| {
+                let start = out.len();
                 out.extend(state.desktop_marquee.elements(
                     renderer,
                     scale,
                     crate::marquee::desktop_origin(state),
                 ));
+                note_ring(start, out.len());
             };
             let mut append = |item: SceneItem| {
                 if marquee_pending && marquee_slot_at(&item, state) {
@@ -1727,8 +1995,8 @@ fn render_into(
                         && cache.cursor_len <= cache.elements.len()
                         && state.dump.is_none()
                         && state.screencopy_pending.is_empty()
-                        // The band is inside the scene now: a cached list may not hold a stale ring.
-                        && !state.desktop_marquee.is_visible()
+                        // A band that appeared since the list was built has no slot in it: full build.
+                        && ring_plan(&cache.ring, ring_key(state)) != RingPlan::Full
                 });
                 // The sweep walks every tracked surface, so it runs only when the scene is really
                 // rebuilt; a cursor-only paint draws the cached list and cannot see a dead key.
@@ -1736,15 +2004,36 @@ fn render_into(
                 let full_rebuild = reuse.is_none();
                 sweep_dead_surface_outputs(full_rebuild, || state.prune_dead_surface_outputs());
                 if let Some(mut cache) = reuse {
+                    // The band moved, resized, appeared or hid: only its slice is rebuilt, before the cursor
+                    // slice is swapped (the cached cursor length still indexes it).
+                    let ring_now = ring_key(state);
+                    if ring_plan(&cache.ring, ring_now) == RingPlan::Splice {
+                        let replacement = ring_elements(state, backend.renderer());
+                        splice_ring(
+                            &mut cache.elements,
+                            cache.cursor_len,
+                            &mut cache.ring,
+                            &mut [],
+                            replacement,
+                            ring_now,
+                        );
+                    }
                     cache
                         .elements
                         .splice(0..cache.cursor_len, cursor)
                         .for_each(drop);
-                    (cache.elements, Some((cursor_len, generation, scene_scale)))
+                    (
+                        cache.elements,
+                        Some((cursor_len, generation, scene_scale, cache.ring)),
+                    )
                 } else {
                     let mut elements = cursor;
-                    build_elements_into(state, backend.renderer(), &mut elements);
-                    (elements, Some((cursor_len, generation, scene_scale)))
+                    let built = build_elements_recorded(state, backend.renderer(), &mut elements);
+                    let ring = SceneRing {
+                        span: relative_span(built.ring, cursor_len),
+                        key: ring_key(state),
+                    };
+                    (elements, Some((cursor_len, generation, scene_scale, ring)))
                 }
             }
         };
@@ -1900,11 +2189,8 @@ fn render_into(
     crate::presentation_scale::presented(feedback, &state.output);
     send_frame_callbacks(state);
     lap.mark(stage_timers::Stage::Callbacks);
-    // A list built while the rubber band is shown holds its ring: never cache it, so a later hide
-    // rebuilds instead of reusing a stale ring.
-    if let Some((cursor_len, generation, scale)) =
-        cache_key.filter(|_| !state.desktop_marquee.is_visible())
-    {
+    // The band's slice rides with the list: a later band change splices it, a window change rebuilds.
+    if let Some((cursor_len, generation, scale, ring)) = cache_key {
         WINIT_SCENE.with(|slot| {
             *slot.borrow_mut() = Some(SceneCache {
                 generation,
@@ -1913,6 +2199,7 @@ fn render_into(
                 host_draws_pointer,
                 cursor_len,
                 elements,
+                ring,
             });
         });
     }

@@ -1217,6 +1217,8 @@ struct SceneCache {
     runs: Vec<render::ClientRun>,
     /// True when the build had a window or dock backdrop sampling the scene: a pixel-only patch is unsafe.
     sampled: bool,
+    /// The rubber band's slice and the band it was built from (see `render::ring_plan`).
+    ring: render::SceneRing,
 }
 
 pub struct Drm {
@@ -1839,9 +1841,13 @@ impl Drm {
         // The window whose pixel commits are the only scene request. Read before the scene flag is taken.
         let pixel_window = state.pixel_scene_window();
         // A fast ring that ended or was deferred owes one full scrub paint (taken by the build below).
-        let mut scene_dirty = state.take_scene_dirty() || state.snap_preview.scrub_owed()
-            // The marquee ring is a scene element (below windows), so a cursor-slice swap would leave it stale.
-            || state.desktop_marquee.is_visible();
+        let mut scene_dirty = state.take_scene_dirty()
+            || state.snap_preview.scrub_owed()
+            // The rubber band is spliced over its cached slice (`render::ring_plan`). Only a band that
+            // appears where the cached scene has no slice needs the full build.
+            || self.scene.as_ref().is_some_and(|scene| {
+                render::ring_plan(&scene.ring, render::ring_key(state)) == render::RingPlan::Full
+            });
         // The bounded damage of that scene paint. A scrub is a whole-scene refresh, so it keeps `None`
         // (every output owed). Read right after `take_scene_dirty`, which is what fills it.
         let mut scene_damage = if state.snap_preview.scrub_owed() {
@@ -2104,6 +2110,20 @@ impl Drm {
                     scene.elements.splice(range, replacement).for_each(drop);
                     crate::pointer_stats::bump(crate::pointer_stats::Event::GameFastPaint);
                 }
+                // The rubber band moved, resized, appeared or hid: only its slice is rebuilt, in place, and
+                // the runs behind it shift. The cursor slice is swapped after, while its length still indexes.
+                let ring_now = render::ring_key(state);
+                if render::ring_plan(&scene.ring, ring_now) == render::RingPlan::Splice {
+                    let replacement = render::ring_elements(state, &mut self.renderer);
+                    render::splice_ring(
+                        &mut scene.elements,
+                        scene.cursor_len,
+                        &mut scene.ring,
+                        &mut scene.runs,
+                        replacement,
+                        ring_now,
+                    );
+                }
                 if state.snap_preview.is_visible() {
                     crate::pointer_stats::bump(crate::pointer_stats::Event::RingCursorOnly);
                 }
@@ -2158,6 +2178,10 @@ impl Drm {
                                 .map(|run| render::relative_run(run, cursor_len))
                                 .collect(),
                             sampled: built.sampled,
+                            ring: render::SceneRing {
+                                span: render::relative_span(built.ring, cursor_len),
+                                key: render::ring_key(state),
+                            },
                         }
                     }
                     Err(next) => {
