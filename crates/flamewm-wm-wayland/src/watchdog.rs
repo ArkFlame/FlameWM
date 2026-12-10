@@ -7,11 +7,8 @@
 //! session, so the session supervisor or display manager can take the seat back.
 //!
 //! `FLAMEWM_WATCHDOG_MS` overrides the limit in milliseconds; `0` disables the watchdog.
-//! When `NOTIFY_SOCKET` is set, `READY=1` is sent on the first healthy check and `WATCHDOG=1` on
-//! every healthy check after that. Nothing is sent while the heartbeat is stale or suspended.
 
 use std::io::Write;
-use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -123,7 +120,6 @@ pub fn start() {
 }
 
 fn run_checks(limit: u64) {
-    let mut ready_sent = false;
     loop {
         std::thread::sleep(CHECK_INTERVAL);
         let verdict = evaluate(
@@ -133,13 +129,7 @@ fn run_checks(limit: u64) {
             SUSPENDED.load(Ordering::Relaxed),
         );
         match verdict {
-            Verdict::Fresh => {
-                if !ready_sent {
-                    notify(b"READY=1");
-                    ready_sent = true;
-                }
-                notify(b"WATCHDOG=1");
-            }
+            Verdict::Fresh => {}
             Verdict::Stale { stale_ms } => abort_frozen(stale_ms, limit),
             Verdict::Disabled
             | Verdict::NoBeatYet
@@ -187,27 +177,6 @@ fn current_tid() -> u64 {
         })
         .and_then(|name| name.parse::<u64>().ok())
         .unwrap_or(0)
-}
-
-/// Sends one sd_notify datagram when `NOTIFY_SOCKET` is set. Failures are ignored.
-fn notify(message: &[u8]) {
-    let Some(target) = std::env::var_os("NOTIFY_SOCKET") else {
-        return;
-    };
-    let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() else {
-        return;
-    };
-    let bytes = target.as_encoded_bytes();
-    let _ = match bytes.strip_prefix(b"@") {
-        Some(name) => {
-            use std::os::linux::net::SocketAddrExt;
-            match std::os::unix::net::SocketAddr::from_abstract_name(name) {
-                Ok(addr) => socket.send_to_addr(message, &addr),
-                Err(_) => return,
-            }
-        }
-        None => socket.send_to(message, Path::new(&target)),
-    };
 }
 
 #[cfg(test)]
