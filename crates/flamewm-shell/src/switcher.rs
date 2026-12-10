@@ -495,6 +495,46 @@ fn paint(document: &mut impl UiDocumentAccess, frame: &SwitcherFrame) -> Result<
 
 #[cfg(test)]
 mod tests {
+
+    /// The card markup is compiled once at startup; a duplicate `id` makes the whole document
+    /// fail to build and the Alt+Tab card is then never shown (the shell only logs it).
+    #[test]
+    fn switcher_markup_has_unique_ids_and_every_row_id_paint_writes() {
+        let html = include_str!("../../../ui/shell/switcher.html");
+        let mut ids: Vec<&str> = Vec::new();
+        for part in html.split("id=\"").skip(1) {
+            ids.push(part.split('"').next().unwrap_or_default());
+        }
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        let before = sorted.len();
+        sorted.dedup();
+        assert_eq!(
+            before,
+            sorted.len(),
+            "duplicate ids in switcher.html: {ids:?}"
+        );
+        for row in 1..=ROWS {
+            for suffix in ["", "-label", "-icon", "-thumb", "-state"] {
+                let id = format!("switcher-row-{row}{suffix}");
+                assert!(ids.contains(&id.as_str()), "switcher.html lacks id {id}");
+            }
+        }
+        assert!(ids.contains(&"switcher-highlight"));
+        // `text_ref` needs an existing text child: the markup carries a zero-width space.
+        for row in 1..=ROWS {
+            for suffix in ["-label", "-state"] {
+                let open = format!("id=\"switcher-row-{row}{suffix}\"");
+                let at = html.find(&open).expect("id present");
+                let tail = &html[at..];
+                let body = &tail[tail.find('>').expect("tag end") + 1..];
+                assert!(
+                    !body.starts_with('<'),
+                    "switcher-row-{row}{suffix} has no text child (use &#8203;)"
+                );
+            }
+        }
+    }
     use super::*;
 
     fn entry(title: &str, app_id: &str) -> SwitcherEntry {
