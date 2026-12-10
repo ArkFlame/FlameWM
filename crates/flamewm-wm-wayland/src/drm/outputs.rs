@@ -691,12 +691,21 @@ pub(super) fn build_output(
     );
     // Once a plane rung is chosen the real scanout formats are known: publish them as the
     // Scanout-preference feedback snapshot. Never call this before the ladder has picked a rung.
-    let scanout: Vec<Format> = d
+    // Planes AND renderer must both support a format, so every scanout hint keeps a composited
+    // fallback (audit S4, Anvil `udev.rs:724-733`). The rung filter still applies on top.
+    let plane_formats: Vec<Format> = compositor
+        .surface()
+        .plane_info()
         .formats
         .iter()
         .copied()
-        .filter(|format| rung.allows(format.modifier))
         .collect();
+    let renderer_formats: Vec<Format> = d.formats.iter().copied().collect();
+    let scanout: Vec<Format> =
+        crate::dmabuf::scanout_tranche_formats(&plane_formats, &renderer_formats)
+            .into_iter()
+            .filter(|format| rung.allows(format.modifier))
+            .collect();
     let (drm_width, drm_height) = drm_mode.size();
     let identity = scanout_identity(conn, &output, u32::from(drm_width), u32::from(drm_height));
     match crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout, identity) {
@@ -782,18 +791,45 @@ pub(super) fn refresh_scanout_feedback(d: &Drm) {
         u32::try_from(mode.size.w).unwrap_or(0),
         u32::try_from(mode.size.h).unwrap_or(0),
     );
-    let scanout: Vec<Format> = d
+    // Same intersection as the startup path (audit S4): planes AND renderer, then the rung filter.
+    let plane_formats: Vec<Format> = out
+        .compositor
+        .surface()
+        .plane_info()
         .formats
         .iter()
         .copied()
-        .filter(|format| rung.allows(format.modifier))
         .collect();
+    let renderer_formats: Vec<Format> = d.formats.iter().copied().collect();
+    let scanout: Vec<Format> =
+        crate::dmabuf::scanout_tranche_formats(&plane_formats, &renderer_formats)
+            .into_iter()
+            .filter(|format| rung.allows(format.modifier))
+            .collect();
     match crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout, identity) {
         Ok(true) | Ok(false) => {} // `false` keeps the default feedback until debounce completes.
         Err(error) => eprintln!("flamewm-wayland: scanout feedback unavailable: {error}"),
     }
     #[cfg(feature = "multi-gpu")]
     install_offload_feedback(d, out, identity);
+}
+
+/// Copy format for the offload cross-GPU copy (audit S5), chosen from the first output's plane
+/// formats so the copy lands where its planes scan out. Argb8888 when no output is up yet.
+#[cfg(feature = "multi-gpu")]
+pub(super) fn offload_copy_format(first: Option<&OutputSurface>) -> Fourcc {
+    let planes: Vec<Format> = first
+        .map(|out| {
+            out.compositor
+                .surface()
+                .plane_info()
+                .formats
+                .iter()
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::render::multi_gpu::copy_format_for(&planes)
 }
 
 /// Publishes the offload Scanout snapshot once the pool holds the render node (audit S3): clients
@@ -1185,6 +1221,21 @@ mod tests {
     #[test]
     fn empty_input_gives_empty_output() {
         assert!(assign_crtcs::<u32>(&[], &[]).is_empty());
+    }
+
+    /// S4: a scanout hint needs plane AND renderer support, so a format only one side has is dropped.
+    #[test]
+    fn scanout_hint_needs_plane_and_renderer_support() {
+        let fmt = |code| Format {
+            code,
+            modifier: Modifier::Linear,
+        };
+        let planes = [fmt(Fourcc::Argb8888), fmt(Fourcc::Xbgr8888)];
+        let renderer = [fmt(Fourcc::Argb8888), fmt(Fourcc::Xrgb8888)];
+        let hint = crate::dmabuf::scanout_tranche_formats(&planes, &renderer);
+        assert_eq!(hint, vec![fmt(Fourcc::Argb8888)]);
+        assert!(crate::dmabuf::scanout_tranche_formats(&[], &renderer).is_empty());
+        assert!(crate::dmabuf::scanout_tranche_formats(&planes, &[]).is_empty());
     }
 
     /// P1: modern hardware (plane advertises Argb8888) keeps the original order.

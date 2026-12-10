@@ -314,6 +314,8 @@ fn handle_session(
     message: &Message,
     screencast: &RefCell<screencast::Backend>,
 ) -> MessageDisposition {
+    // Not a reply-owing call: a `NameOwnerChanged` for a vanished caller ends its sessions.
+    screencast.borrow_mut().observe_signal(message);
     let screencast_answer = screencast.borrow_mut().answer(message);
     match screencast_answer {
         Some(screencast_answer) => screencast_reply(message, screencast_answer),
@@ -386,10 +388,27 @@ fn wait_for_bus(pump: &BusPump) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Adds the `NameOwnerChanged` match rule so vanished callers reach `handle_session`. Mirrors
+/// `flamewm-control-dbus` `add_match_rule`.
+fn watch_owner_changes(pump: &BusPump) -> Result<(), String> {
+    let call = Message::new_method_call(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "AddMatch",
+    )
+    .map_err(|error| error.to_string())?
+    .append1(screencast::OWNER_WATCH_RULE);
+    pump.send_with_reply(call, Duration::from_secs(5))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Serves the backend until the bus connection fails.
 pub fn serve() -> Result<(), String> {
     let pump = BusPump::connect(BusKind::Session).map_err(|e| e.to_string())?;
     pump.own_name(BUS_NAME).map_err(|e| e.to_string())?;
+    watch_owner_changes(&pump)?;
     let screencast = RefCell::new(screencast::Backend::new());
     // `own_name` may leave activation calls in libdbus's queue with a quiet fd; drain them once.
     dispatch(&pump, &screencast)?;

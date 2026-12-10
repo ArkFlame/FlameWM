@@ -83,6 +83,44 @@ pub(crate) struct ClickRecord {
     pub(crate) at: Instant,
 }
 
+/// Layout inputs a rubber snapshot reads: grid dims per output, the fallback grid, the default
+/// output, and the item set in model order (id, output, cell). Equal keys yield equal snapshots.
+pub(crate) struct RubberLayoutKey {
+    grid: GridConfig,
+    output_grids: BTreeMap<OutputId, GridConfig>,
+    default_output: OutputId,
+    items: Vec<(String, OutputId, Cell)>,
+}
+
+impl RubberLayoutKey {
+    pub(crate) fn capture(state: &DesktopState) -> Self {
+        Self {
+            grid: state.grid,
+            output_grids: state.output_grids.clone(),
+            default_output: state.default_output.clone(),
+            items: state
+                .model
+                .items()
+                .map(|item| (item.id.clone(), item.output.clone(), item.cell))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn matches(&self, state: &DesktopState) -> bool {
+        if self.grid != state.grid
+            || self.default_output != state.default_output
+            || self.output_grids != state.output_grids
+        {
+            return false;
+        }
+        let mut live = state.model.items();
+        self.items.iter().all(|(id, output, cell)| {
+            live.next()
+                .is_some_and(|item| item.id == *id && item.output == *output && item.cell == *cell)
+        }) && live.next().is_none()
+    }
+}
+
 pub(crate) struct DesktopState {
     pub(crate) directory: PathBuf,
     pub(crate) model: DesktopModel,
@@ -112,6 +150,8 @@ pub(crate) struct DesktopState {
     /// Item rects frozen at rubber-gesture start; empty outside a gesture. Each item shares the
     /// gesture's spatial index (see `crate::rubber::RubberItem`).
     pub(crate) rubber_items: Vec<RubberItem>,
+    /// Layout inputs `rubber_items` was frozen from; `None` outside a gesture.
+    pub(crate) rubber_layout_key: Option<RubberLayoutKey>,
     /// Overlay rect currently shown; `None` while hidden (initially hidden by the first-paint guard).
     pub(crate) selection_overlay: Option<Rect>,
     /// Sends the rubber band to a compositor that draws it; see `crate::rubber::MarqueeLink`.

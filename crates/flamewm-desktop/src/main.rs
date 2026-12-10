@@ -268,6 +268,7 @@ pub fn main() -> Result<(), String> {
             rubber_pending: None,
             selection_output: None,
             rubber_items: Vec::new(),
+            rubber_layout_key: None,
             selection_overlay: None,
             marquee: Default::default(),
             item_drag: None,

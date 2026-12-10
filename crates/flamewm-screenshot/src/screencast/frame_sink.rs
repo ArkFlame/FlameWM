@@ -7,7 +7,7 @@
 //! not feed a sink yet.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use crate::capture::Image;
 use crate::record::FrameSource;
@@ -43,7 +43,10 @@ pub enum FrameRef<'a> {
     },
     Dmabuf {
         fd: BorrowedFd<'a>,
+        width: u32,
+        height: u32,
         modifier: u64,
+        /// Bytes per row. Format-dependent, so it is not checked against `width * 4`.
         stride: u32,
     },
 }
@@ -134,6 +137,65 @@ pub fn feed_one<S: FrameSource + ?Sized>(
     let frame =
         FrameRef::shm(image.width, image.height, stride, &image.rgba).map_err(FeedError::Sink)?;
     sink.accept(frame).map_err(FeedError::Sink)
+}
+
+/// A compositor-side producer that exports dmabufs (zero-copy). The compositor owns the
+/// implementation (`flamewm-wm-wayland` screencopy, see `docs/VENDOR_FUSION_PORTAL_HOOKS.md`);
+/// this crate only consumes it. Shm-only producers keep using `FrameSource` and `feed_one`.
+pub trait DmabufFrameSource {
+    /// Formats this producer can export, in preference order. Only `DmaBuf` entries matter here.
+    fn export_formats(&self) -> Vec<FrameFormat>;
+    /// Exports the next frame. The frame owns its fd until it is handed back through `release`.
+    fn next_dmabuf(&mut self) -> Result<DmabufFrame, String>;
+    /// Returns a buffer to the producer once the sink is done with it (accepted or refused).
+    fn release(&mut self, frame: DmabufFrame);
+}
+
+/// One exported dmabuf. `fd` owns the buffer; `modifier` is the DRM format modifier it was
+/// allocated with; `stride` is bytes per row.
+#[derive(Debug)]
+pub struct DmabufFrame {
+    pub fd: OwnedFd,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub modifier: u64,
+}
+
+/// Pulls one dmabuf frame from `source` and offers it to `sink` as a borrowed `FrameRef::Dmabuf`.
+/// The session is checked first, then negotiation, and the source is not touched unless both
+/// pass. Once `next_dmabuf` has succeeded the frame is always released, accepted or refused.
+/// Only dmabuf negotiation is handled here; a common shm format is reported as `NoCommonFormat`.
+pub fn feed_dmabuf<S: DmabufFrameSource + ?Sized>(
+    source: &mut S,
+    sink: &mut dyn FrameSink,
+    delivery: &Delivery<'_>,
+) -> Result<(), FeedError> {
+    delivery
+        .table
+        .delivery_allowed(delivery.handle, delivery.owner, delivery.lock)
+        .map_err(FeedError::Revoked)?;
+    let format = negotiate(&source.export_formats(), &sink.format_offer())
+        .ok_or(FeedError::Sink(SinkError::NoCommonFormat))?;
+    let FrameFormat::DmaBuf { modifier } = format else {
+        return Err(FeedError::Sink(SinkError::NoCommonFormat));
+    };
+    let frame = source.next_dmabuf().map_err(FeedError::Source)?;
+    let outcome = if frame.width == 0 || frame.height == 0 || frame.stride == 0 {
+        Err(SinkError::BadFrame("empty dmabuf"))
+    } else if frame.modifier != modifier {
+        Err(SinkError::BadFrame("modifier differs from negotiated"))
+    } else {
+        sink.accept(FrameRef::Dmabuf {
+            fd: frame.fd.as_fd(),
+            width: frame.width,
+            height: frame.height,
+            modifier: frame.modifier,
+            stride: frame.stride,
+        })
+    };
+    source.release(frame);
+    outcome.map_err(FeedError::Sink)
 }
 
 #[cfg(test)]
@@ -453,10 +515,212 @@ mod tests {
         let file = std::fs::File::open("/dev/null").unwrap();
         let frame = FrameRef::Dmabuf {
             fd: file.as_fd(),
+            width: 1,
+            height: 1,
             modifier: 0,
             stride: 4,
         };
         let mut sink = Recorder::offering(vec![FrameFormat::DmaBuf { modifier: 0 }]);
         assert_eq!(sink.accept(frame), Err(SinkError::NoCommonFormat));
+    }
+
+    /// A dmabuf producer that counts pulls and releases. `frame_modifier` may differ from the
+    /// offered one to exercise the mismatch path.
+    struct FakeDmabuf {
+        export: Vec<FrameFormat>,
+        frame_modifier: u64,
+        pulled: u32,
+        released: u32,
+    }
+
+    impl FakeDmabuf {
+        fn new(modifier: u64) -> Self {
+            Self {
+                export: vec![FrameFormat::DmaBuf { modifier }],
+                frame_modifier: modifier,
+                pulled: 0,
+                released: 0,
+            }
+        }
+    }
+
+    impl DmabufFrameSource for FakeDmabuf {
+        fn export_formats(&self) -> Vec<FrameFormat> {
+            self.export.clone()
+        }
+
+        fn next_dmabuf(&mut self) -> Result<DmabufFrame, String> {
+            self.pulled += 1;
+            let file = std::fs::File::open("/dev/null").map_err(|e| e.to_string())?;
+            Ok(DmabufFrame {
+                fd: OwnedFd::from(file),
+                width: 1920,
+                height: 1080,
+                stride: 7680,
+                modifier: self.frame_modifier,
+            })
+        }
+
+        fn release(&mut self, _frame: DmabufFrame) {
+            self.released += 1;
+        }
+    }
+
+    /// Accepts dmabuf frames and records (width, height, modifier); refuses shm; can be stopped.
+    struct DmabufSink {
+        offer: Vec<FrameFormat>,
+        accepted: Vec<(u32, u32, u64)>,
+        stopped: bool,
+    }
+
+    impl FrameSink for DmabufSink {
+        fn format_offer(&self) -> Vec<FrameFormat> {
+            self.offer.clone()
+        }
+
+        fn accept(&mut self, frame: FrameRef<'_>) -> Result<(), SinkError> {
+            if self.stopped {
+                return Err(SinkError::Stopped);
+            }
+            match frame {
+                FrameRef::Dmabuf {
+                    width,
+                    height,
+                    modifier,
+                    ..
+                } => {
+                    self.accepted.push((width, height, modifier));
+                    Ok(())
+                }
+                FrameRef::Shm { .. } => Err(SinkError::NoCommonFormat),
+            }
+        }
+    }
+
+    #[test]
+    fn dmabuf_frame_is_delivered_borrowed_then_released() {
+        let (table, handle) = started();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: OWNER,
+            lock: &Unlocked,
+        };
+        let mut source = FakeDmabuf::new(5);
+        let mut sink = DmabufSink {
+            offer: vec![FrameFormat::DmaBuf { modifier: 5 }],
+            accepted: Vec::new(),
+            stopped: false,
+        };
+        assert_eq!(feed_dmabuf(&mut source, &mut sink, &delivery), Ok(()));
+        assert_eq!(sink.accepted, vec![(1920, 1080, 5)]);
+        assert_eq!((source.pulled, source.released), (1, 1));
+    }
+
+    #[test]
+    fn revoked_or_locked_session_pulls_no_dmabuf() {
+        let mut table = SessionTable::default();
+        let handle = table.create(OWNER, APP).unwrap();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: OWNER,
+            lock: &Unlocked,
+        };
+        let mut source = FakeDmabuf::new(5);
+        let mut sink = DmabufSink {
+            offer: vec![FrameFormat::DmaBuf { modifier: 5 }],
+            accepted: Vec::new(),
+            stopped: false,
+        };
+        assert_eq!(
+            feed_dmabuf(&mut source, &mut sink, &delivery),
+            Err(FeedError::Revoked(Refusal::WrongPhase))
+        );
+        assert_eq!(source.pulled, 0);
+
+        let (started_table, started_handle) = started();
+        let locked = Delivery {
+            table: &started_table,
+            handle: &started_handle,
+            owner: OWNER,
+            lock: &Locked,
+        };
+        assert_eq!(
+            feed_dmabuf(&mut source, &mut sink, &locked),
+            Err(FeedError::Revoked(Refusal::Locked))
+        );
+        assert_eq!((source.pulled, source.released), (0, 0));
+    }
+
+    #[test]
+    fn modifier_mismatch_is_refused_and_still_released() {
+        let (table, handle) = started();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: OWNER,
+            lock: &Unlocked,
+        };
+        let mut source = FakeDmabuf::new(5);
+        source.frame_modifier = 6;
+        let mut sink = DmabufSink {
+            offer: vec![FrameFormat::DmaBuf { modifier: 5 }],
+            accepted: Vec::new(),
+            stopped: false,
+        };
+        assert_eq!(
+            feed_dmabuf(&mut source, &mut sink, &delivery),
+            Err(FeedError::Sink(SinkError::BadFrame(
+                "modifier differs from negotiated"
+            )))
+        );
+        assert!(sink.accepted.is_empty());
+        assert_eq!(source.released, 1);
+    }
+
+    #[test]
+    fn stopped_sink_refusal_still_releases_the_buffer() {
+        let (table, handle) = started();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: OWNER,
+            lock: &Unlocked,
+        };
+        let mut source = FakeDmabuf::new(5);
+        let mut sink = DmabufSink {
+            offer: vec![FrameFormat::DmaBuf { modifier: 5 }],
+            accepted: Vec::new(),
+            stopped: true,
+        };
+        assert_eq!(
+            feed_dmabuf(&mut source, &mut sink, &delivery),
+            Err(FeedError::Sink(SinkError::Stopped))
+        );
+        assert_eq!((source.pulled, source.released), (1, 1));
+    }
+
+    #[test]
+    fn shm_only_negotiation_never_pulls_a_dmabuf() {
+        let (table, handle) = started();
+        let delivery = Delivery {
+            table: &table,
+            handle: &handle,
+            owner: OWNER,
+            lock: &Unlocked,
+        };
+        let mut source = FakeDmabuf::new(5);
+        source.export = vec![FrameFormat::ShmRgba8];
+        let mut sink = DmabufSink {
+            offer: vec![FrameFormat::ShmRgba8],
+            accepted: Vec::new(),
+            stopped: false,
+        };
+        assert_eq!(
+            feed_dmabuf(&mut source, &mut sink, &delivery),
+            Err(FeedError::Sink(SinkError::NoCommonFormat))
+        );
+        assert_eq!(source.pulled, 0);
     }
 }

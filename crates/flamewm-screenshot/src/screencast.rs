@@ -15,7 +15,7 @@
 mod frame_sink;
 mod session;
 
-use flamewm_dbus_reactor::{Message, MessageItem, MessageItemDict};
+use flamewm_dbus_reactor::{Message, MessageItem, MessageItemDict, MessageType};
 
 use session::{FailClosed, Refusal, SelectOpts, SessionTable};
 
@@ -24,6 +24,9 @@ pub const MEMBERS: [&str; 3] = ["CreateSession", "SelectSources", "Start"];
 pub const REFUSAL: &str = "ScreenCast is not supported: no PipeWire stream owner in FlameWM";
 /// `org.freedesktop.impl.portal.Session`: the backend side of `Close` on a session handle.
 pub const SESSION_INTERFACE: &str = "org.freedesktop.impl.portal.Session";
+/// Match rule for `NameOwnerChanged`. Added once at startup; a caller whose unique name vanishes
+/// ends all its sessions, which frees its slots under `session::MAX_SESSIONS`.
+pub const OWNER_WATCH_RULE: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
 
 /// True when `(interface, member)` is one of the `ScreenCast` calls this backend answers.
 pub fn is_call(interface: &str, member: &str) -> bool {
@@ -150,6 +153,133 @@ impl Backend {
     /// Ends every session, for a lock transition. Returns how many ended.
     pub fn lock_transition(&mut self) -> usize {
         self.table.close_all()
+    }
+
+    /// Ends every session of `owner`, for when its bus name disappears. Returns how many ended.
+    pub fn owner_vanished(&mut self, owner: &str) -> usize {
+        self.table.close_owner(owner)
+    }
+
+    /// Feeds a bus signal to the backend. A `NameOwnerChanged` that reports a unique name gone
+    /// ends that caller's sessions; every other message is ignored here.
+    pub fn observe_signal(&mut self, message: &Message) {
+        let is_owner_signal = message.msg_type() == MessageType::Signal
+            && message
+                .interface()
+                .is_some_and(|interface| &*interface == "org.freedesktop.DBus")
+            && message
+                .member()
+                .is_some_and(|member| &*member == "NameOwnerChanged");
+        if !is_owner_signal {
+            return;
+        }
+        if let Some(name) = name_owner_lost(&message.get_items()) {
+            let ended = self.owner_vanished(&name);
+            if ended > 0 {
+                eprintln!(
+                    "flamewm-screenshot portal: {name} left the bus; ended {ended} session(s)"
+                );
+            }
+        }
+    }
+}
+
+/// The unique name that a `NameOwnerChanged(name, old_owner, new_owner)` signal reports as gone:
+/// the new owner is empty. Only unique names (`:` prefix) own sessions, so well-known name
+/// changes return `None`. Shape mirrors `flamewm-control-dbus` `name_owner_lost`.
+pub fn name_owner_lost(items: &[MessageItem]) -> Option<String> {
+    match items {
+        [MessageItem::Str(name), _, MessageItem::Str(new_owner)]
+            if new_owner.is_empty() && name.starts_with(':') =>
+        {
+            Some(name.clone())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    fn signal(name: &str, old: &str, new: &str) -> Vec<MessageItem> {
+        vec![
+            MessageItem::Str(name.into()),
+            MessageItem::Str(old.into()),
+            MessageItem::Str(new.into()),
+        ]
+    }
+
+    #[test]
+    fn only_a_vanished_unique_name_is_reported() {
+        assert_eq!(
+            name_owner_lost(&signal(":1.30", ":1.30", "")),
+            Some(":1.30".to_owned())
+        );
+        // Ownership moved, not lost.
+        assert_eq!(name_owner_lost(&signal(":1.30", ":1.30", ":1.31")), None);
+        // A well-known name cannot own a session.
+        assert_eq!(
+            name_owner_lost(&signal("org.example.Svc", ":1.5", "")),
+            None
+        );
+        // Wrong shape: too few items, or a non-string name.
+        assert_eq!(name_owner_lost(&[MessageItem::Str(":1.30".into())]), None);
+        assert_eq!(
+            name_owner_lost(&[
+                MessageItem::UInt32(1),
+                MessageItem::Str(":1.30".into()),
+                MessageItem::Str(String::new()),
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn vanished_caller_frees_its_sessions_and_the_slot_cap() {
+        let mut backend = Backend::new();
+        // Fill the table to the cap: one session per caller, so every caller holds one slot.
+        for index in 0..session::MAX_SESSIONS {
+            let owner = format!(":1.{}", 100 + index);
+            backend
+                .table
+                .create_with_token(&owner, "org.example.App", [index as u8; 16])
+                .unwrap();
+        }
+        assert_eq!(backend.table.len(), session::MAX_SESSIONS);
+        assert_eq!(
+            backend
+                .table
+                .create_with_token(":1.999", "org.example.App", [0xee; 16]),
+            Err(Refusal::TooManySessions)
+        );
+
+        assert_eq!(backend.owner_vanished(":1.100"), 1);
+        assert_eq!(backend.table.len(), session::MAX_SESSIONS - 1);
+        let reopened = backend
+            .table
+            .create_with_token(":1.999", "org.example.App", [0xee; 16]);
+        assert!(reopened.is_ok());
+    }
+
+    #[test]
+    fn vanished_caller_only_loses_its_own_sessions() {
+        let mut backend = Backend::new();
+        backend
+            .table
+            .create_with_token(":1.1", "org.example.A", [1; 16])
+            .unwrap();
+        backend
+            .table
+            .create_with_token(":1.1", "org.example.B", [2; 16])
+            .unwrap();
+        backend
+            .table
+            .create_with_token(":1.2", "org.example.A", [3; 16])
+            .unwrap();
+        assert_eq!(backend.owner_vanished(":1.1"), 2);
+        assert_eq!(backend.table.len(), 1);
+        assert_eq!(backend.owner_vanished(":1.1"), 0);
     }
 }
 

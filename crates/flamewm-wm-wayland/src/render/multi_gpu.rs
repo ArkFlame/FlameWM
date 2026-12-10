@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 #[cfg(feature = "multi-gpu")]
 use smithay::backend::allocator::gbm::GbmDevice;
-#[cfg(feature = "multi-gpu")]
 use smithay::backend::allocator::{Format, Fourcc};
 #[cfg(feature = "multi-gpu")]
 use smithay::backend::drm::{DrmDeviceFd, DrmNode};
@@ -710,6 +709,58 @@ mod backoff_tests {
         backoff.record_success();
         assert_eq!(backoff, RebuildBackoff::default());
         assert!(backoff.allows(second), "success clears the window at once");
+    }
+}
+
+/// Copy format for the offload `MultiRenderer` (audit S5). The cross-GPU copy must land in a format
+/// the output planes scan out, so pick from the plane formats: Argb8888, then Xrgb8888 (the same
+/// preference as the scanout ladder), then the first code advertised. Argb8888 when none is known.
+#[cfg_attr(not(feature = "multi-gpu"), allow(dead_code))]
+pub(crate) fn copy_format_for(plane_formats: &[Format]) -> Fourcc {
+    [Fourcc::Argb8888, Fourcc::Xrgb8888]
+        .into_iter()
+        .find(|code| plane_formats.iter().any(|format| format.code == *code))
+        .or_else(|| plane_formats.first().map(|format| format.code))
+        .unwrap_or(Fourcc::Argb8888)
+}
+
+#[cfg(test)]
+mod copy_format_tests {
+    use super::copy_format_for;
+    use smithay::backend::allocator::{Format, Fourcc, Modifier};
+
+    fn plane(code: Fourcc) -> Format {
+        Format {
+            code,
+            modifier: Modifier::Linear,
+        }
+    }
+
+    #[test]
+    fn argb_is_preferred_when_planes_advertise_it() {
+        let planes = [
+            plane(Fourcc::Xbgr8888),
+            plane(Fourcc::Xrgb8888),
+            plane(Fourcc::Argb8888),
+        ];
+        assert_eq!(copy_format_for(&planes), Fourcc::Argb8888);
+    }
+
+    #[test]
+    fn xrgb_is_used_when_argb_is_missing() {
+        let planes = [plane(Fourcc::Xbgr8888), plane(Fourcc::Xrgb8888)];
+        assert_eq!(copy_format_for(&planes), Fourcc::Xrgb8888);
+    }
+
+    #[test]
+    fn first_advertised_code_is_used_when_neither_rgb_form_is_present() {
+        let planes = [plane(Fourcc::Xbgr8888), plane(Fourcc::Abgr8888)];
+        assert_eq!(copy_format_for(&planes), Fourcc::Xbgr8888);
+    }
+
+    #[test]
+    fn empty_plane_list_keeps_the_argb_default() {
+        assert_eq!(copy_format_for(&[]), Fourcc::Argb8888);
     }
 }
 

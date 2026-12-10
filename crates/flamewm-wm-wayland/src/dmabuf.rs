@@ -288,9 +288,7 @@ pub fn default_feedback(
 }
 
 /// Formats present in both lists, in `first`'s order. Modifiers must match exactly, as they do in
-/// Anvil's `FormatSet` intersection (`udev.rs:724-733`). Wired by the drm/outputs hook
-/// (`docs/VENDOR_FUSION_MULTIGPU_HOOKS.md`), hence the allow.
-#[allow(dead_code)]
+/// Anvil's `FormatSet` intersection (`udev.rs:724-733`).
 pub fn intersect_formats(first: &[Format], second: &[Format]) -> Vec<Format> {
     first
         .iter()
@@ -301,7 +299,6 @@ pub fn intersect_formats(first: &[Format], second: &[Format]) -> Vec<Format> {
 
 /// Formats a scanout tranche may advertise: the planes can scan them out AND the renderer can
 /// sample them, so every client buffer keeps a composited fallback (Anvil `udev.rs:724-733`).
-#[allow(dead_code)] // wired by the drm/outputs hook, see the module doc of multi_gpu.rs
 pub fn scanout_tranche_formats(plane_formats: &[Format], render_formats: &[Format]) -> Vec<Format> {
     filter_formats(intersect_formats(plane_formats, render_formats))
 }

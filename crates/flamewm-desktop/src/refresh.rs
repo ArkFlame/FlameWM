@@ -656,9 +656,19 @@ pub(crate) fn sync_document(
     project_slots(document, state)?;
     // Model or grid may have changed under an open rubber gesture: re-freeze item rects and
     // drop selections of removed items before syncing visuals (removed slots are already cleared).
+    // The snapshot is retaken only when its layout key (grids, default output, item set) changed.
     if state.selection_start.is_some() {
-        state.rubber_items = rubber_snapshot(state);
-        drop_missing_selected(&mut state.selection, &state.rubber_items);
+        let layout_changed = !state
+            .rubber_layout_key
+            .as_ref()
+            .is_some_and(|key| key.matches(state));
+        if layout_changed {
+            state.rubber_items = rubber_snapshot(state);
+            state.rubber_layout_key = Some(RubberLayoutKey::capture(state));
+            drop_missing_selected(&mut state.selection, &state.rubber_items);
+        }
+    } else {
+        state.rubber_layout_key = None;
     }
     sync_selection_visuals(document, state)?;
     sync_menu(document, state)?;

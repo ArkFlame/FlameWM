@@ -1103,7 +1103,8 @@ impl Drm {
             // construct a MultiRenderer for nothing.
             let mut pool = match self.gpu.offload_pair(self.primary_dev) {
                 Some((render, output)) if !state.pending_dmabufs.is_empty() => {
-                    match self.gpu.renderer(render, output, Fourcc::Argb8888) {
+                    let copy = offload_copy_format(self.surfaces.first());
+                    match self.gpu.renderer(render, output, copy) {
                         Some(Ok(renderer)) => Some(renderer),
                         _ => None,
                     }
@@ -1844,7 +1845,8 @@ impl Drm {
             if let Some((render, output)) = self.gpu.offload_pair(self.primary_dev)
                 && !state.session_locked
             {
-                match self.gpu.renderer(render, output, Fourcc::Argb8888) {
+                let copy = offload_copy_format(Some(out));
+                match self.gpu.renderer(render, output, copy) {
                     Some(Ok(mut renderer)) => {
                         // Only client surfaces use the multi renderer: its element textures are
                         // MultiTexture, not Glow's GlesTexture. An empty list means the frame needs
