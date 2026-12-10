@@ -2348,7 +2348,15 @@ impl Drm {
                             );
                         }
                     }
-                    self.draw_pass(state, elements, &callbacks, &asleep, cursor_only, drm);
+                    if self.draw_pass(state, elements, &callbacks, &asleep, cursor_only, drm) {
+                        // Refused twice: nothing is queued, so no vblank will come. Hand the still-owed outputs
+                        // to the bounded retry instead of leaving them waiting for the next input event.
+                        for out in &mut self.surfaces {
+                            if out.frames.dirty && !out.frames.queued {
+                                out.frames.needs_retry = true;
+                            }
+                        }
+                    }
                 }
                 Err(error) => eprintln!("flamewm-wayland: device reset failed: {error}"),
             }
@@ -2838,7 +2846,7 @@ impl Drm {
                                         } else {
                                             deferred += 1;
                                         }
-                                        out.frames.defer_sync(waited);
+                                        out.frames.defer_sync(waited.saturating_sub(already_waited));
                                     }
                                 }
                             }
