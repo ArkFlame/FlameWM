@@ -208,6 +208,108 @@ pub(super) fn sync_selection_visuals(
     Ok(())
 }
 
+/// Minimum spacing between two outgoing band updates: one compositor frame. Only the wire is
+/// coalesced; input handling still runs on every event.
+pub(crate) const MARQUEE_UPDATE_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(16);
+
+/// One request the band link must send.
+#[derive(Clone, Copy)]
+pub(crate) enum MarqueeWireAction {
+    Begin(Rect),
+    Update(Rect),
+    End,
+}
+
+/// Pure coalescing state of the outgoing band. Begin and End are never deferred. Update goes out
+/// at most once per [`MARQUEE_UPDATE_INTERVAL`]; the newest deferred rect waits in `pending` and
+/// [`Self::on_flush_tick`] delivers it, so the last state always reaches the compositor.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct MarqueeWire {
+    /// The compositor holds a band from this desktop (Begin delivered, End not yet).
+    shown: bool,
+    /// The rect the compositor was last told.
+    sent: Option<Rect>,
+    /// Newest rect deferred by the frame interval.
+    pending: Option<Rect>,
+    last_sent: Option<std::time::Instant>,
+}
+
+impl MarqueeWire {
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.last_sent
+            .is_none_or(|last| now.saturating_duration_since(last) >= MARQUEE_UPDATE_INTERVAL)
+    }
+
+    /// The request for a new overlay state at `now`, if any.
+    pub(crate) fn on_overlay(
+        &mut self,
+        overlay: Option<Rect>,
+        now: std::time::Instant,
+    ) -> Option<MarqueeWireAction> {
+        let Some(rect) = overlay else {
+            self.pending = None;
+            self.sent = None;
+            let was_shown = std::mem::replace(&mut self.shown, false);
+            return was_shown.then_some(MarqueeWireAction::End);
+        };
+        if !self.shown {
+            self.pending = None;
+            return Some(MarqueeWireAction::Begin(rect));
+        }
+        if self.sent == Some(rect) {
+            // The compositor already shows this rect, so an older deferred rect is stale.
+            self.pending = None;
+            return None;
+        }
+        if self.due(now) {
+            self.pending = None;
+            return Some(MarqueeWireAction::Update(rect));
+        }
+        self.pending = Some(rect);
+        None
+    }
+
+    /// Delivers the deferred rect once the frame interval has passed.
+    pub(crate) fn on_flush_tick(&mut self, now: std::time::Instant) -> Option<MarqueeWireAction> {
+        let rect = self.pending?;
+        if !self.shown || !self.due(now) {
+            return None;
+        }
+        self.pending = None;
+        Some(MarqueeWireAction::Update(rect))
+    }
+
+    /// When a deferred rect becomes due, so the caller can wake up for it.
+    pub(crate) fn next_flush(&self) -> Option<std::time::Instant> {
+        match (self.pending, self.last_sent) {
+            (Some(_), Some(last)) => Some(last + MARQUEE_UPDATE_INTERVAL),
+            _ => None,
+        }
+    }
+
+    /// Records a sent action. A refused Begin or Update drops the band, so the next overlay
+    /// begins again.
+    pub(crate) fn record(
+        &mut self,
+        action: MarqueeWireAction,
+        sent_ok: bool,
+        now: std::time::Instant,
+    ) {
+        match action {
+            MarqueeWireAction::Begin(rect) | MarqueeWireAction::Update(rect) if sent_ok => {
+                self.shown = true;
+                self.sent = Some(rect);
+                self.last_sent = Some(now);
+            }
+            MarqueeWireAction::Begin(_) | MarqueeWireAction::Update(_) | MarqueeWireAction::End => {
+                self.shown = false;
+                self.sent = None;
+            }
+        }
+    }
+}
+
 /// Drives the compositor-drawn rubber band (capability `desktop.marquee-overlay`). One bus
 /// connection is reused. A failed send drops it and the capability, so the next change reconnects
 /// and reads the capability again. A backend without the capability keeps the document node.
@@ -216,8 +318,8 @@ pub(crate) struct MarqueeLink {
     client: Option<flamewm_control_dbus::ControlClient>,
     /// `None` until read and again after a bus failure; `Some(false)` on backends without it.
     capable: Option<bool>,
-    /// The compositor holds a band from this desktop (Begin sent, End not yet).
-    shown: bool,
+    /// Coalescing state of the outgoing band.
+    wire: MarqueeWire,
 }
 
 impl MarqueeLink {
@@ -250,24 +352,43 @@ impl MarqueeLink {
         self.capable == Some(true)
     }
 
-    /// Mirrors the overlay: Begin for the first rect, Update while shown, End on hide.
+    /// Mirrors the overlay: Begin for the first rect, Update while shown (at most one per frame,
+    /// see [`MarqueeWire`]), End on hide.
     pub(crate) fn sync(&mut self, overlay: Option<Rect>) {
-        match overlay {
-            Some(rect) => {
-                let request = if self.shown {
-                    flamewm_control_core::ControlRequest::DesktopMarqueeUpdate { rect }
-                } else {
-                    flamewm_control_core::ControlRequest::DesktopMarqueeBegin { rect }
-                };
-                self.shown = self.send(&request);
-            }
-            None => {
-                if self.shown {
-                    self.send(&flamewm_control_core::ControlRequest::DesktopMarqueeEnd);
-                }
-                self.shown = false;
-            }
+        self.sync_at(overlay, std::time::Instant::now());
+    }
+
+    fn sync_at(&mut self, overlay: Option<Rect>, now: std::time::Instant) {
+        if let Some(action) = self.wire.on_overlay(overlay, now) {
+            self.execute(action, now);
         }
+    }
+
+    /// Delivers a deferred rect whose frame interval has passed. Call from the event loop tick.
+    pub(crate) fn flush_pending(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(action) = self.wire.on_flush_tick(now) {
+            self.execute(action, now);
+        }
+    }
+
+    /// When the loop must wake to deliver a deferred rect; `None` when nothing is deferred.
+    pub(crate) fn next_flush_at(&self) -> Option<std::time::Instant> {
+        self.wire.next_flush()
+    }
+
+    fn execute(&mut self, action: MarqueeWireAction, now: std::time::Instant) {
+        let request = match action {
+            MarqueeWireAction::Begin(rect) => {
+                flamewm_control_core::ControlRequest::DesktopMarqueeBegin { rect }
+            }
+            MarqueeWireAction::Update(rect) => {
+                flamewm_control_core::ControlRequest::DesktopMarqueeUpdate { rect }
+            }
+            MarqueeWireAction::End => flamewm_control_core::ControlRequest::DesktopMarqueeEnd,
+        };
+        let sent = self.send(&request);
+        self.wire.record(action, sent, now);
     }
 
     /// Sends one request with no reply expected. `false` when the bus refused it, and the link is
@@ -333,6 +454,151 @@ pub(super) fn normalized_selection_rect(start: Point, end: Point, bounds: Rect) 
         (start_x - end_x).unsigned_abs().max(1) as i32,
         (start_y - end_y).unsigned_abs().max(1) as i32,
     )
+}
+
+#[cfg(test)]
+mod marquee_wire_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn rect(x: i32) -> Rect {
+        Rect::new(x, 0, 50, 50)
+    }
+
+    /// Begins a band at `t0` and confirms the send.
+    fn begun(wire: &mut MarqueeWire, t0: Instant) {
+        let action = wire.on_overlay(Some(rect(0)), t0).expect("begin");
+        assert!(matches!(action, MarqueeWireAction::Begin(_)));
+        wire.record(action, true, t0);
+    }
+
+    #[test]
+    fn begin_and_end_are_never_deferred() {
+        let t0 = Instant::now();
+        let mut wire = MarqueeWire::default();
+        begun(&mut wire, t0);
+        // A new band starting inside the frame interval of the last send still goes out now.
+        let mut fresh = MarqueeWire::default();
+        assert!(matches!(
+            fresh.on_overlay(Some(rect(3)), t0),
+            Some(MarqueeWireAction::Begin(_))
+        ));
+        assert!(matches!(
+            wire.on_overlay(None, t0 + Duration::from_millis(1)),
+            Some(MarqueeWireAction::End)
+        ));
+        assert!(wire.on_overlay(None, t0).is_none(), "End only once");
+    }
+
+    #[test]
+    fn updates_inside_the_frame_interval_coalesce_to_the_newest_rect() {
+        let t0 = Instant::now();
+        let mut wire = MarqueeWire::default();
+        begun(&mut wire, t0);
+        assert!(
+            wire.on_overlay(Some(rect(1)), t0 + Duration::from_millis(2))
+                .is_none()
+        );
+        assert!(
+            wire.on_overlay(Some(rect(2)), t0 + Duration::from_millis(5))
+                .is_none()
+        );
+        assert!(
+            wire.on_overlay(Some(rect(3)), t0 + Duration::from_millis(10))
+                .is_none()
+        );
+        assert_eq!(
+            wire.next_flush(),
+            Some(t0 + MARQUEE_UPDATE_INTERVAL),
+            "wake when the frame interval ends"
+        );
+        assert!(wire.on_flush_tick(t0 + Duration::from_millis(15)).is_none());
+        let action = wire
+            .on_flush_tick(t0 + Duration::from_millis(16))
+            .expect("deferred rect delivered");
+        assert!(matches!(action, MarqueeWireAction::Update(r) if r.x == 3));
+        wire.record(action, true, t0 + Duration::from_millis(16));
+        assert!(wire.next_flush().is_none());
+    }
+
+    #[test]
+    fn update_after_the_interval_is_sent_at_once() {
+        let t0 = Instant::now();
+        let mut wire = MarqueeWire::default();
+        begun(&mut wire, t0);
+        let action = wire
+            .on_overlay(Some(rect(1)), t0 + MARQUEE_UPDATE_INTERVAL)
+            .expect("due update");
+        assert!(matches!(action, MarqueeWireAction::Update(r) if r.x == 1));
+    }
+
+    #[test]
+    fn returning_to_the_sent_rect_cancels_the_deferred_one() {
+        let t0 = Instant::now();
+        let mut wire = MarqueeWire::default();
+        begun(&mut wire, t0);
+        assert!(
+            wire.on_overlay(Some(rect(1)), t0 + Duration::from_millis(2))
+                .is_none()
+        );
+        assert!(
+            wire.on_overlay(Some(rect(0)), t0 + Duration::from_millis(3))
+                .is_none()
+        );
+        assert!(wire.on_flush_tick(t0 + Duration::from_millis(40)).is_none());
+    }
+
+    #[test]
+    fn hiding_drops_the_deferred_rect() {
+        let t0 = Instant::now();
+        let mut wire = MarqueeWire::default();
+        begun(&mut wire, t0);
+        assert!(
+            wire.on_overlay(Some(rect(1)), t0 + Duration::from_millis(2))
+                .is_none()
+        );
+        assert!(matches!(
+            wire.on_overlay(None, t0 + Duration::from_millis(3)),
+            Some(MarqueeWireAction::End)
+        ));
+        assert!(wire.on_flush_tick(t0 + Duration::from_millis(40)).is_none());
+    }
+
+    #[test]
+    fn a_refused_update_drops_the_band_so_the_next_overlay_begins_again() {
+        let t0 = Instant::now();
+        let mut wire = MarqueeWire::default();
+        begun(&mut wire, t0);
+        let action = wire
+            .on_overlay(Some(rect(1)), t0 + MARQUEE_UPDATE_INTERVAL)
+            .expect("update");
+        wire.record(action, false, t0 + MARQUEE_UPDATE_INTERVAL);
+        assert!(matches!(
+            wire.on_overlay(Some(rect(2)), t0 + MARQUEE_UPDATE_INTERVAL),
+            Some(MarqueeWireAction::Begin(_))
+        ));
+    }
+
+    #[test]
+    fn hundred_motion_events_over_one_hundred_ms_send_at_most_frame_rate() {
+        let t0 = Instant::now();
+        let mut wire = MarqueeWire::default();
+        begun(&mut wire, t0);
+        let mut sent = 1usize;
+        for step in 1..100u64 {
+            let now = t0 + Duration::from_millis(step);
+            if let Some(action) = wire.on_overlay(Some(rect(step as i32)), now) {
+                wire.record(action, true, now);
+                sent += 1;
+            }
+        }
+        // Updates at 16, 32, 48, 64, 80 and 96 ms plus the Begin: 7 sends for 100 events.
+        assert_eq!(sent, 7);
+        // The newest rect (step 99) is still deferred and reaches the compositor on the tick.
+        let tick = t0 + Duration::from_millis(112);
+        let action = wire.on_flush_tick(tick).expect("final rect delivered");
+        assert!(matches!(action, MarqueeWireAction::Update(r) if r.x == 99));
+    }
 }
 
 #[cfg(test)]

@@ -106,6 +106,8 @@ pub(super) fn apply_motion(state: &mut State, motion: Motion) {
     // delta is applied, so this motion starts from the hinted cursor, as the client expects. The
     // motion path below no longer settles it a second time.
     state.settle_lock_hint();
+    // A captured-cursor owner that changed inside smithay's pointer dispatch re-syncs here.
+    state.drain_capture_resync();
     // Same absolute path as before batching: relative to the last applied position, clamped to the
     // output. `on_relative_motion` above already read the pointer constraint and returned false, so
     // no lock is active and the cursor is the relative base; asking `relative_base` again repeated

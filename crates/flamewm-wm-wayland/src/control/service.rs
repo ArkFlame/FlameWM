@@ -298,6 +298,7 @@ impl Service {
         // see the top of `crate::marquee`.
         if let Some(change) = self.host.borrow_mut().take_desktop_marquee() {
             busy = true;
+            let was_visible = state.desktop_marquee.is_visible();
             let changed = match change {
                 Some(marquee) => {
                     let rect = crate::model::Rect {
@@ -316,8 +317,13 @@ impl Service {
                     hidden
                 }
             };
-            if changed {
-                state.request_redraw();
+            // A move of a visible band is a cursor-slice repaint. It never sets `mirror_dirty`: the
+            // band is not part of the shell snapshot, so a full redraw would only rebuild the mirror
+            // and wake every client for nothing.
+            match marquee_repaint(changed, was_visible, state.desktop_marquee.is_visible()) {
+                MarqueeRepaint::None => {}
+                MarqueeRepaint::Scene => state.request_paint(),
+                MarqueeRepaint::Cursor => state.request_cursor_paint(),
             }
         }
         // Drain in place: collecting the queue into a fresh `Vec` allocated on every bus turn
@@ -397,6 +403,56 @@ impl Service {
             }
             _ => {}
         }
+    }
+}
+
+/// What a desktop rubber-band change owes the paint. Only the first show and a hide change the
+/// scene (a hide also owes the snap-preview scrub); a move or resize of a visible band is a
+/// cursor-slice repaint. Nothing here touches the shell mirror.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarqueeRepaint {
+    None,
+    Scene,
+    Cursor,
+}
+
+const fn marquee_repaint(changed: bool, was_visible: bool, visible: bool) -> MarqueeRepaint {
+    match (changed, was_visible, visible) {
+        (false, _, _) => MarqueeRepaint::None,
+        (true, true, true) => MarqueeRepaint::Cursor,
+        (true, _, _) => MarqueeRepaint::Scene,
+    }
+}
+
+#[cfg(test)]
+mod marquee_repaint_tests {
+    use super::*;
+
+    /// The band never sets `mirror_dirty`: every outcome here is a paint request, not a
+    /// `request_full_redraw`. A first show and a hide rebuild the scene, a move stays on the cursor.
+    #[test]
+    fn marquee_move_repaints_only_the_cursor_slice() {
+        assert_eq!(
+            marquee_repaint(true, false, true),
+            MarqueeRepaint::Scene,
+            "first show"
+        );
+        assert_eq!(
+            marquee_repaint(true, true, true),
+            MarqueeRepaint::Cursor,
+            "move/resize"
+        );
+        assert_eq!(
+            marquee_repaint(true, true, false),
+            MarqueeRepaint::Scene,
+            "hide scrubs"
+        );
+        assert_eq!(
+            marquee_repaint(false, true, true),
+            MarqueeRepaint::None,
+            "no-op repeat"
+        );
+        assert_eq!(marquee_repaint(false, false, false), MarqueeRepaint::None);
     }
 }
 

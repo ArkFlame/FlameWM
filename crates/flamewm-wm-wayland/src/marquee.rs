@@ -8,29 +8,19 @@
 //! do not re-add it, and do not add a fill knob to the wire, the control path or the desktop.
 //!
 //! The desktop sends its rect in window coordinates; this layer places it over the desktop
-//! window's origin. The ring is built from the `ring_pieces` strips, which cover only the outline,
-//! and each buffer is rasterised once per size. A pure move keeps the buffers and only moves the
-//! elements, so damage is the old and new outline. A resize rebuilds, so damage is the old and new
-//! outline too. An unchanged rect reports nothing.
+//! window's origin. It draws through the same [`RingPaint`] as the snap preview: corner tiles
+//! rasterised once per style, solid edges resized in place. A move or a resize therefore changes
+//! only element geometry, and damage is the old and new outline. An unchanged rect reports nothing.
 
-use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::element::memory::{
-    MemoryRenderBuffer, MemoryRenderBufferRenderElement,
-};
 use smithay::backend::renderer::glow::GlowRenderer;
-use smithay::utils::{Point, Size, Transform};
 
 use crate::model::Rect;
-use crate::render::{Elem, premultiplied_argb_bytes};
-use crate::snap_preview::{PREVIEW_RADIUS, PREVIEW_THICKNESS};
+use crate::render::Elem;
+use crate::snap_preview::{RingPaint, ring_style};
 use crate::xwayland::Kind as WindowKind;
-use flamewm_render_core::outline;
 
 /// Accent of the rubber band: the same colour the snap preview uses.
 const ACCENT: u32 = flamewm_api::settings::DEFAULT_ACCENT_RGB;
-/// Upper bound on a side, matching the snap preview's guard.
-const MAX_SIDE: i32 = 32_767;
 
 /// Parses `FLAMEWM_MARQUEE_OVERLAY`. Only an explicit `0` or `false` turns the overlay off.
 pub(crate) fn enabled_from_env(value: Option<&str>) -> bool {
@@ -67,20 +57,11 @@ pub(crate) fn root_origin(desktop: (i32, i32), rect: Rect) -> (i32, i32) {
     )
 }
 
-/// Straight-alpha RGBA buffer piece positioned from its owner's origin.
-struct Piece {
-    offset: (i32, i32),
-    size: (i32, i32),
-    buffer: MemoryRenderBuffer,
-}
-
 #[derive(Default)]
 pub struct MarqueeLayer {
     /// The shown rect. The ring is the only thing drawn; there is no fill.
     shown: Option<Rect>,
-    /// What the ring was rasterised for (width, height); a pure move keeps it.
-    key: Option<(i32, i32)>,
-    ring: Vec<Piece>,
+    ring: RingPaint,
 }
 
 impl MarqueeLayer {
@@ -91,21 +72,16 @@ impl MarqueeLayer {
         if self.shown == Some(rect) {
             return false;
         }
-        let key = (rect.w, rect.h);
-        if self.key != Some(key) {
-            self.rebuild(rect.w, rect.h);
-            self.key = Some(key);
-        }
+        self.ring.set(ring_style(ACCENT), rect.w, rect.h);
         self.shown = Some(rect);
         true
     }
 
-    /// Hides the ring and drops its buffers. Returns whether it was visible.
+    /// Hides the ring and drops its tiles. Returns whether it was visible.
     pub fn hide(&mut self) -> bool {
         if self.shown.take().is_none() {
             return false;
         }
-        self.key = None;
         self.ring.clear();
         true
     }
@@ -113,24 +89,6 @@ impl MarqueeLayer {
     /// Whether a ring is shown. A visible ring wakes the paint and blocks the fast path.
     pub fn is_visible(&self) -> bool {
         self.shown.is_some()
-    }
-
-    fn rebuild(&mut self, w: i32, h: i32) {
-        self.ring.clear();
-        if w <= 0 || h <= 0 || w > MAX_SIDE || h > MAX_SIDE {
-            return;
-        }
-        self.ring = outline::ring_pieces(
-            w as u32,
-            h as u32,
-            PREVIEW_RADIUS,
-            PREVIEW_THICKNESS,
-            ACCENT,
-            flamewm_ui_core::style::PREVIEW_OUTLINE_ALPHA,
-        )
-        .into_iter()
-        .map(|(x, y, pw, ph, rgba)| piece((x as i32, y as i32), (pw as i32, ph as i32), &rgba))
-        .collect();
     }
 
     /// Root-space rectangles `(x, y, w, h)` of the ring pieces when the band sits over `desktop`.
@@ -141,18 +99,7 @@ impl MarqueeLayer {
         let Some(shown) = self.shown else {
             return Vec::new();
         };
-        let origin = root_origin(desktop, shown);
-        self.ring
-            .iter()
-            .map(|p| {
-                (
-                    origin.0 + p.offset.0,
-                    origin.1 + p.offset.1,
-                    p.size.0,
-                    p.size.1,
-                )
-            })
-            .collect()
+        self.ring.rects(root_origin(desktop, shown))
     }
 
     /// The ring as overlay elements, placed over `desktop` (the desktop window origin). Empty
@@ -166,52 +113,16 @@ impl MarqueeLayer {
         let Some(shown) = self.shown else {
             return Vec::new();
         };
-        let origin = root_origin(desktop, shown);
         self.ring
-            .iter()
-            .filter_map(|piece| memory_elem(renderer, piece, origin, scale))
-            .collect()
+            .elements(renderer, scale, root_origin(desktop, shown))
     }
-}
-
-fn piece(offset: (i32, i32), size: (i32, i32), rgba: &[u8]) -> Piece {
-    Piece {
-        offset,
-        size,
-        buffer: MemoryRenderBuffer::from_slice(
-            &premultiplied_argb_bytes(rgba),
-            Fourcc::Argb8888,
-            size,
-            1,
-            Transform::Normal,
-            None,
-        ),
-    }
-}
-
-fn memory_elem(
-    renderer: &mut GlowRenderer,
-    piece: &Piece,
-    origin: (i32, i32),
-    scale: f64,
-) -> Option<Elem> {
-    let at = (origin.0 + piece.offset.0, origin.1 + piece.offset.1);
-    MemoryRenderBufferRenderElement::from_buffer(
-        renderer,
-        Point::from((f64::from(at.0) * scale, f64::from(at.1) * scale)),
-        &piece.buffer,
-        None,
-        None,
-        Some(Size::from(piece.size)),
-        Kind::Unspecified,
-    )
-    .ok()
-    .map(Elem::Memory)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snap_preview::PREVIEW_RADIUS;
+    use crate::snap_preview::PREVIEW_THICKNESS;
 
     const RECT: Rect = Rect {
         x: 10,
@@ -233,6 +144,11 @@ mod tests {
             .sum()
     }
 
+    /// Corner tiles and edges reach at most this far in from the outer edge.
+    fn tile() -> i32 {
+        (PREVIEW_RADIUS + PREVIEW_THICKNESS) as i32
+    }
+
     #[test]
     fn the_rect_lands_over_the_desktop_origin() {
         assert_eq!(root_origin((100, 50), RECT), (110, 70));
@@ -240,25 +156,27 @@ mod tests {
     }
 
     #[test]
-    fn a_move_keeps_buffers_and_a_resize_rebuilds() {
+    fn a_move_and_a_resize_keep_the_tiles() {
         let mut layer = MarqueeLayer::default();
         assert!(layer.show(RECT));
-        assert!(!layer.ring.is_empty(), "the ring is rasterised");
+        assert!(!layer.ring_rects((0, 0)).is_empty(), "the ring is drawn");
         assert!(!layer.show(RECT), "same rect is a no-op");
         assert!(layer.show(Rect { x: 15, ..RECT }), "a move is a change");
-        assert_eq!(layer.key, Some((200, 100)), "a move keeps the buffers");
-        assert!(layer.show(Rect { w: 300, ..RECT }));
-        assert_eq!(layer.key, Some((300, 100)), "a resize rebuilds");
+        assert!(layer.show(Rect { w: 300, ..RECT }), "a resize is a change");
+        assert_eq!(
+            layer.ring.rasters, 1,
+            "one tile set serves every move and resize"
+        );
     }
 
     #[test]
-    fn hide_drops_the_buffers_once() {
+    fn hide_drops_the_ring_once() {
         let mut layer = MarqueeLayer::default();
         assert!(!layer.hide(), "hiding a hidden ring changes nothing");
         layer.show(RECT);
         assert!(layer.hide());
         assert!(!layer.is_visible());
-        assert!(layer.ring.is_empty());
+        assert!(layer.ring_rects((0, 0)).is_empty());
         assert!(!layer.hide());
     }
 
@@ -268,9 +186,9 @@ mod tests {
         layer.show(BIG);
         let rects = layer.ring_rects((0, 0));
         assert!(!rects.is_empty(), "the outline is drawn");
-        // The interior is the rect inset by the corner radius on every side. No piece may touch it.
-        let r = PREVIEW_RADIUS as i32;
-        let (ix, iy, iw, ih) = (r, r, BIG.w - 2 * r, BIG.h - 2 * r);
+        // The interior is the rect inset by the tile on every side. No piece may touch it.
+        let t = tile();
+        let (ix, iy, iw, ih) = (t, t, BIG.w - 2 * t, BIG.h - 2 * t);
         for &(x, y, w, h) in &rects {
             let touches = x < ix + iw && x + w > ix && y < iy + ih && y + h > iy;
             assert!(!touches, "piece {x},{y} {w}x{h} covers the interior");
@@ -280,6 +198,43 @@ mod tests {
             total * 100 < i64::from(BIG.w) * i64::from(BIG.h) * 2,
             "ring damage {total} must stay under 2% of the rect"
         );
+    }
+
+    #[test]
+    fn a_resize_moves_only_the_edges_and_the_corners_keep_their_size() {
+        let mut layer = MarqueeLayer::default();
+        layer.show(BIG);
+        let before = layer.ring_rects((0, 0));
+        layer.show(Rect { w: 1200, ..BIG });
+        let after = layer.ring_rects((0, 0));
+        assert_eq!(after.len(), before.len(), "the same pieces");
+        let t = tile();
+        let top_right = after
+            .iter()
+            .find(|&&(x, y, _, _)| x == 1200 - t && y == 0)
+            .expect("the top-right corner tile follows the new width");
+        assert_eq!((top_right.2, top_right.3), (t, t));
+        assert_eq!(layer.ring.rasters, 1, "a resize builds no tile");
+    }
+
+    #[test]
+    fn a_rect_too_small_for_tiles_draws_its_outline_inside_the_rect() {
+        let mut layer = MarqueeLayer::default();
+        let small = Rect {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+        };
+        layer.show(small);
+        let rects = layer.ring_rects((0, 0));
+        assert!(!rects.is_empty(), "the exact path still draws the ring");
+        for &(x, y, w, h) in &rects {
+            assert!(
+                x >= 0 && y >= 0 && x + w <= 12 && y + h <= 12,
+                "{x},{y} {w}x{h}"
+            );
+        }
     }
 
     #[test]

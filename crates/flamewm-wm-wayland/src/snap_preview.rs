@@ -1,44 +1,42 @@
-//! Rounded snap-target preview for a move grab. Same style as the desktop selection: a 2px solid
-//! accent border on an 8px radius with a transparent fill. The ring is rasterised by the shared
-//! outline owner and cached; frames only wrap the cached buffers, and a hide clears them.
+//! Rounded snap-target preview for a move grab, and the one ring render path the desktop marquee
+//! shares. Same style as the desktop selection: a 2px solid accent border on an 8px radius with a
+//! transparent fill. The ring is a RING ONLY: nothing inside it is ever painted or damaged.
+//!
+//! [`RingPaint`] draws a [`RingOverlay`] in one of two ways. A rectangle that fits the tiled layout
+//! keeps four corner tile textures, rasterised once per style, and four solid edges that are resized
+//! in place. A resize or a move then changes only element geometry: no texture upload, no
+//! allocation, and damage tracking diffs the old and new outline. A rectangle too small for tiles
+//! takes the exact perimeter strips, rebuilt per size.
 
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::Color32F;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::{
     MemoryRenderBuffer, MemoryRenderBufferRenderElement,
 };
+use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
 use smithay::backend::renderer::glow::GlowRenderer;
-use smithay::utils::{Point, Size, Transform};
+use smithay::utils::{Physical, Point, Size, Transform};
 
 use crate::model::Rect;
 use crate::render::{Elem, premultiplied_argb_bytes};
-use flamewm_render_core::outline;
+use flamewm_render_core::outline::{OutlineStrip, RingCorner, RingLayout, RingOverlay};
 
 /// Corner radius of `.desktop-selection` (`border-radius: 8px`).
 pub(crate) const PREVIEW_RADIUS: u32 = 8;
 /// Border width of `.desktop-selection` (`border: 2px solid`).
 pub(crate) const PREVIEW_THICKNESS: u32 = 2;
+/// Upper bound on a side. A larger frame draws no ring.
+const MAX_SIDE: i32 = 32_767;
 
-struct Strip {
-    offset: (i32, i32),
-    size: (i32, i32),
-    buffer: MemoryRenderBuffer,
-}
-
-/// Visible preview state: the landing frame. Only its origin changes during a translation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Shown {
-    frame: Rect,
-}
-
-/// What the cached strips were rasterised for. Translation never changes it, so a moving ring
-/// keeps its buffers (and their GL textures) and only its element location moves.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct RingKey {
-    w: i32,
-    h: i32,
-    rgb: u32,
-    radius: u32,
+/// The preview's ring in `accent`. Both rings build their style here, so they cannot drift apart.
+pub(crate) fn ring_style(accent: u32) -> RingOverlay {
+    RingOverlay::new(
+        PREVIEW_RADIUS,
+        PREVIEW_THICKNESS,
+        accent,
+        flamewm_ui_core::style::PREVIEW_OUTLINE_ALPHA,
+    )
 }
 
 /// Parses `FLAMEWM_RESIZE_RING_FAST`. Only an explicit `0` or `false` selects the previous
@@ -65,28 +63,235 @@ pub(crate) const fn scrub_due(fast: bool, ring_ended: bool, deferred_while_visib
     fast && (ring_ended || deferred_while_visible)
 }
 
+/// One exact-path strip: a buffer positioned from the ring's origin.
+struct Strip {
+    offset: (i32, i32),
+    size: (i32, i32),
+    buffer: MemoryRenderBuffer,
+}
+
+/// Premultiplied solid colour of a straight RGBA edge. Rounded like [`premultiplied_argb_bytes`],
+/// so an edge matches the corner textures byte for byte.
+fn premultiplied_color([r, g, b, a]: [u8; 4]) -> Color32F {
+    let scale = |c: u8| f32::from(((u32::from(c) * u32::from(a) + 127) / 255) as u8) / 255.0;
+    Color32F::new(scale(r), scale(g), scale(b), f32::from(a) / 255.0)
+}
+
+/// Exact-path strips as buffers, one per perimeter piece.
+fn exact_strips(strips: Vec<OutlineStrip>) -> Vec<Strip> {
+    strips
+        .into_iter()
+        .map(|(x, y, w, h, rgba)| Strip {
+            offset: (x as i32, y as i32),
+            size: (w as i32, h as i32),
+            buffer: MemoryRenderBuffer::from_slice(
+                &premultiplied_argb_bytes(&rgba),
+                Fourcc::Argb8888,
+                (w as i32, h as i32),
+                1,
+                Transform::Normal,
+                None,
+            ),
+        })
+        .collect()
+}
+
+/// A logical root point scaled to physical pixels, the form memory elements take.
+fn scaled(at: (i32, i32), scale: f64) -> Point<f64, Physical> {
+    Point::from((f64::from(at.0) * scale, f64::from(at.1) * scale))
+}
+
+/// The ring as overlay elements. The one render path for the snap preview and the desktop marquee.
+#[derive(Default)]
+pub(crate) struct RingPaint {
+    /// What is drawn: the style and the frame size. `None` while no ring is set.
+    key: Option<(RingOverlay, i32, i32)>,
+    /// Style the corner tiles were rasterised for.
+    tiles_for: Option<RingOverlay>,
+    /// The four corner tiles in [`RingCorner::ALL`] order, built once per style.
+    corners: Vec<MemoryRenderBuffer>,
+    /// The four solid edges in top, bottom, left, right order. Resized in place, so their element
+    /// ids stay stable and damage tracking diffs only their geometry.
+    edges: [SolidColorBuffer; 4],
+    /// Tiled layout of `key`; `None` when the exact path draws it.
+    layout: Option<RingLayout>,
+    /// Exact perimeter strips of `key`, drawn only when `layout` is `None`.
+    strips: Vec<Strip>,
+    /// Raster passes: each tile set or exact strip set built. The tests assert the resize budget.
+    #[cfg(test)]
+    pub(crate) rasters: u32,
+}
+
+impl RingPaint {
+    /// Sets the ring for `style` over a `w x h` rectangle. A move changes nothing here, and a resize
+    /// on the tiled path changes only the edge geometry.
+    pub(crate) fn set(&mut self, style: RingOverlay, w: i32, h: i32) {
+        if self.key == Some((style, w, h)) {
+            return;
+        }
+        self.key = Some((style, w, h));
+        self.layout = None;
+        self.strips.clear();
+        if w <= 0 || h <= 0 || w > MAX_SIDE || h > MAX_SIDE {
+            return;
+        }
+        let (uw, uh) = (w as u32, h as u32);
+        if let Some(layout) = style.layout(uw, uh) {
+            self.build_tiles(style);
+            let color = premultiplied_color(style.edge_rgba());
+            for (edge, &(_, _, ew, eh)) in self.edges.iter_mut().zip(&layout.edges) {
+                edge.update((ew as i32, eh as i32), color);
+            }
+            self.layout = Some(layout);
+        } else {
+            self.strips = exact_strips(style.strips(uw, uh));
+            self.count_raster();
+        }
+    }
+
+    /// Rasterises the four corner tiles for `style`, unless they already exist for it.
+    fn build_tiles(&mut self, style: RingOverlay) {
+        if self.tiles_for == Some(style) {
+            return;
+        }
+        let side = style.tile() as i32;
+        self.corners = RingCorner::ALL
+            .into_iter()
+            .map(|corner| {
+                MemoryRenderBuffer::from_slice(
+                    &premultiplied_argb_bytes(&style.corner_rgba(corner)),
+                    Fourcc::Argb8888,
+                    (side, side),
+                    1,
+                    Transform::Normal,
+                    None,
+                )
+            })
+            .collect();
+        self.tiles_for = Some(style);
+        self.count_raster();
+    }
+
+    fn count_raster(&mut self) {
+        #[cfg(test)]
+        {
+            self.rasters += 1;
+        }
+    }
+
+    /// Drops the ring's tiles, strips and key. The edges keep their storage: they hold no texture.
+    pub(crate) fn clear(&mut self) {
+        self.key = None;
+        self.tiles_for = None;
+        self.corners.clear();
+        self.layout = None;
+        self.strips.clear();
+    }
+
+    /// Root-space `(x, y, w, h)` of every piece with the ring at `origin`. These are the only areas
+    /// it occupies, so they bound its damage. Empty while no ring is set.
+    pub(crate) fn rects(&self, origin: (i32, i32)) -> Vec<(i32, i32, i32, i32)> {
+        match self.layout {
+            Some(layout) => {
+                let side = layout.tile as i32;
+                let corners = layout
+                    .corners
+                    .iter()
+                    .map(|&(x, y)| (origin.0 + x as i32, origin.1 + y as i32, side, side));
+                let edges = layout
+                    .edges
+                    .iter()
+                    .filter(|&&(_, _, w, h)| w > 0 && h > 0)
+                    .map(|&(x, y, w, h)| {
+                        (origin.0 + x as i32, origin.1 + y as i32, w as i32, h as i32)
+                    });
+                corners.chain(edges).collect()
+            }
+            None => self
+                .strips
+                .iter()
+                .map(|s| {
+                    (
+                        origin.0 + s.offset.0,
+                        origin.1 + s.offset.1,
+                        s.size.0,
+                        s.size.1,
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// The ring as overlay elements, with its origin at `origin` in root-local logical pixels.
+    pub(crate) fn elements(
+        &self,
+        renderer: &mut GlowRenderer,
+        scale: f64,
+        origin: (i32, i32),
+    ) -> Vec<Elem> {
+        let Some(layout) = self.layout else {
+            return self
+                .strips
+                .iter()
+                .filter_map(|strip| {
+                    let at = (origin.0 + strip.offset.0, origin.1 + strip.offset.1);
+                    MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        scaled(at, scale),
+                        &strip.buffer,
+                        None,
+                        None,
+                        Some(Size::from(strip.size)),
+                        Kind::Unspecified,
+                    )
+                    .ok()
+                    .map(Elem::Memory)
+                })
+                .collect();
+        };
+        let side = layout.tile as i32;
+        let mut out = Vec::with_capacity(8);
+        for (buffer, &(x, y)) in self.corners.iter().zip(&layout.corners) {
+            let at = (origin.0 + x as i32, origin.1 + y as i32);
+            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                scaled(at, scale),
+                buffer,
+                None,
+                None,
+                Some(Size::from((side, side))),
+                Kind::Unspecified,
+            ) {
+                out.push(Elem::Memory(elem));
+            }
+        }
+        for (edge, &(x, y, w, h)) in self.edges.iter().zip(&layout.edges) {
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let at = scaled((origin.0 + x as i32, origin.1 + y as i32), scale);
+            let at = Point::<i32, Physical>::from((at.x.round() as i32, at.y.round() as i32));
+            out.push(Elem::Solid(SolidColorRenderElement::from_buffer(
+                edge,
+                at,
+                scale,
+                1.0,
+                Kind::Unspecified,
+            )));
+        }
+        out
+    }
+}
+
 pub struct SnapPreview {
     accent: u32,
     /// `FLAMEWM_RESIZE_RING_FAST` read once: true puts the ring in the cursor slice.
     fast: bool,
     /// Set when a fast ring ends or a paint showing it is deferred; the next paint is full.
     scrub_owed: bool,
-    shown: Option<Shown>,
-    /// Key of `strips`; `None` while no ring is cached.
-    key: Option<RingKey>,
-    strips: Vec<Strip>,
-    /// When the ring was last rasterised; resize drags change the size on every pointer event, so
-    /// rasterising is paced to one per frame interval.
-    last_raster: Option<std::time::Instant>,
-    /// Latest frame deferred by pacing; applied by `settle` on the next painted frame so the ring
-    /// never stays behind the pointer once motion stops.
-    pending: Option<Rect>,
-    /// Raster passes performed; the tests assert that a translation-only drag costs none.
-    #[cfg(test)]
-    rasters: u32,
-    /// Test-only clock override; `None` reads the real monotonic clock.
-    #[cfg(test)]
-    clock: Option<std::time::Instant>,
+    /// The landing frame of the visible ring; `None` while hidden.
+    shown: Option<Rect>,
+    paint: RingPaint,
 }
 
 impl Default for SnapPreview {
@@ -96,30 +301,12 @@ impl Default for SnapPreview {
             fast: ring_fast(),
             scrub_owed: false,
             shown: None,
-            key: None,
-            strips: Vec::new(),
-            last_raster: None,
-            pending: None,
-            #[cfg(test)]
-            rasters: 0,
-            #[cfg(test)]
-            clock: None,
+            paint: RingPaint::default(),
         }
     }
 }
 
 impl SnapPreview {
-    /// Monotonic time used for pacing; tests inject it so they never sleep.
-    fn now(&self) -> std::time::Instant {
-        #[cfg(test)]
-        {
-            if let Some(now) = self.clock {
-                return now;
-            }
-        }
-        std::time::Instant::now()
-    }
-
     /// Records the accent from the shared settings owner. Returns whether it changed; a visible
     /// preview is re-rasterised in place, so the next frame paints the new colour.
     pub fn set_accent(&mut self, rgb: u32) -> bool {
@@ -127,35 +314,19 @@ impl SnapPreview {
             return false;
         }
         self.accent = rgb;
-        if let Some(shown) = self.shown {
-            self.ensure_ring((shown.frame.w, shown.frame.h));
+        if let Some(frame) = self.shown {
+            self.paint.set(ring_style(rgb), frame.w, frame.h);
         }
         true
     }
 
-    /// Shows the preview around `frame`. Re-rasterises only when the size or accent changed; a
-    /// pure move reuses the cached strips. Returns whether the visible preview changed.
+    /// Shows the preview around `frame`. A move or a resize on the tiled path never rasterises: the
+    /// tiles depend only on the accent. Returns whether the visible preview changed.
     pub fn show(&mut self, frame: Rect) -> bool {
-        let before = (self.shown, self.key);
-        // A size change while a ring is cached is paced to ~60 Hz: raw pointer motion arrives at
-        // 1 kHz+, and each raster allocates strips and uploads new textures. The stale ring is
-        // replaced by the next due motion or hidden on release.
-        let paced = self.key.is_some_and(|k| (k.w, k.h) != (frame.w, frame.h))
-            && self.last_raster.is_some_and(|t| {
-                self.now().saturating_duration_since(t) < std::time::Duration::from_millis(16)
-            });
-        if paced {
-            // Defer to the next frame (one raster per frame at most). A paint is owed only when the
-            // deferred frame differs from what is already pending or shown: a repeated sub-step
-            // motion changes nothing a frame could show, and the pending one already owes a paint.
-            let owed = self.pending.or(self.shown.map(|s| s.frame));
-            self.pending = Some(frame);
-            return owed != Some(frame);
-        }
-        self.pending = None;
-        self.ensure_ring((frame.w, frame.h));
-        self.shown = Some(Shown { frame });
-        before != (self.shown, self.key)
+        let changed = self.shown != Some(frame);
+        self.paint.set(ring_style(self.accent), frame.w, frame.h);
+        self.shown = Some(frame);
+        changed
     }
 
     /// Whether a ring is visible. A visible ring spans outputs, so the paint wakes every output.
@@ -189,103 +360,24 @@ impl SnapPreview {
         self.scrub_owed |= scrub_due(self.fast, false, self.is_visible());
     }
 
-    /// Hides the preview and drops its buffers. Returns whether it was visible. A fast ring
-    /// that ends owes one full scrub paint so no ghost edge survives in the cursor-only frames.
+    /// Hides the preview and drops its tiles. Returns whether it was visible. A fast ring that ends
+    /// owes one full scrub paint so no ghost edge survives in the cursor-only frames.
     pub fn hide(&mut self) -> bool {
-        self.pending = None;
         if self.shown.take().is_none() {
             return false;
         }
-        self.strips.clear();
-        self.key = None;
+        self.paint.clear();
         self.scrub_owed |= scrub_due(self.fast, true, false);
         true
     }
 
-    /// Applies the frame that pacing deferred. Called once per painted frame, so it costs at most
-    /// one raster per frame and leaves the ring on the pointer's final position.
-    pub fn settle(&mut self) {
-        if let Some(frame) = self.pending.take() {
-            self.ensure_ring((frame.w, frame.h));
-            self.shown = Some(Shown { frame });
-        }
-    }
-
-    /// Rasterises the ring only when its key (size, accent, radius) differs from the cache.
-    fn ensure_ring(&mut self, (w, h): (i32, i32)) {
-        let key = RingKey {
-            w,
-            h,
-            rgb: self.accent,
-            radius: PREVIEW_RADIUS,
-        };
-        if self.key == Some(key) {
-            return;
-        }
-        self.strips = ring_strips(Rect { x: 0, y: 0, w, h }, self.accent);
-        self.key = Some(key);
-        self.last_raster = Some(self.now());
-        #[cfg(test)]
-        {
-            self.rasters += 1;
-        }
-    }
-
     /// The cached ring as overlay elements at the shown frame. Empty while hidden.
     pub fn elements(&self, renderer: &mut GlowRenderer, scale: f64) -> Vec<Elem> {
-        let Some(shown) = self.shown else {
+        let Some(frame) = self.shown else {
             return Vec::new();
         };
-        let frame = shown.frame;
-        self.strips
-            .iter()
-            .filter_map(|strip| {
-                MemoryRenderBufferRenderElement::from_buffer(
-                    renderer,
-                    Point::from((
-                        f64::from(frame.x.saturating_add(strip.offset.0)) * scale,
-                        f64::from(frame.y.saturating_add(strip.offset.1)) * scale,
-                    )),
-                    &strip.buffer,
-                    None,
-                    None,
-                    Some(Size::from(strip.size)),
-                    Kind::Unspecified,
-                )
-                .ok()
-                .map(Elem::Memory)
-            })
-            .collect()
+        self.paint.elements(renderer, scale, (frame.x, frame.y))
     }
-}
-
-/// Perimeter strips of the 2px rounded ring for `frame`. Empty for a degenerate frame.
-fn ring_strips(frame: Rect, rgb: u32) -> Vec<Strip> {
-    if frame.w <= 0 || frame.h <= 0 || frame.w > 32_767 || frame.h > 32_767 {
-        return Vec::new();
-    }
-    outline::outline_strips(
-        frame.w as u32,
-        frame.h as u32,
-        PREVIEW_RADIUS,
-        PREVIEW_THICKNESS,
-        rgb,
-        flamewm_ui_core::style::PREVIEW_OUTLINE_ALPHA,
-    )
-    .into_iter()
-    .map(|(x, y, w, h, rgba)| Strip {
-        offset: (x as i32, y as i32),
-        size: (w as i32, h as i32),
-        buffer: MemoryRenderBuffer::from_slice(
-            &premultiplied_argb_bytes(&rgba),
-            Fourcc::Argb8888,
-            (w as i32, h as i32),
-            1,
-            Transform::Normal,
-            None,
-        ),
-    })
-    .collect()
 }
 
 #[cfg(test)]
@@ -300,7 +392,7 @@ mod tests {
     };
 
     #[test]
-    fn show_rasterises_once_per_size_and_accent() {
+    fn show_rasterises_the_tiles_once_per_style() {
         let mut preview = SnapPreview::default();
         assert!(preview.show(FRAME));
         assert!(!preview.show(FRAME), "same frame is a cache hit");
@@ -308,26 +400,40 @@ mod tests {
             preview.show(Rect { x: 11, ..FRAME }),
             "a move is a visible change"
         );
-        assert_eq!(
-            preview.rasters, 1,
-            "a move with the same size re-rasterises nothing"
-        );
-        assert!(!preview.strips.is_empty());
+        assert_eq!(preview.paint.rasters, 1, "a move re-rasterises nothing");
         assert!(
             preview.show(Rect { w: 301, ..FRAME }),
-            "a paced resize still requests a paint"
+            "a resize is a visible change"
         );
-        assert_eq!(preview.rasters, 1, "but defers the raster");
-        preview.settle();
-        assert_eq!(preview.rasters, 2, "the next frame settles it");
-        assert_eq!(preview.rasters, 2, "a resize re-rasterises once");
+        assert_eq!(
+            preview.paint.rasters, 1,
+            "a tiled resize re-rasterises nothing"
+        );
+        assert_eq!(preview.paint.layout.map(|l| l.edges[0].2), Some(301 - 20));
+    }
+
+    #[test]
+    fn resizing_a_built_ring_performs_zero_raster_or_texture_builds() {
+        let mut preview = SnapPreview::default();
+        preview.show(FRAME);
+        let rasters = preview.paint.rasters;
+        for i in 0..500 {
+            preview.show(Rect {
+                w: FRAME.w + i,
+                h: FRAME.h + i / 2,
+                ..FRAME
+            });
+        }
+        assert_eq!(preview.paint.rasters, rasters, "500 resizes build no tile");
+        assert_eq!(preview.paint.corners.len(), 4);
+        let layout = preview.paint.layout.expect("still on the tiled path");
+        assert_eq!(layout.edges[0].2, (FRAME.w + 499 - 20) as u32);
     }
 
     #[test]
     fn hundred_translation_motions_rasterise_once() {
         let mut preview = SnapPreview::default();
         preview.show(FRAME);
-        let strips_before = preview.strips.len();
         for step in 1..=100 {
             let moved = Rect {
                 x: FRAME.x + step,
@@ -337,83 +443,67 @@ mod tests {
             assert!(preview.show(moved), "step {step} moves the visible ring");
         }
         assert_eq!(
-            preview.rasters, 1,
-            "100 translations: one raster, zero buffer rebuilds"
+            preview.paint.rasters, 1,
+            "100 translations: one tile set, zero rebuilds"
         );
-        assert_eq!(preview.strips.len(), strips_before);
-        assert_eq!(preview.shown.map(|s| s.frame.x), Some(FRAME.x + 100));
+        assert_eq!(preview.shown.map(|s| s.x), Some(FRAME.x + 100));
     }
 
     #[test]
-    fn one_second_of_outline_resize_stays_within_raster_budget() {
+    fn one_second_of_outline_resize_costs_no_rasters() {
         let mut preview = SnapPreview::default();
-        let base = std::time::Instant::now();
-        preview.clock = Some(base);
         preview.show(FRAME);
-        let rasters_before = preview.rasters;
-        let at = |ms: u64| Some(base + std::time::Duration::from_millis(ms));
-        let frame_for = |i: i32| Rect {
-            w: FRAME.w + i + 1,
-            h: FRAME.h + i + 1,
-            ..FRAME
-        };
-        // 1000 resize events at 1 ms spacing = one simulated second; settle once per 16 ms.
+        let rasters_before = preview.paint.rasters;
+        // 1000 resize events, one per millisecond: a second of pointer motion.
         for i in 0..1000i32 {
-            preview.clock = at(i as u64);
-            preview.show(frame_for(i));
-            if i % 16 == 15 {
-                preview.settle();
-            }
+            preview.show(Rect {
+                w: FRAME.w + i + 1,
+                h: FRAME.h + i + 1,
+                ..FRAME
+            });
         }
-        let rasters = preview.rasters - rasters_before;
-        assert!(
-            rasters <= 70,
-            "one second of outline resize: {rasters} rasters (budget 70)"
-        );
-        // Final settle after the last event: the ring must land on the last frame.
-        preview.clock = at(1008);
-        preview.settle();
-        let last = frame_for(999);
         assert_eq!(
-            preview
-                .shown
-                .map(|s| (s.frame.x, s.frame.y, s.frame.w, s.frame.h)),
-            Some((last.x, last.y, last.w, last.h)),
-            "no stale trailing edge after the final event ({rasters} rasters)"
+            preview.paint.rasters - rasters_before,
+            0,
+            "one second of outline resize rasterises nothing"
         );
+        let last = Rect {
+            w: FRAME.w + 1000,
+            h: FRAME.h + 1000,
+            ..FRAME
+        };
         assert_eq!(
-            preview.key.map(|k| (k.w, k.h)),
+            preview.shown.map(|s| (s.w, s.h)),
             Some((last.w, last.h)),
-            "cached ring matches the last frame ({rasters} rasters)"
+            "the ring lands on the last frame"
+        );
+        assert_eq!(
+            preview.paint.key.map(|k| (k.1, k.2)),
+            Some((last.w, last.h)),
+            "the geometry key matches the last frame"
         );
     }
 
     #[test]
-    fn paced_resize_reports_only_real_changes() {
+    fn a_frame_too_small_for_tiles_takes_the_exact_path() {
         let mut preview = SnapPreview::default();
-        let base = std::time::Instant::now();
-        preview.clock = Some(base);
-        preview.show(FRAME);
-        let resized = Rect {
-            w: FRAME.w + 1,
+        let small = Rect {
+            w: 15,
+            h: 12,
             ..FRAME
         };
-        assert!(
-            preview.show(resized),
-            "the first deferred frame is owed a paint"
+        assert!(preview.show(small));
+        assert!(preview.paint.layout.is_none());
+        assert!(!preview.paint.strips.is_empty());
+        assert_eq!(preview.paint.rasters, 1);
+        assert!(preview.show(Rect { w: 16, ..small }));
+        assert_eq!(
+            preview.paint.rasters, 2,
+            "exact strips are rebuilt per size"
         );
-        assert!(
-            !preview.show(resized),
-            "the same deferred frame adds no paint: the pending one already owes it"
-        );
-        assert!(preview.is_visible());
-        let newer = Rect {
-            w: FRAME.w + 2,
-            ..FRAME
-        };
-        assert!(preview.show(newer), "a new deferred frame is owed a paint");
-        preview.settle();
-        assert_eq!(preview.shown.map(|s| s.frame.w), Some(newer.w));
+        assert!(preview.show(FRAME));
+        assert!(preview.paint.layout.is_some(), "a big frame is tiled again");
+        assert_eq!(preview.paint.rasters, 3, "and its tiles are built");
     }
 
     #[test]
@@ -487,14 +577,14 @@ mod tests {
     }
 
     #[test]
-    fn hide_clears_buffers_and_reports_only_real_changes() {
+    fn hide_drops_the_tiles_and_reports_only_real_changes() {
         let mut preview = SnapPreview::default();
         assert!(!preview.hide(), "hiding a hidden preview is a no-op");
         preview.show(FRAME);
         assert!(preview.hide());
-        assert!(preview.strips.is_empty());
+        assert!(preview.paint.corners.is_empty());
+        assert!(preview.paint.key.is_none());
         assert!(preview.shown.is_none());
-        assert!(preview.key.is_none());
     }
 
     #[test]
@@ -505,17 +595,19 @@ mod tests {
         assert!(preview.set_accent(0x00ef_4048));
         assert!(preview.shown.is_none());
         preview.show(FRAME);
-        let rasters = preview.rasters;
+        let rasters = preview.paint.rasters;
         assert!(preview.set_accent(0x0011_2233));
-        assert_eq!(preview.rasters, rasters + 1);
-        assert_eq!(preview.key.map(|k| k.rgb), Some(0x0011_2233));
-        assert!(!preview.strips.is_empty());
+        assert_eq!(preview.paint.rasters, rasters + 1);
+        assert_eq!(
+            preview.paint.key.map(|k| k.0),
+            Some(ring_style(0x0011_2233))
+        );
     }
 
     #[test]
     fn ring_is_rounded_and_degenerate_frames_draw_nothing() {
         // Corner pixel sits outside the 8px arc; the mid-edge pixel is on the 2px band.
-        let rgba = outline::outline_rgba(
+        let rgba = flamewm_render_core::outline::outline_rgba(
             300,
             200,
             PREVIEW_RADIUS,
@@ -527,6 +619,9 @@ mod tests {
         assert_eq!(alpha(0, 0), 0, "rounded corner is transparent");
         assert_eq!(alpha(150, 0), 255, "top edge is the accent border");
         assert_eq!(alpha(150, 100), 0, "fill stays transparent");
-        assert!(ring_strips(Rect { w: 0, ..FRAME }, 0).is_empty());
+        let mut paint = RingPaint::default();
+        paint.set(ring_style(0x003d_aee9), 0, 200);
+        assert!(paint.rects((0, 0)).is_empty());
+        assert!(paint.layout.is_none());
     }
 }

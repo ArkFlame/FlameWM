@@ -433,6 +433,15 @@ pub struct State {
     /// True from a lock request until unlock. It outlives the locker: a locker that dies leaves
     /// the output blank and the keyboard unfocused, never the desktop.
     pub session_locked: bool,
+    /// A captured-cursor owner changed inside smithay's pointer dispatch (`cursor_image` fires
+    /// while `PointerHandle` holds its inner mutex). The capture re-sync must not re-enter the
+    /// pointer from that callback: it locks the same mutex and deadlocks the main thread (the
+    /// watchdog caught exactly that, `futex_do_wait`). The flag defers it to `drain_capture_resync`.
+    pub capture_resync_pending: bool,
+    /// The surface the compositor last delivered pointer focus to (None: no focus). Read by the
+    /// `cursor_image` callback, which runs under smithay's pointer mutex and cannot ask the pointer.
+    pub pointer_focus_surface:
+        Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
     /// `zwlr_screencopy` copies waiting for the next render's readback.
     pub screencopy_pending: Vec<crate::screencopy::PendingCopy>,
     pub xdg_shell: XdgShellState,
@@ -714,6 +723,8 @@ impl State {
             locked_outputs,
             lock_cover: crate::lock_cover::LockCover::default(),
             session_locked: false,
+            capture_resync_pending: false,
+            pointer_focus_surface: None,
             screencopy_pending: Vec::new(),
             display,
             loop_signal,
@@ -1264,8 +1275,6 @@ impl State {
     /// Sends the configure a resize grab deferred. Called once per paint, so a burst of pointer
     /// motion between frames costs one configure.
     pub fn flush_pending_configure(&mut self) {
-        // Same once-per-frame point: apply a ring frame the resize pacing deferred.
-        self.snap_preview.settle();
         // A client that acked off the commit path still gets exactly one final paint; an
         // unresponsive one is recovered by the bounded timer below.
         self.settle_geometry_transaction(Instant::now());

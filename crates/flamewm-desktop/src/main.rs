@@ -397,6 +397,9 @@ pub fn main() -> Result<(), String> {
     register_menu_popup_wake(&mut reactor, &state_cell);
     register_trash_wake(&mut reactor, &state_cell);
     register_drop_dialog_wakes(&mut reactor, &state_cell);
+    // Deferred marquee rect (MarqueeWire coalescing): the flush turn arms this slot with
+    // `MarqueeLink::next_flush_at`, so the loop wakes exactly when the deferred rect is due.
+    let marquee_wake = reactor.owned_wake_deadline();
     let geometry_slot = WindowGeometrySlot::default();
     // Armed while a menu or the delete confirm is open: root presses reach the close path.
     let press_watch = RawPressWatch::default();
@@ -486,6 +489,7 @@ pub fn main() -> Result<(), String> {
         },
         {
             let flush_cell = std::rc::Rc::clone(&state_cell);
+            let marquee_wake = marquee_wake.clone();
             let panels_flag = std::rc::Rc::clone(&panels_dirty);
             let reactor_watch = std::rc::Rc::clone(&press_watch);
             let popup_dispatcher = workspace_mutations.clone();
@@ -554,9 +558,13 @@ pub fn main() -> Result<(), String> {
                 if let Err(error) = drop_dialog::poll(&mut state) {
                     eprintln!("desktop: drop dialog progress failed (continuing): {error}");
                 }
+                // Deliver a coalesced band rect whose frame interval has passed, then arm the
+                // loop wake for the next deferred one (None clears the slot).
+                state.marquee.flush_pending();
                 if let Err(error) = apply_pending_rubber(document, &mut state) {
                     eprintln!("desktop: rubber update failed (continuing): {error}");
                 }
+                marquee_wake.set(state.marquee.next_flush_at());
                 if let Err(error) = drag::apply_pending_motion(document, &mut state) {
                     eprintln!("desktop: drag ghost update failed (continuing): {error}");
                 }

@@ -96,6 +96,9 @@
 # `FLAMEWM-SESSION-CHAIN ... stage=<s> cause=<tokens> blast_radius=works:<tokens>|degraded:<tokens>` record to
 # session-chain.log; only an exhausted chain returns non-zero. A time-boxed state file stops a
 # display manager that keeps restarting a crashing session from looping through the chain forever.
+# Runtime crashes: a drm compositor that dies by signal (134/135/139) after `stage=presented` is restarted
+# up to 2 times per 10 minutes (`stage=drm status=restart cause=runtime_crash`), only after the old
+# process is reaped. A healthy run that ends on an ordinary code is `status=ok cause=ran_then_exit`.
 # UNBUILT: no cargo/build/test was run in this unit; verification belongs to the orchestrator.
 #
 # POSIX entry guard: `sh <script>` (dash on Ubuntu/Debian/antiX/MX) must not run bash-only syntax.
@@ -129,6 +132,9 @@ else
 fi
 CHAIN_LOG=""
 CHAIN_STATE=""
+# Runtime-crash restart budget (DRM stage only): "window_start_epoch count". Separate from the
+# crash-loop guard above so a healthy long run never spends the startup budget.
+CHAIN_RESTART_STATE=""
 if [[ -n "$CHAIN_CACHE_DIR" ]] && mkdir -p "$CHAIN_CACHE_DIR" 2>/dev/null \
     && [[ -d "$CHAIN_CACHE_DIR" && -w "$CHAIN_CACHE_DIR" ]]; then
     if ( umask 077; : >>"$CHAIN_CACHE_DIR/session-chain.log" ) 2>/dev/null; then
@@ -136,6 +142,7 @@ if [[ -n "$CHAIN_CACHE_DIR" ]] && mkdir -p "$CHAIN_CACHE_DIR" 2>/dev/null \
         chmod 600 "$CHAIN_LOG" 2>/dev/null || :
     fi
     CHAIN_STATE="$CHAIN_CACHE_DIR/session-chain.state"
+    CHAIN_RESTART_STATE="$CHAIN_CACHE_DIR/session-restart.state"
 fi
 CHAIN_GUARD_WINDOW_S="${FLAMEWM_CHAIN_GUARD_WINDOW_S:-60}"
 CHAIN_GUARD_MAX="${FLAMEWM_CHAIN_GUARD_MAX:-3}"
@@ -184,6 +191,8 @@ chain_record() { # stage status cause code works degraded [extra]
     local line prefix
     prefix="$(date '+%F %T' 2>/dev/null)"
     line="$prefix FLAMEWM-SESSION-CHAIN stage=$1 status=$2 cause=$3 code=$4 blast_radius=works:$5|degraded:$6 ms=$(chain_ms)"
+    # ms is session-relative; stage_ms is the duration of the stage this record closes (when known).
+    [[ -n "${CHAIN_STAGE_MS:-}" ]] && line+=" stage_ms=$CHAIN_STAGE_MS"
     [[ -n "${7:-}" ]] && line+=" detail=$7"
     printf '%s\n' "$line" >&2
     [[ -n "$CHAIN_LOG" ]] && printf '%s\n' "$line" >>"$CHAIN_LOG" 2>/dev/null || :
@@ -209,6 +218,118 @@ chain_guard_trip() {
 }
 chain_clear_guard() { [[ -n "$CHAIN_STATE" ]] && rm -f "$CHAIN_STATE" 2>/dev/null || :; }
 
+# ---- Runtime-crash restart for the DRM stage ----------------------------------------------------
+# A compositor that dies by signal (ABRT from the freeze watchdog or an assert, SEGV, BUS) AFTER it
+# presented its first frame was a healthy session that crashed: restart the same DRM stage, at most
+# RESTART_MAX times per RESTART_WINDOW_S. Startup failures (before `presented`), clean exits, logout and
+# every non-DRM stage keep the existing fallthrough. The decision block below is pure (no I/O) and is
+# extracted by scripts/tests/session-runtime-restart.sh; keep its markers.
+# BEGIN runtime-restart-decision
+RESTART_WINDOW_S=600
+RESTART_MAX=2
+RESTART_HEALTHY_S=600
+RESTART_CRASH_RCS=" 134 135 139 "
+# Pure decision. Args: stage rc presented(0|1) logout(0|1) stage_elapsed_s window_start count now.
+# Prints `restart <window_start> <count>` (exit 0) or `stop <reason>` (exit 1).
+runtime_restart_decision() {
+    local stage="$1" rc="$2" presented="$3" logout="$4" elapsed="$5" wstart="$6" count="$7" now="$8"
+    [[ "$stage" == drm ]] || { printf 'stop not_drm'; return 1; }
+    [[ "$logout" == 1 ]] && { printf 'stop logout'; return 1; }
+    [[ "$RESTART_CRASH_RCS" == *" $rc "* ]] || { printf 'stop not_crash rc=%s' "$rc"; return 1; }
+    [[ "$presented" == 1 ]] || { printf 'stop before_presented'; return 1; }
+    # A stage that stayed up for the healthy span, or a window that expired, starts a fresh budget.
+    if (( elapsed >= RESTART_HEALTHY_S || now - wstart > RESTART_WINDOW_S )); then
+        wstart="$now"; count=0
+    fi
+    if (( count >= RESTART_MAX )); then printf 'stop budget_exhausted count=%s' "$count"; return 1; fi
+    printf 'restart %s %s' "$wstart" "$(( count + 1 ))"
+}
+# END runtime-restart-decision
+
+# Reads the persisted budget into RESTART_WSTART / RESTART_COUNT (0 0 when absent or unreadable).
+chain_restart_state_read() {
+    local a="" b=""
+    RESTART_WSTART=0; RESTART_COUNT=0
+    [[ -n "$CHAIN_RESTART_STATE" && -r "$CHAIN_RESTART_STATE" ]] || return 0
+    read -r a b < "$CHAIN_RESTART_STATE" 2>/dev/null || return 0
+    if [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]]; then RESTART_WSTART="$a"; RESTART_COUNT="$b"; fi
+    return 0
+}
+
+# Did this run reach `stage=presented`? The stage's log is rotated at its own start, so the current
+# log holds the stage that just exited.
+chain_stage_presented() {
+    [[ -n "$CHAIN_CACHE_DIR" && -f "$CHAIN_CACHE_DIR/wayland-session.log" ]] || return 1
+    grep -aqF 'FLAMEWM-WAYLAND-STARTUP stage=presented status=ok code=8' "$CHAIN_CACHE_DIR/wayland-session.log"
+}
+
+# Bounded reap of every owned descendant (the crashed compositor included). A restart is only
+# allowed when none is left, so the old process never shares DRM master or the VT with the new one.
+chain_reap_owned() {
+    local i pid left
+    chain_cleanup "${FLAMEWM_SESSION_CLEANUP_GRACE_S:-3}"
+    for (( i = 0; i < 50; i++ )); do
+        left=0
+        while IFS= read -r pid; do
+            if [[ -n "$pid" && "$pid" != "$$" ]] && kill -s 0 "$pid" 2>/dev/null; then left=1; break; fi
+        done < <(chain_descendants | sort -un)
+        (( left == 0 )) && return 0
+        chain_pause 0.1
+    done
+    return 1
+}
+
+# Called after a DRM stage exits non-zero. Returns 0 when the stage should be relaunched (the old
+# compositor is reaped and the budget is recorded), 1 otherwise. Args: rc stage_elapsed_s.
+runtime_restart_try() {
+    local rc="$1" elapsed="$2" presented=0 decision verb new_start new_count now
+    chain_stage_presented && presented=1
+    chain_restart_state_read
+    now="$(date +%s)"
+    decision="$(runtime_restart_decision drm "$rc" "$presented" 0 "$elapsed" "$RESTART_WSTART" "$RESTART_COUNT" "$now")" \
+        || return 1
+    read -r verb new_start new_count <<< "$decision"
+    [[ "$verb" == restart ]] || return 1
+    # Persist the budget before relaunching: a state write failure must not allow an unbounded loop.
+    ( umask 077; printf '%s %s\n' "$new_start" "$new_count" > "$CHAIN_RESTART_STATE" ) 2>/dev/null || return 1
+    chain_reap_owned || return 1
+    chain_record drm restart runtime_crash "$rc" "$(chain_works drm)" "$(chain_degraded drm)" \
+        "attempt=$new_count,of=$RESTART_MAX,window_s=$RESTART_WINDOW_S"
+    return 0
+}
+
+# BEGIN ran-then-exit-decision (pure; scripts/tests/session-runtime-restart.sh extracts this block)
+# A stage that ran past the guard window, reached readiness and then ended with an ordinary non-signal
+# code was a healthy session that ended: record it as ok and stop the chain without the recovery
+# screen. Signal exits (>127) keep the crash path. Args: elapsed_s window_s reached(0|1) rc.
+# Exit 0 = ran then exit; exit 1 = not applicable.
+ran_then_exit_decision() {
+    local elapsed="$1" window="$2" reached="$3" rc="$4"
+    [[ "$reached" == 1 ]] || return 1
+    [[ "$window" =~ ^[0-9]+$ && "$elapsed" =~ ^[0-9]+$ && "$rc" =~ ^[0-9]+$ ]] || return 1
+    (( rc >= 1 && rc <= 127 )) || return 1
+    (( elapsed > window ))
+}
+# END ran-then-exit-decision
+
+# Did this stage reach `stage=ready` (event loop up) or `presented` (first flip done)?
+chain_stage_reached() {
+    [[ -n "$CHAIN_CACHE_DIR" && -f "$CHAIN_CACHE_DIR/wayland-session.log" ]] || return 1
+    grep -aqF -e 'FLAMEWM-WAYLAND-STARTUP stage=ready status=ok code=6' \
+        -e 'FLAMEWM-WAYLAND-STARTUP stage=presented status=ok code=8' "$CHAIN_CACHE_DIR/wayland-session.log"
+}
+
+# Last raw stderr line of the stage's log, sanitized for a single key=value detail token.
+chain_last_stderr() {
+    local line=""
+    [[ -n "$CHAIN_CACHE_DIR" && -f "$CHAIN_CACHE_DIR/wayland-session.log" ]] || { printf 'none'; return 0; }
+    line="$(grep -av -e '^[0-9]\{4\}-[0-9][0-9]-[0-9][0-9] ' -e '^FLAMEWM-WAYLAND-STARTUP ' \
+        "$CHAIN_CACHE_DIR/wayland-session.log" 2>/dev/null | tail -n 1)"
+    line="${line//[^A-Za-z0-9._:\/()+-]/_}"
+    [[ -n "$line" ]] || line=none
+    printf '%s' "${line:0:120}"
+}
+
 chain_forward() {
     local sig="$1"
     [[ -n "$CHAIN_CHILD" ]] && kill -s "$sig" "$CHAIN_CHILD" 2>/dev/null || :
@@ -232,7 +353,9 @@ chain_cause() {
         2) cause="capability_gate" ;;
         3) cause="xwayland_unavailable" ;;
         9) if [[ "$stage" == drm ]]; then cause="drm_master_busy"; else cause="stage_exit"; fi ;;
+        1) cause="exit_rc1" ;;
         124) cause="presentation_timeout" ;;
+        134) cause="abort_sigabrt" ;;
         126) cause="binary_not_executable" ;;
         127) cause="binary_missing" ;;
         129|130|143) cause="signal_logout" ;;
@@ -543,7 +666,7 @@ chain_supervisor() {
     return "$rc"
 }
 chain_supervisor_stages() {
-    local stage rc=1 cause
+    local stage rc=1 cause next_stage stage_t0_ms reached=0
     trap 'chain_on_signal TERM' TERM
     trap 'chain_on_signal INT' INT
     trap 'chain_on_signal HUP' HUP
@@ -574,6 +697,7 @@ chain_supervisor_stages() {
         esac
     done
     for stage in drm nested; do
+        CHAIN_STAGE_MS=""
         # The drm stage takes its seat and devices from logind. Without systemd-logind or elogind
         # (sysvinit/runit, bare startx, SLiM without pam_elogind) it can only fail after its
         # ready timeout, so record the skip and go straight to the next stage.
@@ -592,29 +716,52 @@ chain_supervisor_stages() {
             chain_record nested skip no_verified_parent 0 "$(chain_works nested)" "$(chain_degraded nested)" "next=recovery"
             continue
         fi
-        env FLAMEWM_SESSION_ATTEMPT="$stage" "$0" ${base_args[@]+"${base_args[@]}"} --backend="$stage" & CHAIN_CHILD=$!
-        chain_wait "$CHAIN_CHILD"; rc=$?
-        CHAIN_CHILD=""
-        # The compositor recorded a requested logout before exiting: no recovery dialog, whatever
-        # teardown did to the exit code.
-        if chain_logout_requested; then
-            chain_record "$stage" ok intentional_logout 0 "$(chain_works "$stage")" "none" "chain_stopped"
-            chain_clear_guard
-            return 0
-        fi
-        if (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )); then
-            chain_record "$stage" ok none 0 "$(chain_works "$stage")" "none" "chain_stopped"
-            chain_clear_guard
-            return "$rc"
-        fi
-        # Exit 9 is the compositor's clean "DRM master held elsewhere" code: record a skip, no retry.
+        # Relaunch loop: only a DRM stage that crashed by signal after `presented` is re-entered
+        # (runtime_restart_try decides, and reaps the old compositor first). Everything else breaks out.
+        while :; do
+            stage_t0_ms="$(chain_now_ms)"
+            env FLAMEWM_SESSION_ATTEMPT="$stage" "$0" ${base_args[@]+"${base_args[@]}"} --backend="$stage" & CHAIN_CHILD=$!
+            chain_wait "$CHAIN_CHILD"; rc=$?
+            CHAIN_CHILD=""
+            CHAIN_STAGE_MS=$(( $(chain_now_ms) - stage_t0_ms ))
+            # The compositor recorded a requested logout before exiting: no recovery dialog, whatever
+            # teardown did to the exit code.
+            if chain_logout_requested; then
+                chain_record "$stage" ok intentional_logout 0 "$(chain_works "$stage")" "none" "chain_stopped"
+                chain_clear_guard
+                return 0
+            fi
+            if (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )); then
+                chain_record "$stage" ok none 0 "$(chain_works "$stage")" "none" "chain_stopped"
+                chain_clear_guard
+                return "$rc"
+            fi
+            # Exit 9 is the compositor's clean "DRM master held elsewhere" code: record a skip, no retry.
+            [[ "$stage" == drm ]] && (( rc == 9 )) && break
+            # Healthy run that ended on an ordinary code: ran_then_exit, not a crash. Stop the chain.
+            reached=0
+            chain_stage_reached && reached=1
+            if ran_then_exit_decision "$(( CHAIN_STAGE_MS / 1000 ))" "$CHAIN_GUARD_WINDOW_S" "$reached" "$rc"; then
+                chain_record "$stage" ok ran_then_exit "$rc" "$(chain_works "$stage")" "none" "chain_stopped" \
+                    "ran_s=$(( CHAIN_STAGE_MS / 1000 ))"
+                chain_clear_guard
+                CHAIN_ATTEMPTS=0
+                return 0
+            fi
+            if [[ "$stage" == drm ]] && runtime_restart_try "$rc" "$(( CHAIN_STAGE_MS / 1000 ))"; then
+                continue
+            fi
+            break
+        done
         if [[ "$stage" == drm ]] && (( rc == 9 )); then
             chain_record drm skip drm_master_busy "$rc" "$(chain_works drm)" "$(chain_degraded drm)" "next=nested"
             continue
         fi
         cause="$(chain_cause "$stage" "$rc")"
+        next_stage=recovery
+        [[ "$stage" == drm ]] && next_stage=nested
         chain_record "$stage" fail "$cause" "$rc" "$(chain_works "$stage")" \
-            "$(chain_degraded "$stage")" "next=$stage"
+            "$(chain_degraded "$stage")" "next=$next_stage,last_stderr=$(chain_last_stderr)"
     done
     # Every stage failed or was skipped: rc is the last real exit code, or 1 when none ran.
     (( rc == 0 )) && rc=1
@@ -738,6 +885,10 @@ report_failure() { # reason exit-code [signal] [detail]
     block+=("== flamewm-wayland session failure: $(date '+%F %T' 2>/dev/null)")
     block+=("command: $(session_command)")
     block+=("$reason_line backend=${backend:-unset} binary=${SESSION:-unset} exit=$code signal=$sig elapsed=${elapsed_ms:-0}ms")
+    # Exit 134 / SIGABRT is what the freeze watchdog and asserts produce; the core dump is kept.
+    if [[ "$code" == 134 || "$sig" == ABRT || "$sig" == SIGABRT ]]; then
+        block+=("  core dump kept: coredumpctl info flamewm-wayland   (or: coredumpctl gdb flamewm-wayland)")
+    fi
     # The compositor's own words come first: that is usually the actual cause.
     while IFS= read -r message; do block+=("  $message"); done < <(compositor_messages 2)
     message="$(compositor_failed_stage)"

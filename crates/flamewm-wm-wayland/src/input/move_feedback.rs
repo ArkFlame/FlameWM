@@ -31,10 +31,24 @@ pub(super) fn move_feedback(
     }
 }
 
-/// Whether a paint must rebuild the cached scene. The DRM path reuses the cached elements on
-/// pointer-only paints, so any ring or moved-window change has to force a full rebuild.
-pub(super) const fn needs_scene_rebuild(ring_changed: bool, rect_changed: bool) -> bool {
-    ring_changed || rect_changed
+/// Whether a move motion must rebuild the cached scene. The DRM path reuses the cached elements on
+/// pointer-only paints, so a moved window or a ring change that the scene holds must rebuild it.
+///
+/// In fast mode (`fast`, the cursor-slice ring) a ring that only moves or resizes while it stays
+/// visible is drawn by the cursor-only paint, so it does not rebuild. A ring that appears or
+/// disappears (`ring_toggled`) still rebuilds, and so does a moved window (content mode). The kill
+/// switch keeps the ring in the scene, so any ring change rebuilds, as before.
+pub(super) const fn needs_scene_rebuild(
+    fast: bool,
+    ring_changed: bool,
+    ring_toggled: bool,
+    rect_changed: bool,
+) -> bool {
+    if fast {
+        ring_toggled || rect_changed
+    } else {
+        ring_changed || rect_changed
+    }
 }
 
 /// Rounded delta a move or resize grab applies from its origin to the current pointer sample.
@@ -101,12 +115,28 @@ mod tests {
         assert_eq!(snapped.ring, Some(ZONE));
     }
 
+    /// Kill switch (`FLAMEWM_RESIZE_RING_FAST=0`): the ring lives in the scene, so any ring change
+    /// or moved window rebuilds it.
     #[test]
-    fn scene_rebuilds_on_any_ring_or_rect_change_only() {
-        assert!(needs_scene_rebuild(true, false));
-        assert!(needs_scene_rebuild(false, true));
-        assert!(needs_scene_rebuild(true, true));
-        assert!(!needs_scene_rebuild(false, false));
+    fn kill_switch_rebuilds_on_any_ring_or_rect_change() {
+        assert!(needs_scene_rebuild(false, true, false, false));
+        assert!(needs_scene_rebuild(false, false, false, true));
+        assert!(needs_scene_rebuild(false, true, true, true));
+        assert!(!needs_scene_rebuild(false, false, false, false));
+    }
+
+    /// Fast mode: a ring that moves while visible is a cursor-only paint. Appearing or vanishing
+    /// rings and content-mode window moves still rebuild the scene.
+    #[test]
+    fn fast_ring_move_is_cursor_only_but_toggle_and_window_move_rebuild() {
+        assert!(!needs_scene_rebuild(true, true, false, false), "ring moved");
+        assert!(!needs_scene_rebuild(true, false, false, false), "no change");
+        assert!(
+            needs_scene_rebuild(true, true, true, false),
+            "ring appeared"
+        );
+        assert!(needs_scene_rebuild(true, true, true, true), "ring vanished");
+        assert!(needs_scene_rebuild(true, true, false, true), "window moved");
     }
 
     #[test]

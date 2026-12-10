@@ -90,6 +90,8 @@ chain_record() { # stage status cause code works degraded [extra]
     local line prefix
     prefix="$(date '+%F %T' 2>/dev/null)"
     line="$prefix FLAMEWM-SESSION-CHAIN stage=$1 status=$2 cause=$3 code=$4 blast_radius=works:$5|degraded:$6 ms=$(chain_ms)"
+    # ms is session-relative; stage_ms is the duration of the stage this record closes (when known).
+    [[ -n "${CHAIN_STAGE_MS:-}" ]] && line+=" stage_ms=$CHAIN_STAGE_MS"
     [[ -n "${7:-}" ]] && line+=" detail=$7"
     printf '%s\n' "$line" >&2
     [[ -n "$CHAIN_LOG" ]] && printf '%s\n' "$line" >>"$CHAIN_LOG" 2>/dev/null || :
@@ -116,6 +118,20 @@ chain_guard_trip() {
     (( CHAIN_ATTEMPTS > CHAIN_GUARD_MAX ))
 }
 chain_clear_guard() { [[ -n "$CHAIN_STATE" ]] && rm -f "$CHAIN_STATE" 2>/dev/null || :; }
+
+# BEGIN ran-then-exit-decision (pure; scripts/tests/session-runtime-restart.sh extracts this block)
+# A stage that ran past the guard window, reached readiness and then ended with an ordinary non-signal
+# code was a healthy session that ended: record it as ok and stop the chain without the recovery
+# screen. Signal exits (>127) keep the crash path. Args: elapsed_s window_s reached(0|1) rc.
+# Exit 0 = ran then exit; exit 1 = not applicable.
+ran_then_exit_decision() {
+    local elapsed="$1" window="$2" reached="$3" rc="$4"
+    [[ "$reached" == 1 ]] || return 1
+    [[ "$window" =~ ^[0-9]+$ && "$elapsed" =~ ^[0-9]+$ && "$rc" =~ ^[0-9]+$ ]] || return 1
+    (( rc >= 1 && rc <= 127 )) || return 1
+    (( elapsed > window ))
+}
+# END ran-then-exit-decision
 
 chain_forward() {
     local sig="$1"
@@ -396,10 +412,14 @@ chain_supervisor() {
         return "$rc"
     fi
     for stage in x11 safe; do
+        CHAIN_STAGE_MS=""
+        stage_t0_ms="$(chain_now_ms)"
+        ready_mark=""
         if [[ "$stage" == x11 ]]; then
             # Missing NEEDED libraries skip this backend; the chain then picks safe mode.
             if preflight_libs "$SESSION"; then
-                env FLAMEWM_SESSION_ATTEMPT=x11 "$0" "$@" & CHAIN_CHILD=$!
+                if [[ -n "$CHAIN_CACHE_DIR" ]]; then ready_mark="$CHAIN_CACHE_DIR/x11-ready.$$"; rm -f "$ready_mark" 2>/dev/null || :; fi
+                env FLAMEWM_SESSION_ATTEMPT=x11 FLAMEWM_SESSION_CHAIN_READY_MARK="$ready_mark" "$0" "$@" & CHAIN_CHILD=$!
                 chain_wait "$CHAIN_CHILD"; rc=$?
                 CHAIN_CHILD=""
             else
@@ -409,6 +429,7 @@ chain_supervisor() {
             preflight_libs "$SESSION" || : # record only; safe mode remains the last resort
             run_safe_mode; rc=$?
         fi
+        CHAIN_STAGE_MS=$(( $(chain_now_ms) - stage_t0_ms ))
         # The window manager recorded a requested logout before exiting: no recovery dialog,
         # whatever teardown did to the exit code.
         if chain_logout_requested; then
@@ -419,6 +440,18 @@ chain_supervisor() {
         if (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )); then
             chain_record "$stage" ok none 0 "$(chain_works "$stage")" "none" "chain_stopped"
             chain_clear_guard
+            return 0
+        fi
+        # A healthy run that ended on its own (ordinary exit code, past the guard window, readiness
+        # reached): not a crash loop and not a reason for the recovery screen. Reset the guard.
+        reached=0
+        [[ -n "$ready_mark" && -e "$ready_mark" ]] && reached=1
+        rm -f "$ready_mark" 2>/dev/null || :
+        if ran_then_exit_decision "$(( CHAIN_STAGE_MS / 1000 ))" "$CHAIN_GUARD_WINDOW_S" "$reached" "$rc"; then
+            chain_record "$stage" ok ran_then_exit "$rc" "$(chain_works "$stage")" "none" "chain_stopped" \
+                "ran_s=$(( CHAIN_STAGE_MS / 1000 ))"
+            chain_clear_guard
+            CHAIN_ATTEMPTS=0
             return 0
         fi
         cause="$(chain_cause "$stage" "$rc")"
@@ -619,7 +652,11 @@ if [[ -n "$ready_file" ]]; then
         trap 'exit 0' TERM INT HUP
         spent=0
         while (( spent < READY_TIMEOUT_S * 10 )); do
-            [[ -e "$ready_file" ]] && exit 0
+            if [[ -e "$ready_file" ]]; then
+                # Tell the supervising chain this stage reached readiness (ran-then-exit evidence).
+                [[ -n "${FLAMEWM_SESSION_CHAIN_READY_MARK:-}" ]] && : >"$FLAMEWM_SESSION_CHAIN_READY_MARK" 2>/dev/null
+                exit 0
+            fi
             kill -s 0 "$session_pid" 2>/dev/null || exit 0
             sleep 0.1
             spent=$(( spent + 1 ))

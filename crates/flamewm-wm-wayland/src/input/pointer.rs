@@ -234,6 +234,9 @@ impl State {
         // Set when a grab branch already asked for the scene paint, so the common tail below does
         // not ask again: a second request repeats the resize-pacing computation for nothing.
         let mut painted = false;
+        // Set when a move grab moved a cursor-slice ring without changing the scene: the common tail
+        // then repaints the cursor alone (paced), never a full scene rebuild.
+        let mut ring_paint = false;
         if let Some(grab) = self.grab
             && grab_motion_needs_work(grab_anchor(grab), previous, location)
         {
@@ -309,13 +312,24 @@ impl State {
                             self.pending_configure = Some(id);
                         }
                     }
+                    let ring_was_visible = self.snap_preview.is_visible();
                     let ring_changed = match feedback.ring {
                         Some(ring) => self.snap_preview.show(ring),
                         None => self.snap_preview.hide(),
                     };
-                    if needs_scene_rebuild(ring_changed, rect_changed) {
+                    let ring_toggled = ring_was_visible != self.snap_preview.is_visible();
+                    if needs_scene_rebuild(
+                        self.snap_preview.fast(),
+                        ring_changed,
+                        ring_toggled,
+                        rect_changed,
+                    ) {
                         self.request_paint();
                         painted = true;
+                    } else if ring_changed {
+                        // Fast mode: the ring rides the cursor slice, so a moved ring is a cursor-only
+                        // paint, the same path the resize ring takes.
+                        ring_paint = true;
                     }
                 }
                 Grab::Resize {
@@ -418,10 +432,16 @@ impl State {
         // A grab branch that already requested the scene paint must not repeat the request, and
         // an event at the same point moves no cursor: there is nothing for the frame to show.
         let paint = motion_paint(painted, scene_changed, previous != location);
-        match paint {
-            MotionPaint::Scene => self.request_paint(),
-            MotionPaint::Pointer => self.request_pointer_motion_paint(),
-            MotionPaint::None => {}
+        if ring_paint {
+            // A move grab sets `ring_paint` only with `painted` clear and no scene change, so the
+            // cursor paint is the whole owed frame.
+            self.request_cursor_paint();
+        } else {
+            match paint {
+                MotionPaint::Scene => self.request_paint(),
+                MotionPaint::Pointer => self.request_pointer_motion_paint(),
+                MotionPaint::None => {}
+            }
         }
         // The boundary stays armed for `take_scene_dirty`, which ends the `dispatch_scene` sample.
         // Only a grab branch or the common tail that actually set scene_dirty owes a sample.
@@ -461,10 +481,13 @@ impl State {
     /// idle frame pays one tuple compare. Returns true when the hover target changed and the caller
     /// owes a scene paint.
     pub(crate) fn refocus_under_cursor(&mut self) -> bool {
+        // A captured-cursor owner that changed inside smithay's pointer dispatch re-syncs here,
+        // outside it (see `capture_resync_pending`).
+        let resynced = self.drain_capture_resync();
         let key = (self.model.revision(), self.focus_revision.surfaces);
         // The idle path stops at the compare: the gate inputs below are only read after a change.
         if self.focus_revision.resolved == key || !refocus_enabled() {
-            return false;
+            return resynced;
         }
         let blocked = refocus_blocked(
             self.grab.is_some(),
@@ -474,7 +497,7 @@ impl State {
             self.seat.get_pointer().is_some(),
         );
         if !refocus_due(self.focus_revision.resolved, key, blocked) {
-            return false;
+            return resynced;
         }
         self.focus_revision.resolved = key;
         let location = self.pointer;
@@ -482,7 +505,7 @@ impl State {
         let target = self.pointer_target(location);
         self.pointer_hit = target.managed_hit;
         self.update_pointer_focus(location, target.focus, monotonic_msec());
-        motion_needs_scene(before, target.managed_hit)
+        resynced || motion_needs_scene(before, target.managed_hit)
     }
 
     fn update_pointer_focus_inner(
@@ -528,6 +551,9 @@ impl State {
         if pointer.current_location() == client_location && same_surface {
             return;
         }
+        // The compositor's own record of the pointer focus: `cursor_image` fires inside this
+        // motion with smithay's pointer mutex held and must not ask the pointer for it.
+        self.pointer_focus_surface = focus.as_ref().map(|(surface, _)| surface.clone());
         pointer.motion(
             self,
             focus,

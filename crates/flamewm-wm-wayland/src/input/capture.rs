@@ -279,10 +279,13 @@ impl State {
         if !clamp_enabled() {
             return;
         }
+        // This runs from `SeatHandler::cursor_image`, which smithay also calls from inside
+        // `PointerHandle::motion` (focus change, client exit) while the pointer's inner mutex is
+        // held. Touching the pointer here (`current_focus`, `apply_pointer_capture`) re-locks that
+        // mutex on the same thread and freezes the compositor, so the owner comes from the
+        // compositor's own record of the pointer focus and the re-sync is deferred.
         let owner = if matches!(self.client_cursor_status, CursorImageStatus::Hidden) {
-            self.seat
-                .get_pointer()
-                .and_then(|pointer| pointer.current_focus())
+            self.pointer_focus_surface.clone()
         } else {
             None
         };
@@ -290,8 +293,19 @@ impl State {
         let owned = owner.is_some();
         HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = owner);
         if owned || was_owned {
-            self.apply_pointer_capture();
+            self.capture_resync_pending = true;
+            self.request_cursor_paint();
         }
+    }
+
+    /// Runs the capture re-sync that `on_client_cursor_image` deferred, outside smithay's pointer
+    /// dispatch. True when it ran and the caller owes a paint.
+    pub(crate) fn drain_capture_resync(&mut self) -> bool {
+        if !std::mem::take(&mut self.capture_resync_pending) {
+            return false;
+        }
+        self.apply_pointer_capture();
+        true
     }
 
     /// Starts or re-syncs a capture at once: a pointer outside the captured rect is warped to its
@@ -339,6 +353,35 @@ mod tests {
     use super::*;
 
     const RECT: Rect = Rect::new(100, 50, 640, 480);
+
+    /// `on_client_cursor_image` runs from `SeatHandler::cursor_image`, which smithay calls inside
+    /// `PointerHandle::motion` with the pointer's inner mutex held. Asking the pointer for
+    /// anything there re-locks that mutex on the same thread: the compositor freezes in
+    /// `futex_do_wait` (seen on the Coradir when a game that hid the cursor exited). The body must
+    /// stay free of pointer access; the re-sync is deferred to `drain_capture_resync`.
+    #[test]
+    fn the_cursor_image_callback_never_touches_the_pointer() {
+        let source = include_str!("capture.rs");
+        let start = source
+            .find("pub(crate) fn on_client_cursor_image")
+            .expect("callback present");
+        let end = source[start..]
+            .find("pub(crate) fn drain_capture_resync")
+            .expect("drain present")
+            + start;
+        let body = &source[start..end];
+        for forbidden in ["current_focus(", "apply_pointer_capture(", "get_pointer("] {
+            let code: String = body
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !code.contains(forbidden),
+                "on_client_cursor_image must not call {forbidden}"
+            );
+        }
+    }
 
     fn layout() -> CaptureLayout {
         let out = Rect::new(0, 0, 1920, 1080);

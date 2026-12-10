@@ -145,53 +145,168 @@ pub fn ring_coverage_sdf(
     ((hits * 255 + SAMPLES * SAMPLES / 2) / (SAMPLES * SAMPLES)) as u8
 }
 
-/// The same ring pixels as [`outline_strips`], split into the fewest pieces that cover it: four
-/// straight edges of `thickness` between the corners and four `radius` x `radius` corner tiles.
-/// Their total area is the ring's own footprint, about `2 * thickness * (w + h)` plus the corners,
-/// so a marquee repaints and damages only its outline, never the interior. Pixels match
-/// `outline_strips` exactly; only the covered rectangles differ.
-#[must_use]
-pub fn ring_pieces(
-    width: u32,
-    height: u32,
+/// Largest corner tile: the side two of them take in a 32 767 px frame. A bigger style is never
+/// tiled, so a tile always fits a Wayland buffer.
+const MAX_TILE: u32 = 16_383;
+
+/// One of the four corner tiles of a [`RingOverlay`], named by its corner of the rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl RingCorner {
+    /// Every corner, in the order [`RingLayout::corners`] lists them.
+    pub const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+}
+
+/// A rounded ring drawn as four corner tiles and four straight edges, with geometry that does not
+/// depend on the rectangle's size.
+///
+/// A corner tile is `tile()` = `radius + thickness` pixels square and holds the whole arc and band
+/// of its corner. The four tiles are mirror images of one reference, so every rectangle that
+/// [`Self::fits`] gets the same tiles and a consumer rasterises them once per style. Between the
+/// tiles a straight edge pixel has full coverage, so each edge is one solid colour,
+/// [`Self::edge_rgba`]: a resize only moves the edges. The ring is the outline alone. Nothing inside
+/// the rectangle inset by `tile()` is covered, and the five pieces never overlap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingOverlay {
     radius: u32,
     thickness: u32,
     rgb: u32,
     alpha: u8,
-) -> Vec<OutlineStrip> {
-    if alpha == 0 || thickness == 0 || width == 0 || height == 0 {
-        return Vec::new();
+}
+
+/// Where a [`RingOverlay`] sits in one rectangle, as `(x, y, w, h)` rects relative to its origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingLayout {
+    /// Side of every corner tile.
+    pub tile: u32,
+    /// Top-left origin of each corner tile, in [`RingCorner::ALL`] order.
+    pub corners: [(u32, u32); 4],
+    /// Top, bottom, left and right edges. Top and bottom are empty when `w == 2 * tile`, left and
+    /// right when `h == 2 * tile`.
+    pub edges: [(u32, u32, u32, u32); 4],
+}
+
+impl RingOverlay {
+    /// The ring of `radius` and `thickness` in `rgb` at `alpha`. A radius of 0 or 1 is a plain
+    /// rectangular border and is stored as 0, which draws the same pixels.
+    #[must_use]
+    pub const fn new(radius: u32, thickness: u32, rgb: u32, alpha: u8) -> Self {
+        let radius = if radius <= 1 { 0 } else { radius };
+        Self {
+            radius,
+            thickness,
+            rgb,
+            alpha,
+        }
     }
-    let half = width.min(height) / 2;
-    let t = thickness.min(half);
-    let c = if radius <= 1 { 0 } else { radius.min(half) };
-    let rects: Vec<(u32, u32, u32, u32)> = if c == 0 {
-        vec![
-            (0, 0, width, t),
-            (0, height - t, width, t),
-            (0, t, t, height - 2 * t),
-            (width - t, t, t, height - 2 * t),
-        ]
-    } else {
-        vec![
-            (c, 0, width - 2 * c, t),
-            (c, height - t, width - 2 * c, t),
-            (0, c, t, height - 2 * c),
-            (width - t, c, t, height - 2 * c),
-            (0, 0, c, c),
-            (width - c, 0, c, c),
-            (0, height - c, c, c),
-            (width - c, height - c, c, c),
-        ]
-    };
-    rects
-        .into_iter()
-        .filter(|&(_, _, w, h)| w > 0 && h > 0)
-        .map(|(x, y, w, h)| {
-            let rgba = strip_rgba(width, height, radius, thickness, rgb, alpha, (x, y, w, h));
-            (x, y, w, h, rgba)
+
+    /// Whether the ring draws nothing: no thickness or no alpha.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.thickness == 0 || self.alpha == 0
+    }
+
+    /// Side of a corner tile: the arc plus the band.
+    #[must_use]
+    pub const fn tile(&self) -> u32 {
+        self.radius.saturating_add(self.thickness)
+    }
+
+    /// Whether a `w x h` rectangle takes the tiled layout. Smaller rectangles, and styles whose tile
+    /// exceeds [`MAX_TILE`], take the exact path ([`Self::strips`]) because their tiles would
+    /// overlap.
+    #[must_use]
+    pub const fn fits(&self, w: u32, h: u32) -> bool {
+        let tile = self.tile();
+        !self.is_empty() && tile <= MAX_TILE && w >= 2 * tile && h >= 2 * tile
+    }
+
+    /// The tiled layout in a `w x h` rectangle, or `None` when [`Self::fits`] is false.
+    #[must_use]
+    pub fn layout(&self, w: u32, h: u32) -> Option<RingLayout> {
+        if !self.fits(w, h) {
+            return None;
+        }
+        let tile = self.tile();
+        let t = self.thickness;
+        Some(RingLayout {
+            tile,
+            corners: [(0, 0), (w - tile, 0), (0, h - tile), (w - tile, h - tile)],
+            edges: [
+                (tile, 0, w - 2 * tile, t),
+                (tile, h - t, w - 2 * tile, t),
+                (0, tile, t, h - 2 * tile),
+                (w - t, tile, t, h - 2 * tile),
+            ],
         })
-        .collect()
+    }
+
+    /// Straight-alpha RGBA of one corner tile, `tile()` pixels square. Empty when the style has no
+    /// tile at all ([`Self::fits`] is false for every size).
+    #[must_use]
+    pub fn corner_rgba(&self, corner: RingCorner) -> Vec<u8> {
+        if self.is_empty() || self.tile() > MAX_TILE {
+            return Vec::new();
+        }
+        let side = self.tile();
+        // A 2 * side square holds the arc of every corner that fits: its top-left quadrant is the
+        // tile at any size that fits, so the reference never depends on the real rectangle.
+        let reference = 2 * side;
+        let (r, g, b) = (
+            (self.rgb >> 16) as u8,
+            (self.rgb >> 8) as u8,
+            self.rgb as u8,
+        );
+        let mut out = vec![0_u8; (side * side * 4) as usize];
+        for y in 0..side {
+            for x in 0..side {
+                let (sx, sy) = match corner {
+                    RingCorner::TopLeft => (x, y),
+                    RingCorner::TopRight => (side - 1 - x, y),
+                    RingCorner::BottomLeft => (x, side - 1 - y),
+                    RingCorner::BottomRight => (side - 1 - x, side - 1 - y),
+                };
+                let coverage =
+                    ring_coverage(reference, reference, self.radius, self.thickness, sx, sy);
+                if coverage == 0 {
+                    continue;
+                }
+                let at = ((y * side + x) * 4) as usize;
+                out[at..at + 4].copy_from_slice(&[r, g, b, ring_alpha(self.alpha, coverage)]);
+            }
+        }
+        out
+    }
+
+    /// Straight-alpha RGBA of every straight edge pixel. Its coverage is full, so the alpha is the
+    /// outline alpha and the colour is the whole edge.
+    #[must_use]
+    pub const fn edge_rgba(&self) -> [u8; 4] {
+        [
+            (self.rgb >> 16) as u8,
+            (self.rgb >> 8) as u8,
+            self.rgb as u8,
+            ring_alpha(self.alpha, 255),
+        ]
+    }
+
+    /// The exact perimeter strips of this ring in a `w x h` rectangle: the reference every tiled
+    /// layout must match, and the path for a rectangle that [`Self::fits`] rejects.
+    #[must_use]
+    pub fn strips(&self, w: u32, h: u32) -> Vec<OutlineStrip> {
+        outline_strips(w, h, self.radius, self.thickness, self.rgb, self.alpha)
+    }
 }
 
 /// `width * height * 4` straight-alpha RGBA of the ring, zero where the coverage is 0.
@@ -558,58 +673,226 @@ mod tests {
 }
 
 #[cfg(test)]
-mod ring_piece_tests {
+mod ring_overlay_tests {
     use super::*;
 
-    /// Composites pieces into a full frame so two decompositions can be compared pixel by pixel.
-    fn raster(pieces: &[OutlineStrip], w: u32, h: u32) -> Vec<u8> {
+    /// Every ring shape the layout must handle: a border, the snap radius, a band thicker than the
+    /// arc (where naive edge splits overlap), and a large radius; each at two alphas.
+    fn styles() -> Vec<RingOverlay> {
+        let mut out = Vec::new();
+        for (radius, thickness) in [(0, 1), (1, 2), (2, 2), (8, 2), (3, 5), (16, 9)] {
+            for alpha in [127_u8, 255] {
+                out.push(RingOverlay::new(radius, thickness, 0x0011_2233, alpha));
+            }
+        }
+        out
+    }
+
+    /// Writes `pixel(x, y)` into the `(x0, y0, pw, ph)` rect of a `stride`-px wide RGBA frame.
+    fn paint(
+        frame: &mut [u8],
+        stride: u32,
+        (x0, y0, pw, ph): (u32, u32, u32, u32),
+        pixel: impl Fn(u32, u32) -> [u8; 4],
+    ) {
+        for y in 0..ph {
+            for x in 0..pw {
+                let at = (((y0 + y) * stride + x0 + x) * 4) as usize;
+                frame[at..at + 4].copy_from_slice(&pixel(x, y));
+            }
+        }
+    }
+
+    /// The frame the compositor draws for a tiled layout: four corner tiles, then four solid edges.
+    fn compose(ring: &RingOverlay, w: u32, h: u32) -> Vec<u8> {
+        let layout = ring.layout(w, h).expect("the size fits the tiles");
+        let side = layout.tile;
         let mut frame = vec![0_u8; (w * h * 4) as usize];
-        for (x, y, pw, ph, rgba) in pieces {
-            for py in 0..*ph {
-                for px in 0..*pw {
-                    let src = (py * pw + px) as usize * 4;
-                    let dst = ((y + py) * w + x + px) as usize * 4;
-                    frame[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
-                }
+        for (corner, &at) in RingCorner::ALL.into_iter().zip(&layout.corners) {
+            let tile = ring.corner_rgba(corner);
+            paint(&mut frame, w, (at.0, at.1, side, side), |x, y| {
+                let i = ((y * side + x) * 4) as usize;
+                [tile[i], tile[i + 1], tile[i + 2], tile[i + 3]]
+            });
+        }
+        let edge = ring.edge_rgba();
+        for &(x, y, ew, eh) in &layout.edges {
+            if ew > 0 && eh > 0 {
+                paint(&mut frame, w, (x, y, ew, eh), |_, _| edge);
             }
         }
         frame
     }
 
+    /// The non-empty pieces of a layout: the four tiles, then the non-empty edges.
+    fn pieces(ring: &RingOverlay, w: u32, h: u32) -> Vec<(u32, u32, u32, u32)> {
+        let layout = ring.layout(w, h).expect("the size fits the tiles");
+        let side = layout.tile;
+        let mut out: Vec<_> = layout
+            .corners
+            .iter()
+            .map(|&(x, y)| (x, y, side, side))
+            .collect();
+        out.extend(
+            layout
+                .edges
+                .into_iter()
+                .filter(|&(_, _, ew, eh)| ew > 0 && eh > 0),
+        );
+        out
+    }
+
+    fn overlaps(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> bool {
+        a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+    }
+
     #[test]
-    fn ring_pieces_match_outline_strips_pixel_for_pixel() {
-        for &(w, h, r, t) in &[
-            (40, 30, 8, 2),
-            (1000, 800, 8, 2),
-            (9, 7, 8, 2),
-            (60, 20, 1, 2),
-        ] {
-            let tight = raster(&ring_pieces(w, h, r, t, 0x00ff_ffff, 255), w, h);
-            let wide = raster(&outline_strips(w, h, r, t, 0x00ff_ffff, 255), w, h);
-            assert_eq!(tight, wide, "{w}x{h} r={r} t={t}");
+    fn tiled_layout_matches_outline_strips_pixel_for_pixel() {
+        for ring in styles() {
+            for (w, h) in [(20, 20), (21, 23), (33, 41), (40, 30), (64, 24), (90, 200)] {
+                if !ring.fits(w, h) {
+                    continue;
+                }
+                let reference =
+                    outline_rgba(w, h, ring.radius, ring.thickness, ring.rgb, ring.alpha);
+                assert!(
+                    compose(&ring, w, h) == reference,
+                    "{w}x{h} r{} t{} alpha {}",
+                    ring.radius,
+                    ring.thickness,
+                    ring.alpha
+                );
+            }
         }
     }
 
     #[test]
-    fn ring_pieces_cover_only_the_outline() {
+    fn corner_tiles_are_identical_at_every_size_that_fits() {
+        for ring in styles() {
+            let side = ring.tile() as usize;
+            for (w, h) in [
+                (2 * side, 2 * side),
+                (2 * side + 1, 60),
+                (150, 2 * side),
+                (400, 300),
+            ] {
+                if !ring.fits(w as u32, h as u32) {
+                    continue;
+                }
+                let frame = outline_rgba(
+                    w as u32,
+                    h as u32,
+                    ring.radius,
+                    ring.thickness,
+                    ring.rgb,
+                    ring.alpha,
+                );
+                let crop = |x0: usize, y0: usize| -> Vec<u8> {
+                    let mut out = Vec::with_capacity(side * side * 4);
+                    for y in 0..side {
+                        let at = ((y0 + y) * w + x0) * 4;
+                        out.extend_from_slice(&frame[at..at + side * 4]);
+                    }
+                    out
+                };
+                for corner in RingCorner::ALL {
+                    let (x0, y0) = match corner {
+                        RingCorner::TopLeft => (0, 0),
+                        RingCorner::TopRight => (w - side, 0),
+                        RingCorner::BottomLeft => (0, h - side),
+                        RingCorner::BottomRight => (w - side, h - side),
+                    };
+                    assert!(
+                        crop(x0, y0) == ring.corner_rgba(corner),
+                        "{corner:?} of {w}x{h} r{} t{}",
+                        ring.radius,
+                        ring.thickness
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_never_overlap_and_never_reach_the_interior() {
+        for ring in styles() {
+            for (w, h) in [(40, 30), (60, 20), (1000, 800)] {
+                if !ring.fits(w, h) {
+                    continue;
+                }
+                let all = pieces(&ring, w, h);
+                for (i, a) in all.iter().enumerate() {
+                    for b in &all[i + 1..] {
+                        assert!(!overlaps(*a, *b), "{a:?} overlaps {b:?} at {w}x{h}");
+                    }
+                }
+                let side = ring.tile();
+                let interior = (side, side, w - 2 * side, h - 2 * side);
+                for piece in &all {
+                    assert!(
+                        !overlaps(*piece, interior),
+                        "{piece:?} reaches the interior at {w}x{h}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_ring_covers_a_small_share_of_its_rect() {
+        let ring = RingOverlay::new(8, 2, 0x00ff_ffff, 255);
         let (w, h) = (1000_u32, 800_u32);
-        let pieces = ring_pieces(w, h, 8, 2, 0x00ff_ffff, 255);
-        let area: u64 = pieces
+        let area: u64 = pieces(&ring, w, h)
             .iter()
-            .map(|(_, _, pw, ph, _)| u64::from(*pw) * u64::from(*ph))
+            .map(|&(_, _, pw, ph)| u64::from(pw) * u64::from(ph))
             .sum();
         assert!(
             area * 100 < u64::from(w) * u64::from(h) * 2,
             "covered area {area} must be under 2%"
         );
-        // Nothing reaches the interior: every piece lies in the outer 2px band or an 8px corner.
-        for (x, y, pw, ph, _) in &pieces {
-            let inside_x = *x >= 8 && x + pw <= w - 8;
-            let inside_y = *y >= 8 && y + ph <= h - 8;
-            assert!(
-                !(inside_x && inside_y),
-                "piece {x},{y} {pw}x{ph} reaches the interior"
-            );
-        }
+    }
+
+    #[test]
+    fn rectangles_below_two_tiles_take_the_exact_path() {
+        let ring = RingOverlay::new(8, 2, 0x00ff_ffff, 255);
+        assert!(ring.fits(20, 20), "two tiles of 10 exactly fit");
+        assert!(!ring.fits(19, 40));
+        assert!(!ring.fits(40, 19));
+        assert!(ring.layout(12, 12).is_none());
+        assert!(
+            !RingOverlay::new(8, 0, 0x00ff_ffff, 255).fits(100, 100),
+            "no thickness"
+        );
+        assert!(
+            !RingOverlay::new(8, 2, 0x00ff_ffff, 0).fits(100, 100),
+            "no alpha"
+        );
+        let huge = RingOverlay::new(8, u32::MAX, 0x00ff_ffff, 255);
+        assert!(!huge.fits(u32::MAX, u32::MAX));
+        assert!(huge.corner_rgba(RingCorner::TopLeft).is_empty());
+        assert!(
+            !ring.strips(12, 12).is_empty(),
+            "the exact path still draws it"
+        );
+    }
+
+    #[test]
+    fn radius_zero_and_one_are_one_style() {
+        assert_eq!(
+            RingOverlay::new(1, 2, 0x00ff_ffff, 255),
+            RingOverlay::new(0, 2, 0x00ff_ffff, 255)
+        );
+    }
+
+    #[test]
+    fn edge_colour_is_the_outline_alpha_at_full_coverage() {
+        assert_eq!(
+            RingOverlay::new(8, 2, 0x0011_2233, 127).edge_rgba(),
+            [0x11, 0x22, 0x33, 127]
+        );
+        assert_eq!(
+            RingOverlay::new(8, 2, 0x0011_2233, 255).edge_rgba(),
+            [0x11, 0x22, 0x33, 255]
+        );
     }
 }

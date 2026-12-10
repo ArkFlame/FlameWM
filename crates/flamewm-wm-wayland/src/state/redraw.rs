@@ -193,8 +193,15 @@ impl State {
         // stops, so visuals and final geometry are unchanged.
         // The same gate is the hard ceiling for every scene rebuild (hover, popups, animations): a
         // pending scene repaint is never issued more than 60 times a second, and the newest state
-        // still lands on the trailing edge. Cursor-only motion with a clean scene stays unpaced.
-        if matches!(self.grab, Some(Grab::Resize { .. })) || self.scene_dirty.get() {
+        // still lands on the trailing edge. A visible ring (move, resize or marquee preview) is paced
+        // too: each ring motion is a cursor-slice repaint, one per frame. Cursor-only motion with a
+        // clean scene and no ring stays unpaced.
+        let ring_visible = self.snap_preview.is_visible() || self.desktop_marquee.is_visible();
+        if cursor_paint_paced(
+            matches!(self.grab, Some(Grab::Resize { .. })),
+            self.scene_dirty.get(),
+            ring_visible,
+        ) {
             let now = std::time::Instant::now();
             let mut gate = self.resize_pacing.get();
             gate.set_interval(self.paint_interval());
@@ -463,6 +470,17 @@ impl State {
 /// its paced repaint.
 pub(crate) const fn pointer_motion_needs_frame(host_draws: bool, resizing: bool) -> bool {
     resizing || !host_draws
+}
+
+/// Whether a cursor-only repaint is paced to the frame interval. Resize motion, a pending scene
+/// rebuild and any visible ring (move, resize or marquee preview, all cursor-slice overlays) are
+/// paced, so each costs at most one paint per frame and the trailing edge carries the newest state.
+pub(crate) const fn cursor_paint_paced(
+    resizing: bool,
+    scene_dirty: bool,
+    ring_visible: bool,
+) -> bool {
+    resizing || scene_dirty || ring_visible
 }
 
 /// Pure rule for the `dispatch_scene` probe. Returns `(sample_start, remaining_boundary)`:
@@ -1071,5 +1089,15 @@ mod game_fast_path_tests {
             clock.scrub_due(t0 + Duration::from_millis(1500)),
             "structural event"
         );
+    }
+
+    /// A visible ring paints at most once per frame, like a resize or a scene rebuild. A clean
+    /// scene with no ring keeps the unpaced cursor path.
+    #[test]
+    fn ring_cursor_paints_are_paced_clean_scene_is_not() {
+        assert!(cursor_paint_paced(false, false, true), "ring moved");
+        assert!(cursor_paint_paced(true, false, false), "resize");
+        assert!(cursor_paint_paced(false, true, false), "scene rebuild");
+        assert!(!cursor_paint_paced(false, false, false), "clean pointer");
     }
 }
