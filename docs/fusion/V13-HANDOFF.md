@@ -1,0 +1,10 @@
+# FlameWM V0.0.13 (V13) handoff: P0 presentation recovery, then FUSION
+
+Incident: user tested 0.2.42 on Bay Trail (reboot no help). All visible updates (cursor, menus, app content) arrive ~4 s apart; input executes (folder click causes disk I/O) but pixels stay stale. CPU monitor itself stale. Low CPU is NOT a win. 0.2.42 FAILED; 0.2.43 was built before the sync.rs opt-in edit (pre-recovery diagnostic, do not overwrite); 0.2.44 = 570331db0 (async fence + pacing hold opt-in) is the first recovery candidate. Hardware UNVERIFIED.
+
+Rules: native Claude agents only; one writer per path; one Cargo owner (primary); no per-agent cargo/git; never delete active scratch/logs; deliver every .deb to /run/media/linsaftw/KINGSTON/ with sha256 check; never launch live sessions / steal DRM master; never claim fixed without physical proof (label RECOVERY CANDIDATE - HARDWARE UNVERIFIED). Next revision V0.0.14.
+
+Hypotheses to falsify (trace, do not guess): A fence watch repaints a NEW frame instead of submitting the prepared one (starvation, 2 s guard); B lost wake / orphaned dirty/queued/retry flags; C pageflip never arrives or misattributed (1 s watchdog); D seconds spent in sync/readback/IPC with low CPU; E false no-damage / cursor snapshot / scene cache.
+Required: regression oracle L01-L15 (idle->one motion/click shows result without further input; delayed fence submits same frame; EBUSY per output; stale flip; callback-only debt; multi-output), p50/p95/p99/max gaps, last-good control (bisect .36-.42 by artifact, not by version guess).
+Architecture target: desired/prepared/submitted/presented generations, retained prepared buffer+fence, IN_FENCE_FD when supported, independent callback debt, per-output retry tokens, always rearm pending demand.
+Workstreams after P0: marquee (below windows/panels, zero XWayland uploads for outline-only), hover scoped regions, real lower-z blur, Alt+Tab list/icons, gaming cadence/scanout/cursor plane/VRR, RENDER_PATH_V2 S0-S8, 200+ deduped candidates.
