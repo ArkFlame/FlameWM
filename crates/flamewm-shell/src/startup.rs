@@ -434,6 +434,10 @@ pub(super) fn execute() -> Result<(), String> {
     }
     let mut badge_tick = badge;
     let shared_wake = reactor.wake_deadline();
+    // Tray-only slot: a silent dbusmenu item sends no D-Bus event, so the loop needs its own
+    // one-shot wake at the layout deadline. A separate slot keeps it from clobbering shared_wake.
+    let tray_wake = reactor.owned_wake_deadline();
+    let tray_wake_host = tray_host.clone();
     let run_result = run_surface_runtime_with_reactor_access(
         &mut runtime,
         &mut reactor,
@@ -478,6 +482,13 @@ pub(super) fn execute() -> Result<(), String> {
                     state.sync_polkit(runtime)?;
                     state.sync_bluetooth(runtime)?;
                     state.tick_tray(runtime);
+                    // Re-arm from the post-tick state: a just-started request gets its wake now,
+                    // an answered or expired one clears it, so nothing pending means no wake.
+                    tray_wake.set(
+                        tray_wake_host
+                            .as_ref()
+                            .and_then(|host| host.borrow().next_deadline()),
+                    );
                 }
                 if let Some(host) = notifications.as_ref() {
                     let mut host = host.borrow_mut();

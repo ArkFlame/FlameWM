@@ -23,6 +23,7 @@ const DBUS_SERVICE: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
 const NAME_OWNER_CHANGED: &str = "NameOwnerChanged";
+const NAME_LOST: &str = "NameLost";
 const MAX_NOTIFICATIONS: usize = 64;
 const MAX_UI_UPDATES: usize = 256;
 const MAX_TEXT_BYTES: usize = 8192;
@@ -130,6 +131,35 @@ enum ProviderState {
     Stopped,
     Unavailable,
     Owned,
+}
+
+/// A bus event about the notification well-known name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameEvent<'a> {
+    /// `NameLost` addressed to this connection: another connection took the name.
+    Lost,
+    /// `NameOwnerChanged` for the name. An empty `new` means the name was released.
+    OwnerChanged { old: &'a str, new: &'a str },
+}
+
+/// Pure ownership transition. A `NameLost`, or a handover from one non-empty owner to another,
+/// while we own the name makes it unavailable. Acquisition (empty `old`) and release (empty
+/// `new`) leave the state alone.
+fn name_state_after(state: ProviderState, event: NameEvent<'_>) -> ProviderState {
+    match (state, event) {
+        (ProviderState::Owned, NameEvent::Lost) => ProviderState::Unavailable,
+        (ProviderState::Owned, NameEvent::OwnerChanged { old, new })
+            if !old.is_empty() && !new.is_empty() =>
+        {
+            ProviderState::Unavailable
+        }
+        _ => state,
+    }
+}
+
+/// Pure retry rule for `on_ready`: reacquire only an unavailable name whose owner was released.
+fn retries_name(state: ProviderState, name_freed: bool) -> bool {
+    name_freed && state == ProviderState::Unavailable
 }
 
 /// A nonblocking freedesktop notification owner. It declines the well-known name when another
@@ -295,14 +325,7 @@ impl NotificationProvider {
     pub fn stop(&mut self) -> FlameResult<()> {
         let owned = self.state == ProviderState::Owned;
         self.state = ProviderState::Stopped;
-        let ids: Vec<_> = self.notifications.keys().copied().collect();
-        self.notifications.clear();
-        for id in ids {
-            self.push_update(NotificationUiUpdate::Close {
-                id,
-                reason: NotificationCloseReason::Undefined,
-            });
-        }
+        self.close_all_toasts();
         if !owned {
             return Ok(());
         }
@@ -328,6 +351,7 @@ impl NotificationProvider {
         self.expire(Instant::now())?;
         let mut signals = Vec::new();
         let mut name_freed = false;
+        let was_owned = self.state == ProviderState::Owned;
         let state = &mut self.state;
         let notifications = &mut self.notifications;
         let updates = &mut self.updates;
@@ -336,7 +360,7 @@ impl NotificationProvider {
         let count = self.pump.on_ready(|message| {
             handle_message(
                 message,
-                *state == ProviderState::Owned,
+                &mut *state,
                 notifications,
                 updates,
                 next_id,
@@ -350,7 +374,12 @@ impl NotificationProvider {
             self.pump.send(signal)?;
         }
         self.persist_history();
-        if name_freed && self.state == ProviderState::Unavailable {
+        if was_owned && self.state == ProviderState::Unavailable {
+            // Another connection took the name. We no longer serve it, so toasts we showed are
+            // closed, and their timers go with them (next_deadline reads only active toasts).
+            self.close_all_toasts();
+        }
+        if retries_name(self.state, name_freed) {
             // The previous owner released the notification name; try again instead of leaving the
             // shell without notifications for the rest of the session.
             if let Err(error) = self.start() {
@@ -358,6 +387,18 @@ impl NotificationProvider {
             }
         }
         Ok(count)
+    }
+
+    /// Drops every active toast and reports each as closed for the UI. Emits no D-Bus signal.
+    fn close_all_toasts(&mut self) {
+        let ids: Vec<_> = self.notifications.keys().copied().collect();
+        self.notifications.clear();
+        for id in ids {
+            self.push_update(NotificationUiUpdate::Close {
+                id,
+                reason: NotificationCloseReason::Undefined,
+            });
+        }
     }
 
     /// Removes expired entries and emits the standard `NotificationClosed` signal.
@@ -459,7 +500,7 @@ impl NotificationProvider {
 #[allow(clippy::too_many_arguments)]
 fn handle_message(
     message: &Message,
-    owned: bool,
+    state: &mut ProviderState,
     notifications: &mut BTreeMap<u32, Notification>,
     updates: &mut VecDeque<NotificationUiUpdate>,
     next_id: &mut u32,
@@ -471,20 +512,40 @@ fn handle_message(
     if message.msg_type() == MessageType::Signal
         && message.interface().is_some_and(|v| v == DBUS_INTERFACE)
         && message.path().is_some_and(|v| v == DBUS_PATH)
-        && message.member().is_some_and(|v| v == NAME_OWNER_CHANGED)
     {
-        if let [
-            MessageItem::Str(name),
-            MessageItem::Str(_old_owner),
-            MessageItem::Str(new_owner),
-        ] = message.get_items().as_slice()
-        {
-            if name == NOTIFICATIONS_SERVICE && new_owner.is_empty() {
-                *name_freed = true;
+        let items = message.get_items();
+        if message.member().is_some_and(|v| v == NAME_LOST) {
+            if let [MessageItem::Str(name)] = items.as_slice() {
+                if name == NOTIFICATIONS_SERVICE {
+                    *state = name_state_after(*state, NameEvent::Lost);
+                }
             }
+            return MessageDisposition::Handled;
         }
-        return MessageDisposition::Handled;
+        if message.member().is_some_and(|v| v == NAME_OWNER_CHANGED) {
+            if let [
+                MessageItem::Str(name),
+                MessageItem::Str(old_owner),
+                MessageItem::Str(new_owner),
+            ] = items.as_slice()
+            {
+                if name == NOTIFICATIONS_SERVICE {
+                    *state = name_state_after(
+                        *state,
+                        NameEvent::OwnerChanged {
+                            old: old_owner,
+                            new: new_owner,
+                        },
+                    );
+                    if new_owner.is_empty() {
+                        *name_freed = true;
+                    }
+                }
+            }
+            return MessageDisposition::Handled;
+        }
     }
+    let owned = *state == ProviderState::Owned;
     if message.msg_type() != MessageType::MethodCall
         || message.path().is_none_or(|path| path != NOTIFICATIONS_PATH)
         || message

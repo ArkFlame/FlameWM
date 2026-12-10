@@ -1,5 +1,58 @@
 use super::*;
 
+#[test]
+fn losing_the_name_then_its_release_retries_reacquisition() {
+    let owned = ProviderState::Owned;
+    // A rival requested the name with REPLACE_EXISTING: NameLost arrives while we own it.
+    let lost = name_state_after(owned, NameEvent::Lost);
+    assert_eq!(lost, ProviderState::Unavailable);
+    // A handover between two non-empty owners is the same loss, reported via NameOwnerChanged.
+    let handed_over = name_state_after(
+        owned,
+        NameEvent::OwnerChanged {
+            old: ":1.10",
+            new: ":1.42",
+        },
+    );
+    assert_eq!(handed_over, ProviderState::Unavailable);
+    // While unavailable, the rival's exit releases the name: that is the retry trigger.
+    assert!(!retries_name(lost, false));
+    assert!(retries_name(lost, true));
+    // Owned never retries, and acquisition (empty old owner) does not flip state.
+    assert!(!retries_name(owned, true));
+    assert_eq!(
+        name_state_after(
+            ProviderState::Stopped,
+            NameEvent::OwnerChanged {
+                old: "",
+                new: ":1.7",
+            },
+        ),
+        ProviderState::Stopped
+    );
+    assert_eq!(
+        name_state_after(
+            owned,
+            NameEvent::OwnerChanged {
+                old: "",
+                new: ":1.7",
+            },
+        ),
+        owned
+    );
+    // Release by the rival (new owner empty) must not itself change ownership; it only sets name_freed.
+    assert_eq!(
+        name_state_after(
+            lost,
+            NameEvent::OwnerChanged {
+                old: ":1.42",
+                new: "",
+            },
+        ),
+        lost
+    );
+}
+
 fn hints(items: Vec<(String, MessageItem)>) -> dbus::arg::messageitem::MessageItemDict {
     let dict = MessageItem::from_dict(items.into_iter().map(Ok::<_, ()>)).unwrap();
     let MessageItem::Dict(dict) = dict else {
@@ -541,7 +594,7 @@ impl Inbox {
     fn notify(&mut self, app: &str, summary: &str, urgency: u8) -> MessageDisposition {
         handle_message(
             &notify_call(app, summary, urgency),
-            true,
+            &mut ProviderState::Owned,
             &mut self.notifications,
             &mut self.updates,
             &mut self.next_id,
@@ -632,7 +685,7 @@ fn transient_skips_history_and_markup_is_stripped_on_notify() {
     assert!(matches!(
         handle_message(
             &call,
-            true,
+            &mut ProviderState::Owned,
             &mut inbox.notifications,
             &mut inbox.updates,
             &mut inbox.next_id,

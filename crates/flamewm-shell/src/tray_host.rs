@@ -7,6 +7,7 @@
 //! secondary = `ContextMenu`.
 
 use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
 use flamewm_api::Point;
 use flamewm_dbus_reactor::BusWatch;
@@ -134,11 +135,32 @@ pub struct TrayMenuOpen {
     pub pointer: Point,
 }
 
+/// How long a right-click waits for its item's `GetLayout` reply before falling back to the
+/// item's own `ContextMenu` call. An item that never answers must not swallow the click.
+pub const MENU_LAYOUT_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Pure deadline policy: `true` once a pending layout has waited at least `MENU_LAYOUT_DEADLINE`.
+#[must_use]
+pub fn layout_wait_expired(elapsed: Duration) -> bool {
+    elapsed >= MENU_LAYOUT_DEADLINE
+}
+
+/// Slack past `MENU_LAYOUT_DEADLINE` so the one-shot wake lands strictly after the deadline.
+pub const MENU_LAYOUT_WAKE_MARGIN: Duration = Duration::from_millis(10);
+
+/// Pure next-wake policy: no pending layout means no wake (zero idle wakeups); a pending layout
+/// wakes the loop once, just after its deadline, so a silent item expires without any D-Bus event.
+#[must_use]
+pub fn next_layout_wake(pending_since: Option<Instant>) -> Option<Instant> {
+    pending_since?.checked_add(MENU_LAYOUT_DEADLINE + MENU_LAYOUT_WAKE_MARGIN)
+}
+
 /// A right-click waiting for its item's `GetLayout` reply.
 struct MenuRequest {
     key: ItemKey,
     menu_path: String,
     pointer: Point,
+    requested_at: Instant,
 }
 
 /// Converts one `ARGB32` (network order) pixmap to straight RGBA8 for the UI document.
@@ -211,6 +233,42 @@ fn tray_degrade_cause(startup: &TrayStartup) -> Option<String> {
         TrayStartup::WatcherUnavailable(message) => {
             Some(format!("StatusNotifier watcher unavailable: {message}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tray_menu_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn layout_wait_gives_up_exactly_at_the_deadline() {
+        assert!(!layout_wait_expired(Duration::ZERO));
+        assert!(!layout_wait_expired(
+            MENU_LAYOUT_DEADLINE - Duration::from_millis(1)
+        ));
+        assert!(layout_wait_expired(MENU_LAYOUT_DEADLINE));
+        assert!(layout_wait_expired(
+            MENU_LAYOUT_DEADLINE + Duration::from_secs(60)
+        ));
+        assert_eq!(MENU_LAYOUT_DEADLINE, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn idle_tray_arms_no_wake() {
+        assert_eq!(next_layout_wake(None), None);
+    }
+
+    #[test]
+    fn pending_layout_wakes_once_just_after_its_deadline() {
+        let requested = Instant::now();
+        let wake = next_layout_wake(Some(requested)).expect("wake for pending layout");
+        let delay = wake.duration_since(requested);
+        assert_eq!(delay, MENU_LAYOUT_DEADLINE + MENU_LAYOUT_WAKE_MARGIN);
+        // The wake itself must satisfy the expiry policy, or the loop would wake without expiring.
+        assert!(layout_wait_expired(delay));
+        assert!(!layout_wait_expired(
+            delay - MENU_LAYOUT_WAKE_MARGIN - Duration::from_millis(1)
+        ));
     }
 }
 
@@ -318,11 +376,31 @@ impl TrayHost {
         self.dirty = true;
     }
 
-    /// Takes the layout of a pending right-click. A malformed or empty layout, or a failed
-    /// `GetLayout`, falls back to the item's own `ContextMenu` call.
+    /// When the loop must next run for a pending right-click layout, or `None` when nothing is
+    /// pending. The shell tick arms its one-shot reactor wake from this value.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        next_layout_wake(
+            self.menu_request
+                .as_ref()
+                .map(|request| request.requested_at),
+        )
+    }
+
+    /// Takes the layout of a pending right-click. A malformed or empty layout, a failed
+    /// `GetLayout`, or a layout still missing after `MENU_LAYOUT_DEADLINE` falls back to the
+    /// item's own `ContextMenu` call.
     pub fn take_menu_ready(&mut self) -> Option<TrayMenuOpen> {
-        let key = self.menu_request.as_ref()?.key.clone();
-        let reply = self.watcher.take_layout(&key)?;
+        let request = self.menu_request.as_ref()?;
+        let reply = match self.watcher.take_layout(&request.key) {
+            Some(reply) => reply,
+            None if layout_wait_expired(request.requested_at.elapsed()) => {
+                // The item stayed silent: forget its request so a late reply is discarded.
+                self.watcher.cancel_layout(&request.key);
+                LayoutReply::Failed
+            }
+            None => return None,
+        };
         let request = self.menu_request.take()?;
         let rows = match reply {
             LayoutReply::Menu(node) => top_level_rows(&parse_layout(&node)),
@@ -409,6 +487,7 @@ impl TrayHost {
                         key,
                         menu_path: path,
                         pointer: Point { x, y },
+                        requested_at: Instant::now(),
                     });
                     return true;
                 }

@@ -154,18 +154,19 @@ impl TrayWatcher {
             })?
             .append3(0i32, -1i32, Vec::<String>::new());
         let serial = self.pump.send(call)?;
-        self.state.layouts.remove(key);
-        let pending = Pending::Layout(key.clone());
-        self.state
-            .pending
-            .retain(|_, existing| existing != &pending);
-        self.state.pending.insert(serial, pending);
+        self.state.begin_layout(key, serial);
         Ok(())
     }
 
     /// Takes the reply to the last `request_layout` for this item, if it has arrived.
     pub fn take_layout(&mut self, key: &ItemKey) -> Option<LayoutReply> {
         self.state.layouts.remove(key)
+    }
+
+    /// Gives up on this item's layout: drops its pending request and any reply, so a late
+    /// answer is discarded instead of retained.
+    pub fn cancel_layout(&mut self, key: &ItemKey) {
+        self.state.cancel_layout(key);
     }
 
     /// Reports a click on dbusmenu entry `id` (`Event(id, "clicked", 0, time)`).
@@ -440,6 +441,23 @@ impl WatcherState {
     }
 }
 
+impl WatcherState {
+    /// Records the one outstanding `GetLayout`. Any other item's pending layout request and
+    /// retained reply are superseded, so at most one `MenuNode` tree is held at a time.
+    fn begin_layout(&mut self, key: &ItemKey, serial: u32) {
+        self.layouts.clear();
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::Layout(_)));
+        self.pending.insert(serial, Pending::Layout(key.clone()));
+    }
+
+    fn cancel_layout(&mut self, key: &ItemKey) {
+        self.layouts.remove(key);
+        self.pending
+            .retain(|_, pending| !matches!(pending, Pending::Layout(existing) if existing == key));
+    }
+}
+
 impl Pending {
     fn key(&self) -> &ItemKey {
         match self {
@@ -689,6 +707,51 @@ fn add_match(pump: &BusPump, rule: &str) -> FlameResult<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod layout_slot_tests {
+    use super::*;
+
+    fn item(service: &str) -> ItemKey {
+        ItemKey::new(service, "/StatusNotifierItem").expect("item key")
+    }
+
+    #[test]
+    fn a_new_layout_request_evicts_the_superseded_items_reply_and_request() {
+        let mut state = WatcherState::default();
+        let first = item(":1.1");
+        let second = item(":1.2");
+
+        state.begin_layout(&first, 10);
+        // The first item answers, and nobody takes the reply before the next right-click.
+        state.pending.remove(&10);
+        state.layouts.insert(first.clone(), LayoutReply::Failed);
+
+        state.begin_layout(&second, 11);
+        assert!(state.layouts.is_empty());
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(
+            state.pending.get(&11),
+            Some(&Pending::Layout(second.clone()))
+        );
+    }
+
+    #[test]
+    fn cancel_drops_the_pending_request_and_any_reply_for_that_item_only() {
+        let mut state = WatcherState::default();
+        let silent = item(":1.3");
+        let other = item(":1.4");
+
+        state.begin_layout(&silent, 20);
+        state.cancel_layout(&silent);
+        assert!(state.pending.is_empty());
+        assert!(state.layouts.is_empty());
+
+        state.begin_layout(&other, 21);
+        state.cancel_layout(&silent);
+        assert_eq!(state.pending.get(&21), Some(&Pending::Layout(other)));
+    }
 }
 
 #[cfg(test)]

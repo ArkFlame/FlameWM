@@ -23,6 +23,12 @@ const OSC_LIMIT: usize = 4096;
 /// Total payload bytes kept across all segments of one OSC. Without it the per-segment and segment-count caps
 /// still allow about 16 MiB per sequence; excess bytes are dropped.
 const OSC_TOTAL_LIMIT: usize = 4096;
+/// `;`-separated parameter groups kept per CSI. A sequence with more is ignored at its final byte, as xterm does.
+const MAX_CSI_GROUPS: usize = 32;
+/// `:`-separated values kept per parameter group. Excess values mark the sequence overflowed.
+const MAX_CSI_SUBPARAMS: usize = 8;
+/// Intermediate bytes (0x20..=0x2f) kept per escape or CSI sequence. Excess marks the sequence overflowed.
+const MAX_INTERMEDIATES: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -48,6 +54,8 @@ pub struct Parser {
     in_number: bool,
     intermediates: Vec<u8>,
     prefix: Option<u8>,
+    /// Set when a group, value or intermediate was dropped for exceeding its cap; the sequence is then not dispatched.
+    overflowed: bool,
     osc: Vec<Vec<u8>>,
     /// Payload bytes kept so far in the current OSC, bounded by `OSC_TOTAL_LIMIT`.
     osc_bytes: usize,
@@ -74,6 +82,7 @@ impl Parser {
             in_number: false,
             intermediates: Vec::new(),
             prefix: None,
+            overflowed: false,
             osc: Vec::new(),
             osc_bytes: 0,
             utf8: Vec::with_capacity(4),
@@ -127,13 +136,26 @@ impl Parser {
         self.in_number = false;
         self.intermediates.clear();
         self.prefix = None;
+        self.overflowed = false;
+    }
+
+    fn push_intermediate(&mut self, byte: u8) {
+        if self.intermediates.len() < MAX_INTERMEDIATES {
+            self.intermediates.push(byte);
+        } else {
+            self.overflowed = true;
+        }
     }
 
     fn finish_value(&mut self) {
         if !self.in_number
             && let Some(group) = self.params.last_mut()
         {
-            group.push(0);
+            if group.len() < MAX_CSI_SUBPARAMS {
+                group.push(0);
+            } else {
+                self.overflowed = true;
+            }
         }
         self.in_number = false;
     }
@@ -143,6 +165,10 @@ impl Parser {
             return;
         };
         if !self.in_number {
+            if group.len() >= MAX_CSI_SUBPARAMS {
+                self.overflowed = true;
+                return;
+            }
             group.push(0);
             self.in_number = true;
         }
@@ -281,7 +307,7 @@ impl Parser {
         match byte {
             0x00..=0x1f => performer.execute(byte),
             0x20..=0x2f => {
-                self.intermediates.push(byte);
+                self.push_intermediate(byte);
                 self.state = State::EscapeIntermediate;
             }
             b'[' => {
@@ -305,10 +331,13 @@ impl Parser {
     fn escape_intermediate(&mut self, byte: u8, performer: &mut impl Perform) {
         match byte {
             0x00..=0x1f => performer.execute(byte),
-            0x20..=0x2f => self.intermediates.push(byte),
+            0x20..=0x2f => self.push_intermediate(byte),
             0x30..=0x7e => {
                 let intermediates = std::mem::take(&mut self.intermediates);
-                performer.esc(&intermediates, byte);
+                if !self.overflowed {
+                    performer.esc(&intermediates, byte);
+                }
+                self.overflowed = false;
                 self.state = State::Ground;
             }
             _ => {}
@@ -331,7 +360,7 @@ impl Parser {
                 self.state = State::CsiParam;
             }
             0x20..=0x2f => {
-                self.intermediates.push(byte);
+                self.push_intermediate(byte);
                 self.state = State::CsiIntermediate;
             }
             0x40..=0x7e => self.dispatch_csi(byte, performer),
@@ -342,6 +371,10 @@ impl Parser {
     fn separator(&mut self, byte: u8) {
         self.finish_value();
         if byte == b';' {
+            if self.params.len() >= MAX_CSI_GROUPS {
+                self.overflowed = true;
+                return;
+            }
             // Reuse a cleared group allocation from an earlier sequence when one is pooled.
             let group = self.spare.pop().unwrap_or_default();
             self.params.push(group);
@@ -356,7 +389,7 @@ impl Parser {
             0x3c..=0x3f => self.state = State::CsiIgnore,
             0x20..=0x2f => {
                 self.finish_value();
-                self.intermediates.push(byte);
+                self.push_intermediate(byte);
                 self.state = State::CsiIntermediate;
             }
             0x40..=0x7e => self.dispatch_csi(byte, performer),
@@ -367,7 +400,7 @@ impl Parser {
     fn csi_intermediate(&mut self, byte: u8, performer: &mut impl Perform) {
         match byte {
             0x00..=0x1f => performer.execute(byte),
-            0x20..=0x2f => self.intermediates.push(byte),
+            0x20..=0x2f => self.push_intermediate(byte),
             0x30..=0x3f => self.state = State::CsiIgnore,
             0x40..=0x7e => self.dispatch_csi(byte, performer),
             _ => {}
@@ -387,15 +420,15 @@ impl Parser {
         if !self.in_number && self.params.last().is_none_or(Vec::is_empty) {
             self.finish_value();
         }
-        performer.csi(
-            self.prefix.take(),
-            &self.params,
-            &self.intermediates,
-            action,
-        );
+        let prefix = self.prefix.take();
+        // A sequence that exceeded a cap is dropped whole, as xterm does, rather than dispatched truncated.
+        if !self.overflowed {
+            performer.csi(prefix, &self.params, &self.intermediates, action);
+        }
         self.reset_params();
         self.intermediates.clear();
         self.in_number = false;
+        self.overflowed = false;
         self.state = State::Ground;
     }
 }
@@ -559,5 +592,79 @@ mod tests {
         let recorder = parse(b"\x1bPq#0;2;0;0;0\x1b\\ok");
         assert_eq!(recorder.printed, "ok");
         assert_eq!(recorder.csi.len(), 0);
+    }
+
+    #[test]
+    fn csi_parameter_flood_is_bounded_and_ignored() {
+        let mut parser = Parser::new();
+        let mut recorder = Recorder::default();
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b';', 1_000_000));
+        parser.advance(&bytes, &mut recorder);
+        assert!(parser.params.len() <= MAX_CSI_GROUPS);
+        assert!(parser.params.iter().all(|g| g.len() <= MAX_CSI_SUBPARAMS));
+        // The overflowed sequence is dropped at its final byte; the next sequence parses normally.
+        parser.advance(b"m\x1b[1m", &mut recorder);
+        assert_eq!(recorder.csi, vec![(None, vec![vec![1]], vec![], b'm')]);
+    }
+
+    #[test]
+    fn subparameter_flood_is_bounded_and_ignored() {
+        let mut parser = Parser::new();
+        let mut recorder = Recorder::default();
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b'1', 1_000));
+        bytes.extend(std::iter::repeat_n(b':', 1_000_000));
+        bytes.push(b'm');
+        parser.advance(&bytes, &mut recorder);
+        assert!(parser.params.iter().all(|g| g.len() <= MAX_CSI_SUBPARAMS));
+        assert!(recorder.csi.is_empty());
+    }
+
+    #[test]
+    fn sixteen_param_sgr_still_dispatches() {
+        let recorder = parse(b"\x1b[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16m");
+        let expected: Vec<Vec<u16>> = (1..=16).map(|v| vec![v]).collect();
+        assert_eq!(recorder.csi, vec![(None, expected, vec![], b'm')]);
+    }
+
+    #[test]
+    fn group_cap_is_exact() {
+        let mut at_cap = b"\x1b[".to_vec();
+        for _ in 0..MAX_CSI_GROUPS - 1 {
+            at_cap.extend_from_slice(b"0;");
+        }
+        at_cap.extend_from_slice(b"0m");
+        assert_eq!(parse(&at_cap).csi.len(), 1);
+
+        let mut over_cap = b"\x1b[".to_vec();
+        for _ in 0..MAX_CSI_GROUPS {
+            over_cap.extend_from_slice(b"0;");
+        }
+        over_cap.extend_from_slice(b"0m");
+        assert!(parse(&over_cap).csi.is_empty());
+    }
+
+    #[test]
+    fn intermediate_flood_is_bounded_and_ignored() {
+        let mut parser = Parser::new();
+        let mut recorder = Recorder::default();
+        let mut bytes = b"\x1b[".to_vec();
+        bytes.extend(std::iter::repeat_n(b'!', 1_000_000));
+        parser.advance(&bytes, &mut recorder);
+        assert!(parser.intermediates.len() <= MAX_INTERMEDIATES);
+        parser.advance(b"q", &mut recorder);
+        assert!(recorder.csi.is_empty());
+
+        // Escape-level flood is bounded and dropped the same way.
+        let mut esc = b"\x1b".to_vec();
+        esc.extend(std::iter::repeat_n(b'!', 1_000_000));
+        esc.push(b'7');
+        let esc_recorder = parse(&esc);
+        assert!(esc_recorder.esc.is_empty());
+
+        // Up to the cap still dispatches.
+        let ok = parse(b"\x1b[ !q");
+        assert_eq!(ok.csi, vec![(None, vec![vec![0]], vec![b' ', b'!'], b'q')]);
     }
 }
