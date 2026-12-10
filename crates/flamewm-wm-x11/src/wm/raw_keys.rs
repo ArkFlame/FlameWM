@@ -411,15 +411,11 @@ impl<C: Connection> Wm<'_, C> {
         } else {
             self.super_tap.release_super(key.keycode, key.time);
         }
-        let switching = self.switcher.is_open();
         if !key.press {
-            // Alt released: the open switcher commits its selection.
-            if switching && state & MOD_ALT == 0 {
-                return self.switcher_commit();
-            }
-            return Ok(());
+            // Chord released: an open switcher commits its selection.
+            return self.switcher_chord_released(state);
         }
-        if switching {
+        if self.switcher.is_open() {
             if raw.claim.take_if_claimed(key.time, key.keycode) {
                 return Ok(());
             }

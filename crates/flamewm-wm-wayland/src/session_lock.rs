@@ -175,9 +175,14 @@ impl SessionLockHandler for State {
                 }
             },
         );
+        // Lock cancels an open switcher (`cancel_switcher`, which does not repaint by itself): the
+        // covered frame must be recomposed so no switcher overlay or stale scanout survives (G28).
+        self.request_redraw();
         // The pre-lock pointer capture and hidden-cursor owner end with the session they belong to.
         // (Kept out of `enter_lock`: the capture state is private to `input::capture`.)
         self.clear_pointer_capture();
+        // A press held across the lock may lose its release to the lock; drop the implicit-grab mirror.
+        State::clear_forwarded_buttons();
         // Copies queued before the lock must never be served once the screen is covered.
         drain_pending_copies(&mut self.screencopy_pending, crate::screencopy::fail);
         self.refresh_cursor_status();

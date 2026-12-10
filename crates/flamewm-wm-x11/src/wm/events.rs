@@ -1,6 +1,6 @@
 use super::raw_keys::is_escape_chord;
 use super::*;
-use x11rb::protocol::xproto::GetPropertyReply;
+use x11rb::protocol::xproto::{GetPropertyReply, NotifyMode};
 
 impl<C: Connection> Wm<'_, C> {
     /// Dispatches one event. A request that raced a client's destruction (`BadWindow` and friends)
@@ -66,7 +66,15 @@ impl<C: Connection> Wm<'_, C> {
                 result?;
             }
             Event::KeyRelease(event) => self.handle_key_release(event)?,
-            Event::FocusOut(_) => self.super_tap.focus_lost(),
+            Event::FocusOut(event) => {
+                self.super_tap.focus_lost();
+                // Focus moved away from the WM's own choice while the switcher was open (a client
+                // raised itself): close without a target. Grab-mode FocusOut from our keyboard grab
+                // is NotifyGrab, not NotifyNormal, and must not close the switcher.
+                if self.switcher.is_open() && u8::from(event.mode) == u8::from(NotifyMode::NORMAL) {
+                    self.switcher_cancel()?;
+                }
+            }
             // The root never selects core motion (hot corners use XI raw motion); a root motion
             // record from another client's selection must not enter the client drag routing.
             Event::MotionNotify(event) if event.event == self.screen().root => {}
@@ -398,7 +406,17 @@ impl<C: Connection> Wm<'_, C> {
     pub(super) fn handle_key_release(&mut self, event: KeyReleaseEvent) -> Result<(), ReplyError> {
         // A keyboard grab refused on key press retries once the activating passive grab releases.
         self.retry_pending_keyboard_grab()?;
+        self.retry_switcher_keyboard()?;
         self.super_tap.release_super(event.detail, event.time);
+        // The switcher's own grab delivers the chord release here, not through the raw feed. The
+        // core `state` still holds the released key, so the held bits come from the raw cache with
+        // this key cleared (idempotent when the raw feed already applied the release).
+        if self.switcher.is_open()
+            && let Some(raw) = self.raw_keys.as_ref()
+        {
+            let held = raw.modifiers.held() & !raw.modifiers.bits_for(event.detail);
+            return self.switcher_chord_released(held);
+        }
         Ok(())
     }
 
@@ -757,7 +775,7 @@ impl<C: Connection> Wm<'_, C> {
         next: impl FnOnce(bool) -> bool,
     ) -> Result<(), ReplyError> {
         let atom = self.atoms.net_wm_state_demands_attention;
-        let mut atoms = self.read_net_wm_state(client)?;
+        let mut atoms = self.cached_net_wm_state(client)?;
         let currently = atoms.contains(&atom);
         let wanted = next(currently);
         if wanted == currently {
@@ -775,13 +793,56 @@ impl<C: Connection> Wm<'_, C> {
             AtomEnum::ATOM,
             &atoms,
         )?;
+        self.store_net_wm_state(client, atoms);
         self.mark_windows();
         Ok(())
     }
 
-    fn read_first_cardinal(&self, window: Window, atom: Atom) -> Option<u32> {
+    /// `_NET_WM_STATE` atoms for `client` from the WM's own copy. The first call for a client
+    /// reads the property once; every WM writer keeps the copy current, so later toggles issue
+    /// no `GetProperty`. EWMH requires clients to change state through client messages, so the
+    /// copy is not refreshed from client-side writes.
+    pub(super) fn cached_net_wm_state(&self, client: Window) -> Result<Vec<Atom>, ReplyError> {
+        if let Some(atoms) = self.net_wm_state_cache.borrow().get(&client) {
+            return Ok(atoms.clone());
+        }
+        let atoms = self.read_net_wm_state(client)?;
+        self.net_wm_state_cache
+            .borrow_mut()
+            .insert(client, atoms.clone());
+        Ok(atoms)
+    }
+
+    /// Records the `_NET_WM_STATE` list the WM just wrote for `client`.
+    pub(super) fn store_net_wm_state(&self, client: Window, atoms: Vec<Atom>) {
+        self.net_wm_state_cache.borrow_mut().insert(client, atoms);
+    }
+
+    pub(super) fn read_first_cardinal(&self, window: Window, atom: Atom) -> Option<u32> {
         self.read_cardinals(window, atom, 1)
             .and_then(|values| values.first().copied())
+    }
+
+    /// `_NET_STARTUP_ID` of a window, as the raw UTF-8 string. Non-8-bit or non-UTF-8 values are
+    /// ignored.
+    pub(super) fn read_startup_id(&self, window: Window) -> Option<String> {
+        let reply = self
+            .conn
+            .get_property(
+                false,
+                window,
+                self.atoms.net_startup_id,
+                AtomEnum::ANY,
+                0,
+                256,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.format != 8 {
+            return None;
+        }
+        String::from_utf8(reply.value).ok()
     }
 
     /// Lock-flag read with the thumbnail source's CARDINAL type check: a format-32
@@ -824,6 +885,10 @@ impl<C: Connection> Wm<'_, C> {
             self.pings.pong(data[2]);
             self.mark_windows();
             return Ok(());
+        }
+        // EWMH `_NET_REQUEST_FRAME_EXTENTS`: the client sends it to the root with its own window id.
+        if event.type_ == self.atoms.net_request_frame_extents {
+            return self.answer_frame_extents_request(event.window);
         }
         if event.type_ == self.atoms.net_current_desktop {
             self.switch_workspace(data[0] as usize)?;

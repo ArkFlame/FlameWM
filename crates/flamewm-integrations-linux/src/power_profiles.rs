@@ -5,10 +5,14 @@
 //! There is no polling timer. When neither service answers the snapshot stays unavailable and the
 //! tile must stay hidden.
 
+use std::time::{Duration, Instant};
+
 use dbus::arg::messageitem::{MessageItem, MessageItemDict};
 use dbus::{Message, MessageType};
 use flamewm_api::{FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisposition};
+
+use crate::mpris::retry_delay;
 
 /// Service names probed in order; the first that answers `GetAll` owns the profile state.
 pub const PROFILE_SERVICES: [&str; 2] = [
@@ -145,31 +149,61 @@ pub struct PowerProfilesProvider {
     pending_set: Option<u32>,
     snapshot: PowerProfilesSnapshot,
     started: bool,
+    /// Failed system-bus connects since the last success; drives the backoff.
+    failures: u32,
+    /// Next reconnect attempt, armed only while `started` and the bus is absent.
+    retry_at: Option<Instant>,
 }
 
 impl PowerProfilesProvider {
     /// An unreachable system bus degrades to an unavailable snapshot; only socketpair failure errors.
+    /// A missing bus is retried from `start()` on the bounded backoff in [`Self::retry_if_due`].
     pub fn connect() -> FlameResult<Self> {
         let dormant = DormantWatch::new()?;
+        let pump = BusPump::connect(BusKind::System).ok();
+        let failures = u32::from(pump.is_none());
         Ok(Self {
-            pump: BusPump::connect(BusKind::System).ok(),
+            pump,
             dormant,
             service: 0,
             pending_get_all: None,
             pending_set: None,
             snapshot: PowerProfilesSnapshot::default(),
             started: false,
+            failures,
+            retry_at: None,
         })
     }
 
-    /// Subscribes to `PropertiesChanged` for both service names and requests one read.
+    /// Subscribes to `PropertiesChanged` for both service names and requests one read. Offline,
+    /// it arms the first reconnect instead of giving up for the rest of the session.
     pub fn start(&mut self) {
         if self.started {
             return;
         }
         self.started = true;
-        let Some(pump) = self.pump.as_ref() else {
+        if self.pump.is_none() {
+            // `connect()` already counted the failed attempt; the first retry waits one floor.
+            self.retry_at = Some(Instant::now() + retry_delay(self.failures.max(1)));
             return;
+        }
+        if self.subscribe() {
+            self.refresh();
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.started = false;
+        self.pending_get_all = None;
+        self.pending_set = None;
+        self.retry_at = None;
+        self.failures = 0;
+    }
+
+    /// Adds the `PropertiesChanged` match for every service name. `false` when the bus refused it.
+    fn subscribe(&mut self) -> bool {
+        let Some(pump) = self.pump.as_ref() else {
+            return false;
         };
         for service in PROFILE_SERVICES {
             let rule = format!(
@@ -183,20 +217,59 @@ impl PowerProfilesProvider {
             )
             .map(|message| message.append1(rule)) else {
                 self.mark_unavailable();
-                return;
+                return false;
             };
             if pump.send(add_match).is_err() {
                 self.snapshot = PowerProfilesSnapshot::default();
-                return;
+                return false;
             }
         }
-        self.refresh();
+        true
     }
 
-    pub fn stop(&mut self) {
-        self.started = false;
-        self.pending_get_all = None;
-        self.pending_set = None;
+    /// Arms the next reconnect after a failed connect or a failed subscribe. Only while started.
+    fn schedule_retry(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = self.started.then(|| now + retry_delay(self.failures));
+    }
+
+    /// One reconnect attempt. A connection that cannot subscribe is dropped and retried later, so
+    /// the watch fd never sits on a bus that delivers no signals.
+    fn try_connect(&mut self, now: Instant) {
+        self.retry_at = None;
+        match BusPump::connect(BusKind::System) {
+            Ok(pump) => {
+                self.pump = Some(pump);
+                self.failures = 0;
+                if self.subscribe() {
+                    self.refresh();
+                } else {
+                    self.pump = None;
+                    self.schedule_retry(now);
+                }
+            }
+            Err(_) => self.schedule_retry(now),
+        }
+    }
+
+    /// Reconnects when the armed retry is due and the bus is still absent. Returns `true` only when
+    /// this call established a connection, so the caller re-registers the reactor watch on the new fd.
+    pub fn retry_if_due(&mut self, now: Instant) -> bool {
+        let due = self.pump.is_none() && self.retry_at.is_some_and(|at| now >= at);
+        if !due {
+            return false;
+        }
+        self.try_connect(now);
+        self.pump.is_some()
+    }
+
+    /// Time until the next reconnect attempt; `None` while connected or when not started.
+    #[must_use]
+    pub fn next_retry_in(&self, now: Instant) -> Option<Duration> {
+        if self.pump.is_some() {
+            return None;
+        }
+        self.retry_at.map(|at| at.saturating_duration_since(now))
     }
 
     /// Requests one `GetAll` from the current service. Called on start and when the menu opens.
@@ -492,9 +565,13 @@ mod tests {
         assert_eq!(PROFILE_SERVICES[1], "org.freedesktop.UPower.PowerProfiles");
     }
 
-    #[test]
-    fn absent_service_provider_stays_unavailable_without_a_bus() {
-        let mut provider = PowerProfilesProvider {
+    /// The backoff ceiling, read through the shared schedule rather than a second constant.
+    fn cap() -> Duration {
+        retry_delay(u32::MAX)
+    }
+
+    fn absent_provider() -> PowerProfilesProvider {
+        PowerProfilesProvider {
             pump: None,
             dormant: DormantWatch::new().expect("pair"),
             service: 0,
@@ -502,9 +579,79 @@ mod tests {
             pending_set: None,
             snapshot: PowerProfilesSnapshot::default(),
             started: false,
-        };
+            failures: 1,
+            retry_at: None,
+        }
+    }
+
+    #[test]
+    fn absent_service_provider_stays_unavailable_without_a_bus() {
+        let mut provider = absent_provider();
         provider.start();
         assert!(!provider.snapshot().tile_visible());
         assert!(provider.set_active(PowerProfile::Balanced).is_err());
+    }
+
+    #[test]
+    fn absent_bus_at_start_arms_the_first_floor_retry() {
+        let mut provider = absent_provider();
+        assert_eq!(provider.next_retry_in(Instant::now()), None, "not started");
+        provider.start();
+        let wait = provider.next_retry_in(Instant::now()).expect("armed");
+        assert!(
+            wait <= retry_delay(1),
+            "first retry within one floor: {wait:?}"
+        );
+        assert!(wait > Duration::ZERO);
+    }
+
+    #[test]
+    fn failed_reconnects_double_the_wait_up_to_the_cap() {
+        let mut provider = absent_provider();
+        provider.start();
+        let mut previous = Duration::ZERO;
+        // One fixed instant for arming and measuring: the wait is exactly the schedule, no slack.
+        let now = Instant::now();
+        for failures in 2..=12_u32 {
+            provider.schedule_retry(now);
+            let wait = provider.next_retry_in(now).expect("armed");
+            let expected = retry_delay(failures);
+            assert_eq!(wait, expected, "{failures}");
+            assert!(wait >= previous, "never shrinks");
+            previous = wait;
+        }
+        assert_eq!(previous, cap(), "settles at the cap");
+    }
+
+    #[test]
+    fn retry_before_due_does_not_touch_the_bus() {
+        let mut provider = absent_provider();
+        provider.start();
+        let early = Instant::now();
+        assert!(!provider.retry_if_due(early));
+        assert!(provider.pump.is_none());
+        assert!(provider.next_retry_in(early).is_some());
+    }
+
+    #[test]
+    fn stop_clears_the_armed_retry_and_backoff() {
+        let mut provider = absent_provider();
+        provider.start();
+        provider.stop();
+        assert_eq!(provider.next_retry_in(Instant::now()), None);
+        assert_eq!(provider.failures, 0);
+        assert!(!provider.retry_if_due(Instant::now() + cap()));
+    }
+
+    #[test]
+    fn due_retry_reports_only_a_new_connection() {
+        let mut provider = absent_provider();
+        provider.start();
+        let due = Instant::now() + cap();
+        let connected = provider.retry_if_due(due);
+        assert_eq!(connected, provider.pump.is_some());
+        if !connected {
+            assert!(provider.next_retry_in(due).is_some(), "still armed");
+        }
     }
 }

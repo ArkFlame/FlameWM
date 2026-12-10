@@ -715,6 +715,18 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
             key: "nightShiftMode",
             value: "sunset",
         }),
+        "settings.fullscreen.scaling.stretch" => Ok(SettingsAction::TextSelect {
+            key: "fullscreenScaling",
+            value: "stretch",
+        }),
+        "settings.fullscreen.scaling.fit" => Ok(SettingsAction::TextSelect {
+            key: "fullscreenScaling",
+            value: "fit",
+        }),
+        "settings.fullscreen.scaling.integer" => Ok(SettingsAction::TextSelect {
+            key: "fullscreenScaling",
+            value: "integer",
+        }),
         "settings.taskbar.fill.solid" => Ok(SettingsAction::TextSelect {
             key: "taskbar.fill",
             value: "solid",

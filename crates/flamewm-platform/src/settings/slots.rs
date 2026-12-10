@@ -167,7 +167,8 @@ text_enum_slot!(
     WallpaperFit,
     ScreensaverMode,
     HotCornerAction,
-    NightShiftMode
+    NightShiftMode,
+    FullscreenScaling
 );
 
 /// Comma-separated app ids. Each id is validated; duplicates are dropped; capped at `DOCK_PINNED_MAX`.

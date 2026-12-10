@@ -167,6 +167,7 @@ stable_settings! {
     (false, time, "autoTimeZone", auto_time_zone),
     (false, desktop, "wallpaperFit", wallpaper_fit),
     (false, windows, "snapPreviewEnabled", snap_preview_enabled),
+    (false, windows, "fullscreenScaling", fullscreen_scaling),
     (false, windows, "windowMargin", window_margin),
     (false, windows, "showContentWhileDragging", show_content_while_dragging),
     (false, windows, "titlebars", titlebars),

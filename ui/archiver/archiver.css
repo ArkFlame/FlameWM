@@ -1,19 +1,39 @@
-:root { --text:#f5f5f7; --subtle:#86868b; --key:#ffffff14; --line:#ffffff1f; }
-body { position:relative; width:100%; height:100%; margin:0; overflow:hidden; font-size:13px; color:var(--text); }
-.top { position:absolute; left:16px; right:16px; top:12px; height:28px; display:flex; flex-direction:row; align-items:center; gap:12px; }
-.title { font-size:14px; font-weight:600; flex-grow:1; }
-.body { position:absolute; left:16px; right:16px; top:50px; bottom:14px; display:flex; flex-direction:column; gap:10px; }
-.list { display:flex; flex-direction:column; gap:4px; }
-.row { height:28px; display:flex; flex-direction:row; align-items:center; gap:12px; padding:0px 10px; border-radius:var(--r-md); background-color:var(--key); }
-.name { flex-grow:1; width:0px; min-width:0px; white-space:nowrap; overflow:hidden; }
-.meta { color:var(--muted); font-size:12px; white-space:nowrap; flex-grow:0; }
-.toolbar { height:30px; display:flex; flex-direction:row; align-items:center; gap:8px; }
+/* Archiver window. Matches the explorer and authentication dialog: tokens from base/tokens.css (radii r-md,
+   spacing, chip-fill tonal controls), accent tokens built into the renderer, 13px body.
+   archiver-app paints 12 row slots (ROWS) and the progress track width (TRACK_PX) for the window size, and
+   hides rows and labels that do not fit. The :root values are the Dark defaults; archiver-app projects
+   --text, --muted, --rim, --hover-fill, --pressed-fill and --error for the session appearance. */
+:root { --text:#f7f9ff; --rim:#ffffff26; --error:#ff858d; }
+body { position:relative; width:100%; height:100%; margin:0; overflow:hidden; font-size:var(--fs-md); color:var(--text); }
+
+/* Title bar: 44px, hairline below, like the explorer toolbar band. */
+.top { position:absolute; left:0px; right:0px; top:0px; height:44px; padding:0px 14px; display:flex; flex-direction:row; align-items:center; gap:10px; }
+.title { font-size:var(--fs-lg); font-weight:600; flex-grow:0; white-space:nowrap; }
+.archive-name { flex-grow:1; width:0px; min-width:0px; color:var(--muted); font-size:var(--fs-sm); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+/* Toolbar: 28px buttons on one row, 14px side margins. */
+.toolbar { position:absolute; left:14px; right:14px; top:52px; height:28px; display:flex; flex-direction:row; align-items:center; gap:6px; }
 .spacer { flex-grow:1; }
-.btn { height:26px; display:flex; align-items:center; padding:0px 12px; border-radius:var(--r-md); background-color:var(--key); white-space:nowrap; }
-.btn.primary { color:var(--accent); }
-/* Keyboard focus: spans with data-action get no focus ring from base.css (which lists buttons by class). */
-.btn:focus-visible, .row:focus-visible { border-width:1px; border-color:var(--focus-ring); }
-.progress { height:26px; display:flex; flex-direction:row; align-items:center; gap:10px; }
-.track { width:260px; height:6px; border-radius:3px; background-color:var(--key); }
-.fill { height:6px; width:0px; border-radius:3px; background-color:var(--accent); }
-.status { color:var(--muted); font-size:12px; white-space:nowrap; }
+.btn { height:28px; min-width:28px; padding:0px 12px; display:flex; flex-direction:row; align-items:center; justify-content:center; border:1px solid transparent; border-radius:var(--r-md); background-color:var(--chip-fill); color:var(--text); font-size:var(--fs-md); white-space:nowrap; }
+.btn:hover { background-color:var(--chip-fill-strong); }
+.btn.primary { background-color:var(--accent-strong); color:#ffffff; font-weight:600; }
+.btn.primary:hover { background-color:var(--accent); }
+
+/* Keyboard focus: a 1px focus ring on the same 1px border every control already reserves, so focus never moves text. */
+.btn:focus-visible, .row:focus-visible { border-color:var(--focus-ring); }
+
+/* Entry list: 12 slots of 24px with 2px gaps. Rows are transparent until hovered, like explorer entries. */
+.list { position:absolute; left:14px; right:14px; top:88px; display:flex; flex-direction:column; gap:2px; }
+.row { height:24px; padding:0px 10px; display:flex; flex-direction:row; align-items:center; gap:12px; border:1px solid transparent; border-radius:var(--r-md); background-color:transparent; }
+.row:hover { background-color:var(--accent-soft); }
+.name { flex-grow:1; width:0px; min-width:0px; font-size:var(--fs-md); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.meta { color:var(--muted); font-size:var(--fs-sm); white-space:nowrap; flex-grow:0; }
+
+/* Footer: status text, and the progress group only while a job runs (archiver-app toggles #progress). */
+.footer { position:absolute; left:14px; right:14px; bottom:8px; height:24px; display:flex; flex-direction:row; align-items:center; gap:10px; }
+.status { flex-grow:1; width:0px; min-width:0px; color:var(--muted); font-size:var(--fs-sm); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+/* Error state: archiver-app shows #status-error instead of #status and writes the same text into both. */
+.status.error { color:var(--error); }
+.progress { flex-grow:0; height:24px; display:flex; flex-direction:row; align-items:center; gap:8px; }
+.track { width:260px; height:6px; /* archiver-app sets the real width (TRACK_PX) from the window width */ border-radius:var(--r-pill); background-color:var(--chip-fill-strong); }
+.fill { height:6px; width:0px; border-radius:var(--r-pill); background-color:var(--accent); }

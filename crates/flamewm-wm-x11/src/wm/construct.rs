@@ -372,6 +372,7 @@ impl<'a, C: Connection> Wm<'a, C> {
             managed_order: Vec::new(),
             frame_to_client: HashMap::new(),
             frame_extents_published: HashMap::new(),
+            net_wm_state_cache: RefCell::new(HashMap::new()),
             client_list_published: None,
             wallpaper_layout_published: None,
             current_desktop_published: std::cell::Cell::new(None),

@@ -124,6 +124,16 @@ pub(super) fn init_backend(
                 eprintln!(
                     "flamewm-wayland: gpu_selection render=offload render_node={render} output={output}"
                 );
+                // S8 allocator ownership: the output card's GBM allocates every scanout buffer, and the
+                // render card only renders. `renderer_split=owed` marks that the startup renderer is still
+                // built on the output card (see docs/fusion/hunks/s8-multigpu.md); frames use the pool.
+                let plan = allocator::AllocatorPlan::for_selection(selection);
+                eprintln!(
+                    "flamewm-wayland: gpu_role allocator={} render={} display_only={} renderer_split=owed",
+                    plan.allocator,
+                    plan.render,
+                    plan.display_only(&caps)
+                );
                 #[cfg(feature = "multi-gpu")]
                 if device::has_pool_candidates(&caps, selection) {
                     match crate::render::multi_gpu::GpuRuntime::build(

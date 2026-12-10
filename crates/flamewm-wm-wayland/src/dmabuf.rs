@@ -83,6 +83,9 @@ struct BufferKey {
     y_inverted: bool,
     device: DevT,
     generation: u64,
+    /// The cross-GPU copy format a `MultiTexture` was imported into. `None` for Glow textures, which
+    /// have no copy. A texture copied for one output format is never handed to another format.
+    copy: Option<Fourcc>,
 }
 
 impl BufferKey {
@@ -118,6 +121,7 @@ impl BufferKey {
             y_inverted: dmabuf.y_inverted(),
             device,
             generation,
+            copy: None,
         })
     }
 }
@@ -908,10 +912,14 @@ pub fn settle_cross_gpu(
     dmabuf: &Dmabuf,
     notifier: ImportNotifier,
     main: DevT,
+    copy: Fourcc,
 ) -> Result<(), ImportNotifier> {
     let (key, cached) = {
         let mut state = lock_import_state();
-        let key = BufferKey::new(dmabuf, main, state.epoch);
+        let key = BufferKey::new(dmabuf, main, state.epoch).map(|mut key| {
+            key.copy = Some(copy);
+            key
+        });
         let cached = key
             .as_ref()
             .and_then(|key| state.multi_cache_for(key.device).get(key));
@@ -952,13 +960,14 @@ pub fn settle_pending_with_pool(
     state: &mut State,
     renderer: &mut GlowRenderer,
     mut pool: Option<&mut crate::render::multi_gpu::OutputRenderer<'_>>,
+    copy: Fourcc,
 ) -> u32 {
     let main = main_device(renderer);
     let mut cross_failures = 0u32;
     for (dmabuf, notifier) in std::mem::take(&mut state.pending_dmabufs) {
         let notifier = match (main, pool.as_deref_mut()) {
             (Some(main), Some(multi)) if is_cross_device(buffer_device(&dmabuf), main) => {
-                match settle_cross_gpu(multi, &dmabuf, notifier, main) {
+                match settle_cross_gpu(multi, &dmabuf, notifier, main, copy) {
                     Ok(()) => continue,
                     Err(notifier) => {
                         cross_failures = cross_failures.saturating_add(1);
@@ -1105,6 +1114,19 @@ mod tests {
             BufferKey::new(&a, 0x0100_0080, 0).unwrap(),
             BufferKey::new(&b, 0x0100_0080, 0).unwrap()
         );
+    }
+
+    #[test]
+    fn cross_gpu_copy_format_separates_cached_textures() {
+        let buffer = dmabuf(fd("/dev/null"), Fourcc::Argb8888, Modifier::Linear);
+        let base = BufferKey::new(&buffer, 0x0100_0080, 0).unwrap();
+        assert_eq!(base.copy, None, "a plain key carries no copy format");
+        let mut argb = base.clone();
+        argb.copy = Some(Fourcc::Argb8888);
+        let mut xrgb = base.clone();
+        xrgb.copy = Some(Fourcc::Xrgb8888);
+        assert_ne!(base, argb, "a copied texture never answers a plain lookup");
+        assert_ne!(argb, xrgb, "one copy format never reuses another's texture");
     }
 
     #[test]

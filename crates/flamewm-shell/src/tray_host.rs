@@ -6,6 +6,7 @@
 //! the list. Clicks forward to the item: primary = `Activate`, middle = `SecondaryActivate`,
 //! secondary = `ContextMenu`.
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -186,6 +187,23 @@ pub fn pixmap_to_image(pixmap: &IconPixmap, key: &IconCacheKey) -> RuntimeImage 
     }
 }
 
+/// One panel slot's remembered conversion: the cache key it was built from and the RGBA image.
+type SlotImage = Option<(IconCacheKey, RuntimeImage)>;
+
+/// The slot's RGBA image. A matching key reuses the remembered conversion, so a re-projection of
+/// an unchanged icon skips the ARGB->RGBA pass and the source-string format. A new key converts
+/// once and replaces the slot's entry.
+fn slot_image(slot: &mut SlotImage, pixmap: &IconPixmap, key: &IconCacheKey) -> RuntimeImage {
+    if let Some((cached_key, image)) = slot.as_ref() {
+        if cached_key == key {
+            return image.clone();
+        }
+    }
+    let image = pixmap_to_image(pixmap, key);
+    *slot = Some((*key, image.clone()));
+    image
+}
+
 /// Append one diagnostics failure record when the StatusNotifier watcher cannot start. The tray
 /// is the only lost capability: the shell, panel, dock and window management keep running.
 fn record_tray_unavailable(cause: impl std::fmt::Display) {
@@ -299,6 +317,9 @@ pub struct TrayHost {
     page: usize,
     dirty: bool,
     menu_request: Option<MenuRequest>,
+    /// Converted RGBA image per panel slot, indexed by slot. Evicted when the slot empties or its
+    /// icon bytes leave the watcher cache, so it holds at most one image per slot.
+    slot_images: RefCell<[SlotImage; SLOT_COUNT]>,
 }
 
 impl TrayHost {
@@ -317,6 +338,7 @@ impl TrayHost {
                     page: 0,
                     dirty: true,
                     menu_request: None,
+                    slot_images: RefCell::new(std::array::from_fn(|_| None)),
                 })
             }
             Err(error) => {
@@ -523,6 +545,9 @@ impl TrayHost {
         // capsule visibility all read the same paging state.
         let window = self.window();
         SNI_SHOWN.store(window.shown > 0, std::sync::atomic::Ordering::Relaxed);
+        // `project` takes `&self` (callers hold a shared borrow of the host, one call per panel),
+        // so the per-slot image cache is a `RefCell` borrowed only for the length of this call.
+        let mut slot_images = self.slot_images.borrow_mut();
         // Fixed node ids per slot: reuse two buffers instead of allocating a fresh
         // `String` pair for every slot on every tray projection.
         let mut slot_id = String::with_capacity(16);
@@ -536,6 +561,8 @@ impl TrayHost {
                 .then(|| self.entries.get(window.first + slot))
                 .flatten()
             else {
+                // An emptied slot drops its image: the next item in it converts fresh.
+                slot_images[slot] = None;
                 document.visible(&slot_id, false)?;
                 project_tray_button(document, &slot_id, false)?;
                 continue;
@@ -544,11 +571,13 @@ impl TrayHost {
             project_tray_button(document, &slot_id, true)?;
             if let Some(key) = best_pixmap(&props.icon_pixmaps, edge) {
                 if let Some(pixmap) = self.watcher.cached_pixmap(key) {
-                    document.image_rgba8(&icon_id, pixmap_to_image(pixmap, key))?;
+                    let image = slot_image(&mut slot_images[slot], pixmap, key);
+                    document.image_rgba8(&icon_id, image)?;
                     continue;
                 }
                 // A key whose bytes were LRU-evicted falls through to the item's
                 // named icon (or the fallback glyph), never to a fresh buffer copy.
+                slot_images[slot] = None;
             }
             let name = if props.icon_name.is_empty() {
                 FALLBACK_ICON
@@ -683,5 +712,41 @@ mod tests {
         assert_eq!((image.width, image.height), (1, 1));
         assert_eq!(image.source, pixmap_to_image(&pixmap, &key).source);
         assert!(image.source.contains(&format!("{:016x}", key.fingerprint)));
+    }
+
+    #[test]
+    fn slot_image_reuses_its_conversion_for_the_same_key_and_replaces_on_a_new_key() {
+        let first = IconPixmap {
+            width: 1,
+            height: 1,
+            argb: vec![0x80, 0x11, 0x22, 0x33],
+        };
+        let second = IconPixmap {
+            width: 1,
+            height: 1,
+            argb: vec![0xff, 0x44, 0x55, 0x66],
+        };
+        let first_key = IconCacheKey::for_pixmap(&first);
+        let second_key = IconCacheKey::for_pixmap(&second);
+        let mut slot: SlotImage = None;
+
+        let converted = slot_image(&mut slot, &first, &first_key);
+        assert_eq!(converted.pixels, vec![0x11, 0x22, 0x33, 0x80]);
+        assert_eq!(slot.as_ref().map(|(key, _)| *key), Some(first_key));
+
+        // The key is the identity: the same key returns the remembered conversion, so the
+        // pixmap passed alongside it is not converted again.
+        let reused = slot_image(&mut slot, &second, &first_key);
+        assert_eq!(reused.pixels, converted.pixels);
+        assert_eq!(reused.source, converted.source);
+
+        // A new key converts once and replaces the remembered entry.
+        let replaced = slot_image(&mut slot, &second, &second_key);
+        assert_eq!(replaced.pixels, vec![0x44, 0x55, 0x66, 0xff]);
+        assert_eq!(slot.as_ref().map(|(key, _)| *key), Some(second_key));
+
+        // Emptying the slot evicts the image.
+        slot = None;
+        assert!(slot.is_none());
     }
 }

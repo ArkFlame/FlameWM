@@ -101,9 +101,11 @@ pub(crate) fn premultiplied_argb_bytes(rgba: &[u8]) -> Vec<u8> {
 pub(super) struct DesktopUpload {
     /// Capture generation the pixels came from.
     generation: u64,
-    /// Bar position, width and scale the crop was made for; a move, resize or scale re-crops.
-    rect: (i32, i32, i32, u64),
-    /// Sampling rect inside the cropped texture, in stored texels (fractional as before).
+    /// Stored-texel origin of the crop. With the generation and `size` it is the content stamp of
+    /// the upload: equal stamps hold equal pixels, so a bar that moves onto the same texels keeps
+    /// its buffer and only takes the new `src`.
+    origin: (usize, usize),
+    /// Sampling rect inside the cropped texture, in stored texels (fractional, follows the bar).
     src: Rectangle<f64, Logical>,
     /// Cropped texture size in stored texels.
     size: (usize, usize),
@@ -342,15 +344,21 @@ fn repaint_slot(
     );
 }
 
-/// Crops the bar's sampling region out of the stored desktop capture, with one texel of margin
-/// so bilinear sampling and edge clamping see the same texels as the full image. Returns the
-/// sampling rect relative to the crop, the crop size, and its BGRA bytes.
-fn desktop_upload(
-    desktop: &DesktopBackdrop,
-    rect: Rect,
-    scale: f64,
-) -> Option<(Rectangle<f64, Logical>, (usize, usize), Vec<u8>)> {
-    let (sw, sh) = stored_size((desktop.width, desktop.height));
+/// The texels a bar samples from the stored capture: the crop origin and size (with one texel of
+/// margin so bilinear sampling and edge clamping see the same texels as the full image), and the
+/// sampling rect relative to the crop. Pure geometry: no pixels are copied, so a bar can tell
+/// whether its crop would hold the same texels as the one already uploaded.
+#[derive(Clone, Copy)]
+struct CropRegion {
+    origin: (usize, usize),
+    size: (usize, usize),
+    src: Rectangle<f64, Logical>,
+}
+
+/// The crop region of a `rect` bar in a capture stored at `stored` texels, or `None` when the bar
+/// lies outside the capture.
+fn desktop_crop_region(stored: (usize, usize), rect: Rect, scale: f64) -> Option<CropRegion> {
+    let (sw, sh) = stored;
     let src = super::backing_element::source_rect(
         (rect.x, rect.y),
         rect.w.max(1) as usize,
@@ -365,27 +373,40 @@ fn desktop_upload(
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    let (cw, ch) = (x1 - x0, y1 - y0);
+    Some(CropRegion {
+        origin: (x0, y0),
+        size: (x1 - x0, y1 - y0),
+        src: Rectangle::new(
+            (src.loc.x - x0 as f64, src.loc.y - y0 as f64).into(),
+            src.size,
+        ),
+    })
+}
+
+/// Opaque BGRA bytes of the `size` texels at `origin` in the stored capture `pixels` (straight RGBA,
+/// `stored` texels wide). Writes whole pixels into the preallocated buffer, one row at a time.
+fn desktop_crop_bytes(
+    pixels: &[u8],
+    stored: (usize, usize),
+    origin: (usize, usize),
+    size: (usize, usize),
+) -> Vec<u8> {
+    let sw = stored.0;
+    let (x0, y0) = origin;
+    let (cw, ch) = size;
     let mut bytes = vec![0_u8; cw * ch * 4];
     for (y, out_row) in bytes.chunks_exact_mut(cw * 4).enumerate() {
         let row = ((y0 + y) * sw + x0) * 4;
-        // Same opaque little-endian BGRA the GPU upload always took, now only for the
-        // bar's crop instead of a second full-output image per capture. Writing whole
-        // pixels into the preallocated buffer avoids a capacity check per pixel.
         for (out, px) in out_row
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(desktop.pixels[row..row + cw * 4].as_chunks::<4>().0)
+            .zip(pixels[row..row + cw * 4].as_chunks::<4>().0)
         {
             *out = [px[2], px[1], px[0], 255];
         }
     }
-    let local = Rectangle::new(
-        (src.loc.x - x0 as f64, src.loc.y - y0 as f64).into(),
-        src.size,
-    );
-    Some((local, (cw, ch), bytes))
+    bytes
 }
 
 impl Decorations {
@@ -575,28 +596,36 @@ impl Decorations {
         let program = self.clip_program(renderer)?;
         let desktop = self.desktop.as_ref()?;
         let generation = desktop.generation;
-        let key = (rect.x, rect.y, rect.w, scale.to_bits());
-        let stale = self.parts.get(&window).is_none_or(|part| {
-            part.desktop
-                .as_ref()
-                .is_none_or(|upload| upload.generation != generation || upload.rect != key)
+        let stored = stored_size((desktop.width, desktop.height));
+        let region = desktop_crop_region(stored, rect, scale)?;
+        let part = self.parts.get_mut(&window)?;
+        // The upload holds the same pixels while it came from this capture and covers the same
+        // texels. A moved bar over unchanged texels only takes the new sampling rect: no crop copy,
+        // no new buffer, so no upload.
+        let same_pixels = part.desktop.as_ref().is_some_and(|upload| {
+            upload.generation == generation
+                && upload.origin == region.origin
+                && upload.size == region.size
         });
-        if stale {
-            let (src, size, bytes) = desktop_upload(desktop, rect, scale)?;
+        if same_pixels {
+            if let Some(upload) = part.desktop.as_mut() {
+                upload.src = region.src;
+            }
+        } else {
+            let bytes = desktop_crop_bytes(&desktop.pixels, stored, region.origin, region.size);
             let buffer = MemoryRenderBuffer::from_slice(
                 &bytes,
                 Fourcc::Argb8888,
-                (size.0 as i32, size.1 as i32),
+                (region.size.0 as i32, region.size.1 as i32),
                 1,
                 Transform::Normal,
                 None,
             );
-            let part = self.parts.get_mut(&window)?;
             part.desktop = Some(DesktopUpload {
                 generation,
-                rect: key,
-                src,
-                size,
+                origin: region.origin,
+                src: region.src,
+                size: region.size,
                 buffer,
             });
         }
@@ -1442,5 +1471,37 @@ mod translucent_backdrop_tests {
         // Left of the empty centred title and clear of the controls on the right.
         let at = ((h / 2) * width + 20) * 4;
         assert_eq!(&pixels[at..at + 4], &[4, 0, 60, 255]);
+    }
+}
+
+#[cfg(test)]
+mod crop_stamp_tests {
+    use super::*;
+
+    #[test]
+    fn crop_copies_only_its_texels_as_opaque_bgra() {
+        // Stored 2x2 RGBA texels; the crop is the right column (x = 1), both rows.
+        let pixels = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let bytes = desktop_crop_bytes(&pixels, (2, 2), (1, 0), (1, 2));
+        assert_eq!(bytes, [7, 6, 5, 255, 15, 14, 13, 255]);
+    }
+
+    #[test]
+    fn moving_bar_changes_its_texels_but_not_when_it_stays_put() {
+        let rect = Rect::new(0, 0, 100, TITLEBAR_HEIGHT);
+        let stored = (100, 100);
+        let here = desktop_crop_region(stored, rect, 1.0).expect("bar inside capture");
+        let again = desktop_crop_region(stored, rect, 1.0).expect("bar inside capture");
+        assert_eq!(here.origin, again.origin);
+        assert_eq!(here.size, again.size);
+        let moved = desktop_crop_region(stored, Rect::new(40, 0, 100, TITLEBAR_HEIGHT), 1.0)
+            .expect("moved bar inside capture");
+        assert_ne!(here.origin, moved.origin);
+    }
+
+    #[test]
+    fn bar_outside_the_capture_has_no_crop() {
+        let far = Rect::new(1_000_000, 0, 100, TITLEBAR_HEIGHT);
+        assert!(desktop_crop_region((100, 100), far, 1.0).is_none());
     }
 }

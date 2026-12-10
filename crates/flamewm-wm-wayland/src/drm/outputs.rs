@@ -245,11 +245,12 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
     let mut index = 0;
     while index < d.surfaces.len() {
         let connector = d.surfaces[index].connector;
-        let connected = d
-            .device
-            .get_connector(connector, false)
-            .is_ok_and(|info| info.state() == connector::State::Connected);
-        if connected {
+        let present = connector_present(
+            d.device
+                .get_connector(connector, false)
+                .map(|info| info.state()),
+        );
+        if present {
             index += 1;
             continue;
         }
@@ -312,13 +313,18 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
             .collect();
         // `get` instead of indexing: a chooser that ever answers outside its candidates skips this
         // connector rather than aborting the whole session (release builds are panic=abort).
-        let Some(mode) =
-            select_mode(&candidates).and_then(|index| info.modes().get(index).copied())
-        else {
+        // The chosen mode first, then lower ones the kernel may accept when it rejects this one.
+        let modes: Vec<DrmMode> = select_mode(&candidates)
+            .map(|index| mode_attempt_order(&candidates, index))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|index| info.modes().get(index).copied())
+            .collect();
+        if modes.is_empty() {
             skip_connector(&d.device, conn, "no-mode");
             continue;
-        };
-        pending.push(PendingConnector { conn, info, mode });
+        }
+        pending.push(PendingConnector { conn, info, modes });
     }
 
     // Pass 2 (P5): one CRTC per connector, chosen over the whole batch, so a connector that shares its
@@ -329,14 +335,21 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
         .map(|item| crtc_options(&d.device, &resources, &item.info))
         .collect();
     let assigned = assign_crtcs(&options, &used);
-    for (PendingConnector { conn, info, mode }, crtc) in pending.into_iter().zip(assigned) {
+    for (PendingConnector { conn, info, modes }, crtc) in pending.into_iter().zip(assigned) {
         let Some(crtc) = crtc else {
             skip_connector(&d.device, conn, "no-crtc");
             continue;
         };
-        // Two attempts, like anvil: a KMS state left behind by whoever owned this connector before
-        // us is the usual reason a surface cannot be created, and one `DrmDevice::reset_state`
-        // clears it. A connector that still fails is skipped, never fatal.
+        let mut modes = modes.into_iter();
+        let Some(mut mode) = modes.next() else {
+            skip_connector(&d.device, conn, "no-mode");
+            continue;
+        };
+        // Two attempts for the chosen mode, like anvil: a KMS state left behind by whoever owned this
+        // connector before us is the usual reason a surface cannot be created, and one
+        // `DrmDevice::reset_state` clears it. When the retry fails too, the connector falls back to the
+        // next lower mode, which gets one attempt after the same reset (the reset is what makes it
+        // fresh). A connector that runs out of modes is skipped, never fatal.
         let mut attempt = 0;
         loop {
             match build_output(d, state, conn, crtc, mode, &info) {
@@ -367,8 +380,22 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                         return Err(error);
                     }
                     if attempt > 0 {
-                        skip_connector(&d.device, conn, &format!("setup {error}"));
-                        break;
+                        let Some(next) = modes.next() else {
+                            skip_connector(&d.device, conn, &format!("setup {error}"));
+                            break;
+                        };
+                        eprintln!(
+                            "flamewm-wayland: output {} mode {}x{}@{} rejected, trying {}x{}@{}",
+                            info.interface_id(),
+                            i32::from(mode.size().0),
+                            i32::from(mode.size().1),
+                            mode.vrefresh(),
+                            i32::from(next.size().0),
+                            i32::from(next.size().1),
+                            next.vrefresh()
+                        );
+                        mode = next;
+                        attempt = 0;
                     }
                     attempt += 1;
                     eprintln!("flamewm-wayland: output setup retry detail={error}");
@@ -419,7 +446,46 @@ fn mentions_nvidia(text: &str) -> bool {
 struct PendingConnector {
     conn: connector::Handle,
     info: connector::Info,
-    mode: DrmMode,
+    /// The chosen mode first, then the lower fallbacks in the order they are tried.
+    modes: Vec<DrmMode>,
+}
+
+/// How many lower modes a connector falls back to after the kernel rejects its chosen one.
+const MODE_FALLBACKS: usize = 3;
+
+/// The mode indices a connector tries, in order: `chosen` first, then up to [`MODE_FALLBACKS`] modes
+/// that are strictly lower (smaller area, or the same area at a lower refresh). Lower modes are taken
+/// largest-area first, then fastest, so a rejected 4K mode falls to the next resolution down.
+/// An out-of-range `chosen` gives an empty order.
+fn mode_attempt_order(modes: &[ModeCandidate], chosen: usize) -> Vec<usize> {
+    let area = |m: &ModeCandidate| i64::from(m.width) * i64::from(m.height);
+    let Some(top) = modes.get(chosen).copied() else {
+        return Vec::new();
+    };
+    let mut lower: Vec<usize> = (0..modes.len())
+        .filter(|&index| {
+            let m = modes[index];
+            area(&m) < area(&top) || (area(&m) == area(&top) && m.refresh_mhz < top.refresh_mhz)
+        })
+        .collect();
+    lower.sort_by_key(|&index| {
+        let m = modes[index];
+        (
+            std::cmp::Reverse(area(&m)),
+            std::cmp::Reverse(m.refresh_mhz),
+            index,
+        )
+    });
+    let mut order = vec![chosen];
+    order.extend(lower.into_iter().take(MODE_FALLBACKS));
+    order
+}
+
+/// Whether a connector stays attached to its output after a rescan. Only a connector the kernel reports
+/// as `Disconnected` is gone. A failed read is transient and keeps the live output up, so one unreadable
+/// probe does not tear the panel down.
+fn connector_present<E>(state: Result<connector::State, E>) -> bool {
+    !matches!(state, Ok(connector::State::Disconnected))
 }
 
 /// Every CRTC this connector's encoders can drive, in preference order: each encoder's current CRTC,
@@ -753,8 +819,32 @@ pub(super) fn build_output(
         last_present: None,
         scanout_rung: Some(rung),
         frame_target: None,
-        last_good_mode: None,
+        rollback: super::rollback::Rollback::new(),
+        lease: super::lease::ModeLease::new(),
+        // smithay's `PlaneInfo` carries formats, zpos and size hints but not the plane's
+        // SCALING_FILTER property, so the capability defaults to "no" (GpuOnePass) until a
+        // property read exists.
+        plane_scaling: super::scaling::plane_scaling_from_props(None),
     })
+}
+
+/// How `content` reaches `output` for this surface's primary plane (G31). Plane scaling is used
+/// only when the plane advertises it; otherwise one GPU pass resamples into the destination.
+#[allow(dead_code)]
+pub(super) fn scale_path_for(
+    out: &OutputSurface,
+    content: super::scaling::Size,
+    output: super::scaling::Size,
+    facts: super::scaling::ScaleFacts,
+) -> super::scaling::ScalePath {
+    super::scaling::scale_path(
+        content,
+        output,
+        super::scaling::ScaleFacts {
+            plane_scaling: out.plane_scaling,
+            ..facts
+        },
+    )
 }
 
 /// Stable identity of one connector for DMA-BUF scanout hints: geometry and transform are part of
@@ -1413,5 +1503,72 @@ mod tests {
         let flags: Vec<bool> = failures.iter().map(|(_, f)| f.test_rejected).collect();
         assert_eq!(flags, vec![true, true, false]);
         assert_eq!(after_failed_ladder(&flags, false), AfterLadder::GiveUp);
+    }
+}
+
+#[cfg(test)]
+mod mode_fallback_tests {
+    use super::*;
+    use crate::output_layout::ModeCandidate;
+
+    fn mode(width: i32, height: i32, refresh_mhz: i32) -> ModeCandidate {
+        ModeCandidate {
+            width,
+            height,
+            refresh_mhz,
+            preferred: false,
+        }
+    }
+
+    #[test]
+    fn a_rejected_top_mode_falls_to_the_next_resolution_first() {
+        let modes = [
+            mode(3840, 2160, 60_000),
+            mode(2560, 1440, 144_000),
+            mode(1920, 1080, 60_000),
+            mode(1920, 1080, 144_000),
+            mode(1280, 720, 60_000),
+        ];
+        // 4K first, then 1440p, then the 1080p modes (fastest first), capped at MODE_FALLBACKS.
+        assert_eq!(mode_attempt_order(&modes, 0), vec![0, 1, 3, 2]);
+    }
+
+    #[test]
+    fn same_size_lower_refresh_is_a_fallback_but_higher_refresh_is_not() {
+        let modes = [
+            mode(1920, 1080, 60_000),
+            mode(1920, 1080, 144_000),
+            mode(3840, 2160, 60_000),
+        ];
+        // The 4K mode is higher, so it never becomes a fallback of the 1080p144 choice.
+        assert_eq!(mode_attempt_order(&modes, 1), vec![1, 0]);
+    }
+
+    #[test]
+    fn the_chosen_mode_is_always_first_and_the_list_is_capped() {
+        let modes: Vec<ModeCandidate> = (1..=10)
+            .map(|step| mode(320 * step, 240 * step, 60_000))
+            .collect();
+        let order = mode_attempt_order(&modes, 9);
+        assert_eq!(order.len(), 1 + MODE_FALLBACKS);
+        assert_eq!(order[0], 9);
+        assert_eq!(order[1], 8, "the next lower size comes first");
+    }
+
+    #[test]
+    fn an_out_of_range_choice_gives_no_attempts() {
+        assert!(mode_attempt_order(&[], 0).is_empty());
+        assert!(mode_attempt_order(&[mode(1920, 1080, 60_000)], 3).is_empty());
+    }
+
+    #[test]
+    fn a_connector_is_dropped_only_when_the_kernel_reports_disconnected() {
+        assert!(connector_present::<()>(Ok(connector::State::Connected)));
+        assert!(connector_present::<()>(Ok(connector::State::Unknown)));
+        assert!(
+            connector_present::<()>(Err(())),
+            "a failed probe is transient and keeps the output"
+        );
+        assert!(!connector_present::<()>(Ok(connector::State::Disconnected)));
     }
 }

@@ -8,7 +8,10 @@ use crate::cancel::Cancel;
 use crate::entry::{Entry, Kind, parse_ls_numeric};
 use crate::pool::Pool;
 use crate::shell;
-use crate::transport::{ConnKey, ReadEvent, SshConnector, Transport, classify, ensure_private_dir};
+use crate::transport::{
+    ConnKey, MAX_COLLECTED, Proc, ReadEvent, SshConnector, Transport, WriteFail, classify, collect,
+    ensure_private_dir,
+};
 use crate::url::Url;
 use std::collections::HashSet;
 use std::fs::File;
@@ -25,6 +28,12 @@ const PAGE: usize = 512;
 const PROGRESS_STEP: u64 = 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const COPY_BLOCK: usize = 64 * 1024;
+/// Most rows one listing may produce. Rows stream to the UI as they arrive, but `all` keeps a copy
+/// for the cache; past this bound the listing fails instead of growing without limit.
+const MAX_LIST_ENTRIES: usize = 100_000;
+/// Largest symlink-name prefix accepted before the link marker. A longer run with no marker means
+/// the remote did not send the prefix at all, so the bytes are treated as ordinary listing rows.
+const MAX_LINK_PREFIX: usize = 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -449,7 +458,7 @@ fn list_stream(
                 last = Instant::now();
                 carry.extend_from_slice(&d);
                 if links.is_none() {
-                    links = split_link_prefix(&mut carry);
+                    links = split_link_prefix_bounded(&mut carry);
                     start = 0;
                 }
                 let Some(known) = links.as_ref() else {
@@ -457,6 +466,10 @@ fn list_stream(
                 };
                 while let Some(offset) = carry[start..].iter().position(|&b| b == b'\n') {
                     let pos = start + offset;
+                    if let Err(e) = ensure_listing_room(all.len() + page.len()) {
+                        proc.kill();
+                        return Err(e);
+                    }
                     if let Some(e) =
                         parse_listing_line(&String::from_utf8_lossy(&carry[start..pos]))
                     {
@@ -512,6 +525,28 @@ fn parse_listing_line(line: &str) -> Option<Entry> {
         return None;
     }
     parse_ls_numeric(line)
+}
+
+/// [`split_link_prefix`] with a bound: once `carry` exceeds [`MAX_LINK_PREFIX`] without a marker,
+/// the prefix is declared absent (no links) and the buffered bytes are parsed as rows. Without
+/// this, a remote that never sends the marker made `carry` grow with the whole listing, and every
+/// read rescanned it from the start.
+fn split_link_prefix_bounded(carry: &mut Vec<u8>) -> Option<HashSet<String>> {
+    if let Some(names) = split_link_prefix(carry) {
+        return Some(names);
+    }
+    (carry.len() > MAX_LINK_PREFIX).then(HashSet::new)
+}
+
+/// Refuses one more row once a listing holds [`MAX_LIST_ENTRIES`].
+fn ensure_listing_room(count: usize) -> Result<(), Error> {
+    if count >= MAX_LIST_ENTRIES {
+        return Err(Error::Remote {
+            status: 0,
+            message: format!("directory has more than {MAX_LIST_ENTRIES} entries"),
+        });
+    }
+    Ok(())
 }
 
 /// Splits the link prefix off `carry` (names up to [`shell::LINK_MARK`] followed by a newline).
@@ -647,10 +682,23 @@ fn upload_job(
             if n == 0 {
                 break;
             }
-            if proc.write_all(&buf[..n]).is_err() {
-                // Remote side closed early; its exit status below carries the real reason.
-                write_failed = true;
-                break;
+            match proc.write_chunk(&buf[..n], cancel, sh.idle) {
+                Ok(()) => {}
+                Err(WriteFail::Broken) => {
+                    // Remote side closed early; its exit status below carries the real reason.
+                    write_failed = true;
+                    break;
+                }
+                Err(WriteFail::Cancelled) => {
+                    proc.kill();
+                    return Err(Error::Cancelled);
+                }
+                Err(WriteFail::Stalled) => {
+                    // The remote stopped reading: the master is suspect, so drop it like `on_err`.
+                    proc.kill();
+                    sh.pool.drop_key(&key);
+                    return Err(Error::Timeout(url.host.clone()));
+                }
             }
             done += n as u64;
             if done - last_sent >= PROGRESS_STEP || last_tick.elapsed() >= PROGRESS_INTERVAL {
@@ -689,14 +737,21 @@ fn upload_job(
 fn probe_host_key(sh: &Shared, url: &Url) -> Result<HostKeyPrompt, Error> {
     let host = url.host.clone();
     let port = url.port_or_default();
-    let out = std::process::Command::new(&sh.keyscan)
-        .args(["-T", "10", "-p", &port.to_string(), &host])
-        .output()
-        .map_err(|e| Error::Io(format!("cannot run ssh-keyscan: {e}")))?;
+    // `-T` only bounds the TCP connect. A peer that accepts the socket and then stalls would block
+    // `output()` forever, so run it through the bounded collector like every other remote call.
+    let mut cmd = std::process::Command::new(&sh.keyscan);
+    cmd.args(["-T", "10", "-p", &port.to_string(), &host]);
+    let out = collect(
+        Proc::spawn(cmd, false)?,
+        &host,
+        sh.idle,
+        &Cancel::default(),
+        MAX_COLLECTED,
+    )?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let (key_type, line) =
         pick_host_key(&text).ok_or_else(|| Error::ConnectionLost("no host key offered".into()))?;
-    let fp = fingerprint(&sh.keygen, &line)?;
+    let fp = fingerprint(sh, &host, &line)?;
     Ok(HostKeyPrompt {
         host,
         port,
@@ -724,20 +779,40 @@ pub fn pick_host_key(scan_output: &str) -> Option<(String, String)> {
     None
 }
 
-fn fingerprint(keygen: &Path, line: &str) -> Result<String, Error> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(keygen)
-        .args(["-lf", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| Error::Io(format!("cannot run ssh-keygen: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(line.as_bytes())?;
-        stdin.write_all(b"\n")?;
+fn fingerprint(sh: &Shared, host: &str, line: &str) -> Result<String, Error> {
+    let mut cmd = std::process::Command::new(&sh.keygen);
+    cmd.args(["-lf", "-"]);
+    fingerprint_from(cmd, host, sh.idle, line)
+}
+
+/// Feeds `line` to `cmd` on stdin and returns the SHA256 fingerprint it prints. The write and the
+/// wait both go through the bounded helpers: a keygen that stops reading, or never exits, is killed
+/// and reaped after `idle` instead of blocking the worker.
+fn fingerprint_from(
+    cmd: std::process::Command,
+    host: &str,
+    idle: Duration,
+    line: &str,
+) -> Result<String, Error> {
+    let cancel = Cancel::default();
+    let mut proc = Proc::spawn(cmd, true)?;
+    let mut data = line.as_bytes().to_vec();
+    data.push(b'\n');
+    match proc.write_chunk(&data, &cancel, idle) {
+        // A keygen that exited early is reported by its output and status below.
+        Ok(()) | Err(WriteFail::Broken) => {}
+        Err(WriteFail::Stalled) => {
+            proc.kill();
+            return Err(Error::Timeout(host.to_string()));
+        }
+        Err(WriteFail::Cancelled) => {
+            proc.kill();
+            return Err(Error::Cancelled);
+        }
     }
-    let out = child.wait_with_output()?;
+    // `-lf -` reads stdin to EOF before it prints, so close it before waiting for output.
+    proc.close_stdin();
+    let out = collect(proc, host, idle, &cancel, MAX_COLLECTED)?;
     let text = String::from_utf8_lossy(&out.stdout);
     text.split_whitespace()
         .find(|t| t.starts_with("SHA256:"))
@@ -829,5 +904,50 @@ mod tests {
             ..link
         };
         assert_eq!(mark_link_dir(file, &names).kind, Kind::File);
+    }
+
+    #[test]
+    fn link_prefix_gives_up_once_the_bound_is_passed() {
+        let mut short = b"dirlink\0".to_vec();
+        assert!(split_link_prefix_bounded(&mut short).is_none());
+        let mut huge = vec![b'x'; MAX_LINK_PREFIX + 1];
+        assert_eq!(split_link_prefix_bounded(&mut huge), Some(HashSet::new()));
+        assert_eq!(
+            huge.len(),
+            MAX_LINK_PREFIX + 1,
+            "bytes stay in carry for row parsing"
+        );
+    }
+
+    #[test]
+    fn listing_stops_at_the_entry_bound() {
+        assert!(ensure_listing_room(MAX_LIST_ENTRIES - 1).is_ok());
+        assert!(matches!(
+            ensure_listing_room(MAX_LIST_ENTRIES),
+            Err(Error::Remote { .. })
+        ));
+    }
+
+    #[test]
+    fn fingerprint_reads_keygen_output_once_stdin_closes() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null; echo '256 SHA256:abc h (ED25519)'"]);
+        let fp = fingerprint_from(cmd, "h", Duration::from_secs(5), "h ssh-ed25519 AAAA")
+            .expect("fingerprint");
+        assert_eq!(fp, "SHA256:abc");
+    }
+
+    #[test]
+    fn fingerprint_is_bounded_when_keygen_never_exits() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec sleep 30"]);
+        let started = Instant::now();
+        let r = fingerprint_from(cmd, "h", Duration::from_millis(300), "h ssh-ed25519 AAAA");
+        assert!(matches!(r, Err(Error::Timeout(_))), "{r:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "fingerprint waited {:?}",
+            started.elapsed()
+        );
     }
 }

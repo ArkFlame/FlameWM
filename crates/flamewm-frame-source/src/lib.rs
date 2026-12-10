@@ -5,6 +5,10 @@
 
 use std::os::fd::OwnedFd;
 
+pub mod book;
+
+pub use book::{DamageRect, LeaseError, PublishError, SlotBook};
+
 /// A buffer layout a sink can accept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameFormat {
@@ -34,4 +38,132 @@ pub struct DmabufFrame {
     pub height: u32,
     pub stride: u32,
     pub modifier: u64,
+}
+
+/// Why a dmabuf's declared geometry does not fit the buffer behind its fd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmabufSizeError {
+    /// `width`, `height` or `stride` is zero.
+    EmptyGeometry,
+    /// A row is narrower than its width in bytes, which no single-plane format allows.
+    StrideBelowWidth { stride: u32, width: u32 },
+    /// The fd holds fewer bytes than `stride * height` needs, so a read would run past it.
+    FdTooSmall { required: u64, available: u64 },
+}
+
+/// Bytes a frame of `height` rows of `stride` bytes reads from its buffer.
+#[must_use]
+pub fn required_dmabuf_bytes(stride: u32, height: u32) -> u64 {
+    u64::from(stride) * u64::from(height)
+}
+
+/// Checks that a buffer of `fd_size` bytes (the size `lseek(fd, 0, SEEK_END)` reports, as
+/// wlroots reads it) can back a frame of `width` x `height` with `stride` bytes per row.
+pub fn validate_dmabuf_size(
+    width: u32,
+    height: u32,
+    stride: u32,
+    fd_size: u64,
+) -> Result<(), DmabufSizeError> {
+    if width == 0 || height == 0 || stride == 0 {
+        return Err(DmabufSizeError::EmptyGeometry);
+    }
+    if stride < width {
+        return Err(DmabufSizeError::StrideBelowWidth { stride, width });
+    }
+    let required = required_dmabuf_bytes(stride, height);
+    if fd_size < required {
+        return Err(DmabufSizeError::FdTooSmall {
+            required,
+            available: fd_size,
+        });
+    }
+    Ok(())
+}
+
+impl DmabufFrame {
+    /// Validates this frame's geometry against the size of its backing buffer.
+    pub fn validate_size(&self, fd_size: u64) -> Result<(), DmabufSizeError> {
+        validate_dmabuf_size(self.width, self.height, self.stride, fd_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_buffer_exactly_as_large_as_stride_times_height_is_accepted() {
+        assert_eq!(validate_dmabuf_size(4, 2, 16, 32), Ok(()));
+    }
+
+    #[test]
+    fn a_larger_buffer_is_accepted_and_row_padding_counts() {
+        // A 4 px wide row padded to 32 bytes needs 64 bytes over two rows.
+        assert_eq!(validate_dmabuf_size(4, 2, 32, 64), Ok(()));
+        assert_eq!(validate_dmabuf_size(4, 2, 16, 1024), Ok(()));
+    }
+
+    #[test]
+    fn one_byte_short_is_refused_with_both_sizes() {
+        assert_eq!(
+            validate_dmabuf_size(4, 2, 16, 31),
+            Err(DmabufSizeError::FdTooSmall {
+                required: 32,
+                available: 31
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_buffer_is_refused_as_empty_geometry() {
+        assert_eq!(
+            validate_dmabuf_size(0, 2, 16, 32),
+            Err(DmabufSizeError::EmptyGeometry)
+        );
+        assert_eq!(
+            validate_dmabuf_size(4, 0, 16, 32),
+            Err(DmabufSizeError::EmptyGeometry)
+        );
+        assert_eq!(
+            validate_dmabuf_size(4, 2, 0, 0),
+            Err(DmabufSizeError::EmptyGeometry)
+        );
+    }
+
+    #[test]
+    fn a_stride_narrower_than_the_width_is_refused() {
+        assert_eq!(
+            validate_dmabuf_size(8, 2, 4, 64),
+            Err(DmabufSizeError::StrideBelowWidth {
+                stride: 4,
+                width: 8
+            })
+        );
+    }
+
+    #[test]
+    fn the_largest_geometry_does_not_overflow() {
+        // u32::MAX * u32::MAX needs 64 bits; an fd of zero bytes must be refused, not wrapped.
+        assert_eq!(
+            validate_dmabuf_size(u32::MAX, u32::MAX, u32::MAX, 0),
+            Err(DmabufSizeError::FdTooSmall {
+                required: u64::from(u32::MAX) * u64::from(u32::MAX),
+                available: 0
+            })
+        );
+    }
+
+    #[test]
+    fn frame_method_uses_its_own_geometry() {
+        let frame = DmabufFrame {
+            fd: std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap()),
+            width: 4,
+            height: 2,
+            stride: 16,
+            modifier: 0,
+        };
+        assert_eq!(frame.validate_size(32), Ok(()));
+        assert!(frame.validate_size(31).is_err());
+    }
 }

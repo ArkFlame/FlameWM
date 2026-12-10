@@ -8,22 +8,32 @@ use std::hash::Hash;
 use std::time::Duration;
 
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Resource, Weak};
+use smithay::reexports::wayland_server::{Client, Resource, Weak};
+use smithay::wayland::alpha_modifier::AlphaModifierState;
+use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::idle_inhibit::{IdleInhibitHandler, IdleInhibitManagerState};
+use smithay::wayland::pointer_gestures::PointerGesturesState;
+use smithay::wayland::selection::ext_data_control::{DataControlHandler, DataControlState};
 use smithay::wayland::selection::primary_selection::{
     PrimarySelectionHandler, PrimarySelectionState,
 };
-use smithay::wayland::tablet_manager::TabletSeatHandler;
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
+use smithay::wayland::tablet_manager::{TabletManagerState, TabletSeatHandler};
 use smithay::wayland::xdg_activation::{
     XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
 use smithay::{
-    delegate_cursor_shape, delegate_idle_inhibit, delegate_primary_selection,
+    delegate_alpha_modifier, delegate_content_type, delegate_cursor_shape,
+    delegate_ext_data_control, delegate_idle_inhibit, delegate_pointer_gestures,
+    delegate_primary_selection, delegate_single_pixel_buffer, delegate_tablet_manager,
     delegate_xdg_activation,
 };
 
-use crate::state::State;
+use crate::state::{ClientState, State};
+use flamewm_wm_wayland::protocols::security_context::{
+    ClientKind, SandboxInfo, data_control_visible,
+};
 
 /// A token is honored only this long after the client was given it.
 pub const ACTIVATION_TOKEN_MAX_AGE: Duration = Duration::from_secs(10);
@@ -100,6 +110,8 @@ impl<K: Eq + Hash> InhibitSet<K> {
 pub struct CompatState {
     pub primary_selection: PrimarySelectionState,
     pub xdg_activation: XdgActivationState,
+    /// `ext-data-control-v1`, the clipboard-manager protocol. Shares the primary-selection state.
+    pub data_control: DataControlState,
     /// Keyed by weak handles so an inhibitor never keeps its surface alive; dead ones are pruned.
     pub idle_inhibitors: InhibitSet<Weak<WlSurface>>,
     /// Text kept after its owner exits (see `clipboard`).
@@ -107,18 +119,46 @@ pub struct CompatState {
 }
 
 impl CompatState {
-    /// Creates the globals. Cursor-shape and idle-inhibit managers keep no state here, so their
-    /// return values are dropped (the global lives in the display).
+    /// Creates the globals. The managers that keep no per-object state here (cursor-shape,
+    /// idle-inhibit, content-type, single-pixel-buffer, alpha-modifier, tablet) drop their return
+    /// values; the global lives in the display.
     pub fn new(display: &smithay::reexports::wayland_server::DisplayHandle) -> Self {
         let _cursor_shape = CursorShapeManagerState::new::<State>(display);
         let _idle_inhibit = IdleInhibitManagerState::new::<State>(display);
+        let _content_type = ContentTypeState::new::<State>(display);
+        let _single_pixel = SinglePixelBufferState::new::<State>(display);
+        // Surface alpha is applied by smithay's `WaylandSurfaceRenderElement`, which the render
+        // path uses for toplevel trees, so advertising the modifier is honest.
+        let _alpha_modifier = AlphaModifierState::new::<State>(display);
+        let _tablet = TabletManagerState::new::<State>(display);
+        // Pointer gestures reach clients only through this global; the input path feeds it.
+        let _pointer_gestures = PointerGesturesState::new::<State>(display);
+        let primary_selection = PrimarySelectionState::new::<State>(display);
+        // Sandboxed clients never see data control. The session-lock half of the policy needs a
+        // `session_locked` flag shared with the lock handler (see docs/fusion/hunks/security-context.md
+        // section 5); until State carries it, the filter passes `false` and only the sandbox gate applies.
+        let data_control = DataControlState::new::<State, _>(
+            display,
+            Some(&primary_selection),
+            |client: &Client| data_control_visible(&client_kind(client), false),
+        );
         Self {
-            primary_selection: PrimarySelectionState::new::<State>(display),
+            primary_selection,
             xdg_activation: XdgActivationState::new::<State>(display),
+            data_control,
             idle_inhibitors: InhibitSet::default(),
             clipboard: crate::clipboard::TextPersistence::default(),
         }
     }
+}
+
+/// How a client arrived, read from its `ClientState`. A client without that data is treated as
+/// sandboxed: the fail-closed default for a filter that gates privileged globals.
+pub(crate) fn client_kind(client: &Client) -> ClientKind {
+    client.get_data::<ClientState>().map_or_else(
+        || ClientKind::Sandboxed(SandboxInfo::default()),
+        |data| data.kind.clone(),
+    )
 }
 
 impl PrimarySelectionHandler for State {
@@ -172,12 +212,27 @@ impl XdgActivationHandler for State {
 
 delegate_xdg_activation!(State);
 
+impl DataControlHandler for State {
+    fn data_control_state(&self) -> &DataControlState {
+        &self.compat.data_control
+    }
+}
+
+delegate_ext_data_control!(State);
+delegate_content_type!(State);
+delegate_single_pixel_buffer!(State);
+delegate_alpha_modifier!(State);
+delegate_tablet_manager!(State);
+delegate_pointer_gestures!(State);
+
 impl State {
-    /// Publishes the inhibitor set to the power registry, so the idle timer sees it.
+    /// Publishes the inhibitor set to the power registry and to ext-idle-notify, so both idle
+    /// timers see it. smithay ignores repeated identical values, so every publish may call it.
     fn publish_idle_inhibition(&mut self) {
         let set = &mut self.compat.idle_inhibitors;
         let any = set.is_inhibited(|held| held.is_alive());
         self.output_power.set_idle_inhibited(any);
+        crate::idle_notify::set_inhibited(self, any);
     }
 }
 

@@ -333,7 +333,7 @@ impl State {
         let location = self.pointer;
         let target = self.pointer_target(location);
         self.pointer_hit = target.managed_hit;
-        self.update_pointer_focus(location, target.focus, now_msec());
+        self.update_pointer_target(location, target, now_msec());
     }
 
     /// Keyboard focus moved away from `previous`. The old window's lock or confine is released now,

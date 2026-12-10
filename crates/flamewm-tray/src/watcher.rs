@@ -316,7 +316,8 @@ impl WatcherState {
                     // reduces it to keys, so item clones cannot grow icon RAM.
                     if let Some(PropValue::Pixmaps(pixmaps)) = props.get("IconPixmap") {
                         for pixmap in pixmaps {
-                            let _ = self.icons.insert(pixmap.clone());
+                            // Borrowed admission: a repeated icon refreshes recency and copies nothing.
+                            let _ = self.icons.admit(pixmap);
                         }
                     }
                     let item = crate::item::ItemProps::from_owned_props(props);

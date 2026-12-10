@@ -20,13 +20,15 @@ use smithay::backend::renderer::element::surface::{
 use smithay::backend::renderer::element::{Element, Id, Kind};
 use smithay::backend::renderer::gles::{GlesTexProgram, GlesTexture};
 use smithay::backend::renderer::glow::GlowRenderer;
-use smithay::backend::renderer::utils::CommitCounter;
+use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData};
 use smithay::backend::renderer::{Bind, ExportMem, Offscreen};
 use smithay::backend::winit::WinitGraphicsBackend;
 use smithay::desktop::utils::send_frames_surface_tree;
 use smithay::desktop::{PopupManager, layer_map_for_output};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::render_elements;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Size, Transform};
+use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::wlr_layer::Layer;
 
 mod backdrop;
@@ -137,6 +139,8 @@ enum SolidKey {
     LockCover(i32, i32),
     /// The blue-light veil of an output, keyed by its physical size.
     BlueLight(i32, i32),
+    /// One letterbox bar of a fitted fullscreen window, by its index in `window_letterbox_bars`.
+    Letterbox(WindowId, u8),
 }
 
 /// Upper bound on cached solid identities. A decorated window owns three keys (body plus two arc
@@ -562,31 +566,103 @@ fn surface_elements(
     )
 }
 
-/// A managed window's client elements. A fullscreen X11 client that keeps its own mode size is
-/// stretched over the output rect (per axis, `fullscreen_stretch`); every other client is drawn 1:1.
+/// The logical size smithay draws for a surface tree's root: the `wp_viewport` destination when one is
+/// set, else the buffer size. Smithay's element geometry is `view.dst * scale`, so this is the only
+/// size a stretch has to be measured against. `None` before the first buffer (no view yet).
+pub(crate) fn drawn_surface_size(surface: &WlSurface) -> Option<(i32, i32)> {
+    with_states(surface, |states| {
+        let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
+        let state = data.lock().ok()?;
+        state.surface_size().map(|size| (size.w, size.h))
+    })
+}
+
+/// The per-axis stretch a fullscreen X11 client needs in this frame, measured from what smithay will
+/// draw (`drawn_surface_size`), not from the X11 geometry. A viewport already maps the client to the
+/// output size (XWayland's emulated resolution), so stretching against the X11 size as well applied
+/// the scale twice. `None` for every window that is not fullscreen or already fills its rect.
+fn client_stretch(
+    state: &State,
+    id: crate::model::WindowId,
+    _surface: &WlSurface,
+    _rect: Rect,
+) -> Option<(f64, f64)> {
+    // The one fit decision (`State::window_fit`, under `fullscreenScaling`) that pointer input reads too.
+    state.window_stretch(id)
+}
+
+/// Solid black letterbox bars of a fitted fullscreen window. Opaque, painted behind the client rect
+/// (the client never overlaps them), and keyed per bar so element identity is stable across frames.
+fn letterbox_elements(state: &State, id: crate::model::WindowId, scale: f64) -> Vec<Elem> {
+    const LETTERBOX_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    state
+        .window_letterbox_bars(id)
+        .into_iter()
+        .enumerate()
+        .map(|(index, (x, y, w, h))| {
+            let origin = physical_point(x, y, scale);
+            let end = physical_point(x + w, y + h, scale);
+            let geometry = Rectangle::new(origin, (end.x - origin.x, end.y - origin.y).into());
+            let key = SolidKey::Letterbox(id, u8::try_from(index).unwrap_or(u8::MAX));
+            Elem::Solid(stable_solid(key, geometry, LETTERBOX_COLOR))
+        })
+        .collect()
+}
+
+/// The output the client elements are drawn into: render space is the layout space, so the origin is
+/// (0,0) and the transform is identity. `mode_px` only feeds the transform, which is identity here,
+/// so a 1x1 placeholder is exact; the device scale is the render scale.
+fn render_output_spec(scale: f64) -> crate::presentation::OutputSpec {
+    crate::presentation::OutputSpec {
+        origin: crate::presentation::Point::new(0.0, 0.0),
+        mode_px: (1, 1),
+        scale,
+        transform: smithay::utils::Transform::Normal,
+    }
+}
+
+/// A managed window's client elements. A fullscreen X11 client is stretched over its output rect
+/// (per axis, `fullscreen_stretch`) from the size smithay draws, so the scale is applied exactly once;
+/// every other client is drawn 1:1. The stretch is the same one input maps through.
 fn managed_client_elements(
     state: &State,
     id: crate::model::WindowId,
     renderer: &mut GlowRenderer,
-    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    surface: &WlSurface,
     rect: Rect,
     scale: f64,
 ) -> Vec<Elem> {
-    let Some((sx, sy)) = state.window_stretch(id) else {
+    let Some((sx, sy)) = client_stretch(state, id, surface, rect) else {
         return surface_elements(renderer, surface, rect.x, rect.y, scale);
     };
-    let location = physical_point(rect.x, rect.y, scale);
-    render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlowRenderer>>(
-        renderer,
-        surface,
-        location,
-        smithay::utils::Scale::from((scale * sx, scale * sy)),
-        1.0,
-        Kind::Unspecified,
-    )
-    .into_iter()
-    .map(Elem::Surface)
-    .collect()
+    // G06 hunk 2: the element origin is the canonical presentation's client (0,0) in device px. Render
+    // space is the layout space, so the output sits at the origin and is untransformed; the fallback
+    // is the legacy rounding, so the placement is unchanged when no presentation can be built.
+    let output = render_output_spec(scale);
+    let (ox, oy) = state
+        .window_presentation(id, &output)
+        .and_then(|presentation| {
+            crate::presentation::to_device_px(presentation.client_origin_physical())
+        })
+        .unwrap_or_else(|| {
+            let legacy = physical_point(rect.x, rect.y, scale);
+            (legacy.x, legacy.y)
+        });
+    let location: smithay::utils::Point<i32, smithay::utils::Physical> = (ox, oy).into();
+    let mut elements = letterbox_elements(state, id, scale);
+    elements.extend(
+        render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlowRenderer>>(
+            renderer,
+            surface,
+            location,
+            smithay::utils::Scale::from((scale * sx, scale * sy)),
+            1.0,
+            Kind::Unspecified,
+        )
+        .into_iter()
+        .map(Elem::Surface),
+    );
+    elements
 }
 
 /// Front-to-back element list: Smithay draws the first element on top. Input consumes the same
@@ -1152,14 +1228,32 @@ fn scene_elements_with(
                             out.append(&mut popup_tiles);
                         }
                         if let Some(surface) = entry.surface.wl_surface() {
-                            let geometry = entry.surface.geometry();
-                            let elements = surface_elements(
-                                renderer,
-                                &surface,
-                                geometry.loc.x,
-                                geometry.loc.y,
-                                scale,
-                            );
+                            // A fullscreen override-redirect game is placed on its output and
+                            // stretched once (same rule as `managed_client_elements`).
+                            let geometry = entry.placed_geometry();
+                            let elements = match entry.placed_stretch() {
+                                Some((sx, sy)) => render_elements_from_surface_tree::<
+                                    _,
+                                    WaylandSurfaceRenderElement<GlowRenderer>,
+                                >(
+                                    renderer,
+                                    &surface,
+                                    physical_point(geometry.loc.x, geometry.loc.y, scale),
+                                    smithay::utils::Scale::from((scale * sx, scale * sy)),
+                                    1.0,
+                                    Kind::Unspecified,
+                                )
+                                .into_iter()
+                                .map(Elem::Surface)
+                                .collect(),
+                                None => surface_elements(
+                                    renderer,
+                                    &surface,
+                                    geometry.loc.x,
+                                    geometry.loc.y,
+                                    scale,
+                                ),
+                            };
                             // A Dock's published pill radius clips its corners in the shader. The X11 buffer
                             // may be XRGB (software XWayland), whose corner pixels carry no alpha and would
                             // otherwise composite as opaque black.
@@ -1818,9 +1912,128 @@ type SurfaceCallback = (
 struct CallbackScratch {
     order: Vec<(crate::model::WindowId, crate::model::Rect)>,
     on_output: std::collections::HashSet<crate::model::WindowId>,
+    occlusion: OcclusionCache,
     layout: Vec<(crate::model::Rect, String)>,
     groups: HashMap<usize, Vec<SurfaceCallback>>,
     pool: Vec<Vec<SurfaceCallback>>,
+}
+
+/// The covered windows of the last callback pass, keyed by the exact `(id, frame)` list they were
+/// computed from. `occlusion::occluded` is a pure function of that list, so an equal list yields an
+/// equal set. Keying by the content rather than by the scene generation is exact: a frame, stacking
+/// or visibility change always alters the list, and a cursor-only paint leaves it identical.
+#[derive(Default)]
+struct OcclusionCache {
+    key: Vec<WindowFrame>,
+    covered: std::collections::HashSet<crate::model::WindowId>,
+}
+
+/// One toplevel as the occlusion pass sees it: its id and the frame it occupies.
+type WindowFrame = (crate::model::WindowId, crate::model::Rect);
+
+impl OcclusionCache {
+    /// Recomputes the covered set only when `order` differs from the cached key. Returns whether it
+    /// recomputed. `occluded` is a parameter so tests can count recomputations; production passes
+    /// `occlusion::occluded`.
+    fn refresh(
+        &mut self,
+        order: &[WindowFrame],
+        occluded: impl FnOnce(&[WindowFrame]) -> Vec<crate::model::WindowId>,
+    ) -> bool {
+        if self.key.as_slice() == order {
+            return false;
+        }
+        self.key.clear();
+        self.key.extend_from_slice(order);
+        self.covered.clear();
+        self.covered.extend(occluded(order));
+        true
+    }
+
+    fn is_covered(&self, id: crate::model::WindowId) -> bool {
+        self.covered.contains(&id)
+    }
+}
+
+#[cfg(test)]
+mod occlusion_cache_tests {
+    use super::{OcclusionCache, WindowFrame};
+    use crate::model::{Rect, occlusion::occluded};
+    use std::cell::Cell;
+
+    const BIG: Rect = Rect::new(0, 0, 1000, 800);
+    const SMALL: Rect = Rect::new(100, 100, 200, 200);
+
+    #[test]
+    fn an_unchanged_stack_reuses_the_covered_set_without_recomputing() {
+        let mut cache = OcclusionCache::default();
+        let calls = Cell::new(0);
+        let order: [WindowFrame; 2] = [(2, BIG), (1, SMALL)];
+        let count = |o: &[WindowFrame]| {
+            calls.set(calls.get() + 1);
+            occluded(o)
+        };
+        assert!(cache.refresh(&order, count), "first frame computes");
+        assert!(!cache.refresh(&order, |o| {
+            calls.set(calls.get() + 1);
+            occluded(o)
+        }));
+        assert_eq!(calls.get(), 1);
+        assert!(cache.is_covered(1));
+        assert!(!cache.is_covered(2));
+    }
+
+    #[test]
+    fn a_moved_or_restacked_window_invalidates_the_cache() {
+        let mut cache = OcclusionCache::default();
+        cache.refresh(&[(2, BIG), (1, SMALL)], occluded);
+        assert!(cache.is_covered(1));
+        // The same windows, with the small one moved out past the big one's edge.
+        let moved = Rect::new(900, 100, 200, 200);
+        assert!(cache.refresh(&[(2, BIG), (1, moved)], occluded));
+        assert!(!cache.is_covered(1));
+        // The same frames with the stacking swapped: the small one now sits on top, and the big one
+        // is not inside it, so neither window is covered.
+        assert!(cache.refresh(&[(1, SMALL), (2, BIG)], occluded));
+        assert!(!cache.is_covered(1));
+        assert!(!cache.is_covered(2));
+    }
+
+    #[test]
+    fn a_window_leaving_the_list_is_no_longer_covered() {
+        let mut cache = OcclusionCache::default();
+        cache.refresh(&[(2, BIG), (1, SMALL)], occluded);
+        assert!(cache.refresh(&[(2, BIG)], occluded));
+        assert!(!cache.is_covered(1));
+    }
+
+    #[test]
+    fn an_empty_stack_covers_nothing_and_a_repeat_is_not_a_recompute() {
+        let mut cache = OcclusionCache::default();
+        assert!(
+            !cache.refresh(&[], occluded),
+            "empty key matches the default cache"
+        );
+        assert!(!cache.is_covered(1));
+        assert!(cache.refresh(&[(1, SMALL)], occluded));
+        assert!(!cache.refresh(&[(1, SMALL)], occluded));
+    }
+
+    #[test]
+    fn cached_membership_matches_a_fresh_occluded_pass() {
+        let stack: [WindowFrame; 4] = [
+            (4, BIG),
+            (3, SMALL),
+            (2, Rect::new(120, 120, 50, 50)),
+            (1, Rect::new(950, 10, 40, 40)),
+        ];
+        let mut cache = OcclusionCache::default();
+        cache.refresh(&stack, occluded);
+        let fresh = occluded(&stack);
+        for id in 1..=4 {
+            assert_eq!(cache.is_covered(id), fresh.contains(&id), "window {id}");
+        }
+    }
 }
 
 thread_local! {
@@ -1899,6 +2112,7 @@ fn send_frame_callbacks(state: &State) {
         let CallbackScratch {
             order,
             on_output,
+            occlusion,
             layout,
             groups,
             pool,
@@ -1916,13 +2130,14 @@ fn send_frame_callbacks(state: &State) {
                 .filter_map(|id| state.model.get(id).map(|managed| (id, managed.frame())))
                 .filter(|(_, frame)| frame_reaches_output(*frame, scale, visible)),
         );
-        let covered = crate::model::occlusion::occluded(order.as_slice());
+        // Steady-state frames with an unchanged window stack reuse the covered set outright.
+        occlusion.refresh(order.as_slice(), crate::model::occlusion::occluded);
         // Every non-hidden toplevel that reaches the output is already in `order`: reuse that set
         // instead of re-projecting each window's frame through `frame_reaches_output` below.
         on_output.clear();
         on_output.extend(order.iter().map(|(id, _)| *id));
         let throttle_for = |id: crate::model::WindowId| {
-            if covered.contains(&id) {
+            if occlusion.is_covered(id) {
                 Some(OCCLUDED_FRAME_INTERVAL)
             } else {
                 throttle

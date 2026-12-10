@@ -723,6 +723,9 @@ version = "0.2.36"
 dependencies = [
  "flamewm-api",
  "flamewm-archiver",
+ "flamewm-control-core",
+ "flamewm-control-dbus",
+ "flamewm-dbus-reactor",
  "flamewm-integrations-linux",
  "flamewm-render-compiler",
  "flamewm-ui-core",
@@ -919,6 +922,10 @@ name = "flamewm-frame-source"
 version = "0.2.36"
 
 [[package]]
+name = "flamewm-gpu-backend"
+version = "0.2.36"
+
+[[package]]
 name = "flamewm-image-core"
 version = "0.2.36"
 dependencies = [
@@ -992,6 +999,10 @@ dependencies = [
  "wayland-protocols",
  "xkbcommon",
 ]
+
+[[package]]
+name = "flamewm-pipewire"
+version = "0.2.36"
 
 [[package]]
 name = "flamewm-platform"
@@ -1245,6 +1256,13 @@ name = "flamewm-usage"
 version = "0.2.36"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "flamewm-vulkan-sys"
+version = "0.2.36"
+dependencies = [
+ "libloading",
 ]
 
 [[package]]

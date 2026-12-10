@@ -3,9 +3,12 @@
 use crate::memory::{SmapsSummary, parse_smaps_text};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Read and parse `/proc/self/smaps`, returning PSS/RSS/swap rollups.
+/// PSS/RSS/swap rollup. Reads the kernel's `smaps_rollup` (one aggregated block) and only walks the
+/// per-mapping `smaps` file on kernels that lack it, since a full walk costs far more CPU and memory.
 pub fn smaps_rollup_kb() -> Option<SmapsSummary> {
-    let text = std::fs::read_to_string("/proc/self/smaps").ok()?;
+    let text = std::fs::read_to_string("/proc/self/smaps_rollup")
+        .or_else(|_| std::fs::read_to_string("/proc/self/smaps"))
+        .ok()?;
     Some(parse_smaps_text(&text))
 }
 
@@ -80,6 +83,23 @@ mod tests {
         assert_eq!(s.pss_kb, 15);
         assert_eq!(s.rss_kb, 20);
         assert_eq!(s.swap_kb, 3);
+    }
+
+    #[test]
+    fn rollup_block_parses_with_the_same_keys() {
+        let _guard = crate::span::TEST_LOCK.lock().unwrap();
+        // The kernel's single-block rollup carries the same Pss/Rss/Swap keys; extra keys are ignored.
+        let text = "Rss:  2048 kB\nPss:  1024 kB\nPss_Anon:  512 kB\nSwap:  0 kB\n";
+        let s = parse_smaps_text(text);
+        assert_eq!((s.pss_kb, s.rss_kb, s.swap_kb), (1024, 2048, 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_rollup_reads_the_live_process() {
+        let _guard = crate::span::TEST_LOCK.lock().unwrap();
+        let s = smaps_rollup_kb().expect("/proc/self exposes a rollup or smaps");
+        assert!(s.rss_kb > 0, "a running test process has resident pages");
     }
 
     #[test]

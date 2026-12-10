@@ -4,6 +4,11 @@
 pub(crate) mod build_budget;
 mod focus;
 mod frame_pacing;
+// No animation consumer yet (docs/fusion/hunks/spring-motion.md); drop this once one lands.
+#[allow(dead_code)]
+mod spring;
+#[cfg(feature = "drm")]
+pub(crate) use frame_pacing::scene_owed_to_output;
 #[cfg(feature = "drm")]
 pub(crate) use frame_pacing::{
     FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SYNC_WAIT_BUDGET, SceneBuild,
@@ -356,6 +361,8 @@ use crate::xwayland::{Props, Unmanaged};
 #[derive(Default)]
 pub struct ClientState {
     pub compositor: CompositorClientState,
+    /// How the client arrived: main socket (`Unsandboxed`) or a security-context listener.
+    pub kind: flamewm_wm_wayland::protocols::security_context::ClientKind,
 }
 
 impl smithay::reexports::wayland_server::backend::ClientData for ClientState {}
@@ -433,6 +440,9 @@ pub struct State {
     /// True from a lock request until unlock. It outlives the locker: a locker that dies leaves
     /// the output blank and the keyboard unfocused, never the desktop.
     pub session_locked: bool,
+    /// The pointer gesture that is open (swipe, pinch or hold), if any. Orphan updates and ends
+    /// are dropped against it. Not a bool: `input/gestures.rs` calls `begin`, `updates` and `end`.
+    pub(crate) gesture_open: crate::input::gestures::GestureOpen,
     /// A captured-cursor owner changed inside smithay's pointer dispatch (`cursor_image` fires
     /// while `PointerHandle` holds its inner mutex). The capture re-sync must not re-enter the
     /// pointer from that callback: it locks the same mutex and deadlocks the main thread (the
@@ -451,6 +461,8 @@ pub struct State {
     /// Client dmabufs waiting for the native renderer, which lives in `drm::Drm` rather than here.
     /// Settled by `dmabuf::settle_pending` on the next paint.
     pub pending_dmabufs: Vec<(Dmabuf, ImportNotifier)>,
+    /// Temporary-mode lease requests and the live owner, drained by the DRM dispatch (G19).
+    pub(crate) mode_lease: crate::mode_lease_queue::LeaseQueue,
     pub seat_state: SeatState<State>,
     pub data_device: DataDeviceState,
     /// Primary selection, xdg-activation and idle-inhibit state (see `compat`).
@@ -572,6 +584,9 @@ pub struct State {
     pub zoom_follow: crate::zoom::FollowMode,
     /// Last magnified viewport origin in physical pixels, held by `Push`. Cleared on zoom changes.
     pub zoom_origin: Option<(f64, f64)>,
+    /// `fullscreenScaling`: how a fullscreen client that keeps its mode size fills its output. Synced
+    /// from settings; read by `State::window_fit`.
+    pub fullscreen_scaling: flamewm_api::settings::FullscreenScaling,
     /// Per-output DPMS state, authoritative for power. Frames are gated by `frame_allowed`.
     pub output_power: flamewm_wm_wayland::output_power::PowerRegistry,
     /// Idle display-off delay (`idleDisplayOffMinutes`); `None` leaves the feature off.
@@ -636,6 +651,16 @@ pub struct State {
     drm_waker: Option<RefCell<Ping>>,
 
     pub loop_handle: LoopHandle<'static, State>,
+    /// ext-idle-notify-v1 state. Inhibition comes from `publish_idle_inhibition`.
+    pub idle_notify: smithay::wayland::idle_notify::IdleNotifierState<State>,
+    /// Keeps the `wp_tearing_control_manager_v1` global alive.
+    pub tearing_global: Option<smithay::reexports::wayland_server::backend::GlobalId>,
+    /// Session tearing policy from config. Default `Disabled`; the DRM flip path reads it later.
+    pub tearing_policy: flamewm_wm_wayland::protocols::tearing::TearingPolicy,
+    /// Set once the DRM device accepts an async test commit. Not wired to the DRM path yet.
+    pub async_flip_supported: bool,
+    /// Multi-finger swipe recogniser. Gesture events are not routed to it yet (keyboard.rs owner).
+    pub(crate) swipe: crate::input::swipe::SwipeTracker,
     pub xwayland_shell: XWaylandShellState,
     /// X11 window manager, present once `XWayland` reports ready.
     pub xwm: Option<X11Wm>,
@@ -685,6 +710,9 @@ impl State {
         let data_device = DataDeviceState::new::<State>(&display);
         let compat = crate::compat::CompatState::new(&display);
         let _viewporter = ViewporterState::new::<State>(&display);
+        let idle_notify = crate::idle_notify::init(&display, loop_handle.clone());
+        let tearing_global = Some(crate::handlers::init_tearing_global(&display));
+        crate::handlers::init_security_context(&display);
         crate::handlers::init_pointer_protocols(&display);
         crate::presentation_scale::init(&display);
         let foreign_toplevels = ForeignToplevelListState::new::<State>(&display);
@@ -729,6 +757,7 @@ impl State {
             locked_outputs,
             lock_cover: crate::lock_cover::LockCover::default(),
             session_locked: false,
+            gesture_open: Default::default(),
             capture_resync_pending: false,
             screencopy_pending: Vec::new(),
             display,
@@ -742,6 +771,7 @@ impl State {
             dmabuf_global: None,
             output_global,
             pending_dmabufs: Vec::new(),
+            mode_lease: Default::default(),
             seat_state,
             data_device,
             compat,
@@ -796,6 +826,10 @@ impl State {
             zoom_level: flamewm_api::settings::ZOOM_LEVEL_MIN,
             zoom_follow: Default::default(),
             zoom_origin: None,
+            fullscreen_scaling: crate::control::startup_settings()
+                .map_or_else(Default::default, |settings| {
+                    settings.effective().fullscreen_scaling
+                }),
             output_power: Default::default(),
             output_power_objects: Default::default(),
             idle_off_after: flamewm_wm_wayland::output_power::idle_off_after(
@@ -827,6 +861,11 @@ impl State {
             resize_paint_timer_armed: Cell::new(false),
             startup_failure: Cell::new(None),
             drm_waker: None,
+            idle_notify,
+            tearing_global,
+            tearing_policy: Default::default(),
+            async_flip_supported: false,
+            swipe: Default::default(),
             loop_handle,
             xwayland_shell,
             xwm: None,
@@ -1173,6 +1212,29 @@ impl State {
         self.output_rect_on(name)
     }
 
+    /// Output rect (global logical) that holds `rect`, the primary output when none does.
+    /// Used for override-redirect windows, which have no model entry.
+    pub fn output_rect_for_rect(&self, rect: Rect) -> Rect {
+        let name = crate::output_layout::output_name_for_rect(
+            &self.pointer_layout,
+            &self.layout_outputs,
+            rect,
+            &self.primary_name,
+        );
+        self.output_rect_on(name)
+    }
+
+    /// Name of the output the window's rect sits on, the primary output when none does.
+    pub fn window_output_name(&self, id: crate::model::WindowId) -> &str {
+        let rect = self.model.get(id).map_or(Rect::new(0, 0, 0, 0), |w| w.rect);
+        crate::output_layout::output_name_for_rect(
+            &self.pointer_layout,
+            &self.layout_outputs,
+            rect,
+            &self.primary_name,
+        )
+    }
+
     /// Work area of the output the window's rect sits on, the primary output when none does.
     pub fn work_area_of(&self, id: crate::model::WindowId) -> Rect {
         let Some(rect) = self.model.get(id).map(|w| w.rect) else {
@@ -1220,6 +1282,13 @@ impl State {
             self.model.record_work_area(name, *work);
         }
         self.model.retain_work_areas(&names);
+        // An output that returned gets its suspended fullscreen windows back, re-requested with its
+        // full rect (G05). Only the windows suspended on that output are touched.
+        for name in &names {
+            for id in self.model.suspended_fullscreen_on(name) {
+                self.set_fullscreen_requested(id, Some(name.as_str()), true);
+            }
+        }
         let changed = changed_work_areas(&self.cached_work_areas, &current);
         self.cached_work_areas = current;
         // A shrunk or unplugged output can leave the pointer past its edge; keep it on screen. Clamp
@@ -1405,6 +1474,8 @@ impl State {
             return;
         }
         self.geometry_txn.finish();
+        // Ack or deadline: the fullscreen request settles either way, keeping the last valid rect.
+        self.model.settle_fullscreen(id);
         self.request_redraw();
     }
 
@@ -1449,17 +1520,21 @@ impl State {
                 let _ = window.configure(target);
             }
             // X11 has no configure ack; its final state is applied on this call.
+            self.model.settle_fullscreen(id);
             return false;
         }
         let Some(surface) = self.toplevel(id).cloned() else {
             self.geometry_txn.forget(id);
             return false;
         };
+        // Only an explicit request is advertised as xdg `fullscreen`; a borderless placement fills
+        // the output without that state.
+        let fullscreen = managed.fullscreen_advertised();
         let key = GeometryKey::new(
             (managed.rect.w, managed.rect.h),
             activated,
             managed.mode == Mode::Maximized,
-            managed.mode == Mode::Fullscreen,
+            fullscreen,
             managed.client_side,
         );
         // Smithay still sends the mandatory initial configure; afterwards an identical key is a
@@ -1479,7 +1554,7 @@ impl State {
             set_state(
                 &mut state.states,
                 xdg_toplevel::State::Fullscreen,
-                managed.mode == Mode::Fullscreen,
+                fullscreen,
             );
         });
         match surface.send_pending_configure() {
@@ -1490,6 +1565,7 @@ impl State {
             None => {
                 // Smithay coalesced this into a state the client already owes or has acked.
                 self.geometry_txn.note_current(id, key);
+                self.model.settle_fullscreen(id);
                 false
             }
         }

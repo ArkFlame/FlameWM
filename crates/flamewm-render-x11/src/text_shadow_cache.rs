@@ -14,7 +14,7 @@
 
 use std::borrow::Borrow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::os::raw::c_ulong;
 use std::rc::Rc;
@@ -216,6 +216,10 @@ struct Entry {
 
 pub struct TextShadowCache {
     entries: HashMap<ShadowKey, Entry>,
+    /// Recency index: `last_used` tick -> key. Every entry has exactly one slot here, keyed by its
+    /// current tick, so the least-recently-used entry is `first_key_value` and eviction is
+    /// O(log n) with no scan and no key copy.
+    order: BTreeMap<u64, ShadowKey>,
     bytes: usize,
     tick: u64,
     capacity: usize,
@@ -235,19 +239,25 @@ impl TextShadowCache {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            order: BTreeMap::new(),
             bytes: 0,
             tick: 0,
             capacity,
         }
     }
 
-    /// Looks up `key` and marks it most recently used.
+    /// Looks up `key` and marks it most recently used. The recency move takes the owned key out of
+    /// `order` and re-files it under the new tick, so a hit costs two map operations and no copy.
     pub fn get(&mut self, key: &dyn ShadowKeyView) -> Option<Rc<ShadowImage>> {
         self.tick += 1;
         let tick = self.tick;
         let entry = self.entries.get_mut(key)?;
-        entry.last_used = tick;
-        Some(Rc::clone(&entry.image))
+        let previous = std::mem::replace(&mut entry.last_used, tick);
+        let image = Rc::clone(&entry.image);
+        if let Some(owned) = self.order.remove(&previous) {
+            self.order.insert(tick, owned);
+        }
+        Some(image)
     }
 
     pub fn contains(&self, key: &dyn ShadowKeyView) -> bool {
@@ -268,18 +278,14 @@ impl TextShadowCache {
         let size = image.bytes();
         if let Some(old) = self.entries.remove(&key) {
             self.bytes -= old.image.bytes();
+            self.order.remove(&old.last_used);
             displaced.push(old.image);
         }
         if size > self.capacity {
             return image;
         }
         while self.bytes + size > self.capacity {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone())
-            else {
+            let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
             if let Some(evicted) = self.entries.remove(&oldest) {
@@ -289,6 +295,7 @@ impl TextShadowCache {
         }
         self.tick += 1;
         self.bytes += size;
+        self.order.insert(self.tick, key.clone());
         self.entries.insert(
             key,
             Entry {
@@ -302,6 +309,7 @@ impl TextShadowCache {
     /// Removes every entry and returns the images, for teardown.
     pub fn take_all(&mut self) -> Vec<Rc<ShadowImage>> {
         self.bytes = 0;
+        self.order.clear();
         self.entries.drain().map(|(_, entry)| entry.image).collect()
     }
 
@@ -403,6 +411,45 @@ mod tests {
         assert_eq!(displaced.len(), 1, "the replaced image is handed back");
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.bytes(), 64);
+    }
+
+    #[test]
+    fn eviction_follows_recency_across_many_touches_and_replacements() {
+        // Budget holds 8 entries of 64 bytes. Insert 8, touch the even ones, replace one key,
+        // then insert 4 more: the 4 untouched odd keys must be the ones evicted, in age order.
+        let mut cache = TextShadowCache::with_capacity(8 * 64);
+        for n in 0..8 {
+            cache.insert(key(&format!("k{n}")), image(4, 4, n), &mut Vec::new());
+        }
+        for n in (0..8).step_by(2) {
+            assert!(cache.get(&key(&format!("k{n}"))).is_some());
+        }
+        let mut displaced = Vec::new();
+        cache.insert(key("k0"), image(4, 4, 99), &mut displaced);
+        assert_eq!(displaced.len(), 1, "replaced k0 is handed back");
+        for n in 0..4 {
+            cache.insert(key(&format!("new{n}")), image(4, 4, 50), &mut Vec::new());
+        }
+        assert_eq!(cache.len(), 8);
+        assert_eq!(
+            cache.order.len(),
+            cache.entries.len(),
+            "recency index stays in step"
+        );
+        for n in (1..8).step_by(2) {
+            let probe = key(&format!("k{n}"));
+            assert!(
+                cache.get(&probe).is_none(),
+                "k{n} is older than the touched set"
+            );
+        }
+        for n in (0..8).step_by(2) {
+            assert!(
+                cache.get(&key(&format!("k{n}"))).is_some(),
+                "touched k{n} survives"
+            );
+        }
+        assert_eq!(cache.bytes(), 8 * 64);
     }
 
     #[test]

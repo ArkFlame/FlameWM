@@ -128,6 +128,93 @@ impl<C: Connection> Wm<'_, C> {
     }
 }
 
+/// One root child in bottom-to-top order. `card` marks an unmanaged switcher card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RootEntry {
+    pub(super) window: Window,
+    pub(super) card: bool,
+}
+
+/// An unmanaged window is a switcher card when it is typed `_NET_WM_WINDOW_TYPE_NOTIFICATION`
+/// and asks for `_NET_WM_STATE_ABOVE`. The shell's overlay surfaces set both (see
+/// `set_window_role` in flamewm-render-x11).
+#[must_use]
+pub(super) const fn is_switcher_card(notification: bool, above: bool) -> bool {
+    notification && above
+}
+
+/// Cards that must be restacked to the top, in bottom-to-top order. Empty when every card
+/// already sits above every other root child (the topmost non-card, such as a fullscreen frame).
+#[must_use]
+pub(super) fn cards_to_raise(stack: &[RootEntry]) -> Vec<Window> {
+    let Some(top_other) = stack.iter().rposition(|entry| !entry.card) else {
+        return Vec::new();
+    };
+    let misplaced = stack[..top_other].iter().any(|entry| entry.card);
+    if !misplaced {
+        return Vec::new();
+    }
+    stack
+        .iter()
+        .filter(|entry| entry.card)
+        .map(|entry| entry.window)
+        .collect()
+}
+
+impl<C: Connection> Wm<'_, C> {
+    /// Reads a window's atom list for `name` (`_NET_WM_WINDOW_TYPE`, `_NET_WM_STATE`).
+    fn window_atom_list(&self, window: Window, property: Atom) -> Vec<Atom> {
+        self.conn
+            .get_property(false, window, property, AtomEnum::ANY, 0, u32::MAX)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map_or_else(Vec::new, |reply| {
+                reply.value32().map_or_else(Vec::new, Iterator::collect)
+            })
+    }
+
+    /// True for an unmanaged root child that is a switcher card. Managed frames never are.
+    fn is_switcher_card_window(&self, window: Window) -> bool {
+        if self.frame_to_client.contains_key(&window) {
+            return false;
+        }
+        let types = self.window_atom_list(window, self.atoms.net_wm_window_type);
+        let state = self.window_atom_list(window, self.atoms.net_wm_state);
+        is_switcher_card(
+            types.contains(&self.atoms.net_wm_window_type_notification),
+            state.contains(&self.atoms.net_wm_state_above),
+        )
+    }
+
+    /// While a switcher session is open, lifts the switcher card above fullscreen and other
+    /// raised frames. `tree` is one root tree read the caller already made. Returns `true` when
+    /// a card was restacked. Cards are unmanaged, so the EWMH client list stays valid.
+    pub(super) fn raise_switcher_cards(
+        &mut self,
+        tree: &x11rb::protocol::xproto::QueryTreeReply,
+    ) -> Result<bool, ReplyError> {
+        if !self.switcher.is_open() {
+            return Ok(false);
+        }
+        let stack: Vec<RootEntry> = tree
+            .children
+            .iter()
+            .map(|&window| RootEntry {
+                window,
+                card: self.is_switcher_card_window(window),
+            })
+            .collect();
+        let raise = cards_to_raise(&stack);
+        for card in &raise {
+            self.conn.configure_window(
+                *card,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )?;
+        }
+        Ok(!raise.is_empty())
+    }
+}
+
 #[cfg(test)]
 mod stack_layer_tests {
     use super::*;
@@ -168,5 +255,46 @@ mod stack_layer_tests {
     fn one_tree_read_is_reused_unless_a_frame_was_restacked() {
         assert!(tree_reusable(true));
         assert!(!tree_reusable(false));
+    }
+
+    fn entry(window: Window, card: bool) -> RootEntry {
+        RootEntry { window, card }
+    }
+
+    #[test]
+    fn switcher_card_needs_notification_type_and_above_state() {
+        assert!(is_switcher_card(true, true));
+        assert!(!is_switcher_card(true, false));
+        assert!(!is_switcher_card(false, true));
+    }
+
+    #[test]
+    fn card_below_a_fullscreen_frame_is_raised() {
+        let stack = [entry(1, true), entry(2, false)];
+        assert_eq!(cards_to_raise(&stack), vec![1]);
+    }
+
+    #[test]
+    fn card_already_above_the_fullscreen_frame_is_left_alone() {
+        assert!(cards_to_raise(&[entry(2, false), entry(1, true)]).is_empty());
+    }
+
+    #[test]
+    fn card_under_a_later_non_card_root_child_is_raised() {
+        let stack = [entry(1, true), entry(2, false), entry(3, false)];
+        assert_eq!(cards_to_raise(&stack), vec![1]);
+    }
+
+    #[test]
+    fn several_cards_keep_their_relative_order() {
+        let stack = [entry(1, true), entry(2, true), entry(3, false)];
+        assert_eq!(cards_to_raise(&stack), vec![1, 2]);
+    }
+
+    #[test]
+    fn no_card_or_no_other_window_raises_nothing() {
+        assert!(cards_to_raise(&[]).is_empty());
+        assert!(cards_to_raise(&[entry(1, true)]).is_empty());
+        assert!(cards_to_raise(&[entry(1, false), entry(2, false)]).is_empty());
     }
 }

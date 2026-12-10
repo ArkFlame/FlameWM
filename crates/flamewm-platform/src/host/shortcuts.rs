@@ -6,6 +6,12 @@ impl<E: EnginePorts> PlatformHost<E> {
         self.shortcuts.snapshot()
     }
 
+    /// Shortcut revision only; use this where the bindings are not needed, so the map is not cloned.
+    #[must_use]
+    pub fn shortcut_revision(&self) -> u64 {
+        self.shortcuts.revision()
+    }
+
     pub fn set_shortcut(
         &mut self,
         action: &str,

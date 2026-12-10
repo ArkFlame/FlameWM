@@ -606,14 +606,50 @@ impl<T: ControlTransport> SettingsApplication<T> {
         Ok(installed_fonts::picker_rows(&scan.picker, &self.font_query))
     }
 
-    /// Takes the font scan before a projection when none is held, so the picker has rows on its first paint.
+    /// Starts the font scan off the UI thread when none is held or in flight. The page shows
+    /// "Scanning installed fonts" until `poll_font_scan` installs the result.
     pub(crate) fn prepare_font_scan(&mut self) {
-        if self.font_scan.is_none() {
-            let current = match self.setting_value("fontFamily") {
-                Some(SettingValue::Text(family)) => family.clone(),
-                _ => String::new(),
-            };
-            self.font_scan = Some(installed_fonts::scan_installed_fonts(&current));
+        if self.font_scan.is_some() || self.font_scan_job.is_some() {
+            return;
+        }
+        let current = self.configured_font_family();
+        let job = installed_fonts::FontScanJob::start_with({
+            let current = current.clone();
+            move || installed_fonts::scan_installed_fonts(&current)
+        });
+        match job {
+            Some(job) => self.font_scan_job = Some(job),
+            // No worker thread: a synchronous scan is still correct, just not off the UI thread.
+            None => self.font_scan = Some(installed_fonts::scan_installed_fonts(&current)),
+        }
+    }
+
+    fn configured_font_family(&self) -> String {
+        match self.setting_value("fontFamily") {
+            Some(SettingValue::Text(family)) => family.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// Installs a finished background font scan. Returns true when the picker must be projected.
+    pub(crate) fn poll_font_scan(&mut self) -> bool {
+        let Some(job) = self.font_scan_job.as_ref() else {
+            return false;
+        };
+        match job.poll() {
+            Ok(None) => false,
+            Ok(Some(scan)) => {
+                self.font_scan_job = None;
+                self.font_scan = Some(scan);
+                true
+            }
+            // The worker died without a result: scan now so the picker is never stuck on "Scanning".
+            Err(()) => {
+                self.font_scan_job = None;
+                let current = self.configured_font_family();
+                self.font_scan = Some(installed_fonts::scan_installed_fonts(&current));
+                true
+            }
         }
     }
 

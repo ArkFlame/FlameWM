@@ -66,6 +66,18 @@ pub struct Parser {
 /// Bound on kept group allocations; longer sequences still parse, the extras just allocate as before.
 const SPARE_GROUPS: usize = 8;
 
+/// Byte length of the UTF-8 sequence that starts `bytes`, when `bytes` holds all of it. `None` for a continuation
+/// byte, an overlong or out-of-range lead, or a sequence cut off by the end of the read.
+fn whole_utf8_len(bytes: &[u8]) -> Option<usize> {
+    let len = match *bytes.first()? {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return None,
+    };
+    (bytes.len() >= len).then_some(len)
+}
+
 impl Default for Parser {
     fn default() -> Self {
         Self::new()
@@ -104,6 +116,18 @@ impl Parser {
                 if end > 0 {
                     performer.print_ascii(&rest[..end]);
                     rest = &rest[end..];
+                    continue;
+                }
+                // Complete multi-byte character in one read (box drawing, CJK, emoji, accented text): decode it
+                // directly instead of running the byte state machine per byte. Only a whole, valid sequence takes
+                // this path; overlong leads, surrogates, and sequences split across reads take the byte path, which
+                // keeps its replacement-character and carry-over behaviour.
+                if let Some(len) = whole_utf8_len(rest)
+                    && let Ok(text) = std::str::from_utf8(&rest[..len])
+                    && let Some(c) = text.chars().next()
+                {
+                    performer.print(c);
+                    rest = &rest[len..];
                     continue;
                 }
             }
@@ -576,6 +600,38 @@ mod tests {
         assert_eq!(recorder.printed, "héllo ☃");
         let broken = parse(&[b'a', 0xe2, b'b']);
         assert_eq!(broken.printed, "a\u{fffd}b");
+    }
+
+    #[test]
+    fn whole_multibyte_characters_take_the_fast_path_and_match_byte_feeding() {
+        // Box drawing, CJK, emoji and a 2-byte letter, in one read and then fed one byte at a time.
+        let text = "┌─┐ 漢字 😀 é\u{10ffff}";
+        let whole = parse(text.as_bytes());
+        assert_eq!(whole.printed, text);
+        let mut split = Parser::new();
+        let mut recorder = Recorder::default();
+        for byte in text.as_bytes() {
+            split.advance(std::slice::from_ref(byte), &mut recorder);
+        }
+        assert_eq!(recorder.printed, text);
+        // A sequence cut at the end of one read carries over to the next read.
+        let bytes = "漢".as_bytes();
+        let mut carried = Parser::new();
+        let mut out = Recorder::default();
+        carried.advance(&bytes[..2], &mut out);
+        carried.advance(&bytes[2..], &mut out);
+        assert_eq!(out.printed, "漢");
+    }
+
+    #[test]
+    fn invalid_leads_and_overlongs_keep_replacement_behaviour() {
+        // Overlong C0/C1 leads and F5..F7 leads never take the fast path; each still yields U+FFFD per the byte path.
+        let recorder = parse(&[0xc0, 0xaf, 0xf5, 0x80, 0x80, 0x80]);
+        assert!(recorder.printed.chars().all(|c| c == '\u{fffd}'));
+        assert!(!recorder.printed.is_empty());
+        assert_eq!(whole_utf8_len(&[0xc0, 0x80]), None);
+        assert_eq!(whole_utf8_len(&[0xe6, 0xbc]), None);
+        assert_eq!(whole_utf8_len("漢".as_bytes()), Some(3));
     }
 
     #[test]

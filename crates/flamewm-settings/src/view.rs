@@ -103,6 +103,7 @@ mod tests {
         "screensaver-ribbons-value",
         "screensaver-ribbon-width-value",
         "screensaver-display-off-value",
+        "idle-display-off-value",
         "cursor-theme-value",
         "theme-install-status",
         "theme-icon-count",

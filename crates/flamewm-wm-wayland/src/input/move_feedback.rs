@@ -1,7 +1,10 @@
 //! What an interactive move shows: the live client rect (content mode only) and the ring drawn
 //! around the landing rect. Pure, so the two `showContentWhileDragging` modes are unit-tested here.
 
+use flamewm_render_core::outline::RingOverlay;
+
 use crate::model::Rect;
+use crate::snap_preview::{Piece, ring_pieces, stroke_damage};
 
 /// Per-motion feedback for a move grab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +32,27 @@ pub(super) fn move_feedback(
         live: show_content.then_some(floating_client),
         ring,
     }
+}
+
+/// Outline damage of a move motion: the stroke damage between the ring of `before` and the ring of
+/// `after`, through the shared [`stroke_damage`]. `style` is the snap-preview ring (the accent), so
+/// the pieces are the ones the preview draws. The live client rect is not outline and is ignored; a
+/// content-mode move with no snap zone therefore damages nothing.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn ring_damage(
+    style: RingOverlay,
+    before: &MoveFeedback,
+    after: &MoveFeedback,
+) -> Vec<Piece> {
+    stroke_damage(
+        &ring_outline(style, before.ring),
+        &ring_outline(style, after.ring),
+    )
+}
+
+/// The root-space pieces of a ring frame, empty when no ring is drawn.
+fn ring_outline(style: RingOverlay, ring: Option<Rect>) -> Vec<Piece> {
+    ring.map_or_else(Vec::new, |r| ring_pieces(style, r.w, r.h, (r.x, r.y)))
 }
 
 /// Whether a move motion must rebuild the cached scene. The DRM path reuses the cached elements on
@@ -165,5 +189,105 @@ mod tests {
         assert!(release_needs_paint(false, true));
         assert!(release_needs_paint(true, true));
         assert!(!release_needs_paint(false, false));
+    }
+
+    const SMALL: Rect = Rect {
+        x: 0,
+        y: 0,
+        w: 30,
+        h: 20,
+    };
+
+    fn covers(pieces: &[Piece], x: i32, y: i32) -> bool {
+        pieces
+            .iter()
+            .any(|&(px, py, w, h)| x >= px && x < px + w && y >= py && y < py + h)
+    }
+
+    #[test]
+    fn content_mode_live_move_without_snap_zone_damages_no_outline() {
+        let style = crate::snap_preview::ring_style(0x003d_aee9);
+        let before = move_feedback(true, None, CLIENT, FRAME);
+        let after = move_feedback(
+            true,
+            None,
+            Rect {
+                x: CLIENT.x + 5,
+                ..CLIENT
+            },
+            Rect {
+                x: FRAME.x + 5,
+                ..FRAME
+            },
+        );
+        assert!(ring_damage(style, &before, &after).is_empty());
+        assert!(ring_damage(style, &after, &after).is_empty());
+    }
+
+    #[test]
+    fn outline_move_damage_is_the_exact_ring_symmetric_difference() {
+        let style = crate::snap_preview::ring_style(0x003d_aee9);
+        let moved = Rect {
+            x: 3,
+            y: 2,
+            ..SMALL
+        };
+        let before = move_feedback(false, None, CLIENT, SMALL);
+        let after = move_feedback(false, None, CLIENT, moved);
+        let damage = ring_damage(style, &before, &after);
+        let old = ring_outline(style, Some(SMALL));
+        let new = ring_outline(style, Some(moved));
+        assert_eq!(damage, stroke_damage(&old, &new), "one stroke_damage path");
+        assert!(!damage.is_empty());
+        for y in -5..40 {
+            for x in -5..50 {
+                assert_eq!(
+                    covers(&damage, x, y),
+                    covers(&old, x, y) != covers(&new, x, y),
+                    "pixel {x},{y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snap_zone_entry_exit_and_hide_damage_the_ring_pieces() {
+        let style = crate::snap_preview::ring_style(0x003d_aee9);
+        let zone = Rect {
+            x: 0,
+            y: 0,
+            w: 40,
+            h: 30,
+        };
+        let free = move_feedback(false, None, CLIENT, SMALL);
+        let snapped = move_feedback(false, Some(zone), CLIENT, SMALL);
+        let hidden = move_feedback(true, None, CLIENT, SMALL);
+
+        let enter = ring_damage(style, &free, &snapped);
+        assert_eq!(
+            enter,
+            stroke_damage(
+                &ring_outline(style, Some(SMALL)),
+                &ring_outline(style, Some(zone))
+            )
+        );
+        let mut leave = ring_damage(style, &snapped, &free);
+        let mut enter_sorted = enter.clone();
+        leave.sort_unstable();
+        enter_sorted.sort_unstable();
+        assert_eq!(
+            leave, enter_sorted,
+            "leaving the zone damages the same pieces"
+        );
+        assert_eq!(
+            ring_damage(style, &snapped, &hidden),
+            ring_outline(style, Some(zone)),
+            "a hide damages the whole old zone ring"
+        );
+        assert_eq!(
+            ring_damage(style, &hidden, &snapped),
+            ring_outline(style, Some(zone)),
+            "a first show damages the whole new ring"
+        );
     }
 }

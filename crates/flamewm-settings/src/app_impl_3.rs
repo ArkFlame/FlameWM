@@ -426,6 +426,17 @@ impl<T: ControlTransport> SettingsApplication<T> {
             ],
             accent,
         )?;
+        let fullscreen = self.text_setting("fullscreenScaling").ok();
+        highlight_options(
+            document,
+            fullscreen.as_deref(),
+            &[
+                ("stretch", "fullscreen-scaling-stretch"),
+                ("fit", "fullscreen-scaling-fit"),
+                ("integer", "fullscreen-scaling-integer"),
+            ],
+            accent,
+        )?;
         let style = self.text_setting("taskbarStyle").ok();
         highlight_options(
             document,

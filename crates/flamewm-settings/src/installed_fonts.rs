@@ -10,6 +10,9 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+
+use crate::file_chooser::publish_background_completion;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -283,6 +286,35 @@ fn run_fc_list(limit: Duration) -> Option<String> {
                 let _ = child.wait();
                 return None;
             }
+        }
+    }
+}
+
+/// A picker scan running on a worker thread, so the UI thread never waits on `fc-list` or the folder walk.
+pub(crate) struct FontScanJob {
+    result: Receiver<FontScan>,
+}
+
+impl FontScanJob {
+    /// Starts `scan` on a named worker thread. `None` when the thread cannot be spawned, so the
+    /// caller can fall back to a synchronous scan instead of showing "Scanning" forever.
+    pub(crate) fn start_with(scan: impl FnOnce() -> FontScan + Send + 'static) -> Option<Self> {
+        let (tx, result) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("settings-font-scan".to_owned())
+            // Publishes a reactor wake too, so an idle settings window installs the result promptly.
+            .spawn(move || publish_background_completion(&tx, scan()))
+            .ok()?;
+        Some(Self { result })
+    }
+
+    /// `Ok(None)` while the worker runs, `Ok(Some)` once with the result, and `Err(())` when the
+    /// worker ended without a result (it panicked), so the caller can scan synchronously instead.
+    pub(crate) fn poll(&self) -> Result<Option<FontScan>, ()> {
+        match self.result.try_recv() {
+            Ok(scan) => Ok(Some(scan)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err(()),
         }
     }
 }
@@ -673,5 +705,48 @@ mod tests {
         assert_eq!(group_of("HomeDotFont"), Some(FontGroup::DotFonts));
         assert_eq!(group_of("LocalShareFont"), Some(FontGroup::LocalShare));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn empty_scan() -> FontScan {
+        FontScan {
+            installed: Vec::new(),
+            picker: Vec::new(),
+            source: ScanSource::Directories,
+        }
+    }
+
+    #[test]
+    fn font_scan_job_is_pending_until_the_worker_finishes() {
+        let (release, gate) = mpsc::channel::<()>();
+        let job = FontScanJob::start_with(move || {
+            let _ = gate.recv();
+            empty_scan()
+        })
+        .expect("worker thread spawns");
+        // The UI thread polls this without waiting: nothing is ready while the worker is held.
+        assert!(matches!(job.poll(), Ok(None)));
+        release.send(()).expect("worker is waiting");
+        let finished = job
+            .result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scan finishes once released");
+        assert_eq!(finished.source, ScanSource::Directories);
+    }
+
+    #[test]
+    fn font_scan_job_delivers_its_result_exactly_once() {
+        let job = FontScanJob::start_with(empty_scan).expect("worker thread spawns");
+        job.result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scan finishes");
+        // The result was taken and the worker is gone: nothing more arrives, and no fake "pending".
+        assert!(job.poll().is_err());
+    }
+
+    #[test]
+    fn font_scan_job_reports_a_worker_that_ends_without_a_result() {
+        let job = FontScanJob::start_with(|| panic!("scanner failed")).expect("worker spawns");
+        let _ = job.result.recv_timeout(Duration::from_secs(5));
+        assert!(job.poll().is_err());
     }
 }

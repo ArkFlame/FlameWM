@@ -134,17 +134,55 @@ impl Switcher {
     }
 }
 
+/// Highlight after opening. Forward lands on the second window, the one a Tab returns to; reverse
+/// (Alt+Shift+Tab) lands on the least recent window at the end of the list.
+fn open_selection(len: usize, reverse: bool) -> usize {
+    if reverse {
+        len.saturating_sub(1)
+    } else {
+        1.min(len.saturating_sub(1))
+    }
+}
+
+/// Highlight after one more press, wrapping over `len` entries in the press direction.
+fn advance_selection(selected: usize, len: usize, reverse: bool) -> usize {
+    match len {
+        0 => 0,
+        _ if reverse => (selected + len - 1) % len,
+        _ => (selected + 1) % len,
+    }
+}
+
+/// Drops entries whose window no longer exists (destroyed mid-switch). The highlight stays on the
+/// same window when it survives; otherwise it clamps into the shorter list.
+fn prune_gone(switcher: &mut Switcher, exists: impl Fn(WindowId) -> bool) {
+    let highlighted = switcher.order.get(switcher.selected).copied();
+    switcher.order.retain(|id| exists(*id));
+    switcher.pending.retain(|id| exists(*id));
+    switcher.dirty.retain(|id| exists(*id));
+    switcher.selected = highlighted
+        .and_then(|id| switcher.order.iter().position(|known| *known == id))
+        .unwrap_or_else(|| {
+            switcher
+                .selected
+                .min(switcher.order.len().saturating_sub(1))
+        });
+}
+
 impl Service {
-    /// Alt+Tab: the first press opens the switcher on the visible windows with the second one
-    /// highlighted; each further press advances the highlight. Nothing is focused until Alt is released.
-    pub fn switcher_step(&self, state: &mut State) {
+    /// Alt+Tab (`reverse` for Alt+Shift+Tab): the first press opens the switcher on the visible
+    /// windows; each further press advances the highlight, and a further press shows the card at
+    /// once. Nothing is focused until Alt is released.
+    pub fn switcher_step(&self, state: &mut State, reverse: bool) {
         let mut slot = self.switcher.borrow_mut();
         let mut thumbs = self.thumbs.borrow_mut();
-        match slot.as_mut() {
-            Some(switcher) if !switcher.order.is_empty() => {
-                switcher.selected = (switcher.selected + 1) % switcher.order.len();
+        let immediate = match slot.as_mut() {
+            Some(switcher) => {
+                prune_gone(switcher, |id| state.model.get(id).is_some());
+                switcher.selected =
+                    advance_selection(switcher.selected, switcher.order.len(), reverse);
+                true
             }
-            Some(_) => {}
             None => {
                 let order = state.model.switcher_order();
                 if order.len() < 2 {
@@ -153,18 +191,40 @@ impl Service {
                 thumbs.begin_open();
                 *slot = Some(Switcher {
                     pending: capture_queue(&order, |id| state.model.is_hidden(id)),
+                    selected: open_selection(order.len(), reverse),
                     order,
-                    selected: 1,
                     dirty: Vec::new(),
                 });
                 // The render path captures the queued previews on the next frame.
                 state.request_redraw();
+                // First open shows the title/icon card at once; previews arrive later.
+                true
             }
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|switcher| switcher.order.is_empty())
+        {
+            *slot = None;
+            drop(slot);
+            drop(thumbs);
+            self.emit_switcher(None, false);
+            return;
         }
         let view: Option<SwitcherView> = slot.as_ref().map(|switcher| switcher.view(&mut thumbs));
         drop(slot);
         drop(thumbs);
-        self.emit_switcher(view);
+        self.emit_switcher(view, immediate);
+    }
+
+    /// Escape while the switcher is open: closes it without activating anything. True when a
+    /// switcher was open, so the caller consumes the key and the game never sees it.
+    pub(crate) fn cancel_open_switcher(&self) -> bool {
+        let open = self.switcher_open();
+        if open {
+            self.cancel_switcher();
+        }
+        open
     }
 
     /// Next window whose preview the render path should capture, or `None` when none is queued.
@@ -190,7 +250,7 @@ impl Service {
     /// follows cannot commit a window switch.
     pub(crate) fn cancel_switcher(&self) {
         if self.switcher.borrow_mut().take().is_some() {
-            self.emit_switcher(None);
+            self.emit_switcher(None, false);
         }
     }
 
@@ -218,7 +278,7 @@ impl Service {
         let view = switcher.view(&mut thumbs);
         drop(slot);
         drop(thumbs);
-        self.emit_switcher(Some(view));
+        self.emit_switcher(Some(view), false);
     }
 
     /// A surface of `id` committed new pixels. A listed window queues a preview refresh while the
@@ -270,16 +330,24 @@ impl Service {
         {
             return;
         }
-        let Some(switcher) = self.switcher.borrow_mut().take() else {
+        let Some(mut switcher) = self.switcher.borrow_mut().take() else {
             return;
         };
-        self.emit_switcher(None);
+        // A window destroyed since the last Tab must not be activated: the highlight falls to a live
+        // neighbour, or nothing is focused when none is left.
+        prune_gone(&mut switcher, |id| state.model.get(id).is_some());
+        self.emit_switcher(None, false);
+        // The overlay is gone: the next frame must return to scanout / the window beneath it.
+        state.request_redraw();
         if let Some(id) = switcher.order.get(switcher.selected).copied() {
             apply_command(state, Command::Activate(id));
         }
     }
 
-    pub(super) fn emit_switcher(&self, view: Option<SwitcherView>) {
+    /// Publishes the switcher state to the shell. `immediate` asks the shell to show the card without
+    /// its hold delay; the WM sets it on every open and every repeated Tab press. Lock closes the switcher before any publish, so no
+    /// title or preview is sent while the session is locked.
+    pub(super) fn emit_switcher(&self, view: Option<SwitcherView>, immediate: bool) {
         let signal = match view {
             Some((order, selected, thumbs)) => {
                 let windows = self.mirror.borrow();
@@ -311,7 +379,7 @@ impl Service {
                     .collect();
                 ControlSignal::WindowSwitcherChanged {
                     open: true,
-                    immediate: false,
+                    immediate,
                     selected: u32::try_from(selected).unwrap_or(0),
                     entries,
                 }
@@ -525,5 +593,60 @@ mod thumb_tests {
     fn capture_queue_skips_hidden_windows() {
         let queue = capture_queue(&[1, 2, 3], |id| id == 2);
         assert_eq!(queue, VecDeque::from([1, 3]));
+    }
+
+    fn switcher_over(order: &[WindowId], selected: usize) -> Switcher {
+        Switcher {
+            order: order.to_vec(),
+            selected,
+            pending: order.iter().copied().collect(),
+            dirty: order.to_vec(),
+        }
+    }
+
+    #[test]
+    fn forward_open_highlights_the_second_window_and_reverse_the_last() {
+        assert_eq!(open_selection(3, false), 1);
+        assert_eq!(open_selection(3, true), 2);
+        // A single window never opens (the caller refuses), and an empty list stays at 0.
+        assert_eq!(open_selection(1, false), 0);
+        assert_eq!(open_selection(0, true), 0);
+    }
+
+    #[test]
+    fn each_press_wraps_in_its_direction() {
+        assert_eq!(advance_selection(1, 3, false), 2);
+        assert_eq!(advance_selection(2, 3, false), 0);
+        assert_eq!(advance_selection(0, 3, true), 2);
+        assert_eq!(advance_selection(2, 3, true), 1);
+        assert_eq!(advance_selection(0, 0, false), 0);
+    }
+
+    #[test]
+    fn destroyed_window_is_dropped_and_highlight_stays_on_its_neighbour() {
+        // Highlight on 30 (index 2); 10 is destroyed, so 30 moves to index 1 and stays highlighted.
+        let mut switcher = switcher_over(&[10, 20, 30], 2);
+        prune_gone(&mut switcher, |id| id != 10);
+        assert_eq!(switcher.order, vec![20, 30]);
+        assert_eq!(switcher.selected, 1);
+        assert!(!switcher.pending.contains(&10));
+        assert!(!switcher.dirty.contains(&10));
+    }
+
+    #[test]
+    fn destroyed_highlight_clamps_into_the_shorter_list() {
+        let mut switcher = switcher_over(&[10, 20, 30], 2);
+        prune_gone(&mut switcher, |id| id != 30);
+        assert_eq!(switcher.order, vec![10, 20]);
+        assert_eq!(switcher.selected, 1);
+    }
+
+    #[test]
+    fn all_windows_gone_leaves_an_empty_switcher() {
+        let mut switcher = switcher_over(&[10, 20], 1);
+        prune_gone(&mut switcher, |_| false);
+        assert!(switcher.order.is_empty());
+        assert!(switcher.pending.is_empty());
+        assert_eq!(switcher.selected, 0);
     }
 }

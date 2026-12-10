@@ -101,7 +101,6 @@ fn t10_settings_projection_applies_sticky_selection_and_wallpaper_together() {
         "project_background",
         "wallpaper",
         "stickyNotesEnabled",
-        "DesktopSelectionFillOpacity",
         "DesktopEntryScalePercent",
         "sync_document",
     ] {

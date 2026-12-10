@@ -28,6 +28,19 @@ const MAX_TRACKED_PLAYERS: usize = 32;
 /// Longest title, artist or identity kept, in characters.
 const MAX_PLAYER_TEXT_CHARS: usize = 256;
 const ADD_MATCH: &str = "AddMatch";
+/// Reconnect schedule while the session bus is absent or lost after `start()`. The first retry
+/// waits `RETRY_FLOOR`, each failure doubles it, and it never waits longer than `RETRY_CAP`. At the
+/// cap an absent bus costs one reactor wake per five minutes, not a poll.
+const RETRY_FLOOR: Duration = Duration::from_secs(2);
+const RETRY_CAP: Duration = Duration::from_secs(300);
+
+/// Delay before reconnect attempt `failures` (1 for the first failure). Pure so the schedule is
+/// testable without a bus.
+#[must_use]
+pub fn retry_delay(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(16);
+    RETRY_FLOOR.saturating_mul(1_u32 << shift).min(RETRY_CAP)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MprisProviderState {
@@ -95,8 +108,12 @@ pub struct MprisProvider {
     dead_pump: Option<BusPump>,
     /// Quiet fd polled while the session bus is unreachable (see [`DormantWatch`]).
     dormant: DormantWatch,
-    /// `start()` was requested; applied on the initial successful connect only.
+    /// `start()` was requested; applied on every successful connect, and retries run only while set.
     wanted: bool,
+    /// Next reconnect attempt while offline and wanted. `None` while connected or not wanted.
+    retry_at: Option<Instant>,
+    /// Consecutive failed connects or losses since the last successful connect.
+    failures: u32,
     controller: MprisController,
     players: BTreeMap<String, PlayerInfo>,
     owners: BTreeMap<String, String>,
@@ -108,12 +125,9 @@ pub struct MprisProvider {
     changed_pending: bool,
 }
 
-/// MPRIS arms no reactor timer: an absent session bus stays offline for this session and player
-/// discovery relies on the `NameOwnerChanged` signal match installed by `subscribe()`.
-
 impl MprisProvider {
     /// Never fails on an absent session bus: the provider starts offline. Players are discovered
-    /// from `NameOwnerChanged`; no timer or polling is armed.
+    /// from `NameOwnerChanged`. Reconnects are armed only once `start()` has been requested.
     pub fn connect() -> FlameResult<Self> {
         let dormant = DormantWatch::new()?;
         let mut provider = Self {
@@ -121,6 +135,8 @@ impl MprisProvider {
             dead_pump: None,
             dormant,
             wanted: false,
+            retry_at: None,
+            failures: 0,
             controller: MprisController::default(),
             players: BTreeMap::new(),
             owners: BTreeMap::new(),
@@ -140,6 +156,8 @@ impl MprisProvider {
         }
         self.wanted = true;
         if self.pump.is_none() {
+            // Offline at start: the first reconnect waits one floor interval, not forever.
+            self.schedule_retry();
             return Ok(());
         }
         self.subscribe()
@@ -147,8 +165,19 @@ impl MprisProvider {
 
     pub fn stop(&mut self) {
         self.wanted = false;
+        self.retry_at = None;
+        self.failures = 0;
         self.drop_connection();
         self.dead_pump = None;
+    }
+
+    /// Arms the next reconnect after a failed connect or a lost bus. Only while `start()` is in
+    /// effect; an unwanted provider stays quiet.
+    fn schedule_retry(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = self
+            .wanted
+            .then(|| Instant::now() + retry_delay(self.failures));
     }
 
     fn subscribe(&mut self) -> FlameResult<()> {
@@ -165,13 +194,16 @@ impl MprisProvider {
 
     fn try_connect(&mut self) {
         self.dead_pump = None;
+        self.retry_at = None;
         match BusPump::connect(BusKind::Session) {
             Ok(pump) => {
                 self.pump = Some(pump);
+                self.failures = 0;
                 if self.wanted {
                     if let Err(error) = self.subscribe() {
                         eprintln!("flamewm: MPRIS subscribe failed: {error}");
                         self.drop_connection();
+                        self.schedule_retry();
                         return;
                     }
                     self.changed_pending = true;
@@ -179,8 +211,19 @@ impl MprisProvider {
             }
             Err(error) => {
                 eprintln!("flamewm: MPRIS session bus unavailable: {error}");
+                self.schedule_retry();
             }
         }
+    }
+
+    /// Reconnects when the armed retry is due and the bus is still absent. Returns whether a
+    /// connection now exists, so the caller re-registers the reactor watch on the new fd.
+    pub fn retry_if_due(&mut self, now: Instant) -> bool {
+        let due = self.pump.is_none() && self.wanted && self.retry_at.is_some_and(|at| now >= at);
+        if due {
+            self.try_connect();
+        }
+        self.pump.is_some()
     }
 
     /// Tears down the live connection and player state; keeps `wanted` for the next connect.
@@ -198,12 +241,14 @@ impl MprisProvider {
         self.changed_pending = true;
     }
 
-    /// MPRIS never arms a reactor timer. A player is (re)discovered only through the
-    /// `NameOwnerChanged` match installed in `subscribe()`, so an absent or lost session bus stays
-    /// offline for this session instead of waking the reactor on a deadline.
+    /// Time until the next reconnect attempt. `None` while connected or when `start()` was never
+    /// requested. The WM arms this as a reactor wake and calls [`Self::retry_if_due`] when it fires.
     #[must_use]
-    pub const fn next_retry_in(&self, _now: Instant) -> Option<Duration> {
-        None
+    pub fn next_retry_in(&self, now: Instant) -> Option<Duration> {
+        if self.pump.is_some() {
+            return None;
+        }
+        self.retry_at.map(|at| at.saturating_duration_since(now))
     }
 
     #[must_use]
@@ -303,6 +348,7 @@ impl MprisProvider {
                 // A lost bus degrades to the offline state; no timer or polling is armed.
                 eprintln!("flamewm: MPRIS session bus lost: {error}");
                 self.drop_connection();
+                self.schedule_retry();
                 return Ok(0);
             }
         };
@@ -855,6 +901,8 @@ mod tests {
             dead_pump: None,
             dormant,
             wanted: false,
+            retry_at: None,
+            failures: 0,
             controller: MprisController::default(),
             players: BTreeMap::new(),
             owners: BTreeMap::new(),
@@ -863,6 +911,42 @@ mod tests {
             state: MprisProviderState::Disconnected,
             changed_pending: false,
         }
+    }
+
+    #[test]
+    fn retry_schedule_doubles_from_floor_and_stops_at_cap() {
+        assert_eq!(retry_delay(1), RETRY_FLOOR);
+        assert_eq!(retry_delay(2), RETRY_FLOOR * 2);
+        assert_eq!(retry_delay(3), RETRY_FLOOR * 4);
+        assert_eq!(retry_delay(9), RETRY_CAP, "2s * 2^8 exceeds the 300s cap");
+        assert_eq!(retry_delay(u32::MAX), RETRY_CAP, "no overflow at any count");
+        assert_eq!(retry_delay(0), RETRY_FLOOR, "zero failures is the floor");
+    }
+
+    #[test]
+    fn unwanted_offline_provider_arms_no_retry() {
+        let mut provider = offline_provider_for_test();
+        provider.schedule_retry();
+        assert_eq!(provider.next_retry_in(Instant::now()), None);
+        assert!(!provider.retry_if_due(Instant::now() + RETRY_CAP));
+    }
+
+    #[test]
+    fn wanted_offline_provider_retries_after_backoff_not_before() {
+        let mut provider = offline_provider_for_test();
+        provider.wanted = true;
+        provider.schedule_retry();
+        let now = Instant::now();
+        let wait = provider
+            .next_retry_in(now)
+            .expect("wanted and offline must arm a reconnect");
+        assert!(wait <= RETRY_FLOOR && wait > Duration::ZERO);
+        assert!(
+            !provider.retry_if_due(now),
+            "a retry before its deadline must not attempt a connect"
+        );
+        assert_eq!(provider.failures, 1);
+        assert!(provider.next_retry_in(now).is_some(), "still armed");
     }
 
     #[test]

@@ -44,7 +44,6 @@ pub(crate) const DESKTOP_CONSUMED_KEYS: &[&str] = &[
     "cpuColor",
     "dateSize",
     "DesktopEntryScalePercent",
-    "DesktopSelectionFillOpacity",
     "fontBold",
     "fontSizeOffset",
     "iconTheme",
@@ -298,6 +297,15 @@ mod settings_change_tests {
         let before = snapshot(&[("surfaceCustom", SettingValue::Boolean(false))]);
         let after = snapshot(&[("surfaceCustom", SettingValue::Boolean(true))]);
         assert!(desktop_visual_settings_changed(&before, &after));
+    }
+
+    #[test]
+    fn retired_selection_fill_opacity_is_not_desktop_visual() {
+        // Selection draws an outline only (rubber.rs), so no desktop projection reads this key.
+        let before = snapshot(&[("DesktopSelectionFillOpacity", SettingValue::Integer(20))]);
+        let after = snapshot(&[("DesktopSelectionFillOpacity", SettingValue::Integer(35))]);
+        assert!(!wallpaper_settings_changed(&before, &after));
+        assert!(!desktop_visual_settings_changed(&before, &after));
     }
 }
 

@@ -64,11 +64,7 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
                 tracing::warn!("icon queue empty; skip tick (blast radius: waiter stays pending)");
                 continue;
             };
-            if let Some(hit) = result_cache
-                .lock()
-                .ok()
-                .and_then(|c| c.entries.get(&front_key).cloned())
-            {
+            if let Some(hit) = result_cache.lock().ok().and_then(|mut c| c.get(&front_key)) {
                 let queued = if queue.high.front().is_some_and(|q| q.key == front_key) {
                     queue.high.pop_front()
                 } else {

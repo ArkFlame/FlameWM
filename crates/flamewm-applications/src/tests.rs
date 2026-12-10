@@ -514,9 +514,32 @@ fn identity_catalog() -> ApplicationCatalog {
         by_wm_class: std::collections::BTreeMap::new(),
         by_stem: std::collections::BTreeMap::new(),
         by_exec: std::collections::BTreeMap::new(),
+        search_fields: Vec::new(),
     };
     catalog.rebuild_indexes();
     catalog
+}
+
+#[test]
+fn search_matches_each_field_case_insensitively_without_cross_field_matches() {
+    let mut catalog = identity_catalog();
+    // Give the first entry a keyword and check that matching works per field, not across
+    // the joined text of several fields.
+    catalog.applications[0].application.keywords = vec!["Files Browser".to_owned()];
+    catalog.rebuild_indexes();
+    let names = |query: &str| -> Vec<String> {
+        catalog
+            .search(query)
+            .into_iter()
+            .map(|app| app.name)
+            .collect()
+    };
+    assert_eq!(names("FILES browser"), ["Dolphin"]);
+    assert_eq!(names("prism"), ["Prism Launcher"]);
+    // Name "MyEditor" and id "myeditor-pro.desktop" both match; no field pair joins into a hit.
+    assert_eq!(names("myeditor"), ["MyEditor", "MyEditor Pro"]);
+    assert!(catalog.search("dolphinfirefox").is_empty());
+    assert_eq!(catalog.search("   ").len(), catalog.entries().len());
 }
 
 #[test]

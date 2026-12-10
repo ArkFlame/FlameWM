@@ -109,6 +109,19 @@ pub(super) fn rebuild(
     crate::dmabuf::refresh_feedback(state, &renderer);
 
     let mut d = drm.borrow_mut();
+    // Teardown order on a device replacement (S8): the offload pool and its render nodes hold GBM clones
+    // and logind descriptors of the old device, so they go first. Before this, a rebuild left them alive
+    // and the next paint could render through a pool whose cards logind had already revoked.
+    // `refresh` in the next active paint rebuilds them from the new device (the signature is reset).
+    #[cfg(feature = "multi-gpu")]
+    {
+        let generation = d.gpu.invalidate();
+        d.render_nodes.clear();
+        d.surface_signature = 0;
+        eprintln!(
+            "flamewm-wayland: multi_gpu teardown detail=device-rebuild generation={generation}"
+        );
+    }
     // Scanout buffers of the old device have to go before the old GBM device does.
     drop_outputs(&mut d, state);
     d.device = device;

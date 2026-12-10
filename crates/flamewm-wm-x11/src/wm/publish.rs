@@ -282,7 +282,8 @@ impl<C: Connection> Wm<'_, C> {
 
     pub(super) fn publish_active(&self) -> Result<(), ReplyError> {
         let active = self.active.unwrap_or(0);
-        if self.active_window_published.get() == Some(active) {
+        let previous = self.active_window_published.get();
+        if previous == Some(active) {
             return Ok(());
         }
         let root = self.screen().root;
@@ -293,6 +294,41 @@ impl<C: Connection> Wm<'_, C> {
             &[active],
         )?;
         self.active_window_published.set(Some(active));
+        // EWMH 1.5: `_NET_WM_STATE_FOCUSED` mirrors `_NET_ACTIVE_WINDOW` on the clients.
+        if let Some(previous) = previous.filter(|&prev| prev != 0 && prev != active) {
+            self.set_client_focused(previous, false)?;
+        }
+        if active != 0 {
+            self.set_client_focused(active, true)?;
+        }
+        Ok(())
+    }
+
+    /// Adds or removes `_NET_WM_STATE_FOCUSED` on a managed client. Unmanaged or already
+    /// destroyed windows are skipped, and an unchanged state writes nothing.
+    fn set_client_focused(&self, client: Window, focused: bool) -> Result<(), ReplyError> {
+        if !self.clients.contains_key(&client) {
+            return Ok(());
+        }
+        let atom = self.atoms.net_wm_state_focused;
+        // The WM's cached list: no GetProperty per focus change once the client is known.
+        let mut atoms = self.cached_net_wm_state(client)?;
+        if atoms.contains(&atom) == focused {
+            return Ok(());
+        }
+        if focused {
+            atoms.push(atom);
+        } else {
+            atoms.retain(|&held| held != atom);
+        }
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            client,
+            self.atoms.net_wm_state,
+            AtomEnum::ATOM,
+            &atoms,
+        )?;
+        self.store_net_wm_state(client, atoms);
         Ok(())
     }
 }

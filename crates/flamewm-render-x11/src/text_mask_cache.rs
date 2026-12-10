@@ -10,7 +10,7 @@
 //! `TextMaskKey`.
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 
 /// Upper bound on the summed mask bytes held by one cache.
@@ -154,6 +154,9 @@ struct Entry {
 #[derive(Debug)]
 pub struct TextMaskCache {
     entries: HashMap<TextMaskKey, Entry>,
+    /// Recency index: `stamp` -> key, one slot per entry at its current stamp. The least recently
+    /// used entry is `first_key_value`, so eviction is O(log n) with no scan.
+    order: BTreeMap<u64, TextMaskKey>,
     bytes: usize,
     budget: usize,
     clock: u64,
@@ -169,6 +172,7 @@ impl TextMaskCache {
     pub fn with_budget(budget: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            order: BTreeMap::new(),
             bytes: 0,
             budget,
             clock: 0,
@@ -180,14 +184,20 @@ impl TextMaskCache {
         self.entries.contains_key(key)
     }
 
-    /// Copy a cached mask into `out` and return its dimensions.
+    /// Copy a cached mask into `out` and return its dimensions. A hit moves the owned key in the
+    /// recency index to the new stamp; no key is copied.
     pub fn get_into(&mut self, key: &dyn MaskKeyView, out: &mut Vec<u8>) -> Option<(u32, u32)> {
         self.clock += 1;
+        let stamp = self.clock;
         let entry = self.entries.get_mut(key)?;
-        entry.stamp = self.clock;
+        let previous = std::mem::replace(&mut entry.stamp, stamp);
         out.clear();
         out.extend_from_slice(&entry.mask);
-        Some((entry.width, entry.height))
+        let dims = (entry.width, entry.height);
+        if let Some(owned) = self.order.remove(&previous) {
+            self.order.insert(stamp, owned);
+        }
+        Some(dims)
     }
 
     /// Store a mask. Masks larger than the whole budget are not retained.
@@ -197,9 +207,11 @@ impl TextMaskCache {
         }
         if let Some(old) = self.entries.remove(&key) {
             self.bytes -= old.mask.len();
+            self.order.remove(&old.stamp);
         }
         self.clock += 1;
         self.bytes += mask.len();
+        self.order.insert(self.clock, key.clone());
         self.entries.insert(
             key,
             Entry {
@@ -210,12 +222,7 @@ impl TextMaskCache {
             },
         );
         while self.bytes > self.budget {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.stamp)
-                .map(|(key, _)| key.clone())
-            else {
+            let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
             if let Some(evicted) = self.entries.remove(&oldest) {
@@ -226,6 +233,7 @@ impl TextMaskCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.order.clear();
         self.bytes = 0;
     }
 
@@ -342,6 +350,45 @@ mod tests {
         assert!(cache.get_into(&probe("b"), &mut out).is_none());
         assert!(cache.get_into(&probe("a"), &mut out).is_some());
         assert!(cache.get_into(&probe("c"), &mut out).is_some());
+    }
+
+    #[test]
+    fn eviction_follows_recency_across_many_entries_and_replacements() {
+        // Budget holds 8 one-byte-wide masks of 8 bytes. Touch the even keys, replace one key,
+        // then add four more: the four untouched odd keys leave, the touched ones stay.
+        let mut cache = TextMaskCache::with_budget(64);
+        for n in 0..8 {
+            cache.insert(key(&format!("k{n}")), 1, 8, &[0; 8]);
+        }
+        let mut out = Vec::new();
+        for n in (0..8).step_by(2) {
+            assert!(cache.get_into(&probe(&format!("k{n}")), &mut out).is_some());
+        }
+        cache.insert(key("k0"), 1, 8, &[1; 8]);
+        for n in 0..4 {
+            cache.insert(key(&format!("new{n}")), 1, 8, &[0; 8]);
+        }
+        assert_eq!(cache.len(), 8);
+        assert_eq!(
+            cache.order.len(),
+            cache.entries.len(),
+            "recency index stays in step"
+        );
+        assert_eq!(cache.bytes(), 64);
+        for n in (1..8).step_by(2) {
+            let odd = format!("k{n}");
+            assert!(
+                cache.get_into(&probe(&odd), &mut out).is_none(),
+                "{odd} is least recent"
+            );
+        }
+        for n in (0..8).step_by(2) {
+            let even = format!("k{n}");
+            assert!(
+                cache.get_into(&probe(&even), &mut out).is_some(),
+                "{even} was touched"
+            );
+        }
     }
 
     #[test]

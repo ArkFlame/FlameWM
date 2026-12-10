@@ -125,6 +125,36 @@ impl Mode {
     }
 }
 
+/// Protocol lifecycle of fullscreen around the placement that [`Mode::Fullscreen`] records.
+///
+/// `Managed::mode` says where the window is laid out; this says where the request stands, so a late
+/// ack, a lost output or a drag can be told apart from a settled state. Only the model moves it, and
+/// nothing draws from it: every transition is a bookkeeping change, never a placement change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FullscreenPhase {
+    /// Not fullscreen; no fullscreen restore or owner is in force.
+    #[default]
+    Windowed,
+    /// Fullscreen geometry was sent and waits for the client ack (bounded by the geometry timeout).
+    Pending,
+    /// Fullscreen geometry is live: acknowledged, or settled by the timeout with the last valid rect.
+    Effective,
+    /// The owning output went away. The window keeps its last valid rect and restore state, and it
+    /// is re-requested when that output comes back.
+    Suspended,
+    /// Leaving fullscreen: the restore geometry is applied and waits for the client ack.
+    RestorePending,
+}
+
+/// Why a fullscreen placement exists. An explicit request (advertised to the client as xdg
+/// `fullscreen`) is not the same as a borderless intent, which covers the output without that state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FullscreenIntent {
+    #[default]
+    Requested,
+    Borderless,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Managed {
     pub id: WindowId,
@@ -153,9 +183,33 @@ pub struct Managed {
     pub fullscreen_restore_rect: Rect,
     /// Work area of the output this window was last laid out in; `configure` reflows against it.
     pub work: Option<Rect>,
+    /// Lifecycle of the fullscreen request, see [`FullscreenPhase`].
+    pub fullscreen_phase: FullscreenPhase,
+    /// Request versus borderless intent, see [`FullscreenIntent`].
+    pub fullscreen_intent: FullscreenIntent,
+    /// Name of the output whose full rect this window fills; `None` when it is not fullscreen or
+    /// the request named no known output.
+    pub fullscreen_owner: Option<String>,
 }
 
 impl Managed {
+    /// Whether the client must be told it is fullscreen (xdg `fullscreen` state). A borderless
+    /// placement covers the output without it, so the client keeps its own presentation rules.
+    pub const fn fullscreen_advertised(&self) -> bool {
+        matches!(self.mode, Mode::Fullscreen)
+            && matches!(self.fullscreen_intent, FullscreenIntent::Requested)
+    }
+
+    /// Drops every fullscreen field: the window is a plain windowed placement again, with no owner,
+    /// no pending phase and no stale restore state from a previous fullscreen.
+    fn clear_fullscreen_state(&mut self) {
+        self.fullscreen_phase = FullscreenPhase::Windowed;
+        self.fullscreen_intent = FullscreenIntent::Requested;
+        self.fullscreen_owner = None;
+        self.fullscreen_restore_mode = Mode::Normal;
+        self.fullscreen_restore_rect = self.restore;
+    }
+
     /// Frame rectangle as drawn: no band when the window is fullscreen or titlebars are off.
     pub fn frame(&self) -> Rect {
         if self.decorated() {
@@ -357,11 +411,25 @@ impl WindowModel {
     /// Drops cached work areas for outputs no longer in `live`. Without this sweep a
     /// hot-plugged output keeps its entry forever; `live` always includes the primary
     /// output, so [`WindowModel::work_area`] keeps answering.
+    ///
+    /// A fullscreen window whose owning output left `live` is suspended, not moved: it keeps its last
+    /// valid rect and restore state until that output returns or the window is re-requested.
     pub fn retain_work_areas(&mut self, live: &[String]) {
         let before = self.work_areas.len();
         self.work_areas.retain(|output, _| live.contains(output));
         if self.work_areas.len() != before {
             self.bump_revision();
+        }
+        for window in &mut self.windows {
+            let Some(owner) = window.fullscreen_owner.as_deref() else {
+                continue;
+            };
+            if window.mode == Mode::Fullscreen
+                && window.fullscreen_phase != FullscreenPhase::Suspended
+                && !live.iter().any(|name| name == owner)
+            {
+                window.fullscreen_phase = FullscreenPhase::Suspended;
+            }
         }
     }
 
@@ -514,6 +582,9 @@ impl WindowModel {
             fullscreen_restore_mode: Mode::Normal,
             fullscreen_restore_rect: rect,
             work: None,
+            fullscreen_phase: FullscreenPhase::Windowed,
+            fullscreen_intent: FullscreenIntent::Requested,
+            fullscreen_owner: None,
         });
         self.bump_revision();
     }
@@ -875,9 +946,15 @@ impl WindowModel {
     }
 
     /// Commits an activated move, restoring floating geometry when it left a layout.
+    ///
+    /// A fullscreen window takes the same path: its fullscreen request, owner and restore state are
+    /// dropped, so the result is an ordinary floating window with no residual fullscreen.
     pub fn commit_move(&mut self, id: WindowId, rect: Rect) {
         let known = self.get(id).is_some();
         if let Some(window) = self.get_mut(id) {
+            if window.mode == Mode::Fullscreen {
+                window.clear_fullscreen_state();
+            }
             window.mode = Mode::Normal;
             window.rect = rect;
             window.restore = rect;
@@ -913,6 +990,9 @@ impl WindowModel {
         };
         window.work = Some(work);
         let titlebars = window.band_drawn();
+        if window.mode == Mode::Fullscreen {
+            window.clear_fullscreen_state();
+        }
         window.restore = restore;
         window.mode = Mode::Snapped(target);
         window.snap_frame = snapped_frame(target, work, restore);
@@ -986,6 +1066,9 @@ impl WindowModel {
         };
         window.work = Some(work);
         let titlebars = window.band_drawn();
+        if window.mode == Mode::Fullscreen {
+            window.clear_fullscreen_state();
+        }
         window.restore = restore;
         window.maximize_restore_mode = Mode::Normal;
         window.maximize_restore_rect = restore;
@@ -1148,9 +1231,31 @@ impl WindowModel {
         self.bump_revision();
     }
 
-    /// Explicit fullscreen on/off; idempotent. Returns whether the placement changed, so the
-    /// caller can skip re-reading struts and re-sending a configure for a no-op request.
+    /// Explicit fullscreen on/off for a window with no named output; see [`Self::set_fullscreen_on`].
+    /// Keeps the owner the window already has, so a host resize of a fullscreen window keeps it.
     pub fn set_fullscreen(&mut self, id: WindowId, output: Rect, on: bool) -> bool {
+        self.set_fullscreen_on(id, None, output, on, FullscreenIntent::Requested)
+    }
+
+    /// Explicit fullscreen on/off, idempotent. `output` is the full rect of the owning output
+    /// `owner`; `None` keeps the owner a fullscreen window already has. Returns whether the
+    /// placement or its request state changed, so the caller can skip re-reading struts and
+    /// re-sending a configure for a no-op request.
+    ///
+    /// Ownership is per window: only `id` changes, so a fullscreen window on another output, on
+    /// another workspace or behind the active window keeps its own state. A zero-sized output has
+    /// no valid fullscreen geometry, so the request is refused and the last valid placement stays.
+    pub fn set_fullscreen_on(
+        &mut self,
+        id: WindowId,
+        owner: Option<&str>,
+        output: Rect,
+        on: bool,
+        intent: FullscreenIntent,
+    ) -> bool {
+        if on && (output.w <= 0 || output.h <= 0) {
+            return false;
+        }
         let Some(window) = self.get_mut(id) else {
             return false;
         };
@@ -1162,6 +1267,9 @@ impl WindowModel {
                 } else {
                     window.fullscreen_restore_rect
                 };
+                window.fullscreen_phase = FullscreenPhase::RestorePending;
+                window.fullscreen_owner = None;
+                window.fullscreen_intent = FullscreenIntent::Requested;
                 true
             }
             (Mode::Normal | Mode::Snapped(_) | Mode::Maximized, true) => {
@@ -1170,16 +1278,30 @@ impl WindowModel {
                 window.fullscreen_restore_rect = window.rect;
                 window.mode = Mode::Fullscreen;
                 window.rect = output;
+                window.fullscreen_phase = FullscreenPhase::Pending;
+                window.fullscreen_intent = intent;
+                window.fullscreen_owner = owner.map(str::to_owned);
                 true
             }
-            // A host/output resize does not change fullscreen state, but must update its rect.
+            // A host/output resize, a new owner, a borderless change or a request against a
+            // suspended window re-states the same placement. Each is a change only if it differs.
             (Mode::Fullscreen, true) => {
-                if window.rect == output {
-                    false
-                } else {
-                    window.rect = output;
-                    true
+                let new_owner = owner.map(str::to_owned);
+                let retarget = owner.is_some() && window.fullscreen_owner != new_owner;
+                if retarget {
+                    window.fullscreen_owner = new_owner;
                 }
+                let was_suspended = window.fullscreen_phase == FullscreenPhase::Suspended;
+                if was_suspended {
+                    window.fullscreen_phase = FullscreenPhase::Pending;
+                }
+                let intent_changed = window.fullscreen_intent != intent;
+                window.fullscreen_intent = intent;
+                let rect_changed = window.rect != output;
+                if rect_changed {
+                    window.rect = output;
+                }
+                retarget || was_suspended || intent_changed || rect_changed
             }
             _ => false,
         };
@@ -1187,6 +1309,48 @@ impl WindowModel {
             self.bump_revision();
         }
         changed
+    }
+
+    /// Acknowledgement (or bounded-timeout settlement) of the outstanding geometry configure for
+    /// `id`: a pending fullscreen becomes effective, a leaving fullscreen becomes windowed. Only the
+    /// phase moves; the placement already holds the last valid geometry.
+    pub fn settle_fullscreen(&mut self, id: WindowId) {
+        if let Some(window) = self.get_mut(id) {
+            window.fullscreen_phase = match window.fullscreen_phase {
+                FullscreenPhase::Pending => FullscreenPhase::Effective,
+                FullscreenPhase::RestorePending => FullscreenPhase::Windowed,
+                other => other,
+            };
+        }
+    }
+
+    /// Topmost fullscreen window that fills `output` among the windows of `workspace`, if any.
+    /// Minimised and suspended windows do not own their output. Two outputs answer independently.
+    pub fn fullscreen_owner_on(&self, output: &str, workspace: usize) -> Option<WindowId> {
+        self.windows
+            .iter()
+            .rev()
+            .find(|window| {
+                window.mode == Mode::Fullscreen
+                    && window.workspace == workspace
+                    && !window.minimized
+                    && window.fullscreen_phase != FullscreenPhase::Suspended
+                    && window.fullscreen_owner.as_deref() == Some(output)
+            })
+            .map(|window| window.id)
+    }
+
+    /// Windows whose fullscreen owner is `output` and that are suspended, so the caller can
+    /// re-request them with the output's full rect once it is back.
+    pub fn suspended_fullscreen_on(&self, output: &str) -> Vec<WindowId> {
+        self.windows
+            .iter()
+            .filter(|window| {
+                window.fullscreen_phase == FullscreenPhase::Suspended
+                    && window.fullscreen_owner.as_deref() == Some(output)
+            })
+            .map(|window| window.id)
+            .collect()
     }
 }
 

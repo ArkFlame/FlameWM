@@ -7,6 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_ENTRIES: usize = 256;
+/// Listings larger than this are served live and never retained, so 256 cached directories
+/// cannot pin an unbounded amount of memory.
+const MAX_CACHED_ENTRIES: usize = 10_000;
 
 pub struct ListCache {
     ttl: Duration,
@@ -41,7 +44,7 @@ impl ListCache {
 
     /// Store a listing captured at `generation`; dropped if any invalidation happened since.
     pub fn put(&mut self, key: String, entries: Vec<Entry>, generation: u64) {
-        if generation != self.generation {
+        if generation != self.generation || entries.len() > MAX_CACHED_ENTRIES {
             return;
         }
         if self.map.len() >= MAX_ENTRIES && !self.map.contains_key(&key) {
@@ -96,6 +99,24 @@ mod tests {
         );
         c.put("k".into(), Vec::new(), c.generation());
         assert!(c.get("k").is_some());
+    }
+
+    #[test]
+    fn oversized_listings_are_not_retained() {
+        use crate::entry::Kind;
+        let mut c = ListCache::new(Duration::from_secs(60));
+        let big: Vec<Entry> = (0..=MAX_CACHED_ENTRIES)
+            .map(|i| Entry {
+                name: i.to_string(),
+                kind: Kind::File,
+                size: 0,
+                mtime: 0,
+                mode: 0o644,
+                link_target: None,
+            })
+            .collect();
+        c.put("big".into(), big, c.generation());
+        assert!(c.get("big").is_none());
     }
 
     #[test]

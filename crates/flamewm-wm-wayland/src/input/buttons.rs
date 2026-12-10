@@ -61,11 +61,20 @@ impl State {
         let (managed_hit, scene_hit, press_focus) = if self.locked_focus().is_some() {
             (None, true, None)
         } else {
-            let target = self.pointer_target(location);
+            // While the client holds a button the target is its implicit grab, so a release outside
+            // the window still reaches the window that received the press.
+            let target = self.target_for(location);
             let press_focus = target.focus.as_ref().map(|(surface, _)| surface.clone());
-            self.update_pointer_focus(location, target.focus, event.time_msec());
-            (target.managed_hit, target.scene_hit, press_focus)
+            let (managed_hit, scene_hit) = (target.managed_hit, target.scene_hit);
+            self.update_pointer_target(location, target, event.time_msec());
+            (managed_hit, scene_hit, press_focus)
         };
+        // A release ends the client's hold whether or not it is forwarded (a consumed release or one
+        // with no focus). It is cleared only after the target above was chosen, so that target still
+        // saw the button held.
+        if !pressed {
+            Self::note_forwarded_button(false, button);
+        }
         let serial = SERIAL_COUNTER.next_serial();
         if pressed {
             // Any button press cancels a bare-Super tap, as X11 `press_other` does.
@@ -241,6 +250,9 @@ impl State {
 
         // Clicks on decorations are consumed by the compositor; only client areas see them.
         if !consumed && pointer.current_focus().is_some() {
+            if pressed {
+                Self::note_forwarded_button(true, button);
+            }
             pointer.button(
                 self,
                 &ButtonEvent {

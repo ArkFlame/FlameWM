@@ -45,7 +45,7 @@ pub(crate) struct IntegerStepper {
     pub(crate) maximum: i64,
 }
 
-pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 19] = [
+pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 20] = [
     IntegerStepper {
         slug: "corner-radius",
         key: "cornerRadiusPx",
@@ -140,6 +140,13 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 19] = [
     IntegerStepper {
         slug: "screensaver-display-off",
         key: "screensaverDisplayOffMinutes",
+        step: 5,
+        minimum: 0,
+        maximum: 240,
+    },
+    IntegerStepper {
+        slug: "idle-display-off",
+        key: "idleDisplayOffMinutes",
         step: 5,
         minimum: 0,
         maximum: 240,

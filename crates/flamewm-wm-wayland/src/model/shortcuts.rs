@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use super::*;
 
 /// Modifier state for chord matching.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Mods {
     pub ctrl: bool,
     pub alt: bool,
@@ -46,22 +48,38 @@ pub fn parse_chord(raw: &str) -> Option<Chord> {
 }
 
 /// Action lookup built from the shared shortcut bindings (action name -> chord).
+///
+/// Indexed by modifier set, then by lowercase key name, so one key event costs two hash lookups
+/// instead of a scan over every binding. Where two actions share a chord, the action that comes
+/// first in registry (alphabetical) order wins, as the former linear scan did.
 #[derive(Debug, Default)]
 pub struct Shortcuts {
-    entries: Vec<(String, Chord)>,
+    by_mods: HashMap<Mods, HashMap<String, String>>,
 }
 
 impl Shortcuts {
     pub fn from_bindings(bindings: &BTreeMap<String, KeyBinding>) -> Self {
-        let entries = bindings
-            .iter()
-            .filter_map(|(action, binding)| {
-                let chord = parse_chord(binding.0.as_deref()?)?;
-                // A chord that could fire on ordinary typing never enters the table.
-                chord_can_fire(chord.mods, &chord.key).then(|| (action.clone(), chord))
-            })
-            .collect();
-        Self { entries }
+        Self::from_chords(bindings.iter().filter_map(|(action, binding)| {
+            let chord = parse_chord(binding.0.as_deref()?)?;
+            Some((action.clone(), chord))
+        }))
+    }
+
+    /// Builds the index from `(action, chord)` pairs in priority order (first pair wins a clash).
+    fn from_chords(chords: impl IntoIterator<Item = (String, Chord)>) -> Self {
+        let mut by_mods: HashMap<Mods, HashMap<String, String>> = HashMap::new();
+        for (action, chord) in chords {
+            // A chord that could fire on ordinary typing never enters the table.
+            if !chord_can_fire(chord.mods, &chord.key) {
+                continue;
+            }
+            by_mods
+                .entry(chord.mods)
+                .or_default()
+                .entry(chord.key)
+                .or_insert(action);
+        }
+        Self { by_mods }
     }
 
     /// Action for an exact modifier+key match; `key` is the keysym name (any case).
@@ -73,11 +91,15 @@ impl Shortcuts {
         if !chord_can_fire(mods, key) {
             return None;
         }
-        let bound = self
-            .entries
-            .iter()
-            .find(|(_, chord)| chord.mods == mods && chord.key.eq_ignore_ascii_case(key))
-            .map(|(action, _)| action.as_str());
+        let bound = self.by_mods.get(&mods).and_then(|keys| {
+            // Keys are stored lowercase; the lowercase copy is only made for a mixed-case query.
+            let found = if key.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                keys.get(&key.to_ascii_lowercase())
+            } else {
+                keys.get(key)
+            };
+            found.map(String::as_str)
+        });
         // Alt+F4 closes the active window on every desktop; it stays in force unless the user
         // bound that chord to another action.
         bound.or_else(|| {
@@ -89,5 +111,63 @@ impl Shortcuts {
             (alt_only && key.eq_ignore_ascii_case("f4"))
                 .then_some(flamewm_api::shortcuts::ACTION_WINDOW_CLOSE)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chord(raw: &str) -> Chord {
+        parse_chord(raw).expect("test chord parses")
+    }
+
+    #[test]
+    fn lookup_matches_exact_modifiers_and_any_key_case() {
+        let shortcuts = Shortcuts::from_chords([("a".to_owned(), chord("Ctrl+Super+Left"))]);
+        let ctrl_super = Mods {
+            ctrl: true,
+            logo: true,
+            ..Mods::default()
+        };
+        assert_eq!(shortcuts.action_for(ctrl_super, "left"), Some("a"));
+        assert_eq!(shortcuts.action_for(ctrl_super, "Left"), Some("a"));
+        // A subset of the bound modifiers is a different chord.
+        let ctrl_only = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        assert_eq!(shortcuts.action_for(ctrl_only, "left"), None);
+    }
+
+    #[test]
+    fn first_action_in_registry_order_wins_a_shared_chord() {
+        let shortcuts = Shortcuts::from_chords([
+            ("alpha".to_owned(), chord("Ctrl+x")),
+            ("beta".to_owned(), chord("Ctrl+x")),
+        ]);
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        assert_eq!(shortcuts.action_for(ctrl, "x"), Some("alpha"));
+    }
+
+    #[test]
+    fn alt_f4_closes_the_window_when_nothing_is_bound() {
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        assert_eq!(
+            Shortcuts::default().action_for(alt, "F4"),
+            Some(flamewm_api::shortcuts::ACTION_WINDOW_CLOSE)
+        );
+    }
+
+    #[test]
+    fn a_typing_key_without_a_command_modifier_never_fires() {
+        let shortcuts = Shortcuts::from_chords([("typing".to_owned(), chord("d"))]);
+        assert_eq!(shortcuts.action_for(Mods::default(), "d"), None);
     }
 }

@@ -69,11 +69,6 @@ fn mods_of(state: &ModifiersState) -> Mods {
     }
 }
 
-/// Keysym names that are modifier keys themselves.
-fn is_super_key(name: &str) -> bool {
-    name == "super_l" || name == "super_r"
-}
-
 /// Keysym names to look up for one key event, in priority order: the unshifted symbol first,
 /// then the symbol the active level produces. `Ctrl+Alt` is level 3 on several layouts, where
 /// `Ctrl+Alt+d` would otherwise be reported under a different keysym and the chord would miss.
@@ -85,6 +80,7 @@ fn name_candidates<'a>(raw: &'a str, modified: &'a str) -> impl Iterator<Item = 
 
 mod buttons;
 mod capture;
+pub(crate) mod gestures;
 mod hit_cache;
 mod keyboard;
 mod keyboard_move;
@@ -94,8 +90,11 @@ mod pointer;
 mod settings;
 mod shortcuts;
 mod snap;
+pub(crate) mod swipe;
+pub(crate) mod tablet;
 #[cfg(test)]
 mod tests;
+pub(crate) mod touch;
 pub use self::buttons::TitleClick;
 pub use self::keyboard::{default_xkb_config, saved_xkb_config};
 use self::move_feedback::*;

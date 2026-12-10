@@ -173,7 +173,34 @@ pub(super) fn set_window_identity(
     }
 }
 
+/// Overlays (switcher card, OSD, notifications, lock) ask to stay above fullscreen clients:
+/// `_NET_WM_STATE` = `_NET_WM_STATE_ABOVE` + `_NET_WM_STATE_STAYS_ON_TOP`. The WM lifts an open
+/// switcher card above fullscreen frames (`wm/stack_layer.rs`, `raise_switcher_cards`).
+fn set_overlay_above_state(display: *mut Display, window: Window) {
+    let state = intern_atom(display, "_NET_WM_STATE");
+    let above = intern_atom(display, "_NET_WM_STATE_ABOVE");
+    let stays_on_top = intern_atom(display, "_NET_WM_STATE_STAYS_ON_TOP");
+    if state == 0 || above == 0 || stays_on_top == 0 {
+        return;
+    }
+    let atoms: [Atom; 2] = [above, stays_on_top];
+    unsafe {
+        replace_property(
+            display,
+            window,
+            state,
+            XA_ATOM,
+            32,
+            atoms.as_ptr().cast::<u8>(),
+            2,
+        )
+    };
+}
+
 pub(super) fn set_window_role(display: *mut Display, window: Window, role: X11WindowRole) {
+    if role == X11WindowRole::Overlay {
+        set_overlay_above_state(display, window);
+    }
     let role_name = crate::config::overlay_window_type_name(match role {
         X11WindowRole::Normal => crate::config::SurfaceRole::Normal,
         X11WindowRole::Desktop => crate::config::SurfaceRole::Desktop,

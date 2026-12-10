@@ -10,19 +10,20 @@ fn restore_on_error<T>(cache: &RefCell<T>, before: T, sent: bool) {
     }
 }
 
-/// Returns the system snapshot to announce when it differs from the last one published.
+/// Stores `snapshot` as the published value when it differs from the cached one.
 ///
-/// The compositor reads every system domain through one snapshot, so this comparison keeps a
-/// quiet turn silent while still announcing a changed backlight or audio endpoint.
-pub(super) fn system_change(
-    published: &mut Option<SystemSnapshot>,
-    snapshot: SystemSnapshot,
-) -> Option<SystemSnapshot> {
+/// Returns the snapshot to announce and the previous cache value for `restore_on_error`. The
+/// comparison runs first, so the previous value is cloned only when a change is known: a quiet turn
+/// copies nothing. One helper serves the system and panels caches, so both share the rule.
+pub(super) fn replace_if_changed<T: PartialEq + Clone>(
+    published: &mut Option<T>,
+    snapshot: T,
+) -> Option<(T, Option<T>)> {
     if published.as_ref() == Some(&snapshot) {
         return None;
     }
-    *published = Some(snapshot.clone());
-    Some(snapshot)
+    let before = published.replace(snapshot.clone());
+    Some((snapshot, before))
 }
 
 /// Copies the window snapshots for the bus, blanking titles and app ids while the session is locked.
@@ -59,21 +60,6 @@ pub(super) fn panels_for_bus(mut panels: PanelsSnapshot, locked: bool) -> Panels
     panels
 }
 
-/// Returns the panels snapshot to announce when it differs from the last one published.
-///
-/// Panel edge, size and pins live in the same snapshot as the task strip, so an edge change must
-/// reach the shell even when no window or workspace moved.
-pub(super) fn panels_change(
-    published: &mut Option<PanelsSnapshot>,
-    snapshot: PanelsSnapshot,
-) -> Option<PanelsSnapshot> {
-    if published.as_ref() == Some(&snapshot) {
-        return None;
-    }
-    *published = Some(snapshot.clone());
-    Some(snapshot)
-}
-
 impl Service {
     /// Emits `SystemSnapshotChanged` when the host's system state moved since the last signal.
     ///
@@ -81,8 +67,8 @@ impl Service {
     /// half-updated host through a re-entrant read.
     pub(super) fn publish_system(&self) {
         let snapshot = self.host.borrow().system_snapshot();
-        let before = self.published_system.borrow().clone();
-        let Some(snapshot) = system_change(&mut self.published_system.borrow_mut(), snapshot)
+        let Some((snapshot, before)) =
+            replace_if_changed(&mut self.published_system.borrow_mut(), snapshot)
         else {
             return;
         };
@@ -235,8 +221,10 @@ impl Service {
         // unlock publish differs from it and resends the real app ids.
         let locked = self.mirror.borrow().session_locked;
         let snapshot = panels_for_bus(snapshot, locked);
-        let before = self.published_panels.borrow().clone();
-        let Some(snapshot) = panels_change(&mut self.published_panels.borrow_mut(), snapshot)
+        // Panel edge, size and pins share this snapshot with the task strip, so an edge change
+        // reaches the shell even when no window or workspace moved.
+        let Some((snapshot, before)) =
+            replace_if_changed(&mut self.published_panels.borrow_mut(), snapshot)
         else {
             return;
         };
@@ -262,18 +250,18 @@ mod tests {
     fn failed_send_leaves_cache_unadvanced_and_retries_identical_snapshot() {
         let snapshot = SystemSnapshot::default();
         let cache = RefCell::new(None);
-        let before = cache.borrow().clone();
-        assert!(system_change(&mut cache.borrow_mut(), snapshot.clone()).is_some());
+        let (_, before) = replace_if_changed(&mut cache.borrow_mut(), snapshot.clone())
+            .expect("first observation is a change");
         restore_on_error(&cache, before, false);
         assert!(
             cache.borrow().is_none(),
             "a failed send must not mark the revision published"
         );
-        let before = cache.borrow().clone();
-        assert!(system_change(&mut cache.borrow_mut(), snapshot.clone()).is_some());
+        let (_, before) = replace_if_changed(&mut cache.borrow_mut(), snapshot.clone())
+            .expect("the retry is still a change");
         restore_on_error(&cache, before, true);
         assert_eq!(*cache.borrow(), Some(snapshot.clone()));
-        assert!(system_change(&mut cache.borrow_mut(), snapshot).is_none());
+        assert!(replace_if_changed(&mut cache.borrow_mut(), snapshot).is_none());
     }
 
     fn window(title: &str, app_id: &str) -> WindowSnapshot {
@@ -369,7 +357,7 @@ mod tests {
     fn unlock_resends_the_real_app_ids_as_a_change() {
         let panels = panels_with_apps("foot");
         let mut cache = Some(panels_for_bus(panels.clone(), true));
-        assert!(panels_change(&mut cache, panels_for_bus(panels.clone(), true)).is_none());
-        assert!(panels_change(&mut cache, panels_for_bus(panels, false)).is_some());
+        assert!(replace_if_changed(&mut cache, panels_for_bus(panels.clone(), true)).is_none());
+        assert!(replace_if_changed(&mut cache, panels_for_bus(panels, false)).is_some());
     }
 }

@@ -16,7 +16,7 @@ use smithay::backend::renderer::glow::GlowRenderer;
 
 use crate::model::Rect;
 use crate::render::Elem;
-use crate::snap_preview::{RingPaint, ring_style};
+use crate::snap_preview::{Piece, RingPaint, ring_style, stroke_damage};
 use crate::xwayland::Kind as WindowKind;
 
 /// Accent of the rubber band: the same colour the snap preview uses.
@@ -77,9 +77,11 @@ impl MarqueeLayer {
         true
     }
 
-    /// Hides the ring and drops its tiles. Returns whether it was visible. No scrub is owed: the
-    /// ring sits in the cursor slice, so the next cursor paint drops its elements and the damage
-    /// tracker damages the old outline.
+    /// Hides the ring and drops its tiles. Returns whether it was visible. No scrub is owed, and
+    /// the hide damage is explicit: the caller takes [`Self::stroke_damage_since`] with the outline
+    /// captured before this call, which is exactly the old ring (`new = []`). Smithay's damage
+    /// tracker also damages a removed element's last geometry (`elements_gone` in
+    /// `damage/mod.rs`), so the cursor-slice removal is covered by both routes.
     pub fn hide(&mut self) -> bool {
         if self.shown.take().is_none() {
             return false;
@@ -102,6 +104,14 @@ impl MarqueeLayer {
             return Vec::new();
         };
         self.ring.rects(root_origin(desktop, shown))
+    }
+
+    /// Stroke damage from the outline `before` (captured with [`Self::ring_rects`] earlier) to the
+    /// ring now shown. A move, resize, show or hide all use the shared [`stroke_damage`], so the
+    /// old-minus-new and new-minus-old regions are computed in one place.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn stroke_damage_since(&self, before: &[Piece], desktop: (i32, i32)) -> Vec<Piece> {
+        stroke_damage(before, &self.ring_rects(desktop))
     }
 
     /// The ring as overlay elements, placed over `desktop` (the desktop window origin). Empty
@@ -255,6 +265,54 @@ mod tests {
         let moved = layer.ring_rects((0, 0));
         assert_eq!(moved.len(), before.len(), "a move keeps the same pieces");
         assert_eq!(covered_area(&moved), covered_area(&before));
+    }
+
+    fn inside(pieces: &[(i32, i32, i32, i32)], x: i32, y: i32) -> bool {
+        pieces
+            .iter()
+            .any(|&(px, py, w, h)| x >= px && x < px + w && y >= py && y < py + h)
+    }
+
+    #[test]
+    fn a_move_reports_exactly_the_old_minus_new_and_new_minus_old() {
+        let mut layer = MarqueeLayer::default();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 120,
+            h: 80,
+        };
+        layer.show(rect);
+        let before = layer.ring_rects((0, 0));
+        layer.show(Rect { x: 7, y: 3, ..rect });
+        let damage = layer.stroke_damage_since(&before, (0, 0));
+        let after = layer.ring_rects((0, 0));
+        for y in -2..100 {
+            for x in -2..140 {
+                let want = inside(&before, x, y) != inside(&after, x, y);
+                assert_eq!(inside(&damage, x, y), want, "pixel {x},{y}");
+            }
+        }
+        assert!(!damage.is_empty(), "a real move damages something");
+    }
+
+    #[test]
+    fn a_hide_reports_the_whole_old_outline_as_damage() {
+        let mut layer = MarqueeLayer::default();
+        layer.show(RECT);
+        let before = layer.ring_rects((0, 0));
+        assert!(layer.hide());
+        let damage = layer.stroke_damage_since(&before, (0, 0));
+        let area: i64 = before
+            .iter()
+            .map(|&(_, _, w, h)| i64::from(w) * i64::from(h))
+            .sum();
+        let damage_area: i64 = damage
+            .iter()
+            .map(|&(_, _, w, h)| i64::from(w) * i64::from(h))
+            .sum();
+        assert_eq!(damage_area, area, "hide damages the old ring, no more");
+        assert!(layer.stroke_damage_since(&[], (0, 0)).is_empty());
     }
 
     #[test]

@@ -1,11 +1,15 @@
 //! Pointer input: motion, hit routing, focus-follows-mouse, and axis scrolling.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use super::hit_cache::{cached_managed_hit, invalidate_managed_hit};
 use super::*;
 use smithay::input::pointer::{CursorIcon, PointerHandle, RelativeMotionEvent};
+use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
+use smithay::utils::Serial;
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
+
+use crate::cursor_warp::{inside_surface, warp_accepted};
 
 /// Scroll events accumulated until the end of one event-loop turn (jay `PendingScroll`).
 /// `AxisFrame::value` accumulates but `v120` overwrites, so steps are summed explicitly.
@@ -43,7 +47,50 @@ impl PendingScroll {
 }
 
 thread_local! {
+    /// Focus origin smithay was last handed with a motion. A motion whose origin moved is never
+    /// skipped as redundant: the client's local coordinates changed even when the point did not.
+    static DELIVERED_ORIGIN: Cell<Option<(f64, f64)>> = const { Cell::new(None) };
+    /// Buttons the client holds, mirroring smithay's pressed list (`PointerHandle::button` pushes a
+    /// forwarded press and removes a forwarded release). Smithay exposes it only inside a grab, so
+    /// the implicit grab reads this mirror instead.
+    static PRESSED_BUTTONS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     static PENDING_SCROLL: RefCell<PendingScroll> = RefCell::new(PendingScroll::default());
+    /// Surfaces that were handed a pointer constraint and may still hold one. Smithay reports
+    /// creation (`new_constraint`) but never destruction, so an entry can outlive its constraint;
+    /// `prune_constraint_surfaces` drops those on each focus change. Empty means no surface holds a
+    /// constraint, and the motion path then skips every constraint lookup.
+    static CONSTRAINT_SURFACES: RefCell<Vec<WlSurface>> = const { RefCell::new(Vec::new()) };
+}
+
+/// True when some surface may still hold a pointer constraint. `false` is exact: every constraint
+/// creation was recorded by `note_pointer_constraint`, and pruning only drops surfaces without one.
+fn constraints_possible() -> bool {
+    CONSTRAINT_SURFACES.with(|surfaces| !surfaces.borrow().is_empty())
+}
+
+/// Keeps only the entries `holds` still confirms. Pure so the retention rule is testable without a
+/// Wayland fixture; the caller supplies the live constraint lookup.
+pub(super) fn prune_constraint_surfaces<T>(items: &mut Vec<T>, mut holds: impl FnMut(&T) -> bool) {
+    items.retain(|item| holds(item));
+}
+
+/// Remembers a surface that just created a pointer constraint, so the motion path knows to look.
+fn record_constraint_surface(surface: &WlSurface) {
+    CONSTRAINT_SURFACES.with(|surfaces| {
+        let mut surfaces = surfaces.borrow_mut();
+        if !surfaces.contains(surface) {
+            surfaces.push(surface.clone());
+        }
+    });
+}
+
+/// Drops recorded surfaces whose constraint is gone (destroyed clients), keeping the gate tight.
+fn prune_constraints(pointer: &PointerHandle<State>) {
+    CONSTRAINT_SURFACES.with(|surfaces| {
+        prune_constraint_surfaces(&mut *surfaces.borrow_mut(), |surface| {
+            with_pointer_constraint(surface, pointer, |constraint| constraint.is_some())
+        });
+    });
 }
 
 /// Pick the first owner that actually contains the point. The same helper makes front-to-back
@@ -64,6 +111,41 @@ pub(super) struct PointerTarget {
     pub(super) managed_hit: Option<Hit>,
     /// True even when the scene owner is compositor-only and has no client surface to focus.
     pub(super) scene_hit: bool,
+    /// The point smithay is given for `focus`, produced by the same [`client_mapping`] that
+    /// hit-tested it. `None` means the output point is already the client point (no stretch).
+    pub(super) client_point: Option<Point<f64, Logical>>,
+}
+
+/// The one output-to-client mapping for a managed window. It yields the focus origin smithay
+/// receives and the client-space point it is given, so hit testing and motion dispatch cannot
+/// disagree about where a stretched client is. `origin` is the window rect's top-left, `offset`
+/// the surface's position inside that window's tree (zero for the root), and `stretch` the per-axis
+/// scale from `fullscreen_stretch::stretch`. Both values are in smithay's global space: smithay
+/// sends the client `point - origin`.
+#[must_use]
+pub(super) fn client_mapping(
+    origin: (f64, f64),
+    offset: (f64, f64),
+    location: (f64, f64),
+    stretch: Option<(f64, f64)>,
+) -> ((f64, f64), (f64, f64)) {
+    let focus = (origin.0 + offset.0, origin.1 + offset.1);
+    let client = match stretch {
+        Some(scale) => crate::fullscreen_stretch::to_client_space(location, origin, scale),
+        None => location,
+    };
+    (focus, client)
+}
+
+/// Whether a motion would repeat exactly what smithay already holds: same surface, same client
+/// point and same focus origin. Only then may dispatch skip the event.
+#[must_use]
+pub(super) const fn redundant_motion(
+    same_surface: bool,
+    same_location: bool,
+    same_origin: bool,
+) -> bool {
+    same_surface && same_location && same_origin
 }
 
 /// The pointer constraint in force for one motion event.
@@ -135,7 +217,7 @@ pub(super) fn unmanaged_focus(
     entry: &crate::xwayland::Unmanaged,
     location: Point<f64, Logical>,
 ) -> Option<(WlSurface, Point<f64, Logical>)> {
-    let geometry = entry.surface.geometry();
+    let geometry = entry.placed_geometry();
     let origin = geometry.loc.to_f64();
     let inside = location.x >= origin.x
         && location.y >= origin.y
@@ -145,6 +227,19 @@ pub(super) fn unmanaged_focus(
         return None;
     }
     let surface = entry.surface.wl_surface()?;
+    // Inverse of the render stretch: a placed, stretched client is hit-tested in its own coordinates
+    // (same mapping as `State::pointer_client_location` for managed windows).
+    let location = match entry.placed_stretch() {
+        Some(stretch) => {
+            let (x, y) = crate::fullscreen_stretch::to_client_space(
+                (location.x, location.y),
+                (origin.x, origin.y),
+                stretch,
+            );
+            Point::from((x, y))
+        }
+        None => location,
+    };
     tree_focus_at(&surface, location, origin)
 }
 
@@ -381,7 +476,9 @@ impl State {
             // front-to-back walk and its per-event allocation.
             Some(Grab::Move { id, .. }) => self.dragged_target(id, location, false),
             Some(Grab::Resize { id, .. }) => self.dragged_target(id, location, true),
-            None => resolved.unwrap_or_else(|| self.pointer_target(location)),
+            None => self
+                .held_target(location)
+                .unwrap_or_else(|| resolved.unwrap_or_else(|| self.pointer_target(location))),
         };
         let decor_cursor = match target.managed_hit {
             Some(Hit::Resize(id)) => self.model.get(id).and_then(|window| {
@@ -458,31 +555,47 @@ impl State {
         }
         let managed_hit = target.managed_hit;
         self.pointer_hit = managed_hit;
-        self.update_pointer_focus(location, target.focus, time);
+        self.update_pointer_target(location, target, time);
         managed_hit
     }
 
     /// Synchronize Smithay's pointer focus before routing any pointer event. Calling motion while
     /// an implicit grab is active preserves that grab's delivery target, while stationary presses
     /// and axes still observe the current scene stack.
+    /// Focus sync from a bare `(surface, origin)` pair, for callers that did not keep the
+    /// [`PointerTarget`]. It maps the point again through [`client_space_location`]; prefer
+    /// [`update_pointer_target`], which reuses the mapping the hit test already made.
     pub(super) fn update_pointer_focus(
         &mut self,
         location: Point<f64, Logical>,
         focus: Option<(WlSurface, Point<f64, Logical>)>,
         time: u32,
     ) {
+        let client = self.client_space_location(focus.as_ref(), location);
         // Axis events from this turn reach clients before any motion this focus update sends.
         self.flush_pending_axis();
-        self.update_pointer_focus_inner(location, focus, time);
+        self.deliver_pointer_focus(location, focus, Some(client), time, true);
+    }
+
+    /// Focus sync from a resolved target. Its `client_point` is the point the hit test used, so
+    /// hit testing and dispatch share one transform.
+    pub(super) fn update_pointer_target(
+        &mut self,
+        location: Point<f64, Logical>,
+        target: PointerTarget,
+        time: u32,
+    ) {
+        self.flush_pending_axis();
+        self.deliver_pointer_focus(location, target.focus, target.client_point, time, true);
     }
 
     /// Re-resolves which surface is under the cursor and delivers focus there, without sending a
     /// relative delta (unlike `on_motion`), for callers whose pointer did not move.
     pub(crate) fn resolve_pointer_hover(&mut self) {
         let location = self.pointer;
-        let target = self.pointer_target(location);
+        let target = self.target_for(location);
         self.pointer_hit = target.managed_hit;
-        self.update_pointer_focus(location, target.focus, 0);
+        self.update_pointer_target(location, target, 0);
     }
 
     /// Re-resolves pointer focus under a stationary cursor after a map, unmap, move or relayout,
@@ -511,29 +624,23 @@ impl State {
         self.focus_revision.resolved = key;
         let location = self.pointer;
         let before = self.pointer_hit;
-        let target = self.pointer_target(location);
+        let target = self.target_for(location);
         self.pointer_hit = target.managed_hit;
-        self.update_pointer_focus(location, target.focus, monotonic_msec());
-        resynced || motion_needs_scene(before, target.managed_hit)
+        let managed_hit = target.managed_hit;
+        self.update_pointer_target(location, target, monotonic_msec());
+        resynced || motion_needs_scene(before, managed_hit)
     }
 
-    fn update_pointer_focus_inner(
-        &mut self,
-        location: Point<f64, Logical>,
-        focus: Option<(WlSurface, Point<f64, Logical>)>,
-        time: u32,
-    ) {
-        self.deliver_pointer_focus(location, focus, time, true);
-    }
-
-    /// Syncs constraints, then delivers the motion. A release that warps the cursor to a lock hint
-    /// (`warp_to_lock_hint`) changes `self.pointer` under this call: the client must then get the
-    /// warped point, with focus re-resolved there, or it and the compositor cursor disagree. The
-    /// warped delivery runs with `may_warp` off, so one motion syncs at most twice.
+    /// Syncs constraints, then delivers the motion. `client` is the client-space point for `focus`
+    /// (`None`: the output point is the client point). A release that warps the cursor to a lock
+    /// hint (`warp_to_lock_hint`) changes `self.pointer` under this call: the client must then get
+    /// the warped point, with focus re-resolved there, or it and the compositor cursor disagree.
+    /// The warped delivery runs with `may_warp` off, so one motion syncs at most twice.
     fn deliver_pointer_focus(
         &mut self,
         location: Point<f64, Logical>,
         focus: Option<(WlSurface, Point<f64, Logical>)>,
+        client: Option<Point<f64, Logical>>,
         time: u32,
         may_warp: bool,
     ) {
@@ -541,12 +648,12 @@ impl State {
             return;
         };
         let previous = pointer.current_focus();
-        // A stretched client is addressed in its own coordinates, so the event carries the
-        // client-space point that `tree_focus_at` hit-tested against.
-        let client_location = self.client_space_location(focus.as_ref(), location);
-        // The same surface at the same client-space point is what the pointer already delivered:
-        // a repeated axis or clamped motion would only resend identical coordinates and an empty frame.
+        let client_location = client.unwrap_or(location);
         let same_surface = previous.as_ref() == focus.as_ref().map(|(surface, _)| surface);
+        // The focus origin is part of what smithay holds: a window that moved under a stationary
+        // pointer keeps the same client point but has new local coordinates, so it must be sent.
+        let origin = focus.as_ref().map(|(_, origin)| (origin.x, origin.y));
+        let origin_moved = DELIVERED_ORIGIN.with(|last| last.replace(origin)) != origin;
         // Constraint sync reads only the surfaces it is given, never the pointer's current focus,
         // so it runs before motion takes ownership of `focus`.
         let warped =
@@ -555,9 +662,12 @@ impl State {
             let at = self.pointer;
             let target = self.pointer_target(at);
             self.pointer_hit = target.managed_hit;
-            return self.deliver_pointer_focus(at, target.focus, time, false);
+            return self.deliver_pointer_focus(at, target.focus, target.client_point, time, false);
         }
-        if pointer.current_location() == client_location && same_surface {
+        // The same surface at the same client point with the same origin is what the pointer
+        // already delivered: a repeated axis or clamped motion would only resend an empty frame.
+        let same_location = pointer.current_location() == client_location;
+        if redundant_motion(same_surface, same_location, !origin_moved) {
             return;
         }
         pointer.motion(
@@ -572,8 +682,9 @@ impl State {
         pointer.frame(self);
     }
 
-    /// The point a client receives for an output-space pointer `location`: the client's own
-    /// coordinates when its window is stretched over the output, otherwise `location` unchanged.
+    /// Fallback client point for a bare focus pair, used only by [`update_pointer_focus`]. It goes
+    /// through the same [`client_mapping`] as the hit test. A subsurface focus is not a window
+    /// root, so it maps unstretched here; the target path never takes this route.
     fn client_space_location(
         &self,
         focus: Option<&(WlSurface, Point<f64, Logical>)>,
@@ -582,25 +693,33 @@ impl State {
         let Some((surface, _)) = focus else {
             return location;
         };
-        let Some(id) = self.window_for_surface(surface) else {
+        let Some(id) = self.window_for_surface_cached(surface) else {
             return location;
         };
-        // Only a stretched window is addressed in client space. Checking the stretch first keeps
-        // the window-stack lookup for its rect off the common, unstretched path.
-        let Some(stretch) = self.window_stretch(id) else {
+        let Some(origin) = self.client_origin(id) else {
             return location;
         };
-        let Some(rect) = self.model.get(id) else {
-            return location;
-        };
-        let origin = (f64::from(rect.rect.x), f64::from(rect.rect.y));
-        let (x, y) =
-            crate::fullscreen_stretch::to_client_space((location.x, location.y), origin, stretch);
-        Point::from((x, y))
+        let (_, client) = client_mapping(
+            origin,
+            (0.0, 0.0),
+            (location.x, location.y),
+            self.window_placement(id).map(|p| p.stretch()),
+        );
+        Point::from(client)
+    }
+
+    /// Called by the `PointerConstraintsHandler::new_constraint` hook for every constraint a client
+    /// creates, focused or not: a constraint on an unfocused surface must still be found later.
+    pub(crate) fn note_pointer_constraint(&mut self, surface: &WlSurface) {
+        record_constraint_surface(surface);
     }
 
     /// The constraint in force for this motion event, read once from the focused surface's data.
     pub(crate) fn motion_constraint(&self) -> Option<(WlSurface, MotionConstraint)> {
+        // No surface ever created a constraint (or all were pruned): nothing can be in force.
+        if !constraints_possible() {
+            return None;
+        }
         let pointer = self.seat.get_pointer()?;
         let surface = pointer.current_focus()?;
         let motion = with_pointer_constraint(&surface, &pointer, |constraint| {
@@ -610,6 +729,12 @@ impl State {
                 PointerConstraint::Confined(_) => MotionConstraint::Confined,
             })
         })?;
+        // A managed window's lock or confine counts only while that window holds keyboard focus.
+        // Alt+Tab hands the keyboard to the switcher; the game keeps pointer focus until the next
+        // motion releases the constraint, and relative motion must not reach it meanwhile.
+        if !self.constraint_focus_allowed(&surface) {
+            return None;
+        }
         Some((surface, motion))
     }
 
@@ -620,24 +745,89 @@ impl State {
             .and_then(|(surface, motion)| (motion == MotionConstraint::Locked).then_some(surface))
     }
 
-    /// Relative motion while the focused surface holds a pointer lock. The caller passes the
-    /// constraint it already read; `false` means no lock is active, so it runs the absolute path
-    /// with the same value. The device delta is applied to the raw position without clamping to
-    /// the output: the locked cursor stays put, and a game reading relative motion must see every
-    /// count, including motion past an output edge.
-    pub(crate) fn on_relative_motion(
+    /// One libinput report, delivered at device rate. Relative motion goes to the pointer's focused
+    /// surface now, whatever its constraint: zwp_relative_pointer_v1 is independent of lock and
+    /// confine. Returns `true` when a lock holds the cursor, so the caller must not queue the report
+    /// for the absolute cursor path (the cursor does not move under a lock). A locked report also
+    /// advances the raw position without clamping to the output, so a game sees every count.
+    pub(crate) fn on_device_report(
         &mut self,
         delta: Point<f64, Logical>,
         unaccel: Point<f64, Logical>,
         time: u32,
-        constrained: Option<&(WlSurface, MotionConstraint)>,
     ) -> bool {
-        let Some((surface, MotionConstraint::Locked)) = constrained else {
-            return false;
+        let constrained = self.motion_constraint();
+        let locked = matches!(constrained, Some((_, MotionConstraint::Locked)));
+        if locked {
+            self.raw_pointer = locked_raw_step(self.raw_pointer, delta);
+        }
+        let focus = constrained.map(|(surface, _)| surface).or_else(|| {
+            self.seat
+                .get_pointer()
+                .and_then(|pointer| pointer.current_focus())
+        });
+        if let Some(surface) = focus {
+            self.send_relative_motion(&surface, delta, unaccel, time);
+        }
+        locked
+    }
+
+    /// Whether a pointer lock is active on the focused surface. The DRM path uses it to skip the
+    /// absolute cursor for the frame: a locked cursor does not move.
+    pub(crate) fn pointer_locked(&self) -> bool {
+        matches!(
+            self.motion_constraint(),
+            Some((_, MotionConstraint::Locked))
+        )
+    }
+
+    /// `wp_pointer_warp_v1`: moves the cursor to a surface-local point of a client surface. Honoured
+    /// only for the pointer's focused surface, with the pointer's last enter serial, and only for a
+    /// point inside the surface. No warp while a constraint or a session lock holds the cursor.
+    pub(crate) fn warp_pointer_request(
+        &mut self,
+        surface: WlSurface,
+        pointer: WlPointer,
+        pos: Point<f64, Logical>,
+        serial: Serial,
+    ) {
+        let Some(requested) = PointerHandle::<State>::from_resource(&pointer) else {
+            return;
         };
-        self.raw_pointer = locked_raw_step(self.raw_pointer, delta);
-        self.send_relative_motion(surface, delta, unaccel, time);
-        true
+        let Some(seat_pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        if requested != seat_pointer || self.motion_constraint().is_some() {
+            return;
+        }
+        if !crate::session_lock::windows_reachable(self.session_locked) {
+            return;
+        }
+        let Some(id) = self.window_for_surface(&surface) else {
+            return;
+        };
+        let Some(rect) = self.model.get(id).map(|window| window.rect) else {
+            return;
+        };
+        let stretch = self.window_stretch(id);
+        let focused = seat_pointer.current_focus().as_ref() == Some(&surface);
+        let inside = inside_surface(pos, (rect.w, rect.h), stretch);
+        if !warp_accepted(seat_pointer.last_enter(), serial, focused, inside) {
+            return;
+        }
+        let (x, y) = super::capture::hint_output_point((pos.x, pos.y), rect, stretch);
+        let location = Point::from((x, y));
+        self.pointer = location;
+        self.raw_pointer = location;
+        invalidate_managed_hit();
+        let target = self.pointer_target(location);
+        self.pointer_hit = target.managed_hit;
+        let now: std::time::Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
+            .now()
+            .into();
+        let time = u32::try_from(now.as_millis()).unwrap_or(0);
+        self.update_pointer_focus(location, target.focus, time);
+        self.request_cursor_paint();
     }
 
     fn send_relative_motion(
@@ -701,13 +891,24 @@ impl State {
         let Some(rect) = self.model.get(id).map(|window| window.rect) else {
             return PointerTarget::default();
         };
-        let origin = Point::from((f64::from(rect.x), f64::from(rect.y)));
-        let focus = rect
-            .contains(location.x, location.y)
-            .then(|| self.window_wl_surface(id))
-            .flatten()
-            .and_then(|surface| tree_focus_at(&surface, location, origin));
+        let Some(origin) = self.client_origin(id).map(|(x, y)| Point::from((x, y))) else {
+            return PointerTarget::default();
+        };
+        let (_, client) = client_mapping(
+            (origin.x, origin.y),
+            (0.0, 0.0),
+            (location.x, location.y),
+            self.window_placement(id).map(|p| p.stretch()),
+        );
+        let client = Point::from(client);
+        // A point in a letterbox bar is the desktop's, not the client's: no focus there.
+        let focus = (rect.contains(location.x, location.y)
+            && self.on_client_area(id, (location.x, location.y)))
+        .then(|| self.window_wl_surface(id))
+        .flatten()
+        .and_then(|surface| tree_focus_at(&surface, client, origin));
         PointerTarget {
+            client_point: focus.as_ref().map(|_| client),
             focus,
             managed_hit: resize.then_some(Hit::Resize(id)),
             scene_hit: true,
@@ -718,6 +919,28 @@ impl State {
     /// Smithay sends `locked`/`confined` only when asked, so the compositor owns this policy.
     /// Returns `true` when a release warped the cursor to a lock hint.
     fn sync_pointer_constraints(
+        &mut self,
+        pointer: &PointerHandle<Self>,
+        previous: Option<WlSurface>,
+        next: Option<&(WlSurface, Point<f64, Logical>)>,
+        location: Point<f64, Logical>,
+    ) -> bool {
+        // Every constraint lookup below is answered by `false` when no surface holds one, so a
+        // constraint-free seat (the common case) pays nothing per motion.
+        if !constraints_possible() {
+            return false;
+        }
+        let focus_changed = previous.as_ref() != next.map(|(surface, _)| surface);
+        let warped = self.sync_constraints_for_focus(pointer, previous, next, location);
+        if focus_changed {
+            prune_constraints(pointer);
+        }
+        warped
+    }
+
+    /// The constraint transitions for one motion: release on focus loss, activate or deactivate on
+    /// the focused surface. Called only through `sync_pointer_constraints`, which gates it.
+    fn sync_constraints_for_focus(
         &mut self,
         pointer: &PointerHandle<Self>,
         previous: Option<WlSurface>,
@@ -830,7 +1053,7 @@ impl State {
         let Some(rect) = self.model.get(id).map(|window| window.rect) else {
             return false;
         };
-        let stretch = self.window_stretch(id);
+        let stretch = self.window_placement(id).map(|p| p.stretch());
         let (px, py) = super::capture::hint_output_point((hint.x, hint.y), rect, stretch);
         let location = Point::from((px, py));
         self.pointer = location;
@@ -877,6 +1100,7 @@ impl State {
                 focus,
                 managed_hit: None,
                 scene_hit: true,
+                client_point: None,
             };
         }
 
@@ -903,6 +1127,7 @@ impl State {
                         )),
                         managed_hit: None,
                         scene_hit: true,
+                        client_point: None,
                     })
             }
             SceneItem::Unmanaged(index) => self
@@ -913,6 +1138,7 @@ impl State {
                     focus: Some(focus),
                     managed_hit: None,
                     scene_hit: true,
+                    client_point: None,
                 }),
             SceneItem::Popup { surface, origin } => {
                 let origin = origin.to_f64();
@@ -920,6 +1146,7 @@ impl State {
                     focus: Some(focus),
                     managed_hit: None,
                     scene_hit: true,
+                    client_point: None,
                 })
             }
             SceneItem::Managed(id) => {
@@ -939,26 +1166,27 @@ impl State {
                 }
                 match pointer_route(Some(hit)) {
                     PointerRoute::Client(id) => {
-                        let rect = self.model.get(id)?.rect;
-                        let origin = Point::from((f64::from(rect.x), f64::from(rect.y)));
                         let surface = self.window_wl_surface(id)?;
-                        // A stretched client is hit-tested in its own coordinates: the output point
-                        // maps back through the stretch before the surface tree is searched.
-                        let focus = match self.window_stretch(id) {
-                            Some(stretch) => {
-                                let (x, y) = crate::fullscreen_stretch::to_client_space(
-                                    (location.x, location.y),
-                                    (origin.x, origin.y),
-                                    stretch,
-                                );
-                                tree_focus_at(&surface, Point::from((x, y)), origin)?
-                            }
-                            None => tree_focus_at(&surface, location, origin)?,
-                        };
+                        // A letterbox bar belongs to the desktop: the walk continues below this window.
+                        if !self.on_client_area(id, (location.x, location.y)) {
+                            return None;
+                        }
+                        // A stretched client is hit-tested in its own coordinates. The mapping is
+                        // computed once here and handed to dispatch as `client_point`.
+                        let origin = Point::from(self.client_origin(id)?);
+                        let (_, client) = client_mapping(
+                            (origin.x, origin.y),
+                            (0.0, 0.0),
+                            (location.x, location.y),
+                            self.window_placement(id).map(|p| p.stretch()),
+                        );
+                        let client = Point::from(client);
+                        let focus = tree_focus_at(&surface, client, origin)?;
                         Some(PointerTarget {
                             focus: Some(focus),
                             managed_hit: Some(hit),
                             scene_hit: true,
+                            client_point: Some(client),
                         })
                     }
                     // Decorations are an opaque compositor owner, not a reason to continue
@@ -967,12 +1195,71 @@ impl State {
                         focus: None,
                         managed_hit: Some(hit),
                         scene_hit: true,
+                        client_point: None,
                     }),
                     PointerRoute::Unmanaged => None,
                 }
             }
         })
         .unwrap_or_default()
+    }
+
+    /// The target every pointer event uses: the implicit grab while the client holds a button, the
+    /// front-to-back walk otherwise.
+    pub(super) fn target_for(&self, location: Point<f64, Logical>) -> PointerTarget {
+        self.held_target(location)
+            .unwrap_or_else(|| self.pointer_target(location))
+    }
+
+    /// Mirrors smithay's pressed list for a button event that was forwarded to the client. Call it
+    /// exactly where `PointerHandle::button` is called, so the mirror matches what smithay holds.
+    pub(super) fn note_forwarded_button(pressed: bool, button: u32) {
+        PRESSED_BUTTONS.with(|held| {
+            let mut held = held.borrow_mut();
+            if pressed {
+                if !held.contains(&button) {
+                    held.push(button);
+                }
+            } else {
+                held.retain(|b| *b != button);
+            }
+        });
+    }
+
+    /// Forgets every held button. A lock or session pause can swallow the release that would clear
+    /// the mirror; a stale entry would keep the implicit grab on one window after the session returns.
+    pub(crate) fn clear_forwarded_buttons() {
+        PRESSED_BUTTONS.with(|held| held.borrow_mut().clear());
+    }
+
+    /// Implicit grab: while the client holds a button, smithay keeps the press's focus, so motion,
+    /// the release and axis frames stay with that window even when the cursor leaves it. Only a
+    /// managed window's root surface is kept here (its origin is the rect origin, the same origin
+    /// smithay stored). Anything else falls back to the walk.
+    fn held_target(&self, location: Point<f64, Logical>) -> Option<PointerTarget> {
+        if !crate::session_lock::windows_reachable(self.session_locked) {
+            return None;
+        }
+        if PRESSED_BUTTONS.with(|held| held.borrow().is_empty()) {
+            return None;
+        }
+        let pointer = self.seat.get_pointer()?;
+        let surface = pointer.current_focus()?;
+        let id = self.window_for_surface_cached(&surface)?;
+        // The origin smithay stored at press time: the fit origin for a fitted window.
+        let origin = self.client_origin(id)?;
+        let (_, client) = client_mapping(
+            origin,
+            (0.0, 0.0),
+            (location.x, location.y),
+            self.window_placement(id).map(|p| p.stretch()),
+        );
+        Some(PointerTarget {
+            focus: Some((surface, Point::from(origin))),
+            managed_hit: None,
+            scene_hit: true,
+            client_point: Some(Point::from(client)),
+        })
     }
 
     pub(super) fn on_axis<I: InputBackend>(&mut self, event: &impl PointerAxisEvent<I>) {
@@ -1019,8 +1306,14 @@ impl State {
         if self.locked_focus().is_none() {
             // A popup or layer can map or unmap without moving the pointer or bumping the model,
             // so every axis frame re-hit-tests the live scene as before.
-            let target = self.pointer_target(location);
-            self.update_pointer_focus_inner(location, target.focus, frame.time);
+            let target = self.target_for(location);
+            self.deliver_pointer_focus(
+                location,
+                target.focus,
+                target.client_point,
+                frame.time,
+                true,
+            );
         }
         pointer.axis(self, frame);
         pointer.frame(self);
@@ -1206,6 +1499,74 @@ fn monotonic_msec() -> u32 {
         .now()
         .into();
     u32::try_from(time.as_millis()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod client_mapping_tests {
+    use super::*;
+
+    fn close(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9
+    }
+
+    fn game_stretch() -> (f64, f64) {
+        crate::fullscreen_stretch::stretch((800, 600), (1366, 768)).expect("stretch")
+    }
+
+    #[test]
+    fn unstretched_window_keeps_the_output_point_and_rect_origin() {
+        let (focus, client) = client_mapping((100.0, 50.0), (0.0, 0.0), (120.0, 70.0), None);
+        assert!(close(focus, (100.0, 50.0)));
+        assert!(close(client, (120.0, 70.0)));
+    }
+
+    #[test]
+    fn stretched_output_centre_maps_to_the_client_centre() {
+        let (focus, client) =
+            client_mapping((0.0, 0.0), (0.0, 0.0), (683.0, 384.0), Some(game_stretch()));
+        assert!(close(focus, (0.0, 0.0)));
+        assert!(close(client, (400.0, 300.0)));
+    }
+
+    #[test]
+    fn stretched_window_away_from_the_origin_maps_relative_to_its_rect() {
+        let (focus, client) = client_mapping(
+            (100.0, 50.0),
+            (0.0, 0.0),
+            (783.0, 434.0),
+            Some(game_stretch()),
+        );
+        assert!(close(focus, (100.0, 50.0)));
+        assert!(close(client, (500.0, 350.0)));
+    }
+
+    #[test]
+    fn subsurface_offset_is_in_client_units_under_a_stretch() {
+        // smithay sends `client - focus`: the subsurface's local point is the stretched point minus
+        // its client-unit offset, not the output point minus the offset.
+        let (focus, client) = client_mapping(
+            (0.0, 0.0),
+            (10.0, 5.0),
+            (683.0, 384.0),
+            Some(game_stretch()),
+        );
+        assert!(close(focus, (10.0, 5.0)));
+        assert!(close(
+            (client.0 - focus.0, client.1 - focus.1),
+            (390.0, 295.0)
+        ));
+    }
+
+    #[test]
+    fn redundant_motion_needs_surface_point_and_origin_to_match() {
+        assert!(redundant_motion(true, true, true));
+        assert!(
+            !redundant_motion(true, true, false),
+            "moved origin is never redundant"
+        );
+        assert!(!redundant_motion(true, false, true));
+        assert!(!redundant_motion(false, true, true));
+    }
 }
 
 #[cfg(test)]
@@ -1519,5 +1880,49 @@ mod scroll_coalescing_tests {
         assert_eq!(frame.time, 13);
         assert!(frame.stop.1);
         assert!(pending.take().is_none());
+    }
+}
+
+#[cfg(test)]
+mod constraint_gate_tests {
+    use super::*;
+
+    #[test]
+    fn prune_keeps_only_surfaces_that_still_hold_a_constraint() {
+        let mut recorded = vec![1, 2, 3, 4];
+        prune_constraint_surfaces(&mut recorded, |id| id % 2 == 0);
+        assert_eq!(recorded, vec![2, 4]);
+    }
+
+    #[test]
+    fn prune_to_empty_closes_the_gate() {
+        let mut recorded = vec![7, 9];
+        prune_constraint_surfaces(&mut recorded, |_| false);
+        assert!(recorded.is_empty());
+    }
+
+    #[test]
+    fn prune_never_drops_a_holder_it_is_asked_about() {
+        let mut recorded: Vec<u32> = Vec::new();
+        prune_constraint_surfaces(&mut recorded, |_| true);
+        assert!(recorded.is_empty());
+        let mut recorded = vec![5];
+        prune_constraint_surfaces(&mut recorded, |_| true);
+        assert_eq!(recorded, vec![5]);
+    }
+}
+
+#[cfg(test)]
+mod forwarded_button_tests {
+    use super::*;
+
+    #[test]
+    fn held_buttons_are_deduplicated_and_cleared_by_lock() {
+        State::clear_forwarded_buttons();
+        State::note_forwarded_button(true, 272);
+        State::note_forwarded_button(true, 272);
+        PRESSED_BUTTONS.with(|held| assert_eq!(*held.borrow(), vec![272]));
+        State::clear_forwarded_buttons();
+        PRESSED_BUTTONS.with(|held| assert!(held.borrow().is_empty()));
     }
 }

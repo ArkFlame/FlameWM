@@ -270,59 +270,6 @@ pub fn parts_menu_rect(work_area: Rect, anchor: Point, parts: &[MenuPart]) -> Re
     context_menu::menu_rect(work_area, anchor, size)
 }
 
-pub const SELECTION_ACCENT_RGB: u32 = 0x00ff_5533;
-pub const SELECTION_FILL_BASE_RGB: u32 = 0x0011_1111;
-pub const SELECTION_BORDER_BASE_RGB: u32 = 0x00e6_e6e6;
-/// Light base colours: `flamewm_skin::palette::{LIGHT_SURFACE, LIGHT_MUTED}`.
-const LIGHT_SURFACE_RGB: u32 = 0x00f4_f5f7;
-const LIGHT_MUTED_RGB: u32 = 0x0043_4a52;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DesktopSelectionMaterial {
-    pub fill_rgb: u32,
-    pub border_rgb: u32,
-}
-
-#[must_use]
-pub fn selection_material(
-    fill_opacity_percent: u8,
-    border_opacity_percent: u8,
-) -> DesktopSelectionMaterial {
-    selection_material_for(false, fill_opacity_percent, border_opacity_percent)
-}
-
-/// Selection blend over the Dark or Light base. `light` mirrors `Palette::LIGHT` surface/muted tokens.
-#[must_use]
-pub fn selection_material_for(
-    light: bool,
-    fill_opacity_percent: u8,
-    border_opacity_percent: u8,
-) -> DesktopSelectionMaterial {
-    let (fill_base, border_base) = if light {
-        (LIGHT_SURFACE_RGB, LIGHT_MUTED_RGB)
-    } else {
-        (SELECTION_FILL_BASE_RGB, SELECTION_BORDER_BASE_RGB)
-    };
-    DesktopSelectionMaterial {
-        fill_rgb: blend_rgb(SELECTION_ACCENT_RGB, fill_base, fill_opacity_percent),
-        border_rgb: blend_rgb(SELECTION_ACCENT_RGB, border_base, border_opacity_percent),
-    }
-}
-
-#[must_use]
-pub fn blend_rgb(foreground: u32, background: u32, opacity_percent: u8) -> u32 {
-    let foreground_weight = u32::from(opacity_percent.min(100));
-    let background_weight = 100_u32 - foreground_weight;
-    let blend_channel = |shift: u32| {
-        let foreground_channel = (foreground >> shift) & 0xff_u32;
-        let background_channel = (background >> shift) & 0xff_u32;
-        ((foreground_channel * foreground_weight + background_channel * background_weight)
-            / 100_u32)
-            << shift
-    };
-    blend_channel(16_u32) | blend_channel(8_u32) | blend_channel(0_u32)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,24 +322,6 @@ mod tests {
         let work_area = Rect::new(0, 0, 1920, 1040);
         let clamped = clamp_menu_anchor(work_area, Rect::new(100, 100, 205, 0), (205, 0));
         assert_eq!(clamped, Rect::new(100, 100, 205, 0));
-    }
-    #[test]
-    fn material_blend_matches_native_integer_blend() {
-        assert_eq!(blend_rgb(0x00ff_5533, 0x0011_1111, 20), 0x0040_1e17);
-    }
-    #[test]
-    fn zero_opacity_returns_background() {
-        assert_eq!(blend_rgb(0x00ff_5533, 0x0011_1111, 0), 0x0011_1111);
-    }
-    #[test]
-    fn full_opacity_returns_foreground() {
-        assert_eq!(blend_rgb(0x00ff_5533, 0x0011_1111, 100), 0x00ff_5533);
-    }
-    #[test]
-    fn default_selection_material_matches_native_colors_and_opacity() {
-        let m = selection_material(20, 60);
-        assert_eq!(m.fill_rgb, 0x0040_1e17);
-        assert_eq!(m.border_rgb, blend_rgb(0x00ff_5533, 0x00e6_e6e6, 60));
     }
     #[test]
     fn default_watermark_uses_current_native_size() {
@@ -552,30 +481,6 @@ mod tests {
         assert_eq!(
             BlankDesktopAction::DesktopAndWallpaper.label(),
             flamewm_ui_core::context_menu::SETTINGS_ROW_LABEL
-        );
-    }
-}
-
-#[cfg(test)]
-mod light_selection_tests {
-    use super::*;
-
-    #[test]
-    fn dark_selection_wrapper_matches_default_material() {
-        assert_eq!(
-            selection_material_for(false, 20, 60),
-            selection_material(20, 60)
-        );
-    }
-
-    #[test]
-    fn light_selection_blends_over_light_base() {
-        let light = selection_material_for(true, 0, 0);
-        assert_eq!(light.fill_rgb, 0x00f4_f5f7);
-        assert_eq!(light.border_rgb, 0x0043_4a52);
-        assert_ne!(
-            selection_material_for(true, 20, 60),
-            selection_material(20, 60)
         );
     }
 }

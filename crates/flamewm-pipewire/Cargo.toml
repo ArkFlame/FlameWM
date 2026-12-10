@@ -1,0 +1,14 @@
+[package]
+name = "flamewm-pipewire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Dependency-free on purpose: this crate encodes the PipeWire native wire format
+# (SPA pods and the 16-byte message header). Socket I/O and SCM_RIGHTS fd passing
+# belong to the owner that holds the connection; see docs/VENDOR_FUSION_PORTAL_PLAN.md.
+
+[lints]
+workspace = true

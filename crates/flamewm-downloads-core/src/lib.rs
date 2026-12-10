@@ -219,10 +219,24 @@ impl NoticeLatch {
     }
 }
 
-/// Reads the latch; a missing or unreadable file means the notice was never shown.
+/// Largest latch file read. A real latch is a few bytes; anything bigger is not ours and is ignored
+/// instead of being read whole into memory.
+const MAX_NOTICE_BYTES: u64 = 4 * 1024;
+
+/// Reads the latch; a missing, unreadable or oversized file means the notice was never shown.
 #[must_use]
 pub fn load_notice(path: &Path) -> NoticeLatch {
-    fs::read_to_string(path)
+    let read = || -> io::Result<String> {
+        let file = File::open(path)?;
+        if file.metadata()?.len() > MAX_NOTICE_BYTES {
+            return Err(io::Error::other("notice latch too large"));
+        }
+        use std::io::Read as _;
+        let mut text = String::new();
+        file.take(MAX_NOTICE_BYTES).read_to_string(&mut text)?;
+        Ok(text)
+    };
+    read()
         .map(|text| NoticeLatch::parse(&text))
         .unwrap_or_default()
 }
@@ -453,6 +467,23 @@ mod tests {
         assert!(persisted.shown());
         assert!(!NoticeLatch::parse("").shown());
         assert!(!NoticeLatch::parse("shown=0\n").shown());
+    }
+
+    #[test]
+    fn load_notice_ignores_missing_and_oversized_latch_files() {
+        let root = unique_test_root("downloads-notice-size");
+        fs::create_dir_all(&root).unwrap();
+        let latch = root.join("notice");
+        assert!(!load_notice(&latch).shown());
+
+        fs::write(&latch, "shown=1\n").unwrap();
+        assert!(load_notice(&latch).shown());
+
+        // A file far past the latch size is not read whole and does not count as a shown latch.
+        let mut huge = String::from("shown=1\n");
+        huge.push_str(&"x".repeat(1024 * 1024));
+        fs::write(&latch, huge).unwrap();
+        assert!(!load_notice(&latch).shown());
     }
 
     #[test]

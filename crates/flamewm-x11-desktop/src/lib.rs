@@ -66,6 +66,31 @@ fn truncated_text(bytes: &[u8], truncated: bool) -> &[u8] {
     }
 }
 
+/// Waits for one property reply and returns its 32-bit values. A missing property or one
+/// of another format yields an empty list.
+fn collect_u32s(
+    cookie: Result<Cookie<'_, RustConnection, xproto::GetPropertyReply>, ConnectionError>,
+) -> FlameResult<Vec<u32>> {
+    let reply = cookie
+        .map_err(FlameError::io)?
+        .reply()
+        .map_err(FlameError::io)?;
+    Ok(reply.value32().map_or_else(Vec::new, Iterator::collect))
+}
+
+/// Waits for one property reply and returns its bytes, trimmed of a split UTF-8 tail
+/// when the server truncated it.
+fn collect_text(
+    cookie: Result<Cookie<'_, RustConnection, xproto::GetPropertyReply>, ConnectionError>,
+) -> FlameResult<Vec<u8>> {
+    let reply = cookie
+        .map_err(FlameError::io)?
+        .reply()
+        .map_err(FlameError::io)?;
+    let truncated = reply.bytes_after > 0;
+    Ok(truncated_text(&reply.value, truncated).to_vec())
+}
+
 #[cfg(test)]
 mod truncated_text_tests {
     use super::truncated_text;
@@ -237,38 +262,21 @@ impl X11Desktop {
     fn flush(&self) -> FlameResult<()> {
         self.conn.flush().map_err(FlameError::io)
     }
+    /// Sends one property read and returns its cookie without waiting for the reply.
+    fn send_property(
+        &self,
+        window: Window,
+        name: &str,
+        words: u32,
+    ) -> Result<Cookie<'_, RustConnection, xproto::GetPropertyReply>, ConnectionError> {
+        self.conn
+            .get_property(false, window, self.atom(name), AtomEnum::ANY, 0, words)
+    }
     fn property32(&self, window: Window, name: &str) -> FlameResult<Vec<u32>> {
-        let reply = self
-            .conn
-            .get_property(
-                false,
-                window,
-                self.atom(name),
-                AtomEnum::ANY,
-                0,
-                LIST_PROPERTY_WORDS,
-            )
-            .map_err(FlameError::io)?
-            .reply()
-            .map_err(FlameError::io)?;
-        Ok(reply.value32().map_or_else(Vec::new, Iterator::collect))
+        collect_u32s(self.send_property(window, name, LIST_PROPERTY_WORDS))
     }
     fn property_bytes(&self, window: Window, name: &str) -> FlameResult<Vec<u8>> {
-        let reply = self
-            .conn
-            .get_property(
-                false,
-                window,
-                self.atom(name),
-                AtomEnum::ANY,
-                0,
-                TEXT_PROPERTY_WORDS,
-            )
-            .map_err(FlameError::io)?
-            .reply()
-            .map_err(FlameError::io)?;
-        let truncated = reply.bytes_after > 0;
-        Ok(truncated_text(&reply.value, truncated).to_vec())
+        collect_text(self.send_property(window, name, TEXT_PROPERTY_WORDS))
     }
     /// Returns `(window, parent)` for every descendant of the root in DFS
     /// preorder. Each tree level sends all `QueryTree` requests before reading
@@ -350,25 +358,20 @@ impl X11Desktop {
             state_sticky: self.atom("_NET_WM_STATE_STICKY"),
         }
     }
+    /// Builds the root-scoped state in one pass: every request (active window, workspace
+    /// properties, RandR resources and primary output) is sent before the first reply is
+    /// awaited, and the dependent RandR output and CRTC batches follow. The active window
+    /// is one CARDINAL, so it is read with a one-word limit, not the whole property.
     fn frame(&self, atoms: &WindowAtoms) -> FlameResult<Frame> {
-        let active = self
-            .conn
-            .get_property(
-                false,
-                self.root,
-                atoms.active_window,
-                AtomEnum::ANY,
-                0,
-                u32::MAX,
-            )
-            .map_err(FlameError::io)?
-            .reply()
-            .map_err(FlameError::io)?
-            .value32()
-            .and_then(|mut values| values.next());
+        let active =
+            self.conn
+                .get_property(false, self.root, atoms.active_window, AtomEnum::ANY, 0, 1);
+        let workspace = self.send_workspace_reads();
+        let display = self.send_display_root();
+        let active = collect_u32s(active)?.first().copied();
         Ok(Frame {
-            workspace: self.workspace_snapshot()?,
-            display: self.display_snapshot()?,
+            workspace: self.finish_workspace(workspace)?,
+            display: self.finish_display(display)?,
             active,
         })
     }
@@ -558,20 +561,25 @@ pub fn apply_workspace_plan_to_root(
 ) -> FlameResult<()> {
     use x11rb::wrapper::ConnectionExt as _;
     plan.validate()?;
-    let intern = |name: &str| -> FlameResult<Atom> {
-        Ok(conn
-            .intern_atom(false, name.as_bytes())
-            .map_err(FlameError::io)?
-            .reply()
-            .map_err(FlameError::io)?
-            .atom)
-    };
-    let client_list = intern("_NET_CLIENT_LIST")?;
-    let desktop = intern("_NET_WM_DESKTOP")?;
-    let count = intern("_NET_NUMBER_OF_DESKTOPS")?;
-    let names_atom = intern("_NET_DESKTOP_NAMES")?;
-    let current = intern("_NET_CURRENT_DESKTOP")?;
-    let utf8 = intern("UTF8_STRING")?;
+    // Send all six lookups before reading any reply: one round trip, not six.
+    const NAMES: [&str; 6] = [
+        "_NET_CLIENT_LIST",
+        "_NET_WM_DESKTOP",
+        "_NET_NUMBER_OF_DESKTOPS",
+        "_NET_DESKTOP_NAMES",
+        "_NET_CURRENT_DESKTOP",
+        "UTF8_STRING",
+    ];
+    let cookies = NAMES
+        .iter()
+        .map(|name| conn.intern_atom(false, name.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(FlameError::io)?;
+    let mut atoms: [Atom; 6] = [0; 6];
+    for (slot, cookie) in atoms.iter_mut().zip(cookies) {
+        *slot = cookie.reply().map_err(FlameError::io)?.atom;
+    }
+    let [client_list, desktop, count, names_atom, current, utf8] = atoms;
 
     let windows: Vec<Window> = conn
         .get_property(
@@ -594,25 +602,31 @@ pub fn apply_workspace_plan_to_root(
     }
 
     let writes = || -> FlameResult<()> {
-        for &window in &windows {
-            let reply = conn
-                .get_property(false, window, desktop, AtomEnum::CARDINAL, 0, 1)
-                .map_err(FlameError::io)?
+        // Pipeline every window's desktop read while the server is grabbed: one
+        // round trip for the whole scan instead of one per managed window.
+        let cookies = windows
+            .iter()
+            .map(|&window| conn.get_property(false, window, desktop, AtomEnum::CARDINAL, 0, 1))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(FlameError::io)?;
+        let mut reads = Vec::with_capacity(windows.len());
+        for (&window, cookie) in windows.iter().zip(cookies) {
+            let value = cookie
                 .reply()
-                .map_err(FlameError::io)?;
-            let Some(value) = reply.value32().and_then(|mut values| values.next()) else {
-                continue;
-            };
-            if let Some(next) = remapped_desktop(plan, value) {
-                conn.change_property32(
-                    xproto::PropMode::REPLACE,
-                    window,
-                    desktop,
-                    AtomEnum::CARDINAL,
-                    &[next],
-                )
-                .map_err(FlameError::io)?;
-            }
+                .map_err(FlameError::io)?
+                .value32()
+                .and_then(|mut values| values.next());
+            reads.push((window, value));
+        }
+        for (window, next) in desktop_rewrites(plan, &reads) {
+            conn.change_property32(
+                xproto::PropMode::REPLACE,
+                window,
+                desktop,
+                AtomEnum::CARDINAL,
+                &[next],
+            )
+            .map_err(FlameError::io)?;
         }
         conn.change_property32(
             xproto::PropMode::REPLACE,
@@ -639,6 +653,50 @@ pub fn apply_workspace_plan_to_root(
     conn.ungrab_server().map_err(FlameError::io)?;
     result?;
     conn.flush().map_err(FlameError::io)
+}
+
+/// Pure core of the `_NET_WM_DESKTOP` rewrite: the new desktop for each window
+/// whose current value moves under `plan`. Windows without the property are skipped.
+fn desktop_rewrites(plan: &WorkspacePlan, reads: &[(Window, Option<u32>)]) -> Vec<(Window, u32)> {
+    reads
+        .iter()
+        .filter_map(|&(window, value)| Some((window, remapped_desktop(plan, value?)?)))
+        .collect()
+}
+
+#[cfg(test)]
+mod desktop_rewrite_tests {
+    use super::*;
+
+    fn insert_plan() -> WorkspacePlan {
+        // Old desktops 0,1 map to 0,2; desktop 1 shifts past the inserted slot.
+        WorkspacePlan {
+            kind: WorkspacePlanKind::Insert,
+            expected_revision: 0,
+            new_revision: 1,
+            old_count: 2,
+            new_count: 3,
+            requested_index: 1,
+            old_to_new: vec![0, 2],
+            new_active: 0,
+            new_last: None,
+            new_names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_moved_windows_are_rewritten_and_missing_property_is_skipped() {
+        let plan = insert_plan();
+        let reads = [(10, Some(0)), (11, Some(1)), (12, None), (13, Some(9))];
+        assert_eq!(desktop_rewrites(&plan, &reads), vec![(11, 2)]);
+    }
+
+    #[test]
+    fn no_moves_produce_no_writes() {
+        let plan = insert_plan();
+        let reads = [(10, Some(0))];
+        assert!(desktop_rewrites(&plan, &reads).is_empty());
+    }
 }
 
 #[cfg(test)]

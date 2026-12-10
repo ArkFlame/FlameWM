@@ -423,55 +423,83 @@ pub(super) fn crop_capture(
     let (sw, sh) = stored_size(src);
     let stored_scale = DESKTOP_SCALE as f32;
     let scale = scale as f32;
-    // Per column: byte offsets of the two source pixels and the horizontal weight.
-    let columns: Vec<(usize, usize, u32)> = (0..w)
-        .map(|x| {
-            let ox = ((origin.0 + x as i32) as f32 * scale).clamp(0.0, (src.0 as i32 - 1) as f32);
-            let fx = ((ox + 0.5) / stored_scale - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = fx as usize;
-            (
-                x0 * 4,
-                (x0 + 1).min(sw - 1) * 4,
-                ((fx - x0 as f32) * 1024.0 + 0.5) as u32,
-            )
-        })
-        .collect();
     let mut out = vec![0_u8; w * h * 4];
-    // Only the stored columns the output samples are blended: a narrow bar on a wide output
-    // otherwise blended the whole stored row per row. Column offsets are monotonic in x.
-    let base = columns.first().map_or(0, |column| column.0.min(column.1));
-    let end = columns
-        .last()
-        .map_or(base, |column| column.0.max(column.1) + 4);
-    // The two source rows of an output row blended vertically, one value per sampled column.
-    let mut blended = vec![0_u32; end - base];
-    for (y, out_row) in out.chunks_exact_mut(w * 4).enumerate() {
-        // Output pixel centre mapped into stored space, clamped to the output edges.
-        let oy = ((origin.1 + y as i32) as f32 * scale).clamp(0.0, (src.1 as i32 - 1) as f32);
-        let fy = ((oy + 0.5) / stored_scale - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y0 = fy as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let ty = ((fy - y0 as f32) * 1024.0 + 0.5) as u32;
-        let top_row = &pixels[y0 * sw * 4..(y0 + 1) * sw * 4];
-        let bottom_row = &pixels[y1 * sw * 4..(y1 + 1) * sw * 4];
-        // 10-bit fixed point: a blended sample is at most 255 << 10, so the horizontal blend
-        // (<= 255 << 20) fits u32 and one shift rounds it.
-        for ((value, &top), &bottom) in blended
-            .iter_mut()
-            .zip(&top_row[base..end])
-            .zip(&bottom_row[base..end])
-        {
-            *value = u32::from(top) * (1024 - ty) + u32::from(bottom) * ty;
+    CROP_SCRATCH.with_borrow_mut(|scratch| {
+        let CropScratch {
+            key,
+            columns,
+            blended,
+        } = scratch;
+        // Per column: byte offsets of the two source pixels and the horizontal weight. The table
+        // depends only on the source width, the crop's x origin, its width and the scale, so a
+        // titlebar that did not move reuses the table built for its previous frame.
+        let wanted = (src.0, origin.0, w, scale.to_bits());
+        if *key != Some(wanted) {
+            columns.clear();
+            columns.extend((0..w).map(|x| {
+                let ox =
+                    ((origin.0 + x as i32) as f32 * scale).clamp(0.0, (src.0 as i32 - 1) as f32);
+                let fx = ((ox + 0.5) / stored_scale - 0.5).clamp(0.0, (sw - 1) as f32);
+                let x0 = fx as usize;
+                (
+                    x0 * 4,
+                    (x0 + 1).min(sw - 1) * 4,
+                    ((fx - x0 as f32) * 1024.0 + 0.5) as u32,
+                )
+            }));
+            *key = Some(wanted);
         }
-        let (pixels4, _) = out_row.as_chunks_mut::<4>();
-        for (pixel, &(i0, i1, tx)) in pixels4.iter_mut().zip(&columns) {
-            for (c, value) in pixel.iter_mut().enumerate() {
-                let sample = blended[i0 - base + c] * (1024 - tx) + blended[i1 - base + c] * tx;
-                *value = ((sample + (1 << 19)) >> 20) as u8;
+        // Only the stored columns the output samples are blended: a narrow bar on a wide output
+        // otherwise blended the whole stored row per row. Column offsets are monotonic in x.
+        let base = columns.first().map_or(0, |column| column.0.min(column.1));
+        let end = columns
+            .last()
+            .map_or(base, |column| column.0.max(column.1) + 4);
+        // The two source rows of an output row blended vertically, one value per sampled column.
+        blended.clear();
+        blended.resize(end - base, 0);
+        for (y, out_row) in out.chunks_exact_mut(w * 4).enumerate() {
+            // Output pixel centre mapped into stored space, clamped to the output edges.
+            let oy = ((origin.1 + y as i32) as f32 * scale).clamp(0.0, (src.1 as i32 - 1) as f32);
+            let fy = ((oy + 0.5) / stored_scale - 0.5).clamp(0.0, (sh - 1) as f32);
+            let y0 = fy as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let ty = ((fy - y0 as f32) * 1024.0 + 0.5) as u32;
+            let top_row = &pixels[y0 * sw * 4..(y0 + 1) * sw * 4];
+            let bottom_row = &pixels[y1 * sw * 4..(y1 + 1) * sw * 4];
+            // 10-bit fixed point: a blended sample is at most 255 << 10, so the horizontal blend
+            // (<= 255 << 20) fits u32 and one shift rounds it.
+            for ((value, &top), &bottom) in blended
+                .iter_mut()
+                .zip(&top_row[base..end])
+                .zip(&bottom_row[base..end])
+            {
+                *value = u32::from(top) * (1024 - ty) + u32::from(bottom) * ty;
+            }
+            let (pixels4, _) = out_row.as_chunks_mut::<4>();
+            for (pixel, &(i0, i1, tx)) in pixels4.iter_mut().zip(columns.iter()) {
+                for (c, value) in pixel.iter_mut().enumerate() {
+                    let sample = blended[i0 - base + c] * (1024 - tx) + blended[i1 - base + c] * tx;
+                    *value = ((sample + (1 << 19)) >> 20) as u8;
+                }
             }
         }
-    }
+    });
     out
+}
+
+/// Column table and vertical-blend row of the last [`crop_capture`], reused across calls so a
+/// titlebar frame allocates neither. `key` names the inputs the columns were built for.
+#[derive(Default)]
+struct CropScratch {
+    key: Option<(usize, i32, usize, u32)>,
+    columns: Vec<(usize, usize, u32)>,
+    blended: Vec<u32>,
+}
+
+thread_local! {
+    static CROP_SCRATCH: std::cell::RefCell<CropScratch> =
+        std::cell::RefCell::new(CropScratch::default());
 }
 
 /// The original per-pixel formulation, kept as the reference `crop_capture` must match exactly.
@@ -546,6 +574,39 @@ mod crop_tests {
             assert!(
                 worst <= 1,
                 "src {src:?} origin {origin:?} {w}x{h} scale {scale}: off by {worst}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_column_table_never_leaks_between_crops() {
+        // Each call sees the previous call's cached column table (or a miss). Interleave repeats,
+        // a same-origin crop of another source width, and a size change, and require every result
+        // to equal the per-pixel reference computed from scratch.
+        let calls = [
+            ((200, 120), (7, 9), 61, 44, 1.5),
+            ((200, 120), (7, 9), 61, 44, 1.5),
+            ((201, 120), (7, 9), 61, 44, 1.5),
+            ((203, 117), (-5, -3), 190, 110, 1.0),
+            ((200, 120), (7, 9), 61, 44, 1.5),
+            ((64, 64), (0, 0), 1, 1, 1.0),
+            ((200, 120), (7, 9), 33, 20, 1.5),
+            ((257, 31), (250, 20), 40, 30, 1.25),
+        ];
+        for (src, origin, w, h, scale) in calls {
+            let (sw, sh) = stored_size(src);
+            let pixels = noise(sw * sh * 4);
+            let fast = crop_capture(&pixels, src, origin, w, h, scale);
+            let slow = crop_capture_reference(&pixels, src, origin, w, h, scale);
+            let worst = fast
+                .iter()
+                .zip(&slow)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                worst <= 1,
+                "cached crop src {src:?} origin {origin:?} {w}x{h} scale {scale}: off by {worst}"
             );
         }
     }

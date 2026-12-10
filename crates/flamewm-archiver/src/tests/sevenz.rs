@@ -44,6 +44,28 @@ Attributes = A -rw-r--r--
 ";
 
 #[test]
+fn drain_keeps_only_the_cap_and_reads_the_rest() {
+    // 100 KiB of output into a 10-byte cap: the child is fully read (no stall), memory holds 10 bytes.
+    let big = vec![b'x'; 100 * 1024];
+    let kept = sevenz::drain(std::io::Cursor::new(big), 10).join().unwrap();
+    assert_eq!(kept.bytes, vec![b'x'; 10]);
+    assert!(kept.truncated);
+
+    let small = sevenz::drain(std::io::Cursor::new(b"abc".to_vec()), 10)
+        .join()
+        .unwrap();
+    assert_eq!(small.bytes, b"abc");
+    assert!(!small.truncated);
+
+    // Exactly at the cap is complete output, not truncated.
+    let exact = sevenz::drain(std::io::Cursor::new(b"0123456789".to_vec()), 10)
+        .join()
+        .unwrap();
+    assert_eq!(exact.bytes, b"0123456789");
+    assert!(!exact.truncated);
+}
+
+#[test]
 fn listing_parses_dirs_files_and_symlinks() {
     let entries = parse_listing(LISTING);
     let summary: Vec<(String, Kind, u64)> = entries

@@ -55,7 +55,11 @@ impl LockLoop {
         if self.session.borrow_mut().set_display_power(true) {
             self.display_on_pending = false;
         } else {
-            eprintln!("flamewm-lock: display power on refused, retrying next turn");
+            // Retried on every turn while refused; report the first refusal only, not one line per turn.
+            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if WARNED.set(()).is_ok() {
+                eprintln!("flamewm-lock: display power on refused, retrying next turn");
+            }
         }
     }
 

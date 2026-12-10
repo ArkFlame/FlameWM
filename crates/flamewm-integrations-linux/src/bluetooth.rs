@@ -10,12 +10,15 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use dbus::arg::messageitem::MessageItem;
 use dbus::strings::Path;
 use dbus::{Message, MessageType};
 use flamewm_api::{FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisposition};
+
+use crate::mpris::retry_delay;
 
 pub use flamewm_api::system::BluetoothDeviceOp as DeviceOp;
 
@@ -491,21 +494,64 @@ pub struct BluetoothDeviceControl {
     state: RefCell<BluetoothState>,
     dormant: DormantWatch,
     rfkill_blocked: bool,
+    /// Failed system-bus connects since the last success; drives the backoff.
+    failures: u32,
+    /// Next reconnect attempt while the system bus is absent. Armed from construction because this
+    /// facade has no `start()`: an absent bus is retried for the whole session, not just once.
+    retry_at: Option<Instant>,
 }
 
 impl BluetoothDeviceControl {
     pub fn connect() -> FlameResult<Self> {
         let dormant = DormantWatch::new()?;
+        let pump = BusPump::connect(BusKind::System).ok();
+        let absent = pump.is_none();
         let control = Self {
-            pump: BusPump::connect(BusKind::System).ok(),
+            pump,
             state: RefCell::new(BluetoothState::new(adapter_object(DEFAULT_ADAPTER))),
             dormant,
             rfkill_blocked: adapter_rfkill_blocked(DEFAULT_ADAPTER),
+            failures: u32::from(absent),
+            retry_at: absent.then(|| Instant::now() + retry_delay(1)),
         };
         if let Err(error) = control.subscribe() {
             eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
         }
         Ok(control)
+    }
+
+    /// Reconnects when the armed retry is due and the bus is still absent. Returns `true` only when
+    /// this call established a connection, so the caller re-registers the reactor watch on the new fd.
+    pub fn retry_if_due(&mut self, now: Instant) -> bool {
+        let due = self.pump.is_none() && self.retry_at.is_some_and(|at| now >= at);
+        if !due {
+            return false;
+        }
+        self.retry_at = None;
+        match BusPump::connect(BusKind::System) {
+            Ok(pump) => {
+                self.pump = Some(pump);
+                self.failures = 0;
+                if let Err(error) = self.subscribe() {
+                    eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
+                }
+                true
+            }
+            Err(_) => {
+                self.failures = self.failures.saturating_add(1);
+                self.retry_at = Some(Instant::now() + retry_delay(self.failures));
+                false
+            }
+        }
+    }
+
+    /// Time until the next reconnect attempt; `None` while the bus is connected.
+    #[must_use]
+    pub fn next_retry_in(&self, now: Instant) -> Option<Duration> {
+        if self.pump.is_some() {
+            return None;
+        }
+        self.retry_at.map(|at| at.saturating_duration_since(now))
     }
 
     /// Adds the signal rules and requests the object list. The replies arrive through `on_ready`.
@@ -914,6 +960,8 @@ mod tests {
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant,
             rfkill_blocked: false,
+            failures: 1,
+            retry_at: None,
         };
         assert!(
             control
@@ -932,11 +980,47 @@ mod tests {
             state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
             dormant,
             rfkill_blocked: false,
+            failures: 1,
+            retry_at: None,
         };
         let action = flamewm_api::system::BluetoothDeviceAction::new(DeviceOp::Pair, MAC)
             .expect("valid address");
         let error = control.perform_action(&action).expect_err("no bus");
         assert_eq!(error.code, flamewm_api::ErrorCode::Unavailable);
+    }
+
+    /// Absent-bus facade with its first reconnect armed `wait` from now, as `connect()` leaves it.
+    fn absent_control_armed(wait: Duration) -> BluetoothDeviceControl {
+        BluetoothDeviceControl {
+            pump: None,
+            state: RefCell::new(BluetoothState::new(ADAPTER.to_owned())),
+            dormant: DormantWatch::new().expect("pair"),
+            rfkill_blocked: false,
+            failures: 1,
+            retry_at: Some(Instant::now() + wait),
+        }
+    }
+
+    #[test]
+    fn absent_bus_arms_a_bounded_retry_and_waits_for_it() {
+        let mut control = absent_control_armed(retry_delay(1));
+        let now = Instant::now();
+        let wait = control.next_retry_in(now).expect("armed while absent");
+        assert!(wait <= retry_delay(1) && wait > Duration::ZERO);
+        assert!(!control.retry_if_due(now), "not due yet");
+        assert!(control.pump.is_none(), "no connect before the deadline");
+    }
+
+    #[test]
+    fn due_retry_reports_only_a_new_connection_and_stays_armed_otherwise() {
+        let mut control = absent_control_armed(Duration::ZERO);
+        let later = Instant::now() + retry_delay(u32::MAX);
+        let connected = control.retry_if_due(later);
+        assert_eq!(connected, control.pump.is_some());
+        if !connected {
+            assert_eq!(control.failures, 2, "one failed connect doubles the wait");
+            assert!(control.next_retry_in(later).is_some(), "still armed");
+        }
     }
 
     #[test]

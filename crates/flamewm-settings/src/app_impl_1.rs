@@ -35,6 +35,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             scale_drag: None,
             scale_slider_focused: false,
             font_scan: None,
+            font_scan_job: None,
             font_query: String::new(),
             font_search_focused: false,
             font_page: 0,
@@ -503,7 +504,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let mut completion_errors: Vec<String> = self.poll_open_uri().err().into_iter().collect();
         // Jobs and authoritative writes still land while hidden; only the invisible node writes
         // move to the uncover frame.
-        if self.poll_theme_jobs()
+        let jobs_changed = self.poll_theme_jobs();
+        let fonts_changed = self.poll_font_scan();
+        if (jobs_changed || fonts_changed)
             && !self.obscured
             && let Err(error) = self.sync(document)
         {

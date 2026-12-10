@@ -355,6 +355,7 @@ fn surface_tree_holes_fall_through_without_a_managed_action() {
         focus: None,
         managed_hit: None,
         scene_hit: true,
+        client_point: None,
     };
     let target = first_hit([None, Some(lower)], |target| target).unwrap();
     assert!(target.managed_hit.is_none());

@@ -1,6 +1,7 @@
 //! Keyboard input: key dispatch, media keys, and XKB layout settings.
 
 use super::*;
+use smithay::backend::input::{GestureBeginEvent, GestureEndEvent, GestureSwipeUpdateEvent};
 
 /// Keymap for the seat's one keyboard, from the saved `keyboardLayout`.
 ///
@@ -60,6 +61,18 @@ pub fn default_xkb_config() -> XkbConfig<'static> {
     xkb_config(DEFAULT_KEYBOARD_LAYOUT)
 }
 
+/// X11 keysym codes of the left and right Super keys (`XK_Super_L`, `XK_Super_R`). Matching on
+/// the code is the same test as the keysym names `super_l` / `super_r` without building a `String`.
+const KEYSYM_SUPER_L: u32 = 0xffeb;
+const KEYSYM_SUPER_R: u32 = 0xffec;
+/// X11 keysym code of `XK_Escape`.
+const KEYSYM_ESCAPE: u32 = 0xff1b;
+
+/// Whether a keysym code is a modifier Super key.
+fn is_super_keysym(code: u32) -> bool {
+    code == KEYSYM_SUPER_L || code == KEYSYM_SUPER_R
+}
+
 /// Remembers a keycode whose press a shortcut or grab consumed, so its release is consumed too.
 fn record_swallowed(swallowed: &mut Vec<u32>, keycode: u32) {
     swallowed.push(keycode);
@@ -88,7 +101,15 @@ impl State {
         forget_swallowed(&mut self.swallowed_keys);
     }
 
+    /// Sink for a recognised touchpad swipe. The direction-to-action map belongs to the shortcut
+    /// owner (see `docs/fusion/hunks/input-swipe-wire.md`); until it lands, a swipe only logs.
+    fn on_swipe(&mut self, direction: crate::input::swipe::SwipeDirection) {
+        tracing::debug!(?direction, "swipe recognised; no WM action bound");
+    }
+
     pub fn process_input<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        // Every input event, forwarded or not, is user activity for ext-idle-notify.
+        crate::idle_notify::note_activity(self);
         #[cfg(feature = "drm")]
         self.on_input_for_power();
         // Observation only: the clock is read and the boundary stored while profiling is enabled;
@@ -138,6 +159,42 @@ impl State {
                 self.on_axis::<I>(&event);
                 dispatched = true;
             }
+            // Touch, gesture and tablet events are forwarded to clients; none changes WM state by
+            // itself, so none sets `dispatched`. The swipe classifier feeds `on_swipe` once per gesture.
+            InputEvent::DeviceAdded { device } => {
+                self.on_device_added(&device);
+                self.on_tablet_device_added(&device);
+            }
+            InputEvent::DeviceRemoved { device } => self.on_tablet_device_removed(&device),
+            InputEvent::TouchDown { event } => self.on_touch_down::<I>(&event),
+            InputEvent::TouchMotion { event } => self.on_touch_motion::<I>(&event),
+            InputEvent::TouchUp { event } => self.on_touch_up::<I>(&event),
+            InputEvent::TouchFrame { event } => self.on_touch_frame::<I>(&event),
+            InputEvent::TouchCancel { event } => self.on_touch_cancel::<I>(&event),
+            InputEvent::GestureSwipeBegin { event } => {
+                self.swipe.begin(event.fingers());
+                self.on_swipe_begin::<I>(&event);
+            }
+            InputEvent::GestureSwipeUpdate { event } => {
+                self.swipe.update(event.delta_x(), event.delta_y());
+                self.on_swipe_update::<I>(&event);
+            }
+            InputEvent::GestureSwipeEnd { event } => {
+                let direction = self.swipe.end(event.cancelled());
+                self.on_swipe_end::<I>(&event);
+                if let Some(direction) = direction {
+                    self.on_swipe(direction);
+                }
+            }
+            InputEvent::GesturePinchBegin { event } => self.on_pinch_begin::<I>(&event),
+            InputEvent::GesturePinchUpdate { event } => self.on_pinch_update::<I>(&event),
+            InputEvent::GesturePinchEnd { event } => self.on_pinch_end::<I>(&event),
+            InputEvent::GestureHoldBegin { event } => self.on_hold_begin::<I>(&event),
+            InputEvent::GestureHoldEnd { event } => self.on_hold_end::<I>(&event),
+            InputEvent::TabletToolAxis { event } => self.on_tablet_axis::<I>(&event),
+            InputEvent::TabletToolProximity { event } => self.on_tablet_proximity::<I>(&event),
+            InputEvent::TabletToolTip { event } => self.on_tablet_tip::<I>(&event),
+            InputEvent::TabletToolButton { event } => self.on_tablet_button::<I>(&event),
             _ => {}
         }
         // One boundary: the end of input_dispatch is the start of dispatch_scene. Both phases
@@ -210,31 +267,48 @@ impl State {
             serial,
             time,
             |state, mods, handle| {
-                // Unshifted symbol first: `Ctrl+Alt` is level 3 on several layouts, where
-                // `modified_sym` names a different keysym than the chord (or no single keysym).
-                // Lowercase in place: `to_ascii_lowercase` allocated a second `String` per
-                // keysym on every key event, only for the shortcut-name lookup.
-                let mut raw = handle
+                // Super is recognised by keysym code, so the common release and every forwarded
+                // key allocate no keysym name. Names are only built on the press path below.
+                let raw_code = handle
                     .raw_latin_sym_or_raw_current_sym()
-                    .map_or_else(String::new, xkb::keysym_get_name);
-                raw.make_ascii_lowercase();
-                let mut modified = xkb::keysym_get_name(handle.modified_sym());
-                modified.make_ascii_lowercase();
-                let is_super = is_super_key(&raw) || is_super_key(&modified);
+                    .map(|sym| sym.raw());
+                let modified_code = handle.modified_sym().raw();
+                let is_super =
+                    raw_code.is_some_and(is_super_keysym) || is_super_keysym(modified_code);
                 if key_state == KeyState::Pressed {
                     if is_super {
                         // Bare Super: decided on release, so Super+x chords never also toggle the menu.
                         state.super_tap = true;
                         return FilterResult::Intercept(None);
                     }
-                    // An open Alt+F7/F8 grab owns its arrow, Return and Escape presses.
-                    if state.kbd_grab.is_some()
-                        && state.keyboard_grab_key(handle.modified_sym().raw())
+                    // Escape closes an open Alt+Tab switcher without activating; the press and its
+                    // release are consumed so the focused game never sees the key.
+                    if (raw_code == Some(KEYSYM_ESCAPE) || modified_code == KEYSYM_ESCAPE)
+                        && state
+                            .control
+                            .as_ref()
+                            .is_some_and(|service| service.cancel_open_switcher())
                     {
+                        // The overlay is gone: the next frame may return to direct scanout (G28).
+                        state.request_redraw();
+                        record_swallowed(&mut state.swallowed_keys, keycode.raw());
+                        return FilterResult::Intercept(None);
+                    }
+                    // An open Alt+F7/F8 grab owns its arrow, Return and Escape presses.
+                    if state.kbd_grab.is_some() && state.keyboard_grab_key(modified_code) {
                         record_swallowed(&mut state.swallowed_keys, keycode.raw());
                         return FilterResult::Intercept(None);
                     }
                     state.super_tap = false;
+                    // Unshifted symbol first: `Ctrl+Alt` is level 3 on several layouts, where
+                    // `modified_sym` names a different keysym than the chord (or no single keysym).
+                    // Lowercase in place: the lookup needs lowercase names only.
+                    let mut raw = handle
+                        .raw_latin_sym_or_raw_current_sym()
+                        .map_or_else(String::new, xkb::keysym_get_name);
+                    raw.make_ascii_lowercase();
+                    let mut modified = xkb::keysym_get_name(handle.modified_sym());
+                    modified.make_ascii_lowercase();
                     let mods = mods_of(mods);
                     let found = name_candidates(&raw, &modified)
                         .find_map(|name| shortcuts.action_for(mods, name))

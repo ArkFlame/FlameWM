@@ -70,6 +70,8 @@ pub struct Atoms {
     pub net_wm_state_below: Atom,
     pub net_wm_state_demands_attention: Atom,
     pub net_wm_state_skip_taskbar: Atom,
+    /// EWMH 1.5 `_NET_WM_STATE_FOCUSED`: set on the active client, cleared on the previous one.
+    pub net_wm_state_focused: Atom,
     pub wm_change_state: Atom,
     /// Frames the WM redirects (`flamewm_render_x11::backdrop::REDIRECTED_FRAMES_PROPERTY`).
     pub redirected_frames: Atom,
@@ -77,12 +79,18 @@ pub struct Atoms {
     pub wallpaper_outputs: Atom,
     /// Session lock flag published by the lock supervisor; only an explicit `1` blocks captures.
     pub session_locked: Atom,
+    /// EWMH `_NET_REQUEST_FRAME_EXTENTS`: client asks for its frame extents before mapping.
+    pub net_request_frame_extents: Atom,
+    /// EWMH `_NET_WM_USER_TIME` (CARDINAL, client-set); read-only, not advertised.
+    pub net_wm_user_time: Atom,
+    /// Startup notification `_NET_STARTUP_ID` (UTF8_STRING, client-set); read-only, not advertised.
+    pub net_startup_id: Atom,
 }
 
 impl Atoms {
     pub fn new<C: Connection>(conn: &C) -> Result<Self, AnyError> {
         // Send every InternAtom before reading any reply: one round trip for all names.
-        let names: [&str; 62] = [
+        let names: [&str; 66] = [
             "UTF8_STRING",
             "WM_PROTOCOLS",
             "WM_DELETE_WINDOW",
@@ -141,10 +149,14 @@ impl Atoms {
             "_NET_WM_STATE_BELOW",
             "_NET_WM_STATE_DEMANDS_ATTENTION",
             "_NET_WM_STATE_SKIP_TASKBAR",
+            "_NET_WM_STATE_FOCUSED",
             "WM_CHANGE_STATE",
             flamewm_render_x11::backdrop::REDIRECTED_FRAMES_PROPERTY,
             flamewm_render_x11::backdrop::WALLPAPER_OUTPUTS_PROPERTY,
             SESSION_LOCKED_PROPERTY,
+            "_NET_REQUEST_FRAME_EXTENTS",
+            "_NET_WM_USER_TIME",
+            "_NET_STARTUP_ID",
         ];
         let cookies = names
             .iter()
@@ -213,11 +225,15 @@ impl Atoms {
             net_wm_state_below,
             net_wm_state_demands_attention,
             net_wm_state_skip_taskbar,
+            net_wm_state_focused,
             wm_change_state,
             redirected_frames,
             wallpaper_outputs,
             session_locked,
-        ]: [Atom; 62] = replies.try_into().map_err(|_| "atom count mismatch")?;
+            net_request_frame_extents,
+            net_wm_user_time,
+            net_startup_id,
+        ]: [Atom; 66] = replies.try_into().map_err(|_| "atom count mismatch")?;
         Ok(Self {
             utf8_string,
             wm_protocols,
@@ -277,10 +293,14 @@ impl Atoms {
             net_wm_state_below,
             net_wm_state_demands_attention,
             net_wm_state_skip_taskbar,
+            net_wm_state_focused,
             wm_change_state,
             redirected_frames,
             wallpaper_outputs,
             session_locked,
+            net_request_frame_extents,
+            net_wm_user_time,
+            net_startup_id,
         })
     }
 
@@ -333,6 +353,8 @@ impl Atoms {
             self.net_wm_state_above,
             self.net_wm_state_below,
             self.net_wm_state_demands_attention,
+            self.net_wm_state_focused,
+            self.net_request_frame_extents,
         ]
     }
 }

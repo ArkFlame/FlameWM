@@ -1,0 +1,308 @@
+//! Frame pacing policy ported from KWin's `RenderLoopPrivate::scheduleRepaint`
+//! (`.vendor/kwin-master/src/core/renderloop.cpp`, lines 37-151).
+//!
+//! Pure arithmetic: no DRM, no timers, no clocks. The caller supplies `now_ns`
+//! and keeps the returned `FrameTiming` / `PacingState` between frames.
+//! Times are monotonic nanoseconds. KWin keeps refresh in millihertz and its
+//! vblank divisor is `1e12 / mHz`; here refresh is whole Hz, so the divisor is
+//! `1e9 / Hz`.
+//!
+//! Wiring into the DRM render loop is a separate hunk; see
+//! `docs/fusion/hunks/drm-pacing-mod.md`.
+
+// Until the hunk in docs/fusion/hunks/drm-pacing-mod.md lands, nothing calls
+// into this module outside tests.
+#![allow(dead_code)]
+
+/// Mirrors KWin's `PresentationMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentationMode {
+    /// Pageflips happen only on vblank boundaries.
+    VSync,
+    /// Tearing: pageflips happen as soon as a frame is ready.
+    Async,
+    /// VRR: a pageflip is at least one vblank after the previous one.
+    AdaptiveSync,
+    /// VRR with tearing allowed.
+    AdaptiveAsync,
+}
+
+/// Frame already scheduled and not yet presented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingFrame {
+    pub next_present_ns: u64,
+    pub present_not_before_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PacingInput {
+    pub now_ns: u64,
+    pub refresh_hz: u32,
+    pub mode: PresentationMode,
+    /// Earliest useful presentation, e.g. the damage or input time that triggered the repaint.
+    /// `None` means "as soon as possible", which KWin spells as `now`.
+    pub present_not_before_ns: Option<u64>,
+    /// Target of the previous scheduled frame (KWin `nextPresentationTimestamp` argument).
+    pub last_target_ns: u64,
+    /// Measured render cost plus safety margin (KWin `renderJournal.result() + safetyMargin`).
+    pub expected_render_ns: u64,
+    /// Upper bound on frames in flight (KWin `maxPendingFrameCount`), at least 1.
+    pub max_pending_frames: u64,
+    /// The frame currently scheduled, if any.
+    pub pending: Option<PendingFrame>,
+}
+
+/// Mutable state carried across frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PacingState {
+    /// Timestamp of the last pageflip (KWin `lastPresentationTimestamp`).
+    pub last_presentation_ns: u64,
+    /// Hysteresis flag for triple buffering (KWin `wasTripleBuffering`).
+    pub triple_buffering: bool,
+    /// Frames since the last render-time spike (KWin `doubleBufferingCounter`).
+    pub double_buffering_counter: u32,
+}
+
+impl PacingState {
+    /// Call on every pageflip completion with its timestamp.
+    pub(crate) fn record_presentation(&mut self, presented_at_ns: u64) {
+        self.last_presentation_ns = presented_at_ns;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrameTiming {
+    /// When the frame should hit the screen.
+    pub present_at_ns: u64,
+    /// When compositing should start (never earlier than `now_ns`).
+    pub render_start_ns: u64,
+    /// Recorded in `PendingFrame` so later hints can be compared against it.
+    pub present_not_before_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// Replace the pending frame with this timing and arm the render timer.
+    Reschedule(FrameTiming),
+    /// A frame is already scheduled no later than this hint needs. Keep it.
+    /// The caller must still store `present_not_before_ns` in its `PendingFrame`.
+    KeepExisting { present_not_before_ns: u64 },
+}
+
+/// KWin switches back from triple buffering only after this many calm frames.
+const DOUBLE_BUFFERING_HYSTERESIS: u32 = 10;
+/// KWin treats a gap of more than this many vblanks as a low-power GPU and renders early.
+const LOW_POWER_PAGEFLIP_GAP: u64 = 100;
+/// KWin's `1us`, in nanoseconds.
+const ONE_MICROSECOND_NS: u64 = 1_000;
+
+fn round_div(numerator: u64, denominator: u64) -> u64 {
+    // Round-half-up, matching std::round on the non-negative quotients KWin feeds it.
+    (numerator + denominator / 2) / denominator
+}
+
+/// Port of `RenderLoopPrivate::scheduleRepaint`. The outer
+/// `scheduleNextRepaint` guard (`preparingNewFrame`, terminating) belongs to the caller.
+pub(crate) fn plan_frame(state: &mut PacingState, input: PacingInput) -> Decision {
+    let vblank = 1_000_000_000u64 / u64::from(input.refresh_hz.max(1));
+    let now = input.now_ns;
+    let last = state.last_presentation_ns;
+    let not_before = input.present_not_before_ns.unwrap_or(now).max(now);
+    let max_pending = input.max_pending_frames.max(1);
+    let mut expected = input.expected_render_ns.min(2 * vblank);
+
+    let target = match input.mode {
+        PresentationMode::VSync => {
+            let pageflips_to_now = now.saturating_sub(last) / vblank;
+            let pageflips_to_target = not_before.saturating_sub(last) / vblank + 1;
+            let pageflips_to_last_target =
+                round_div(input.last_target_ns.saturating_sub(last), vblank) + 1;
+
+            if pageflips_to_target > LOW_POWER_PAGEFLIP_GAP {
+                expected = expected.max(vblank.saturating_sub(ONE_MICROSECOND_NS));
+            }
+            let mut in_advance = (expected / vblank + 1).min(max_pending);
+
+            if in_advance > 1 {
+                state.triple_buffering = true;
+                state.double_buffering_counter = 0;
+            } else if state.triple_buffering {
+                if state.double_buffering_counter >= DOUBLE_BUFFERING_HYSTERESIS {
+                    state.triple_buffering = false;
+                } else if expected * 100 >= vblank * 95 {
+                    in_advance = 2;
+                    state.double_buffering_counter = 0;
+                    expected = vblank;
+                } else {
+                    state.double_buffering_counter += 1;
+                    in_advance = 2;
+                    expected = vblank;
+                }
+            }
+
+            match input.pending {
+                Some(p) if not_before >= p.present_not_before_ns => {
+                    // Same refresh cycle, updated hint: keep the cycle, the render start moves.
+                    let intervals = round_div(p.next_present_ns.saturating_sub(last), vblank);
+                    last + intervals * vblank
+                }
+                _ => {
+                    let cycles = (pageflips_to_now + in_advance)
+                        .max(pageflips_to_last_target)
+                        .max(pageflips_to_target);
+                    last + cycles * vblank
+                }
+            }
+        }
+        PresentationMode::Async | PresentationMode::AdaptiveAsync => {
+            state.triple_buffering = false;
+            state.double_buffering_counter = 0;
+            not_before
+        }
+        PresentationMode::AdaptiveSync => {
+            state.triple_buffering = false;
+            state.double_buffering_counter = 0;
+            not_before.max(last + vblank)
+        }
+    };
+
+    let next_present = match input.pending {
+        Some(p) if not_before >= p.present_not_before_ns => target,
+        Some(p) if target < p.next_present_ns => target,
+        Some(_) => {
+            return Decision::KeepExisting {
+                present_not_before_ns: not_before,
+            };
+        }
+        None => target,
+    };
+
+    Decision::Reschedule(FrameTiming {
+        present_at_ns: next_present,
+        render_start_ns: next_present.saturating_sub(expected).max(now),
+        present_not_before_ns: not_before,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HZ: u32 = 60;
+    const VBLANK: u64 = 1_000_000_000 / 60; // 16_666_666
+
+    fn base(now: u64) -> PacingInput {
+        PacingInput {
+            now_ns: now,
+            refresh_hz: HZ,
+            mode: PresentationMode::VSync,
+            present_not_before_ns: None,
+            last_target_ns: 0,
+            expected_render_ns: 2_000_000,
+            max_pending_frames: 3,
+            pending: None,
+        }
+    }
+
+    fn timing(d: Decision) -> FrameTiming {
+        match d {
+            Decision::Reschedule(t) => t,
+            Decision::KeepExisting { .. } => panic!("expected a reschedule"),
+        }
+    }
+
+    #[test]
+    fn vsync_targets_a_vblank_boundary_after_last_presentation() {
+        let mut st = PacingState {
+            last_presentation_ns: 1_000_000_000,
+            ..Default::default()
+        };
+        let now = 1_000_000_000 + VBLANK / 2;
+        let t = timing(plan_frame(&mut st, base(now)));
+        assert_eq!((t.present_at_ns - 1_000_000_000) % VBLANK, 0);
+        assert!(t.present_at_ns > now);
+    }
+
+    #[test]
+    fn render_start_never_precedes_now() {
+        let mut st = PacingState::default();
+        let mut input = base(5_000_000_000);
+        input.expected_render_ns = 50_000_000;
+        let t = timing(plan_frame(&mut st, input));
+        assert!(t.render_start_ns >= 5_000_000_000);
+    }
+
+    #[test]
+    fn long_idle_gap_renders_early_and_never_skips_a_vblank_into_the_past() {
+        let mut st = PacingState::default();
+        let now = 200 * VBLANK;
+        let t = timing(plan_frame(&mut st, base(now)));
+        assert!(t.present_at_ns >= now);
+        assert!(t.present_at_ns - now < 3 * VBLANK);
+    }
+
+    #[test]
+    fn async_presents_at_the_hint_not_a_vblank() {
+        let mut st = PacingState::default();
+        let mut input = base(1_000);
+        input.mode = PresentationMode::Async;
+        input.present_not_before_ns = Some(7_777_777);
+        let t = timing(plan_frame(&mut st, input));
+        assert_eq!(t.present_at_ns, 7_777_777);
+    }
+
+    #[test]
+    fn adaptive_sync_waits_at_least_one_vblank_after_last_flip() {
+        let mut st = PacingState {
+            last_presentation_ns: 10_000_000,
+            ..Default::default()
+        };
+        let mut input = base(10_500_000);
+        input.mode = PresentationMode::AdaptiveSync;
+        let t = timing(plan_frame(&mut st, input));
+        assert_eq!(t.present_at_ns, 10_000_000 + VBLANK);
+    }
+
+    #[test]
+    fn hint_earlier_than_pending_but_target_later_keeps_existing_schedule() {
+        // Pending frame was armed for present at 0 with a hint of 2 ms.
+        // A new hint of 1.5 ms is earlier than that hint, and the computed
+        // target (one vblank after 0) is not earlier than 0, so KWin keeps the old schedule.
+        let mut st = PacingState::default();
+        let mut input = base(1_000_000);
+        input.present_not_before_ns = Some(1_500_000);
+        input.pending = Some(PendingFrame {
+            next_present_ns: 0,
+            present_not_before_ns: 2_000_000,
+        });
+        match plan_frame(&mut st, input) {
+            Decision::KeepExisting {
+                present_not_before_ns,
+            } => {
+                assert_eq!(present_not_before_ns, 1_500_000);
+            }
+            Decision::Reschedule(t) => panic!("expected KeepExisting, got {t:?}"),
+        }
+    }
+
+    #[test]
+    fn earlier_hint_in_same_cycle_moves_render_start_only() {
+        let mut st = PacingState::default();
+        let first = timing(plan_frame(&mut st, base(1_000_000)));
+        let mut input = base(1_000_000);
+        input.present_not_before_ns = Some(first.present_not_before_ns + 1);
+        input.pending = Some(PendingFrame {
+            next_present_ns: first.present_at_ns,
+            present_not_before_ns: first.present_not_before_ns,
+        });
+        let t = timing(plan_frame(&mut st, input));
+        assert_eq!(t.present_at_ns, first.present_at_ns);
+    }
+
+    #[test]
+    fn record_presentation_updates_the_vsync_origin() {
+        let mut st = PacingState::default();
+        st.record_presentation(42);
+        assert_eq!(st.last_presentation_ns, 42);
+    }
+}

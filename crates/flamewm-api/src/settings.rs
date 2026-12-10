@@ -182,6 +182,60 @@ pub fn setting_text(snapshot: &SettingsSnapshot, key: &str, default: &str) -> St
     text_value(snapshot, key).map_or_else(|| default.to_owned(), str::to_owned)
 }
 
+/// `fullscreenScaling`: how a fullscreen client that keeps its own mode size fills the output.
+/// `Stretch` (default) fills both axes, `Fit` keeps the aspect with letterbox bars, `Integer` keeps
+/// the aspect at a whole-number scale and falls back to `Fit` when the client is larger than the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FullscreenScaling {
+    #[default]
+    Stretch,
+    Fit,
+    Integer,
+}
+
+impl FullscreenScaling {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stretch => "stretch",
+            Self::Fit => "fit",
+            Self::Integer => "integer",
+        }
+    }
+
+    /// Exact wire text only; an unknown value is `None` so the caller can reject or default it.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "stretch" => Some(Self::Stretch),
+            "fit" => Some(Self::Fit),
+            "integer" => Some(Self::Integer),
+            _ => None,
+        }
+    }
+}
+
+/// `fullscreenScaling` from the live snapshot. A missing, ill-typed or unknown value is `Stretch`.
+#[must_use]
+pub fn fullscreen_scaling(snapshot: &SettingsSnapshot) -> FullscreenScaling {
+    text_value(snapshot, "fullscreenScaling")
+        .and_then(FullscreenScaling::parse)
+        .unwrap_or_default()
+}
+
+/// Upper bound of `idleDisplayOffMinutes`, the same cap the platform validator applies on load.
+pub const IDLE_DISPLAY_OFF_MINUTES_MAX: u16 = 240;
+
+/// `idleDisplayOffMinutes`: minutes of idle time before outputs turn off. Zero (the default) is off.
+/// Read from the live snapshot so a runtime edit takes effect without a restart; a missing,
+/// ill-typed or out-of-range value falls back to off or to the cap.
+#[must_use]
+pub fn idle_display_off_minutes(snapshot: &SettingsSnapshot) -> u16 {
+    let minutes = setting_integer(snapshot, "idleDisplayOffMinutes", 0)
+        .clamp(0, i64::from(IDLE_DISPLAY_OFF_MINUTES_MAX));
+    u16::try_from(minutes).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod typed_reader_tests {
     use super::*;
@@ -210,6 +264,71 @@ mod typed_reader_tests {
         assert_eq!(setting_text(&snapshot, "blank", "d"), "d");
         assert_eq!(setting_text(&snapshot, "s", "d"), "x");
         assert_eq!(text_value(&snapshot, "s"), Some("x"));
+    }
+
+    #[test]
+    fn idle_display_off_reads_the_live_snapshot_and_clamps() {
+        let mut snapshot = SettingsSnapshot::new(1);
+        assert_eq!(idle_display_off_minutes(&snapshot), 0, "missing is off");
+        snapshot
+            .values
+            .insert("idleDisplayOffMinutes".into(), SettingValue::Integer(15));
+        assert_eq!(idle_display_off_minutes(&snapshot), 15);
+        snapshot
+            .values
+            .insert("idleDisplayOffMinutes".into(), SettingValue::Integer(9_999));
+        assert_eq!(
+            idle_display_off_minutes(&snapshot),
+            IDLE_DISPLAY_OFF_MINUTES_MAX
+        );
+        snapshot
+            .values
+            .insert("idleDisplayOffMinutes".into(), SettingValue::Integer(-5));
+        assert_eq!(idle_display_off_minutes(&snapshot), 0, "negative is off");
+        snapshot.values.insert(
+            "idleDisplayOffMinutes".into(),
+            SettingValue::Text("10".into()),
+        );
+        assert_eq!(idle_display_off_minutes(&snapshot), 0, "ill-typed is off");
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_scaling_tests {
+    use super::{FullscreenScaling, SettingValue, SettingsSnapshot, fullscreen_scaling};
+
+    #[test]
+    fn default_is_stretch_and_wire_values_round_trip() {
+        assert_eq!(FullscreenScaling::default(), FullscreenScaling::Stretch);
+        for mode in [
+            FullscreenScaling::Stretch,
+            FullscreenScaling::Fit,
+            FullscreenScaling::Integer,
+        ] {
+            assert_eq!(FullscreenScaling::parse(mode.as_str()), Some(mode));
+        }
+        assert_eq!(FullscreenScaling::parse("Fit"), None, "wire text is exact");
+        assert_eq!(FullscreenScaling::parse(""), None);
+    }
+
+    #[test]
+    fn missing_or_ill_typed_value_reads_as_stretch() {
+        let mut snapshot = SettingsSnapshot::new(1);
+        assert_eq!(fullscreen_scaling(&snapshot), FullscreenScaling::Stretch);
+        snapshot
+            .values
+            .insert("fullscreenScaling".into(), SettingValue::Integer(2));
+        assert_eq!(fullscreen_scaling(&snapshot), FullscreenScaling::Stretch);
+        snapshot.values.insert(
+            "fullscreenScaling".into(),
+            SettingValue::Text("letterbox".into()),
+        );
+        assert_eq!(fullscreen_scaling(&snapshot), FullscreenScaling::Stretch);
+        snapshot.values.insert(
+            "fullscreenScaling".into(),
+            SettingValue::Text("integer".into()),
+        );
+        assert_eq!(fullscreen_scaling(&snapshot), FullscreenScaling::Integer);
     }
 }
 

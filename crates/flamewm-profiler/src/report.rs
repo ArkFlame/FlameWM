@@ -261,21 +261,32 @@ fn spans_into(rows: &[SpanAgg]) -> Vec<SpanAgg> {
         .collect()
 }
 
+/// Largest per-process profile log. Reports append every interval, so a long session would otherwise
+/// grow the file without bound; past this cap the log stops growing and the process keeps running.
+const MAX_PROFILE_LOG_BYTES: u64 = 32 * 1024 * 1024;
+
 fn append_to_profile_dir(text: &str) {
     let Some(dir) = std::env::var_os("FLAMEWM_PROFILE_DIR").filter(|d| !d.is_empty()) else {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
     let path = dir.join(profile_filename(&process_name()));
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    let _ = append_capped(&path, text, MAX_PROFILE_LOG_BYTES);
+}
+
+/// Appends `text` unless the file already holds `cap` bytes or more. Returns whether it was written.
+fn append_capped(path: &std::path::Path, text: &str, cap: u64) -> std::io::Result<bool> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(&path)
-    {
-        use std::io::Write as _;
-        let _ = file.write_all(text.as_bytes());
+        .open(path)?;
+    if file.metadata()?.len() >= cap {
+        return Ok(false);
     }
+    file.write_all(text.as_bytes())?;
+    Ok(true)
 }
 
 /// Truncate the per-process profile log once per process generation.
@@ -303,6 +314,21 @@ fn truncate_profile_log_once(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_append_stops_growing_at_the_cap() {
+        let dir = std::env::temp_dir().join(format!("flamewm-profile-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cap.profile.log");
+        let _ = std::fs::remove_file(&path);
+
+        assert!(append_capped(&path, "0123456789", 16).unwrap());
+        assert!(append_capped(&path, "abcdef", 16).unwrap());
+        // The file now holds 16 bytes, which is at the cap: the next report is dropped, not written.
+        assert!(!append_capped(&path, "NEVER", 16).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "0123456789abcdef");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn filename_sanitizes() {

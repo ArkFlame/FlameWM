@@ -28,6 +28,10 @@ pub struct ApplicationCatalog {
     pub(super) by_wm_class: std::collections::BTreeMap<String, usize>,
     pub(super) by_stem: std::collections::BTreeMap<String, usize>,
     pub(super) by_exec: std::collections::BTreeMap<String, usize>,
+    /// Lowercased search haystacks, one row per entry, built once in `rebuild_indexes`.
+    /// `search` runs on every Start keystroke; rebuilding these per query cost a fresh
+    /// `String` per field of every entry each time.
+    pub(super) search_fields: Vec<Vec<String>>,
 }
 
 impl ApplicationCatalog {
@@ -114,6 +118,21 @@ impl ApplicationCatalog {
         self.by_wm_class.clear();
         self.by_stem.clear();
         self.by_exec.clear();
+        self.search_fields = self
+            .applications
+            .iter()
+            .map(|entry| {
+                let app = &entry.application;
+                let mut fields = Vec::with_capacity(4 + app.keywords.len() + app.categories.len());
+                fields.push(app.id.as_str().to_lowercase());
+                fields.push(app.name.to_lowercase());
+                fields.push(app.generic_name.to_lowercase());
+                fields.push(app.comment.to_lowercase());
+                fields.extend(app.keywords.iter().map(|value| value.to_lowercase()));
+                fields.extend(app.categories.iter().map(|value| value.to_lowercase()));
+                fields
+            })
+            .collect();
         for (index, entry) in self.applications.iter().enumerate() {
             let wm_class = entry.application.startup_wm_class.trim();
             if !wm_class.is_empty() {
@@ -187,26 +206,15 @@ impl ApplicationCatalog {
     #[must_use]
     pub fn search(&self, query: &str) -> Vec<DesktopApplication> {
         let needle = query.trim().to_lowercase();
+        // Same fields as before (id, name, generic name, comment, keywords, categories), but the
+        // lowercased copies come from `search_fields`, so a query allocates only its result.
         self.applications
             .iter()
-            .filter(|entry| {
-                needle.is_empty() || {
-                    let app = &entry.application;
-                    app.id.as_str().to_lowercase().contains(&needle)
-                        || app.name.to_lowercase().contains(&needle)
-                        || app.generic_name.to_lowercase().contains(&needle)
-                        || app.comment.to_lowercase().contains(&needle)
-                        || app
-                            .keywords
-                            .iter()
-                            .any(|v| v.to_lowercase().contains(&needle))
-                        || app
-                            .categories
-                            .iter()
-                            .any(|v| v.to_lowercase().contains(&needle))
-                }
+            .zip(self.search_fields.iter())
+            .filter(|(_, fields)| {
+                needle.is_empty() || fields.iter().any(|field| field.contains(&needle))
             })
-            .map(|entry| entry.application.clone())
+            .map(|(entry, _)| entry.application.clone())
             .collect()
     }
 
@@ -365,7 +373,7 @@ pub fn xdg_application_dirs() -> Vec<PathBuf> {
     let data_home = flamewm_api::paths::XdgDirs::from_env()
         .data_dir()
         .map(PathBuf::from);
-    if let Some(path) = data_home {
+    if let Some(path) = &data_home {
         dirs.push(path.join("applications"));
     }
     let data_dirs = std::env::var_os("XDG_DATA_DIRS")
@@ -378,7 +386,58 @@ pub fn xdg_application_dirs() -> Vec<PathBuf> {
             dirs.push(path);
         }
     }
+    // Sessions often set XDG_DATA_DIRS without the Flatpak export roots; add them so
+    // sandboxed apps' desktop entries are still catalogued.
+    for path in flatpak_export_application_dirs(data_home.as_deref()) {
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
     dirs
+}
+
+/// System Flatpak installation export root (`/var/lib/flatpak/exports/share`).
+pub const FLATPAK_SYSTEM_EXPORTS: &str = "/var/lib/flatpak/exports/share";
+
+/// `applications` directories where Flatpak exports desktop files: the system installation
+/// and, when a user data home is known, `<data home>/flatpak/exports/share/applications`.
+/// Desktop files are named `<app-id>.desktop`, so the same app id never collides across roots.
+#[must_use]
+pub fn flatpak_export_application_dirs(user_data_home: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from(FLATPAK_SYSTEM_EXPORTS)];
+    if let Some(data_home) = user_data_home {
+        roots.push(data_home.join("flatpak/exports/share"));
+    }
+    roots
+        .into_iter()
+        .map(|root| root.join("applications"))
+        .collect()
+}
+
+#[cfg(test)]
+mod flatpak_export_tests {
+    use super::*;
+
+    #[test]
+    fn flatpak_exports_include_system_and_user_roots() {
+        let dirs = flatpak_export_application_dirs(Some(Path::new("/home/u/.local/share")));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+                PathBuf::from("/home/u/.local/share/flatpak/exports/share/applications"),
+            ]
+        );
+    }
+
+    #[test]
+    fn flatpak_exports_without_home_keep_only_system_root() {
+        let dirs = flatpak_export_application_dirs(None);
+        assert_eq!(
+            dirs,
+            vec![PathBuf::from("/var/lib/flatpak/exports/share/applications")]
+        );
+    }
 }
 
 /// Entries that differ between two catalog snapshots, keyed by desktop id.

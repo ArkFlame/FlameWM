@@ -111,20 +111,150 @@ impl WindowPort for X11Desktop {
     }
 }
 
+/// Workspace root reads in flight: desktop count, current index and names.
+pub(crate) struct WorkspaceReads<'a> {
+    count: Result<Cookie<'a, RustConnection, xproto::GetPropertyReply>, ConnectionError>,
+    current: Result<Cookie<'a, RustConnection, xproto::GetPropertyReply>, ConnectionError>,
+    names: Result<Cookie<'a, RustConnection, xproto::GetPropertyReply>, ConnectionError>,
+}
+
+/// RandR root reads in flight: the screen resources and the primary output.
+pub(crate) struct DisplayRoot<'a> {
+    resources:
+        Result<Cookie<'a, RustConnection, randr::GetScreenResourcesCurrentReply>, ConnectionError>,
+    primary: Result<Cookie<'a, RustConnection, randr::GetOutputPrimaryReply>, ConnectionError>,
+}
+
+/// An RandR output is listed when it is connected or still scans out from a CRTC. X lists
+/// the latter even when the driver cannot sense a sink (virtual heads, some docks).
+pub(crate) fn output_listed(connected: bool, crtc: u32) -> bool {
+    connected || crtc != 0
+}
+
+impl X11Desktop {
+    /// Sends the workspace property reads without waiting for any reply.
+    pub(crate) fn send_workspace_reads(&self) -> WorkspaceReads<'_> {
+        WorkspaceReads {
+            count: self.send_property(self.root, "_NET_NUMBER_OF_DESKTOPS", LIST_PROPERTY_WORDS),
+            current: self.send_property(self.root, "_NET_CURRENT_DESKTOP", LIST_PROPERTY_WORDS),
+            names: self.send_property(self.root, "_NET_DESKTOP_NAMES", TEXT_PROPERTY_WORDS),
+        }
+    }
+    /// Collects the workspace replies and builds the snapshot.
+    pub(crate) fn finish_workspace(
+        &self,
+        reads: WorkspaceReads<'_>,
+    ) -> FlameResult<WorkspaceSnapshot> {
+        let count = collect_u32s(reads.count)?.first().copied().unwrap_or(1) as usize;
+        let active_index = collect_u32s(reads.current)?.first().copied().unwrap_or(0) as usize;
+        let bytes = collect_text(reads.names)?;
+        Ok(shared::workspace_snapshot(count, active_index, &bytes, 0))
+    }
+    /// Sends the RandR screen resources and primary-output requests.
+    pub(crate) fn send_display_root(&self) -> DisplayRoot<'_> {
+        DisplayRoot {
+            resources: self.conn.randr_get_screen_resources_current(self.root),
+            primary: self.conn.randr_get_output_primary(self.root),
+        }
+    }
+    /// Builds the display snapshot in three batches: resources and primary, then every
+    /// output's info, then every listed CRTC's info. Each batch is sent before its first
+    /// reply is read, so the cost is three round trips however many outputs exist.
+    pub(crate) fn finish_display(&self, root: DisplayRoot<'_>) -> FlameResult<DisplaySnapshot> {
+        let resources = root
+            .resources
+            .map_err(FlameError::io)?
+            .reply()
+            .map_err(FlameError::io)?;
+        // Stable physical output identity: never infer primary from RandR
+        // resource enumeration order (it can change after hotplug/rotation).
+        let primary_output = root
+            .primary
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map_or(0, |reply| reply.output);
+        let timestamp = resources.config_timestamp;
+        let info_cookies = resources
+            .outputs
+            .iter()
+            .map(|&output| self.conn.randr_get_output_info(output, timestamp))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(FlameError::io)?;
+        let mut listed = Vec::new();
+        for (output, cookie) in resources.outputs.iter().copied().zip(info_cookies) {
+            let info = cookie.reply().map_err(FlameError::io)?;
+            let connected = u8::from(info.connection) == u8::from(randr::Connection::CONNECTED);
+            if output_listed(connected, info.crtc) {
+                listed.push((output, info));
+            }
+        }
+        let mut crtc_cookies = Vec::with_capacity(listed.len());
+        for (_, info) in &listed {
+            crtc_cookies.push(match info.crtc {
+                0 => None,
+                crtc => Some(
+                    self.conn
+                        .randr_get_crtc_info(crtc, timestamp)
+                        .map_err(FlameError::io)?,
+                ),
+            });
+        }
+        let mut outputs = Vec::new();
+        for ((output, info), crtc_cookie) in listed.into_iter().zip(crtc_cookies) {
+            let (geometry, current_mode, rotation) = match crtc_cookie {
+                Some(cookie) => {
+                    let c = cookie.reply().map_err(FlameError::io)?;
+                    (
+                        Rect::new(
+                            i32::from(c.x),
+                            i32::from(c.y),
+                            i32::from(c.width),
+                            i32::from(c.height),
+                        ),
+                        ModeId(u64::from(c.mode)),
+                        crate::topology::rotation_from_bit(c.rotation),
+                    )
+                }
+                None => (
+                    Rect::default(),
+                    ModeId(0),
+                    flamewm_api::display::Rotation::Normal,
+                ),
+            };
+            let modes = shared::display_modes(&info.modes, &resources.modes);
+            outputs.push(OutputSnapshot {
+                id: OutputId::new(String::from_utf8_lossy(&info.name).into_owned()),
+                connector: String::from_utf8_lossy(&info.name).into_owned(),
+                edid_identity: String::new(),
+                connected: true,
+                primary: output == primary_output,
+                geometry,
+                current_mode,
+                modes,
+                shell_scale_percent: 100,
+                rotation,
+            });
+        }
+        // Some nested and legacy X servers do not implement RandR primary.
+        // In that case stabilize fallback by connector, not enumeration order.
+        if !outputs.iter().any(|output| output.primary) {
+            outputs.sort_by(|a, b| a.connector.cmp(&b.connector));
+            if let Some(output) = outputs.iter_mut().find(|output| output.geometry.is_valid()) {
+                output.primary = true;
+            }
+        }
+        Ok(DisplaySnapshot {
+            generation: u64::from(resources.config_timestamp),
+            outputs,
+            pending: None,
+        })
+    }
+}
+
 impl WorkspacePort for X11Desktop {
     fn workspace_snapshot(&self) -> FlameResult<WorkspaceSnapshot> {
-        let count = self
-            .property32(self.root, "_NET_NUMBER_OF_DESKTOPS")?
-            .first()
-            .copied()
-            .unwrap_or(1) as usize;
-        let active_index = self
-            .property32(self.root, "_NET_CURRENT_DESKTOP")?
-            .first()
-            .copied()
-            .unwrap_or(0) as usize;
-        let bytes = self.property_bytes(self.root, "_NET_DESKTOP_NAMES")?;
-        Ok(shared::workspace_snapshot(count, active_index, &bytes, 0))
+        let reads = self.send_workspace_reads();
+        self.finish_workspace(reads)
     }
     fn activate_workspace(&mut self, index: usize, expected_revision: u64) -> FlameResult<()> {
         let current = self.workspace_snapshot()?;
@@ -309,86 +439,8 @@ impl WorkAreaPort for X11Desktop {
 
 impl DisplayPort for X11Desktop {
     fn display_snapshot(&self) -> FlameResult<DisplaySnapshot> {
-        let resources = self
-            .conn
-            .randr_get_screen_resources_current(self.root)
-            .map_err(FlameError::io)?
-            .reply()
-            .map_err(FlameError::io)?;
-        // Stable physical output identity: never infer primary from RandR
-        // resource enumeration order (it can change after hotplug/rotation).
-        let primary_output = self
-            .conn
-            .randr_get_output_primary(self.root)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .map_or(0, |reply| reply.output);
-        let mut outputs = Vec::new();
-        for output in resources.outputs {
-            let info = self
-                .conn
-                .randr_get_output_info(output, resources.config_timestamp)
-                .map_err(FlameError::io)?
-                .reply()
-                .map_err(FlameError::io)?;
-            // X lists any output scanning out from a CRTC as a monitor, even when the
-            // driver cannot sense a sink (virtual heads, some docks). Follow that rule.
-            if u8::from(info.connection) != u8::from(randr::Connection::CONNECTED) && info.crtc == 0
-            {
-                continue;
-            }
-            let crtc = info.crtc;
-            let (geometry, current_mode, rotation) = if crtc != 0 {
-                let c = self
-                    .conn
-                    .randr_get_crtc_info(crtc, resources.config_timestamp)
-                    .map_err(FlameError::io)?
-                    .reply()
-                    .map_err(FlameError::io)?;
-                (
-                    Rect::new(
-                        i32::from(c.x),
-                        i32::from(c.y),
-                        i32::from(c.width),
-                        i32::from(c.height),
-                    ),
-                    ModeId(u64::from(c.mode)),
-                    crate::topology::rotation_from_bit(c.rotation),
-                )
-            } else {
-                (
-                    Rect::default(),
-                    ModeId(0),
-                    flamewm_api::display::Rotation::Normal,
-                )
-            };
-            let modes = shared::display_modes(&info.modes, &resources.modes);
-            outputs.push(OutputSnapshot {
-                id: OutputId::new(String::from_utf8_lossy(&info.name).into_owned()),
-                connector: String::from_utf8_lossy(&info.name).into_owned(),
-                edid_identity: String::new(),
-                connected: true,
-                primary: output == primary_output,
-                geometry,
-                current_mode,
-                modes,
-                shell_scale_percent: 100,
-                rotation,
-            });
-        }
-        // Some nested and legacy X servers do not implement RandR primary.
-        // In that case stabilize fallback by connector, not enumeration order.
-        if !outputs.iter().any(|output| output.primary) {
-            outputs.sort_by(|a, b| a.connector.cmp(&b.connector));
-            if let Some(output) = outputs.iter_mut().find(|output| output.geometry.is_valid()) {
-                output.primary = true;
-            }
-        }
-        Ok(DisplaySnapshot {
-            generation: u64::from(resources.config_timestamp),
-            outputs,
-            pending: None,
-        })
+        let root = self.send_display_root();
+        self.finish_display(root)
     }
     fn apply_mode(&mut self, output_name: &OutputId, mode: ModeId) -> FlameResult<TransactionId> {
         if self.pending_topology.is_some() {
@@ -482,5 +534,22 @@ impl DisplayPort for X11Desktop {
             ));
         }
         self.flush()
+    }
+}
+
+#[cfg(test)]
+mod output_listing_tests {
+    use super::output_listed;
+
+    #[test]
+    fn connected_output_is_listed_with_or_without_crtc() {
+        assert!(output_listed(true, 0));
+        assert!(output_listed(true, 42));
+    }
+
+    #[test]
+    fn disconnected_output_is_listed_only_while_scanning_out() {
+        assert!(!output_listed(false, 0));
+        assert!(output_listed(false, 7));
     }
 }

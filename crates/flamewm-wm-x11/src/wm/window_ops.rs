@@ -73,6 +73,8 @@ impl<C: Connection> Wm<'_, C> {
         let mut restacked = false;
         if let Some(tree) = tree.as_ref() {
             restacked = self.enforce_stack_layers_from_tree(tree)?;
+            // The raised frame may now sit above an open switcher card: lift the card again.
+            self.raise_switcher_cards(tree)?;
         } else {
             // focus_hover never restacks: only reveal strips are raised, as before.
             self.raise_reveal_strips()?;
@@ -328,6 +330,30 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
+    /// Maps or unmaps every frame input child for the client's current decoration and fullscreen
+    /// state, so a fullscreen client exposes no grip or control over the output corners.
+    pub(super) fn sync_input_child_mapping(&self, client: Window) -> Result<(), ReplyError> {
+        let (Some(state), Some(resources)) = (
+            self.clients.get(&client),
+            self.registry.lookup_by_client(client),
+        ) else {
+            return Ok(());
+        };
+        for xid in resources.children() {
+            if input_child_mapped(
+                state.decoration,
+                resources.region_of(xid),
+                crate::live_settings::titlebars(),
+                state.is_fullscreen(),
+            ) {
+                self.conn.map_window(xid)?;
+            } else {
+                self.conn.unmap_window(xid)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn set_fullscreen(
         &mut self,
         client: Window,
@@ -342,6 +368,7 @@ impl<C: Connection> Wm<'_, C> {
         }
         // ToggleFullscreen is a pure toggle; the early return above guarantees a single reduce.
         self.reduce_and_execute(client, FrameEvent::ToggleFullscreen)?;
+        self.sync_input_child_mapping(client)?;
         if !enable {
             self.note_client_gone_for_desktop_mode();
         }
@@ -354,6 +381,12 @@ impl<C: Connection> Wm<'_, C> {
                     &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
                 )?;
                 self.raise_reveal_strips()?;
+                if self.switcher.is_open() {
+                    // The frame just went to the top: lift an open switcher card above it.
+                    workspace_counters().query_tree.increment();
+                    let tree = self.conn.query_tree(self.screen().root)?.reply()?;
+                    self.raise_switcher_cards(&tree)?;
+                }
             } else {
                 // Leaving fullscreen restores the taskbar above the restored frame.
                 self.raise_docks_above_normal(client, frame)?;

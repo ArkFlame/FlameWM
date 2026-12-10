@@ -51,18 +51,21 @@ fn brightness_updates_are_announced_only_when_the_level_moves() {
         ..SystemSnapshot::default()
     };
     let mut published = None;
+    let announced = |published: &mut Option<SystemSnapshot>, next: SystemSnapshot| {
+        replace_if_changed(published, next).map(|(snapshot, _)| snapshot)
+    };
     assert_eq!(
-        system_change(&mut published, level(40)),
+        announced(&mut published, level(40)),
         Some(level(40)),
         "the first observed level is announced once"
     );
     assert_eq!(
-        system_change(&mut published, level(40)),
+        announced(&mut published, level(40)),
         None,
         "an unchanged level is not announced again"
     );
     assert_eq!(
-        system_change(&mut published, level(45)),
+        announced(&mut published, level(45)),
         Some(level(45)),
         "a brightness key step is announced"
     );
@@ -90,14 +93,14 @@ fn panel_edge_change_is_announced_without_window_changes() {
     };
     let mut published = None;
     assert!(
-        panels_change(&mut published, panels(PanelEdge::Bottom)).is_some(),
+        replace_if_changed(&mut published, panels(PanelEdge::Bottom)).is_some(),
         "the first observed panels snapshot is announced once"
     );
     assert!(
-        panels_change(&mut published, panels(PanelEdge::Bottom)).is_none(),
+        replace_if_changed(&mut published, panels(PanelEdge::Bottom)).is_none(),
         "an unchanged panels snapshot is not announced again"
     );
-    let moved = panels_change(&mut published, panels(PanelEdge::Left))
+    let (moved, _) = replace_if_changed(&mut published, panels(PanelEdge::Left))
         .expect("an edge change is announced");
     assert_eq!(moved.panels[0].edge, PanelEdge::Left);
 }

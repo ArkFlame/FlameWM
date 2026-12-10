@@ -16,6 +16,10 @@ use crate::index::{self, Entry, Shared};
 /// Watches kept at once. Folders beyond this stay unwatched until the next full walk.
 pub const MAX_WATCHES: usize = 4096;
 const BUFFER_BYTES: usize = 16 * 1024;
+/// Events applied per commit. A burst (an unpacked archive, a build) is split into bounded batches
+/// so the window sees progress and the batch's memory stays bounded; unread events stay buffered
+/// in the kernel reader for the next step.
+pub const MAX_EVENTS_PER_STEP: usize = 4096;
 
 fn watch_flags() -> WatchFlags {
     WatchFlags::CREATE
@@ -32,6 +36,22 @@ fn watch_flags() -> WatchFlags {
 /// True when `path` is `prefix` itself or lies below it, compared by whole path components.
 fn is_under(path: &Path, prefix: &Path) -> bool {
     path.starts_with(prefix)
+}
+
+/// True when `path` equals one of `roots` or lies below one of them. Checks the path and each of
+/// its ancestors with a hash lookup, so a commit costs O(depth) per entry instead of O(roots).
+/// Matches whole components only: `/a/proj` is not under `/a/pro`.
+fn under_any(path: &str, roots: &HashSet<&str>) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
+    if roots.contains(path) {
+        return true;
+    }
+    path.bytes()
+        .enumerate()
+        .filter(|&(_, byte)| byte == b'/')
+        .any(|(at, _)| roots.contains(if at == 0 { "/" } else { &path[..at] }))
 }
 
 struct Event {
@@ -186,7 +206,7 @@ impl Watcher {
         roots: &[PathBuf],
     ) -> io::Result<bool> {
         let mut events = vec![next_event(reader)?];
-        while !reader.is_buffer_empty() {
+        while events.len() < MAX_EVENTS_PER_STEP && !reader.is_buffer_empty() {
             events.push(next_event(reader)?);
         }
         let budget = index::MAX_ENTRIES.saturating_sub(shared.read().len());
@@ -241,15 +261,12 @@ fn commit(shared: &Shared, batch: Batch) -> bool {
             }
         }
     }
-    let trees: Vec<PathBuf> = batch.trees.iter().map(PathBuf::from).collect();
+    let trees: HashSet<&str> = batch.trees.iter().map(String::as_str).collect();
     let mut index = shared.write();
     if !touched.is_empty() || !trees.is_empty() {
-        index.entries.retain(|entry| {
-            !touched.contains(&entry.path)
-                && !trees
-                    .iter()
-                    .any(|root| is_under(Path::new(&entry.path), root))
-        });
+        index
+            .entries
+            .retain(|entry| !touched.contains(&entry.path) && !under_any(&entry.path, &trees));
     }
     let room = index::MAX_ENTRIES.saturating_sub(index.len());
     if upserts.len() > room {
@@ -377,6 +394,19 @@ mod tests {
         }
         assert!(!paths(&shared).iter().any(|p| p.ends_with(".secret")));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn subtree_check_matches_whole_components_only() {
+        let roots: HashSet<&str> = ["/home/a/proj"].into_iter().collect();
+        assert!(under_any("/home/a/proj", &roots));
+        assert!(under_any("/home/a/proj/src/main.rs", &roots));
+        assert!(!under_any("/home/a/project", &roots));
+        assert!(!under_any("/home/a/proj2/x", &roots));
+        assert!(!under_any("/home/a", &roots));
+        let root: HashSet<&str> = ["/"].into_iter().collect();
+        assert!(under_any("/anything/at/all", &root));
+        assert!(!under_any("/anything", &HashSet::new()));
     }
 
     #[test]

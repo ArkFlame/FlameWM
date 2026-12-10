@@ -14,12 +14,16 @@
 //! app_id = "org.gnome.Terminal*"
 //! class = "gnome-terminal*"
 //! is_floating = true
-//! width = 900.0
-//! height = 600.0
+//! width = 900
+//! height = 600
 //!
 //! [[window_rule]]
 //! title = "Picture-in-Picture"
+//! text_mode = "glob"
+//! window_types = ["normal", "dialog"]
+//! transient = false
 //! is_floating = true
+//! policy = "apply"
 //! open_maximized = false
 //!
 //! [[monitor_rule]]
@@ -42,7 +46,8 @@
 //! # Matching order
 //!
 //! Rules are evaluated in declaration order and the **first** rule that matches wins
-//! ([`resolve_window_rule`], [`resolve_monitor_rule`]). Put the most specific rules first and any
+//! ([`resolve_monitor_rule`]; window rules resolve in `flamewm_window_core::rules`, which KWin's
+//! precedence per field). Put the most specific rules first and any
 //! catch-all last. A rule with no matchers matches every candidate, which makes it an explicit
 //! default.
 //!
@@ -94,57 +99,102 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
     pi == pattern.len()
 }
 
-/// Identity of the window a [`WindowRule`] is tested against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowCandidate<'a> {
-    /// Application id reported by the client.
-    pub app_id: &'a str,
-    /// `WM_CLASS` class the client announces.
-    pub class: &'a str,
-    /// Current window title.
-    pub title: &'a str,
+/// How a text matcher compares a window's text with its pattern. Case-sensitive in every mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextMode {
+    /// The whole text equals the pattern (KWin `ExactMatch`).
+    Exact,
+    /// The text contains the pattern, wildcards are literal (KWin `SubstringMatch`).
+    Substring,
+    /// `*` and `?` wildcards, see [`glob_matches`] (replaces KWin's `RegExpMatch`).
+    #[default]
+    Glob,
 }
 
-/// One `[[window_rule]]` entry: a set of glob matchers plus the actions to apply.
+impl TextMode {
+    /// Whether `text` matches `pattern` in this mode.
+    #[must_use]
+    pub fn matches(self, pattern: &str, text: &str) -> bool {
+        match self {
+            Self::Exact => text == pattern,
+            Self::Substring => text.contains(pattern),
+            Self::Glob => glob_matches(pattern, text),
+        }
+    }
+}
+
+/// Window types a `window_types` list may name: the EWMH `_NET_WM_WINDOW_TYPE_*` atoms in snake
+/// case, with `normal` standing for both an absent hint and `_NET_WM_WINDOW_TYPE_NORMAL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowTypeSpec {
+    Normal,
+    Dialog,
+    Utility,
+    Splash,
+    Dock,
+    Menu,
+    Toolbar,
+    Tooltip,
+    Notification,
+    DropdownMenu,
+    PopupMenu,
+    Combo,
+    Dnd,
+    Desktop,
+}
+
+/// How a rule's actions take effect (KWin `Force`, `Apply`, `DontAffect`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetPolicy {
+    /// Set the actions on every match, and stop looking at later rules for these fields.
+    #[default]
+    Force,
+    /// Set the actions only when the window is created, and stop as well.
+    Apply,
+    /// Set nothing, and stop, so later rules cannot change these fields.
+    DontAffect,
+}
+
+/// One `[[window_rule]]` entry: text and type matchers plus the actions to apply.
+///
+/// Matchers are combined with AND, and an omitted matcher takes no part. `text_mode` applies to
+/// `app_id`, `class`, `title` and `role`. `policy` applies to every action in the entry.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowRule {
-    /// Glob matched against [`WindowCandidate::app_id`].
+    /// Pattern matched against the client's application id.
     pub app_id: Option<String>,
-    /// Glob matched against [`WindowCandidate::class`].
+    /// Pattern matched against the `WM_CLASS` class.
     pub class: Option<String>,
-    /// Glob matched against [`WindowCandidate::title`].
+    /// Pattern matched against the current window title.
     pub title: Option<String>,
-    /// Force the window to be floating.
+    /// Pattern matched against the X11 `WM_WINDOW_ROLE`. Wayland toplevels have no role.
+    pub role: Option<String>,
+    /// Comparison mode for `app_id`, `class`, `title` and `role`.
+    #[serde(default)]
+    pub text_mode: TextMode,
+    /// Window types the window must have. Empty means any type.
+    #[serde(default)]
+    pub window_types: Vec<WindowTypeSpec>,
+    /// `true` requires a transient parent, `false` requires none.
+    pub transient: Option<bool>,
+    /// How the actions below take effect.
+    #[serde(default)]
+    pub policy: SetPolicy,
+    /// Floating (`true`) or tiled (`false`).
     pub is_floating: Option<bool>,
-    /// Floating width in pixels.
-    pub width: Option<f64>,
-    /// Floating height in pixels.
-    pub height: Option<f64>,
-    /// Workspace to open the window on.
+    /// Width in pixels. Needs `height` as well.
+    pub width: Option<i32>,
+    /// Height in pixels. Needs `width` as well.
+    pub height: Option<i32>,
+    /// Workspace number to open the window on, as written in settings.
     pub workspace: Option<String>,
-    /// Open the window maximized (the fix for blurry fractional-scaled Chromium apps).
+    /// Open the window maximized (the fix for blurry fractional-scaled Chromium apps). Parsed
+    /// here; not applied until `flamewm_window_core::rules` gains a maximize action.
     pub open_maximized: Option<bool>,
-}
-
-impl WindowRule {
-    /// Whether every matcher set on this rule matches `candidate`.
-    ///
-    /// A rule with no matchers matches every candidate; set matchers are combined with AND.
-    #[must_use]
-    pub fn matches(&self, candidate: &WindowCandidate<'_>) -> bool {
-        self.app_id
-            .as_deref()
-            .is_none_or(|pattern| glob_matches(pattern, candidate.app_id))
-            && self
-                .class
-                .as_deref()
-                .is_none_or(|pattern| glob_matches(pattern, candidate.class))
-            && self
-                .title
-                .as_deref()
-                .is_none_or(|pattern| glob_matches(pattern, candidate.title))
-    }
 }
 
 /// Identity of the output a [`MonitorRule`] is tested against.
@@ -245,26 +295,11 @@ pub struct RulesConfig {
 }
 
 impl RulesConfig {
-    /// First matching window rule, or `None` when the list is empty or nothing matches.
-    #[must_use]
-    pub fn resolve_window(&self, candidate: &WindowCandidate<'_>) -> Option<&WindowRule> {
-        resolve_window_rule(&self.window_rules, candidate)
-    }
-
     /// First matching monitor rule, or `None` when the list is empty or nothing matches.
     #[must_use]
     pub fn resolve_monitor(&self, candidate: &MonitorCandidate<'_>) -> Option<&MonitorRule> {
         resolve_monitor_rule(&self.monitor_rules, candidate)
     }
-}
-
-/// First matching rule wins; earlier entries shadow later ones.
-#[must_use]
-pub fn resolve_window_rule<'a>(
-    rules: &'a [WindowRule],
-    candidate: &WindowCandidate<'_>,
-) -> Option<&'a WindowRule> {
-    rules.iter().find(|rule| rule.matches(candidate))
 }
 
 /// First matching rule wins; earlier entries shadow later ones.
@@ -298,78 +333,13 @@ mod tests {
     }
 
     #[test]
-    fn window_rule_combines_all_set_matchers_with_and() {
-        let rule = WindowRule {
-            app_id: Some("org.gnome.*".into()),
-            title: Some("Terminal*".into()),
-            ..WindowRule::default()
-        };
-        assert!(rule.matches(&WindowCandidate {
-            app_id: "org.gnome.Terminal",
-            class: "anything",
-            title: "Terminal — bash",
-        }));
-        assert!(!rule.matches(&WindowCandidate {
-            app_id: "org.gnome.Terminal",
-            class: "anything",
-            title: "Text Editor",
-        }));
-        assert!(!rule.matches(&WindowCandidate {
-            app_id: "org.kde.konsole",
-            class: "anything",
-            title: "Terminal — bash",
-        }));
-    }
-
-    #[test]
-    fn window_rule_without_matchers_is_a_catch_all() {
-        let rule = WindowRule {
-            is_floating: Some(true),
-            ..WindowRule::default()
-        };
-        assert!(rule.matches(&WindowCandidate {
-            app_id: "anything",
-            class: "anything",
-            title: "anything",
-        }));
-    }
-
-    #[test]
-    fn window_resolution_is_first_match_wins() {
-        let rules = vec![
-            WindowRule {
-                title: Some("Picture-in-Picture".into()),
-                is_floating: Some(true),
-                ..WindowRule::default()
-            },
-            WindowRule {
-                app_id: Some("org.gnome.*".into()),
-                is_floating: Some(false),
-                workspace: Some("2".into()),
-                ..WindowRule::default()
-            },
-            WindowRule {
-                is_floating: Some(true),
-                ..WindowRule::default()
-            },
-        ];
-        let pip = WindowCandidate {
-            app_id: "org.gnome.Terminal",
-            class: "gnome-terminal",
-            title: "Picture-in-Picture",
-        };
-        // The title rule is first, so it shadows the app_id and catch-all rules.
-        let resolved = resolve_window_rule(&rules, &pip).expect("title rule matches");
-        assert_eq!(resolved.title.as_deref(), Some("Picture-in-Picture"));
-        assert_eq!(resolved.is_floating, Some(true));
-
-        let terminal = WindowCandidate {
-            app_id: "org.gnome.Terminal",
-            class: "gnome-terminal",
-            title: "Terminal — bash",
-        };
-        let resolved = resolve_window_rule(&rules, &terminal).expect("app_id rule matches");
-        assert_eq!(resolved.workspace.as_deref(), Some("2"));
+    fn text_mode_selects_exact_substring_or_glob() {
+        assert!(TextMode::Exact.matches("Picture", "Picture"));
+        assert!(!TextMode::Exact.matches("Picture", "Picture-in-Picture"));
+        assert!(TextMode::Substring.matches("Picture", "Picture-in-Picture"));
+        assert!(!TextMode::Substring.matches("a*c", "abc"));
+        assert!(TextMode::Glob.matches("a*c", "abc"));
+        assert!(!TextMode::Glob.matches("a.c", "abc"));
     }
 
     #[test]
@@ -443,8 +413,8 @@ mod tests {
             app_id = "org.gnome.Terminal*"
             class = "gnome-terminal*"
             is_floating = true
-            width = 900.0
-            height = 600.0
+            width = 900
+            height = 600
 
             [[window_rule]]
             title = "Picture-in-Picture"
@@ -469,7 +439,7 @@ mod tests {
         let first = &config.window_rules[0];
         assert_eq!(first.app_id.as_deref(), Some("org.gnome.Terminal*"));
         assert_eq!(first.is_floating, Some(true));
-        assert_eq!(first.width, Some(900.0));
+        assert_eq!(first.width, Some(900));
         assert_eq!(first.workspace, None);
 
         let monitor = &config.monitor_rules[0];
@@ -483,13 +453,6 @@ mod tests {
         assert_eq!(monitor.primary, Some(true));
         assert_eq!(monitor.disabled, Some(false));
 
-        let terminal = WindowCandidate {
-            app_id: "org.gnome.Terminal",
-            class: "gnome-terminal-server",
-            title: "Terminal — bash",
-        };
-        assert_eq!(config.resolve_window(&terminal), Some(first));
-
         let laptop = MonitorCandidate {
             name: "eDP-1",
             make: "Chimei Innolux Corporation",
@@ -499,19 +462,58 @@ mod tests {
     }
 
     #[test]
+    fn window_rule_parses_text_type_and_policy_fields() {
+        let config: RulesConfig = toml::from_str(
+            r#"
+            [[window_rule]]
+            role = "pop-up"
+            text_mode = "substring"
+            window_types = ["dialog", "dropdown_menu"]
+            transient = true
+            policy = "apply"
+            width = 640
+            height = 480
+            workspace = "3"
+
+            [[window_rule]]
+            app_id = "firefox"
+            text_mode = "exact"
+            policy = "dont_affect"
+            "#,
+        )
+        .expect("new window rule fields are valid");
+
+        let first = &config.window_rules[0];
+        assert_eq!(first.role.as_deref(), Some("pop-up"));
+        assert_eq!(first.text_mode, TextMode::Substring);
+        assert_eq!(
+            first.window_types,
+            [WindowTypeSpec::Dialog, WindowTypeSpec::DropdownMenu]
+        );
+        assert_eq!(first.transient, Some(true));
+        assert_eq!(first.policy, SetPolicy::Apply);
+        assert_eq!((first.width, first.height), (Some(640), Some(480)));
+
+        let second = &config.window_rules[1];
+        assert_eq!(second.text_mode, TextMode::Exact);
+        assert_eq!(second.policy, SetPolicy::DontAffect);
+        assert!(second.window_types.is_empty());
+    }
+
+    #[test]
+    fn window_rule_rejects_unknown_fields_and_window_types() {
+        assert!(toml::from_str::<RulesConfig>("[[window_rule]]\ncolour = 1\n").is_err());
+        assert!(
+            toml::from_str::<RulesConfig>("[[window_rule]]\nwindow_types = [\"banana\"]\n")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn empty_rules_config_resolves_to_nothing() {
         let config: RulesConfig = toml::from_str("").expect("empty document is valid");
         assert_eq!(config.window_rules, []);
         assert_eq!(config.monitor_rules, []);
-        assert!(
-            config
-                .resolve_window(&WindowCandidate {
-                    app_id: "x",
-                    class: "x",
-                    title: "x",
-                })
-                .is_none()
-        );
         assert!(
             config
                 .resolve_monitor(&MonitorCandidate {

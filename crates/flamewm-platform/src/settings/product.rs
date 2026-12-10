@@ -55,6 +55,9 @@ pub struct ProductSettings {
     pub window_margin: u16,
     /// `false` (XP style): move/resize shows an outline and applies the geometry on release.
     pub show_content_while_dragging: bool,
+    /// `fullscreenScaling`: fit of a fullscreen client that keeps its mode size. `stretch` (default)
+    /// fills the output, `fit` keeps the aspect with black bars, `integer` uses a whole-number scale.
+    pub fullscreen_scaling: FullscreenScaling,
     /// `titlebars`: draw the Flame titlebar; when off, windows keep only resize edges.
     pub titlebars: bool,
     pub focus_follows_mouse: bool,
@@ -332,6 +335,7 @@ impl Default for ProductSettings {
             snap_preview_enabled: true,
             window_margin: 2,
             show_content_while_dragging: false,
+            fullscreen_scaling: FullscreenScaling::Stretch,
             titlebars: true,
             focus_follows_mouse: false,
             font_family: "IBM Plex Sans".to_owned(),

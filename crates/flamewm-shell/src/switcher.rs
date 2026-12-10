@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::settings::SettingsSnapshot;
 use flamewm_api::switcher::SwitcherThumb;
+use flamewm_api::window::WindowState;
 use flamewm_api::Rect;
 use flamewm_control_wire::SwitcherEntry;
 use flamewm_ui_x11::{
@@ -22,6 +23,7 @@ use flamewm_ui_x11::{
 };
 
 use crate::settings_projection::{self, SurfaceKind};
+use crate::ShellSnapshot;
 
 const COMPILED_UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-switcher.rwr"));
 
@@ -95,6 +97,42 @@ pub fn placement(output: Rect, width: i32, height: i32) -> Rect {
     let x = output.x + (output.width - width) / 2;
     let y = output.y + (output.height - height) / 2;
     Rect::new(x, y, width, height)
+}
+
+/// The output the card belongs on while a fullscreen window holds focus: the output of that window.
+/// `windows` yields `(focused, fullscreen, output)` per window. `None` means no focused fullscreen
+/// window, and the caller keeps its panel-output fallback. A fullscreen game therefore gets its
+/// card on its own monitor instead of the panel's.
+#[must_use]
+pub fn fullscreen_focus_output<T>(windows: impl IntoIterator<Item = (bool, bool, T)>) -> Option<T> {
+    windows
+        .into_iter()
+        .find(|(focused, fullscreen, _)| *focused && *fullscreen)
+        .map(|(_, _, output)| output)
+}
+
+/// Output rect and UI scale of the focused fullscreen window's output. `None` when no fullscreen
+/// window has focus or its output is not connected in the snapshot.
+#[must_use]
+pub fn fullscreen_focus_target(snapshot: &ShellSnapshot) -> Option<(Rect, f32)> {
+    let output = fullscreen_focus_output(snapshot.windows.iter().map(|window| {
+        (
+            window.focused,
+            window.state == WindowState::Fullscreen,
+            window.output.clone(),
+        )
+    }))?;
+    snapshot
+        .displays
+        .outputs
+        .iter()
+        .find(|candidate| candidate.id == output && candidate.connected)
+        .map(|candidate| {
+            (
+                candidate.geometry,
+                f32::from(candidate.shell_scale_percent) / 100.0,
+            )
+        })
 }
 
 /// Label for one row: the title, else the application class, else a fixed word.
@@ -264,11 +302,7 @@ impl SwitcherController {
                 };
             }
         }
-        if self.show_at.is_some_and(|at| now >= at) {
-            self.show_at = None;
-            self.visible = true;
-            self.dirty = true;
-        }
+        self.advance_show(now);
         if !self.visible || !self.dirty {
             return Ok(());
         }
@@ -281,6 +315,18 @@ impl SwitcherController {
         let result = self.paint_and_show(runtime, &frame, target, settings);
         self.frame = Some(frame);
         result
+    }
+
+    /// Moves a pending show to visible once its hold delay has passed. Returns true when the card
+    /// became visible in this call. A card that is already visible, or has no pending show, is untouched.
+    fn advance_show(&mut self, now: Instant) -> bool {
+        if self.show_at.is_some_and(|at| now >= at) {
+            self.show_at = None;
+            self.visible = true;
+            self.dirty = true;
+            return true;
+        }
+        false
     }
 
     /// Records one snapshot. Returns true when the card must hide now.
@@ -673,6 +719,59 @@ mod tests {
         assert!(!hide, "a card that never showed has nothing to hide");
         assert_eq!(controller.deadline(), None);
         assert!(controller.frame.is_none());
+    }
+
+    // The hold delay ends on its own: the pending show fires at its deadline with no further
+    // snapshot or input, and then there is no deadline left to wake for.
+    #[test]
+    fn pending_show_fires_at_its_deadline_without_input() {
+        let mut controller = SwitcherController::default();
+        let now = Instant::now();
+        controller.apply(frame(true, false, 3), now);
+        assert!(!controller.advance_show(now + HOLD_DELAY - Duration::from_millis(1)));
+        assert!(!controller.visible);
+        assert!(controller.advance_show(now + HOLD_DELAY));
+        assert!(controller.visible && controller.dirty);
+        assert_eq!(controller.deadline(), None, "no wake is armed once shown");
+        assert!(!controller.advance_show(now + HOLD_DELAY * 2), "shows once");
+    }
+
+    // An immediate snapshot that arrives during the hold shows the card now and drops the wait.
+    #[test]
+    fn immediate_snapshot_supersedes_a_pending_hold() {
+        let mut controller = SwitcherController::default();
+        let now = Instant::now();
+        controller.apply(frame(true, false, 3), now);
+        controller.apply(frame(true, true, 3), now + Duration::from_millis(10));
+        assert!(controller.visible);
+        assert_eq!(controller.deadline(), None);
+    }
+
+    // Single window: the WM never opens the switcher below two windows, so no open snapshot
+    // arrives and the card stays hidden. A close without an open is a no-op.
+    #[test]
+    fn close_without_an_open_card_is_a_no_op() {
+        let mut controller = SwitcherController::default();
+        assert!(!controller.apply(frame(false, false, 0), Instant::now()));
+        assert!(!controller.visible);
+        assert_eq!(controller.deadline(), None);
+    }
+
+    #[test]
+    fn fullscreen_focus_output_needs_a_focused_fullscreen_window() {
+        // (focused, fullscreen, output)
+        let picked = fullscreen_focus_output([
+            (false, true, 1),
+            (true, false, 2),
+            (true, true, 3),
+            (true, true, 4),
+        ]);
+        assert_eq!(picked, Some(3), "first focused fullscreen window wins");
+        assert_eq!(fullscreen_focus_output([(true, false, 2)]), None);
+        assert_eq!(
+            fullscreen_focus_output(Vec::<(bool, bool, u8)>::new()),
+            None
+        );
     }
 
     #[test]

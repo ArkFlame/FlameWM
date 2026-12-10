@@ -26,8 +26,13 @@ use smithay::desktop::{
 };
 use smithay::input::pointer::{CursorImageStatus, PointerHandle};
 use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::reexports::wayland_protocols::wp::tearing_control::v1::server::{
+    wp_tearing_control_manager_v1::{self, WpTearingControlManagerV1},
+    wp_tearing_control_v1::{self, WpTearingControlV1},
+};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::backend::{ClientId, GlobalId};
 use smithay::reexports::wayland_server::protocol::{
     wl_buffer::WlBuffer,
     wl_data_source::WlDataSource,
@@ -35,7 +40,17 @@ use smithay::reexports::wayland_server::protocol::{
     wl_seat::WlSeat,
     wl_surface::WlSurface,
 };
-use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
+use smithay::reexports::wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+};
+use smithay::wayland::security_context::{
+    SecurityContext, SecurityContextHandler, SecurityContextListenerSource, SecurityContextState,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::state::ClientState;
+use flamewm_wm_wayland::protocols::security_context::{ClientKind, SandboxInfo};
+use flamewm_wm_wayland::protocols::tearing::{TearingCachedState, TearingHint, hint_from_wire};
 
 /// `zwlr-output-power-management-unstable-v1`: clients turn outputs off and on.
 ///
@@ -117,6 +132,15 @@ pub(crate) mod wlr_output_power {
     }
 
     impl GlobalDispatch<ZwlrOutputPowerManagerV1, ()> for State {
+        // Hidden from sandboxed clients (security-context, docs/fusion/hunks/security-context.md section 4).
+        // Added by the input/compat owner; the rest of this file is untouched.
+        fn can_view(client: Client, _global_data: &()) -> bool {
+            flamewm_wm_wayland::protocols::security_context::may_see_global(
+                &crate::compat::client_kind(&client),
+                "zwlr_output_power_manager_v1",
+            )
+        }
+
         fn bind(
             _state: &mut Self,
             _handle: &DisplayHandle,
@@ -1073,9 +1097,15 @@ impl XdgShellHandler for State {
         self.set_maximized(surface.wl_surface(), false);
     }
 
-    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
         if let Some(id) = self.window_for_surface(surface.wl_surface()) {
-            self.set_fullscreen_id(id, true);
+            // The client may name the output it wants; an unknown or missing one falls back to the
+            // output the window sits on (see `State::fullscreen_target`).
+            let requested = output
+                .as_ref()
+                .and_then(|wl| smithay::output::Output::from_resource(wl))
+                .map(|o| o.name());
+            self.set_fullscreen_requested(id, requested.as_deref(), true);
         }
     }
 
@@ -1111,6 +1141,7 @@ impl XdgShellHandler for State {
         let Some(id) = self.window_for_surface(surface.wl_surface()) else {
             return;
         };
+        self.release_mode_lease(id, crate::mode_lease_queue::EndReason::Exit);
         // A destroyed window's surface must not keep an owner in the commit cache.
         self.invalidate_surface_window(surface.wl_surface());
         // Close xdg transients deepest-first so no dialog is orphaned when its parent goes away.
@@ -1182,17 +1213,54 @@ impl State {
         self.apply_geometry(id);
     }
 
-    /// Fullscreen on or off for `id`. Fullscreen covers the whole output, panels and docks included
-    /// (KWin `FullScreenArea`), so the client's size matches the mode it asked for.
+    /// Fullscreen on or off for `id` on the output the window sits on (keyboard and shortcut paths).
     pub fn set_fullscreen_id(&mut self, id: crate::model::WindowId, on: bool) {
-        let output = self.output_rect_of(id);
+        self.set_fullscreen_requested(id, None, on);
+    }
+
+    /// Fullscreen on or off for `id`, on the output `requested` names when it is a live output and
+    /// on the window's own output otherwise. Fullscreen covers the whole output, panels and docks
+    /// included (KWin `FullScreenArea`), so the client's size matches the mode it asked for.
+    pub fn set_fullscreen_requested(
+        &mut self,
+        id: crate::model::WindowId,
+        requested: Option<&str>,
+        on: bool,
+    ) {
+        let (owner, output) = self.fullscreen_target(id, requested);
         // An idempotent request (already fullscreen at this output size) changes nothing, so it
         // must not re-read Dock struts or send another configure.
-        if !self.model.set_fullscreen(id, output, on) {
+        if !self.model.set_fullscreen_on(
+            id,
+            Some(owner.as_str()),
+            output,
+            on,
+            crate::model::FullscreenIntent::Requested,
+        ) {
             return;
         }
         self.refresh_dock_struts();
         self.apply_geometry(id);
+        // Temporary-mode lease (G19): the DRM dispatch decides; default keeps the desktop mode.
+        if on {
+            self.request_mode_lease(id, &owner);
+        } else {
+            self.release_mode_lease(id, crate::mode_lease_queue::EndReason::Unfullscreen);
+        }
+    }
+
+    /// Owner name and full output rect a fullscreen request for `id` resolves to. A name that is not
+    /// a live output is ignored, so the window keeps its own output rather than a primary guess.
+    fn fullscreen_target(
+        &self,
+        id: crate::model::WindowId,
+        requested: Option<&str>,
+    ) -> (String, crate::model::Rect) {
+        let name = match requested {
+            Some(name) if self.layout_outputs.iter().any(|known| known == name) => name,
+            _ => self.window_output_name(id),
+        };
+        (name.to_owned(), self.output_rect_on(name))
     }
 }
 
@@ -1332,6 +1400,8 @@ delegate_seat!(State);
 
 impl PointerConstraintsHandler for State {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        // Recorded before any focus check: the motion path's constraint gate depends on it.
+        self.note_pointer_constraint(surface);
         // A constraint created on the focused surface takes effect at once; its region is checked
         // on the next motion, when the compositor syncs constraints with the pointer position.
         if pointer.current_focus().as_ref() != Some(surface) {
@@ -1382,6 +1452,12 @@ delegate_relative_pointer!(State);
 pub(crate) fn init_pointer_protocols(display: &DisplayHandle) {
     let _constraints = PointerConstraintsState::new::<State>(display);
     let _relative = RelativePointerManagerState::new::<State>(display);
+    // wp_pointer_warp_v1: dispatch lives in cursor_warp.rs. Not kept, like the managers above.
+    let _warp = display.create_global::<
+        State,
+        smithay::reexports::wayland_protocols::wp::pointer_warp::v1::server::wp_pointer_warp_v1::WpPointerWarpV1,
+        _,
+    >(1, ());
 }
 
 impl SelectionHandler for State {
@@ -1463,6 +1539,133 @@ delegate_output!(State);
 delegate_session_lock!(State);
 
 delegate_viewporter!(State);
+
+/// `wp_tearing_control_manager_v1`: per-surface presentation hint. The hint is double buffered in
+/// smithay's cached surface state, so it takes effect at the surface commit. The policy and the DRM
+/// flip decision live in `flamewm_wm_wayland::protocols::tearing`.
+pub(crate) fn init_tearing_global(display: &DisplayHandle) -> GlobalId {
+    display.create_global::<State, WpTearingControlManagerV1, ()>(1, ())
+}
+
+/// One claim flag per surface. smithay's data map cannot remove entries, so the flag is cleared when
+/// the tearing object is destroyed and claimed again by the next object on that surface.
+#[derive(Default)]
+struct TearingClaim(AtomicBool);
+
+impl GlobalDispatch<WpTearingControlManagerV1, ()> for State {
+    fn bind(
+        _state: &mut State,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<WpTearingControlManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<WpTearingControlManagerV1, ()> for State {
+    fn request(
+        _state: &mut State,
+        _client: &Client,
+        manager: &WpTearingControlManagerV1,
+        request: wp_tearing_control_manager_v1::Request,
+        _data: &(),
+        _handle: &DisplayHandle,
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        if let wp_tearing_control_manager_v1::Request::GetTearingControl { id, surface } = request {
+            let claimed = with_states(&surface, |states| {
+                states
+                    .data_map
+                    .get_or_insert_threadsafe(TearingClaim::default)
+                    .0
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            });
+            if !claimed {
+                manager.post_error(
+                    wp_tearing_control_manager_v1::Error::TearingControlExists,
+                    "surface already has a tearing control object",
+                );
+                return;
+            }
+            data_init.init(id, surface);
+        }
+    }
+}
+
+impl Dispatch<WpTearingControlV1, WlSurface> for State {
+    fn request(
+        _state: &mut State,
+        _client: &Client,
+        _resource: &WpTearingControlV1,
+        request: wp_tearing_control_v1::Request,
+        surface: &WlSurface,
+        _handle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, State>,
+    ) {
+        let hint = match request {
+            wp_tearing_control_v1::Request::SetPresentationHint { hint } => hint_from_wire(hint),
+            wp_tearing_control_v1::Request::Destroy => TearingHint::Vsync,
+            _ => return,
+        };
+        with_states(surface, |states| {
+            let mut guard = states.cached_state.get::<TearingCachedState>();
+            guard.pending().hint = hint;
+        });
+    }
+
+    fn destroyed(
+        _state: &mut State,
+        _client: ClientId,
+        _resource: &WpTearingControlV1,
+        surface: &WlSurface,
+    ) {
+        with_states(surface, |states| {
+            if let Some(claim) = states.data_map.get::<TearingClaim>() {
+                claim.0.store(false, Ordering::Release);
+            }
+        });
+    }
+}
+
+/// `wp_security_context_manager_v1`: Flatpak-style sandboxes connect their clients through a
+/// listener socket. The global is hidden from clients that already arrived through one.
+pub(crate) fn init_security_context(display: &DisplayHandle) -> SecurityContextState {
+    SecurityContextState::new::<State, _>(display, |client| {
+        client
+            .get_data::<ClientState>()
+            .is_none_or(|data| matches!(data.kind, ClientKind::Unsandboxed))
+    })
+}
+
+impl SecurityContextHandler for State {
+    fn context_created(&mut self, source: SecurityContextListenerSource, context: SecurityContext) {
+        let kind = ClientKind::Sandboxed(SandboxInfo {
+            engine: context.sandbox_engine,
+            app_id: context.app_id,
+            instance_id: context.instance_id,
+        });
+        let inserted = self
+            .loop_handle
+            .insert_source(source, move |stream, _, state| {
+                let data = std::sync::Arc::new(ClientState {
+                    kind: kind.clone(),
+                    ..Default::default()
+                });
+                if let Err(error) = state.display.insert_client(stream, data) {
+                    eprintln!("flamewm-wayland: sandboxed client rejected: {error}");
+                }
+            });
+        if let Err(error) = inserted {
+            eprintln!("flamewm-wayland: security-context listener not registered: {error}");
+        }
+    }
+}
+
+smithay::delegate_security_context!(State);
 
 smithay::delegate_foreign_toplevel_list!(State);
 

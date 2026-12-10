@@ -512,19 +512,33 @@ thread_local! {
 /// The layout outputs the visible snap ring overlaps now. Empty while hidden, which leaves only the
 /// last-painted outputs to wake, so a hide still repaints the ring's old area.
 pub(super) fn snap_outputs(state: &State) -> Vec<String> {
-    let Some(frame) = state.snap_preview.rect() else {
-        return Vec::new();
-    };
-    names_overlapping(
-        frame,
-        state
-            .layout_outputs
-            .iter()
-            .map(|name| (name.as_str(), state.output_rect_on(name.as_str()))),
-    )
+    // Per-piece wake: a ring wakes only the outputs one of its outline pieces touches, not every
+    // output its bounding box reaches. Empty while hidden, as before.
+    outputs_touching(state, &state.snap_preview.pieces())
 }
 
-/// The names of the outputs whose rect overlaps `frame`, in the order given.
+/// The layout outputs that at least one of `pieces` overlaps, in layout order. The one wake rule for
+/// every overlay outline (snap ring, rubber band), so they cannot disagree about an output.
+pub(super) fn outputs_touching(
+    state: &State,
+    pieces: &[crate::snap_preview::Piece],
+) -> Vec<String> {
+    state
+        .layout_outputs
+        .iter()
+        .filter(|name| {
+            let output = state.output_rect_on(name.as_str());
+            pieces
+                .iter()
+                .any(|&(x, y, w, h)| rects_overlap(output, Rect { x, y, w, h }))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The names of the outputs whose rect overlaps `frame`, in the order given. Test helper only: the wake
+/// paths use `outputs_touching`, which takes the outline pieces.
+#[cfg(test)]
 fn names_overlapping<'a>(
     frame: Rect,
     outputs: impl Iterator<Item = (&'a str, Rect)>,

@@ -225,6 +225,27 @@ fn front_to_back_feed_with<T>(
     found
 }
 
+/// The topmost visible managed window that covers `output` in fullscreen, if any. A fullscreen window
+/// takes its output's full layout rect (`State::output_rect_of`), so the rect comparison is the
+/// per-output decision: a game on another connector returns `None` here. Minimised and other-workspace
+/// windows cover nothing.
+fn covering_fullscreen(state: &State, output: &Output) -> Option<WindowId> {
+    let output_rect = state.output_rect_on(&output.name());
+    state.model.visible_top_first_iter().find(|id| {
+        state
+            .model
+            .get(*id)
+            .is_some_and(|window| window.mode == Mode::Fullscreen && window.rect == output_rect)
+    })
+}
+
+/// Whether the managed item at the walk's current position hides everything below it on its output:
+/// a fullscreen window that covers the whole output is opaque to the stack beneath it, so the Top and
+/// Bottom layers, docks, desktop and lower windows (and their popups) are not walked at all.
+fn hides_everything_below(covering: Option<WindowId>, id: WindowId) -> bool {
+    covering == Some(id)
+}
+
 fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem) -> bool) {
     macro_rules! emit {
         ($item:expr) => {
@@ -233,14 +254,10 @@ fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem
             }
         };
     }
-    // A fullscreen window on top covers the whole output, so panels (Top layers) and docks sit
-    // beneath it, as in KWin: they do not paint or take pointer input over a game.
-    let fullscreen_top = state
-        .model
-        .visible_top_first_iter()
-        .next()
-        .and_then(|id| state.model.get(id))
-        .is_some_and(|window| window.mode == Mode::Fullscreen);
+    // A fullscreen window covering THIS output hides its panels (Top layers) and docks, as in KWin:
+    // they do not paint or take pointer input over a game. Only that output is affected.
+    let covering = covering_fullscreen(state, output);
+    let fullscreen_top = covering.is_some();
     // 1. Overlay layer surfaces always lead; Top layer surfaces follow unless fullscreen covers them.
     {
         let map = layer_map_for_output(output);
@@ -281,13 +298,29 @@ fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem
         let Some(managed) = state.model.get(id) else {
             continue;
         };
+        // The popup offset is in client units. Under a stretched fullscreen parent the client is drawn
+        // scaled, so the offset scales with it (identity when the parent is not stretched).
+        let (sx, sy) = state.window_stretch(id).unwrap_or((1.0, 1.0));
+        // A fitted client sits at its fit origin (centred for fit and integer), not the rect's corner.
+        let (client_x, client_y) = state
+            .client_origin(id)
+            .map_or((managed.rect.x, managed.rect.y), |(x, y)| {
+                (x.round() as i32, y.round() as i32)
+            });
         for (popup, offset) in PopupManager::popups_for_surface(&surface) {
+            let dx = (f64::from(offset.x) * sx).round() as i32;
+            let dy = (f64::from(offset.y) * sy).round() as i32;
             emit!(SceneItem::Popup {
                 surface: popup.wl_surface().clone(),
-                origin: Point::from((managed.rect.x + offset.x, managed.rect.y + offset.y)),
+                origin: Point::from((client_x + dx, client_y + dy)),
             });
         }
         emit!(SceneItem::Managed(id));
+        if hides_everything_below(covering, id) {
+            // The walk is front to back: the rest of this output's stack is hidden beneath an opaque
+            // fullscreen cover, so it is neither built, painted nor hit-tested (FULLSCREEN-HIDDEN).
+            return;
+        }
     }
     // 3b. Under a fullscreen top window, the Top layers and docks that were held back.
     if fullscreen_top {
@@ -663,5 +696,17 @@ mod tests {
             via_visit,
             vec!["unmanaged-0", "managed-3", "unmanaged-1", "managed-7"]
         );
+    }
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::hides_everything_below;
+
+    #[test]
+    fn only_the_covering_fullscreen_window_hides_the_stack_beneath_it() {
+        assert!(hides_everything_below(Some(7), 7));
+        assert!(!hides_everything_below(Some(7), 3));
+        assert!(!hides_everything_below(None, 7));
     }
 }

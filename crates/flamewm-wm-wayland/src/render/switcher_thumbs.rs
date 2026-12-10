@@ -18,6 +18,34 @@ const CAPTURES_PER_FRAME: usize = 1;
 const THUMB_MAX_W: u32 = 160;
 const THUMB_MAX_H: u32 = 100;
 
+/// Re-check cadence while a preview refresh waits out `MIN_REFRESH` (`control/switcher.rs`). One
+/// reactor timer per wait replaces a redraw requested on every frame until the refresh comes due.
+const REFRESH_RECHECK: std::time::Duration = std::time::Duration::from_millis(200);
+
+thread_local! {
+    /// One recheck timer at a time: a commit that arrives while one is armed adds nothing.
+    static REFRESH_RECHECK_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arms the one-shot refresh recheck. Its callback redraws, which runs `serve_switcher_thumbs`
+/// again to promote the refresh that came due. No input is needed to reach that frame.
+fn arm_refresh_recheck(state: &State) {
+    if REFRESH_RECHECK_ARMED.replace(true) {
+        return;
+    }
+    let armed = state.loop_handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(REFRESH_RECHECK),
+        |_, (), state: &mut State| {
+            REFRESH_RECHECK_ARMED.set(false);
+            state.request_redraw();
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        },
+    );
+    if armed.is_err() {
+        REFRESH_RECHECK_ARMED.set(false);
+    }
+}
+
 /// A held lock covers every window: no preview may be read back or published.
 const fn previews_allowed(session_locked: bool) -> bool {
     !session_locked
@@ -25,6 +53,7 @@ const fn previews_allowed(session_locked: bool) -> bool {
 
 /// Renders queued switcher previews, at most `CAPTURES_PER_FRAME` per call. Does nothing when no
 /// switcher is open, so an idle compositor does no extra GPU work. A locked session reads no pixels.
+/// A refresh that is not yet due arms one timer for its due time; it does not redraw every frame.
 pub fn serve_switcher_thumbs(state: &mut State, renderer: &mut GlowRenderer) {
     if !previews_allowed(state.session_locked) {
         return;
@@ -43,8 +72,11 @@ pub fn serve_switcher_thumbs(state: &mut State, renderer: &mut GlowRenderer) {
             Err(error) => eprintln!("flamewm-wayland: switcher preview failed: {error}"),
         }
     }
-    if refreshes_waiting || service.switcher_captures_pending() {
+    if service.switcher_captures_pending() {
+        // Queued captures drain one per frame; the frame itself is the work, not a poll.
         state.request_redraw();
+    } else if refreshes_waiting {
+        arm_refresh_recheck(state);
     }
 }
 
@@ -86,26 +118,57 @@ fn capture_window(
     }))
 }
 
+/// Offscreen textures kept between thumbnail readbacks, keyed by size. Each preview used to allocate
+/// a fresh GL texture; the cache reuses one per thumbnail size. Bounded, so window-size churn cannot
+/// grow it without limit (the oldest entry is evicted first).
+const THUMB_TEXTURE_SLOTS: usize = 8;
+
+thread_local! {
+    static THUMB_TEXTURES: std::cell::RefCell<Vec<((i32, i32), GlesTexture)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the kept value for exactly `size`, if there is one.
+fn take_sized<T>(slots: &mut Vec<((i32, i32), T)>, size: (i32, i32)) -> Option<T> {
+    let index = slots.iter().position(|(kept, _)| *kept == size)?;
+    Some(slots.remove(index).1)
+}
+
+/// Keeps `value` under `size`, evicting the oldest entry once the cache is full.
+fn keep_sized<T>(slots: &mut Vec<((i32, i32), T)>, size: (i32, i32), value: T) {
+    if slots.len() >= THUMB_TEXTURE_SLOTS {
+        slots.remove(0);
+    }
+    slots.push((size, value));
+}
+
 /// Reads back `elements` drawn into a `size` texture. The damage tracker is sized to the thumbnail,
 /// not the output: `OutputDamageTracker::from_output` sets the GL viewport to the output mode, which
 /// squeezes a thumbnail-sized draw into a corner of the texture (the preview came back background only).
-/// Precedent for the sized tracker: `render/dock_backdrop.rs`.
+/// Precedent for the sized tracker: `render/dock_backdrop.rs`. The texture is reused across captures
+/// of the same size; the fresh tracker has no prior damage, so the clear covers every pixel of it.
 fn thumb_pixels(
     renderer: &mut GlowRenderer,
     elements: &[Elem],
     size: Size<i32, Physical>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
-    let mut texture: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?;
+    let key = (size.w, size.h);
+    let mut texture: GlesTexture =
+        match THUMB_TEXTURES.with_borrow_mut(|slots| take_sized(slots, key)) {
+            Some(texture) => texture,
+            None => renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?,
+        };
     let mut tracker = OutputDamageTracker::new(size, 1.0, Transform::Normal);
-    {
-        let mut target = renderer.bind(&mut texture)?;
-        tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
-    }
-    let target = renderer.bind(&mut texture)?;
+    // One bind serves both the draw and the readback of the same framebuffer.
+    let mut target = renderer.bind(&mut texture)?;
+    tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
     let mapping =
         renderer.copy_framebuffer(&target, Rectangle::from_size(buffer_size), Fourcc::Abgr8888)?;
-    Ok(renderer.map_texture(&mapping)?.to_vec())
+    let pixels = renderer.map_texture(&mapping)?.to_vec();
+    drop(target);
+    THUMB_TEXTURES.with_borrow_mut(|slots| keep_sized(slots, key, texture));
+    Ok(pixels)
 }
 
 /// Aspect-fit a source size into the preview box. Never upscales: a source smaller than the box
@@ -138,6 +201,29 @@ mod tests {
         assert!(previews_allowed(false));
     }
 
+    // Budget: one capture per frame, each at most one thumbnail box of RGBA8. A fullscreen game is
+    // scaled on the GPU first, so the readback never grows with the source resolution.
+    #[test]
+    fn preview_readback_budget_is_one_thumbnail_per_frame() {
+        assert_eq!(CAPTURES_PER_FRAME, 1);
+        let bytes_per_frame = CAPTURES_PER_FRAME * THUMB_MAX_W as usize * THUMB_MAX_H as usize * 4;
+        assert_eq!(bytes_per_frame, 160 * 100 * 4);
+        assert!(bytes_per_frame <= 64 * 1024);
+        assert_eq!(
+            thumb_fit(3840, 2160),
+            Some((160, 90)),
+            "a 4K source fits the box"
+        );
+    }
+
+    // The refresh recheck is a bounded one-shot wait, not a per-frame poll. It is at most the
+    // refresh gap, so a waiting refresh still comes due promptly.
+    #[test]
+    fn refresh_recheck_is_a_bounded_one_shot_wait() {
+        assert!(REFRESH_RECHECK <= std::time::Duration::from_millis(200));
+        assert!(REFRESH_RECHECK >= std::time::Duration::from_millis(50));
+    }
+
     #[test]
     fn thumb_fit_never_upscales_and_keeps_aspect() {
         assert_eq!(thumb_fit(0, 10), None);
@@ -145,5 +231,30 @@ mod tests {
         assert_eq!(thumb_fit(640, 400), Some((160, 100)));
         assert_eq!(thumb_fit(300, 200), Some((150, 100)));
         assert_eq!(thumb_fit(1000, 100), Some((160, 16)));
+    }
+
+    #[test]
+    fn kept_textures_are_taken_only_for_their_exact_size() {
+        let mut slots = Vec::new();
+        keep_sized(&mut slots, (160, 100), "wide");
+        keep_sized(&mut slots, (80, 100), "narrow");
+        assert_eq!(take_sized(&mut slots, (120, 100)), None);
+        assert_eq!(take_sized(&mut slots, (80, 100)), Some("narrow"));
+        // A taken entry is gone: the next capture of that size allocates again.
+        assert_eq!(take_sized(&mut slots, (80, 100)), None);
+        assert_eq!(take_sized(&mut slots, (160, 100)), Some("wide"));
+    }
+
+    #[test]
+    fn kept_textures_are_bounded_and_evict_the_oldest() {
+        let mut slots = Vec::new();
+        for width in 0..THUMB_TEXTURE_SLOTS as i32 {
+            keep_sized(&mut slots, (width, 1), width);
+        }
+        keep_sized(&mut slots, (100, 1), 100);
+        assert_eq!(slots.len(), THUMB_TEXTURE_SLOTS);
+        assert_eq!(take_sized(&mut slots, (0, 1)), None, "oldest evicted");
+        assert_eq!(take_sized(&mut slots, (1, 1)), Some(1));
+        assert_eq!(take_sized(&mut slots, (100, 1)), Some(100));
     }
 }

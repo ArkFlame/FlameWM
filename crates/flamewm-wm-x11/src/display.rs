@@ -88,6 +88,14 @@ pub(crate) fn empty_randr_resources() -> (u32, Vec<u32>, Vec<randr::ModeInfo>) {
     (0, Vec::new(), Vec::new())
 }
 
+impl X11Desktop {
+    /// Outputs the user asked to change since the last call. The WM adopts them as the desktop
+    /// baseline so a stale saved topology never overrides a user change made during a game.
+    pub(crate) fn take_user_mode_outputs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.user_mode_outputs)
+    }
+}
+
 impl DisplayPort for X11Desktop {
     fn display_snapshot(&self) -> FlameResult<DisplaySnapshot> {
         // RandR is optional: without it the WM must still start. Blast radius: no
@@ -223,14 +231,17 @@ impl DisplayPort for X11Desktop {
         })
     }
     fn apply_mode(&mut self, output_name: &OutputId, mode: ModeId) -> FlameResult<TransactionId> {
-        shared::apply_mode(
+        let transaction = shared::apply_mode(
             &self.conn,
             self.root,
             &mut self.pending_mode,
             &mut self.next_transaction,
             output_name,
             mode,
-        )
+        )?;
+        // A user request: the WM adopts this output's new mode as the desktop, even during a game hold.
+        self.user_mode_outputs.push(output_name.as_str().to_owned());
+        Ok(transaction)
     }
     fn keep_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
         if self.pending_mode.map(|p| p.transaction) != Some(transaction) {

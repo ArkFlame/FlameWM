@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# Bounded nested-Xephyr frame sequence for the fullscreen / Alt+Tab acceptance run.
+# Sequence: other window (windowed grid client) -> game (grid client, --mode/--size) ->
+# frame 01 game -> Alt+Tab HELD (frame 02 switcher) -> release (frame 03 other window) ->
+# Alt+Tab tap back (frame 04 game). Every frame is saved as PNG and checked by landmarks.
+# Exit: 0 all assertions pass, 1 an assertion failed, 2 usage, 3 environment blocked.
+set -Eeuo pipefail
+
+usage(){
+  cat <<'EOF'
+Usage: scripts/fullscreen-frames [--mode windowed|fullscreen|or] [--size WxH] [--screen WxH]
+                                 [--aspect fit|stretch] [--out DIR] [--dry-run] [-h|--help]
+
+Defaults: --mode fullscreen --size 640x480 --screen 1280x720 --aspect fit
+          --out /run/media/linsaftw/SDD/work/fullscreen-evidence/<date>/<time>-<mode>-<size>
+
+Env:
+  FULLSCREEN_GRID_BIN   grid client binary (default .target/release/fullscreen-grid)
+  FRAMES_TIMEOUT        whole-run bound in seconds (default 150)
+  FRAMES_MARKER         corner marker RGB (default 255,0,255; contract with grid client)
+  FRAMES_TOL            per-channel tolerance for marker/colour match (default 40)
+  FRAMES_SWITCH_BOX     switcher title box x%,y%,w%,h% (default 30,42,40,8; tune to layout)
+  FRAMES_DISPLAY        nested display, e.g. :120 (default: first free from :97)
+Needs: Xephyr xdpyinfo xprop xwininfo import(ImageMagick) cc+libXtst (builds scripts/xinject.c) setsid timeout awk.
+Input and waits go through scripts/xinject.c (XTEST + inotify/select); xdotool is not used.
+EOF
+}
+
+MODE=fullscreen SIZE=640x480 SCREEN=1280x720 ASPECT=fit OUT="" DRY=0
+while (( $# )); do
+  case "$1" in
+    --mode) MODE=${2:?}; shift 2 ;;
+    --size) SIZE=${2:?}; shift 2 ;;
+    --screen) SCREEN=${2:?}; shift 2 ;;
+    --aspect) ASPECT=${2:?}; shift 2 ;;
+    --out) OUT=${2:?}; shift 2 ;;
+    --dry-run) DRY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; echo "FULLSCREEN-FRAMES: unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+case "$MODE" in windowed|fullscreen|or) ;; *) echo "bad --mode $MODE" >&2; exit 2 ;; esac
+case "$ASPECT" in fit|stretch) ;; *) echo "bad --aspect $ASPECT" >&2; exit 2 ;; esac
+[[ $SIZE =~ ^[0-9]+x[0-9]+$ && $SCREEN =~ ^[0-9]+x[0-9]+$ ]] || { echo "--size/--screen must be WxH" >&2; exit 2; }
+
+# Whole-run watchdog: re-exec once under timeout so no step can hang the machine.
+if [[ "${FRAMES_INNER:-0}" != 1 ]]; then
+  export FRAMES_INNER=1
+  exec timeout --kill-after=10 "${FRAMES_TIMEOUT:-150}" "$0" "$@"
+fi
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+GRID="${FULLSCREEN_GRID_BIN:-$ROOT/.target/release/fullscreen-grid}"
+MARKER="${FRAMES_MARKER:-255,0,255}"
+TOL="${FRAMES_TOL:-40}"
+SWBOX="${FRAMES_SWITCH_BOX:-30,42,40,8}"
+IM=convert; command -v magick >/dev/null && IM=magick
+
+blocked(){ echo "FULLSCREEN-FRAMES: ENVIRONMENT-BLOCKED: $*" >&2; exit 3; }
+for tool in Xephyr xdpyinfo xprop xwininfo import setsid awk cc; do
+  command -v "$tool" >/dev/null || blocked "$tool missing (Debian/Ubuntu: xserver-xephyr x11-utils x11-apps imagemagick build-essential)"
+done
+# Build the XTEST/readiness helper once into .target/ (gitignored build dir); rebuilt when the source is newer.
+XINJECT="${FRAMES_XINJECT_BIN:-$ROOT/.target/xinject}"
+if [[ -z "${FRAMES_XINJECT_BIN:-}" && ( ! -x "$XINJECT" || "$ROOT/scripts/xinject.c" -nt "$XINJECT" ) ]]; then
+  mkdir -p "$(dirname "$XINJECT")"
+  cc -O2 -Wall -o "$XINJECT.tmp" "$ROOT/scripts/xinject.c" $(pkg-config --cflags --libs x11 xtst 2>/dev/null || echo '-lX11 -lXtst') -lm \
+    || blocked "cannot build scripts/xinject.c (needs libX11-dev libXtst-dev)"
+  mv -f "$XINJECT.tmp" "$XINJECT"
+fi
+[[ -x "$XINJECT" ]] || blocked "xinject helper missing: $XINJECT"
+[[ -x "$ROOT/scripts/xephyr" ]] || blocked "scripts/xephyr missing"
+[[ -x "$GRID" ]] || blocked "grid client not built: $GRID (tests/fullscreen-grid owner must build it; no cargo here)"
+for bin in flamewm flamewm-desktop flamewm-shell; do
+  [[ -x "$ROOT/.target/release/$bin" ]] || blocked "FlameWM binary missing: .target/release/$bin (build it with the lead's cargo owner)"
+done
+
+DATE="$(date +%F)"; STAMP="$(date +%H%M%S)"
+RUN="${OUT:-/run/media/linsaftw/SDD/work/fullscreen-evidence/$DATE/$STAMP-$MODE-$SIZE}"
+mkdir -p "$RUN/diag"
+SUMMARY="$RUN/summary.txt"; : >"$SUMMARY"
+log(){ printf '%s\n' "$*" | tee -a "$SUMMARY"; }
+
+if [[ -n "${FRAMES_DISPLAY:-}" ]]; then DPY="$FRAMES_DISPLAY"; else
+  DPY=""; for n in $(seq 97 140); do
+    if [[ ! -e /tmp/.X$n-lock && ! -e /tmp/.X11-unix/X$n ]]; then DPY=":$n"; break; fi
+  done
+  [[ -n "$DPY" ]] || blocked "no free display in :97-:140"
+fi
+
+if (( DRY )); then
+  log "DRY-RUN ok: mode=$MODE size=$SIZE screen=$SCREEN aspect=$ASPECT display=$DPY grid=$GRID out=$RUN"
+  exit 0
+fi
+
+PIDS=(); HPID=""
+cleanup(){
+  local p
+  for p in "${PIDS[@]:-}"; do [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true; done
+  if [[ -n "$HPID" ]]; then kill -TERM -- "-$HPID" 2>/dev/null || true; fi
+  # Bounded wait for the harness to exit (tail --pid returns on exit; no shell sleep loop).
+  [[ -n "$HPID" ]] && timeout 4 tail --pid="$HPID" -f /dev/null 2>/dev/null || true
+  [[ -n "$HPID" ]] && kill -KILL -- "-$HPID" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+diag(){
+  { echo "== root tree"; DISPLAY=$DPY xwininfo -root -tree 2>&1 | head -80
+    echo "== root props"; DISPLAY=$DPY xprop -root _NET_SUPPORTING_WM_CHECK _NET_ACTIVE_WINDOW _NET_CLIENT_LIST _NET_WM_STATE 2>&1
+  } >"$RUN/diag/$1.txt" 2>&1 || true
+}
+fail_run(){ log "FAIL $*"; diag failure; log "RESULT FAIL"; exit 1; }
+
+# 1. Nested FlameWM session on its own Xephyr display (no cargo; prebuilt .target/release).
+echo "[frames] starting nested session on $DPY screen=$SCREEN out=$RUN" | tee -a "$SUMMARY"
+env FLAMEWM_XEPHYR_DISPLAY="$DPY" FLAMEWM_XEPHYR_SCREEN="$SCREEN" FLAMEWM_XEPHYR_BUILD=0 \
+    FLAMEWM_XEPHYR_OUTPUT_DIR="$RUN/harness" FLAMEWM_XEPHYR_CANARY=0 FLAMEWM_XEPHYR_PRIVATE_DBUS=1 \
+  setsid "$ROOT/scripts/xephyr" >"$RUN/harness.log" 2>&1 &
+HPID=$!
+# Readiness: WM owns the root (_NET_SUPPORTING_WM_CHECK). Bounded at 60 s; stops early if the harness dies.
+# Event-driven, no polling: wait for the X socket (inotify), then block on the root property
+# change (xprop -spy). The one-shot read covers a WM that already claimed the root.
+ready=0
+"$XINJECT" --display "$DPY" wait-x 60000 2>/dev/null && {
+  if DISPLAY=$DPY xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'; then ready=1
+  elif timeout 60 xprop -display "$DPY" -root -spy _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q -m1 'window id'; then ready=1
+  fi
+}
+(( ready )) || fail_run "nested WM never claimed the root (see $RUN/harness.log)"
+log "PASS wm-ready root claimed on $DPY"
+
+grid_window(){ # $1 pid, returns when a visible window of that pid maps
+  timeout 25 "$XINJECT" --display "$DPY" wait-map "$1" 20000 >/dev/null 2>&1
+}
+cap(){ DISPLAY=$DPY $IM import -window root "$RUN/$1.png" 2>/dev/null || fail_run "capture $1 failed"; }
+
+# 2. Other window (windowed) first, then the game client so it holds focus.
+DISPLAY=$DPY "$GRID" --mode windowed --size 640x480 >"$RUN/other.log" 2>&1 &
+OTHER=$!; PIDS+=("$OTHER")
+grid_window "$OTHER" || fail_run "other window never mapped (see other.log)"
+DISPLAY=$DPY "$GRID" --mode "$MODE" --size "$SIZE" >"$RUN/game.log" 2>&1 &
+GAME=$!; PIDS+=("$GAME")
+grid_window "$GAME" || fail_run "game window never mapped (see game.log)"
+sleep 2  # fixed paint settle, not a poll
+
+# 3. Frame sequence (Alt held across frame 02; settles are fixed delays).
+cap 01-game
+# Alt stays down only while the injector process lives, so it is held open on a FIFO: Alt down,
+# Tab tap, then hold-stdin blocks (bounded 30 s) until the capture closes the write end; then Alt up.
+ALTFIFO="$RUN/alt.fifo"; mkfifo "$ALTFIFO"
+"$XINJECT" --display "$DPY" key down alt key down Tab key up Tab hold-stdin 30000 key up alt \
+  <"$ALTFIFO" >"$RUN/xinject-alt.log" 2>&1 &
+XI=$!; PIDS+=("$XI")
+exec 9>"$ALTFIFO"
+cap 02-switcher
+exec 9>&-
+wait "$XI" || fail_run "alt+Tab injector failed (see xinject-alt.log)"
+sleep 1  # fixed settle after Alt release (paint, not readiness)
+cap 03-other
+timeout 10 "$XINJECT" --display "$DPY" chord alt+Tab 0 || fail_run "alt+Tab tap injector failed"
+sleep 1.5  # fixed settle after the tap
+cap 04-game-return
+
+# 4. Landmark assertions.
+read -r W H < <(DISPLAY= $IM identify -format '%w %h\n' "$RUN/01-game.png" | head -1)
+[[ "$W" == "${SCREEN%x*}" && "$H" == "${SCREEN#*x}" ]] || fail_run "frame ${W}x${H} != screen $SCREEN"
+sw=${SIZE%x*}; sh=${SIZE#*x}
+# Expected content rectangle inside the output (fit keeps aspect, stretch fills).
+if [[ "$ASPECT" == stretch ]] || (( sw * H == sh * W )); then cw=$W; ch=$H
+elif (( sw * H > sh * W )); then cw=$W; ch=$(( sh * W / sw ))
+else ch=$H; cw=$(( sw * H / sh )); fi
+ox=$(( (W - cw) / 2 )); oy=$(( (H - ch) / 2 ))
+log "geometry screen=${W}x${H} size=$SIZE aspect=$ASPECT content=${cw}x${ch}+${ox}+${oy}"
+
+px(){ # $1 file $2 x $3 y -> "r g b"
+  $IM "$1" -crop 1x1+$2+$3 +repage -format '%[fx:int(255*r)] %[fx:int(255*g)] %[fx:int(255*b)]' info: 2>/dev/null
+}
+near(){ # "r g b" vs "r g b" tolerance
+  local a=($1) b=($2) i
+  for i in 0 1 2; do local d=$(( a[i] - b[i] )); (( d < 0 )) && d=$(( -d )); (( d <= TOL )) || return 1; done
+}
+dark(){ local a=($1); (( a[0] < 16 && a[1] < 16 && a[2] < 16 )); }
+coverage(){ # fraction of non-black pixels on a 64x36 downscale
+  $IM "$1" -resize 64x36! -depth 8 txt:- 2>/dev/null | awk -F'#' 'NR>1 && NF>1 {
+      hex=substr($2,1,6); n=0; for(i=1;i<=6;i+=2){c=index("0123456789ABCDEF",substr(hex,i,1))-1; d=index("0123456789ABCDEF",substr(hex,i+1,1))-1; n=n*256+(c*16+d)}
+      # channel max
+      r=int(n/65536); g=int((n%65536)/256); b=n%256; m=r; if(g>m)m=g; if(b>m)m=b;
+      t++; if(m>=16) nb++ } END { if(t) printf "%.4f", nb/t; else print 0 }'
+}
+check(){ # name cond-exit-status detail
+  if [[ $2 == 0 ]]; then log "PASS $1 $3"; else log "FAIL $1 $3"; FAILS=$(( ${FAILS:-0} + 1 )); fi
+}
+FAILS=0
+MR=$(echo "$MARKER" | cut -d, -f1); MG=$(echo "$MARKER" | cut -d, -f2); MB=$(echo "$MARKER" | cut -d, -f3)
+MARK="$MR $MG $MB"
+
+game_checks(){ # $1 frame file, $2 label
+  local f="$RUN/$1.png" cov exp_cov
+  local -a corners=("$((ox+2)) $((oy+2))" "$((ox+cw-3)) $((oy+2))" "$((ox+2)) $((oy+ch-3))" "$((ox+cw-3)) $((oy+ch-3))")
+  if [[ "$MODE" != windowed ]]; then
+    local ok=0 c p
+    for c in "${corners[@]}"; do p=$(px "$f" $c); near "$p" "$MARK" || ok=1; done
+    check "$2.corner-markers" "$ok" "corners at content rect (inset 2px) match marker $MARKER"
+    # Bars only where letterboxed: edge midpoints must be dark exactly on the bar axis.
+    ok=0; local mx=$(( W/2 )) my=$(( H/2 )) dl dr dt db
+    dl=$(px "$f" 1 $my); dr=$(px "$f" $((W-2)) $my); dt=$(px "$f" $mx 1); db=$(px "$f" $mx $((H-2)))
+    local want_lr=0 want_tb=0; (( cw < W )) && want_lr=1; (( ch < H )) && want_tb=1
+    if (( want_lr )); then dark "$dl" && dark "$dr" || ok=1; else ! dark "$dl" && ! dark "$dr" || ok=1; fi
+    if (( want_tb )); then dark "$dt" && dark "$db" || ok=1; else ! dark "$dt" && ! dark "$db" || ok=1; fi
+    check "$2.bars" "$ok" "letterbox bars lr=$want_lr tb=$want_tb edge-mid L=[$dl] R=[$dr] T=[$dt] B=[$db]"
+  fi
+  cov=$(coverage "$f")
+  exp_cov=$(awk -v a=$cw -v b=$ch -v w=$W -v h=$H 'BEGIN{printf "%.4f", (a*b)/(w*h)*0.9-0.02}')
+  check "$2.coverage" "$(awk -v c=$cov -v e=$exp_cov 'BEGIN{print (c>=e)?0:1}')" "non-black coverage=$cov need>=$exp_cov (small top-left box fails)"
+}
+
+if [[ "$MODE" != windowed ]]; then
+  game_checks 01-game game01
+  game_checks 04-game-return game04
+else
+  log "INFO windowed game: fullscreen landmark geometry checks skipped"
+fi
+
+# Switcher: indicator changes frame vs game, and the title box is non-uniform.
+ae(){ { compare -metric AE -fuzz 6% "$RUN/$1.png" "$RUN/$2.png" "$RUN/diff-$2.png" 2>&1 || true; } | awk '{print $1}'; }
+d=$(ae 01-game 02-switcher); d=${d%%.*}; d=${d:-0}
+check "switcher.indicator" "$(( d >= W*H/200 ? 0 : 1 ))" "AE diff game vs switcher=$d need>=$((W*H/200)) (>=0.5% px)"
+read -r bx by bw bh <<<"$(echo "$SWBOX" | tr , ' ')"
+X=$(( W*bx/100 )); Y=$(( H*by/100 )); BW=$(( W*bw/100 )); BH=$(( H*bh/100 ))
+bright=$($IM "$RUN/02-switcher.png" -crop ${BW}x${BH}+$X+$Y +repage -colorspace Gray -threshold 50% -format '%[fx:mean]' info: 2>/dev/null)
+ok=$(awk -v b="$bright" 'BEGIN{print (b>0.01 && b<0.99)?0:1}')
+check "switcher.title-box" "$ok" "title box ${BW}x${BH}+$X+$Y bright-fraction=$bright need 0.01..0.99 (non-uniform text)"
+for f in 02-switcher 03-other; do
+  cov=$(coverage "$RUN/$f.png")
+  case "$f" in 03-other) check "other.visible" "$(awk -v c=$cov 'BEGIN{print (c>0.05)?0:1}')" "$f coverage=$cov need>0.05 (windowed other client drawn)";; esac
+done
+d=$(ae 01-game 04-game-return); d=${d%%.*}; d=${d:-0}
+log "INFO game-return vs game01 AE=$d px (informational; grid may animate)"
+
+diag final
+if (( FAILS > 0 )); then log "RESULT FAIL fails=$FAILS evidence=$RUN"; exit 1; fi
+log "RESULT PASS evidence=$RUN (human read of every PNG still required)"
+exit 0

@@ -849,4 +849,26 @@ mod tests {
         assert_eq!(rounded_mask_spans(4, 2, 0), vec![(0, 0, 4), (1, 0, 4)]);
         assert_eq!(rounded_mask_spans(0, 8, 4).len(), 0);
     }
+
+    /// Regression (fullscreen input holes): a fullscreen client has no titlebar, so its mask must be
+    /// built with titlebar 0. With the global titlebar (31) the mask stopped 32 rows short and the
+    /// bottom corner presses at y=753 of a 1280x756 client never reached it.
+    #[test]
+    fn fullscreen_client_mask_covers_bottom_corner_rows() {
+        let rects = client_rounded_rectangles(1280, 756, 0, 0, 0, 1, true);
+        assert!(
+            covers(&rects, 2, 753),
+            "bottom-left press row must be inside the client"
+        );
+        assert!(
+            covers(&rects, 1277, 753),
+            "bottom-right press row must be inside the client"
+        );
+        assert!(covers(&rects, 640, 2));
+        let wrong = client_rounded_rectangles(1280, 756, 31, 0, 0, 1, true);
+        assert!(
+            !covers(&wrong, 2, 753),
+            "a titlebar-sized mask is the bug being fixed"
+        );
+    }
 }

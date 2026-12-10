@@ -1,5 +1,5 @@
 use super::*;
-use crate::entry::settings_values::{accent_color, percent_alpha, setting_percent};
+use crate::entry::settings_values::accent_color;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -175,7 +175,7 @@ pub(super) fn end_rubber_gesture(state: &mut DesktopState) {
 }
 
 /// Moves the selection to `rubber`'s hit set, flipping only the items whose membership changed.
-/// `on_toggle(slot, selected)` runs once per changed item and is the only place visuals mutate.
+/// `on_toggle(item, selected)` runs once per changed item and is the only place visuals mutate.
 ///
 /// With a valid basis (the band last applied, same selection size) only the items in the buckets of
 /// the old and new rect are visited: any other item intersects neither, so its membership is
@@ -185,7 +185,7 @@ fn diff_rubber_hits(
     items: &[RubberItem],
     selection: &mut SelectionModel,
     rubber: Rect,
-    mut on_toggle: impl FnMut(&str, bool) -> Result<(), String>,
+    mut on_toggle: impl FnMut(&RubberItem, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     // Every item of a snapshot shares its index; no items means no hit can change.
     let Some(first) = items.first() else {
@@ -209,7 +209,7 @@ fn diff_rubber_hits(
         } else {
             selection.deselect(&item.id);
         }
-        if let Err(error) = on_toggle(item.slot, hit) {
+        if let Err(error) = on_toggle(item, hit) {
             outcome = Err(error);
             break;
         }
@@ -229,25 +229,31 @@ pub(super) fn apply_rubber_hits(
     state: &mut DesktopState,
     rubber: Rect,
 ) -> Result<(), String> {
-    // Resolve the selection style once per update, not once per toggled item.
+    // Resolve the outline accent once per update, not once per toggled item.
     update_rubber_selection(
         document,
         &state.rubber_items,
         &mut state.selection,
+        &mut state.selection_visuals,
         rubber,
-        selection_style(&state.settings),
+        selection_accent(&state.settings),
     )
 }
 
 /// Applies one rect against the frozen items. An equal rect is a complete no-op: its hit set,
 /// selection and overlay are already current, so repeated identical motion and a trailing release
 /// skip the scan instead of re-testing every tile.
+///
+/// `visuals` is the outline snapshot. Each toggled tile is recorded in it as it is painted, so the
+/// next `sync_selection_visuals` sees the snapshot agree with the selection and does not rescan
+/// every item. A failed tile write drops the snapshot, forcing a full repaint on the next sync.
 pub(super) fn update_rubber_selection(
     document: &mut impl UiDocumentAccess,
     items: &[RubberItem],
     selection: &mut SelectionModel,
+    visuals: &mut Option<SelectionVisuals>,
     rect: Rect,
-    style: (u8, UiColor),
+    accent: UiColor,
 ) -> Result<(), String> {
     selection.set_rubber(rect);
     let Some(first) = items.first() else {
@@ -262,60 +268,58 @@ pub(super) fn update_rubber_selection(
         rubber_noop_hit();
         return Ok(());
     }
-    let (fill_alpha, accent) = style;
     let _scan = rubber_scan_point().start();
-    diff_rubber_hits(items, selection, rect, |slot, selected| {
-        sync_item_selection(document, slot, selected, fill_alpha, accent)
+    diff_rubber_hits(items, selection, rect, |item, selected| {
+        if let Err(error) = sync_item_selection(document, item.slot, selected, accent) {
+            *visuals = None;
+            return Err(error);
+        }
+        if let Some(projected) = visuals.as_mut() {
+            if selected {
+                projected.selected.insert(item.id.clone());
+            } else {
+                projected.selected.remove(&item.id);
+            }
+        }
+        Ok(())
     })
 }
 
-fn selection_style(settings: &SettingsSnapshot) -> (u8, UiColor) {
-    (
-        percent_alpha(setting_percent(settings, "DesktopSelectionFillOpacity", 20)),
-        accent_color(settings),
-    )
+/// Outline colour of a selected tile. Selection draws no fill: a tile fill paints over the icon and
+/// costs a background write per toggled tile, so the setting is no longer read.
+fn selection_accent(settings: &SettingsSnapshot) -> UiColor {
+    accent_color(settings)
 }
 
+/// Writes one tile's outline. Selection is outline-only, so a tile takes one border write and
+/// never a background write.
 fn sync_item_selection(
     document: &mut impl UiDocumentAccess,
     slot: &str,
     selected: bool,
-    fill_alpha: u8,
     accent: UiColor,
 ) -> Result<(), String> {
     if selected {
-        document.background(
-            slot,
-            UiColor {
-                a: fill_alpha,
-                ..accent
-            },
-        )?;
-        rubber_write_hit();
         document.border(slot, UiColor { a: 0xdd, ..accent })?;
-        rubber_write_hit();
-        Ok(())
     } else {
-        document.background_clear(slot)?;
-        rubber_write_hit();
         document.border_clear(slot)?;
-        rubber_write_hit();
-        Ok(())
     }
+    rubber_write_hit();
+    Ok(())
 }
 
-/// Repaints the selected-tile chrome only for items whose selection state changed, or every
-/// selected tile when the selection style changed. A sync whose inputs equal the last projected
-/// snapshot issues no document writes and clones nothing.
+/// Repaints the selected-tile outline only for items whose selection state changed, or every
+/// selected tile when the accent changed. A sync whose inputs equal the last snapshot issues no
+/// document writes and clones nothing.
 pub(super) fn sync_selection_visuals(
     document: &mut impl UiDocumentAccess,
     state: &mut DesktopState,
 ) -> Result<(), String> {
-    let (fill_alpha, accent) = selection_style(&state.settings);
+    let accent = selection_accent(&state.settings);
     let previous = std::mem::take(&mut state.selection_visuals);
     let style_changed = previous
         .as_ref()
-        .is_none_or(|projected| projected.fill_alpha != fill_alpha || projected.accent != accent);
+        .is_none_or(|projected| projected.accent != accent);
     if !style_changed
         && previous
             .as_ref()
@@ -324,8 +328,8 @@ pub(super) fn sync_selection_visuals(
         state.selection_visuals = previous;
         return Ok(());
     }
-    // First pass has no snapshot: rewrite every slot so the template's initial state is not
-    // trusted, exactly like the previous unconditional pass.
+    // First pass has no snapshot: clear the fill and rewrite every outline so the template's
+    // initial state is not trusted.
     let first_pass = previous.is_none();
     for (index, item) in state.model.items().enumerate() {
         let selected = state.selection.selected().contains(&item.id);
@@ -336,11 +340,13 @@ pub(super) fn sync_selection_visuals(
             continue;
         }
         let slot = projection::item_slot_id(index);
-        sync_item_selection(document, slot, selected, fill_alpha, accent)?;
+        if first_pass {
+            document.background_clear(slot)?;
+        }
+        sync_item_selection(document, slot, selected, accent)?;
     }
     let selected_now = state.selection.selected().clone();
     state.selection_visuals = Some(SelectionVisuals {
-        fill_alpha,
         accent,
         selected: selected_now,
     });
@@ -907,6 +913,8 @@ mod rubber_tests {
     #[derive(Default)]
     struct CountingDoc {
         writes: usize,
+        /// Background (fill) writes of any kind. Selection is outline-only, so this stays zero.
+        fills: usize,
     }
 
     impl UiDocumentAccess for CountingDoc {
@@ -941,6 +949,7 @@ mod rubber_tests {
         }
         fn background(&mut self, _id: &str, _color: UiColor) -> Result<(), String> {
             self.writes += 1;
+            self.fills += 1;
             Ok(())
         }
         fn border(&mut self, _id: &str, _color: UiColor) -> Result<(), String> {
@@ -952,6 +961,7 @@ mod rubber_tests {
         }
         fn background_clear(&mut self, _id: &str) -> Result<(), String> {
             self.writes += 1;
+            self.fills += 1;
             Ok(())
         }
         fn border_clear(&mut self, _id: &str) -> Result<(), String> {
@@ -984,16 +994,13 @@ mod rubber_tests {
         }
     }
 
-    fn test_style() -> (u8, UiColor) {
-        (
-            51,
-            UiColor {
-                r: 61,
-                g: 91,
-                b: 255,
-                a: 51,
-            },
-        )
+    fn test_accent() -> UiColor {
+        UiColor {
+            r: 61,
+            g: 91,
+            b: 255,
+            a: 51,
+        }
     }
 
     fn update(
@@ -1002,7 +1009,7 @@ mod rubber_tests {
         selection: &mut SelectionModel,
         rect: Rect,
     ) {
-        update_rubber_selection(document, items, selection, rect, test_style())
+        update_rubber_selection(document, items, selection, &mut None, rect, test_accent())
             .expect("rubber update");
     }
 
@@ -1020,15 +1027,151 @@ mod rubber_tests {
 
         update(&mut document, &items, &mut selection, filled);
         assert_eq!(selection.selected().len(), 100);
+        assert_eq!(document.writes, 100, "one border write per hit tile");
         assert_eq!(
-            document.writes, 200,
-            "one background and one border per hit tile"
+            document.fills, 0,
+            "selection is outline-only: no fill writes"
         );
 
         update(&mut document, &items, &mut selection, empty);
         assert!(selection.selected().is_empty());
-        assert_eq!(document.writes, 400, "clearing writes two props per tile");
+        assert_eq!(
+            document.writes, 200,
+            "clearing writes one border clear per tile"
+        );
+        assert_eq!(document.fills, 0, "clearing never touches the fill");
         eprintln!("BENCH marquee_empty_filled_writes={}", document.writes);
+    }
+
+    #[test]
+    fn marquee_keeps_outline_snapshot_in_step_so_sync_does_not_rewrite() {
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        let mut visuals = Some(SelectionVisuals {
+            accent: test_accent(),
+            selected: BTreeSet::new(),
+        });
+        let filled = Rect::new(0, 0, 200, 200);
+        update_rubber_selection(
+            &mut document,
+            &items,
+            &mut selection,
+            &mut visuals,
+            filled,
+            test_accent(),
+        )
+        .expect("rubber update");
+        let snapshot = visuals.as_ref().expect("snapshot kept on success");
+        assert_eq!(
+            &snapshot.selected,
+            selection.selected(),
+            "snapshot tracks every toggle, so a following sync sees no change"
+        );
+
+        // A band that moves across tiles keeps the snapshot equal after every step.
+        for step in 0..60 {
+            let rect = Rect::new(step * 3, 0, 40, 20);
+            update_rubber_selection(
+                &mut document,
+                &items,
+                &mut selection,
+                &mut visuals,
+                rect,
+                test_accent(),
+            )
+            .expect("rubber step");
+            assert_eq!(
+                &visuals.as_ref().expect("kept").selected,
+                selection.selected()
+            );
+        }
+    }
+
+    #[test]
+    fn marquee_failed_tile_write_drops_snapshot_for_full_repaint() {
+        struct FailingDoc;
+        impl UiDocumentAccess for FailingDoc {
+            fn text(&mut self, _id: &str, _text: String) -> Result<(), String> {
+                Ok(())
+            }
+            fn image_rgb8(&mut self, _id: &str, _image: RuntimeImage) -> Result<(), String> {
+                Ok(())
+            }
+            fn image_rgba8(&mut self, _id: &str, _image: RuntimeImage) -> Result<(), String> {
+                Ok(())
+            }
+            fn visible(&mut self, _id: &str, _visible: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn toggle(&mut self, _t: &str, _k: &str, _c: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn position(&mut self, _id: &str, _l: f32, _t: f32) -> Result<(), String> {
+                Ok(())
+            }
+            fn size(&mut self, _id: &str, _w: f32, _h: f32) -> Result<(), String> {
+                Ok(())
+            }
+            fn background(&mut self, _id: &str, _color: UiColor) -> Result<(), String> {
+                Ok(())
+            }
+            fn border(&mut self, _id: &str, _color: UiColor) -> Result<(), String> {
+                Err("refused".to_owned())
+            }
+            fn foreground(&mut self, _id: &str, _color: UiColor) -> Result<(), String> {
+                Ok(())
+            }
+            fn background_clear(&mut self, _id: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn border_clear(&mut self, _id: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn foreground_clear(&mut self, _id: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn font_size(&mut self, _id: &str, _size: f32) -> Result<(), String> {
+                Ok(())
+            }
+            fn font_weight(&mut self, _id: &str, _weight: u16) -> Result<(), String> {
+                Ok(())
+            }
+            fn overflow(
+                &mut self,
+                _id: &str,
+                _x: flamewm_ui_document::Overflow,
+                _y: flamewm_ui_document::Overflow,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn layer(
+                &mut self,
+                _id: &str,
+                _layer: flamewm_ui_core::style::UiLayer,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let items = grid_items();
+        let mut selection = SelectionModel::default();
+        let mut visuals = Some(SelectionVisuals {
+            accent: test_accent(),
+            selected: BTreeSet::new(),
+        });
+        let result = update_rubber_selection(
+            &mut FailingDoc,
+            &items,
+            &mut selection,
+            &mut visuals,
+            Rect::new(0, 0, 200, 200),
+            test_accent(),
+        );
+        assert!(result.is_err());
+        assert!(
+            visuals.is_none(),
+            "a refused write forces a full repaint next sync"
+        );
     }
 
     #[test]
@@ -1046,7 +1189,8 @@ mod rubber_tests {
             match document.writes - before {
                 0 => stable_steps += 1,
                 n => {
-                    assert_eq!(n % 2, 0, "each tile takes a background and a border");
+                    assert!(n >= 1, "a changed step writes its tiles");
+                    assert_eq!(document.fills, 0, "outline-only selection never fills");
                     changed_steps += 1;
                 }
             }
@@ -1143,8 +1287,8 @@ mod rubber_tests {
         assert!(!expected.contains("item-000") && !expected.contains("item-010"));
         assert_eq!(
             document.writes - before,
-            6,
-            "three crossed tiles, two writes each"
+            3,
+            "three crossed tiles, one outline write each (selection is outline-only)"
         );
         eprintln!("BENCH marquee_overlap_writes={}", document.writes - before);
     }

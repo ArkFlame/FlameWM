@@ -16,10 +16,15 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use flamewm_api::format::human_size;
 use flamewm_api::settings::SettingsSnapshot;
 use flamewm_archiver::{ArchiveError, CancelToken, Entry, Format, Kind, Progress, Summary, list};
+use flamewm_control_core::{ControlRequest, ControlResponse};
+use flamewm_control_dbus::ControlClient;
+use flamewm_dbus_reactor::BusKind;
+use flamewm_ui_core::glass;
 use flamewm_ui_core::surface::surface_fill;
 use flamewm_ui_x11::{
     UiActionEvent, UiActionPhase, UiColor, UiControllerEvent, UiDocumentAccess, UiKeyEvent,
@@ -30,10 +35,86 @@ use flamewm_ui_x11::{
 const UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-archiver.rwr"));
 const WIDTH: u32 = 560;
 const HEIGHT: u32 = 520;
-/// Rows of the entry list; must match the `row-N` elements in `ui/archiver/archiver.html`.
+/// Most entry slots the document has; `ui/archiver/archiver.html` declares `row-0` to `row-11`.
 const ROWS: usize = 12;
-/// Width of the progress track in logical px; must match `.track` in `ui/archiver/archiver.css`.
-const TRACK_PX: f32 = 260.0;
+/// Geometry the stylesheet fixes, in logical px. Must match `.list`, `.row`, `.footer` and `.track`
+/// in `ui/archiver/archiver.css`; the layout functions below derive rows and track width from them.
+const LIST_TOP_PX: f32 = 88.0;
+const ROW_PX: f32 = 24.0;
+const ROW_GAP_PX: f32 = 2.0;
+const FOOTER_BOTTOM_PX: f32 = 8.0;
+const FOOTER_HEIGHT_PX: f32 = 24.0;
+/// Space kept between the last visible row and the footer.
+const FOOTER_CLEARANCE_PX: f32 = 8.0;
+/// Side margins of the footer, the gap between status and progress, the status minimum and the
+/// percent label plus Cancel button. Estimates from the stylesheet's 13px text; the track takes
+/// whatever width is left.
+const FOOTER_MARGIN_PX: f32 = 28.0;
+const FOOTER_GAP_PX: f32 = 10.0;
+const STATUS_MIN_PX: f32 = 96.0;
+const PROGRESS_TEXT_PX: f32 = 124.0;
+const TRACK_MAX_PX: f32 = 260.0;
+const TRACK_MIN_PX: f32 = 48.0;
+/// Below this width the toolbar shows short labels and hides the page counter. The full toolbar
+/// needs about 434px plus the 28px margins.
+const COMPACT_TOOLBAR_BELOW_PX: f32 = 480.0;
+/// Error ink for the status line: the dark value on dark glass, a deeper red on light glass.
+const ERROR_DARK_RGB: u32 = 0x00ff_858d;
+const ERROR_LIGHT_RGB: u32 = 0x00b3_261e;
+/// How long the settings round trip may take before the window keeps its defaults.
+const SETTINGS_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Layout that depends on the window size. Rows and track width are recomputed on every
+/// `Resized` event; the document is never rebuilt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    /// Entry rows that fit between the list top and the footer, `1..=ROWS`.
+    rows: usize,
+    /// Progress track width in logical px.
+    track_px: f32,
+    /// Short toolbar labels, and no page counter.
+    compact: bool,
+}
+
+/// Rows that fit in a window of `height` px: each row adds `ROW_PX + ROW_GAP_PX`, and the last one
+/// must end at or above `height - FOOTER_*`. Always at least one row and at most `ROWS`.
+#[must_use]
+fn visible_rows(height: f32) -> usize {
+    let footer_reserve = FOOTER_BOTTOM_PX + FOOTER_HEIGHT_PX + FOOTER_CLEARANCE_PX;
+    let room = height - footer_reserve - LIST_TOP_PX + ROW_GAP_PX;
+    let fit = (room / (ROW_PX + ROW_GAP_PX)).floor();
+    if fit.is_finite() && fit >= 1.0 {
+        (fit as usize).min(ROWS)
+    } else {
+        1
+    }
+}
+
+/// Track width left once the footer's fixed parts take their share of `width`.
+#[must_use]
+fn track_px(width: f32) -> f32 {
+    let fixed = FOOTER_MARGIN_PX + FOOTER_GAP_PX + STATUS_MIN_PX + PROGRESS_TEXT_PX;
+    (width - fixed).clamp(TRACK_MIN_PX, TRACK_MAX_PX)
+}
+
+#[must_use]
+fn layout_for(width: f32, height: f32) -> Layout {
+    Layout {
+        rows: visible_rows(height),
+        track_px: track_px(width),
+        compact: width < COMPACT_TOOLBAR_BELOW_PX,
+    }
+}
+
+/// Live settings from the session control service; `None` when it is unavailable, so the window
+/// keeps the default appearance.
+fn initial_settings() -> Option<SettingsSnapshot> {
+    let client = ControlClient::connect(BusKind::Session).ok()?;
+    match client.call_with_timeout(&ControlRequest::GetSettings, SETTINGS_TIMEOUT) {
+        Ok(ControlResponse::Settings(snapshot)) => Some(snapshot),
+        _ => None,
+    }
+}
 
 /// Node ids never change for a row: build them once instead of formatting three
 /// short strings per row on every paint.
@@ -190,6 +271,8 @@ enum Reply {
         archive: PathBuf,
         result: Result<Vec<Entry>, String>,
     },
+    /// The session's settings, once the control service answers.
+    Settings(SettingsSnapshot),
     Progress(Progress),
     Done {
         what: String,
@@ -210,11 +293,17 @@ struct App {
     selected: BTreeSet<usize>,
     page: usize,
     status: String,
+    /// The status line is an error: the document shows it in the error ink.
+    status_error: bool,
     progress: Option<Progress>,
     job: Option<Running>,
     /// Selection of the last extraction, so a password retry repeats the same request.
     last_selection: Vec<PathBuf>,
     password: Option<PasswordPrompt>,
+    layout: Layout,
+    settings: SettingsSnapshot,
+    /// Set when `settings` changes; the next paint projects the appearance tokens once.
+    theme_dirty: bool,
     tx: Sender<Reply>,
     rx: Receiver<Reply>,
     wake: UnixStream,
@@ -240,15 +329,32 @@ pub fn run(start: Start) -> Result<(), String> {
         selected: BTreeSet::new(),
         page: 0,
         status: String::from("Ready"),
+        status_error: false,
         progress: None,
         job: None,
         last_selection: Vec::new(),
         password: None,
+        layout: layout_for(WIDTH as f32, HEIGHT as f32),
+        settings: SettingsSnapshot::new(0),
+        theme_dirty: true,
         tx,
         rx,
         wake: writer,
         wake_pending: Arc::new(AtomicBool::new(false)),
     };
+    // The settings round trip runs off the UI thread; its reply wakes the window like a job does.
+    let settings_tx = app.tx.clone();
+    let mut settings_wake = app.wake.try_clone().map_err(|error| error.to_string())?;
+    std::thread::Builder::new()
+        .name("flamewm-archiver-settings".into())
+        .spawn(move || {
+            if let Some(snapshot) = initial_settings() {
+                if settings_tx.send(Reply::Settings(snapshot)).is_ok() {
+                    let _ = settings_wake.write(&[1]);
+                }
+            }
+        })
+        .map_err(|error| error.to_string())?;
     match start {
         Start::Browse(path) => app.open(&path)?,
         Start::Create { out, inputs } => app.start_create(out, inputs)?,
@@ -292,7 +398,10 @@ pub fn run(start: Start) -> Result<(), String> {
             match event {
                 UiControllerEvent::Action(action) => app.action(action, doc),
                 UiControllerEvent::Key(key) => app.key(key, doc),
-                UiControllerEvent::Resized { .. } => app.paint(doc),
+                UiControllerEvent::Resized { width, height } => {
+                    app.resize(*width, *height);
+                    app.paint(doc)
+                }
                 UiControllerEvent::Drag(_) | UiControllerEvent::Visibility { .. } => Ok(()),
             }
         },
@@ -308,7 +417,7 @@ impl App {
     /// arrive as a `Reply::Listed`, so a large archive never holds up the window.
     fn open(&mut self, path: &Path) -> Result<(), String> {
         self.archive = Some(path.to_path_buf());
-        self.status = String::from("Reading archive");
+        self.set_status("Reading archive", false);
         let wake = self.wake.try_clone().map_err(|error| error.to_string())?;
         let tx = self.tx.clone();
         let archive = path.to_path_buf();
@@ -328,7 +437,7 @@ impl App {
 
     fn start_create(&mut self, out: PathBuf, inputs: Vec<PathBuf>) -> Result<(), String> {
         self.create = true;
-        self.status = format!("Creating {}", out.display());
+        self.set_status(format!("Creating {}", out.display()), false);
         let what = format!("Created {}", out.display());
         self.start_job(
             what,
@@ -339,7 +448,7 @@ impl App {
     /// Starts `work` on a worker thread. Refused while another job runs.
     fn start_job(&mut self, what: String, work: Work) -> Result<(), String> {
         if self.job.is_some() {
-            self.status = String::from("Busy: cancel the running job first");
+            self.set_status("Busy: cancel the running job first", false);
             return Ok(());
         }
         let wake = self.wake.try_clone().map_err(|error| error.to_string())?;
@@ -386,7 +495,7 @@ impl App {
             .map_err(|error| error.to_string())?;
         self.job = Some(Running { cancel, worker });
         self.progress = None;
-        self.status = String::from("Working");
+        self.set_status("Working", false);
         Ok(())
     }
 
@@ -405,7 +514,7 @@ impl App {
             return Ok(());
         };
         let dest = free_destination(&archive);
-        self.status = format!("Extracting to {}", dest.display());
+        self.set_status(format!("Extracting to {}", dest.display()), false);
         let what = format!("Extracted to {}", dest.display());
         self.last_selection.clone_from(&selection);
         self.start_job(
@@ -470,7 +579,7 @@ impl App {
             "ar.all" => self.extract(Vec::new())?,
             "ar.selected" => {
                 if self.selected.is_empty() {
-                    self.status = String::from("Select entries first");
+                    self.set_status("Select entries first", false);
                 } else {
                     let paths = self
                         .selected
@@ -519,10 +628,10 @@ impl App {
     }
 
     fn toggle(&mut self, row: usize) {
-        if row >= ROWS {
+        if row >= self.layout.rows {
             return;
         }
-        let index = self.page * ROWS + row;
+        let index = self.page * self.layout.rows + row;
         if index < self.entries.len() && !self.selected.insert(index) {
             self.selected.remove(&index);
         }
@@ -538,13 +647,26 @@ impl App {
     }
 
     fn pages(&self) -> usize {
-        self.entries.len().div_ceil(ROWS).max(1)
+        self.entries.len().div_ceil(self.layout.rows).max(1)
+    }
+
+    /// Applies a window size. A shorter list can leave the page past the last one, so it is clamped.
+    fn resize(&mut self, width: u32, height: u32) {
+        self.layout = layout_for(width as f32, height as f32);
+        self.page = self.page.min(self.pages() - 1);
+    }
+
+    /// Sets the status line and whether it is an error. Every status write goes through here so the
+    /// error flag never outlives the message it describes.
+    fn set_status(&mut self, text: impl Into<String>, error: bool) {
+        self.status = text.into();
+        self.status_error = error;
     }
 
     fn cancel(&mut self) {
         if let Some(job) = &self.job {
             job.cancel.cancel();
-            self.status = String::from("Cancelling");
+            self.set_status("Cancelling", false);
         }
     }
 
@@ -559,17 +681,22 @@ impl App {
                 }
                 match result {
                     Ok(entries) => {
-                        self.status = if entries.is_empty() {
+                        let text = if entries.is_empty() {
                             String::from("Empty archive")
                         } else {
                             format!("{} entries", entries.len())
                         };
+                        self.set_status(text, false);
                         self.entries = entries;
                         self.selected.clear();
                         self.page = 0;
                     }
-                    Err(error) => self.status = format!("Cannot open: {error}"),
+                    Err(error) => self.set_status(format!("Cannot open: {error}"), true),
                 }
+            }
+            Reply::Settings(snapshot) => {
+                self.settings = snapshot;
+                self.theme_dirty = true;
             }
             Reply::Progress(progress) => self.progress = Some(progress),
             Reply::Done {
@@ -588,7 +715,9 @@ impl App {
                     });
                     return;
                 }
-                self.status = match result {
+                // A cancel is a stop the user asked for, not an error.
+                let failed = result.is_err() && !stopped;
+                let text = match result {
                     Ok(summary) => format!(
                         "{what}: {} files, {} folders, {} skipped",
                         summary.files, summary.dirs, summary.skipped
@@ -596,6 +725,7 @@ impl App {
                     Err(_) if stopped => String::from("Cancelled, partial output removed"),
                     Err(error) => format!("Failed: {error}"),
                 };
+                self.set_status(text, failed);
             }
         }
     }
@@ -631,9 +761,26 @@ impl App {
         }
     }
 
-    fn paint(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let surface = surface_fill(&SettingsSnapshot::new(0));
+    /// Projects the surface, the text and overlay tokens for the session's appearance, and the error
+    /// ink. Runs once per settings change: the tokens do not move between paints.
+    fn paint_theme(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+        let surface = surface_fill(&self.settings);
         doc.background("archiver", UiColor::from_rgb(surface.rgb, surface.alpha))?;
+        flamewm_ui_x11::project_appearance_tokens(doc, &self.settings)?;
+        let light = glass::appearance_is_light(&self.settings);
+        let error = if light {
+            ERROR_LIGHT_RGB
+        } else {
+            ERROR_DARK_RGB
+        };
+        doc.color_variable("--error", UiColor::from_rgb(error, 255))
+    }
+
+    fn paint(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+        if std::mem::take(&mut self.theme_dirty) {
+            self.paint_theme(doc)?;
+        }
+        let layout = self.layout;
         let (fraction, percent) = progress_fraction(self.progress);
         let pages = self.pages();
         PAINT_TEXT.with(|cell| -> Result<(), String> {
@@ -646,8 +793,13 @@ impl App {
             Ok(())
         })?;
         for row in 0..ROWS {
-            let index = self.page * ROWS + row;
-            let entry = self.entries.get(index);
+            let index = self.page * layout.rows + row;
+            // Slots past the rows that fit stay hidden even when the page has entries for them.
+            let entry = if row < layout.rows {
+                self.entries.get(index)
+            } else {
+                None
+            };
             let (row_id, name_id, meta_id) = row_ids(row);
             doc.visible(row_id.as_str(), entry.is_some())?;
             if let Some(entry) = entry {
@@ -683,18 +835,35 @@ impl App {
         }
         doc.visible("list", !self.create)?;
         doc.visible("toolbar", !self.create)?;
+        doc.visible("page", !layout.compact)?;
+        let (prev, next, selected, all) = if layout.compact {
+            ("<", ">", "Selected", "All")
+        } else {
+            ("Prev", "Next", "Extract selected", "Extract all")
+        };
+        doc.text_ref("btn-prev", prev)?;
+        doc.text_ref("btn-next", next)?;
+        doc.text_ref("btn-selected", selected)?;
+        doc.text_ref("btn-all", all)?;
         doc.visible("progress", self.job.is_some())?;
-        doc.size("progress-fill", TRACK_PX * fraction, 6.0)?;
+        doc.size("progress-track", layout.track_px, 6.0)?;
+        doc.size("progress-fill", layout.track_px * fraction, 6.0)?;
+        // A wrong password is an error; the prompt itself is not.
+        let error = match &self.password {
+            Some(prompt) => prompt.wrong,
+            None => self.status_error,
+        };
+        doc.visible("status", !error)?;
+        doc.visible("status-error", error)?;
         PAINT_TEXT.with(|cell| -> Result<(), String> {
             let mut text = cell.borrow_mut();
             doc.text_ref("progress-text", text.percent(percent))?;
-            match &self.password {
-                Some(prompt) => doc.text_ref(
-                    "status",
-                    text.password(prompt.wrong, prompt.typed.chars().count()),
-                ),
-                None => doc.text_ref("status", &self.status),
-            }
+            let line: &str = match &self.password {
+                Some(prompt) => text.password(prompt.wrong, prompt.typed.chars().count()),
+                None => self.status.as_str(),
+            };
+            doc.text_ref("status", line)?;
+            doc.text_ref("status-error", line)
         })
     }
 }
@@ -851,6 +1020,63 @@ mod tests {
         assert_eq!(progress_fraction(None), (0.0, 0));
     }
 
+    /// Rows at the two sizes the window must handle: 701x438 shows every slot, 320x240 shows four.
+    #[test]
+    fn rows_at_the_checked_sizes() {
+        assert_eq!(visible_rows(438.0), 12);
+        assert_eq!(visible_rows(240.0), 4);
+        assert_eq!(
+            visible_rows(520.0),
+            ROWS,
+            "capped at the slots the document has"
+        );
+        assert_eq!(visible_rows(10.0), 1, "never zero rows");
+    }
+
+    /// For every height the last visible row ends above the footer with the clearance, and one more
+    /// row would not fit unless every slot is already shown.
+    #[test]
+    fn rows_never_run_into_the_footer() {
+        let footer_top = |height: f32| height - FOOTER_BOTTOM_PX - FOOTER_HEIGHT_PX;
+        for height in 152..=1200 {
+            let height = height as f32;
+            let rows = visible_rows(height);
+            assert!((1..=ROWS).contains(&rows), "height {height}");
+            let last_bottom =
+                |n: usize| LIST_TOP_PX + n as f32 * ROW_PX + (n as f32 - 1.0) * ROW_GAP_PX;
+            assert!(
+                last_bottom(rows) + FOOTER_CLEARANCE_PX <= footer_top(height),
+                "height {height}: {rows} rows overlap the footer"
+            );
+            if rows < ROWS {
+                assert!(
+                    last_bottom(rows + 1) + FOOTER_CLEARANCE_PX > footer_top(height),
+                    "height {height}: a row would still fit"
+                );
+            }
+        }
+    }
+
+    /// The track takes the width the footer leaves, between its minimum and the 260px maximum.
+    #[test]
+    fn track_width_follows_the_window_width() {
+        assert_eq!(track_px(701.0), TRACK_MAX_PX);
+        assert_eq!(track_px(320.0), 62.0);
+        assert_eq!(track_px(100.0), TRACK_MIN_PX);
+        let wide = Layout {
+            rows: 12,
+            track_px: 260.0,
+            compact: false,
+        };
+        assert_eq!(layout_for(701.0, 438.0), wide);
+        let narrow = Layout {
+            rows: 4,
+            track_px: 62.0,
+            compact: true,
+        };
+        assert_eq!(layout_for(320.0, 240.0), narrow);
+    }
+
     /// A window state with no archive open, plus the reply receiver the worker threads feed.
     fn idle_app() -> (App, Receiver<Reply>) {
         let (wake, _keep) = UnixStream::pair().expect("socket pair");
@@ -862,16 +1088,77 @@ mod tests {
             selected: BTreeSet::new(),
             page: 0,
             status: String::from("Ready"),
+            status_error: false,
             progress: None,
             job: None,
             last_selection: Vec::new(),
             password: None,
+            layout: layout_for(WIDTH as f32, HEIGHT as f32),
+            settings: SettingsSnapshot::new(0),
+            theme_dirty: false,
             tx,
             rx: mpsc::channel().1,
             wake,
             wake_pending: Arc::new(AtomicBool::new(false)),
         };
         (app, rx)
+    }
+
+    /// A failed listing sets the error flag; the next status write without an error clears it.
+    #[test]
+    fn failed_listing_sets_the_error_flag_and_success_clears_it() {
+        let (mut app, _rx) = idle_app();
+        app.archive = Some(PathBuf::from("/x/a.zip"));
+        app.reply(Reply::Listed {
+            archive: PathBuf::from("/x/a.zip"),
+            result: Err("bad".into()),
+        });
+        assert!(app.status_error);
+        app.set_status("Extracting to /x/a", false);
+        assert!(
+            !app.status_error,
+            "a new status without an error clears the flag"
+        );
+        app.reply(Reply::Listed {
+            archive: PathBuf::from("/x/a.zip"),
+            result: Ok(vec![]),
+        });
+        assert!(!app.status_error);
+    }
+
+    fn entries(count: usize) -> Vec<Entry> {
+        (0..count)
+            .map(|index| Entry {
+                path: PathBuf::from(format!("f{index}.txt")),
+                size: 1,
+                kind: Kind::File,
+                mode: None,
+                encrypted: false,
+            })
+            .collect()
+    }
+
+    /// Resizing shrinks the page count with the rows, and a page past the new last one is clamped.
+    #[test]
+    fn resize_changes_rows_and_clamps_the_page() {
+        let (mut app, _rx) = idle_app();
+        app.entries = entries(40);
+        app.resize(320, 240);
+        assert_eq!(app.layout.rows, 4);
+        assert_eq!(app.pages(), 10);
+        app.page = 9;
+        app.resize(701, 438);
+        assert_eq!(app.layout.rows, 12);
+        assert_eq!(app.pages(), 4);
+        assert_eq!(app.page, 3);
+    }
+
+    #[test]
+    fn settings_reply_marks_the_theme_for_projection() {
+        let (mut app, _rx) = idle_app();
+        app.theme_dirty = false;
+        app.reply(Reply::Settings(SettingsSnapshot::new(7)));
+        assert!(app.theme_dirty);
     }
 
     #[test]

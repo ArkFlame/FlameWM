@@ -5,7 +5,6 @@ use flamewm_api::Rect;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionModel {
     selected: BTreeSet<String>,
-    fill_opacity: u8,
     border_opacity: u8,
     rubber: Option<Rect>,
 }
@@ -14,7 +13,6 @@ impl Default for SelectionModel {
     fn default() -> Self {
         Self {
             selected: BTreeSet::new(),
-            fill_opacity: 20,
             border_opacity: 60,
             rubber: None,
         }
@@ -22,23 +20,9 @@ impl Default for SelectionModel {
 }
 
 impl SelectionModel {
-    pub fn set_fill_opacity(&mut self, opacity: u8) {
-        self.fill_opacity = opacity.min(60);
-    }
-
-    #[must_use]
-    pub const fn fill_opacity(&self) -> u8 {
-        self.fill_opacity
-    }
-
     #[must_use]
     pub const fn border_opacity(&self) -> u8 {
         self.border_opacity
-    }
-
-    #[must_use]
-    pub const fn fill_alpha(&self) -> u8 {
-        ((self.fill_opacity as u16 * 255 + 50) / 100) as u8
     }
 
     pub fn select(&mut self, id: impl Into<String>) {
@@ -155,11 +139,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zero_fill_still_preserves_selection_state_for_visible_border_renderer() {
+    fn selection_state_is_kept_with_the_default_border_opacity() {
         let mut selection = SelectionModel::default();
-        selection.set_fill_opacity(0);
         selection.select("a");
-        assert_eq!(selection.fill_alpha(), 0);
         assert_eq!(selection.border_opacity(), 60);
         assert!(selection.selected().contains("a"));
     }

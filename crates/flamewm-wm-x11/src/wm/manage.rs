@@ -303,6 +303,11 @@ impl<C: Connection> Wm<'_, C> {
         let (wm_instance, wm_class) = self.wm_identity(window);
         let (icon, icon_fallback) = self.read_native_frame_icon(window);
         let transient_for = self.read_transient_for(window)?;
+        // Focus-on-map hints: `_NET_WM_USER_TIME` veto and the startup-notification launch time.
+        let user_time = self.read_first_cardinal(window, self.atoms.net_wm_user_time);
+        let startup_time = self
+            .read_startup_id(window)
+            .and_then(|id| focus_guard::startup_id_time(&id));
         // A transient normal window centres over its parent instead of the pointer/cascade policy.
         let centre_over = transient_for
             .filter(|_| !adopt && kind == WindowKind::Normal)
@@ -657,6 +662,9 @@ impl<C: Connection> Wm<'_, C> {
                 decoration,
                 resources.region_of(xid),
                 crate::live_settings::titlebars(),
+                self.clients
+                    .get(&window)
+                    .is_some_and(crate::client::ManagedClient::is_fullscreen),
             ) {
                 self.conn.map_window(xid)?;
             }
@@ -665,10 +673,12 @@ impl<C: Connection> Wm<'_, C> {
         self.mark_windows();
         self.publish_client_list()?;
         let recent_input = self.focus_guard.recent_input(std::time::Instant::now());
-        if focus_guard::map_may_take_focus(
+        if focus_guard::map_focus_allowed(
             recent_input,
             self.active.is_some(),
             transient_for.is_some(),
+            user_time,
+            startup_time,
         ) {
             self.focus(window)?;
         } else {
@@ -733,6 +743,7 @@ impl<C: Connection> Wm<'_, C> {
         };
         self.deferred_icon_jobs.remove(&window);
         self.frame_extents_published.remove(&window);
+        self.net_wm_state_cache.borrow_mut().remove(&window);
         for requesters in self.icon_requests.values_mut() {
             requesters.retain(|(id, _)| *id != window);
         }

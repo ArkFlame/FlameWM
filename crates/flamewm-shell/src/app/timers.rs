@@ -277,6 +277,7 @@ impl ShellLoop {
                 .as_ref()
                 .and_then(|agent| agent.borrow().next_deadline()),
             self.usage.next_deadline(),
+            self.usage_probe_wake(),
             self.usage_projected_at
                 .filter(|_| self.surfaces.is_usage_open())
                 .map(|at| at + super::usage::USAGE_REPROJECT_INTERVAL),
@@ -345,7 +346,11 @@ impl ShellLoop {
         if frame.is_none() && !due {
             return;
         }
-        let (output, scale) = active_output_target(&self.surfaces, self.shell.snapshot());
+        // A focused fullscreen window's output wins, so the card lands on the monitor the user is
+        // looking at. Otherwise the panel's output, as before.
+        let snapshot = self.shell.snapshot();
+        let (output, scale) = crate::switcher::fullscreen_focus_target(snapshot)
+            .unwrap_or_else(|| active_output_target(&self.surfaces, snapshot));
         let settings = self.settings_cache.as_ref();
         if let Err(error) = self
             .switcher

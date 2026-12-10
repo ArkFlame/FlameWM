@@ -543,6 +543,22 @@ fn panel_edge_persists_across_output_disconnect_reconnect() {
 }
 
 #[test]
+fn shortcut_revision_matches_snapshot_revision_and_moves_on_commit() {
+    let path = fixture_path("hotkey-revision");
+    let mut host = started_hotkey_host(&path);
+    let before = host.shortcut_revision();
+    assert_eq!(before, host.shortcut_snapshot().revision);
+    host.clear_shortcut(ACTION_TOGGLE_START_MENU, before)
+        .expect("clear applies");
+    assert_eq!(host.shortcut_revision(), host.shortcut_snapshot().revision);
+    assert!(
+        host.shortcut_revision() > before,
+        "a committed clear must bump the revision the DBus signal carries"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn cleared_hotkey_persists_and_stays_unassigned_after_restart() {
     let path = fixture_path("hotkey-clear");
     let mut host = started_hotkey_host(&path);

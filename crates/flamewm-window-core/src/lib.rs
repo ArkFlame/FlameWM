@@ -16,6 +16,7 @@ pub mod geometry_memory;
 pub mod keyboard_move_resize;
 pub mod keyboard_tile;
 pub mod monitor;
+pub mod rules;
 pub mod strut;
 pub mod tiling;
 pub mod window_rules;

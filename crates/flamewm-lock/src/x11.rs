@@ -197,6 +197,15 @@ pub trait DpmsCalls {
     fn force_level(&mut self, level: u16) -> bool;
 }
 
+/// Result of a power request when the DPMS extension is absent. Turning the display on is already
+/// true: without DPMS the display was never switched off, so there is nothing to restore and the
+/// lock must not keep `display_on_pending` set (that would keep every reactor turn full forever).
+/// Turning it off cannot happen, so it reports `false`.
+#[must_use]
+pub fn power_without_dpms(on: bool) -> bool {
+    on
+}
+
 /// Display off is enable-then-force-off; display on is force-on. Returns the force result.
 pub fn set_power(calls: &mut impl DpmsCalls, on: bool) -> bool {
     if on {
@@ -491,7 +500,7 @@ impl Session {
     /// extension is unavailable or the server refuses; the lock stays up either way.
     pub fn set_display_power(&mut self, on: bool) -> bool {
         let Some(dpms) = self.dpms else {
-            return false;
+            return power_without_dpms(on);
         };
         let ok = set_power(
             &mut XDpms {
@@ -621,6 +630,18 @@ mod tests {
         };
         assert!(set_power(&mut calls, true));
         assert_eq!(calls.calls, vec!["force(0)"]);
+    }
+
+    #[test]
+    fn missing_dpms_counts_as_already_on_so_the_lock_settles() {
+        assert!(
+            power_without_dpms(true),
+            "display-on must settle without DPMS"
+        );
+        assert!(
+            !power_without_dpms(false),
+            "display-off is unavailable without DPMS"
+        );
     }
 
     #[test]

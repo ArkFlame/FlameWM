@@ -65,6 +65,12 @@ impl Default for ShortcutService {
 
 impl ShortcutService {
     #[must_use]
+    /// Current compare-and-swap revision without cloning the binding map.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn snapshot(&self) -> ShortcutSnapshot {
         ShortcutSnapshot {
             revision: self.revision,

@@ -17,6 +17,9 @@ calloop = "=0.14.4"
 inotify = { version = "=0.11.4", default-features = false }
 rustix = { version = "=1.1.4", default-features = false, features = ["fs", "process", "std", "time"] }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+# Pinned to the version already in Cargo.lock and present in the offline registry cache.
+# Used by flamewm-vulkan-sys to dlopen the system Vulkan loader (no ash dependency).
+libloading = "=0.8.9"
 # Only the core protocol lives here. Extension modules are opted into by the crates that call
 # them (`randr`/`shape` in flamewm-wm-x11, `randr` in flamewm-x11-desktop/screenshot, `shape` in
 # flamewm-x11-canary, `xfixes`/`shm` in screenshot/clipboard, ...). No crate names the `xkb`

@@ -131,6 +131,8 @@ pub struct SettingsApplication<T: ControlTransport> {
     /// Installed font families, scanned once per window and again on "Rescan fonts" (fontconfig is slow and
     /// the set rarely changes).
     font_scan: Option<installed_fonts::FontScan>,
+    /// The background font scan in flight, if any; installed into `font_scan` when it finishes.
+    font_scan_job: Option<installed_fonts::FontScanJob>,
     /// Filter text of the installed-font picker, the page it shows, and whether typed text goes to it.
     font_query: String,
     font_search_focused: bool,

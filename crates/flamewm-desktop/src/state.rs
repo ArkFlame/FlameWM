@@ -50,10 +50,11 @@ pub(crate) struct LauncherStamp {
     pub(crate) modified: Option<SystemTime>,
 }
 
-/// Desktop selection styling last written to the document: fill alpha, accent and the exact
-/// selected set. A sync whose inputs match this snapshot issues no document writes.
+/// Desktop selection outline last written to the document: accent and the exact selected set.
+/// Selection is outline-only, so there is no fill to track. A sync whose inputs match this
+/// snapshot issues no document writes. The rubber path keeps `selected` current toggle by toggle,
+/// so the next sync does not rescan or rewrite the tiles the band already painted.
 pub(crate) struct SelectionVisuals {
-    pub(crate) fill_alpha: u8,
     pub(crate) accent: UiColor,
     pub(crate) selected: BTreeSet<String>,
 }

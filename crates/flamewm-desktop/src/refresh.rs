@@ -268,9 +268,8 @@ pub(crate) fn refresh_settings_projection(
         state.icon_theme = resolved_icon_theme(&state.settings);
         state.icon_theme_pending = true;
     }
-    // SettingsSnapshotChanged is the live authority for stickyNotesEnabled,
-    // DesktopSelectionFillOpacity, and DesktopEntryScalePercent; wallpaper
-    // stays on the bounded loader path.
+    // SettingsSnapshotChanged is the live authority for stickyNotesEnabled and
+    // DesktopEntryScalePercent; wallpaper stays on the bounded loader path.
     state.sticky.notes_enabled = setting_bool(&state.settings, "stickyNotesEnabled", true);
     let entry_scale = desktop_entry_scale(&state.settings);
     let entry_scale_changed = entry_scale != state.entry_scale_percent;

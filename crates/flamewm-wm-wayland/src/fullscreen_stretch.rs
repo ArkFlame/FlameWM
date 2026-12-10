@@ -1,9 +1,14 @@
-//! Fullscreen stretch: a client that keeps its own mode size (a game at 800x600 on a 1366x768
-//! panel) is drawn scaled to the whole output, and pointer input is mapped back into the client's
-//! own coordinates. Pure math only; the render and input paths call these helpers.
+//! Fullscreen policy for a client that keeps its own mode size (a game at 800x600 on a 1366x768
+//! panel). The typed mapping lives in `presentation`; this module picks the aspect policy and keeps
+//! the older tuple helpers as thin shims over [`Placement`], so their numbers cannot drift from the
+//! canonical map. Callers migrate to `presentation` per docs/fusion/hunks/g06-presentation.md.
 //!
-//! Both axes scale independently, as KWin's fullscreen scaling does for X11 clients: the client
-//! fills the output rect exactly, so a point at the output's centre is the client's centre.
+//! Both axes scale independently under `Stretch`, as KWin's fullscreen scaling does for X11
+//! clients: the client fills the output rect exactly, so the output centre is the client centre.
+
+use crate::presentation::{
+    AspectPolicy, ClientUnits, FullscreenFit, GlobalLogical, Placement, Point, Rect, Size, fit,
+};
 
 /// Per-axis stretch from client size to target size, or `None` when no stretch applies.
 ///
@@ -17,32 +22,128 @@ pub fn stretch(client: (i32, i32), target: (i32, i32)) -> Option<(f64, f64)> {
     if client == target {
         return None;
     }
-    Some((
-        f64::from(target.0) / f64::from(client.0),
-        f64::from(target.1) / f64::from(client.1),
-    ))
+    let fitted = fit(
+        Size::new(f64::from(client.0), f64::from(client.1)),
+        Rect {
+            loc: Point::new(0.0, 0.0),
+            size: Size::new(f64::from(target.0), f64::from(target.1)),
+        },
+        AspectPolicy::Stretch,
+    )
+    .ok()?;
+    Some(fitted.stretch)
 }
 
-/// The client-space position of an output-space point, for a surface whose top-left is `origin`
-/// and which is stretched by `stretch`. Stretch is output size over client size, so the client's
-/// local coordinate is the output offset divided by the stretch.
+/// The one window-level stretch decision, shared by render, input, capture and the scene. `None`
+/// unless the window is fullscreen and smithay draws it at a size other than `target`. `drawn` is
+/// the size smithay draws (`render::drawn_surface_size`); `None` before the first buffer.
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn window_stretch_for(
+    fullscreen: bool,
+    drawn: Option<(i32, i32)>,
+    target: (i32, i32),
+) -> Option<(f64, f64)> {
+    if !fullscreen {
+        return None;
+    }
+    stretch(drawn?, target)
+}
+
+/// The fullscreen fit under `policy` (`fullscreenScaling`) for a managed window whose output rect is
+/// `target` (x, y, w, h, global logical). `None` unless the window is fullscreen and smithay draws it
+/// at a size, and `None` for the 1:1 case (client fills the rect exactly), so that path is untouched.
+/// A fitted client with bars is `Some` even at stretch 1, because its origin moves.
+#[must_use]
+pub fn fullscreen_fit_for(
+    fullscreen: bool,
+    drawn: Option<(i32, i32)>,
+    target: (f64, f64, f64, f64),
+    policy: AspectPolicy,
+) -> Option<FullscreenFit> {
+    if !fullscreen {
+        return None;
+    }
+    let (cw, ch) = drawn?;
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+    let rect = Rect {
+        loc: Point::new(target.0, target.1),
+        size: Size::new(target.2, target.3),
+    };
+    let fitted = fit(Size::new(f64::from(cw), f64::from(ch)), rect, policy).ok()?;
+    if fitted.stretch == (1.0, 1.0) && !fitted.letterboxed {
+        return None;
+    }
+    Some(fitted)
+}
+
+/// Maps the `fullscreenScaling` setting onto the presentation aspect policy.
+#[must_use]
+pub fn aspect_policy(scaling: flamewm_api::settings::FullscreenScaling) -> AspectPolicy {
+    use flamewm_api::settings::FullscreenScaling as Scaling;
+    match scaling {
+        Scaling::Stretch => AspectPolicy::Stretch,
+        Scaling::Fit => AspectPolicy::Fit,
+        Scaling::Integer => AspectPolicy::Integer,
+    }
+}
+
+/// The solid letterbox bars of a fitted fullscreen window: `target` minus the fitted client rect, as
+/// integer `(x, y, w, h)` logical rects. Edges round once each, so bars and client tile without gaps.
+/// Left/right bars span the full height; top/bottom bars span the full width. Empty when nothing is left.
+#[must_use]
+pub fn letterbox_bars(
+    target: (i32, i32, i32, i32),
+    fitted: (f64, f64, f64, f64),
+) -> Vec<(i32, i32, i32, i32)> {
+    let (tx, ty, tw, th) = target;
+    let x0 = (fitted.0.round() as i32).clamp(tx, tx + tw);
+    let y0 = (fitted.1.round() as i32).clamp(ty, ty + th);
+    let x1 = ((fitted.0 + fitted.2).round() as i32).clamp(tx, tx + tw);
+    let y1 = ((fitted.1 + fitted.3).round() as i32).clamp(ty, ty + th);
+    let mut bars = Vec::new();
+    if x0 > tx {
+        bars.push((tx, ty, x0 - tx, th));
+    }
+    if x1 < tx + tw {
+        bars.push((x1, ty, tx + tw - x1, th));
+    }
+    if y0 > ty {
+        bars.push((tx, ty, tw, y0 - ty));
+    }
+    if y1 < ty + th {
+        bars.push((tx, y1, tw, ty + th - y1));
+    }
+    bars
+}
+
+/// Compat shim, legacy naming. Maps an output-global point into the client's coordinates for a
+/// window whose rect starts at `origin` and is stretched by `stretch`, and returns the result offset
+/// by `origin`: `origin + (point - origin) / stretch`. Prefer [`Placement::to_client`].
 #[must_use]
 pub fn to_client_space(point: (f64, f64), origin: (f64, f64), stretch: (f64, f64)) -> (f64, f64) {
-    (
-        origin.0 + (point.0 - origin.0) / stretch.0,
-        origin.1 + (point.1 - origin.1) / stretch.1,
-    )
+    let Ok(placement) = placement_at(origin, stretch) else {
+        return point;
+    };
+    let local = placement.to_client(Point::<GlobalLogical>::new(point.0, point.1));
+    (origin.0 + local.x, origin.1 + local.y)
 }
 
-/// The output-space position of a surface-local point (a client's own coordinates, such as a lock's
-/// cursor position hint), the inverse of [`to_client_space`]: the client's local point scaled out to
-/// the output and offset by the surface origin.
+/// Compat shim, legacy naming. The output-global point of a client-local point (a lock's cursor
+/// hint in client units): `origin + local * stretch`. Prefer [`Placement::to_global`].
 #[must_use]
 pub fn to_output_space(local: (f64, f64), origin: (f64, f64), stretch: (f64, f64)) -> (f64, f64) {
-    (
-        origin.0 + local.0 * stretch.0,
-        origin.1 + local.1 * stretch.1,
-    )
+    let Ok(placement) = placement_at(origin, stretch) else {
+        return local;
+    };
+    let global = placement.to_global(Point::<ClientUnits>::new(local.0, local.1));
+    (global.x, global.y)
+}
+
+fn placement_at(origin: (f64, f64), stretch: (f64, f64)) -> Result<Placement, &'static str> {
+    Placement::new(Point::new(origin.0, origin.1), stretch, None)
 }
 
 #[cfg(test)]
@@ -73,6 +174,19 @@ mod tests {
         assert!(
             close(back, (origin.0 + local.0, origin.1 + local.1)),
             "got {back:?}"
+        );
+    }
+
+    #[test]
+    fn window_stretch_needs_fullscreen_and_a_drawn_size() {
+        assert_eq!(
+            window_stretch_for(false, Some((800, 600)), (1366, 768)),
+            None
+        );
+        assert_eq!(window_stretch_for(true, None, (1366, 768)), None);
+        assert_eq!(
+            window_stretch_for(true, Some((800, 600)), (1366, 768)),
+            stretch((800, 600), (1366, 768))
         );
     }
 
@@ -118,5 +232,70 @@ mod tests {
         let s = stretch((1920, 1080), (1024, 768)).expect("stretch");
         let mapped = to_client_space((512.0, 384.0), (0.0, 0.0), s);
         assert!(close(mapped, (960.0, 540.0)), "got {mapped:?}");
+    }
+
+    const OUTPUT: (f64, f64, f64, f64) = (0.0, 0.0, 1366.0, 768.0);
+
+    #[test]
+    fn fit_keeps_aspect_and_centres_with_bars() {
+        let f = fullscreen_fit_for(true, Some((800, 600)), OUTPUT, AspectPolicy::Fit).expect("fit");
+        assert!((f.stretch.0 - 1.28).abs() < 1e-9 && (f.stretch.1 - 1.28).abs() < 1e-9);
+        assert!((f.rect.loc.x - 171.0).abs() < 1e-9 && f.rect.loc.y.abs() < 1e-9);
+        assert!((f.rect.size.w - 1024.0).abs() < 1e-9 && (f.rect.size.h - 768.0).abs() < 1e-9);
+        assert!(f.letterboxed);
+    }
+
+    #[test]
+    fn integer_uses_whole_scale_and_falls_back_to_fit_when_larger() {
+        let f = fullscreen_fit_for(true, Some((800, 600)), OUTPUT, AspectPolicy::Integer)
+            .expect("integer");
+        assert_eq!(f.stretch, (1.0, 1.0));
+        assert!((f.rect.loc.x - 283.0).abs() < 1e-9 && (f.rect.loc.y - 84.0).abs() < 1e-9);
+        let big = fullscreen_fit_for(true, Some((1920, 1080)), OUTPUT, AspectPolicy::Integer)
+            .expect("fallback");
+        assert!((big.stretch.0 - 768.0 / 1080.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stretch_policy_is_the_existing_window_stretch() {
+        let fit = fullscreen_fit_for(true, Some((800, 600)), OUTPUT, AspectPolicy::Stretch)
+            .expect("stretch");
+        assert_eq!(
+            Some(fit.stretch),
+            window_stretch_for(true, Some((800, 600)), (1366, 768))
+        );
+        assert!(!fit.letterboxed);
+        assert!((fit.rect.loc.x).abs() < 1e-9 && fit.rect.size.w == 1366.0);
+    }
+
+    #[test]
+    fn one_to_one_and_non_fullscreen_windows_keep_the_normal_path() {
+        assert!(fullscreen_fit_for(true, Some((1366, 768)), OUTPUT, AspectPolicy::Fit).is_none());
+        assert!(
+            fullscreen_fit_for(true, Some((1366, 768)), OUTPUT, AspectPolicy::Integer).is_none()
+        );
+        assert!(fullscreen_fit_for(false, Some((800, 600)), OUTPUT, AspectPolicy::Fit).is_none());
+        assert!(fullscreen_fit_for(true, None, OUTPUT, AspectPolicy::Fit).is_none());
+    }
+
+    #[test]
+    fn letterbox_bars_are_the_target_minus_the_fitted_client() {
+        let fitted = fullscreen_fit_for(true, Some((800, 600)), OUTPUT, AspectPolicy::Fit)
+            .expect("fit")
+            .rect;
+        let bars = letterbox_bars(
+            (0, 0, 1366, 768),
+            (fitted.loc.x, fitted.loc.y, fitted.size.w, fitted.size.h),
+        );
+        assert_eq!(bars, vec![(0, 0, 171, 768), (1195, 0, 171, 768)]);
+    }
+
+    #[test]
+    fn letterbox_bars_cover_top_and_bottom_and_nothing_when_filled() {
+        assert_eq!(
+            letterbox_bars((0, 0, 1000, 1000), (0.0, 100.0, 1000.0, 800.0)),
+            vec![(0, 0, 1000, 100), (0, 900, 1000, 100)]
+        );
+        assert!(letterbox_bars((0, 0, 1366, 768), (0.0, 0.0, 1366.0, 768.0)).is_empty());
     }
 }

@@ -188,6 +188,12 @@ impl LinuxIntegrationRuntime {
         self.mpris.next_retry_in(now)
     }
 
+    /// Runs the MPRIS reconnect when its armed deadline has passed. Returns `true` when a session
+    /// bus connection now exists, so the caller re-registers the MPRIS reactor watch.
+    pub fn retry_mpris_if_due(&mut self, now: std::time::Instant) -> bool {
+        self.mpris.retry_if_due(now)
+    }
+
     /// Reconcile event-coalesced provider state without polling.
     pub fn reconcile(&mut self) -> FlameResult<bool> {
         let network_changed = self.network_manager.reconcile()?;

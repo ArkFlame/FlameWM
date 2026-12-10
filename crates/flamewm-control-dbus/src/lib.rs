@@ -162,12 +162,13 @@ fn handle_call<E: EnginePorts>(
         ended_lease = Some(*lease);
     }
     // Marquee owner rules: only the sender that began the marquee may move it; any sender may end it.
-    let marquee_update_sender = matches!(&request, ControlRequest::DesktopMarqueeUpdate { .. })
-        .then(|| sender_name(message));
-    if let Some(sender) = &marquee_update_sender {
+    // Updates arrive on every pointer move, so the sender is compared as a borrowed bus name
+    // instead of being copied into a `String` per move.
+    if matches!(&request, ControlRequest::DesktopMarqueeUpdate { .. }) {
+        let sender = message.sender();
         marquee_owner
             .borrow()
-            .authorize_update(sender)
+            .authorize_update(sender.as_deref().unwrap_or(""))
             .map_err(to_flame_error)?;
     }
     let marquee_begin_sender = matches!(&request, ControlRequest::DesktopMarqueeBegin { .. })
@@ -213,7 +214,7 @@ fn handle_call<E: EnginePorts>(
         _ => Vec::new(),
     };
     signals.extend(shortcut_mutation.then(|| ControlSignal::ShortcutsChanged {
-        revision: host.shortcut_snapshot().revision,
+        revision: host.shortcut_revision(),
     }));
     if publish_weather && published_changed {
         signals.push(ControlSignal::WeatherFeedChanged {
@@ -405,7 +406,7 @@ fn name_owner_lost(message: &Message) -> Option<String> {
 /// turn). Writing it again re-marshals the whole dictionary for every subscriber with no state
 /// change, so a repeated revision is dropped before encoding. State lives per connection: a fresh
 /// connection publishes its first snapshot, and clients fetch their initial state on connect.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Copy)]
 struct PublishedRevisions {
     panels: Option<u64>,
     topology: Option<u64>,
@@ -465,7 +466,7 @@ fn publish_with(
     send: impl FnOnce() -> FlameResult<()>,
 ) -> FlameResult<()> {
     // Snapshot before `already_published` advances the slot, so a failed send can restore it.
-    let before = published.borrow().clone();
+    let before = *published.borrow();
     if published.borrow_mut().already_published(signal) {
         return Ok(());
     }

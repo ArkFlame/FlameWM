@@ -33,6 +33,10 @@ pub enum LockClockFormat {
 
 wire_enum!(LockClockFormat { TwentyFour => "24h", Twelve => "12h" });
 
+/// Fullscreen fit of a client that keeps its own mode size (`fullscreenScaling`). One owner: the
+/// API crate, so the compositor, the settings app and this validator read the same enum.
+pub use flamewm_api::settings::FullscreenScaling;
+
 /// Lock-screen idle action after the Ribbons screensaver (`screensaverMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreensaverMode {

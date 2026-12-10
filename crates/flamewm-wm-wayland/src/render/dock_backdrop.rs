@@ -53,6 +53,43 @@ pub(super) fn window_needs_backdrop(
     visible && !covered && material.needs_backdrop() && !flat
 }
 
+/// What a scene item above a window can contribute to covering it, judged from its bounds alone.
+#[derive(Clone, Copy)]
+pub(super) enum OccluderBound {
+    /// Paints nothing this frame, so it can never cover anything.
+    Nothing,
+    /// Paints only inside this physical rect.
+    Within(Rectangle<i32, Physical>),
+    /// No cheap bound is known, so it may cover anything.
+    Unknown,
+}
+
+/// Whether any of `bounds` may cover `client`. Only a `Nothing` item or a `Within` rect that misses
+/// `client` is proven harmless; one `Unknown` keeps the exact scene build.
+pub(super) fn may_occlude(
+    bounds: impl IntoIterator<Item = OccluderBound>,
+    client: Rectangle<i32, Physical>,
+) -> bool {
+    bounds.into_iter().any(|bound| match bound {
+        OccluderBound::Nothing => false,
+        OccluderBound::Within(rect) => rect.overlaps(client),
+        OccluderBound::Unknown => true,
+    })
+}
+
+/// The occluder bound of one scene item above a managed window. A managed window's elements all sit
+/// inside its frame (titlebar and outline included), so the frame is a safe bound. Layer surfaces,
+/// popups and unmanaged surfaces have no cheap bound here and stay `Unknown`.
+fn occluder_bound(state: &State, item: &crate::scene::SceneItem, scale: f64) -> OccluderBound {
+    match item {
+        crate::scene::SceneItem::Managed(id) => match state.model.get(*id) {
+            Some(managed) => OccluderBound::Within(client_backdrop_rect(managed.frame(), scale)),
+            None => OccluderBound::Nothing,
+        },
+        _ => OccluderBound::Unknown,
+    }
+}
+
 /// Locked sessions and flat material drop cached captures instead of reading the scene beneath docks.
 fn dock_backdrop_blocked(session_locked: bool, flat: bool) -> bool {
     session_locked || flat
@@ -492,18 +529,26 @@ pub(crate) fn refresh_dock_backdrops(
             let Some(index) = positions.get(&id).copied() else {
                 continue;
             };
-            let front = scene_elements(
-                state,
-                renderer,
-                &mut decorations,
-                scene_order[..index].iter().cloned(),
-                true,
-            );
-            occluders.clear();
-            collect_occluders(&front, scale, &mut occluders);
             let client = client_backdrop_rect(managed.rect, scale);
-            if occluders.iter().any(|outer| covers(*outer, client)) {
-                continue;
+            // Cheap bounds first: the front scene is built only when an item above may reach this
+            // window's client. Otherwise no occluder can cover it and the build would find none.
+            let above = &scene_order[..index];
+            if may_occlude(
+                above.iter().map(|item| occluder_bound(state, item, scale)),
+                client,
+            ) {
+                let front = scene_elements(
+                    state,
+                    renderer,
+                    &mut decorations,
+                    above.iter().cloned(),
+                    true,
+                );
+                occluders.clear();
+                collect_occluders(&front, scale, &mut occluders);
+                if occluders.iter().any(|outer| covers(*outer, client)) {
+                    continue;
+                }
             }
             let rect = managed.rect;
             let rect = (rect.x, rect.y, rect.w, rect.h);
@@ -721,6 +766,27 @@ mod tests {
             material: DockMaterial { opacity, blur },
             scene: scene.to_vec(),
         }
+    }
+
+    #[test]
+    fn occluder_gate_needs_an_item_that_may_reach_the_client() {
+        let client = Rectangle::<i32, Physical>::new((100, 100).into(), (50, 50).into());
+        let far = Rectangle::<i32, Physical>::new((400, 400).into(), (50, 50).into());
+        let touching = Rectangle::<i32, Physical>::new((120, 120).into(), (10, 10).into());
+        assert!(!may_occlude(Vec::<OccluderBound>::new(), client));
+        assert!(!may_occlude([OccluderBound::Nothing], client));
+        assert!(!may_occlude([OccluderBound::Within(far)], client));
+        assert!(may_occlude([OccluderBound::Within(touching)], client));
+        assert!(may_occlude([OccluderBound::Within(client)], client));
+        assert!(may_occlude([OccluderBound::Unknown], client));
+        assert!(may_occlude(
+            [
+                OccluderBound::Nothing,
+                OccluderBound::Within(far),
+                OccluderBound::Within(touching),
+            ],
+            client,
+        ));
     }
 
     #[test]

@@ -634,13 +634,32 @@ where
                 let Some(surface) = entry.surface.wl_surface() else {
                     return None;
                 };
-                collect(
-                    renderer,
-                    &surface,
-                    entry.surface.geometry().loc,
-                    scale,
-                    &mut out,
-                );
+                // Placed on its output; a fullscreen override-redirect game is stretched once, the
+                // same scale the managed path below uses.
+                match entry.placed_stretch() {
+                    Some((sx, sy)) => {
+                        let location = crate::render::physical_point(
+                            entry.placed_geometry().loc.x,
+                            entry.placed_geometry().loc.y,
+                            scale,
+                        );
+                        out.extend(render_elements_from_surface_tree::<_, OffloadElem<R>>(
+                            renderer,
+                            &surface,
+                            location,
+                            Scale::from((scale * sx, scale * sy)),
+                            1.0,
+                            Kind::Unspecified,
+                        ));
+                    }
+                    None => collect(
+                        renderer,
+                        &surface,
+                        entry.placed_geometry().loc,
+                        scale,
+                        &mut out,
+                    ),
+                }
             }
             crate::scene::SceneItem::Popup { surface, origin } => {
                 collect(renderer, &surface, origin, scale, &mut out);
@@ -724,9 +743,20 @@ pub(crate) fn copy_format_for(plane_formats: &[Format]) -> Fourcc {
         .unwrap_or(Fourcc::Argb8888)
 }
 
+/// Copy format for one output's offload frame (review finding on S5). The output's own allocated
+/// scanout format wins, so the cross-GPU copy lands in the format its `DrmCompositor` allocated.
+/// Plane-format choice is only the fallback before that output has allocated anything.
+#[cfg_attr(not(feature = "multi-gpu"), allow(dead_code))]
+pub(crate) fn copy_format_for_output(
+    allocated: Option<Fourcc>,
+    plane_formats: &[Format],
+) -> Fourcc {
+    allocated.unwrap_or_else(|| copy_format_for(plane_formats))
+}
+
 #[cfg(test)]
 mod copy_format_tests {
-    use super::copy_format_for;
+    use super::{copy_format_for, copy_format_for_output};
     use smithay::backend::allocator::{Format, Fourcc, Modifier};
 
     fn plane(code: Fourcc) -> Format {
@@ -734,6 +764,23 @@ mod copy_format_tests {
             code,
             modifier: Modifier::Linear,
         }
+    }
+
+    #[test]
+    fn allocated_format_beats_the_plane_preference() {
+        let planes = [plane(Fourcc::Argb8888), plane(Fourcc::Xrgb8888)];
+        assert_eq!(
+            copy_format_for_output(Some(Fourcc::Xrgb8888), &planes),
+            Fourcc::Xrgb8888,
+            "the output's own allocation is the copy target"
+        );
+    }
+
+    #[test]
+    fn plane_choice_is_the_fallback_before_allocation() {
+        let planes = [plane(Fourcc::Xbgr8888), plane(Fourcc::Xrgb8888)];
+        assert_eq!(copy_format_for_output(None, &planes), Fourcc::Xrgb8888);
+        assert_eq!(copy_format_for_output(None, &[]), Fourcc::Argb8888);
     }
 
     #[test]

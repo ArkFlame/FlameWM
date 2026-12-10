@@ -155,6 +155,26 @@ impl Service {
         state.zoom_level = zoom_level(&snapshot);
         state.zoom_follow = zoom_follow_mode(&snapshot);
         state.zoom_origin = None;
+        // Fullscreen fit is re-read on every sync; a change repaints the fitted windows at once.
+        let fullscreen_scaling = flamewm_api::settings::fullscreen_scaling(&snapshot);
+        if state.fullscreen_scaling != fullscreen_scaling {
+            state.fullscreen_scaling = fullscreen_scaling;
+            state.request_redraw();
+        }
+        // Idle display-off is re-read on every sync, so an edit takes effect without a restart.
+        let idle_after = flamewm_wm_wayland::output_power::idle_off_after(
+            flamewm_api::settings::idle_display_off_minutes(&snapshot),
+        );
+        if state.idle_off_after != idle_after {
+            state.idle_off_after = idle_after;
+            // A running timer keeps its old deadline. Drop it so the new period is measured from the last input.
+            if let Some(token) = state.idle_timer.take() {
+                state.loop_handle.remove(token);
+            }
+            // The timer is only armed on the DRM backend; `arm_idle_timer` is drm-gated.
+            #[cfg(feature = "drm")]
+            state.arm_idle_timer();
+        }
         let dock = flamewm_window_core::dock_reserve::dock_reserve_from_snapshot(&snapshot);
         if state.dock_reserve != dock {
             state.dock_reserve = dock;

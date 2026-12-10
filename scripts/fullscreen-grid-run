@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# Bounded fullscreen grid run: starts a private Xvfb, optionally a WM or the nested flamewm-wayland compositor,
+# launches one grid client, injects pointer input (XTEST) at center, 4 corners and a 3x3 grid, and asserts that
+# every received press lands within 1 logical px of the expected client-local coordinate.
+#
+# Usage: scripts/fullscreen-grid-run <x11|xwayland|wayland> <mode> [options]
+#   x11       native X11 client on Xvfb. Modes: windowed ewmh-fs-premap ewmh-fs-late or-WxH borderless
+#   xwayland  X11 client under XWayland of nested flamewm-wayland (winit). Same modes as x11
+#   wayland   native Wayland client under nested flamewm-wayland. Modes: windowed fullscreen viewport
+# Options:
+#   --wm flamewm|none  x11 only: WM on the private Xvfb (default flamewm if built, else none)
+#   --size WxH         window size request (x11 windowed/ewmh, wayland windowed)
+#   --scale 1|2        wayland buffer scale
+#   --buffer WxH --logical WxH   wayland viewport mode (emulated resolution)
+#   --randr --raw      x11 extras: log XRandR outputs and XI2 raw motion
+#   --relative --lock  wayland extras: relative pointer / pointer lock
+#   --timeout S        global bound in seconds (default 60)
+#   --keep             keep the work directory with logs
+# Output: one PASS/FAIL summary block. Logs stay in the work directory (path printed).
+set -Eeuo pipefail
+
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+[[ "${1:-}" == -h || "${1:-}" == --help ]] && { usage; exit 0; }
+(( $# >= 2 )) || { usage >&2; exit 2; }
+
+BACKEND="$1"; MODE="$2"; shift 2
+WM=''; SIZE=''; SCALE=''; BUF=''; LOGICAL=''; RANDR=0; RAW=0; RELATIVE=0; LOCK=0; KEEP=0; TIMEOUT=60; INSET=2
+while (( $# )); do
+  case "$1" in
+    --wm) WM="$2"; shift 2 ;;
+    --size) SIZE="$2"; shift 2 ;;
+    --scale) SCALE="$2"; shift 2 ;;
+    --buffer) BUF="$2"; shift 2 ;;
+    --logical) LOGICAL="$2"; shift 2 ;;
+    --randr) RANDR=1; shift ;;
+    --raw) RAW=1; shift ;;
+    --relative) RELATIVE=1; shift ;;
+    --lock) LOCK=1; shift ;;
+    --timeout) TIMEOUT="$2"; shift 2 ;;
+    --corner-inset) INSET="$2"; shift 2 ;;
+    --keep) KEEP=1; shift ;;
+    *) echo "FSGRID: unknown option $1" >&2; exit 2 ;;
+  esac
+done
+
+FSGRID_FAILED=0
+fail() { FSGRID_FAILED=1; printf 'FSGRID FAIL: %s\n' "$1" >&2; exit 1; }
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+FG="$ROOT/tests/fullscreen-grid"
+BIN="$FG/build"
+FLAMEWM_X11_BIN="${FLAMEWM_BIN:-$ROOT/.target/release/flamewm}"
+FLAMEWM_WL_BIN="${FLAMEWM_WAYLAND_BIN:-$ROOT/.target/release/flamewm-wayland}"
+
+for tool in Xvfb xprop jq awk timeout make; do
+  command -v "$tool" >/dev/null || fail "$tool is required"
+done
+if [[ ! -x "$BIN/fsgrid-x11" || ! -x "$BIN/fsgrid-wayland" || ! -x "$BIN/fsgrid-inject" ]]; then
+  make -s -C "$FG" || fail "fixture build failed (make -C tests/fullscreen-grid)"
+fi
+
+case "$BACKEND" in
+  x11|xwayland)
+    case "$MODE" in windowed|ewmh-fs-premap|ewmh-fs-late|borderless|or-*) ;; *) fail "mode $MODE not valid for $BACKEND" ;; esac
+    CLIENT="$BIN/fsgrid-x11"
+    ;;
+  wayland)
+    case "$MODE" in windowed|fullscreen|viewport) ;; *) fail "mode $MODE not valid for wayland" ;; esac
+    CLIENT="$BIN/fsgrid-wayland"
+    ;;
+  *) fail "backend must be x11, xwayland or wayland" ;;
+esac
+if [[ "$BACKEND" == x11 ]]; then
+  [[ -z "$WM" ]] && { [[ -x "$FLAMEWM_X11_BIN" ]] && WM=flamewm || WM=none; }
+else
+  [[ -z "$WM" ]] && WM=nested
+fi
+if [[ "$BACKEND" != x11 && "$WM" != nested ]]; then
+  fail "--wm applies to x11 only; xwayland and wayland use the nested flamewm-wayland compositor"
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/fsgrid.XXXXXX")"
+XDG="$WORK/xdg"; mkdir -p "$XDG"; chmod 700 "$XDG"
+CLIENT_LOG="$WORK/client.jsonl"; INJECT_OUT="$WORK/inject.jsonl"
+DNUM=$(( 90 + ($$ % 40) ))
+while [[ -e "/tmp/.X11-unix/X$DNUM" ]]; do DNUM=$(( DNUM + 1 )); done
+DISPLAY_NAME=":$DNUM"
+pids=()
+cleanup() {
+  local p
+  for p in "${pids[@]:-}"; do [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true; done
+  for p in "${pids[@]:-}"; do [[ -n "$p" ]] && { timeout 3s tail --pid="$p" -f /dev/null 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; }; done
+  if (( KEEP )) || [[ "$FSGRID_FAILED" == 1 ]]; then
+    printf 'FSGRID: work dir kept: %s\n' "$WORK"
+  else
+    rm -rf "$WORK"
+  fi
+}
+trap cleanup EXIT
+
+# Private X server. XTEST is required for injection; RANDR for the client's query.
+Xvfb "$DISPLAY_NAME" -screen 0 1280x800x24 -nolisten tcp -noreset +extension RANDR +extension XTEST \
+  >"$WORK/xvfb.log" 2>&1 &
+pids+=("$!")
+timeout 10s bash -c 'until xprop -display "$1" -root >/dev/null 2>&1; do :; done' _ "$DISPLAY_NAME" \
+  || fail "Xvfb $DISPLAY_NAME did not accept clients (see $WORK/xvfb.log)"
+
+if [[ "$BACKEND" == x11 ]]; then
+  if [[ "$WM" == flamewm ]]; then
+    [[ -x "$FLAMEWM_X11_BIN" ]] || fail "flamewm X11 binary not executable: $FLAMEWM_X11_BIN"
+    env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY_NAME" "$FLAMEWM_X11_BIN" >"$WORK/wm.log" 2>&1 &
+    pids+=("$!")
+    timeout 15s bash -c 'until xprop -display "$1" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q window; do :; done' _ "$DISPLAY_NAME" \
+      || fail "flamewm did not claim the WM role (see $WORK/wm.log)"
+  fi
+  CLIENT_ENV=(env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY_NAME")
+else
+  [[ -x "$FLAMEWM_WL_BIN" ]] || fail "flamewm-wayland binary not executable: $FLAMEWM_WL_BIN"
+  SOCKET="wayland-fsgrid-$DNUM"
+  # The client starts through a wrapper script, because FLAMEWM_WAYLAND_AUTOSTART is colon-separated.
+  LAUNCH="$WORK/launch-client.sh"
+  if [[ "$BACKEND" == wayland ]]; then
+    # Native client: pin the socket and runtime dir explicitly, so it never falls back to a stale DISPLAY.
+    printf "#!/usr/bin/env bash\nexport WAYLAND_DISPLAY=%q XDG_RUNTIME_DIR=%q\nunset DISPLAY\nexec %q" "$SOCKET" "$XDG" "$CLIENT" >"$LAUNCH"
+  else
+    printf "#!/usr/bin/env bash\nexec %q" "$CLIENT" >"$LAUNCH"
+  fi
+  printf ' --mode %q --log %q' "$MODE" "$CLIENT_LOG" >>"$LAUNCH"
+  [[ -n "$SIZE" ]] && printf ' --size %q' "$SIZE" >>"$LAUNCH"
+  if [[ "$BACKEND" == wayland ]]; then
+    [[ -n "$SCALE" ]] && printf ' --scale %q' "$SCALE" >>"$LAUNCH"
+    [[ -n "$BUF" ]] && printf ' --buffer %q' "$BUF" >>"$LAUNCH"
+    [[ -n "$LOGICAL" ]] && printf ' --logical %q' "$LOGICAL" >>"$LAUNCH"
+    (( RELATIVE )) && printf ' --relative' >>"$LAUNCH"
+    (( LOCK )) && printf ' --lock' >>"$LAUNCH"
+  else
+    (( RANDR )) && printf ' --randr' >>"$LAUNCH"
+    (( RAW )) && printf ' --raw' >>"$LAUNCH"
+  fi
+  printf '\n' >>"$LAUNCH"
+  chmod 700 "$LAUNCH"
+  case "$LAUNCH" in *:*) fail "work path must not contain a colon (FLAMEWM_WAYLAND_AUTOSTART is colon-separated)" ;; esac
+  env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY_NAME" XDG_RUNTIME_DIR="$XDG" FLAMEWM_WAYLAND_BACKEND=winit \
+    FLAMEWM_WAYLAND_SOCKET="$SOCKET" FLAMEWM_WAYLAND_AUTOSTART="$LAUNCH" RUST_BACKTRACE=1 \
+    "$FLAMEWM_WL_BIN" >"$WORK/flamewm-wayland.log" 2>&1 &
+  pids+=("$!")
+  CLIENT_ENV=()
+fi
+
+# Start the client (x11 backend only; nested backends start it through AUTOSTART).
+if [[ "$BACKEND" == x11 ]]; then
+  ARGS=(--mode "$MODE" --log "$CLIENT_LOG")
+  [[ -n "$SIZE" ]] && ARGS+=(--size "$SIZE")
+  (( RANDR )) && ARGS+=(--randr)
+  (( RAW )) && ARGS+=(--raw)
+  "${CLIENT_ENV[@]}" "$CLIENT" "${ARGS[@]}" >"$WORK/client.stderr" 2>&1 &
+  CLIENT_PID=$!
+  pids+=("$CLIENT_PID")
+fi
+
+# Inject: waits for a settled ready line in the client log (event-driven), then presses the 13 points.
+set +e
+timeout "$(( TIMEOUT - 5 ))s" "$BIN/fsgrid-inject" --display "$DISPLAY_NAME" --log "$CLIENT_LOG" --corner-inset "$INSET" \
+  --timeout "$(( TIMEOUT - 10 ))" >"$INJECT_OUT" 2>"$WORK/inject.stderr"
+inject_status=$?
+set -e
+
+[[ $inject_status -eq 0 ]] || fail "injector exit $inject_status: $(head -c 300 "$INJECT_OUT")"
+jq -e 'select(.ev=="inject_done")' "$INJECT_OUT" >/dev/null || fail "injector did not finish: $(head -c 300 "$INJECT_OUT")"
+[[ -s "$CLIENT_LOG" ]] || fail "client log empty (see $WORK)"
+
+# The x11 client must exit on the Escape key the injector sent (bounded wait on its pid). Nested clients are
+# children of flamewm-wayland, so their exit is only reported from the log, not asserted.
+if [[ "$BACKEND" == x11 ]]; then
+  timeout 10s tail --pid="$CLIENT_PID" -f /dev/null 2>/dev/null || fail "x11 client did not exit after Escape"
+fi
+
+jq -r 'select(.ev=="inject")|[.name,.x,.y,.button]|@tsv' "$INJECT_OUT" >"$WORK/expected.tsv"
+jq -r 'select(.ev=="press")|[.x,.y,.button]|@tsv' "$CLIENT_LOG" >"$WORK/presses.tsv"
+expected_n=$(wc -l <"$WORK/expected.tsv")
+press_n=$(wc -l <"$WORK/presses.tsv")
+ready_line="$(jq -c 'select(.ev=="ready")' "$CLIENT_LOG" | tail -n 1)"
+start_line="$(jq -c 'select(.ev=="start")' "$CLIENT_LOG" | head -n 1)"
+
+# Pairwise compare in injection order. Tolerance: 1 logical px on x and y; button must match.
+result="$(paste -d '\t' "$WORK/expected.tsv" <(head -n "$expected_n" "$WORK/presses.tsv") | awk -F '\t' '
+  BEGIN { ok = 0; bad = 0 }
+  {
+    ex = $2; ey = $3; eb = $4; ax = $5; ay = $6; ab = $7
+    if (ax == "" || ay == "") { bad++; if (bad <= 5) printf "missing %s\n", $1; next }
+    dx = ax - ex; dy = ay - ey; if (dx < 0) dx = -dx; if (dy < 0) dy = -dy
+    if (dx <= 1 && dy <= 1 && ab == eb) ok++
+    else { bad++; if (bad <= 5) printf "mismatch %s expected=%s,%s got=%.3f,%.3f button=%s\n", $1, ex, ey, ax, ay, ab }
+  }
+  END { printf "OK %d BAD %d\n", ok, bad }')"
+
+size_text="$(printf '%s' "$ready_line" | jq -r '"\(.w)x\(.h)"' 2>/dev/null || echo unknown)"
+printf 'FSGRID backend=%s mode=%s wm=%s window=%s injected=%s presses=%s\n' \
+  "$BACKEND" "$MODE" "$WM" "$size_text" "$expected_n" "$press_n"
+printf 'FSGRID %s\n' "$result"
+[[ -n "$start_line" ]] && printf 'FSGRID start=%s\n' "$(printf '%s' "$start_line" | head -c 200)"
+if [[ "$result" == *"BAD 0"* && "$expected_n" -gt 0 && "$press_n" -ge "$expected_n" ]]; then
+  printf 'FSGRID PASS: %s presses within 1 logical px\n' "$expected_n"
+else
+  fail "coordinate mismatch or missing presses (expected=$expected_n received=$press_n); see $CLIENT_LOG"
+fi

@@ -6,9 +6,15 @@
 
 use super::*;
 
+use std::collections::BTreeMap;
+
 /// Final shared result/raster cache bounds.
 pub const RESULT_CACHE_ENTRIES: usize = 2048;
-pub(super) const RESULT_CACHE_BYTES: usize = 512 * 1024 * 4;
+/// Byte budget for decoded RGBA rasters. The old 2 MiB budget held only about
+/// eight 256 px icons, so every shell surface re-decoded its toolbar set after
+/// each eviction. 16 MiB keeps a full 256 px icon set plus app grids resident
+/// while staying bounded; it is shared by every entry of this service.
+pub(super) const RESULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct Queue {
     pub(super) high: VecDeque<Queued>,
@@ -75,24 +81,55 @@ pub(super) struct SharedQueue {
 
 /// Shared result cache map plus the running sum of its [`result_memory`] costs,
 /// kept in step on every insert and remove so eviction never rescans the map.
+///
+/// Eviction is least-recently-used: `order` maps a recency stamp to its key and
+/// `stamp` maps a key back to its stamp. Hits (`get`) refresh recency, so an icon
+/// drawn every frame is never the one evicted to make room for a cold app icon.
 #[derive(Default)]
 pub(super) struct ResultCache {
     pub(super) entries: HashMap<Arc<IconKey>, Result<Rgba8Raster, IconError>>,
     pub(super) bytes: usize,
+    order: BTreeMap<u64, Arc<IconKey>>,
+    stamp: HashMap<Arc<IconKey>, u64>,
+    clock: u64,
 }
 
 impl ResultCache {
-    pub(super) fn insert(&mut self, key: Arc<IconKey>, value: Result<Rgba8Raster, IconError>) {
-        self.bytes += result_memory(&value);
-        if let Some(replaced) = self.entries.insert(key, value) {
-            self.bytes -= result_memory(&replaced);
+    fn touch(&mut self, key: &Arc<IconKey>) {
+        self.clock += 1;
+        if let Some(old) = self.stamp.insert(Arc::clone(key), self.clock) {
+            self.order.remove(&old);
         }
+        self.order.insert(self.clock, Arc::clone(key));
     }
 
-    pub(super) fn remove(&mut self, key: &IconKey) {
-        if let Some(removed) = self.entries.remove(key) {
+    pub(super) fn insert(&mut self, key: Arc<IconKey>, value: Result<Rgba8Raster, IconError>) {
+        self.bytes += result_memory(&value);
+        if let Some(replaced) = self.entries.insert(Arc::clone(&key), value) {
+            self.bytes -= result_memory(&replaced);
+        }
+        self.touch(&key);
+    }
+
+    /// Returns a clone of the cached result and marks it most recently used.
+    pub(super) fn get(&mut self, key: &IconKey) -> Option<Result<Rgba8Raster, IconError>> {
+        let (shared_key, value) = self.entries.get_key_value(key)?;
+        let shared_key = Arc::clone(shared_key);
+        let value = value.clone();
+        self.touch(&shared_key);
+        Some(value)
+    }
+
+    /// Evicts the least recently used entry. Returns `false` when empty.
+    pub(super) fn evict_least_recent(&mut self) -> bool {
+        let Some((_, key)) = self.order.pop_first() else {
+            return false;
+        };
+        self.stamp.remove(&key);
+        if let Some(removed) = self.entries.remove(&*key) {
             self.bytes -= result_memory(&removed);
         }
+        true
     }
 }
 
@@ -182,14 +219,19 @@ mod tests {
             }),
             completed_at: Instant::now(),
         };
-        // Large rasters: the byte bound binds before the entry bound.
-        for index in 0..16 {
+        // Large rasters: 128 x 256 KiB = 32 MiB offered to a 16 MiB budget.
+        for index in 0..128 {
             service.finish(&finish_raster(format!("big-{index}"), 256 * 1024));
         }
         {
             let cache = service.result_cache.lock().expect("cache");
             assert!(cache.bytes <= RESULT_CACHE_BYTES, "byte bound honoured");
-            assert!(cache.entries.len() < 16, "byte bound evicted entries");
+            assert!(cache.entries.len() < 128, "byte bound evicted entries");
+            assert_eq!(
+                cache.entries.len(),
+                cache.stamp.len(),
+                "recency index in step"
+            );
             let recomputed: usize = cache.entries.values().map(result_memory).sum();
             assert_eq!(cache.bytes, recomputed, "running total matches map");
         }
@@ -205,16 +247,52 @@ mod tests {
     }
 
     #[test]
+    fn hot_entry_survives_cold_churn_because_hits_refresh_recency() {
+        let service = IconService::new(1, 8, || FakeResolver(Arc::new(AtomicUsize::new(0))));
+        let raster = |name: &str| IconResult {
+            key: Arc::new(key(name)),
+            result: Ok(Rgba8Raster {
+                source: name.into(),
+                width: 1,
+                height: 1,
+                pixels: vec![0; 256 * 1024],
+                origin: IconOrigin::PackagedFlame,
+                fallback_reason: None,
+            }),
+            completed_at: Instant::now(),
+        };
+        service.finish(&raster("hot"));
+        for index in 0..128 {
+            // Touch the hot icon every frame while cold icons stream through.
+            assert!(
+                service.cached(&key("hot")).is_some(),
+                "hot icon evicted at {index}"
+            );
+            service.finish(&raster(&format!("cold-{index}")));
+        }
+        assert!(
+            service.cached(&key("hot")).is_some(),
+            "hot icon survives churn"
+        );
+        assert!(
+            service.cached(&key("cold-0")).is_none(),
+            "oldest cold entry evicted"
+        );
+        let cache = service.result_cache.lock().expect("cache");
+        assert!(cache.bytes <= RESULT_CACHE_BYTES, "byte bound honoured");
+    }
+
+    #[test]
     fn oversized_result_is_not_cached_and_byte_bound_stays_absolute() {
         let service = IconService::new(1, 8, || FakeResolver(Arc::new(AtomicUsize::new(0))));
-        // One 1024x1024 RGBA raster (4 MiB) exceeds the 2 MiB result budget.
+        // One 2048x2048 RGBA raster (16 MiB + header cost) exceeds the result budget.
         let oversized = IconResult {
             key: Arc::new(key("oversized")),
             result: Ok(Rgba8Raster {
                 source: "oversized".into(),
-                width: 1024,
-                height: 1024,
-                pixels: vec![0; 1024 * 1024 * 4],
+                width: 2048,
+                height: 2048,
+                pixels: vec![0; 2048 * 2048 * 4],
                 origin: IconOrigin::PackagedFlame,
                 fallback_reason: None,
             }),

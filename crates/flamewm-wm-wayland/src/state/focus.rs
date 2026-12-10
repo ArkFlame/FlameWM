@@ -253,6 +253,10 @@ impl State {
         }
         let previous = self.focused;
         self.focused = id;
+        // Focus leaving a window that holds a temporary-mode lease restores the desktop mode (G19).
+        if let Some(left) = previous.filter(|left| Some(*left) != id) {
+            self.release_mode_lease(left, crate::mode_lease_queue::EndReason::FocusLost);
+        }
         // Focus leaving the window an Alt+F7/F8 grab is on ends the grab, so its keys reach the new window.
         self.end_keyboard_move_on_focus(id);
         // Only the top of the visible stack can change when one window is raised to the end of the

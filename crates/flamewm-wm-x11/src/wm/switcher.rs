@@ -2,8 +2,11 @@
 //!
 //! The WM owns the selection and the focus change. The shell only renders the snapshot this
 //! module publishes as `WindowSwitcherChanged`; if nothing renders it, the switch still works.
-//! Keys arrive from the `XInput2` raw feed (see `raw_keys`), so the switcher works while a
-//! fullscreen client holds the keyboard. The pure parts (`Mru`, `switcher_order`, `Switcher`)
+//! Keys arrive from three sources: the passive root grab on the chord (Alt+Tab with NumLock and
+//! CapsLock variants, from `shortcuts::resolve`), an active keyboard grab taken while the session is
+//! open (`KeyboardHold::Held`, released on every close path), and the `XInput2` raw feed (see
+//! `raw_keys`), which keeps the switcher working while a fullscreen client holds the keyboard and
+//! the WM cannot grab it. The chord release commits from whichever source delivers it first. The pure parts (`Mru`, `switcher_order`, `Switcher`)
 //! carry no X state and are unit tested; the `Wm` glue at the bottom performs the X calls.
 
 use super::switcher_thumb_provider::CaptureBudget;
@@ -12,6 +15,7 @@ use super::switcher_thumbs::{MAX_THUMBS, THUMB_MAX_H, THUMB_MAX_W, ThumbKey};
 use super::*;
 use flamewm_api::switcher::SwitcherThumb;
 use flamewm_control_wire::{ControlSignal, SwitcherEntry};
+use flamewm_x11_desktop::shortcuts::{MOD_ALT, MOD_LOCK, MOD_NUM_LOCK};
 use std::hash::{Hash, Hasher};
 
 /// Most-recently-focused windows remembered for the switcher order.
@@ -74,9 +78,33 @@ pub(crate) fn switcher_order(
     out
 }
 
+/// Modifier bits that hold the switcher open. Alt is the default chord; NumLock and CapsLock
+/// never count as part of it.
+pub(crate) const CHORD_MODS: u16 = MOD_ALT;
+
+/// True while any chord modifier is still held. `held` is the server-side modifier state with
+/// the lock bits ignored, so NumLock or CapsLock on a locked keyboard never keeps the switcher open.
+pub(crate) fn chord_held(held: u16) -> bool {
+    held & !(MOD_LOCK | MOD_NUM_LOCK) & CHORD_MODS != 0
+}
+
+/// Whether the WM owns the keyboard while the switcher is open.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyboardHold {
+    /// No keyboard grab; keys reach the WM only through the raw feed.
+    #[default]
+    Free,
+    /// The WM holds an active keyboard grab: every key, including the chord release, comes to it.
+    Held,
+    /// The grab was refused (a passive Alt+Tab grab or a client holds the keyboard). Retried on the
+    /// next key release.
+    Pending,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Switcher {
     session: Option<Session>,
+    hold: KeyboardHold,
 }
 
 #[derive(Debug)]
@@ -128,21 +156,34 @@ impl Switcher {
         session.presses = session.presses.saturating_add(1);
     }
 
-    /// True once a second selection press arrived: the overlay shows without the hold delay.
+    /// True while a session is open. The overlay shows without the shell's hold delay on every
+    /// open and every repeated press, matching the Wayland switcher (`control/switcher.rs`), so the
+    /// card with titles appears at once and only the thumbnails arrive later.
     pub(crate) fn immediate(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|session| session.presses >= 2)
+        self.session.is_some()
     }
 
-    /// Ends the session and returns the selected window, if any.
+    pub(crate) fn hold(&self) -> KeyboardHold {
+        self.hold
+    }
+
+    pub(crate) fn set_hold(&mut self, hold: KeyboardHold) {
+        self.hold = hold;
+    }
+
+    /// Returns the keyboard hold of the session that just ended and clears it.
+    pub(crate) fn take_hold(&mut self) -> KeyboardHold {
+        std::mem::take(&mut self.hold)
+    }
+
+    /// Ends the session and returns the selected window, if any. The hold is left for `take_hold`.
     pub(crate) fn commit(&mut self) -> Option<Window> {
         self.session
             .take()
             .and_then(|session| session.windows.get(session.selected).copied())
     }
 
-    /// Ends the session without a target. Focus is left alone.
+    /// Ends the session without a target. Focus is left alone. The hold is left for `take_hold`.
     pub(crate) fn cancel(&mut self) {
         self.session = None;
     }
@@ -301,10 +342,52 @@ impl<C: Connection> Wm<'_, C> {
             for window in listed {
                 self.watch_switcher_damage(window);
             }
-            // No keyboard grab: a WM-held grab stops the raw feed from delivering the Alt
-            // release, so the switcher would never commit. Keys reach the WM via the raw feed.
+            self.acquire_switcher_keyboard()?;
         }
         self.publish_switcher();
+        Ok(())
+    }
+
+    /// Takes an active keyboard grab for the session, so the Alt release and the stepping keys
+    /// reach the WM even while a fullscreen client runs. A refused grab (the passive Alt+Tab grab
+    /// still active, or a client holding the keyboard) is kept as `Pending` and retried on the next
+    /// key release; the raw feed keeps the switcher working meanwhile.
+    fn acquire_switcher_keyboard(&mut self) -> Result<(), ReplyError> {
+        if self.kbd_grab.is_some() {
+            // A keyboard move or resize already holds the keyboard.
+            self.switcher.set_hold(KeyboardHold::Pending);
+            return Ok(());
+        }
+        let root = self.screen().root;
+        let reply = self
+            .conn
+            .grab_keyboard(false, root, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)?
+            .reply()?;
+        let hold = if u8::from(reply.status) == u8::from(GrabStatus::SUCCESS) {
+            KeyboardHold::Held
+        } else {
+            KeyboardHold::Pending
+        };
+        self.switcher.set_hold(hold);
+        Ok(())
+    }
+
+    /// Retries a refused switcher grab. Runs on key release, when the passive grab that refused
+    /// it has ended. Does nothing once the keyboard is held or the session is closed.
+    pub(super) fn retry_switcher_keyboard(&mut self) -> Result<(), ReplyError> {
+        if self.switcher.is_open() && self.switcher.hold() == KeyboardHold::Pending {
+            self.acquire_switcher_keyboard()?;
+        }
+        Ok(())
+    }
+
+    /// Alt (or the chord modifier) released with the switcher open: commits. `held` is the
+    /// modifier state after the release. Both the raw feed and the grab's own KeyRelease call this;
+    /// the second call finds the session closed.
+    pub(super) fn switcher_chord_released(&mut self, held: u16) -> Result<(), ReplyError> {
+        if self.switcher.is_open() && !chord_held(held) {
+            return self.switcher_commit();
+        }
         Ok(())
     }
 
@@ -539,12 +622,19 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     fn end_switcher_session(&mut self) -> Result<(), ReplyError> {
+        // Release the keyboard before anything probes it (`keyboard_grabbed_by_other`), or the
+        // WM's own grab would read as another client's.
+        if self.switcher.take_hold() == KeyboardHold::Held {
+            self.conn.ungrab_keyboard(CURRENT_TIME)?;
+        }
         // Frames stay in the LRU-bounded provider so hidden windows keep their last frame.
         self.switcher_thumbs.end_session();
         self.release_switcher_damage();
         self.switcher_budget = CaptureBudget::new(SWITCHER_CAPTURES_PER_TURN);
         self.switcher_signal = Some(closed_signal());
-        Ok(())
+        // The card is no longer lifted: re-check the managed layers so the stack returns to
+        // its normal Below < Normal < Above order (no-op when no layer is set).
+        self.enforce_stack_layers()
     }
 
     /// Takes the overlay snapshot queued by the last switcher change, if any.
@@ -556,6 +646,7 @@ impl<C: Connection> Wm<'_, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flamewm_x11_desktop::shortcuts::{MOD_CONTROL, MOD_SHIFT};
 
     #[test]
     fn mru_touch_moves_to_front_without_duplicates() {
@@ -619,20 +710,74 @@ mod tests {
     }
 
     #[test]
-    fn quick_tap_commits_the_previous_window_without_immediate_overlay() {
+    fn quick_tap_commits_the_previous_window_with_an_immediate_card() {
         let mut switcher = Switcher::default();
         switcher.open(vec![1, 2, 3], Step::Next);
-        assert!(!switcher.immediate(), "one press waits for the hold delay");
+        assert!(
+            switcher.immediate(),
+            "the card shows on open, as in the Wayland switcher"
+        );
         assert_eq!(switcher.commit(), Some(2));
         assert!(!switcher.is_open());
     }
 
     #[test]
-    fn second_press_makes_the_overlay_immediate() {
+    fn every_open_and_repeated_press_is_immediate() {
         let mut switcher = Switcher::default();
+        assert!(!switcher.immediate(), "a closed switcher shows nothing");
         switcher.open(vec![1, 2, 3], Step::Next);
         switcher.advance(Step::Next);
         assert!(switcher.immediate());
+    }
+
+    #[test]
+    fn chord_held_ignores_lock_bits_in_every_combination() {
+        let locks = [0, MOD_LOCK, MOD_NUM_LOCK, MOD_LOCK | MOD_NUM_LOCK];
+        for lock in locks {
+            assert!(chord_held(MOD_ALT | lock), "alt held with lock {lock:04x}");
+            assert!(
+                chord_held(MOD_ALT | MOD_SHIFT | lock),
+                "alt+shift with lock {lock:04x}"
+            );
+            assert!(!chord_held(lock), "lock alone never holds the chord");
+            assert!(
+                !chord_held(MOD_SHIFT | lock),
+                "shift alone is not the chord"
+            );
+            assert!(
+                !chord_held(MOD_CONTROL | lock),
+                "ctrl alone is not the chord"
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_hold_survives_commit_until_taken_once() {
+        let mut switcher = Switcher::default();
+        switcher.open(vec![1, 2], Step::Next);
+        switcher.set_hold(KeyboardHold::Held);
+        assert_eq!(switcher.commit(), Some(2));
+        assert_eq!(
+            switcher.take_hold(),
+            KeyboardHold::Held,
+            "the WM must ungrab this"
+        );
+        assert_eq!(
+            switcher.take_hold(),
+            KeyboardHold::Free,
+            "the hold is released once"
+        );
+    }
+
+    #[test]
+    fn refused_grab_stays_pending_and_cancel_clears_it() {
+        let mut switcher = Switcher::default();
+        switcher.open(vec![1, 2], Step::Next);
+        switcher.set_hold(KeyboardHold::Pending);
+        switcher.cancel();
+        assert!(!switcher.is_open());
+        assert_eq!(switcher.take_hold(), KeyboardHold::Pending);
+        assert_eq!(switcher.take_hold(), KeyboardHold::Free);
     }
 
     #[test]

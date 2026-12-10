@@ -91,6 +91,19 @@ Each slice is independent apart from the prerequisites shown. Owners are roles; 
 | V6 backend selection and fallback | `renderBackend = auto|cpu|opengl|vulkan` (per GPU_BACKENDS.md:72); probe, fall back to GL with a logged reason; never silent | V1 (V2-V5 optional for the probe) | backend owner | forced `vulkan` on a machine without it falls back and says so |
 | V7 multi-GPU | `GraphicsApi` impl for `MultiRenderer` (`multigpu/mod.rs:688,709`) | V3, V5 | multi-gpu owner | out of scope for first vertical slice |
 
+V6 contract status (2026-12-10, unverified: no cargo run, gate not yet admitted):
+
+- `crates/flamewm-gpu-backend` holds the backend-neutral contract: `BackendKind` (Vulkan, OpenGl,
+  Cpu, ranked in that order), `BackendCapabilities` (device, `FormatTable` of fourcc and modifier,
+  `FeatureSet`, `ExternalMemory`, `SyncSupport`, texture side), `config::resolve` (stored
+  `renderBackend`, legacy `renderAcceleration`, `FLAMEWM_GPU`, `FLAMEWM_RENDER_BACKEND`),
+  `select::select` (fallback chains and `Selection::log_line`), and the error taxonomy
+  (`ProbeError`, `Shortfall`, `Unusable`, `ConfigError`). No dependencies, no unsafe.
+- Wiring into `flamewm-wm-wayland` is specified, not applied: `docs/fusion/hunks/gpu-backend-wire.md`.
+  It logs the selection with `applied=false`; GL keeps drawing until a CPU compositor path exists.
+- Vulkan is a `Probe::Failed(NotImplemented)` until V3 lands. So `auto` and `vulkan` resolve to
+  OpenGL today, with the reason logged, which is the acceptance case for this slice.
+
 ## 6. First end-to-end vertical slice (definition)
 
 Goal: one window, one dmabuf client buffer, drawn by the Vulkan renderer, presented on the nested winit backend, with the GL path still selectable.

@@ -5,7 +5,7 @@
 //! Here the key is a stable content fingerprint of an [`IconPixmap`] rather than an
 //! "address/serial" string, so identical icons from different items share one entry.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::item::IconPixmap;
 
@@ -52,10 +52,19 @@ fn entry_cost(pixmap: &IconPixmap) -> usize {
 /// retained; the caller still receives its key so it can render the pixmap it owns.
 #[derive(Debug)]
 pub struct IconCache {
-    entries: HashMap<IconCacheKey, IconPixmap>,
-    lru: VecDeque<IconCacheKey>,
+    entries: HashMap<IconCacheKey, Slot>,
+    /// Recency order: stamp -> key. The smallest stamp is the least-recently-used entry, so
+    /// touching or evicting is O(log n) instead of a scan over every retained icon.
+    order: BTreeMap<u64, IconCacheKey>,
+    clock: u64,
     bytes: usize,
     budget: usize,
+}
+
+#[derive(Debug)]
+struct Slot {
+    pixmap: IconPixmap,
+    stamp: u64,
 }
 
 impl Default for IconCache {
@@ -76,7 +85,8 @@ impl IconCache {
     pub fn with_budget(budget: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            lru: VecDeque::new(),
+            order: BTreeMap::new(),
+            clock: 0,
             bytes: 0,
             budget,
         }
@@ -115,16 +125,14 @@ impl IconCache {
     /// Borrows a retained icon without changing its recency.
     #[must_use]
     pub fn peek(&self, key: &IconCacheKey) -> Option<&IconPixmap> {
-        self.entries.get(key)
+        self.entries.get(key).map(|slot| &slot.pixmap)
     }
 
     /// Borrows a retained icon and marks it most-recently-used.
     #[must_use]
     pub fn get(&mut self, key: &IconCacheKey) -> Option<&IconPixmap> {
-        if self.entries.contains_key(key) {
-            self.bump(key);
-        }
-        self.entries.get(key)
+        self.bump(key);
+        self.entries.get(key).map(|slot| &slot.pixmap)
     }
 
     /// Retains `pixmap` under its content key, evicting least-recently-used entries until it fits.
@@ -135,51 +143,84 @@ impl IconCache {
             return None;
         }
         let key = IconCacheKey::for_pixmap(&pixmap);
+        self.store(key, pixmap)
+    }
+
+    /// Same retention rule as [`IconCache::insert`], but borrows the pixmap. A key that is
+    /// already retained only refreshes its recency, so the watcher's repeated property replies
+    /// cost one fingerprint and no buffer copy. The buffer is cloned only on a miss.
+    pub fn admit(&mut self, pixmap: &IconPixmap) -> Option<IconCacheKey> {
+        if pixmap.argb.is_empty() {
+            return None;
+        }
+        let key = IconCacheKey::for_pixmap(pixmap);
+        if self.entries.contains_key(&key) {
+            self.bump(&key);
+            return Some(key);
+        }
+        self.store(key, pixmap.clone())
+    }
+
+    fn store(&mut self, key: IconCacheKey, pixmap: IconPixmap) -> Option<IconCacheKey> {
         let cost = entry_cost(&pixmap);
         if cost > self.budget {
             return None;
         }
-        if let Some(old) = self.entries.remove(&key) {
+        if let Some(old) = self.remove_slot(&key) {
             self.bytes = self.bytes.saturating_sub(entry_cost(&old));
-            self.unbump(&key);
         }
         while self.bytes.saturating_add(cost) > self.budget {
-            let Some(victim) = self.lru.pop_front() else {
+            let Some((_, victim)) = self.order.pop_first() else {
                 break;
             };
-            if let Some(old) = self.entries.remove(&victim) {
-                self.bytes = self.bytes.saturating_sub(entry_cost(&old));
+            if let Some(slot) = self.entries.remove(&victim) {
+                self.bytes = self.bytes.saturating_sub(entry_cost(&slot.pixmap));
             }
         }
-        self.entries.insert(key, pixmap);
+        let stamp = self.next_stamp();
+        self.order.insert(stamp, key);
+        self.entries.insert(key, Slot { pixmap, stamp });
         self.bytes = self.bytes.saturating_add(cost);
-        self.lru.push_back(key);
         Some(key)
     }
 
     /// Removes a retained icon and returns its bytes to the caller.
     #[must_use]
     pub fn take(&mut self, key: &IconCacheKey) -> Option<IconPixmap> {
-        let pixmap = self.entries.remove(key)?;
+        let pixmap = self.remove_slot(key)?;
         self.bytes = self.bytes.saturating_sub(entry_cost(&pixmap));
-        self.unbump(key);
         Some(pixmap)
     }
 
     /// Drops every retained icon and resets the byte total.
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.lru.clear();
+        self.order.clear();
         self.bytes = 0;
     }
 
-    fn bump(&mut self, key: &IconCacheKey) {
-        self.unbump(key);
-        self.lru.push_back(*key);
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
     }
 
-    fn unbump(&mut self, key: &IconCacheKey) {
-        self.lru.retain(|existing| existing != key);
+    /// Removes the entry and its recency stamp together, keeping both maps in step.
+    fn remove_slot(&mut self, key: &IconCacheKey) -> Option<IconPixmap> {
+        let slot = self.entries.remove(key)?;
+        self.order.remove(&slot.stamp);
+        Some(slot.pixmap)
+    }
+
+    fn bump(&mut self, key: &IconCacheKey) {
+        if !self.entries.contains_key(key) {
+            return;
+        }
+        let stamp = self.next_stamp();
+        if let Some(slot) = self.entries.get_mut(key) {
+            self.order.remove(&slot.stamp);
+            slot.stamp = stamp;
+            self.order.insert(stamp, *key);
+        }
     }
 }
 
@@ -219,6 +260,58 @@ mod tests {
         assert!(!cache.contains_key(&second));
         assert!(cache.contains_key(&third));
         assert!(cache.memory_estimate_bytes() <= cache.budget_bytes());
+    }
+
+    #[test]
+    fn admit_hit_refreshes_recency_without_a_second_copy() {
+        let mut cache = IconCache::with_budget(68 * 2);
+        let first = pixmap(1, 1, 1);
+        let key = cache.admit(&first).expect("first retained");
+        assert_eq!(cache.admit(&first), Some(key));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.memory_estimate_bytes(), 68);
+        // The hit above made `first` newest, so the next admission evicts the older icon.
+        let second = cache.admit(&pixmap(1, 1, 2)).expect("second retained");
+        assert_eq!(cache.admit(&first), Some(key));
+        let _third = cache.admit(&pixmap(1, 1, 3)).expect("third retained");
+        assert!(cache.contains_key(&key));
+        assert!(!cache.contains_key(&second));
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn admit_oversize_and_empty_pixmaps_are_rejected() {
+        let mut cache = IconCache::with_budget(68);
+        let key = cache
+            .admit(&pixmap(1, 1, 1))
+            .expect("fits the budget exactly");
+        assert_eq!(cache.admit(&pixmap(1, 1, 1)), Some(key));
+        let empty = IconPixmap {
+            width: 0,
+            height: 0,
+            argb: Vec::new(),
+        };
+        assert_eq!(cache.admit(&empty), None);
+        assert_eq!(cache.admit(&pixmap(2, 2, 1)), None);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn take_after_recency_updates_keeps_order_consistent() {
+        let mut cache = IconCache::with_budget(68 * 3);
+        let a = cache.insert(pixmap(1, 1, 1)).expect("a");
+        let b = cache.insert(pixmap(1, 1, 2)).expect("b");
+        let c = cache.insert(pixmap(1, 1, 3)).expect("c");
+        assert!(cache.get(&a).is_some());
+        assert!(cache.take(&b).is_some());
+        // Only `c` (oldest now) and `a` remain; a fresh insert must evict `c`, not a stale key.
+        let d = cache.insert(pixmap(1, 1, 4)).expect("d");
+        let e = cache.insert(pixmap(1, 1, 5)).expect("e");
+        assert!(!cache.contains_key(&c));
+        assert!(cache.contains_key(&a));
+        assert!(cache.contains_key(&d) && cache.contains_key(&e));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.memory_estimate_bytes(), 68 * 3);
     }
 
     #[test]

@@ -457,6 +457,9 @@ pub(crate) struct Wm<'a, C: Connection> {
     frame_to_client: HashMap<Window, Window>,
     /// Last `_NET_FRAME_EXTENTS` value published per client; skips identical re-publishes.
     frame_extents_published: HashMap<Window, [u32; 4]>,
+    /// The WM's copy of each managed client's `_NET_WM_STATE` list. Focus toggles edit it instead
+    /// of reading the property; every WM writer stores its result here.
+    net_wm_state_cache: RefCell<HashMap<Window, Vec<Atom>>>,
     /// Last `_NET_CLIENT_LIST` and `_NET_CLIENT_LIST_STACKING` pair published; skips identical re-publishes.
     client_list_published: Option<(Vec<Window>, Vec<Window>)>,
     /// Last wallpaper layout published on the root; skips identical re-publishes.
@@ -914,14 +917,48 @@ fn input_child_mapped(
     decoration: Decoration,
     region: Option<FrameRegion>,
     titlebars: bool,
+    fullscreen: bool,
 ) -> bool {
     match decoration {
+        // A fullscreen client has no chrome: no grip or control may sit over the output corners
+        // and edges, or it swallows presses meant for the client.
+        _ if fullscreen => false,
         // With the titlebar hidden only the resize strips keep their input children;
         // the title-drag body and the three control cells must not be mapped.
         Decoration::Server if !titlebars => matches!(region, Some(FrameRegion::Resize(_))),
         Decoration::Server => true,
         Decoration::ClientSide => matches!(region, Some(FrameRegion::Resize(_))),
         Decoration::None => false,
+    }
+}
+
+#[cfg(test)]
+mod input_child_mapped_tests {
+    use super::{Decoration, FrameRegion, input_child_mapped};
+    use crate::frame::model::ResizeEdges;
+
+    #[test]
+    fn fullscreen_maps_no_input_child_for_any_decoration() {
+        let resize = Some(FrameRegion::Resize(ResizeEdges::top_left()));
+        for decoration in [Decoration::Server, Decoration::ClientSide, Decoration::None] {
+            for region in [resize, Some(FrameRegion::Client), None] {
+                assert!(!input_child_mapped(decoration, region, true, true));
+                assert!(!input_child_mapped(decoration, region, false, true));
+            }
+        }
+    }
+
+    #[test]
+    fn windowed_corner_grip_stays_mapped() {
+        let resize = Some(FrameRegion::Resize(ResizeEdges::top_left()));
+        assert!(input_child_mapped(Decoration::Server, resize, true, false));
+        assert!(input_child_mapped(
+            Decoration::ClientSide,
+            resize,
+            true,
+            false
+        ));
+        assert!(!input_child_mapped(Decoration::None, resize, true, false));
     }
 }
 

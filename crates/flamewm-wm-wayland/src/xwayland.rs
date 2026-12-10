@@ -7,6 +7,10 @@
 //! strut from the work area. smithay 0.7 does not expose `_NET_WM_WINDOW_TYPE` or
 //! `_NET_WM_STRUT*`, so they are read through a second X connection to the `XWayland` display.
 
+/// Pure fullscreen intent rules (explicit state vs exact output cover, menus never).
+#[path = "xwayland_fullscreen.rs"]
+pub mod fullscreen;
+
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::os::fd::{AsFd, OwnedFd};
@@ -21,7 +25,7 @@ use smithay::reexports::x11rb::connection::Connection;
 use smithay::reexports::x11rb::protocol::Event as X11Event;
 use smithay::reexports::x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt, CreateWindowAux, EventMask,
-    InputFocus, PropMode, Window as X11Window, WindowClass,
+    GetPropertyReply, InputFocus, PropMode, Window as X11Window, WindowClass,
 };
 use smithay::reexports::x11rb::rust_connection::RustConnection;
 use smithay::reexports::x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
@@ -135,6 +139,9 @@ pub struct Props {
     gtk_frame_extents: Atom,
     net_wm_state: Atom,
     fullscreen: Atom,
+    /// Window types a fullscreen decision must never override: menu, dropdown, popup menu,
+    /// tooltip, combo, drag-and-drop and notification (`_NET_WM_WINDOW_TYPE_*`).
+    menu_types: Vec<u32>,
     net_wm_name: Atom,
     /// `_NET_WM_CM_S0`, interned with the other startup atoms so the compositor claim needs no
     /// extra blocking round trip.
@@ -166,6 +173,39 @@ pub struct Props {
     /// applied/pending configure rect, so FlameWM caches the rect it actually sent and drops a
     /// repeated request for the same rect instead of reconfiguring the client.
     configures: std::cell::RefCell<HashMap<X11Window, Rectangle<i32, Logical>>>,
+}
+
+/// Outcome of the `_NET_WM_CM_S0` claim on the private `XWayland` display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompositorClaim {
+    /// We hold the selection. `displaced` is the foreign owner X notified with `SelectionClear`.
+    Owned { displaced: Option<X11Window> },
+    /// The X server kept another owner after our request; we do not hold the selection.
+    Refused { owner: Option<X11Window> },
+}
+
+/// Maps the X11 "no owner" value (0) to `None`.
+fn owner_xid(raw: X11Window) -> Option<X11Window> {
+    (raw != 0).then_some(raw)
+}
+
+/// The startup log line for a claim outcome. A displaced foreign owner and a refused request
+/// are different events and are worded differently.
+fn compositor_claim_message(claim: CompositorClaim) -> String {
+    match claim {
+        CompositorClaim::Owned { displaced: None } => {
+            "XWayland ARGB compositor selection active".to_owned()
+        }
+        CompositorClaim::Owned {
+            displaced: Some(previous),
+        } => format!(
+            "XWayland ARGB compositor selection active; displaced foreign owner 0x{previous:x}"
+        ),
+        CompositorClaim::Refused { owner } => format!(
+            "XWayland ARGB compositor selection refused; X server kept owner {}",
+            owner.map_or_else(|| "none".to_owned(), |xid| format!("0x{xid:x}"))
+        ),
+    }
 }
 
 /// Interns every name in one pipeline: all requests are queued, then the replies are collected.
@@ -201,6 +241,13 @@ impl Props {
             net_wm_name,
             cm_selection,
             compositor_backdrop,
+            menu,
+            dropdown_menu,
+            popup_menu,
+            tooltip,
+            combo,
+            dnd,
+            notification,
         ] = intern_atoms(
             &conn,
             [
@@ -218,8 +265,26 @@ impl Props {
                 "_NET_WM_NAME",
                 "_NET_WM_CM_S0",
                 "_FLAMEWM_COMPOSITOR_BACKDROP",
+                "_NET_WM_WINDOW_TYPE_MENU",
+                "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
+                "_NET_WM_WINDOW_TYPE_POPUP_MENU",
+                "_NET_WM_WINDOW_TYPE_TOOLTIP",
+                "_NET_WM_WINDOW_TYPE_COMBO",
+                "_NET_WM_WINDOW_TYPE_DND",
+                "_NET_WM_WINDOW_TYPE_NOTIFICATION",
             ],
         )?;
+        let menu_types = [
+            menu,
+            dropdown_menu,
+            popup_menu,
+            tooltip,
+            combo,
+            dnd,
+            notification,
+        ]
+        .map(u32::from)
+        .to_vec();
         let props = Self {
             window_type,
             dock,
@@ -232,6 +297,7 @@ impl Props {
             gtk_frame_extents,
             net_wm_state,
             fullscreen,
+            menu_types,
             net_wm_name,
             cm_selection,
             compositor_backdrop,
@@ -408,47 +474,69 @@ impl Props {
         Ok(affected.unwrap_or_default())
     }
 
-    /// Smithay really composites the `XWayland` client buffers, including their alpha. Advertise
-    /// that fact to X11 clients on this *private `XWayland` display* before launching Shell.
-    /// Do not displace a pre-existing CM owner, and keep the owner window alive for our lifetime.
-    fn claim_compositor(&mut self) -> Result<bool, Box<dyn Error>> {
+    /// Advertises ARGB compositing on this *private `XWayland` display* by taking `_NET_WM_CM_S0`.
+    ///
+    /// The claim is unconditional, as wlroots (`xwm.c`) and xwayland-satellite do it. X sends
+    /// `SelectionClear` to any previous owner, so a live foreign compositor is displaced, and
+    /// that is reported as `Owned { displaced: Some(..) }`. A `Refused` outcome means the X server
+    /// kept a different owner after our request, so the claim did not take effect. The owner
+    /// window is kept alive for the lifetime of this connection only when the claim is `Owned`.
+    fn claim_compositor(&mut self) -> Result<CompositorClaim, Box<dyn Error>> {
         let selection = self.cm_selection;
-        // Claim even when a previous owner is still recorded. A stale owner from an earlier
-        // compositor on the same X server must not silence the backdrop/ARGB handshake; wlroots
-        // does the same unconditionally in xwm.c (set_selection_owner for WM_S0 and NET_WM_CM_S0).
-        // Setting the owner sends SelectionClear to the old owner, so a live foreign compositor is
-        // notified rather than silently overlapped. The verification below still reports failure if
-        // the X server refuses the claim.
         let root = self.conn.setup().roots[0].root;
         let owner = self.conn.generate_id()?;
-        // No `check()` on the create/claim pair: X orders requests on one connection, so the
-        // owner read below is queued behind them and its single reply is the verification. A
-        // refused create or claim leaves `actual != owner`, and any X error for the refused
-        // request reaches the event pump. Three blocking round trips at startup became one.
-        self.conn.create_window(
-            0,
-            owner,
-            root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_ONLY,
-            0,
-            &CreateWindowAux::new(),
-        )?;
-        self.conn.set_selection_owner(owner, selection, 0_u32)?;
-        let actual = self.conn.get_selection_owner(selection)?.reply()?.owner;
-        if actual != owner {
-            // Fire and forget, as `unwatch_window` does: a blocking `check()` here could wait on
-            // XWayland while XWayland waits on this thread.
-            let _ = self.conn.destroy_window(owner);
-            let _ = self.conn.flush();
-            return Ok(false);
+        // One round trip for everything: the pre-claim owner read is queued before the create and
+        // claim, and the post-claim read after them. X orders requests on one connection, so the
+        // first reply is the previous owner and the second is the owner that actually holds the
+        // selection. No `check()` anywhere: a `check()` waits on XWayland, which can be waiting on
+        // this thread.
+        let previous = self.conn.get_selection_owner(selection)?;
+        let actual = (|| {
+            self.conn.create_window(
+                0,
+                owner,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &CreateWindowAux::new(),
+            )?;
+            self.conn.set_selection_owner(owner, selection, 0_u32)?;
+            self.conn.get_selection_owner(selection)
+        })();
+        // Any failure after the create (send error, reply error) must still release the window.
+        let replies: Result<(X11Window, X11Window), Box<dyn Error>> = (|| {
+            let actual = actual?;
+            Ok((previous.reply()?.owner, actual.reply()?.owner))
+        })();
+        let (previous_owner, actual_owner) = match replies {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.discard_owner_window(owner);
+                return Err(error);
+            }
+        };
+        if actual_owner != owner {
+            self.discard_owner_window(owner);
+            return Ok(CompositorClaim::Refused {
+                owner: owner_xid(actual_owner),
+            });
         }
         self._compositor_owner = Some(owner);
-        Ok(true)
+        Ok(CompositorClaim::Owned {
+            displaced: owner_xid(previous_owner),
+        })
+    }
+
+    /// Releases an owner window that is not kept. Fire and forget, as `unwatch_window` does: a
+    /// blocking `check()` here could wait on XWayland while XWayland waits on this thread.
+    fn discard_owner_window(&self, owner: X11Window) {
+        let _ = self.conn.destroy_window(owner);
+        let _ = self.conn.flush();
     }
 
     fn publish_backdrop(&self) -> Result<(), Box<dyn Error>> {
@@ -500,35 +588,6 @@ impl Props {
             .collect()
     }
 
-    /// One-time title read when mapping the window. X11 title strings are not in Wayland
-    /// buffer pixels; the compositor needs the `WM_NAME` to paint its native titlebar.
-    pub fn title(&self, window: X11Window) -> Option<String> {
-        // Queue both name requests before awaiting either reply: one round trip instead of two
-        // when a client publishes only the legacy `WM_NAME`. Reply order matches request order,
-        // so `_NET_WM_NAME` still wins over `WM_NAME`.
-        PROPERTY_READS.add(2);
-        let cookies = [
-            self.conn
-                .get_property(false, window, self.net_wm_name, AtomEnum::ANY, 0, 256),
-            self.conn.get_property(
-                false,
-                window,
-                u32::from(AtomEnum::WM_NAME),
-                AtomEnum::ANY,
-                0,
-                256,
-            ),
-        ];
-        let values = cookies.map(|cookie| {
-            cookie
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .map(|reply| reply.value)
-                .unwrap_or_default()
-        });
-        title_from_values(&values)
-    }
-
     /// `_NET_WM_STATE_FULLSCREEN` set before the map request, which smithay does not report.
     pub fn is_fullscreen(&self, window: X11Window) -> bool {
         self.read32(window, self.net_wm_state, AtomEnum::ATOM)
@@ -565,18 +624,57 @@ impl Props {
         parse_window_material(&self.read32(window, self.window_material, AtomEnum::CARDINAL))
     }
 
-    /// Fullscreen state, GTK frame extents and window material of a mapped window in one
-    /// pipelined batch: three property requests, one round trip instead of three.
-    fn window_map_properties(&self, window: X11Window) -> (bool, bool, (u8, u8)) {
+    /// Everything `manage_x11` needs from a mapped window, in one pipelined batch: fullscreen
+    /// state, GTK frame extents, window material and both title properties. Five requests are
+    /// queued before the first reply is awaited, so a managed map costs one round trip, not four.
+    fn map_properties(&self, window: X11Window) -> MapProperties {
+        READ32_MANY_GROUPS.hit();
+        PROPERTY_READS.add(5);
+        let queue = |property: Atom, ty: AtomEnum, len: u32| {
+            self.conn
+                .get_property(false, window, property, ty, 0, len)
+                .ok()
+        };
+        // Reply order matches request order; `_NET_WM_NAME` still wins over `WM_NAME`.
+        let replies = [
+            queue(self.net_wm_state, AtomEnum::ATOM, 64),
+            queue(self.gtk_frame_extents, AtomEnum::CARDINAL, 64),
+            queue(self.window_material, AtomEnum::CARDINAL, 64),
+            queue(self.net_wm_name, AtomEnum::ANY, 256),
+            queue(u32::from(AtomEnum::WM_NAME), AtomEnum::ANY, 256),
+            queue(self.window_type, AtomEnum::ATOM, 64),
+        ]
+        .map(|cookie| cookie.and_then(|cookie| cookie.reply().ok()));
+        let [state, gtk, material, name, legacy, types] = replies;
+        let fullscreen = reply_u32s(&state).contains(&self.fullscreen);
+        let gtk_nonzero = reply_u32s(&gtk).iter().take(4).any(|edge| *edge != 0);
+        let material = parse_window_material(&reply_u32s(&material));
+        let menu_like = fullscreen::has_menu_like_type(&reply_u32s(&types), &self.menu_types);
+        let raw_titles =
+            [name, legacy].map(|reply| reply.map(|reply| reply.value).unwrap_or_default());
+        MapProperties {
+            fullscreen,
+            menu_like,
+            gtk_frame_extents_nonzero: gtk_nonzero,
+            material,
+            title: title_from_values(&raw_titles),
+        }
+    }
+
+    /// `(explicit fullscreen state, menu-like type)` for an override-redirect window, read in one
+    /// pipelined batch. Only called for override-redirect windows that might be fullscreen.
+    fn fullscreen_evidence(&self, window: X11Window) -> (bool, bool) {
         let values = self.read32_many(&[
             (window, self.net_wm_state, AtomEnum::ATOM),
-            (window, self.gtk_frame_extents, AtomEnum::CARDINAL),
-            (window, self.window_material, AtomEnum::CARDINAL),
+            (window, self.window_type, AtomEnum::ATOM),
         ]);
-        let fullscreen = values[0].contains(&self.fullscreen);
-        let gtk_nonzero = values[1].iter().take(4).any(|edge| *edge != 0);
-        let material = parse_window_material(&values[2]);
-        (fullscreen, gtk_nonzero, material)
+        let explicit = values
+            .first()
+            .is_some_and(|state| state.contains(&self.fullscreen));
+        let menu_like = values
+            .get(1)
+            .is_some_and(|types| fullscreen::has_menu_like_type(types, &self.menu_types));
+        (explicit, menu_like)
     }
 
     pub fn kind(&self, window: X11Window) -> Kind {
@@ -616,6 +714,25 @@ impl Props {
             })
             .collect()
     }
+}
+
+/// Per-map facts `manage_x11` reads for a managed window, gathered in a single round trip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapProperties {
+    pub fullscreen: bool,
+    /// The window type is menu-like; never a fullscreen candidate.
+    pub menu_like: bool,
+    pub gtk_frame_extents_nonzero: bool,
+    pub material: (u8, u8),
+    pub title: Option<String>,
+}
+
+/// The 32-bit values of a property reply; a missing or non-32-bit reply reads as empty.
+fn reply_u32s(reply: &Option<GetPropertyReply>) -> Vec<u32> {
+    reply
+        .as_ref()
+        .and_then(|reply| reply.value32().map(std::iter::Iterator::collect))
+        .unwrap_or_default()
 }
 
 /// Reservation from the `_NET_WM_STRUT_PARTIAL` and `_NET_WM_STRUT` values: the partial list wins
@@ -773,14 +890,38 @@ pub struct Unmanaged {
     /// The compositor clips the dock surface and its backdrop to this rect, and strip pointers
     /// reach the bar through the surface's input region.
     pub dock_band: Option<[u32; 4]>,
+    /// Output rect an override-redirect fullscreen game covers (G02/G03). `None` for every other
+    /// entry. The X window cannot be moved by smithay (it rejects `configure` on override-redirect
+    /// windows), so this compositor-side rect is where it is drawn and hit-tested, scaled from its
+    /// own size by [`Unmanaged::placed_stretch`].
+    pub placed: Option<Rect>,
 }
 
 impl Unmanaged {
+    /// Where this entry is drawn and hit-tested, logical root coordinates: the placed output rect
+    /// for a fullscreen override-redirect window, else the X geometry.
+    #[must_use]
+    pub fn placed_geometry(&self) -> Rectangle<i32, Logical> {
+        match self.placed {
+            Some(rect) => Rectangle::new((rect.x, rect.y).into(), (rect.w, rect.h).into()),
+            None => self.surface.geometry(),
+        }
+    }
+
+    /// Per-axis stretch from the client's own size to the placed rect; `None` when not placed or
+    /// when the client already fills it. Applied once: render and pointer inverse share it.
+    #[must_use]
+    pub fn placed_stretch(&self) -> Option<(f64, f64)> {
+        let rect = self.placed?;
+        let geometry = self.surface.geometry();
+        crate::fullscreen_stretch::stretch((geometry.size.w, geometry.size.h), (rect.w, rect.h))
+    }
+
     /// The rect this entry is shown in, logical root coordinates. A floating Dock shows only its bar
     /// (`dock_band`): the strip around it is transparent and carries no backdrop.
     #[must_use]
     pub fn visible_rect(&self) -> Rectangle<i32, Logical> {
-        let geometry = self.surface.geometry();
+        let geometry = self.placed_geometry();
         match self.dock_band {
             Some([x, y, w, h]) if self.kind == Kind::Dock => Rectangle::new(
                 (
@@ -930,15 +1071,146 @@ impl State {
     /// the output rect it is shown in. `None` for every other window, and for a client that already
     /// fills the output, so ordinary windows keep the exact 1:1 path.
     pub fn window_stretch(&self, id: WindowId) -> Option<(f64, f64)> {
+        self.window_fit(id).map(|fit| fit.stretch)
+    }
+
+    /// The fullscreen fit of a managed window under the `fullscreenScaling` setting (`None` for every
+    /// window that keeps the 1:1 path). Render, pointer, scene and capture all read this one value.
+    pub fn window_fit(&self, id: WindowId) -> Option<crate::presentation::FullscreenFit> {
         let managed = self.model.get(id)?;
-        if managed.mode != crate::model::Mode::Fullscreen {
-            return None;
-        }
-        let geometry = self.x11_window(id)?.geometry();
-        crate::fullscreen_stretch::stretch(
-            (geometry.size.w, geometry.size.h),
-            (managed.rect.w, managed.rect.h),
+        let drawn = self
+            .window_wl_surface(id)
+            .and_then(|surface| crate::render::drawn_surface_size(&surface));
+        let r = managed.rect;
+        crate::fullscreen_stretch::fullscreen_fit_for(
+            managed.mode == crate::model::Mode::Fullscreen,
+            drawn,
+            (
+                f64::from(r.x),
+                f64::from(r.y),
+                f64::from(r.w),
+                f64::from(r.h),
+            ),
+            crate::fullscreen_stretch::aspect_policy(self.fullscreen_scaling),
         )
+    }
+
+    /// Canonical placement of a fitted fullscreen X11 window (G06). `Some` exactly when `window_fit` is
+    /// `Some`. The origin is the fit rect's (the output rect for stretch, centred for fit and integer);
+    /// a letterboxed client is bounded to its own size so the bars are not its input.
+    pub fn window_placement(&self, id: WindowId) -> Option<crate::presentation::Placement> {
+        let fit = self.window_fit(id)?;
+        let bounds = if fit.letterboxed {
+            let drawn = self
+                .window_wl_surface(id)
+                .and_then(|surface| crate::render::drawn_surface_size(&surface))?;
+            Some(crate::presentation::Size::new(
+                f64::from(drawn.0),
+                f64::from(drawn.1),
+            ))
+        } else {
+            None
+        };
+        crate::presentation::Placement::new(
+            crate::presentation::Point::new(fit.rect.loc.x, fit.rect.loc.y),
+            fit.stretch,
+            bounds,
+        )
+        .ok()
+    }
+
+    /// Global origin of a managed window's client (0,0): the fit origin when the window is fitted,
+    /// else the rect's top-left. Pointer focus and client mapping both start from this origin.
+    pub fn client_origin(&self, id: WindowId) -> Option<(f64, f64)> {
+        if let Some(placement) = self.window_placement(id) {
+            let origin = placement.origin();
+            return Some((origin.x, origin.y));
+        }
+        let rect = self.model.get(id)?.rect;
+        Some((f64::from(rect.x), f64::from(rect.y)))
+    }
+
+    /// False only for a point in a letterbox bar of a fitted window. Every 1:1 window returns true.
+    pub fn on_client_area(&self, id: WindowId, location: (f64, f64)) -> bool {
+        self.window_placement(id).is_none_or(|placement| {
+            placement.contains_global(crate::presentation::Point::new(location.0, location.1))
+        })
+    }
+
+    /// Letterbox bars of a fitted fullscreen window, as integer logical rects, for render to paint
+    /// solid black. Empty for every window that is not letterboxed.
+    pub fn window_letterbox_bars(&self, id: WindowId) -> Vec<(i32, i32, i32, i32)> {
+        let Some(fit) = self.window_fit(id) else {
+            return Vec::new();
+        };
+        if !fit.letterboxed {
+            return Vec::new();
+        }
+        let Some(rect) = self.model.get(id).map(|managed| managed.rect) else {
+            return Vec::new();
+        };
+        let loc = fit.rect.loc;
+        let size = fit.rect.size;
+        crate::fullscreen_stretch::letterbox_bars(
+            (rect.x, rect.y, rect.w, rect.h),
+            (loc.x, loc.y, size.w, size.h),
+        )
+    }
+
+    /// The canonical presentation of a stretched window on `output` (G06, hunk 5): the committed
+    /// surface state (buffer, viewport, subsurface offset) combined with `window_placement`. `None`
+    /// exactly when `window_placement` is `None`, so every 1:1 window keeps its existing path.
+    pub fn window_presentation(
+        &self,
+        id: WindowId,
+        output: &crate::presentation::OutputSpec,
+    ) -> Option<crate::presentation::Presentation> {
+        let placement = self.window_placement(id)?;
+        let surface = self.window_wl_surface(id)?;
+        let commit = smithay::wayland::compositor::with_states(&surface, |states| {
+            let data = states
+                .data_map
+                .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()?;
+            let renderer_state = data.lock().ok()?;
+            Self::commit_from_renderer_state(&renderer_state)
+        })?;
+        crate::presentation::Presentation::build(
+            &commit,
+            &placement,
+            output,
+            crate::presentation::presentation_generation(),
+        )
+        .ok()
+    }
+
+    /// Plain committed values from smithay's renderer state. Smithay has already resolved the
+    /// viewport: `view.src` and `view.dst` are what it draws, so `Presentation` reproduces its
+    /// viewport exactly. X11 surfaces have client scale 1.0.
+    fn commit_from_renderer_state(
+        state: &smithay::backend::renderer::utils::RendererSurfaceState,
+    ) -> Option<crate::presentation::SurfaceCommit> {
+        use crate::presentation::{ClientUnits, Point, Rect, Size, SurfaceCommit, SurfaceLogical};
+        let px = state.buffer_dimensions_px()?;
+        let view = state.view()?;
+        let src = view.src;
+        Some(SurfaceCommit {
+            buffer_px: (px.w, px.h),
+            buffer_scale: state.buffer_scale(),
+            buffer_transform: state.buffer_transform(),
+            viewport_src: Some(Rect {
+                loc: Point::<SurfaceLogical>::new(src.loc.x, src.loc.y),
+                size: Size::<SurfaceLogical>::new(src.size.w, src.size.h),
+            }),
+            viewport_dst: Some(Size::<ClientUnits>::new(
+                f64::from(view.dst.w),
+                f64::from(view.dst.h),
+            )),
+            client_scale: 1.0,
+            subsurface_offset: Point::<ClientUnits>::new(
+                f64::from(view.offset.x),
+                f64::from(view.offset.y),
+            ),
+        })
     }
 
     /// Whether `surface` belongs to a managed or unmanaged X11 window.
@@ -1023,11 +1295,8 @@ impl State {
         self.props = match Props::connect(display) {
             Ok(mut props) => {
                 match props.claim_compositor() {
-                    Ok(true) => {
-                        eprintln!("flamewm-wayland: XWayland ARGB compositor selection active");
-                    }
-                    Ok(false) => {
-                        eprintln!("flamewm-wayland: XWayland compositor selection already owned");
+                    Ok(claim) => {
+                        eprintln!("flamewm-wayland: {}", compositor_claim_message(claim));
                     }
                     Err(error) => eprintln!(
                         "flamewm-wayland: XWayland compositor selection unavailable: {error}"
@@ -1086,6 +1355,93 @@ impl State {
         }
     }
 
+    /// Output rect (global logical) that holds `probe`, the primary output when none does.
+    /// Needs `State::output_rect_for_rect` (hunk in docs/fusion/hunks/g02-xwayland.md).
+    fn output_rect_for_xwindow(&self, probe: Rect) -> Rect {
+        self.output_rect_for_rect(probe)
+    }
+
+    /// Fullscreen intent for an X11 window whose client geometry is `probe` (G02/G03). Explicit
+    /// `_NET_WM_STATE_FULLSCREEN` always counts; an exact output cover counts only without a
+    /// transient parent and, for override-redirect windows, only at the output origin.
+    fn x11_fullscreen_intent(
+        &self,
+        probe: Rect,
+        explicit: bool,
+        menu_like: bool,
+        transient: bool,
+        override_redirect: bool,
+    ) -> fullscreen::Intent {
+        let output = self.output_rect_for_xwindow(probe);
+        let evidence = fullscreen::Evidence {
+            explicit_state: explicit,
+            menu_like,
+            override_redirect,
+            size: (probe.w, probe.h),
+            at_output_origin: !override_redirect || (probe.x, probe.y) == (output.x, output.y),
+        };
+        let intent = fullscreen::classify(evidence, Some((output.w, output.h)));
+        if transient && intent == fullscreen::Intent::CoversOutput {
+            fullscreen::Intent::None
+        } else {
+            intent
+        }
+    }
+
+    /// Placed output rect for an override-redirect window that is fullscreen by intent, else `None`.
+    /// Menus, tooltips and other typed override-redirect windows never qualify.
+    fn or_fullscreen_placement(&self, window: &X11Surface) -> Option<Rect> {
+        let geometry = window.geometry();
+        let probe = Rect::new(
+            geometry.loc.x,
+            geometry.loc.y,
+            geometry.size.w,
+            geometry.size.h,
+        );
+        let (explicit, menu_like) = self.props.as_ref().map_or((false, false), |props| {
+            props.fullscreen_evidence(window.window_id())
+        });
+        let transient = window.is_transient_for().is_some();
+        let intent = self.x11_fullscreen_intent(probe, explicit, menu_like, transient, true);
+        intent
+            .is_fullscreen()
+            .then(|| self.output_rect_for_xwindow(probe))
+    }
+
+    /// Re-evaluates an override-redirect window's placement after it moved or resized. Only the
+    /// windows that could change state are re-read: placed ones, and ones whose size now equals an
+    /// output size. Every other menu or tooltip costs no property round trip.
+    fn refresh_or_placement(&mut self, window: &X11Surface) {
+        let wid = window.window_id();
+        let Some(index) = self
+            .unmanaged
+            .iter()
+            .position(|entry| entry.kind == Kind::Other && entry.surface.window_id() == wid)
+        else {
+            return;
+        };
+        let geometry = window.geometry();
+        let probe = Rect::new(
+            geometry.loc.x,
+            geometry.loc.y,
+            geometry.size.w,
+            geometry.size.h,
+        );
+        let placed = self.unmanaged[index].placed;
+        let size_is_output = {
+            let output = self.output_rect_for_xwindow(probe);
+            (output.w, output.h) == (probe.w, probe.h)
+        };
+        if placed.is_none() && !size_is_output {
+            return;
+        }
+        let next = self.or_fullscreen_placement(window);
+        if next != placed {
+            self.unmanaged[index].placed = next;
+            self.request_redraw();
+        }
+    }
+
     fn manage_x11(&mut self, window: X11Surface) {
         let id = self.alloc_id();
         let workspace = self.model.current_workspace();
@@ -1096,29 +1452,46 @@ impl State {
         } else {
             (cascade.w, cascade.h)
         };
-        // One pipelined property read for the map facts; the title stays a separate read.
+        // One pipelined batch for the map facts and both title properties.
         let properties = self
             .props
             .as_ref()
-            .map(|props| props.window_map_properties(window.window_id()));
-        // Fullscreen set before the map arrives as state, not as a later request.
-        let wants_fullscreen =
-            window.is_fullscreen() || properties.is_some_and(|(fullscreen, _, _)| fullscreen);
+            .map(|props| props.map_properties(window.window_id()));
+        // Fullscreen set before the map arrives as state, not as a later request, or implied by an
+        // exact cover of its output. Menus never qualify.
+        let explicit = window.is_fullscreen()
+            || properties
+                .as_ref()
+                .is_some_and(|properties| properties.fullscreen);
+        let menu_like = properties
+            .as_ref()
+            .is_some_and(|properties| properties.menu_like);
+        let wants_fullscreen = self
+            .x11_fullscreen_intent(
+                Rect::new(cascade.x, cascade.y, w, h),
+                explicit,
+                menu_like,
+                window.is_transient_for().is_some(),
+                false,
+            )
+            .is_fullscreen();
         self.model
             .add(id, Rect::new(cascade.x, cascade.y, w, h), workspace);
         let client_side = crate::model::x11_client_side(
             window.is_decorated(),
-            properties.is_some_and(|(_, gtk_nonzero, _)| gtk_nonzero),
+            properties
+                .as_ref()
+                .is_some_and(|properties| properties.gtk_frame_extents_nonzero),
         );
         self.model.set_client_side(id, client_side);
         let watch_result = self
             .props
             .as_mut()
             .map(|props| props.watch_window(window.window_id()));
-        if let Some((_, _, material)) = properties
+        if let Some(properties) = properties.as_ref()
             && let Some(managed) = self.model.get_mut(id)
         {
-            managed.material = material;
+            managed.material = properties.material;
         }
         if let Some(Err(error)) = watch_result {
             eprintln!(
@@ -1126,10 +1499,8 @@ impl State {
                 window.window_id()
             );
         }
-        let title = self
-            .props
-            .as_ref()
-            .and_then(|props| props.title(window.window_id()))
+        let title = properties
+            .and_then(|properties| properties.title)
             .unwrap_or_else(|| "FlameWM".to_owned());
         self.titles.insert(id, title);
         let wid = window.window_id();
@@ -1139,12 +1510,24 @@ impl State {
         }
         if wants_fullscreen {
             let output = self.output_rect_of(id);
-            self.model.set_fullscreen(id, output, true);
+            // Per-output ownership (G05): the X11 window is fullscreen on the output it sits on.
+            let owner = self.window_output_name(id).to_owned();
+            self.model.set_fullscreen_on(
+                id,
+                Some(owner.as_str()),
+                output,
+                true,
+                crate::model::FullscreenIntent::Requested,
+            );
+            // The model now holds the output rect, but the X window still sits where the client
+            // left it. Place it on the output origin before the first input: XWayland derives X
+            // root coordinates, and so the client's own pointer math, from the window position.
+            self.apply_geometry(id);
         }
         self.set_focus(Some(id));
     }
 
-    fn map_unmanaged(&mut self, window: X11Surface, kind: Kind) {
+    fn map_unmanaged(&mut self, window: X11Surface, kind: Kind, placed: Option<Rect>) {
         let wid = window.window_id();
         if kind == Kind::Dock
             && let Some(props) = self.props.as_mut()
@@ -1172,6 +1555,7 @@ impl State {
             strut,
             corner_radius,
             dock_band,
+            placed,
         });
         if kind == Kind::Dock {
             self.reflow_if_work_area_changed();
@@ -1206,6 +1590,15 @@ impl State {
     }
 
     fn refresh_dock_strut(&mut self, window: &X11Surface) {
+        // Same rule as `refresh_dock_struts`: once the property source is live, every Dock strut
+        // change already arrived as an event, so a configure notify must not block on a re-read.
+        if self
+            .props
+            .as_ref()
+            .is_some_and(|props| props.event_driven.get())
+        {
+            return;
+        }
         // `refresh_dock_strut_ids` drops ids that are not a tracked Dock, so no pre-scan here.
         self.refresh_dock_strut_ids([window.window_id()]);
     }
@@ -1587,7 +1980,7 @@ impl XwmHandler for State {
         }
         let kind = self.kind_of(&window);
         match kind {
-            Kind::Dock | Kind::Desktop => self.map_unmanaged(window, kind),
+            Kind::Dock | Kind::Desktop => self.map_unmanaged(window, kind, None),
             Kind::Other => self.manage_x11(window),
         }
     }
@@ -1604,7 +1997,14 @@ impl XwmHandler for State {
             return;
         }
         let kind = self.kind_of(&window);
-        self.map_unmanaged(window, kind);
+        // An override-redirect game that is fullscreen by intent is placed on its output; menus and
+        // every other untyped-fullscreen window keep their own geometry.
+        let placed = if kind == Kind::Other {
+            self.or_fullscreen_placement(&window)
+        } else {
+            None
+        };
+        self.map_unmanaged(window, kind, placed);
     }
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
@@ -1693,6 +2093,13 @@ impl XwmHandler for State {
         // smithay tracks geometry on the surface; rendering reads it on each frame. Dock struts
         // are private X properties, so their owner boundary refreshes the cached work area here.
         self.refresh_dock_strut(&window);
+        // An override-redirect game that changes its mode re-decides its fullscreen placement.
+        self.refresh_or_placement(&window);
+        // A managed window's size can change `window_stretch`. Bump the pointer focus revision so a
+        // resting pointer re-keys its stationary refresh (superset of "size changed": no old size kept).
+        if self.x11_id(&window).is_some() {
+            self.focus_revision.surfaces = self.focus_revision.surfaces.wrapping_add(1);
+        }
     }
 
     fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
@@ -2188,6 +2595,47 @@ mod rootless_lifecycle_tests {
                 requested
             ),
             "a moved rect must still be configured"
+        );
+    }
+}
+
+#[cfg(test)]
+mod compositor_claim_tests {
+    use super::{CompositorClaim, compositor_claim_message, owner_xid};
+
+    #[test]
+    fn zero_owner_is_no_owner() {
+        assert_eq!(owner_xid(0), None);
+        assert_eq!(owner_xid(0x42), Some(0x42));
+    }
+
+    #[test]
+    fn displacing_a_foreign_owner_is_reported_as_displacement_not_refusal() {
+        let message = compositor_claim_message(CompositorClaim::Owned {
+            displaced: Some(0x77),
+        });
+        assert!(message.contains("active"));
+        assert!(message.contains("displaced foreign owner 0x77"));
+        assert!(!message.contains("refused"));
+    }
+
+    #[test]
+    fn refused_claim_names_the_kept_owner_and_never_claims_active() {
+        let message = compositor_claim_message(CompositorClaim::Refused { owner: Some(0x99) });
+        assert!(message.contains("refused"));
+        assert!(message.contains("kept owner 0x99"));
+        assert!(!message.contains("active"));
+        assert_eq!(
+            compositor_claim_message(CompositorClaim::Refused { owner: None }),
+            "XWayland ARGB compositor selection refused; X server kept owner none"
+        );
+    }
+
+    #[test]
+    fn clean_claim_is_active_without_displacement_text() {
+        assert_eq!(
+            compositor_claim_message(CompositorClaim::Owned { displaced: None }),
+            "XWayland ARGB compositor selection active"
         );
     }
 }

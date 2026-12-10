@@ -838,3 +838,44 @@ mod tests {
         assert_eq!(at, Some(queued_at));
     }
 }
+
+/// Whether one output must be drawn for the scene part of this paint. A scene paint that took the flag
+/// with a bounded [`SceneDamage::Rect`] owes nothing to an output the rect cannot reach; a clean flag,
+/// an unscoped (`Full`) change or an unknown record keeps every output owed, so no change is ever lost.
+#[allow(dead_code)] // Called by the tty per-output loop once docs/fusion/hunks/scene-damage.md lands.
+pub(crate) fn scene_owed_to_output(
+    scene_dirty: bool,
+    damage: Option<super::redraw::SceneDamage>,
+    output: super::redraw::SceneRect,
+) -> bool {
+    scene_dirty && !super::redraw::scene_damage_skips(damage, output)
+}
+
+#[cfg(test)]
+mod scene_owed_tests {
+    use super::scene_owed_to_output;
+    use crate::state::redraw::SceneDamage;
+
+    const LEFT: (i32, i32, i32, i32) = (0, 0, 1920, 1080);
+    const RIGHT: (i32, i32, i32, i32) = (1920, 0, 1920, 1080);
+
+    #[test]
+    fn a_local_scene_change_owes_only_the_output_it_touches() {
+        let hover = Some(SceneDamage::Rect((100, 100, 200, 40)));
+        assert!(scene_owed_to_output(true, hover, LEFT));
+        assert!(!scene_owed_to_output(true, hover, RIGHT));
+    }
+
+    #[test]
+    fn unscoped_or_unknown_damage_keeps_every_output_owed() {
+        assert!(scene_owed_to_output(true, Some(SceneDamage::Full), RIGHT));
+        assert!(scene_owed_to_output(true, None, RIGHT));
+    }
+
+    #[test]
+    fn a_clean_scene_owes_no_output_at_all() {
+        let hover = Some(SceneDamage::Rect((100, 100, 200, 40)));
+        assert!(!scene_owed_to_output(false, hover, LEFT));
+        assert!(!scene_owed_to_output(false, None, RIGHT));
+    }
+}

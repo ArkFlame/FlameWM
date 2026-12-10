@@ -293,6 +293,11 @@ impl RendererSurfaceState {
             .map(|dim| dim.to_logical(self.buffer_scale, self.buffer_transform))
     }
 
+    /// Pixel size of the current attached buffer, before buffer scale and transform (flamewm G06).
+    pub fn buffer_dimensions_px(&self) -> Option<Size<i32, BufferCoord>> {
+        self.buffer_dimensions
+    }
+
     /// Returns the scale of the current attached buffer
     pub fn buffer_scale(&self) -> i32 {
         self.buffer_scale

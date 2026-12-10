@@ -345,7 +345,8 @@ impl<R: IconResolve> IconService<R> {
     /// Cached result for `key` from the single shared result cache.
     #[must_use]
     pub fn cached(&self, key: &IconKey) -> Option<Result<Rgba8Raster, IconError>> {
-        self.result_cache.lock().ok()?.entries.get(key).cloned()
+        // Takes the same lock as `finish`; a hit refreshes LRU recency.
+        self.result_cache.lock().ok()?.get(key)
     }
 }
 
@@ -451,15 +452,11 @@ impl<R: IconResolve> IconService<R> {
             if cost > RESULT_CACHE_BYTES {
                 return;
             }
+            // Least recently used first (see `ResultCache`), not HashMap order.
             while (cache.entries.len() >= RESULT_CACHE_ENTRIES
                 || cache.bytes + cost > RESULT_CACHE_BYTES)
-                && !cache.entries.is_empty()
-            {
-                let Some(first) = cache.entries.keys().next().cloned() else {
-                    break;
-                };
-                cache.remove(&first);
-            }
+                && cache.evict_least_recent()
+            {}
             cache.insert(result.key.clone(), result.result.clone());
         }
     }

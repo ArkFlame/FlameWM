@@ -88,6 +88,65 @@ pub(crate) const fn invalidation_scope(kind: InvalidationKind) -> RepaintScope {
     }
 }
 
+/// Global physical rect `(x, y, w, h)` that one scene paint may change. Callers supply it in the same
+/// space as the output rects, already grown by [`CLIENT_OVERFLOW_MARGIN`] where client pixels can spill.
+pub(crate) type SceneRect = (i32, i32, i32, i32);
+
+/// What one scene paint is allowed to change. `Full` is the only safe answer whenever the caller did
+/// not say where its change landed; `Rect` lets the tty path skip outputs the rect cannot reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SceneDamage {
+    Full,
+    Rect(SceneRect),
+}
+
+/// A rect with no area carries no information about where a change landed, so it degrades to `Full`.
+#[allow(dead_code)] // Used by `request_paint_in`, the scoped entry point for the tty callers.
+pub(crate) fn rect_damage(rect: SceneRect) -> SceneDamage {
+    if rect.2 > 0 && rect.3 > 0 {
+        SceneDamage::Rect(rect)
+    } else {
+        SceneDamage::Full
+    }
+}
+
+/// Bounding union of two damage records. `Full` absorbs everything. The union is a bounding box, never
+/// a list: one bounded rect per paint keeps the per-output test a single overlap check.
+pub(crate) fn merge_scene_damage(current: Option<SceneDamage>, next: SceneDamage) -> SceneDamage {
+    match (current, next) {
+        (None, next) => next,
+        (Some(SceneDamage::Full), _) | (_, SceneDamage::Full) => SceneDamage::Full,
+        (Some(SceneDamage::Rect(a)), SceneDamage::Rect(b)) => {
+            let x0 = a.0.min(b.0);
+            let y0 = a.1.min(b.1);
+            let x1 = a.0.saturating_add(a.2).max(b.0.saturating_add(b.2));
+            let y1 = a.1.saturating_add(a.3).max(b.1.saturating_add(b.3));
+            SceneDamage::Rect((x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)))
+        }
+    }
+}
+
+/// True when a paint with `damage` can change pixels of the output at `output` (`x, y, w, h`).
+/// `Full` reaches every output; a rect reaches the outputs it overlaps, with the same edge rules as
+/// [`wake_overlaps`].
+#[allow(dead_code)] // Used by `scene_damage_skips`; the tty hunk is the production caller.
+pub(crate) fn output_reached_by(damage: SceneDamage, output: SceneRect) -> bool {
+    match damage {
+        SceneDamage::Full => true,
+        SceneDamage::Rect(rect) => wake_overlaps(output, &[rect]),
+    }
+}
+
+/// True when [`State::paint_scene_damage`] has a rect that leaves `output` untouched, so the tty path
+/// may skip that output for the scene part of this paint. Anything unknown answers false.
+#[allow(dead_code)] // Consumed by `frame_pacing::scene_owed_to_output` once the tty hunk lands.
+pub(crate) fn scene_damage_skips(damage: Option<SceneDamage>, output: SceneRect) -> bool {
+    match damage {
+        Some(rect @ SceneDamage::Rect(_)) => !output_reached_by(rect, output),
+        Some(SceneDamage::Full) | None => false,
+    }
+}
+
 /// True when the change alters a field the control mirror publishes (window geometry,
 /// decorations or the scene topology). `control::after_dispatch` syncs the mirror only when
 /// `mirror_dirty` is set, so those invalidations owe `request_full_redraw`, not just a paint.
@@ -176,12 +235,35 @@ impl State {
     /// Repaint only: the frame has to show new pixels (pointer motion moves the cursor), but nothing
     /// the shell mirror reports has changed.
     pub fn request_paint(&self) {
+        // An unscoped request does not say where it changed anything: it owes the whole desktop.
+        note_scene_damage(SceneDamage::Full);
+        self.request_paint_scoped();
+    }
+
+    /// Scene repaint whose changed region is known. `rect` is global physical space, and it must already
+    /// include every pixel that can spill out of the changed element (shadow, blur halo). The paint then
+    /// only has to reach the outputs the rect overlaps; see [`State::paint_scene_damage`].
+    #[allow(dead_code)] // Called by the tty/nested callers listed in docs/fusion/hunks/scene-damage.md.
+    pub fn request_paint_in(&self, rect: SceneRect) {
+        note_scene_damage(rect_damage(rect));
+        self.request_paint_scoped();
+    }
+
+    /// The scene-flag half of a paint request. Callers record damage first; this never widens it.
+    fn request_paint_scoped(&self) {
         // The `dispatch_scene` boundary is NOT consumed here: a request only asks for a paint.
         // It is consumed by `take_scene_dirty`, the paint that takes the scene flag and starts
         // the scene rebuild, so the sample covers action dispatch through that handoff.
         self.scene_dirty.set(true);
         note_scene_request();
         self.request_cursor_paint();
+    }
+
+    /// Damage the paint that last took the scene flag may change. `Full` whenever any unscoped request
+    /// was pending; `None` when that paint took no scene flag (cursor-only or idle).
+    #[allow(dead_code)] // Read by the tty paint once the hunk in docs/fusion/hunks/scene-damage.md lands.
+    pub(crate) fn paint_scene_damage(&self) -> Option<SceneDamage> {
+        PAINT_DAMAGE.with(std::cell::Cell::get)
     }
 
     /// Repaint for pointer motion only: the scene is unchanged, so the paint may reuse it and move the
@@ -282,6 +364,7 @@ impl State {
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub(crate) fn defer_scene_build(&self, wait: Duration) {
         self.scene_dirty.set(true);
+        note_scene_damage(SceneDamage::Full);
         mark_scene_mixed();
         self.arm_resize_paint_timer(wait);
     }
@@ -366,6 +449,10 @@ impl State {
     pub fn take_scene_dirty(&self) -> bool {
         let taken = self.scene_dirty.replace(false);
         reset_scene_log();
+        // A taken flag hands its accumulated damage to this paint; no scoped record means `Full`, so an
+        // unscoped scene change can never be skipped on an output.
+        let damage = SCENE_DAMAGE.with(std::cell::Cell::take);
+        PAINT_DAMAGE.with(|slot| slot.set(taken.then(|| damage.unwrap_or(SceneDamage::Full))));
         let (sample, rest) = consume_scene_boundary(taken, self.phase_action_at.take());
         self.phase_action_at.set(rest);
         crate::profile::phase_finish("dispatch_scene", sample);
@@ -829,6 +916,14 @@ thread_local! {
     static SCENE_CONTEXT: std::cell::Cell<Option<WindowId>> = const { std::cell::Cell::new(None) };
     /// Full-build clock of the game fast path.
     static SCRUB: RefCell<ScrubClock> = RefCell::new(ScrubClock::default());
+    /// Damage accumulated since the scene flag was last taken. `None` means no caller scoped it yet.
+    static SCENE_DAMAGE: std::cell::Cell<Option<SceneDamage>> = const { std::cell::Cell::new(None) };
+    /// Damage of the paint that took the scene flag most recently. `None` when it took no scene flag.
+    static PAINT_DAMAGE: std::cell::Cell<Option<SceneDamage>> = const { std::cell::Cell::new(None) };
+}
+
+fn note_scene_damage(damage: SceneDamage) {
+    SCENE_DAMAGE.with(|slot| slot.set(Some(merge_scene_damage(slot.get(), damage))));
 }
 
 fn note_scene_request() {
@@ -1099,5 +1194,67 @@ mod game_fast_path_tests {
         assert!(cursor_paint_paced(true, false, false), "resize");
         assert!(cursor_paint_paced(false, true, false), "scene rebuild");
         assert!(!cursor_paint_paced(false, false, false), "clean pointer");
+    }
+}
+
+#[cfg(test)]
+mod scene_damage_tests {
+    use super::{
+        SceneDamage, merge_scene_damage, output_reached_by, rect_damage, scene_damage_skips,
+    };
+
+    const LEFT: (i32, i32, i32, i32) = (0, 0, 1920, 1080);
+    const RIGHT: (i32, i32, i32, i32) = (1920, 0, 1920, 1080);
+
+    #[test]
+    fn an_unscoped_change_stays_full_whatever_else_is_recorded() {
+        let rect = SceneDamage::Rect((10, 10, 20, 20));
+        assert_eq!(merge_scene_damage(None, rect), rect);
+        assert_eq!(
+            merge_scene_damage(Some(rect), SceneDamage::Full),
+            SceneDamage::Full
+        );
+        assert_eq!(
+            merge_scene_damage(Some(SceneDamage::Full), rect),
+            SceneDamage::Full
+        );
+    }
+
+    #[test]
+    fn two_rects_merge_into_their_bounding_box() {
+        let merged = merge_scene_damage(
+            Some(SceneDamage::Rect((100, 100, 50, 50))),
+            SceneDamage::Rect((2000, 10, 10, 10)),
+        );
+        assert_eq!(merged, SceneDamage::Rect((100, 10, 1910, 140)));
+    }
+
+    #[test]
+    fn a_rect_without_area_degrades_to_full() {
+        assert_eq!(rect_damage((5, 5, 0, 40)), SceneDamage::Full);
+        assert_eq!(rect_damage((5, 5, 3, -1)), SceneDamage::Full);
+        assert_eq!(rect_damage((5, 5, 3, 4)), SceneDamage::Rect((5, 5, 3, 4)));
+    }
+
+    #[test]
+    fn a_local_rect_reaches_only_the_outputs_it_overlaps() {
+        let hover = SceneDamage::Rect((100, 100, 200, 40));
+        assert!(output_reached_by(hover, LEFT));
+        assert!(!output_reached_by(hover, RIGHT));
+        assert!(scene_damage_skips(Some(hover), RIGHT));
+        assert!(!scene_damage_skips(Some(hover), LEFT));
+    }
+
+    #[test]
+    fn full_or_unknown_damage_never_skips_an_output() {
+        assert!(!scene_damage_skips(Some(SceneDamage::Full), RIGHT));
+        assert!(!scene_damage_skips(None, RIGHT));
+        assert!(output_reached_by(SceneDamage::Full, RIGHT));
+    }
+
+    #[test]
+    fn a_seam_straddling_rect_reaches_both_outputs() {
+        let seam = SceneDamage::Rect((1800, 100, 400, 40));
+        assert!(output_reached_by(seam, LEFT) && output_reached_by(seam, RIGHT));
     }
 }

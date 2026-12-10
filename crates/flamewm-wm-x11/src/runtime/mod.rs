@@ -497,8 +497,11 @@ fn run_session(
                 host.start()?;
                 match host.commit_startup_shortcuts() {
                     Ok(()) => {
-                        let snapshot = host.shortcut_snapshot();
-                        log_committed_startup_shortcuts(host.engine(), &snapshot.bindings);
+                        // Cloning the whole binding map is diagnostics-only: skip it unless key diag is on.
+                        if crate::wm::key_diag_enabled() {
+                            let snapshot = host.shortcut_snapshot();
+                            log_committed_startup_shortcuts(host.engine(), &snapshot.bindings);
+                        }
                     }
                     Err(error) => {
                         eprintln!(
@@ -620,6 +623,8 @@ fn run_session(
             // RandR hotplug/mode notifications mark the topology dirty.
             // While a fullscreen client holds a temporary mode, the desktop stays at its recorded
             // geometry: skip the snapshot refresh but still consume the topology flag.
+            // Outputs the user changed through settings are adopted, never restored, even mid-game.
+            wm.note_user_mode_outputs(host.engine_mut().take_user_mode_outputs());
             let desktop_held = wm.observe_desktop_mode();
             if wm.take_display_topology_dirty() && !desktop_held {
                 // A new crtc set must receive the filter again: the cached crtc ids are gone.

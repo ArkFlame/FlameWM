@@ -10,6 +10,41 @@ pub(crate) fn notify_payload_changed(
     last != Some(payload)
 }
 
+/// `_NET_FRAME_EXTENTS` answer for a window that is not managed yet. Client-drawn decorations
+/// (Motif/GTK CSD, or no decoration) keep zero extents; a server-drawn frame reports `floating`.
+#[must_use]
+pub(crate) fn pre_map_frame_extents(decoration: Decoration, floating: [u32; 4]) -> [u32; 4] {
+    match decoration {
+        Decoration::Server => floating,
+        Decoration::ClientSide | Decoration::None => [0; 4],
+    }
+}
+
+#[cfg(test)]
+mod frame_extents_request_tests {
+    use super::*;
+
+    #[test]
+    fn server_frame_reports_floating_extents_before_map() {
+        assert_eq!(
+            pre_map_frame_extents(Decoration::Server, [4, 4, 30, 4]),
+            [4, 4, 30, 4]
+        );
+    }
+
+    #[test]
+    fn client_drawn_frame_reports_zero_extents_before_map() {
+        assert_eq!(
+            pre_map_frame_extents(Decoration::ClientSide, [4, 4, 30, 4]),
+            [0; 4]
+        );
+        assert_eq!(
+            pre_map_frame_extents(Decoration::None, [4, 4, 30, 4]),
+            [0; 4]
+        );
+    }
+}
+
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn set_wm_state(&self, client: Window, state: u32) -> Result<(), ReplyError> {
         self.conn.change_property32(
@@ -38,10 +73,11 @@ impl<C: Connection> Wm<'_, C> {
             values.push(self.atoms.net_wm_state_fullscreen);
         }
         // Client-owned flags the WM reads back (`skip_taskbar`, `attention`) survive this rewrite.
-        let current = self.read_net_wm_state(client)?;
+        let current = self.cached_net_wm_state(client)?;
         for atom in current.iter().copied() {
             let kept = atom == self.atoms.net_wm_state_skip_taskbar
-                || atom == self.atoms.net_wm_state_demands_attention;
+                || atom == self.atoms.net_wm_state_demands_attention
+                || atom == self.atoms.net_wm_state_focused;
             if kept && !values.contains(&atom) {
                 values.push(atom);
             }
@@ -56,6 +92,35 @@ impl<C: Connection> Wm<'_, C> {
             self.atoms.net_wm_state,
             AtomEnum::ATOM,
             &values,
+        )?;
+        self.store_net_wm_state(client, values);
+        Ok(())
+    }
+
+    /// Answers `_NET_REQUEST_FRAME_EXTENTS` for `window`. A managed client gets its current
+    /// extents. An unmanaged one (asking before its map) gets the extents its frame will have
+    /// when floating, so the client can size itself before the WM manages it.
+    pub(super) fn answer_frame_extents_request(
+        &mut self,
+        window: Window,
+    ) -> Result<(), ReplyError> {
+        if self.clients.contains_key(&window) {
+            return self.set_frame_extents(window);
+        }
+        let decoration = self.read_decoration(window, WindowKind::Normal);
+        let floating = frame_extents_for_mode(
+            PlacementMode::Floating,
+            self.config.frame_border,
+            self.titlebar_height(),
+            self.outline_band(),
+        );
+        let extents = pre_map_frame_extents(decoration, floating);
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            window,
+            self.atoms.net_frame_extents,
+            AtomEnum::CARDINAL,
+            &extents,
         )?;
         Ok(())
     }
@@ -282,7 +347,10 @@ impl<C: Connection> Wm<'_, C> {
         // ring band is geometrically outside it and no client shape can cover it. `ring` is the
         // band still inside the client rect (client-side frame only); both are 0 when a
         // compositing-manager overlay composites the ring over the client's own pixels.
-        let titlebar_h = self.titlebar_height();
+        // The client's own titlebar band: zero for fullscreen (extents_for), where the client is
+        // placed at the frame origin. Using the global titlebar height here shrinks the client mask
+        // by that band at the bottom, so the bottom rows of a fullscreen client take no input.
+        let titlebar_h = u16::try_from(self.extents_for(client).titlebar_h).unwrap_or(0);
         let (cw, ch) = crate::frame::geometry_shape::client_area_size(outer, titlebar_h, band);
         // Reset to the full client rect first: intersecting with the previous mask can only
         // shrink, so a grown frame would keep the old, smaller client shape. Also used to

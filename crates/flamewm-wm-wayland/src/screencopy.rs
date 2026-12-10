@@ -9,11 +9,17 @@
 //! render path already owns the renderer, so it reads the frame back once through the shared
 //! offscreen path (`render::offscreen_pixels`) and hands the bytes to [`serve`].
 
+use std::collections::BTreeMap;
+use std::io::{Seek, SeekFrom};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use flamewm_frame_source::{DmabufFrame, DmabufFrameSource, FrameFormat};
+use flamewm_frame_source::{
+    DamageRect, DmabufFrame, DmabufFrameSource, FrameFormat, LeaseError, SlotBook,
+    validate_dmabuf_size,
+};
 
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_shm::Format;
@@ -45,13 +51,167 @@ pub struct PendingCopy {
     pub with_damage: bool,
 }
 
-/// Exports the output's scanout buffers as dmabufs for zwlr_screencopy v3 `linux_dmabuf` copies.
-/// Owned by the screencopy state; the portal path reaches it only through `DmabufFrameSource`.
+/// One output's export ring: the slot book plus the dmabuf published into each slot, with the
+/// inode of that buffer so a returned fd can be matched to the slot it leases.
+#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
+struct OutputExport {
+    book: SlotBook,
+    slots: Vec<Option<(DmabufFrame, u64)>>,
+}
+
+/// Exports each output's last published frame as a dmabuf for the portal consumer.
+///
+/// The DRM path renders an output into a slot chosen by [`DmabufExport::render_target`] and
+/// publishes it with [`DmabufExport::publish`]. A consumer receives a dup of the current slot's
+/// buffer from `next_dmabuf` and hands it back through `release`; a leased slot is never
+/// re-published. A locked session publishes and serves nothing, and entering the lock drops the
+/// pre-lock frame. Consumers never receive the producer's own fd, so closing their copy cannot
+/// affect the ring.
+#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
 pub struct DmabufExport {
-    /// One entry per (fourcc, modifier) the GPU can import for this output, preferred first.
+    /// One entry per (fourcc, modifier) the GPU can import, preferred first.
     pub formats: Vec<FrameFormat>,
-    /// Frames whose `copy` waits for a dmabuf buffer; drained by `next_dmabuf`.
-    pub pending: Vec<PendingCopy>,
+    /// Output served by the trait's `next_dmabuf`: the first output registered.
+    primary: Option<String>,
+    outputs: BTreeMap<String, OutputExport>,
+    locked: bool,
+}
+
+#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
+impl DmabufExport {
+    #[must_use]
+    pub fn new(formats: Vec<FrameFormat>) -> Self {
+        Self {
+            formats,
+            primary: None,
+            outputs: BTreeMap::new(),
+            locked: false,
+        }
+    }
+
+    /// Creates the export ring for output `name` with `count` slots.
+    pub fn register_output(&mut self, name: &str, count: usize) {
+        let export = OutputExport {
+            book: SlotBook::new(count),
+            slots: (0..count).map(|_| None).collect(),
+        };
+        self.outputs.insert(name.to_owned(), export);
+        if self.primary.is_none() {
+            self.primary = Some(name.to_owned());
+        }
+    }
+
+    /// Selects the output served by the trait's `next_dmabuf`. Unknown names are ignored.
+    pub fn set_primary(&mut self, name: &str) {
+        if self.outputs.contains_key(name) {
+            self.primary = Some(name.to_owned());
+        }
+    }
+
+    /// Removes the ring of an unplugged output. Returns `false` when `name` was not registered.
+    ///
+    /// The producer's fds close here. Dups already lent to consumers stay valid because the kernel
+    /// keeps the buffer alive until they close, and their later `release` finds no slot and does
+    /// nothing. Like wlroots destroying `zwlr_export_dmabuf` frames on output destroy, no new frame
+    /// is served from the removed ring. If the primary output goes, the first remaining one takes
+    /// over, or none does.
+    pub fn unregister_output(&mut self, name: &str) -> bool {
+        if self.outputs.remove(name).is_none() {
+            return false;
+        }
+        if self.primary.as_deref() == Some(name) {
+            self.primary = self.outputs.keys().next().cloned();
+        }
+        true
+    }
+
+    /// Slot the producer renders the next frame of `name` into, or `None` when none is free.
+    /// Also `None` while locked: a locked session exports nothing, so rendering would be wasted.
+    #[must_use]
+    pub fn render_target(&self, name: &str) -> Option<usize> {
+        if self.locked {
+            return None;
+        }
+        self.outputs.get(name)?.book.render_target()
+    }
+
+    /// Publishes `buffer` as the current frame of `name` in `slot`, with `damage` since the
+    /// previous frame. Refused for a buffer too small for its geometry, a locked session, or a
+    /// slot a consumer leases.
+    pub fn publish(
+        &mut self,
+        name: &str,
+        slot: usize,
+        buffer: DmabufFrame,
+        damage: Vec<DamageRect>,
+    ) -> Result<u64, String> {
+        let size = fd_size(&buffer.fd).ok_or("cannot size dmabuf")?;
+        validate_dmabuf_size(buffer.width, buffer.height, buffer.stride, size)
+            .map_err(|error| format!("{error:?}"))?;
+        let ino = inode_of(&buffer.fd).ok_or("cannot stat dmabuf")?;
+        let locked = self.locked;
+        let export = self
+            .outputs
+            .get_mut(name)
+            .ok_or_else(|| format!("unknown output {name}"))?;
+        let seq = export
+            .book
+            .publish(slot, damage, locked)
+            .map_err(|error| format!("{error:?}"))?;
+        // The book bounds-checked `slot` and proved no lease holds it, so the old buffer is free.
+        export.slots[slot] = Some((buffer, ino));
+        Ok(seq)
+    }
+
+    /// Damage of the current frame of `name`; empty when nothing is published or locked.
+    #[must_use]
+    pub fn damage(&self, name: &str) -> &[DamageRect] {
+        self.outputs
+            .get(name)
+            .map(|export| export.book.damage())
+            .unwrap_or_default()
+    }
+
+    /// Called on lock (`true`) and unlock (`false`). Locking drops every current frame.
+    pub fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
+        if locked {
+            for export in self.outputs.values_mut() {
+                export.book.invalidate();
+            }
+        }
+    }
+
+    /// Leases the current frame of `name` and returns a dup of its dmabuf.
+    pub fn next_dmabuf_for(&mut self, name: &str) -> Result<DmabufFrame, String> {
+        let locked = self.locked;
+        let export = self
+            .outputs
+            .get_mut(name)
+            .ok_or_else(|| format!("unknown output {name}"))?;
+        let slot = export.book.lease(locked).map_err(|error| match error {
+            LeaseError::Locked => "session is locked".to_owned(),
+            LeaseError::NoFrame => format!("no frame published for {name}"),
+        })?;
+        let lent = match export.slots.get(slot).and_then(Option::as_ref) {
+            Some((buffer, _)) => buffer
+                .fd
+                .try_clone()
+                .map(|fd| DmabufFrame {
+                    fd,
+                    width: buffer.width,
+                    height: buffer.height,
+                    stride: buffer.stride,
+                    modifier: buffer.modifier,
+                })
+                .map_err(|error| error.to_string()),
+            None => Err("published slot has no buffer".to_owned()),
+        };
+        if lent.is_err() {
+            export.book.release(slot);
+        }
+        lent
+    }
 }
 
 impl DmabufFrameSource for DmabufExport {
@@ -60,14 +220,82 @@ impl DmabufFrameSource for DmabufExport {
     }
 
     fn next_dmabuf(&mut self) -> Result<DmabufFrame, String> {
-        // Take one pending frame, render the output into its dmabuf, and return the fd.
-        // Fails with a message (never panics) when no frame is pending or import fails.
-        Err("no dmabuf copy pending".to_owned())
+        let name = self
+            .primary
+            .clone()
+            .ok_or("no output registered for export")?;
+        self.next_dmabuf_for(&name)
     }
 
     fn release(&mut self, frame: DmabufFrame) {
-        // Dropping `frame.fd` closes the fd. Then send `ready` (or `failed`) for the copy.
-        drop::<OwnedFd>(frame.fd);
+        // The returned fd is a dup of a leased buffer, so its inode names the lease. If the inode
+        // cannot be read the lease stays held: the slot is never overwritten rather than risked.
+        let Some(ino) = inode_of(&frame.fd) else {
+            return;
+        };
+        for export in self.outputs.values_mut() {
+            let slot = export
+                .slots
+                .iter()
+                .position(|entry| matches!(entry, Some((_, slot_ino)) if *slot_ino == ino));
+            if let Some(slot) = slot {
+                export.book.release(slot);
+                break;
+            }
+        }
+        // `frame.fd` closes here.
+    }
+}
+
+/// Inode of the dmabuf behind `fd`. Dups of one buffer share it.
+#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
+fn inode_of(fd: &OwnedFd) -> Option<u64> {
+    let dup = fd.try_clone().ok()?;
+    std::fs::File::from(dup)
+        .metadata()
+        .ok()
+        .map(|meta| meta.ino())
+}
+
+/// Size of the buffer behind `fd`, read the way wlroots reads plane sizes: `lseek(fd, 0, SEEK_END)`.
+/// dma-buf fds answer that seek with the buffer size; `fstat` does not reliably report it. The seek
+/// runs on a dup, which shares the file offset; a dmabuf fd is never read or written, so that is
+/// harmless.
+#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
+fn fd_size(fd: &OwnedFd) -> Option<u64> {
+    let dup = fd.try_clone().ok()?;
+    std::fs::File::from(dup).seek(SeekFrom::End(0)).ok()
+}
+
+/// Per-output view of a [`DmabufExport`]: one output's ring as a [`DmabufFrameSource`], so a
+/// consumer bound to a single output (the screenshot portal) needs no knowledge of the others.
+#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
+pub struct OutputFrameSource<'a> {
+    export: &'a mut DmabufExport,
+    name: String,
+}
+
+#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
+impl<'a> OutputFrameSource<'a> {
+    pub fn new(export: &'a mut DmabufExport, name: &str) -> Self {
+        Self {
+            export,
+            name: name.to_owned(),
+        }
+    }
+}
+
+impl DmabufFrameSource for OutputFrameSource<'_> {
+    fn export_formats(&self) -> Vec<FrameFormat> {
+        self.export.formats.clone()
+    }
+
+    fn next_dmabuf(&mut self) -> Result<DmabufFrame, String> {
+        self.export.next_dmabuf_for(&self.name)
+    }
+
+    fn release(&mut self, frame: DmabufFrame) {
+        self.export.release(frame);
     }
 }
 
@@ -451,5 +679,165 @@ mod tests {
             xrgb_rows(&src, 2, 1, false),
             Some(vec![10, 20, 30, 0xff, 40, 50, 60, 0xff])
         );
+    }
+
+    /// A dmabuf stand-in: a real fd whose inode is unique per call. The file is unlinked at once,
+    /// so only the open descriptor keeps it alive.
+    fn test_buffer(tag: &str) -> DmabufFrame {
+        let path =
+            std::env::temp_dir().join(format!("flamewm-export-test-{}-{tag}", std::process::id()));
+        let file = std::fs::File::create(&path).expect("create test buffer");
+        // Sized to its 16-byte rows by 2 rows, as a real dmabuf of this geometry would be.
+        file.set_len(32).expect("size test buffer");
+        std::fs::remove_file(&path).expect("unlink test buffer");
+        DmabufFrame {
+            fd: OwnedFd::from(file),
+            width: 4,
+            height: 2,
+            stride: 16,
+            modifier: 0,
+        }
+    }
+
+    /// A test buffer whose fd is `size` bytes, whatever its geometry claims.
+    fn test_buffer_of_size(tag: &str, size: u64) -> DmabufFrame {
+        let frame = test_buffer(tag);
+        std::fs::File::from(frame.fd.try_clone().expect("dup"))
+            .set_len(size)
+            .expect("resize test buffer");
+        frame
+    }
+
+    #[test]
+    fn publish_refuses_a_buffer_smaller_than_its_geometry() {
+        let mut export = export_with_output();
+        let short = test_buffer_of_size("short", 31);
+        assert!(export.publish("DP-1", 0, short, Vec::new()).is_err());
+        assert!(export.next_dmabuf().is_err(), "nothing was published");
+        assert_eq!(export.render_target("DP-1"), Some(0), "the slot stays free");
+    }
+
+    #[test]
+    fn unregister_output_drops_its_ring_and_keeps_lent_frames_valid() {
+        let mut export = export_with_output();
+        export
+            .publish("DP-1", 0, test_buffer("a"), Vec::new())
+            .expect("publish");
+        let held = export.next_dmabuf().expect("lease");
+        assert!(export.unregister_output("DP-1"));
+        assert!(!export.unregister_output("DP-1"), "already gone");
+        assert!(export.next_dmabuf().is_err(), "no output left to serve");
+        assert!(export.next_dmabuf_for("DP-1").is_err());
+        // The lent dup still names a live buffer, and releasing it after unplug is a no-op.
+        assert!(inode_of(&held.fd).is_some());
+        export.release(held);
+    }
+
+    #[test]
+    fn unregistering_the_primary_hands_primary_to_a_remaining_output() {
+        let mut export = export_with_output();
+        export.register_output("DP-2", 2);
+        export
+            .publish("DP-2", 0, test_buffer("b"), Vec::new())
+            .expect("publish on DP-2");
+        assert!(export.unregister_output("DP-1"));
+        let frame = export.next_dmabuf().expect("DP-2 is now primary");
+        export.release(frame);
+    }
+
+    #[test]
+    fn render_target_is_none_while_locked() {
+        let mut export = export_with_output();
+        export.set_locked(true);
+        assert_eq!(export.render_target("DP-1"), None);
+        export.set_locked(false);
+        assert_eq!(export.render_target("DP-1"), Some(0));
+    }
+
+    #[test]
+    fn per_output_source_serves_only_its_own_output() {
+        let mut export = export_with_output();
+        export.register_output("DP-2", 2);
+        export
+            .publish("DP-2", 0, test_buffer("c"), Vec::new())
+            .expect("publish on DP-2");
+        let mut source = OutputFrameSource::new(&mut export, "DP-1");
+        assert!(source.next_dmabuf().is_err(), "DP-1 has no frame");
+        let mut source = OutputFrameSource::new(&mut export, "DP-2");
+        let frame = source.next_dmabuf().expect("DP-2 frame");
+        source.release(frame);
+        assert_eq!(export.outputs["DP-2"].book.leases(0), 0);
+    }
+
+    fn export_with_output() -> DmabufExport {
+        let mut export = DmabufExport::new(vec![FrameFormat::DmaBuf { modifier: 0 }]);
+        export.register_output("DP-1", 2);
+        export
+    }
+
+    #[test]
+    fn export_serves_the_last_published_frame_and_releases_the_lease() {
+        let mut export = export_with_output();
+        assert!(export.next_dmabuf().is_err(), "nothing published yet");
+        let slot = export.render_target("DP-1").expect("free slot");
+        export
+            .publish("DP-1", slot, test_buffer("a"), vec![DamageRect::full(4, 2)])
+            .expect("publish");
+        assert_eq!(export.damage("DP-1"), [DamageRect::full(4, 2)]);
+        let frame = export.next_dmabuf().expect("last frame");
+        assert_eq!((frame.width, frame.height, frame.stride), (4, 2, 16));
+        assert_eq!(export.outputs["DP-1"].book.leases(slot), 1);
+        export.release(frame);
+        assert_eq!(export.outputs["DP-1"].book.leases(slot), 0);
+    }
+
+    #[test]
+    fn a_leased_buffer_is_not_overwritten_until_its_consumer_releases_it() {
+        let mut export = export_with_output();
+        export
+            .publish("DP-1", 0, test_buffer("a"), Vec::new())
+            .expect("publish a");
+        let held = export.next_dmabuf().expect("lease a");
+        export
+            .publish("DP-1", 1, test_buffer("b"), Vec::new())
+            .expect("publish b");
+        assert!(
+            export
+                .publish("DP-1", 0, test_buffer("c"), Vec::new())
+                .is_err(),
+            "slot 0 is leased by the consumer"
+        );
+        export.release(held);
+        assert_eq!(export.render_target("DP-1"), Some(0));
+    }
+
+    #[test]
+    fn a_locked_session_exports_nothing_and_drops_the_pre_lock_frame() {
+        let mut export = export_with_output();
+        export
+            .publish("DP-1", 0, test_buffer("pre"), Vec::new())
+            .expect("publish before lock");
+        export.set_locked(true);
+        assert!(export.next_dmabuf().is_err(), "no export while locked");
+        assert!(
+            export
+                .publish("DP-1", 1, test_buffer("locked"), Vec::new())
+                .is_err(),
+            "no publish while locked"
+        );
+        export.set_locked(false);
+        assert!(
+            export.next_dmabuf().is_err(),
+            "the pre-lock frame must not be served after unlock"
+        );
+    }
+
+    #[test]
+    fn an_empty_buffer_is_refused_before_it_reaches_the_ring() {
+        let mut export = export_with_output();
+        let mut empty = test_buffer("empty");
+        empty.stride = 0;
+        assert!(export.publish("DP-1", 0, empty, Vec::new()).is_err());
+        assert!(export.next_dmabuf().is_err());
     }
 }

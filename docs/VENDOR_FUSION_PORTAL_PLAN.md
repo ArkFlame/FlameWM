@@ -1,6 +1,6 @@
 # F25 scout: ScreenCast portal provider plan
 
-Status: scout only. No code changed. No cargo, network or runtime run. Every claim below is from a file read in this checkout.
+Status: scout plus one PipeWire codec slice (section 7). Portal `Start` still answers response 2 with no streams. No cargo, network or runtime run was made for this slice, so nothing here is compiled or tested yet. Every claim below is from a file read in this checkout.
 
 ## 1. Current state (file:line)
 
@@ -34,7 +34,7 @@ PipeWire negotiation rules to port (from COSMIC, not invented):
 
 ## 3. Gap list
 
-1. No PipeWire owner crate and no `pipewire`/`libspa` dependency (AGENTS: must be named under D-portal first; Debian/Arch availability must be checked with the dependency gate).
+1. No PipeWire owner crate and no `pipewire`/`libspa` dependency. Partly closed: `crates/flamewm-pipewire` now holds the native wire codec with zero dependencies (section 7), so no libpipewire link is needed. The socket and handshake part is still open.
 2. No session table: CreateSession/SelectSources/Start have no state; a session handle is never stored or closed.
 3. No consent source: `CONSENT_SOURCE_AVAILABLE` is a const false and there is no prompt UI for ScreenCast (`portal.rs:253-267`).
 4. No screen-lock signal reachable from the portal (`flamewm-session-core` has no lock-state API; grep found none). Captures cannot be gated on lock today.
@@ -86,7 +86,7 @@ impl PwStream {
     pub fn stop(self);
 }
 ```
-Binding choice (`pipewire` crate via bindgen vs. raw `libspa` FFI) is the owner's call; both link `libpipewire-0.3`.
+Binding choice (`pipewire` crate via bindgen vs. raw `libspa` FFI) is the owner's call; both link `libpipewire-0.3`. Decision taken in section 7: speak the native protocol over the unix socket instead, which links nothing. `libpipewire-0.3` and `/usr/include/pipewire-0.3` are absent on this machine, so the link route would also need the Debian/Ubuntu dependency gate first.
 
 S4: `Start` returns `(0, {streams: a(ua{sv})})` only when S3 reports a live `node_id`; otherwise stays response 2.
 
@@ -108,3 +108,20 @@ S5: flip `flamewm.portal` to `Interfaces=...Screenshot;ScreenCast;` and add a `S
 S0, S1 (with `LockState` fake), S2, and the tests for the session table and gate. These are pure Rust in `flamewm-screenshot` and run with `cargo test` on the host once the owner allows gates. None of them adds a native dependency. S3 to S5 wait for D-portal.
 
 Verification still needed (not run here): host tests for S0-S2; a private dbus-daemon test that proves the session phases; a real PipeWire node run on hardware (the user's machine) before any frame claim.
+
+## 7. PipeWire codec slice (`crates/flamewm-pipewire`)
+
+Written, not compiled, not run (no cargo by rule). Its `Cargo.lock` entry was added by hand.
+
+- `pod.rs`: SPA pod builder and parser. Covers None, Bool, Id, Int, Long, Rectangle, Fraction, String, Fd index, Struct, Object, Choice (Enum, Range, Flags). Unknown types are skipped by size, not fatal.
+- `frame.rs`: 16-byte message header (`id`, `opcode<<24 | size`, `seq`, `n_fds`), body cap 0xFFFFFF.
+- `param.rs`: video `EnumFormat` (format id, DRM modifier choice marked DONT_FIXATE, size range; modifier omitted for MemFd-only) and `Buffers` (count, blocks, `1 << SPA_DATA_*` mask).
+- Constants cross-checked against `.vendor/jay/src/pipewire/pw_pod.rs`, `pw_formatter.rs`, `pw_con.rs` (header layout). Jay is GPL-3.0 and this crate is LGPL-2.0, so the code is written from the layout, not copied.
+- Tests: exact byte layout for Int and String, round-trips for every supported type, truncation and oversize rejection, a malformed-body rejection, and the EnumFormat and Buffers key order and values.
+
+Still open, in order (each needs a real run before any frame claim):
+1. Unix-socket connect to `$XDG_RUNTIME_DIR/pipewire-0`, then core hello, get_registry, create_object for a client-node.
+2. SCM_RIGHTS fd send and receive for dmabuf and memfd buffers. Needs a `sendmsg` path; `rustix` 1.1.x is already in Cargo.lock.
+3. Stream state machine: `param_changed` (Format fixation), publish Buffers, `process`, `node_id` only after the node is live.
+4. Confirm every numeric constant against installed headers on the user's machine (`/usr/include/spa-0.2`, `pipewire-0.3`) before the first live run. None are installed here.
+5. Only after a live node exists: `Start` may return `streams` (section 4 S4), and the routing flip in S5.

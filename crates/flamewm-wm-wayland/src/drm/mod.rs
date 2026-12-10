@@ -156,8 +156,13 @@ mod init;
 pub use init::*;
 pub(crate) mod sync;
 use sync::*;
+pub(crate) mod lease;
 mod outputs;
+pub(crate) mod pacing;
+mod rollback;
+mod scaling;
 use outputs::*;
+mod allocator;
 mod events;
 use events::*;
 mod resume;
@@ -243,6 +248,64 @@ const fn callback_owes_paint(scoped: bool, affected: bool, owed: bool) -> bool {
     !scoped || affected || owed
 }
 
+/// Whether the frame-callback answer must name outputs. A scoped pass always names the outputs it
+/// woke; a full mirror names them only once an output is asleep, so the sleeping output's windows keep
+/// their callbacks owed instead of being answered against a dark CRTC.
+fn needs_answer_list(wake_scoped: bool, asleep: &[bool]) -> bool {
+    wake_scoped || asleep.iter().any(|&off| off)
+}
+
+/// Per-output awake flags: the outputs a full-scene change may wake.
+fn awake_mask(asleep: &[bool]) -> Vec<bool> {
+    asleep.iter().map(|&off| !off).collect()
+}
+
+/// A full-scene change wakes every awake output: dirty, and its callback owed. A dark output keeps its
+/// dirty flag clear and its callback false, so the scene change cannot make it paint or answer.
+fn wake_awake_outputs(surfaces: &mut [OutputSurface], callbacks: &mut [bool], asleep: &[bool]) {
+    for ((out, callback), awake) in surfaces
+        .iter_mut()
+        .zip(callbacks.iter_mut())
+        .zip(awake_mask(asleep))
+    {
+        if awake {
+            out.frames.dirty = true;
+            *callback = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod dpms_wake_tests {
+    use super::{awake_mask, needs_answer_list};
+
+    #[test]
+    fn a_full_mirror_answers_everything_only_while_every_output_is_awake() {
+        assert!(
+            !needs_answer_list(false, &[false, false]),
+            "all awake: answer None, as before"
+        );
+        assert!(
+            needs_answer_list(false, &[false, true]),
+            "a sleeping output needs an awake-only answer"
+        );
+        assert!(
+            needs_answer_list(true, &[false]),
+            "a scoped pass always names its outputs"
+        );
+        assert!(
+            needs_answer_list(false, &[true, true]),
+            "all asleep answers nothing"
+        );
+    }
+
+    #[test]
+    fn full_scene_wakes_skip_dark_outputs() {
+        assert_eq!(awake_mask(&[false, true, false]), vec![true, false, true]);
+        assert_eq!(awake_mask(&[]), Vec::<bool>::new());
+    }
+}
+
 /// Whether output `name` is under the desktop rubber band now or was on the last drawn paint. Both
 /// count: a band that left an output must repaint that output to erase its old outline.
 fn marquee_touches(now: &[String], drawn: &[String], name: &str) -> bool {
@@ -255,20 +318,7 @@ fn marquee_outputs(state: &State) -> Vec<String> {
     let rects = state
         .desktop_marquee
         .ring_rects(crate::marquee::desktop_origin(state));
-    if rects.is_empty() {
-        return Vec::new();
-    }
-    state
-        .layout_outputs
-        .iter()
-        .filter(|name| {
-            let output = state.output_rect_on(name.as_str());
-            rects
-                .iter()
-                .any(|&(x, y, w, h)| rects_overlap(output, crate::model::Rect { x, y, w, h }))
-        })
-        .cloned()
-        .collect()
+    events::outputs_touching(state, &rects)
 }
 
 thread_local! {
@@ -293,6 +343,9 @@ struct ScanoutEligibility {
     not_locked: bool,
     no_screencopy: bool,
     unfiltered: bool,
+    /// The switcher overlay is drawn by the shell client, outside the scene walk. While it is open
+    /// the fullscreen window is not the top of what the user sees, so scanout drops to composition.
+    no_switcher_overlay: bool,
 }
 
 /// Reasons a fullscreen buffer cannot be scanned out directly, in the same order as jay's
@@ -327,6 +380,9 @@ fn scanout_eligible(candidate: ScanoutEligibility) -> Result<(), &'static str> {
     }
     if !candidate.unfiltered {
         return Err("colour_postprocess");
+    }
+    if !candidate.no_switcher_overlay {
+        return Err("switcher_overlay");
     }
     Ok(())
 }
@@ -510,6 +566,10 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
         no_screencopy: state.screencopy_pending.is_empty(),
         unfiltered: state.colour_filter == crate::colour_filter::ColourFilter::None
             && state.zoom_level <= ZOOM_LEVEL_MIN,
+        no_switcher_overlay: !state
+            .control
+            .as_ref()
+            .is_some_and(|control| control.switcher_open()),
     }
 }
 
@@ -668,6 +728,36 @@ pub(super) fn input_retry_delay(failures: u32) -> Option<Duration> {
     Some(Duration::from_millis(250 << (failures - 1)))
 }
 
+/// Copy format for imports queued before any output is named: the allocated format of the first output
+/// on the allocator card (S8). Never the plane formats of an arbitrary surface.
+#[cfg(feature = "multi-gpu")]
+fn anchor_copy_format(surfaces: &[OutputSurface], card: u64) -> Fourcc {
+    let outputs: Vec<allocator::OutputFormat> = surfaces
+        .iter()
+        .map(|out| allocator::OutputFormat {
+            dev: card,
+            allocated: out.scanout_rung.map(|rung| rung.format),
+        })
+        .collect();
+    // No allocated output yet: the outputs.rs offload default (no plane formats, so Argb8888).
+    allocator::anchor_copy_format(&outputs, card).unwrap_or_else(|| offload_copy_format(None))
+}
+
+/// Copy format for one output's offload frame: its own allocated rung format, falling back to its plane
+/// formats only before allocation (review finding: no output borrows another output's format).
+#[cfg(feature = "multi-gpu")]
+fn output_copy_format(out: &OutputSurface) -> Fourcc {
+    let planes: Vec<Format> = out
+        .compositor
+        .surface()
+        .plane_info()
+        .formats
+        .iter()
+        .copied()
+        .collect();
+    render::multi_gpu::copy_format_for_output(out.scanout_rung.map(|rung| rung.format), &planes)
+}
+
 /// One scanned-out connector. `global` is `None` for the output that is `State::output`.
 struct OutputSurface {
     connector: connector::Handle,
@@ -709,10 +799,15 @@ struct OutputSurface {
     scanout_rung: Option<ScanoutRung>,
     /// Earliest vblank this output may present; late reschedules never push it out.
     frame_target: Option<Instant>,
-    /// The DRM mode of the last flip that actually completed; the rollback path uses it to restore
-    /// a known-good modeset after a failed one.
+    /// Last-good and pending connector state (mode, VRR, power). The rollback path restores the
+    /// known-good state after a failed modeset; see `drm/rollback.rs`.
+    rollback: rollback::Rollback<DrmMode>,
+    /// Temporary-mode lease on this output only (G19). Never shared across outputs; see `drm/lease.rs`.
     #[allow(dead_code)]
-    last_good_mode: Option<DrmMode>,
+    lease: lease::ModeLease<DrmMode>,
+    /// The plane exposes source-to-destination scaling (G31). Read by `outputs::scale_path_for`.
+    #[allow(dead_code)]
+    plane_scaling: bool,
 }
 
 /// The scene element list of the last full paint. Its first `cursor_len` entries are the cursor.
@@ -951,8 +1046,8 @@ impl Drm {
         if let Err(error) = out.compositor.reset_state() {
             eprintln!("flamewm-wayland: retry escalation reset failed: {error}");
         }
-        if let Some(mode) = out.last_good_mode {
-            if let Err(error) = out.compositor.use_mode(mode) {
+        if let Some(good) = out.rollback.abandon() {
+            if let Err(error) = out.compositor.use_mode(good.mode) {
                 eprintln!("flamewm-wayland: retry escalation use_mode failed: {error}");
             }
         }
@@ -1027,6 +1122,8 @@ impl Drm {
         if self.paused {
             return;
         }
+        // Restore desktop modes while the device is still ours (VT switch or suspend; G19/G21).
+        self.end_all_mode_leases(lease::EndReason::Vt);
         self.paused = true;
         if let Some(libinput) = self.libinput.as_mut() {
             libinput.suspend();
@@ -1093,6 +1190,8 @@ impl Drm {
         // timelines after a resume/rebuild, and retire queued eventfd sources on this loop.
         state.ensure_drm_syncobj(self.device.device_fd());
         sync::drain_pending_sources(&self.handle, state);
+        // Temporary-mode lease requests from the focus and fullscreen paths (G19), default-off.
+        self.apply_mode_leases(state);
         // Client dmabufs queued by `DmabufHandler` are imported here, where the renderer is.
         #[cfg(feature = "multi-gpu")]
         {
@@ -1101,18 +1200,25 @@ impl Drm {
             // It does not invalidate the pool: only failed offload frames feed the backoff.
             // Only build the pool renderer when an import is actually queued: an idle paint must not
             // construct a MultiRenderer for nothing.
+            // Pending imports name no output, so their copy format is the anchor: the allocated format of
+            // the first output on the offload card (`allocator::anchor_copy_format`), never the plane
+            // formats of an arbitrary surface. Each frame below still copies in its own output's format.
+            let anchor = anchor_copy_format(&self.surfaces, self.primary_dev);
             let mut pool = match self.gpu.offload_pair(self.primary_dev) {
                 Some((render, output)) if !state.pending_dmabufs.is_empty() => {
-                    let copy = offload_copy_format(self.surfaces.first());
-                    match self.gpu.renderer(render, output, copy) {
+                    match self.gpu.renderer(render, output, anchor) {
                         Some(Ok(renderer)) => Some(renderer),
                         _ => None,
                     }
                 }
                 _ => None,
             };
-            let _cross_failures =
-                crate::dmabuf::settle_pending_with_pool(state, &mut self.renderer, pool.as_mut());
+            let _cross_failures = crate::dmabuf::settle_pending_with_pool(
+                state,
+                &mut self.renderer,
+                pool.as_mut(),
+                anchor,
+            );
         }
         #[cfg(not(feature = "multi-gpu"))]
         crate::dmabuf::settle_pending(state, &mut self.renderer);
@@ -1136,6 +1242,13 @@ impl Drm {
         let pixel_window = state.pixel_scene_window();
         // A fast ring that ended or was deferred owes one full scrub paint (taken by the build below).
         let mut scene_dirty = state.take_scene_dirty() || state.snap_preview.scrub_owed();
+        // The bounded damage of that scene paint. A scrub is a whole-scene refresh, so it keeps `None`
+        // (every output owed). Read right after `take_scene_dirty`, which is what fills it.
+        let mut scene_damage = if state.snap_preview.scrub_owed() {
+            None
+        } else {
+            state.paint_scene_damage()
+        };
         // Game fast path candidate: a pixel-only request for a window whose client run the cached scene holds,
         // with every gate open, and whose rect overlaps an output. The final decision is made where the cached
         // scene is taken; a fallback wakes every output, so skipping an output here never hides a frame.
@@ -1197,6 +1310,9 @@ impl Drm {
         // and where it is now, plus the rubber band's outputs. All other cases keep the mirrored
         // all-output wake.
         let mut callbacks = Vec::with_capacity(self.surfaces.len());
+        // One entry per surface: true while that output is off or its power change is in flight. Every
+        // full-scene wake below reads it, so a DPMS-off CRTC is never woken, drawn or answered.
+        let mut asleep = Vec::with_capacity(self.surfaces.len());
         for out in self.surfaces.iter_mut() {
             // DPMS gate: an output that is off, or whose power change is in flight, paints nothing and
             // answers no callback until the wake lands. Its stale dirty flag is cleared so draw_pass cannot
@@ -1205,6 +1321,7 @@ impl Drm {
             let out_name = out.output.name();
             let powered_off = state.output_power.applied_mode(&out_name).is_some()
                 && !state.output_power.frame_allowed(&out_name);
+            asleep.push(powered_off);
             if powered_off {
                 out.frames.dirty = false;
                 callbacks.push(false);
@@ -1234,6 +1351,17 @@ impl Drm {
                     Some(frame) => rects_overlap(frame, output),
                 })
             };
+            // A bounded scene paint skips an output its damage cannot reach, unless the cursor or an
+            // overlay touches it or a frame callback is owed there. A clean scene keeps today's behaviour.
+            let output_rect = state.output_rect_on(name);
+            let out_rect = (output_rect.x, output_rect.y, output_rect.w, output_rect.h);
+            let scene_skip =
+                scene_dirty && !crate::state::scene_owed_to_output(true, scene_damage, out_rect);
+            if scene_skip && !affected && !owed {
+                out.frames.dirty = false;
+                callbacks.push(false);
+                continue;
+            }
             if dirty && (!wake_scoped || affected) {
                 out.frames.dirty = true;
                 if scoped {
@@ -1271,21 +1399,24 @@ impl Drm {
             // full mirror still paints the new decoration on every output.
             if state.take_scene_dirty() {
                 scene_dirty = true;
-                for out in &mut self.surfaces {
-                    out.frames.dirty = true;
-                }
-                callbacks.fill(true);
+                // An unscoped change: every output is owed the scene.
+                scene_damage = None;
+                wake_awake_outputs(&mut self.surfaces, &mut callbacks, &asleep);
             }
+        }
+        // The snap ring is judged by the outputs it covers now. Motion just moved it, so an output it newly
+        // reaches was not woken by the scoped decision above: the next paint wakes it, and this one asks for it.
+        let snap_after = snap_outputs(state);
+        if snap_after != snap_now {
+            state.request_redraw();
         }
 
         // A map, unmap, move or relayout under a still pointer changes its target with no motion to
         // deliver enter/hover. The revision pair decides; an idle frame is one compare.
         if state.refocus_under_cursor() {
             scene_dirty = true;
-            for out in &mut self.surfaces {
-                out.frames.dirty = true;
-            }
-            callbacks.fill(true);
+            scene_damage = None;
+            wake_awake_outputs(&mut self.surfaces, &mut callbacks, &asleep);
         }
 
         // Cursor first: it is the topmost element and the one the cursor plane can take. It is rebuilt
@@ -1440,7 +1571,7 @@ impl Drm {
             }
         }
 
-        if self.draw_pass(state, elements, &callbacks, cursor_only, drm) {
+        if self.draw_pass(state, elements, &callbacks, &asleep, cursor_only, drm) {
             // The kernel rejected an atomic state. That is a leftover from whoever owned the CRTCs
             // before us rather than an unusable output, so the device state is reset and the pass
             // is repeated once, exactly like anvil's `render_surface`. It cannot loop: the second
@@ -1468,7 +1599,7 @@ impl Drm {
                             );
                         }
                     }
-                    self.draw_pass(state, elements, &callbacks, cursor_only, drm);
+                    self.draw_pass(state, elements, &callbacks, &asleep, cursor_only, drm);
                 }
                 Err(error) => eprintln!("flamewm-wayland: device reset failed: {error}"),
             }
@@ -1576,14 +1707,17 @@ impl Drm {
         // or owing), and a full mirror answers every output. A row list that does not line up with the
         // surfaces cannot name its outputs, so it answers all.
         // Built from the surfaces the callbacks were pushed for, so the two lists line up by construction.
-        let answer: Option<Vec<crate::model::Rect>> = wake_scoped.then(|| {
-            self.surfaces
-                .iter()
-                .zip(callbacks.iter())
-                .filter(|(_, woken)| **woken)
-                .map(|(out, _)| state.output_rect_on(&out.output.name()))
-                .collect()
-        });
+        // A full mirror answers everything only while every output is awake. With an output asleep the
+        // answer names the awake outputs, so a window homed on the dark one keeps its callback owed.
+        let answer: Option<Vec<crate::model::Rect>> =
+            needs_answer_list(wake_scoped, &asleep).then(|| {
+                self.surfaces
+                    .iter()
+                    .zip(callbacks.iter())
+                    .filter(|(_, woken)| **woken)
+                    .map(|(out, _)| state.output_rect_on(&out.output.name()))
+                    .collect()
+            });
         send_frame_callbacks(
             state,
             self.occluded.as_deref().unwrap_or_default(),
@@ -1594,7 +1728,7 @@ impl Drm {
         // position, not the one the wake was scoped with.
         self.cursor_output = Some(cursor_name);
         MARQUEE_OUTPUTS.with(|cell| *cell.borrow_mut() = marquee_now);
-        remember_snap_outputs(snap_now);
+        remember_snap_outputs(snap_after);
         let stats_after = presentation_stats();
         if presentation_worth_logging(&stats_before, &stats_after) {
             eprintln!("{}", presentation_line(&stats_after));
@@ -1623,6 +1757,7 @@ impl Drm {
         state: &State,
         elements: &[Elem],
         callbacks: &[bool],
+        asleep: &[bool],
         cursor_only: bool,
         drm: &Rc<RefCell<Drm>>,
     ) -> bool {
@@ -1637,6 +1772,11 @@ impl Drm {
         // per output from that output's fullscreen candidate.
         let cursor_path = state.cursors.path();
         for (index, out) in self.surfaces.iter_mut().enumerate() {
+            // DPMS: a dark CRTC is never rendered, whatever dirty flag a wake left on it. Its power
+            // change lands on a later paint, which replans it.
+            if asleep.get(index).copied().unwrap_or(false) {
+                continue;
+            }
             // `Deferred` is not a reason to paint: a frame is still in flight, so this output is
             // re-planned by the vblank that clears `queued`, and painting now would queue over it.
             // `callbacks` is the per-output share of the global callback debt prepared in `paint`.
@@ -1845,7 +1985,7 @@ impl Drm {
             if let Some((render, output)) = self.gpu.offload_pair(self.primary_dev)
                 && !state.session_locked
             {
-                let copy = offload_copy_format(Some(out));
+                let copy = output_copy_format(out);
                 match self.gpu.renderer(render, output, copy) {
                     Some(Ok(mut renderer)) => {
                         // Only client surfaces use the multi renderer: its element textures are
@@ -2121,7 +2261,14 @@ impl Drm {
                     out.last_present = Some(Instant::now());
                     out.frame_target = None;
                     out.cursor_change = presented_cursor_change(out.cursor_change);
-                    out.last_good_mode = Some(out.compositor.current_mode());
+                    // The mode the flip actually completed in is the new last-good state.
+                    let completed = rollback::ConnectorState {
+                        mode: out.compositor.current_mode(),
+                        vrr: out.vrr_enabled,
+                        powered: true,
+                    };
+                    out.rollback.begin(completed);
+                    out.rollback.commit_succeeded();
                 }
                 if let Some(token) = self.surfaces[index].stall_token.take() {
                     self.handle.remove(token);
@@ -2354,6 +2501,7 @@ mod tests {
             not_locked: true,
             no_screencopy: true,
             unfiltered: true,
+            no_switcher_overlay: true,
         };
         assert_eq!(scanout_eligible(eligible), Ok(()));
         let cases = [
@@ -2426,6 +2574,13 @@ mod tests {
                     ..eligible
                 },
                 "colour_postprocess",
+            ),
+            (
+                ScanoutEligibility {
+                    no_switcher_overlay: false,
+                    ..eligible
+                },
+                "switcher_overlay",
             ),
         ];
         for (candidate, reason) in cases {

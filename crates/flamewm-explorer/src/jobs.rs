@@ -155,7 +155,11 @@ pub fn undo(entry: &Undo) -> io::Result<()> {
 /// Reverse one journal entry. `trash` moves a path to the Trash and returns the restorable entry (used for copies).
 pub fn undo_with(entry: &Undo, trash: &mut dyn FnMut(&Path) -> io::Result<Undo>) -> io::Result<()> {
     match entry {
-        Undo::Moved { from, to } => rename_into(to, from, false),
+        Undo::Moved { from, to } => {
+            // A merged move empties and removes its source folder; put the folder back first.
+            if let Some(parent) = from.parent() { let _ = fs::create_dir_all(parent); }
+            rename_into(to, from, false)
+        }
         Undo::Created { path } => fs::remove_dir(path),
         Undo::Trashed { original, stored, info } => {
             rename_into(stored, original, false)?;
@@ -587,7 +591,132 @@ fn count_meta(path: &Path, meta: &fs::Metadata, depth: usize, cancel: &Cancellat
     sum
 }
 
-enum Step { Done(Option<Undo>), Skipped }
+/// Kind of the entry at a path, read without following symlinks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    Missing,
+    Dir,
+    /// A regular file, a symlink or any other non-directory entry.
+    Leaf,
+}
+
+/// What happens when a source entry meets an entry already at its destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Collision {
+    /// Nothing is at the destination: publish with no-replace.
+    Place,
+    /// Directory onto directory: merge the children, whatever the policy.
+    Merge,
+    /// Publish under a fresh `name (n)` name.
+    KeepBoth,
+    /// Publish over an existing file or symlink (the Replace policy only).
+    ReplaceFile,
+    Skip,
+    Cancel,
+    /// Folder against file, or file against folder, under Replace: neither side is destroyed.
+    TypeMismatch,
+}
+
+/// Pure decision for one source entry. Directory onto directory always merges;
+/// the conflict policy only decides what happens to file-level collisions.
+#[must_use] pub fn plan_collision(source: EntryKind, dest: EntryKind, conflict: Conflict) -> Collision {
+    use EntryKind::{Dir, Leaf, Missing};
+    match (source, dest) {
+        (Missing, _) | (_, Missing) => Collision::Place,
+        (Dir, Dir) => Collision::Merge,
+        (Leaf, Leaf) => match conflict {
+            Conflict::Replace => Collision::ReplaceFile,
+            Conflict::Skip => Collision::Skip,
+            Conflict::Cancel => Collision::Cancel,
+            Conflict::KeepBoth | Conflict::Duplicate => Collision::KeepBoth,
+        },
+        (Dir, Leaf) | (Leaf, Dir) => match conflict {
+            Conflict::Skip => Collision::Skip,
+            Conflict::Cancel => Collision::Cancel,
+            Conflict::Replace => Collision::TypeMismatch,
+            Conflict::KeepBoth | Conflict::Duplicate => Collision::KeepBoth,
+        },
+    }
+}
+
+/// Kind of the entry at `path`; a symlink is never a directory here, so it is never followed.
+#[must_use] pub fn entry_kind(path: &Path) -> EntryKind {
+    match fs::symlink_metadata(path) {
+        Err(_) => EntryKind::Missing,
+        Ok(meta) if meta.is_dir() => EntryKind::Dir,
+        Ok(_) => EntryKind::Leaf,
+    }
+}
+
+fn type_mismatch(source: &Path, dest: &Path) -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, format!(
+        "{} and {} differ in type (file or folder); neither was replaced", source.display(), dest.display()))
+}
+
+/// Merges the children of directory `from` into the existing directory `to`.
+/// Per-child errors are recorded and the walk continues; cancellation stops it.
+fn merge_children(from: &Path, to: &Path, move_it: bool, conflict: Conflict,
+    cancel: &CancellationToken, sink: &mut impl TransferSink, report: &mut BatchReport) -> io::Result<()> {
+    for child in fs::read_dir(from)? {
+        if cancel.is_cancelled() { report.cancelled = true; break; }
+        let source = match child {
+            Ok(child) => child.path(),
+            Err(error) => { report.record(from, Err(error)); continue; }
+        };
+        if let Err(error) = merge_entry(&source, to, move_it, conflict, cancel, sink, report) {
+            if cancel.is_cancelled() { report.cancelled = true; break; }
+            report.record(&source, Err(error));
+        }
+    }
+    Ok(())
+}
+
+/// Places one child of a merged folder into `into`, resolving its collision by `plan_collision`.
+fn merge_entry(source: &Path, into: &Path, move_it: bool, conflict: Conflict,
+    cancel: &CancellationToken, sink: &mut impl TransferSink, report: &mut BatchReport) -> io::Result<()> {
+    let name = source.file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
+    let mut dest = into.join(name);
+    let mut replace = false;
+    match plan_collision(entry_kind(source), entry_kind(&dest), conflict) {
+        Collision::Merge => return merge_directory(source, &dest, move_it, conflict, cancel, sink, report),
+        Collision::Place => {}
+        Collision::KeepBoth => dest = destination_for(source, into),
+        Collision::ReplaceFile => replace = true,
+        Collision::Skip => { report.skipped += 1; return Ok(()); }
+        Collision::Cancel => { cancel.cancel(); return Err(cancelled()); }
+        Collision::TypeMismatch => return Err(type_mismatch(source, &dest)),
+    }
+    sink.entry(source);
+    if move_it {
+        move_publish(source, &dest, replace, cancel, sink)?;
+        report.undo.push(Undo::Moved { from: source.to_path_buf(), to: dest });
+    } else {
+        copy_publish(source, &dest, replace, cancel, sink)?;
+        report.undo.push(Undo::Copied { from: source.to_path_buf(), to: dest });
+    }
+    report.completed += 1;
+    sink.item_done();
+    Ok(())
+}
+
+/// Merges directory `from` into the existing directory `to`. For a move, the
+/// source folder is removed only after every child was handled; anything skipped
+/// or failed stays in the source on purpose.
+fn merge_directory(from: &Path, to: &Path, move_it: bool, conflict: Conflict,
+    cancel: &CancellationToken, sink: &mut impl TransferSink, report: &mut BatchReport) -> io::Result<()> {
+    merge_children(from, to, move_it, conflict, cancel, sink, report)?;
+    if move_it && !report.cancelled {
+        match fs::remove_dir(from) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+enum Step { Done(Option<Undo>), Skipped, Merged(BatchReport) }
 
 fn transfer_one(source: &Path, directory: &Path, move_it: bool, conflict: Conflict,
     cancel: &CancellationToken, sink: &mut impl TransferSink) -> io::Result<Step> {
@@ -599,15 +728,35 @@ fn transfer_one(source: &Path, directory: &Path, move_it: bool, conflict: Confli
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
     let mut dest = directory.join(name);
     let mut replace = false;
-    if conflict == Conflict::Duplicate {
+    let collision = if conflict == Conflict::Duplicate {
         dest = duplicate_destination(source, directory);
-    } else if fs::symlink_metadata(&dest).is_ok() {
+        Collision::Place
+    } else if dest == source {
+        // Copy into the folder it already lives in: never merge a folder into itself.
         match conflict {
-            Conflict::KeepBoth => dest = destination_for(source, directory),
-            Conflict::Duplicate => dest = duplicate_destination(source, directory),
-            Conflict::Skip => return Ok(Step::Skipped),
-            Conflict::Replace => replace = true,
-            Conflict::Cancel => { cancel.cancel(); return Err(cancelled()); }
+            Conflict::KeepBoth => Collision::KeepBoth,
+            Conflict::Skip => Collision::Skip,
+            Conflict::Cancel => Collision::Cancel,
+            Conflict::Replace | Conflict::Duplicate => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot overwrite source"));
+            }
+        }
+    } else {
+        plan_collision(entry_kind(source), entry_kind(&dest), conflict)
+    };
+    match collision {
+        Collision::Place => {}
+        Collision::KeepBoth => dest = destination_for(source, directory),
+        Collision::ReplaceFile => replace = true,
+        Collision::Skip => return Ok(Step::Skipped),
+        Collision::Cancel => { cancel.cancel(); return Err(cancelled()); }
+        Collision::TypeMismatch => return Err(type_mismatch(source, &dest)),
+        Collision::Merge => {
+            let mut report = BatchReport::default();
+            if let Err(error) = merge_directory(source, &dest, move_it, conflict, cancel, sink, &mut report) {
+                report.record(source, Err(error));
+            }
+            return Ok(Step::Merged(report));
         }
     }
     if dest == source {
@@ -637,6 +786,11 @@ pub fn transfer_batch_with(sources: &[PathBuf], directory: &Path, move_it: bool,
                 sink.item_done();
             }
             Ok(Step::Skipped) => outcome.skipped += 1,
+            Ok(Step::Merged(report)) => {
+                outcome.append(report);
+                if outcome.cancelled { break; }
+                sink.item_done();
+            }
             Err(error) => {
                 if cancel.is_cancelled() { outcome.cancelled = true; break; }
                 outcome.record(source, Err(error));
@@ -757,6 +911,143 @@ mod tests {
         let outcome = transfer_batch_with(&source, &replace, false, Conflict::Replace, &CancellationToken::new(), &mut |_| {});
         assert_eq!(outcome.completed, 1);
         assert_eq!(fs::read(replace.join("x")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn plan_collision_merges_folders_and_applies_policy_only_to_files() {
+        use EntryKind::{Dir, Leaf, Missing};
+        assert_eq!(plan_collision(Dir, Dir, Conflict::Skip), Collision::Merge);
+        assert_eq!(plan_collision(Dir, Dir, Conflict::Replace), Collision::Merge);
+        assert_eq!(plan_collision(Dir, Dir, Conflict::KeepBoth), Collision::Merge);
+        assert_eq!(plan_collision(Leaf, Leaf, Conflict::Replace), Collision::ReplaceFile);
+        assert_eq!(plan_collision(Leaf, Leaf, Conflict::Skip), Collision::Skip);
+        assert_eq!(plan_collision(Leaf, Leaf, Conflict::KeepBoth), Collision::KeepBoth);
+        assert_eq!(plan_collision(Leaf, Leaf, Conflict::Cancel), Collision::Cancel);
+        assert_eq!(plan_collision(Dir, Leaf, Conflict::Replace), Collision::TypeMismatch);
+        assert_eq!(plan_collision(Leaf, Dir, Conflict::Replace), Collision::TypeMismatch);
+        assert_eq!(plan_collision(Dir, Leaf, Conflict::Skip), Collision::Skip);
+        assert_eq!(plan_collision(Leaf, Dir, Conflict::KeepBoth), Collision::KeepBoth);
+        assert_eq!(plan_collision(Dir, Missing, Conflict::Replace), Collision::Place);
+    }
+
+    #[test]
+    fn copy_merges_folder_into_existing_folder_and_keeps_destination_only_entries() {
+        let scratch = Scratch::new("merge-copy");
+        let src = scratch.path().join("src/photos");
+        fs::create_dir_all(src.join("2024/jan")).unwrap();
+        fs::write(src.join("a.txt"), b"new-a").unwrap();
+        fs::write(src.join("2024/jan/b.txt"), b"new-b").unwrap();
+        let dest = scratch.path().join("dest");
+        fs::create_dir_all(dest.join("photos/2024/feb")).unwrap();
+        fs::write(dest.join("photos/a.txt"), b"old-a").unwrap();
+        fs::write(dest.join("photos/keep.txt"), b"keep").unwrap();
+        fs::write(dest.join("photos/2024/feb/f.txt"), b"feb").unwrap();
+
+        let outcome = transfer_batch_with(std::slice::from_ref(&src), &dest, false, Conflict::Replace,
+            &CancellationToken::new(), &mut |_| {});
+        assert_eq!(outcome.failed, 0, "{outcome:?}");
+        let merged = dest.join("photos");
+        assert_eq!(fs::read(merged.join("a.txt")).unwrap(), b"new-a");
+        assert_eq!(fs::read(merged.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(merged.join("2024/feb/f.txt")).unwrap(), b"feb");
+        assert_eq!(fs::read(merged.join("2024/jan/b.txt")).unwrap(), b"new-b");
+        assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"new-a");
+        assert_eq!(staging_left(&merged), 0);
+    }
+
+    #[test]
+    fn keep_both_inside_a_merged_folder_renames_only_the_conflicting_file() {
+        let scratch = Scratch::new("merge-keep");
+        let src = scratch.path().join("src/docs");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("x.txt"), b"new").unwrap();
+        fs::write(src.join("y.txt"), b"fresh").unwrap();
+        let dest = scratch.path().join("dest");
+        fs::create_dir_all(dest.join("docs")).unwrap();
+        fs::write(dest.join("docs/x.txt"), b"old").unwrap();
+
+        let outcome = transfer_batch_with(std::slice::from_ref(&src), &dest, false, Conflict::KeepBoth,
+            &CancellationToken::new(), &mut |_| {});
+        assert_eq!(outcome.failed, 0, "{outcome:?}");
+        assert_eq!(fs::read(dest.join("docs/x.txt")).unwrap(), b"old");
+        assert_eq!(fs::read(dest.join("docs/x.txt (2)")).unwrap(), b"new");
+        assert_eq!(fs::read(dest.join("docs/y.txt")).unwrap(), b"fresh");
+    }
+
+    #[test]
+    fn folder_onto_file_under_replace_is_an_explicit_conflict_not_a_replace() {
+        let scratch = Scratch::new("mismatch");
+        let src = scratch.path().join("src/item");
+        fs::create_dir_all(src.join("inner")).unwrap();
+        fs::write(src.join("inner/x"), b"x").unwrap();
+        let dest = scratch.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("item"), b"file").unwrap();
+
+        let outcome = transfer_batch_with(std::slice::from_ref(&src), &dest, false, Conflict::Replace,
+            &CancellationToken::new(), &mut |_| {});
+        assert_eq!(outcome.failed, 1, "{outcome:?}");
+        assert_eq!(fs::read(dest.join("item")).unwrap(), b"file");
+        assert!(src.join("inner/x").exists());
+        assert_eq!(staging_left(&dest), 0);
+    }
+
+    #[test]
+    fn move_merges_into_existing_folder_and_removes_emptied_source() {
+        let scratch = Scratch::new("merge-move");
+        let src = scratch.path().join("src/album");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.txt"), b"new-a").unwrap();
+        fs::write(src.join("sub/b.txt"), b"b").unwrap();
+        let dest = scratch.path().join("dest");
+        fs::create_dir_all(dest.join("album")).unwrap();
+        fs::write(dest.join("album/a.txt"), b"old-a").unwrap();
+        fs::write(dest.join("album/keep.txt"), b"keep").unwrap();
+
+        let outcome = transfer_batch_with(std::slice::from_ref(&src), &dest, true, Conflict::Replace,
+            &CancellationToken::new(), &mut |_| {});
+        assert_eq!(outcome.failed, 0, "{outcome:?}");
+        assert!(!src.exists(), "emptied source folder must be removed");
+        assert_eq!(fs::read(dest.join("album/a.txt")).unwrap(), b"new-a");
+        assert_eq!(fs::read(dest.join("album/keep.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(dest.join("album/sub/b.txt")).unwrap(), b"b");
+        assert_eq!(staging_left(&dest.join("album")), 0);
+    }
+
+    #[test]
+    fn move_merge_skip_keeps_conflicting_source_and_its_folder() {
+        let scratch = Scratch::new("merge-move-skip");
+        let src = scratch.path().join("src/album");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"new-a").unwrap();
+        let dest = scratch.path().join("dest");
+        fs::create_dir_all(dest.join("album")).unwrap();
+        fs::write(dest.join("album/a.txt"), b"old-a").unwrap();
+
+        let outcome = transfer_batch_with(std::slice::from_ref(&src), &dest, true, Conflict::Skip,
+            &CancellationToken::new(), &mut |_| {});
+        assert_eq!((outcome.failed, outcome.skipped), (0, 1), "{outcome:?}");
+        assert_eq!(fs::read(dest.join("album/a.txt")).unwrap(), b"old-a");
+        assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"new-a");
+    }
+
+    #[test]
+    fn merge_never_follows_a_symlink_into_an_outside_tree() {
+        let scratch = Scratch::new("merge-symlink");
+        let outside = scratch.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret"), b"s").unwrap();
+        let src = scratch.path().join("src/album");
+        fs::create_dir_all(&src).unwrap();
+        symlink(&outside, src.join("link")).unwrap();
+        let dest = scratch.path().join("dest");
+        fs::create_dir_all(dest.join("album")).unwrap();
+
+        let outcome = transfer_batch_with(std::slice::from_ref(&src), &dest, false, Conflict::Replace,
+            &CancellationToken::new(), &mut |_| {});
+        assert_eq!(outcome.failed, 0, "{outcome:?}");
+        assert_eq!(fs::read_link(dest.join("album/link")).unwrap(), outside);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
     }
 
     #[test]

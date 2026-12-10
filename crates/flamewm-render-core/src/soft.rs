@@ -5,7 +5,7 @@
 //! a plain RGBA8 frame, which is exactly what a Wayland shared-memory buffer holds.
 
 use crate::pixels::{
-    PixelBackend, PixelOp, RoundedRect, apply_ops_in_place, apply_ops_to_scratch, paints_in_place,
+    PixelBackend, PixelOp, RoundedRect, apply_ops_copied, apply_ops_in_place, paints_in_place,
 };
 
 /// Largest frame scratch retained between paints; a bigger frame is released instead, so a
@@ -89,12 +89,7 @@ impl PixelBackend for SoftPixels {
         }
         let mut frame = std::mem::take(&mut self.frame);
         let mut region = std::mem::take(&mut self.region);
-        frame.clear();
-        frame.extend_from_slice(pixels);
-        let result = apply_ops_to_scratch(self, &mut frame, &mut region, width, height, ops);
-        if result.is_ok() {
-            pixels.copy_from_slice(&frame);
-        }
+        let result = apply_ops_copied(self, pixels, &mut frame, &mut region, width, height, ops);
         if frame.capacity() <= FRAME_SCRATCH_RETAIN_BYTES {
             frame.clear();
             self.frame = frame;
@@ -153,6 +148,23 @@ fn blend_luts(color: [u8; 4], alpha: f32) -> [[u8; 256]; 4] {
     luts
 }
 
+/// Fills at least this many pixels build the [`blend_luts`] tables; smaller translucent fills use
+/// [`blend_span_direct`], which is the same arithmetic without the table setup.
+const BLEND_LUT_MIN_PIXELS: usize = 1024;
+
+/// Source-over of `color` at `alpha` (`color[3] / 255`) evaluated per pixel. Entry-for-entry the
+/// same f32 expression as [`blend_luts`], so the two paths produce identical bytes.
+fn blend_span_direct(span: &mut [u8], color: [u8; 4], alpha: f32) {
+    let inverse = 1.0 - alpha;
+    let [cr, cg, cb, ca] = color.map(f32::from);
+    for pixel in span.as_chunks_mut::<4>().0.iter_mut() {
+        pixel[0] = (cr * alpha + f32::from(pixel[0]) * inverse).round() as u8;
+        pixel[1] = (cg * alpha + f32::from(pixel[1]) * inverse).round() as u8;
+        pixel[2] = (cb * alpha + f32::from(pixel[2]) * inverse).round() as u8;
+        pixel[3] = (ca + f32::from(pixel[3]) * inverse).round() as u8;
+    }
+}
+
 /// Source-over of the colour the tables were built for, one lookup per channel per pixel.
 fn blend_span(span: &mut [u8], luts: &[[u8; 256]; 4]) {
     for pixel in span.as_chunks_mut::<4>().0 {
@@ -183,9 +195,6 @@ pub fn fill_rounded_rect_cpu(
     }
     let outer = outer.normalized();
     let hole = hole.map(RoundedRect::normalized);
-    // A fully opaque fill writes the colour directly; only a translucent one needs blending, so
-    // the lookup tables are built for that case alone.
-    let luts = (color[3] != 255).then(|| blend_luts(color, f32::from(color[3]) / 255.0));
     // Rows outside the frame can neither be seen nor written: visit only the intersection, so a
     // fill mostly off-screen costs its visible rows instead of all of them.
     let row_start = u32::try_from((-i64::from(outer.y)).max(0))
@@ -194,6 +203,13 @@ pub fn fill_rounded_rect_cpu(
     let row_end = u32::try_from((i64::from(height) - i64::from(outer.y)).max(0))
         .unwrap_or(u32::MAX)
         .min(outer.height);
+    // A fully opaque fill writes the colour directly; a translucent one blends. The 4x256 lookup
+    // tables cost about 1k float rounds to build, so a small fill evaluates the same expression
+    // per pixel instead. Both paths are bit-identical (see the tests).
+    let translucent = color[3] != 255;
+    let covered = (row_end.saturating_sub(row_start) as usize) * outer.width as usize;
+    let alpha = f32::from(color[3]) / 255.0;
+    let luts = (translucent && covered >= BLEND_LUT_MIN_PIXELS).then(|| blend_luts(color, alpha));
     for row in row_start..row_end {
         let y = outer.y + row as i32;
         let inset = row_inset(outer.width, outer.height, outer.radius, row) as i32;
@@ -206,9 +222,10 @@ pub fn fill_rounded_rect_cpu(
         for (from, to) in [(start, hole_start.min(end)), (hole_end.max(start), end)] {
             if from < to {
                 let span = &mut pixels[row_base + from as usize * 4..row_base + to as usize * 4];
-                match &luts {
-                    Some(luts) => blend_span(span, luts),
-                    None => fill_span_solid(span, color),
+                match (&luts, translucent) {
+                    (Some(luts), _) => blend_span(span, luts),
+                    (None, true) => blend_span_direct(span, color, alpha),
+                    (None, false) => fill_span_solid(span, color),
                 }
             }
         }
@@ -294,6 +311,46 @@ mod tests {
                 blend_span(&mut b, &luts);
                 assert_eq!(a, b, "colour {color:?}");
             }
+        }
+    }
+
+    #[test]
+    fn small_and_large_translucent_fills_match_the_lut_reference() {
+        // 40x20 = 800 px takes the direct path; 64x32 = 2048 px takes the tables. Both must equal
+        // a straight LUT blend over the same rectangle, byte for byte.
+        for (rect_w, rect_h) in [(40u32, 20u32), (64, 32)] {
+            let (width, height) = (96u32, 48u32);
+            let color = [200, 10, 90, 180];
+            let alpha = f32::from(color[3]) / 255.0;
+            let start: Vec<u8> = (0..width as usize * height as usize * 4)
+                .map(|i| (i * 13 % 251) as u8)
+                .collect();
+            let mut got = start.clone();
+            fill_rounded_rect_cpu(
+                &mut got,
+                width,
+                height,
+                RoundedRect {
+                    x: 3,
+                    y: 5,
+                    width: rect_w,
+                    height: rect_h,
+                    radius: 0,
+                },
+                None,
+                color,
+            )
+            .expect("fill");
+            let mut want = start;
+            let luts = blend_luts(color, alpha);
+            for row in 5..5 + rect_h as usize {
+                let base = row * width as usize * 4;
+                blend_span(
+                    &mut want[base + 3 * 4..base + (3 + rect_w as usize) * 4],
+                    &luts,
+                );
+            }
+            assert_eq!(got, want, "rect {rect_w}x{rect_h}");
         }
     }
 

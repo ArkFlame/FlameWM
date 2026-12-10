@@ -79,6 +79,7 @@ mod colour_filter;
 mod colour_pass;
 mod control;
 mod cursor;
+mod cursor_warp;
 mod debug_outputs;
 mod dmabuf;
 mod dnd_icon;
@@ -90,6 +91,7 @@ mod fatal_signal;
 mod font;
 mod handlers;
 mod input;
+mod mode_lease_queue;
 mod zoom;
 // Compiled without the `drm` feature too: the D-Bus surface and the `Session` impl are the only
 // feature-gated parts, which keeps the pause/resume state machine testable on any host.
@@ -97,7 +99,11 @@ mod zoom;
 mod clipboard;
 #[path = "protocols/compat.rs"]
 mod compat;
+mod fullscreen_focus_restore;
+mod fullscreen_or_child;
 mod fullscreen_stretch;
+#[path = "protocols/idle_notify.rs"]
+mod idle_notify;
 mod lock_cover;
 mod lock_global;
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
@@ -107,10 +113,12 @@ mod model;
 mod output_layout;
 mod pointer_stats;
 mod popup_grab;
+mod presentation;
 mod presentation_scale;
 mod probe;
 mod profile;
 mod render;
+mod scanout_overlay_veto;
 mod scene;
 mod screencopy;
 mod session_lock;
@@ -124,6 +132,7 @@ mod transient;
 mod virtual_output;
 mod watchdog;
 mod xwayland;
+mod xwayland_fullscreen;
 
 // Fault-injection tests for the backend fallback decision; the file exists before this declaration.
 #[cfg(test)]

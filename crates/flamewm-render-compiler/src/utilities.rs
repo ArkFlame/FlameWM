@@ -722,6 +722,7 @@ mod tests {
     /// Re-pinned 845_055 -> 850_429 for the intended Displays canvas changes (1858d480, 62bdee42, 915b9343; fee4cc54
     /// settings.css changes the hash at the same byte count).
     /// Re-pinned 850_429 -> 853_259 for the intended All Programs default toggle row in settings.html.
+    /// Re-pinned 897_987 -> 901_490 for the idle display-off stepper row added to settings.html (schema key idleDisplayOffMinutes had no control).
     /// Re-pinned 849_574 -> 860_016 for the settings AI usage page added by eba95409 (settings.html).
     /// Re-pinned 853_259 -> 849_574 / 0xbbbe_c96d_4717_3e3b for removing nine redundant `setting-note`
     /// descriptions that only restated their row titles (settings.html; see the commit message for the list).
@@ -730,12 +731,13 @@ mod tests {
     /// empty state text reads "No results" (-7 bytes). Intended settings.html change.
     /// Re-pinned 0x68e4_7573_9c21_e599 -> 0x9fee_7365_6b8e_e179 on 2026-12-06 at the same 889_077 bytes: the
     /// default accent is now red #D32F2F (ui/settings.css `--accent`, `--on-accent` #ffffff, `.swatch-red`).
+    /// Re-pinned (901_490, 0xa1b9_1719_a801_c621) -> (905_530, 0x3441_4cba_5527_2490) on 2026-12-10: the Displays page gains the fullscreen scaling (stretch / fit / integer) segmented row.
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, true),
-            (897_987, 0xe81e_4cb0_97a9_68e8)
+            (905_530, 0x3441_4cba_5527_2490)
         );
     }
 

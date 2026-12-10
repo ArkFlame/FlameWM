@@ -133,14 +133,18 @@ impl State {
                     self.apply_geometry(id);
                 }
             }
-            ACTION_WINDOW_SWITCH => match self.control.clone() {
-                Some(service) => service.switcher_step(self),
-                None => {
-                    if let Some(id) = self.model.cycle_focus() {
-                        self.set_focus(Some(id));
+            // Alt+Tab and Alt+Shift+Tab share the switcher; the reverse bind only steps backward.
+            ACTION_WINDOW_SWITCH | flamewm_api::shortcuts::ACTION_WINDOW_SWITCH_PREV => {
+                let reverse = action == flamewm_api::shortcuts::ACTION_WINDOW_SWITCH_PREV;
+                match self.control.clone() {
+                    Some(service) => service.switcher_step(self, reverse),
+                    None => {
+                        if let Some(id) = self.model.cycle_focus() {
+                            self.set_focus(Some(id));
+                        }
                     }
                 }
-            },
+            }
             ACTION_SHOW_DESKTOP | ACTION_SHOW_DESKTOP_CTRL_ALT => {
                 self.model.toggle_show_desktop();
                 self.refocus();

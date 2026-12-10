@@ -179,7 +179,12 @@ impl<C: Connection> Wm<'_, C> {
             ));
             if let Some(resources) = self.registry.lookup_by_client(client) {
                 for xid in resources.children() {
-                    if input_child_mapped(state.decoration, resources.region_of(xid), show) {
+                    if input_child_mapped(
+                        state.decoration,
+                        resources.region_of(xid),
+                        show,
+                        state.is_fullscreen(),
+                    ) {
                         self.conn.map_window(xid)?;
                     } else {
                         self.conn.unmap_window(xid)?;

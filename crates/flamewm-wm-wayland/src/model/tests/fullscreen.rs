@@ -1,0 +1,202 @@
+use super::*;
+
+const OUT_A: &str = "DP-1";
+const OUT_B: &str = "DP-2";
+const RECT_A: Rect = Rect::new(0, 0, 1920, 1080);
+const RECT_B: Rect = Rect::new(1920, 0, 1280, 1024);
+
+fn floating() -> Rect {
+    Rect::new(120, 130, 640, 420)
+}
+
+#[test]
+fn request_on_named_output_fills_that_output_and_records_owner() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    assert!(model.set_fullscreen_on(1, Some(OUT_B), RECT_B, true, FullscreenIntent::Requested));
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Fullscreen);
+    assert_eq!(window.rect, RECT_B);
+    assert_eq!(window.fullscreen_phase, FullscreenPhase::Pending);
+    assert_eq!(window.fullscreen_owner.as_deref(), Some(OUT_B));
+    assert!(window.fullscreen_advertised());
+    assert_eq!(model.fullscreen_owner_on(OUT_B, 0), Some(1));
+    assert_eq!(model.fullscreen_owner_on(OUT_A, 0), None);
+}
+
+#[test]
+fn fullscreen_on_one_output_does_not_touch_another_outputs_window() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    model.add(2, Rect::new(200, 200, 640, 420), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    let before = model.get(1).unwrap().clone();
+    model.set_fullscreen_on(2, Some(OUT_B), RECT_B, true, FullscreenIntent::Requested);
+    assert_eq!(model.get(1), Some(&before));
+    assert_eq!(model.fullscreen_owner_on(OUT_A, 0), Some(1));
+    assert_eq!(model.fullscreen_owner_on(OUT_B, 0), Some(2));
+}
+
+#[test]
+fn fullscreen_on_another_workspace_does_not_own_the_current_output() {
+    let mut model = WindowModel::new(2);
+    model.add(1, floating(), 1);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    assert_eq!(model.current_workspace(), 0);
+    assert_eq!(model.fullscreen_owner_on(OUT_A, 0), None);
+    assert_eq!(model.fullscreen_owner_on(OUT_A, 1), Some(1));
+}
+
+#[test]
+fn topmost_fullscreen_window_owns_a_shared_output() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    model.add(2, Rect::new(200, 200, 640, 420), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    model.set_fullscreen_on(2, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    assert_eq!(model.fullscreen_owner_on(OUT_A, 0), Some(2));
+}
+
+#[test]
+fn unfullscreen_restores_the_exact_placement_it_left() {
+    let mut model = WindowModel::new(1);
+    model.configure(true, 2);
+    model.add(1, floating(), 0);
+    model.toggle_maximize(1, WORK);
+    let maximized = model.get(1).unwrap().clone();
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    assert!(model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested));
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Maximized);
+    assert_eq!(window.rect, maximized.rect);
+    assert_eq!(window.frame(), maximized.frame());
+    assert_eq!(window.fullscreen_phase, FullscreenPhase::RestorePending);
+    assert_eq!(window.fullscreen_owner, None);
+    model.settle_fullscreen(1);
+    assert_eq!(
+        model.get(1).unwrap().fullscreen_phase,
+        FullscreenPhase::Windowed
+    );
+}
+
+#[test]
+fn moving_a_fullscreen_window_leaves_no_fullscreen_residue() {
+    let mut model = WindowModel::new(1);
+    model.configure(true, 2);
+    model.add(1, floating(), 0);
+    model.toggle_maximize(1, WORK);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    let moved = Rect::new(260, 90, 640, 420);
+    model.commit_move(1, moved);
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Normal);
+    assert_eq!(window.rect, moved);
+    assert_eq!(window.restore, moved);
+    assert_eq!(window.fullscreen_phase, FullscreenPhase::Windowed);
+    assert_eq!(window.fullscreen_owner, None);
+    assert_eq!(window.fullscreen_intent, FullscreenIntent::Requested);
+    assert_eq!(window.fullscreen_restore_mode, Mode::Normal);
+    assert!(!window.fullscreen_advertised());
+    assert_eq!(model.fullscreen_owner_on(OUT_A, 0), None);
+
+    // A later fullscreen cycle must not bring back the maximize the drag left behind.
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested);
+    assert_eq!(model.get(1).unwrap().mode, Mode::Normal);
+    assert_eq!(model.get(1).unwrap().rect, moved);
+}
+
+#[test]
+fn borderless_covers_the_output_without_advertising_fullscreen() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Borderless);
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Fullscreen);
+    assert_eq!(window.rect, RECT_A);
+    assert!(!window.fullscreen_advertised());
+
+    // The same placement upgraded to a real request is a change: the client must now be told.
+    assert!(model.set_fullscreen_on(1, None, RECT_A, true, FullscreenIntent::Requested));
+    assert!(model.get(1).unwrap().fullscreen_advertised());
+    assert!(!model.set_fullscreen_on(1, None, RECT_A, true, FullscreenIntent::Requested));
+}
+
+#[test]
+fn zero_sized_output_is_refused_and_keeps_the_last_valid_placement() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    let degenerate = Rect::new(0, 0, 0, 0);
+    assert!(!model.set_fullscreen_on(
+        1,
+        Some(OUT_B),
+        degenerate,
+        true,
+        FullscreenIntent::Requested
+    ));
+    let window = model.get(1).unwrap();
+    assert_eq!(window.rect, RECT_A);
+    assert_eq!(window.fullscreen_owner.as_deref(), Some(OUT_A));
+}
+
+#[test]
+fn losing_the_owning_output_suspends_and_keeps_the_last_valid_rect() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    model.set_fullscreen_on(1, Some(OUT_B), RECT_B, true, FullscreenIntent::Requested);
+    model.settle_fullscreen(1);
+    model.retain_work_areas(&[OUT_A.to_owned()]);
+    let window = model.get(1).unwrap();
+    assert_eq!(window.fullscreen_phase, FullscreenPhase::Suspended);
+    assert_eq!(window.rect, RECT_B);
+    assert_eq!(model.fullscreen_owner_on(OUT_B, 0), None);
+    assert_eq!(model.suspended_fullscreen_on(OUT_B), vec![1]);
+
+    // The output returns: re-requesting it restates the placement and leaves suspension.
+    assert!(model.set_fullscreen_on(1, Some(OUT_B), RECT_B, true, FullscreenIntent::Requested));
+    assert_eq!(
+        model.get(1).unwrap().fullscreen_phase,
+        FullscreenPhase::Pending
+    );
+    assert!(model.suspended_fullscreen_on(OUT_B).is_empty());
+    assert_eq!(model.fullscreen_owner_on(OUT_B, 0), Some(1));
+}
+
+#[test]
+fn pending_becomes_effective_on_settle_and_leaving_becomes_windowed() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    assert_eq!(
+        model.get(1).unwrap().fullscreen_phase,
+        FullscreenPhase::Pending
+    );
+    model.settle_fullscreen(1);
+    assert_eq!(
+        model.get(1).unwrap().fullscreen_phase,
+        FullscreenPhase::Effective
+    );
+    model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested);
+    assert_eq!(
+        model.get(1).unwrap().fullscreen_phase,
+        FullscreenPhase::RestorePending
+    );
+    model.settle_fullscreen(1);
+    assert_eq!(
+        model.get(1).unwrap().fullscreen_phase,
+        FullscreenPhase::Windowed
+    );
+}
+
+#[test]
+fn a_windowed_window_is_never_suspended_by_an_output_loss() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    model.retain_work_areas(&[]);
+    assert_eq!(
+        model.get(1).unwrap().fullscreen_phase,
+        FullscreenPhase::Windowed
+    );
+    assert!(model.suspended_fullscreen_on(OUT_A).is_empty());
+}

@@ -24,6 +24,21 @@ use smithay::wayland::compositor::with_states;
 
 use crate::render::Elem;
 
+/// Physical top-left of a cursor image whose hotspot sits at `pointer`. The pointer keeps its
+/// sub-logical fraction and is scaled once, so at a fractional scale (1.25, 1.5) the image lands on
+/// the physical pixel the pointer maps to. Rounding the pointer to whole logical pixels first, as
+/// this path did before, moved the image by up to half a logical pixel at such scales. The hotspot
+/// is in surface-local logical units, so it is scaled with the same single rounding.
+pub(crate) fn cursor_origin(
+    pointer: Point<f64, Logical>,
+    hotspot: Point<i32, Logical>,
+    scale: f64,
+) -> Point<i32, Physical> {
+    let x = ((pointer.x - f64::from(hotspot.x)) * scale).round() as i32;
+    let y = ((pointer.y - f64::from(hotspot.y)) * scale).round() as i32;
+    (x, y).into()
+}
+
 /// Nominal size when `XCURSOR_SIZE` is unset or invalid; the session default.
 const DEFAULT_SIZE: u32 = 24;
 
@@ -193,8 +208,7 @@ impl Cursors {
                         .and_then(|data| data.lock().ok().map(|attributes| attributes.hotspot))
                         .unwrap_or_default()
                 });
-                let logical = pointer.to_i32_round() - hotspot;
-                let origin = crate::render::physical_point(logical.x, logical.y, scale);
+                let origin = cursor_origin(pointer, hotspot, scale);
                 return render_elements_from_surface_tree(
                     renderer, surface, origin, scale, 1.0, self.kind,
                 )
@@ -207,9 +221,7 @@ impl Cursors {
         };
         let kind = self.kind;
         let named = self.named(icon);
-        let origin: Point<f64, Physical> = (pointer.to_i32_round() - named.hotspot)
-            .to_f64()
-            .to_physical(scale);
+        let origin: Point<f64, Physical> = cursor_origin(pointer, named.hotspot, scale).to_f64();
         MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             origin,
@@ -588,5 +600,25 @@ mod tests {
             .expect("24px frame");
         assert_eq!(frame.pixels[..], image.pixels_rgba[..frame.pixels.len()]);
         assert_eq!(frame.hotspot, Point::from((4, 4)));
+    }
+
+    #[test]
+    fn integer_scale_origin_is_pointer_minus_hotspot_times_scale() {
+        let origin = cursor_origin(Point::from((10.0, 20.0)), Point::from((2, 3)), 2.0);
+        assert_eq!(origin, Point::from((16, 34)));
+    }
+
+    #[test]
+    fn fractional_scale_keeps_the_pointer_fraction_before_scaling() {
+        // 10.6 * 1.25 = 13.25 -> 13. Rounding to logical 11 first would give 13.75 -> 14.
+        let origin = cursor_origin(Point::from((10.6, 0.0)), Point::from((0, 0)), 1.25);
+        assert_eq!(origin, Point::from((13, 0)));
+    }
+
+    #[test]
+    fn hotspot_is_scaled_with_the_same_single_rounding() {
+        // (5 - 1) * 1.5 = 6 on both axes.
+        let origin = cursor_origin(Point::from((5.0, 5.0)), Point::from((1, 1)), 1.5);
+        assert_eq!(origin, Point::from((6, 6)));
     }
 }

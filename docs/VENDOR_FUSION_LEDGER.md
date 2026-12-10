@@ -70,3 +70,7 @@ Revision `none` = not a git checkout (archive); license `none` = no top-level li
 | F23/F24 session | TESTED (shell) | session agent | per-session log/env ownership, process-group kill, session target; live two-session run owed |
 | F25 portal | STAGED | portal agent | S0/S1/S2 pure logic landed; PipeWire crate NOT-PRESENT offline, S3-S5 wait on dependency decision |
 | F02-F04 Vulkan | STAGED | plan only | docs/VENDOR_FUSION_VULKAN_PLAN.md; no ash/vulkano locked offline; needs dependency and licence decision |
+| G-SCOUT fullscreen/gaming vendor scout | SCOUTED | fullscreen scout | docs/fusion/vendor-fullscreen-scout.md; kwin b5e8906, gamescope 4c506b0, sway c320345, wlroots efb9f03, cosmic-epoch e98f828; icewm/xfwm4/smithay are not own repos (parent HEAD leaks); hyprland absent from .vendor |
+| G-H1 OR game-child placement | IMPLEMENTED (unit, uncompiled) | fullscreen scout | crates/flamewm-wm-wayland/src/fullscreen_or_child.rs; port of gamescope steamcompmgr.cpp:5809; wiring hunk in xwayland.rs owned by xwayland agent; cargo test owed |
+| G-H2 focus-loss restore per mode | IMPLEMENTED (unit, uncompiled) | fullscreen scout | crates/flamewm-wm-wayland/src/fullscreen_focus_restore.rs; desktop keeps, mode-switch exits on focus loss/Alt+Tab; handlers.rs wiring owed |
+| G-H3 scanout overlay veto | IMPLEMENTED (unit, uncompiled) | fullscreen scout | crates/flamewm-wm-wayland/src/scanout_overlay_veto.rs; drm/mod.rs scanout_eligible wiring hunk owed (only switcher vetoes today); REEMIT NEEDED: none (no TS) |

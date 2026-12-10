@@ -88,6 +88,8 @@ pub struct X11Desktop {
     atoms: BTreeMap<String, Atom>,
     next_transaction: u64,
     pending_mode: Option<PendingMode>,
+    /// Outputs the user changed through `DisplayPort::apply_mode`; drained by the WM each turn.
+    user_mode_outputs: Vec<String>,
     generations: RefCell<BTreeMap<Window, u64>>,
     next_generation: Cell<u64>,
     /// Clients that missed their `_NET_WM_PING`, shared with the WM loop.
@@ -158,6 +160,7 @@ impl X11Desktop {
             atoms,
             next_transaction: 0,
             pending_mode: None,
+            user_mode_outputs: Vec::new(),
             generations: RefCell::new(BTreeMap::new()),
             next_generation: Cell::new(1),
             unresponsive,

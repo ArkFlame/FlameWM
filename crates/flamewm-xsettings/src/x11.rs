@@ -26,10 +26,33 @@ const MAX_TIMESTAMP_EVENTS: usize = 64;
 /// Manager type returned by [`claim_x11_manager`].
 pub type X11XSettingsManager = XSettingsManager<X11ManagerPort>;
 
+/// Memoised `InternAtom` results for one connection. Atoms never change while the
+/// connection lives, so each name costs one round trip for the manager's lifetime.
+#[derive(Debug, Default)]
+struct AtomCache {
+    atoms: BTreeMap<String, u32>,
+}
+
+impl AtomCache {
+    fn get_or_intern(
+        &mut self,
+        name: &str,
+        intern: impl FnOnce() -> FlameResult<u32>,
+    ) -> FlameResult<u32> {
+        if let Some(&atom) = self.atoms.get(name) {
+            return Ok(atom);
+        }
+        let atom = intern()?;
+        self.atoms.insert(name.to_owned(), atom);
+        Ok(atom)
+    }
+}
+
 /// Real X11 connection implementing the manager side effects.
 pub struct X11ManagerPort {
     conn: RustConnection,
     root: Window,
+    atoms: AtomCache,
 }
 
 impl std::fmt::Debug for X11ManagerPort {
@@ -49,17 +72,23 @@ impl X11ManagerPort {
             .get(screen_num)
             .map(|screen| screen.root)
             .ok_or_else(|| FlameError::unavailable("X11 screen missing from setup"))?;
-        Ok(Self { conn, root })
+        Ok(Self {
+            conn,
+            root,
+            atoms: AtomCache::default(),
+        })
     }
 
-    fn atom(&self, name: &str) -> FlameResult<u32> {
-        Ok(self
-            .conn
-            .intern_atom(false, name.as_bytes())
-            .map_err(x11_error)?
-            .reply()
-            .map_err(x11_error)?
-            .atom)
+    fn atom(&mut self, name: &str) -> FlameResult<u32> {
+        let conn = &self.conn;
+        self.atoms.get_or_intern(name, || {
+            Ok(conn
+                .intern_atom(false, name.as_bytes())
+                .map_err(x11_error)?
+                .reply()
+                .map_err(x11_error)?
+                .atom)
+        })
     }
 }
 
@@ -216,4 +245,45 @@ pub fn claim_x11_manager(
 
 fn x11_error(error: impl std::fmt::Display) -> FlameError {
     FlameError::unavailable(format!("XSettings X11 request failed: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn each_atom_name_is_interned_once_per_connection() {
+        let mut cache = AtomCache::default();
+        let round_trips = Cell::new(0_u32);
+        let mut intern = |name: &str| {
+            cache.get_or_intern(name, || {
+                round_trips.set(round_trips.get() + 1);
+                Ok(name.len() as u32 + 100)
+            })
+        };
+        // The manager touches SELECTION and MANAGER several times per claim.
+        for name in [
+            XSETTINGS_SELECTION,
+            "MANAGER",
+            XSETTINGS_SELECTION,
+            "MANAGER",
+            XSETTINGS_SELECTION,
+            SETTINGS_PROPERTY_ATOM,
+            SETTINGS_PROPERTY_ATOM,
+        ] {
+            intern(name).expect("cached atom");
+        }
+        assert_eq!(round_trips.get(), 3);
+    }
+
+    #[test]
+    fn intern_failure_is_reported_and_not_cached() {
+        let mut cache = AtomCache::default();
+        let error = cache
+            .get_or_intern("MANAGER", || Err(FlameError::unavailable("gone")))
+            .expect_err("failed intern must surface");
+        assert!(format!("{error:?}").contains("gone"));
+        assert_eq!(cache.get_or_intern("MANAGER", || Ok(7)).expect("retry"), 7);
+    }
 }

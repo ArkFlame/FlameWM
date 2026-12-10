@@ -13,7 +13,7 @@ use std::io::{self, Read, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,6 +45,13 @@ const BUF_POOL_CAP: usize = 4;
 /// Diagnostics are classification-only; cap them at the producer so stderr can never fill a pipe
 /// and stall the child (the stderr channel stays unbuffered on send and cannot deadlock).
 const STDERR_CAP: usize = 32 * 1024;
+/// Largest stdout a non-streaming command may return. Callers expect a few hundred bytes (stat,
+/// HOME, mutations, `true`); anything larger is a runaway remote and is cut off, not buffered.
+pub const MAX_COLLECTED: usize = 8 * 1024 * 1024;
+/// How long a child may keep running after its stdout reached EOF before it is killed. Without
+/// this bound, a remote command that closes stdout but never exits pins the worker in `wait()`.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+const EXIT_POLL: Duration = Duration::from_millis(10);
 
 /// Shared, bounded spare-buffer pool. `try_lock` only: neither pumps nor consumers may block on
 /// pool maintenance, so a full or contended pool simply drops the buffer instead of deadlocking.
@@ -161,9 +168,43 @@ pub struct Proc {
     child: Child,
     stdout: Receiver<Vec<u8>>,
     stderr: Receiver<Vec<u8>>,
-    stdin: Option<ChildStdin>,
+    stdin: Option<StdinPipe>,
     pool: BufPool,
     backoff: PollBackoff,
+}
+
+/// Why a stdin write did not complete. The caller decides how to stop the child; `Stalled` means
+/// the remote stopped reading for longer than the idle bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteFail {
+    Cancelled,
+    Stalled,
+    Broken,
+}
+
+/// Stdin is written by a dedicated thread so a child that stops reading can never block the
+/// caller. Exactly one chunk is in flight: `write_chunk` waits for its ack before the next send,
+/// so the one-slot channel never blocks the sender.
+struct StdinPipe {
+    tx: SyncSender<Vec<u8>>,
+    ack: Receiver<bool>,
+}
+
+/// Spawns the writer thread. It exits on the first write error or once `close_stdin` drops the
+/// sender, and dropping the `ChildStdin` there delivers EOF to the child. Nothing joins it: a
+/// writer stuck on a pipe that a daemon still holds stays detached and cannot block the caller.
+fn stdin_pipe(mut w: ChildStdin) -> StdinPipe {
+    let (tx, rx) = sync_channel::<Vec<u8>>(1);
+    let (ack_tx, ack) = channel::<bool>();
+    thread::spawn(move || {
+        for chunk in rx {
+            let ok = w.write_all(&chunk).is_ok();
+            if ack_tx.send(ok).is_err() || !ok {
+                break;
+            }
+        }
+    });
+    StdinPipe { tx, ack }
 }
 
 fn pump(mut r: impl Read + Send + 'static, pool: BufPool) -> Receiver<Vec<u8>> {
@@ -215,7 +256,7 @@ fn pump_stderr(mut r: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
 }
 
 impl Proc {
-    fn spawn(mut cmd: Command, with_stdin: bool) -> Result<Self, Error> {
+    pub(crate) fn spawn(mut cmd: Command, with_stdin: bool) -> Result<Self, Error> {
         let program = cmd.get_program().to_string_lossy().into_owned();
         cmd.stdin(if with_stdin {
             Stdio::piped()
@@ -241,7 +282,7 @@ impl Proc {
                 .take()
                 .ok_or_else(|| Error::Io("no stderr pipe".into()))?,
         );
-        let stdin = child.stdin.take();
+        let stdin = child.stdin.take().map(stdin_pipe);
         Ok(Self {
             child,
             stdout,
@@ -264,10 +305,33 @@ impl Proc {
         }
     }
 
-    pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        match self.stdin.as_mut() {
-            Some(s) => s.write_all(data),
-            None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin closed")),
+    /// Write one chunk to the child's stdin, waiting for the writer thread to confirm it. Returns
+    /// once the chunk is written, or with a [`WriteFail`] as soon as `cancel` is set or no progress
+    /// is made for `idle`. The caller must kill the child on `Cancelled` or `Stalled`.
+    pub fn write_chunk(
+        &mut self,
+        data: &[u8],
+        cancel: &Cancel,
+        idle: Duration,
+    ) -> Result<(), WriteFail> {
+        let pipe = self.stdin.as_ref().ok_or(WriteFail::Broken)?;
+        if pipe.tx.send(data.to_vec()).is_err() {
+            return Err(WriteFail::Broken);
+        }
+        let started = Instant::now();
+        loop {
+            if cancel.is_cancelled() {
+                return Err(WriteFail::Cancelled);
+            }
+            match pipe.ack.recv_timeout(POLL_MAX) {
+                Ok(true) => return Ok(()),
+                Ok(false) | Err(RecvTimeoutError::Disconnected) => return Err(WriteFail::Broken),
+                Err(RecvTimeoutError::Timeout) => {
+                    if started.elapsed() > idle {
+                        return Err(WriteFail::Stalled);
+                    }
+                }
+            }
         }
     }
 
@@ -284,9 +348,15 @@ impl Proc {
 
     /// Wait for exit and collect stderr. Call after stdout reached EOF or after `kill`.
     #[must_use]
-    pub fn finish(mut self) -> (i32, String) {
+    pub fn finish(self) -> (i32, String) {
+        self.finish_within(EXIT_GRACE)
+    }
+
+    /// Like [`Proc::finish`] with an explicit exit grace period.
+    #[must_use]
+    pub fn finish_within(mut self, grace: Duration) -> (i32, String) {
         self.close_stdin();
-        let status = self.child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        let status = self.wait_exit(grace);
         let mut err = Vec::new();
         // Drain whatever stderr arrives; stop once the pipe is quiet (a ControlPersist master may
         // keep an inherited fd open briefly, so do not wait for full disconnect).
@@ -295,6 +365,67 @@ impl Proc {
         }
         (status, String::from_utf8_lossy(&err).into_owned())
     }
+
+    /// Reap the child, waiting at most `grace`. A child still running after that is killed and
+    /// reaped, so the caller never blocks on a process that ignores its closed stdout.
+    fn wait_exit(&mut self, grace: Duration) -> i32 {
+        let deadline = Instant::now() + grace;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status.code().unwrap_or(-1),
+                Ok(None) if Instant::now() < deadline => thread::sleep(EXIT_POLL),
+                Ok(None) | Err(_) => {
+                    let _ = self.child.kill();
+                    return self.child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+                }
+            }
+        }
+    }
+}
+
+/// Read `p` to EOF, collecting stdout. Fails on `cancel`, on `idle` without output, and when the
+/// output would exceed `cap` bytes; the child is killed and reaped on every failure path.
+pub(crate) fn collect(
+    mut p: Proc,
+    host: &str,
+    idle: Duration,
+    cancel: &Cancel,
+    cap: usize,
+) -> Result<Collected, Error> {
+    let mut stdout = Vec::new();
+    let mut last = Instant::now();
+    loop {
+        if cancel.is_cancelled() {
+            p.kill();
+            return Err(Error::Cancelled);
+        }
+        match p.read() {
+            ReadEvent::Data(d) => {
+                if stdout.len().saturating_add(d.len()) > cap {
+                    p.kill();
+                    return Err(Error::Remote {
+                        status: 0,
+                        message: format!("output larger than {cap} bytes"),
+                    });
+                }
+                stdout.extend_from_slice(&d);
+                last = Instant::now();
+            }
+            ReadEvent::Idle => {
+                if last.elapsed() > idle {
+                    p.kill();
+                    return Err(Error::Timeout(host.to_string()));
+                }
+            }
+            ReadEvent::Eof => break,
+        }
+    }
+    let (status, stderr) = p.finish();
+    Ok(Collected {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Result of a non-streaming remote command.
@@ -355,34 +486,8 @@ impl Transport {
         idle: Duration,
         cancel: &Cancel,
     ) -> Result<Collected, Error> {
-        let mut p = self.spawn(key, remote, false)?;
-        let mut stdout = Vec::new();
-        let mut last = Instant::now();
-        loop {
-            if cancel.is_cancelled() {
-                p.kill();
-                return Err(Error::Cancelled);
-            }
-            match p.read() {
-                ReadEvent::Data(d) => {
-                    stdout.extend_from_slice(&d);
-                    last = Instant::now();
-                }
-                ReadEvent::Idle => {
-                    if last.elapsed() > idle {
-                        p.kill();
-                        return Err(Error::Timeout(key.host.clone()));
-                    }
-                }
-                ReadEvent::Eof => break,
-            }
-        }
-        let (status, stderr) = p.finish();
-        Ok(Collected {
-            status,
-            stdout,
-            stderr,
-        })
+        let p = self.spawn(key, remote, false)?;
+        collect(p, &key.host, idle, cancel, MAX_COLLECTED)
     }
 
     /// Like `run`, but maps non-zero status to a typed error.
@@ -708,5 +813,110 @@ mod tests {
         assert_eq!(chunk.len(), CHUNK);
         drop(chunk);
         assert!(pool.take().capacity() >= CHUNK);
+    }
+
+    fn local_sh(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(script);
+        cmd
+    }
+
+    #[test]
+    fn collect_cuts_off_output_beyond_the_cap() {
+        let big = Proc::spawn(local_sh("head -c 300000 /dev/zero"), false).expect("spawn");
+        let Err(err) = collect(
+            big,
+            "h",
+            Duration::from_secs(5),
+            &Cancel::default(),
+            100_000,
+        ) else {
+            panic!("output past the cap must fail");
+        };
+        assert!(matches!(err, Error::Remote { .. }), "{err:?}");
+
+        let small = Proc::spawn(local_sh("head -c 1000 /dev/zero"), false).expect("spawn");
+        let ok = collect(
+            small,
+            "h",
+            Duration::from_secs(5),
+            &Cancel::default(),
+            100_000,
+        )
+        .expect("output under the cap");
+        assert_eq!(ok.stdout.len(), 1000);
+        assert_eq!(ok.status, 0);
+    }
+
+    #[test]
+    fn finish_reaps_a_child_that_outlives_its_stdout() {
+        // stdout closes at once, then the child sleeps far longer than the grace period.
+        let p = Proc::spawn(local_sh("exec >&-; exec sleep 30"), false).expect("spawn");
+        let started = Instant::now();
+        let (status, _) = p.finish_within(Duration::from_millis(200));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "finish waited {:?}",
+            started.elapsed()
+        );
+        assert_ne!(status, 0, "a killed child must not report success");
+    }
+
+    #[test]
+    fn write_chunk_stalls_bounded_when_the_remote_stops_reading() {
+        // `exec sleep` never reads stdin, so 1 MiB cannot fit through the 64 KiB pipe.
+        let mut p = Proc::spawn(local_sh("exec sleep 30"), true).expect("spawn");
+        let started = Instant::now();
+        let big = vec![7u8; 1024 * 1024];
+        let r = p.write_chunk(&big, &Cancel::default(), Duration::from_millis(300));
+        assert_eq!(r, Err(WriteFail::Stalled));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "write waited {:?}",
+            started.elapsed()
+        );
+        p.kill();
+    }
+
+    #[test]
+    fn write_chunk_honours_cancel_while_blocked() {
+        let mut p = Proc::spawn(local_sh("exec sleep 30"), true).expect("spawn");
+        let cancel = Cancel::new();
+        let setter = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            setter.cancel();
+        });
+        let started = Instant::now();
+        let r = p.write_chunk(&vec![1u8; 1024 * 1024], &cancel, Duration::from_secs(30));
+        assert_eq!(r, Err(WriteFail::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        p.kill();
+    }
+
+    #[test]
+    fn write_chunk_reports_a_child_that_already_exited_as_broken() {
+        let mut p = Proc::spawn(local_sh("exec true"), true).expect("spawn");
+        let r = p.write_chunk(
+            &vec![1u8; 1024 * 1024],
+            &Cancel::default(),
+            Duration::from_secs(5),
+        );
+        assert_eq!(r, Err(WriteFail::Broken));
+        p.kill();
+    }
+
+    #[test]
+    fn write_chunk_round_trips_through_cat() {
+        let mut p = Proc::spawn(local_sh("exec cat"), true).expect("spawn");
+        for part in [&b"hello "[..], &b"stdin"[..]] {
+            p.write_chunk(part, &Cancel::default(), Duration::from_secs(5))
+                .expect("chunk accepted");
+        }
+        p.close_stdin();
+        let out =
+            collect(p, "h", Duration::from_secs(5), &Cancel::default(), 1000).expect("collect");
+        assert_eq!(out.stdout, b"hello stdin");
+        assert_eq!(out.status, 0);
     }
 }

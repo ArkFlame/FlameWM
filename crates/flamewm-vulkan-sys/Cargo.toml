@@ -1,0 +1,13 @@
+[package]
+name = "flamewm-vulkan-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libloading.workspace = true
+
+[lints.rust]
+unsafe_code = "allow"

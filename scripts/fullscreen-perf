@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# fullscreen-perf: passive, scoped composition harness for the fullscreen/gaming campaign.
+# See docs/FULLSCREEN_PERF.md. Reads /proc and sleeps for the window; never drives input.
+#   fullscreen-perf run --label NAME --pids compositor=PID[,xwayland=PID,shell=PID] \
+#       --workload NAME --resolution WxH --backend NAME [--samples N>=5] [--window S=10] \
+#       [--profile-file PATH] [--log PATH]
+#   fullscreen-perf compare BASE_LABEL CAND_LABEL
+# Output root: $FULLSCREEN_PERF_OUT (default $HOME/.cache/fullscreen-perf).
+set -euo pipefail
+
+OUT_ROOT="${FULLSCREEN_PERF_OUT:-$HOME/.cache/fullscreen-perf}"
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+CLK_TCK="$(getconf CLK_TCK)"
+COUNTER_LINE_CAP=50
+
+die() { printf 'fullscreen-perf: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '3,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 64; }
+
+proc_cpu() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $12, $13}' || true; }
+proc_vcs() { cat /proc/"$1"/task/*/status 2>/dev/null | awk '/^voluntary_ctxt_switches:/{s+=$2} END{print s+0}' || true; }
+proc_threads() { ls /proc/"$1"/task 2>/dev/null | wc -l || true; }
+proc_fds() { ls /proc/"$1"/fd 2>/dev/null | wc -l || true; }
+proc_pss() { awk '/^Pss:/{print $2; exit}' "/proc/$1/smaps_rollup" 2>/dev/null || true; }
+
+# "name pid" lines -> "name pid utime stime voluntary_switches threads fds pss_kb"
+snapshot() {
+  local name pid cpu vcs threads fds pss
+  while read -r name pid; do
+    [ -d "/proc/$pid" ] || die "pid $pid ($name) exited mid-run"
+    cpu=$(proc_cpu "$pid"); cpu=${cpu:-0 0}
+    vcs=$(proc_vcs "$pid"); vcs=${vcs:-0}
+    threads=$(proc_threads "$pid"); threads=${threads:-0}
+    fds=$(proc_fds "$pid"); fds=${fds:-0}
+    pss=$(proc_pss "$pid"); pss=${pss:-0}
+    printf '%s %s %s %s %s %s %s %s\n' "$name" "$pid" $cpu "$vcs" "$threads" "$fds" "$pss"
+  done <<<"$1"
+}
+
+parse_pids() { # name=pid,name=pid -> "name pid" lines
+  local IFS=',' item
+  for item in $1; do
+    [[ "$item" =~ ^([a-z0-9_-]+)=([0-9]+)$ ]] || die "bad --pids entry: $item"
+    [ -d "/proc/${BASH_REMATCH[2]}" ] || die "pid ${BASH_REMATCH[2]} (${BASH_REMATCH[1]}) is not running"
+    printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  done
+}
+
+file_size() { if [ -f "$1" ]; then stat -c %s "$1"; else echo 0; fi; }
+
+# capture_tail FILE OFFSET OUT TAG: counter/profiler lines appended during the window, bounded.
+capture_tail() {
+  [ -n "$1" ] && [ -f "$1" ] || return 0
+  tail -c "+$(($2 + 1))" "$1" 2>/dev/null \
+    | grep -E 'value=|count=|FLAMEWM-WAYLAND-COMPOSE|pointer' \
+    | head -n "$COUNTER_LINE_CAP" | cut -c1-160 | sed "s/^/$4 /" >>"$3" || true
+}
+
+meta_get() { awk -F= -v k="$2" '$1==k{sub(/^[^=]*=/, ""); print; exit}' "$1/meta.env"; }
+
+cmd_run() {
+  local label="" pids="" workload="" resolution="" backend="" samples=5 window=10
+  local profile_file="" log_file=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --label) label="$2"; shift 2 ;;
+      --pids) pids="$2"; shift 2 ;;
+      --workload) workload="$2"; shift 2 ;;
+      --resolution) resolution="$2"; shift 2 ;;
+      --backend) backend="$2"; shift 2 ;;
+      --samples) samples="$2"; shift 2 ;;
+      --window) window="$2"; shift 2 ;;
+      --profile-file) profile_file="$2"; shift 2 ;;
+      --log) log_file="$2"; shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  [[ "$label" =~ ^[A-Za-z0-9_.-]+$ ]] || die "--label is required (A-Za-z0-9_.-)"
+  [ -n "$pids" ] || die "--pids is required"
+  [ -n "$workload" ] && [ -n "$resolution" ] && [ -n "$backend" ] \
+    || die "--workload, --resolution and --backend are required (declared settings, compared later)"
+  [[ "$samples" =~ ^[0-9]+$ ]] && [ "$samples" -ge 5 ] || die "--samples must be >= 5"
+  [[ "$window" =~ ^[0-9]+$ ]] && [ "$window" -ge 1 ] || die "--window must be a positive integer"
+
+  local pid_list dir before after s t0 t1 elapsed off_p off_l
+  pid_list=$(parse_pids "$pids")
+  dir="$OUT_ROOT/$label"
+  mkdir -p "$dir"
+  rm -f "$dir/samples.csv" "$dir/counters.txt"
+  {
+    echo "label=$label"
+    echo "workload=$workload"
+    echo "resolution=$resolution"
+    echo "backend=$backend"
+    echo "window_s=$window"
+    echo "samples=$samples"
+    echo "clk_tck=$CLK_TCK"
+    echo "kernel=$(uname -r)"
+    echo "pid_names=$(awk '{printf "%s%s", (NR > 1 ? "+" : ""), $1}' <<<"$pid_list")"
+    echo "git_sha=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    echo "git_dirty_files=$(git -C "$REPO" status --porcelain 2>/dev/null | wc -l || true)"
+    while read -r name pid; do
+      exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || echo unknown)
+      sha=$(sha256sum "$exe" 2>/dev/null | cut -d' ' -f1 || true)
+      echo "bin_sha256_$name=${sha:-unknown}"
+    done <<<"$pid_list"
+    echo "started=$(date -u +%FT%TZ)"
+  } >"$dir/meta.env"
+
+  printf 'sample,process,pid,elapsed_s,utime_ticks,stime_ticks,cpu_ticks,pss_kb,threads,fds,wakeups,wakeups_per_s\n' >"$dir/samples.csv"
+  : >"$dir/counters.txt"
+
+  for ((s = 1; s <= samples; s++)); do
+    before=$(snapshot "$pid_list")
+    off_p=$(file_size "$profile_file")
+    off_l=$(file_size "$log_file")
+    t0=$EPOCHREALTIME
+    sleep "$window"
+    t1=$EPOCHREALTIME
+    after=$(snapshot "$pid_list")
+    elapsed=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.3f", b - a}')
+    awk -v s="$s" -v e="$elapsed" '
+      NR == FNR { u0[$1] = $3; t0[$1] = $4; v0[$1] = $5; next }
+      {
+        cpu = ($3 - u0[$1]) + ($4 - t0[$1]); wk = $5 - v0[$1];
+        printf "%d,%s,%s,%s,%d,%d,%d,%d,%d,%d,%d,%.2f\n",
+          s, $1, $2, e, $3 - u0[$1], $4 - t0[$1], cpu, $8, $6, $7, wk, wk / e
+      }' <(printf '%s\n' "$before") <(printf '%s\n' "$after") >>"$dir/samples.csv"
+    capture_tail "$profile_file" "$off_p" "$dir/counters.txt" "sample=$s profile"
+    capture_tail "$log_file" "$off_l" "$dir/counters.txt" "sample=$s log"
+  done
+  echo "wrote $dir/samples.csv ($samples samples x $(wc -l <<<"$pid_list" | tr -d ' ') processes, ${window}s window)"
+}
+
+# name n cpu_mean cpu_sd wk_mean wk_sd pss_mean pss_sd, one line per process
+stats_of() {
+  awk -F, 'NR > 1 {
+      k = $2; n[k]++;
+      c[k] += $7; c2[k] += $7 * $7;
+      w[k] += $12; w2[k] += $12 * $12;
+      p[k] += $8; p2[k] += $8 * $8
+    }
+    function sd(sum, sq, cnt,   m, v) {
+      if (cnt < 2) return 0;
+      m = sum / cnt; v = (sq - cnt * m * m) / (cnt - 1);
+      return v > 0 ? sqrt(v) : 0
+    }
+    END {
+      for (k in n)
+        printf "%s %d %.2f %.2f %.2f %.2f %.1f %.1f\n", k, n[k],
+          c[k] / n[k], sd(c[k], c2[k], n[k]), w[k] / n[k], sd(w[k], w2[k], n[k]),
+          p[k] / n[k], sd(p[k], p2[k], n[k])
+    }' "$1/samples.csv" | sort
+}
+
+cmd_compare() {
+  [ $# -eq 2 ] || usage
+  local bd="$OUT_ROOT/$1" cd="$OUT_ROOT/$2" key bv cv nb nc tmp
+  [ -f "$bd/meta.env" ] || die "no run at $bd"
+  [ -f "$cd/meta.env" ] || die "no run at $cd"
+  for key in workload resolution backend window_s pid_names clk_tck; do
+    bv=$(meta_get "$bd" "$key"); cv=$(meta_get "$cd" "$key")
+    [ "$bv" = "$cv" ] || die "refusing to compare: $key differs (base=$bv cand=$cv)"
+  done
+  nb=$(awk -F, 'NR > 1 {print $1}' "$bd/samples.csv" | sort -u | wc -l)
+  nc=$(awk -F, 'NR > 1 {print $1}' "$cd/samples.csv" | sort -u | wc -l)
+  [ "$nb" -ge 5 ] && [ "$nc" -ge 5 ] || die "refusing to compare: need >=5 samples per run (base=$nb cand=$nc)"
+
+  tmp=$(mktemp -d)
+  stats_of "$bd" >"$tmp/base"
+  stats_of "$cd" >"$tmp/cand"
+  printf 'compare base=%s cand=%s workload=%s resolution=%s backend=%s window=%ss n=%s/%s\n' \
+    "$1" "$2" "$(meta_get "$bd" workload)" "$(meta_get "$bd" resolution)" \
+    "$(meta_get "$bd" backend)" "$(meta_get "$bd" window_s)" "$nb" "$nc"
+  printf 'git base=%s cand=%s (dirty %s/%s); binaries are expected to differ\n' \
+    "$(meta_get "$bd" git_sha)" "$(meta_get "$cd" git_sha)" \
+    "$(meta_get "$bd" git_dirty_files)" "$(meta_get "$cd" git_dirty_files)"
+
+  local csv="$cd/summary.csv"
+  printf 'process,share_base_pct,share_cand_pct,cpu_ticks_base,cpu_ticks_base_sd,cpu_ticks_cand,cpu_ticks_cand_sd,cpu_delta_pct,wakeups_s_base,wakeups_s_base_sd,wakeups_s_cand,wakeups_s_cand_sd,wakeups_delta_pct,pss_kb_base,pss_kb_cand\n' >"$csv"
+  awk -v csv="$csv" '
+    function pct(a, b) { return a == 0 ? 0 : (b - a) * 100 / a }
+    NR == FNR { bc[$1] = $3; bcs[$1] = $4; bw[$1] = $5; bws[$1] = $6; bp[$1] = $7; btot += $3; next }
+    { cc[$1] = $3; ccs[$1] = $4; cw[$1] = $5; cws[$1] = $6; cp[$1] = $7; ctot += $3 }
+    END {
+      for (k in bc) {
+        sb = ctot_share(bc[k], btot); sc = ctot_share(cc[k], ctot);
+        printf "%-11s share %5.1f%% -> %5.1f%%  cpu_ticks %8.1f+-%-6.1f -> %8.1f+-%-6.1f (%+6.1f%%)  wakeups/s %8.1f+-%-6.1f -> %8.1f+-%-6.1f (%+6.1f%%)  pss_kb %9.0f -> %9.0f\n",
+          k, sb, sc, bc[k], bcs[k], cc[k], ccs[k], pct(bc[k], cc[k]),
+          bw[k], bws[k], cw[k], cws[k], pct(bw[k], cw[k]), bp[k], cp[k] | "sort";
+        printf "%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%.0f\n",
+          k, sb, sc, bc[k], bcs[k], cc[k], ccs[k], pct(bc[k], cc[k]),
+          bw[k], bws[k], cw[k], cws[k], pct(bw[k], cw[k]), bp[k], cp[k] >> csv
+      }
+    }
+    function ctot_share(v, t) { return t == 0 ? 0 : v * 100 / t }' "$tmp/base" "$tmp/cand"
+  rm -rf "$tmp"
+  echo "summary: $csv"
+}
+
+case "${1:-}" in
+  run) shift; cmd_run "$@" ;;
+  compare) shift; cmd_compare "$@" ;;
+  *) usage ;;
+esac

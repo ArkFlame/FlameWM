@@ -39,6 +39,110 @@ pub(crate) fn ring_style(accent: u32) -> RingOverlay {
     )
 }
 
+/// One root-space piece of an outline: `(x, y, w, h)`.
+pub(crate) type Piece = (i32, i32, i32, i32);
+
+/// `a` minus `b` as at most four disjoint pieces (top, bottom, left, right bands of `a`).
+fn subtract_piece(a: Piece, b: Piece) -> Vec<Piece> {
+    let (ax0, ay0, ax1, ay1) = (a.0, a.1, a.0 + a.2, a.1 + a.3);
+    if a.2 <= 0 || a.3 <= 0 {
+        return Vec::new();
+    }
+    if b.2 <= 0 || b.3 <= 0 {
+        return vec![a];
+    }
+    let (bx0, by0, bx1, by1) = (b.0, b.1, b.0 + b.2, b.1 + b.3);
+    let (ix0, iy0) = (ax0.max(bx0), ay0.max(by0));
+    let (ix1, iy1) = (ax1.min(bx1), ay1.min(by1));
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return vec![a];
+    }
+    let mut out = Vec::with_capacity(4);
+    if ay0 < iy0 {
+        out.push((ax0, ay0, a.2, iy0 - ay0));
+    }
+    if iy1 < ay1 {
+        out.push((ax0, iy1, a.2, ay1 - iy1));
+    }
+    if ax0 < ix0 {
+        out.push((ax0, iy0, ix0 - ax0, iy1 - iy0));
+    }
+    if ix1 < ax1 {
+        out.push((ix1, iy0, ax1 - ix1, iy1 - iy0));
+    }
+    out
+}
+
+/// Stroke damage between two outlines: the exact symmetric difference, `old \ new` plus
+/// `new \ old`. Every outline (snap preview, desktop marquee, move, resize, selection) reports its
+/// damage through this one function, so the regions are computed the same way everywhere. A hide
+/// passes `new = &[]` and gets the old outline back whole; a first show passes `old = &[]`.
+pub(crate) fn stroke_damage(old: &[Piece], new: &[Piece]) -> Vec<Piece> {
+    fn minus(piece: Piece, cut: &[Piece]) -> Vec<Piece> {
+        let mut left = vec![piece];
+        for &c in cut {
+            left = left
+                .into_iter()
+                .flat_map(|p| subtract_piece(p, c))
+                .collect();
+        }
+        left
+    }
+    let mut out = Vec::new();
+    for &o in old {
+        out.extend(minus(o, new));
+    }
+    for &n in new {
+        out.extend(minus(n, old));
+    }
+    out
+}
+
+/// Root-space pieces of `style` drawn at `w x h` with its top-left at `origin`. This is the one
+/// geometry source for the ring: [`RingPaint::rects`] and every damage path read it, so the damage
+/// areas can never disagree with what [`RingPaint::set`] builds. Empty for a degenerate or oversized
+/// frame, which draws no ring.
+pub(crate) fn ring_pieces(style: RingOverlay, w: i32, h: i32, origin: (i32, i32)) -> Vec<Piece> {
+    if w <= 0 || h <= 0 || w > MAX_SIDE || h > MAX_SIDE {
+        return Vec::new();
+    }
+    let (uw, uh) = (w as u32, h as u32);
+    match style.layout(uw, uh) {
+        Some(layout) => {
+            let side = layout.tile as i32;
+            let corners = layout
+                .corners
+                .iter()
+                .map(|&(x, y)| (origin.0 + x as i32, origin.1 + y as i32, side, side));
+            let edges = layout
+                .edges
+                .iter()
+                .filter(|&&(_, _, ew, eh)| ew > 0 && eh > 0)
+                .map(|&(x, y, ew, eh)| {
+                    (
+                        origin.0 + x as i32,
+                        origin.1 + y as i32,
+                        ew as i32,
+                        eh as i32,
+                    )
+                });
+            corners.chain(edges).collect()
+        }
+        None => style
+            .strips(uw, uh)
+            .into_iter()
+            .map(|(x, y, sw, sh, _)| {
+                (
+                    origin.0 + x as i32,
+                    origin.1 + y as i32,
+                    sw as i32,
+                    sh as i32,
+                )
+            })
+            .collect(),
+    }
+}
+
 /// Parses `FLAMEWM_RESIZE_RING_FAST`. Only an explicit `0` or `false` selects the previous
 /// full-scene ring; unset or any other value keeps the cursor-slice ring.
 pub(crate) fn ring_fast_from_env(value: Option<&str>) -> bool {
@@ -190,35 +294,10 @@ impl RingPaint {
 
     /// Root-space `(x, y, w, h)` of every piece with the ring at `origin`. These are the only areas
     /// it occupies, so they bound its damage. Empty while no ring is set.
-    pub(crate) fn rects(&self, origin: (i32, i32)) -> Vec<(i32, i32, i32, i32)> {
-        match self.layout {
-            Some(layout) => {
-                let side = layout.tile as i32;
-                let corners = layout
-                    .corners
-                    .iter()
-                    .map(|&(x, y)| (origin.0 + x as i32, origin.1 + y as i32, side, side));
-                let edges = layout
-                    .edges
-                    .iter()
-                    .filter(|&&(_, _, w, h)| w > 0 && h > 0)
-                    .map(|&(x, y, w, h)| {
-                        (origin.0 + x as i32, origin.1 + y as i32, w as i32, h as i32)
-                    });
-                corners.chain(edges).collect()
-            }
-            None => self
-                .strips
-                .iter()
-                .map(|s| {
-                    (
-                        origin.0 + s.offset.0,
-                        origin.1 + s.offset.1,
-                        s.size.0,
-                        s.size.1,
-                    )
-                })
-                .collect(),
+    pub(crate) fn rects(&self, origin: (i32, i32)) -> Vec<Piece> {
+        match self.key {
+            Some((style, w, h)) => ring_pieces(style, w, h, origin),
+            None => Vec::new(),
         }
     }
 
@@ -334,10 +413,29 @@ impl SnapPreview {
         self.shown.is_some()
     }
 
-    /// The layout-space rect the visible ring is drawn around, or `None` while hidden. The wake
-    /// scopes the ring to the outputs this rect touches, so it must match what `elements` draws.
+    /// The layout-space rect the visible ring is drawn around, or `None` while hidden. The wake now
+    /// scopes by `pieces`; this bounding rect is kept for callers that need the whole ring extent.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn rect(&self) -> Option<Rect> {
         self.shown
+    }
+
+    /// Root-space pieces of the visible ring, empty while hidden. Capture them before a change and
+    /// pass that snapshot to [`Self::damage_since`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn pieces(&self) -> Vec<Piece> {
+        match self.shown {
+            Some(frame) => self.paint.rects((frame.x, frame.y)),
+            None => Vec::new(),
+        }
+    }
+
+    /// Stroke damage from the outline `before` to the ring now shown, through the shared
+    /// [`stroke_damage`]. A move, resize, show or hide all come through here; a hide is the whole
+    /// old ring and a first show is the whole new ring.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn damage_since(&self, before: &[Piece]) -> Vec<Piece> {
+        stroke_damage(before, &self.pieces())
     }
 
     /// Whether the ring rides the cursor slice (`FLAMEWM_RESIZE_RING_FAST` not disabled).
@@ -522,6 +620,88 @@ mod tests {
         assert_eq!(preview.paint.rasters, 3, "and its tiles are built");
     }
 
+    fn area(pieces: &[Piece]) -> i64 {
+        pieces
+            .iter()
+            .map(|&(_, _, w, h)| i64::from(w) * i64::from(h))
+            .sum()
+    }
+
+    fn covers(pieces: &[Piece], x: i32, y: i32) -> bool {
+        pieces
+            .iter()
+            .any(|&(px, py, w, h)| x >= px && x < px + w && y >= py && y < py + h)
+    }
+
+    /// Pixel-exact check: damage is exactly the symmetric difference of the two outlines.
+    fn assert_symmetric_difference(old: &[Piece], new: &[Piece]) {
+        let damage = stroke_damage(old, new);
+        for y in -5..60 {
+            for x in -5..80 {
+                let want = covers(old, x, y) != covers(new, x, y);
+                assert_eq!(covers(&damage, x, y), want, "pixel {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unchanged_outline_has_no_stroke_damage() {
+        let ring = [(0, 0, 10, 2), (0, 8, 10, 2), (0, 2, 2, 6), (8, 2, 2, 6)];
+        assert!(stroke_damage(&ring, &ring).is_empty());
+    }
+
+    #[test]
+    fn a_move_damages_the_old_strip_and_the_new_strip_only() {
+        let old = [(0, 0, 10, 10)];
+        let new = [(3, 0, 10, 10)];
+        let damage = stroke_damage(&old, &new);
+        assert_eq!(area(&damage), 60, "3 columns lost plus 3 gained");
+        assert_symmetric_difference(&old, &new);
+    }
+
+    #[test]
+    fn a_grow_damages_only_the_added_band() {
+        let old = [(0, 0, 10, 10)];
+        let new = [(0, 0, 10, 14)];
+        assert_eq!(stroke_damage(&old, &new), vec![(0, 10, 10, 4)]);
+        assert_eq!(
+            stroke_damage(&new, &old),
+            vec![(0, 10, 10, 4)],
+            "a shrink damages the same band"
+        );
+    }
+
+    #[test]
+    fn hide_and_first_show_damage_the_whole_outline() {
+        let ring = [(0, 0, 12, 2), (0, 10, 12, 2), (0, 2, 2, 8), (10, 2, 2, 8)];
+        assert_eq!(
+            stroke_damage(&ring, &[]),
+            ring.to_vec(),
+            "hide is the old ring"
+        );
+        assert_eq!(
+            stroke_damage(&[], &ring),
+            ring.to_vec(),
+            "show is the new ring"
+        );
+    }
+
+    #[test]
+    fn a_disjoint_move_damages_both_outlines_fully() {
+        let old = [(0, 0, 4, 4)];
+        let new = [(100, 100, 4, 4)];
+        assert_eq!(area(&stroke_damage(&old, &new)), 32);
+    }
+
+    #[test]
+    fn a_ring_piece_split_is_exact_for_moves_and_resizes() {
+        let old = [(0, 0, 40, 2), (0, 2, 2, 20), (38, 2, 2, 20), (0, 22, 40, 2)];
+        let moved = [(5, 0, 40, 2), (5, 2, 2, 20), (43, 2, 2, 20), (5, 22, 40, 2)];
+        assert_symmetric_difference(&old, &moved);
+        let grown = [(0, 0, 40, 2), (0, 2, 2, 24), (38, 2, 2, 24), (0, 26, 40, 2)];
+        assert_symmetric_difference(&old, &grown);
+    }
+
     #[test]
     fn kill_switch_defaults_on_and_only_zero_or_false_disables() {
         assert!(ring_fast_from_env(None));
@@ -639,5 +819,95 @@ mod tests {
         paint.set(ring_style(0x003d_aee9), 0, 200);
         assert!(paint.rects((0, 0)).is_empty());
         assert!(paint.layout.is_none());
+    }
+
+    const SMALL: Rect = Rect {
+        x: 0,
+        y: 0,
+        w: 30,
+        h: 20,
+    };
+
+    #[test]
+    fn ring_pieces_is_the_geometry_the_paint_draws_on_both_paths() {
+        let style = ring_style(0x003d_aee9);
+        let mut paint = RingPaint::default();
+        for (w, h) in [(300, 200), (30, 20), (15, 12)] {
+            paint.set(style, w, h);
+            assert_eq!(
+                paint.rects((7, 9)),
+                ring_pieces(style, w, h, (7, 9)),
+                "{w}x{h}: one source of ring geometry"
+            );
+            assert!(!paint.rects((7, 9)).is_empty());
+        }
+        assert!(paint.layout.is_none(), "the last frame took the exact path");
+        assert!(ring_pieces(style, 0, 20, (0, 0)).is_empty());
+        assert!(ring_pieces(style, 30, MAX_SIDE + 1, (0, 0)).is_empty());
+    }
+
+    #[test]
+    fn snap_preview_move_damage_is_the_exact_symmetric_difference() {
+        let mut preview = SnapPreview::default();
+        preview.show(SMALL);
+        let before = preview.pieces();
+        assert!(preview.show(Rect {
+            x: 3,
+            y: 2,
+            ..SMALL
+        }));
+        assert_eq!(
+            preview.damage_since(&before),
+            stroke_damage(&before, &preview.pieces())
+        );
+        assert_symmetric_difference(&before, &preview.pieces());
+        assert!(!preview.damage_since(&before).is_empty());
+    }
+
+    #[test]
+    fn snap_preview_resize_damage_matches_the_exact_symmetric_difference() {
+        let mut preview = SnapPreview::default();
+        preview.show(SMALL);
+        let before = preview.pieces();
+        assert!(preview.show(Rect {
+            w: 40,
+            h: 26,
+            ..SMALL
+        }));
+        assert_symmetric_difference(&before, &preview.pieces());
+    }
+
+    #[test]
+    fn snap_preview_first_show_and_hide_damage_the_whole_ring() {
+        let mut preview = SnapPreview::default();
+        let nothing = preview.pieces();
+        assert!(nothing.is_empty(), "hidden ring has no pieces");
+        preview.show(SMALL);
+        let ring = preview.pieces();
+        assert_eq!(
+            preview.damage_since(&nothing),
+            ring,
+            "first show is the new ring"
+        );
+        let before = preview.pieces();
+        assert!(preview.hide());
+        assert_eq!(
+            preview.damage_since(&before),
+            before,
+            "hide is the old ring"
+        );
+        assert!(
+            preview.damage_since(&[]).is_empty(),
+            "nothing before, nothing after"
+        );
+    }
+
+    #[test]
+    fn snap_preview_unchanged_frame_has_no_damage() {
+        let mut preview = SnapPreview::default();
+        preview.show(FRAME);
+        let before = preview.pieces();
+        assert!(!preview.show(FRAME));
+        assert!(preview.damage_since(&before).is_empty());
     }
 }

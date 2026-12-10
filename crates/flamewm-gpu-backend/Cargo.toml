@@ -1,0 +1,14 @@
+[package]
+name = "flamewm-gpu-backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Backend-neutral GPU capability model, ranking and fallback for the FlameWM compositor"
+
+# Deliberately dependency-free: this crate is the contract, not an implementation. Vulkan, EGL and
+# smithay types stay in the crates that implement them.
+
+[lints]
+workspace = true

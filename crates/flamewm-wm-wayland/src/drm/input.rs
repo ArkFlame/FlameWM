@@ -92,19 +92,13 @@ pub(super) fn apply_motion(state: &mut State, motion: Motion) {
     // A capture change deferred out of smithay's pointer dispatch must be in force before this
     // motion reads the constraint and clamps.
     state.drain_capture_resync();
-    // One constraint read answers the lock question below and the lock/confine decision of the
-    // absolute path: the motion path used to probe the focused surface twice.
-    let constrained = state.motion_constraint();
-    // A pointer lock takes the device delta as it is: nothing is clamped to the output, so the
-    // game sees every count, including motion that pushes past an edge.
-    if state.on_relative_motion(
-        (motion.dx, motion.dy).into(),
-        (motion.udx, motion.udy).into(),
-        motion.time,
-        constrained.as_ref(),
-    ) {
+    // A queued report can outlive the lock it was taken under. Under an active lock the cursor is
+    // frozen and the device reports already reached the client in `handle_input`.
+    if state.pointer_locked() {
         return;
     }
+    // One constraint read decides the lock/confine behaviour of the absolute path below.
+    let constrained = state.motion_constraint();
     // A lock that just ended may owe the cursor its committed position hint: settle that before the
     // delta is applied, so this motion starts from the hinted cursor, as the client expects. The
     // motion path below no longer settles it a second time.
@@ -112,9 +106,8 @@ pub(super) fn apply_motion(state: &mut State, motion: Motion) {
     // A captured-cursor owner that changed inside smithay's pointer dispatch re-syncs here.
     state.drain_capture_resync();
     // Same absolute path as before batching: relative to the last applied position, clamped to the
-    // output. `on_relative_motion` above already read the pointer constraint and returned false, so
-    // no lock is active and the cursor is the relative base; asking `relative_base` again repeated
-    // that constraint lookup on every motion.
+    // output. No lock is active here (checked above), so the cursor is the relative base; asking
+    // `relative_base` again repeated the constraint lookup on every motion.
     let size = state.output_size;
     let base = state.pointer;
     let x = (base.x + motion.dx).clamp(0.0, f64::from((size.w - 1).max(0)));
@@ -133,9 +126,17 @@ pub(super) fn handle_input(
     }
     match event {
         InputEvent::PointerMotion { event } => {
+            crate::pointer_stats::bump(crate::pointer_stats::Event::MotionIn);
+            let delta: smithay::utils::Point<f64, smithay::utils::Logical> =
+                (event.delta_x(), event.delta_y()).into();
+            let unaccel: smithay::utils::Point<f64, smithay::utils::Logical> =
+                (event.delta_x_unaccel(), event.delta_y_unaccel()).into();
+            // Relative motion is never batched: each device report reaches the focused client at once.
+            if state.on_device_report(delta, unaccel, event.time_msec()) {
+                return;
+            }
             // Accumulate; the paint that draws the cursor applies the batch (`Drm::paint`). Requesting
             // only a cursor repaint keeps the scene untouched until that paint decides what changed.
-            crate::pointer_stats::bump(crate::pointer_stats::Event::MotionIn);
             if let Ok(mut d) = drm.try_borrow_mut() {
                 // Reports arrive at device rate but the batch is applied once per frame: only the
                 // first report of a batch needs to wake the loop (the ping is a syscall). A paint

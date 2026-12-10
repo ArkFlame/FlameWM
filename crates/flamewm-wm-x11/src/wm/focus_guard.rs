@@ -36,6 +36,41 @@ pub(super) fn active_request_may_focus(source: u32, recent_input: bool) -> bool 
     source == SOURCE_PAGER || !recent_input
 }
 
+/// EWMH 1.5 `_NET_WM_USER_TIME` of 0: the client asks not to be focused when it is mapped
+/// (icewm `wmclient.cc` honours the same convention).
+pub(super) fn user_time_forbids_focus(user_time: Option<u32>) -> bool {
+    user_time == Some(0)
+}
+
+/// Startup notification id (`_NET_STARTUP_ID`, `<launcher>-<pid>_TIME<ms>`): the millisecond
+/// timestamp of the user action that launched the app. `None` when the id has no `_TIME` field.
+pub(super) fn startup_id_time(startup_id: &str) -> Option<u32> {
+    let (_, digits) = startup_id.rsplit_once("_TIME")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Full map-time focus decision. A `_NET_WM_USER_TIME` of 0 vetoes focus outright. A window
+/// launched through startup notification is a user request and takes focus. Anything else
+/// falls back to the recent-input rule of `map_may_take_focus`.
+pub(super) fn map_focus_allowed(
+    recent_input: bool,
+    has_active: bool,
+    transient: bool,
+    user_time: Option<u32>,
+    startup_time: Option<u32>,
+) -> bool {
+    if user_time_forbids_focus(user_time) {
+        return false;
+    }
+    if startup_time.is_some() {
+        return true;
+    }
+    map_may_take_focus(recent_input, has_active, transient)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,5 +99,43 @@ mod tests {
         assert!(!active_request_may_focus(0, true));
         assert!(active_request_may_focus(SOURCE_PAGER, true));
         assert!(active_request_may_focus(1, false));
+    }
+
+    #[test]
+    fn user_time_zero_vetoes_map_focus_even_without_active_window() {
+        assert!(user_time_forbids_focus(Some(0)));
+        assert!(!user_time_forbids_focus(Some(1234)));
+        assert!(!user_time_forbids_focus(None));
+        // Veto beats every other grant: no active window, transient, or a startup launch.
+        assert!(!map_focus_allowed(false, false, true, Some(0), Some(9)));
+        assert!(!map_focus_allowed(false, false, false, Some(0), None));
+    }
+
+    #[test]
+    fn nonzero_or_absent_user_time_keeps_default_rule() {
+        assert!(map_focus_allowed(false, true, false, Some(500), None));
+        assert!(!map_focus_allowed(true, true, false, None, None));
+        assert!(map_focus_allowed(true, true, true, Some(500), None));
+    }
+
+    #[test]
+    fn startup_launch_grants_focus_after_recent_input() {
+        assert_eq!(startup_id_time("firefox-4242_TIME98765"), Some(98_765));
+        assert!(map_focus_allowed(true, true, false, None, Some(98_765)));
+    }
+
+    #[test]
+    fn malformed_startup_id_has_no_time() {
+        assert_eq!(startup_id_time("firefox-4242"), None);
+        assert_eq!(startup_id_time("app_TIME"), None);
+        assert_eq!(startup_id_time("app_TIMEx12"), None);
+        assert_eq!(startup_id_time("app_TIME12x"), None);
+        assert!(!map_focus_allowed(
+            true,
+            true,
+            false,
+            None,
+            startup_id_time("app")
+        ));
     }
 }

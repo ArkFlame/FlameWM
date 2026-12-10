@@ -22,6 +22,10 @@ use crate::writer::partial_path;
 
 const TOOL_NAMES: [&str; 2] = ["7zz", "7z"];
 const POLL: Duration = Duration::from_millis(25);
+/// Largest `7z l` output kept for parsing (about a million entries). Larger listings are refused.
+const LISTING_CAP: usize = 256 << 20;
+/// Stderr kept for an error message; the rest is drained and dropped.
+const STDERR_CAP: usize = 64 << 10;
 
 /// Finds the first 7z binary on `PATH`. A missing tool is a clear error, never a silent fallback.
 /// The probe runs once per process: listing, extraction and creation all reuse the result.
@@ -42,8 +46,27 @@ fn find_tool() -> Result<PathBuf> {
     .ok_or_else(|| ArchiveError::Unsupported("7z archives need 7zz or 7z on PATH".to_owned()))
 }
 
-/// Runs the tool to completion, polling `cancel`. Returns stdout; a non-zero exit is an error.
-fn run(tool: &Path, args: &[OsString], cwd: Option<&Path>, cancel: &CancelToken) -> Result<String> {
+/// Output of one tool run: the first `stdout_cap` bytes of stdout, and whether more was produced.
+struct Output {
+    text: String,
+    truncated: bool,
+}
+
+/// Runs the tool and discards its stdout. Extraction and creation print progress nobody reads, so
+/// keeping none of it bounds memory no matter how many entries the archive has.
+fn run(tool: &Path, args: &[OsString], cwd: Option<&Path>, cancel: &CancelToken) -> Result<()> {
+    run_capped(tool, args, cwd, cancel, 0).map(|_| ())
+}
+
+/// Runs the tool to completion, polling `cancel`. Keeps at most `stdout_cap` bytes of stdout and keeps
+/// draining the rest so the child can never block on a full pipe. A non-zero exit is an error.
+fn run_capped(
+    tool: &Path,
+    args: &[OsString],
+    cwd: Option<&Path>,
+    cancel: &CancelToken,
+    stdout_cap: usize,
+) -> Result<Output> {
     let mut cmd = Command::new(tool);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -53,18 +76,21 @@ fn run(tool: &Path, args: &[OsString], cwd: Option<&Path>, cancel: &CancelToken)
         cmd.current_dir(dir);
     }
     let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take().map(drain);
-    let stderr = child.stderr.take().map(drain);
+    let stdout = child.stdout.take().map(|pipe| drain(pipe, stdout_cap));
+    let stderr = child.stderr.take().map(|pipe| drain(pipe, STDERR_CAP));
     loop {
         if let Some(status) = child.try_wait()? {
             let out = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
             if status.success() {
-                return Ok(String::from_utf8_lossy(&out).into_owned());
+                return Ok(Output {
+                    text: String::from_utf8_lossy(&out.bytes).into_owned(),
+                    truncated: out.truncated,
+                });
             }
             let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
             return Err(ArchiveError::Io(io::Error::other(format!(
                 "7z exited with {status}: {}",
-                String::from_utf8_lossy(&err).trim()
+                String::from_utf8_lossy(&err.bytes).trim()
             ))));
         }
         if cancel.is_cancelled() {
@@ -76,12 +102,34 @@ fn run(tool: &Path, args: &[OsString], cwd: Option<&Path>, cancel: &CancelToken)
     }
 }
 
-/// Reads a child pipe on its own thread so a full pipe can never stall the child.
-fn drain<R: Read + Send + 'static>(mut pipe: R) -> JoinHandle<Vec<u8>> {
+/// Bytes kept from one child pipe, and whether the child wrote past them.
+#[derive(Default)]
+pub(crate) struct Captured {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) truncated: bool,
+}
+
+/// Reads a child pipe on its own thread so a full pipe can never stall the child. Only the first `cap`
+/// bytes are kept; the rest is read and dropped, so memory is bounded by `cap`, not by the tool's output.
+pub(crate) fn drain<R: Read + Send + 'static>(mut pipe: R, cap: usize) -> JoinHandle<Captured> {
     thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.read_to_end(&mut buf);
-        buf
+        let mut captured = Captured::default();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(captured.bytes.len());
+                    if n > room {
+                        captured.truncated = true;
+                    }
+                    captured.bytes.extend_from_slice(&chunk[..room.min(n)]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        captured
     })
 }
 
@@ -97,7 +145,15 @@ fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<En
         OsString::from("--"),
         archive.as_os_str().to_owned(),
     ];
-    Ok(parse_listing(&run(tool, &args, None, cancel)?))
+    let out = run_capped(tool, &args, None, cancel, LISTING_CAP)?;
+    if out.truncated {
+        // A partial listing would hide entries from the browser and from extraction checks, so refuse it.
+        return Err(ArchiveError::Io(io::Error::other(format!(
+            "7z listing is larger than {} MiB; this archive is too large to list in full",
+            LISTING_CAP >> 20
+        ))));
+    }
+    Ok(parse_listing(&out.text))
 }
 
 /// Parses `7z l -slt` output. Only the blocks after the separator line are entries.

@@ -322,9 +322,13 @@ fn backdrop_blur_into<B: PixelBackend + ?Sized>(
 }
 
 /// Clip-local column range `[first, last)` of row `py` (`clip_w` wide, starting at `clip_x`) that
-/// `inside_node_shape` accepts, or `None` when the row misses the node. The inside set of one row
-/// of a rounded rect is an interval, so only the two ends are tested per pixel; the interior is
-/// taken as inside. The golden test checks this against the per-pixel test.
+/// `inside_node_shape` accepts, or `None` when the row misses the node.
+///
+/// The inside set of one row of a rounded rect is a single interval, so it is computed in closed
+/// form: the whole width away from the corner bands, and inside a band the chord of the corner
+/// circle at the row's height. The float estimate can land a pixel off at a chord end, so both
+/// ends are then walked onto the per-pixel `inside_node_shape` test, which stays the oracle. The
+/// golden and boundary tests check this against the per-pixel test.
 fn node_row_span(
     clip_x: i32,
     py: i32,
@@ -332,16 +336,50 @@ fn node_row_span(
     node: (i32, i32, u32, u32),
     radius: u32,
 ) -> Option<(u32, u32)> {
-    let (_, node_y, _, node_h) = node;
-    if py < node_y || py > node_y + node_h as i32 {
+    let (node_x, node_y, node_w, node_h) = node;
+    // Node-local centre of the row, with the same range rule `inside_node_shape` applies.
+    let ly = (py - node_y) as f32 + 0.5;
+    let (w, h) = (node_w as f32, node_h as f32);
+    if clip_w == 0 || ly < 0.0 || ly > h {
         return None;
     }
-    let first =
-        (0..clip_w).find(|&col| inside_node_shape(clip_x + col as i32, py, node, radius))?;
-    let last = (first..clip_w)
-        .rev()
-        .find(|&col| inside_node_shape(clip_x + col as i32, py, node, radius))?;
-    Some((first, last + 1))
+    let r = (radius as f32).min(w / 2.0).min(h / 2.0);
+    // Inside set of this row in node-local x, as a closed interval of pixel-centre coordinates.
+    let (lo, hi) = if ly >= r && ly <= h - r {
+        (0.0, w)
+    } else {
+        let cy = if ly < r { r } else { h - r };
+        let dy = ly - cy;
+        let half = (r * r - dy * dy).max(0.0).sqrt();
+        ((r - half).max(0.0), (w - r + half).min(w))
+    };
+    // Node-local column of the clip's first pixel, and the clip's last column.
+    let window_first = i64::from(clip_x) - i64::from(node_x);
+    let last_col = i64::from(clip_w) - 1;
+    // Pixel centres `c + 0.5` lie in `[lo, hi]` for c in `ceil(lo - 0.5)..=floor(hi - 0.5)`.
+    // Widened by one pixel on each side so float rounding cannot drop an end.
+    let estimate_first = (lo - 0.5).ceil() as i64 - window_first - 1;
+    let estimate_last = (hi - 0.5).floor() as i64 - window_first + 1;
+    let inside = |col: i64| inside_node_shape((i64::from(clip_x) + col) as i32, py, node, radius);
+    let mut first = estimate_first.max(0);
+    let mut last = estimate_last.min(last_col);
+    while first <= last && !inside(first) {
+        first += 1;
+    }
+    while last >= first && !inside(last) {
+        last -= 1;
+    }
+    if first > last {
+        return None;
+    }
+    // The walks stopped on inside pixels; the ends are exact because the set is one interval.
+    while first > 0 && inside(first - 1) {
+        first -= 1;
+    }
+    while last < last_col && inside(last + 1) {
+        last += 1;
+    }
+    Some((first as u32, (last + 1) as u32))
 }
 
 impl PixelOp<'_> {
@@ -416,10 +454,13 @@ pub fn composite_cpu(
     }
     let span = (col_end - col_start) as usize;
     let frame_x = (x + col_start as i32) as usize;
-    // The blended alpha depends only on the colour alpha and the 8-bit coverage, so the table
-    // is built once per op instead of once per row or per pixel.
+    // The blended alpha depends only on the colour alpha and the 8-bit coverage, so a large mask
+    // builds its table once per op instead of once per row or per pixel. A glyph-sized mask costs
+    // fewer evaluations than the 256-entry table, so it computes the same alpha inline.
     let mask_alpha = match op {
-        PixelOp::BlendMask { color, .. } => Some(mask_alpha_lut(color)),
+        PixelOp::BlendMask { color, .. } if span * rect_height as usize >= MASK_LUT_MIN_PIXELS => {
+            Some(mask_alpha_lut(color))
+        }
         _ => None,
     };
     for row in 0..rect_height {
@@ -432,8 +473,12 @@ pub fn composite_cpu(
         let dst = &mut pixels[dst_start..dst_start + span * 4];
         match op {
             PixelOp::BlendMask { mask, color, .. } => {
-                let table = mask_alpha.as_ref().expect("table exists for a mask op");
-                blend_mask_span_with(dst, &mask[src_index..src_index + span], color, table);
+                blend_mask_span_with(
+                    dst,
+                    &mask[src_index..src_index + span],
+                    color,
+                    mask_alpha.as_ref(),
+                );
             }
             PixelOp::BlendImage { rgba, .. } => {
                 blend_image_span(dst, &rgba[src_index * 4..(src_index + span) * 4]);
@@ -510,8 +555,11 @@ fn div255(t: u32) -> u32 {
 /// Zero coverage leaves the pixel, full coverage writes the colour, and the rest blend.
 #[cfg(test)]
 fn blend_mask_span(dst: &mut [u8], mask: &[u8], color: [u8; 4]) {
-    blend_mask_span_with(dst, mask, color, &mask_alpha_lut(color));
+    blend_mask_span_with(dst, mask, color, Some(&mask_alpha_lut(color)));
 }
+
+/// Masks with at least this many pixels in the blended span build the [`mask_alpha_lut`] table.
+const MASK_LUT_MIN_PIXELS: usize = 256;
 
 /// The blended alpha of every 8-bit coverage for `color`, the value [`blend_mask_span_with`]
 /// reads per pixel. Entry `c` is `round(color[3] * c / 255)`.
@@ -524,16 +572,21 @@ fn mask_alpha_lut(color: [u8; 4]) -> [u8; 256] {
     table
 }
 
-/// The single-span entry point with the alpha table already built for `color`; the batch path
-/// builds that table once per op, not once per row.
-fn blend_mask_span_with(dst: &mut [u8], mask: &[u8], color: [u8; 4], alpha_of: &[u8; 256]) {
+/// The single-span entry point. `alpha_of` is the table [`mask_alpha_lut`] built for `color`, or
+/// `None` to evaluate the same `div255(color[3] * coverage)` inline. Both yield identical bytes.
+fn blend_mask_span_with(dst: &mut [u8], mask: &[u8], color: [u8; 4], alpha_of: Option<&[u8; 256]>) {
     // Alpha zero would leave every pixel untouched, so the whole span can be skipped.
     if color[3] == 0 {
         return;
     }
     let solid = [color[0], color[1], color[2], 255];
+    let colour_alpha = u32::from(color[3]);
     for (pixel, &coverage) in dst.as_chunks_mut::<4>().0.iter_mut().zip(mask) {
-        match alpha_of[usize::from(coverage)] {
+        let alpha = match alpha_of {
+            Some(table) => table[usize::from(coverage)],
+            None => div255(colour_alpha * u32::from(coverage)) as u8,
+        };
+        match alpha {
             0 => {}
             255 => pixel.copy_from_slice(&solid),
             a => {
@@ -617,29 +670,279 @@ pub trait PixelBackend {
         if paints_in_place(pixels.len(), width, height, ops) {
             return apply_ops_in_place(self, pixels, width, height, ops);
         }
-        // Reuse the thread's frame scratch so a batch with a blur or backdrop does not allocate
-        // a full-frame copy every paint.
+        // Reuse the thread's scratch so a batch with a blur or backdrop does not allocate a
+        // frame-sized copy every paint.
         BATCH_SCRATCH.with(|cell| {
             let mut guard = cell.borrow_mut();
             let scratch = &mut *guard;
-            scratch.frame.clear();
-            scratch.frame.extend_from_slice(pixels);
-            let result = apply_ops_to_scratch(
+            let result = apply_ops_copied(
                 self,
+                pixels,
                 &mut scratch.frame,
                 &mut scratch.region,
                 width,
                 height,
                 ops,
             );
-            if result.is_ok() {
-                pixels.copy_from_slice(&scratch.frame);
-            }
             BatchScratch::retain(&mut scratch.frame);
             BatchScratch::retain(&mut scratch.region);
             result
         })
     }
+}
+
+/// The part of the frame one op can change, as [`op_reach`] reports it for a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// Changes nothing: an empty rectangle, or one entirely outside the frame.
+    Nothing,
+    /// Changes only the frame-clipped rectangle `[x0, x1) x [y0, y1)`.
+    Rect { x0: i32, y0: i32, x1: i32, y1: i32 },
+    /// Needs the whole frame: a whole-frame blur, or inputs that are invalid, so the whole-frame
+    /// path reports exactly the error it always did.
+    Whole,
+}
+
+/// The frame-clipped reach of the rectangle `(x, y, w, h)`.
+fn rect_reach(x: i64, y: i64, w: i64, h: i64, width: u32, height: u32) -> Reach {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(i64::from(width));
+    let y1 = (y + h).min(i64::from(height));
+    if w <= 0 || h <= 0 || x0 >= x1 || y0 >= y1 {
+        return Reach::Nothing;
+    }
+    Reach::Rect {
+        x0: x0 as i32,
+        y0: y0 as i32,
+        x1: x1 as i32,
+        y1: y1 as i32,
+    }
+}
+
+/// The reach of a clip. A clip that leaves the frame is an error on the whole-frame path, so it
+/// goes there and gets the same error.
+fn clip_reach(clip: (i32, i32, u32, u32), width: u32, height: u32) -> Reach {
+    let (x, y, w, h) = clip;
+    if w == 0 || h == 0 {
+        return Reach::Nothing;
+    }
+    if x < 0
+        || y < 0
+        || i64::from(x) + i64::from(w) > i64::from(width)
+        || i64::from(y) + i64::from(h) > i64::from(height)
+    {
+        return Reach::Whole;
+    }
+    rect_reach(
+        i64::from(x),
+        i64::from(y),
+        i64::from(w),
+        i64::from(h),
+        width,
+        height,
+    )
+}
+
+/// The frame region `op` can change. Backdrops and clipped fills change only their clip, because
+/// the backdrop blurs the clip alone; a whole-frame blur changes everything.
+fn op_reach(op: &PixelOp<'_>, width: u32, height: u32) -> Reach {
+    match *op {
+        PixelOp::Blur { .. } => Reach::Whole,
+        PixelOp::FillRoundedRect { outer, .. } => rect_reach(
+            i64::from(outer.x),
+            i64::from(outer.y),
+            i64::from(outer.width),
+            i64::from(outer.height),
+            width,
+            height,
+        ),
+        PixelOp::FillRoundedRectClipped { clip, .. } | PixelOp::BackdropBlur { clip, .. } => {
+            clip_reach(clip, width, height)
+        }
+        PixelOp::BlendMask {
+            x,
+            y,
+            width: w,
+            height: h,
+            mask,
+            ..
+        } => {
+            if mask.len() != w as usize * h as usize {
+                return Reach::Whole;
+            }
+            rect_reach(
+                i64::from(x),
+                i64::from(y),
+                i64::from(w),
+                i64::from(h),
+                width,
+                height,
+            )
+        }
+        PixelOp::BlendImage {
+            x,
+            y,
+            width: w,
+            height: h,
+            rgba,
+        } => {
+            if rgba.len() != w as usize * h as usize * 4 {
+                return Reach::Whole;
+            }
+            rect_reach(
+                i64::from(x),
+                i64::from(y),
+                i64::from(w),
+                i64::from(h),
+                width,
+                height,
+            )
+        }
+    }
+}
+
+/// Union `[x0, x1) x [y0, y1)` of every op's reach, or `None` when an op needs the whole frame or
+/// no op changes anything.
+fn batch_bounds(width: u32, height: u32, ops: &[PixelOp<'_>]) -> Option<(i32, i32, i32, i32)> {
+    let mut bounds: Option<(i32, i32, i32, i32)> = None;
+    for op in ops {
+        match op_reach(op, width, height) {
+            Reach::Whole => return None,
+            Reach::Nothing => {}
+            Reach::Rect { x0, y0, x1, y1 } => {
+                bounds = Some(match bounds {
+                    None => (x0, y0, x1, y1),
+                    Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
+                });
+            }
+        }
+    }
+    bounds
+}
+
+/// `op` moved so that the device point `(dx, dy)` becomes the origin of a sub-frame.
+fn shift_op<'a>(op: PixelOp<'a>, dx: i32, dy: i32) -> PixelOp<'a> {
+    let shift_rect = |r: RoundedRect| RoundedRect {
+        x: r.x.saturating_sub(dx),
+        y: r.y.saturating_sub(dy),
+        ..r
+    };
+    let shift_xywh =
+        |(x, y, w, h): (i32, i32, u32, u32)| (x.saturating_sub(dx), y.saturating_sub(dy), w, h);
+    match op {
+        PixelOp::FillRoundedRect { outer, hole, color } => PixelOp::FillRoundedRect {
+            outer: shift_rect(outer),
+            hole: hole.map(shift_rect),
+            color,
+        },
+        PixelOp::FillRoundedRectClipped {
+            outer,
+            hole,
+            color,
+            clip,
+        } => PixelOp::FillRoundedRectClipped {
+            outer: shift_rect(outer),
+            hole: hole.map(shift_rect),
+            color,
+            clip: shift_xywh(clip),
+        },
+        PixelOp::BackdropBlur {
+            clip,
+            node,
+            corner,
+            radius,
+        } => PixelOp::BackdropBlur {
+            clip: shift_xywh(clip),
+            node: shift_xywh(node),
+            corner,
+            radius,
+        },
+        PixelOp::BlendMask {
+            x,
+            y,
+            width,
+            height,
+            mask,
+            color,
+        } => PixelOp::BlendMask {
+            x: x.saturating_sub(dx),
+            y: y.saturating_sub(dy),
+            width,
+            height,
+            mask,
+            color,
+        },
+        PixelOp::BlendImage {
+            x,
+            y,
+            width,
+            height,
+            rgba,
+        } => PixelOp::BlendImage {
+            x: x.saturating_sub(dx),
+            y: y.saturating_sub(dy),
+            width,
+            height,
+            rgba,
+        },
+        // A whole-frame blur never reaches a sub-frame: `batch_bounds` sends it to the whole-frame
+        // path first.
+        PixelOp::Blur { radius } => PixelOp::Blur { radius },
+    }
+}
+
+/// Applies `ops` to `pixels` with atomic failure, copying only what the batch can change. The
+/// batch runs on a copy of the union of its ops' reaches, and only that region is written back
+/// on success. A batch with a whole-frame op, or any invalid input, runs on a full-frame copy.
+/// `frame` and `region` are reusable scratch buffers.
+pub(crate) fn apply_ops_copied<B: PixelBackend + ?Sized>(
+    backend: &mut B,
+    pixels: &mut [u8],
+    frame: &mut Vec<u8>,
+    region: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    ops: &[PixelOp<'_>],
+) -> Result<(), String> {
+    let frame_len = width as usize * height as usize * 4;
+    let bounds = if pixels.len() == frame_len {
+        batch_bounds(width, height, ops)
+    } else {
+        None
+    };
+    let Some((x0, y0, x1, y1)) = bounds else {
+        frame.clear();
+        frame.extend_from_slice(pixels);
+        let result = apply_ops_to_scratch(backend, frame, region, width, height, ops);
+        if result.is_ok() {
+            pixels.copy_from_slice(&frame[..]);
+        }
+        return result;
+    };
+    let (sub_w, sub_h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    let stride = width as usize * 4;
+    let row_bytes = sub_w as usize * 4;
+    frame.clear();
+    for row in y0 as usize..y1 as usize {
+        let start = row * stride + x0 as usize * 4;
+        frame.extend_from_slice(&pixels[start..start + row_bytes]);
+    }
+    let mut shifted = Vec::with_capacity(ops.len());
+    for op in ops {
+        if op_reach(op, width, height) != Reach::Nothing {
+            shifted.push(shift_op(*op, x0, y0));
+        }
+    }
+    let result = apply_ops_to_scratch(backend, frame, region, sub_w, sub_h, &shifted);
+    if result.is_ok() {
+        for row in 0..sub_h as usize {
+            let dst = (y0 as usize + row) * stride + x0 as usize * 4;
+            pixels[dst..dst + row_bytes]
+                .copy_from_slice(&frame[row * row_bytes..(row + 1) * row_bytes]);
+        }
+    }
+    result
 }
 
 /// Runs a batch that [`paints_in_place`] proved cannot fail directly on `pixels`, with no
@@ -758,6 +1061,57 @@ mod tests {
             RenderAcceleration::Cpu
         );
         assert_eq!(RenderAcceleration::Gpu.as_setting(), "gpu");
+    }
+
+    #[test]
+    fn inline_mask_alpha_matches_the_table_for_every_coverage() {
+        for color in [[200, 10, 90, 180], [0, 0, 0, 255], [9, 8, 7, 1]] {
+            let table = mask_alpha_lut(color);
+            let mask: Vec<u8> = (0..=255u8).collect();
+            let mut via_table = vec![40u8; 256 * 4];
+            let mut inline = via_table.clone();
+            blend_mask_span_with(&mut via_table, &mask, color, Some(&table));
+            blend_mask_span_with(&mut inline, &mask, color, None);
+            assert_eq!(inline, via_table, "colour {color:?}");
+        }
+    }
+
+    #[test]
+    fn small_and_large_masks_composite_identically() {
+        // A 4x4 mask (16 px) takes the inline path; a 32x16 mask (512 px) builds the table.
+        for (w, h) in [(4u32, 4u32), (32, 16)] {
+            let (fw, fh) = (40u32, 20u32);
+            let color = [30, 200, 60, 128];
+            let mask: Vec<u8> = (0..w * h).map(|i| (i * 37 % 256) as u8).collect();
+            let start: Vec<u8> = (0..fw * fh * 4).map(|i| (i * 11 % 253) as u8).collect();
+            let mut got = start.clone();
+            composite_cpu(
+                &mut got,
+                fw,
+                fh,
+                PixelOp::BlendMask {
+                    x: 2,
+                    y: 3,
+                    width: w,
+                    height: h,
+                    mask: &mask,
+                    color,
+                },
+            )
+            .expect("mask");
+            let mut want = start;
+            let table = mask_alpha_lut(color);
+            for row in 0..h as usize {
+                let base = (3 + row) * fw as usize * 4 + 2 * 4;
+                blend_mask_span_with(
+                    &mut want[base..base + w as usize * 4],
+                    &mask[row * w as usize..(row + 1) * w as usize],
+                    color,
+                    Some(&table),
+                );
+            }
+            assert_eq!(got, want, "mask {w}x{h}");
+        }
     }
 
     #[test]
@@ -967,6 +1321,162 @@ mod tests {
             "an error must not commit the earlier fill"
         );
     }
+
+    /// Deterministic frame contents for the copy-path tests.
+    fn patterned_frame(width: u32, height: u32) -> Vec<u8> {
+        (0..width as usize * height as usize * 4)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect()
+    }
+
+    /// Asserts that `paint_batch` on a `SoftPixels` gives the bytes of a whole-frame run.
+    fn assert_copy_matches_reference(width: u32, height: u32, ops: &[PixelOp<'_>]) {
+        let frame = patterned_frame(width, height);
+        let mut want = frame.clone();
+        let mut region = Vec::new();
+        apply_ops_to_scratch(
+            &mut crate::soft::SoftPixels::new(),
+            &mut want,
+            &mut region,
+            width,
+            height,
+            ops,
+        )
+        .expect("whole-frame reference");
+        let mut got = frame;
+        crate::soft::SoftPixels::new()
+            .paint_batch(&mut got, width, height, ops)
+            .expect("copied batch");
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn backdrop_batch_copies_only_its_clip_and_matches_the_whole_frame() {
+        let ops = [
+            PixelOp::FillRoundedRect {
+                outer: RoundedRect {
+                    x: 1,
+                    y: 1,
+                    width: 30,
+                    height: 20,
+                    radius: 6,
+                },
+                hole: None,
+                color: [200, 30, 30, 255],
+            },
+            PixelOp::BackdropBlur {
+                clip: (6, 4, 18, 12),
+                node: (9, 6, 12, 9),
+                corner: 4,
+                radius: 3.0,
+            },
+            PixelOp::BlendMask {
+                x: -2,
+                y: 14,
+                width: 4,
+                height: 3,
+                mask: &[255; 12],
+                color: [0, 0, 255, 200],
+            },
+            PixelOp::FillRoundedRectClipped {
+                outer: RoundedRect {
+                    x: 0,
+                    y: 0,
+                    width: 40,
+                    height: 30,
+                    radius: 8,
+                },
+                hole: None,
+                color: [10, 200, 10, 128],
+                clip: (20, 15, 15, 14),
+            },
+        ];
+        assert_copy_matches_reference(40, 30, &ops);
+    }
+
+    #[test]
+    fn backdrop_footprint_is_the_clip_not_the_frame() {
+        let ops = [PixelOp::BackdropBlur {
+            clip: (10, 12, 20, 8),
+            node: (0, 0, 40, 40),
+            corner: 6,
+            radius: 4.0,
+        }];
+        assert_eq!(batch_bounds(64, 48, &ops), Some((10, 12, 30, 20)));
+    }
+
+    #[test]
+    fn blur_batch_keeps_the_whole_frame_path_and_matches() {
+        let ops = [
+            PixelOp::BackdropBlur {
+                clip: (2, 2, 10, 10),
+                node: (2, 2, 10, 10),
+                corner: 3,
+                radius: 2.0,
+            },
+            PixelOp::Blur { radius: 2.0 },
+        ];
+        assert_eq!(batch_bounds(24, 20, &ops), None);
+        assert_copy_matches_reference(24, 20, &ops);
+    }
+
+    #[test]
+    fn noop_and_off_frame_ops_leave_the_frame_as_it_was() {
+        let ops = [
+            PixelOp::BlendMask {
+                x: 100,
+                y: 100,
+                width: 2,
+                height: 2,
+                mask: &[9; 4],
+                color: [1, 2, 3, 255],
+            },
+            PixelOp::BackdropBlur {
+                clip: (0, 0, 0, 5),
+                node: (0, 0, 8, 8),
+                corner: 0,
+                radius: 2.0,
+            },
+        ];
+        let frame = patterned_frame(8, 8);
+        let mut got = frame.clone();
+        crate::soft::SoftPixels::new()
+            .paint_batch(&mut got, 8, 8, &ops)
+            .expect("no-op batch");
+        assert_eq!(got, frame);
+    }
+
+    #[test]
+    fn failing_backdrop_leaves_the_frame_untouched() {
+        // The clip (2..10) leaves the 8-pixel frame, so the batch fails after the fill.
+        let ops = [
+            PixelOp::FillRoundedRect {
+                outer: RoundedRect {
+                    x: 0,
+                    y: 0,
+                    width: 4,
+                    height: 4,
+                    radius: 0,
+                },
+                hole: None,
+                color: [255, 255, 255, 255],
+            },
+            PixelOp::BackdropBlur {
+                clip: (2, 2, 8, 8),
+                node: (0, 0, 8, 8),
+                corner: 0,
+                radius: 2.0,
+            },
+        ];
+        let frame = patterned_frame(8, 8);
+        let mut got = frame.clone();
+        assert!(
+            crate::soft::SoftPixels::new()
+                .paint_batch(&mut got, 8, 8, &ops)
+                .is_err()
+        );
+        assert_eq!(got, frame);
+    }
 }
 
 /// Timed kernel harness: `cargo test -p flamewm-render-core --profile fast kernel_bench -- --ignored --nocapture`.
@@ -1169,6 +1679,72 @@ mod node_row_span_golden {
                 "node {node:?} corner {corner} clip {clip:?}"
             );
         }
+    }
+
+    #[test]
+    fn row_span_matches_per_pixel_shape_at_every_boundary() {
+        // Nodes whose edges, corners and clamped radii all sit on pixel boundaries, each with
+        // clips that cover the node and clips that cut through it.
+        let nodes: [(i32, i32, u32, u32); 6] = [
+            (0, 0, 1, 1),
+            (0, 0, 2, 2),
+            (3, -2, 7, 5),
+            (0, 0, 30, 12),
+            (-5, -5, 40, 40),
+            (4, 4, 9, 20),
+        ];
+        for node in nodes {
+            let (nx, ny, nw, nh) = node;
+            let clips = [
+                (nx - 2, ny - 2, nw + 4, nh + 4),
+                (nx, ny, nw, nh),
+                (nx + 1, ny, nw.saturating_sub(1).max(1), nh),
+                (nx, ny + 1, nw, nh.saturating_sub(2).max(1)),
+                (nx - 1, ny - 1, 2, 2),
+            ];
+            for radius in [0_u32, 1, 2, 3, 4, 6, 9, 20, 100] {
+                for clip in clips {
+                    assert_eq!(
+                        fast_spans(clip, node, radius),
+                        reference_spans(clip, node, radius),
+                        "node {node:?} radius {radius} clip {clip:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corner_rows_are_the_exact_chords() {
+        // Radius 4 on a 10x10 node: row 0 is the chord 2..8, rows 4 and 5 are full width.
+        let node = (0, 0, 10, 10);
+        assert_eq!(node_row_span(0, 0, 10, node, 4), Some((2, 8)));
+        assert_eq!(node_row_span(0, 9, 10, node, 4), Some((2, 8)));
+        assert_eq!(node_row_span(0, 4, 10, node, 4), Some((0, 10)));
+        assert_eq!(node_row_span(0, 0, 1, node, 4), None);
+    }
+
+    #[test]
+    fn oversized_radius_clamps_to_half_the_short_side() {
+        // A 6x4 node with radius 100 uses radius 2: its top row is a radius-2 chord.
+        assert_eq!(node_row_span(0, 0, 6, (0, 0, 6, 4), 100), Some((1, 5)));
+        assert_eq!(node_row_span(0, 1, 6, (0, 0, 6, 4), 100), Some((0, 6)));
+    }
+
+    #[test]
+    fn clip_window_cuts_the_chord() {
+        // Columns 2..=4 of the chord 2..8 fall inside the clip, so the span is clip-local.
+        assert_eq!(node_row_span(2, 0, 3, (0, 0, 10, 10), 4), Some((0, 3)));
+        // A clip left of the chord holds no inside pixel on row 0.
+        assert_eq!(node_row_span(0, 0, 2, (0, 0, 10, 10), 4), None);
+    }
+
+    #[test]
+    fn rows_outside_the_node_miss() {
+        let node = (10, 10, 8, 6);
+        assert_eq!(node_row_span(0, 9, 30, node, 0), None);
+        assert_eq!(node_row_span(0, 15, 30, node, 0), Some((10, 18)));
+        assert_eq!(node_row_span(0, 16, 30, node, 0), None);
     }
 }
 
