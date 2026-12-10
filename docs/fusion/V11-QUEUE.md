@@ -7,3 +7,7 @@ Next: convert scout reports into writer units M*/U*/B*/T*/G*; dispatch immediate
 - H1 (after pacing writer a6bba8688a6526d91 releases drm/mod.rs): add `!state.desktop_marquee.is_visible()` to DRM scene-cache reuse predicate (~:2058-2160) and skip store when visible (marquee z-order writer ad1481ba0b86e5b48 finished render/mod.rs; winit side done).
 - H2 follow-up: dedicated ring slot in SceneCache so marquee motion does not force full scene rebuild per move.
 - Scout results: Alt+Tab shell loop wake gap (writer adc99652a5d216f5a), X11 switcher (scout a470e41f24741b4d4); blur S1 writer a5152d92883d36642; x11 hover writer af56d36720152f656; desktop rubber writer a16159c498f89148f.
+
+## Runtime proof gap (scout aa7fcb6373358a5c4, 2026-12-10)
+Missing tools: xdotool ydotool wtype grim wlrctl weston. Present: Xvfb Xwayland xwd import ffmpeg evtest, scripts/perf/.build/xinject_drag (private Xvfb only), scripts/flamewm-nested-smoke (10 s timeout, winit, private socket), flamewm-screenshot (X11 only).
+UNIT R1: build a small Rust test client under scripts/ or a dev crate (check offline wayland-client availability in vendored registry): zwlr_virtual_pointer_v1 + virtual keyboard injection into the nested compositor, and wlr-screencopy/ext-image-copy capture to PNG, so marquee/hover/Alt+Tab/blur frames can be read. Never target wayland-0/:0.
