@@ -818,6 +818,7 @@ pub(super) fn build_output(
         refresh_token: None,
         last_present: None,
         scanout_rung: Some(rung),
+        scanout_hold: ScanoutHysteresis::default(),
         frame_target: None,
         rollback: super::rollback::Rollback::new(),
         lease: super::lease::ModeLease::new(),

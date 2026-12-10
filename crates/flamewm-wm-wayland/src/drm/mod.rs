@@ -540,6 +540,111 @@ fn vrr_decision(support: Option<VrrSupport>, eligible: bool) -> bool {
     eligible && matches!(support, Some(VrrSupport::Supported))
 }
 
+/// Ineligibility must persist this long before a fullscreen game leaves direct scanout (and VRR).
+pub(super) const SCANOUT_HOLD: Duration = Duration::from_millis(500);
+/// Consecutive eligible frames required before the fast path is re-entered.
+pub(super) const SCANOUT_ENTER_FRAMES: u32 = 8;
+
+/// Holds the scanout decision across short interruptions, such as a menu or notification drawn over
+/// a fullscreen game. Leaving the fast path needs ineligibility to persist for [`SCANOUT_HOLD`];
+/// re-entering needs [`SCANOUT_ENTER_FRAMES`] consecutive eligible frames. Pure: time is passed in.
+/// Holding "scanout" only grants the plane permission; Smithay still composites whenever the element
+/// list is not a single covering buffer, so a held decision never scans out an overlaid frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ScanoutHysteresis {
+    held: bool,
+    ineligible_since: Option<Instant>,
+    eligible_frames: u32,
+}
+
+impl ScanoutHysteresis {
+    pub(super) fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Feeds one frame's raw eligibility and returns the held decision for that frame.
+    pub(super) fn update(&mut self, eligible: bool, now: Instant) -> bool {
+        if eligible == self.held {
+            self.ineligible_since = None;
+            self.eligible_frames = 0;
+            return self.held;
+        }
+        if eligible {
+            self.ineligible_since = None;
+            self.eligible_frames += 1;
+            if self.eligible_frames >= SCANOUT_ENTER_FRAMES {
+                self.held = true;
+                self.eligible_frames = 0;
+            }
+        } else {
+            self.eligible_frames = 0;
+            let since = *self.ineligible_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= SCANOUT_HOLD {
+                self.held = false;
+                self.ineligible_since = None;
+            }
+        }
+        self.held
+    }
+}
+
+#[cfg(test)]
+mod scanout_hysteresis_tests {
+    use super::*;
+
+    fn at(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    fn enter(state: &mut ScanoutHysteresis, base: Instant) {
+        for frame in 0..SCANOUT_ENTER_FRAMES {
+            state.update(true, at(base, u64::from(frame)));
+        }
+        assert!(state.held());
+    }
+
+    #[test]
+    fn starts_out_of_scanout_and_needs_consecutive_eligible_frames() {
+        let base = Instant::now();
+        let mut state = ScanoutHysteresis::default();
+        for frame in 0..SCANOUT_ENTER_FRAMES - 1 {
+            assert!(!state.update(true, at(base, u64::from(frame))));
+        }
+        // An ineligible frame restarts the count.
+        assert!(!state.update(false, at(base, 100)));
+        for frame in 0..SCANOUT_ENTER_FRAMES - 1 {
+            assert!(!state.update(true, at(base, 200 + u64::from(frame))));
+        }
+        assert!(state.update(true, at(base, 300)));
+    }
+
+    #[test]
+    fn short_overlay_keeps_the_held_decision() {
+        let base = Instant::now();
+        let mut state = ScanoutHysteresis::default();
+        enter(&mut state, base);
+        assert!(state.update(false, at(base, 1_000)));
+        assert!(state.update(false, at(base, 1_100)));
+        assert!(state.update(false, at(base, 1_499)));
+        // The overlay leaves before the hold expires: the timer resets.
+        assert!(state.update(true, at(base, 1_550)));
+        assert!(state.update(false, at(base, 2_000)));
+        assert!(state.update(false, at(base, 2_499)));
+    }
+
+    #[test]
+    fn overlay_persisting_past_the_hold_leaves_scanout() {
+        let base = Instant::now();
+        let mut state = ScanoutHysteresis::default();
+        enter(&mut state, base);
+        assert!(state.update(false, at(base, 1_000)));
+        assert!(!state.update(false, at(base, 1_000 + SCANOUT_HOLD.as_millis() as u64)));
+        assert!(!state.held());
+        // Eligible again: re-entry still needs the consecutive count.
+        assert!(!state.update(true, at(base, 2_000)));
+    }
+}
+
 /// Derive the precheck facts from the current scene and output state. No plane is touched here:
 /// Smithay's atomic test commit still decides whether a candidate can actually be scanned out.
 fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
@@ -790,6 +895,9 @@ struct OutputSurface {
     vrr_enabled: bool,
     /// Transition flag: `vrr_eligible` counts changes into the fast path, not repeated frames.
     vrr_candidate: bool,
+    /// Held scanout decision: a menu or notification over a fullscreen game does not drop the fast
+    /// path or VRR for the frames it covers.
+    scanout_hold: ScanoutHysteresis,
     /// Scheduled cursor update, latched at queue and retired at presentation.
     cursor_change: CursorChange,
     /// One-shot timer that wakes this output on the next vblank grid after a cursor update.
@@ -1803,7 +1911,7 @@ impl Drm {
             // applied until its acquire timeline signals, so every buffer reaching render_frame is
             // already safe to scan out. No per-frame cached-state poll or early deferral here.
             let candidate = scanout_candidate(state, &out.output);
-            let scanout = match scanout_eligible(candidate) {
+            let eligible = match scanout_eligible(candidate) {
                 Ok(()) => {
                     note_stats(|stats| stats.scanout_eligible += 1);
                     true
@@ -1813,6 +1921,8 @@ impl Drm {
                     false
                 }
             };
+            // The held decision drives both the plane permission and VRR, so a brief overlay keeps both.
+            let scanout = out.scanout_hold.update(eligible, now);
             let flags = frame_flags(cursor_path, scanout);
             if scanout {
                 note_stats(|stats| stats.scanout_attempted += 1);

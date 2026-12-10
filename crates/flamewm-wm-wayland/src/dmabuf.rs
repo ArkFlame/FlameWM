@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::os::fd::BorrowedFd;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::dmabuf::{Dmabuf, WeakDmabuf};
 use smithay::backend::allocator::{Buffer, Format, Fourcc, Modifier};
@@ -379,12 +380,63 @@ pub fn set_surface_feedback(surface: &WlSurface, feedback: &DmabufFeedback) {
     });
 }
 
-/// Frames a scanout candidate must persist before its preference is announced; composition counts
-/// down to zero before the hint is cleared. Mirrors wlroots' bounded debounce.
-const DMABUF_FEEDBACK_DEBOUNCE_FRAMES: u8 = 30;
+/// How long a scanout candidate must persist before its preference is announced. Short bursts stay
+/// on composition, so flicker does not churn client feedback.
+const SCANOUT_ENGAGE_HOLD: Duration = Duration::from_millis(500);
 
-/// Bound on tracked output accumulators: modesets/rotations must not grow this map without limit.
-const MAX_DEBOUNCE_OUTPUTS: usize = 8;
+/// How long composition must persist before an announced scanout preference is withdrawn. Overlays
+/// (menus, OSD, switcher) usually last well under a second, and withdrawing the tranche makes a game
+/// rebuild its swapchain, so the drop side is deliberately slower than the restore side.
+const SCANOUT_DROP_HOLD: Duration = Duration::from_millis(1000);
+
+/// Bound on tracked per-output hold entries: modesets/rotations must not grow this map without limit.
+const MAX_HOLD_OUTPUTS: usize = 8;
+
+/// Time hysteresis for one output's scanout preference. Pure: each sample carries the monotonic
+/// time it was taken at, so every transition is testable without a clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ScanoutHold {
+    /// The scanout preference is currently announced for this output.
+    active: bool,
+    /// When the current run of samples disagreeing with `active` began.
+    run_start: Option<Duration>,
+    /// Time of the latest sample, used to evict the least recently seen output.
+    last_seen: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldEdge {
+    Unchanged,
+    Engaged,
+    Dropped,
+}
+
+impl ScanoutHold {
+    fn sample(&mut self, now: Duration, scanout: bool) -> HoldEdge {
+        self.last_seen = now;
+        if scanout == self.active {
+            // A sample that agrees with the announced state restarts the opposing run.
+            self.run_start = None;
+            return HoldEdge::Unchanged;
+        }
+        let started = *self.run_start.get_or_insert(now);
+        let needed = if self.active {
+            SCANOUT_DROP_HOLD
+        } else {
+            SCANOUT_ENGAGE_HOLD
+        };
+        if now.saturating_sub(started) < needed {
+            return HoldEdge::Unchanged;
+        }
+        self.active = scanout;
+        self.run_start = None;
+        if scanout {
+            HoldEdge::Engaged
+        } else {
+            HoldEdge::Dropped
+        }
+    }
+}
 
 /// Output identity for a scanout hint. Geometry and transform are part of the identity: changing
 /// either invalidates the old hint instead of letting a stale transform reach clients.
@@ -462,8 +514,7 @@ struct FeedbackState {
     primary_output: Option<ScanoutOutput>,
     hint_output: Option<ScanoutOutput>,
     pending_scanouts: PendingScanouts,
-    debounces: HashMap<ScanoutOutput, (u8, u64)>,
-    debounce_clock: u64,
+    holds: HashMap<ScanoutOutput, ScanoutHold>,
 }
 
 impl FeedbackState {
@@ -474,8 +525,7 @@ impl FeedbackState {
             primary_output: None,
             hint_output: None,
             pending_scanouts: PendingScanouts::new(),
-            debounces: HashMap::new(),
-            debounce_clock: 0,
+            holds: HashMap::new(),
         }
     }
 
@@ -496,83 +546,75 @@ impl FeedbackState {
         self.primary_output = None;
         self.hint_output = None;
         self.pending_scanouts.clear();
-        self.debounces.clear();
-        self.debounce_clock = 0;
+        self.holds.clear();
     }
 
-    fn debounce_for(&self, output: ScanoutOutput) -> u8 {
-        self.debounces.get(&output).map_or(0, |(count, _)| *count)
+    fn hold_active(&self, output: ScanoutOutput) -> bool {
+        self.holds.get(&output).is_some_and(|hold| hold.active)
     }
 
-    fn touch_debounce(&mut self, output: ScanoutOutput, count: u8) {
-        self.debounce_clock = self.debounce_clock.wrapping_add(1);
-        let used = self.debounce_clock;
-        self.debounces.insert(output, (count, used));
-        if self.debounces.len() > MAX_DEBOUNCE_OUTPUTS {
-            let mut oldest: Vec<_> = self
-                .debounces
-                .iter()
-                .map(|(key, (_, used))| (*used, *key))
-                .collect();
-            oldest.sort_unstable_by_key(|(used, _)| *used);
-            for (_, key) in oldest
-                .into_iter()
-                .take(self.debounces.len() - MAX_DEBOUNCE_OUTPUTS)
-            {
-                self.debounces.remove(&key);
-            }
+    fn touch_hold(&mut self, output: ScanoutOutput, hold: ScanoutHold) {
+        self.holds.insert(output, hold);
+        if self.holds.len() <= MAX_HOLD_OUTPUTS {
+            return;
+        }
+        // The announced hint's output is never evicted: losing its hold would silently drop the hint.
+        let hint = self.hint_output;
+        let mut oldest: Vec<_> = self
+            .holds
+            .iter()
+            .filter(|(key, _)| Some(**key) != hint)
+            .map(|(key, hold)| (hold.last_seen, *key))
+            .collect();
+        oldest.sort_unstable_by_key(|(seen, _)| *seen);
+        let excess = self.holds.len() - MAX_HOLD_OUTPUTS;
+        for (_, key) in oldest.into_iter().take(excess) {
+            self.holds.remove(&key);
         }
     }
 
-    /// A modeset/rotation reuses the output id with new geometry/transform: its old accumulator
-    /// must not survive. Other outputs keep theirs.
-    fn clear_stale_debounces(&mut self, output: ScanoutOutput) {
-        self.debounces
+    /// A modeset/rotation reuses the output id with new geometry/transform: its old hold must not
+    /// survive. Other outputs keep theirs.
+    fn clear_stale_holds(&mut self, output: ScanoutOutput) {
+        self.holds
             .retain(|key, _| key.id != output.id || *key == output);
     }
 
-    /// Restores the default snapshot without discarding other outputs' cached feedback or
-    /// accumulators: the next scanout burst can reinstall after the debounce bound again.
+    /// Restores the default snapshot without discarding other outputs' cached feedback or holds.
+    /// The next scanout run must re-engage for the full engage hold before the hint returns.
     fn clear_hint(&mut self) {
         self.snapshot = self.default_snapshot.clone();
         if let Some(output) = self.hint_output.take() {
-            self.debounces.remove(&output);
-            self.clear_stale_debounces(output);
+            self.holds.remove(&output);
+            self.clear_stale_holds(output);
         }
     }
 
-    fn note_scanout(&mut self, output: ScanoutOutput) {
+    fn note_scanout(&mut self, output: ScanoutOutput, now: Duration) {
         if self.primary_output != Some(output) {
             // Switching outputs clears the active hint, not the other outputs' cached feedback.
             self.clear_hint();
-            self.clear_stale_debounces(output);
+            self.clear_stale_holds(output);
         }
         self.primary_output = Some(output);
-        let count = self
-            .debounce_for(output)
-            .saturating_add(1)
-            .min(DMABUF_FEEDBACK_DEBOUNCE_FRAMES);
-        self.touch_debounce(output, count);
+        let mut hold = self.holds.get(&output).copied().unwrap_or_default();
+        hold.sample(now, true);
+        self.touch_hold(output, hold);
         self.install_pending(output);
     }
 
-    fn note_composited(&mut self, output: ScanoutOutput) {
-        let next = self.debounce_for(output).saturating_sub(1);
-        if next == 0 {
-            self.debounces.remove(&output);
-            // Only this output's hint is cleared; sibling outputs keep their accumulators.
-            if self.primary_output == Some(output) {
-                self.clear_hint();
-            }
-        } else {
-            self.touch_debounce(output, next);
+    fn note_composited(&mut self, output: ScanoutOutput, now: Duration) {
+        let mut hold = self.holds.get(&output).copied().unwrap_or_default();
+        let edge = hold.sample(now, false);
+        if edge == HoldEdge::Dropped && self.hint_output == Some(output) {
+            // Only this output's hint is withdrawn; sibling outputs keep their holds.
+            self.clear_hint();
         }
+        self.touch_hold(output, hold);
     }
 
     fn install(&mut self, output: ScanoutOutput, feedback: Arc<DmabufFeedback>) -> bool {
-        if self.primary_output != Some(output)
-            || self.debounce_for(output) < DMABUF_FEEDBACK_DEBOUNCE_FRAMES
-        {
+        if self.primary_output != Some(output) || !self.hold_active(output) {
             return false;
         }
         self.snapshot = Some(feedback);
@@ -592,8 +634,8 @@ impl FeedbackState {
     fn cache_scanout(&mut self, output: ScanoutOutput, feedback: Arc<DmabufFeedback>) -> bool {
         if self.primary_output != Some(output) {
             self.clear_hint();
-            self.debounces.remove(&output);
-            self.clear_stale_debounces(output);
+            self.holds.remove(&output);
+            self.clear_stale_holds(output);
         }
         self.primary_output = Some(output);
         self.pending_scanouts.insert(output, feedback);
@@ -624,17 +666,26 @@ fn with_feedback_state_mut<R>(f: impl FnOnce(&mut FeedbackState) -> R) -> R {
     f(&mut state)
 }
 
-/// Counts one frame where `output` was a scanout candidate. A new output identity (geometry,
-/// transform or id) drops the old hint immediately; otherwise the counter saturates at the bound.
-pub fn note_scanout_candidate(output: ScanoutOutput) {
-    with_feedback_state_mut(|state| state.note_scanout(output));
+/// Time origin for the hold clock. Samples are offsets from it, so they are monotonic.
+static HOLD_CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+fn hold_clock_now() -> Duration {
+    HOLD_CLOCK_ORIGIN.get_or_init(Instant::now).elapsed()
 }
 
-/// Counts one composited frame. The hint is cleared only when the counter reaches zero and the
-/// composited output is still the primary scanout output, so transient composition cannot thrash
-/// client feedback.
+/// Records one frame where `output` was a scanout candidate. The preference is announced only after
+/// `SCANOUT_ENGAGE_HOLD` of sustained scanout. A new output identity (geometry, transform or id)
+/// drops the old hint immediately.
+pub fn note_scanout_candidate(output: ScanoutOutput) {
+    let now = hold_clock_now();
+    with_feedback_state_mut(|state| state.note_scanout(output, now));
+}
+
+/// Records one composited frame. The announced hint is withdrawn only after `SCANOUT_DROP_HOLD` of
+/// sustained composition on that output, so a short overlay never makes clients rebuild swapchains.
 pub fn note_composited_frame(output: ScanoutOutput) {
-    with_feedback_state_mut(|state| state.note_composited(output));
+    let now = hold_clock_now();
+    with_feedback_state_mut(|state| state.note_composited(output, now));
 }
 
 /// Preferred buffer transform implied by the active scanout hint; `Normal` when no hint is active.
@@ -643,8 +694,8 @@ pub fn preferred_transform() -> Transform {
 }
 
 /// Caches a Scanout-preference snapshot built from the live renderer for `output`. Init/resume
-/// have no frames yet, so `note_scanout_candidate` installs it when the debounce bound is reached;
-/// a later runtime call with the bound already reached installs it immediately. Returns whether it
+/// have no frames yet, so `note_scanout_candidate` installs it once the engage hold is satisfied;
+/// a later runtime call with the engage hold already satisfied installs it immediately. Returns whether it
 /// was installed now; `false` leaves the default global snapshot in place. On error the previous
 /// snapshot and cached hint stay unchanged. The import generation is untouched: the renderer is
 /// unchanged, so cached textures remain valid.
@@ -686,7 +737,7 @@ pub fn install_scanout_feedback(
 }
 
 /// Caches the offload Scanout snapshot (audit S3): clients allocate on `render_device` and the
-/// output card gets a Scanout tranche limited to `plane_formats ∩ render_formats`. Same debounce and
+/// output card gets a Scanout tranche limited to `plane_formats ∩ render_formats`. Same hold and
 /// cache slot as `install_scanout_feedback`, so the caller must only use it once the offload pool
 /// can import client buffers (`settle_pending_with_pool`). Errors leave the previous snapshot alone.
 #[cfg_attr(not(feature = "multi-gpu"), allow(dead_code))]
@@ -714,7 +765,7 @@ pub fn install_offload_feedback(
 }
 
 /// Current feedback for per-surface preference updates: the default global snapshot from `init`/
-/// `refresh_feedback`, or the debounced Scanout snapshot installed by the DRM owner. `None` before
+/// `refresh_feedback`, or the time-held Scanout snapshot installed by the DRM owner. `None` before
 /// `init` and after a failed init. `DmabufFeedback` is an `Arc`-backed immutable snapshot in
 /// Smithay 0.7, so clones are cheap.
 pub fn current_feedback_snapshot() -> Option<Arc<DmabufFeedback>> {
@@ -986,16 +1037,17 @@ pub fn settle_pending_with_pool(
 mod tests {
     use std::os::fd::OwnedFd;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use smithay::backend::allocator::Modifier;
     use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
     use smithay::utils::Transform;
 
     use super::{
-        BufferKey, DMABUF_FEEDBACK_DEBOUNCE_FRAMES, DmabufFeedback, FeedbackState, ImportCache,
-        MAX_DEBOUNCE_OUTPUTS, MAX_PENDING_SCANOUTS, PendingScanouts, ScanoutOutput,
-        clear_feedback_snapshot, current_feedback_snapshot, default_feedback, filter_formats,
-        invalidate_cache, lock_import_state, scanout_feedback, store_feedback_snapshot,
+        BufferKey, DmabufFeedback, FeedbackState, HoldEdge, ImportCache, MAX_HOLD_OUTPUTS,
+        MAX_PENDING_SCANOUTS, PendingScanouts, ScanoutHold, ScanoutOutput, clear_feedback_snapshot,
+        current_feedback_snapshot, default_feedback, filter_formats, invalidate_cache,
+        lock_import_state, scanout_feedback, store_feedback_snapshot,
     };
     use smithay::backend::allocator::{Format, Fourcc};
 
@@ -1220,8 +1272,80 @@ mod tests {
         assert_eq!(cache.len(), 0);
     }
 
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    /// Feeds one sample per 16 ms frame from `from_ms` through `to_ms`, inclusive. The first sample
+    /// of a run is the run start, so a run of N ms needs samples spanning more than N ms.
+    fn run(
+        state: &mut FeedbackState,
+        output: ScanoutOutput,
+        scanout: bool,
+        from_ms: u64,
+        to_ms: u64,
+    ) {
+        for at in (from_ms..=to_ms).step_by(16) {
+            if scanout {
+                state.note_scanout(output, ms(at));
+            } else {
+                state.note_composited(output, ms(at));
+            }
+        }
+    }
+
     #[test]
-    fn scanout_hint_clears_after_debounce_returns_to_zero() {
+    fn engage_requires_five_hundred_ms_of_sustained_scanout() {
+        let mut hold = ScanoutHold::default();
+        assert_eq!(hold.sample(ms(0), true), HoldEdge::Unchanged);
+        assert_eq!(hold.sample(ms(499), true), HoldEdge::Unchanged);
+        assert!(!hold.active);
+        assert_eq!(hold.sample(ms(500), true), HoldEdge::Engaged);
+        assert!(hold.active);
+    }
+
+    #[test]
+    fn drop_requires_one_second_of_sustained_composition() {
+        let mut hold = ScanoutHold {
+            active: true,
+            ..ScanoutHold::default()
+        };
+        assert_eq!(hold.sample(ms(1000), false), HoldEdge::Unchanged);
+        assert_eq!(hold.sample(ms(1999), false), HoldEdge::Unchanged);
+        assert!(hold.active);
+        assert_eq!(hold.sample(ms(2000), false), HoldEdge::Dropped);
+        assert!(!hold.active);
+    }
+
+    #[test]
+    fn short_composition_burst_never_drops_an_announced_hint() {
+        let mut hold = ScanoutHold {
+            active: true,
+            ..ScanoutHold::default()
+        };
+        assert_eq!(hold.sample(ms(0), false), HoldEdge::Unchanged);
+        assert_eq!(hold.sample(ms(900), false), HoldEdge::Unchanged);
+        // Scanout returns and restarts the opposing run from zero.
+        assert_eq!(hold.sample(ms(950), true), HoldEdge::Unchanged);
+        assert_eq!(hold.sample(ms(1000), false), HoldEdge::Unchanged);
+        assert_eq!(hold.sample(ms(1900), false), HoldEdge::Unchanged);
+        assert!(hold.active);
+    }
+
+    #[test]
+    fn interrupted_scanout_does_not_engage_early() {
+        let mut hold = ScanoutHold::default();
+        assert_eq!(hold.sample(ms(0), true), HoldEdge::Unchanged);
+        assert_eq!(hold.sample(ms(400), false), HoldEdge::Unchanged);
+        // The composited sample restarted the engage run at 450, so 500 ms is not yet reached.
+        assert_eq!(hold.sample(ms(450), true), HoldEdge::Unchanged);
+        assert_eq!(hold.sample(ms(900), true), HoldEdge::Unchanged);
+        assert!(!hold.active);
+        assert_eq!(hold.sample(ms(950), true), HoldEdge::Engaged);
+    }
+
+    #[test]
+    fn scanout_hint_engages_after_hold_and_drops_after_sustained_composition() {
         let mut state = FeedbackState::new();
         state.set_default(
             default_feedback(
@@ -1231,19 +1355,39 @@ mod tests {
             .unwrap(),
         );
         let out = output(7, Transform::_90, 1920, 1080);
-        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
-            state.note_scanout(out);
-        }
+        run(&mut state, out, true, 0, 512);
         let scanout = Arc::new(preferred_feedback());
         assert!(state.install(out, scanout.clone()));
         assert_eq!(state.snapshot.as_ref(), Some(&scanout));
         assert_eq!(state.preferred_transform(), Transform::_90);
 
-        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
-            state.note_composited(out);
-        }
+        // Composition starts at 528; 992 ms of it is not enough to withdraw the hint.
+        run(&mut state, out, false, 528, 1520);
+        assert_eq!(state.hint_output, Some(out));
+        run(&mut state, out, false, 1536, 1536);
         assert_eq!(state.snapshot, state.default_snapshot);
         assert_eq!(state.preferred_transform(), Transform::Normal);
+    }
+
+    #[test]
+    fn short_overlay_keeps_the_scanout_hint() {
+        let mut state = FeedbackState::new();
+        state.set_default(
+            default_feedback(
+                0x0100_0080,
+                vec![format(Fourcc::Argb8888, Modifier::Linear)],
+            )
+            .unwrap(),
+        );
+        let out = output(7, Transform::_90, 1920, 1080);
+        state.cache_scanout(out, Arc::new(preferred_feedback()));
+        run(&mut state, out, true, 0, 512);
+        assert_eq!(state.hint_output, Some(out));
+        // An overlay composes for 864 ms, then scanout resumes before the drop hold is reached.
+        run(&mut state, out, false, 528, 1392);
+        run(&mut state, out, true, 1408, 1424);
+        assert_eq!(state.hint_output, Some(out));
+        assert_eq!(state.preferred_transform(), Transform::_90);
     }
 
     #[test]
@@ -1257,35 +1401,31 @@ mod tests {
             .unwrap(),
         );
         let old = output(7, Transform::_90, 1920, 1080);
-        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
-            state.note_scanout(old);
-        }
+        run(&mut state, old, true, 0, 512);
         assert!(state.install(old, Arc::new(preferred_feedback())));
         assert_eq!(state.preferred_transform(), Transform::_90);
 
         let changed = output(7, Transform::_270, 1920, 1080);
-        state.note_scanout(changed);
-        assert_eq!(state.debounce_for(changed), 1);
+        state.note_scanout(changed, ms(528));
         assert_eq!(state.primary_output, Some(changed));
         assert!(state.hint_output.is_none());
+        assert!(!state.hold_active(changed));
         assert_eq!(state.preferred_transform(), Transform::Normal);
 
-        for _ in 1..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
-            state.note_scanout(changed);
-        }
+        run(&mut state, changed, true, 544, 1056);
         assert!(state.install(changed, Arc::new(preferred_feedback())));
         assert_eq!(state.preferred_transform(), Transform::_270);
 
         let resized = output(7, Transform::_270, 1280, 720);
-        state.note_scanout(resized);
+        state.note_scanout(resized, ms(1072));
         assert_eq!(state.primary_output, Some(resized));
         assert!(state.hint_output.is_none());
-        assert_eq!(state.debounce_for(resized), 1);
+        assert!(!state.hold_active(resized));
         assert_eq!(state.preferred_transform(), Transform::Normal);
     }
 
     #[test]
-    fn cached_scanout_hint_installs_after_debounce_frames() {
+    fn cached_scanout_hint_installs_after_engage_hold() {
         let mut state = FeedbackState::new();
         state.set_default(
             default_feedback(
@@ -1304,23 +1444,17 @@ mod tests {
             state.default_snapshot.as_ref().unwrap()
         ));
 
-        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
-            state.note_scanout(out);
-        }
+        run(&mut state, out, true, 0, 512);
         assert_eq!(state.hint_output, Some(out));
         assert_eq!(state.preferred_transform(), Transform::_90);
 
-        state.note_composited(out);
+        run(&mut state, out, false, 528, 1520);
         assert_eq!(state.preferred_transform(), Transform::_90);
-        for _ in 1..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
-            state.note_composited(out);
-        }
+        run(&mut state, out, false, 1536, 1536);
         assert!(state.hint_output.is_none());
         assert_eq!(state.preferred_transform(), Transform::Normal);
 
-        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
-            state.note_scanout(out);
-        }
+        run(&mut state, out, true, 1552, 2064);
         assert_eq!(state.preferred_transform(), Transform::_90);
     }
 
@@ -1339,27 +1473,21 @@ mod tests {
         assert!(!state.cache_scanout(a, Arc::new(preferred_feedback())));
         assert!(!state.cache_scanout(b, Arc::new(preferred_feedback())));
 
-        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
-            state.note_scanout(a);
-        }
+        run(&mut state, a, true, 0, 512);
         assert_eq!(state.hint_output, Some(a));
         assert_eq!(state.preferred_transform(), Transform::_90);
 
-        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
-            state.note_scanout(b);
-        }
+        run(&mut state, b, true, 528, 1040);
         assert_eq!(state.hint_output, Some(b));
         assert_eq!(state.preferred_transform(), Transform::_270);
 
-        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
-            state.note_scanout(a);
-        }
+        run(&mut state, a, true, 1056, 1568);
         assert_eq!(state.hint_output, Some(a));
         assert_eq!(state.preferred_transform(), Transform::_90);
     }
 
     #[test]
-    fn interleaved_compositing_does_not_reset_another_outputs_debounce() {
+    fn interleaved_compositing_does_not_reset_another_outputs_hold() {
         let mut state = FeedbackState::new();
         state.set_default(
             default_feedback(
@@ -1373,12 +1501,12 @@ mod tests {
         state.cache_scanout(a, Arc::new(preferred_feedback()));
         state.cache_scanout(b, Arc::new(preferred_feedback()));
 
-        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
-            state.note_scanout(a);
-            state.note_composited(b);
+        for at in (0..=512).step_by(16) {
+            state.note_scanout(a, ms(at));
+            state.note_composited(b, ms(at));
         }
-        assert_eq!(state.debounce_for(a), DMABUF_FEEDBACK_DEBOUNCE_FRAMES);
-        assert_eq!(state.debounce_for(b), 0);
+        assert!(state.hold_active(a));
+        assert!(!state.hold_active(b));
         assert_eq!(state.hint_output, Some(a));
         assert_eq!(state.preferred_transform(), Transform::_90);
     }
@@ -1410,7 +1538,7 @@ mod tests {
     }
 
     #[test]
-    fn debounce_accumulators_stay_bounded_and_keep_active_hint() {
+    fn hold_accumulators_stay_bounded_and_keep_active_hint() {
         let mut state = FeedbackState::new();
         state.set_default(
             default_feedback(
@@ -1421,20 +1549,19 @@ mod tests {
         );
         let active = output(99, Transform::_90, 1920, 1080);
         state.cache_scanout(active, Arc::new(preferred_feedback()));
-        for id in 0..(MAX_DEBOUNCE_OUTPUTS as u64 + 4) {
-            state.note_scanout(output(id, Transform::Normal, 800, 600));
-            state.note_scanout(output(id, Transform::_180, 800, 600));
-        }
-        assert!(state.debounces.len() <= MAX_DEBOUNCE_OUTPUTS);
-        assert_eq!(
-            state.debounce_for(output(0, Transform::Normal, 800, 600)),
-            0
-        );
+        run(&mut state, active, true, 0, 512);
+        assert_eq!(state.hint_output, Some(active));
 
-        for _ in 0..DMABUF_FEEDBACK_DEBOUNCE_FRAMES {
-            state.note_scanout(active);
+        for id in 0..(MAX_HOLD_OUTPUTS as u64 + 4) {
+            let at = 600 + 2 * id;
+            state.note_scanout(output(id, Transform::Normal, 800, 600), ms(at));
+            state.note_scanout(output(id, Transform::_180, 800, 600), ms(at + 1));
         }
-        assert!(state.debounces.len() <= MAX_DEBOUNCE_OUTPUTS);
+        assert!(state.holds.len() <= MAX_HOLD_OUTPUTS);
+        assert!(!state.hold_active(output(0, Transform::Normal, 800, 600)));
+
+        run(&mut state, active, true, 1000, 1512);
+        assert!(state.holds.len() <= MAX_HOLD_OUTPUTS);
         assert_eq!(state.hint_output, Some(active));
         assert_eq!(state.preferred_transform(), Transform::_90);
     }

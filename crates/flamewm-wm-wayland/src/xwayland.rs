@@ -895,6 +895,20 @@ pub struct Unmanaged {
     /// windows), so this compositor-side rect is where it is drawn and hit-tested, scaled from its
     /// own size by [`Unmanaged::placed_stretch`].
     pub placed: Option<Rect>,
+    /// `(client probe, output rect)` of the last fullscreen evaluation that read X properties. A
+    /// placed window whose probe and output are unchanged skips the property round trip.
+    pub placement_key: Option<(Rect, Rect)>,
+}
+
+/// Whether an override-redirect placement must re-read its X properties. A placed window whose
+/// probe and output rect match the last evaluation keeps its placement without a round trip.
+fn placement_reread_needed(
+    last: Option<(Rect, Rect)>,
+    probe: Rect,
+    output: Rect,
+    placed: bool,
+) -> bool {
+    !(placed && last == Some((probe, output)))
 }
 
 impl Unmanaged {
@@ -1428,14 +1442,22 @@ impl State {
             geometry.size.h,
         );
         let placed = self.unmanaged[index].placed;
-        let size_is_output = {
-            let output = self.output_rect_for_xwindow(probe);
-            (output.w, output.h) == (probe.w, probe.h)
-        };
+        let output = self.output_rect_for_xwindow(probe);
+        let size_is_output = (output.w, output.h) == (probe.w, probe.h);
         if placed.is_none() && !size_is_output {
             return;
         }
+        // Unchanged geometry on an already placed window: no fullscreen property read per configure.
+        if !placement_reread_needed(
+            self.unmanaged[index].placement_key,
+            probe,
+            output,
+            placed.is_some(),
+        ) {
+            return;
+        }
         let next = self.or_fullscreen_placement(window);
+        self.unmanaged[index].placement_key = Some((probe, output));
         if next != placed {
             self.unmanaged[index].placed = next;
             self.request_redraw();
@@ -1556,6 +1578,7 @@ impl State {
             corner_radius,
             dock_band,
             placed,
+            placement_key: None,
         });
         if kind == Kind::Dock {
             self.reflow_if_work_area_changed();
@@ -2475,6 +2498,25 @@ mod request_dedup_tests {
         assert!(!forget_indexed_id(&mut index, 0x30, 7));
         assert_eq!(index.get(&0x30), Some(&8));
         assert!(forget_indexed_id(&mut index, 0x30, 8));
+    }
+
+    #[test]
+    fn placement_reread_skipped_only_when_placed_and_unchanged() {
+        use super::placement_reread_needed;
+        use crate::model::Rect;
+        let probe = Rect::new(0, 0, 1920, 1080);
+        let output = Rect::new(0, 0, 1920, 1080);
+        let key = Some((probe, output));
+        // Placed and identical to the last evaluation: no property read.
+        assert!(!placement_reread_needed(key, probe, output, true));
+        // Unplaced windows always re-evaluate, even with an identical key.
+        assert!(placement_reread_needed(key, probe, output, false));
+        // First evaluation, or a changed probe or output, must re-read.
+        assert!(placement_reread_needed(None, probe, output, true));
+        let moved = Rect::new(10, 0, 1920, 1080);
+        assert!(placement_reread_needed(key, moved, output, true));
+        let other_output = Rect::new(0, 0, 2560, 1440);
+        assert!(placement_reread_needed(key, probe, other_output, true));
     }
 
     #[test]

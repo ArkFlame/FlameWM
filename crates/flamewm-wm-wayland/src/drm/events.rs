@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::occlusion;
-use crate::model::{Rect, WindowId};
+use crate::model::{FullscreenPhase, Mode, Rect, WindowId};
 use crate::startup::{
     MAX_PAGEFLIP_RECOVERIES, PAGEFLIP_STALL, PAGEFLIP_STALL_WINDOW, StallAction, stall_action,
     stall_detail,
@@ -12,6 +12,8 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor::{
     SurfaceAttributes, SurfaceData, TraversalAction, with_surface_tree_downward,
 };
+use smithay::wayland::shell::wlr_layer::Layer;
+use std::collections::HashMap;
 
 /// Paints through the shared compositor if it is not already in use.
 ///
@@ -569,12 +571,139 @@ pub(super) fn remember_snap_outputs(names: Vec<String>) {
 /// `OCCLUDED_FRAME_INTERVAL` instead of one per refresh. Computed only when the scene was rebuilt;
 /// a cursor-only paint reuses the answer (`Drm::paint`), since the window stack did not change.
 pub(super) fn occluded_windows(state: &State) -> Vec<WindowId> {
-    let order: Vec<(WindowId, Rect)> = state
+    let order: Vec<(WindowId, Rect, bool)> = state
         .model
         .visible_top_first_iter()
-        .filter_map(|id| state.model.get(id).map(|window| (id, window.frame())))
+        .filter_map(|id| {
+            state
+                .model
+                .get(id)
+                .map(|window| (id, window.frame(), window.material.0 >= OPAQUE_PERCENT))
+        })
         .collect();
-    occlusion::occluded(&order)
+    let plain: Vec<(WindowId, Rect)> = order.iter().map(|&(id, rect, _)| (id, rect)).collect();
+    let covered = occlusion::occluded(&plain);
+    // A cover that is translucent does not hide what is under it, so only opaque covers count.
+    order
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &(id, rect, _))| {
+            (covered.contains(&id) && covered_by_opaque_above(&order[..index], rect)).then_some(id)
+        })
+        .collect()
+}
+
+/// Opacity percentage at or above which a window is treated as opaque (`material.0`, 100 by default).
+const OPAQUE_PERCENT: u8 = 100;
+
+/// Whether `rect` lies inside one opaque window of `above` (topmost first, `(frame, opaque)`).
+/// Translucent, partially overlapping and empty covers do not count. Pure, so it is unit tested.
+#[must_use]
+fn covered_by_opaque_above(above: &[(WindowId, Rect, bool)], rect: Rect) -> bool {
+    above
+        .iter()
+        .any(|&(_, outer, opaque)| opaque && occlusion::covers(outer, rect))
+}
+
+/// Paints a covered toplevel may go unanswered before it is throttled, so a window that was just
+/// uncovered or re-stacked never waits a full occluded interval for its next frame.
+const COVER_GRACE_FRAMES: u32 = 30;
+
+/// What the covered-throttle decision sees for one toplevel on this pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ThrottleFacts {
+    /// Fully covered by one opaque window above it (see [`occluded_windows`]).
+    pub covered: bool,
+    /// Fullscreen, or on its way to or from fullscreen: a game or video is never throttled.
+    pub fullscreen: bool,
+    /// The keyboard-focused toplevel: the user is looking at it.
+    pub focused: bool,
+    /// A popup is open, or a Top/Overlay layer surface overlaps its frame: those draw over it.
+    pub overlay_above: bool,
+}
+
+/// One step of the covered-throttle decision for one toplevel. Returns `(throttled, next_streak)`.
+/// Any fact that means "visible" resets the streak to zero, which un-throttles at once. A covered
+/// window is throttled only after `COVER_GRACE_FRAMES` consecutive covered passes.
+#[must_use]
+pub(super) fn covered_throttle_step(facts: ThrottleFacts, streak: u32) -> (bool, u32) {
+    if !facts.covered || facts.fullscreen || facts.focused || facts.overlay_above {
+        return (false, 0);
+    }
+    let next = streak.saturating_add(1);
+    (next > COVER_GRACE_FRAMES, next)
+}
+
+thread_local! {
+    /// Consecutive covered passes per toplevel, keyed by window. Rebuilt on every pass so an entry for a
+    /// window that is gone, hidden or uncovered drops out.
+    static COVER_STREAKS: RefCell<HashMap<WindowId, u32>> = RefCell::new(HashMap::new());
+}
+
+/// The covered toplevels (managed and X11) that are throttled this pass, after the grace and the
+/// visibility exceptions. Updates the per-window streaks, so call it once per pass.
+fn covered_throttled_ids(state: &State, covered: &[WindowId]) -> Vec<WindowId> {
+    let popups_open = state.toplevels.iter().any(|(_, top)| {
+        PopupManager::popups_for_surface(top.wl_surface())
+            .next()
+            .is_some()
+    });
+    let ids: Vec<WindowId> = state
+        .toplevels
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(state.x11.iter().map(|(id, _)| *id))
+        .collect();
+    let previous = COVER_STREAKS.with(|cell| cell.borrow().clone());
+    let mut next = HashMap::new();
+    let mut throttled = Vec::new();
+    for id in ids {
+        let is_covered = covered.contains(&id);
+        let Some(window) = state.model.get(id) else {
+            continue;
+        };
+        let facts = ThrottleFacts {
+            covered: is_covered,
+            fullscreen: window.mode == Mode::Fullscreen
+                || window.fullscreen_phase != FullscreenPhase::Windowed,
+            focused: state.focused == Some(id),
+            overlay_above: is_covered
+                && (popups_open || layer_overlaps_frame(state, window.frame())),
+        };
+        let streak = previous.get(&id).copied().unwrap_or(0);
+        let (is_throttled, streak) = covered_throttle_step(facts, streak);
+        if streak > 0 {
+            next.insert(id, streak);
+        }
+        if is_throttled {
+            throttled.push(id);
+        }
+    }
+    COVER_STREAKS.with(|cell| *cell.borrow_mut() = next);
+    throttled
+}
+
+/// Whether a Top or Overlay layer surface on any layout output overlaps `frame` (layout coordinates).
+fn layer_overlaps_frame(state: &State, frame: Rect) -> bool {
+    layer_outputs(&state.output, state.output_handles.as_slice()).any(|layer_output| {
+        let origin = state.output_rect_on(&layer_output.name());
+        let map = layer_map_for_output(layer_output);
+        map.layers()
+            .filter(|layer| matches!(layer.layer(), Layer::Top | Layer::Overlay))
+            .any(|surface| {
+                map.layer_geometry(surface).is_some_and(|geometry| {
+                    rects_overlap(
+                        frame,
+                        Rect {
+                            x: origin.x + geometry.loc.x,
+                            y: origin.y + geometry.loc.y,
+                            w: geometry.size.w,
+                            h: geometry.size.h,
+                        },
+                    )
+                })
+            })
+    })
 }
 
 /// CLOCK_MONOTONIC stamp shared with `presentation_scale`'s `wp_presentation` feedback. Wall clock
@@ -716,6 +845,7 @@ pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
 pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: Option<&[Rect]>) {
     let time = callback_time();
     let output = &state.output;
+    let throttled = covered_throttled_ids(state, covered);
     // Each surface is answered against the output it is homed on, paced by that output's own
     // refresh: `send_frames_surface_tree` only answers surfaces whose scan-out output equals the
     // output passed in, so a secondary-output window must not be sent against the primary.
@@ -728,7 +858,7 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: 
         }
         let surface = top.wl_surface();
         let on = state.output_handle_of(surface);
-        let throttle = toplevel_throttle(covered.contains(id), output_millihertz(&on));
+        let throttle = toplevel_throttle(throttled.contains(id), output_millihertz(&on));
         send_frames_surface_tree(surface, &on, time, throttle, |_, _| Some(on.clone()));
         for (popup, _) in PopupManager::popups_for_surface(surface) {
             send_frames_surface_tree(popup.wl_surface(), &on, time, throttle, |_, _| {
@@ -740,7 +870,7 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: 
         if !answered(seen_frame(state, *id)?, answer) {
             return None;
         }
-        Some((covered.contains(id), window.wl_surface()?))
+        Some((throttled.contains(id), window.wl_surface()?))
     });
     let unmanaged_x11 = state
         .unmanaged
@@ -965,5 +1095,129 @@ mod tests {
         let second = callback_time();
         assert!(second >= first, "monotonic clock never steps backwards");
         assert!(first > std::time::Duration::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod cover_throttle_tests {
+    use super::{
+        COVER_GRACE_FRAMES, ThrottleFacts, covered_by_opaque_above, covered_throttle_step,
+    };
+    use crate::model::Rect;
+
+    const BIG: Rect = Rect::new(0, 0, 1000, 800);
+    const SMALL: Rect = Rect::new(100, 100, 200, 200);
+
+    fn covered_facts() -> ThrottleFacts {
+        ThrottleFacts {
+            covered: true,
+            fullscreen: false,
+            focused: false,
+            overlay_above: false,
+        }
+    }
+
+    /// Runs `facts` for `passes` consecutive passes from streak zero and returns the last decision.
+    fn run(facts: ThrottleFacts, passes: u32) -> (bool, u32) {
+        let mut streak = 0;
+        let mut last = (false, 0);
+        for _ in 0..passes {
+            last = covered_throttle_step(facts, streak);
+            streak = last.1;
+        }
+        last
+    }
+
+    #[test]
+    fn uncovered_window_is_never_throttled_and_keeps_no_streak() {
+        let facts = ThrottleFacts {
+            covered: false,
+            ..covered_facts()
+        };
+        assert_eq!(run(facts, 500), (false, 0));
+    }
+
+    #[test]
+    fn covered_window_gets_the_full_grace_before_throttling() {
+        let facts = covered_facts();
+        let mut streak = 0;
+        for pass in 1..=COVER_GRACE_FRAMES {
+            let (throttled, next) = covered_throttle_step(facts, streak);
+            assert!(!throttled, "pass {pass} is still inside the grace");
+            streak = next;
+        }
+        let (throttled, _) = covered_throttle_step(facts, streak);
+        assert!(throttled, "the pass after the grace is throttled");
+    }
+
+    #[test]
+    fn fullscreen_is_never_throttled_even_when_covered() {
+        let facts = ThrottleFacts {
+            fullscreen: true,
+            ..covered_facts()
+        };
+        assert_eq!(run(facts, 500), (false, 0));
+    }
+
+    #[test]
+    fn focused_window_is_never_throttled_even_when_covered() {
+        let facts = ThrottleFacts {
+            focused: true,
+            ..covered_facts()
+        };
+        assert_eq!(run(facts, 500), (false, 0));
+    }
+
+    #[test]
+    fn focus_un_throttles_at_once_and_clears_the_streak() {
+        // Deep into the throttle, the window takes focus: the very next pass is unthrottled.
+        let (throttled, streak) = run(covered_facts(), COVER_GRACE_FRAMES + 50);
+        assert!(throttled);
+        let focused = ThrottleFacts {
+            focused: true,
+            ..covered_facts()
+        };
+        assert_eq!(covered_throttle_step(focused, streak), (false, 0));
+    }
+
+    #[test]
+    fn overlay_above_disables_the_throttle() {
+        let facts = ThrottleFacts {
+            overlay_above: true,
+            ..covered_facts()
+        };
+        assert_eq!(run(facts, 500), (false, 0));
+    }
+
+    #[test]
+    fn a_window_that_is_raised_again_restarts_its_grace() {
+        let (throttled, streak) = run(covered_facts(), COVER_GRACE_FRAMES + 5);
+        assert!(throttled);
+        let raised = ThrottleFacts {
+            covered: false,
+            ..covered_facts()
+        };
+        assert_eq!(covered_throttle_step(raised, streak), (false, 0));
+        // Covered again: the grace counts from zero, not from the old streak.
+        assert_eq!(covered_throttle_step(covered_facts(), 0), (false, 1));
+    }
+
+    #[test]
+    fn translucent_cover_does_not_count_as_covering() {
+        let above = [(1, BIG, false)];
+        assert!(!covered_by_opaque_above(&above, SMALL));
+    }
+
+    #[test]
+    fn opaque_cover_counts_and_partial_overlap_does_not() {
+        assert!(covered_by_opaque_above(&[(1, BIG, true)], SMALL));
+        let poking = Rect::new(900, 100, 200, 200);
+        assert!(!covered_by_opaque_above(&[(1, BIG, true)], poking));
+    }
+
+    #[test]
+    fn a_translucent_cover_above_an_opaque_one_still_leaves_the_opaque_cover() {
+        let above = [(1, SMALL, false), (2, BIG, true)];
+        assert!(covered_by_opaque_above(&above, Rect::new(150, 150, 50, 50)));
     }
 }

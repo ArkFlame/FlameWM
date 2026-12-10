@@ -44,6 +44,164 @@ pub(super) fn to_api_rect(rect: crate::model::Rect) -> Rect {
     }
 }
 
+/// The snapshot state a window reports: minimized wins over its layout mode.
+pub(super) fn window_state_of(minimized: bool, mode: WindowMode) -> WindowState {
+    match (minimized, mode) {
+        (true, _) => WindowState::Minimized,
+        (false, WindowMode::Maximized) => WindowState::Maximized,
+        (false, WindowMode::Fullscreen) => WindowState::Fullscreen,
+        (false, WindowMode::Normal | WindowMode::Snapped(_)) => WindowState::Normal,
+    }
+}
+
+/// How much of the mirror a comparison covers. `Structural` skips the fields that move during a
+/// drag, a resize or a pointer motion (geometry, titles, app ids, pointer). Every field the shell
+/// uses to decide what is on screen (window set, focus, state, workspace, output) is still compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MirrorScope {
+    Full,
+    Structural,
+}
+
+/// Compares the live state against `prev` without building or cloning a snapshot. `false` only
+/// means a rebuild is needed; it never means the mirror changed.
+pub(super) fn mirror_matches(prev: &Mirror, state: &State, scope: MirrorScope) -> bool {
+    let full = scope == MirrorScope::Full;
+    let pointer = (state.pointer.x as i32, state.pointer.y as i32);
+    let scalars = prev.output == to_api_rect(state.output_rect())
+        && prev.work_area == to_api_rect(state.work_area())
+        && prev.workspace_count == state.model.workspace_count()
+        && prev.active_workspace == state.model.current_workspace()
+        && prev.session_locked == state.session_locked
+        && (!full || prev.pointer == pointer);
+    if !scalars {
+        return false;
+    }
+    let focused = state.focused;
+    let managed = state.model.managed();
+    managed.len() == prev.windows.len()
+        && managed
+            .iter()
+            .zip(prev.windows.iter())
+            .all(|(window, snap)| {
+                snap.reference.id == window.id
+                    && snap.state == window_state_of(window.minimized, window.mode)
+                    && snap.focused == (focused == Some(window.id))
+                    && snap.workspace.index == window.workspace as i32
+                    && (!full
+                        || (snap.outer_geometry == to_api_rect(window.frame())
+                            && snap.restore_geometry == to_api_rect(window.restore)
+                            && toplevel_metadata_matches(
+                                state,
+                                window.id,
+                                &snap.title,
+                                snap.app_id.as_str(),
+                            )))
+            })
+}
+
+/// Non-allocating twin of `toplevel_metadata`: true when the live title and app id equal the given ones.
+fn toplevel_metadata_matches(state: &State, id: WindowId, title: &str, app_id: &str) -> bool {
+    if let Some(top) = state.toplevel(id) {
+        return compositor::with_states(top.wl_surface(), |states| {
+            states.data_map.get::<XdgToplevelSurfaceData>().map_or(
+                title.is_empty() && app_id.is_empty(),
+                |data| {
+                    let data = data
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    data.title.as_deref().unwrap_or("") == title
+                        && data.app_id.as_deref().unwrap_or("") == app_id
+                },
+            )
+        });
+    }
+    state
+        .x11
+        .iter()
+        .find(|(wid, _)| *wid == id)
+        .map_or(title.is_empty() && app_id.is_empty(), |(_, window)| {
+            window.title() == title && window.class() == app_id
+        })
+}
+
+/// True when the focused window is a visible fullscreen client, i.e. something is presenting.
+pub(super) fn fullscreen_presenting(state: &State) -> bool {
+    let Some(focused) = state.focused else {
+        return false;
+    };
+    state.model.managed().iter().any(|window| {
+        window.id == focused && !window.minimized && matches!(window.mode, WindowMode::Fullscreen)
+    })
+}
+
+/// What `sync` must do for one loop turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MirrorPlan {
+    /// The snapshot already matches the state: nothing to build.
+    Current,
+    /// A fullscreen client is presenting and only fields that move with pointer or geometry differ.
+    /// The snapshot stays as it is until a structural change or the presentation ends.
+    Deferred,
+    /// Something the shell reads changed: build once and publish.
+    Rebuild,
+}
+
+/// Decides the sync action from the three comparison results. `structural` is only meaningful when
+/// `presenting` is true and `full` is false.
+pub(super) const fn mirror_plan(full: bool, presenting: bool, structural: bool) -> MirrorPlan {
+    if full {
+        MirrorPlan::Current
+    } else if presenting && structural {
+        MirrorPlan::Deferred
+    } else {
+        MirrorPlan::Rebuild
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimized_wins_over_mode() {
+        assert!(matches!(
+            window_state_of(true, WindowMode::Fullscreen),
+            WindowState::Minimized
+        ));
+        assert!(matches!(
+            window_state_of(false, WindowMode::Maximized),
+            WindowState::Maximized
+        ));
+        assert!(matches!(
+            window_state_of(false, WindowMode::Fullscreen),
+            WindowState::Fullscreen
+        ));
+        assert!(matches!(
+            window_state_of(false, WindowMode::Normal),
+            WindowState::Normal
+        ));
+    }
+
+    #[test]
+    fn unchanged_state_builds_nothing() {
+        assert_eq!(mirror_plan(true, false, false), MirrorPlan::Current);
+        assert_eq!(mirror_plan(true, true, true), MirrorPlan::Current);
+    }
+
+    #[test]
+    fn presenting_defers_only_non_structural_changes() {
+        assert_eq!(mirror_plan(false, true, true), MirrorPlan::Deferred);
+        assert_eq!(mirror_plan(false, true, false), MirrorPlan::Rebuild);
+    }
+
+    #[test]
+    fn not_presenting_rebuilds_on_any_change() {
+        assert_eq!(mirror_plan(false, false, true), MirrorPlan::Rebuild);
+        assert_eq!(mirror_plan(false, false, false), MirrorPlan::Rebuild);
+    }
+}
+
 /// Reads the compositor state into the engine's mirror.
 ///
 /// `workspace_revision` is passed in (not derived) so the engine can advance it when the topology
@@ -57,13 +215,7 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
         .iter()
         .map(|window| {
             let (title, app_id) = toplevel_metadata(state, window.id);
-            let minimized = window.minimized;
-            let window_state = match (minimized, window.mode) {
-                (true, _) => WindowState::Minimized,
-                (false, WindowMode::Maximized) => WindowState::Maximized,
-                (false, WindowMode::Fullscreen) => WindowState::Fullscreen,
-                (false, WindowMode::Normal | WindowMode::Snapped(_)) => WindowState::Normal,
-            };
+            let window_state = window_state_of(window.minimized, window.mode);
             WindowSnapshot {
                 reference: WindowRef {
                     id: window.id,
@@ -109,6 +261,20 @@ impl Service {
     /// workspaces is an announcement the pager must receive, so the revision is part of the mirror
     /// comparison instead of a value a reader derives on demand.
     pub(super) fn sync(&self, state: &State) -> bool {
+        // Cheap, non-allocating checks first: `turn` and `after_dispatch` both call this, so an
+        // unchanged mirror costs one scan and no build. While a fullscreen client presents, geometry,
+        // titles and pointer changes are deferred; structural changes still rebuild at once.
+        let plan = {
+            let previous = self.mirror.borrow();
+            let full = mirror_matches(&previous, state, MirrorScope::Full);
+            let presenting = !full && fullscreen_presenting(state);
+            let structural =
+                presenting && mirror_matches(&previous, state, MirrorScope::Structural);
+            mirror_plan(full, presenting, structural)
+        };
+        if plan != MirrorPlan::Rebuild {
+            return false;
+        }
         // Compare the two workspace fields the revision tracks without cloning every window
         // snapshot, and patch the revision into the one built mirror instead of building twice.
         let mut next = build_mirror(state, self.workspace_revision.get());

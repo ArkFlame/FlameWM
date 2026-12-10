@@ -119,6 +119,48 @@ pub fn scanout_kind(path: CursorPath) -> Kind {
     }
 }
 
+/// Every standard shape `CursorIcon` names. Decoded at startup by [`Cursors::prewarm`], so a shape
+/// change (entering or leaving a game, a resize border, a text field) never reads or decodes a theme
+/// file on the frame path. `CursorIcon` is non-exhaustive: a shape missing here still loads lazily.
+const PREWARM_SHAPES: &[CursorIcon] = &[
+    CursorIcon::Default,
+    CursorIcon::ContextMenu,
+    CursorIcon::Help,
+    CursorIcon::Pointer,
+    CursorIcon::Progress,
+    CursorIcon::Wait,
+    CursorIcon::Cell,
+    CursorIcon::Crosshair,
+    CursorIcon::Text,
+    CursorIcon::VerticalText,
+    CursorIcon::Alias,
+    CursorIcon::Copy,
+    CursorIcon::Move,
+    CursorIcon::NoDrop,
+    CursorIcon::NotAllowed,
+    CursorIcon::Grab,
+    CursorIcon::Grabbing,
+    CursorIcon::EResize,
+    CursorIcon::NResize,
+    CursorIcon::NeResize,
+    CursorIcon::NwResize,
+    CursorIcon::SResize,
+    CursorIcon::SeResize,
+    CursorIcon::SwResize,
+    CursorIcon::WResize,
+    CursorIcon::EwResize,
+    CursorIcon::NsResize,
+    CursorIcon::NeswResize,
+    CursorIcon::NwseResize,
+    CursorIcon::ColResize,
+    CursorIcon::RowResize,
+    CursorIcon::AllScroll,
+    CursorIcon::ZoomIn,
+    CursorIcon::ZoomOut,
+    CursorIcon::DndAsk,
+    CursorIcon::AllResize,
+];
+
 /// One decoded cursor image, uploaded once and reused for every frame.
 struct Named {
     buffer: MemoryRenderBuffer,
@@ -155,7 +197,7 @@ impl Cursors {
         if name != "default" {
             themes.push(xcursor::CursorTheme::load("default"));
         }
-        Self {
+        let mut cursors = Self {
             themes,
             size,
             named: HashMap::new(),
@@ -163,6 +205,33 @@ impl Cursors {
             path: CursorPath::Hardware,
             kind: scanout_kind(CursorPath::Hardware),
             path_decided: false,
+        };
+        cursors.prewarm();
+        cursors
+    }
+
+    /// Decodes every standard shape into the cache now, so the frame path only ever reads the cache.
+    /// Work is bounded by `PREWARM_SHAPES` (a few dozen small theme files, once per theme). A shape
+    /// the theme lacks is recorded as a miss, exactly as a lazy lookup would, and is not retried.
+    /// Shapes already cached are skipped, so calling it again is cheap.
+    pub fn prewarm(&mut self) {
+        let mut missing = 0usize;
+        for &icon in PREWARM_SHAPES {
+            if self.named.contains_key(&icon) {
+                continue;
+            }
+            let loaded = self
+                .themes
+                .iter()
+                .find_map(|theme| load(theme, icon, self.size));
+            missing += usize::from(loaded.is_none());
+            self.named.insert(icon, loaded);
+        }
+        if missing > 0 {
+            eprintln!(
+                "flamewm-wayland: {missing} of {} standard cursor shapes missing from the theme; they fall back to the default arrow",
+                PREWARM_SHAPES.len()
+            );
         }
     }
 
@@ -489,6 +558,33 @@ mod tests {
         // A later output with a plane does not flip the decision or log again.
         assert_eq!(cursors.decide_path(None, true), None);
         assert_eq!(cursors.path(), CursorPath::Software);
+    }
+
+    #[test]
+    fn prewarm_shapes_are_distinct_and_bounded() {
+        let mut seen = std::collections::HashSet::new();
+        for icon in PREWARM_SHAPES {
+            assert!(seen.insert(*icon), "{} listed twice", icon.name());
+        }
+        assert_eq!(PREWARM_SHAPES.len(), 36, "every CursorIcon standard shape");
+    }
+
+    #[test]
+    fn prewarm_caches_every_shape_once_even_with_no_theme() {
+        let mut cursors = Cursors {
+            themes: vec![xcursor::CursorTheme::load("flamewm-no-such-theme")],
+            size: DEFAULT_SIZE,
+            named: HashMap::new(),
+            fallback: fallback_arrow(),
+            path: CursorPath::Hardware,
+            kind: scanout_kind(CursorPath::Hardware),
+            path_decided: false,
+        };
+        cursors.prewarm();
+        assert_eq!(cursors.named.len(), PREWARM_SHAPES.len());
+        // A second pass finds everything cached and does not grow the cache.
+        cursors.prewarm();
+        assert_eq!(cursors.named.len(), PREWARM_SHAPES.len());
     }
 
     #[test]

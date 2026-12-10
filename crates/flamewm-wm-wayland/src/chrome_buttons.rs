@@ -209,6 +209,48 @@ fn paint_rounded_rect(
     }
 }
 
+/// Every glyph colour `paint_control` can ask for under `ink`: each control kind in each pointer
+/// state. Deduplicated, so the set is at most three colours for the shipped recipes.
+pub(crate) fn glyph_colors_for(ink: flamewm_skin::palette::Palette) -> Vec<u32> {
+    let mut colors = Vec::with_capacity(9);
+    for kind in [
+        ControlKind::Minimize,
+        ControlKind::Maximize,
+        ControlKind::Close,
+    ] {
+        for state in [
+            ControlState::Rest,
+            ControlState::Hover,
+            ControlState::Pressed,
+        ] {
+            let glyph = control_colors(kind, state, ink).glyph.0;
+            if !colors.contains(&glyph) {
+                colors.push(glyph);
+            }
+        }
+    }
+    colors
+}
+
+/// Rasterises every glyph the titlebar can paint at `edge` under the current ink, so the first hover,
+/// press or theme switch never runs the SVG rasteriser on the frame path. Bounded: four roles times
+/// the few colours from [`glyph_colors_for`], well under the cache limit. Call at startup and whenever
+/// the titlebar ink changes; repeated calls find the entries cached and do no work.
+#[allow(dead_code)] // Call site lives in render/state; remove this attribute once it is wired.
+pub(crate) fn prewarm_glyphs(edge: u32) {
+    let ink = titlebar_ink();
+    for role in [
+        WindowControlRole::Minimize,
+        WindowControlRole::Maximize,
+        WindowControlRole::Restore,
+        WindowControlRole::Close,
+    ] {
+        for rgb in glyph_colors_for(ink) {
+            let _ = glyph_pixels(role, edge, rgb);
+        }
+    }
+}
+
 /// Breeze control glyph rasterised in `rgb` (cached per role, edge and colour).
 fn glyph_pixels(role: WindowControlRole, edge: u32, rgb: u32) -> Option<std::sync::Arc<[u8]>> {
     use std::collections::HashMap;
@@ -246,6 +288,25 @@ mod tests {
     fn px(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
         let at = (y * W + x) * 4;
         [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+    }
+
+    #[test]
+    fn glyph_colors_are_deduplicated_and_cover_the_close_glyph() {
+        let ink = flamewm_skin::palette::ink_palette_on(flamewm_skin::palette::Rgb(0x202020));
+        let colors = glyph_colors_for(ink);
+        assert!(
+            colors.len() <= 3,
+            "at most rest, hover/pressed and close glyph colours"
+        );
+        let mut unique = colors.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), colors.len(), "no colour listed twice");
+        assert!(colors.contains(&ink.text.0), "rest glyph colour is the ink");
+        assert!(
+            colors.contains(&flamewm_skin::palette::TEXT.0),
+            "close hover and pressed glyph colour is present"
+        );
     }
 
     #[test]
