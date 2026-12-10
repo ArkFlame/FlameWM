@@ -119,6 +119,13 @@ _flamewm_conc="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-c
 if [[ -r "$_flamewm_conc" ]]; then . "$_flamewm_conc"; fi
 if [[ "$(type -t session_is_chain_child)" != function ]]; then
     printf 'flamewm-wayland-session: concurrency helper missing or unreadable: %s\n' "$_flamewm_conc" >&2
+    _flamewm_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+    _flamewm_log="${XDG_CACHE_HOME:-$HOME/.cache}/flamewm"
+    mkdir -p "$_flamewm_log" 2>/dev/null
+    printf '%s flamewm-wayland-session: FATAL concurrency helper missing: %s (reinstall the flamewm package)\n' "$(date '+%F %T')" "$_flamewm_conc" >> "$_flamewm_log/wayland-session.log" 2>/dev/null
+    if [[ -x "$_flamewm_dir/flamewm-session-recovery" ]]; then
+        "$_flamewm_dir/flamewm-session-recovery" --reason helper_missing --detail "missing $_flamewm_conc; reinstall flamewm. Log: $_flamewm_log/wayland-session.log" || true
+    fi
     exit 78
 fi
 

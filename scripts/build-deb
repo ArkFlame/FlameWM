@@ -192,7 +192,7 @@ grep -F './usr/share/wayland-sessions/flamewm-wayland.desktop' <<<"$deb_contents
 # scripts/xephyr hides this, so assert both the binary and its launcher here.
 for required in './usr/bin/flamewm-terminal' './usr/share/applications/flamewm-terminal.desktop' \
     './usr/bin/flamewm-doctor' './usr/bin/flamewm-startx' \
-    './usr/libexec/flamewm/flamewm-session-wrapper' './usr/libexec/flamewm/flamewm-wayland-session' './usr/libexec/flamewm/flamewm-session-recovery' \
+    './usr/libexec/flamewm/flamewm-session-wrapper' './usr/libexec/flamewm/flamewm-wayland-session' './usr/libexec/flamewm/flamewm-session-recovery' './usr/libexec/flamewm/flamewm-session-concurrency.sh' './usr/libexec/flamewm/flamewm-session-systemd.sh' \
     './etc/pam.d/flamewm-lock' './usr/share/flamewm/flamewm-mimeapps.list'; do
     grep -F "$required" <<<"$deb_contents" >/dev/null \
         || fail "native Terminal payload missing from package: $required"

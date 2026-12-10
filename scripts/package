@@ -183,6 +183,8 @@ install -d -m 0755 "$STAGE$LIBEXECDIR"
 install -m 0755 "$ROOT/scripts/flamewm-session-wrapper" "$STAGE$LIBEXECDIR/flamewm-session-wrapper"
 install -m 0755 "$ROOT/scripts/flamewm-wayland-session" "$STAGE$LIBEXECDIR/flamewm-wayland-session"
 install -m 0755 "$ROOT/scripts/flamewm-session-recovery" "$STAGE$LIBEXECDIR/flamewm-session-recovery"
+install -m 0755 "$ROOT/scripts/flamewm-session-concurrency.sh" "$STAGE$LIBEXECDIR/flamewm-session-concurrency.sh"
+install -m 0755 "$ROOT/scripts/flamewm-session-systemd.sh" "$STAGE$LIBEXECDIR/flamewm-session-systemd.sh"
 install -m 0755 "$ROOT/tools/flamewm_desktop_services.py" "$STAGE$LIBEXECDIR/flamewm-desktop-services"
 # Desktop-specific portal backend configuration: never override the user's
 # ~/.config/xdg-desktop-portal preferences or the system's KDE configuration.
