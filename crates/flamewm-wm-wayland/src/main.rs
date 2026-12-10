@@ -122,6 +122,7 @@ mod startup_diag;
 mod state;
 mod transient;
 mod virtual_output;
+mod watchdog;
 mod xwayland;
 
 // Fault-injection tests for the backend fallback decision; the file exists before this declaration.
@@ -676,7 +677,18 @@ fn run() -> Result<i32, Box<dyn Error>> {
     // read as "something is on screen" — that is `stage=presented`, reported by the tty backend when
     // the first flip completes.
     stage_line(Stage::Ready, StageStatus::Ok, "backend_init");
+    // Freeze recovery: an idle loop with no sources still beats once a second, so only a loop that
+    // stops dispatching goes stale. The per-iteration beat below carries the normal liveness signal.
+    handle.insert_source(
+        Timer::from_duration(watchdog::CHECK_INTERVAL),
+        |_, (), _state| {
+            watchdog::beat();
+            TimeoutAction::ToDuration(watchdog::CHECK_INTERVAL)
+        },
+    )?;
+    watchdog::start();
     let result = event_loop.run(None, &mut state, |state| {
+        watchdog::beat();
         let flush_span = profile::wayland_flush();
         let _ = state.display.flush_clients();
         drop(flush_span);

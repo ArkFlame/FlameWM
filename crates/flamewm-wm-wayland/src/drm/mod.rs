@@ -955,6 +955,8 @@ impl Drm {
     ///
     /// Only a logind `PauseDevice` for the scanout card (or [`finish`]) reaches this.
     fn quiesce(&mut self) {
+        // A paused session is intentional: the freeze watchdog must not abort it.
+        crate::watchdog::set_suspended(true);
         // Queued imports are failed at the paint gate, which owns `State`; quiesce has no State.
         self.retry_scheduled = false;
         self.scene = None;
@@ -1001,6 +1003,8 @@ impl Drm {
     /// One scheduling pass: plans every output, paints the ones that need it, writes a pending
     /// dump and sends frame callbacks. Idle outputs paint nothing.
     fn paint(&mut self, state: &mut State, drm: &Rc<RefCell<Drm>>) {
+        // Same condition as the gate below: a paint on an active session clears the suspension.
+        crate::watchdog::set_suspended(self.paused || !self.session.is_active());
         // The gate is reported on every transition, so a session that was taken away can never look
         // like a silent black screen.
         let gate = if self.paused {
