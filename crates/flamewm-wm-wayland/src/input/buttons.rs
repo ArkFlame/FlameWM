@@ -39,12 +39,17 @@ pub(super) fn completes_double_click(
 
 impl State {
     pub(super) fn on_button<I: InputBackend>(&mut self, event: &impl PointerButtonEvent<I>) {
+        let pressed = event.state() == ButtonState::Pressed;
+        self.on_button_raw(event.button_code(), pressed, event.time_msec());
+    }
+
+    /// Pointer button core shared by libinput and the virtual pointer. `button` is an evdev code,
+    /// `time` is in milliseconds.
+    pub(crate) fn on_button_raw(&mut self, button: u32, pressed: bool, time: u32) {
         self.end_keyboard_move();
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-        let button = event.button_code();
-        let pressed = event.state() == ButtonState::Pressed;
         let mods = self
             .seat
             .get_keyboard()
@@ -66,7 +71,7 @@ impl State {
             let target = self.target_for(location);
             let press_focus = target.focus.as_ref().map(|(surface, _)| surface.clone());
             let (managed_hit, scene_hit) = (target.managed_hit, target.scene_hit);
-            self.update_pointer_target(location, target, event.time_msec());
+            self.update_pointer_target(location, target, time);
             (managed_hit, scene_hit, press_focus)
         };
         // A release ends the client's hold whether or not it is forwarded (a consumed release or one
@@ -103,7 +108,7 @@ impl State {
                 titlebar,
             }) = self.grab
             {
-                let time_ms = event.time_msec();
+                let time_ms = time;
                 let (px, py) = pointer;
                 let location = self.pointer;
                 let (dx, dy) = grab_delta(pointer, (location.x, location.y));
@@ -257,9 +262,13 @@ impl State {
                 self,
                 &ButtonEvent {
                     serial,
-                    time: event.time_msec(),
+                    time,
                     button,
-                    state: event.state(),
+                    state: if pressed {
+                        ButtonState::Pressed
+                    } else {
+                        ButtonState::Released
+                    },
                 },
             );
             pointer.frame(self);

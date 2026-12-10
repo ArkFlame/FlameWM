@@ -1,0 +1,20 @@
+[package]
+name = "flamewm-proof"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Runtime proof driver for a private nested FlameWM compositor (virtual pointer, keyboard, screenshot)"
+
+# Standalone crate: not a member of the root workspace (crates/*). Its own empty workspace table
+# keeps cargo from searching upward for a parent workspace.
+[workspace]
+
+[[bin]]
+name = "flamewm-proof"
+path = "src/main.rs"
+
+[dependencies]
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+png = "0.18"

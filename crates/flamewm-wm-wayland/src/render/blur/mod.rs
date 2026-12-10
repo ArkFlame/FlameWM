@@ -1,6 +1,8 @@
 //! Background blur for translucent chrome (titlebars, docks, the switcher), dual-Kawase style.
 //!
-//! Status: slice 1 of 3. Pure modules only; nothing in the renderer calls into this yet.
+//! Status: slice 2 of 3. `params`, `pyramid`, `shaders` are pure. `pass` (GL pass execution, pool,
+//! re-run decision) and `element` (`BlurElement`) are compiled but not exercised by any GL test.
+//! Nothing in the renderer calls into this yet.
 //!
 //! Plan:
 //! - `params`: radius (physical px) to pass count (0..=4) and sampling offset (1..=8), plus the
@@ -24,10 +26,16 @@
 
 #![allow(dead_code)]
 
+pub mod element;
 pub mod params;
+pub mod pass;
 pub mod pyramid;
 pub mod shaders;
 
+pub use element::BlurElement;
 pub use params::{BlurSchedule, MAX_PASSES, schedule};
+pub use pass::{
+    BlurInputs, BlurPipeline, BlurPlan, BlurPool, RerunReason, plan_with_budget, rerun_reason,
+};
 pub use pyramid::{PoolAction, PoolKey, pool_action};
 pub use shaders::{DOWNSAMPLE_FRAG, UPSAMPLE_FRAG};

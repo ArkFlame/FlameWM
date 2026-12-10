@@ -397,6 +397,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
     let _ = guard_startup("session-protocols", || {
         state.init_session_lock();
         state.init_screencopy();
+        state.init_virtual_input();
     });
     // Control service: a failed bus connection (or a panic in the bus setup) leaves the compositor
     // usable without the shell API.

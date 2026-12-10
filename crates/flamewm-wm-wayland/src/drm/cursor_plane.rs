@@ -8,6 +8,8 @@
 //! - [`probe_verdict`]: can this output scan the pointer out on a plane at all, and up to what size?
 //! - [`plan_update`]: for one pointer change, is it a plane move, an image reload, a hide, or a
 //!   software damage pair? A plane move never composes game pixels and never asks for a scene rebuild.
+//! - [`CursorSnapshot::clipped_to`]: the pointer as one output shows it. An output the pointer never
+//!   touches plans `Idle`, so a pointer move repaints only the outputs it left or entered.
 //!
 //! The caller (`drm/mod.rs`, see `docs/fusion/hunks/cursor-plane-hooks.md`) maps `PlaneMove`,
 //! `PlaneReload` and `PlaneHide` to plane programming, and `SoftwareDamage` to a cursor-only paint.
@@ -48,6 +50,11 @@ impl Rect {
             h: y1 - y0,
         }
     }
+}
+
+/// Whether two rectangles share at least one pixel.
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
 /// What the DRM probe read for one output's CRTC. Filled from `PlaneInfo` (`formats`, `size_hints`)
@@ -158,6 +165,48 @@ impl CursorSnapshot {
             h: image.height,
         })
     }
+
+    /// The pointer as one output shows it: hidden unless its rectangle overlaps `output`. A pointer
+    /// that never touches an output therefore plans `Idle` there, and only the outputs it left or
+    /// entered see a change.
+    pub fn clipped_to(&self, output: Rect) -> Self {
+        let on_output = self.rect().is_some_and(|rect| overlaps(rect, output));
+        Self {
+            image: self.image,
+            origin: self.origin,
+            visible: self.visible && on_output,
+        }
+    }
+}
+
+/// Up to two damaged rectangles, held inline so a software pointer change allocates nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamageRects {
+    rects: [Rect; 2],
+    len: usize,
+}
+
+impl DamageRects {
+    /// One rectangle. The unused slot repeats it, so equal damage compares equal.
+    pub fn one(rect: Rect) -> Self {
+        Self {
+            rects: [rect, rect],
+            len: 1,
+        }
+    }
+
+    /// Two rectangles: the old cursor area and the new one.
+    pub fn two(first: Rect, second: Rect) -> Self {
+        Self {
+            rects: [first, second],
+            len: 2,
+        }
+    }
+
+    /// The damaged rectangles, in the order given.
+    pub fn as_slice(&self) -> &[Rect] {
+        &self.rects[..self.len]
+    }
 }
 
 /// What the compositor must do for one pointer change on one output.
@@ -175,8 +224,7 @@ pub enum CursorPlan {
     /// Hardware: turn the plane off.
     PlaneHide,
     /// Software: repaint these physical rectangles (the old and new cursor areas) and nothing else.
-    /// At most two rectangles.
-    SoftwareDamage { rects: Vec<Rect> },
+    SoftwareDamage { rects: DamageRects },
 }
 
 /// Plans one pointer change. `prev` is the snapshot last shown on this output, `next` the new one.
@@ -217,16 +265,22 @@ fn plan_hardware(prev: &CursorSnapshot, next: &CursorSnapshot) -> CursorPlan {
 fn plan_software(prev: &CursorSnapshot, next: &CursorSnapshot) -> CursorPlan {
     match (prev.rect(), next.rect()) {
         (None, None) => CursorPlan::Idle,
-        (Some(old), None) => CursorPlan::SoftwareDamage { rects: vec![old] },
-        (None, Some(new)) => CursorPlan::SoftwareDamage { rects: vec![new] },
+        (Some(old), None) => CursorPlan::SoftwareDamage {
+            rects: DamageRects::one(old),
+        },
+        (None, Some(new)) => CursorPlan::SoftwareDamage {
+            rects: DamageRects::one(new),
+        },
         (Some(old), Some(new)) if old == new && prev.image == next.image => CursorPlan::Idle,
         (Some(old), Some(new)) => {
             if old == new {
                 // Same area, new shape or scale: one rectangle repaints it.
-                CursorPlan::SoftwareDamage { rects: vec![new] }
+                CursorPlan::SoftwareDamage {
+                    rects: DamageRects::one(new),
+                }
             } else {
                 CursorPlan::SoftwareDamage {
-                    rects: vec![old, new],
+                    rects: DamageRects::two(old, new),
                 }
             }
         }
@@ -441,7 +495,7 @@ mod tests {
         assert_eq!(
             plan,
             CursorPlan::SoftwareDamage {
-                rects: vec![
+                rects: DamageRects::two(
                     Rect {
                         x: 10,
                         y: 10,
@@ -454,13 +508,17 @@ mod tests {
                         w: 24,
                         h: 24
                     },
-                ],
+                ),
             }
         );
         let CursorPlan::SoftwareDamage { rects } = plan else {
             panic!("expected damage")
         };
-        let total: i64 = rects.iter().map(|r| i64::from(r.w) * i64::from(r.h)).sum();
+        let total: i64 = rects
+            .as_slice()
+            .iter()
+            .map(|r| i64::from(r.w) * i64::from(r.h))
+            .sum();
         assert_eq!(
             total,
             2 * 24 * 24,
@@ -475,12 +533,12 @@ mod tests {
         assert_eq!(
             plan_update(CursorPath::Software, &a, &b),
             CursorPlan::SoftwareDamage {
-                rects: vec![Rect {
+                rects: DamageRects::one(Rect {
                     x: 10,
                     y: 10,
                     w: 24,
                     h: 24
-                }]
+                })
             }
         );
     }
@@ -489,32 +547,144 @@ mod tests {
     fn software_hide_and_show_damage_one_rect() {
         let shown = CursorSnapshot::new(Some(image(1)), (10, 10), true, false);
         let hidden = CursorSnapshot::new(None, (10, 10), true, false);
+        let one = DamageRects::one(Rect {
+            x: 10,
+            y: 10,
+            w: 24,
+            h: 24,
+        });
         assert_eq!(
             plan_update(CursorPath::Software, &shown, &hidden),
-            CursorPlan::SoftwareDamage {
-                rects: vec![Rect {
-                    x: 10,
-                    y: 10,
-                    w: 24,
-                    h: 24
-                }]
-            }
+            CursorPlan::SoftwareDamage { rects: one }
         );
         assert_eq!(
             plan_update(CursorPath::Software, &hidden, &shown),
-            CursorPlan::SoftwareDamage {
-                rects: vec![Rect {
-                    x: 10,
-                    y: 10,
-                    w: 24,
-                    h: 24
-                }]
-            }
+            CursorPlan::SoftwareDamage { rects: one }
         );
         assert_eq!(
             plan_update(CursorPath::Software, &hidden, &hidden),
             CursorPlan::Idle
         );
+    }
+
+    #[test]
+    fn pointer_moving_on_one_output_leaves_the_other_idle() {
+        let output_a = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let output_b = Rect {
+            x: 100,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let before = CursorSnapshot::new(Some(image(1)), (10, 10), true, false);
+        let after = CursorSnapshot::new(Some(image(1)), (20, 10), true, false);
+        for path in [CursorPath::Hardware, CursorPath::Software] {
+            assert_eq!(
+                plan_update(
+                    path,
+                    &before.clipped_to(output_b),
+                    &after.clipped_to(output_b)
+                ),
+                CursorPlan::Idle,
+                "output B never shows the pointer"
+            );
+            assert_ne!(
+                plan_update(
+                    path,
+                    &before.clipped_to(output_a),
+                    &after.clipped_to(output_a)
+                ),
+                CursorPlan::Idle,
+                "output A shows the move"
+            );
+        }
+    }
+
+    #[test]
+    fn crossing_an_output_edge_hides_on_the_left_and_moves_on_the_entered() {
+        let output_a = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let output_b = Rect {
+            x: 100,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        // Before: x=80 covers 80..104, on A and on B. After: x=110 covers 110..134, on B only.
+        let before = CursorSnapshot::new(Some(image(1)), (80, 10), true, false);
+        let after = CursorSnapshot::new(Some(image(1)), (110, 10), true, false);
+        assert_eq!(
+            plan_update(
+                CursorPath::Hardware,
+                &before.clipped_to(output_a),
+                &after.clipped_to(output_a)
+            ),
+            CursorPlan::PlaneHide
+        );
+        assert_eq!(
+            plan_update(
+                CursorPath::Hardware,
+                &before.clipped_to(output_b),
+                &after.clipped_to(output_b)
+            ),
+            CursorPlan::PlaneMove { origin: (110, 10) }
+        );
+        assert_eq!(
+            plan_update(
+                CursorPath::Software,
+                &before.clipped_to(output_a),
+                &after.clipped_to(output_a)
+            ),
+            CursorPlan::SoftwareDamage {
+                rects: DamageRects::one(Rect {
+                    x: 80,
+                    y: 10,
+                    w: 24,
+                    h: 24
+                })
+            }
+        );
+    }
+
+    #[test]
+    fn clipped_snapshot_is_hidden_off_the_output_and_keeps_its_image() {
+        let output = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let far = CursorSnapshot::new(Some(image(1)), (500, 500), true, false);
+        let clipped = far.clipped_to(output);
+        assert!(!clipped.visible);
+        assert_eq!(clipped.rect(), None);
+        assert_eq!(clipped.image, far.image);
+        let near = CursorSnapshot::new(Some(image(1)), (90, 90), true, false);
+        assert!(
+            near.clipped_to(output).visible,
+            "24px cursor overlaps the corner"
+        );
+    }
+
+    #[test]
+    fn damage_rects_hold_one_or_two_inline() {
+        let r = Rect {
+            x: 1,
+            y: 2,
+            w: 3,
+            h: 4,
+        };
+        assert_eq!(DamageRects::one(r).as_slice(), &[r]);
+        assert_eq!(DamageRects::two(r, r).as_slice().len(), 2);
     }
 
     #[test]

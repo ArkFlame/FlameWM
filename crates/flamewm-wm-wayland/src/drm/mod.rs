@@ -708,7 +708,11 @@ fn cursor_image_id(status: &smithay::input::pointer::CursorImageStatus) -> u64 {
         }
         other => {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            format!("{other:?}").hash(&mut hasher);
+            // A named icon hashes its value; the Debug string this used to build allocated on every paint.
+            match other {
+                CursorImageStatus::Named(icon) => icon.hash(&mut hasher),
+                _ => format!("{other:?}").hash(&mut hasher),
+            }
             hasher.finish() | (1 << 63)
         }
     }
@@ -1939,6 +1943,8 @@ impl Drm {
             // The first frame after a wake repaints the whole output: its scanout contents are stale.
             if state.output_power.take_full_damage(&out_name) {
                 out.frames.dirty = true;
+                // Its scanout is stale, so no cursor snapshot describes what it shows: the next cursor pass keeps it.
+                out.cursor_snapshot = None;
             }
             // The name comes from this surface, not from `layout_outputs[index]`: that list skips outputs
             // without a mode, so its indices fall out of step with `self.surfaces` after the first one.
@@ -2063,10 +2069,32 @@ impl Drm {
         // so the cached game scene is reused and never recomposed.
         if cursor_only {
             let path = state.cursors.path();
+            // Only a pass with no overlay, marquee or game fast candidate may clear a dirty flag here: those
+            // outputs are woken by the loop above for reasons this plan does not see.
+            let clear_ok = fast_window.is_none()
+                && snap_now.is_empty()
+                && snap_last.is_empty()
+                && marquee_now.is_empty()
+                && marquee_drawn.is_empty();
             for (index, out) in self.surfaces.iter_mut().enumerate() {
-                let previous = out.cursor_snapshot.unwrap_or(pointer_next);
-                let plan = cursor_plane::plan_update(path, &previous, &pointer_next);
-                out.cursor_snapshot = Some(pointer_next);
+                // The pointer as this output shows it: hidden unless it overlaps this output, so an output
+                // the pointer never touches plans Idle and is not repainted for this motion.
+                let rect = state.output_rect_on(&out.output.name());
+                let here = pointer_next.clipped_to(cursor_plane::Rect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                });
+                // An output with no tracked snapshot (new, woken, or redrawn by a scene paint) keeps the dirty
+                // flag it was given: its pixels are not known to match the snapshot the plan would compare.
+                let Some(previous) = out.cursor_snapshot.replace(here) else {
+                    continue;
+                };
+                if !clear_ok {
+                    continue;
+                }
+                let plan = cursor_plane::plan_update(path, &previous, &here);
                 // An output still owed a callback or a retry keeps its paint: skipping it would stall the
                 // client waiting on that frame callback.
                 if plan == cursor_plane::CursorPlan::Idle
@@ -2075,6 +2103,11 @@ impl Drm {
                 {
                     out.frames.dirty = false;
                 }
+            }
+        } else {
+            // A scene paint redraws every output from scratch: the next cursor-only pass must not trust these.
+            for out in self.surfaces.iter_mut() {
+                out.cursor_snapshot = None;
             }
         }
         // Game fast path: the window's new client elements, with their absolute range in the cached list.

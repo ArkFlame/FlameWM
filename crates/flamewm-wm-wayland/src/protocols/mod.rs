@@ -9,3 +9,4 @@ pub mod output_management;
 pub mod security_context;
 pub mod tearing;
 pub mod toplevel;
+pub mod virtual_input;

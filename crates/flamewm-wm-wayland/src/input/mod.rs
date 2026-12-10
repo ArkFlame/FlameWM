@@ -95,6 +95,7 @@ pub(crate) mod tablet;
 #[cfg(test)]
 mod tests;
 pub(crate) mod touch;
+mod virtual_input;
 pub use self::buttons::TitleClick;
 pub use self::keyboard::{default_xkb_config, saved_xkb_config};
 use self::move_feedback::*;

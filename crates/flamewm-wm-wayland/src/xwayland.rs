@@ -2103,6 +2103,11 @@ impl XWaylandShellHandler for State {
         // Association may complete after mapping and changes which X surfaces are available for
         // input and restacking, even when this is not the keyboard-focused window.
         self.sync_xwayland_stacking();
+        // An override-redirect window mapped before its wl_surface was associated painted nothing
+        // (`render` skips an unmanaged entry with no wl_surface). A first commit that landed before
+        // this association leaves no later commit to repaint it, so the association owes one paint.
+        // Coalesced by the repaint flags; association happens once per surface.
+        self.request_redraw();
         // Resolve pointer focus even if the pointer is still over a surface just associated.
         // Hover-only: `on_motion` would also send a relative delta (pointer minus the drifted
         // raw_pointer) to a locked client, a burst in the wrong direction after every refocus.

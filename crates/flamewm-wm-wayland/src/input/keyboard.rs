@@ -240,12 +240,20 @@ impl State {
 
     /// Routes one key. Returns true when it ran a shortcut action, the only key outcome that needs a frame.
     pub(super) fn on_key<I: InputBackend>(&mut self, event: &impl KeyboardKeyEvent<I>) -> bool {
+        self.on_key_raw(event.key_code(), event.state(), event.time_msec())
+    }
+
+    /// Key core shared by libinput and the virtual keyboard. `keycode` is an xkb keycode (evdev + 8),
+    /// `time` is in milliseconds. Returns true when a shortcut action ran.
+    pub(crate) fn on_key_raw(
+        &mut self,
+        keycode: smithay::input::keyboard::Keycode,
+        key_state: KeyState,
+        time: u32,
+    ) -> bool {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return false;
         };
-        let key_state = event.state();
-        let keycode = event.key_code();
-        let time = event.time_msec();
         let serial = next_serial();
         if !crate::session_lock::shortcuts_active(self.session_locked) {
             // Locked: every key belongs to the lock client. No WM shortcut may act on the windows
