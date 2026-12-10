@@ -111,7 +111,7 @@ use output_layout::{
 use rubber::{
     RubberItem, apply_rubber_hits, drop_missing_selected, end_rubber_gesture,
     normalized_selection_rect, rubber_bounds, rubber_snapshot, set_selection_overlay,
-    sync_selection_visuals,
+    sync_selection_visuals, take_due_point,
 };
 #[cfg(test)]
 use settings_values::{ACCENT_TOKEN_ALPHAS, accent_token_values};
@@ -550,13 +550,16 @@ pub fn main() -> Result<(), String> {
                 if let Err(error) = drop_dialog::poll(&mut state) {
                     eprintln!("desktop: drop dialog progress failed (continuing): {error}");
                 }
-                // Deliver a coalesced band rect whose frame interval has passed, then arm the
-                // loop wake for the next deferred one (None clears the slot).
+                // Deliver a coalesced band rect whose frame interval has passed, then apply the
+                // gated tile/overlay step, then arm the loop wake for whichever deferred item is
+                // next (None clears the slot). A motion inside the frame interval is applied on
+                // the wake, so the last position always lands.
                 state.marquee.flush_pending();
                 if let Err(error) = apply_pending_rubber(document, &mut state) {
                     eprintln!("desktop: rubber update failed (continuing): {error}");
                 }
-                marquee_wake.set(state.marquee.next_flush_at());
+                let rubber_live = state.rubber_pending.is_some() && state.selection_start.is_some();
+                marquee_wake.set(state.marquee.next_wake(rubber_live));
                 if let Err(error) = drag::apply_pending_motion(document, &mut state) {
                     eprintln!("desktop: drag ghost update failed (continuing): {error}");
                 }

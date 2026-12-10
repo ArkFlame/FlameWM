@@ -387,6 +387,16 @@ impl OutputFrames {
         self.needs_retry = true;
     }
 
+    /// A client callback asked for a frame while this output's flip was in flight. The request itself
+    /// is consumed by `take_redraw` in the pass that sees it, so the vblank that clears `queued` would
+    /// plan with nothing left to answer. Marking the output dirty keeps the owed answer: the vblank
+    /// draws it, and the draw answers the callback. A plan that is not `Deferred` is left alone.
+    pub fn keep_callback_for_vblank(&mut self, decision: FrameDecision, callback_wanted: bool) {
+        if decision == FrameDecision::Deferred && callback_wanted {
+            self.dirty = true;
+        }
+    }
+
     /// The vblank that presented the queued frame arrived.
     pub fn presented(&mut self) {
         self.queued = false;
@@ -878,6 +888,80 @@ mod tests {
             VblankDisposition::Ignored
         );
         assert_eq!(at, Some(queued_at));
+    }
+
+    /// A callback that arrives during a flip is taken by the pass that sees it, so the vblank plans with
+    /// nothing left to answer. The owed answer must survive to that vblank and be drawn there.
+    #[test]
+    fn callback_deferred_by_a_flip_is_answered_by_its_vblank() {
+        let mut frames = OutputFrames::default();
+        frames.queue();
+        let decision = frames.plan(true, false);
+        assert_eq!(decision, FrameDecision::Deferred);
+        frames.keep_callback_for_vblank(decision, true);
+        assert!(frames.dirty, "the owed callback must survive as dirty");
+        let mut at = Some(Instant::now());
+        let mut flip_generation = Some(1);
+        assert_eq!(
+            apply_vblank(
+                &mut frames,
+                &mut at,
+                &mut flip_generation,
+                1,
+                VblankSubmission::Completed,
+            ),
+            VblankDisposition::Presented
+        );
+        // The vblank's own paint has no request left, yet it draws and answers the callback.
+        assert_eq!(frames.plan(false, false), FrameDecision::Draw);
+    }
+
+    /// Without a wanted callback a deferred output gains nothing: an idle output stays idle.
+    #[test]
+    fn deferred_output_without_a_wanted_callback_gains_no_debt() {
+        let mut frames = OutputFrames::default();
+        frames.queue();
+        let decision = frames.plan(false, false);
+        assert_eq!(decision, FrameDecision::Idle);
+        frames.keep_callback_for_vblank(decision, false);
+        assert!(!frames.dirty);
+    }
+
+    /// A stall recovery fences the generation and clears the flip tag. A late vblank of the stalled
+    /// flip, even one that reports completion, cannot present the repaint queued afterwards.
+    #[test]
+    fn stalled_flip_vblank_after_recovery_cannot_present_the_repaint() {
+        let mut frames = OutputFrames::default();
+        frames.queue();
+        // Recovery: the flip tag is cleared with the stalled flip, and the repaint is queued again
+        // under the new generation (5); the old flip was tagged 4.
+        frames.park();
+        frames.wake();
+        frames.queue();
+        let mut at = Some(Instant::now());
+        let mut flip_generation = Some(5);
+        assert_eq!(
+            apply_vblank(
+                &mut frames,
+                &mut at,
+                &mut flip_generation,
+                4,
+                VblankSubmission::Completed,
+            ),
+            VblankDisposition::Ignored
+        );
+        assert!(frames.queued);
+        assert_eq!(flip_generation, Some(5));
+        assert_eq!(
+            apply_vblank(
+                &mut frames,
+                &mut at,
+                &mut flip_generation,
+                5,
+                VblankSubmission::Completed,
+            ),
+            VblankDisposition::Presented
+        );
     }
 }
 

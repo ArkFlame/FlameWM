@@ -71,6 +71,9 @@ pub(crate) struct DockStage {
     /// Text and root position the label popup last showed; `None` while hidden. A tick with the
     /// same label writes nothing, so the popup is not re-mapped and repainted every frame.
     label_shown: Option<(String, (i32, i32))>,
+    /// Set when a pointer hold changed the auto-hide model since the last rebuild. Only then may an
+    /// auto-hide dock skip the idle early-out; an unchanged hold leaves the applied state current.
+    autohide_dirty: bool,
 }
 
 /// Inputs to one placement pass, grouped to keep the call readable.
@@ -173,7 +176,7 @@ impl ShellLoop {
             && !changed.panels
             && self.dock_settings_key
                 == Some((self.settings_revision, self.settings_cache.is_some()))
-            && !auto_hide
+            && (!auto_hide || !self.dock_stage.autohide_dirty)
             && stage_settled
             && self.dock_drag.is_none()
             && self.dock_menu_slot.is_none()
@@ -292,6 +295,7 @@ impl ShellLoop {
         );
         model.step(now);
         self.dock_stage.autohide = Some(model);
+        self.dock_stage.autohide_dirty = false;
         let surface = match self.dock_surface {
             Some(surface) => surface,
             None => match flamewm_shell::runtime::create_dock_surface(runtime, placed, scale) {
@@ -707,12 +711,16 @@ impl ShellLoop {
     ) {
         let now = std::time::Instant::now();
         if let Some(mut model) = self.dock_stage.autohide {
+            let before = model;
             model.set_pointer(surface, inside, now);
+            // A repeated hold state (the usual case for motion inside the bar) leaves the model
+            // equal, so the sync below stays idle instead of rebuilding the whole dock.
+            self.dock_stage.autohide_dirty |= model != before;
             self.dock_stage.autohide = Some(model);
         }
-        // Not forced: with auto-hide on, `sync_dock` is never idle and applies the hold itself;
-        // with it off, the pointer state does not move the dock, so every motion over the bar
-        // no longer rebuilds the whole dock document (settings, layout, frame, placement).
+        // Not forced: `sync_dock` is idle unless the auto-hide hold actually changed, or with
+        // auto-hide off the pointer state does not move the dock at all; either way every motion
+        // over the bar no longer rebuilds the whole dock document (settings, layout, frame, placement).
         self.sync_dock(
             runtime,
             flamewm_shell::runtime::ChangedDomains::default(),
@@ -1305,6 +1313,47 @@ mod slot_label_tests {
                 ("dock-slot-1".to_owned(), "Terminal".to_owned()),
                 ("dock-slot-2".to_owned(), "Trash".to_owned()),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod autohide_idle_tests {
+    use flamewm_shell_core::autohide::{AutoHide, PointerSurface};
+    use std::time::{Duration, Instant};
+
+    /// A repeated hold state must leave the model equal, so `dock_pointer` does not mark the
+    /// auto-hide dock dirty and the sync stays idle on every motion inside the bar.
+    #[test]
+    fn repeated_pointer_hold_leaves_the_model_unchanged() {
+        let t0 = Instant::now();
+        let mut model = AutoHide::new(true, t0);
+        model.set_pointer(PointerSurface::Dock, true, t0);
+        let before = model;
+        model.set_pointer(PointerSurface::Dock, true, t0 + Duration::from_millis(5));
+        assert!(
+            model == before,
+            "a repeated inside hold must not change the model"
+        );
+    }
+
+    /// A real hold transition (enter, then leave) changes the model, so the dock rebuilds and
+    /// applies the new hide deadline.
+    #[test]
+    fn hold_transitions_change_the_model() {
+        let t0 = Instant::now();
+        let mut model = AutoHide::new(true, t0);
+        let entered = model;
+        model.set_pointer(PointerSurface::Reveal, true, t0);
+        assert!(
+            model != entered,
+            "entering the reveal strip must change the model"
+        );
+        let held = model;
+        model.set_pointer(PointerSurface::Reveal, false, t0 + Duration::from_millis(5));
+        assert!(
+            model != held,
+            "leaving the reveal strip must change the model"
         );
     }
 }

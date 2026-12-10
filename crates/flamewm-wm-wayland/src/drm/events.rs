@@ -169,11 +169,19 @@ pub(super) fn on_pageflip_stall(
             if let Err(error) = d.device.reset_state() {
                 eprintln!("flamewm-wayland: pageflip recovery reset failed: {error}");
             }
-            for out in &mut d.surfaces {
+            // The reset took every flip with it. Fence the generation of each surface: a late vblank of the
+            // stalled flip must not present the repaint queued next, and the timers armed for the old
+            // flip must not act on the new one. The same fence the other reset paths take.
+            let generation = d.next_surface_generation();
+            let inner: &mut Drm = &mut d;
+            for out in &mut inner.surfaces {
                 // The reset took the planes with it, so nothing is in flight; the output is repainted in full.
+                out.generation = generation;
                 out.frames.park();
                 out.frames.wake();
                 out.flip_queued_at = None;
+                out.flip_generation = None;
+                cancel_surface_timers(&inner.handle, out);
                 out.vrr_enabled = false;
                 out.vrr_candidate = false;
                 if let Err(error) = out.compositor.reset_state() {

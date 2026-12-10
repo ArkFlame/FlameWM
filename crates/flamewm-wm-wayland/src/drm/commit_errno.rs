@@ -5,11 +5,15 @@
 //!   dropped and the output retried later. No teardown, no failure count.
 //! * `EPERM` with an in-fence: the kernel refused the fence. Retry once without it, and if that also
 //!   fails, stop using in-fences on this device.
+//! * `EBUSY`: the kernel still holds a flip of this CRTC. The frame waits for the paced retry without
+//!   spending the retry budget, up to [`MAX_BUSY_WAITS`] consecutive refusals; past that it is an
+//!   ordinary dropped frame again, so a permanently busy CRTC still reaches the bounded escalation.
 //! * `ENODEV`, `ENXIO`, `EIO`, `ESHUTDOWN`: the device is gone. The existing bounded retry and
 //!   escalation (`escalate_retry`, `quiesce`) is the teardown path.
 //! * Anything else: drop this frame and retry on the next pass.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use smithay::backend::drm::DrmError;
 use smithay::backend::drm::compositor::FrameError;
@@ -18,6 +22,8 @@ use smithay::backend::drm::compositor::FrameError;
 pub(crate) const EPERM: i32 = 1;
 /// `EACCES`.
 pub(crate) const EACCES: i32 = 13;
+/// `EBUSY`.
+const EBUSY: i32 = 16;
 /// `ENXIO`.
 const ENXIO: i32 = 6;
 /// `EIO`.
@@ -38,7 +44,12 @@ pub(crate) enum CommitAction {
     DisableInFence,
     /// Device gone: count the failure so the bounded retry escalates to a rebuild.
     DeviceLost,
+    /// The CRTC still holds a flip: retry on the paced clock without spending the retry budget.
+    WaitForVblank,
 }
+
+/// Consecutive `EBUSY` refusals a frame may wait out before it is treated as an ordinary dropped frame.
+pub(crate) const MAX_BUSY_WAITS: u32 = 8;
 
 /// The OS errno under a `queue_frame` failure, when smithay wrapped one (`DrmError::Access`). Test
 /// rejections and other smithay errors carry none.
@@ -67,8 +78,27 @@ pub(crate) fn decide(errno: Option<i32>, in_fence: bool, retried: bool) -> Commi
         Some(EPERM) if in_fence && !retried => CommitAction::RetryWithoutInFence,
         Some(EPERM) if in_fence => CommitAction::DisableInFence,
         Some(ENODEV | ENXIO | EIO | ESHUTDOWN) => CommitAction::DeviceLost,
+        Some(EBUSY) => CommitAction::DropFrame,
         _ => CommitAction::DropFrame,
     }
+}
+
+/// The busy run after one commit action: a consecutive `EBUSY` extends it, anything else ends it.
+#[must_use]
+pub(crate) const fn busy_run_after(run: u32, action: CommitAction) -> u32 {
+    match action {
+        CommitAction::WaitForVblank => run.saturating_add(1),
+        CommitAction::DropFrame
+        | CommitAction::RetryWithoutInFence
+        | CommitAction::DisableInFence
+        | CommitAction::DeviceLost => 0,
+    }
+}
+
+/// Whether one more consecutive `EBUSY` may wait on the paced retry instead of spending the budget.
+#[must_use]
+pub(crate) const fn busy_wait_allowed(run: u32) -> bool {
+    run < MAX_BUSY_WAITS
 }
 
 /// Device-wide in-fence policy, updated by the commit path after each failed `queue_frame`.
@@ -99,7 +129,9 @@ impl FenceState {
                 disabled: true,
                 retry_pending: true,
             },
-            CommitAction::DropFrame | CommitAction::DeviceLost => self,
+            CommitAction::DropFrame | CommitAction::DeviceLost | CommitAction::WaitForVblank => {
+                self
+            }
         }
     }
 
@@ -125,11 +157,17 @@ pub(crate) fn fence_state() -> FenceState {
         .map_or(FenceState::default(), |state| *state)
 }
 
+/// Consecutive `EBUSY` refusals since the last queued frame or other commit action. Device-wide, like
+/// [`FENCE_STATE`]: the commit path is single-threaded, so load and store need no compare-and-swap.
+static BUSY_RUN: AtomicU32 = AtomicU32::new(0);
+
 /// Records the action taken for a failed commit.
 pub(crate) fn note_action(action: CommitAction) {
     if let Ok(mut state) = FENCE_STATE.lock() {
         *state = state.after(action);
     }
+    let run = BUSY_RUN.load(Ordering::Relaxed);
+    BUSY_RUN.store(busy_run_after(run, action), Ordering::Relaxed);
 }
 
 /// Records a successful `queue_frame`.
@@ -137,6 +175,18 @@ pub(crate) fn note_queued() {
     if let Ok(mut state) = FENCE_STATE.lock() {
         *state = state.after_queued();
     }
+    BUSY_RUN.store(0, Ordering::Relaxed);
+}
+
+/// Whether the commit path may still wait out this `EBUSY` on the paced retry.
+pub(crate) fn busy_wait_open() -> bool {
+    busy_wait_allowed(BUSY_RUN.load(Ordering::Relaxed))
+}
+
+/// Whether the latest commit refusal was a busy wait. Such a retry must not spend the retry budget:
+/// the bound on the waits is [`MAX_BUSY_WAITS`], not the budget.
+pub(crate) fn last_refusal_was_busy() -> bool {
+    BUSY_RUN.load(Ordering::Relaxed) > 0
 }
 
 #[cfg(test)]
@@ -190,7 +240,7 @@ mod tests {
                 "errno {errno}"
             );
         }
-        for errno in [22, 16, 12] {
+        for errno in [22, 12] {
             assert_eq!(
                 decide(Some(errno), false, false),
                 CommitAction::DropFrame,
@@ -198,5 +248,30 @@ mod tests {
             );
         }
         assert_eq!(decide(None, false, false), CommitAction::DropFrame);
+    }
+
+    #[test]
+    fn ebusy_is_a_dropped_frame_and_never_a_device_loss() {
+        assert_eq!(decide(Some(EBUSY), false, false), CommitAction::DropFrame);
+        assert_eq!(decide(Some(EBUSY), true, true), CommitAction::DropFrame);
+        assert_ne!(decide(Some(EBUSY), false, false), CommitAction::DeviceLost);
+        // A busy wait never changes the device-wide in-fence policy.
+        let start = FenceState::default();
+        assert_eq!(start.after(CommitAction::WaitForVblank), start);
+    }
+
+    #[test]
+    fn busy_run_counts_only_consecutive_busy_refusals() {
+        let mut run = 0;
+        for _ in 0..MAX_BUSY_WAITS {
+            assert!(busy_wait_allowed(run));
+            run = busy_run_after(run, CommitAction::WaitForVblank);
+        }
+        assert_eq!(run, MAX_BUSY_WAITS);
+        assert!(!busy_wait_allowed(run), "the bound caps the waits");
+        // Any other action ends the run, so a fresh busy spell starts from zero.
+        assert_eq!(busy_run_after(run, CommitAction::DropFrame), 0);
+        assert_eq!(busy_run_after(run, CommitAction::DeviceLost), 0);
+        assert_eq!(busy_run_after(3, CommitAction::WaitForVblank), 4);
     }
 }

@@ -1435,8 +1435,46 @@ fn on_render_fence(
 }
 
 /// Bound on one watched render fence. A fence still unsignaled after this long is a stalled GPU job,
-/// not a dead device: the watch is dropped and the output repaints once. Never a DRM reset.
+/// not a dead device: the watch is dropped and the output repaints once. The repaint then takes the
+/// bounded synchronous wait (`SYNC_WAIT_BUDGET`), so a fence that is merely slow costs at most that
+/// wait instead of two seconds of frozen output. Never a DRM reset.
 const HUNG_FENCE_GUARD: Duration = Duration::from_secs(2);
+
+/// What an exhausted retry budget does for one output. The device is reset once per surface
+/// generation; every later exhaustion re-spends the budget on the paced retry instead of leaving it at
+/// the maximum. Left there, each pass would escalate again and request a full redraw, a busy loop that
+/// never reaches a paced retry. Each failing commit is still logged, so a real failure stays visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Escalation {
+    ResetDevice,
+    RespendBudget,
+}
+
+/// Decides [`Escalation`] from whether this surface generation was already reset.
+const fn escalation(already_reset_this_generation: bool) -> Escalation {
+    if already_reset_this_generation {
+        Escalation::RespendBudget
+    } else {
+        Escalation::ResetDevice
+    }
+}
+
+#[cfg(test)]
+mod escalation_tests {
+    use super::*;
+
+    #[test]
+    fn first_exhaustion_resets_the_device_and_later_ones_respend_the_budget() {
+        assert_eq!(escalation(false), Escalation::ResetDevice);
+        assert_eq!(escalation(true), Escalation::RespendBudget);
+    }
+
+    #[test]
+    fn hung_fence_guard_is_a_long_bound_so_slow_fences_stay_asynchronous() {
+        // A short guard cancels a slow-but-live fence and re-renders behind a blocking wait.
+        assert!(HUNG_FENCE_GUARD >= Duration::from_secs(1));
+    }
+}
 
 /// Arms the long-bound guard for a live fence watch. One guard per watch; the guard is removed when the
 /// watch resolves normally, so it only fires for a fence that never signaled.
@@ -1487,8 +1525,8 @@ fn arm_hung_fence_guard(
                         d.handle.remove(watch);
                         out.render_fence.cancel();
                         eprintln!(
-                            "flamewm-wayland: render fence unsignaled after {}s on {}; dropping the watch and repainting once (no device reset)",
-                            HUNG_FENCE_GUARD.as_secs(),
+                            "flamewm-wayland: render fence unsignaled after {}ms on {}; dropping the watch and repainting once (no device reset)",
+                            HUNG_FENCE_GUARD.as_millis(),
                             out.output.name()
                         );
                         out.frames.wake();
@@ -1633,7 +1671,11 @@ impl Drm {
     /// mode that actually presented, once for this generation, then leave the repaint to the caller.
     fn escalate_retry(&mut self, index: usize) {
         let generation = self.surfaces[index].generation;
-        if self.surfaces[index].escalated_generation == Some(generation) {
+        let reset_done = self.surfaces[index].escalated_generation == Some(generation);
+        if escalation(reset_done) == Escalation::RespendBudget {
+            // No second device reset for this generation. The budget goes back to the paced retry, so
+            // the next exhaustion is paced too, not a full redraw on every pass.
+            self.surfaces[index].retry_attempts = 0;
             return;
         }
         if let Err(error) = self.device.reset_state() {
@@ -1989,12 +2031,15 @@ impl Drm {
         }
         // Only `Draw` is a reason to build elements: a `Deferred` output has a frame in flight and
         // is planned again by its vblank, and an `Idle` one has nothing to do.
-        let decisions: Vec<FrameDecision> = self
-            .surfaces
-            .iter()
-            .zip(callbacks.iter())
-            .map(|(out, &callback)| out.frames.plan(has_callback && callback, self.paused))
-            .collect();
+        // A callback request taken by an earlier pass is no longer `has_callback` here, so an output that
+        // this pass defers on it keeps its owed answer as dirty; the vblank that clears `queued` draws it.
+        let mut decisions: Vec<FrameDecision> = Vec::with_capacity(self.surfaces.len());
+        for (out, &callback) in self.surfaces.iter_mut().zip(callbacks.iter()) {
+            let wanted = has_callback && callback;
+            let decision = out.frames.plan(wanted, self.paused);
+            out.frames.keep_callback_for_vblank(decision, wanted);
+            decisions.push(decision);
+        }
         if !decisions.contains(&FrameDecision::Draw) {
             // Callback-only outputs are answered here: no scene build, no render, no queue, and no
             // presentation feedback is collected (none is owed without a flip). Deferred and idle
@@ -2366,7 +2411,11 @@ impl Drm {
                         retry_at,
                         u32::from(out.crtc),
                         out.generation,
-                        pacing::retry_spends_budget(false),
+                        // A busy wait (`EBUSY`, bounded by `MAX_BUSY_WAITS`) is not a failed paint: it does
+                        // not spend the budget. A sync defer with no busy refusal still does.
+                        pacing::retry_spends_budget(false)
+                            && !(out.frames.sync_waited_ms == 0
+                                && commit_errno::last_refusal_was_busy()),
                     ));
                 } else {
                     escalations.push(index);
@@ -2749,6 +2798,16 @@ impl Drm {
                                             let retried = commit_errno::fence_state().retry_pending;
                                             let action =
                                                 commit_errno::decide(errno, carried_in_fence, retried);
+                                            // A busy wait is bounded: past the bound it is an ordinary dropped
+                                            // frame, which spends the budget and reaches the escalation.
+                                            let action = match action {
+                                                commit_errno::CommitAction::WaitForVblank
+                                                    if !commit_errno::busy_wait_open() =>
+                                                {
+                                                    commit_errno::CommitAction::DropFrame
+                                                }
+                                                other => other,
+                                            };
                                             commit_errno::note_action(action);
                                             match action {
                                                 // Device gone: a counted failure, so the bounded retry escalates.

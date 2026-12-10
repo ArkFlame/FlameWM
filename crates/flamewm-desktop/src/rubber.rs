@@ -372,6 +372,41 @@ pub(super) fn sync_selection_visuals(
 pub(crate) const MARQUEE_UPDATE_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(16);
 
+/// Leading-edge gate for the band apply (hit diff, tile outlines, document overlay). An apply runs
+/// at most once per [`MARQUEE_UPDATE_INTERVAL`]. A motion inside the interval stays in
+/// `rubber_pending`, and the loop wakes at `next_due` to apply the newest point (trailing edge).
+/// Release and cancel never wait on this gate: release applies its exact final rect directly.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct RubberGate {
+    last_applied: Option<std::time::Instant>,
+}
+
+impl RubberGate {
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.last_applied
+            .is_none_or(|last| now.saturating_duration_since(last) >= MARQUEE_UPDATE_INTERVAL)
+    }
+
+    fn next_due(&self) -> Option<std::time::Instant> {
+        self.last_applied.map(|last| last + MARQUEE_UPDATE_INTERVAL)
+    }
+}
+
+/// Takes the deferred point when the gate is due and records the apply. Otherwise the point stays
+/// pending for the trailing flush. Nothing pending means nothing to take.
+pub(crate) fn take_due_point<T>(
+    pending: &mut Option<T>,
+    gate: &mut RubberGate,
+    now: std::time::Instant,
+) -> Option<T> {
+    if pending.is_none() || !gate.due(now) {
+        return None;
+    }
+    let point = pending.take()?;
+    gate.last_applied = Some(now);
+    Some(point)
+}
+
 /// One request the band link must send.
 #[derive(Clone, Copy)]
 pub(crate) enum MarqueeWireAction {
@@ -487,6 +522,9 @@ pub(crate) struct MarqueeLink {
     capable: Option<bool>,
     /// Coalescing state of the outgoing band.
     wire: MarqueeWire,
+    /// Leading-edge gate for the tile and overlay apply of the same band (see [`RubberGate`]). Kept
+    /// here, not on the desktop state, because the band is the one rubber owner in this module.
+    pub(crate) tile_gate: RubberGate,
     /// Whether this link has made the document band node visible. Starts false, matching the hidden
     /// node `initialize_transient_visibility` leaves. Every document write marks the desktop surface
     /// dirty, so a hide or show that changes nothing would commit the window for no pixels; this flag
@@ -564,6 +602,18 @@ impl MarqueeLink {
     /// When the loop must wake to deliver a deferred rect; `None` when nothing is deferred.
     pub(crate) fn next_flush_at(&self) -> Option<std::time::Instant> {
         self.wire.next_flush()
+    }
+
+    /// Earliest loop wake for either deferred item: the band's wire rect, or a deferred tile apply
+    /// when a motion point is still pending (`rubber_pending`).
+    pub(crate) fn next_wake(&self, tile_apply_pending: bool) -> Option<std::time::Instant> {
+        let tile = tile_apply_pending
+            .then(|| self.tile_gate.next_due())
+            .flatten();
+        match (self.wire.next_flush(), tile) {
+            (Some(wire), Some(tile)) => Some(wire.min(tile)),
+            (wire, tile) => wire.or(tile),
+        }
     }
 
     fn execute(&mut self, action: MarqueeWireAction, now: std::time::Instant) {
@@ -1224,6 +1274,116 @@ mod rubber_tests {
         );
         assert_eq!(document.fills, 0, "clearing never touches the fill");
         eprintln!("BENCH marquee_empty_filled_writes={}", document.writes);
+    }
+
+    #[test]
+    fn gated_burst_ends_on_the_exact_final_selection_via_the_trailing_wake() {
+        use std::time::{Duration, Instant};
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        let mut gate = RubberGate::default();
+        let mut pending: Option<Rect> = None;
+        let t0 = Instant::now();
+        let rect_at = |step: i32| Rect::new(step * 2, 0, 50, 200);
+        let mut applies = 0usize;
+        // 200 motion events 0.5 ms apart; each stages its rect and runs the flush step.
+        for step in 0..200 {
+            let now = t0 + Duration::from_micros(500 * step as u64);
+            pending = Some(rect_at(step));
+            if let Some(rect) = take_due_point(&mut pending, &mut gate, now) {
+                update(&mut document, &items, &mut selection, rect);
+                applies += 1;
+            }
+        }
+        assert!(
+            pending.is_some(),
+            "the newest point waits for the trailing wake"
+        );
+        let wake = gate.next_due().expect("a deferred point has a wake");
+        assert!(
+            wake > t0 + Duration::from_micros(500 * 199),
+            "wake is after the last event"
+        );
+        let rect = take_due_point(&mut pending, &mut gate, wake).expect("trailing apply");
+        update(&mut document, &items, &mut selection, rect);
+        applies += 1;
+        assert!(pending.is_none());
+        assert!(
+            applies <= 8,
+            "200 events in ~100 ms apply at frame rate, got {applies}"
+        );
+        assert_eq!(
+            selection.selected(),
+            &reference_hits(&items, rect_at(199)),
+            "the final selection is exact after the burst"
+        );
+    }
+
+    #[test]
+    fn trailing_flush_delivers_the_newest_deferred_point_exactly_once() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut gate = RubberGate::default();
+        let mut pending = Some(1);
+        assert_eq!(
+            take_due_point(&mut pending, &mut gate, t0),
+            Some(1),
+            "leading edge"
+        );
+        pending = Some(2);
+        assert_eq!(
+            take_due_point(&mut pending, &mut gate, t0 + Duration::from_millis(5)),
+            None
+        );
+        pending = Some(3);
+        assert_eq!(gate.next_due(), Some(t0 + MARQUEE_UPDATE_INTERVAL));
+        assert_eq!(
+            take_due_point(&mut pending, &mut gate, t0 + Duration::from_millis(15)),
+            None,
+            "not due inside the interval"
+        );
+        assert_eq!(
+            take_due_point(&mut pending, &mut gate, t0 + MARQUEE_UPDATE_INTERVAL),
+            Some(3),
+            "the newest point is delivered, the older one is replaced"
+        );
+        assert_eq!(
+            take_due_point(&mut pending, &mut gate, t0 + Duration::from_millis(100)),
+            None,
+            "nothing pending, nothing to deliver"
+        );
+    }
+
+    #[test]
+    fn gated_steps_with_unchanged_membership_write_nothing() {
+        use std::time::{Duration, Instant};
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        let mut gate = RubberGate::default();
+        let mut pending: Option<Rect> = None;
+        let t0 = Instant::now();
+        update(
+            &mut document,
+            &items,
+            &mut selection,
+            Rect::new(2, 2, 10, 10),
+        );
+        let before = document.writes;
+        // Moves and resizes inside item-000 for 100 ms of events: membership never changes.
+        for step in 0..200i32 {
+            let now = t0 + Duration::from_micros(500 * step as u64);
+            pending = Some(Rect::new(2 + step % 3, 2 + step % 2, 10, 10 - step % 4));
+            if let Some(rect) = take_due_point(&mut pending, &mut gate, now) {
+                update(&mut document, &items, &mut selection, rect);
+            }
+        }
+        assert_eq!(
+            document.writes, before,
+            "unchanged membership writes no tile"
+        );
+        assert_eq!(selection.selected().len(), 1);
     }
 
     #[test]

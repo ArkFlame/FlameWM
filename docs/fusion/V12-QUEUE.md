@@ -15,3 +15,10 @@ Capacity: 5 native scouts launched concurrently, no refusal so far.
 - READY: Deferred output with callback loses the callback (drm/mod.rs ~1981); hung-fence guard 2s (HUNG_FENCE_GUARD); pageflip stall window 1s + coarse reset, no generation bump; retry escalation livelock; EBUSY spends retry budget; backdrop recapture charged to 250ms build budget.
 - READY marquee: desktop tile border writes at input rate (desktop main.rs 555-559) -> each commit = full scene rebuild (handlers.rs request_paint, SceneDamage::Full); X11 present full XCopyArea; skip tile writes when compositor draws band.
 - READY hover: Hover dispatched per motion, dock rebuild when autoHide on (shell dock.rs 169-177), region paint needs scale==1 (damage_plan.rs 292).
+
+## Cohort 1 integrated (CODE-PASS: wm-wayland 1715 tests drm feature; desktop/shell/render-x11 earlier 3490 total; HARDWARE-PENDING)
+- drm: deferred callback keeps dirty (keep_callback_for_vblank); escalation resets attempts on repeat exhaustion; stall recovery bumps generation + clears flip_generation.
+- desktop: rubber hit-diff/tile writes gated to 16ms with trailing flush (RubberGate); shell dock autohide idle when model unchanged.
+- REJECTED after independent review: EBUSY->WaitForVblank (BUSY_RUN is process-global; healthy output masks stuck one) reverted to DropFrame; HUNG_FENCE_GUARD 200ms reverted to 2s (would cancel slow Bay Trail fences, double GPU work, block loop).
+- KNOWN TRADEOFF: keep_callback_for_vblank makes an owed callback a full draw at vblank; better = callback_owed field on OutputFrames (needs outputs.rs/state tests literals) -> READY.
+- NEXT READY: per-output busy_run + vblank-wait EBUSY; callback_owed; PAGEFLIP_STALL_WINDOW 300-500ms (src/startup.rs); scoped XWayland commit damage (design in scout notes: handlers.rs/redraw.rs/frame_pacing.rs/drm mod.rs split); backdrop recapture out of build budget; GPU blur wiring; Alt+Tab icons + wire icon field; measure BACKDROP_PHASE.

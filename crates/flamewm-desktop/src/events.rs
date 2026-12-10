@@ -565,12 +565,18 @@ pub(crate) fn pointer_button(action: &UiActionEvent) -> PointerButton {
     pointer_button_from_raw(action.button)
 }
 
-/// Applies the coalesced rubber position once per flush: hit diff, overlay and root publish.
+/// Applies the coalesced rubber position at most once per frame interval: hit diff, overlay and
+/// root publish. A motion inside the interval stays pending for the trailing wake (see `RubberGate`).
+/// Release applies its own exact rect and never goes through this gate.
 pub(crate) fn apply_pending_rubber(
     document: &mut impl UiDocumentAccess,
     state: &mut DesktopState,
 ) -> Result<(), String> {
-    let Some(point) = state.rubber_pending.take() else {
+    let Some(point) = take_due_point(
+        &mut state.rubber_pending,
+        &mut state.marquee.tile_gate,
+        std::time::Instant::now(),
+    ) else {
         rubber_scan_hit();
         return Ok(());
     };
