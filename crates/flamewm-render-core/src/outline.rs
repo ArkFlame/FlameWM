@@ -145,101 +145,53 @@ pub fn ring_coverage_sdf(
     ((hits * 255 + SAMPLES * SAMPLES / 2) / (SAMPLES * SAMPLES)) as u8
 }
 
-/// Coverage (`0..=255`) of the rounded-rect interior at pixel `(x, y)`: the same 4x4 supersampling
-/// as [`ring_coverage`], over the silhouette itself. A radius of `<= 1` is a plain rectangle.
+/// The same ring pixels as [`outline_strips`], split into the fewest pieces that cover it: four
+/// straight edges of `thickness` between the corners and four `radius` x `radius` corner tiles.
+/// Their total area is the ring's own footprint, about `2 * thickness * (w + h)` plus the corners,
+/// so a marquee repaints and damages only its outline, never the interior. Pixels match
+/// `outline_strips` exactly; only the covered rectangles differ.
 #[must_use]
-pub fn fill_coverage(width: u32, height: u32, radius: u32, x: u32, y: u32) -> u8 {
-    if width == 0 || height == 0 || x >= width || y >= height {
-        return 0;
-    }
-    let radius = radius.min(width.min(height) / 2);
-    if radius <= 1 {
-        return 255;
-    }
-    let (w, h, outer) = (width as f32, height as f32, radius as f32);
-    let mut hits = 0;
-    for sy in 0..SAMPLES {
-        for sx in 0..SAMPLES {
-            let px = x as f32 + (sx as f32 + 0.5) / SAMPLES as f32;
-            let py = y as f32 + (sy as f32 + 0.5) / SAMPLES as f32;
-            if inside_rounded(px, py, w, h, outer) {
-                hits += 1;
-            }
-        }
-    }
-    ((hits * 255 + SAMPLES * SAMPLES / 2) / (SAMPLES * SAMPLES)) as u8
-}
-
-/// Straight-alpha RGBA of the rounded-rect interior fill over the region `(x0, y0, w, h)` of a
-/// `width` x `height` silhouette: `alpha` scaled by [`fill_coverage`]. Rasterising a region lets a
-/// caller build only the corner tiles of a large fill instead of a full-size buffer.
-#[must_use]
-pub fn fill_rgba_region(
+pub fn ring_pieces(
     width: u32,
     height: u32,
     radius: u32,
+    thickness: u32,
     rgb: u32,
     alpha: u8,
-    (x0, y0, w, h): (u32, u32, u32, u32),
-) -> Vec<u8> {
-    let mut out = vec![0_u8; w as usize * h as usize * 4];
-    if alpha == 0 {
-        return out;
+) -> Vec<OutlineStrip> {
+    if alpha == 0 || thickness == 0 || width == 0 || height == 0 {
+        return Vec::new();
     }
-    for y in 0..h {
-        for x in 0..w {
-            let coverage = fill_coverage(width, height, radius, x0 + x, y0 + y);
-            if coverage == 0 {
-                continue;
-            }
-            let at = (y as usize * w as usize + x as usize) * 4;
-            out[at..at + 4].copy_from_slice(&[
-                (rgb >> 16) as u8,
-                (rgb >> 8) as u8,
-                rgb as u8,
-                ring_alpha(alpha, coverage),
-            ]);
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod fill_tests {
-    use super::*;
-
-    #[test]
-    fn fill_is_full_inside_and_empty_on_the_cut_corner() {
-        assert_eq!(fill_coverage(40, 30, 8, 20, 15), 255, "centre is covered");
-        assert_eq!(fill_coverage(40, 30, 8, 0, 0), 0, "rounded corner is cut");
-        assert_eq!(fill_coverage(40, 30, 8, 40, 0), 0, "outside is empty");
-        assert_eq!(
-            fill_coverage(40, 30, 0, 0, 0),
-            255,
-            "radius 0 is a rectangle"
-        );
-    }
-
-    #[test]
-    fn corner_tile_scales_alpha_and_keeps_the_colour() {
-        let tile = fill_rgba_region(40, 30, 8, 0x3366cc, 20, (0, 0, 8, 8));
-        assert_eq!(tile.len(), 8 * 8 * 4);
-        // Pixel (0,0) is outside the arc: transparent.
-        assert_eq!(tile[3], 0);
-        // Pixel (7,7) is inside: alpha is ring_alpha(20, coverage) and colour is the fill colour.
-        let at = (7 * 8 + 7) * 4;
-        assert_eq!(&tile[at..at + 3], &[0x33, 0x66, 0xcc]);
-        assert!(tile[at + 3] > 0 && tile[at + 3] <= 20);
-    }
-
-    #[test]
-    fn zero_alpha_fill_is_empty() {
-        assert!(
-            fill_rgba_region(40, 30, 8, 0xffffff, 0, (0, 0, 4, 4))
-                .iter()
-                .all(|b| *b == 0)
-        );
-    }
+    let half = width.min(height) / 2;
+    let t = thickness.min(half);
+    let c = if radius <= 1 { 0 } else { radius.min(half) };
+    let rects: Vec<(u32, u32, u32, u32)> = if c == 0 {
+        vec![
+            (0, 0, width, t),
+            (0, height - t, width, t),
+            (0, t, t, height - 2 * t),
+            (width - t, t, t, height - 2 * t),
+        ]
+    } else {
+        vec![
+            (c, 0, width - 2 * c, t),
+            (c, height - t, width - 2 * c, t),
+            (0, c, t, height - 2 * c),
+            (width - t, c, t, height - 2 * c),
+            (0, 0, c, c),
+            (width - c, 0, c, c),
+            (0, height - c, c, c),
+            (width - c, height - c, c, c),
+        ]
+    };
+    rects
+        .into_iter()
+        .filter(|&(_, _, w, h)| w > 0 && h > 0)
+        .map(|(x, y, w, h)| {
+            let rgba = strip_rgba(width, height, radius, thickness, rgb, alpha, (x, y, w, h));
+            (x, y, w, h, rgba)
+        })
+        .collect()
 }
 
 /// `width * height * 4` straight-alpha RGBA of the ring, zero where the coverage is 0.
@@ -601,6 +553,63 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ring_piece_tests {
+    use super::*;
+
+    /// Composites pieces into a full frame so two decompositions can be compared pixel by pixel.
+    fn raster(pieces: &[OutlineStrip], w: u32, h: u32) -> Vec<u8> {
+        let mut frame = vec![0_u8; (w * h * 4) as usize];
+        for (x, y, pw, ph, rgba) in pieces {
+            for py in 0..*ph {
+                for px in 0..*pw {
+                    let src = (py * pw + px) as usize * 4;
+                    let dst = ((y + py) * w + x + px) as usize * 4;
+                    frame[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+                }
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn ring_pieces_match_outline_strips_pixel_for_pixel() {
+        for &(w, h, r, t) in &[
+            (40, 30, 8, 2),
+            (1000, 800, 8, 2),
+            (9, 7, 8, 2),
+            (60, 20, 1, 2),
+        ] {
+            let tight = raster(&ring_pieces(w, h, r, t, 0x00ff_ffff, 255), w, h);
+            let wide = raster(&outline_strips(w, h, r, t, 0x00ff_ffff, 255), w, h);
+            assert_eq!(tight, wide, "{w}x{h} r={r} t={t}");
+        }
+    }
+
+    #[test]
+    fn ring_pieces_cover_only_the_outline() {
+        let (w, h) = (1000_u32, 800_u32);
+        let pieces = ring_pieces(w, h, 8, 2, 0x00ff_ffff, 255);
+        let area: u64 = pieces
+            .iter()
+            .map(|(_, _, pw, ph, _)| u64::from(*pw) * u64::from(*ph))
+            .sum();
+        assert!(
+            area * 100 < u64::from(w) * u64::from(h) * 2,
+            "covered area {area} must be under 2%"
+        );
+        // Nothing reaches the interior: every piece lies in the outer 2px band or an 8px corner.
+        for (x, y, pw, ph, _) in &pieces {
+            let inside_x = *x >= 8 && x + pw <= w - 8;
+            let inside_y = *y >= 8 && y + ph <= h - 8;
+            assert!(
+                !(inside_x && inside_y),
+                "piece {x},{y} {pw}x{ph} reaches the interior"
+            );
         }
     }
 }

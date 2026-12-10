@@ -22,11 +22,11 @@ use flamewm_api::{
 use crate::panel::TaskbarFrame;
 
 /// The desktop selection rubber band a compositor draws for the desktop: logical rect in the
-/// desktop window's own coordinates, and the fill alpha of the band's interior.
+/// desktop window's own coordinates. The band is a ring only (same as the snap preview); it has
+/// no fill and no fill parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DesktopMarquee {
     pub rect: Rect,
-    pub fill_alpha: u8,
 }
 use crate::scale::is_supported_scale;
 use crate::services::applications::ApplicationService;
@@ -309,10 +309,10 @@ impl<E: EnginePorts> PlatformHost<E> {
     }
 
     /// Shows the desktop marquee at `rect` (desktop-window logical px). Refused unless enabled.
-    pub fn desktop_marquee_begin(&mut self, rect: Rect, fill_alpha: u8) -> FlameResult<()> {
+    pub fn desktop_marquee_begin(&mut self, rect: Rect) -> FlameResult<()> {
         self.require_marquee_overlay()?;
         Self::marquee_rect_is_valid(rect)?;
-        let next = DesktopMarquee { rect, fill_alpha };
+        let next = DesktopMarquee { rect };
         if self.marquee != Some(next) {
             self.marquee = Some(next);
             self.marquee_changed = true;
@@ -320,7 +320,7 @@ impl<E: EnginePorts> PlatformHost<E> {
         Ok(())
     }
 
-    /// Moves the shown marquee to `rect`, keeping its fill. Refused unless a marquee is shown.
+    /// Moves the shown marquee to `rect`. Refused unless a marquee is shown.
     pub fn desktop_marquee_update(&mut self, rect: Rect) -> FlameResult<()> {
         self.require_marquee_overlay()?;
         Self::marquee_rect_is_valid(rect)?;
@@ -331,7 +331,7 @@ impl<E: EnginePorts> PlatformHost<E> {
             ));
         };
         if current.rect != rect {
-            self.marquee = Some(DesktopMarquee { rect, ..current });
+            self.marquee = Some(DesktopMarquee { rect });
             self.marquee_changed = true;
         }
         Ok(())

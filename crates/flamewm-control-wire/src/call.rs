@@ -197,11 +197,10 @@ pub fn decode_call(call: &WireCall) -> Result<ControlRequest, ControlError> {
         }
         (IFACE_CLIPBOARD, "Clear") => nullary(call, ControlRequest::ClearClipboardHistory),
         (IFACE_DESKTOP, "BeginMarquee") => {
-            expect_arity(call, 5)?;
-            let fill = required_u32(&call.args[4], "fillAlpha")?;
+            // Ring only: the wire carries the rect and nothing else (no fill parameter).
+            expect_arity(call, 4)?;
             Ok(ControlRequest::DesktopMarqueeBegin {
-                rect: marquee_rect_from_args(&call.args[..4])?,
-                fill_alpha: u8::try_from(fill).map_err(|_| invalid("fillAlpha must be 0..=255"))?,
+                rect: marquee_rect_from_args(&call.args)?,
             })
         }
         (IFACE_DESKTOP, "UpdateMarquee") => {
@@ -454,10 +453,8 @@ pub fn encode_call(request: &ControlRequest) -> Result<WireCall, ControlError> {
             WireCall::new(IFACE_CLIPBOARD, "Select", vec![WireValue::U64(*id)])
         }
         ControlRequest::ClearClipboardHistory => nullary_call(IFACE_CLIPBOARD, "Clear"),
-        ControlRequest::DesktopMarqueeBegin { rect, fill_alpha } => {
-            let mut args = marquee_rect_args(*rect);
-            args.push(WireValue::U32(u32::from(*fill_alpha)));
-            WireCall::new(IFACE_DESKTOP, "BeginMarquee", args)
+        ControlRequest::DesktopMarqueeBegin { rect } => {
+            WireCall::new(IFACE_DESKTOP, "BeginMarquee", marquee_rect_args(*rect))
         }
         ControlRequest::DesktopMarqueeUpdate { rect } => {
             WireCall::new(IFACE_DESKTOP, "UpdateMarquee", marquee_rect_args(*rect))

@@ -1,19 +1,25 @@
-//! Desktop selection rubber band drawn by the compositor. The desktop sends its rect in window
-//! coordinates; this layer places it over the desktop window's origin and draws it in the snap
-//! preview style: a 2px accent ring on an 8px radius, with an accent fill at the host's alpha
-//! inset under the ring. The fill is four corner tiles plus three solid bands, so no full-frame
-//! buffer is built. Buffers rebuild only when the size or fill alpha changes; a pure move keeps
-//! them and only the element positions change.
+//! Desktop selection rubber band drawn by the compositor.
+//!
+//! # The selection rectangle is a RING ONLY
+//!
+//! The rectangle is a ring only, identical to the resize/snap preview (`snap_preview.rs`): a 2px
+//! accent border on an 8px radius with a transparent interior. It must never have a fill. The
+//! interior is never painted, damaged or updated. The fill was removed on purpose (user order);
+//! do not re-add it, and do not add a fill knob to the wire, the control path or the desktop.
+//!
+//! The desktop sends its rect in window coordinates; this layer places it over the desktop
+//! window's origin. The ring is built from the `ring_pieces` strips, which cover only the outline,
+//! and each buffer is rasterised once per size. A pure move keeps the buffers and only moves the
+//! elements, so damage is the old and new outline. A resize rebuilds, so damage is the old and new
+//! outline too. An unchanged rect reports nothing.
 
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::{
     MemoryRenderBuffer, MemoryRenderBufferRenderElement,
 };
-use smithay::backend::renderer::element::solid::SolidColorRenderElement;
-use smithay::backend::renderer::element::{Id, Kind};
 use smithay::backend::renderer::glow::GlowRenderer;
-use smithay::backend::renderer::utils::CommitCounter;
-use smithay::utils::{Physical, Point, Rectangle, Size, Transform};
+use smithay::utils::{Point, Size, Transform};
 
 use crate::model::Rect;
 use crate::render::{Elem, premultiplied_argb_bytes};
@@ -68,78 +74,55 @@ struct Piece {
     buffer: MemoryRenderBuffer,
 }
 
-/// A solid fill band. Its id and commit counter live as long as the band, so an unchanged band
-/// reports no damage between frames.
-struct Band {
-    offset: (i32, i32),
-    size: (i32, i32),
-    id: Id,
-    commit: CommitCounter,
-    /// Premultiplied RGBA, as `SolidColorRenderElement` expects.
-    color: [f32; 4],
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Shown {
-    rect: Rect,
-    fill_alpha: u8,
-}
-
 #[derive(Default)]
 pub struct MarqueeLayer {
-    shown: Option<Shown>,
-    /// What the buffers were rasterised for; a pure move keeps them.
-    key: Option<(i32, i32, u8)>,
+    /// The shown rect. The ring is the only thing drawn; there is no fill.
+    shown: Option<Rect>,
+    /// What the ring was rasterised for (width, height); a pure move keeps it.
+    key: Option<(i32, i32)>,
     ring: Vec<Piece>,
-    fill_tiles: Vec<Piece>,
-    fill_bands: Vec<Band>,
 }
 
 impl MarqueeLayer {
-    /// Shows the band at `rect` with the given fill alpha. Returns whether the visible band
-    /// changed; a no-op repeat returns false.
-    pub fn show(&mut self, rect: Rect, fill_alpha: u8) -> bool {
-        let next = Shown { rect, fill_alpha };
-        if self.shown == Some(next) {
+    /// Shows the ring at `rect`. RING ONLY: there is no fill and no fill parameter, so the interior
+    /// is never painted, damaged or updated. Do not add a fill back (user order). Returns whether
+    /// the visible ring changed; a no-op repeat returns false.
+    pub fn show(&mut self, rect: Rect) -> bool {
+        if self.shown == Some(rect) {
             return false;
         }
-        let key = (rect.w, rect.h, fill_alpha);
+        let key = (rect.w, rect.h);
         if self.key != Some(key) {
-            self.rebuild(rect.w, rect.h, fill_alpha);
+            self.rebuild(rect.w, rect.h);
             self.key = Some(key);
         }
-        self.shown = Some(next);
+        self.shown = Some(rect);
         true
     }
 
-    /// Hides the band and drops its buffers. Returns whether it was visible.
+    /// Hides the ring and drops its buffers. Returns whether it was visible.
     pub fn hide(&mut self) -> bool {
         if self.shown.take().is_none() {
             return false;
         }
         self.key = None;
         self.ring.clear();
-        self.fill_tiles.clear();
-        self.fill_bands.clear();
         true
     }
 
-    /// Whether a band is shown. A visible band wakes the paint and blocks the fast path.
+    /// Whether a ring is shown. A visible ring wakes the paint and blocks the fast path.
     pub fn is_visible(&self) -> bool {
         self.shown.is_some()
     }
 
-    fn rebuild(&mut self, w: i32, h: i32, fill_alpha: u8) {
+    fn rebuild(&mut self, w: i32, h: i32) {
         self.ring.clear();
-        self.fill_tiles.clear();
-        self.fill_bands.clear();
         if w <= 0 || h <= 0 || w > MAX_SIDE || h > MAX_SIDE {
             return;
         }
-        let (uw, uh) = (w as u32, h as u32);
-        self.ring = outline::outline_strips(
-            uw,
-            uh,
+        self.ring = outline::ring_pieces(
+            w as u32,
+            h as u32,
             PREVIEW_RADIUS,
             PREVIEW_THICKNESS,
             ACCENT,
@@ -148,53 +131,31 @@ impl MarqueeLayer {
         .into_iter()
         .map(|(x, y, pw, ph, rgba)| piece((x as i32, y as i32), (pw as i32, ph as i32), &rgba))
         .collect();
-
-        // The fill is the interior inside the ring: the same rounded rect inset by the border.
-        let border = PREVIEW_THICKNESS as i32;
-        let (iw, ih) = (w - 2 * border, h - 2 * border);
-        if fill_alpha == 0 || iw <= 0 || ih <= 0 {
-            return;
-        }
-        let (iwu, ihu) = (iw as u32, ih as u32);
-        let inner_radius = PREVIEW_RADIUS.saturating_sub(PREVIEW_THICKNESS);
-        let corner = inner_radius.min(iwu.min(ihu) / 2) as i32;
-        let tile = |x0: i32, y0: i32| {
-            let rgba = outline::fill_rgba_region(
-                iwu,
-                ihu,
-                inner_radius,
-                ACCENT,
-                fill_alpha,
-                (x0 as u32, y0 as u32, corner as u32, corner as u32),
-            );
-            piece((x0 + border, y0 + border), (corner, corner), &rgba)
-        };
-        if corner > 0 {
-            self.fill_tiles = vec![
-                tile(0, 0),
-                tile(iw - corner, 0),
-                tile(0, ih - corner),
-                tile(iw - corner, ih - corner),
-            ];
-        }
-        let color = premultiplied(ACCENT, fill_alpha);
-        let mut band = |offset: (i32, i32), size: (i32, i32)| {
-            if size.0 > 0 && size.1 > 0 {
-                self.fill_bands.push(Band {
-                    offset: (offset.0 + border, offset.1 + border),
-                    size,
-                    id: Id::new(),
-                    commit: CommitCounter::default(),
-                    color,
-                });
-            }
-        };
-        band((0, corner), (iw, ih - 2 * corner));
-        band((corner, 0), (iw - 2 * corner, corner));
-        band((corner, ih - corner), (iw - 2 * corner, corner));
     }
 
-    /// The band as overlay elements, placed over `desktop` (the desktop window origin). Empty
+    /// Root-space rectangles `(x, y, w, h)` of the ring pieces when the band sits over `desktop`.
+    /// These are the only areas the overlay occupies, so they are the only areas it can damage.
+    /// Empty while hidden. Test-only geometry: the damage a frame can see is exactly these rects.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn ring_rects(&self, desktop: (i32, i32)) -> Vec<(i32, i32, i32, i32)> {
+        let Some(shown) = self.shown else {
+            return Vec::new();
+        };
+        let origin = root_origin(desktop, shown);
+        self.ring
+            .iter()
+            .map(|p| {
+                (
+                    origin.0 + p.offset.0,
+                    origin.1 + p.offset.1,
+                    p.size.0,
+                    p.size.1,
+                )
+            })
+            .collect()
+    }
+
+    /// The ring as overlay elements, placed over `desktop` (the desktop window origin). Empty
     /// while hidden.
     pub fn elements(
         &self,
@@ -205,22 +166,11 @@ impl MarqueeLayer {
         let Some(shown) = self.shown else {
             return Vec::new();
         };
-        let origin = root_origin(desktop, shown.rect);
-        let fill_origin = (
-            origin.0 + PREVIEW_THICKNESS as i32,
-            origin.1 + PREVIEW_THICKNESS as i32,
-        );
-        let mut out = Vec::new();
-        for piece in &self.ring {
-            out.extend(memory_elem(renderer, piece, origin, scale));
-        }
-        for piece in &self.fill_tiles {
-            out.extend(memory_elem(renderer, piece, fill_origin, scale));
-        }
-        for band in &self.fill_bands {
-            out.push(solid_elem(band, fill_origin, scale));
-        }
-        out
+        let origin = root_origin(desktop, shown);
+        self.ring
+            .iter()
+            .filter_map(|piece| memory_elem(renderer, piece, origin, scale))
+            .collect()
     }
 }
 
@@ -237,12 +187,6 @@ fn piece(offset: (i32, i32), size: (i32, i32), rgba: &[u8]) -> Piece {
             None,
         ),
     }
-}
-
-fn premultiplied(rgb: u32, alpha: u8) -> [f32; 4] {
-    let a = f32::from(alpha) / 255.0;
-    let channel = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.0 * a;
-    [channel(16), channel(8), channel(0), a]
 }
 
 fn memory_elem(
@@ -265,23 +209,6 @@ fn memory_elem(
     .map(Elem::Memory)
 }
 
-fn solid_elem(band: &Band, origin: (i32, i32), scale: f64) -> Elem {
-    let edge = |v: i32| (f64::from(v) * scale).round() as i32;
-    let (x0, y0) = (origin.0 + band.offset.0, origin.1 + band.offset.1);
-    let (x1, y1) = (x0 + band.size.0, y0 + band.size.1);
-    let geometry: Rectangle<i32, Physical> = Rectangle::new(
-        Point::from((edge(x0), edge(y0))),
-        Size::from((edge(x1) - edge(x0), edge(y1) - edge(y0))),
-    );
-    Elem::Solid(SolidColorRenderElement::new(
-        band.id.clone(),
-        geometry,
-        band.commit,
-        band.color,
-        Kind::Unspecified,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +219,19 @@ mod tests {
         w: 200,
         h: 100,
     };
+    const BIG: Rect = Rect {
+        x: 0,
+        y: 0,
+        w: 1000,
+        h: 800,
+    };
+
+    fn covered_area(rects: &[(i32, i32, i32, i32)]) -> i64 {
+        rects
+            .iter()
+            .map(|&(_, _, w, h)| i64::from(w) * i64::from(h))
+            .sum()
+    }
 
     #[test]
     fn the_rect_lands_over_the_desktop_origin() {
@@ -302,33 +242,62 @@ mod tests {
     #[test]
     fn a_move_keeps_buffers_and_a_resize_rebuilds() {
         let mut layer = MarqueeLayer::default();
-        assert!(layer.show(RECT, 20));
+        assert!(layer.show(RECT));
         assert!(!layer.ring.is_empty(), "the ring is rasterised");
-        assert!(!layer.fill_tiles.is_empty(), "the corner fill is built");
-        assert!(!layer.show(RECT, 20), "same rect is a no-op");
-        assert!(layer.show(Rect { x: 15, ..RECT }, 20), "a move is a change");
-        assert_eq!(layer.key, Some((200, 100, 20)), "a move keeps the buffers");
-        assert!(layer.show(Rect { w: 300, ..RECT }, 20));
-        assert_eq!(layer.key, Some((300, 100, 20)), "a resize rebuilds");
+        assert!(!layer.show(RECT), "same rect is a no-op");
+        assert!(layer.show(Rect { x: 15, ..RECT }), "a move is a change");
+        assert_eq!(layer.key, Some((200, 100)), "a move keeps the buffers");
+        assert!(layer.show(Rect { w: 300, ..RECT }));
+        assert_eq!(layer.key, Some((300, 100)), "a resize rebuilds");
     }
 
     #[test]
     fn hide_drops_the_buffers_once() {
         let mut layer = MarqueeLayer::default();
-        assert!(!layer.hide(), "hiding a hidden band changes nothing");
-        layer.show(RECT, 20);
+        assert!(!layer.hide(), "hiding a hidden ring changes nothing");
+        layer.show(RECT);
         assert!(layer.hide());
         assert!(!layer.is_visible());
-        assert!(layer.ring.is_empty() && layer.fill_bands.is_empty());
+        assert!(layer.ring.is_empty());
         assert!(!layer.hide());
     }
 
     #[test]
-    fn zero_fill_draws_the_ring_only() {
+    fn a_large_rect_is_a_ring_with_no_piece_over_the_interior() {
         let mut layer = MarqueeLayer::default();
-        layer.show(RECT, 0);
-        assert!(!layer.ring.is_empty());
-        assert!(layer.fill_tiles.is_empty() && layer.fill_bands.is_empty());
+        layer.show(BIG);
+        let rects = layer.ring_rects((0, 0));
+        assert!(!rects.is_empty(), "the outline is drawn");
+        // The interior is the rect inset by the corner radius on every side. No piece may touch it.
+        let r = PREVIEW_RADIUS as i32;
+        let (ix, iy, iw, ih) = (r, r, BIG.w - 2 * r, BIG.h - 2 * r);
+        for &(x, y, w, h) in &rects {
+            let touches = x < ix + iw && x + w > ix && y < iy + ih && y + h > iy;
+            assert!(!touches, "piece {x},{y} {w}x{h} covers the interior");
+        }
+        let total = covered_area(&rects);
+        assert!(
+            total * 100 < i64::from(BIG.w) * i64::from(BIG.h) * 2,
+            "ring damage {total} must stay under 2% of the rect"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_rect_reports_no_damage_and_a_move_keeps_the_outline_size() {
+        let mut layer = MarqueeLayer::default();
+        layer.show(BIG);
+        let before = layer.ring_rects((0, 0));
+        assert!(!layer.show(BIG), "same rect is a no-op");
+        assert_eq!(
+            layer.ring_rects((0, 0)),
+            before,
+            "no geometry changed, so no damage"
+        );
+
+        layer.show(Rect { x: 5, ..BIG });
+        let moved = layer.ring_rects((0, 0));
+        assert_eq!(moved.len(), before.len(), "a move keeps the same pieces");
+        assert_eq!(covered_area(&moved), covered_area(&before));
     }
 
     #[test]

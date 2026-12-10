@@ -294,6 +294,8 @@ impl Service {
         }
         // Desktop rubber band from this turn's bus traffic: only the latest state matters, so the
         // host keeps one slot and this applies it once. A hide owes the same scrub as a fast ring.
+        // The band is a RING ONLY, with no fill, the same as the snap preview. Do not re-add one;
+        // see the top of `crate::marquee`.
         if let Some(change) = self.host.borrow_mut().take_desktop_marquee() {
             busy = true;
             let changed = match change {
@@ -304,7 +306,7 @@ impl Service {
                         w: marquee.rect.width,
                         h: marquee.rect.height,
                     };
-                    state.desktop_marquee.show(rect, marquee.fill_alpha)
+                    state.desktop_marquee.show(rect)
                 }
                 None => {
                     let hidden = state.desktop_marquee.hide();

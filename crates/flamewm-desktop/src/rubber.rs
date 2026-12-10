@@ -251,13 +251,13 @@ impl MarqueeLink {
     }
 
     /// Mirrors the overlay: Begin for the first rect, Update while shown, End on hide.
-    pub(crate) fn sync(&mut self, overlay: Option<Rect>, fill_alpha: u8) {
+    pub(crate) fn sync(&mut self, overlay: Option<Rect>) {
         match overlay {
             Some(rect) => {
                 let request = if self.shown {
                     flamewm_control_core::ControlRequest::DesktopMarqueeUpdate { rect }
                 } else {
-                    flamewm_control_core::ControlRequest::DesktopMarqueeBegin { rect, fill_alpha }
+                    flamewm_control_core::ControlRequest::DesktopMarqueeBegin { rect }
                 };
                 self.shown = self.send(&request);
             }
@@ -305,8 +305,7 @@ pub(super) fn set_selection_overlay(
     if state.marquee.draws_band() {
         // The compositor draws the band: the document node stays hidden so it never draws twice.
         document.visible("desktop-selection", false)?;
-        let fill_alpha = selection_style(&state.settings).0;
-        state.marquee.sync(overlay, fill_alpha);
+        state.marquee.sync(overlay);
     } else {
         match overlay {
             Some(rect) => {

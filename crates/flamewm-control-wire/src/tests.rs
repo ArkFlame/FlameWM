@@ -13,10 +13,7 @@ fn desktop_marquee_round_trips_and_refuses_bad_geometry() {
         width: 240,
         height: 96,
     };
-    let begin = assert_request_round_trip(&ControlRequest::DesktopMarqueeBegin {
-        rect,
-        fill_alpha: 20,
-    });
+    let begin = assert_request_round_trip(&ControlRequest::DesktopMarqueeBegin { rect });
     assert_eq!(begin.interface, IFACE_DESKTOP);
     assert_eq!(begin.member, "BeginMarquee");
     assert_request_round_trip(&ControlRequest::DesktopMarqueeUpdate { rect });

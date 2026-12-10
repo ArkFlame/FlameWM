@@ -227,10 +227,11 @@ pub enum ControlRequest {
     /// Empties the clipboard history.
     ClearClipboardHistory,
     /// Shows the desktop selection rubber band at `rect` (desktop-window logical px). Sent with
-    /// no reply expected; only a backend with `desktop.marquee-overlay` honours it.
+    /// no reply expected; only a backend with `desktop.marquee-overlay` honours it. The band is a
+    /// ring only, identical to the snap preview; there is no fill and no fill parameter. See the
+    /// compositor's `marquee.rs` before changing this.
     DesktopMarqueeBegin {
         rect: Rect,
-        fill_alpha: u8,
     },
     /// Moves the shown marquee to `rect`. Coalesced by the sender; no reply expected.
     DesktopMarqueeUpdate {
@@ -521,9 +522,7 @@ impl Dispatcher {
                 host.request_clipboard_clear();
                 ControlResponse::Unit
             }
-            ControlRequest::DesktopMarqueeBegin { rect, fill_alpha } => {
-                unit(host.desktop_marquee_begin(rect, fill_alpha))?
-            }
+            ControlRequest::DesktopMarqueeBegin { rect } => unit(host.desktop_marquee_begin(rect))?,
             ControlRequest::DesktopMarqueeUpdate { rect } => {
                 unit(host.desktop_marquee_update(rect))?
             }
