@@ -172,3 +172,6 @@ ui/
 @exec scripts/break/break.sh
 @exec scripts/break/lib.sh
 @exec scripts/break/pointer.py
+@exec scripts/fullscreen-perf
+@exec scripts/fullscreen-frames
+@exec scripts/fullscreen-grid-run
