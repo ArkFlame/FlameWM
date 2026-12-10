@@ -114,7 +114,13 @@ fi
 set -uo pipefail
 # Pure same-UID concurrency decisions (exact token match, per-session log, activation restore).
 _flamewm_conc="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-concurrency.sh"
-[[ -r "$_flamewm_conc" ]] && . "$_flamewm_conc"
+# Fail closed: without the helpers the chain-child, token and socket checks are undefined, and running anyway
+# would let every level mint its own token and recurse. A stale or partial install stops here, loudly.
+if [[ -r "$_flamewm_conc" ]]; then . "$_flamewm_conc"; fi
+if [[ "$(type -t session_is_chain_child)" != function ]]; then
+    printf 'flamewm-wayland-session: concurrency helper missing or unreadable: %s\n' "$_flamewm_conc" >&2
+    exit 78
+fi
 
 case "${1:-}" in
     -h|--help)
@@ -158,9 +164,18 @@ CHAIN_WATCHDOG_PID=""
 # from nested (winit) runs that are guests of another desktop session.
 CHAIN_BACKEND_ARG=""
 # Private per-run token in every descendant's environment: lets cleanup find reparented orphans.
-# The chain supervisor (no FLAMEWM_SESSION_ATTEMPT) always mints a fresh token so a token inherited from an
-# outer session can never make this run clean up someone else's processes; its attempts reuse it.
-if [[ -z "${FLAMEWM_SESSION_ATTEMPT:-}" || -z "${FLAMEWM_SESSION_TOKEN:-}" ]]; then FLAMEWM_SESSION_TOKEN="$$-${RANDOM}${RANDOM}"; fi
+# Only a chain child (launched by this chain's supervisor, which names itself in FLAMEWM_CHAIN_OWNER) reuses the
+# inherited attempt, token and socket. Anything else mints a fresh token and drops the inherited attempt, so a
+# token inherited from an outer session can never make this run clean up someone else's processes.
+CHAIN_IS_CHILD=0
+if session_is_chain_child "${FLAMEWM_CHAIN_OWNER:-}" "$PPID" \
+    && [[ -n "${FLAMEWM_SESSION_ATTEMPT:-}" && -n "${FLAMEWM_SESSION_TOKEN:-}" ]]; then
+    CHAIN_IS_CHILD=1
+else
+    unset FLAMEWM_SESSION_ATTEMPT FLAMEWM_SESSION_TOKEN
+    FLAMEWM_SESSION_TOKEN="$$-${RANDOM}${RANDOM}"
+fi
+unset FLAMEWM_CHAIN_OWNER
 export FLAMEWM_SESSION_TOKEN
 CHAIN_BINDIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
@@ -497,7 +512,7 @@ chain_lifecycle() { # event [detail]
 # Another session's processes and unrelated concurrent processes carry neither, so they are never touched.
 chain_descendants() {
     local -a queue=("$$")
-    local p c f
+    local p c f e
     if command -v pgrep >/dev/null 2>&1; then
         while (( ${#queue[@]} > 0 )); do
             p="${queue[0]}"; queue=("${queue[@]:1}")
@@ -507,11 +522,13 @@ chain_descendants() {
             done
         done
     fi
+    # Exact NUL-delimited entry match: a token that is a prefix of another session's token must never match.
     if [[ -n "${FLAMEWM_SESSION_TOKEN:-}" ]]; then
-        while IFS= read -r f; do
-            f="${f#/proc/}"; f="${f%%/*}"
+        for e in /proc/[0-9]*/environ; do
+            session_environ_has_token "$e" "$FLAMEWM_SESSION_TOKEN" 2>/dev/null || continue
+            f="${e#/proc/}"; f="${f%%/*}"
             [[ "$f" =~ ^[0-9]+$ ]] && printf '%s\n' "$f"
-        done < <(grep -alF "FLAMEWM_SESSION_TOKEN=$FLAMEWM_SESSION_TOKEN" /proc/[0-9]*/environ 2>/dev/null)
+        done
     fi
 }
 
@@ -723,7 +740,7 @@ chain_supervisor_stages() {
         # (runtime_restart_try decides, and reaps the old compositor first). Everything else breaks out.
         while :; do
             stage_t0_ms="$(chain_now_ms)"
-            env FLAMEWM_SESSION_ATTEMPT="$stage" "$0" ${base_args[@]+"${base_args[@]}"} --backend="$stage" & CHAIN_CHILD=$!
+            env FLAMEWM_SESSION_ATTEMPT="$stage" FLAMEWM_CHAIN_OWNER="$$" "$0" ${base_args[@]+"${base_args[@]}"} --backend="$stage" & CHAIN_CHILD=$!
             chain_wait "$CHAIN_CHILD"; rc=$?
             CHAIN_CHILD=""
             CHAIN_STAGE_MS=$(( $(chain_now_ms) - stage_t0_ms ))
@@ -805,7 +822,13 @@ READY_TIMEOUT_MS="${FLAMEWM_WAYLAND_READY_TIMEOUT_MS:-25000}"
 [[ "$READY_TIMEOUT_MS" =~ ^[0-9]+$ ]] || READY_TIMEOUT_MS=25000
 # Per-session socket name: two sessions of one UID share $XDG_RUNTIME_DIR, so a fixed name let one session
 # validate and export another session's compositor. The compositor reads this name from the environment.
-SOCKET_NAME="${FLAMEWM_WAYLAND_SOCKET:-wayland-flame-${FLAMEWM_SESSION_TOKEN:-$$}}"
+# An inherited socket name is honoured only for a chain child: a session started inside another session
+# must not adopt the outer compositor's socket.
+if [[ "$CHAIN_IS_CHILD" == 1 && -n "${FLAMEWM_WAYLAND_SOCKET:-}" ]]; then
+    SOCKET_NAME="$FLAMEWM_WAYLAND_SOCKET"
+else
+    SOCKET_NAME="wayland-flame-${FLAMEWM_SESSION_TOKEN:-$$}"
+fi
 export FLAMEWM_WAYLAND_SOCKET="$SOCKET_NAME"
 PROBE_TIMEOUT_S=20
 CAPABILITIES_TIMEOUT_S=10
@@ -997,6 +1020,9 @@ fi
 # dbus-run-session comes from dbus-daemon (Debian/Ubuntu), dbus-launch from dbus-x11; either may be absent.
 # Without both the compositor runs with no bus and the record says so.
 if [[ "$session_bus" == absent && -z "${FLAMEWM_WAYLAND_DBUS_WRAPPED:-}" ]]; then
+    # exec keeps this pid, so the bus wrapper's child (this script again) has $$ as its parent: name it as the
+    # chain owner so it is still recognised as a chain child and keeps the inherited token and socket.
+    if [[ "$CHAIN_IS_CHILD" == 1 ]]; then export FLAMEWM_CHAIN_OWNER="$$"; fi
     if command -v dbus-run-session >/dev/null 2>&1; then
         export FLAMEWM_WAYLAND_DBUS_WRAPPED=1
         if (( ${#compositor_args[@]} > 0 )); then
@@ -1502,6 +1528,10 @@ restore_activation_environment() {
     # Compare-and-restore: other sessions of this UID share the D-Bus bus and the systemd manager. A key
     # is put back (or removed) only while it still holds the value this session published; a key another
     # session has since changed is left alone. Without a readable manager state nothing is touched.
+    # Known residual race (documented, not closed): the manager state is read here and written below, and
+    # neither D-Bus nor systemd offers a compare-and-set on the activation environment. Another session that
+    # publishes a key in that gap can be overwritten by this restore. The window spans the bounded
+    # show-environment read and the write calls below; skip decisions are logged.
     local manager_text
     manager_text="$(run_bounded 3 systemctl --user show-environment 2>/dev/null)" || {
         log "activation environment restore skipped: manager state unreadable"; return 1; }

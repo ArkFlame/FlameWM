@@ -25,7 +25,7 @@ ROOT=$(cd -- "$SELF_DIR/../.." && pwd)
 WRAPPER="$ROOT/scripts/flamewm-wayland-session"
 
 BASE=$(mktemp -d "${TMPDIR:-/tmp}/flamewm-wayland-session-matrix.XXXXXX") || exit 1
-cleanup() { rm -rf "$BASE"; }
+cleanup() { [[ -n "${MATRIX_KEEP:-}" ]] || rm -rf "$BASE"; }
 trap cleanup EXIT
 
 PASSES=0
@@ -232,7 +232,9 @@ start_case() { # name
     CASES=$((CASES + 1))
     CASE="$BASE/$1"
     HOME_DIR="$CASE/home"
-    RT="$CASE/runtime"
+    # Short on purpose: the compositor socket is XDG_RUNTIME_DIR/wayland-flame-<token>, and a Unix socket path
+    # must stay under 108 bytes. A long case path made socat fail to bind, so the socket never appeared.
+    RT="$BASE/rt$CASES"
     BIN="$CASE/bin"
     RECORD="$CASE/record"
     OUT="$CASE/wrapper.out"

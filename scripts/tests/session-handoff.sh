@@ -22,7 +22,7 @@ BIN="$BASE/bin"; STUBS="$BASE/stubs"; mkdir -p "$BIN" "$STUBS"
 KEEPER=""
 trap '[[ -n "$KEEPER" ]] && kill "$KEEPER" 2>/dev/null; rm -rf "$BASE"' EXIT
 
-cp "$ROOT/scripts/flamewm-wayland-session" "$ROOT/scripts/flamewm-session-recovery" "$ROOT/scripts/flamewm-session-wrapper" "$BIN/"
+cp "$ROOT/scripts/flamewm-wayland-session" "$ROOT/scripts/flamewm-session-recovery" "$ROOT/scripts/flamewm-session-wrapper" "$ROOT/scripts/flamewm-session-concurrency.sh" "$BIN/"
 chmod 700 "$BIN"/*
 
 checks=0; passed=0; failed=0

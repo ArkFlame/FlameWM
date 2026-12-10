@@ -14,7 +14,7 @@ checks=0; passed=0; failed=0
 check() { checks=$((checks + 1)); if [[ "$2" == 0 ]]; then passed=$((passed + 1)); printf 'ok   %s\n' "$1"; else failed=$((failed + 1)); printf 'FAIL %s\n' "$1"; fi; }
 
 BIN="$BASE/bin"; mkdir -p "$BIN"
-cp "$ROOT/scripts/flamewm-session-wrapper" "$BIN/"; chmod 700 "$BIN/flamewm-session-wrapper"
+cp "$ROOT/scripts/flamewm-session-wrapper" "$ROOT/scripts/flamewm-session-concurrency.sh" "$BIN/"; chmod 700 "$BIN/flamewm-session-wrapper"
 
 # The marker name must appear as a literal in the binary: that is how the wrapper knows to arm.
 cat >"$BIN/flamewm-session" <<'STUB'

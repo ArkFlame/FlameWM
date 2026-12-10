@@ -18,7 +18,12 @@ fi
 set -uo pipefail
 # Pure same-UID concurrency decisions (exact token match). Installed next to this script.
 _flamewm_conc="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-concurrency.sh"
-[[ -r "$_flamewm_conc" ]] && . "$_flamewm_conc"
+# Fail closed when the helpers are missing (see flamewm-wayland-session): never run without them.
+if [[ -r "$_flamewm_conc" ]]; then . "$_flamewm_conc"; fi
+if [[ "$(type -t session_is_chain_child)" != function ]]; then
+    printf 'flamewm-session-wrapper: concurrency helper missing or unreadable: %s\n' "$_flamewm_conc" >&2
+    exit 78
+fi
 
 # Private per-user runtime dir for sessions started without logind/elogind/pam_systemd (sysvinit,
 # runit, bare startx). Only ever a dir this uid owns with mode 0700; prints its path, or returns 1.
@@ -58,11 +63,18 @@ CHAIN_ATTEMPTS=0
 CHAIN_CHILD=""
 
 # Private per-run token in every descendant's environment: lets the logout finalizer find
-# reparented orphans without ever touching another session's processes. The supervisor always
-# mints a fresh one (an inherited token may belong to an outer session); stage re-execs reuse it.
-if [[ -z "${FLAMEWM_SESSION_ATTEMPT:-}" || -z "${FLAMEWM_SESSION_TOKEN:-}" ]]; then
+# reparented orphans without ever touching another session's processes. Only a chain child (a stage
+# launched by this chain's supervisor, which names itself in FLAMEWM_CHAIN_OWNER) reuses the inherited
+# attempt and token. Anything else, including a session started inside another session that inherited
+# its environment, mints a fresh token and drops the inherited attempt, so it is a supervisor itself.
+if session_is_chain_child "${FLAMEWM_CHAIN_OWNER:-}" "$PPID" \
+    && [[ -n "${FLAMEWM_SESSION_ATTEMPT:-}" && -n "${FLAMEWM_SESSION_TOKEN:-}" ]]; then
+    :
+else
+    unset FLAMEWM_SESSION_ATTEMPT FLAMEWM_SESSION_TOKEN
     FLAMEWM_SESSION_TOKEN="$$-${RANDOM}${RANDOM}"
 fi
+unset FLAMEWM_CHAIN_OWNER
 export FLAMEWM_SESSION_TOKEN
 
 # Deliberate-logout marker: the window manager writes this file when the user asks to log out, so
@@ -277,7 +289,7 @@ esac; }
 # Attach only to an X display this uid owns and that answers a bounded probe. A foreign (greeter or
 # other user) or stale socket is skipped; without a probe tool nothing is attached and Xvfb is used.
 find_own_x_display() {
-    local uid candidate n sock_uid
+    local uid candidate n sock_uid wm_check
     uid="$(id -u 2>/dev/null)" || return 1
     command -v timeout >/dev/null 2>&1 && command -v xdpyinfo >/dev/null 2>&1 \
         && command -v xprop >/dev/null 2>&1 || return 1
@@ -290,9 +302,34 @@ find_own_x_display() {
         timeout 2 xdpyinfo -display ":$n" >/dev/null 2>&1 || continue
         # A display whose root already names a window manager belongs to a running session: never
         # attach a second WM to it (that would replace the live one).
-        timeout 2 xprop -display ":$n" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' && continue
+        # Fail closed: attach only on an affirmative "not found". A timeout, error or empty answer skips it.
+        wm_check="$(timeout 2 xprop -display ":$n" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null)" || continue
+        x_wm_absent "$wm_check" || continue
         printf ':%s' "$n"
         return 0
+    done
+    return 1
+}
+
+# Start an Xvfb on the first display in [FIRST,LAST] that is free now and whose lock file names that
+# Xvfb's own pid once it is up. Two sessions can pick the same number at once: the loser's server dies on
+# the lock, is reaped here, and is never exported. Sets XVFB_PID and XVFB_DISPLAY on success.
+start_owned_xvfb() { # first last
+    local n xpid i
+    for (( n = $1; n <= $2; n++ )); do
+        x_display_is_free "/tmp/.X$n-lock" || continue
+        Xvfb ":$n" -screen 0 1024x768x24 >/dev/null 2>&1 & xpid=$!
+        for (( i = 0; i < 30; i++ )); do
+            x_lock_owned_by "/tmp/.X$n-lock" "$xpid" && break
+            kill -s 0 "$xpid" 2>/dev/null || break
+            chain_pause 0.1
+        done
+        if x_lock_owned_by "/tmp/.X$n-lock" "$xpid" && kill -s 0 "$xpid" 2>/dev/null; then
+            XVFB_PID="$xpid"; XVFB_DISPLAY=":$n"
+            return 0
+        fi
+        kill -s TERM "$xpid" 2>/dev/null || :
+        wait "$xpid" 2>/dev/null || :
     done
     return 1
 }
@@ -305,11 +342,9 @@ run_minimal_mode() { # [existing-wm-pid]
             if _flamewm_display="$(find_own_x_display)"; then export DISPLAY="$_flamewm_display"; fi
         fi
         if [[ -z "${DISPLAY:-}" ]] && [[ "${FLAMEWM_SAFE_ALLOW_XVFB:-0}" == 1 ]] && command -v Xvfb >/dev/null 2>&1; then
-            local xd
-            if xd="$(first_free_x_display 99 120 /tmp)"; then
-                Xvfb "$xd" -screen 0 1024x768x24 >/dev/null 2>&1 &
-                children+=($!)
-                export DISPLAY="$xd"
+            if start_owned_xvfb 99 120; then
+                children+=("$XVFB_PID")
+                export DISPLAY="$XVFB_DISPLAY"
             fi
         fi
         if [[ -n "${DISPLAY:-}" ]]; then
@@ -343,11 +378,9 @@ run_safe_mode() {
         if _flamewm_display="$(find_own_x_display)"; then export DISPLAY="$_flamewm_display"; fi
     fi
     if [[ -z "${DISPLAY:-}" ]] && [[ "${FLAMEWM_SAFE_ALLOW_XVFB:-0}" == 1 ]] && command -v Xvfb >/dev/null 2>&1; then
-        local xd
-        if xd="$(first_free_x_display 99 120 /tmp)"; then
-            Xvfb "$xd" -screen 0 1024x768x24 >/dev/null 2>&1 &
-            children+=($!)
-            export DISPLAY="$xd"
+        if start_owned_xvfb 99 120; then
+            children+=("$XVFB_PID")
+            export DISPLAY="$XVFB_DISPLAY"
         fi
     fi
     if [[ -n "${DISPLAY:-}" ]]; then
@@ -434,7 +467,7 @@ chain_supervisor() {
             # Missing NEEDED libraries skip this backend; the chain then picks safe mode.
             if preflight_libs "$SESSION"; then
                 if [[ -n "$CHAIN_CACHE_DIR" ]]; then ready_mark="$CHAIN_CACHE_DIR/x11-ready.$$"; rm -f "$ready_mark" 2>/dev/null || :; fi
-                env FLAMEWM_SESSION_ATTEMPT=x11 FLAMEWM_SESSION_CHAIN_READY_MARK="$ready_mark" "$0" "$@" & CHAIN_CHILD=$!
+                env FLAMEWM_SESSION_ATTEMPT=x11 FLAMEWM_CHAIN_OWNER="$$" FLAMEWM_SESSION_CHAIN_READY_MARK="$ready_mark" "$0" "$@" & CHAIN_CHILD=$!
                 chain_wait "$CHAIN_CHILD"; rc=$?
                 CHAIN_CHILD=""
             else
@@ -666,8 +699,12 @@ if [[ -n "$ready_file" ]]; then launch_prefix+=(env "FLAMEWM_SESSION_READY_FILE=
 ${launch_prefix[@]+"${launch_prefix[@]}"} "$SESSION" "$@" & session_pid=$!
 session_group=""
 if [[ "${launch_prefix[0]:-}" == setsid ]]; then session_group="$session_pid"; fi
+# Identity of the leader we started: a pid reaped by wait and reused by another process has another start
+# time, so signal_session refuses to signal it (or its group) afterwards.
+session_start="$(session_start_ticks "$session_pid")"
 # Signal the session group when we own one; fall back to the pid alone.
 signal_session() { # signal
+    session_leader_is "$session_pid" "$session_start" || return 0
     if [[ -n "$session_group" ]]; then
         kill -s "$1" -- "-$session_group" 2>/dev/null && return 0
     fi
@@ -676,6 +713,8 @@ signal_session() { # signal
 }
 # Ends whatever is still in the session group after the leader exited (a shell client or XWayland that
 # outlived it). TERM, a bounded grace, then KILL. Bounded and only for the group this wrapper created.
+# Residual race, documented: once the last member of the group has exited and the leader is reaped, the
+# group id may be reused by a new process group; the signal then has no identity check to fall back on.
 reap_session_group() {
     [[ -n "$session_group" ]] || return 0
     kill -s 0 -- "-$session_group" 2>/dev/null || return 0

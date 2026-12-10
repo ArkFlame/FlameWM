@@ -62,3 +62,47 @@ first_free_x_display() {
     return 1
 }
 # END x-display-free
+
+# BEGIN chain-scope
+# session_is_chain_child OWNER PARENT -> 0 when OWNER (FLAMEWM_CHAIN_OWNER, exported only by a chain
+# supervisor on its own child launch) is set and equals PARENT, the pid that started us. A session, token
+# or socket name inherited from any other ancestor (a terminal inside another session) never passes.
+session_is_chain_child() { [[ -n "$1" && "$1" == "$2" ]]; }
+# END chain-scope
+
+# BEGIN x-wm-absent
+# x_wm_absent XPROP_OUTPUT -> 0 only when xprop affirmatively reports _NET_SUPPORTING_WM_CHECK as not
+# found. Empty output (timeout, error, no xprop answer) is not evidence of absence and returns 1.
+x_wm_absent() { [[ "$1" == *"_NET_SUPPORTING_WM_CHECK:"*"not found"* ]]; }
+# END x-wm-absent
+
+# BEGIN x-lock-owner
+# x_lock_owned_by LOCK PID -> 0 when the X lock file names PID. A freshly started Xvfb must own its lock
+# before the display is exported; a lock held by another pid means another server won the race.
+x_lock_owned_by() {
+    local lock="$1" pid="$2" owner=""
+    [[ "$pid" =~ ^[0-9]+$ && -r "$lock" ]] || return 1
+    read -r owner _ < "$lock" 2>/dev/null || return 1
+    [[ "$owner" == "$pid" ]]
+}
+# END x-lock-owner
+
+# BEGIN leader-identity
+# session_start_ticks PID -> field 22 (starttime) of /proc/PID/stat; empty when the process is gone.
+session_start_ticks() {
+    local rest
+    [[ -r "/proc/$1/stat" ]] || return 0
+    rest="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
+    rest="${rest##*) }"
+    set -- $rest
+    printf '%s' "${20:-}"
+}
+# session_leader_is PID START -> 0 when PID still names the process that started at START ticks. A pid
+# that was reaped and reused by another process has a different starttime, so no signal may reach it.
+session_leader_is() {
+    local now
+    [[ -n "${2:-}" ]] || return 1
+    now="$(session_start_ticks "$1")"
+    [[ -n "$now" && "$now" == "$2" ]]
+}
+# END leader-identity

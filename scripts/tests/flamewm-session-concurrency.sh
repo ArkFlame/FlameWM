@@ -78,5 +78,46 @@ expect_eq 'first_free_x_display returns the first free number after a stale lock
 first_free_x_display 99 99 "$WORK/locks" >/dev/null; rc=$?
 expect_eq 'first_free_x_display fails when the whole range is busy' 1 "$rc"
 
+# ---- session_is_chain_child (token and socket inheritance scope) -------------------------------
+session_is_chain_child 4242 4242; rc=$?
+expect_eq 'chain child: owner pid equals the launching parent' 0 "$rc"
+session_is_chain_child 4242 4243; rc=$?
+expect_eq 'inherited environment from another ancestor is not a chain child' 1 "$rc"
+session_is_chain_child '' 4243; rc=$?
+expect_eq 'no owner marker (session started inside another session) is not a chain child' 1 "$rc"
+
+# ---- x_wm_absent (xprop must affirmatively say no WM) ------------------------------------------
+x_wm_absent '_NET_SUPPORTING_WM_CHECK:  not found.'; rc=$?
+expect_eq 'xprop "not found" is an affirmative absence' 0 "$rc"
+x_wm_absent '_NET_SUPPORTING_WM_CHECK(WINDOW):  window id # 0x400001'; rc=$?
+expect_eq 'xprop window id means a WM is running' 1 "$rc"
+x_wm_absent ''; rc=$?
+expect_eq 'empty xprop output (timeout or error) is not absence' 1 "$rc"
+x_wm_absent 'Can'"'"'t open display :99'; rc=$?
+expect_eq 'xprop connection error is not absence' 1 "$rc"
+
+# ---- x_lock_owned_by (the display is ours only when our Xvfb owns its lock) --------------------
+printf '%10s\n' "$$" > "$WORK/locks/.X95-lock"
+x_lock_owned_by "$WORK/locks/.X95-lock" "$$"; rc=$?
+expect_eq 'lock naming our pid is owned by us' 0 "$rc"
+x_lock_owned_by "$WORK/locks/.X95-lock" 1; rc=$?
+expect_eq 'lock naming another pid is not ours (lost the race)' 1 "$rc"
+x_lock_owned_by "$WORK/locks/.X94-lock" "$$"; rc=$?
+expect_eq 'missing lock is not owned' 1 "$rc"
+
+# ---- session_leader_is (no signal to a reused pid) ---------------------------------------------
+tail -f /dev/null & leader=$!
+start="$(session_start_ticks "$leader")"
+[[ "$start" =~ ^[0-9]+$ ]]; check 'starttime of a live process is numeric' $?
+session_leader_is "$leader" "$start"; rc=$?
+expect_eq 'live leader with its recorded starttime is signalled' 0 "$rc"
+session_leader_is "$leader" $(( start + 1 )); rc=$?
+expect_eq 'pid whose starttime differs (reused pid) is refused' 1 "$rc"
+session_leader_is "$leader" ''; rc=$?
+expect_eq 'no recorded starttime is refused' 1 "$rc"
+kill -TERM "$leader" 2>/dev/null; wait "$leader" 2>/dev/null
+session_leader_is "$leader" "$start"; rc=$?
+expect_eq 'reaped leader is refused' 1 "$rc"
+
 printf 'SUMMARY checks=%d passed=%d failed=%d\n' "$checks" "$passed" "$failed"
 (( failed == 0 ))

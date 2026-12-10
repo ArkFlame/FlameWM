@@ -26,8 +26,9 @@ BIN="$BASE/bin"
 STUBS="$BASE/stubs"
 CASES="$BASE/cases"
 mkdir -p "$BIN" "$STUBS" "$CASES"
-cp "$ROOT/scripts/flamewm-session-wrapper" "$BIN/" || exit 1
+cp "$ROOT/scripts/flamewm-session-wrapper" "$ROOT/scripts/flamewm-session-concurrency.sh" "$BIN/" || exit 1
 cp "$ROOT/scripts/flamewm-wayland-session" "$BIN/" || exit 1
+cp "$ROOT/scripts/flamewm-session-concurrency.sh" "$BIN/" || exit 1
 cp "$ROOT/scripts/flamewm-session-recovery" "$BIN/" || exit 1
 chmod 700 "$BIN"/flamewm-session-wrapper "$BIN"/flamewm-wayland-session "$BIN"/flamewm-session-recovery
 
