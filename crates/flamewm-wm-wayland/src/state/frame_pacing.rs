@@ -135,11 +135,7 @@ pub fn retry_owed_not_before(
 /// nothing. This is the event-driven form: `None` unless the debt is owed.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub fn retry_deadline(owed: bool, target: Option<Instant>) -> Option<Instant> {
-    if owed {
-        target
-    } else {
-        None
-    }
+    if owed { target } else { None }
 }
 
 /// Longest a single paint may block on a GPU fence before the output is deferred instead.
