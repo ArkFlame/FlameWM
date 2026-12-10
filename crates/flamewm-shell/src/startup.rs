@@ -361,7 +361,7 @@ pub(super) fn execute() -> Result<(), String> {
                 match observer.borrow_mut().on_ready() {
                     Ok(()) => flamewm_reactor::FdAction::Continue,
                     Err(error) => {
-                        eprintln!("flamewm-shell: launch notification observer failed: {error}");
+                        eprintln!("flamewm-shell: launch notification observer ended, launch badges stop until the next session: {error}");
                         flamewm_reactor::FdAction::Remove
                     }
                 }
