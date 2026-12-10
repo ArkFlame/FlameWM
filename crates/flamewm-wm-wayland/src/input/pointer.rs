@@ -476,6 +476,15 @@ impl State {
         self.update_pointer_focus_inner(location, focus, time);
     }
 
+    /// Re-resolves which surface is under the cursor and delivers focus there, without sending a
+    /// relative delta (unlike `on_motion`), for callers whose pointer did not move.
+    pub(crate) fn resolve_pointer_hover(&mut self) {
+        let location = self.pointer;
+        let target = self.pointer_target(location);
+        self.pointer_hit = target.managed_hit;
+        self.update_pointer_focus(location, target.focus, 0);
+    }
+
     /// Re-resolves pointer focus under a stationary cursor after a map, unmap, move or relayout,
     /// since only motion reaches `update_pointer_focus` otherwise. Gated by `refocus_due`, so an
     /// idle frame pays one tuple compare. Returns true when the hover target changed and the caller
@@ -551,9 +560,6 @@ impl State {
         if pointer.current_location() == client_location && same_surface {
             return;
         }
-        // The compositor's own record of the pointer focus: `cursor_image` fires inside this
-        // motion with smithay's pointer mutex held and must not ask the pointer for it.
-        self.pointer_focus_surface = focus.as_ref().map(|(surface, _)| surface.clone());
         pointer.motion(
             self,
             focus,
@@ -773,7 +779,12 @@ impl State {
                 self.lock_hint = None;
                 self.warp_to_lock_hint(surface, hint)
             }
-            None => false,
+            None => {
+                // The lock moved raw_pointer without moving the cursor; the next motion must start
+                // from the cursor, not from that drift.
+                self.raw_pointer = self.pointer;
+                false
+            }
         }
     }
 

@@ -1504,7 +1504,9 @@ impl XWaylandShellHandler for State {
         // input and restacking, even when this is not the keyboard-focused window.
         self.sync_xwayland_stacking();
         // Resolve pointer focus even if the pointer is still over a surface just associated.
-        self.on_motion(self.pointer, 0);
+        // Hover-only: `on_motion` would also send a relative delta (pointer minus the drifted
+        // raw_pointer) to a locked client, a burst in the wrong direction after every refocus.
+        self.resolve_pointer_hover();
     }
 }
 

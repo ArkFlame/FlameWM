@@ -112,10 +112,13 @@ impl App {
         }
         let row = (event.y / self.cell_h).floor().max(0.0) as usize;
         let col = (event.x / self.cell_w).floor().max(0.0) as usize;
+        // Window row of the first grid row: 1 under the tab strip, 0 when the strip is hidden.
+        let strip = self.strip_rows();
         if let (View::Settings(settings), UiActionPhase::Hover | UiActionPhase::Motion) =
             (&mut self.view, event.phase)
         {
-            let command = settings.hover_theme(row.saturating_sub(1), self.grid_rows, &self.themes);
+            let command =
+                settings.hover_theme(row.saturating_sub(strip), self.grid_rows, &self.themes);
             // A hover that lands on the row already previewed changes nothing; repainting for it would cost a whole
             // frame per pointer move over the settings view.
             let changed = !matches!(&command, Command::None);
@@ -144,16 +147,16 @@ impl App {
         if event.phase == UiActionPhase::Release
             && event.button == 3
             && matches!(self.view, View::Terminal)
-            && (row == 0 || !mouse_captured)
+            && (row < strip || !mouse_captured)
         {
-            let top = (self.grid_rows + 1).saturating_sub(MENU.len());
+            let top = (self.grid_rows + strip).saturating_sub(MENU.len());
             self.menu = Some((
                 row.min(top),
                 col.min(self.cols.saturating_sub(menu_width())),
             ));
             return true;
         }
-        if row == 0 {
+        if row < strip {
             if event.phase == UiActionPhase::Press && event.button == 1 {
                 let (_, hits) = self.tab_bar();
                 if let Some((_, _, hit)) = hits
@@ -169,7 +172,7 @@ impl App {
         if !matches!(self.view, View::Terminal) {
             return changed;
         }
-        let Some(grid_row) = (row - 1).checked_sub(self.banner_rows()) else {
+        let Some(grid_row) = (row - strip).checked_sub(self.banner_rows()) else {
             return changed;
         };
         if grid_row >= self.grid_rows || col >= self.cols {
@@ -289,8 +292,8 @@ impl App {
     /// pointer is used, so scrolling a pane never needs a click first. Returns true when something was sent or moved.
     fn wheel(&mut self, up: bool, event: &UiActionEvent) -> bool {
         let pointer_col = (event.x / self.cell_w).floor().max(0.0) as usize;
-        let pointer_row = ((event.y / self.cell_h).floor().max(1.0) as usize)
-            .saturating_sub(1)
+        let pointer_row = ((event.y / self.cell_h).floor().max(0.0) as usize)
+            .saturating_sub(self.strip_rows())
             .saturating_sub(self.banner_rows());
         let target = self.pane_at(pointer_row, pointer_col).or_else(|| {
             self.focused_id()

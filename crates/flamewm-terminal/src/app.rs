@@ -247,11 +247,11 @@ impl App {
         }
     }
 
-    /// Grid size for a window in logical px. Row 0 is the tab bar.
+    /// Grid size for a window in logical px. The tab strip, when it shows, takes the top row (`strip_rows`).
     pub fn grid_for(&self, width: u32, height: u32) -> (usize, usize) {
         let cols = ((width as f32 / self.cell_w).floor() as usize).clamp(10, 400);
         let rows = ((height as f32 / self.cell_h).floor() as usize)
-            .saturating_sub(1)
+            .saturating_sub(self.strip_rows())
             .clamp(4, MAX_GRID_ROWS);
         (cols, rows)
     }

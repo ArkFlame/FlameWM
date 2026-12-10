@@ -89,6 +89,9 @@ pub(super) fn flush_pending_motion(state: &mut State, drm: &Rc<RefCell<Drm>>) {
 /// clients get one `wl_pointer.motion` per frame however many libinput reports arrived.
 pub(super) fn apply_motion(state: &mut State, motion: Motion) {
     crate::pointer_stats::bump(crate::pointer_stats::Event::MotionApplied);
+    // A capture change deferred out of smithay's pointer dispatch must be in force before this
+    // motion reads the constraint and clamps.
+    state.drain_capture_resync();
     // One constraint read answers the lock question below and the lock/confine decision of the
     // absolute path: the motion path used to probe the focused surface twice.
     let constrained = state.motion_constraint();

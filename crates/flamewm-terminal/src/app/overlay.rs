@@ -76,7 +76,8 @@ impl App {
             return;
         }
         let start = rect.x0 + start;
-        let Some(line) = rows.get_mut(1 + self.banner_rows() + rect.y0 + row) else {
+        let Some(line) = rows.get_mut(self.strip_rows() + self.banner_rows() + rect.y0 + row)
+        else {
             return;
         };
         let fg = blend(self.palette.foreground, self.palette.background, 2, 5);
@@ -178,7 +179,8 @@ impl App {
                 break;
             }
             let index = first + offset;
-            let Some(row) = rows.get_mut(1 + banner + rect.y0 + (found.line - top)) else {
+            let Some(row) = rows.get_mut(self.strip_rows() + banner + rect.y0 + (found.line - top))
+            else {
                 continue;
             };
             // A live row is borrowed; only a scrollback line is decoded into the reused buffer.

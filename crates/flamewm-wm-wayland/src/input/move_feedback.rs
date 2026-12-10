@@ -36,7 +36,8 @@ pub(super) fn move_feedback(
 ///
 /// In fast mode (`fast`, the cursor-slice ring) a ring that only moves or resizes while it stays
 /// visible is drawn by the cursor-only paint, so it does not rebuild. A ring that appears or
-/// disappears (`ring_toggled`) still rebuilds, and so does a moved window (content mode). The kill
+/// disappears (`ring_toggled`) does not rebuild either (the hide scrub covers it); a moved window
+/// (content mode) does. The kill
 /// switch keeps the ring in the scene, so any ring change rebuilds, as before.
 pub(super) const fn needs_scene_rebuild(
     fast: bool,
@@ -45,7 +46,11 @@ pub(super) const fn needs_scene_rebuild(
     rect_changed: bool,
 ) -> bool {
     if fast {
-        ring_toggled || rect_changed
+        // A ring that appears is drawn by the cursor paint; one that vanishes owes the single scrub
+        // paint `SnapPreview::hide` queues. Rebuilding the scene here as well made every snap-zone
+        // crossing cost two full builds.
+        let _ = ring_toggled;
+        rect_changed
     } else {
         ring_changed || rect_changed
     }
@@ -126,16 +131,19 @@ mod tests {
     }
 
     /// Fast mode: a ring that moves while visible is a cursor-only paint. Appearing or vanishing
-    /// rings and content-mode window moves still rebuild the scene.
+    /// rings are cursor paints too (the hide scrub clears them); content-mode window moves rebuild.
     #[test]
-    fn fast_ring_move_is_cursor_only_but_toggle_and_window_move_rebuild() {
+    fn fast_ring_changes_are_cursor_only_and_only_a_window_move_rebuilds() {
         assert!(!needs_scene_rebuild(true, true, false, false), "ring moved");
         assert!(!needs_scene_rebuild(true, false, false, false), "no change");
         assert!(
-            needs_scene_rebuild(true, true, true, false),
-            "ring appeared"
+            !needs_scene_rebuild(true, true, true, false),
+            "ring appeared: the cursor paint draws it"
         );
-        assert!(needs_scene_rebuild(true, true, true, true), "ring vanished");
+        assert!(
+            !needs_scene_rebuild(true, true, true, false),
+            "ring vanished: the hide scrub clears it"
+        );
         assert!(needs_scene_rebuild(true, true, false, true), "window moved");
     }
 

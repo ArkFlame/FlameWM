@@ -282,20 +282,11 @@ impl State {
         // This runs from `SeatHandler::cursor_image`, which smithay also calls from inside
         // `PointerHandle::motion` (focus change, client exit) while the pointer's inner mutex is
         // held. Touching the pointer here (`current_focus`, `apply_pointer_capture`) re-locks that
-        // mutex on the same thread and freezes the compositor, so the owner comes from the
-        // compositor's own record of the pointer focus and the re-sync is deferred.
-        let owner = if matches!(self.client_cursor_status, CursorImageStatus::Hidden) {
-            self.pointer_focus_surface.clone()
-        } else {
-            None
-        };
-        let was_owned = HIDDEN_CURSOR.with(|cell| cell.borrow().is_some());
-        let owned = owner.is_some();
-        HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = owner);
-        if owned || was_owned {
-            self.capture_resync_pending = true;
-            self.request_cursor_paint();
-        }
+        // mutex on the same thread and freezes the compositor. Only the request is recorded; the
+        // owner is resolved from the live pointer focus in `drain_capture_resync`, which runs on
+        // the next loop turn, so it never reads a stale copy of the focus.
+        self.capture_resync_pending = true;
+        self.request_cursor_paint();
     }
 
     /// Runs the capture re-sync that `on_client_cursor_image` deferred, outside smithay's pointer
@@ -304,7 +295,19 @@ impl State {
         if !std::mem::take(&mut self.capture_resync_pending) {
             return false;
         }
-        self.apply_pointer_capture();
+        let owner = if matches!(self.client_cursor_status, CursorImageStatus::Hidden) {
+            self.seat
+                .get_pointer()
+                .and_then(|pointer| pointer.current_focus())
+        } else {
+            None
+        };
+        let was_owned = HIDDEN_CURSOR.with(|cell| cell.borrow().is_some());
+        let owned = owner.is_some();
+        HIDDEN_CURSOR.with(|cell| *cell.borrow_mut() = owner);
+        if owned || was_owned {
+            self.apply_pointer_capture();
+        }
         true
     }
 
@@ -325,6 +328,8 @@ impl State {
                 self.request_cursor_paint();
             }
         }
+        // A re-capture starts relative motion from the cursor, not from drift a lock left behind.
+        self.raw_pointer = self.pointer;
         let location = self.pointer;
         let target = self.pointer_target(location);
         self.pointer_hit = target.managed_hit;

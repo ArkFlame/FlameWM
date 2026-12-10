@@ -73,9 +73,21 @@ impl Shortcuts {
         if !chord_can_fire(mods, key) {
             return None;
         }
-        self.entries
+        let bound = self
+            .entries
             .iter()
             .find(|(_, chord)| chord.mods == mods && chord.key.eq_ignore_ascii_case(key))
-            .map(|(action, _)| action.as_str())
+            .map(|(action, _)| action.as_str());
+        // Alt+F4 closes the active window on every desktop; it stays in force unless the user
+        // bound that chord to another action.
+        bound.or_else(|| {
+            let alt_only = mods
+                == Mods {
+                    alt: true,
+                    ..Mods::default()
+                };
+            (alt_only && key.eq_ignore_ascii_case("f4"))
+                .then_some(flamewm_api::shortcuts::ACTION_WINDOW_CLOSE)
+        })
     }
 }

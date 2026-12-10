@@ -438,10 +438,6 @@ pub struct State {
     /// pointer from that callback: it locks the same mutex and deadlocks the main thread (the
     /// watchdog caught exactly that, `futex_do_wait`). The flag defers it to `drain_capture_resync`.
     pub capture_resync_pending: bool,
-    /// The surface the compositor last delivered pointer focus to (None: no focus). Read by the
-    /// `cursor_image` callback, which runs under smithay's pointer mutex and cannot ask the pointer.
-    pub pointer_focus_surface:
-        Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
     /// `zwlr_screencopy` copies waiting for the next render's readback.
     pub screencopy_pending: Vec<crate::screencopy::PendingCopy>,
     pub xdg_shell: XdgShellState,
@@ -724,7 +720,6 @@ impl State {
             lock_cover: crate::lock_cover::LockCover::default(),
             session_locked: false,
             capture_resync_pending: false,
-            pointer_focus_surface: None,
             screencopy_pending: Vec::new(),
             display,
             loop_signal,

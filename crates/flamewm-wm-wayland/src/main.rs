@@ -692,6 +692,10 @@ fn run() -> Result<i32, Box<dyn Error>> {
         let flush_span = profile::wayland_flush();
         let _ = state.display.flush_clients();
         drop(flush_span);
+        // A capture change that arrived inside smithay's pointer dispatch re-syncs here, outside it.
+        if state.drain_capture_resync() {
+            state.request_cursor_paint();
+        }
         if let Some(service) = state.control.clone() {
             service.after_dispatch(state);
         }

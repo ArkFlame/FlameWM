@@ -5,6 +5,7 @@ use super::layout::{Axis, DIVIDER, Rect, SPLIT_RATIO, move_divider, split_fits, 
 use super::overlay::{BANNER, BANNER_ART_ROWS};
 use super::pointer::{mouse_report, mouse_report_raw};
 use super::selection::{next_click_count, word_bounds};
+use super::tabs::tab_strip_rows;
 use super::*;
 use crate::pty::Launch;
 use crate::pty::PtySize;
@@ -501,10 +502,10 @@ fn a_split_frame_keeps_each_pane_in_its_own_columns_with_one_cursor() {
     let frame = app.frame();
     assert_eq!(
         frame.len(),
-        app.grid_rows + 1,
-        "tab bar plus the whole grid"
+        app.grid_rows + app.strip_rows(),
+        "tab bar (when shown) plus the whole grid"
     );
-    let row = 1 + left.y0;
+    let row = app.strip_rows() + left.y0;
     let (mut saw_left, mut saw_right) = (false, false);
     for run in frame[row].iter() {
         let end = run.col + run.cells;
@@ -546,17 +547,17 @@ fn a_split_frame_keeps_each_pane_in_its_own_columns_with_one_cursor() {
         .collect();
     let (top_rect, bottom_rect) = (rows[0], rows[1]);
     assert!(
-        frame[1 + top_rect.y0]
+        frame[stacked.strip_rows() + top_rect.y0]
             .iter()
             .any(|run| run.text.starts_with("top"))
     );
     assert!(
-        frame[1 + bottom_rect.y0]
+        frame[stacked.strip_rows() + bottom_rect.y0]
             .iter()
             .any(|run| run.text.starts_with("bottom"))
     );
     assert!(
-        !frame[1 + top_rect.y0]
+        !frame[stacked.strip_rows() + top_rect.y0]
             .iter()
             .any(|run| run.text.starts_with("bottom"))
     );
@@ -580,7 +581,8 @@ fn a_visible_suggestion_still_accepts_tab_and_stays_inside_its_pane() {
     assert_eq!(app.ghost(), Some(" -la"));
     // The ghost is drawn inside the focused pane, never across the divider.
     let frame = app.frame();
-    let row = 1 + rect.y0;
+    let rect = app.pane_rect(focused).expect("focused rect after sync");
+    let row = app.strip_rows() + rect.y0;
     let ghost = frame[row]
         .iter()
         .find(|run| run.text == " -la")
@@ -696,7 +698,7 @@ fn unchanged_grid_rows_are_shared_allocations() {
         bytes: b"hello".to_vec(),
     });
     let before = app.frame();
-    let grid = 1 + app.banner_rows();
+    let grid = app.strip_rows() + app.banner_rows();
     let idle = app.frame();
     assert!(
         (grid..before.len()).all(|row| Arc::ptr_eq(&before[row], &idle[row])),
@@ -741,7 +743,44 @@ fn banner_and_menu_geometry_stay_in_window_coordinates() {
         0,
         "a split tab never shows the start banner"
     );
+    assert_eq!(app.frame().len(), app.grid_rows + app.strip_rows());
+}
+
+#[test]
+fn tab_strip_rows_is_zero_for_one_tab_and_one_otherwise() {
+    assert_eq!(tab_strip_rows(0, false), 0);
+    assert_eq!(tab_strip_rows(1, false), 0);
+    assert_eq!(tab_strip_rows(2, false), 1);
+    assert_eq!(tab_strip_rows(7, false), 1);
+    assert_eq!(tab_strip_rows(1, true), 1, "a rename forces the strip");
+}
+
+#[test]
+fn single_tab_grid_starts_at_top_row() {
+    let mut app = test_app();
+    app.open_tab(cat()).expect("tab");
+    assert_eq!(app.strip_rows(), 0);
+    assert_eq!(app.grid_rect().y0, 0);
+    assert_eq!(
+        app.grid_rows, 24,
+        "384 px / 16 px cells, no strip row taken"
+    );
+    assert_eq!(app.frame().len(), app.grid_rows, "no bar row in the frame");
+}
+
+#[test]
+fn second_tab_shrinks_grid_by_exactly_the_strip_and_closing_restores_it() {
+    let mut app = test_app();
+    app.open_tab(cat()).expect("tab");
+    let single = app.grid_rows;
+    app.open_tab(cat()).expect("tab");
+    assert_eq!(app.strip_rows(), 1);
+    assert_eq!(app.grid_rows, single - 1);
     assert_eq!(app.frame().len(), app.grid_rows + 1);
+    app.close_tab(1);
+    assert_eq!(app.strip_rows(), 0);
+    assert_eq!(app.grid_rows, single);
+    assert_eq!(app.frame().len(), single);
 }
 
 #[test]

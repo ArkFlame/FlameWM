@@ -21,7 +21,29 @@ pub enum Hit {
     Settings,
 }
 
+/// Grid rows the tab strip takes at the top of the window: 1 when the strip shows, else 0. The strip shows with
+/// more than one tab, or when `forced` (an inline rename or the settings view). Every layout, hit test and PTY size
+/// reads this one value through `App::strip_rows`, so nothing is offset.
+pub const fn tab_strip_rows(tab_count: usize, forced: bool) -> usize {
+    if forced || tab_count > 1 { 1 } else { 0 }
+}
+
 impl App {
+    /// Strip rows for the current tabs and view.
+    pub fn strip_rows(&self) -> usize {
+        let forced = self.rename.is_some() || matches!(self.view, View::Settings(_));
+        tab_strip_rows(self.tabs.len(), forced)
+    }
+
+    /// Re-fits the grid, its PTYs and the panes to the window when the strip height changed.
+    pub(super) fn sync_grid(&mut self) {
+        let (width, height) = self.window;
+        let (cols, rows) = self.grid_for(width, height);
+        if cols != self.cols || rows != self.grid_rows {
+            self.set_window(width, height);
+        }
+    }
+
     /// Starts a tab. `launch` defaults to the user's shell in `cwd`.
     pub fn open_tab(&mut self, launch: Launch) -> Result<(), String> {
         let pane = self.start_pane(&launch, self.cols, self.grid_rows)?;
@@ -35,6 +57,7 @@ impl App {
             focused: id,
         });
         self.active = self.tabs.len() - 1;
+        self.sync_grid();
         Ok(())
     }
 
@@ -57,6 +80,7 @@ impl App {
             self.pane_runs.retain(|id, _| !tab.root.contains(*id));
             self.pane_runs.shrink_to_fit();
             self.retarget_active(index);
+            self.sync_grid();
         }
     }
 
@@ -101,7 +125,7 @@ impl App {
             hits.push((0, label.chars().count(), Hit::Settings));
             return (runs, hits);
         }
-        if self.tabs.len() > 1 || self.rename.is_some() {
+        if tab_strip_rows(self.tabs.len(), self.rename.is_some()) == 1 {
             for index in 0..self.tabs.len() {
                 let active = index == self.active;
                 let title = match &self.rename {
