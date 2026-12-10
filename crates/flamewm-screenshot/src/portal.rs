@@ -10,6 +10,7 @@
 //! The bus is driven through `flamewm-dbus-reactor::BusPump`, the owner of D-Bus I/O.
 
 use std::cell::RefCell;
+use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -336,7 +337,19 @@ fn screencast_reply(message: &Message, answer: screencast::Answer) -> MessageDis
         Answer::Refused => reply_entries(message, RESPONSE_OTHER, Vec::new()),
         // `Session.Close` returns nothing: an empty method return.
         Answer::Closed => MessageDisposition::Reply(message.method_return()),
+        Answer::Error { name, text } => error_reply(message, name, text),
     }
+}
+
+/// A bus error reply. A reply-less call gets no reply, as the bus requires.
+fn error_reply(message: &Message, name: &str, text: &str) -> MessageDisposition {
+    if message.get_no_reply() {
+        return MessageDisposition::Handled;
+    }
+    let Ok(text) = CString::new(text) else {
+        return MessageDisposition::Handled;
+    };
+    MessageDisposition::Reply(message.error(&name.into(), &text))
 }
 
 fn reply_entries(

@@ -290,6 +290,7 @@ pub(crate) fn handle_surface(
                 .selection
                 .set_rubber(normalized_selection_rect(start, start, bounds));
             state.rubber_items = rubber_snapshot(state);
+            state.rubber_layout_key = Some(RubberLayoutKey::capture(state));
             set_selection_overlay(document, state, None)?;
             sync_selection_visuals(document, state)?;
         }

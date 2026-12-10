@@ -915,6 +915,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "flamewm-frame-source"
+version = "0.2.36"
+
+[[package]]
 name = "flamewm-image-core"
 version = "0.2.36"
 dependencies = [
@@ -1061,6 +1065,7 @@ dependencies = [
  "flamewm-api",
  "flamewm-clipboard",
  "flamewm-dbus-reactor",
+ "flamewm-frame-source",
  "flamewm-session-core",
  "png",
  "rustix 1.1.4",
@@ -1292,6 +1297,7 @@ dependencies = [
  "flamewm-applications",
  "flamewm-control-dbus",
  "flamewm-control-wire",
+ "flamewm-frame-source",
  "flamewm-image-core",
  "flamewm-integrations-linux",
  "flamewm-platform",

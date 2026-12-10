@@ -44,6 +44,29 @@ pub enum Answer {
     Refused,
     /// `Session.Close` acknowledged: a method return with no body.
     Closed,
+    /// A bus error reply: the call names a session or object this backend does not serve to
+    /// this caller.
+    Error {
+        name: &'static str,
+        text: &'static str,
+    },
+}
+
+/// Object path the ScreenCast interface is served on.
+pub const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+/// Bus name of the message bus daemon: the only sender of genuine `NameOwnerChanged` signals.
+pub const BUS_DAEMON: &str = "org.freedesktop.DBus";
+const UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
+
+/// True when a ScreenCast call arrived on the portal object path.
+pub fn on_portal_path(path: Option<&str>) -> bool {
+    path == Some(PORTAL_PATH)
+}
+
+/// True when a signal sender is the bus daemon. A unicast signal from a peer can claim any
+/// `NameOwnerChanged` body, so only the daemon's own name may end a caller's sessions.
+pub fn from_bus_daemon(sender: Option<&str>) -> bool {
+    sender == Some(BUS_DAEMON)
 }
 
 /// The ScreenCast surface: one session table, keyed by handle and bound to the caller's bus name.
@@ -70,11 +93,30 @@ impl Backend {
             if !session.starts_with(session::SESSION_PATH_PREFIX) {
                 return None;
             }
-            self.table.close(&session, owner.as_deref().unwrap_or(""));
-            return Some(Answer::Closed);
+            // A non-owner (or unknown handle) gets the same error: no probe can tell them apart.
+            let closed = owner
+                .as_deref()
+                .is_some_and(|owner| self.table.close(&session, owner));
+            return Some(if closed {
+                Answer::Closed
+            } else {
+                Answer::Error {
+                    name: UNKNOWN_OBJECT,
+                    text: "unknown session",
+                }
+            });
         }
         if !is_call(interface, member) {
             return None;
+        }
+        let on_portal = message
+            .path()
+            .is_some_and(|path| on_portal_path(Some(&*path)));
+        if !on_portal {
+            return Some(Answer::Error {
+                name: UNKNOWN_OBJECT,
+                text: "ScreenCast is served on the portal object only",
+            });
         }
         let items = message.get_items();
         let Some(owner) = owner else {
@@ -170,7 +212,8 @@ impl Backend {
             && message
                 .member()
                 .is_some_and(|member| &*member == "NameOwnerChanged");
-        if !is_owner_signal {
+        let sender = message.sender().map(|name| name.to_string());
+        if !is_owner_signal || !from_bus_daemon(sender.as_deref()) {
             return;
         }
         if let Some(name) = name_owner_lost(&message.get_items()) {
@@ -208,6 +251,23 @@ mod owner_tests {
             MessageItem::Str(old.into()),
             MessageItem::Str(new.into()),
         ]
+    }
+
+    #[test]
+    fn owner_signals_are_trusted_only_from_the_bus_daemon() {
+        assert!(from_bus_daemon(Some("org.freedesktop.DBus")));
+        // A unicast spoof from a peer claims the same signal but has its own sender.
+        assert!(!from_bus_daemon(Some(":1.77")));
+        assert!(!from_bus_daemon(None));
+    }
+
+    #[test]
+    fn screencast_calls_are_served_on_the_portal_path_only() {
+        assert!(on_portal_path(Some("/org/freedesktop/portal/desktop")));
+        assert!(!on_portal_path(Some(
+            "/org/freedesktop/portal/desktop/session/flamewm/00"
+        )));
+        assert!(!on_portal_path(None));
     }
 
     #[test]

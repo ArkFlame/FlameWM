@@ -12,6 +12,10 @@ use std::fmt;
 /// Most live sessions across all callers. Bounds what a misbehaving caller can pin.
 pub const MAX_SESSIONS: usize = 16;
 
+/// Most live sessions one caller may hold, whatever its app_ids. Stops one caller from taking
+/// every global slot by opening sessions under distinct app_ids.
+pub const MAX_SESSIONS_PER_CALLER: usize = 4;
+
 /// Object path prefix of every session handle this backend mints.
 pub const SESSION_PATH_PREFIX: &str = "/org/freedesktop/portal/desktop/session/flamewm/";
 
@@ -41,6 +45,8 @@ pub enum Refusal {
     NoEntropy,
     /// `MAX_SESSIONS` live sessions already exist.
     TooManySessions,
+    /// The caller already holds `MAX_SESSIONS_PER_CALLER` live sessions.
+    TooManySessionsForCaller,
 }
 
 impl fmt::Display for Refusal {
@@ -57,6 +63,7 @@ impl fmt::Display for Refusal {
             Self::NoCaller => f.write_str("caller has no bus identity"),
             Self::NoEntropy => f.write_str("no OS randomness for session handle"),
             Self::TooManySessions => f.write_str("too many live sessions"),
+            Self::TooManySessionsForCaller => f.write_str("caller has too many live sessions"),
         }
     }
 }
@@ -251,6 +258,14 @@ impl SessionTable {
         }
         if self.sessions.len() >= MAX_SESSIONS {
             return Err(Refusal::TooManySessions);
+        }
+        let held = self
+            .sessions
+            .values()
+            .filter(|entry| entry.owner == owner)
+            .count();
+        if held >= MAX_SESSIONS_PER_CALLER {
+            return Err(Refusal::TooManySessionsForCaller);
         }
         // One session per (caller, app_id). An empty app_id is still scoped to its caller, so two
         // callers that both omit app_id never share a slot.
@@ -637,6 +652,33 @@ mod tests {
         assert_eq!(
             table.create_with_token(":1.999", APP, [0xee; 16]),
             Err(Refusal::TooManySessions)
+        );
+    }
+
+    #[test]
+    fn one_caller_cannot_exhaust_the_global_cap_with_distinct_app_ids() {
+        let mut table = SessionTable::default();
+        for i in 0..MAX_SESSIONS_PER_CALLER {
+            let app = format!("org.example.App{i}");
+            table.create_with_token(OWNER, &app, [i as u8; 16]).unwrap();
+        }
+        assert_eq!(
+            table.create_with_token(OWNER, "org.example.Extra", [0x40; 16]),
+            Err(Refusal::TooManySessionsForCaller)
+        );
+        // Other callers still get slots while the greedy caller is capped.
+        assert!(
+            table
+                .create_with_token(OTHER_OWNER, APP, [0x41; 16])
+                .is_ok()
+        );
+        // Closing one frees one slot for the same caller.
+        let first = session_path(&[0u8; 16]);
+        assert!(table.close(&first, OWNER));
+        assert!(
+            table
+                .create_with_token(OWNER, "org.example.Extra", [0x42; 16])
+                .is_ok()
         );
     }
 

@@ -7,21 +7,15 @@
 //! not feed a sink yet.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 
 use crate::capture::Image;
 use crate::record::FrameSource;
 
 use super::session::{LockState, Refusal, SessionTable};
 
-/// A buffer layout a sink can accept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameFormat {
-    /// Tightly packed RGBA8 in host memory (`Image::rgba`, stride `width * 4`).
-    ShmRgba8,
-    /// A dmabuf with the given DRM format modifier.
-    DmaBuf { modifier: u64 },
-}
+// The dmabuf seam types live in `flamewm-frame-source` so the compositor can implement them.
+pub use flamewm_frame_source::{DmabufFrame, DmabufFrameSource, FrameFormat};
 
 /// Picks the first format the producer lists (in its preference order) that the sink also
 /// offers. Producers list dmabuf before shm, so a zero-copy path wins when both sides support it.
@@ -139,29 +133,6 @@ pub fn feed_one<S: FrameSource + ?Sized>(
     sink.accept(frame).map_err(FeedError::Sink)
 }
 
-/// A compositor-side producer that exports dmabufs (zero-copy). The compositor owns the
-/// implementation (`flamewm-wm-wayland` screencopy, see `docs/VENDOR_FUSION_PORTAL_HOOKS.md`);
-/// this crate only consumes it. Shm-only producers keep using `FrameSource` and `feed_one`.
-pub trait DmabufFrameSource {
-    /// Formats this producer can export, in preference order. Only `DmaBuf` entries matter here.
-    fn export_formats(&self) -> Vec<FrameFormat>;
-    /// Exports the next frame. The frame owns its fd until it is handed back through `release`.
-    fn next_dmabuf(&mut self) -> Result<DmabufFrame, String>;
-    /// Returns a buffer to the producer once the sink is done with it (accepted or refused).
-    fn release(&mut self, frame: DmabufFrame);
-}
-
-/// One exported dmabuf. `fd` owns the buffer; `modifier` is the DRM format modifier it was
-/// allocated with; `stride` is bytes per row.
-#[derive(Debug)]
-pub struct DmabufFrame {
-    pub fd: OwnedFd,
-    pub width: u32,
-    pub height: u32,
-    pub stride: u32,
-    pub modifier: u64,
-}
-
 /// Pulls one dmabuf frame from `source` and offers it to `sink` as a borrowed `FrameRef::Dmabuf`.
 /// The session is checked first, then negotiation, and the source is not touched unless both
 /// pass. Once `next_dmabuf` has succeeded the frame is always released, accepted or refused.
@@ -202,7 +173,7 @@ pub fn feed_dmabuf<S: DmabufFrameSource + ?Sized>(
 mod tests {
     use super::*;
     use crate::screencast::session::{CaptureGate, CaptureRequest, GateDecision, SelectOpts};
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, OwnedFd};
 
     const OWNER: &str = ":1.20";
     const APP: &str = "org.example.App";

@@ -24,6 +24,7 @@ flamewm-api = { path = "../flamewm-api" }
 flamewm-applications = { path = "../flamewm-applications" }
 flamewm-control-dbus = { path = "../flamewm-control-dbus" }
 flamewm-control-wire = { path = "../flamewm-control-wire" }
+flamewm-frame-source = { path = "../flamewm-frame-source" }
 # Panel backlight and audio media keys use the same native owners as X11.
 flamewm-integrations-linux = { path = "../flamewm-integrations-linux" }
 flamewm-platform = { path = "../flamewm-platform" }

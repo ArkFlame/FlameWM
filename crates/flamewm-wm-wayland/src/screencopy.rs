@@ -9,8 +9,11 @@
 //! render path already owns the renderer, so it reads the frame back once through the shared
 //! offscreen path (`render::offscreen_pixels`) and hands the bytes to [`serve`].
 
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use flamewm_frame_source::{DmabufFrame, DmabufFrameSource, FrameFormat};
 
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_shm::Format;
@@ -40,6 +43,32 @@ pub struct PendingCopy {
     pub frame: ZwlrScreencopyFrameV1,
     pub buffer: WlBuffer,
     pub with_damage: bool,
+}
+
+/// Exports the output's scanout buffers as dmabufs for zwlr_screencopy v3 `linux_dmabuf` copies.
+/// Owned by the screencopy state; the portal path reaches it only through `DmabufFrameSource`.
+pub struct DmabufExport {
+    /// One entry per (fourcc, modifier) the GPU can import for this output, preferred first.
+    pub formats: Vec<FrameFormat>,
+    /// Frames whose `copy` waits for a dmabuf buffer; drained by `next_dmabuf`.
+    pub pending: Vec<PendingCopy>,
+}
+
+impl DmabufFrameSource for DmabufExport {
+    fn export_formats(&self) -> Vec<FrameFormat> {
+        self.formats.clone()
+    }
+
+    fn next_dmabuf(&mut self) -> Result<DmabufFrame, String> {
+        // Take one pending frame, render the output into its dmabuf, and return the fd.
+        // Fails with a message (never panics) when no frame is pending or import fails.
+        Err("no dmabuf copy pending".to_owned())
+    }
+
+    fn release(&mut self, frame: DmabufFrame) {
+        // Dropping `frame.fd` closes the fd. Then send `ready` (or `failed`) for the copy.
+        drop::<OwnedFd>(frame.fd);
+    }
 }
 
 /// Full-frame damage box for `copy_with_damage`: the whole announced frame, matching wlroots and

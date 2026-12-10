@@ -14,6 +14,7 @@ path = "src/main.rs"
 flamewm-api = { path = "../flamewm-api" }
 flamewm-clipboard = { path = "../flamewm-clipboard" }
 flamewm-dbus-reactor = { path = "../flamewm-dbus-reactor" }
+flamewm-frame-source = { path = "../flamewm-frame-source" }
 flamewm-session-core = { path = "../flamewm-session-core" }
 rustix = { workspace = true, features = ["event"] }
 x11rb = { workspace = true, features = ["randr", "xfixes", "shm"] }
