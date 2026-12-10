@@ -780,12 +780,11 @@ fn buffer_format_changed(surface: &WlSurface) -> bool {
 fn commit_needs_invalidation(
     kind: InvalidationKind,
     reason: InvalidationReason,
-    nested: bool,
+    _nested: bool,
 ) -> bool {
-    if kind == InvalidationKind::NoDamage {
-        return false;
-    }
-    !(reason == InvalidationReason::FrameCallback && !nested)
+    // A frame-only commit still owes its client a frame callback, and only a paint answers it. On the tty
+    // the cursor-scope paint is cheap; skipping it left the client waiting for unrelated input (V12).
+    kind != InvalidationKind::NoDamage
 }
 
 /// Picks the narrowest invalidation for a commit from its actual work, role and visibility.
@@ -1823,13 +1822,13 @@ mod tests {
     /// A commit is never automatically a shell change; each kind of actual work stops at
     /// its narrowest category.
     #[test]
-    fn tty_frame_only_commit_requests_no_paint_but_nested_keeps_it() {
+    fn frame_only_commit_requests_a_cursor_scope_paint_on_every_backend() {
         use super::commit_needs_invalidation;
         let frame = (
             InvalidationKind::CursorOnly,
             InvalidationReason::FrameCallback,
         );
-        assert!(!commit_needs_invalidation(frame.0, frame.1, false));
+        assert!(commit_needs_invalidation(frame.0, frame.1, false));
         assert!(commit_needs_invalidation(frame.0, frame.1, true));
         let content = (
             InvalidationKind::SurfaceLocalPixels,

@@ -2086,6 +2086,12 @@ impl Drm {
                     w: rect.w,
                     h: rect.h,
                 });
+                // A flip still in flight owns the snapshot: it describes what is scanned out, not what was
+                // requested. Advancing it here and clearing `dirty` on the next idle compare would leave the
+                // screen on the old pointer position until another motion (V12 lost-demand bug).
+                if out.frames.queued {
+                    continue;
+                }
                 // An output with no tracked snapshot (new, woken, or redrawn by a scene paint) keeps the dirty
                 // flag it was given: its pixels are not known to match the snapshot the plan would compare.
                 let Some(previous) = out.cursor_snapshot.replace(here) else {
