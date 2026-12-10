@@ -129,7 +129,9 @@ pub(super) fn render_budget(
     } else {
         journal.estimate(vblank, false)
     };
-    sync_wait_budget(estimate)
+    // A GPU that needs up to one full refresh must be waited for (the frame then still makes this
+    // vblank); deferring to a fixed 16 ms retry would miss it and halve the presented rate.
+    sync_wait_budget(estimate).max(vblank.min(Duration::from_millis(50)))
 }
 
 /// Returns the decision and the new cumulative wait.
