@@ -57,15 +57,16 @@ impl ApplicationCatalog {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(cached) = snapshot {
-            // Compare against the cached stamps in place: a hit clones only the catalog Arc,
-            // never a DesktopEntry or the recorded PathBufs, and holds no lock during the stats.
-            if stamps_unchanged(dirs, &cached.stamps) {
-                return Ok(std::sync::Arc::clone(&cached.catalog));
+            // A hit clones only the catalog Arc, never a DesktopEntry or the recorded PathBufs.
+            if let Some(catalog) = cached.reuse_if_unchanged(dirs) {
+                return Ok(catalog);
             }
         }
         note_discovery_read();
         // The refresh walk and parse stay outside the lock: a change would otherwise
         // serialize every caller behind the first directory sweep on the UI thread.
+        // Taken before the walk so a change during the parse forces a refresh next call.
+        let validated = std::time::Instant::now();
         let stamps = discovery_stamps(dirs);
         let catalog = std::sync::Arc::new(Self::from_dirs_with_visibility(dirs, handlers)?);
         *cache
@@ -74,6 +75,7 @@ impl ApplicationCatalog {
             Some(std::sync::Arc::new(CachedDiscovery {
                 stamps,
                 catalog: std::sync::Arc::clone(&catalog),
+                validated: std::sync::Mutex::new(Some(validated)),
             }));
         Ok(catalog)
     }
@@ -251,10 +253,44 @@ struct DiscoveryStamps {
     files: Vec<(PathBuf, PathStamp)>,
 }
 
-#[derive(Debug, Clone)]
+/// How long a cache hit may skip re-statting existing `.desktop` files. Directory stamps are
+/// still checked on every hit, so added, removed or renamed launchers appear at once; an
+/// in-place edit of an existing launcher is picked up within this window.
+const FILE_REVALIDATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Debug)]
 struct CachedDiscovery {
     stamps: DiscoveryStamps,
     catalog: std::sync::Arc<ApplicationCatalog>,
+    /// Monotonic instant of the last file-stamp check; `None` forces the next hit to re-stat.
+    validated: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl CachedDiscovery {
+    /// The cached catalog when `dirs` still match the snapshot, else `None`. Directory stamps
+    /// are checked on every call; file stamps only when the window has lapsed.
+    fn reuse_if_unchanged(&self, dirs: &[PathBuf]) -> Option<std::sync::Arc<ApplicationCatalog>> {
+        if self.stamps.roots.as_slice() != dirs || !stamps_entries_unchanged(&self.stamps.dirs) {
+            return None;
+        }
+        let checked = std::time::Instant::now();
+        let fresh = self
+            .validated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|at| checked.duration_since(at) < FILE_REVALIDATE_WINDOW);
+        if !fresh {
+            // Files are stat'd outside the lock; only the timestamp update is locked.
+            if !stamps_entries_unchanged(&self.stamps.files) {
+                return None;
+            }
+            *self
+                .validated
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(checked);
+        }
+        Some(std::sync::Arc::clone(&self.catalog))
+    }
 }
 
 fn path_stamp(path: &Path) -> PathStamp {
@@ -321,14 +357,14 @@ fn discovery_stamps(dirs: &[PathBuf]) -> DiscoveryStamps {
 /// its parent directory's mtime, so no walk and no PathBuf clone is needed on a hit.
 fn stamps_unchanged(dirs: &[PathBuf], cached: &DiscoveryStamps) -> bool {
     cached.roots.as_slice() == dirs
-        && cached
-            .dirs
-            .iter()
-            .all(|(path, stamp)| path_stamp(path).eq(stamp))
-        && cached
-            .files
-            .iter()
-            .all(|(path, stamp)| path_stamp(path).eq(stamp))
+        && stamps_entries_unchanged(&cached.dirs)
+        && stamps_entries_unchanged(&cached.files)
+}
+
+fn stamps_entries_unchanged(entries: &[(PathBuf, PathStamp)]) -> bool {
+    entries
+        .iter()
+        .all(|(path, stamp)| path_stamp(path).eq(stamp))
 }
 
 fn discovery_cache(
@@ -365,6 +401,23 @@ fn reset_discovery_caches() {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
     DISCOVERY_READS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Forces the next hit on each cache to re-stat files, as if the window had lapsed.
+#[cfg(test)]
+fn expire_file_windows() {
+    for handlers in [false, true] {
+        let snapshot = discovery_cache(handlers)
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cached) = snapshot {
+            *cached
+                .validated
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
 }
 
 #[must_use]
@@ -750,6 +803,8 @@ mod discovery_cache_tests {
             .expect("open")
             .set_modified(SystemTime::now() + Duration::from_secs(5))
             .expect("bump mtime");
+        // An in-place edit is seen once the file-revalidation window has lapsed.
+        expire_file_windows();
         let refreshed = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert!(
             !std::sync::Arc::ptr_eq(&first, &refreshed),
@@ -789,9 +844,65 @@ mod discovery_cache_tests {
         assert_eq!(names(&pinned), ["First"]);
         file.set_modified(SystemTime::now() + Duration::from_secs(5))
             .expect("new mtime");
+        expire_file_windows();
         let refreshed = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert_eq!(reads(), 2, "a changed file mtime must force one re-parse");
         assert_eq!(names(&refreshed), ["Other"]);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn hit_skips_file_stats_inside_window_but_dir_change_is_immediate() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_discovery_caches();
+        let root = temp_dir();
+        let path = write_entry(&root, "First");
+        let dirs = vec![root.clone()];
+        let first = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
+        assert_eq!(reads(), 1);
+
+        // In-place edit of an existing launcher, same length, mtime bumped: the hit path
+        // inside the window does not re-stat files, so the old snapshot is served.
+        write_entry(&root, "Other");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .expect("bump mtime");
+        let within = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
+        assert!(std::sync::Arc::ptr_eq(&first, &within));
+        assert_eq!(reads(), 1, "file edit inside the window is deferred");
+
+        // Once the window lapses the file stamps are re-read and the edit is installed.
+        expire_file_windows();
+        let after_window = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
+        assert_eq!(reads(), 2, "lapsed window re-stats files and re-parses");
+        assert_eq!(names(&after_window), ["Other"]);
+        let settled = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
+        assert!(std::sync::Arc::ptr_eq(&after_window, &settled));
+        assert_eq!(reads(), 2);
+
+        // A new launcher changes the directory mtime, which is checked on every hit, so it is
+        // seen without waiting for the window.
+        std::fs::write(
+            root.join("second.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Added\nExec=added\n",
+        )
+        .expect("write added");
+        std::fs::File::open(&root)
+            .expect("open dir")
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .expect("bump dir mtime");
+        let added = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
+        assert_eq!(
+            reads(),
+            3,
+            "directory change forces a refresh inside the window"
+        );
+        assert_eq!(names(&added), ["Other", "Added"]);
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -848,6 +959,7 @@ mod discovery_cache_tests {
             .expect("open")
             .set_modified(mtime)
             .expect("pin old mtime");
+        expire_file_windows();
         let refreshed = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert_eq!(reads(), 2, "same mtime but different length must refresh");
         assert_eq!(names(&refreshed), ["Longer"]);

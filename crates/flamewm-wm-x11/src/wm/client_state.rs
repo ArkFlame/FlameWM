@@ -518,28 +518,23 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn read_title(&self, client: Window) -> Result<String, ReplyError> {
-        let mut value = self
-            .conn
-            .get_property(
-                false,
-                client,
-                self.atoms.net_wm_name,
-                self.atoms.utf8_string,
-                0,
-                1024,
-            )?
-            .reply()?
-            .value;
-        if value.is_empty() {
-            value = self
-                .conn
-                .get_property(false, client, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 1024)?
-                .reply()?
-                .value;
-        }
-        Ok(String::from_utf8_lossy(&value)
-            .trim_matches('\0')
-            .to_owned())
+        // Both candidates are sent before either reply is awaited, so the legacy WM_NAME
+        // fallback for clients without _NET_WM_NAME does not add a second round trip.
+        let utf8_cookie = self.conn.get_property(
+            false,
+            client,
+            self.atoms.net_wm_name,
+            self.atoms.utf8_string,
+            0,
+            1024,
+        )?;
+        let legacy_cookie =
+            self.conn
+                .get_property(false, client, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 1024)?;
+        let utf8 = utf8_cookie.reply()?.value;
+        let legacy = legacy_cookie.reply().map(|reply| reply.value);
+        let value = title_bytes_or_fallback(utf8, || legacy)?;
+        Ok(title_text(&value))
     }
 
     pub(super) fn read_transient_for(&self, client: Window) -> Result<Option<Window>, ReplyError> {
@@ -596,6 +591,61 @@ impl<C: Connection> Wm<'_, C> {
             .map_or_else(ClientSizeHints::default, |values| {
                 ClientSizeHints::parse(&values)
             })
+    }
+}
+
+/// Pure: the title bytes to use. The UTF-8 `_NET_WM_NAME` value wins whenever it is non-empty;
+/// the legacy `WM_NAME` reply is consulted only when it is empty. The fallback is lazy so a
+/// failed legacy reply matters only when it is actually needed.
+pub(super) fn title_bytes_or_fallback<E>(
+    primary: Vec<u8>,
+    fallback: impl FnOnce() -> Result<Vec<u8>, E>,
+) -> Result<Vec<u8>, E> {
+    if primary.is_empty() {
+        fallback()
+    } else {
+        Ok(primary)
+    }
+}
+
+/// Pure: window title text from raw property bytes (lossy UTF-8, NUL padding removed).
+pub(super) fn title_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim_matches('\0').to_owned()
+}
+
+#[cfg(test)]
+mod title_read_tests {
+    use super::{title_bytes_or_fallback, title_text};
+
+    #[test]
+    fn utf8_name_wins_and_legacy_is_not_consulted() {
+        let mut consulted = false;
+        let picked = title_bytes_or_fallback::<&str>(b"Editor".to_vec(), || {
+            consulted = true;
+            Ok(b"legacy".to_vec())
+        });
+        assert_eq!(picked, Ok(b"Editor".to_vec()));
+        assert!(!consulted);
+    }
+
+    #[test]
+    fn empty_utf8_name_falls_back_to_legacy_name() {
+        let picked = title_bytes_or_fallback::<&str>(Vec::new(), || Ok(b"Legacy".to_vec()));
+        assert_eq!(picked, Ok(b"Legacy".to_vec()));
+    }
+
+    #[test]
+    fn failed_legacy_reply_surfaces_only_when_needed() {
+        let failed = title_bytes_or_fallback::<&str>(Vec::new(), || Err("reply failed"));
+        assert_eq!(failed, Err("reply failed"));
+        let unused = title_bytes_or_fallback::<&str>(b"Kept".to_vec(), || Err("reply failed"));
+        assert_eq!(unused, Ok(b"Kept".to_vec()));
+    }
+
+    #[test]
+    fn title_text_strips_nul_padding_and_is_lossy() {
+        assert_eq!(title_text(b"Notes\0\0"), "Notes");
+        assert_eq!(title_text(&[0x61, 0xff, 0x62]), "a\u{fffd}b");
     }
 }
 

@@ -27,6 +27,17 @@ static int g_ovr = 0, g_borderless = 0, g_premap_fs = 0, g_late_fs = 0;
 static int g_randr = 0, g_raw = 0;
 static int g_xi_opcode = -1;
 
+/* Ready line with the placed root origin of the client window, so the injector can aim at the window
+ * the WM actually placed (not the host window of a nested compositor). root_x/root_y are in the root
+ * of this client's display. */
+static void emit_ready(Display *dpy, Window win, Window root, int w, int h, const char *mode) {
+    int rx = 0, ry = 0;
+    Window child = 0;
+    XTranslateCoordinates(dpy, win, root, 0, 0, &rx, &ry, &child);
+    fsgrid_event("ready", ",\"xid\":%lu,\"w\":%d,\"h\":%d,\"root_x\":%d,\"root_y\":%d,\"mode\":\"%s\"",
+                 (unsigned long)win, w, h, rx, ry, mode);
+}
+
 static void log_randr(Display *dpy, Window root) {
     int ev = 0, err = 0, maj = 0, min = 0;
     if (!XRRQueryExtension(dpy, &ev, &err)) {
@@ -217,8 +228,7 @@ int main(int argc, char **argv) {
                 draw_frame(dpy, win, gc, &img, &buf, &cap_w, &cap_h, cur_w, cur_h);
                 if (cur_w != ready_logged_w || cur_h != ready_logged_h) {
                     ready_logged_w = cur_w; ready_logged_h = cur_h;
-                    fsgrid_event("ready", ",\"xid\":%lu,\"w\":%d,\"h\":%d,\"mode\":\"%s\"",
-                                 (unsigned long)win, cur_w, cur_h, g_mode);
+                    emit_ready(dpy, win, root, cur_w, cur_h, g_mode);
                 }
             }
             break;
@@ -227,8 +237,7 @@ int main(int argc, char **argv) {
                 draw_frame(dpy, win, gc, &img, &buf, &cap_w, &cap_h, cur_w, cur_h);
                 if (cur_w != ready_logged_w || cur_h != ready_logged_h) {
                     ready_logged_w = cur_w; ready_logged_h = cur_h;
-                    fsgrid_event("ready", ",\"xid\":%lu,\"w\":%d,\"h\":%d,\"mode\":\"%s\"",
-                                 (unsigned long)win, cur_w, cur_h, g_mode);
+                    emit_ready(dpy, win, root, cur_w, cur_h, g_mode);
                 }
             }
             break;

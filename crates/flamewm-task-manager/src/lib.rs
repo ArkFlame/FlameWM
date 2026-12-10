@@ -146,6 +146,7 @@ pub fn run() -> Result<(), String> {
                 if worker_hidden.load(Ordering::Relaxed) {
                     continue;
                 }
+                sampler.set_hidden(worker_hidden.load(Ordering::Relaxed));
                 let snapshot = sampler.collect();
                 // The hide can also land *during* the walk, after the flag check above. A sample
                 // completed once the window is obscured must not write the wake socket: that is

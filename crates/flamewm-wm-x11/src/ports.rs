@@ -9,20 +9,47 @@
 //! (`mod grab; mod manager; pub use grab::*; pub use manager::*;`).
 
 use super::*;
+use x11rb::cookie::Cookie;
+use x11rb::protocol::xproto::{GetGeometryReply, GetPropertyReply, QueryTreeReply};
+
+/// One managed window's property requests, sent but not yet awaited.
+struct WindowPropRequests<'a> {
+    states: Cookie<'a, Rc<RustConnection>, GetPropertyReply>,
+    types: Cookie<'a, Rc<RustConnection>, GetPropertyReply>,
+    desktop: Cookie<'a, Rc<RustConnection>, GetPropertyReply>,
+    name: Option<Cookie<'a, Rc<RustConnection>, GetPropertyReply>>,
+    class: Cookie<'a, Rc<RustConnection>, GetPropertyReply>,
+}
+
+/// Stage 1 of a window snapshot: tree and property requests are on the wire.
+struct QueriedWindow<'a> {
+    window: Window,
+    tree: Cookie<'a, Rc<RustConnection>, QueryTreeReply>,
+    props: WindowPropRequests<'a>,
+}
+
+/// Stage 2: the tree reply resolved the geometry target and its request is on the wire.
+struct LocatedWindow<'a> {
+    window: Window,
+    props: WindowPropRequests<'a>,
+    geometry: Cookie<'a, Rc<RustConnection>, GetGeometryReply>,
+}
 
 impl X11Desktop {
-    /// Reads one managed window's snapshot. The caller supplies the root-level
-    /// context (display, workspace, focused window) so a full snapshot reads it once.
-    /// Independent property requests are sent before the first reply is awaited.
-    fn snapshot_window(
-        &self,
-        window: Window,
-        display: &DisplaySnapshot,
-        workspace: &WorkspaceSnapshot,
-        active: Option<Window>,
-    ) -> FlameResult<flamewm_api::window::WindowSnapshot> {
-        let tree_cookie = self.conn.query_tree(window).map_err(FlameError::io)?;
-        let states_cookie = self
+    /// Stage 1 of a snapshot: sends one window's tree and property requests without awaiting
+    /// any reply. `snapshot()` runs this for every window before any reply is read.
+    fn query_window(&self, window: Window) -> FlameResult<QueriedWindow<'_>> {
+        let tree = self.conn.query_tree(window).map_err(FlameError::io)?;
+        let props = self.request_window_props(window)?;
+        Ok(QueriedWindow {
+            window,
+            tree,
+            props,
+        })
+    }
+
+    fn request_window_props(&self, window: Window) -> FlameResult<WindowPropRequests<'_>> {
+        let states = self
             .conn
             .get_property(
                 false,
@@ -33,7 +60,7 @@ impl X11Desktop {
                 u32::MAX,
             )
             .map_err(FlameError::io)?;
-        let types_cookie = self
+        let types = self
             .conn
             .get_property(
                 false,
@@ -44,7 +71,7 @@ impl X11Desktop {
                 u32::MAX,
             )
             .map_err(FlameError::io)?;
-        let desktop_cookie = self
+        let desktop = self
             .conn
             .get_property(
                 false,
@@ -55,7 +82,7 @@ impl X11Desktop {
                 u32::MAX,
             )
             .map_err(FlameError::io)?;
-        let name_cookie = self
+        let name = self
             .conn
             .get_property(
                 false,
@@ -66,7 +93,7 @@ impl X11Desktop {
                 u32::MAX,
             )
             .ok();
-        let class_cookie = self
+        let class = self
             .conn
             .get_property(
                 false,
@@ -77,12 +104,54 @@ impl X11Desktop {
                 u32::MAX,
             )
             .map_err(FlameError::io)?;
-        let parent = tree_cookie.reply().map_err(FlameError::io)?.parent;
-        let geometry_window = if parent == self.root { window } else { parent };
-        let geometry_cookie = self
+        Ok(WindowPropRequests {
+            states,
+            types,
+            desktop,
+            name,
+            class,
+        })
+    }
+
+    /// Stage 2 of a snapshot: awaits the tree reply (a round trip only the first time it is
+    /// read in a batch) and sends the geometry request for the frame or the client itself.
+    fn locate_window<'a>(&'a self, queried: QueriedWindow<'a>) -> FlameResult<LocatedWindow<'a>> {
+        let parent = queried.tree.reply().map_err(FlameError::io)?.parent;
+        let geometry_window = if parent == self.root {
+            queried.window
+        } else {
+            parent
+        };
+        let geometry = self
             .conn
             .get_geometry(geometry_window)
             .map_err(FlameError::io)?;
+        Ok(LocatedWindow {
+            window: queried.window,
+            props: queried.props,
+            geometry,
+        })
+    }
+
+    /// Stage 3 of a snapshot: awaits the remaining replies and builds the window snapshot.
+    /// The caller supplies the root-level context (display, workspace, focused window) so a
+    /// batch reads it once.
+    fn finish_window(
+        &self,
+        located: LocatedWindow<'_>,
+        display: &DisplaySnapshot,
+        workspace: &WorkspaceSnapshot,
+        active: Option<Window>,
+    ) -> FlameResult<flamewm_api::window::WindowSnapshot> {
+        let window = located.window;
+        let WindowPropRequests {
+            states: states_cookie,
+            types: types_cookie,
+            desktop: desktop_cookie,
+            name: name_cookie,
+            class: class_cookie,
+        } = located.props;
+        let geometry_cookie = located.geometry;
         let states: Vec<u32> = states_cookie
             .reply()
             .map_err(FlameError::io)?
@@ -152,29 +221,101 @@ impl X11Desktop {
     }
 }
 
+/// Root-level desktop context shared by every window snapshot in one WM turn.
+#[derive(Clone)]
+struct RootContext {
+    display: DisplaySnapshot,
+    workspace: WorkspaceSnapshot,
+    active: Option<u32>,
+}
+
+thread_local! {
+    // The WM loop is single-threaded, so one slot per thread is the whole cache. It is
+    // cleared at every turn start and by every desktop mutation, so a read can only be
+    // reused by window queries made within the same turn and before the next change.
+    static ROOT_CONTEXT: RefCell<Option<RootContext>> = const { RefCell::new(None) };
+}
+
+/// Drops the cached root context. Called once per reactor turn by the WM loop.
+pub(crate) fn begin_root_turn() {
+    invalidate_root_context();
+}
+
+fn invalidate_root_context() {
+    ROOT_CONTEXT.with(|slot| slot.borrow_mut().take());
+}
+
+fn cached_root_context() -> Option<RootContext> {
+    ROOT_CONTEXT.with(|slot| slot.borrow().clone())
+}
+
+fn store_root_context(context: &RootContext) {
+    ROOT_CONTEXT.with(|slot| *slot.borrow_mut() = Some(context.clone()));
+}
+
+impl X11Desktop {
+    /// Reads display, workspace and active window from the root: the only root round trips.
+    fn read_root_context(&self) -> FlameResult<RootContext> {
+        Ok(RootContext {
+            display: self.display_snapshot()?,
+            workspace: self.workspace_snapshot()?,
+            active: self.property32_first(self.root, "_NET_ACTIVE_WINDOW")?,
+        })
+    }
+
+    /// Returns the root context, reusing this turn's cached read when one exists.
+    fn root_context(&self) -> FlameResult<RootContext> {
+        if let Some(context) = cached_root_context() {
+            return Ok(context);
+        }
+        let context = self.read_root_context()?;
+        store_root_context(&context);
+        Ok(context)
+    }
+}
+
 impl WindowPort for X11Desktop {
     fn get(&self, reference: WindowRef) -> FlameResult<flamewm_api::window::WindowSnapshot> {
         let window = self.check_window(reference)?;
-        let display = self.display_snapshot()?;
-        let workspace = self.workspace_snapshot()?;
-        let active = self.property32_first(self.root, "_NET_ACTIVE_WINDOW")?;
-        self.snapshot_window(window, &display, &workspace, active)
+        let RootContext {
+            display,
+            workspace,
+            active,
+        } = self.root_context()?;
+        let queried = self.query_window(window)?;
+        let located = self.locate_window(queried)?;
+        self.finish_window(located, &display, &workspace, active)
     }
     fn snapshot(&self) -> FlameResult<Vec<flamewm_api::window::WindowSnapshot>> {
         let windows = self.managed_windows()?;
         // Root-level context is read once per snapshot, not once per window (the old
         // per-window get() re-scanned managed_windows and re-read the root each time).
-        let (Ok(display), Ok(workspace), Ok(active)) = (
-            self.display_snapshot(),
-            self.workspace_snapshot(),
-            self.property32_first(self.root, "_NET_ACTIVE_WINDOW"),
-        ) else {
+        // A snapshot is always a fresh read, so it refreshes the turn cache for get().
+        let Ok(context) = self.read_root_context() else {
             return Ok(Vec::new());
         };
-        Ok(windows
+        store_root_context(&context);
+        let RootContext {
+            display,
+            workspace,
+            active,
+        } = context;
+        // Batched across windows: every window's tree and property requests are sent before
+        // the first tree reply is read (stage 1 collects fully), and every geometry request
+        // is sent before the first geometry reply. A snapshot costs about two round trips
+        // in total instead of two per window.
+        let queried: Vec<_> = windows
             .into_iter()
-            .filter_map(|window| {
-                self.snapshot_window(window, &display, &workspace, active)
+            .map(|window| self.query_window(window))
+            .collect();
+        let located: Vec<_> = queried
+            .into_iter()
+            .map(|queried| queried.and_then(|queried| self.locate_window(queried)))
+            .collect();
+        Ok(located
+            .into_iter()
+            .filter_map(|located| {
+                self.finish_window(located.ok()?, &display, &workspace, active)
                     .ok()
             })
             .collect())
@@ -182,6 +323,7 @@ impl WindowPort for X11Desktop {
     fn activate(&mut self, w: WindowRef) -> FlameResult<()> {
         let window = self.check_window(w)?;
         self.bump_generation(window);
+        invalidate_root_context();
         self.client_message(window, "_NET_ACTIVE_WINDOW", [2, CURRENT_TIME, 0, 0, 0])
     }
     fn minimize(&mut self, w: WindowRef) -> FlameResult<()> {
@@ -190,6 +332,7 @@ impl WindowPort for X11Desktop {
         // unmap would trigger handle_unmap -> unmanage (self-destruction).
         let window = self.check_window(w)?;
         self.bump_generation(window);
+        invalidate_root_context();
         self.send_state(
             window,
             self.atom("_NET_WM_STATE_HIDDEN"),
@@ -199,6 +342,7 @@ impl WindowPort for X11Desktop {
     fn maximize(&mut self, w: WindowRef) -> FlameResult<()> {
         let window = self.check_window(w)?;
         self.bump_generation(window);
+        invalidate_root_context();
         for name in [
             "_NET_WM_STATE_MAXIMIZED_VERT",
             "_NET_WM_STATE_MAXIMIZED_HORZ",
@@ -210,6 +354,7 @@ impl WindowPort for X11Desktop {
     fn restore(&mut self, w: WindowRef) -> FlameResult<()> {
         let window = self.check_window(w)?;
         self.bump_generation(window);
+        invalidate_root_context();
         // Restore means unminimize. Maximize is an independent placement and must survive a
         // minimize/restore cycle: removing the MAXIMIZED atoms here would return the window
         // demaximized (taskbar click on a minimized maximized window).
@@ -221,6 +366,7 @@ impl WindowPort for X11Desktop {
     fn close(&mut self, w: WindowRef) -> FlameResult<()> {
         let window = self.check_window(w)?;
         self.bump_generation(window);
+        invalidate_root_context();
         self.generations.borrow_mut().remove(&window);
         self.client_message(window, "_NET_CLOSE_WINDOW", [CURRENT_TIME, 2, 0, 0, 0])
     }
@@ -228,6 +374,7 @@ impl WindowPort for X11Desktop {
         let geometry = shared::window_geometry_aux(geometry)?;
         let window = self.check_window(w)?;
         self.bump_generation(window);
+        invalidate_root_context();
         self.conn
             .configure_window(window, &geometry)
             .map_err(FlameError::io)?
@@ -239,7 +386,32 @@ impl WindowPort for X11Desktop {
         self.root_work_area()
     }
     fn output(&self, w: WindowRef) -> FlameResult<OutputId> {
-        Ok(self.get(w)?.output)
+        // Only the output needs the display list and the window rect. The full `get()` also
+        // reads the workspace, focus and every property, so it cost about ten round trips.
+        let window = self.check_window(w)?;
+        let display = self.display_snapshot()?;
+        let parent = self
+            .conn
+            .query_tree(window)
+            .map_err(FlameError::io)?
+            .reply()
+            .map_err(FlameError::io)?
+            .parent;
+        let geometry_window = if parent == self.root { window } else { parent };
+        let geometry = self
+            .conn
+            .get_geometry(geometry_window)
+            .map_err(FlameError::io)?
+            .reply()
+            .map_err(FlameError::io)?;
+        let outer = Rect::new(
+            i32::from(geometry.x),
+            i32::from(geometry.y),
+            i32::from(geometry.width),
+            i32::from(geometry.height),
+        );
+        Ok(output_for_window_rect(&display.outputs, outer)
+            .unwrap_or_else(|| OutputId::new("default")))
     }
     fn feature_snapshot(&self, w: WindowRef) -> FlameResult<WindowFeatureSnapshot> {
         let states = self.property32(self.check_window(w)?, "_NET_WM_STATE")?;
@@ -254,19 +426,60 @@ impl WindowPort for X11Desktop {
         let atom = shared::window_feature_atom(feature);
         let window = self.check_window(w)?;
         self.bump_generation(window);
+        invalidate_root_context();
         self.send_state(window, self.atom(atom), action)
     }
 }
 
 impl WorkspacePort for X11Desktop {
     fn workspace_snapshot(&self) -> FlameResult<WorkspaceSnapshot> {
-        let count = self
-            .property32_first(self.root, "_NET_NUMBER_OF_DESKTOPS")?
+        // Count, current index and names are sent together: one round trip for the snapshot.
+        let count_cookie = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.atom("_NET_NUMBER_OF_DESKTOPS"),
+                AtomEnum::ANY,
+                0,
+                u32::MAX,
+            )
+            .map_err(FlameError::io)?;
+        let active_cookie = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.atom("_NET_CURRENT_DESKTOP"),
+                AtomEnum::ANY,
+                0,
+                u32::MAX,
+            )
+            .map_err(FlameError::io)?;
+        let names_cookie = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.atom("_NET_DESKTOP_NAMES"),
+                AtomEnum::ANY,
+                0,
+                u32::MAX,
+            )
+            .map_err(FlameError::io)?;
+        let count = count_cookie
+            .reply()
+            .map_err(FlameError::io)?
+            .value32()
+            .and_then(|mut values| values.next())
             .unwrap_or(1) as usize;
-        let active_index = self
-            .property32_first(self.root, "_NET_CURRENT_DESKTOP")?
+        let active_index = active_cookie
+            .reply()
+            .map_err(FlameError::io)?
+            .value32()
+            .and_then(|mut values| values.next())
             .unwrap_or(0) as usize;
-        let bytes = self.property_bytes(self.root, "_NET_DESKTOP_NAMES")?;
+        let bytes = names_cookie.reply().map_err(FlameError::io)?.value;
         Ok(shared::workspace_snapshot(
             count,
             active_index,
@@ -288,6 +501,7 @@ impl WorkspacePort for X11Desktop {
         if index >= count {
             return Err(FlameError::invalid("workspace index is outside topology"));
         }
+        invalidate_root_context();
         self.client_message(
             self.root,
             "_NET_CURRENT_DESKTOP",
@@ -306,6 +520,7 @@ impl WorkspacePort for X11Desktop {
         }
         let window = self.check_window(w)?;
         self.bump_generation(window);
+        invalidate_root_context();
         self.client_message(
             window,
             "_NET_WM_DESKTOP",
@@ -329,6 +544,7 @@ impl WorkspacePort for X11Desktop {
         }
         // The WM observes these root writes as an external change and adopts the
         // topology, bumping the workspace generation once (see events.rs).
+        invalidate_root_context();
         flamewm_x11_desktop::apply_workspace_plan_to_root(&self.conn, self.root, plan)
     }
 }
@@ -479,5 +695,60 @@ pub(crate) fn log_committed_startup_shortcuts(
                 error.message
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod root_context_cache_tests {
+    use super::*;
+
+    fn context(active: Option<u32>) -> RootContext {
+        RootContext {
+            display: DisplaySnapshot {
+                generation: 1,
+                outputs: Vec::new(),
+                pending: None,
+            },
+            workspace: WorkspaceSnapshot {
+                revision: 1,
+                count: 2,
+                active_index: 0,
+                last_index: None,
+                occupancy: Vec::new(),
+                names: Vec::new(),
+            },
+            active,
+        }
+    }
+
+    fn clear() {
+        invalidate_root_context();
+    }
+
+    #[test]
+    fn stored_context_is_reused_until_invalidated() {
+        clear();
+        assert!(cached_root_context().is_none());
+        store_root_context(&context(Some(7)));
+        assert_eq!(cached_root_context().map(|c| c.active), Some(Some(7)));
+        invalidate_root_context();
+        assert!(cached_root_context().is_none());
+    }
+
+    #[test]
+    fn turn_start_drops_the_previous_turn_read() {
+        clear();
+        store_root_context(&context(Some(3)));
+        begin_root_turn();
+        assert!(cached_root_context().is_none());
+    }
+
+    #[test]
+    fn latest_store_wins_within_a_turn() {
+        clear();
+        store_root_context(&context(Some(1)));
+        store_root_context(&context(Some(2)));
+        assert_eq!(cached_root_context().map(|c| c.active), Some(Some(2)));
+        clear();
     }
 }

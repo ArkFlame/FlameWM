@@ -76,6 +76,10 @@ pub struct Sampler {
     /// Highest-CPU processes of the last sample, ascending. Read `/proc/<pid>/stat` every tick.
     /// A sorted `Vec` is probed by the pid walk with one forward index and no hashing.
     hot: Vec<u32>,
+    /// While set, `collect` replays `last` and reads no `/proc` file: a hidden window needs no sample.
+    hidden: bool,
+    /// Snapshot of the last visible sample, replayed while hidden.
+    last: Option<Snapshot>,
 }
 
 /// Processes re-read every tick because they carry the most CPU. Others are re-read on a rotating
@@ -509,7 +513,18 @@ fn uptime_text(text: &str) -> String {
         )
 }
 impl Sampler {
+    /// Hidden windows stop sampling. Turning it back on resumes with a fresh sample whose CPU and
+    /// network rates span the whole hidden interval, which is the correct average.
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+    }
+
     pub fn collect(&mut self) -> Snapshot {
+        if self.hidden
+            && let Some(last) = &self.last
+        {
+            return last.clone();
+        }
         if self.user_cache.is_none() {
             self.user_cache = Some(user_names());
         }
@@ -603,6 +618,7 @@ impl Sampler {
         self.prev_global = Some(now);
         // Hand the fresh counters to `prev_cores` and keep the old buffer as next sample's scratch.
         std::mem::swap(&mut self.prev_cores, &mut self.cores);
+        self.last = Some(result.clone());
         result
     }
 
@@ -796,6 +812,41 @@ pub fn terminate(pid: u32, start: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hidden_sampler_replays_last_snapshot_without_sampling() {
+        let mut sampler = Sampler::default();
+        let first = sampler.collect();
+        let tick = sampler.tick;
+        sampler.set_hidden(true);
+        let replay = sampler.collect();
+        assert_eq!(
+            sampler.tick, tick,
+            "hidden collect must not advance the sampler"
+        );
+        assert_eq!(replay.processes.len(), first.processes.len());
+        assert_eq!(replay.tasks, first.tasks);
+        assert_eq!(replay.mem_total, first.mem_total);
+        sampler.set_hidden(false);
+        sampler.collect();
+        assert_eq!(sampler.tick, tick + 1, "visible collect resumes sampling");
+    }
+    #[test]
+    fn hidden_sampler_without_history_takes_one_sample() {
+        let mut sampler = Sampler::default();
+        sampler.set_hidden(true);
+        sampler.collect();
+        assert_eq!(
+            sampler.tick, 1,
+            "first hidden collect seeds the replay snapshot"
+        );
+        sampler.collect();
+        assert_eq!(sampler.tick, 1, "later hidden collects replay it");
+    }
+    #[test]
+    fn cpu_percent_is_zero_without_elapsed_ticks() {
+        assert_eq!(cpu_percent(50, 0, 4.0), 0.0);
+        assert!((cpu_percent(25, 100, 4.0) - 100.0).abs() < 1e-9);
+    }
     #[test]
     fn parse_stat_handles_spaces_and_closing_paren_in_command() {
         let mut fields = vec!["S".to_string(); 22];

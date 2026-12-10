@@ -437,6 +437,8 @@ fn run_session(
             // been removed so loop-turn CPU is attributed per turn, not once
             // across the full process lifetime.
             let _turn_guard = flamewm_profiler::start("wm.loop");
+            // Root context reads are reused only within this turn (see ports::root_context).
+            crate::ports::begin_root_turn();
             if host_guard.is_none() {
                 let mut new_host = PlatformHost::new(
                     X11Desktop::from_connection(
@@ -840,6 +842,10 @@ where
     E: flamewm_api::ports::EnginePorts,
 {
     let mut signals = Vec::new();
+    // Post-refresh workspace read from the windows branch, reused by the workspaces branch
+    // below so the root is not queried twice in one turn. Nothing between the two reads
+    // mutates the desktop (panels_snapshot is read-only), so the reuse is exact.
+    let mut refreshed_workspaces = None;
     if changes.windows {
         let panels_before = host.panels_snapshot();
         let occupancy_before = host.workspace_snapshot()?.occupancy;
@@ -856,9 +862,10 @@ where
             let workspaces = host.workspace_snapshot()?;
             if workspaces.occupancy != occupancy_before {
                 signals.push(ControlSignal::WorkspacesSnapshotChanged {
-                    snapshot: workspaces,
+                    snapshot: workspaces.clone(),
                 });
             }
+            refreshed_workspaces = Some(workspaces);
         }
         let panels = host.panels_snapshot();
         if panels != panels_before {
@@ -866,7 +873,10 @@ where
         }
     }
     if changes.workspaces {
-        let snapshot = host.workspace_snapshot()?;
+        let snapshot = match refreshed_workspaces {
+            Some(snapshot) => snapshot,
+            None => host.workspace_snapshot()?,
+        };
         let revision = snapshot.revision;
         signals.push(ControlSignal::WorkspacesSnapshotChanged { snapshot });
         signals.push(ControlSignal::WorkspacesChanged { revision });

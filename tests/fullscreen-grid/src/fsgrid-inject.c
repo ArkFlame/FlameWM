@@ -8,8 +8,13 @@
  * point is in client-local logical coordinates; the root position is the window origin plus that offset.
  * Emits one JSON line per injected press on stdout ({"ev":"inject",...}) and finally presses Escape.
  *
- * Usage: fsgrid-inject --display :N --log PATH [--timeout SEC] [--settle-ms MS] [--no-escape]
- * Exit: 0 injected; 2 usage; 3 timeout waiting for ready; 4 no XTEST or no target window.
+ * Usage: fsgrid-inject --display :N --session TOKEN --log PATH [--timeout SEC] [--settle-ms MS] [--no-escape]
+ *        fsgrid-inject --display :N --session TOKEN --wait-redirect [--timeout SEC]
+ * --session must match the FSGRID_SESSION property the runner set on the private display root; a mismatch
+ * (or :0) is refused with exit 4 before any injection.
+ * --wait-redirect blocks until the WM holds root SubstructureRedirect (exit 0), or exits 5 on timeout.
+ * The ready line's root_x/root_y (client-reported placed origin) is used as the origin when present.
+ * Exit: 0 injected; 2 usage; 3 timeout waiting for ready; 4 identity/XTEST/target failure; 5 no redirect.
  */
 #define _GNU_SOURCE
 #include <X11/Xlib.h>
@@ -38,22 +43,29 @@ struct ready_line {
     int found;
     unsigned long xid;
     int w, h;
+    int has_root;          /* client reported its placed root origin (root_x/root_y) */
+    int root_x, root_y;
 };
 
 /* Reads the log and keeps the LAST ready line. Field matches are on quoted keys so "buf_w" never matches "w". */
 static struct ready_line read_last_ready(const char *path) {
-    struct ready_line r = {0, 0, 0, 0};
+    struct ready_line r = {0, 0, 0, 0, 0, 0, 0};
     FILE *f = fopen(path, "r");
     if (!f) return r;
     char *line = NULL;
     size_t cap = 0;
     while (getline(&line, &cap, f) > 0) {
         if (!strstr(line, "\"ev\":\"ready\"")) continue;
-        struct ready_line cur = {1, 0, 0, 0};
+        struct ready_line cur = {1, 0, 0, 0, 0, 0, 0};
         const char *p;
         if ((p = strstr(line, "\"xid\":"))) cur.xid = strtoul(p + 6, NULL, 10);
         if ((p = strstr(line, "\"w\":"))) cur.w = atoi(p + 4);
         if ((p = strstr(line, "\"h\":"))) cur.h = atoi(p + 4);
+        if ((p = strstr(line, "\"root_x\":"))) {
+            cur.root_x = atoi(p + 9);
+            cur.has_root = 1;
+        }
+        if ((p = strstr(line, "\"root_y\":"))) cur.root_y = atoi(p + 9);
         r = cur;
     }
     free(line);
@@ -122,6 +134,66 @@ static Window largest_child(Display *dpy, Window root, Window *area_xid_out) {
     if (kids) XFree(kids);
     *area_xid_out = best;
     return best;
+}
+
+static double wm_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+/* Display identity: the runner stamps its private Xvfb root with FSGRID_SESSION=<token>. Refuse :0 outright and
+ * refuse any display whose root does not carry this run's token. Returns 0 when the display is ours. */
+static int check_display_identity(const char *display_name, const char *token) {
+    if (!token || !*token) return -1;
+    if (!strcmp(display_name, ":0") || !strcmp(display_name, "0") || !strncmp(display_name, ":0.", 3)) return -1;
+    Display *dpy = XOpenDisplay(display_name);
+    if (!dpy) return -1;
+    int ok = -1;
+    Atom prop = XInternAtom(dpy, "FSGRID_SESSION", True);
+    if (prop != None) {
+        Atom type = None;
+        int fmt = 0;
+        unsigned long n = 0, after = 0;
+        unsigned char *data = NULL;
+        int st = XGetWindowProperty(dpy, DefaultRootWindow(dpy), prop, 0, 256, False, AnyPropertyType,
+                                    &type, &fmt, &n, &after, &data);
+        if (st == Success && data && n == strlen(token) && memcmp(data, token, n) == 0) ok = 0;
+        if (data) XFree(data);
+    }
+    XCloseDisplay(dpy);
+    return ok;
+}
+
+/* Event-driven wait for the WM's root SubstructureRedirect selection. XGetWindowAttributes(root).all_event_masks
+ * is the union of every client's root mask. The wait blocks on the X socket and re-checks only when the server
+ * sends an event (PropertyNotify on root: the WM publishes its claim there). Returns 1 when held, 0 on timeout. */
+static int wait_wm_redirect(Display *dpy, int timeout_ms) {
+    Window root = DefaultRootWindow(dpy);
+    XSelectInput(dpy, root, PropertyChangeMask);
+    XSync(dpy, False);
+    int fd = ConnectionNumber(dpy);
+    double deadline = wm_now_ms() + timeout_ms;
+    for (;;) {
+        XWindowAttributes wa;
+        if (XGetWindowAttributes(dpy, root, &wa) && (wa.all_event_masks & SubstructureRedirectMask)) return 1;
+        while (XPending(dpy)) {
+            XEvent e;
+            XNextEvent(dpy, &e);
+        }
+        if (XGetWindowAttributes(dpy, root, &wa) && (wa.all_event_masks & SubstructureRedirectMask)) return 1;
+        double left = deadline - wm_now_ms();
+        if (left <= 0) return 0;
+        fd_set rs;
+        FD_ZERO(&rs);
+        FD_SET(fd, &rs);
+        struct timeval tv = {(time_t)(left / 1000.0), (suseconds_t)((left - (time_t)(left / 1000.0) * 1000.0) * 1000.0)};
+        if (select(fd + 1, &rs, NULL, NULL, &tv) <= 0) {
+            /* timeout or EINTR: one last check before giving up */
+            if (XGetWindowAttributes(dpy, root, &wa) && (wa.all_event_masks & SubstructureRedirectMask)) return 1;
+            if (wm_now_ms() >= deadline) return 0;
+        }
+    }
 }
 
 static int g_injected = 0;
@@ -194,22 +266,45 @@ static void alarm_handler(int sig) {
 int main(int argc, char **argv) {
     const char *display_name = getenv("DISPLAY");
     const char *log_path = NULL;
+    const char *session = NULL;
+    int wait_redirect = 0;
     int timeout_s = 20, settle_ms = 400, send_escape = 1, ins = 2;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--display") && i + 1 < argc) display_name = argv[++i];
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) log_path = argv[++i];
+        else if (!strcmp(argv[i], "--session") && i + 1 < argc) session = argv[++i];
+        else if (!strcmp(argv[i], "--wait-redirect")) wait_redirect = 1;
         else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) timeout_s = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--settle-ms") && i + 1 < argc) settle_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-escape")) send_escape = 0;
         else if (!strcmp(argv[i], "--corner-inset") && i + 1 < argc) ins = atoi(argv[++i]);
-        else { fprintf(stderr, "usage: fsgrid-inject --display :N --log PATH [--timeout S] [--settle-ms MS] [--no-escape]\n"); return 2; }
+        else { fprintf(stderr, "usage: fsgrid-inject --display :N --session TOKEN [--wait-redirect | --log PATH] [--timeout S] [--settle-ms MS] [--no-escape]\n"); return 2; }
     }
-    if (!display_name || !log_path || timeout_s <= 0 || settle_ms <= 0) {
-        fprintf(stderr, "fsgrid-inject: --display and --log are required\n");
+    if (!display_name || timeout_s <= 0 || settle_ms <= 0 || (!wait_redirect && !log_path)) {
+        fprintf(stderr, "fsgrid-inject: --display and --log (or --wait-redirect) are required\n");
         return 2;
+    }
+    /* Never inject into a display that is not the runner's private Xvfb. */
+    if (check_display_identity(display_name, session) != 0) {
+        printf("{\"ev\":\"inject_error\",\"what\":\"display identity mismatch: not the private session display\"}\n");
+        return 4;
     }
     signal(SIGALRM, alarm_handler);
     alarm((unsigned)timeout_s + 5);
+
+    if (wait_redirect) {
+        XSetErrorHandler(xerror_handler);
+        Display *wdpy = XOpenDisplay(display_name);
+        if (!wdpy) { printf("{\"ev\":\"inject_error\",\"what\":\"XOpenDisplay\"}\n"); return 4; }
+        int held = wait_wm_redirect(wdpy, timeout_s * 1000);
+        XCloseDisplay(wdpy);
+        if (!held) {
+            printf("{\"ev\":\"redirect_timeout\",\"timeout_s\":%d}\n", timeout_s);
+            return 5;
+        }
+        printf("{\"ev\":\"redirect_held\"}\n");
+        return 0;
+    }
 
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -257,14 +352,26 @@ int main(int argc, char **argv) {
     int rx = 0, ry = 0;
     Window child = 0;
     XTranslateCoordinates(dpy, win, root, 0, 0, &rx, &ry, &child);
+    /* Origin of the client's window in root coordinates. Native X11: the client's own reported root origin.
+     * Nested host (XWayland under a compositor window): the host origin plus the client's placed offset inside
+     * its own root, which the client reports in the ready line. */
+    const char *origin_src = "translate";
+    if (rl.has_root) {
+        if (!strcmp(how, "client-xid")) { rx = rl.root_x; ry = rl.root_y; origin_src = "ready"; }
+        else { rx += rl.root_x; ry += rl.root_y; origin_src = "host+ready"; }
+    }
     int w = rl.w, h = rl.h;
+    /* Corners sit inside the client rect: inset clamped to half the smaller side. */
+    int half = (w < h ? w : h) / 2 - 1;
+    if (ins > half) ins = half < 0 ? 0 : half;
+    if (ins < 0) ins = 0;
 
-    printf("{\"ev\":\"inject_start\",\"window\":%lu,\"how\":\"%s\",\"origin_x\":%d,\"origin_y\":%d,"
-           "\"w\":%d,\"h\":%d}\n", (unsigned long)win, how, rx, ry, w, h);
+    printf("{\"ev\":\"inject_start\",\"window\":%lu,\"how\":\"%s\",\"origin\":\"%s\",\"origin_x\":%d,\"origin_y\":%d,"
+           "\"w\":%d,\"h\":%d,\"corner_inset\":%d}\n", (unsigned long)win, how, origin_src, rx, ry, w, h, ins);
     fflush(stdout);
 
-    /* Expected points in client-local logical coordinates. Corners use a 2 px inset so the pointer is inside
-     * the window; grid points are the 3x3 interior lattice, with the centre already covered above. */
+    /* Expected points in client-local logical coordinates. Corners use an inset inside the client rect; grid
+     * points are the 3x3 interior lattice, with the centre already covered above. */
     inject_press(dpy, rx + w / 2, ry + h / 2, w / 2, h / 2, "center");
     inject_press(dpy, rx + ins, ry + ins, ins, ins, "corner_tl");
     inject_press(dpy, rx + w - 1 - ins, ry + ins, w - 1 - ins, ins, "corner_tr");

@@ -370,44 +370,39 @@ impl<C: Connection> Wm<'_, C> {
                 .map(|(_, edges)| (*edges).clone());
         }
         // One pixel inside the ring band, i.e. the client's outermost painted column/row.
-        let column = |x: u16| -> Option<Vec<u8>> {
-            let reply = self
-                .conn
-                .get_image(
-                    ImageFormat::Z_PIXMAP,
-                    client,
-                    i16::try_from(x).ok()?,
-                    0,
-                    1,
-                    u16::try_from(height).ok()?,
-                    !0,
-                )
-                .ok()?
-                .reply()
-                .ok()?;
-            Some(bgrx_to_rgb(&reply.data))
+        // All three samples are sent before any reply is awaited: one round trip, not three.
+        let conn = &*self.conn;
+        let column = |x: u16| -> Option<_> {
+            conn.get_image(
+                ImageFormat::Z_PIXMAP,
+                client,
+                i16::try_from(x).ok()?,
+                0,
+                1,
+                u16::try_from(height).ok()?,
+                !0,
+            )
+            .ok()
         };
-        let row = |y: u16| -> Option<Vec<u8>> {
-            let reply = self
-                .conn
-                .get_image(
-                    ImageFormat::Z_PIXMAP,
-                    client,
-                    0,
-                    i16::try_from(y).ok()?,
-                    u16::try_from(width).ok()?,
-                    1,
-                    !0,
-                )
-                .ok()?
-                .reply()
-                .ok()?;
-            Some(bgrx_to_rgb(&reply.data))
+        let row = |y: u16| -> Option<_> {
+            conn.get_image(
+                ImageFormat::Z_PIXMAP,
+                client,
+                0,
+                i16::try_from(y).ok()?,
+                u16::try_from(width).ok()?,
+                1,
+                !0,
+            )
+            .ok()
         };
+        let left_sample = column(0)?;
+        let right_sample = column(u16::try_from(width.saturating_sub(1)).ok()?)?;
+        let bottom_sample = row(u16::try_from(height.saturating_sub(1)).ok()?)?;
         let edges = crate::frame::chrome::ClientEdges {
-            left: column(0)?,
-            right: column(u16::try_from(width.saturating_sub(1)).ok()?)?,
-            bottom: row(u16::try_from(height.saturating_sub(1)).ok()?)?,
+            left: bgrx_to_rgb(&left_sample.reply().ok()?.data),
+            right: bgrx_to_rgb(&right_sample.reply().ok()?.data),
+            bottom: bgrx_to_rgb(&bottom_sample.reply().ok()?.data),
         };
         if interactive {
             self.client_edges.insert(client, (key, edges.clone()));

@@ -372,3 +372,7 @@ impl ExplorerApp {
         self.model.tab_mut().select_one(path);
     }
 }
+
+#[cfg(test)]
+#[path = "navigation_tests.rs"]
+mod navigation_tests;

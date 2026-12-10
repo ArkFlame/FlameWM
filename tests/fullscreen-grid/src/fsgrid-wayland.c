@@ -238,7 +238,10 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name, 
     else if (!strcmp(iface, xdg_wm_base_interface.name))
         a->wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, 1);
     else if (!strcmp(iface, wl_seat_interface.name))
+    {
         a->seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 5 ? version : 5);
+        wl_seat_add_listener(a->seat, &seat_listener, a); /* before the first roundtrip, or the caps event is dropped */
+    }
     else if (!strcmp(iface, wl_output_interface.name) && !a->output)
         a->output = wl_registry_bind(reg, name, &wl_output_interface, version < 3 ? version : 3);
     else if (!strcmp(iface, wp_viewporter_interface.name))
@@ -316,7 +319,11 @@ int main(int argc, char **argv) {
         fsgrid_event("error", ",\"what\":\"viewporter missing\"");
         return 1;
     }
-    if (a.seat) wl_seat_add_listener(a.seat, &seat_listener, &a);
+    if (a.lock && a.pointer && a.constraints && !a.locked) {
+        a.locked = zwp_pointer_constraints_v1_lock_pointer(a.constraints, a.surface, a.pointer, NULL,
+                                                           ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        fsgrid_event("lock_requested", "");
+    }
     wl_surface_commit(a.surface); /* initial commit without a buffer, per xdg-shell */
     a.running = 1;
     /* Viewport mode keeps the logical size fixed by --logical; drawing happens in surface_configure. */

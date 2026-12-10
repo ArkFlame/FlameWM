@@ -208,3 +208,46 @@ fn hidden_sampler_never_arms_the_channel_timer() {
         "disconnect must not arm a final timed sleep"
     );
 }
+#[test]
+fn hidden_flag_reaches_the_sampler_before_every_collect() {
+    // The sampler's own hidden flag is the replay switch: the worker must mirror the window
+    // state into it before each /proc walk, so a hidden window never reads /proc and a shown
+    // window resumes with a fresh sample.
+    let source = include_str!("../lib.rs");
+    let production = source
+        .split("\n#[cfg(test)]")
+        .next()
+        .expect("task-manager production source");
+    let mirror = production
+        .find("sampler.set_hidden(worker_hidden.load(Ordering::Relaxed))")
+        .expect("worker must mirror window visibility into the sampler");
+    let collect = production
+        .find("sampler.collect()")
+        .expect("worker sampler collect");
+    assert!(
+        mirror < collect,
+        "hidden state must be set before the sampler walks /proc"
+    );
+}
+#[test]
+fn hidden_flag_is_rechecked_after_the_sample_walk() {
+    // A hide that lands during a walk must drop the snapshot, never send it to the UI.
+    let source = include_str!("../lib.rs");
+    let production = source
+        .split("\n#[cfg(test)]")
+        .next()
+        .expect("task-manager production source");
+    let collect = production
+        .find("sampler.collect()")
+        .expect("worker sampler collect");
+    let send = production
+        .find("sender.try_send(snapshot)")
+        .expect("worker snapshot send");
+    let recheck = production[collect..send]
+        .find("worker_hidden.load(Ordering::Relaxed)")
+        .map(|offset| offset + collect);
+    assert!(
+        recheck.is_some(),
+        "a hide during the walk must be re-read before the snapshot is sent"
+    );
+}

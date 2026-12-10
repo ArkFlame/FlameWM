@@ -90,6 +90,26 @@ fn icon_wait_expired(requested_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(requested_at) >= ICON_WAIT_LIMIT
 }
 
+/// Fine check step while a named icon is young: a quick loader answer shows within one step.
+const ICON_FAST_POLL: Duration = Duration::from_millis(15);
+/// Length of the fine-step window measured from the request.
+const ICON_FAST_WINDOW: Duration = Duration::from_millis(100);
+/// Coarse check step once the fast window has passed; bounds the wakes of a stuck request.
+const ICON_SLOW_POLL: Duration = Duration::from_millis(50);
+
+/// Next instant to check an unregistered icon loader, strictly after `now` and never past the
+/// expiry limit, so the wait clears on schedule. Replaces a fixed 15 ms poll for the whole wait.
+fn icon_poll_deadline(requested_at: Instant, now: Instant) -> Instant {
+    let limit = requested_at + ICON_WAIT_LIMIT;
+    let elapsed = now.saturating_duration_since(requested_at);
+    let step = if elapsed < ICON_FAST_WINDOW {
+        ICON_FAST_POLL
+    } else {
+        ICON_SLOW_POLL
+    };
+    (now + step).min(limit.max(now + ICON_FAST_POLL))
+}
+
 #[cfg(test)]
 mod icon_wait_tests {
     use super::*;
@@ -105,6 +125,29 @@ mod icon_wait_tests {
         assert!(icon_wait_expired(start, start + Duration::from_secs(2)));
         // A clock that appears to go backwards never counts as expired.
         assert!(!icon_wait_expired(start + Duration::from_secs(5), start));
+    }
+
+    #[test]
+    fn icon_poll_steps_are_fine_then_coarse_and_end_at_the_limit() {
+        let start = Instant::now();
+        // Quick answers keep the 15 ms step: the first check lands inside the fast window.
+        assert_eq!(icon_poll_deadline(start, start), start + ICON_FAST_POLL);
+        // Past the fast window the step widens to 50 ms.
+        let later = start + Duration::from_millis(200);
+        assert_eq!(icon_poll_deadline(start, later), later + ICON_SLOW_POLL);
+        // Simulated wait: wakes stay bounded and the last one is the expiry limit.
+        let mut now = start;
+        let mut wakes = 0;
+        while !icon_wait_expired(start, now) {
+            let next = icon_poll_deadline(start, now);
+            assert!(next > now, "every wake must be strictly in the future");
+            assert!(next <= start + ICON_WAIT_LIMIT);
+            now = next;
+            wakes += 1;
+            assert!(wakes < 100, "poll schedule must stay bounded");
+        }
+        assert_eq!(now, start + ICON_WAIT_LIMIT);
+        assert!(wakes <= 50, "fast then coarse steps; got {wakes} wakes");
     }
 }
 /// Append one diagnostics failure record when the notification daemon cannot start. Notifications
@@ -806,7 +849,7 @@ impl NotificationHost {
             .and_then(|notification| notification.icon_name.as_deref());
         if wanted.is_none() {
             // No visible toast wants an icon: the outstanding request belongs to a toast that
-            // has already gone. Stop the 15 ms wake instead of polling until the wait limit
+            // has already gone. Stop the icon wake instead of polling until the wait limit
             // expires with nothing visible to update.
             self.icon_wait = None;
             return Ok(());
@@ -835,7 +878,7 @@ impl NotificationHost {
             });
             self.set_icon(runtime, icon)
         } else if icon_wait_expired(requested_at, Instant::now()) {
-            // The loader never answered (dropped or mismatched request): stop the 15 ms poll and
+            // The loader never answered (dropped or mismatched request): stop the icon poll and
             // keep the fallback glyph instead of waking for as long as the toast is visible.
             self.icon_wait = None;
             Ok(())
@@ -844,10 +887,10 @@ impl NotificationHost {
             // tick that collects the raster, so no timer runs while the icon is in flight.
             Ok(())
         } else {
-            // A loader spawned after startup has no registered fd: keep the bounded 15 ms
-            // poll until the icon arrives or ICON_WAIT_LIMIT expires.
+            // A loader spawned after startup has no registered fd: wake on a deadline schedule
+            // (fine while the icon is young, coarse later) until it arrives or the limit expires.
             if let Some(wake) = wake {
-                let deadline = Instant::now() + Duration::from_millis(15);
+                let deadline = icon_poll_deadline(requested_at, Instant::now());
                 wake.set(Some(wake.get().map_or(deadline, |old| old.min(deadline))));
             }
             Ok(())

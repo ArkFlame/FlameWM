@@ -128,6 +128,20 @@ pub fn retry_owed_not_before(
     (owed, Some(present_not_before(target, proposed)))
 }
 
+/// The retry timer's deadline, armed only when a retry is actually owed.
+///
+/// [`retry_owed_not_before`] keeps returning the target even when nothing is owed (so a late hint
+/// cannot move it). A caller that armed a timer on that `Some(target)` would wake an idle output for
+/// nothing. This is the event-driven form: `None` unless the debt is owed.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn retry_deadline(owed: bool, target: Option<Instant>) -> Option<Instant> {
+    if owed {
+        target
+    } else {
+        None
+    }
+}
+
 /// Longest a single paint may block on a GPU fence before the output is deferred instead.
 ///
 /// Smithay returns `RenderFrameResult::needs_sync` when KMS cannot wait for the render itself (no
@@ -636,6 +650,16 @@ mod tests {
             sync_wait_budget(Some(Duration::from_micros(1))),
             MIN_RENDER_ESTIMATE
         );
+    }
+
+    /// No owed retry means no deadline, even when a target instant was carried along; an owed one keeps it.
+    #[test]
+    fn unowed_retry_arms_no_deadline() {
+        let target = Instant::now() + Duration::from_millis(5);
+        let (owed, kept) = retry_owed_not_before(false, false, 0, false, Some(target), target);
+        assert_eq!(retry_deadline(owed, kept), None);
+        assert_eq!(retry_deadline(true, Some(target)), Some(target));
+        assert_eq!(retry_deadline(true, None), None);
     }
 
     /// A cached scene and no scene change is the only cursor-only build.

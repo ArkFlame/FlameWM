@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use flamewm_api::applications::ApplicationLaunchOptions;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use flamewm_applications::{ApplicationCatalog, DesktopEntry};
 use flamewm_integrations_linux::icons::{IconResolver, IconSize};
@@ -242,15 +243,60 @@ fn choice_icon(resolver: &mut IconResolver, name: &str) -> Option<ChoiceIcon> {
     Some(ChoiceIcon { width: raster.width, height: raster.height, pixels: Arc::new(raster.pixels) })
 }
 
-pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, String> {
+/// One file's XDG lookup (MIME type, default handler) plus the catalog once it has been read.
+/// `open_with_default` hands its lookup to the chooser for the same path, so the request that
+/// falls back to Open With does not query `xdg-mime` or walk the catalog a second time.
+#[derive(Clone)]
+struct FileLookup {
+    path: PathBuf,
+    mime: String,
+    default: String,
+    catalog: Option<Arc<ApplicationCatalog>>,
+    at: Instant,
+}
+
+/// Lifetime of an unclaimed handoff. Longer requests re-query XDG, so a default changed meanwhile is seen.
+const LOOKUP_HANDOFF: Duration = Duration::from_secs(5);
+static LAST_LOOKUP: Mutex<Option<FileLookup>> = Mutex::new(None);
+
+fn remember_lookup(slot: &Mutex<Option<FileLookup>>, lookup: FileLookup) {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(lookup);
+}
+
+/// Claims the handoff in `slot`. The slot is always cleared, so a handoff serves one chooser at most.
+fn take_lookup(slot: &Mutex<Option<FileLookup>>, path: &Path) -> Option<FileLookup> {
+    let taken = slot.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+    (taken.path.as_path() == path && taken.at.elapsed() < LOOKUP_HANDOFF).then_some(taken)
+}
+
+fn query_file(path: &Path) -> Result<FileLookup, String> {
     use std::ffi::OsStr;
     let mime = xdg_query(&[OsStr::new("query"), OsStr::new("filetype"), path.as_os_str()])?;
-    if mime.is_empty() { return Err("Cannot determine file MIME type".into()); }
-    let default = xdg_query(&[OsStr::new("query"), OsStr::new("default"), OsStr::new(&mime)])
-        .unwrap_or_default();
+    let default = if mime.is_empty() {
+        String::new()
+    } else {
+        xdg_query(&[OsStr::new("query"), OsStr::new("default"), OsStr::new(&mime)]).unwrap_or_default()
+    };
+    Ok(FileLookup { path: path.to_path_buf(), mime, default, catalog: None, at: Instant::now() })
+}
+
+fn file_catalog(lookup: &mut FileLookup) -> Result<Arc<ApplicationCatalog>, String> {
+    if let Some(catalog) = &lookup.catalog { return Ok(Arc::clone(catalog)); }
     let catalog = ApplicationCatalog::discover_file_handlers()
         .map_err(|error| format!("Application catalog unavailable: {error}"))?;
-    let order = associated_ids(catalog.entries(), &mime, &association_layers());
+    lookup.catalog = Some(Arc::clone(&catalog));
+    Ok(catalog)
+}
+
+pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, String> {
+    let mut lookup = match take_lookup(&LAST_LOOKUP, &path) {
+        Some(lookup) => lookup,
+        None => query_file(&path)?,
+    };
+    if lookup.mime.is_empty() { return Err("Cannot determine file MIME type".into()); }
+    let default = lookup.default.clone();
+    let catalog = file_catalog(&mut lookup)?;
+    let order = associated_ids(catalog.entries(), &lookup.mime, &association_layers());
     let positions = order.into_iter().enumerate()
         .map(|(index, id)| (id, index)).collect::<HashMap<_, _>>();
     let mut icons = IconResolver::from_environment_with_theme(packaged_root, 0, None);
@@ -280,7 +326,7 @@ pub fn discover(path: PathBuf, packaged_root: &Path) -> Result<OpenWithChooser, 
     let selected = apps.iter().position(|app| app.associated);
     let show_all = selected.is_none();
     let selected = selected.or_else(|| (!apps.is_empty()).then_some(0));
-    Ok(OpenWithChooser {path, mime, apps, show_all, page: 0, selected})
+    Ok(OpenWithChooser {path, mime: lookup.mime, apps, show_all, page: 0, selected})
 }
 
 /// Convert an absolute local pathname to an RFC 8089 file URI for %u/%U.
@@ -318,18 +364,21 @@ pub fn launch(entry: &DesktopEntry, path: &Path) -> Result<(), String> {
 /// no default is configured or its desktop entry is missing, so the caller asks the user instead.
 /// Never falls back to a browser.
 pub fn open_with_default(path: &Path) -> Result<bool, String> {
-    use std::ffi::OsStr;
-    let mime = xdg_query(&[OsStr::new("query"), OsStr::new("filetype"), path.as_os_str()])?;
-    if mime.is_empty() { return Ok(false); }
-    let default = xdg_query(&[OsStr::new("query"), OsStr::new("default"), OsStr::new(&mime)]).unwrap_or_default();
-    if default.is_empty() { return Ok(false); }
-    let catalog = ApplicationCatalog::discover_file_handlers()
-        .map_err(|error| format!("Application catalog unavailable: {error}"))?;
-    let Some(entry) = catalog.entries().iter().find(|entry| entry.id().as_str() == default) else {
-        return Ok(false);
+    let mut lookup = query_file(path)?;
+    let default = lookup.default.clone();
+    let result = if default.is_empty() {
+        Ok(false)
+    } else {
+        file_catalog(&mut lookup).and_then(|catalog| {
+            match catalog.entries().iter().find(|entry| entry.id().as_str() == default) {
+                Some(entry) => launch(entry, path).map(|()| true),
+                None => Ok(false),
+            }
+        })
     };
-    launch(entry, path)?;
-    Ok(true)
+    // Only a fall-back to the chooser needs the lookup again; a launch or an error leaves nothing behind.
+    if matches!(result, Ok(false)) { remember_lookup(&LAST_LOOKUP, lookup); }
+    result
 }
 
 pub fn set_default(mime: &str, desktop_id: &str) -> Result<(), String> {
@@ -412,5 +461,32 @@ mod tests {
         let associated = associated_ids(&entries,"text/plain",&layers);
         assert_eq!(associated,vec!["custom.desktop","third.desktop","local.desktop","normal.desktop"]);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn lookup_for(path: &str, at: Instant) -> FileLookup {
+        FileLookup {
+            path: PathBuf::from(path), mime: "application/pdf".into(),
+            default: String::new(), catalog: None, at,
+        }
+    }
+
+    #[test]
+    fn open_with_default_handoff_is_claimed_once_and_only_for_its_path() {
+        let slot = Mutex::new(None);
+        remember_lookup(&slot, lookup_for("/docs/a.pdf", Instant::now()));
+        // A mismatched claim still clears the slot, so the handoff for a.pdf is gone too.
+        assert!(take_lookup(&slot, Path::new("/docs/b.pdf")).is_none());
+        assert!(take_lookup(&slot, Path::new("/docs/a.pdf")).is_none());
+        remember_lookup(&slot, lookup_for("/docs/a.pdf", Instant::now()));
+        assert_eq!(take_lookup(&slot, Path::new("/docs/a.pdf")).map(|lookup| lookup.mime).as_deref(), Some("application/pdf"));
+        assert!(take_lookup(&slot, Path::new("/docs/a.pdf")).is_none());
+    }
+
+    #[test]
+    fn open_with_default_handoff_expires_before_a_later_request_can_reuse_it() {
+        let slot = Mutex::new(None);
+        let stale = Instant::now().checked_sub(LOOKUP_HANDOFF + Duration::from_secs(1)).unwrap();
+        remember_lookup(&slot, lookup_for("/docs/a.pdf", stale));
+        assert!(take_lookup(&slot, Path::new("/docs/a.pdf")).is_none());
     }
 }

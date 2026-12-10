@@ -184,6 +184,21 @@ pub(crate) fn plan_frame(state: &mut PacingState, input: PacingInput) -> Decisio
     })
 }
 
+/// Event-driven gate in front of [`plan_frame`]: `plan_frame` always returns a schedule, so a caller
+/// that invoked it on every loop turn would arm a render timer on an idle output. With `wanted` false
+/// (no damage, no owed callback, no pending repaint) this returns `None` and nothing may be armed.
+pub(crate) fn plan_frame_if_wanted(
+    state: &mut PacingState,
+    input: PacingInput,
+    wanted: bool,
+) -> Option<Decision> {
+    if wanted {
+        Some(plan_frame(state, input))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +236,19 @@ mod tests {
         let t = timing(plan_frame(&mut st, base(now)));
         assert_eq!((t.present_at_ns - 1_000_000_000) % VBLANK, 0);
         assert!(t.present_at_ns > now);
+    }
+
+    /// An idle output (nothing wanted) yields no schedule, so no render timer can be armed; a wanted
+    /// output schedules exactly what `plan_frame` does and leaves the state untouched when skipped.
+    #[test]
+    fn idle_output_arms_no_render_timer() {
+        let mut st = PacingState::default();
+        assert_eq!(plan_frame_if_wanted(&mut st, base(1_000), false), None);
+        assert_eq!(st, PacingState::default());
+        assert!(matches!(
+            plan_frame_if_wanted(&mut st, base(1_000), true),
+            Some(Decision::Reschedule(_))
+        ));
     }
 
     #[test]

@@ -6,7 +6,14 @@
 # session's own terminal, waits a BOUNDED time for Enter / EOF, records the outcome and exits 0 so the
 # caller can end the session and the display manager shows the login screen again.
 #
-#   flamewm-session-recovery [--reason TOKEN] [--detail TEXT] [--report FILE] [--log FILE]
+#   flamewm-session-recovery [--reason TOKEN] [--detail TEXT] [--report FILE] [--log FILE] [--notify-only]
+#
+# Graphical notice (best effort, never blocks the caller for more than a few milliseconds): when a
+# DISPLAY or WAYLAND_DISPLAY is present, the first installed of zenity, kdialog, xmessage, notify-send,
+# foot is started DETACHED under `timeout` (FLAMEWM_RECOVERY_GUI_TIMEOUT_S, default 30, max 300). Every
+# outcome is also appended to ~/.cache/flamewm/wayland-session.log, so the reason survives even when no
+# terminal and no GUI can show it. `--notify-only` shows the notice and records it, without the text
+# screen or the Enter wait; the wrapper uses it for failures that happen before any chain stage.
 #
 # Outcomes (printed as `FLAMEWM-RECOVERY outcome=<token>` and appended to session-chain.log):
 #   enter     the user pressed Enter (or any line)
@@ -20,6 +27,9 @@
 #   FLAMEWM_RECOVERY_TIMEOUT_S   seconds to wait for Enter (default 90, 0 = do not wait, max 3600)
 #   FLAMEWM_RECOVERY_TTY         terminal device to use first (tests, unusual setups)
 #   FLAMEWM_RECOVERY_RECORD      file that receives the outcome record (default <cache>/session-chain.log)
+#   FLAMEWM_RECOVERY_SESSION_LOG file that also receives the outcome record (default <cache>/wayland-session.log)
+#   FLAMEWM_RECOVERY_GUI_TIMEOUT_S  lifetime of the graphical notice (default 30, 0 = no notice, max 300)
+#   FLAMEWM_RECOVERY_GUI_SYNC    test-only: run the notice in the foreground (still bounded by the timeout)
 #
 # This script never kills anything, never restarts a display manager and never starts a shell. Ending
 # the session is the caller's job: it exits non-zero after this returns.
@@ -29,14 +39,16 @@ reason="session_failed"
 detail=""
 report=""
 logfile=""
+notify_only=0
 while (( $# > 0 )); do
     case "$1" in
         --reason) reason="${2:-$reason}"; shift 2 || shift ;;
         --detail) detail="${2:-}"; shift 2 || shift ;;
         --report) report="${2:-}"; shift 2 || shift ;;
         --log) logfile="${2:-}"; shift 2 || shift ;;
+        --notify-only) notify_only=1; shift ;;
         -h|--help)
-            printf 'usage: flamewm-session-recovery [--reason TOKEN] [--detail TEXT] [--report FILE] [--log FILE]\n'
+            printf 'usage: flamewm-session-recovery [--reason TOKEN] [--detail TEXT] [--report FILE] [--log FILE] [--notify-only]\n'
             exit 0 ;;
         *) shift ;;
     esac
@@ -49,16 +61,59 @@ timeout_s="${FLAMEWM_RECOVERY_TIMEOUT_S:-90}"
 cache_dir="${XDG_CACHE_HOME:-${HOME:-}/.cache}/flamewm"
 [[ -n "${HOME:-}${XDG_CACHE_HOME:-}" ]] || cache_dir=""
 record_file="${FLAMEWM_RECOVERY_RECORD:-${cache_dir:+$cache_dir/session-chain.log}}"
+session_log="${FLAMEWM_RECOVERY_SESSION_LOG:-${cache_dir:+$cache_dir/wayland-session.log}}"
 [[ -n "$report" || -z "$cache_dir" ]] || report="$cache_dir/wayland-session-last-failure.log"
 [[ -n "$logfile" || -z "$cache_dir" ]] || logfile="$cache_dir/session-chain.log"
 
+gui="none"
 record() { # outcome
     local line
-    line="$(date '+%F %T' 2>/dev/null) FLAMEWM-RECOVERY outcome=$1 reason=$reason timeout_s=$timeout_s${detail:+ detail=$detail}"
+    line="$(date '+%F %T' 2>/dev/null) FLAMEWM-RECOVERY outcome=$1 reason=$reason timeout_s=$timeout_s gui=$gui${detail:+ detail=$detail}"
     printf '%s\n' "$line"
     [[ -n "$record_file" ]] && { printf '%s\n' "$line" >>"$record_file"; } 2>/dev/null
+    [[ -n "$session_log" ]] && { printf '%s\n' "$line" >>"$session_log"; } 2>/dev/null
     return 0
 }
+
+# Graphical notice. Detached by default so the caller is never held up by a dialog the user has not
+# dismissed; the dialog itself is bounded by `timeout`. The notifier drops the session token and attempt
+# so a later chain cleanup does not treat it as a session process. Sets $gui to the tool it started.
+notify_gui() { # text
+    local text="$1" tool gui_s="${FLAMEWM_RECOVERY_GUI_TIMEOUT_S:-30}"
+    [[ "$gui_s" =~ ^[0-9]+$ ]] || gui_s=30
+    (( gui_s <= 300 )) || gui_s=300
+    (( gui_s > 0 )) || return 0
+    [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || return 0
+    command -v timeout >/dev/null 2>&1 || return 0
+    text="${text:0:300}"
+    for tool in zenity kdialog xmessage notify-send foot; do
+        command -v "$tool" >/dev/null 2>&1 || continue
+        local -a cmd
+        case "$tool" in
+            zenity)      cmd=(zenity --error --no-wrap --title=FlameWM --text="$text") ;;
+            kdialog)     cmd=(kdialog --title FlameWM --error "$text") ;;
+            xmessage)    cmd=(xmessage -center -title FlameWM "$text") ;;
+            notify-send) cmd=(notify-send -u critical -a FlameWM "FlameWM session failed" "$text") ;;
+            foot)        cmd=(foot --title FlameWM sh -c 'printf "%s\n\nPress Enter to close.\n" "$1"; read -r _' sh "$text") ;;
+        esac
+        gui="$tool"
+        if [[ -n "${FLAMEWM_RECOVERY_GUI_SYNC:-}" ]]; then
+            timeout -k 1 "$gui_s" "${cmd[@]}" </dev/null >/dev/null 2>&1 || :
+        else
+            ( unset FLAMEWM_SESSION_TOKEN FLAMEWM_SESSION_ATTEMPT
+              exec timeout -k 2 "$gui_s" "${cmd[@]}" ) </dev/null >/dev/null 2>&1 &
+        fi
+        return 0
+    done
+    return 0
+}
+
+notice_text="FlameWM could not start your desktop session (reason: $reason${detail:+, $detail}). Details: ${logfile:-${session_log:-the FlameWM cache}}"
+notify_gui "$notice_text"
+if (( notify_only )); then
+    record notified
+    exit 0
+fi
 
 # Open the first terminal that works for read AND write. A DM-started session usually has no
 # controlling terminal on stdin, so /dev/tty is tried first, then the VT the session was started on.

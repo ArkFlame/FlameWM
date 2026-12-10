@@ -3,13 +3,20 @@
 use super::*;
 
 impl ShellLoop {
-    /// Weather tick: no timers and no fetch while disabled. Projects the tray and pushes
-    /// the feed only when the scheduler changed or a settings snapshot arrived.
+    /// Weather tick: no timers and no fetch while disabled or while the tray item is hidden.
+    /// Projects the tray and pushes the feed only when the scheduler changed or a settings
+    /// snapshot arrived.
     pub(super) fn tick_weather(&mut self, runtime: &mut SurfaceRuntime) {
+        let shown =
+            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).weather;
+        let now = std::time::Instant::now();
+        // Visibility first: a hidden tray suppresses periodic fetches, and showing a stale
+        // tray refreshes once inside the same tick.
+        self.weather.set_tray_visible(shown, now);
         // Clone the wake writer only when a fetch actually starts: an idle tick with no
         // due fetch previously paid an Arc clone for a waker it never used.
         let wake = &self.result_wake;
-        let changed = self.weather.tick(std::time::Instant::now(), |location| {
+        let changed = self.weather.tick(now, |location| {
             flamewm_shell::weather_host::spawn_weather_fetch(location, wake.waker())
         });
         if !(changed || self.weather_feed_pending) {
@@ -17,8 +24,6 @@ impl ShellLoop {
         }
         let feed = self.weather.feed();
         let units = feed.settings.units;
-        let shown =
-            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).weather;
         let tint = flamewm_weather::weather_tint::tint_enabled(self.settings_cache.as_ref());
         // All native monitor panels own independent retained documents. A weather
         // tick must update every panel, not just the primary surface (a stale

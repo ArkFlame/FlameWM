@@ -84,6 +84,9 @@ CLIENT_LOG="$WORK/client.jsonl"; INJECT_OUT="$WORK/inject.jsonl"
 DNUM=$(( 90 + ($$ % 40) ))
 while [[ -e "/tmp/.X11-unix/X$DNUM" ]]; do DNUM=$(( DNUM + 1 )); done
 DISPLAY_NAME=":$DNUM"
+# Identity token stamped on the private Xvfb root; the injector refuses any display without it, and :0 always.
+SESSION="fsgrid-$$-$RANDOM$RANDOM"
+[[ "$DISPLAY_NAME" != ":0" && "$DISPLAY_NAME" != :0.* ]] || fail "refusing to use display :0"
 pids=()
 cleanup() {
   local p
@@ -103,6 +106,10 @@ Xvfb "$DISPLAY_NAME" -screen 0 1280x800x24 -nolisten tcp -noreset +extension RAN
 pids+=("$!")
 timeout 10s bash -c 'until xprop -display "$1" -root >/dev/null 2>&1; do :; done' _ "$DISPLAY_NAME" \
   || fail "Xvfb $DISPLAY_NAME did not accept clients (see $WORK/xvfb.log)"
+xprop -display "$DISPLAY_NAME" -root -f FSGRID_SESSION 8s -set FSGRID_SESSION "$SESSION" \
+  || fail "could not stamp session identity on $DISPLAY_NAME"
+xprop -display "$DISPLAY_NAME" -root FSGRID_SESSION 2>/dev/null | grep -q "\"$SESSION\"" \
+  || fail "session identity readback mismatch on $DISPLAY_NAME"
 
 if [[ "$BACKEND" == x11 ]]; then
   if [[ "$WM" == flamewm ]]; then
@@ -111,6 +118,11 @@ if [[ "$BACKEND" == x11 ]]; then
     pids+=("$!")
     timeout 15s bash -c 'until xprop -display "$1" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q window; do :; done' _ "$DISPLAY_NAME" \
       || fail "flamewm did not claim the WM role (see $WORK/wm.log)"
+    # Claim is not enough: the WM must hold root SubstructureRedirect before any client is launched. Event-driven
+    # wait inside the injector (PropertyNotify on root), bounded by timeout.
+    timeout 15s "$BIN/fsgrid-inject" --display "$DISPLAY_NAME" --session "$SESSION" --wait-redirect --timeout 12 \
+      >"$WORK/redirect.jsonl" 2>"$WORK/redirect.stderr" \
+      || fail "flamewm claimed the WM role but never held root SubstructureRedirect (see $WORK/wm.log, $WORK/redirect.jsonl)"
   fi
   CLIENT_ENV=(env -u WAYLAND_DISPLAY DISPLAY="$DISPLAY_NAME")
 else
@@ -159,7 +171,7 @@ fi
 
 # Inject: waits for a settled ready line in the client log (event-driven), then presses the 13 points.
 set +e
-timeout "$(( TIMEOUT - 5 ))s" "$BIN/fsgrid-inject" --display "$DISPLAY_NAME" --log "$CLIENT_LOG" --corner-inset "$INSET" \
+timeout "$(( TIMEOUT - 5 ))s" "$BIN/fsgrid-inject" --display "$DISPLAY_NAME" --session "$SESSION" --log "$CLIENT_LOG" --corner-inset "$INSET" \
   --timeout "$(( TIMEOUT - 10 ))" >"$INJECT_OUT" 2>"$WORK/inject.stderr"
 inject_status=$?
 set -e

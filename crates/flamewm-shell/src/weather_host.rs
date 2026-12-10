@@ -141,6 +141,11 @@ pub struct WeatherHost {
     inflight: Option<Arc<Mutex<mpsc::Receiver<WeatherResult>>>>,
     /// Periodic refresh spacing; set from the `weatherRefreshMinutes` setting.
     refresh_interval: Duration,
+    /// Tray weather item currently shown. Periodic, retry and enable-time fetches run only
+    /// while true; an explicit popup open still fetches. Starts false until the first tick.
+    tray_visible: bool,
+    /// Enable or location change, or a stale tray becoming visible: fetch once the tray is shown.
+    fetch_when_visible: bool,
 }
 
 impl WeatherHost {
@@ -155,6 +160,8 @@ impl WeatherHost {
             retry_at: None,
             inflight: None,
             refresh_interval: WEATHER_REFRESH_INTERVAL,
+            tray_visible: false,
+            fetch_when_visible: false,
         }
     }
 
@@ -168,7 +175,7 @@ impl WeatherHost {
     }
 
     /// Applies settings and resets the visible state to match (disabled or unconfigured).
-    /// Enabling or choosing a location fetches once on the next tick, so the tray
+    /// Enabling or choosing a location fetches once the tray item is visible, so the tray
     /// shows data without the popup open. A location change drops the old city's
     /// snapshot and any in-flight fetch for it.
     pub fn apply_settings(&mut self, settings: WeatherSettings) {
@@ -183,7 +190,10 @@ impl WeatherHost {
             self.state = WeatherState::Disabled;
         }
         if became_active {
-            self.fetch_on_open = true;
+            self.fetch_when_visible = true;
+        }
+        if !settings.enabled {
+            self.fetch_when_visible = false;
         }
         if !settings.enabled || location_changed || became_active {
             self.consecutive_failures = 0;
@@ -202,9 +212,26 @@ impl WeatherHost {
         });
     }
 
-    /// Called when the weather popup opens: fetch on the next tick.
+    /// Called when the weather popup opens: fetch on the next tick, even with the tray hidden.
     pub fn request_open_fetch(&mut self) {
         self.fetch_on_open = true;
+    }
+
+    /// Reports whether the tray weather item is shown. While hidden, no periodic, retry or
+    /// enable-time fetch runs (a popup open still does). Showing it again refreshes once if
+    /// the last fetch is older than the refresh interval; a pending failure backoff is left alone.
+    pub fn set_tray_visible(&mut self, visible: bool, now: Instant) {
+        let became_visible = visible && !self.tray_visible;
+        self.tray_visible = visible;
+        if became_visible && self.retry_at.is_none() && self.is_stale(now) {
+            self.fetch_when_visible = true;
+        }
+    }
+
+    /// True when no fetch has started, or the last one started a full refresh interval ago.
+    fn is_stale(&self, now: Instant) -> bool {
+        self.last_started
+            .is_none_or(|started| now.duration_since(started) >= self.refresh_interval)
     }
 
     #[must_use]
@@ -212,7 +239,13 @@ impl WeatherHost {
         if !self.settings.enabled || self.settings.location.is_none() || self.inflight.is_some() {
             return false;
         }
-        self.fetch_on_open
+        if self.fetch_on_open {
+            return true;
+        }
+        if !self.tray_visible {
+            return false;
+        }
+        self.fetch_when_visible
             || match self.retry_at {
                 // A failed fetch owns the schedule until it succeeds: the normal periodic
                 // interval must not cut short an in-progress exponential backoff.
@@ -224,15 +257,22 @@ impl WeatherHost {
     }
 
     /// Instant the next refresh becomes due, for the shell wake slot. `None` while weather is
-    /// disabled or has no location (the tick then never fetches) and while a fetch is in flight:
-    /// its completion worker wakes the loop through the result socket. After a failure this is a
-    /// single one-shot retry deadline, so the wait itself costs no idle wakeups.
+    /// disabled or has no location (the tick then never fetches), while the tray item is hidden
+    /// (unless the popup asked), and while a fetch is in flight: its completion worker wakes the
+    /// loop through the result socket. After a failure this is a single one-shot retry deadline,
+    /// so the wait itself costs no idle wakeups.
     #[must_use]
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
         if !self.settings.enabled || self.settings.location.is_none() || self.inflight.is_some() {
             return None;
         }
         if self.fetch_on_open {
+            return Some(now);
+        }
+        if !self.tray_visible {
+            return None;
+        }
+        if self.fetch_when_visible {
             return Some(now);
         }
         self.retry_at.or_else(|| {
@@ -281,6 +321,7 @@ impl WeatherHost {
                 self.state = state.begin_refresh(&self.settings);
                 self.last_started = Some(now);
                 self.fetch_on_open = false;
+                self.fetch_when_visible = false;
                 // A user-opened or due fetch supersedes the pending retry; the next failure
                 // moves the counter forward again.
                 self.retry_at = None;
@@ -468,6 +509,7 @@ mod tests {
         let mut host = WeatherHost::new();
         host.apply_settings(settings(true, true));
         let start = Instant::now();
+        host.set_tray_visible(true, start);
         // Worker that has not answered yet: the sender stays alive, so try_recv is Empty.
         let (tx, rx) = mpsc::channel::<WeatherResult>();
         let mut pending = Some(rx);
@@ -540,6 +582,7 @@ mod tests {
         assert_eq!(host.state, WeatherState::Loading);
         let calls = Cell::new(0);
         let start = Instant::now();
+        host.set_tray_visible(true, start);
         let fetch = |_: WeatherLocation| {
             calls.set(calls.get() + 1);
             fixture_rx()
@@ -567,6 +610,73 @@ mod tests {
     }
 
     #[test]
+    fn hidden_tray_gates_periodic_fetches_and_popup_open_still_fetches() {
+        let calls = Cell::new(0);
+        let fetch = |_: WeatherLocation| {
+            calls.set(calls.get() + 1);
+            fixture_rx()
+        };
+        let start = Instant::now();
+        let mut host = WeatherHost::new();
+        host.apply_settings(settings(true, true));
+        // Tray hidden from the first tick: enabling must not fetch.
+        host.set_tray_visible(false, start);
+        host.tick(start, fetch);
+        assert_eq!(calls.get(), 0, "hidden tray does not fetch on enable");
+        assert_eq!(host.next_deadline(start), None, "hidden tray arms no wake");
+        host.tick(start + WEATHER_REFRESH_INTERVAL * 3, fetch);
+        assert_eq!(calls.get(), 0, "hidden tray does not refresh periodically");
+        assert_eq!(host.next_deadline(start), None);
+        // Opening the popup is explicit user intent and fetches even with the tray hidden.
+        host.request_open_fetch();
+        host.tick(start, fetch);
+        assert_eq!(
+            calls.get(),
+            1,
+            "popup open fetches while the tray is hidden"
+        );
+    }
+
+    #[test]
+    fn showing_a_stale_tray_refreshes_once_and_a_fresh_one_does_not() {
+        let calls = Cell::new(0);
+        let fetch = |_: WeatherLocation| {
+            calls.set(calls.get() + 1);
+            fixture_rx()
+        };
+        let start = Instant::now();
+        let mut host = WeatherHost::new();
+        host.apply_settings(settings(true, true));
+        host.set_tray_visible(true, start);
+        host.tick(start, fetch);
+        host.tick(start, fetch);
+        assert_eq!(calls.get(), 1);
+
+        // Hidden, then shown again inside the window: the data is fresh, no fetch.
+        host.set_tray_visible(false, start + Duration::from_secs(10));
+        host.set_tray_visible(true, start + Duration::from_secs(60));
+        host.tick(start + Duration::from_secs(60), fetch);
+        assert_eq!(calls.get(), 1, "fresh data is not refetched on show");
+
+        // Hidden past the interval, then shown: exactly one refresh on the show tick.
+        let late = start + WEATHER_REFRESH_INTERVAL + Duration::from_secs(5);
+        host.set_tray_visible(false, late);
+        host.tick(late, fetch);
+        assert_eq!(calls.get(), 1, "no fetch while hidden even when stale");
+        host.set_tray_visible(true, late);
+        assert_eq!(
+            host.next_deadline(late),
+            Some(late),
+            "show of a stale tray is due now"
+        );
+        host.tick(late, fetch);
+        assert_eq!(calls.get(), 2, "stale tray refreshes once on show");
+        host.tick(late, fetch);
+        host.tick(late + Duration::from_secs(1), fetch);
+        assert_eq!(calls.get(), 2, "no second refresh from the same show");
+    }
+
+    #[test]
     fn refresh_minutes_setting_is_clamped_and_defaults_to_five() {
         let mut host = WeatherHost::new();
         assert_eq!(host.refresh_interval, Duration::from_secs(300));
@@ -589,6 +699,7 @@ mod tests {
         let start = Instant::now();
         let mut host = WeatherHost::new();
         host.apply_settings(settings(true, true));
+        host.set_tray_visible(true, start);
         assert_eq!(
             host.next_deadline(start),
             Some(start),
@@ -828,6 +939,7 @@ mod flow_tests {
         let calls = Cell::new(0);
         let now = Instant::now();
         host.apply_settings(enabled_settings());
+        host.set_tray_visible(true, now);
         host.tick(now, |_| {
             calls.set(calls.get() + 1);
             answer(Ok(week_snapshot()))
@@ -852,6 +964,7 @@ mod flow_tests {
         let mut host = WeatherHost::new();
         let now = Instant::now();
         host.apply_settings(enabled_settings());
+        host.set_tray_visible(true, now);
         refresh(&mut host, now, Ok(week_snapshot()));
         host.request_open_fetch();
         refresh(&mut host, now, Err(WeatherError::Transport));
@@ -861,6 +974,7 @@ mod flow_tests {
 
         let mut failed = WeatherHost::new();
         failed.apply_settings(enabled_settings());
+        failed.set_tray_visible(true, now);
         refresh(&mut failed, now, Err(WeatherError::Transport));
         assert_eq!(failed.state, WeatherState::Error(WeatherError::Transport));
         assert_eq!(tray_of(&failed).texts["tray-weather-temp"], "--");

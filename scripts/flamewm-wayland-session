@@ -911,6 +911,24 @@ write_failure_file() {
     chmod 600 "$FAIL_FILE" 2>/dev/null || :
 }
 
+# One greppable line in wayland-session.log for every failure, even when the session log could not be
+# opened or the failure came before it (a bad --backend value). Best effort; never changes the exit code.
+persist_failure_line() { # reason exit-code signal detail
+    [[ -n "$CACHE_DIR" && -n "${HOME:-}${XDG_CACHE_HOME:-}" ]] || return 0
+    ( umask 077; mkdir -p "$CACHE_DIR" && printf '%s flamewm-wayland-session: FAILURE reason=%s exit=%s signal=%s detail=%s\n' \
+        "$(date '+%F %T' 2>/dev/null)" "$1" "$2" "$3" "${4:-none}" >>"$CACHE_DIR/wayland-session.log" ) 2>/dev/null || :
+}
+
+# Graphical notice for failures that do not go through the chain's recovery screen (a direct run, or a
+# failure before the chain starts). Chain stages skip it: their supervisor shows the one final screen.
+notify_failure_gui() { # reason exit-code detail
+    local helper
+    [[ -z "${FLAMEWM_SESSION_ATTEMPT:-}" ]] || return 0
+    helper="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-recovery"
+    [[ -x "$helper" ]] || return 0
+    "$helper" --notify-only --reason "$1" --detail "exit=$2${3:+,$3}" ${LOG_FILE:+--log "$LOG_FILE"} >/dev/null 2>&1 || :
+}
+
 report_failure() { # reason exit-code [signal] [detail]
     local reason="${1:-unspecified}" code="${2:-unknown}" sig="${3:-none}" detail="${4:-}"
     local block=() line message reason_line
@@ -949,12 +967,14 @@ report_failure() { # reason exit-code [signal] [detail]
     fi
     block+=("durable report=${FAIL_FILE:-<unavailable>}")
     write_failure_file "${block[@]}"
+    persist_failure_line "$reason" "$code" "$sig" "$detail"
     for line in "${block[@]}"; do printf '%s\n' "$line"; done
     # The VT belongs to this session: that is the screen a user stares at when nothing appears. Best
     # effort only. stderr is redirected FIRST so a `no controlling terminal` failure of the
     # /dev/tty open is swallowed by /dev/null instead of landing in the log.
     ( printf '\n'; for line in "${block[@]}"; do printf '%s\n' "$line"; done; printf '\n' ) \
         2>/dev/null >/dev/tty || :
+    notify_failure_gui "$reason" "$code" "$detail"
 }
 
 normalize_backend() {

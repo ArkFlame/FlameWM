@@ -10,11 +10,12 @@
 //! An explicit user eject or unmount forgets the UUID before the action runs.
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::background;
 use crate::device_watch::DeviceWatch;
@@ -259,14 +260,62 @@ pub fn udisks_args(action: &str, device: &str) -> Result<Vec<String>, String> {
     ])
 }
 
+/// Upper bound for one `udisksctl` call. udisks2 can block while a filesystem is flushed, but a
+/// remount pass holds the shared state mutex, so a hung child must not stall the worker forever.
+pub const UDISKS_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often the bounded wait checks whether the child has exited.
+const WAIT_POLL: Duration = Duration::from_millis(50);
+
+fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = pipe.read_to_end(&mut buffer);
+        buffer
+    })
+}
+
+/// Runs `program args` and waits at most `timeout`. On timeout the child is killed and reaped.
+/// Both pipes are drained on their own threads, so a chatty child cannot block on a full pipe.
+fn run_bounded(program: &str, args: &[String], timeout: Duration) -> Result<Output, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("udisksctl unavailable: {error}"))?;
+    let stdout = child.stdout.take().map(drain_pipe);
+    let stderr = child.stderr.take().map(drain_pipe);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program} timed out after {} s", timeout.as_secs()));
+            }
+            Ok(None) => thread::sleep(WAIT_POLL),
+            Err(error) => return Err(format!("{program} wait failed: {error}")),
+        }
+    };
+    let collect = |handle: Option<thread::JoinHandle<Vec<u8>>>| {
+        handle
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default()
+    };
+    Ok(Output {
+        status,
+        stdout: collect(stdout),
+        stderr: collect(stderr),
+    })
+}
+
 /// Runs `udisksctl` for one device operation. Returns trimmed stdout on success, a bounded stderr message on failure.
-/// Callers run this on a worker thread: udisks can block while a filesystem is flushed.
+/// Callers run this on a worker thread: the wait is bounded by [`UDISKS_TIMEOUT`].
 pub fn udisks_action(action: &str, device: &str) -> Result<String, String> {
     let args = udisks_args(action, device)?;
-    let output = Command::new("udisksctl")
-        .args(&args)
-        .output()
-        .map_err(|error| format!("udisksctl unavailable: {error}"))?;
+    let output = run_bounded("udisksctl", &args, UDISKS_TIMEOUT)?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout)
             .trim()
@@ -497,5 +546,30 @@ mod tests {
     #[test]
     fn state_path_is_under_the_flamewm_state_dir() {
         assert!(state_path().ends_with("flamewm/removable-mounts"));
+    }
+
+    #[test]
+    fn bounded_run_returns_stdout_of_a_fast_child() {
+        let args = vec!["-c".to_owned(), "echo done".to_owned()];
+        let output = run_bounded("sh", &args, Duration::from_secs(10)).expect("sh runs");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "done");
+    }
+
+    #[test]
+    fn bounded_run_kills_a_child_that_outlives_the_timeout() {
+        let args = vec!["-c".to_owned(), "sleep 30".to_owned()];
+        let started = Instant::now();
+        let error =
+            run_bounded("sh", &args, Duration::from_millis(200)).expect_err("sleep must time out");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn bounded_run_reports_a_missing_program() {
+        let error = run_bounded("/nonexistent/flamewm-test-binary", &[], UDISKS_TIMEOUT)
+            .expect_err("missing program");
+        assert!(error.starts_with("udisksctl unavailable"), "{error}");
     }
 }
