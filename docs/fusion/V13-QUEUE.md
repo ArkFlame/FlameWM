@@ -8,3 +8,9 @@ P0 OPEN. R01-R30 lanes per handoff. Status below.
 - drm/mod.rs Watch arm (2746-2771) already preserves next_frame. The fault is on_render_fence (1398-1435) and the 2 s guard (1481-1493): both call arm_fence_repaint -> fresh render_frame -> drops the held frame -> new fence (starvation).
 - Fix (opt-in behind FLAMEWM_ASYNC_FENCE=1 until hardware-proven): on signalled fence call out.compositor.queue_frame(collect_feedback) directly (copy success arm 2784-2797); EmptyFrame -> repaint; guard fires -> try queue_frame first. Cancel the watch on reset_state/reset_buffers/clear. Grep every render_frame caller for a watched output.
 - STATUS: READY, owner primary (drm/mod.rs). 0.2.44 default (bounded legacy wait) confirmed responsive by user.
+
+## Marquee XWayland scoped damage (scout, static)
+- Chain: flamewm-render-x11 app/damage_plan.rs+images.rs (X11 uploads) -> XWayland commit -> handlers.rs:466-494 invalidate_commit -> redraw.rs:78-86,221,237-241 SurfaceLocalPixels -> RepaintScope::Scene -> request_paint() = SceneDamage::Full; request_paint_in (redraw.rs:246) has NO callers.
+- Fast path blocked during drag: redraw.rs:1013-1021 game_fast_path_overlay_clear refuses while marquee visible.
+- Design (opt-in FLAMEWM_SCOPED_PIXEL_PAINT, default off): same-size root-surface content commits -> request_paint_in(rect+CLIENT_OVERFLOW_MARGIN) + exempt marquee from overlay_clear when ring slice unchanged; fallback Full. Tests per scout plan. Unverified: xwayland-satellite hop; whether Desktop window is managed (window_for_surface).
+- STATUS: READY, owner primary (handlers.rs/redraw.rs/frame_pacing.rs).
