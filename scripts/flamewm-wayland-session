@@ -112,6 +112,9 @@ if [ -z "${BASH_VERSION:-}" ]; then
     exit 127
 fi
 set -uo pipefail
+# Pure same-UID concurrency decisions (exact token match, per-session log, activation restore).
+_flamewm_conc="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-concurrency.sh"
+[[ -r "$_flamewm_conc" ]] && . "$_flamewm_conc"
 
 case "${1:-}" in
     -h|--help)
@@ -368,8 +371,8 @@ chain_cause() {
         grep -aqF 'stage=socket status=fail' "$clog" && cause+="+socket_not_detected"
         grep -aqF 'stage=presented status=fail' "$clog" && cause+="+no_first_frame"
     fi
-    if [[ -n "${XDG_RUNTIME_DIR:-}" && -e "$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}" \
-        && ! -S "$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}" ]]; then
+    if [[ -n "${XDG_RUNTIME_DIR:-}" && -e "$XDG_RUNTIME_DIR/${SOCKET_NAME:-${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}}" \
+        && ! -S "$XDG_RUNTIME_DIR/${SOCKET_NAME:-${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}}" ]]; then
         cause+="+stale_socket"
     fi
     [[ -z "${XDG_SEAT:-}" ]] && cause+="+no_seat"
@@ -679,11 +682,11 @@ chain_supervisor_stages() {
     # attempt validates the socket, so it would never accept that file anyway. Clean it here, in the
     # chain only: a single-attempt diagnostic must see the environment exactly as given. A real socket
     # is left alone: it may belong to a still-running session.
-    if [[ -n "${XDG_RUNTIME_DIR:-}" && -e "$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}" \
-        && ! -S "$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}" ]]; then
+    if [[ -n "${XDG_RUNTIME_DIR:-}" && -e "$XDG_RUNTIME_DIR/${SOCKET_NAME:-${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}}" \
+        && ! -S "$XDG_RUNTIME_DIR/${SOCKET_NAME:-${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}}" ]]; then
         printf '%s flamewm-wayland-session: removed stale socket path %s\n' \
-            "$(date '+%F %T' 2>/dev/null)" "$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}" >&2
-        rm -f "$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}" 2>/dev/null || :
+            "$(date '+%F %T' 2>/dev/null)" "$XDG_RUNTIME_DIR/${SOCKET_NAME:-${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}}" >&2
+        rm -f "$XDG_RUNTIME_DIR/${SOCKET_NAME:-${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}}" 2>/dev/null || :
     fi
     # The session entry already carries --backend=<x>: strip it so each stage gets exactly one flag.
     local -a base_args=()
@@ -800,7 +803,10 @@ READY_TIMEOUT_MS="${FLAMEWM_WAYLAND_READY_TIMEOUT_MS:-25000}"
 [[ "$STARTUP_TIMEOUT_MS" =~ ^[0-9]+$ ]] || STARTUP_TIMEOUT_MS=5000
 [[ "$SHUTDOWN_TIMEOUT_MS" =~ ^[0-9]+$ ]] || SHUTDOWN_TIMEOUT_MS=10000
 [[ "$READY_TIMEOUT_MS" =~ ^[0-9]+$ ]] || READY_TIMEOUT_MS=25000
-SOCKET_NAME="${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}"
+# Per-session socket name: two sessions of one UID share $XDG_RUNTIME_DIR, so a fixed name let one session
+# validate and export another session's compositor. The compositor reads this name from the environment.
+SOCKET_NAME="${FLAMEWM_WAYLAND_SOCKET:-wayland-flame-${FLAMEWM_SESSION_TOKEN:-$$}}"
+export FLAMEWM_WAYLAND_SOCKET="$SOCKET_NAME"
 PROBE_TIMEOUT_S=20
 CAPABILITIES_TIMEOUT_S=10
 
@@ -1035,14 +1041,16 @@ umask 077
 LOG_FILE=""
 LOG_DIR="$CACHE_DIR"
 if [[ -n "${HOME:-}${XDG_CACHE_HOME:-}" ]] && mkdir -p "$LOG_DIR" 2>/dev/null && [[ -d "$LOG_DIR" && -w "$LOG_DIR" ]]; then
-    candidate="$LOG_DIR/wayland-session.log"
-    if [[ -f "$candidate" ]]; then
-        mv -f "$candidate" "$candidate.1" 2>/dev/null || :
-        chmod 600 "$candidate.1" 2>/dev/null || :
-    fi
+    # One log per session (keyed by its token): concurrent sessions of one user never share, rotate or read
+    # each other's readiness lines. wayland-session.log is kept as a link to the newest session's log.
+    candidate="$(session_log_path "$LOG_DIR" "${FLAMEWM_SESSION_TOKEN:-$$-$RANDOM$RANDOM}" 2>/dev/null)" \
+        || candidate="$LOG_DIR/wayland-session.log"
     if ( : >>"$candidate" ) 2>/dev/null; then
         LOG_FILE="$candidate"
         chmod 600 "$LOG_FILE" 2>/dev/null || :
+        if [[ "$candidate" != "$LOG_DIR/wayland-session.log" ]]; then
+            ln -sfn "$(basename "$candidate")" "$LOG_DIR/wayland-session.log" 2>/dev/null || :
+        fi
         exec >>"$LOG_FILE" 2>&1
     fi
 fi
@@ -1459,6 +1467,10 @@ ACTIVATION_SNAPSHOT_READY=0
 ACTIVATION_SNAPSHOT_KEYS=()
 ACTIVATION_SNAPSHOT_SET=()
 ACTIVATION_SNAPSHOT_SET_COUNT=0
+# Per-key values: VAL = the manager's value before this session (absent keys have no entry);
+# PUBLISHED = the value this session wrote. Restore is compare-and-restore against these.
+declare -gA ACTIVATION_SNAPSHOT_VAL=()
+declare -gA ACTIVATION_PUBLISHED=()
 activation_snapshot() {
     local environment entry key
     local -A manager_environment=()
@@ -1473,6 +1485,7 @@ activation_snapshot() {
         ACTIVATION_SNAPSHOT_KEYS+=("$key")
         if [[ ${manager_environment[$key]+present} ]]; then
             ACTIVATION_SNAPSHOT_SET+=("$key=${manager_environment[$key]}")
+            ACTIVATION_SNAPSHOT_VAL[$key]="${manager_environment[$key]}"
             ACTIVATION_SNAPSHOT_SET_COUNT=$(( ACTIVATION_SNAPSHOT_SET_COUNT + 1 ))
         fi
     done
@@ -1480,41 +1493,53 @@ activation_snapshot() {
 }
 
 restore_activation_environment() {
-    local key assignment value
+    local key cur action value entry
     local dbus_restore_ok=1 systemd_restore_ok=1
-    local -a dbus_restore_vars=() systemd_restore_args=()
-    if (( ACTIVATION_SNAPSHOT_READY )); then
-        ACTIVATION_SNAPSHOT_READY=0
-        # dbus-daemon cannot unset activation variables: restore only keys that had a known value
-        # and never write an empty string for an absent key (present-but-empty poisons presence
-        # checks in other sessions). Then restore systemd exactly (it can unset).
-        for assignment in "${ACTIVATION_SNAPSHOT_SET[@]}"; do
-            dbus_restore_vars+=("$assignment")
-        done
-        if (( ${#dbus_restore_vars[@]} > 0 )) \
-            && ! run_bounded 5 dbus-update-activation-environment "${dbus_restore_vars[@]}" \
-            >/dev/null 2>&1; then
-            dbus_restore_ok=0
-            log "D-Bus activation environment restore failed"
-        fi
+    local -A manager_now=()
+    local -a owned_keys=() unset_keys=() set_keys=() dbus_restore_vars=() systemd_restore_args=()
+    (( ACTIVATION_SNAPSHOT_READY )) || return 0
+    ACTIVATION_SNAPSHOT_READY=0
+    # Compare-and-restore: other sessions of this UID share the D-Bus bus and the systemd manager. A key
+    # is put back (or removed) only while it still holds the value this session published; a key another
+    # session has since changed is left alone. Without a readable manager state nothing is touched.
+    local manager_text
+    manager_text="$(run_bounded 3 systemctl --user show-environment 2>/dev/null)" || {
+        log "activation environment restore skipped: manager state unreadable"; return 1; }
+    while IFS= read -r entry; do
+        [[ "$entry" == *=* ]] && manager_now["${entry%%=*}"]="${entry#*=}"
+    done <<< "$manager_text"
+    for key in "${ACTIVATION_SNAPSHOT_KEYS[@]}"; do
+        cur="${manager_now[$key]:-}"
+        action="$(activation_restore_action "$cur" "${ACTIVATION_PUBLISHED[$key]:-}" "${ACTIVATION_SNAPSHOT_VAL[$key]:-}")"
+        case "$action" in
+            unset) owned_keys+=("$key"); unset_keys+=("$key") ;;
+            restore:*)
+                value="${ACTIVATION_SNAPSHOT_VAL[$key]}"
+                owned_keys+=("$key"); set_keys+=("$key=$value") ;;
+            *) log "activation key $key now belongs to another session; left alone" ;;
+        esac
+    done
+    if (( ${#set_keys[@]} > 0 )) \
+        && ! run_bounded 5 dbus-update-activation-environment "${set_keys[@]}" >/dev/null 2>&1; then
+        dbus_restore_ok=0
+        log "D-Bus activation environment restore failed"
+    fi
+    # dbus-daemon cannot unset variables, so removals go through systemd (UnsetAndSetEnvironment) below.
+    if (( ${#owned_keys[@]} > 0 )); then
         systemd_restore_args=(--user call org.freedesktop.systemd1 /org/freedesktop/systemd1
             org.freedesktop.systemd1.Manager UnsetAndSetEnvironment asas
-            "${#ACTIVATION_SNAPSHOT_KEYS[@]}")
-        systemd_restore_args+=("${ACTIVATION_SNAPSHOT_KEYS[@]}" "$ACTIVATION_SNAPSHOT_SET_COUNT")
-        if (( ACTIVATION_SNAPSHOT_SET_COUNT > 0 )); then
-            systemd_restore_args+=("${ACTIVATION_SNAPSHOT_SET[@]}")
-        fi
+            "${#owned_keys[@]}" "${owned_keys[@]}" "${#set_keys[@]}")
+        if (( ${#set_keys[@]} > 0 )); then systemd_restore_args+=("${set_keys[@]}"); fi
         if ! run_bounded 5 busctl "${systemd_restore_args[@]}" >/dev/null 2>&1; then
             systemd_restore_ok=0
             log "systemd activation environment restore failed"
         fi
-        if (( dbus_restore_ok && systemd_restore_ok )); then
-            log "systemd activation environment restored"
-        else
-            return 1
-        fi
     fi
-    return 0
+    if (( dbus_restore_ok && systemd_restore_ok )); then
+        log "activation environment restored (owned keys only)"
+        return 0
+    fi
+    return 1
 }
 
 restore_activation_environment_on_exit() {
@@ -1535,6 +1560,8 @@ envsync_publish() {
     elif activation_snapshot "${activation_keys[@]}"; then
         trap restore_activation_environment_on_exit EXIT
         if run_bounded 5 dbus-update-activation-environment --systemd "${activation_vars[@]}" >/dev/null 2>&1; then
+            # Remember exactly what this session wrote: restore only puts back values that are still ours.
+            for key in "${activation_vars[@]}"; do ACTIVATION_PUBLISHED[$key]="${!key:-}"; done
             stage envsync ok 0 "activation_environment=synced,vars=${activation_vars[*]// /+},wayland_display=${WAYLAND_DISPLAY:-none},display=${DISPLAY:-none}"
         else
             stage envsync fail 0 "activation_environment=failed,continuing"

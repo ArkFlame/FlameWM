@@ -300,8 +300,8 @@ CASE_S="$BASE/s02"; mkdir -p "$CASE_S/home/.cache" "$CASE_S/runtime"; chmod 700 
 cat >"$STUBS/flamewm-wayland-sock" <<'EOF'
 #!/bin/sh
 for arg in "$@"; do case "$arg" in --capabilities) printf 'backend=native\n'; exit 0 ;; --probe) exit 0 ;; esac; done
-timeout 6 socat UNIX-LISTEN:"$XDG_RUNTIME_DIR/wayland-flame",fork /dev/null >/dev/null 2>&1 &
-n=0; while [ ! -S "$XDG_RUNTIME_DIR/wayland-flame" ] && [ "$n" -lt 100 ]; do sleep 0.02; n=$((n+1)); done
+timeout 6 socat UNIX-LISTEN:"$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}",fork /dev/null >/dev/null 2>&1 &
+n=0; while [ ! -S "$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-wayland-flame}" ] && [ "$n" -lt 100 ]; do sleep 0.02; n=$((n+1)); done
 sleep 1; exit 0
 EOF
 chmod 700 "$STUBS/flamewm-wayland-sock"

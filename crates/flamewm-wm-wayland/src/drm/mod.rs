@@ -236,11 +236,45 @@ fn cursor_affected(previous: Option<&str>, current: &str, output: &str) -> bool 
     output == current || previous == Some(output)
 }
 
-/// Callback accounting for a scoped pass: scoping removes a redundant paint, never a frame
-/// callback. Surfaces on skipped outputs still get their callback at the end of the pass; their
-/// next commit wakes every output through the scene flag.
-const fn callback_owes_paint(scoped: bool, affected: bool) -> bool {
-    !scoped || affected
+/// Callback accounting for a scoped pass: an output is woken (drawn and answered) only when the paint
+/// changed its pixels (`affected`) or one of its windows still holds a frame callback (`owed`). An
+/// output with neither stays asleep, and its windows keep their callback until its own pass.
+const fn callback_owes_paint(scoped: bool, affected: bool, owed: bool) -> bool {
+    !scoped || affected || owed
+}
+
+/// Whether output `name` is under the desktop rubber band now or was on the last drawn paint. Both
+/// count: a band that left an output must repaint that output to erase its old outline.
+fn marquee_touches(now: &[String], drawn: &[String], name: &str) -> bool {
+    now.iter().chain(drawn).any(|n| n == name)
+}
+
+/// Layout outputs the desktop rubber band overlaps now. The band is a cursor-slice overlay, so a
+/// move is a cursor-only paint: only the outputs it touches need a wake.
+fn marquee_outputs(state: &State) -> Vec<String> {
+    let rects = state
+        .desktop_marquee
+        .ring_rects(crate::marquee::desktop_origin(state));
+    if rects.is_empty() {
+        return Vec::new();
+    }
+    state
+        .layout_outputs
+        .iter()
+        .filter(|name| {
+            let output = state.output_rect_on(name.as_str());
+            rects
+                .iter()
+                .any(|&(x, y, w, h)| rects_overlap(output, crate::model::Rect { x, y, w, h }))
+        })
+        .cloned()
+        .collect()
+}
+
+thread_local! {
+    /// Outputs the desktop rubber band was drawn over on the last drawn paint. `Drm` keeps no field for
+    /// it (its constructor lives in `init.rs`), and the band's old outputs must be repainted when it moves.
+    static MARQUEE_OUTPUTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Facts needed for a direct-scanout eligibility *precheck*. The precheck only decides which
@@ -1003,6 +1037,8 @@ impl Drm {
     /// One scheduling pass: plans every output, paints the ones that need it, writes a pending
     /// dump and sends frame callbacks. Idle outputs paint nothing.
     fn paint(&mut self, state: &mut State, drm: &Rc<RefCell<Drm>>) {
+        // DPMS hook 5: queued power writes land before this paint's per-output gate reads the registry.
+        outputs::commit_power(self, state);
         // Same condition as the gate below: a paint on an active session clears the suspension.
         crate::watchdog::set_suspended(self.paused || !self.session.is_active());
         // The gate is reported on every transition, so a session that was taken away can never look
@@ -1051,6 +1087,23 @@ impl Drm {
         state.ensure_drm_syncobj(self.device.device_fd());
         sync::drain_pending_sources(&self.handle, state);
         // Client dmabufs queued by `DmabufHandler` are imported here, where the renderer is.
+        #[cfg(feature = "multi-gpu")]
+        {
+            // Cross-GPU path first. The pool renderer borrows `self.gpu`, so it is dropped before any
+            // other `self.gpu` call. A cross-import failure is logged by dmabuf and falls back to Glow.
+            // It does not invalidate the pool: only failed offload frames feed the backoff.
+            let mut pool = match self.gpu.offload_pair(self.primary_dev) {
+                Some((render, output)) => match self.gpu.renderer(render, output, Fourcc::Argb8888)
+                {
+                    Some(Ok(renderer)) => Some(renderer),
+                    _ => None,
+                },
+                None => None,
+            };
+            let _cross_failures =
+                crate::dmabuf::settle_pending_with_pool(state, &mut self.renderer, pool.as_mut());
+        }
+        #[cfg(not(feature = "multi-gpu"))]
         crate::dmabuf::settle_pending(state, &mut self.renderer);
         // Same per-paint stale-surface sweep as the nested path (`render/mod.rs:1375`): a client
         // that dies before its role-destroy callback keeps its home output otherwise. Only dead
@@ -1108,34 +1161,78 @@ impl Drm {
         // A visible snap ring can span outputs, and only the cursor-only paint redraws it, so a
         // ring-visible paint wakes every output instead of the cursor's outputs alone.
         let scoped = scope == DirtyScope::Cursor && !state.snap_preview.is_visible();
+        let wake_scoped = scoped || fast_window.is_some();
+        // The rubber band moves in the cursor slice, so it is scoped like the cursor: the outputs it
+        // covers now, plus those it covered on the last drawn paint.
+        let marquee_now = marquee_outputs(state);
+        let marquee_drawn = MARQUEE_OUTPUTS.with(|cell| cell.borrow().clone());
         // One owned name per paint; the previous name is only borrowed until this loop ends.
         let mut cursor_name = state.output_name_under_pointer();
         let previous_cursor = self.cursor_output.as_deref();
+        // Frames still owed to windows on any output. A scoped pass wakes an output for its owed
+        // callbacks only, so no output is woken for a callback it does not hold.
+        let owing = if wake_scoped {
+            pending_callback_frames(state)
+        } else {
+            Vec::new()
+        };
         // At most two outputs are woken by a cursor-only request: where the cursor was last drawn
-        // and where it is now. All other cases keep the mirrored all-output wake.
+        // and where it is now, plus the rubber band's outputs. All other cases keep the mirrored
+        // all-output wake.
         let mut callbacks = Vec::with_capacity(self.surfaces.len());
         for (index, out) in self.surfaces.iter_mut().enumerate() {
+            // DPMS gate: an output that is off, or whose power change is in flight, paints nothing and
+            // answers no callback until the wake lands. Its stale dirty flag is cleared so draw_pass cannot
+            // draw it either. A never-registered output is not gated (`applied_mode` is None), so a missing
+            // registration cannot freeze a screen. `callbacks` must still get one entry per surface.
+            let out_name = out.output.name();
+            let powered_off = state.output_power.applied_mode(&out_name).is_some()
+                && !state.output_power.frame_allowed(&out_name);
+            if powered_off {
+                out.frames.dirty = false;
+                callbacks.push(false);
+                continue;
+            }
+            // The first frame after a wake repaints the whole output: its scanout contents are stale.
+            if state.output_power.take_full_damage(&out_name) {
+                out.frames.dirty = true;
+            }
             // `layout_outputs` is rebuilt with the surface list, so it names this connector without
             // `Output::name`'s per-output String allocation. A stale row is treated as unaffected,
             // which only costs a full paint and never hides a cursor update.
             // A window-scoped pixel paint wakes the outputs its window overlaps. A row missing from
             // `layout_outputs` counts as affected, since skipping an output could hide its frame.
-            let affected = match (fast_window, state.layout_outputs.get(index)) {
-                (Some(id), Some(name)) => state.output_overlaps_window(name, id),
-                (Some(_), None) => true,
-                (None, Some(name)) => cursor_affected(previous_cursor, &cursor_name, name),
-                (None, None) => false,
+            let name = state.layout_outputs.get(index);
+            let overlay =
+                name.is_some_and(|name| marquee_touches(&marquee_now, &marquee_drawn, name));
+            let affected = overlay
+                || match (fast_window, name) {
+                    (Some(id), Some(name)) => state.output_overlaps_window(name, id),
+                    (Some(_), None) => true,
+                    (None, Some(name)) => cursor_affected(previous_cursor, &cursor_name, name),
+                    (None, None) => false,
+                };
+            // A window on this output still holds a frame callback. A row without a name owes
+            // conservatively, since its rect cannot be checked.
+            let owed = match name {
+                Some(name) => {
+                    let output = state.output_rect_on(name);
+                    owing.iter().any(|frame| match *frame {
+                        None => true,
+                        Some(frame) => rects_overlap(frame, output),
+                    })
+                }
+                None => !owing.is_empty(),
             };
-            let wake_scoped = scoped || fast_window.is_some();
             if dirty && (!wake_scoped || affected) {
                 out.frames.dirty = true;
                 if scoped {
                     out.cursor_change = note_cursor_change(out.cursor_change);
                 }
             }
-            // A skipped output still sends its clients frame callbacks this pass; only the
-            // redundant paint is removed, so their next commit is never starved.
-            callbacks.push(callback_owes_paint(wake_scoped, affected));
+            // An output that stays asleep keeps its windows' callbacks: `answer` below only names
+            // the woken outputs, so their callbacks wait for their own pass, which `owed` ensures.
+            callbacks.push(callback_owes_paint(wake_scoped, affected, owed));
         }
         // Only `Draw` is a reason to build elements: a `Deferred` output has a frame in flight and
         // is planned again by its vblank, and an `Idle` one has nothing to do.
@@ -1465,11 +1562,28 @@ impl Drm {
         if (scene_dirty && !fast_used) || self.occluded.is_none() {
             self.occluded = Some(occluded_windows(state));
         }
-        send_frame_callbacks(state, self.occluded.as_deref().unwrap_or_default());
+        // The callbacks this pass answers: a scoped pass answers exactly the outputs it woke (affected
+        // or owing), and a full mirror answers every output. A row list that does not line up with the
+        // surfaces cannot name its outputs, so it answers all.
+        let answer: Option<Vec<crate::model::Rect>> =
+            (wake_scoped && state.layout_outputs.len() == self.surfaces.len()).then(|| {
+                callbacks
+                    .iter()
+                    .zip(state.layout_outputs.iter())
+                    .filter(|(woken, _)| **woken)
+                    .map(|(_, name)| state.output_rect_on(name))
+                    .collect()
+            });
+        send_frame_callbacks(
+            state,
+            self.occluded.as_deref().unwrap_or_default(),
+            answer.as_deref(),
+        );
         // Remember where the cursor was drawn so the next cursor-only request can clear it when
         // the pointer has moved to another output. Motion was applied above, so read the final
         // position, not the one the wake was scoped with.
         self.cursor_output = Some(cursor_name);
+        MARQUEE_OUTPUTS.with(|cell| *cell.borrow_mut() = marquee_now);
         let stats_after = presentation_stats();
         if presentation_worth_logging(&stats_before, &stats_after) {
             eprintln!("{}", presentation_line(&stats_after));
@@ -1739,9 +1853,14 @@ impl Drm {
                     None => {}
                 }
             }
+            // A painted offload frame clears the rebuild backoff; a failed one records it (and invalidates).
+            #[cfg(feature = "multi-gpu")]
+            if offload_painted {
+                self.gpu.note_offload_success();
+            }
             #[cfg(feature = "multi-gpu")]
             if offload_failed {
-                self.gpu.invalidate();
+                self.gpu.note_offload_failure(Instant::now());
                 self.render_nodes.clear();
             }
             if !offload_painted {
@@ -2116,11 +2235,12 @@ mod tests {
         CursorChange, DirtyScope, FRAME_RETRY, FrameDecision, FrameFlags, MAX_RETRIES,
         RenderTimeJournal, SYNC_WAIT_BUDGET, ScanoutEligibility, SyncWait, VrrSupport,
         allow_drm_rebuild, callback_owes_paint, cursor_affected, dirty_scope, frame_flags,
-        latch_cursor_change, next_refresh_deadline, note_cursor_change, note_rejection, note_stats,
-        opaque_candidate, pauses_scanout, plan_frame_not_before, planned_target,
-        present_not_before, presentation_line, presentation_stats, presented_cursor_change,
-        quiesce_drm_error, retry_delay_from, retry_owed_not_before, scanout_eligible,
-        sweep_dead_surface_outputs, sync_wait_budget, sync_wait_decision_with_budget, vrr_decision,
+        latch_cursor_change, marquee_touches, next_refresh_deadline, note_cursor_change,
+        note_rejection, note_stats, opaque_candidate, pauses_scanout, plan_frame_not_before,
+        planned_target, present_not_before, presentation_line, presentation_stats,
+        presented_cursor_change, quiesce_drm_error, retry_delay_from, retry_owed_not_before,
+        scanout_eligible, sweep_dead_surface_outputs, sync_wait_budget,
+        sync_wait_decision_with_budget, vrr_decision,
     };
     use smithay::reexports::rustix::fs::makedev;
     use std::time::{Duration, Instant};
@@ -2167,11 +2287,31 @@ mod tests {
         assert!(!cursor_affected(Some("DP-1"), "DP-2", "DP-3"));
         assert!(!cursor_affected(None, "DP-2", "DP-1"));
         assert!(
-            callback_owes_paint(false, false),
+            callback_owes_paint(false, false, false),
             "unscoped paints owe every output"
         );
-        assert!(callback_owes_paint(true, true));
-        assert!(!callback_owes_paint(true, false));
+        assert!(callback_owes_paint(true, true, false));
+        assert!(!callback_owes_paint(true, false, false));
+        // A sleeping output is woken only for a callback it holds, never for the cursor elsewhere.
+        assert!(callback_owes_paint(true, false, true));
+    }
+
+    /// The rubber band's outputs are the ones it covers now plus the ones it covered on the last drawn
+    /// paint, so a band that leaves an output still repaints it and no other output wakes.
+    #[test]
+    fn marquee_wakes_only_the_outputs_it_touches_now_or_last_paint() {
+        let now = vec!["DP-2".to_owned()];
+        let drawn = vec!["DP-1".to_owned()];
+        assert!(marquee_touches(&now, &drawn, "DP-2"), "current band output");
+        assert!(
+            marquee_touches(&now, &drawn, "DP-1"),
+            "band left this output"
+        );
+        assert!(
+            !marquee_touches(&now, &drawn, "DP-3"),
+            "untouched output stays asleep"
+        );
+        assert!(!marquee_touches(&[], &[], "DP-1"), "no band, nothing woken");
     }
 
     /// After an output change the previous cursor name is only borrowed while the wake loop runs,

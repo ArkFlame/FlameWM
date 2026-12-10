@@ -25,6 +25,9 @@ use smithay::wayland::dmabuf::{
     DmabufFeedback, DmabufFeedbackBuilder, ImportNotifier, SurfaceDmabufFeedbackState,
 };
 
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::renderer::multigpu::MultiTexture;
+
 use crate::state::State;
 
 /// The RGB formats the compositing path samples. Anything else the renderer can import (YUV
@@ -207,6 +210,10 @@ impl<T: Clone> ImportCache<T> {
 struct ImportState {
     epoch: u64,
     caches: HashMap<DevT, ImportCache<GlesTexture>>,
+    /// Textures from the cross-GPU path. A `MultiTexture` can span several render nodes, so it
+    /// cannot share `caches`; it is keyed and fenced by the same epoch.
+    #[cfg(feature = "multi-gpu")]
+    multi_caches: HashMap<DevT, ImportCache<MultiTexture>>,
     hits: u64,
     misses: u64,
     cross_gpu: u64,
@@ -217,6 +224,8 @@ impl ImportState {
         Self {
             epoch: 0,
             caches: HashMap::new(),
+            #[cfg(feature = "multi-gpu")]
+            multi_caches: HashMap::new(),
             hits: 0,
             misses: 0,
             cross_gpu: 0,
@@ -225,6 +234,13 @@ impl ImportState {
 
     fn cache_for(&mut self, device: DevT) -> &mut ImportCache<GlesTexture> {
         self.caches
+            .entry(device)
+            .or_insert_with(|| ImportCache::new(MAX_IMPORT_CACHE_ENTRIES))
+    }
+
+    #[cfg(feature = "multi-gpu")]
+    fn multi_cache_for(&mut self, device: DevT) -> &mut ImportCache<MultiTexture> {
+        self.multi_caches
             .entry(device)
             .or_insert_with(|| ImportCache::new(MAX_IMPORT_CACHE_ENTRIES))
     }
@@ -245,6 +261,8 @@ pub fn invalidate_cache() {
     let mut state = lock_import_state();
     state.epoch = state.epoch.wrapping_add(1);
     state.caches.clear();
+    #[cfg(feature = "multi-gpu")]
+    state.multi_caches.clear();
 }
 
 /// One-shot delta for the one-second profiler line; resets the counters under the cache lock.
@@ -258,12 +276,79 @@ pub fn take_import_cache_stats() -> (u64, u64, u64) {
 }
 
 /// The default feedback: one main tranche on `main_device` with `formats`. Pure apart from the
-/// memfd smithay writes the format table into, so it builds without a GPU.
+/// memfd smithay writes the format table into, so it builds without a GPU. `init` and
+/// `refresh_feedback` now go through `default_feedback_with_render_node(.., None)`, which is the
+/// same feedback; this stays as the reference shape the tests pin.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn default_feedback(
     main_device: DevT,
     formats: Vec<Format>,
 ) -> Result<DmabufFeedback, std::io::Error> {
     DmabufFeedbackBuilder::new(main_device, formats).build()
+}
+
+/// Formats present in both lists, in `first`'s order. Modifiers must match exactly, as they do in
+/// Anvil's `FormatSet` intersection (`udev.rs:724-733`). Wired by the drm/outputs hook
+/// (`docs/VENDOR_FUSION_MULTIGPU_HOOKS.md`), hence the allow.
+#[allow(dead_code)]
+pub fn intersect_formats(first: &[Format], second: &[Format]) -> Vec<Format> {
+    first
+        .iter()
+        .copied()
+        .filter(|format| second.contains(format))
+        .collect()
+}
+
+/// Formats a scanout tranche may advertise: the planes can scan them out AND the renderer can
+/// sample them, so every client buffer keeps a composited fallback (Anvil `udev.rs:724-733`).
+#[allow(dead_code)] // wired by the drm/outputs hook, see the module doc of multi_gpu.rs
+pub fn scanout_tranche_formats(plane_formats: &[Format], render_formats: &[Format]) -> Vec<Format> {
+    filter_formats(intersect_formats(plane_formats, render_formats))
+}
+
+/// The default feedback plus a `Sampling` tranche on a second render node, so clients on that GPU
+/// can allocate where the offload renderer samples them (Anvil `udev.rs:735-746`). `None`, or a
+/// node equal to `main_device`, yields exactly `default_feedback`.
+pub fn default_feedback_with_render_node(
+    main_device: DevT,
+    formats: Vec<Format>,
+    render_node: Option<(DevT, Vec<Format>)>,
+) -> Result<DmabufFeedback, std::io::Error> {
+    let builder = DmabufFeedbackBuilder::new(main_device, formats);
+    match render_node {
+        Some((device, render_formats)) if device != main_device => {
+            let render_formats = filter_formats(render_formats);
+            if render_formats.is_empty() {
+                builder.build()
+            } else {
+                builder
+                    .add_preference_tranche(device, Some(TrancheFlags::Sampling), render_formats)
+                    .build()
+            }
+        }
+        _ => builder.build(),
+    }
+}
+
+/// Feedback for the offload path: clients allocate on `render_device` (the main device), and the
+/// output card gets a `Scanout` preference tranche limited to `scanout_tranche_formats`. With no
+/// usable scanout formats, or both devices equal, the result is the plain main-device feedback.
+#[allow(dead_code)] // wired by the drm/outputs hook, see docs/VENDOR_FUSION_MULTIGPU_HOOKS.md
+pub fn offload_feedback(
+    render_device: DevT,
+    render_formats: Vec<Format>,
+    output_device: DevT,
+    plane_formats: &[Format],
+) -> Result<DmabufFeedback, std::io::Error> {
+    let render = filter_formats(render_formats);
+    let scanout = scanout_tranche_formats(plane_formats, &render);
+    let builder = DmabufFeedbackBuilder::new(render_device, render);
+    if scanout.is_empty() || output_device == render_device {
+        return builder.build();
+    }
+    builder
+        .add_preference_tranche(output_device, Some(TrancheFlags::Scanout), scanout)
+        .build()
 }
 
 /// Per-surface feedback: a `Scanout` preference tranche precedes the main rendering tranche, so
@@ -627,6 +712,16 @@ fn main_device(renderer: &GlowRenderer) -> Option<DevT> {
 /// when the renderer can import what it advertises. Each unsupported step is logged once, and the
 /// compositor keeps running on `wl_shm` for everything that cannot be offered.
 pub fn init(state: &mut State, renderer: &mut GlowRenderer) {
+    init_with_render_node(state, renderer, None);
+}
+
+/// `init` with an optional second render node advertised as a `Sampling` tranche. `None` is the
+/// single-GPU feedback, unchanged. The render node's formats come from its own renderer.
+pub fn init_with_render_node(
+    state: &mut State,
+    renderer: &mut GlowRenderer,
+    render_node: Option<(DevT, Vec<Format>)>,
+) {
     invalidate_cache();
     clear_feedback_snapshot();
     if let Err(error) = renderer.bind_wl_display(&state.display) {
@@ -644,7 +739,7 @@ pub fn init(state: &mut State, renderer: &mut GlowRenderer) {
         return;
     }
     let count = formats.len();
-    match default_feedback(device, formats) {
+    match default_feedback_with_render_node(device, formats, render_node) {
         Ok(feedback) => {
             store_feedback_snapshot(feedback.clone());
             let global = state
@@ -666,6 +761,16 @@ pub fn init(state: &mut State, renderer: &mut GlowRenderer) {
 /// the global feedback in place and logs, but offers no snapshot for per-surface updates.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub fn refresh_feedback(state: &mut State, renderer: &GlowRenderer) {
+    refresh_feedback_with_render_node(state, renderer, None);
+}
+
+/// `refresh_feedback` with the optional render-node tranche of `init_with_render_node`.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn refresh_feedback_with_render_node(
+    state: &mut State,
+    renderer: &GlowRenderer,
+    render_node: Option<(DevT, Vec<Format>)>,
+) {
     invalidate_cache();
     clear_feedback_snapshot();
     let Some(global) = state.dmabuf_global.as_ref() else {
@@ -682,7 +787,7 @@ pub fn refresh_feedback(state: &mut State, renderer: &GlowRenderer) {
         );
         return;
     }
-    match default_feedback(device, formats) {
+    match default_feedback_with_render_node(device, formats, render_node) {
         Ok(feedback) => {
             store_feedback_snapshot(feedback.clone());
             state.dmabuf_state.set_default_feedback(global, &feedback);
@@ -723,11 +828,8 @@ pub fn settle_import(renderer: &mut GlowRenderer, dmabuf: &Dmabuf, notifier: Imp
         let mut state = lock_import_state();
         state.misses = state.misses.wrapping_add(1);
         #[cfg(feature = "drm")]
-        if let (Some(node_device), Some(device)) = (dmabuf.node().map(|node| node.dev_id()), device)
-        {
-            if node_device != device {
-                state.cross_gpu = state.cross_gpu.wrapping_add(1);
-            }
+        if device.is_some_and(|device| is_cross_device(buffer_device(dmabuf), device)) {
+            state.cross_gpu = state.cross_gpu.wrapping_add(1);
         }
     }
     match renderer.import_dmabuf(dmabuf, None) {
@@ -758,6 +860,94 @@ pub fn settle_pending(state: &mut State, renderer: &mut GlowRenderer) {
     }
 }
 
+/// The render node a client buffer lives on, when the buffer says so (`drm` only).
+#[cfg(feature = "drm")]
+fn buffer_device(dmabuf: &Dmabuf) -> Option<DevT> {
+    dmabuf.node().map(|node| node.dev_id())
+}
+
+/// True when a client buffer sits on a different device than `main`, so a single-GPU import
+/// cannot be trusted to succeed. An unknown device is not counted as cross-device.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn is_cross_device(buffer_device: Option<DevT>, main: DevT) -> bool {
+    buffer_device.is_some_and(|device| device != main)
+}
+
+/// Imports a client buffer that lives on another GPU through the pool's `MultiRenderer`, before
+/// the Glow path is tried. `Ok` means the client was answered (success or cache hit). `Err` hands
+/// the notifier back untouched so the caller can fall back to `settle_import`.
+#[cfg(feature = "multi-gpu")]
+#[allow(dead_code)] // wired by the drm/mod.rs hook, see docs/VENDOR_FUSION_MULTIGPU_HOOKS.md
+pub fn settle_cross_gpu(
+    renderer: &mut crate::render::multi_gpu::OutputRenderer<'_>,
+    dmabuf: &Dmabuf,
+    notifier: ImportNotifier,
+    main: DevT,
+) -> Result<(), ImportNotifier> {
+    let (key, cached) = {
+        let mut state = lock_import_state();
+        let key = BufferKey::new(dmabuf, main, state.epoch);
+        let cached = key
+            .as_ref()
+            .and_then(|key| state.multi_cache_for(key.device).get(key));
+        (key, cached)
+    };
+    if cached.is_some() {
+        let _ = notifier.successful::<State>();
+        return Ok(());
+    }
+    match crate::render::multi_gpu::GpuPool::import_dmabuf(renderer, dmabuf) {
+        Ok(texture) => {
+            if let Some(key) = key {
+                let mut state = lock_import_state();
+                // A renderer rebuild during the import fenced this generation: drop the texture.
+                if state.epoch == key.generation {
+                    state
+                        .multi_cache_for(key.device)
+                        .insert(key, texture, dmabuf.weak());
+                }
+            }
+            let _ = notifier.successful::<State>();
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("flamewm-wayland: cross-gpu dmabuf import failed, trying glow: {error}");
+            Err(notifier)
+        }
+    }
+}
+
+/// Settles the pending queue with the cross-GPU path in front of the Glow path. `pool` is `None`
+/// on a single-GPU seat, which makes this exactly `settle_pending`. Returns how many cross-GPU
+/// imports failed. The count is for diagnostics only: a failed cross-GPU import falls back to Glow
+/// and does not invalidate the pool; only failed offload frames feed `RebuildBackoff`.
+#[cfg(feature = "multi-gpu")]
+#[allow(dead_code)] // wired by the drm/mod.rs hook, see docs/VENDOR_FUSION_MULTIGPU_HOOKS.md
+pub fn settle_pending_with_pool(
+    state: &mut State,
+    renderer: &mut GlowRenderer,
+    mut pool: Option<&mut crate::render::multi_gpu::OutputRenderer<'_>>,
+) -> u32 {
+    let main = main_device(renderer);
+    let mut cross_failures = 0u32;
+    for (dmabuf, notifier) in std::mem::take(&mut state.pending_dmabufs) {
+        let notifier = match (main, pool.as_deref_mut()) {
+            (Some(main), Some(multi)) if is_cross_device(buffer_device(&dmabuf), main) => {
+                match settle_cross_gpu(multi, &dmabuf, notifier, main) {
+                    Ok(()) => continue,
+                    Err(notifier) => {
+                        cross_failures = cross_failures.saturating_add(1);
+                        notifier
+                    }
+                }
+            }
+            _ => notifier,
+        };
+        settle_import(renderer, &dmabuf, notifier);
+    }
+    cross_failures
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::fd::OwnedFd;
@@ -774,6 +964,11 @@ mod tests {
         invalidate_cache, lock_import_state, scanout_feedback, store_feedback_snapshot,
     };
     use smithay::backend::allocator::{Format, Fourcc};
+
+    use super::{
+        default_feedback_with_render_node, intersect_formats, is_cross_device, offload_feedback,
+        scanout_tranche_formats,
+    };
 
     fn format(code: Fourcc, modifier: Modifier) -> Format {
         Format { code, modifier }
@@ -1205,5 +1400,117 @@ mod tests {
         let state = lock_import_state();
         assert!(state.caches.is_empty());
         assert_ne!(state.epoch, before);
+    }
+
+    #[test]
+    fn intersection_keeps_first_order_and_exact_modifiers() {
+        let planes = [
+            format(Fourcc::Xrgb8888, Modifier::Linear),
+            format(Fourcc::Argb8888, Modifier::Invalid),
+            format(Fourcc::Argb8888, Modifier::Linear),
+        ];
+        let render = [
+            format(Fourcc::Argb8888, Modifier::Linear),
+            format(Fourcc::Xrgb8888, Modifier::Linear),
+        ];
+        assert_eq!(
+            intersect_formats(&planes, &render),
+            vec![
+                format(Fourcc::Xrgb8888, Modifier::Linear),
+                format(Fourcc::Argb8888, Modifier::Linear),
+            ]
+        );
+        assert!(intersect_formats(&planes, &[]).is_empty());
+    }
+
+    #[test]
+    fn scanout_tranche_is_planes_and_renderer_intersection_limited_to_rgb() {
+        let planes = [
+            format(Fourcc::Argb8888, Modifier::Linear),
+            format(Fourcc::Nv12, Modifier::Linear),
+        ];
+        let render = [
+            format(Fourcc::Argb8888, Modifier::Linear),
+            format(Fourcc::Nv12, Modifier::Linear),
+        ];
+        assert_eq!(
+            scanout_tranche_formats(&planes, &render),
+            vec![format(Fourcc::Argb8888, Modifier::Linear)]
+        );
+    }
+
+    #[test]
+    fn render_node_tranche_absent_matches_single_gpu_feedback() {
+        let formats = vec![format(Fourcc::Argb8888, Modifier::Linear)];
+        let plain = default_feedback(0x0100_0080, formats.clone()).unwrap();
+        let none = default_feedback_with_render_node(0x0100_0080, formats.clone(), None).unwrap();
+        assert_eq!(plain, none);
+        let same_dev = default_feedback_with_render_node(
+            0x0100_0080,
+            formats.clone(),
+            Some((0x0100_0080, formats.clone())),
+        )
+        .unwrap();
+        assert_eq!(plain, same_dev);
+        let empty = default_feedback_with_render_node(
+            0x0100_0080,
+            formats.clone(),
+            Some((0x0100_0100, Vec::new())),
+        )
+        .unwrap();
+        assert_eq!(plain, empty);
+    }
+
+    #[test]
+    fn render_node_tranche_adds_a_second_device_preference() {
+        let formats = vec![format(Fourcc::Argb8888, Modifier::Linear)];
+        let plain = default_feedback(0x0100_0080, formats.clone()).unwrap();
+        let with_render = default_feedback_with_render_node(
+            0x0100_0080,
+            formats.clone(),
+            Some((0x0100_0100, formats)),
+        )
+        .unwrap();
+        assert_ne!(plain, with_render);
+    }
+
+    #[test]
+    fn offload_feedback_without_scanout_overlap_is_the_render_device_default() {
+        let render_formats = vec![format(Fourcc::Argb8888, Modifier::Linear)];
+        let plain = default_feedback(0x0100_0100, filter_formats(render_formats.clone())).unwrap();
+        let no_overlap = offload_feedback(
+            0x0100_0100,
+            render_formats.clone(),
+            0x0100_0080,
+            &[format(Fourcc::Xrgb8888, Modifier::Linear)],
+        )
+        .unwrap();
+        assert_eq!(plain, no_overlap);
+        let same_device = offload_feedback(
+            0x0100_0080,
+            render_formats.clone(),
+            0x0100_0080,
+            &[format(Fourcc::Argb8888, Modifier::Linear)],
+        )
+        .unwrap();
+        assert_eq!(
+            same_device,
+            default_feedback(0x0100_0080, filter_formats(render_formats.clone())).unwrap()
+        );
+        let with_scanout = offload_feedback(
+            0x0100_0100,
+            render_formats,
+            0x0100_0080,
+            &[format(Fourcc::Argb8888, Modifier::Linear)],
+        )
+        .unwrap();
+        assert_ne!(plain, with_scanout);
+    }
+
+    #[test]
+    fn cross_device_needs_a_known_buffer_device_different_from_main() {
+        assert!(is_cross_device(Some(0x0100_0100), 0x0100_0080));
+        assert!(!is_cross_device(Some(0x0100_0080), 0x0100_0080));
+        assert!(!is_cross_device(None, 0x0100_0080));
     }
 }

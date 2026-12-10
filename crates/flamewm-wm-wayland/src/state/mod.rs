@@ -572,6 +572,10 @@ pub struct State {
     pub zoom_follow: crate::zoom::FollowMode,
     /// Last magnified viewport origin in physical pixels, held by `Push`. Cleared on zoom changes.
     pub zoom_origin: Option<(f64, f64)>,
+    /// Per-output DPMS state, authoritative for power. Frames are gated by `frame_allowed`.
+    pub output_power: flamewm_wm_wayland::output_power::PowerRegistry,
+    /// Live `zwlr_output_power_v1` objects and the advertised manager global.
+    pub output_power_objects: crate::handlers::wlr_output_power::Objects,
     /// Title release that moved nothing, awaiting a possible double click (see `TitleClick`).
     pub last_title_click: Option<crate::input::TitleClick>,
     /// `focusFollowsMouse`, read once at startup: pointer entry focuses the window under it.
@@ -786,6 +790,8 @@ impl State {
             zoom_level: flamewm_api::settings::ZOOM_LEVEL_MIN,
             zoom_follow: Default::default(),
             zoom_origin: None,
+            output_power: Default::default(),
+            output_power_objects: Default::default(),
             last_title_click: None,
             focus_follows_mouse: crate::input::saved_focus_follows_mouse(),
             super_tap: false,

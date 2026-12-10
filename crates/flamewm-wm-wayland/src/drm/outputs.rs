@@ -1,6 +1,116 @@
 use super::*;
 use crate::dmabuf::ScanoutOutput;
+use flamewm_wm_wayland::output_power::{Capability, HwWrite, PowerProperty};
 use smithay::backend::allocator::Modifier;
+use smithay::reexports::drm::control::{AtomicCommitFlags, ResourceHandle, atomic, property};
+
+/// Power mechanism of one output, probed once when it comes up. The connector `DPMS` property is
+/// preferred: it blanks the panel without touching the CRTC. `ACTIVE` on the CRTC is the fallback.
+pub(super) fn power_capability(
+    device: &DrmDevice,
+    conn: connector::Handle,
+    crtc: crtc::Handle,
+) -> Capability {
+    if find_property(device, conn, "DPMS").is_some() {
+        Capability::ConnectorDpms
+    } else if find_property(device, crtc, "ACTIVE").is_some() {
+        Capability::CrtcActive
+    } else {
+        Capability::None
+    }
+}
+
+/// Handle of the property called `wanted` on `handle`, or `None` when the object lacks it. The
+/// power commit looks the handle up here as well, so both sides agree on the property.
+pub(super) fn find_property<T: ResourceHandle>(
+    device: &DrmDevice,
+    handle: T,
+    wanted: &str,
+) -> Option<property::Handle> {
+    property_and_value(device, handle, wanted).map(|(prop, _)| prop)
+}
+
+/// Handle and current raw value of the property `wanted` on `handle`.
+fn property_and_value<T: ResourceHandle>(
+    device: &DrmDevice,
+    handle: T,
+    wanted: &str,
+) -> Option<(property::Handle, u64)> {
+    let props = device.get_properties(handle).ok()?;
+    let (handles, values) = props.as_props_and_values();
+    handles.iter().zip(values.iter()).find_map(|(prop, value)| {
+        let info = device.get_property(*prop).ok()?;
+        (info.name().to_str().ok()? == wanted).then_some((*prop, *value))
+    })
+}
+
+/// Writes one power change to `out` as an atomic commit. Returns whether the kernel accepted it.
+///
+/// `ConnectorDpms` writes the raw DPMS value and needs no modeset. The `CrtcActive` fallback
+/// writes `ACTIVE` with the CRTC's current `MODE_ID` blob and `ALLOW_MODESET`. Both writes go
+/// behind the surface's GBM compositor, which keeps its own view of the CRTC.
+fn power_commit(device: &DrmDevice, out: &OutputSurface, write: HwWrite) -> bool {
+    let mut req = atomic::AtomicModeReq::new();
+    let flags = match write.property {
+        PowerProperty::ConnectorDpms => {
+            let Some(prop) = find_property(device, out.connector, "DPMS") else {
+                return false;
+            };
+            req.add_property(
+                out.connector,
+                prop,
+                property::Value::UnsignedRange(write.value),
+            );
+            AtomicCommitFlags::empty()
+        }
+        PowerProperty::CrtcActive => {
+            let Some((active, _)) = property_and_value(device, out.crtc, "ACTIVE") else {
+                return false;
+            };
+            let Some((mode_id, mode_blob)) = property_and_value(device, out.crtc, "MODE_ID") else {
+                return false;
+            };
+            req.add_property(out.crtc, active, property::Value::Boolean(write.value != 0));
+            req.add_property(out.crtc, mode_id, property::Value::Blob(mode_blob));
+            AtomicCommitFlags::ALLOW_MODESET
+        }
+    };
+    device.atomic_commit(flags, req).is_ok()
+}
+
+/// Drains the power registry's queued commits, writes each to its surface, and reports the outcome.
+///
+/// `finish_apply` may queue a follow-up (the target moved while the commit was in flight), so the
+/// loop runs until nothing is pending. Each outcome goes to the wlr protocol objects: `mode` on
+/// success, `failed` otherwise. Called at the top of `Drm::paint`.
+pub(super) fn commit_power(drm: &mut Drm, state: &mut State) {
+    loop {
+        let batch = state.output_power.take_pending();
+        if batch.is_empty() {
+            break;
+        }
+        for apply in batch {
+            let ok = drm
+                .surfaces
+                .iter()
+                .find(|out| out.output.name() == apply.output)
+                .is_some_and(|out| power_commit(&drm.device, out, apply.write));
+            if let Ok(next) = state
+                .output_power
+                .finish_apply(&apply.output, apply.mode, ok)
+            {
+                state.output_power.enqueue(next);
+            }
+            if ok {
+                state
+                    .output_power_objects
+                    .announce(&apply.output, apply.mode);
+            } else {
+                state.output_power_objects.fail(&apply.output);
+            }
+        }
+    }
+}
 
 /// Reports one connector that was left out, as `stage=outputs status=skip detail=<connector> <why>`.
 ///
@@ -44,6 +154,8 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
         sync_pointer_layout(d, state);
         // A wl_output removed mid-lock takes its lock surface and cover entry with it.
         state.forget_lock_output(&gone.output.name());
+        // A real unplug forgets the output's power state; a re-plug starts on again.
+        state.output_power.disconnect(&gone.output.name());
         if let Some(global) = gone.global {
             state.display.remove_global::<State>(global);
         }
@@ -134,6 +246,10 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                     if state.session_locked {
                         state.lock_cover.output_added(&out.output.name());
                     }
+                    state
+                        .output_power
+                        .register(&out.output.name(), power_capability(&d.device, conn, crtc));
+                    state.init_output_power_global();
                     d.surfaces.push(out);
                     sync_pointer_layout(d, state);
                     break;
@@ -582,6 +698,9 @@ pub(super) fn drop_outputs(d: &mut Drm, state: &mut State) {
     for mut out in surfaces {
         d.cancel_surface_timers(&mut out);
         state.forget_lock_output(&out.output.name());
+        // Dropped for a session re-acquire or device event, then rebuilt with a fresh modeset that
+        // lights the panel, so the old applied power is stale. Forget it; the rebuild registers On.
+        state.output_power.disconnect(&out.output.name());
         if let Some(global) = out.global {
             state.display.remove_global::<State>(global);
         }

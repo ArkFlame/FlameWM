@@ -6,7 +6,12 @@ use crate::startup::{
     stall_detail,
 };
 use crate::state::timer_generation_matches;
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::layer_map_for_output;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::compositor::{
+    SurfaceAttributes, SurfaceData, TraversalAction, with_surface_tree_downward,
+};
 
 /// Paints through the shared compositor if it is not already in use.
 ///
@@ -470,7 +475,7 @@ fn refresh_throttle(state: &State) -> Duration {
 }
 
 /// Whether two layout rectangles share at least one pixel.
-fn rects_overlap(a: Rect, b: Rect) -> bool {
+pub(super) fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
@@ -494,23 +499,127 @@ fn callback_time() -> Duration {
         .into()
 }
 
-pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId]) {
+/// The frame a window is seen at this pass. `None`: hidden (another workspace, minimised, or over no
+/// layout output), so it is skipped. `Some(None)`: a window the model does not know, always seen (the
+/// send path has never skipped one). `Some(Some(frame))`: seen at `frame`.
+///
+/// Visible means overlapping any layout output, not only the primary one: `send_frames_surface_tree`
+/// is called with the primary output for every surface, so a window on a second output still needs
+/// its callbacks. Hidden windows are skipped because a frame callback unblocks the client's next
+/// commit, so an off-screen window would keep rasterising every refresh.
+fn seen_frame(state: &State, id: WindowId) -> Option<Option<Rect>> {
+    let current = state.model.current_workspace();
+    let Some(window) = state.model.get(id) else {
+        return Some(None);
+    };
+    if window.minimized || window.workspace != current {
+        return None;
+    }
+    let frame = window.frame();
+    let on_screen = if state.pointer_layout.is_empty() {
+        rects_overlap(frame, state.output_rect())
+    } else {
+        state
+            .pointer_layout
+            .iter()
+            .any(|layout| rects_overlap(frame, *layout))
+    };
+    on_screen.then_some(Some(frame))
+}
+
+/// The primary output, then every secondary one: the outputs whose layer shells get frame callbacks.
+fn layer_outputs<'a, T>(primary: &'a T, secondary: &'a [T]) -> impl Iterator<Item = &'a T> {
+    std::iter::once(primary).chain(secondary.iter())
+}
+
+/// Whether a seen frame is answered by a pass whose woken outputs are `answer` (`None`: every output).
+/// A window with no known frame is answered by every pass.
+fn answered(frame: Option<Rect>, answer: Option<&[Rect]>) -> bool {
+    match (frame, answer) {
+        (Some(frame), Some(rects)) => rects.iter().any(|rect| rects_overlap(frame, *rect)),
+        _ => true,
+    }
+}
+
+/// True while a client's frame callback is queued on `surface` or one of its subsurfaces. Pending
+/// means `frame_callbacks` in the committed state: the same list `send_frames_surface_tree` drains.
+fn has_pending_frame_callback(surface: &WlSurface) -> bool {
+    let mut pending = false;
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, states, &()| {
+            if surface_unmapped(states) {
+                TraversalAction::SkipChildren
+            } else {
+                TraversalAction::DoChildren(())
+            }
+        },
+        |_, states, &()| {
+            if !pending && !surface_unmapped(states) {
+                let mut guard = states.cached_state.get::<SurfaceAttributes>();
+                pending = !guard.current().frame_callbacks.is_empty();
+            }
+        },
+        |_, _, &()| true,
+    );
+    pending
+}
+
+/// Smithay's own unmapped test (`desktop/wayland/utils.rs`, `surface_is_unmapped`). Smithay never sends
+/// a callback to an unmapped surface, so a callback queued on one must not count as owed: the output
+/// would otherwise be woken by every cursor paint for a callback that is never answered.
+fn surface_unmapped(states: &SurfaceData) -> bool {
+    states
+        .data_map
+        .get::<RendererSurfaceStateUserData>()
+        .is_some_and(|data| data.lock().is_ok_and(|data| data.view().is_none()))
+}
+
+/// A toplevel or its popups owe a callback this pass.
+fn owes_frame_callback(surface: &WlSurface) -> bool {
+    has_pending_frame_callback(surface)
+        || PopupManager::popups_for_surface(surface)
+            .any(|(popup, _)| has_pending_frame_callback(popup.wl_surface()))
+}
+
+/// Every seen window that still holds a frame callback, as its frame (`None`: unknown window, which
+/// counts as overlapping every output). A scoped paint asks this so an output that is otherwise asleep
+/// is woken for exactly the callbacks it owes, and no other reason. Uses the same visibility rule as
+/// `send_frame_callbacks`, so the owed set and the answered set always agree.
+pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
+    let mut owed = Vec::new();
+    for (id, top) in &state.toplevels {
+        let Some(frame) = seen_frame(state, *id) else {
+            continue;
+        };
+        if owes_frame_callback(top.wl_surface()) {
+            owed.push(frame);
+        }
+    }
+    for (id, window) in &state.x11 {
+        let Some(frame) = seen_frame(state, *id) else {
+            continue;
+        };
+        if window
+            .wl_surface()
+            .is_some_and(|surface| owes_frame_callback(&surface))
+        {
+            owed.push(frame);
+        }
+    }
+    owed
+}
+
+/// Sends the frame callbacks this pass owes. `answer` is the set of output rects a scoped paint woke
+/// (`None`: every output, the full mirror). A window over an output outside `answer` keeps its
+/// callback: that output is not woken for it, and the callback is answered by its own output's pass
+/// (`pending_callback_frames` wakes it for exactly this). Layer surfaces and the cursor frame are per
+/// primary output and always answered.
+pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: Option<&[Rect]>) {
     let time = callback_time();
     let refresh = Some(refresh_throttle(state));
     let output = &state.output;
-    // Visible means overlapping any layout output, not only this one: `send_frames_surface_tree`
-    // is called with the primary output for every surface, so a window on a second output still
-    // needs its callbacks. A window on no output at all is not seen and is skipped like a hidden one.
-    let on_screen = |rect: Rect| {
-        if state.pointer_layout.is_empty() {
-            rects_overlap(rect, state.output_rect())
-        } else {
-            state
-                .pointer_layout
-                .iter()
-                .any(|layout| rects_overlap(rect, *layout))
-        }
-    };
     // An uncovered window keeps the refresh pacing: a window revealed by a raise is never held
     // behind a recent timestamp.
     let throttle_for = |id: WindowId| {
@@ -520,17 +629,11 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId]) {
             refresh
         }
     };
-    // One model lookup per id answers both hidden and on-screen; `is_hidden` re-found the same
-    // window in the stack, and the loop ran on every paint.
-    let current = state.model.current_workspace();
     for (id, top) in &state.toplevels {
-        // Hidden windows are skipped: a frame callback unblocks the client's next commit, so a
-        // window on another workspace or minimised would keep rasterising off screen every refresh.
-        let window = state.model.get(*id);
-        if window.is_some_and(|w| w.minimized || w.workspace != current) {
+        let Some(frame) = seen_frame(state, *id) else {
             continue;
-        }
-        if window.is_some_and(|w| !on_screen(w.frame())) {
+        };
+        if !answered(frame, answer) {
             continue;
         }
         let surface = top.wl_surface();
@@ -542,16 +645,12 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId]) {
             });
         }
     }
-    let managed_x11 = state
-        .x11
-        .iter()
-        .filter(|(id, _)| {
-            state
-                .model
-                .get(*id)
-                .is_none_or(|w| !w.minimized && w.workspace == current && on_screen(w.frame()))
-        })
-        .filter_map(|(id, window)| Some((throttle_for(*id), window.wl_surface()?)));
+    let managed_x11 = state.x11.iter().filter_map(|(id, window)| {
+        if !answered(seen_frame(state, *id)?, answer) {
+            return None;
+        }
+        Some((throttle_for(*id), window.wl_surface()?))
+    });
     let unmanaged_x11 = state
         .unmanaged
         .iter()
@@ -561,16 +660,19 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId]) {
             Some(output.clone())
         });
     }
-    // Scoped so the layer map lock is released before `send_cursor_frame`.
-    {
-        let map = layer_map_for_output(output);
+    // Every output's layer shells, not only the primary's: a panel or background on a second output
+    // (`state.output_handles`) needs its callbacks too. Each layer is sent against its own output, since
+    // `send_frames_surface_tree` only answers surfaces whose primary scan-out output is that output. Layers
+    // are few, so they are answered on every pass, as before. Each map lock is scoped to its loop body.
+    for layer_output in layer_outputs(output, state.output_handles.as_slice()) {
+        let map = layer_map_for_output(layer_output);
         for layer in map.layers() {
             send_frames_surface_tree(
                 layer.layer_surface().wl_surface(),
-                output,
+                layer_output,
                 time,
                 refresh,
-                |_, _| Some(output.clone()),
+                |_, _| Some(layer_output.clone()),
             );
         }
     }
@@ -579,7 +681,53 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId]) {
 
 #[cfg(test)]
 mod tests {
-    use super::callback_time;
+    use super::{answered, callback_time, layer_outputs};
+    use crate::model::Rect;
+
+    /// Every secondary output's layer shells are visited, after the primary, in order.
+    #[test]
+    fn layer_callbacks_reach_secondary_outputs() {
+        let secondary = [2, 3];
+        let visited: Vec<i32> = layer_outputs(&1, &secondary).copied().collect();
+        assert_eq!(visited, vec![1, 2, 3]);
+        let alone: Vec<i32> = layer_outputs(&1, &[]).copied().collect();
+        assert_eq!(alone, vec![1]);
+    }
+
+    /// A callback over a sleeping output waits for its own pass; the woken output's callbacks and any
+    /// window the model does not know are still answered.
+    #[test]
+    fn scoped_pass_answers_only_the_woken_outputs() {
+        let woken = [Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        }];
+        let answer: Option<&[Rect]> = Some(&woken[..]);
+        let on_woken = Rect {
+            x: 100,
+            y: 100,
+            w: 400,
+            h: 300,
+        };
+        let on_asleep = Rect {
+            x: 2000,
+            y: 100,
+            w: 400,
+            h: 300,
+        };
+        assert!(answered(Some(on_woken), answer));
+        assert!(
+            !answered(Some(on_asleep), answer),
+            "sleeping output keeps its callback"
+        );
+        assert!(
+            answered(Some(on_asleep), None),
+            "full mirror answers every output"
+        );
+        assert!(answered(None, answer), "unknown window is always answered");
+    }
 
     #[test]
     fn frame_callback_time_is_monotonic_and_not_wall_clock_epoch() {

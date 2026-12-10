@@ -8,9 +8,11 @@
 //! `GlowRenderer`, which is the unchanged single-GPU fast path. Only an explicit render/output node
 //! pair gets a `MultiRenderer`, which imports client buffers on the GPU named by `Dmabuf::node()`
 //! and uses `GpuManager`'s own `(render, target)` DMA-BUF cache for the copy to the output card.
-//! FlameWM's import cache in `dmabuf.rs` is keyed by one renderer's `GlesTexture`/device and cannot
-//! yet hold the `MultiTexture` returned by `MultiRenderer::import_dmabuf`; widening that cache is a
-//! separate interface change, not something this module silently duplicates.
+//! The `MultiTexture` returned by `MultiRenderer::import_dmabuf` is cached by `dmabuf.rs`
+//! (`ImportState::multi_caches`, same epoch fence as the Glow cache). Offload frames that fail
+//! trigger `GpuRuntime::note_offload_failure`, which drops the pool and paces the next rebuild.
+
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "multi-gpu")]
 use smithay::backend::allocator::Fourcc;
@@ -156,8 +158,8 @@ impl GpuPool {
     /// Cross-GPU import of one client buffer into the borrowed renderer.
     ///
     /// The returned texture is Smithay's `MultiTexture`: it may hold textures on several nodes and
-    /// is not a `GlesTexture`. FlameWM's `dmabuf::settle_import` cannot cache it as-is, so this
-    /// method deliberately returns it to the caller instead of pretending the two caches are one.
+    /// is not a `GlesTexture`, so it lives in `dmabuf::ImportState::multi_caches`, not the Glow
+    /// cache. Callers go through `dmabuf::settle_cross_gpu`, which owns that cache.
     pub(crate) fn import_dmabuf(
         renderer: &mut OutputRenderer<'_>,
         dmabuf: &Dmabuf,
@@ -188,6 +190,53 @@ pub(crate) struct RenderNode {
     pub(crate) opened: Option<crate::drm::device::OpenedGpu>,
 }
 
+/// First rebuild delay after a failed offload frame. It doubles per consecutive failure up to the cap.
+pub(crate) const OFFLOAD_BACKOFF_BASE: Duration = Duration::from_secs(2);
+/// Longest wait between pool rebuilds while offload keeps failing.
+pub(crate) const OFFLOAD_BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+/// Rate limit for pool rebuilds after repeated offload failures (audit S7). A persistent GPU fault
+/// then costs one rebuild per backoff window instead of one per paint. A frame that paints through
+/// the pool clears the streak. Pure state with injected time, so it is testable without a GPU.
+#[cfg_attr(not(feature = "multi-gpu"), allow(dead_code))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RebuildBackoff {
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+#[cfg_attr(not(feature = "multi-gpu"), allow(dead_code))]
+impl RebuildBackoff {
+    /// Delay after the `failures`-th consecutive failure: `base * 2^(failures - 1)`, capped.
+    pub(crate) fn delay_for(failures: u32) -> Duration {
+        let shift = failures.saturating_sub(1).min(16);
+        OFFLOAD_BACKOFF_BASE
+            .checked_mul(1u32 << shift)
+            .map_or(OFFLOAD_BACKOFF_CAP, |delay| delay.min(OFFLOAD_BACKOFF_CAP))
+    }
+
+    /// Records a failure at `now` and returns the delay before the next rebuild is allowed.
+    pub(crate) fn record_failure(&mut self, now: Instant) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        let delay = Self::delay_for(self.failures);
+        self.retry_at = Some(now + delay);
+        delay
+    }
+
+    /// A healthy frame: the failure streak and its window are forgotten.
+    pub(crate) fn record_success(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn allows(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    pub(crate) fn failures(&self) -> u32 {
+        self.failures
+    }
+}
+
 /// The seat-wide selection and its pool. `generation` fences late frames: every invalidation bumps
 /// it, so a renderer obtained before a hotplug/modeset/resume is never reused after one.
 #[cfg(feature = "multi-gpu")]
@@ -197,6 +246,9 @@ pub(crate) struct GpuRuntime {
     generation: u64,
     /// One enumeration attempt per generation: a single-GPU seat never pays udev stat on paint.
     attempted: bool,
+    /// Gates pool rebuilds after offload failures. `invalidate` leaves it alone, so the window
+    /// survives the rebuild it is meant to pace.
+    backoff: RebuildBackoff,
 }
 
 #[cfg(feature = "multi-gpu")]
@@ -207,6 +259,7 @@ impl Default for GpuRuntime {
             pool: None,
             generation: 0,
             attempted: false,
+            backoff: RebuildBackoff::default(),
         }
     }
 }
@@ -233,6 +286,31 @@ impl GpuRuntime {
         self.attempted = false;
         self.generation += 1;
         self.generation
+    }
+
+    /// An offload frame failed or the device was lost. The pool is dropped like `invalidate`, and
+    /// the next rebuild waits out the backoff window (audit S7/S9). Returns the new generation.
+    #[allow(dead_code)] // wired by the drm/mod.rs hook, see docs/VENDOR_FUSION_MULTIGPU_HOOKS.md
+    pub(crate) fn note_offload_failure(&mut self, now: Instant) -> u64 {
+        let delay = self.backoff.record_failure(now);
+        let generation = self.invalidate();
+        eprintln!(
+            "flamewm-wayland: multi_gpu offload failure generation={generation} failures={} retry_in_ms={}",
+            self.backoff.failures(),
+            delay.as_millis()
+        );
+        generation
+    }
+
+    /// A frame painted through the pool: clears the failure streak.
+    #[allow(dead_code)] // wired by the drm/mod.rs hook, see docs/VENDOR_FUSION_MULTIGPU_HOOKS.md
+    pub(crate) fn note_offload_success(&mut self) {
+        self.backoff.record_success();
+    }
+
+    /// Whether a pool rebuild may run at `now`. False only inside a backoff window.
+    pub(crate) fn may_rebuild(&self, now: Instant) -> bool {
+        self.backoff.allows(now)
     }
 
     pub(crate) fn install(
@@ -359,6 +437,11 @@ pub(crate) fn refresh(
         nodes.clear();
     }
     if runtime.attempted || runtime.selection().is_some() || !connected {
+        return;
+    }
+    // Inside a backoff window after repeated offload failures, the Glow path keeps the frame and
+    // no pool is enumerated; the attempt is not consumed, so the first allowed paint retries.
+    if !runtime.may_rebuild(Instant::now()) {
         return;
     }
     runtime.attempted = true;
@@ -498,6 +581,41 @@ where
         None
     });
     out
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::{OFFLOAD_BACKOFF_CAP, RebuildBackoff};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn delay_doubles_per_failure_and_caps() {
+        let delays: Vec<u64> = (1..=6)
+            .map(|n| RebuildBackoff::delay_for(n).as_secs())
+            .collect();
+        assert_eq!(delays, vec![2, 4, 8, 16, 30, 30]);
+        assert_eq!(RebuildBackoff::delay_for(u32::MAX), OFFLOAD_BACKOFF_CAP);
+    }
+
+    #[test]
+    fn failure_blocks_until_the_window_passes_and_success_resets() {
+        let start = Instant::now();
+        let mut backoff = RebuildBackoff::default();
+        assert!(backoff.allows(start), "a fresh runtime may rebuild");
+
+        assert_eq!(backoff.record_failure(start), Duration::from_secs(2));
+        assert!(!backoff.allows(start + Duration::from_millis(1999)));
+        assert!(backoff.allows(start + Duration::from_secs(2)));
+
+        let second = start + Duration::from_secs(2);
+        assert_eq!(backoff.record_failure(second), Duration::from_secs(4));
+        assert_eq!(backoff.failures(), 2);
+        assert!(!backoff.allows(second + Duration::from_secs(3)));
+
+        backoff.record_success();
+        assert_eq!(backoff, RebuildBackoff::default());
+        assert!(backoff.allows(second), "success clears the window at once");
+    }
 }
 
 #[cfg(all(test, feature = "multi-gpu"))]

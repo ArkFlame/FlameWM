@@ -16,6 +16,9 @@ if [ -z "${BASH_VERSION:-}" ]; then
     exec "${FLAMEWM_SESSION_BINARY:-/usr/bin/flamewm-session}" "$@"
 fi
 set -uo pipefail
+# Pure same-UID concurrency decisions (exact token match). Installed next to this script.
+_flamewm_conc="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-concurrency.sh"
+[[ -r "$_flamewm_conc" ]] && . "$_flamewm_conc"
 
 # Private per-user runtime dir for sessions started without logind/elogind/pam_systemd (sysvinit,
 # runit, bare startx). Only ever a dir this uid owns with mode 0700; prints its path, or returns 1.
@@ -186,7 +189,7 @@ chain_lifecycle() { # event [detail]
 # token (orphans reparented to init). Another session's processes carry neither.
 chain_descendants() {
     local -a queue=("$$")
-    local p c f
+    local p c f e
     if command -v pgrep >/dev/null 2>&1; then
         while (( ${#queue[@]} > 0 )); do
             p="${queue[0]}"; queue=("${queue[@]:1}")
@@ -196,11 +199,12 @@ chain_descendants() {
             done
         done
     fi
+    # Exact entry match (NUL-terminated): a token that is a prefix of another must never match.
     if [[ -n "${FLAMEWM_SESSION_TOKEN:-}" ]]; then
-        while IFS= read -r f; do
-            f="${f#/proc/}"; f="${f%%/*}"
-            [[ "$f" =~ ^[0-9]+$ ]] && printf '%s\n' "$f"
-        done < <(grep -alF "FLAMEWM_SESSION_TOKEN=$FLAMEWM_SESSION_TOKEN" /proc/[0-9]*/environ 2>/dev/null)
+        for e in /proc/[0-9]*/environ; do
+            session_environ_has_token "$e" "$FLAMEWM_SESSION_TOKEN" 2>/dev/null || continue
+            f="${e#/proc/}"; printf '%s\n' "${f%%/*}"
+        done
     fi
 }
 
@@ -275,7 +279,8 @@ esac; }
 find_own_x_display() {
     local uid candidate n sock_uid
     uid="$(id -u 2>/dev/null)" || return 1
-    command -v timeout >/dev/null 2>&1 && command -v xdpyinfo >/dev/null 2>&1 || return 1
+    command -v timeout >/dev/null 2>&1 && command -v xdpyinfo >/dev/null 2>&1 \
+        && command -v xprop >/dev/null 2>&1 || return 1
     for candidate in /tmp/.X11-unix/X*; do
         [[ -S "$candidate" && ! -L "$candidate" ]] || continue
         sock_uid="$(stat -c %u "$candidate" 2>/dev/null)" || continue
@@ -283,6 +288,9 @@ find_own_x_display() {
         n="${candidate##*X}"
         [[ "$n" =~ ^[0-9]+$ ]] || continue
         timeout 2 xdpyinfo -display ":$n" >/dev/null 2>&1 || continue
+        # A display whose root already names a window manager belongs to a running session: never
+        # attach a second WM to it (that would replace the live one).
+        timeout 2 xprop -display ":$n" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' && continue
         printf ':%s' "$n"
         return 0
     done
@@ -297,9 +305,12 @@ run_minimal_mode() { # [existing-wm-pid]
             if _flamewm_display="$(find_own_x_display)"; then export DISPLAY="$_flamewm_display"; fi
         fi
         if [[ -z "${DISPLAY:-}" ]] && [[ "${FLAMEWM_SAFE_ALLOW_XVFB:-0}" == 1 ]] && command -v Xvfb >/dev/null 2>&1; then
-            Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &
-            children+=($!)
-            export DISPLAY=:99
+            local xd
+            if xd="$(first_free_x_display 99 120 /tmp)"; then
+                Xvfb "$xd" -screen 0 1024x768x24 >/dev/null 2>&1 &
+                children+=($!)
+                export DISPLAY="$xd"
+            fi
         fi
         if [[ -n "${DISPLAY:-}" ]]; then
             for candidate in ${FLAMEWM_SAFE_WM:-} openbox fluxbox xfwm4 icewm matchbox-window-manager twm; do
@@ -332,8 +343,12 @@ run_safe_mode() {
         if _flamewm_display="$(find_own_x_display)"; then export DISPLAY="$_flamewm_display"; fi
     fi
     if [[ -z "${DISPLAY:-}" ]] && [[ "${FLAMEWM_SAFE_ALLOW_XVFB:-0}" == 1 ]] && command -v Xvfb >/dev/null 2>&1; then
-        Xvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &
-        children+=($!)
+        local xd
+        if xd="$(first_free_x_display 99 120 /tmp)"; then
+            Xvfb "$xd" -screen 0 1024x768x24 >/dev/null 2>&1 &
+            children+=($!)
+            export DISPLAY="$xd"
+        fi
     fi
     if [[ -n "${DISPLAY:-}" ]]; then
         for candidate in ${FLAMEWM_SAFE_WM:-} openbox fluxbox xfwm4 icewm matchbox-window-manager twm; do
@@ -642,11 +657,35 @@ if (( READY_TIMEOUT_S > 0 )) && grep -aqF FLAMEWM_SESSION_READY_FILE "$SESSION" 
         echo "flamewm-session: no private directory for the readiness marker; watchdog disabled" >&2
     fi
 fi
-if [[ -n "$ready_file" ]]; then
-    env FLAMEWM_SESSION_READY_FILE="$ready_file" "$SESSION" "$@" & session_pid=$!
-else
-    "$SESSION" "$@" & session_pid=$!
-fi
+# The session is started as the leader of its own process group (setsid, when installed), so the group
+# id equals session_pid and every descendant (bridge children, shell clients, XWayland) can be signalled
+# or reaped together. Without setsid the pid is signalled alone, as before.
+launch_prefix=()
+if command -v setsid >/dev/null 2>&1; then launch_prefix=(setsid); fi
+if [[ -n "$ready_file" ]]; then launch_prefix+=(env "FLAMEWM_SESSION_READY_FILE=$ready_file"); fi
+${launch_prefix[@]+"${launch_prefix[@]}"} "$SESSION" "$@" & session_pid=$!
+session_group=""
+if [[ "${launch_prefix[0]:-}" == setsid ]]; then session_group="$session_pid"; fi
+# Signal the session group when we own one; fall back to the pid alone.
+signal_session() { # signal
+    if [[ -n "$session_group" ]]; then
+        kill -s "$1" -- "-$session_group" 2>/dev/null && return 0
+    fi
+    [[ -n "$session_pid" ]] && kill -s "$1" "$session_pid" 2>/dev/null
+    return 0
+}
+# Ends whatever is still in the session group after the leader exited (a shell client or XWayland that
+# outlived it). TERM, a bounded grace, then KILL. Bounded and only for the group this wrapper created.
+reap_session_group() {
+    [[ -n "$session_group" ]] || return 0
+    kill -s 0 -- "-$session_group" 2>/dev/null || return 0
+    kill -s TERM -- "-$session_group" 2>/dev/null || :
+    local i=0
+    while (( i < 20 )) && kill -s 0 -- "-$session_group" 2>/dev/null; do
+        chain_pause 0.1; i=$(( i + 1 ))
+    done
+    kill -s KILL -- "-$session_group" 2>/dev/null || :
+}
 if [[ -n "$ready_file" ]]; then
     (
         trap 'exit 0' TERM INT HUP
@@ -662,18 +701,17 @@ if [[ -n "$ready_file" ]]; then
             spent=$(( spent + 1 ))
         done
         : >"$ready_file.timeout"
-        kill -TERM "$session_pid" 2>/dev/null || :
+        signal_session TERM
         grace=0
         while (( grace < 50 )) && kill -s 0 "$session_pid" 2>/dev/null; do sleep 0.1; grace=$(( grace + 1 )); done
-        if kill -s 0 "$session_pid" 2>/dev/null; then
-            command -v pkill >/dev/null 2>&1 && pkill -KILL -P "$session_pid" 2>/dev/null
-            kill -KILL "$session_pid" 2>/dev/null || :
+        if kill -s 0 "$session_pid" 2>/dev/null || [[ -n "$session_group" ]]; then
+            signal_session KILL
         fi
     ) & watchdog_pid=$!
 fi
 forward() {
     trap - INT TERM HUP
-    if [[ -n "$session_pid" ]]; then kill -TERM "$session_pid" 2>/dev/null || :; fi
+    signal_session TERM
 }
 trap forward INT TERM HUP
 # `wait` is re-entered: a forwarded signal interrupts it before the child is really gone.
@@ -681,6 +719,7 @@ while :; do
     wait "$session_pid"; result=$?
     kill -s 0 "$session_pid" 2>/dev/null || break
 done
+reap_session_group
 if [[ -n "$watchdog_pid" ]]; then
     kill -TERM "$watchdog_pid" 2>/dev/null || :
     wait "$watchdog_pid" 2>/dev/null || :

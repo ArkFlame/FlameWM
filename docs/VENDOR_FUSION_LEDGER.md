@@ -62,3 +62,11 @@ Revision `none` = not a git checkout (archive); license `none` = no top-level li
 | id | status | owner | next step |
 |---|---|---|---|
 | F14/F15/F16 outline+move+selection pipeline | IMPLEMENTING | scouts a1-a3 | trace live path, exact stroke damage, incremental icon membership |
+| F16 desktop selection | TESTED (unit) | selection agent | spatial index + no per-motion node writes landed 3ac1d898f; Bay Trail measurement owed |
+| F15 move snap lookup | TESTED (unit) | primary | snap_target_and_work skips output lookup unless a snap can fire; hide-scrub and snap-ring all-output wake remain OPEN |
+| F10 output-local wake/callbacks | TESTED (unit) | drm agent | marquee scoped wake, per-output callback answers, secondary-output layer callbacks; snap ring still wakes all outputs (needs SnapPreview rect accessor) |
+| F21 DPMS | WIRED + TESTED (unit) | dpms agent | output_power.rs, wlr protocol global, drm commit_power, paint gate; idle timer + inhibit hook 7a/7b OPEN; hardware proof owed |
+| F07/F08 multi-GPU | PARTIAL | multigpu agent | render-node feedback tranche, cross-device import path, backoff in dmabuf.rs; settle hook applied in drm/mod.rs; S4/S5/S6/S8/S9 OPEN, S10 hardware proof owed |
+| F23/F24 session | TESTED (shell) | session agent | per-session log/env ownership, process-group kill, session target; live two-session run owed |
+| F25 portal | STAGED | portal agent | S0/S1/S2 pure logic landed; PipeWire crate NOT-PRESENT offline, S3-S5 wait on dependency decision |
+| F02-F04 Vulkan | STAGED | plan only | docs/VENDOR_FUSION_VULKAN_PLAN.md; no ash/vulkano locked offline; needs dependency and licence decision |

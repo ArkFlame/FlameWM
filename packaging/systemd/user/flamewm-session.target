@@ -1,0 +1,8 @@
+[Unit]
+Description=FlameWM Session Target
+Documentation=man:systemd.special(7)
+# Same shape as cosmic-session.target. Installed but NOT yet started by any session script: the
+# start/stop calls (systemctl --user start --no-block after envsync, stop at chain exit) are a separate
+# unit that needs a live user manager to verify. Never enabled by the package.
+BindsTo=graphical-session.target
+Before=graphical-session.target

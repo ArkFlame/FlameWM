@@ -87,7 +87,7 @@ printf "run\n" >> "$record"
 case "${STUB_RUN:-exit0}" in
     exit0) exit "${STUB_RUN_RC:-0}" ;;
     socket)
-        if [ -n "${XDG_RUNTIME_DIR:-}" ]; then s="$XDG_RUNTIME_DIR/${STUB_SOCKET:-wayland-flame}"; timeout 8 socat UNIX-LISTEN:"$s",fork /dev/null >/dev/null 2>&1 & n=0; while [ ! -S "$s" ] && [ "$n" -lt 100 ]; do sleep 0.02; n=$((n+1)); done; fi
+        if [ -n "${XDG_RUNTIME_DIR:-}" ]; then s="$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-${STUB_SOCKET:-wayland-flame}}"; timeout 8 socat UNIX-LISTEN:"$s",fork /dev/null >/dev/null 2>&1 & n=0; while [ ! -S "$s" ] && [ "$n" -lt 100 ]; do sleep 0.02; n=$((n+1)); done; fi
         printf "flamewm-wayland: XWayland ready on DISPLAY=:97\n"
         printf "FLAMEWM-WAYLAND-STARTUP stage=ready status=ok code=6 detail=backend_init t=30ms\nFLAMEWM-WAYLAND-STARTUP stage=firstframe status=ok code=7 detail=card0 t=32ms\nFLAMEWM-WAYLAND-STARTUP stage=presented status=ok code=8 detail=card0_crtc_63 t=48ms\n"
         sleep "${STUB_RUN_SLEEP:-0.4}"
@@ -95,7 +95,7 @@ case "${STUB_RUN:-exit0}" in
         ;;
     noxwayland)
         # Compositor owns the socket but Xwayland cannot start: no shell or desktop would ever draw.
-        if [ -n "${XDG_RUNTIME_DIR:-}" ]; then s="$XDG_RUNTIME_DIR/${STUB_SOCKET:-wayland-flame}"; timeout 8 socat UNIX-LISTEN:"$s",fork /dev/null >/dev/null 2>&1 & n=0; while [ ! -S "$s" ] && [ "$n" -lt 100 ]; do sleep 0.02; n=$((n+1)); done; fi
+        if [ -n "${XDG_RUNTIME_DIR:-}" ]; then s="$XDG_RUNTIME_DIR/${FLAMEWM_WAYLAND_SOCKET:-${STUB_SOCKET:-wayland-flame}}"; timeout 8 socat UNIX-LISTEN:"$s",fork /dev/null >/dev/null 2>&1 & n=0; while [ ! -S "$s" ] && [ "$n" -lt 100 ]; do sleep 0.02; n=$((n+1)); done; fi
         printf "flamewm-wayland: XWayland unavailable (fixture); continuing without X11 clients\n"
         trap "printf \"got TERM\\n\" >> \"\$record\"; exit 143" TERM
         while :; do sleep 0.05; done
@@ -173,15 +173,24 @@ STUB_DBUS_UPDATE='#!/bin/sh
     printf "dbus-update kde_full_session=%s kde_session_version=%s kde_session_uid=%s\n" \
         "${KDE_FULL_SESSION:-<unset>}" "${KDE_SESSION_VERSION:-<unset>}" "${KDE_SESSION_UID:-<unset>}"
 } >> "${STUB_RECORD:-/dev/null}"
-if [ "${1:-}" = "--systemd" ]; then
-    exit "${STUB_DBUS_UPDATE_RC:-0}"
+if [ "${1:-}" = "--systemd" ]; then rc="${STUB_DBUS_UPDATE_RC:-0}"; shift; else rc="${STUB_DBUS_RESTORE_RC:-0}"; fi
+if [ "$rc" = 0 ] && [ -n "${STUB_ENV_STATE:-}" ]; then
+    for a in "$@"; do
+        case "$a" in
+            *=*) grep -v "^${a%%=*}=" "$STUB_ENV_STATE" > "$STUB_ENV_STATE.tmp"; printf "%s\n" "$a" >> "$STUB_ENV_STATE.tmp"; mv "$STUB_ENV_STATE.tmp" "$STUB_ENV_STATE" ;;
+            *) eval "v=\${$a-}"
+               if [ -n "$v" ]; then grep -v "^$a=" "$STUB_ENV_STATE" > "$STUB_ENV_STATE.tmp"; printf "%s=%s\n" "$a" "$v" >> "$STUB_ENV_STATE.tmp"; mv "$STUB_ENV_STATE.tmp" "$STUB_ENV_STATE"
+               else grep -v "^$a=" "$STUB_ENV_STATE" > "$STUB_ENV_STATE.tmp"; mv "$STUB_ENV_STATE.tmp" "$STUB_ENV_STATE"; fi ;;
+        esac
+    done
 fi
-exit "${STUB_DBUS_RESTORE_RC:-0}"
+exit "$rc"
 '
 
 STUB_SYSTEMCTL='#!/bin/sh
 printf "systemctl args=[%s]\n" "$*" >> "${STUB_RECORD:-/dev/null}"
 if [ "$1" = "--user" ] && [ "$2" = "show-environment" ]; then
+    if [ -n "${STUB_ENV_STATE:-}" ] && [ -f "$STUB_ENV_STATE" ]; then cat "$STUB_ENV_STATE"; exit 0; fi
     printf "XDG_SESSION_TYPE=x11\nXDG_CURRENT_DESKTOP=KDE\nXDG_MENU_PREFIX=plasma-\n"
     printf "KDE_FULL_SESSION=true\nKDE_SESSION_VERSION=5\nKDE_SESSION_UID=1000\n"
     printf "WAYLAND_DISPLAY=wayland-prior\nDISPLAY=:8\n"
@@ -193,7 +202,17 @@ exit 2
 STUB_BUSCTL='#!/bin/sh
 printf "busctl args=[%s]\n" "$*" >> "${STUB_RECORD:-/dev/null}"
 case " $* " in
-    *" UnsetAndSetEnvironment "*) exit "${STUB_BUSCTL_RESTORE_RC:-${STUB_BUSCTL_RC:-0}}" ;;
+    *" UnsetAndSetEnvironment "*)
+        rc="${STUB_BUSCTL_RESTORE_RC:-${STUB_BUSCTL_RC:-0}}"
+        if [ "$rc" = 0 ] && [ -n "${STUB_ENV_STATE:-}" ]; then
+            while [ "$1" != UnsetAndSetEnvironment ]; do shift; done
+            shift 2
+            n="$1"; shift; i=0
+            while [ "$i" -lt "$n" ]; do grep -v "^$1=" "$STUB_ENV_STATE" > "$STUB_ENV_STATE.tmp"; mv "$STUB_ENV_STATE.tmp" "$STUB_ENV_STATE"; shift; i=$((i + 1)); done
+            m="$1"; shift; i=0
+            while [ "$i" -lt "$m" ]; do grep -v "^${1%%=*}=" "$STUB_ENV_STATE" > "$STUB_ENV_STATE.tmp"; printf "%s\n" "$1" >> "$STUB_ENV_STATE.tmp"; mv "$STUB_ENV_STATE.tmp" "$STUB_ENV_STATE"; shift; i=$((i + 1)); done
+        fi
+        exit "$rc" ;;
     *) exit "${STUB_BUSCTL_RC:-0}" ;;
 esac
 '
@@ -228,8 +247,15 @@ start_case() { # name
     install_stub "$BIN/busctl" "$STUB_BUSCTL"
     install_stub "$BIN/Xwayland" "$STUB_XWAYLAND"
     LOG="$HOME_DIR/.cache/flamewm/wayland-session.log"
+    # Shared manager state: dbus-update and busctl stubs write it, systemctl show-environment reads it, so
+    # compare-and-restore sees what a real systemd manager would show after this session's publish.
+    MANAGER_ENV="$CASE/manager-env"
+    printf '%s\n' XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma- \
+        KDE_FULL_SESSION=true KDE_SESSION_VERSION=5 KDE_SESSION_UID=1000 \
+        WAYLAND_DISPLAY=wayland-prior DISPLAY=:8 > "$MANAGER_ENV"
     # Fully controlled environment: no inherited DISPLAY/WAYLAND_DISPLAY/backend/D-Bus leaks in.
     CASE_ENV=(
+        "STUB_ENV_STATE=$MANAGER_ENV"
         "HOME=$HOME_DIR"
         "PATH=$BIN:/usr/bin:/bin:/usr/sbin:/sbin"
         "XDG_RUNTIME_DIR=$RT"
@@ -451,19 +477,22 @@ check_file_has "escalated" "$LOG" "sending SIGKILL"
 no_leftover_process "no-zombie-compositor" "$BIN/flamewm-wayland"
 
 # --- 14. The log is 0600 and exactly one .1 is kept.
+# Each session writes its own log (keyed by token); wayland-session.log is a link to the newest one.
 start_case log-mode-rotation
 run_wrapper
 check_eq "first-exit" 0 "$RUN_RC"
-check_mode "log-0600" "$LOG" "600"
-first_session_line="$(grep -m 1 -F 'stage=session status=ok' "$LOG")"
+first_log="$(readlink -f "$LOG")"
+check_mode "log-0600" "$first_log" "600"
+first_session_line="$(grep -m 1 -F 'stage=session status=ok' "$first_log")"
 check_ne "first-session-line-captured" "" "$first_session_line"
 run_wrapper
 check_eq "second-exit" 0 "$RUN_RC"
-check_mode "log-0600-after-rotation" "$LOG" "600"
-check_mode "rotated-0600" "$LOG.1" "600"
-check_file_has "rotated-previous-run" "$LOG.1" "$first_session_line"
-log_files="$(find "$(dirname "$LOG")" -maxdepth 1 -name 'wayland-session.log*' | wc -l)"
-check_eq "one-rotation-only" 2 "$log_files"
+second_log="$(readlink -f "$LOG")"
+check_ne "second-session-own-log" "$first_log" "$second_log"
+check_mode "log-0600-second" "$second_log" "600"
+check_file_has "first-log-kept-not-rotated" "$first_log" "$first_session_line"
+log_files="$(find "$(dirname "$LOG")" -maxdepth 1 -type f -name 'wayland-session.*.log' | wc -l)"
+check_eq "one-log-per-session" 2 "$log_files"
 
 # --- 15. Socket and XWayland DISPLAY exist before the activation environment is synced; the D-Bus
 #        address never reaches the log.
@@ -475,7 +504,7 @@ check_eq "exit" 0 "$RUN_RC"
 check_file_has "socket-stage" "$LOG" "stage=socket status=ok"
 check_file_has "xwayland-stage" "$LOG" "stage=xwayland status=ok"
 check_file_has "envsync-stage" "$LOG" "stage=envsync status=ok"
-check_file_has "activation-wayland-display" "$RECORD" "dbus-update wayland_display=wayland-flame"
+check_file_has "activation-wayland-display" "$RECORD" "dbus-update wayland_display=wayland-flame-"
 check_file_has "activation-xwayland-display" "$RECORD" "display=:97"
 check_file_has "activation-var-list" "$RECORD" "args=[--systemd XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_MENU_PREFIX WAYLAND_DISPLAY DISPLAY]"
 check_file_lacks "no-empty-kde-vars-pushed" "$RECORD" "KDE_FULL_SESSION="

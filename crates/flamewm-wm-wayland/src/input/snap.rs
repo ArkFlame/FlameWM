@@ -101,15 +101,17 @@ pub(super) fn snap_target_and_work(
     pointer: Point<f64, Logical>,
     activated: bool,
 ) -> (SnapTarget, Rect) {
-    let name = crate::output_layout::output_at(&state.pointer_layout, pointer.x, pointer.y)
-        .and_then(|index| state.layout_outputs.get(index));
-    let output = name.map_or_else(|| state.output_rect(), |name| state.output_rect_on(name));
     // Same work area the caller would ask for separately to place the snapped client.
     let work = state.pointer_work_area();
     let (edge_snap, edge_px) = state.model.edge_snap();
-    if !edge_snap {
+    // Output lookup only matters when a snap can fire: skipped for a disabled edge snap or an
+    // unactivated drag, which is every motion of an ordinary move.
+    if !edge_snap || !activated {
         return (SnapTarget::None, work);
     }
+    let name = crate::output_layout::output_at(&state.pointer_layout, pointer.x, pointer.y)
+        .and_then(|index| state.layout_outputs.get(index));
+    let output = name.map_or_else(|| state.output_rect(), |name| state.output_rect_on(name));
     let target = snap_target_for_move_with(
         activated,
         flamewm_api::Point::new(pointer.x.round() as i32, pointer.y.round() as i32),

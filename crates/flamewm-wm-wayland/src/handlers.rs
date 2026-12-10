@@ -36,6 +36,181 @@ use smithay::reexports::wayland_server::protocol::{
     wl_surface::WlSurface,
 };
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
+
+/// `zwlr-output-power-management-unstable-v1`: clients turn outputs off and on.
+///
+/// The manager global is created only once some output has a working power mechanism
+/// (`State::init_output_power_global`, called from the DRM output scan). A `set_mode` request
+/// changes the registry target and queues the commit; the backend reports the outcome through
+/// `Objects::announce` or `Objects::fail`.
+pub(crate) mod wlr_output_power {
+    use crate::state::State;
+    use flamewm_wm_wayland::output_power::{OffReason, PowerMode};
+    use smithay::output::Output;
+    use smithay::reexports::wayland_server::backend::GlobalId;
+    use smithay::reexports::wayland_server::{
+        Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
+    };
+    use wayland_protocols_wlr::output_power_management::v1::server::{
+        zwlr_output_power_manager_v1::{self, ZwlrOutputPowerManagerV1},
+        zwlr_output_power_v1::{self, ZwlrOutputPowerV1},
+    };
+
+    /// Protocol version advertised.
+    const VERSION: u32 = 1;
+
+    /// Live power objects with the output each one was bound to, plus the global's id.
+    #[derive(Default)]
+    pub struct Objects {
+        global: Option<GlobalId>,
+        live: Vec<(String, ZwlrOutputPowerV1)>,
+    }
+
+    impl Objects {
+        /// Reports a committed mode to every live object bound to `output`.
+        pub fn announce(&mut self, output: &str, mode: PowerMode) {
+            self.live.retain(|(_, obj)| obj.is_alive());
+            for (name, obj) in &self.live {
+                if name.as_str() == output {
+                    obj.mode(wire_mode(mode));
+                }
+            }
+        }
+
+        /// Reports a failed commit to every live object bound to `output`.
+        pub fn fail(&mut self, output: &str) {
+            self.live.retain(|(_, obj)| obj.is_alive());
+            for (name, obj) in &self.live {
+                if name.as_str() == output {
+                    obj.failed();
+                }
+            }
+        }
+
+        fn name_of(&self, resource: &ZwlrOutputPowerV1) -> Option<String> {
+            self.live
+                .iter()
+                .find(|(_, obj)| obj.id() == resource.id())
+                .map(|(name, _)| name.clone())
+        }
+    }
+
+    fn wire_mode(mode: PowerMode) -> zwlr_output_power_v1::Mode {
+        match mode {
+            PowerMode::On => zwlr_output_power_v1::Mode::On,
+            PowerMode::Off => zwlr_output_power_v1::Mode::Off,
+        }
+    }
+
+    impl State {
+        /// Advertises the manager global once some output can really change power. Idempotent.
+        pub fn init_output_power_global(&mut self) {
+            if self.output_power_objects.global.is_some() || !self.output_power.advertise_protocol()
+            {
+                return;
+            }
+            let id = self
+                .display
+                .create_global::<State, ZwlrOutputPowerManagerV1, ()>(VERSION, ());
+            self.output_power_objects.global = Some(id);
+        }
+    }
+
+    impl GlobalDispatch<ZwlrOutputPowerManagerV1, ()> for State {
+        fn bind(
+            _state: &mut Self,
+            _handle: &DisplayHandle,
+            _client: &Client,
+            resource: New<ZwlrOutputPowerManagerV1>,
+            _global_data: &(),
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            data_init.init(resource, ());
+        }
+    }
+
+    impl Dispatch<ZwlrOutputPowerManagerV1, ()> for State {
+        fn request(
+            state: &mut Self,
+            _client: &Client,
+            _resource: &ZwlrOutputPowerManagerV1,
+            request: zwlr_output_power_manager_v1::Request,
+            _data: &(),
+            _handle: &DisplayHandle,
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            match request {
+                zwlr_output_power_manager_v1::Request::GetOutputPower { id, output } => {
+                    let obj = data_init.init(id, ());
+                    let name = Output::from_resource(&output).map(|o| o.name());
+                    let mode = name
+                        .as_deref()
+                        .and_then(|n| state.output_power.applied_mode(n));
+                    match (name, mode) {
+                        (Some(name), Some(mode)) => {
+                            obj.mode(wire_mode(mode));
+                            state.output_power_objects.live.push((name, obj));
+                        }
+                        _ => obj.failed(),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<ZwlrOutputPowerV1, ()> for State {
+        fn request(
+            state: &mut Self,
+            _client: &Client,
+            resource: &ZwlrOutputPowerV1,
+            request: zwlr_output_power_v1::Request,
+            _data: &(),
+            _handle: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
+            match request {
+                zwlr_output_power_v1::Request::SetMode { mode } => {
+                    set_mode(state, resource, mode);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn set_mode(
+        state: &mut State,
+        resource: &ZwlrOutputPowerV1,
+        mode: WEnum<zwlr_output_power_v1::Mode>,
+    ) {
+        let target = match mode {
+            WEnum::Value(zwlr_output_power_v1::Mode::On) => PowerMode::On,
+            WEnum::Value(zwlr_output_power_v1::Mode::Off) => PowerMode::Off,
+            _ => {
+                resource.failed();
+                return;
+            }
+        };
+        let Some(name) = state.output_power_objects.name_of(resource) else {
+            resource.failed();
+            return;
+        };
+        match state.output_power.request(&name, target, OffReason::Client) {
+            Ok(Some(apply)) => {
+                state.output_power.enqueue([apply]);
+                state.request_redraw();
+            }
+            // Nothing to commit. If the output already is in the target mode, report it now;
+            // otherwise a commit is in flight and its outcome is reported when it lands.
+            Ok(None) => {
+                if state.output_power.applied_mode(&name) == Some(target) {
+                    resource.mode(wire_mode(target));
+                }
+            }
+            Err(_) => resource.failed(),
+        }
+    }
+}
 use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{

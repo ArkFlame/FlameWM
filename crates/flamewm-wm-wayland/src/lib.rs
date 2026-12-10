@@ -7,6 +7,8 @@
 //! global) is testable without a seat, a GPU or a running compositor.
 
 pub mod lock_global;
+/// Pure output power (DPMS) state: targets, applied modes, frame gating (unit-tested without a GPU).
+pub mod output_power;
 /// Pure policy for the external protocols (toplevel listing, gamma ramps).
 pub mod protocols;
 /// Pure xdg parent placement and transient close ordering (unit-tested without a compositor).

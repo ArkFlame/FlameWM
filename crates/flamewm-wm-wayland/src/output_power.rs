@@ -1,0 +1,649 @@
+//! Output power (DPMS) state for the DRM backend.
+//!
+//! Pure logic: no smithay or DRM handles, so every rule here runs in host tests.
+//!
+//! * `target` is what the output should be, `applied` is what the hardware last confirmed.
+//!   Both are kept per output by [`PowerRegistry`], which is the single authority for power.
+//! * [`PowerRegistry::request`] and [`PowerRegistry::idle_timeout`] return [`Apply`] records. The
+//!   backend turns each one into one atomic commit and reports the outcome through
+//!   [`PowerRegistry::finish_apply`]. At most one commit per output is in flight.
+//! * Power-off is not disconnect. Only [`PowerRegistry::disconnect`] forgets an output.
+//! * Frames are suppressed while `target` or `applied` is Off ([`PowerRegistry::frame_allowed`]).
+//! * A wake sets a full-damage flag ([`PowerRegistry::take_full_damage`]) because scanout contents
+//!   are stale after a blank.
+//! * The wlr-output-power-management global is advertised only when some output has a working
+//!   mechanism ([`PowerRegistry::advertise_protocol`]).
+
+use std::collections::BTreeMap;
+
+/// Power mode of one output. Matches `zwlr_output_power_v1::mode` (off = 0, on = 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerMode {
+    Off,
+    On,
+}
+
+impl PowerMode {
+    /// Wire value of `zwlr_output_power_v1::mode`.
+    pub fn wire(self) -> u32 {
+        match self {
+            PowerMode::Off => 0,
+            PowerMode::On => 1,
+        }
+    }
+
+    /// Value of the DRM connector `DPMS` property (`DRM_MODE_DPMS_ON` = 0, `DRM_MODE_DPMS_OFF` = 3).
+    pub fn dpms_value(self) -> u64 {
+        match self {
+            PowerMode::Off => 3,
+            PowerMode::On => 0,
+        }
+    }
+
+    /// Value of the CRTC `ACTIVE` property.
+    pub fn active_value(self) -> u64 {
+        match self {
+            PowerMode::Off => 0,
+            PowerMode::On => 1,
+        }
+    }
+}
+
+/// Why an output is off. Idle-off is undone by input; client-off is undone only by the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffReason {
+    Client,
+    Idle,
+}
+
+/// Hardware mechanism that can change power for one output, probed at connector setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capability {
+    /// No writable power mechanism. The output is not controllable and is not advertised.
+    None,
+    /// Connector `DPMS` property (preferred: keeps the CRTC and mode set intact).
+    ConnectorDpms,
+    /// CRTC `ACTIVE` property. Wake requires a modeset.
+    CrtcActive,
+}
+
+/// DRM property written for a power change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerProperty {
+    ConnectorDpms,
+    CrtcActive,
+}
+
+/// One property write for an atomic commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwWrite {
+    pub property: PowerProperty,
+    pub value: u64,
+    /// True when the commit must include a modeset (CRTC `ACTIVE` wake).
+    pub modeset: bool,
+}
+
+/// A power change the backend must commit for one output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Apply {
+    pub output: String,
+    pub mode: PowerMode,
+    pub write: HwWrite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerError {
+    UnknownOutput,
+    Unsupported,
+}
+
+/// Hardware write needed to move an output with `capability` to `mode`. `None` when unsupported.
+pub fn hw_write(capability: Capability, mode: PowerMode) -> Option<HwWrite> {
+    match capability {
+        Capability::None => None,
+        Capability::ConnectorDpms => Some(HwWrite {
+            property: PowerProperty::ConnectorDpms,
+            value: mode.dpms_value(),
+            modeset: false,
+        }),
+        Capability::CrtcActive => Some(HwWrite {
+            property: PowerProperty::CrtcActive,
+            value: mode.active_value(),
+            modeset: mode == PowerMode::On,
+        }),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutputPower {
+    capability: Capability,
+    applied: PowerMode,
+    target: PowerMode,
+    off_reason: Option<OffReason>,
+    in_flight: bool,
+    full_damage: bool,
+}
+
+impl OutputPower {
+    fn new(capability: Capability) -> Self {
+        Self {
+            capability,
+            applied: PowerMode::On,
+            target: PowerMode::On,
+            off_reason: None,
+            in_flight: false,
+            full_damage: false,
+        }
+    }
+}
+
+/// Starts the next commit for `state` if its target differs from what is applied and nothing is in
+/// flight. Marks the commit in flight.
+fn next_apply(output: &str, state: &mut OutputPower) -> Option<Apply> {
+    if state.in_flight || state.target == state.applied {
+        return None;
+    }
+    let write = hw_write(state.capability, state.target)?;
+    state.in_flight = true;
+    Some(Apply {
+        output: output.to_owned(),
+        mode: state.target,
+        write,
+    })
+}
+
+/// Authoritative per-output power state.
+#[derive(Debug, Default)]
+pub struct PowerRegistry {
+    outputs: BTreeMap<String, OutputPower>,
+    idle_inhibitors: u32,
+    pending: Vec<Apply>,
+}
+
+impl PowerRegistry {
+    /// Queues commits for the backend to pick up with [`take_pending`](Self::take_pending).
+    pub fn enqueue(&mut self, applies: impl IntoIterator<Item = Apply>) {
+        self.pending.extend(applies);
+    }
+
+    /// Drains the commits queued since the last call, in the order they were issued.
+    pub fn take_pending(&mut self) -> Vec<Apply> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Adds an output on connect. An existing entry is kept as it is, so a re-register never
+    /// wakes an output that a client turned off.
+    pub fn register(&mut self, output: &str, capability: Capability) {
+        self.outputs
+            .entry(output.to_owned())
+            .or_insert_with(|| OutputPower::new(capability));
+    }
+
+    /// Forgets an output on real disconnect. This is the only path that drops power state.
+    pub fn disconnect(&mut self, output: &str) {
+        self.outputs.remove(output);
+    }
+
+    /// Power the hardware last confirmed.
+    pub fn applied_mode(&self, output: &str) -> Option<PowerMode> {
+        self.outputs.get(output).map(|s| s.applied)
+    }
+
+    /// Power the output is being driven towards.
+    pub fn target_mode(&self, output: &str) -> Option<PowerMode> {
+        self.outputs.get(output).map(|s| s.target)
+    }
+
+    /// Advertise `zwlr_output_power_manager_v1` only when some output can really change power.
+    pub fn advertise_protocol(&self) -> bool {
+        self.outputs
+            .values()
+            .any(|s| s.capability != Capability::None)
+    }
+
+    /// Client or config request for an output. Returns the commit to issue now, if any.
+    pub fn request(
+        &mut self,
+        output: &str,
+        mode: PowerMode,
+        reason: OffReason,
+    ) -> Result<Option<Apply>, PowerError> {
+        let state = self
+            .outputs
+            .get_mut(output)
+            .ok_or(PowerError::UnknownOutput)?;
+        if state.capability == Capability::None {
+            return Err(PowerError::Unsupported);
+        }
+        state.target = mode;
+        state.off_reason = match mode {
+            PowerMode::Off => Some(reason),
+            PowerMode::On => None,
+        };
+        Ok(next_apply(output, state))
+    }
+
+    /// Reports the outcome of a commit issued by [`request`](Self::request),
+    /// [`idle_timeout`](Self::idle_timeout) or [`input_activity`](Self::input_activity).
+    ///
+    /// On failure the target reverts to the applied mode, so frames keep matching the real output.
+    /// The caller then fails the protocol request. Returns the next commit if the target moved
+    /// while this one was in flight.
+    pub fn finish_apply(
+        &mut self,
+        output: &str,
+        mode: PowerMode,
+        ok: bool,
+    ) -> Result<Option<Apply>, PowerError> {
+        let state = self
+            .outputs
+            .get_mut(output)
+            .ok_or(PowerError::UnknownOutput)?;
+        state.in_flight = false;
+        if ok {
+            if mode == PowerMode::On && state.applied == PowerMode::Off {
+                state.full_damage = true;
+            }
+            state.applied = mode;
+        } else {
+            state.target = state.applied;
+            state.off_reason = match state.applied {
+                PowerMode::Off => Some(OffReason::Client),
+                PowerMode::On => None,
+            };
+        }
+        Ok(next_apply(output, state))
+    }
+
+    /// True when the render loop may schedule a frame for this output. False while the output is
+    /// off or being turned off, and for outputs that were never registered.
+    pub fn frame_allowed(&self, output: &str) -> bool {
+        self.outputs
+            .get(output)
+            .is_some_and(|s| s.applied == PowerMode::On && s.target == PowerMode::On)
+    }
+
+    /// Returns true once after a wake, so the backend damages the whole output before the next frame.
+    pub fn take_full_damage(&mut self, output: &str) -> bool {
+        match self.outputs.get_mut(output) {
+            Some(state) => std::mem::take(&mut state.full_damage),
+            None => false,
+        }
+    }
+
+    /// An idle inhibitor (idle-inhibit or fullscreen video) appeared. Does not wake outputs.
+    pub fn inhibit_add(&mut self) {
+        self.idle_inhibitors = self.idle_inhibitors.saturating_add(1);
+    }
+
+    /// An idle inhibitor went away.
+    pub fn inhibit_remove(&mut self) {
+        self.idle_inhibitors = self.idle_inhibitors.saturating_sub(1);
+    }
+
+    /// Reports whether any idle inhibitor is alive right now. Prefer this over add/remove calls: the
+    /// compositor's inhibitor set prunes dead surfaces, so counted add/remove can drift.
+    pub fn set_idle_inhibited(&mut self, inhibited: bool) {
+        self.idle_inhibitors = u32::from(inhibited);
+    }
+
+    pub fn idle_inhibited(&self) -> bool {
+        self.idle_inhibitors > 0
+    }
+
+    /// Idle timer fired. Turns off every on output, unless an inhibitor is active. Outputs already
+    /// off keep their reason, so a client-off is never re-labelled as idle.
+    pub fn idle_timeout(&mut self) -> Vec<Apply> {
+        if self.idle_inhibited() {
+            return Vec::new();
+        }
+        let names: Vec<String> = self
+            .outputs
+            .iter()
+            .filter(|(_, s)| s.capability != Capability::None && s.target == PowerMode::On)
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.request_all(&names, PowerMode::Off, OffReason::Idle)
+    }
+
+    /// Input arrived. Wakes outputs that went off because of idle. Client-off outputs stay off.
+    pub fn input_activity(&mut self) -> Vec<Apply> {
+        let names: Vec<String> = self
+            .outputs
+            .iter()
+            .filter(|(_, s)| s.target == PowerMode::Off && s.off_reason == Some(OffReason::Idle))
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.request_all(&names, PowerMode::On, OffReason::Client)
+    }
+
+    fn request_all(&mut self, names: &[String], mode: PowerMode, reason: OffReason) -> Vec<Apply> {
+        let mut issued = Vec::new();
+        for name in names {
+            if let Ok(Some(apply)) = self.request(name, mode, reason) {
+                issued.push(apply);
+            }
+        }
+        issued
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry(outputs: &[(&str, Capability)]) -> PowerRegistry {
+        let mut reg = PowerRegistry::default();
+        for (name, cap) in outputs {
+            reg.register(name, *cap);
+        }
+        reg
+    }
+
+    #[test]
+    fn registered_output_starts_on_and_frames_are_allowed() {
+        let reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        assert_eq!(reg.applied_mode("DP-1"), Some(PowerMode::On));
+        assert!(reg.frame_allowed("DP-1"));
+        assert!(
+            !reg.frame_allowed("HDMI-A-1"),
+            "unregistered output must not schedule frames"
+        );
+    }
+
+    #[test]
+    fn off_request_issues_dpms_write_and_suppresses_frames_at_once() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        let apply = reg
+            .request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap()
+            .expect("off must issue a commit");
+        assert_eq!(apply.output, "DP-1");
+        assert_eq!(apply.mode, PowerMode::Off);
+        assert_eq!(
+            apply.write,
+            HwWrite {
+                property: PowerProperty::ConnectorDpms,
+                value: 3,
+                modeset: false
+            }
+        );
+        assert!(
+            !reg.frame_allowed("DP-1"),
+            "frames stop before the commit lands"
+        );
+        assert_eq!(
+            reg.applied_mode("DP-1"),
+            Some(PowerMode::On),
+            "applied only moves on success"
+        );
+    }
+
+    #[test]
+    fn confirmed_off_stays_suppressed_and_sets_no_full_damage() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap();
+        assert_eq!(reg.finish_apply("DP-1", PowerMode::Off, true), Ok(None));
+        assert_eq!(reg.applied_mode("DP-1"), Some(PowerMode::Off));
+        assert!(!reg.frame_allowed("DP-1"));
+        assert!(
+            !reg.take_full_damage("DP-1"),
+            "going off does not need a repaint"
+        );
+    }
+
+    #[test]
+    fn crtc_wake_requires_modeset_and_full_damage_exactly_once() {
+        let mut reg = registry(&[("DP-1", Capability::CrtcActive)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap();
+        reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
+
+        let apply = reg
+            .request("DP-1", PowerMode::On, OffReason::Client)
+            .unwrap()
+            .expect("wake must issue a commit");
+        assert_eq!(
+            apply.write,
+            HwWrite {
+                property: PowerProperty::CrtcActive,
+                value: 1,
+                modeset: true
+            }
+        );
+        assert!(
+            !reg.frame_allowed("DP-1"),
+            "no frame until the wake commit lands"
+        );
+
+        assert_eq!(reg.finish_apply("DP-1", PowerMode::On, true), Ok(None));
+        assert!(reg.frame_allowed("DP-1"));
+        assert!(reg.take_full_damage("DP-1"));
+        assert!(!reg.take_full_damage("DP-1"), "flag is consumed");
+    }
+
+    #[test]
+    fn connector_dpms_wake_needs_full_damage_but_no_modeset() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap();
+        reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
+        let apply = reg
+            .request("DP-1", PowerMode::On, OffReason::Client)
+            .unwrap()
+            .unwrap();
+        assert!(!apply.write.modeset);
+        assert_eq!(apply.write.value, 0);
+        reg.finish_apply("DP-1", PowerMode::On, true).unwrap();
+        assert!(reg.take_full_damage("DP-1"));
+    }
+
+    #[test]
+    fn failed_off_reverts_target_and_keeps_frames_running() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap();
+        assert_eq!(reg.finish_apply("DP-1", PowerMode::Off, false), Ok(None));
+        assert_eq!(reg.target_mode("DP-1"), Some(PowerMode::On));
+        assert_eq!(reg.applied_mode("DP-1"), Some(PowerMode::On));
+        assert!(reg.frame_allowed("DP-1"));
+    }
+
+    #[test]
+    fn requests_during_flight_coalesce_and_chain_after_completion() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        assert!(
+            reg.request("DP-1", PowerMode::Off, OffReason::Client)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            reg.request("DP-1", PowerMode::On, OffReason::Client),
+            Ok(None),
+            "one commit in flight per output"
+        );
+        let next = reg
+            .finish_apply("DP-1", PowerMode::Off, true)
+            .unwrap()
+            .expect("target moved, so a follow-up commit is due");
+        assert_eq!(next.mode, PowerMode::On);
+        assert_eq!(reg.finish_apply("DP-1", PowerMode::On, true), Ok(None));
+        assert!(reg.frame_allowed("DP-1"));
+        assert!(reg.take_full_damage("DP-1"));
+    }
+
+    #[test]
+    fn unsupported_output_refuses_and_is_not_advertised() {
+        let mut reg = registry(&[("DP-1", Capability::None)]);
+        assert!(!reg.advertise_protocol());
+        assert_eq!(
+            reg.request("DP-1", PowerMode::Off, OffReason::Client),
+            Err(PowerError::Unsupported)
+        );
+        assert_eq!(reg.applied_mode("DP-1"), Some(PowerMode::On));
+    }
+
+    #[test]
+    fn protocol_advertised_when_any_output_is_controllable() {
+        let mut reg = PowerRegistry::default();
+        assert!(!reg.advertise_protocol(), "no outputs, no global");
+        reg.register("DP-1", Capability::None);
+        assert!(!reg.advertise_protocol());
+        reg.register("HDMI-A-1", Capability::CrtcActive);
+        assert!(reg.advertise_protocol());
+    }
+
+    #[test]
+    fn unknown_output_is_an_error_not_a_panic() {
+        let mut reg = PowerRegistry::default();
+        assert_eq!(
+            reg.request("nope", PowerMode::Off, OffReason::Client),
+            Err(PowerError::UnknownOutput)
+        );
+        assert_eq!(
+            reg.finish_apply("nope", PowerMode::Off, true),
+            Err(PowerError::UnknownOutput)
+        );
+        assert!(!reg.take_full_damage("nope"));
+    }
+
+    #[test]
+    fn idle_timeout_is_blocked_by_inhibitor_until_released() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        reg.inhibit_add();
+        assert!(reg.idle_timeout().is_empty());
+        assert_eq!(reg.applied_mode("DP-1"), Some(PowerMode::On));
+        reg.inhibit_remove();
+        assert_eq!(reg.idle_timeout().len(), 1);
+    }
+
+    #[test]
+    fn inhibitor_appearing_does_not_wake_idle_off_output() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        reg.idle_timeout();
+        reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
+        reg.inhibit_add();
+        assert_eq!(reg.target_mode("DP-1"), Some(PowerMode::Off));
+    }
+
+    #[test]
+    fn input_wakes_idle_off_but_never_client_off() {
+        let mut reg = registry(&[
+            ("DP-1", Capability::ConnectorDpms),
+            ("HDMI-A-1", Capability::ConnectorDpms),
+        ]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap();
+        reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
+
+        let idle = reg.idle_timeout();
+        assert_eq!(idle.len(), 1, "client-off DP-1 is not touched by idle");
+        assert_eq!(idle[0].output, "HDMI-A-1");
+        reg.finish_apply("HDMI-A-1", PowerMode::Off, true).unwrap();
+
+        let woke = reg.input_activity();
+        assert_eq!(woke.len(), 1);
+        assert_eq!(woke[0].output, "HDMI-A-1");
+        assert_eq!(woke[0].mode, PowerMode::On);
+        assert_eq!(
+            reg.target_mode("DP-1"),
+            Some(PowerMode::Off),
+            "client-off survives input"
+        );
+    }
+
+    #[test]
+    fn idle_timeout_skips_unsupported_and_already_off_outputs() {
+        let mut reg = registry(&[
+            ("DP-1", Capability::None),
+            ("HDMI-A-1", Capability::ConnectorDpms),
+        ]);
+        assert_eq!(reg.idle_timeout().len(), 1);
+        assert!(
+            reg.idle_timeout().is_empty(),
+            "already off, nothing to issue"
+        );
+    }
+
+    #[test]
+    fn disconnect_forgets_state_and_reconnect_starts_on() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap();
+        reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
+        reg.disconnect("DP-1");
+        assert_eq!(reg.applied_mode("DP-1"), None);
+        reg.register("DP-1", Capability::ConnectorDpms);
+        assert_eq!(reg.applied_mode("DP-1"), Some(PowerMode::On));
+    }
+
+    #[test]
+    fn re_register_keeps_power_state() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap();
+        reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
+        reg.register("DP-1", Capability::ConnectorDpms);
+        assert_eq!(reg.applied_mode("DP-1"), Some(PowerMode::Off));
+    }
+
+    #[test]
+    fn failed_wake_leaves_output_client_off_so_input_does_not_fight_it() {
+        let mut reg = registry(&[("DP-1", Capability::CrtcActive)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Idle)
+            .unwrap();
+        reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
+        reg.request("DP-1", PowerMode::On, OffReason::Client)
+            .unwrap();
+        reg.finish_apply("DP-1", PowerMode::On, false).unwrap();
+        assert_eq!(reg.target_mode("DP-1"), Some(PowerMode::Off));
+        assert!(reg.input_activity().is_empty());
+    }
+
+    #[test]
+    fn set_idle_inhibited_is_a_level_not_a_count() {
+        let mut reg = PowerRegistry::default();
+        reg.set_idle_inhibited(true);
+        reg.set_idle_inhibited(true);
+        assert!(reg.idle_inhibited());
+        reg.set_idle_inhibited(false);
+        assert!(!reg.idle_inhibited());
+    }
+
+    #[test]
+    fn inhibit_remove_saturates_at_zero() {
+        let mut reg = PowerRegistry::default();
+        reg.inhibit_remove();
+        assert!(!reg.idle_inhibited());
+        reg.inhibit_add();
+        assert!(reg.idle_inhibited());
+    }
+
+    #[test]
+    fn enqueued_commits_drain_once_in_order() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        let off = reg
+            .request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap()
+            .unwrap();
+        reg.enqueue(vec![off.clone()]);
+        assert_eq!(reg.take_pending(), vec![off]);
+        assert!(reg.take_pending().is_empty());
+    }
+
+    #[test]
+    fn hw_write_mapping_and_wire_values() {
+        assert_eq!(hw_write(Capability::None, PowerMode::On), None);
+        assert_eq!(
+            hw_write(Capability::CrtcActive, PowerMode::Off),
+            Some(HwWrite {
+                property: PowerProperty::CrtcActive,
+                value: 0,
+                modeset: false
+            })
+        );
+        assert_eq!(PowerMode::Off.wire(), 0);
+        assert_eq!(PowerMode::On.wire(), 1);
+    }
+}
