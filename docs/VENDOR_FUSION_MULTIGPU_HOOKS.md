@@ -3,7 +3,9 @@
 Owner: the dmabuf / multi-GPU slice. Companion to `docs/VENDOR_FUSION_MULTIGPU_AUDIT.md`.
 
 Status: the functions below exist and are unit-tested (`cargo` not run in this slice, so
-UNVERIFIED until a gate runs). Nothing in `drm/`, `render/mod.rs` or `handlers.rs` calls them yet.
+UNVERIFIED until a gate runs). Patches 1 and 2 are already applied in `drm/mod.rs` (the pool
+renderer is built only when `state.pending_dmabufs` is non-empty). Installing the render-node
+feedback needs `drm/outputs.rs` (not owned here): S3 install is owed. Hardware proof (S10) is owed.
 Default single-GPU behaviour is unchanged: every new call site below either passes `None`, or sits
 behind `#[cfg(feature = "multi-gpu")]`.
 

@@ -479,6 +479,54 @@ pub(super) fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
+thread_local! {
+    /// Outputs the snap ring was drawn over on the last drawn paint. Like the marquee's record, it is
+    /// kept here because `Drm` has no field for it; the ring's old outputs must be repainted when it moves.
+    static SNAP_OUTPUTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The layout outputs the visible snap ring overlaps now. Empty while hidden, which leaves only the
+/// last-painted outputs to wake, so a hide still repaints the ring's old area.
+pub(super) fn snap_outputs(state: &State) -> Vec<String> {
+    let Some(frame) = state.snap_preview.rect() else {
+        return Vec::new();
+    };
+    names_overlapping(
+        frame,
+        state
+            .layout_outputs
+            .iter()
+            .map(|name| (name.as_str(), state.output_rect_on(name.as_str()))),
+    )
+}
+
+/// The names of the outputs whose rect overlaps `frame`, in the order given.
+fn names_overlapping<'a>(
+    frame: Rect,
+    outputs: impl Iterator<Item = (&'a str, Rect)>,
+) -> Vec<String> {
+    outputs
+        .filter(|&(_, output)| rects_overlap(output, frame))
+        .map(|(name, _)| name.to_owned())
+        .collect()
+}
+
+/// Whether output `name` is under the snap ring now or was on the last drawn paint. Both count, so
+/// a ring that left an output repaints that output and no other output wakes.
+pub(super) fn snap_touches(now: &[String], drawn: &[String], name: &str) -> bool {
+    now.iter().chain(drawn).any(|n| n == name)
+}
+
+/// The outputs the snap ring was drawn over on the last drawn paint.
+pub(super) fn snap_drawn() -> Vec<String> {
+    SNAP_OUTPUTS.with(|cell| cell.borrow().clone())
+}
+
+/// Records the outputs the snap ring covers after a drawn paint.
+pub(super) fn remember_snap_outputs(names: Vec<String>) {
+    SNAP_OUTPUTS.with(|cell| *cell.borrow_mut() = names);
+}
+
 /// A window fully inside one window above it is not seen, so its client gets one callback per
 /// `OCCLUDED_FRAME_INTERVAL` instead of one per refresh. Computed only when the scene was rebuilt;
 /// a cursor-only paint reuses the answer (`Drm::paint`), since the window stack did not change.
@@ -683,6 +731,71 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: 
 mod tests {
     use super::{answered, callback_time, layer_outputs};
     use crate::model::Rect;
+
+    /// A ring spanning two outputs wakes both; a ring left of the second output wakes only the first;
+    /// a ring that just touches an output edge does not wake it; a ring that left an output still wakes it.
+    #[test]
+    fn snap_ring_wakes_only_the_outputs_it_touches_now_or_last_paint() {
+        let left = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let right = Rect { x: 1920, ..left };
+        let outputs = [("DP-1", left), ("DP-2", right)];
+        let names = |frame: Rect| super::names_overlapping(frame, outputs.iter().copied());
+        let spanning = Rect {
+            x: 1900,
+            y: 100,
+            w: 200,
+            h: 200,
+        };
+        assert_eq!(names(spanning), ["DP-1", "DP-2"]);
+        let inside_left = Rect {
+            x: 100,
+            w: 300,
+            ..spanning
+        };
+        assert_eq!(names(inside_left), ["DP-1"]);
+        let edge_only = Rect {
+            x: 1920 - 50,
+            w: 50,
+            ..spanning
+        };
+        assert_eq!(
+            names(edge_only),
+            ["DP-1"],
+            "touching the shared edge is not overlap"
+        );
+
+        let now = vec!["DP-2".to_owned()];
+        let drawn = vec!["DP-1".to_owned()];
+        assert!(
+            super::snap_touches(&now, &drawn, "DP-2"),
+            "current ring output"
+        );
+        assert!(
+            super::snap_touches(&now, &drawn, "DP-1"),
+            "ring left this output"
+        );
+        assert!(
+            !super::snap_touches(&now, &drawn, "DP-3"),
+            "untouched output stays asleep"
+        );
+        assert!(
+            !super::snap_touches(&[], &[], "DP-1"),
+            "no ring, nothing woken"
+        );
+        assert!(
+            names(Rect {
+                x: 5000,
+                ..spanning
+            })
+            .is_empty(),
+            "off every output"
+        );
+    }
 
     /// Every secondary output's layer shells are visited, after the primary, in order.
     #[test]

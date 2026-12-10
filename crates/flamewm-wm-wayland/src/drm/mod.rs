@@ -1092,13 +1092,16 @@ impl Drm {
             // Cross-GPU path first. The pool renderer borrows `self.gpu`, so it is dropped before any
             // other `self.gpu` call. A cross-import failure is logged by dmabuf and falls back to Glow.
             // It does not invalidate the pool: only failed offload frames feed the backoff.
+            // Only build the pool renderer when an import is actually queued: an idle paint must not
+            // construct a MultiRenderer for nothing.
             let mut pool = match self.gpu.offload_pair(self.primary_dev) {
-                Some((render, output)) => match self.gpu.renderer(render, output, Fourcc::Argb8888)
-                {
-                    Some(Ok(renderer)) => Some(renderer),
-                    _ => None,
-                },
-                None => None,
+                Some((render, output)) if !state.pending_dmabufs.is_empty() => {
+                    match self.gpu.renderer(render, output, Fourcc::Argb8888) {
+                        Some(Ok(renderer)) => Some(renderer),
+                        _ => None,
+                    }
+                }
+                _ => None,
             };
             let _cross_failures =
                 crate::dmabuf::settle_pending_with_pool(state, &mut self.renderer, pool.as_mut());
@@ -1158,14 +1161,16 @@ impl Drm {
                 .iter()
                 .any(|out| out.frames.needs_retry || out.frames.sync_waited_ms > 0),
         );
-        // A visible snap ring can span outputs, and only the cursor-only paint redraws it, so a
-        // ring-visible paint wakes every output instead of the cursor's outputs alone.
-        let scoped = scope == DirtyScope::Cursor && !state.snap_preview.is_visible();
+        // The snap ring is a cursor-slice overlay like the marquee: a cursor-only paint wakes the
+        // outputs the ring covers now or covered on the last drawn paint, plus the cursor's outputs.
+        let scoped = scope == DirtyScope::Cursor;
         let wake_scoped = scoped || fast_window.is_some();
         // The rubber band moves in the cursor slice, so it is scoped like the cursor: the outputs it
         // covers now, plus those it covered on the last drawn paint.
         let marquee_now = marquee_outputs(state);
         let marquee_drawn = MARQUEE_OUTPUTS.with(|cell| cell.borrow().clone());
+        let snap_now = snap_outputs(state);
+        let snap_last = snap_drawn();
         // One owned name per paint; the previous name is only borrowed until this loop ends.
         let mut cursor_name = state.output_name_under_pointer();
         let previous_cursor = self.cursor_output.as_deref();
@@ -1203,8 +1208,10 @@ impl Drm {
             // A window-scoped pixel paint wakes the outputs its window overlaps. A row missing from
             // `layout_outputs` counts as affected, since skipping an output could hide its frame.
             let name = state.layout_outputs.get(index);
-            let overlay =
-                name.is_some_and(|name| marquee_touches(&marquee_now, &marquee_drawn, name));
+            let overlay = name.is_some_and(|name| {
+                marquee_touches(&marquee_now, &marquee_drawn, name)
+                    || snap_touches(&snap_now, &snap_last, name)
+            });
             let affected = overlay
                 || match (fast_window, name) {
                     (Some(id), Some(name)) => state.output_overlaps_window(name, id),
@@ -1584,6 +1591,7 @@ impl Drm {
         // position, not the one the wake was scoped with.
         self.cursor_output = Some(cursor_name);
         MARQUEE_OUTPUTS.with(|cell| *cell.borrow_mut() = marquee_now);
+        remember_snap_outputs(snap_now);
         let stats_after = presentation_stats();
         if presentation_worth_logging(&stats_before, &stats_after) {
             eprintln!("{}", presentation_line(&stats_after));

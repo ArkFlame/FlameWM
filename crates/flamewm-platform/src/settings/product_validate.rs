@@ -76,6 +76,7 @@ impl ProductSettings {
         self.screensaver_num_ribbons = self.screensaver_num_ribbons.clamp(1, 12);
         self.screensaver_ribbon_width_tenths = self.screensaver_ribbon_width_tenths.clamp(20, 280);
         self.screensaver_display_off_minutes = self.screensaver_display_off_minutes.min(240);
+        self.idle_display_off_minutes = self.idle_display_off_minutes.min(240);
         for scale in self.per_output_scale.values_mut() {
             let snapped = (*scale).clamp(100, 200);
             *scale = snapped - (snapped - 100) % 5;

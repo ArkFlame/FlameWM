@@ -286,6 +286,9 @@ pub struct ProductSettings {
     pub screensaver_ribbon_width_tenths: u16,
     pub screensaver_span_monitors: bool,
     pub screensaver_display_off_minutes: u16,
+    /// `idleDisplayOffMinutes`: the compositor turns outputs off after this much idle time, and
+    /// input wakes them. Zero (default) keeps outputs on. Resolved by the screensaver switch.
+    pub idle_display_off_minutes: u16,
     pub per_output_scale: BTreeMap<String, u16>,
     pub panel_edges: BTreeMap<String, PanelEdge>,
     pub hot_corner_top_left: HotCornerAction,
@@ -479,6 +482,7 @@ impl Default for ProductSettings {
             screensaver_ribbon_width_tenths: 110,
             screensaver_span_monitors: false,
             screensaver_display_off_minutes: 20,
+            idle_display_off_minutes: 0,
             per_output_scale: BTreeMap::new(),
             panel_edges: BTreeMap::new(),
             hot_corner_top_left: HotCornerAction::None,

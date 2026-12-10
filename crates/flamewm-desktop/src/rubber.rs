@@ -24,6 +24,20 @@ pub(super) struct RubberItem {
 struct AppliedBand {
     rect: Rect,
     selected_len: usize,
+    /// Order-independent fingerprint of the selected ids (see `selection_fingerprint`).
+    fingerprint: u64,
+}
+
+/// Order-independent fingerprint of the selected ids: a wrapping sum of per-id hashes. It costs
+/// O(selected), not O(items), and changes when any id is swapped for another, not only when the
+/// count changes.
+fn selection_fingerprint(selection: &SelectionModel) -> u64 {
+    use std::hash::{Hash, Hasher};
+    selection.selected().iter().fold(0_u64, |acc, id| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut hasher);
+        acc.wrapping_add(hasher.finish())
+    })
 }
 
 /// Spatial bucket index over one frozen snapshot. Positions index the snapshot's `Vec<RubberItem>`.
@@ -51,11 +65,13 @@ impl GestureIndex {
         }
     }
 
-    /// The basis, only while the selection still has the size it had when the band was applied.
+    /// The basis, only while the selection is exactly the one the band was applied to: same size
+    /// and same fingerprint. A same-size swap (one id for another) changes the fingerprint.
     fn applied_for(&self, selection: &SelectionModel) -> Option<AppliedBand> {
-        self.applied
-            .get()
-            .filter(|applied| applied.selected_len == selection.selected().len())
+        self.applied.get().filter(|applied| {
+            applied.selected_len == selection.selected().len()
+                && applied.fingerprint == selection_fingerprint(selection)
+        })
     }
 
     /// Positions of items whose buckets `old` or `new` touches, each once, ascending. Every item
@@ -200,9 +216,10 @@ fn diff_rubber_hits(
     }
     // A failed step leaves the selection half-applied, so it has no basis and the next step re-tests
     // everything.
-    index.applied.set(outcome.is_ok().then_some(AppliedBand {
+    index.applied.set(outcome.is_ok().then(|| AppliedBand {
         rect: rubber,
         selected_len: selection.selected().len(),
+        fingerprint: selection_fingerprint(selection),
     }));
     outcome
 }
@@ -1282,6 +1299,28 @@ mod rubber_tests {
             "an item outside the band is cleared, as in a full scan"
         );
         assert_eq!(selection.selected(), &reference_hits(&items, rect));
+    }
+
+    #[test]
+    fn a_same_size_selection_swap_is_retested_even_at_an_equal_rect() {
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        let rect = Rect::new(0, 0, 60, 60);
+        update(&mut document, &items, &mut selection, rect);
+        assert!(selection.selected().contains("item-000"));
+        // Swap one id for another outside the band: the count stays the same.
+        selection.deselect("item-000");
+        selection.select("item-099");
+        assert_eq!(
+            selection.selected().len(),
+            reference_hits(&items, rect).len()
+        );
+        // Equal rect must not short-circuit on the stale basis.
+        update(&mut document, &items, &mut selection, rect);
+        assert_eq!(selection.selected(), &reference_hits(&items, rect));
+        assert!(!selection.selected().contains("item-099"));
+        assert!(selection.selected().contains("item-000"));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use super::*;
 use crate::dmabuf::ScanoutOutput;
-use flamewm_wm_wayland::output_power::{Capability, HwWrite, PowerProperty};
+use flamewm_wm_wayland::output_power::{Capability, HwWrite, IdleStep, PowerProperty, idle_step};
 use smithay::backend::allocator::Modifier;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::drm::control::{AtomicCommitFlags, ResourceHandle, atomic, property};
 
 /// Power mechanism of one output, probed once when it comes up. The connector `DPMS` property is
@@ -78,12 +79,80 @@ fn power_commit(device: &DrmDevice, out: &OutputSurface, write: HwWrite) -> bool
     device.atomic_commit(flags, req).is_ok()
 }
 
+/// Whether power writes may touch the device now. False while the seat is paused or the session
+/// is not active (VT switched away): the CRTC then belongs to another session.
+pub(super) const fn power_writes_allowed(paused: bool, session_active: bool) -> bool {
+    !paused && session_active
+}
+
+#[cfg(test)]
+mod power_gate_tests {
+    use super::power_writes_allowed;
+
+    #[test]
+    fn power_writes_need_an_active_unpaused_session() {
+        assert!(power_writes_allowed(false, true));
+        assert!(!power_writes_allowed(true, true), "paused seat");
+        assert!(!power_writes_allowed(false, false), "VT switched away");
+        assert!(!power_writes_allowed(true, false));
+    }
+}
+
+impl State {
+    /// Input arrived: wake idle-off outputs and restart the idle clock. Called for every input
+    /// event, so the timer is armed lazily and is not re-inserted per event.
+    pub(crate) fn on_input_for_power(&mut self) {
+        self.idle_last_input = std::time::Instant::now();
+        let woke = self.output_power.input_activity();
+        if !woke.is_empty() {
+            self.output_power.enqueue(woke);
+            self.request_redraw();
+        }
+        if self.idle_timer.is_none()
+            && let Some(after) = self.idle_off_after
+        {
+            self.idle_timer = self
+                .loop_handle
+                .insert_source(Timer::from_duration(after), |_, _, state: &mut State| {
+                    idle_timer_fired(state)
+                })
+                .ok();
+        }
+    }
+}
+
+/// Idle timer elapsed: turn idle outputs off, or wait for the remaining idle time or inhibitor.
+fn idle_timer_fired(state: &mut State) -> TimeoutAction {
+    let Some(after) = state.idle_off_after else {
+        state.idle_timer = None;
+        return TimeoutAction::Drop;
+    };
+    let inhibited = state.output_power.idle_inhibited();
+    match idle_step(state.idle_last_input.elapsed(), after, inhibited) {
+        IdleStep::Wait(rest) | IdleStep::Recheck(rest) => TimeoutAction::ToDuration(rest),
+        IdleStep::Off => {
+            let off = state.output_power.idle_timeout();
+            if !off.is_empty() {
+                state.output_power.enqueue(off);
+                state.request_redraw();
+            }
+            state.idle_timer = None;
+            TimeoutAction::Drop
+        }
+    }
+}
+
 /// Drains the power registry's queued commits, writes each to its surface, and reports the outcome.
 ///
 /// `finish_apply` may queue a follow-up (the target moved while the commit was in flight), so the
 /// loop runs until nothing is pending. Each outcome goes to the wlr protocol objects: `mode` on
 /// success, `failed` otherwise. Called at the top of `Drm::paint`.
 pub(super) fn commit_power(drm: &mut Drm, state: &mut State) {
+    // Paused or inactive: the DRM writes would hit a device we do not own. Requests stay queued
+    // and run on the first paint after resume, so nothing is failed or lost.
+    if !power_writes_allowed(drm.paused, drm.session.is_active()) {
+        return;
+    }
     loop {
         let batch = state.output_power.take_pending();
         if batch.is_empty() {

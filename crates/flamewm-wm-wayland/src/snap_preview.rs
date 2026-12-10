@@ -334,6 +334,12 @@ impl SnapPreview {
         self.shown.is_some()
     }
 
+    /// The layout-space rect the visible ring is drawn around, or `None` while hidden. The wake
+    /// scopes the ring to the outputs this rect touches, so it must match what `elements` draws.
+    pub fn rect(&self) -> Option<Rect> {
+        self.shown
+    }
+
     /// Whether the ring rides the cursor slice (`FLAMEWM_RESIZE_RING_FAST` not disabled).
     pub fn fast(&self) -> bool {
         self.fast
@@ -347,12 +353,6 @@ impl SnapPreview {
     /// Called once the scrub paint has built the full scene.
     pub fn clear_scrub(&mut self) {
         self.scrub_owed = false;
-    }
-
-    /// Asks for one full scene scrub on the next paint. The desktop marquee is a cursor-slice
-    /// overlay like this ring, so its hide owes the same scrub that a fast ring's hide owes.
-    pub fn owe_scrub(&mut self) {
-        self.scrub_owed = true;
     }
 
     /// Called when a paint that showed the ring was deferred: the next paint must be full.
@@ -410,6 +410,22 @@ mod tests {
             "a tiled resize re-rasterises nothing"
         );
         assert_eq!(preview.paint.layout.map(|l| l.edges[0].2), Some(301 - 20));
+    }
+
+    #[test]
+    fn rect_tracks_the_shown_frame_and_clears_on_hide() {
+        let mut preview = SnapPreview::default();
+        assert_eq!(preview.rect(), None, "hidden ring has no rect");
+        preview.show(FRAME);
+        assert_eq!(preview.rect(), Some(FRAME));
+        preview.show(Rect { x: 900, ..FRAME });
+        assert_eq!(
+            preview.rect(),
+            Some(Rect { x: 900, ..FRAME }),
+            "a move moves the rect"
+        );
+        preview.hide();
+        assert_eq!(preview.rect(), None, "hide clears the rect");
     }
 
     #[test]

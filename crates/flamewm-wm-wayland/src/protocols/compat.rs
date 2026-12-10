@@ -89,9 +89,6 @@ impl<K: Eq + Hash> InhibitSet<K> {
     }
 
     /// Prunes dead keys, then reports whether any inhibition remains.
-    // shortcut: no idle timer exists in the compositor yet, so only tests read this;
-    // revisit when the idle/lock timer lands and consumes it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no idle timer consumer yet"))]
     pub fn is_inhibited(&mut self, alive: impl FnMut(&K) -> bool) -> bool {
         self.prune(alive);
         !self.keys.is_empty()
@@ -175,17 +172,28 @@ impl XdgActivationHandler for State {
 
 delegate_xdg_activation!(State);
 
+impl State {
+    /// Publishes the inhibitor set to the power registry, so the idle timer sees it.
+    fn publish_idle_inhibition(&mut self) {
+        let set = &mut self.compat.idle_inhibitors;
+        let any = set.is_inhibited(|held| held.is_alive());
+        self.output_power.set_idle_inhibited(any);
+    }
+}
+
 impl IdleInhibitHandler for State {
     fn inhibit(&mut self, surface: WlSurface) {
         let set = &mut self.compat.idle_inhibitors;
         set.prune(|held| held.is_alive());
         set.inhibit(surface.downgrade());
+        self.publish_idle_inhibition();
     }
 
     fn uninhibit(&mut self, surface: WlSurface) {
         let set = &mut self.compat.idle_inhibitors;
         set.prune(|held| held.is_alive());
         set.uninhibit(&surface.downgrade());
+        self.publish_idle_inhibition();
     }
 }
 

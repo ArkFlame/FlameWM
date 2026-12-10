@@ -89,6 +89,8 @@ impl State {
     }
 
     pub fn process_input<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        #[cfg(feature = "drm")]
+        self.on_input_for_power();
         // Observation only: the clock is read and the boundary stored while profiling is enabled;
         // otherwise `phase_start` is `None` and no phase code below runs.
         let input_at = crate::profile::phase_start();

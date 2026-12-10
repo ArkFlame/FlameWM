@@ -131,6 +131,7 @@ pub static SWITCH_GROUPS: &[SwitchGroup] = &[
             ("screensaverMode", T("ribbons")),
             ("screensaverAfterLockMinutes", I(1)),
             ("screensaverDisplayOffMinutes", I(20)),
+            ("idleDisplayOffMinutes", I(0)),
         ],
     },
     SwitchGroup {

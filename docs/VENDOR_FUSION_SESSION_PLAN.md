@@ -96,11 +96,11 @@ Add `packaging/systemd/user/flamewm-session.target` with `BindsTo=graphical-sess
 `Before=graphical-session.target`, started with `systemctl --user start --no-block` after envsync and stopped
 at chain exit. Needs a live user manager to verify, so it is a next unit, not part of this slice.
 
-## Exact patches for existing scripts (not applied)
+## Exact patches for existing scripts (applied)
 
-Each patch needs `source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-concurrency.sh"`
-near the top, and the helper must be added to the install manifest (`packaging/install-manifest.txt`)
-with the scripts.
+Status: P1-P5 and M2 are applied in `scripts/flamewm-wayland-session` and `scripts/flamewm-session-wrapper`.
+Each script sources `flamewm-session-concurrency.sh` near the top, and the helper is registered in
+`packaging/install-manifest.txt`. The line numbers below are from before the patches and are historical.
 
 P1 `scripts/flamewm-wayland-session` lines ~1037-1046 (H1):
 ```
@@ -111,6 +111,9 @@ P1 `scripts/flamewm-wayland-session` lines ~1037-1046 (H1):
 ```
 Then update every script reader of `wayland-session.log`: `scripts/test-session-fallbacks`,
 `scripts/tests/session-handoff.sh`, `scripts/tests/wayland-session-matrix.sh` (plus the docs that name it).
+Applied: the matrix log-mode and socket cases now expect per-session logs and the per-session socket name;
+the session-handoff S02 stub honours `FLAMEWM_WAYLAND_SOCKET`. `scripts/test-session-fallbacks` passes 147/147
+(`SUMMARY checks=147 passed=147 failed=0`).
 
 P2 `scripts/flamewm-session-wrapper` lines ~203-204 (L1):
 ```
@@ -155,6 +158,6 @@ and replace `export DISPLAY=:99` / `Xvfb :99` with `_d="$(first_free_x_display 9
 
 ## Next units
 
-1. Apply P1-P5 in their owners' slices; each with a live two-session run (two logins, same UID) and a read frame.
-2. M2 process-group test: fake session binary that forks a grandchild; assert `kill -- -PGID` removes it.
+1. Live two-session run (two logins, same UID) and a read frame: not done; the tests above are fake-session only.
+2. M2 process-group test: done (`scripts/tests/flamewm-session-process-group.sh`, 8/8; the HEAD wrapper control fails 2 checks).
 3. L3 `packaging/systemd/user/flamewm-session.target` and the start/stop calls (needs user manager).

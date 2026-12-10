@@ -120,6 +120,11 @@ struct OutputPower {
     applied: PowerMode,
     target: PowerMode,
     off_reason: Option<OffReason>,
+    /// `off_reason` as it was when the in-flight commit was issued.
+    commit_reason: Option<OffReason>,
+    /// Reason the hardware is off for, as last confirmed. A failed commit restores it, so an
+    /// idle-off output stays idle-off and input can retry the wake.
+    applied_reason: Option<OffReason>,
     in_flight: bool,
     full_damage: bool,
 }
@@ -131,6 +136,8 @@ impl OutputPower {
             applied: PowerMode::On,
             target: PowerMode::On,
             off_reason: None,
+            commit_reason: None,
+            applied_reason: None,
             in_flight: false,
             full_damage: false,
         }
@@ -145,6 +152,7 @@ fn next_apply(output: &str, state: &mut OutputPower) -> Option<Apply> {
     }
     let write = hw_write(state.capability, state.target)?;
     state.in_flight = true;
+    state.commit_reason = state.off_reason;
     Some(Apply {
         output: output.to_owned(),
         mode: state.target,
@@ -245,12 +253,14 @@ impl PowerRegistry {
                 state.full_damage = true;
             }
             state.applied = mode;
-        } else {
-            state.target = state.applied;
-            state.off_reason = match state.applied {
-                PowerMode::Off => Some(OffReason::Client),
+            state.applied_reason = match mode {
+                PowerMode::Off => state.commit_reason,
                 PowerMode::On => None,
             };
+        } else {
+            // The hardware is still in `applied`, so the target and its reason revert with it.
+            state.target = state.applied;
+            state.off_reason = state.applied_reason;
         }
         Ok(next_apply(output, state))
     }
@@ -325,6 +335,34 @@ impl PowerRegistry {
             }
         }
         issued
+    }
+}
+
+use std::time::Duration;
+
+/// Idle display-off delay for `idleDisplayOffMinutes`. Zero means the feature is off.
+pub fn idle_off_after(minutes: u16) -> Option<Duration> {
+    (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60))
+}
+
+/// One step of the idle timer, given how long since the last input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleStep {
+    /// Input is recent: fire again when the idle period would end.
+    Wait(Duration),
+    /// An inhibitor is alive: check again after a full period.
+    Recheck(Duration),
+    /// Idle period elapsed with no inhibitor: turn idle outputs off.
+    Off,
+}
+
+pub fn idle_step(idle_for: Duration, after: Duration, inhibited: bool) -> IdleStep {
+    if idle_for < after {
+        IdleStep::Wait(after - idle_for)
+    } else if inhibited {
+        IdleStep::Recheck(after)
+    } else {
+        IdleStep::Off
     }
 }
 
@@ -589,7 +627,20 @@ mod tests {
     }
 
     #[test]
-    fn failed_wake_leaves_output_client_off_so_input_does_not_fight_it() {
+    fn failed_wake_of_idle_off_output_stays_idle_and_input_retries() {
+        let mut reg = registry(&[("DP-1", Capability::CrtcActive)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Idle)
+            .unwrap();
+        reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
+        // Input wake fails (EBUSY, pause): the output must stay idle-off, not turn client-off.
+        assert_eq!(reg.input_activity().len(), 1);
+        assert_eq!(reg.finish_apply("DP-1", PowerMode::On, false), Ok(None));
+        assert_eq!(reg.target_mode("DP-1"), Some(PowerMode::Off));
+        assert_eq!(reg.input_activity().len(), 1, "next input retries the wake");
+    }
+
+    #[test]
+    fn failed_client_wake_of_idle_off_output_stays_retryable_by_input() {
         let mut reg = registry(&[("DP-1", Capability::CrtcActive)]);
         reg.request("DP-1", PowerMode::Off, OffReason::Idle)
             .unwrap();
@@ -598,7 +649,52 @@ mod tests {
             .unwrap();
         reg.finish_apply("DP-1", PowerMode::On, false).unwrap();
         assert_eq!(reg.target_mode("DP-1"), Some(PowerMode::Off));
+        assert_eq!(reg.input_activity().len(), 1);
+    }
+
+    #[test]
+    fn failed_wake_of_client_off_output_stays_client_off() {
+        let mut reg = registry(&[("DP-1", Capability::CrtcActive)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Client)
+            .unwrap();
+        reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
+        reg.request("DP-1", PowerMode::On, OffReason::Client)
+            .unwrap();
+        reg.finish_apply("DP-1", PowerMode::On, false).unwrap();
+        assert_eq!(reg.target_mode("DP-1"), Some(PowerMode::Off));
+        assert!(
+            reg.input_activity().is_empty(),
+            "client-off is never input-woken"
+        );
+    }
+
+    #[test]
+    fn idle_off_is_not_relabelled_by_a_failed_off_retry() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Idle)
+            .unwrap();
+        // The off commit fails: hardware stays on, nothing idle-off was confirmed.
+        reg.finish_apply("DP-1", PowerMode::Off, false).unwrap();
+        assert_eq!(reg.target_mode("DP-1"), Some(PowerMode::On));
         assert!(reg.input_activity().is_empty());
+    }
+
+    #[test]
+    fn idle_step_waits_then_turns_off_unless_inhibited() {
+        let after = Duration::from_secs(60);
+        assert_eq!(
+            idle_step(Duration::from_secs(10), after, false),
+            IdleStep::Wait(Duration::from_secs(50))
+        );
+        assert_eq!(idle_step(after, after, false), IdleStep::Off);
+        assert_eq!(idle_step(after, after, true), IdleStep::Recheck(after));
+    }
+
+    #[test]
+    fn idle_off_after_is_off_for_zero_minutes() {
+        assert_eq!(idle_off_after(0), None);
+        assert_eq!(idle_off_after(1), Some(Duration::from_secs(60)));
+        assert_eq!(idle_off_after(240), Some(Duration::from_secs(14_400)));
     }
 
     #[test]

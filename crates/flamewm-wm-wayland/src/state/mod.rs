@@ -574,6 +574,12 @@ pub struct State {
     pub zoom_origin: Option<(f64, f64)>,
     /// Per-output DPMS state, authoritative for power. Frames are gated by `frame_allowed`.
     pub output_power: flamewm_wm_wayland::output_power::PowerRegistry,
+    /// Idle display-off delay (`idleDisplayOffMinutes`); `None` leaves the feature off.
+    pub idle_off_after: Option<std::time::Duration>,
+    /// Last input event, read by the idle timer when it fires.
+    pub idle_last_input: std::time::Instant,
+    /// Pending idle timer; `None` when unarmed (feature off, or it already fired).
+    pub idle_timer: Option<smithay::reexports::calloop::RegistrationToken>,
     /// Live `zwlr_output_power_v1` objects and the advertised manager global.
     pub output_power_objects: crate::handlers::wlr_output_power::Objects,
     /// Title release that moved nothing, awaiting a possible double click (see `TitleClick`).
@@ -792,6 +798,12 @@ impl State {
             zoom_origin: None,
             output_power: Default::default(),
             output_power_objects: Default::default(),
+            idle_off_after: flamewm_wm_wayland::output_power::idle_off_after(
+                crate::control::startup_settings()
+                    .map_or(0, |settings| settings.effective().idle_display_off_minutes),
+            ),
+            idle_last_input: std::time::Instant::now(),
+            idle_timer: None,
             last_title_click: None,
             focus_follows_mouse: crate::input::saved_focus_follows_mouse(),
             super_tap: false,

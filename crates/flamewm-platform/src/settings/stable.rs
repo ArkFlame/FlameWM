@@ -212,6 +212,7 @@ stable_settings! {
     (false, screensaver, "screensaverRibbonWidthTenths", screensaver_ribbon_width_tenths),
     (false, screensaver, "screensaverSpanMonitors", screensaver_span_monitors),
     (false, screensaver, "screensaverDisplayOffMinutes", screensaver_display_off_minutes),
+    (false, screensaver, "idleDisplayOffMinutes", idle_display_off_minutes),
     (false, hotCorner, "hotCorner.topLeft", hot_corner_top_left),
     (false, hotCorner, "hotCorner.topRight", hot_corner_top_right),
     (false, hotCorner, "hotCorner.bottomLeft", hot_corner_bottom_left),

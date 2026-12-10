@@ -77,7 +77,9 @@ impl MarqueeLayer {
         true
     }
 
-    /// Hides the ring and drops its tiles. Returns whether it was visible.
+    /// Hides the ring and drops its tiles. Returns whether it was visible. No scrub is owed: the
+    /// ring sits in the cursor slice, so the next cursor paint drops its elements and the damage
+    /// tracker damages the old outline.
     pub fn hide(&mut self) -> bool {
         if self.shown.take().is_none() {
             return false;
