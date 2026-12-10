@@ -466,14 +466,28 @@ fn build_staged(
     lookup: &dyn KeycodeLookup,
 ) -> FlameResult<Vec<Entry>> {
     let mut staged: Vec<Entry> = Vec::new();
-    let mut owners: BTreeMap<Grab, String> = BTreeMap::new();
+    let mut owners: BTreeMap<Grab, (String, u32)> = BTreeMap::new();
     for (action, binding) in desired {
         let Some(value) = binding.0.as_deref() else {
             continue;
         };
         let chord = parse_binding(value)?;
-        for entry in resolve(action, chord, lookup)? {
-            if let Some(other) = owners.insert(entry.grab, action.clone()) {
+        let entries = resolve(action, chord, lookup)?;
+        // Layouts such as German put `0` and `equal` on one keycode (shifted level), so two
+        // different keysyms can alias one grab. That is a layout limit, not a user duplicate:
+        // keep the earlier action and skip this one instead of dropping every shortcut.
+        if let Some((other, _)) = entries
+            .iter()
+            .find_map(|entry| owners.get(&entry.grab))
+            .filter(|(_, keysym)| *keysym != chord.keysym)
+        {
+            eprintln!(
+                "flamewm: shortcut for {action} shares a key with {other} on this keyboard layout; {action} is not grabbed"
+            );
+            continue;
+        }
+        for entry in entries {
+            if let Some((other, _)) = owners.insert(entry.grab, (action.clone(), chord.keysym)) {
                 return Err(FlameError::new(
                     ErrorCode::Conflict,
                     format!("shortcut for {action} conflicts with {other}"),
@@ -817,6 +831,34 @@ mod tests {
         assert!(
             grabs.commit(&mut backend).is_err(),
             "nothing staged to commit"
+        );
+    }
+
+    #[test]
+    fn keys_sharing_a_keycode_on_the_layout_do_not_drop_every_shortcut() {
+        // German layouts bind `0` and `equal` to keycode 19 (shifted level).
+        let mut map = BTreeMap::new();
+        map.insert(keysym_for_name("0").unwrap(), vec![19]);
+        map.insert(keysym_for_name("equal").unwrap(), vec![19]);
+        map.insert(keysym_for_name("F4").unwrap(), vec![70]);
+        let lookup = FakeLookup(map);
+        let mut grabs = ShortcutGrabs::new();
+        grabs
+            .prepare(
+                &desired(&[
+                    ("WindowClose", "Alt+F4"),
+                    ("ZoomIn", "Super+Alt+equal"),
+                    ("ZoomReset", "Super+Alt+0"),
+                ]),
+                &lookup,
+            )
+            .expect("layout aliasing must not fail the whole set");
+        let mut backend = FakeBackend::default();
+        grabs.commit(&mut backend).expect("commit");
+        assert_eq!(grabs.action_for_key(70, MOD_ALT), Some("WindowClose"));
+        assert_eq!(
+            grabs.action_for_key(19, MOD_SUPER | MOD_ALT),
+            Some("ZoomIn")
         );
     }
 

@@ -22,6 +22,8 @@
  *                                (inotify on /tmp/.X11-unix, no polling)
  *   wait-map PID TIMEOUT_MS      block until a viewable window with _NET_WM_PID == PID
  *                                exists (SubstructureNotify on root, no polling)
+ *   wait-prop NAME TIMEOUT_MS    block until root property NAME holds a WINDOW id (PropertyNotify,
+ *                                no polling; interns NAME so a WM that sets it later is seen)
  * Exit: 0 ok, 2 usage, 3 timeout, 4 unknown keysym/keycode, 5 XTEST unavailable, 6 cannot connect.
  */
 #define _GNU_SOURCE
@@ -222,6 +224,34 @@ static int run_one(Display *d, int argc, char **argv, int *i) {
     return 0;
 }
 
+/* wait-prop NAME TIMEOUT_MS: block until root property NAME holds a non-zero WINDOW value.
+ * Interns NAME with create=True so the event stream exists even before the WM first sets it
+ * (xprop -spy resolves the atom with only_if_exists and misses the property in that race). */
+static int wait_prop(Display *d, const char *name, long timeout_ms) {
+    int screen = DefaultScreen(d);
+    Window root = RootWindow(d, screen);
+    Atom prop = XInternAtom(d, name, False);
+    Atom want = XInternAtom(d, "WINDOW", False);
+    XSelectInput(d, root, PropertyChangeMask);
+    long deadline = mono_ms() + timeout_ms;
+    int xfd = ConnectionNumber(d);
+    for (;;) {
+        Atom type = None; int fmt = 0; unsigned long n = 0, after = 0; unsigned char *data = NULL;
+        if (XGetWindowProperty(d, root, prop, 0, 1, False, want, &type, &fmt, &n, &after, &data) == Success) {
+            int ok = (type == want && n >= 1 && data && *(Window *)data != None);
+            if (data) XFree(data);
+            if (ok) return 0;
+        }
+        while (XPending(d) > 0) { XEvent e; XNextEvent(d, &e); }
+        long left = deadline - mono_ms();
+        if (left <= 0) return 3;
+        fd_set rs; FD_ZERO(&rs); FD_SET(xfd, &rs);
+        struct timeval tv = { left / 1000, (left % 1000) * 1000 };
+        int r = select(xfd + 1, &rs, NULL, NULL, &tv);
+        if (r < 0 && errno != EINTR) return 3;
+    }
+}
+
 int main(int argc, char **argv) {
     int i = 1;
     if (argc >= 3 && !strcmp(argv[1], "--display")) { g_display = argv[2]; i = 3; }
@@ -234,6 +264,11 @@ int main(int argc, char **argv) {
     if (!d) { fprintf(stderr, "xinject: cannot connect to %s\n", g_display ? g_display : "$DISPLAY"); return 6; }
     if (!strcmp(argv[i], "wait-map") && argc - i == 3) {
         int rc = wait_map(d, atol(argv[i + 1]), atol(argv[i + 2]));
+        XCloseDisplay(d);
+        return rc;
+    }
+    if (!strcmp(argv[i], "wait-prop") && argc - i == 3) {
+        int rc = wait_prop(d, argv[i + 1], atol(argv[i + 2]));
         XCloseDisplay(d);
         return rc;
     }

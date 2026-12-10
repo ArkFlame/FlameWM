@@ -509,16 +509,32 @@ impl ShellLoop {
             .filter(|index| *index < visible_count);
         let previous = self.start_highlight;
         // The highlighted rows live where the list is drawn: the rail during search,
-        // the flyout for category and All Programs lists.
-        let surface = if self.start_query.trim().is_empty() {
-            self.surfaces.start_flyout
-        } else {
-            self.surfaces.start
+        // the flyout for category and All Programs lists. The old row is cleared on the
+        // surface that painted it, so a query change cannot strand a tinted ghost row.
+        let in_rail = !self.start_query.trim().is_empty();
+        let target = |rail: bool| {
+            if rail {
+                self.surfaces.start
+            } else {
+                self.surfaces.start_flyout
+            }
         };
-        runtime.with_document(surface, |document| {
-            async_projection::project_start_highlight_delta(document, previous, highlighted)
+        let (old_surface, new_surface) = (target(self.start_highlight_in_rail), target(in_rail));
+        let previous_on_new = if old_surface == new_surface {
+            previous
+        } else {
+            if previous.is_some() {
+                runtime.with_document(old_surface, |document| {
+                    async_projection::project_start_highlight_delta(document, previous, None)
+                })?;
+            }
+            None
+        };
+        runtime.with_document(new_surface, |document| {
+            async_projection::project_start_highlight_delta(document, previous_on_new, highlighted)
         })?;
         self.start_highlight = highlighted;
+        self.start_highlight_in_rail = in_rail;
         Ok(())
     }
 

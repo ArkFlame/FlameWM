@@ -138,6 +138,10 @@ int main(int argc, char **argv) {
     snprintf(title, sizeof title, "FSGRID x11 %s", g_mode);
     XStoreName(dpy, win, title);
     set_string_prop(dpy, win, "_NET_WM_NAME", "UTF8_STRING", title);
+    /* EWMH _NET_WM_PID: real game clients publish it; scripts/xinject wait-map matches on it. */
+    long client_pid = (long)getpid();
+    XChangeProperty(dpy, win, XInternAtom(dpy, "_NET_WM_PID", False), XA_CARDINAL, 32,
+                    PropModeReplace, (unsigned char *)&client_pid, 1);
     XClassHint ch = {(char *)"fsgrid", (char *)"fsgrid"};
     XSetClassHint(dpy, win, &ch);
     XSetWMProtocols(dpy, win, &wm_delete, 1);

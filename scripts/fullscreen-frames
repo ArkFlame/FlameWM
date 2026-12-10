@@ -27,6 +27,7 @@ EOF
 }
 
 MODE=fullscreen SIZE=640x480 SCREEN=1280x720 ASPECT=fit OUT="" DRY=0
+ORIG_ARGS=("$@")  # the parse loop below shifts "$@"; the watchdog re-exec needs the originals
 while (( $# )); do
   case "$1" in
     --mode) MODE=${2:?}; shift 2 ;;
@@ -39,14 +40,14 @@ while (( $# )); do
     *) usage >&2; echo "FULLSCREEN-FRAMES: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-case "$MODE" in windowed|fullscreen|or) ;; *) echo "bad --mode $MODE" >&2; exit 2 ;; esac
+case "$MODE" in windowed|fullscreen|ewmh-fs-premap|ewmh-fs-late|or) ;; *) echo "bad --mode $MODE" >&2; exit 2 ;; esac
 case "$ASPECT" in fit|stretch) ;; *) echo "bad --aspect $ASPECT" >&2; exit 2 ;; esac
 [[ $SIZE =~ ^[0-9]+x[0-9]+$ && $SCREEN =~ ^[0-9]+x[0-9]+$ ]] || { echo "--size/--screen must be WxH" >&2; exit 2; }
 
 # Whole-run watchdog: re-exec once under timeout so no step can hang the machine.
 if [[ "${FRAMES_INNER:-0}" != 1 ]]; then
   export FRAMES_INNER=1
-  exec timeout --kill-after=10 "${FRAMES_TIMEOUT:-150}" "$0" "$@"
+  exec timeout --kill-after=10 "${FRAMES_TIMEOUT:-150}" "$0" "${ORIG_ARGS[@]}"
 fi
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
@@ -122,11 +123,9 @@ HPID=$!
 # Event-driven, no polling: wait for the X socket (inotify), then block on the root property
 # change (xprop -spy). The one-shot read covers a WM that already claimed the root.
 ready=0
-"$XINJECT" --display "$DPY" wait-x 60000 2>/dev/null && {
-  if DISPLAY=$DPY xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'; then ready=1
-  elif timeout 60 xprop -display "$DPY" -root -spy _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q -m1 'window id'; then ready=1
-  fi
-}
+# wait-prop interns the atom itself: xprop -spy misses the WM's first set when the atom does not exist yet.
+"$XINJECT" --display "$DPY" wait-x 60000 2>/dev/null && \
+  "$XINJECT" --display "$DPY" wait-prop _NET_SUPPORTING_WM_CHECK 60000 2>/dev/null && ready=1
 (( ready )) || fail_run "nested WM never claimed the root (see $RUN/harness.log)"
 log "PASS wm-ready root claimed on $DPY"
 
