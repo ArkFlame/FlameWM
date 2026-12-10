@@ -539,3 +539,17 @@ capability = "renderer-symbol"
 reason = "The drop dialog is a popup window with its own document; it moves keyboard focus between its buttons with `document.set_focus_node`, the same call the other desktop popups route through the document."
 canonical_target = "crates/flamewm-desktop/src/drop_dialog.rs"
 remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-vulkan-sys/src/ffi.rs"
+capability = "raw-ffi-boundary"
+reason = "Vulkan entry points and handle types are declared as raw `extern \"C\"` types because no Vulkan binding is a workspace dependency and the GPU backend must not link libvulkan at build time. The crate is the single owner of that boundary; callers use its typed wrappers."
+canonical_target = "crates/flamewm-vulkan-sys/src/lib.rs"
+remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-vulkan-sys/src/loader.rs"
+capability = "raw-ffi-boundary"
+reason = "`libvulkan.so.1` is loaded with `dlopen`/`dlsym` at run time so hosts without a Vulkan driver still start; the symbols resolve into the raw types in ffi.rs."
+canonical_target = "crates/flamewm-vulkan-sys/src/lib.rs"
+remove_by = "0.3.0"
