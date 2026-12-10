@@ -813,10 +813,31 @@ impl State {
         if !crate::session_lock::windows_reachable(self.session_locked) {
             // Locked: the pointer reaches the lock surface alone. Windows behind the lock get no
             // focus, decoration hits (close, maximize) or move/resize grabs.
-            return PointerTarget {
-                focus: self
+            // Each output's lock surface is drawn at that output's origin, so the surface origin
+            // is that output's rect corner, not (0, 0).
+            let index =
+                crate::output_layout::output_at(&self.pointer_layout, location.x, location.y);
+            let origin = index
+                .and_then(|i| self.pointer_layout.get(i))
+                .map_or((0.0, 0.0), |rect| (f64::from(rect.x), f64::from(rect.y)));
+            let on_output = index
+                .and_then(|i| self.layout_outputs.get(i))
+                .and_then(|name| {
+                    crate::session_lock::newest_live_for(
+                        &self.locked_outputs,
+                        |locked| locked.output_name.as_str(),
+                        |locked| locked.surface.alive(),
+                        name,
+                    )
+                });
+            let focus = match on_output {
+                Some(locked) => Some((locked.surface.wl_surface().clone(), Point::from(origin))),
+                None => self
                     .lock_surface()
                     .map(|lock| (lock.wl_surface().clone(), Point::from((0.0, 0.0)))),
+            };
+            return PointerTarget {
+                focus,
                 managed_hit: None,
                 scene_hit: true,
             };
