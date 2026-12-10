@@ -492,30 +492,47 @@ pub(crate) struct MarqueeLink {
     /// dirty, so a hide or show that changes nothing would commit the window for no pixels; this flag
     /// skips those writes.
     node_visible: bool,
+    /// Earliest time to retry a bus connect that failed. Until then the document node is used, and
+    /// no connect is attempted per motion. A compositor that starts after the desktop is still found.
+    retry_at: Option<std::time::Instant>,
+    /// Test seam: every action that would have gone over the bus, in order.
+    #[cfg(test)]
+    log: Vec<MarqueeWireAction>,
 }
 
+/// Delay before a failed bus connect is attempted again.
+const CAPABILITY_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl MarqueeLink {
-    /// Reads the capability once per connection. A failed read counts as not capable.
+    /// Reads the capability once per successful connection. A missing bus is retried after
+    /// [`CAPABILITY_RETRY`] instead of being cached as "not capable" for the whole session.
     pub(crate) fn ensure_capable(&mut self) {
         if self.capable.is_some() {
             return;
         }
-        let mut capable = false;
-        if let Ok(client) =
-            flamewm_control_dbus::ControlClient::connect(flamewm_dbus_reactor::BusKind::Session)
-        {
-            if let Ok(flamewm_control_core::ControlResponse::Capabilities(items)) = client
-                .call_with_timeout(
-                    &flamewm_control_core::ControlRequest::GetCapabilities,
-                    std::time::Duration::from_millis(250),
-                )
-            {
-                capable = items
-                    .iter()
-                    .any(|item| item == flamewm_api::capabilities::names::DESKTOP_MARQUEE_OVERLAY);
-            }
-            self.client = Some(client);
+        let now = std::time::Instant::now();
+        if self.retry_at.is_some_and(|at| now < at) {
+            return;
         }
+        let Ok(client) =
+            flamewm_control_dbus::ControlClient::connect(flamewm_dbus_reactor::BusKind::Session)
+        else {
+            self.retry_at = Some(now + CAPABILITY_RETRY);
+            return;
+        };
+        let mut capable = false;
+        if let Ok(flamewm_control_core::ControlResponse::Capabilities(items)) = client
+            .call_with_timeout(
+                &flamewm_control_core::ControlRequest::GetCapabilities,
+                std::time::Duration::from_millis(250),
+            )
+        {
+            capable = items
+                .iter()
+                .any(|item| item == flamewm_api::capabilities::names::DESKTOP_MARQUEE_OVERLAY);
+        }
+        self.client = Some(client);
+        self.retry_at = None;
         self.capable = Some(capable);
     }
 
@@ -550,6 +567,18 @@ impl MarqueeLink {
     }
 
     fn execute(&mut self, action: MarqueeWireAction, now: std::time::Instant) {
+        let sent = self.transmit(action);
+        self.wire.record(action, sent, now);
+    }
+
+    #[cfg(test)]
+    fn transmit(&mut self, action: MarqueeWireAction) -> bool {
+        self.log.push(action);
+        true
+    }
+
+    #[cfg(not(test))]
+    fn transmit(&mut self, action: MarqueeWireAction) -> bool {
         let request = match action {
             MarqueeWireAction::Begin(rect) => {
                 flamewm_control_core::ControlRequest::DesktopMarqueeBegin { rect }
@@ -559,8 +588,7 @@ impl MarqueeLink {
             }
             MarqueeWireAction::End => flamewm_control_core::ControlRequest::DesktopMarqueeEnd,
         };
-        let sent = self.send(&request);
-        self.wire.record(action, sent, now);
+        self.send(&request)
     }
 
     /// Sends one request with no reply expected. `false` when the bus refused it, and the link is
@@ -595,37 +623,44 @@ pub(super) fn set_selection_overlay(
         return Ok(());
     }
     state.marquee.ensure_capable();
-    if state.marquee.draws_band() {
-        // The compositor draws the band: the document node stays hidden so it never draws twice.
-        hide_selection_node(document, state)?;
-        state.marquee.sync(overlay);
-    } else {
-        match overlay {
-            Some(rect) => {
-                if !state.marquee.node_visible {
-                    document.visible("desktop-selection", true)?;
-                    state.marquee.node_visible = true;
-                }
-                document.position("desktop-selection", rect.x as f32, rect.y as f32)?;
-                document.size("desktop-selection", rect.width as f32, rect.height as f32)?;
-            }
-            None => hide_selection_node(document, state)?,
-        }
-    }
+    paint_overlay(document, &mut state.marquee, overlay)?;
     state.selection_overlay = overlay;
     Ok(())
 }
 
-/// Hides the document band node only when this link showed it (see `MarqueeLink::node_visible`).
-fn hide_selection_node(
+/// The overlay's output for one change, with no equality check (the caller owns that). A compositor
+/// that draws the band gets zero document writes: the band goes over the bus, and only a node this
+/// link showed earlier (before the capability was known) is hidden. Otherwise the document node
+/// is shown and moved.
+fn paint_overlay(
     document: &mut impl UiDocumentAccess,
-    state: &mut DesktopState,
+    marquee: &mut MarqueeLink,
+    overlay: Option<Rect>,
 ) -> Result<(), String> {
-    if !state.marquee.node_visible {
+    if marquee.draws_band() {
+        if marquee.node_visible {
+            document.visible("desktop-selection", false)?;
+            marquee.node_visible = false;
+        }
+        marquee.sync(overlay);
         return Ok(());
     }
-    document.visible("desktop-selection", false)?;
-    state.marquee.node_visible = false;
+    match overlay {
+        Some(rect) => {
+            if !marquee.node_visible {
+                document.visible("desktop-selection", true)?;
+                marquee.node_visible = true;
+            }
+            document.position("desktop-selection", rect.x as f32, rect.y as f32)?;
+            document.size("desktop-selection", rect.width as f32, rect.height as f32)?;
+        }
+        None => {
+            if marquee.node_visible {
+                document.visible("desktop-selection", false)?;
+                marquee.node_visible = false;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1006,6 +1041,140 @@ mod rubber_tests {
         ) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    fn link_with(capable: bool) -> MarqueeLink {
+        MarqueeLink {
+            capable: Some(capable),
+            ..MarqueeLink::default()
+        }
+    }
+
+    #[test]
+    fn geometry_motion_with_unchanged_membership_writes_no_tile() {
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        // Band inside item-000 (0,0,16,16) only: the first step selects it.
+        update(
+            &mut document,
+            &items,
+            &mut selection,
+            Rect::new(2, 2, 10, 10),
+        );
+        assert_eq!(selection.selected().len(), 1);
+        let before = document.writes;
+        // Moving and resizing inside the same tile never changes the hit set, so no document write.
+        for step in 0..20 {
+            let rect = Rect::new(2 + step % 3, 2 + step % 2, 10, 10 - step % 4);
+            update(&mut document, &items, &mut selection, rect);
+        }
+        assert_eq!(
+            document.writes, before,
+            "unchanged membership writes nothing"
+        );
+        assert_eq!(selection.selected().len(), 1);
+    }
+
+    #[test]
+    fn membership_change_writes_exactly_the_newly_toggled_tiles() {
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        update(
+            &mut document,
+            &items,
+            &mut selection,
+            Rect::new(2, 2, 10, 10),
+        );
+        let before = document.writes;
+        // x 2..42 hits item-000, item-001 and item-002; only the last two are new.
+        update(
+            &mut document,
+            &items,
+            &mut selection,
+            Rect::new(2, 2, 40, 10),
+        );
+        assert_eq!(selection.selected().len(), 3);
+        assert_eq!(
+            document.writes - before,
+            2,
+            "one write per newly toggled tile"
+        );
+    }
+
+    #[test]
+    fn compositor_band_leaves_the_document_node_untouched() {
+        let mut document = CountingDoc::default();
+        let mut link = link_with(true);
+        let first = Rect::new(0, 0, 50, 50);
+        paint_overlay(&mut document, &mut link, Some(first)).expect("begin");
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 60, 70))).expect("move");
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 70, 90))).expect("move");
+        paint_overlay(&mut document, &mut link, None).expect("end");
+        assert_eq!(
+            document.writes, 0,
+            "compositor-drawn band never writes desktop-selection"
+        );
+        assert!(
+            matches!(link.log.first(), Some(MarqueeWireAction::Begin(r)) if *r == first),
+            "Begin goes over the bus first"
+        );
+        assert!(
+            matches!(link.log.last(), Some(MarqueeWireAction::End)),
+            "End is never deferred"
+        );
+    }
+
+    #[test]
+    fn unchanged_overlay_geometry_is_not_resent_over_the_bus() {
+        let mut document = CountingDoc::default();
+        let mut link = link_with(true);
+        let rect = Rect::new(0, 0, 50, 50);
+        for _ in 0..50 {
+            paint_overlay(&mut document, &mut link, Some(rect)).expect("same rect");
+        }
+        assert_eq!(
+            link.log.len(),
+            1,
+            "only the Begin; identical rects are not re-sent"
+        );
+        assert_eq!(document.writes, 0);
+    }
+
+    #[test]
+    fn fallback_node_still_moves_and_hides_without_capability() {
+        let mut document = CountingDoc::default();
+        let mut link = link_with(false);
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 50, 50))).expect("show");
+        assert_eq!(document.writes, 3, "show, position, size");
+        paint_overlay(&mut document, &mut link, Some(Rect::new(5, 5, 60, 60))).expect("move");
+        assert_eq!(
+            document.writes, 5,
+            "move and resize only; the node stays shown"
+        );
+        paint_overlay(&mut document, &mut link, None).expect("hide");
+        assert_eq!(document.writes, 6, "hide once");
+        paint_overlay(&mut document, &mut link, None).expect("hide again");
+        assert_eq!(document.writes, 6, "a hidden node is not hidden again");
+        assert!(link.log.is_empty(), "no bus traffic without the capability");
+    }
+
+    #[test]
+    fn capability_arriving_after_fallback_hides_the_node_once() {
+        let mut document = CountingDoc::default();
+        let mut link = link_with(false);
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 50, 50))).expect("show");
+        assert!(link.node_visible);
+        link.capable = Some(true);
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 60, 60))).expect("handover");
+        assert_eq!(document.writes, 4, "exactly one hide on handover");
+        assert!(!link.node_visible);
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 70, 70))).expect("band");
+        assert_eq!(
+            document.writes, 4,
+            "no further document writes under the capability"
+        );
     }
 
     fn test_accent() -> UiColor {

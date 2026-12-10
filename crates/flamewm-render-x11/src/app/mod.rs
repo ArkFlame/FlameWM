@@ -428,6 +428,10 @@ pub(crate) struct X11App {
     pub(crate) shadow_images: crate::text_shadow_cache::TextShadowCache,
     /// Window backdrop generation the backbuffer was last painted over (`window_backdrop`).
     pub(crate) window_backdrop_painted: Option<u64>,
+    /// Surface backdrop pixmap the backbuffer was last painted over (`None` when no surface
+    /// backdrop). A region paint may reuse the backbuffer's backdrop only while it matches the
+    /// installed one. Stale values are harmless: every paint records the current pixmap.
+    pub(crate) surface_backdrop_painted: Option<Pixmap>,
     pub(crate) node_backdrops: surface_backdrop::NodeBackdropCache,
     /// Initial stand-alone window stays unmapped until the first complete scene copy.
     initial_map_pending: bool,
@@ -904,6 +908,7 @@ impl X11App {
             shadow_pixmap: None,
             shadow_images: Default::default(),
             window_backdrop_painted: None,
+            surface_backdrop_painted: None,
             window_backdrop: config
                 .backdrop
                 .clone()

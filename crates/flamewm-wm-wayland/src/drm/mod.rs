@@ -856,12 +856,17 @@ fn realtime_offset_now() -> i64 {
 /// (`FrameClock::set_mode`), so the fallback applies until the next real flip.
 fn sync_frame_clock(out: &mut OutputSurface) {
     let vrr_capable = matches!(out.vrr_support, Some(VrrSupport::Supported));
+    let before = out.frame_clock.interval_ns();
     out.frame_clock.set_mode(clock_mode(
         &out.output,
         vrr_capable,
         out.vrr_enabled,
         out.edid_hz,
     ));
+    // A refresh change invalidates the planner's vsync origin and triple-buffer hysteresis.
+    if out.frame_clock.interval_ns() != before {
+        out.pacing = pacing::PacingState::default();
+    }
     // Render budget bounds follow the vblank of the mode the output runs in now (2 ms floor,
     // 2 vblanks ceiling). Samples are kept across a refresh change.
     let interval = Duration::from_nanos(out.frame_clock.interval_ns());
@@ -871,10 +876,15 @@ fn sync_frame_clock(out: &mut OutputSurface) {
 
 /// Feeds one real flip completion into the output's vblank clock. Only a presented flip with
 /// DRM metadata counts; a flip without a monotonic timestamp leaves the clock on its fallback.
-fn feed_frame_clock(out: &mut OutputSurface, vblank: Option<DrmEventMetadata>, observed: Instant) {
+/// Returns the flip timestamp in monotonic ns when it was accepted.
+fn feed_frame_clock(
+    out: &mut OutputSurface,
+    vblank: Option<DrmEventMetadata>,
+    observed: Instant,
+) -> Option<u64> {
     sync_frame_clock(out);
     let Some(meta) = vblank else {
-        return;
+        return None;
     };
     // A realtime stamp is rebased to monotonic with the offset measured once per output.
     let ts_ns = match meta.time {
@@ -890,11 +900,12 @@ fn feed_frame_clock(out: &mut OutputSurface, vblank: Option<DrmEventMetadata>, o
         }
     };
     let Some(ts_ns) = ts_ns.filter(|&ts| ts != 0) else {
-        return;
+        return None;
     };
     // The DRM vblank sequence is 32-bit and wraps: unwrap it against the last accepted flip.
     out.frame_clock.on_flip_u32(meta.sequence, ts_ns);
     out.flip_epoch = Some((observed, ts_ns));
+    Some(ts_ns)
 }
 
 /// Maps a wall instant into the flip clock's timebase through the last observed flip. `None`
@@ -1167,6 +1178,11 @@ struct OutputSurface {
     scanout_rung: Option<ScanoutRung>,
     /// Earliest vblank this output may present; late reschedules never push it out.
     frame_target: Option<Instant>,
+    /// Vblank planner state (`pacing::plan_frame_if_wanted`); restarted when the refresh interval changes.
+    pacing: pacing::PacingState,
+    /// The last paint pass held this output until its render start on the vblank clock. The retry
+    /// timer (`clock_retry_at`) wakes it then; cleared on every paint pass.
+    pacing_wait: bool,
     /// Tracks the one frame whose GPU fence is watched on the loop instead of waited on (Mode A).
     render_fence: FenceTracker,
     /// The calloop source of the watched render fence. `Some` while this output waits for its GPU:
@@ -1823,7 +1839,9 @@ impl Drm {
         // The window whose pixel commits are the only scene request. Read before the scene flag is taken.
         let pixel_window = state.pixel_scene_window();
         // A fast ring that ended or was deferred owes one full scrub paint (taken by the build below).
-        let mut scene_dirty = state.take_scene_dirty() || state.snap_preview.scrub_owed();
+        let mut scene_dirty = state.take_scene_dirty() || state.snap_preview.scrub_owed()
+            // The marquee ring is a scene element (below windows), so a cursor-slice swap would leave it stale.
+            || state.desktop_marquee.is_visible();
         // The bounded damage of that scene paint. A scrub is a whole-scene refresh, so it keeps `None`
         // (every output owed). Read right after `take_scene_dirty`, which is what fills it.
         let mut scene_damage = if state.snap_preview.scrub_owed() {
@@ -2257,6 +2275,15 @@ impl Drm {
                 proposed,
             );
             let first_owed = self.first_frame.queued_count() == 0 && out.frames.dirty;
+            if out.pacing_wait && !self.paused {
+                // Held by the vblank planner: wake at its render start on the clock. Not a failed
+                // paint, so it spends no retry attempt and never escalates.
+                let retry_at = clock_retry_at(out, now)
+                    .or(out.frame_target)
+                    .unwrap_or(now + FRAME_RETRY);
+                owed_targets.push((retry_at, u32::from(out.crtc), out.generation));
+                continue;
+            }
             if owed || first_owed {
                 out.frame_target = target;
                 if out.retry_attempts < MAX_RETRIES {
@@ -2394,7 +2421,10 @@ impl Drm {
         // The cursor path is fixed once the first output decides it; plane permissions are decided
         // per output from that output's fullscreen candidate.
         let cursor_path = state.cursors.path();
+        let now = Instant::now();
         for (index, out) in self.surfaces.iter_mut().enumerate() {
+            // Recomputed on every pass: a stale wait must never reach the retry timer.
+            out.pacing_wait = false;
             // DPMS: a dark CRTC is never rendered, whatever dirty flag a wake left on it. Its power
             // change lands on a later paint, which replans it.
             if asleep.get(index).copied().unwrap_or(false) {
@@ -2405,15 +2435,44 @@ impl Drm {
             if out.render_watch.is_some() {
                 continue;
             }
+            // Under VRR the panel flips when a frame is ready: render on dirty, no predicted grid.
+            let vrr = out.vrr_enabled;
+            let proposed = if vrr {
+                now
+            } else {
+                next_refresh_deadline(
+                    out.last_present.unwrap_or(now),
+                    now,
+                    refresh_interval(&out.output),
+                )
+            };
+            // Only an output owed a paint is planned; an idle output costs nothing here.
+            let wanted = out.frames.dirty && !out.frames.queued && !self.paused;
+            if let Some(flip_now) = flip_clock_now_ns(out, now).filter(|_| wanted && !vrr) {
+                let interval_ns = out.frame_clock.interval_ns().max(1);
+                let input = pacing::PacingInput {
+                    now_ns: flip_now,
+                    refresh_hz: u32::try_from(1_000_000_000 / interval_ns).unwrap_or(u32::MAX),
+                    mode: pacing::PresentationMode::VSync,
+                    present_not_before_ns: None,
+                    last_target_ns: out.frame_target.map_or(0, |t| {
+                        flip_now.saturating_add(saturating_ns(t.saturating_duration_since(now)))
+                    }),
+                    expected_render_ns: saturating_ns(out.render_budget.budget()),
+                    max_pending_frames: 2,
+                    pending: None,
+                };
+                let decision = pacing::plan_frame_if_wanted(&mut out.pacing, input, wanted);
+                if let Some(wait_ns) = pacing::wait_for_render_start(decision, flip_now) {
+                    // Held until its render start; the retry timer wakes it on the vblank clock.
+                    out.frame_target = Some(now + Duration::from_nanos(wait_ns));
+                    out.pacing_wait = true;
+                    continue;
+                }
+            }
             // `Deferred` is not a reason to paint: a frame is still in flight, so this output is
             // re-planned by the vblank that clears `queued`, and painting now would queue over it.
             // `callbacks` is the per-output share of the global callback debt prepared in `paint`.
-            let now = Instant::now();
-            let proposed = next_refresh_deadline(
-                out.last_present.unwrap_or(now),
-                now,
-                refresh_interval(&out.output),
-            );
             let (decision, target) = plan_frame_not_before(
                 out.frames.queued,
                 out.frames.dirty,
@@ -2956,10 +3015,15 @@ impl Drm {
         };
         match disposition {
             VblankDisposition::Presented => {
-                feed_frame_clock(&mut self.surfaces[index], vblank, Instant::now());
+                let presented_ts =
+                    feed_frame_clock(&mut self.surfaces[index], vblank, Instant::now());
                 // Only the flip that completed retires the watchdog and restarts the stall count.
                 {
                     let out = &mut self.surfaces[index];
+                    // Same metadata guard as the vblank clock: no timestamp, no planner origin.
+                    if let Some(ts_ns) = presented_ts {
+                        out.pacing.record_presentation(ts_ns);
+                    }
                     out.recoveries = 0;
                     out.retry_attempts = 0;
                     out.last_present = Some(Instant::now());

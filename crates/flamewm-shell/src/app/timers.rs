@@ -219,8 +219,9 @@ impl ShellLoop {
         // on the control-signal fd, not an X event, so no event route drains
         // them. Drain through the same apply_controls the click path uses, then
         // flush damage: the reactor only redraws dirty surfaces when X events
-        // were pumped on this turn.
-        if self.shell.has_pending_controls() {
+        // were pumped on this turn. A pending switcher snapshot counts too: the
+        // reactor wakes on the control fd, and tick_switcher below paints it.
+        if self.shell.has_pending_controls() || self.shell.has_pending_switcher() {
             self.apply_controls(runtime)?;
             runtime.redraw_dirty()?;
         }

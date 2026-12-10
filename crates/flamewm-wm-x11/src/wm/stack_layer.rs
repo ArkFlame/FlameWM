@@ -62,7 +62,7 @@ impl<C: Connection> Wm<'_, C> {
     /// Restacks only the frames that sit outside their layer. Below frames go directly under the
     /// lowest normal or above frame (never under the desktop), Above frames go to the top.
     pub(super) fn enforce_stack_layers(&mut self) -> Result<(), ReplyError> {
-        if self.stack_layers.is_empty() {
+        if self.stack_layers.is_empty() && !self.switcher.is_open() {
             return self.raise_reveal_strips();
         }
         workspace_counters().query_tree.increment();
@@ -81,6 +81,7 @@ impl<C: Connection> Wm<'_, C> {
     ) -> Result<bool, ReplyError> {
         if self.stack_layers.is_empty() {
             self.raise_reveal_strips()?;
+            self.lift_switcher_cards()?;
             return Ok(false);
         }
         let ordered: Vec<(Window, Option<StackLayer>)> = tree
@@ -93,6 +94,7 @@ impl<C: Connection> Wm<'_, C> {
             .collect();
         if !layers_misplaced(&ordered) {
             self.raise_reveal_strips()?;
+            self.lift_switcher_cards()?;
             return Ok(false);
         }
         let anchor = ordered
@@ -124,6 +126,7 @@ impl<C: Connection> Wm<'_, C> {
             }
         }
         self.raise_reveal_strips()?;
+        self.lift_switcher_cards()?;
         Ok(restacked)
     }
 }
@@ -184,6 +187,18 @@ impl<C: Connection> Wm<'_, C> {
             types.contains(&self.atoms.net_wm_window_type_notification),
             state.contains(&self.atoms.net_wm_state_above),
         )
+    }
+
+    /// Re-lifts the switcher card after any restack while a session is open. Reads a fresh root
+    /// tree: the caller's snapshot may predate the restack, and the strips raised last can sit
+    /// above a card. Costs nothing while the switcher is closed.
+    pub(super) fn lift_switcher_cards(&mut self) -> Result<(), ReplyError> {
+        if !self.switcher.is_open() {
+            return Ok(());
+        }
+        workspace_counters().query_tree.increment();
+        let tree = self.conn.query_tree(self.screen().root)?.reply()?;
+        self.raise_switcher_cards(&tree).map(|_| ())
     }
 
     /// While a switcher session is open, lifts the switcher card above fullscreen and other
@@ -272,6 +287,18 @@ mod stack_layer_tests {
     fn card_below_a_fullscreen_frame_is_raised() {
         let stack = [entry(1, true), entry(2, false)];
         assert_eq!(cards_to_raise(&stack), vec![1]);
+    }
+
+    #[test]
+    fn card_under_a_fullscreen_frame_after_a_below_restack_is_raised() {
+        // Stack after an enforce pass: Below frame, card, normal frame, fullscreen frame on top.
+        let stack = [
+            entry(1, false),
+            entry(2, true),
+            entry(3, false),
+            entry(4, false),
+        ];
+        assert_eq!(cards_to_raise(&stack), vec![2]);
     }
 
     #[test]

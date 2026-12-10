@@ -307,6 +307,9 @@ pub(crate) struct RegionInput<'a> {
     /// A surface or window backdrop that changed since the backbuffer was painted, or an active
     /// clip stack, samples beyond the region.
     pub(crate) backdrops: bool,
+    /// No surface backdrop, or the installed one is the pixmap the backbuffer was painted over.
+    /// A changed surface backdrop samples beyond the region, so it forces Full like `backdrops`.
+    pub(crate) surface_backdrop_unchanged: bool,
     /// The window backdrop is unchanged since the backbuffer was painted, so translucent fills
     /// may take the region path over it.
     pub(crate) translucent: bool,
@@ -336,6 +339,9 @@ pub(crate) fn plan_region_paint(input: RegionInput<'_>) -> RedrawPlan {
     }
     if input.backdrops {
         return full("backdrop_or_clip");
+    }
+    if !input.surface_backdrop_unchanged {
+        return full("surface_backdrop_changed");
     }
     if input.full_latched {
         return full("full_latched");
@@ -500,13 +506,18 @@ pub(crate) fn region_paint_enabled(desktop_role: bool, override_value: Option<&s
 }
 
 /// Whether translucent fills and images may take the region path. A window backdrop snapshot that
-/// is absent or unchanged, and no surface backdrop, means nothing outside the window is sampled.
+/// is absent or unchanged, and a surface backdrop that is absent or unchanged, means nothing
+/// outside the region is sampled differently from the backbuffer's last paint. Region paints
+/// restore the backdrop per region before replaying commands (`RegionOp::RestoreBackdrop`), so the
+/// blend under each region equals the full paint's.
 pub(crate) fn region_translucent(
     window_backdrop_present: bool,
     window_backdrop_unchanged: bool,
     surface_backdrop_present: bool,
+    surface_backdrop_unchanged: bool,
 ) -> bool {
-    (!window_backdrop_present || window_backdrop_unchanged) && !surface_backdrop_present
+    (!window_backdrop_present || window_backdrop_unchanged)
+        && (!surface_backdrop_present || surface_backdrop_unchanged)
 }
 
 /// One premultiplied RGBA pixel. A straight colour is premultiplied once by its coverage, then
@@ -1142,6 +1153,7 @@ mod region_tests {
             enabled: true,
             viewport_unchanged: true,
             backdrops: false,
+            surface_backdrop_unchanged: true,
             translucent: true,
             interaction_only: true,
             full_latched: true,
@@ -1372,6 +1384,63 @@ mod region_tests {
         assert!(region.area() * 5 < (VIEW.0 * VIEW.1) as u64);
     }
 
+    /// Hovering a translucent tray item over an unchanged blurred panel backdrop repaints only its
+    /// rect: each region restores the surface backdrop before the commands replay, so the blend
+    /// under the hover equals the full paint's. Before this gate the surface backdrop forced Full.
+    #[test]
+    fn hover_over_translucent_tray_item_repaints_only_its_region() {
+        let panel = |hover_alpha: u8| {
+            vec![
+                fill(0.0, 0.0, 200.0, 40.0, 255),
+                fill(150.0, 5.0, 30.0, 30.0, hover_alpha),
+            ]
+        };
+        let old = panel(16);
+        let new = panel(64);
+        let input = RegionInput {
+            old: Some(&old),
+            new: &new,
+            scale: 1.0,
+            viewport: VIEW,
+            enabled: true,
+            viewport_unchanged: true,
+            backdrops: false,
+            surface_backdrop_unchanged: true,
+            translucent: region_translucent(false, false, true, true),
+            interaction_only: true,
+            full_latched: false,
+            base_valid: true,
+        };
+        let RedrawPlan::Region(region) = plan_region_paint(input) else {
+            panic!("translucent hover over unchanged surface backdrop must take the region path");
+        };
+        assert_eq!((region.x, region.y), (148, 3));
+        assert!(region.area() * 5 < (VIEW.0 * VIEW.1) as u64);
+    }
+
+    /// Negative: the same hover after the surface backdrop changed samples pixels the region does
+    /// not cover, so the plan stays Full.
+    #[test]
+    fn hover_over_translucent_tray_item_with_changed_backdrop_repaints_full() {
+        let old = vec![fill(150.0, 5.0, 30.0, 30.0, 16)];
+        let new = vec![fill(150.0, 5.0, 30.0, 30.0, 64)];
+        let input = RegionInput {
+            old: Some(&old),
+            new: &new,
+            scale: 1.0,
+            viewport: VIEW,
+            enabled: true,
+            viewport_unchanged: true,
+            backdrops: false,
+            surface_backdrop_unchanged: false,
+            translucent: region_translucent(false, false, true, false),
+            interaction_only: true,
+            full_latched: false,
+            base_valid: true,
+        };
+        assert_eq!(plan_region_paint(input), RedrawPlan::Full);
+    }
+
     /// A marquee overlay that grows by one column per tick covers its old and new extent only.
     #[test]
     fn marquee_growth_repaints_old_and_new_extent_only() {
@@ -1397,6 +1466,7 @@ mod region_tests {
             enabled: true,
             viewport_unchanged: true,
             backdrops: false,
+            surface_backdrop_unchanged: true,
             translucent: true,
             interaction_only: true,
             full_latched: false,
@@ -1435,6 +1505,7 @@ mod region_tests {
             enabled: true,
             viewport_unchanged: true,
             backdrops: false,
+            surface_backdrop_unchanged: true,
             translucent: true,
             interaction_only: false,
             full_latched: false,
@@ -1677,6 +1748,7 @@ mod region_tests {
                 enabled: true,
                 viewport_unchanged: true,
                 backdrops: false,
+                surface_backdrop_unchanged: true,
                 translucent: true,
                 interaction_only: true,
                 full_latched: false,
@@ -1814,6 +1886,7 @@ mod region_tests {
             enabled: true,
             viewport_unchanged: true,
             backdrops: false,
+            surface_backdrop_unchanged: true,
             translucent,
             interaction_only: false,
             full_latched: false,
@@ -2627,15 +2700,25 @@ mod tests {
     #[test]
     fn translucent_gate_admits_desktop_without_window_backdrop() {
         assert!(
-            region_translucent(false, false, false),
+            region_translucent(false, false, false, false),
             "no backdrop: desktop marquee"
         );
-        assert!(region_translucent(true, true, false), "unchanged backdrop");
         assert!(
-            !region_translucent(true, false, false),
+            region_translucent(true, true, false, false),
+            "unchanged window backdrop"
+        );
+        assert!(
+            !region_translucent(true, false, false, false),
             "changed backdrop samples outside"
         );
-        assert!(!region_translucent(false, false, true), "surface backdrop");
+        assert!(
+            !region_translucent(false, false, true, false),
+            "changed surface backdrop"
+        );
+        assert!(
+            region_translucent(false, false, true, true),
+            "unchanged surface backdrop: region restores it per rect"
+        );
     }
 
     #[test]

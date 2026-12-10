@@ -33,6 +33,10 @@ impl<C: Connection> Wm<'_, C> {
                 if let Some(client) = self.client_for(event.window) {
                     self.note_client_gone_for_desktop_mode();
                     self.unmanage(client, false)?;
+                    // A destroyed window must leave an open switcher now, not on the next pump turn.
+                    if self.switcher.is_open() {
+                        self.prune_switcher_gone();
+                    }
                 }
                 self.publish_workspace_metadata()?;
             }
@@ -68,11 +72,12 @@ impl<C: Connection> Wm<'_, C> {
             Event::KeyRelease(event) => self.handle_key_release(event)?,
             Event::FocusOut(event) => {
                 self.super_tap.focus_lost();
-                // Focus moved away from the WM's own choice while the switcher was open (a client
-                // raised itself): close without a target. Grab-mode FocusOut from our keyboard grab
-                // is NotifyGrab, not NotifyNormal, and must not close the switcher.
+                // A client took focus while the switcher was open. Only focus landing outside the
+                // listed windows closes it (`switcher_focus_moved`); a listed or no-window target
+                // keeps the session. Grab-mode FocusOut from our keyboard grab is NotifyGrab, not
+                // NotifyNormal, and is ignored here.
                 if self.switcher.is_open() && u8::from(event.mode) == u8::from(NotifyMode::NORMAL) {
-                    self.switcher_cancel()?;
+                    self.switcher_focus_moved()?;
                 }
             }
             // The root never selects core motion (hot corners use XI raw motion); a root motion
@@ -372,6 +377,9 @@ impl<C: Connection> Wm<'_, C> {
     /// Alt+Tab: focuses the topmost visible normal client other than the active one. Focus
     /// raises the target, so the next press returns to the previous window.
     fn switch_window(&mut self) -> Result<(), ReplyError> {
+        if self.session_is_locked() {
+            return Ok(());
+        }
         let tree = self.conn.query_tree(self.screen().root)?.reply()?;
         // `children` is bottom-to-top; walk it topmost-first without materialising the stack.
         let target = switch_target(
@@ -580,6 +588,10 @@ impl<C: Connection> Wm<'_, C> {
                     self.atoms.session_locked,
                     || locked_now,
                 );
+                // The lock engaged: an open switcher closes without a target.
+                if locked_now && self.switcher.is_open() {
+                    self.switcher_cancel()?;
+                }
             }
             if atom == self.atoms.net_current_desktop {
                 // Our own publish echoes back here after the snapshot was already
@@ -855,6 +867,12 @@ impl<C: Connection> Wm<'_, C> {
             .ok()
             .as_ref()
             .and_then(typed_cardinal_first)
+    }
+
+    /// True while the session lock is engaged (root lock property set to 1). The switcher never
+    /// opens, lists titles or switches windows under it.
+    pub(super) fn session_is_locked(&self) -> bool {
+        self.read_typed_root_cardinal(self.screen().root, self.atoms.session_locked) == Some(1)
     }
 
     fn is_maximize_atom(&self, atom: Atom) -> bool {

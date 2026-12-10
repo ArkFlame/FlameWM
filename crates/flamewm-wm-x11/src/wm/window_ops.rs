@@ -72,9 +72,8 @@ impl<C: Connection> Wm<'_, C> {
         };
         let mut restacked = false;
         if let Some(tree) = tree.as_ref() {
+            // Enforcing the layers also re-lifts an open switcher card (`lift_switcher_cards`).
             restacked = self.enforce_stack_layers_from_tree(tree)?;
-            // The raised frame may now sit above an open switcher card: lift the card again.
-            self.raise_switcher_cards(tree)?;
         } else {
             // focus_hover never restacks: only reveal strips are raised, as before.
             self.raise_reveal_strips()?;

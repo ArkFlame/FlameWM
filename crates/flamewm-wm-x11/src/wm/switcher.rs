@@ -105,6 +105,20 @@ pub(crate) fn chord_held(held: u16) -> bool {
     held & !(MOD_LOCK | MOD_NUM_LOCK) & CHORD_MODS != 0
 }
 
+/// The switcher may open only while the session is unlocked.
+pub(crate) fn lock_permits_switcher(locked: bool) -> bool {
+    !locked
+}
+
+/// Whether a focus move while the switcher is open keeps the session. Focus on a listed window
+/// keeps it, and so does focus on no window (`None` or `PointerRoot`); focus on any other window
+/// means a client took focus outside the list, which closes the session without a target.
+pub(crate) fn focus_keeps_session(windows: &[Window], focus: Window) -> bool {
+    const FOCUS_NONE: Window = 0;
+    const FOCUS_POINTER_ROOT: Window = 1;
+    focus == FOCUS_NONE || focus == FOCUS_POINTER_ROOT || windows.contains(&focus)
+}
+
 /// Whether the WM owns the keyboard while the switcher is open.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyboardHold {
@@ -257,7 +271,16 @@ impl Switcher {
         let session = self.session.as_mut().expect("checked above");
         session.selected = highlighted
             .and_then(|id| session.windows.iter().position(|&known| known == id))
-            .unwrap_or_else(|| old_selected.min(session.windows.len() - 1));
+            .unwrap_or_else(|| {
+                let clamped = old_selected.min(session.windows.len() - 1);
+                // A lost highlight never lands on the Desktop row while a real window is listed:
+                // the row is last, so the nearest real window above it takes the highlight.
+                if session.windows[clamped] == DESKTOP_ENTRY && clamped > 0 {
+                    clamped - 1
+                } else {
+                    clamped
+                }
+            });
         PruneOutcome::Changed
     }
 }
@@ -466,6 +489,14 @@ pub(crate) fn carry_pixels(previous: Option<&ControlSignal>, entries: &mut [Swit
 impl<C: Connection> Wm<'_, C> {
     /// Alt+Tab press. Opens the switcher on the first press, steps it on later ones.
     pub(super) fn switcher_step(&mut self, step: Step) -> Result<(), ReplyError> {
+        // Both key feeds land here: a locked session never opens or steps the switcher.
+        if !lock_permits_switcher(self.session_is_locked()) {
+            return if self.switcher.is_open() {
+                self.switcher_cancel()
+            } else {
+                Ok(())
+            };
+        }
         if self.switcher.is_open() {
             self.switcher.advance(step);
         } else {
@@ -520,6 +551,23 @@ impl<C: Connection> Wm<'_, C> {
         };
         self.switcher.set_hold(hold);
         Ok(())
+    }
+
+    /// A client moved focus while the session is open (NotifyNormal FocusOut). Closes the session
+    /// only when the focus target is outside the listed windows; the WM never moves focus itself
+    /// while the switcher is open, so a listed target is a self-activating client and keeps it.
+    pub(super) fn switcher_focus_moved(&mut self) -> Result<(), ReplyError> {
+        let Some((windows, _)) = self.switcher.view() else {
+            return Ok(());
+        };
+        let windows = windows.to_vec();
+        let focus = self.conn.get_input_focus()?.reply()?.focus;
+        // A focus on an input child or frame counts as its client.
+        let focus = self.client_for(focus).unwrap_or(focus);
+        if focus_keeps_session(&windows, focus) {
+            return Ok(());
+        }
+        self.switcher_cancel()
     }
 
     /// Retries a refused switcher grab. Runs on key release, when the passive grab that refused
@@ -582,9 +630,15 @@ impl<C: Connection> Wm<'_, C> {
             },
             |cookie| cookie.reply().ok().map(|g| (g.width, g.height)),
         );
+        // Titles never leave the WM while the session is locked.
+        let locked = self.session_is_locked();
         let mut entries = Vec::with_capacity(windows.len());
         for (index, window) in windows.iter().enumerate() {
             let mut entry = self.switcher_entry(*window);
+            if locked {
+                entry.title = String::new();
+                entry.app_id = String::new();
+            }
             if index < thumb_count && *window != DESKTOP_ENTRY {
                 let geom = geoms.get(index).copied().flatten();
                 entry.thumb = self.switcher_thumb(*window, geom);
@@ -813,7 +867,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// Drops windows unmanaged while the switcher is open. Returns `false` once the session has
     /// closed (no real window left), so the caller stops working on it. Publishes only on change.
-    fn prune_switcher_gone(&mut self) -> bool {
+    pub(super) fn prune_switcher_gone(&mut self) -> bool {
         let clients = &self.clients;
         match self.switcher.prune(|window| clients.contains_key(&window)) {
             PruneOutcome::Unchanged => true,
@@ -1061,6 +1115,58 @@ mod tests {
         switcher.cancel();
         assert!(!switcher.is_open());
         assert_eq!(switcher.commit(), None);
+    }
+
+    #[test]
+    fn focus_on_a_listed_window_keeps_the_session() {
+        // A self-activating client that is in the list keeps the card open.
+        assert!(focus_keeps_session(&[0x10, 0x20, DESKTOP_ENTRY], 0x20));
+        // No window at all (None or PointerRoot) is not a client taking focus.
+        assert!(focus_keeps_session(&[0x10], 0));
+        assert!(focus_keeps_session(&[0x10], 1));
+    }
+
+    #[test]
+    fn focus_on_an_unlisted_window_closes_the_session() {
+        assert!(!focus_keeps_session(&[0x10, 0x20, DESKTOP_ENTRY], 0x99));
+    }
+
+    #[test]
+    fn locked_session_refuses_to_open() {
+        assert!(!lock_permits_switcher(true));
+        assert!(lock_permits_switcher(false));
+    }
+
+    #[test]
+    fn pending_hold_commits_on_alt_release_and_escape_cancels() {
+        // Refused grab (Pending): the raw Alt release commits the highlighted window.
+        let mut switcher = Switcher::default();
+        switcher.open(vec![0x10, 0x20], Step::Next);
+        switcher.set_hold(KeyboardHold::Pending);
+        assert!(!chord_held(0), "the released chord ends the session");
+        assert_eq!(switcher.commit(), Some(0x20));
+        assert_eq!(switcher.take_hold(), KeyboardHold::Pending);
+
+        // Escape with the same Pending hold closes without a target.
+        let mut switcher = Switcher::default();
+        switcher.open(vec![0x10, 0x20], Step::Next);
+        switcher.set_hold(KeyboardHold::Pending);
+        switcher.cancel();
+        assert!(!switcher.is_open());
+        assert_eq!(switcher.commit(), None);
+        assert_eq!(switcher.take_hold(), KeyboardHold::Pending);
+    }
+
+    #[test]
+    fn destroyed_highlighted_window_clamps_off_the_desktop_row() {
+        // List [10, 20, 30, Desktop]; open highlights 20, one more press highlights 30. 30 is
+        // destroyed: the clamp would land on the Desktop row, so the highlight moves to 20 instead.
+        let mut switcher = Switcher::default();
+        switcher.open(switcher_list(vec![0x10, 0x20, 0x30]), Step::Next);
+        switcher.advance(Step::Next);
+        assert_eq!(switcher.prune(|w| w != 0x30), PruneOutcome::Changed);
+        assert_eq!(switcher.view(), Some((&[0x10, 0x20, DESKTOP_ENTRY][..], 1)));
+        assert_eq!(switcher.commit(), Some(0x20));
     }
 
     #[test]

@@ -239,6 +239,7 @@ impl<C: Connection> Wm<'_, C> {
             emit_configure_summary();
             if let Some((frame, mode, sibling)) = stack {
                 self.restack(frame, mode, sibling)?;
+                self.lift_switcher_cards()?;
                 self.publish_client_list()?;
             }
             return Ok(());
@@ -318,6 +319,7 @@ impl<C: Connection> Wm<'_, C> {
         emit_configure_summary();
         if let Some((frame, mode, sibling)) = stack {
             self.restack(frame, mode, sibling)?;
+            self.lift_switcher_cards()?;
             self.publish_client_list()?;
         }
         Ok(())

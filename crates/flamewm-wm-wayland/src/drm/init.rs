@@ -442,7 +442,10 @@ pub(super) fn init_backend(
     let waker_drm = Rc::clone(&drm);
     let idle = handle.clone();
     let paint_queued = Rc::new(std::cell::Cell::new(false));
-    handle.insert_source(ping_source, move |(), (), _state| {
+    handle.insert_source(ping_source, move |(), (), state| {
+        // Clear the coalescing flag before anything else in this dispatch. A ping raised from here
+        // on writes the pipe again, so no wake is lost to a flag that was still set.
+        state.clear_drm_ping();
         if !paint_queued.replace(true) {
             let queued = Rc::clone(&paint_queued);
             let drm_idle = Rc::clone(&waker_drm);

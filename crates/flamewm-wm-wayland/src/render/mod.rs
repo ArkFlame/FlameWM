@@ -892,6 +892,30 @@ mod client_run_tests {
     }
 }
 
+#[cfg(test)]
+mod marquee_slot_tests {
+    use super::{Layer, marquee_in_scene, marquee_slot_starts};
+
+    #[test]
+    fn a_locked_session_draws_no_rubber_band() {
+        assert!(marquee_in_scene(true, false));
+        assert!(!marquee_in_scene(true, true), "locked => none");
+        assert!(!marquee_in_scene(false, false));
+    }
+
+    #[test]
+    fn the_band_starts_at_wallpaper_or_desktop_and_never_before_panels() {
+        // Wallpaper layer and the desktop unmanaged surface start the band's slot.
+        assert!(marquee_slot_starts(Some(Layer::Background), None));
+        assert!(marquee_slot_starts(None, Some(true)));
+        // Overlay/Top/Bottom panels and ordinary (non-below) unmanaged windows come earlier in the walk.
+        assert!(!marquee_slot_starts(Some(Layer::Overlay), None));
+        assert!(!marquee_slot_starts(Some(Layer::Top), None));
+        assert!(!marquee_slot_starts(Some(Layer::Bottom), None));
+        assert!(!marquee_slot_starts(None, Some(false)));
+    }
+}
+
 /// Appends the frame's scene elements to `out`, so a frame builder keeps one element buffer instead of
 /// allocating a second Vec and copying every element into it on each painted frame.
 pub fn build_elements_into(state: &State, renderer: &mut GlowRenderer, out: &mut Vec<Elem>) {
@@ -916,12 +940,30 @@ pub fn append_snap_preview(state: &State, renderer: &mut GlowRenderer, out: &mut
     if state.snap_preview.fast() {
         out.extend(state.snap_preview.elements(renderer, state.output_scale()));
     }
-    // The desktop rubber band is always a cursor-slice overlay: its damage is its own rect.
-    out.extend(state.desktop_marquee.elements(
-        renderer,
-        state.output_scale(),
-        crate::marquee::desktop_origin(state),
-    ));
+}
+
+/// Whether the desktop rubber band is drawn this frame: shown, and never under the session lock.
+fn marquee_in_scene(shown: bool, locked: bool) -> bool {
+    shown && !locked
+}
+
+/// Whether a scene owner starts the desktop layer, the first point the rubber band may be drawn at.
+/// Bottom panels are emitted before it, so they stay above the band; wallpaper and desktop icons
+/// come at or after it, so they stay below it. Every window, popup and Top/overlay panel precedes it.
+fn marquee_slot_starts(layer: Option<Layer>, below: Option<bool>) -> bool {
+    layer == Some(Layer::Background) || below == Some(true)
+}
+
+/// Whether `item` is where the desktop rubber band goes (see [`marquee_slot_starts`]).
+fn marquee_slot_at(item: &crate::scene::SceneItem, state: &State) -> bool {
+    use crate::scene::SceneItem;
+    match item {
+        SceneItem::Layer { surface, .. } => marquee_slot_starts(Some(surface.layer()), None),
+        SceneItem::Unmanaged(index) => {
+            marquee_slot_starts(None, state.unmanaged.get(*index).map(|entry| entry.below))
+        }
+        _ => false,
+    }
 }
 
 /// Elements for `items` in front-to-back order. `capture` builds the scene under a Dock backdrop:
@@ -1220,8 +1262,23 @@ fn scene_elements_with(
             if popup_tiles.capacity() > MAX_POPUP_TILE_CAPACITY {
                 popup_tiles.shrink_to(MAX_POPUP_TILE_CAPACITY);
             }
-            let mut append =
-                |item: SceneItem| match item {
+            // The desktop rubber band joins the scene at the desktop layer (inside the walk, so it is
+            // above the wallpaper and icons and below every window, panel and popup).
+            let mut marquee_pending =
+                marquee_in_scene(state.desktop_marquee.is_visible(), state.session_locked);
+            let marquee_elements = |renderer: &mut GlowRenderer, out: &mut Vec<Elem>| {
+                out.extend(state.desktop_marquee.elements(
+                    renderer,
+                    scale,
+                    crate::marquee::desktop_origin(state),
+                ));
+            };
+            let mut append = |item: SceneItem| {
+                if marquee_pending && marquee_slot_at(&item, state) {
+                    marquee_pending = false;
+                    marquee_elements(renderer, out);
+                }
+                match item {
                     SceneItem::Layer { surface, origin } => {
                         // `walk_front_to_back` holds the layer-map guard while it visits, so read the origin
                         // it already resolved instead of calling `layer_map_for_output` again here.
@@ -1470,8 +1527,12 @@ fn scene_elements_with(
                                 out.push(element);
                             }
                             // The blurred desktop goes beneath the bar (front-to-back order: after it).
-                            if let Some(backdrop) =
-                                decorations.titlebar_backdrop(renderer, id, titlebar, scale)
+                            // Never while capturing: the backdrop would sample the previous capture into itself.
+                            if let Some(backdrop) = (!capture)
+                                .then(|| {
+                                    decorations.titlebar_backdrop(renderer, id, titlebar, scale)
+                                })
+                                .flatten()
                             {
                                 out.push(backdrop);
                             }
@@ -1481,11 +1542,15 @@ fn scene_elements_with(
                         // lower windows are fully behind it.
                         collect_occluders(&out[first..], scale, &mut occluders);
                     }
-                };
+                }
+            };
             walk(&mut append);
             drop(append);
             // No desktop item came after the last window: the held popup tiles sit at the bottom.
             out.append(&mut *popup_tiles);
+            if marquee_pending {
+                marquee_elements(renderer, out);
+            }
             if state.blue_light_intensity > 0 {
                 // The amber veil covers the whole output and sits last, so it warms every layer the
                 // compositor draws, including docks and XWayland clients. This is the Wayland stand-in for
@@ -1662,6 +1727,8 @@ fn render_into(
                         && cache.cursor_len <= cache.elements.len()
                         && state.dump.is_none()
                         && state.screencopy_pending.is_empty()
+                        // The band is inside the scene now: a cached list may not hold a stale ring.
+                        && !state.desktop_marquee.is_visible()
                 });
                 // The sweep walks every tracked surface, so it runs only when the scene is really
                 // rebuilt; a cursor-only paint draws the cached list and cannot see a dead key.
@@ -1833,7 +1900,11 @@ fn render_into(
     crate::presentation_scale::presented(feedback, &state.output);
     send_frame_callbacks(state);
     lap.mark(stage_timers::Stage::Callbacks);
-    if let Some((cursor_len, generation, scale)) = cache_key {
+    // A list built while the rubber band is shown holds its ring: never cache it, so a later hide
+    // rebuilds instead of reusing a stale ring.
+    if let Some((cursor_len, generation, scale)) =
+        cache_key.filter(|_| !state.desktop_marquee.is_visible())
+    {
         WINIT_SCENE.with(|slot| {
             *slot.borrow_mut() = Some(SceneCache {
                 generation,

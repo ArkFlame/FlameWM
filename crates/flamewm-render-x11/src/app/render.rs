@@ -319,6 +319,13 @@ impl X11App {
                 self.surface_backdrop.is_some() || self.window_backdrop_pixmap.is_some(),
             );
             let previous = self.cached_paint.take();
+            // The installed surface backdrop is the pixmap the backbuffer was last painted over. A
+            // region paint restores it per rect (RegionOp::RestoreBackdrop), so only a swapped
+            // pixmap, not its mere presence, forces Full.
+            let surface_backdrop_unchanged = self
+                .surface_backdrop
+                .as_ref()
+                .is_none_or(|backdrop| self.surface_backdrop_painted == Some(backdrop.pixmap));
             let plan_input = RegionInput {
                 old: previous.as_ref().map(|cached| cached.commands.as_slice()),
                 new: &fresh,
@@ -330,15 +337,16 @@ impl X11App {
                 viewport_unchanged: previous_key.is_some_and(|key| {
                     key.viewport == (self.width, self.height) && key.scale_bits == scale.to_bits()
                 }),
-                backdrops: self.surface_backdrop.is_some()
-                    || (self.window_backdrop_pixmap.is_some() && !backdrop_unchanged)
+                backdrops: (self.window_backdrop_pixmap.is_some() && !backdrop_unchanged)
                     || !self.clip_stack.is_empty(),
+                surface_backdrop_unchanged,
                 // No window backdrop snapshot means nothing outside the window is sampled, so a
                 // translucent fill or image blends only over what the region repaint redraws.
                 translucent: region_translucent(
                     self.window_backdrop_pixmap.is_some(),
                     backdrop_unchanged,
                     self.surface_backdrop.is_some(),
+                    surface_backdrop_unchanged,
                 ),
                 interaction_only,
                 full_latched: force_full,
@@ -464,6 +472,10 @@ impl X11App {
             .record(used, (self.width, self.height), visits, true);
         log_redraw_counters(&self.render_counters);
         self.record_window_backdrop_painted();
+        self.surface_backdrop_painted = self
+            .surface_backdrop
+            .as_ref()
+            .map(|backdrop| backdrop.pixmap);
         write_redraw_finish(&mut self.region_base_valid, used);
         self.region_plan_base_valid = planning_base_after_paint(used);
         Ok(())

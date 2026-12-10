@@ -72,6 +72,13 @@ impl ShellRuntime {
         !self.controls.is_empty()
     }
 
+    /// True when a switcher snapshot awaits `tick_switcher`. Not a control, so it stays out of
+    /// `needs_output_pointer`; the tick treats it as pending work so damage is flushed on that turn.
+    #[must_use]
+    pub fn has_pending_switcher(&self) -> bool {
+        self.switcher.is_some()
+    }
+
     /// Takes the pending Alt+Tab switcher snapshot, if one arrived since the last tick.
     pub fn take_switcher_frame(&mut self) -> Option<crate::switcher::SwitcherFrame> {
         self.switcher.take()

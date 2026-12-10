@@ -182,6 +182,38 @@ fn window_snapshot_signal_applies_without_fetch() {
 }
 
 #[test]
+fn switcher_signal_is_pending_work_until_taken() {
+    let mut runtime = ShellRuntime::default();
+    assert!(!runtime.has_pending_switcher());
+    runtime.mark_signal(&ControlSignal::WindowSwitcherChanged {
+        open: true,
+        immediate: false,
+        selected: 0,
+        entries: Vec::new(),
+    });
+    assert!(runtime.has_pending_switcher());
+    assert!(!runtime.has_pending_controls());
+    assert!(runtime.take_switcher_frame().is_some());
+    assert!(!runtime.has_pending_switcher());
+}
+
+#[test]
+fn switcher_step_replaces_pending_frame_with_new_selection() {
+    let mut runtime = ShellRuntime::default();
+    for selected in [0, 1] {
+        runtime.mark_signal(&ControlSignal::WindowSwitcherChanged {
+            open: true,
+            immediate: true,
+            selected,
+            entries: Vec::new(),
+        });
+    }
+    let frame = runtime.take_switcher_frame().expect("one latest frame");
+    assert_eq!(frame.selected, 1);
+    assert!(!runtime.has_pending_switcher());
+}
+
+#[test]
 fn legacy_window_revision_signal_sets_no_flag() {
     let mut runtime = ShellRuntime::default();
     runtime.mark_signal(&ControlSignal::WindowsChanged { revision: 9 });

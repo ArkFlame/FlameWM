@@ -7,11 +7,11 @@
 //! vblank divisor is `1e12 / mHz`; here refresh is whole Hz, so the divisor is
 //! `1e9 / Hz`.
 //!
-//! Wiring into the DRM render loop is a separate hunk; see
-//! `docs/fusion/hunks/drm-pacing-mod.md`.
+//! Wired into the DRM paint loop through `plan_frame_if_wanted` and `wait_for_render_start`;
+//! `PacingState::record_presentation` runs on each accepted flip.
 
-// Until the hunk in docs/fusion/hunks/drm-pacing-mod.md lands, nothing calls
-// into this module outside tests.
+// Some variants and fields (`Async`, `AdaptiveSync`, `AdaptiveAsync`, `PendingFrame`) have no
+// constructor yet: the VRR path renders on dirty and never plans, and nothing tracks a pending frame.
 #![allow(dead_code)]
 
 /// Mirrors KWin's `PresentationMode`.
@@ -199,9 +199,47 @@ pub(crate) fn plan_frame_if_wanted(
     }
 }
 
+/// Paint-loop gate: how long an output must wait before its render can start, or `None` when it may
+/// paint now. Only a reschedule whose render start is still in the future waits; `None` decisions
+/// (nothing wanted) and past render starts paint immediately.
+pub(crate) fn wait_for_render_start(decision: Option<Decision>, now_ns: u64) -> Option<u64> {
+    match decision {
+        Some(Decision::Reschedule(t)) if t.render_start_ns > now_ns => {
+            Some(t.render_start_ns - now_ns)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_gate_only_waits_for_a_future_render_start() {
+        let t = |render_start_ns| {
+            Some(Decision::Reschedule(FrameTiming {
+                present_at_ns: render_start_ns + 1_000,
+                render_start_ns,
+                present_not_before_ns: 0,
+            }))
+        };
+        assert_eq!(wait_for_render_start(t(1_500), 1_000), Some(500));
+        assert_eq!(wait_for_render_start(t(1_000), 1_000), None);
+        assert_eq!(wait_for_render_start(t(900), 1_000), None);
+        assert_eq!(wait_for_render_start(None, 1_000), None);
+        let keep = Some(Decision::KeepExisting {
+            present_not_before_ns: 5,
+        });
+        assert_eq!(wait_for_render_start(keep, 1_000), None);
+    }
+
+    #[test]
+    fn idle_gate_plans_nothing_and_never_waits() {
+        let mut st = PacingState::default();
+        let decision = plan_frame_if_wanted(&mut st, base(1_000), false);
+        assert_eq!(wait_for_render_start(decision, 1_000), None);
+    }
 
     const HZ: u32 = 60;
     const VBLANK: u64 = 1_000_000_000 / 60; // 16_666_666

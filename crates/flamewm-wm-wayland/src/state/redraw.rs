@@ -334,11 +334,21 @@ impl State {
         }
     }
 
-    /// Pings the tty backend; a closed source only reports an error, which is nothing the
-    /// compositor can act on. The ping coalesces in the kernel.
+    /// Clear hook for the tty ping source callback. It must run before the callback dispatches,
+    /// so a ping raised during dispatch sees the flag down and writes the pipe again.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub(crate) fn clear_drm_ping(&self) {
+        DRM_PING_GATE.clear();
+    }
+
+    /// Pings the tty backend, but only on the edge where no ping is already outstanding. The ping
+    /// source callback clears the gate before it dispatches, so a request raised during dispatch
+    /// writes again. A closed source only reports an error, which is nothing the compositor can act on.
     fn ping_drm(&self) {
         if let Some(waker) = self.drm_waker.as_ref() {
-            let () = waker.borrow_mut().ping();
+            if DRM_PING_GATE.request() {
+                let () = waker.borrow_mut().ping();
+            }
         }
     }
 
@@ -435,6 +445,7 @@ impl State {
     }
 
     /// Installs the tty wake pipe. Called once by `drm::init`; the nested backend never sets it.
+    /// The coalescing gate is `DRM_PING_GATE`, not a field here, so `State` keeps its layout.
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub fn set_drm_waker(&mut self, waker: Ping) {
         self.drm_waker = Some(RefCell::new(waker));
@@ -1272,5 +1283,165 @@ mod scene_damage_tests {
     fn a_seam_straddling_rect_reaches_both_outputs() {
         let seam = SceneDamage::Rect((1800, 100, 400, 40));
         assert!(output_reached_by(seam, LEFT) && output_reached_by(seam, RIGHT));
+    }
+}
+
+/// Coalescing flag for the tty wake pipe. `true` means a ping is in the pipe and the ping source
+/// callback has not yet cleared it. Only the false-to-true edge writes the pipe.
+pub(crate) struct PingGate {
+    pending: std::sync::atomic::AtomicBool,
+}
+
+impl PingGate {
+    pub(crate) const fn new() -> Self {
+        Self {
+            pending: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Returns true only when this call raised the flag, so the caller must write the pipe.
+    pub(crate) fn request(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Called by the ping source callback before it dispatches. Any request after this writes again.
+    pub(crate) fn clear(&self) {
+        self.pending
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The single tty wake gate. One tty backend exists per process, so a static is enough.
+pub(crate) static DRM_PING_GATE: PingGate = PingGate::new();
+
+#[cfg(test)]
+mod ping_gate_tests {
+    use super::PingGate;
+
+    #[derive(Clone, Copy)]
+    enum Step {
+        Ping,
+        Drain,
+        Clear,
+        Paint,
+    }
+
+    /// Simulates the pipe, the gate, the scene version and the last painted version.
+    struct Sim {
+        gate: PingGate,
+        pipe: u32,
+        writes: u32,
+        state: u32,
+        painted: u32,
+    }
+
+    impl Sim {
+        fn run(steps: &[Step]) -> Sim {
+            let mut sim = Sim {
+                gate: PingGate::new(),
+                pipe: 0,
+                writes: 0,
+                state: 0,
+                painted: 0,
+            };
+            for step in steps {
+                match step {
+                    Step::Ping => {
+                        sim.state += 1;
+                        if sim.gate.request() {
+                            sim.pipe += 1;
+                            sim.writes += 1;
+                        }
+                    }
+                    Step::Drain => sim.pipe = 0,
+                    Step::Clear => sim.gate.clear(),
+                    Step::Paint => sim.painted = sim.state,
+                }
+            }
+            sim
+        }
+
+        /// A change was made, nothing is painted for it, and no wake is left to paint it.
+        fn lost_wake(&self) -> bool {
+            self.state != self.painted && self.pipe == 0
+        }
+    }
+
+    #[test]
+    fn repeated_requests_coalesce_into_one_write() {
+        let gate = PingGate::new();
+        assert!(gate.request());
+        assert!(!gate.request());
+        assert!(!gate.request());
+    }
+
+    #[test]
+    fn a_request_after_clear_writes_again() {
+        let gate = PingGate::new();
+        assert!(gate.request());
+        gate.clear();
+        assert!(gate.request());
+    }
+
+    #[test]
+    fn ping_during_dispatch_is_not_lost() {
+        // Drain, clear, then a commit lands before the paint snapshot.
+        let sim = Sim::run(&[
+            Step::Ping,
+            Step::Drain,
+            Step::Clear,
+            Step::Ping,
+            Step::Paint,
+        ]);
+        assert_eq!(sim.writes, 2);
+        assert!(!sim.lost_wake());
+    }
+
+    #[test]
+    fn ping_after_snapshot_is_not_lost() {
+        let sim = Sim::run(&[
+            Step::Ping,
+            Step::Drain,
+            Step::Clear,
+            Step::Paint,
+            Step::Ping,
+        ]);
+        assert_eq!(sim.writes, 2);
+        assert!(!sim.lost_wake());
+    }
+
+    #[test]
+    fn clearing_after_paint_would_lose_the_wake() {
+        // Regression guard for the ordering: a ping between paint and clear is coalesced away.
+        let sim = Sim::run(&[
+            Step::Ping,
+            Step::Drain,
+            Step::Paint,
+            Step::Ping,
+            Step::Clear,
+        ]);
+        assert_eq!(sim.writes, 1);
+        assert!(
+            sim.lost_wake(),
+            "wrong clear order must reproduce the lost wake"
+        );
+    }
+
+    #[test]
+    fn coalesced_pings_with_one_wake_paint_everything() {
+        let sim = Sim::run(&[
+            Step::Ping,
+            Step::Ping,
+            Step::Ping,
+            Step::Drain,
+            Step::Clear,
+            Step::Paint,
+        ]);
+        assert_eq!(sim.writes, 1);
+        assert!(!sim.lost_wake());
+        assert_eq!(sim.painted, 3);
     }
 }

@@ -902,36 +902,84 @@ pub(super) fn downscale_strip(
     DOWNSCALE_SUMS.with_borrow_mut(|slot| *slot = sums);
 }
 
-pub(super) fn desktop_elements(state: &State, renderer: &mut GlowRenderer) -> Vec<Elem> {
-    use crate::scene::SceneItem;
+/// What a scene item is to the shared desktop capture that translucent consumers (titlebars,
+/// popups, menus) blur. Pure, so the selection rule is unit-tested without a `State`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptureRole {
+    /// Desktop-layer surfaces: always captured.
+    Desktop,
+    /// A managed window: captured, so a titlebar blurs the windows beneath it.
+    Window,
+    /// A Dock (strut) above the desktop: captured. It is a blend target, not a desktop consumer.
+    Dock,
+    /// A translucent consumer (popup, top or overlay layer, override-redirect menu) or a surface with
+    /// no `wl_surface`. Never captured, so a consumer never blurs its own pixels.
+    Consumer,
+}
 
-    crate::scene::front_to_back(state)
+/// Whether an item with `role` is drawn into the desktop capture.
+pub(super) fn captures_for_desktop(role: CaptureRole) -> bool {
+    !matches!(role, CaptureRole::Consumer)
+}
+
+/// Role of a layer surface: only the Bottom and Background layers are desktop.
+pub(super) fn layer_role(desktop_layer: bool) -> CaptureRole {
+    if desktop_layer {
+        CaptureRole::Desktop
+    } else {
+        CaptureRole::Consumer
+    }
+}
+
+/// Role of an unmanaged (X11 or override-redirect) surface. A below surface is desktop; an
+/// above surface with a strut is a Dock; any other above surface is a menu or tooltip consumer.
+pub(super) fn unmanaged_role(below: bool, strut: bool, has_surface: bool) -> CaptureRole {
+    match (has_surface, below, strut) {
+        (false, _, _) => CaptureRole::Consumer,
+        (true, true, _) => CaptureRole::Desktop,
+        (true, false, true) => CaptureRole::Dock,
+        (true, false, false) => CaptureRole::Consumer,
+    }
+}
+
+fn capture_role(state: &State, item: &crate::scene::SceneItem) -> CaptureRole {
+    use crate::scene::SceneItem;
+    match item {
+        SceneItem::Layer { surface, .. } => {
+            layer_role(matches!(surface.layer(), Layer::Bottom | Layer::Background))
+        }
+        SceneItem::Unmanaged(index) => match state.unmanaged.get(*index) {
+            Some(entry) => unmanaged_role(
+                entry.below,
+                entry.strut.is_some(),
+                entry.surface.wl_surface().is_some(),
+            ),
+            None => CaptureRole::Consumer,
+        },
+        SceneItem::Managed(_) => CaptureRole::Window,
+        SceneItem::Popup { .. } => CaptureRole::Consumer,
+    }
+}
+
+/// Whether the desktop capture may be taken at all. A locked session, flat glass or an opaque
+/// cover hides every translucent consumer, so nothing reads the capture.
+pub(super) fn desktop_capture_allowed(session_locked: bool, flat: bool, covered: bool) -> bool {
+    !session_locked && !flat && !covered
+}
+
+/// Elements of the lower-z scene that translucent consumers blur, front to back: desktop layers,
+/// below-unmanaged surfaces, managed windows and Docks. Built in capture mode (no backdrops), so
+/// the capture never samples another capture. Consumers and the cursor are not in the list.
+pub(super) fn desktop_elements(
+    state: &State,
+    renderer: &mut GlowRenderer,
+    decorations: &mut Decorations,
+) -> Vec<Elem> {
+    let items: Vec<crate::scene::SceneItem> = crate::scene::front_to_back(state)
         .into_iter()
-        .filter_map(|item| match item {
-            SceneItem::Layer { surface, .. }
-                if matches!(surface.layer(), Layer::Bottom | Layer::Background) =>
-            {
-                Some(layer_elements(state, renderer, &surface))
-            }
-            SceneItem::Unmanaged(index)
-                if state.unmanaged.get(index).is_some_and(|entry| entry.below) =>
-            {
-                let entry = &state.unmanaged[index];
-                entry.surface.wl_surface().map(|surface| {
-                    let geometry = entry.surface.geometry();
-                    surface_elements(
-                        renderer,
-                        &surface,
-                        geometry.loc.x,
-                        geometry.loc.y,
-                        state.output_scale(),
-                    )
-                })
-            }
-            _ => None,
-        })
-        .flatten()
-        .collect()
+        .filter(|item| captures_for_desktop(capture_role(state, item)))
+        .collect();
+    scene_elements(state, renderer, decorations, items, true)
 }
 
 /// Takes the cached capture texture when it matches `dims`. A mismatched slot is cleared, so a
@@ -978,26 +1026,36 @@ fn collect_desktop_stamp(state: &State, out: &mut Vec<DesktopStampEntry>) {
     use crate::scene::SceneItem;
     let scale = state.output_scale();
     crate::scene::walk_front_to_back::<()>(state, |item| {
+        if !captures_for_desktop(capture_role(state, &item)) {
+            return None;
+        }
         match item {
-            SceneItem::Layer { surface, .. }
-                if matches!(surface.layer(), Layer::Bottom | Layer::Background) =>
-            {
+            SceneItem::Layer { surface, .. } => {
                 if let Some(geometry) = layer_map_for_output(&state.output).layer_geometry(&surface)
                 {
                     let origin = physical_point(geometry.loc.x, geometry.loc.y, scale);
                     collect_tree_stamp(surface.wl_surface(), origin.to_f64(), scale, out);
                 }
             }
-            SceneItem::Unmanaged(index)
-                if state.unmanaged.get(index).is_some_and(|entry| entry.below) =>
-            {
+            SceneItem::Unmanaged(index) => {
                 if let Some(surface) = state.unmanaged[index].surface.wl_surface() {
                     let geometry = state.unmanaged[index].surface.geometry();
                     let origin = physical_point(geometry.loc.x, geometry.loc.y, scale);
                     collect_tree_stamp(&surface, origin.to_f64(), scale, out);
                 }
             }
-            _ => {}
+            // A window's location moves with its frame, so a move changes its stamp rect. Its
+            // client tree is stamped; its decorations are redrawn with the frame at the same rect.
+            SceneItem::Managed(id) => {
+                let (Some(managed), Some(surface)) =
+                    (state.model.get(id), state.window_wl_surface(id))
+                else {
+                    return None;
+                };
+                let origin = physical_point(managed.rect.x, managed.rect.y, scale);
+                collect_tree_stamp(&surface, origin.to_f64(), scale, out);
+            }
+            SceneItem::Popup { .. } => {}
         }
         None
     });
@@ -1124,18 +1182,16 @@ pub(crate) fn refresh_desktop_backdrop(
     // Flat (`reduceTransparency`, the default) no material is translucent: nothing reads the blur,
     // so the capture, its readback and the blur are skipped entirely. The lock client owns the
     // screen, so nothing behind it reads the capture either.
-    if state.session_locked || glass_flat() {
-        state.decorations.borrow_mut().drop_desktop();
-        return Ok(());
-    }
     // An opaque fullscreen window covers this output: nothing beneath it is painted, so the capture
     // has no reader. The capture is dropped, not kept, because desktop commits are not tracked while
     // covered; the first frame after the game ends recaptures.
-    if crate::scene::backdrop_hidden_by_cover(state) {
-        state.decorations.borrow_mut().drop_desktop();
-        return Ok(());
-    }
-    let consumer_regions = desktop_consumer_regions(state);
+    let covered =
+        !state.session_locked && !glass_flat() && crate::scene::backdrop_hidden_by_cover(state);
+    let consumer_regions = if desktop_capture_allowed(state.session_locked, glass_flat(), covered) {
+        desktop_consumer_regions(state)
+    } else {
+        Vec::new()
+    };
     if consumer_regions.is_empty() {
         state.decorations.borrow_mut().drop_desktop();
         return Ok(());
@@ -1192,7 +1248,10 @@ pub(crate) fn refresh_desktop_backdrop(
         schedule_desktop_wake(state, wait);
         return Ok(());
     }
-    let elements = desktop_elements(state, renderer);
+    let elements = {
+        let mut decorations = state.decorations.borrow_mut();
+        desktop_elements(state, renderer, &mut decorations)
+    };
     clock.split("elements");
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
     let reused = take_scratch(&mut state.decorations.borrow_mut().scratch, dims);
@@ -1242,6 +1301,91 @@ pub(crate) fn refresh_desktop_backdrop(
     clock.split("store");
     clock.report(dims.1);
     Ok(())
+}
+
+#[cfg(test)]
+mod capture_selection_tests {
+    use super::*;
+
+    fn committed(times: usize) -> CommitCounter {
+        let mut commit = CommitCounter::default();
+        for _ in 0..times {
+            commit.increment();
+        }
+        commit
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn desktop_layers_and_below_unmanaged_are_desktop() {
+        assert_eq!(layer_role(true), CaptureRole::Desktop);
+        assert_eq!(unmanaged_role(true, false, true), CaptureRole::Desktop);
+        assert_eq!(unmanaged_role(true, true, true), CaptureRole::Desktop);
+    }
+
+    #[test]
+    fn top_layers_and_popups_never_capture() {
+        assert_eq!(layer_role(false), CaptureRole::Consumer);
+        assert!(!captures_for_desktop(layer_role(false)));
+        // An above-desktop menu is a consumer: it must not blur its own pixels.
+        assert_eq!(unmanaged_role(false, false, true), CaptureRole::Consumer);
+        assert!(!captures_for_desktop(unmanaged_role(false, false, true)));
+    }
+
+    #[test]
+    fn docks_and_windows_are_captured_but_surfaceless_entries_are_not() {
+        assert_eq!(unmanaged_role(false, true, true), CaptureRole::Dock);
+        assert!(captures_for_desktop(CaptureRole::Dock));
+        assert!(captures_for_desktop(CaptureRole::Window));
+        assert!(captures_for_desktop(CaptureRole::Desktop));
+        assert_eq!(unmanaged_role(true, true, false), CaptureRole::Consumer);
+        assert_eq!(unmanaged_role(false, true, false), CaptureRole::Consumer);
+    }
+
+    #[test]
+    fn locked_flat_or_covered_output_takes_no_capture() {
+        assert!(desktop_capture_allowed(false, false, false));
+        assert!(
+            !desktop_capture_allowed(true, false, false),
+            "locked session"
+        );
+        assert!(!desktop_capture_allowed(false, true, false), "flat glass");
+        assert!(!desktop_capture_allowed(false, false, true), "opaque cover");
+    }
+
+    #[test]
+    fn a_moved_window_invalidates_the_stamp() {
+        let regions = [rect(0, 0, 400, 300)];
+        // Cached at (100, 40); the window then moves to (160, 40).
+        let mut cached = vec![((100, 40, 200, 150), committed(3))];
+        assert!(
+            stamp_matches_damage(
+                &regions,
+                &mut cached,
+                std::iter::once(((160, 40, 200, 150), committed(3))),
+                |_, _| StampDamage::None,
+            )
+            .is_none(),
+            "a window move changes its stamp rect and must recapture"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_stamp_does_not_recapture() {
+        let regions = [rect(0, 0, 400, 300)];
+        let mut cached = vec![((100, 40, 200, 150), committed(3))];
+        let outcome = stamp_matches_damage(
+            &regions,
+            &mut cached,
+            std::iter::once(((100, 40, 200, 150), committed(3))),
+            |_, _| StampDamage::None,
+        )
+        .expect("an identical stamp keeps the capture");
+        assert!(outcome.ignored.is_empty());
+    }
 }
 
 #[cfg(test)]
