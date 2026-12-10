@@ -247,6 +247,32 @@ impl<C: Connection> Wm<'_, C> {
         Ok(result)
     }
 
+    /// Best-effort teardown of a frame that never reached `registry.register`. Each request
+    /// ignores its error: the windows may already be gone, and the caller returns the original
+    /// failure. Order matters: the client leaves the save-set and returns to root before its
+    /// frame is destroyed, so destroying the frame cannot take the client with it.
+    fn abandon_unregistered_frame(
+        &self,
+        window: Window,
+        frame: Window,
+        saved: bool,
+        reparent_from: Option<(i16, i16)>,
+        children: &[u32],
+    ) {
+        if saved {
+            let _ = self.conn.change_save_set(SetMode::DELETE, window);
+        }
+        if let Some((x, y)) = reparent_from {
+            let _ = self
+                .conn
+                .ungrab_button(ButtonIndex::ANY, window, ModMask::ANY);
+            let _ = self.conn.reparent_window(window, self.screen().root, x, y);
+        }
+        for xid in abandoned_frame_targets(frame, children) {
+            let _ = self.conn.destroy_window(xid);
+        }
+    }
+
     pub(super) fn manage(
         &mut self,
         window: Window,
@@ -410,8 +436,13 @@ impl<C: Connection> Wm<'_, C> {
         if self.redirect_frames {
             // Before the first map: the frame's off-screen contents are valid from the start.
             use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
-            self.conn
-                .composite_redirect_window(frame, Redirect::AUTOMATIC)?;
+            if let Err(error) = self
+                .conn
+                .composite_redirect_window(frame, Redirect::AUTOMATIC)
+            {
+                self.abandon_unregistered_frame(window, frame, false, None, &[]);
+                return Err(error.into());
+            }
         }
 
         // Grab-server only for save-set/reparent/structural-configure.
@@ -421,7 +452,13 @@ impl<C: Connection> Wm<'_, C> {
         // Ids and placements are pure lifecycle computation, so they are built before the grab.
         let mut child_ids = [0; 12];
         for id in &mut child_ids {
-            *id = self.conn.generate_id()?;
+            match self.conn.generate_id() {
+                Ok(xid) => *id = xid,
+                Err(error) => {
+                    self.abandon_unregistered_frame(window, frame, false, None, &[]);
+                    return Err(error);
+                }
+            }
         }
         // Single lifecycle transaction: ids + placements from lifecycle
         // policy; this owner only performs the X create/configure loop.
@@ -439,11 +476,19 @@ impl<C: Connection> Wm<'_, C> {
 
         // Ungrab on every path: a failed request inside the grabbed section must never leave the
         // X server grabbed, which freezes the whole screen until the WM exits.
-        self.conn.grab_server()?;
+        // Every failure from here until `registry.register` tears the unregistered frame down.
+        let saved = std::cell::Cell::new(false);
+        let reparented = std::cell::Cell::new(false);
+        if let Err(error) = self.conn.grab_server() {
+            self.abandon_unregistered_frame(window, frame, false, None, &child_ids);
+            return Err(error.into());
+        }
         let structural = (|| -> Result<(), ReplyOrIdError> {
             self.conn.change_save_set(SetMode::INSERT, window)?;
+            saved.set(true);
             self.conn
                 .reparent_window(window, frame, reparent_x as i16, reparent_y as i16)?;
+            reparented.set(true);
             self.conn.change_window_attributes(
                 window,
                 &ChangeWindowAttributesAux::new()
@@ -502,9 +547,17 @@ impl<C: Connection> Wm<'_, C> {
             Ok(())
         })();
         let ungrab = self.conn.ungrab_server();
-        self.conn.flush()?;
-        ungrab?;
-        structural?;
+        let flushed = self.conn.flush();
+        let outcome = ungrab
+            .map(|_| ())
+            .map_err(ReplyOrIdError::from)
+            .and(flushed.map_err(ReplyOrIdError::from))
+            .and(structural);
+        if let Err(error) = outcome {
+            let origin = reparented.get().then_some((geometry.x, geometry.y));
+            self.abandon_unregistered_frame(window, frame, saved.get(), origin, &child_ids);
+            return Err(error);
+        }
 
         // Insert FrameResources + ManagedClient.
         let _ = self.registry.register(resources);
@@ -722,5 +775,27 @@ impl<C: Connection> Wm<'_, C> {
         self.publish_client_list()?;
         self.publish_active()?;
         Ok(())
+    }
+}
+
+/// Windows an unregistered frame must destroy, in order: its child windows, then the frame.
+/// Zero ids were never allocated and are skipped.
+fn abandoned_frame_targets(frame: Window, children: &[u32]) -> Vec<Window> {
+    children
+        .iter()
+        .copied()
+        .filter(|&xid| xid != 0)
+        .chain(std::iter::once(frame))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::abandoned_frame_targets;
+
+    #[test]
+    fn abandoned_frame_destroys_real_children_then_frame() {
+        assert_eq!(abandoned_frame_targets(9, &[0, 3, 0, 4]), vec![3, 4, 9]);
+        assert_eq!(abandoned_frame_targets(9, &[]), vec![9]);
     }
 }
