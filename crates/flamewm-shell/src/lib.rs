@@ -10,6 +10,7 @@ pub mod cursor_theme;
 pub mod dock;
 pub mod effect_deps;
 pub mod focus_keys;
+pub mod game_mode;
 pub mod icon_loader;
 pub mod launcher;
 #[cfg(test)]

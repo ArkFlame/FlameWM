@@ -1262,11 +1262,10 @@ impl WindowModel {
         let changed = match (window.mode, on) {
             (Mode::Fullscreen, false) => {
                 window.mode = window.fullscreen_restore_mode;
-                window.rect = if window.mode == Mode::Normal {
-                    window.restore
-                } else {
-                    window.fullscreen_restore_rect
-                };
+                // The rect captured at fullscreen entry is the exact pre-fullscreen placement for every
+                // restore mode. `restore` is only refreshed on maximize, so it can be stale for a
+                // Normal window that was moved or resized before going fullscreen.
+                window.rect = window.fullscreen_restore_rect;
                 window.fullscreen_phase = FullscreenPhase::RestorePending;
                 window.fullscreen_owner = None;
                 window.fullscreen_intent = FullscreenIntent::Requested;
@@ -1351,6 +1350,25 @@ impl WindowModel {
             })
             .map(|window| window.id)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_restore_tests {
+    use super::*;
+
+    #[test]
+    fn unfullscreen_restores_the_rect_held_at_entry_not_the_stale_restore() {
+        let mut model = WindowModel::new(2);
+        model.add(1, Rect::new(0, 100, 600, 400), 0);
+        // Moved and resized as a floating window; `restore` still holds the add-time rect.
+        model.set_rect(1, Rect::new(20, 120, 700, 500));
+        let floating = Rect::new(20, 120, 700, 500);
+        assert!(model.set_fullscreen(1, Rect::new(0, 0, 1920, 1080), true));
+        assert!(model.set_fullscreen(1, Rect::new(0, 0, 1920, 1080), false));
+        let window = model.get(1).expect("window");
+        assert_eq!(window.mode, Mode::Normal);
+        assert_eq!(window.rect, floating, "exit restores the entry placement");
     }
 }
 

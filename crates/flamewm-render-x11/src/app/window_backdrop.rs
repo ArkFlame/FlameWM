@@ -232,7 +232,7 @@ impl X11App {
     ///
     /// Must run on the app's display thread, before the scene is cleared for a paint.
     pub(crate) unsafe fn refresh_window_backdrop(&mut self) {
-        if self.compositor_backdrop {
+        if self.compositor_backdrop || super::live_backdrop::live_backdrop_paused() {
             return;
         }
         if !self
@@ -533,6 +533,10 @@ impl X11App {
             return;
         };
         state.stale = true;
+        if super::live_backdrop::live_backdrop_paused() {
+            // Game mode: no deadline and no repaint; the stale flag holds until exit.
+            return;
+        }
         let due = state
             .live
             .as_ref()

@@ -374,13 +374,13 @@ impl<C: Connection> Wm<'_, C> {
         }
         if let Some(frame) = self.clients.get(&client).map(|state| state.frame) {
             if enable {
-                // Fullscreen covers docks: raise the frame to the top of the stack, then keep
-                // auto-hidden reveal strips above it so the edge still reveals the dock.
+                // Fullscreen covers docks: raise the frame to the top of the stack. Game mode: the
+                // reveal strips are not lifted above it, so no dock strip sits over the game and
+                // the edge reveal waits for the exit path to restore the stack.
                 self.conn.configure_window(
                     frame,
                     &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
                 )?;
-                self.raise_reveal_strips()?;
                 if self.switcher.is_open() {
                     // The frame just went to the top: lift an open switcher card above it.
                     workspace_counters().query_tree.increment();

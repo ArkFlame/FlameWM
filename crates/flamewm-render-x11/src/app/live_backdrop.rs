@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::os::raw::{c_int, c_long, c_ulong};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::backdrop::{BLUR_DOWNSCALE, BlurredCanvas, blur_in_place_slice, blurred_argb_words};
@@ -26,6 +27,21 @@ use crate::xrender_transform::{PICT_STANDARD_RGB_24, XRenderTransformApi};
 
 /// Shortest spacing between two live refreshes while what lies behind keeps changing.
 pub(crate) const LIVE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Game mode pause: set by the shell's game-mode decision while a fullscreen window holds focus.
+/// Paused refreshes stay stale without capturing, so the first refresh after exit captures once.
+static GAME_MODE_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Sets the live-backdrop pause. Called by the shell on game-mode edges.
+#[allow(dead_code)] // The shell re-export is wired in flamewm-ui-x11, outside this unit.
+pub(crate) fn set_live_backdrop_paused(paused: bool) {
+    GAME_MODE_PAUSED.store(paused, Ordering::Release);
+}
+
+/// Whether live refreshes are suspended by game mode.
+pub(crate) fn live_backdrop_paused() -> bool {
+    GAME_MODE_PAUSED.load(Ordering::Acquire)
+}
 
 /// Bounded age of the cached lock property: at most one root read per this window, not per frame.
 const LOCK_STATE_TTL: Duration = Duration::from_millis(25);

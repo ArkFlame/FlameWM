@@ -110,6 +110,23 @@ impl ShellLoop {
             ),
         }
         self.tick_auto_location();
+        // Game mode: one decision per tick from the snapshot's focused/fullscreen facts. An edge
+        // forces one clock re-arm and repaint (seconds off while active, back on at exit).
+        let game_edge = {
+            let snapshot = self.shell.snapshot();
+            self.game_mode
+                .observe(flamewm_shell::game_mode::focused_fullscreen(
+                    snapshot.windows.iter().map(|window| {
+                        (
+                            window.focused,
+                            window.state == flamewm_api::window::WindowState::Fullscreen,
+                        )
+                    }),
+                ))
+        };
+        if game_edge != flamewm_shell::game_mode::GameModeEdge::Unchanged {
+            self.clock_settings_key = None;
+        }
         let now_instant = Instant::now();
         let settled = self.zone_settle_at.is_some_and(|at| now_instant >= at);
         if settled {
@@ -192,8 +209,12 @@ impl ShellLoop {
         let changed = self.refresh_dynamic(runtime);
         self.project_settings(runtime)?;
         self.sync_dock(runtime, changed, false);
-        self.tick_weather(runtime);
-        self.tick_usage(runtime);
+        // Game mode suspends the weather and usage schedulers; the first tick after exit runs
+        // them once, which is the coalesced catch-up.
+        if !self.game_mode.active() {
+            self.tick_weather(runtime);
+            self.tick_usage(runtime);
+        }
         // Signal-queued controls (StartMenuToggleRequested -> ToggleStart) arrive
         // on the control-signal fd, not an X event, so no event route drains
         // them. Drain through the same apply_controls the click path uses, then
@@ -237,10 +258,12 @@ impl ShellLoop {
         // land the deadline microseconds before the displayed boundary, so the tick paints the
         // previous value and stays stale until the following minute/second. A hidden clock still
         // re-arms to `None`: no epoch read, wakeup or panel repaint.
+        // Game mode drops the seconds cadence: the minute boundary is the only wake.
+        let with_seconds = display.show_seconds && !self.game_mode.active();
         self.clock_next_at = shown.then(|| {
             use flamewm_reactor::{SystemWallClock, WallClockSource};
             let now_ms = SystemWallClock.now_epoch_ms();
-            Instant::now() + clock_boundary_delay(now_ms, display.show_seconds)
+            Instant::now() + clock_boundary_delay(now_ms, with_seconds)
         });
     }
 
