@@ -857,14 +857,16 @@ fn realtime_offset_now() -> i64 {
 fn sync_frame_clock(out: &mut OutputSurface) {
     let vrr_capable = matches!(out.vrr_support, Some(VrrSupport::Supported));
     let before = out.frame_clock.interval_ns();
+    let before_mode = out.frame_clock.mode();
     out.frame_clock.set_mode(clock_mode(
         &out.output,
         vrr_capable,
         out.vrr_enabled,
         out.edid_hz,
     ));
-    // A refresh change invalidates the planner's vsync origin and triple-buffer hysteresis.
-    if out.frame_clock.interval_ns() != before {
+    // A refresh change or a fixed/VRR toggle at the same interval invalidates the planner's vsync
+    // origin and triple-buffer hysteresis (`set_mode` drops the clock phase on any mode change).
+    if out.frame_clock.interval_ns() != before || out.frame_clock.mode() != before_mode {
         out.pacing = pacing::PacingState::default();
     }
     // Render budget bounds follow the vblank of the mode the output runs in now (2 ms floor,
@@ -1180,9 +1182,10 @@ struct OutputSurface {
     frame_target: Option<Instant>,
     /// Vblank planner state (`pacing::plan_frame_if_wanted`); restarted when the refresh interval changes.
     pacing: pacing::PacingState,
-    /// The last paint pass held this output until its render start on the vblank clock. The retry
-    /// timer (`clock_retry_at`) wakes it then; cleared on every paint pass.
-    pacing_wait: bool,
+    /// The last paint pass held this output until this planner render start (flip clock mapped to
+    /// `Instant`). The retry timer wakes it exactly then, not on the vblank clock; cleared on every
+    /// paint pass.
+    pacing_until: Option<Instant>,
     /// Tracks the one frame whose GPU fence is watched on the loop instead of waited on (Mode A).
     render_fence: FenceTracker,
     /// The calloop source of the watched render fence. `Some` while this output waits for its GPU:
@@ -2281,7 +2284,8 @@ impl Drm {
         let now = Instant::now();
         // Each output owns its retry budget: the shared timer only coalesces the earliest owed
         // target and increments the counter of the surface it was armed for.
-        let mut owed_targets: Vec<(Instant, u32, u64)> = Vec::new();
+        // (wake instant, crtc, generation, spends retry budget when it wakes)
+        let mut owed_targets: Vec<(Instant, u32, u64, bool)> = Vec::new();
         let mut escalations = Vec::new();
         for (index, out) in self.surfaces.iter_mut().enumerate() {
             sync_frame_clock(out);
@@ -2299,13 +2303,16 @@ impl Drm {
                 proposed,
             );
             let first_owed = self.first_frame.queued_count() == 0 && out.frames.dirty;
-            if out.pacing_wait && !self.paused {
-                // Held by the vblank planner: wake at its render start on the clock. Not a failed
+            if let Some(held_until) = out.pacing_until.filter(|_| !self.paused) {
+                // Held by the vblank planner: wake at the planner's own render start. The clock's
+                // budget-based render start ignores the hold, so it is not used here. Not a failed
                 // paint, so it spends no retry attempt and never escalates.
-                let retry_at = clock_retry_at(out, now)
-                    .or(out.frame_target)
-                    .unwrap_or(now + FRAME_RETRY);
-                owed_targets.push((retry_at, u32::from(out.crtc), out.generation));
+                owed_targets.push((
+                    held_until,
+                    u32::from(out.crtc),
+                    out.generation,
+                    pacing::retry_spends_budget(true),
+                ));
                 continue;
             }
             if owed || first_owed {
@@ -2316,7 +2323,12 @@ impl Drm {
                     let retry_at = clock_retry_at(out, now)
                         .or(target)
                         .unwrap_or(now + FRAME_RETRY);
-                    owed_targets.push((retry_at, u32::from(out.crtc), out.generation));
+                    owed_targets.push((
+                        retry_at,
+                        u32::from(out.crtc),
+                        out.generation,
+                        pacing::retry_spends_budget(false),
+                    ));
                 } else {
                     escalations.push(index);
                 }
@@ -2338,12 +2350,14 @@ impl Drm {
             .max()
             .map_or(FRAME_RETRY, |vblank| vblank.max(FRAME_RETRY));
         let retry_delay =
-            retry_delay_from(owed_targets.iter().map(|(at, _, _)| *at), now, retry_cap);
+            retry_delay_from(owed_targets.iter().map(|(at, _, _, _)| *at), now, retry_cap);
         if !owed_targets.is_empty() && !self.retry_scheduled {
             self.retry_scheduled = true;
-            let (_, crtc, generation) = owed_targets
+            // The timer is armed for the earliest owed output; only that output's wake may spend its
+            // retry budget, and only when that wake is a failed-paint retry, never a pacing hold.
+            let (_, crtc, generation, spends_budget) = owed_targets
                 .iter()
-                .min_by_key(|(at, _, _)| *at)
+                .min_by_key(|(at, _, _, _)| *at)
                 .copied()
                 .unwrap();
             let timer = (crtc, generation);
@@ -2364,7 +2378,9 @@ impl Drm {
                     if let Some(out) = d.surfaces.iter_mut().find(|out| {
                         timer_generation_matches(timer, u32::from(out.crtc), out.generation)
                     }) {
-                        out.retry_attempts = out.retry_attempts.saturating_add(1);
+                        if spends_budget {
+                            out.retry_attempts = out.retry_attempts.saturating_add(1);
+                        }
                     }
                     // The borrow must end before `render_all`, which borrows the device itself.
                     drop(d);
@@ -2448,7 +2464,7 @@ impl Drm {
         let now = Instant::now();
         for (index, out) in self.surfaces.iter_mut().enumerate() {
             // Recomputed on every pass: a stale wait must never reach the retry timer.
-            out.pacing_wait = false;
+            out.pacing_until = None;
             // DPMS: a dark CRTC is never rendered, whatever dirty flag a wake left on it. Its power
             // change lands on a later paint, which replans it.
             if asleep.get(index).copied().unwrap_or(false) {
@@ -2488,9 +2504,10 @@ impl Drm {
                 };
                 let decision = pacing::plan_frame_if_wanted(&mut out.pacing, input, wanted);
                 if let Some(wait_ns) = pacing::wait_for_render_start(decision, flip_now) {
-                    // Held until its render start; the retry timer wakes it on the vblank clock.
-                    out.frame_target = Some(now + Duration::from_nanos(wait_ns));
-                    out.pacing_wait = true;
+                    // Held until the planner's render start; the retry timer wakes it exactly then.
+                    let held_until = now + Duration::from_nanos(wait_ns);
+                    out.frame_target = Some(held_until);
+                    out.pacing_until = Some(held_until);
                     continue;
                 }
             }

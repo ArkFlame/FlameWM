@@ -584,6 +584,23 @@ mod tests {
     }
 
     #[test]
+    fn same_interval_mode_toggle_drops_the_anchor() {
+        // Fixed 60 Hz and VRR with a 60 Hz ceiling share one interval; toggling VRR must still
+        // invalidate the phase, so the planner restarts its origin (see sync_frame_clock).
+        let mut c = fixed(60_000);
+        c.on_flip(1, 0);
+        assert!(c.last_flip().is_some());
+        let before = c.mode();
+        c.set_mode(Mode::Vrr {
+            min_mhz: 40_000,
+            max_mhz: 60_000,
+        });
+        assert_ne!(c.mode(), before);
+        assert_eq!(c.interval_ns(), 16_666_666);
+        assert!(c.last_flip().is_none());
+    }
+
+    #[test]
     fn vrr_rate_ranges_for_59_94_60_75_144() {
         // A 59.94..144 range: the shortest gap follows 144, the forced refresh follows 59.94.
         let c = vrr(59_940, 144_000);

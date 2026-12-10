@@ -827,7 +827,7 @@ pub(super) fn build_output(
         scanout_hold: ScanoutHysteresis::default(),
         frame_target: None,
         pacing: super::pacing::PacingState::default(),
-        pacing_wait: false,
+        pacing_until: None,
         render_fence: super::fence_tracker::FenceTracker::new(
             super::fence_tracker::DEFAULT_MAX_LATE_RETRIES,
         ),

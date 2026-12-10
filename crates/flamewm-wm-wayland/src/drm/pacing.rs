@@ -211,9 +211,21 @@ pub(crate) fn wait_for_render_start(decision: Option<Decision>, now_ns: u64) -> 
     }
 }
 
+/// Whether a retry-timer wake spends one attempt of an output's escalation budget. A pacing hold
+/// is a scheduled wait for the planner's render start, not a failed paint, so it never spends one.
+pub(crate) fn retry_spends_budget(held_by_pacing: bool) -> bool {
+    !held_by_pacing
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacing_hold_never_spends_retry_budget() {
+        assert!(!retry_spends_budget(true));
+        assert!(retry_spends_budget(false));
+    }
 
     #[test]
     fn wait_gate_only_waits_for_a_future_render_start() {
