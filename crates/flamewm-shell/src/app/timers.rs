@@ -372,13 +372,19 @@ impl ShellLoop {
         }
         // A focused fullscreen window's output wins, so the card lands on the monitor the user is
         // looking at. Otherwise the panel's output, as before.
+        self.ensure_loader();
         let snapshot = self.shell.snapshot();
         let (output, scale) = crate::switcher::fullscreen_focus_target(snapshot)
             .unwrap_or_else(|| active_output_target(&self.surfaces, snapshot));
         let settings = self.settings_cache.as_ref();
-        if let Err(error) = self
-            .switcher
-            .update(runtime, frame, || (output, scale), settings, now)
+        // Row icons: appId -> desktop icon name, resolved on the shell icon loader.
+        let icons = crate::switcher::SwitcherIcons {
+            applications: snapshot.applications.as_slice(),
+            loader: self.icon_loader.as_mut(),
+        };
+        if let Err(error) =
+            self.switcher
+                .update(runtime, frame, || (output, scale), settings, icons, now)
         {
             eprintln!("flamewm-shell: window switcher failed (nonfatal): {error:?}");
         }

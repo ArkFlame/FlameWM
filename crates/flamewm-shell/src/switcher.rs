@@ -12,6 +12,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use flamewm_api::applications::DesktopApplication;
 use flamewm_api::settings::SettingsSnapshot;
 use flamewm_api::switcher::SwitcherThumb;
 use flamewm_api::window::WindowState;
@@ -22,6 +23,7 @@ use flamewm_ui_x11::{
     UiBackendError, UiDocumentAccess, UiTemplate,
 };
 
+use crate::icon_loader::{IconLoader, IconTarget, GENERIC_APP_ICON};
 use crate::settings_projection::{self, SurfaceKind};
 use crate::ShellSnapshot;
 
@@ -34,6 +36,8 @@ pub const ROWS: usize = 8;
 /// Logical row height. Must match `.launcher-row` in `flamewm.css`.
 pub const ROW_HEIGHT: i32 = 40;
 pub const CARD_WIDTH: i32 = 420;
+/// Device-independent row icon edge; matches `.launcher-row img` (20px) in `flamewm.css`.
+pub const SWITCHER_ICON_PX: u32 = 20;
 /// Gap above the row list (`.launcher-list` margin) plus the card padding and border.
 const LIST_GAP: i32 = 6;
 const CARD_CHROME: i32 = 18;
@@ -263,6 +267,31 @@ impl SwitcherThumbCache {
     }
 }
 
+/// Icon inputs for one paint: the desktop entries that map an `appId` to an icon name, and the
+/// loader that resolves those names on its worker. `loader` is `None` until the shell spawns it.
+pub struct SwitcherIcons<'a> {
+    pub applications: &'a [DesktopApplication],
+    pub loader: Option<&'a mut IconLoader>,
+}
+
+/// Icon name for one row. The desktop entry whose id is the `appId` wins, then the entry whose
+/// `StartupWMClass` matches it, then the generic application glyph.
+#[must_use]
+pub fn switcher_icon_name(app_id: &str, applications: &[DesktopApplication]) -> String {
+    if !app_id.is_empty() {
+        if let Some(application) = applications.iter().find(|application| {
+            application.id.as_str() == app_id && !application.icon_name.is_empty()
+        }) {
+            return application.icon_name.clone();
+        }
+        if let Some(icon) = crate::async_projection::desktop_icon_for_wm_class(applications, app_id)
+        {
+            return icon;
+        }
+    }
+    GENERIC_APP_ICON.to_owned()
+}
+
 /// Owns the single retained overlay surface and its show/hide timing.
 #[derive(Default)]
 pub struct SwitcherController {
@@ -274,6 +303,12 @@ pub struct SwitcherController {
 }
 
 impl SwitcherController {
+    /// The retained overlay surface, once created. Icon results for switcher rows repaint it.
+    #[must_use]
+    pub fn surface(&self) -> Option<SurfaceHandle> {
+        self.surface
+    }
+
     /// The pending show deadline, if the card is waiting out its hold delay.
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {
@@ -292,6 +327,7 @@ impl SwitcherController {
         frame: Option<SwitcherFrame>,
         target: impl FnOnce() -> (Rect, f32),
         settings: Option<&SettingsSnapshot>,
+        icons: SwitcherIcons<'_>,
         now: Instant,
     ) -> Result<(), UiBackendError> {
         if let Some(frame) = frame {
@@ -312,7 +348,7 @@ impl SwitcherController {
         let Some(frame) = self.frame.take() else {
             return Ok(());
         };
-        let result = self.paint_and_show(runtime, &frame, target, settings);
+        let result = self.paint_and_show(runtime, &frame, target, settings, icons);
         self.frame = Some(frame);
         result
     }
@@ -364,6 +400,7 @@ impl SwitcherController {
         frame: &SwitcherFrame,
         target: impl FnOnce() -> (Rect, f32),
         settings: Option<&SettingsSnapshot>,
+        icons: SwitcherIcons<'_>,
     ) -> Result<(), UiBackendError> {
         let (output, scale) = target();
         let surface = if let Some(surface) = self.surface {
@@ -385,7 +422,7 @@ impl SwitcherController {
             let (opacity, blur) = settings_projection::surface_backdrop_percents(settings);
             runtime.set_popup_backdrop(surface, Some((opacity, blur)))?;
         }
-        runtime.with_document(surface, |document| paint(document, frame))?;
+        runtime.with_document(surface, |document| paint(document, frame, icons))?;
         runtime.move_resize(
             surface,
             card.x,
@@ -442,7 +479,15 @@ pub fn thumb_fit(w: u32, h: u32) -> (f32, f32) {
     (w * scale, h * scale)
 }
 
-fn paint(document: &mut impl UiDocumentAccess, frame: &SwitcherFrame) -> Result<(), String> {
+fn paint(
+    document: &mut impl UiDocumentAccess,
+    frame: &SwitcherFrame,
+    icons: SwitcherIcons<'_>,
+) -> Result<(), String> {
+    let SwitcherIcons {
+        applications,
+        mut loader,
+    } = icons;
     let window = visible_window(frame.entries.len(), frame.selected);
     let highlight = frame.selected.saturating_sub(window.start);
     document.position(
@@ -485,6 +530,16 @@ fn paint(document: &mut impl UiDocumentAccess, frame: &SwitcherFrame) -> Result<
                 } else {
                     document.visible(&icon_id, true)?;
                     document.visible(&thumb_id, false)?;
+                    let name = switcher_icon_name(&entry.app_id, applications);
+                    crate::async_projection::schedule_visible(
+                        document,
+                        &icon_id,
+                        &mut loader,
+                        IconTarget::SwitcherRow(row as u8),
+                        &name,
+                        SWITCHER_ICON_PX,
+                        SWITCHER_ICON_PX,
+                    )?;
                 }
             }
             None => document.visible(&row_id, false)?,
@@ -588,7 +643,11 @@ mod tests {
         };
         let mut inner = crate::test_recorder::NullDocument;
         let mut doc = crate::test_recorder::Recording::new(&mut inner);
-        paint(&mut doc, &frame).expect("paint");
+        let no_icons = SwitcherIcons {
+            applications: &[],
+            loader: None,
+        };
+        paint(&mut doc, &frame, no_icons).expect("paint");
         let rec = &doc.recorded;
         assert_eq!(rec.opacities.get("switcher-row-1-thumb"), Some(&1.0));
         assert_eq!(
@@ -820,5 +879,125 @@ mod tests {
         controller.apply(frame(true, true, 2), Instant::now());
         assert!(controller.apply(frame(false, false, 0), Instant::now()));
         assert!(!controller.visible);
+    }
+
+    #[test]
+    fn switcher_row_icons_are_image_nodes_with_row_ids() {
+        let html = include_str!("../../../ui/shell/switcher.html");
+        for row in 1..=ROWS {
+            let open = format!("<img id=\"switcher-row-{row}-icon\"");
+            assert!(html.contains(&open), "row {row} icon must be an img node");
+        }
+    }
+
+    #[test]
+    fn switcher_row_icon_target_maps_to_its_node_and_surface() {
+        use crate::icon_loader::DependentSurface;
+        assert_eq!(
+            crate::async_projection::icon_node_id_for_target(IconTarget::SwitcherRow(3)),
+            "switcher-row-3-icon"
+        );
+        assert_eq!(
+            IconLoader::dependent_surface(IconTarget::SwitcherRow(1)),
+            DependentSurface::Switcher
+        );
+    }
+
+    fn app(id: &str, icon: &str, wm_class: &str) -> DesktopApplication {
+        DesktopApplication {
+            id: flamewm_api::DesktopAppId::new(id),
+            name: id.to_owned(),
+            generic_name: String::new(),
+            comment: String::new(),
+            startup_wm_class: wm_class.to_owned(),
+            argv: Vec::new(),
+            keywords: Vec::new(),
+            icon_name: icon.to_owned(),
+            categories: Vec::new(),
+        }
+    }
+
+    // A known appId asks its desktop icon for its own row; the name resolves by id, then by
+    // StartupWMClass.
+    #[test]
+    fn known_app_id_requests_its_desktop_icon_on_the_row() {
+        assert_eq!(
+            switcher_icon_name(
+                "org.switcher.Files",
+                &[app("org.switcher.Files", "files-icon", "")]
+            ),
+            "files-icon"
+        );
+        assert_eq!(
+            switcher_icon_name(
+                "editor-wm",
+                &[app("org.switcher.Editor", "editor-icon", "editor-wm")]
+            ),
+            "editor-icon"
+        );
+
+        let _guard = crate::async_projection::icon_test_lock().lock();
+        crate::async_projection::test_reset_icon_bindings();
+        let applications = vec![app("org.switcher.Files", "switcher-test-files-icon", "")];
+        let frame = SwitcherFrame {
+            open: true,
+            immediate: true,
+            selected: 0,
+            entries: vec![entry("Files", "org.switcher.Files")],
+            previews: vec![None],
+        };
+        let (mut loader, requests) = crate::icon_loader::test_loader();
+        let mut inner = crate::test_recorder::NullDocument;
+        let mut doc = crate::test_recorder::Recording::new(&mut inner);
+        let icons = SwitcherIcons {
+            applications: &applications,
+            loader: Some(&mut loader),
+        };
+        paint(&mut doc, &frame, icons).expect("paint");
+        assert!(loader.is_pending(
+            IconTarget::SwitcherRow(1),
+            "switcher-test-files-icon",
+            SWITCHER_ICON_PX,
+            SWITCHER_ICON_PX
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(crate::icon_loader::WorkerMsg::Icon(req))
+                if req.target == IconTarget::SwitcherRow(1) && req.name == "switcher-test-files-icon"
+        ));
+    }
+
+    // An unknown or empty appId requests the generic application glyph, never a brand icon.
+    #[test]
+    fn unknown_app_id_falls_back_to_the_generic_application_icon() {
+        assert_eq!(
+            switcher_icon_name("org.switcher.Missing", &[]),
+            GENERIC_APP_ICON
+        );
+        assert_eq!(switcher_icon_name("", &[]), GENERIC_APP_ICON);
+
+        let _guard = crate::async_projection::icon_test_lock().lock();
+        crate::async_projection::test_reset_icon_bindings();
+        let frame = SwitcherFrame {
+            open: true,
+            immediate: true,
+            selected: 0,
+            entries: vec![entry("Missing", "org.switcher.Missing")],
+            previews: vec![None],
+        };
+        let (mut loader, _requests) = crate::icon_loader::test_loader();
+        let mut inner = crate::test_recorder::NullDocument;
+        let mut doc = crate::test_recorder::Recording::new(&mut inner);
+        let icons = SwitcherIcons {
+            applications: &[],
+            loader: Some(&mut loader),
+        };
+        paint(&mut doc, &frame, icons).expect("paint");
+        assert!(loader.is_pending(
+            IconTarget::SwitcherRow(1),
+            GENERIC_APP_ICON,
+            SWITCHER_ICON_PX,
+            SWITCHER_ICON_PX
+        ));
     }
 }

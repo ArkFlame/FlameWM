@@ -102,7 +102,7 @@ fn lowercase_if_needed(s: &str) -> Cow<'_, str> {
 
 /// Generic application glyph used when an application name misses. Brand
 /// artwork is still rejected by `is_brand_fallback`.
-const GENERIC_APP_ICON: &str = "application-x-executable";
+pub const GENERIC_APP_ICON: &str = "application-x-executable";
 /// Bound on visible requests waiting for worker queue capacity.
 const RETRY_CAP: usize = 64;
 
@@ -113,6 +113,8 @@ pub enum IconTarget {
     DockSlot(u8),
     LauncherSlot(u8),
     TraySlot(u8),
+    /// Alt+Tab switcher row, 1-based like its node id `switcher-row-{n}-icon`.
+    SwitcherRow(u8),
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +132,7 @@ pub enum DependentSurface {
     Dock,
     Start,
     Launcher,
+    Switcher,
 }
 
 #[derive(Debug)]
@@ -577,6 +580,7 @@ impl IconLoader {
             IconTarget::LauncherSlot(_) => DependentSurface::Launcher,
             IconTarget::TaskSlot(_) | IconTarget::TraySlot(_) => DependentSurface::Panel,
             IconTarget::DockSlot(_) => DependentSurface::Dock,
+            IconTarget::SwitcherRow(_) => DependentSurface::Switcher,
         }
     }
 }
@@ -586,6 +590,32 @@ impl IconLoader {
 /// explicit brand names; other packaged/system hits pass through.
 fn is_brand_fallback(raster: &Rgb8Raster) -> bool {
     raster.source.ends_with("flamewm-icon.svg") || raster.source.ends_with("flamewm-start.svg")
+}
+
+/// Loader with no worker thread: requests queue on the returned receiver and `is_pending`
+/// reports them. For view tests that check what a paint asked for.
+#[cfg(test)]
+pub(crate) fn test_loader() -> (IconLoader, Receiver<WorkerMsg>) {
+    let (req_tx, req_rx) = sync_channel::<WorkerMsg>(16);
+    let (_res_tx, res_rx) = sync_channel::<IconResult>(16);
+    let (wake_reader, _wake_writer) = UnixStream::pair().expect("wake pair");
+    let loader = IconLoader {
+        req_tx,
+        res_rx,
+        wake_reader,
+        generation: 1,
+        pending: PendingSet::default(),
+        queue_full_drops: 0,
+        stale_drops: 0,
+        results_applied: 0,
+        high_enqueued: 0,
+        coalesced: 0,
+        retry: Vec::new(),
+        theme: String::new(),
+        theme_outbox: None,
+        replies_outstanding: 0,
+    };
+    (loader, req_rx)
 }
 
 #[cfg(test)]

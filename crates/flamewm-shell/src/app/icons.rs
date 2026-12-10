@@ -137,6 +137,13 @@ impl ShellLoop {
                         }
                     }
                 }
+                DependentSurface::Switcher => {
+                    if let Some(surface) = self.switcher.surface() {
+                        if matches!(runtime.with_document(surface, apply), Ok(true)) {
+                            let _ = runtime.redraw(surface);
+                        }
+                    }
+                }
                 DependentSurface::Start => {
                     if matches!(
                         runtime.with_document(self.surfaces.start_flyout, apply),

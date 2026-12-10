@@ -9,6 +9,7 @@ pub(super) fn target_in_range(target: IconTarget) -> bool {
         IconTarget::TaskSlot(n) => u32::from(n) < TASK_SLOT_COUNT as u32,
         IconTarget::DockSlot(n) => usize::from(n) < crate::dock::MAX_SLOTS,
         IconTarget::TraySlot(n) => usize::from(n) < crate::tray_host::SLOT_COUNT,
+        IconTarget::SwitcherRow(n) => (1..=crate::switcher::ROWS).contains(&usize::from(n)),
     }
 }
 
@@ -47,6 +48,10 @@ pub(super) static LAUNCHER_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// that counter on every reprojection, which must not drop dock icon results.
 pub(super) static DOCK_EPOCH: AtomicU64 = AtomicU64::new(0);
 
+/// Switcher row epoch. Never bumped: a row's binding key (name, edge, generation) changes with
+/// each paint, so a stale completion for an earlier key already fails the exact-binding match.
+pub(super) static SWITCHER_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 /// Bump the dock epoch: the dock re-requested its slot icons.
 pub fn bump_dock_view_epoch() -> u64 {
     DOCK_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
@@ -73,6 +78,7 @@ pub(super) fn epoch_for_target(target: IconTarget) -> u64 {
         IconTarget::LauncherSlot(_) => LAUNCHER_EPOCH.load(Ordering::SeqCst),
         IconTarget::TaskSlot(_) | IconTarget::TraySlot(_) => TASK_EPOCH.load(Ordering::SeqCst),
         IconTarget::DockSlot(_) => DOCK_EPOCH.load(Ordering::SeqCst),
+        IconTarget::SwitcherRow(_) => SWITCHER_EPOCH.load(Ordering::SeqCst),
     }
 }
 
@@ -85,6 +91,7 @@ pub fn icon_node_id_for_target(target: IconTarget) -> String {
         IconTarget::TaskSlot(n) => format!("task-slot-{}-icon", u32::from(n) + 1),
         IconTarget::DockSlot(n) => format!("dock-slot-{}-icon", u32::from(n) + 1),
         IconTarget::TraySlot(n) => format!("tray-sni-{}-icon", u32::from(n) + 1),
+        IconTarget::SwitcherRow(n) => format!("switcher-row-{n}-icon"),
     }
 }
 
