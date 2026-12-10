@@ -29,13 +29,6 @@ canonical_target = "crates/flamewm-wm-x11/src"
 remove_by = "0.3.0"
 
 [[exception]]
-path = "crates/flamewm-applications/src/desktop_entry.rs"
-capability = "j11-g08-prefixed-env"
-reason = "Desktop-entry decoding reads `LC_MESSAGES` and `LANG` to pick a localized Name/Comment, which are standard POSIX locale variables rather than FlameWM settings."
-canonical_target = "crates/flamewm-applications/src/desktop_entry.rs"
-remove_by = "0.3.0"
-
-[[exception]]
 path = "crates/flamewm-assistant/Cargo.toml"
 capability = "renderer-dependency"
 reason = "The assistant lays out its transcript with `flamewm_render_core::layout_text` so wrapped history matches renderer metrics, which is a direct renderer-core dependency."
@@ -187,6 +180,13 @@ path = "crates/flamewm-screenshot/src/ui.rs"
 capability = "x11rb-symbol"
 reason = "The on-demand selection/editor window is a raw x11rb window with pointer grabs and a frozen backing pixmap."
 canonical_target = "crates/flamewm-screenshot/src/ui.rs"
+remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-screenshot/src/wayland.rs"
+capability = "j11-g08-prefixed-env"
+reason = "Screencopy connect reads `WAYLAND_DISPLAY` and `WAYLAND_SOCKET`, the libwayland-defined variables that say whether a Wayland connection is configured at all. A configured session that fails to connect is an error and never falls back to reading the X11 root."
+canonical_target = "crates/flamewm-screenshot/src/wayland.rs"
 remove_by = "0.3.0"
 
 [[exception]]

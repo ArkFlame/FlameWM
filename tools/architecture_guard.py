@@ -1006,7 +1006,7 @@ def j12h_violations(root):
     if "StartCategory::Power" not in proj or "session" not in proj.lower():
         found.add(("crates/flamewm-shell/src/projection.rs", "j12h-g04-power-explicit"))
     # J12H-G05: surface-scoped icon reset.
-    if "need_panel" not in app or "need_submenu" not in app:
+    if ("need_panel" not in app and "dirty_panels" not in app) or "need_submenu" not in app:
         found.add(("crates/flamewm-shell/src/app.rs", "j12h-g05-scoped-icon-reset"))
     # J12H-G06: anchored OpenPopover. `open_status_anchored_id` enters the
     # status-surface transaction; popup_controller owns retained source
