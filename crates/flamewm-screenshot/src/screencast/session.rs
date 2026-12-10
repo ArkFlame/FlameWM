@@ -1,0 +1,608 @@
+//! ScreenCast session state machine (S0) and the fail-closed consent and lock gate (S1).
+//!
+//! Pure logic: no D-Bus, no PipeWire, no lock-state source. The bus path in `portal.rs` does not
+//! call into this module yet; it keeps answering every ScreenCast call with response 2 until a
+//! stream owner exists (S4) and the interface is advertised (S5).
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::collections::HashMap;
+use std::fmt;
+
+/// Why a ScreenCast call is refused. Every refusal is portal response 2 with empty results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The handle names no live session.
+    UnknownSession,
+    /// `CreateSession` reused a live handle.
+    DuplicateSession,
+    /// The app already owns a live session; one session (so one stream) per app.
+    AppBusy,
+    /// The call is not allowed in the session's current phase.
+    WrongPhase,
+    /// An option value has no meaning in the portal specification.
+    InvalidOption(&'static str),
+    /// No consent source is wired in, so nothing may be captured.
+    NoConsentSource,
+    /// The user declined this particular start.
+    ConsentDeclined,
+    /// The session is locked; nothing is captured while locked.
+    Locked,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownSession => f.write_str("unknown session"),
+            Self::DuplicateSession => f.write_str("session handle already exists"),
+            Self::AppBusy => f.write_str("app already has a session"),
+            Self::WrongPhase => f.write_str("call not allowed in this session phase"),
+            Self::InvalidOption(name) => write!(f, "invalid option {name}"),
+            Self::NoConsentSource => f.write_str("no consent source"),
+            Self::ConsentDeclined => f.write_str("capture declined"),
+            Self::Locked => f.write_str("session is locked"),
+        }
+    }
+}
+
+/// `SelectSources` `types` bits (a bitmask).
+pub const SOURCE_MONITOR: u32 = 1;
+pub const SOURCE_WINDOW: u32 = 2;
+pub const SOURCE_VIRTUAL: u32 = 4;
+/// `SelectSources` `cursor_mode` bit values (exactly one).
+const CURSOR_HIDDEN: u32 = 1;
+const CURSOR_EMBEDDED: u32 = 2;
+const CURSOR_METADATA: u32 = 4;
+
+/// A non-empty set of the known source types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceTypes(u32);
+
+impl SourceTypes {
+    pub fn parse(bits: u32) -> Result<Self, Refusal> {
+        let known = SOURCE_MONITOR | SOURCE_WINDOW | SOURCE_VIRTUAL;
+        if bits == 0 || bits & !known != 0 {
+            return Err(Refusal::InvalidOption("types"));
+        }
+        Ok(Self(bits))
+    }
+
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorMode {
+    Hidden,
+    Embedded,
+    Metadata,
+}
+
+impl CursorMode {
+    pub fn parse(value: u32) -> Result<Self, Refusal> {
+        match value {
+            CURSOR_HIDDEN => Ok(Self::Hidden),
+            CURSOR_EMBEDDED => Ok(Self::Embedded),
+            CURSOR_METADATA => Ok(Self::Metadata),
+            _ => Err(Refusal::InvalidOption("cursor_mode")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistMode {
+    None,
+    Application,
+    ExplicitlyRevoked,
+}
+
+impl PersistMode {
+    pub fn parse(value: u32) -> Result<Self, Refusal> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Application),
+            2 => Ok(Self::ExplicitlyRevoked),
+            _ => Err(Refusal::InvalidOption("persist_mode")),
+        }
+    }
+}
+
+/// Parsed `SelectSources` options. Absent keys take the portal defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectOpts {
+    pub sources: SourceTypes,
+    pub cursor: CursorMode,
+    pub persist: PersistMode,
+}
+
+impl SelectOpts {
+    pub fn parse(
+        types: Option<u32>,
+        cursor: Option<u32>,
+        persist: Option<u32>,
+    ) -> Result<Self, Refusal> {
+        Ok(Self {
+            sources: SourceTypes::parse(types.unwrap_or(SOURCE_MONITOR))?,
+            cursor: CursorMode::parse(cursor.unwrap_or(CURSOR_HIDDEN))?,
+            persist: PersistMode::parse(persist.unwrap_or(0))?,
+        })
+    }
+}
+
+/// Where one session is in its lifetime. A closed session is removed from the table, so there
+/// is no `Closed` phase to observe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Created,
+    Selected(SelectOpts),
+    Started,
+}
+
+struct Entry {
+    app_id: String,
+    phase: Phase,
+}
+
+/// What a start asks the gate to approve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureRequest {
+    pub app_id: String,
+    pub sources: SourceTypes,
+    pub cursor_embedded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateDecision {
+    Allow,
+    Deny(Refusal),
+}
+
+/// Decides every start. Consulted once per `Start`, never cached.
+pub trait CaptureGate {
+    fn allow(&self, req: &CaptureRequest) -> GateDecision;
+}
+
+/// Default gate: no consent source exists, so every start is denied.
+pub struct FailClosed;
+
+impl CaptureGate for FailClosed {
+    fn allow(&self, _req: &CaptureRequest) -> GateDecision {
+        GateDecision::Deny(Refusal::NoConsentSource)
+    }
+}
+
+/// Whether the session is locked. The session owner provides it; until one does, `FailClosed`
+/// is the only gate in use.
+pub trait LockState {
+    fn locked(&self) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Consent {
+    Granted,
+    Declined,
+}
+
+/// The user's answer for one start. Asked again on every start.
+pub trait ConsentSource {
+    fn decide(&self, req: &CaptureRequest) -> Consent;
+}
+
+/// Allows a start only when the session is unlocked and this start was consented to. A locked
+/// session refuses before the consent source is asked.
+pub struct ConsentGate<'a> {
+    pub lock: &'a dyn LockState,
+    pub consent: &'a dyn ConsentSource,
+}
+
+impl CaptureGate for ConsentGate<'_> {
+    fn allow(&self, req: &CaptureRequest) -> GateDecision {
+        if self.lock.locked() {
+            return GateDecision::Deny(Refusal::Locked);
+        }
+        match self.consent.decide(req) {
+            Consent::Granted => GateDecision::Allow,
+            Consent::Declined => GateDecision::Deny(Refusal::ConsentDeclined),
+        }
+    }
+}
+
+/// Live ScreenCast sessions keyed by handle.
+#[derive(Default)]
+pub struct SessionTable {
+    sessions: HashMap<String, Entry>,
+}
+
+impl SessionTable {
+    /// Opens a session. An app may hold only one live session at a time.
+    pub fn create(&mut self, handle: &str, app_id: &str) -> Result<(), Refusal> {
+        if self.sessions.contains_key(handle) {
+            return Err(Refusal::DuplicateSession);
+        }
+        if self.sessions.values().any(|entry| entry.app_id == app_id) {
+            return Err(Refusal::AppBusy);
+        }
+        self.sessions.insert(
+            handle.to_owned(),
+            Entry {
+                app_id: app_id.to_owned(),
+                phase: Phase::Created,
+            },
+        );
+        Ok(())
+    }
+
+    /// Records the options. Only valid before the session has been selected or started.
+    pub fn select(&mut self, handle: &str, opts: SelectOpts) -> Result<(), Refusal> {
+        let entry = self.entry_mut(handle)?;
+        if entry.phase != Phase::Created {
+            return Err(Refusal::WrongPhase);
+        }
+        entry.phase = Phase::Selected(opts);
+        Ok(())
+    }
+
+    /// Asks the gate for one start. A denial leaves the session `Selected`, so the frontend can
+    /// ask again; only an `Allow` moves it to `Started`.
+    pub fn start(&mut self, handle: &str, gate: &dyn CaptureGate) -> Result<SelectOpts, Refusal> {
+        let entry = self.entry_mut(handle)?;
+        let Phase::Selected(opts) = entry.phase else {
+            return Err(Refusal::WrongPhase);
+        };
+        let req = CaptureRequest {
+            app_id: entry.app_id.clone(),
+            sources: opts.sources,
+            cursor_embedded: opts.cursor == CursorMode::Embedded,
+        };
+        match gate.allow(&req) {
+            GateDecision::Allow => {
+                entry.phase = Phase::Started;
+                Ok(opts)
+            }
+            GateDecision::Deny(refusal) => Err(refusal),
+        }
+    }
+
+    /// Ends one session. Returns false when the handle was not live.
+    pub fn close(&mut self, handle: &str) -> bool {
+        self.sessions.remove(handle).is_some()
+    }
+
+    /// Ends every session of an app, for when its bus name disappears. Returns how many ended.
+    pub fn close_app(&mut self, app_id: &str) -> usize {
+        let before = self.sessions.len();
+        self.sessions.retain(|_, entry| entry.app_id != app_id);
+        before - self.sessions.len()
+    }
+
+    /// Ends every session, for a lock transition. Returns how many ended.
+    pub fn close_all(&mut self) -> usize {
+        let count = self.sessions.len();
+        self.sessions.clear();
+        count
+    }
+
+    pub fn phase(&self, handle: &str) -> Option<Phase> {
+        self.sessions.get(handle).map(|entry| entry.phase)
+    }
+
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    fn entry_mut(&mut self, handle: &str) -> Result<&mut Entry, Refusal> {
+        self.sessions.get_mut(handle).ok_or(Refusal::UnknownSession)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const APP: &str = "org.example.App";
+    const OTHER: &str = "org.example.Other";
+    const HANDLE: &str = "/org/freedesktop/portal/desktop/session/a";
+
+    fn monitor_opts() -> SelectOpts {
+        SelectOpts::parse(None, None, None).unwrap()
+    }
+
+    struct Unlocked;
+    impl LockState for Unlocked {
+        fn locked(&self) -> bool {
+            false
+        }
+    }
+
+    struct Locked;
+    impl LockState for Locked {
+        fn locked(&self) -> bool {
+            true
+        }
+    }
+
+    /// Answers with a fixed decision and counts how often it was asked.
+    struct Answer {
+        decision: Consent,
+        asked: Cell<u32>,
+    }
+
+    impl Answer {
+        fn new(decision: Consent) -> Self {
+            Self {
+                decision,
+                asked: Cell::new(0),
+            }
+        }
+    }
+
+    impl ConsentSource for Answer {
+        fn decide(&self, _req: &CaptureRequest) -> Consent {
+            self.asked.set(self.asked.get() + 1);
+            self.decision
+        }
+    }
+
+    /// A consent source that always grants.
+    fn granting() -> Answer {
+        Answer::new(Consent::Granted)
+    }
+
+    fn session_in_selected(table: &mut SessionTable) {
+        table.create(HANDLE, APP).unwrap();
+        table.select(HANDLE, monitor_opts()).unwrap();
+    }
+
+    #[test]
+    fn phases_run_in_order_create_select_start() {
+        let mut table = SessionTable::default();
+        table.create(HANDLE, APP).unwrap();
+        assert_eq!(table.phase(HANDLE), Some(Phase::Created));
+        table.select(HANDLE, monitor_opts()).unwrap();
+        assert_eq!(table.phase(HANDLE), Some(Phase::Selected(monitor_opts())));
+        let gate = ConsentGate {
+            lock: &Unlocked,
+            consent: &granting(),
+        };
+        assert_eq!(table.start(HANDLE, &gate), Ok(monitor_opts()));
+        assert_eq!(table.phase(HANDLE), Some(Phase::Started));
+    }
+
+    #[test]
+    fn select_before_create_is_unknown_session() {
+        let mut table = SessionTable::default();
+        assert_eq!(
+            table.select(HANDLE, monitor_opts()),
+            Err(Refusal::UnknownSession)
+        );
+    }
+
+    #[test]
+    fn start_before_select_is_wrong_phase() {
+        let mut table = SessionTable::default();
+        table.create(HANDLE, APP).unwrap();
+        assert_eq!(table.start(HANDLE, &FailClosed), Err(Refusal::WrongPhase));
+    }
+
+    #[test]
+    fn second_select_and_second_start_are_wrong_phase() {
+        let mut table = SessionTable::default();
+        session_in_selected(&mut table);
+        assert_eq!(
+            table.select(HANDLE, monitor_opts()),
+            Err(Refusal::WrongPhase)
+        );
+        let gate = ConsentGate {
+            lock: &Unlocked,
+            consent: &granting(),
+        };
+        table.start(HANDLE, &gate).unwrap();
+        assert_eq!(table.start(HANDLE, &gate), Err(Refusal::WrongPhase));
+    }
+
+    #[test]
+    fn duplicate_handle_is_refused() {
+        let mut table = SessionTable::default();
+        table.create(HANDLE, APP).unwrap();
+        assert_eq!(table.create(HANDLE, OTHER), Err(Refusal::DuplicateSession));
+    }
+
+    #[test]
+    fn one_live_session_per_app() {
+        let mut table = SessionTable::default();
+        table.create(HANDLE, APP).unwrap();
+        assert_eq!(table.create("/handle/b", APP), Err(Refusal::AppBusy));
+        table.create("/handle/c", OTHER).unwrap();
+        assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn close_frees_the_app_slot() {
+        let mut table = SessionTable::default();
+        table.create(HANDLE, APP).unwrap();
+        assert!(table.close(HANDLE));
+        assert!(!table.close(HANDLE));
+        table.create("/handle/b", APP).unwrap();
+    }
+
+    #[test]
+    fn closed_session_cannot_be_selected_or_started() {
+        let mut table = SessionTable::default();
+        session_in_selected(&mut table);
+        table.close(HANDLE);
+        assert_eq!(
+            table.select(HANDLE, monitor_opts()),
+            Err(Refusal::UnknownSession)
+        );
+        assert_eq!(
+            table.start(HANDLE, &FailClosed),
+            Err(Refusal::UnknownSession)
+        );
+    }
+
+    #[test]
+    fn close_app_drops_only_that_apps_sessions() {
+        let mut table = SessionTable::default();
+        table.create(HANDLE, APP).unwrap();
+        table.create("/handle/other", OTHER).unwrap();
+        assert_eq!(table.close_app(APP), 1);
+        assert_eq!(table.phase(HANDLE), None);
+        assert_eq!(table.phase("/handle/other"), Some(Phase::Created));
+        assert_eq!(table.close_app(APP), 0);
+    }
+
+    #[test]
+    fn lock_transition_closes_every_session() {
+        let mut table = SessionTable::default();
+        table.create(HANDLE, APP).unwrap();
+        table.create("/handle/other", OTHER).unwrap();
+        assert_eq!(table.close_all(), 2);
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn option_bits_outside_the_spec_are_rejected() {
+        assert_eq!(
+            SelectOpts::parse(Some(0), None, None),
+            Err(Refusal::InvalidOption("types"))
+        );
+        assert_eq!(
+            SelectOpts::parse(Some(8), None, None),
+            Err(Refusal::InvalidOption("types"))
+        );
+        assert_eq!(
+            SelectOpts::parse(Some(3), None, None)
+                .unwrap()
+                .sources
+                .bits(),
+            3
+        );
+        assert_eq!(
+            SelectOpts::parse(None, Some(0), None),
+            Err(Refusal::InvalidOption("cursor_mode"))
+        );
+        assert_eq!(
+            SelectOpts::parse(None, Some(3), None),
+            Err(Refusal::InvalidOption("cursor_mode"))
+        );
+        assert_eq!(
+            SelectOpts::parse(None, None, Some(3)),
+            Err(Refusal::InvalidOption("persist_mode"))
+        );
+    }
+
+    #[test]
+    fn absent_options_take_portal_defaults() {
+        let opts = SelectOpts::parse(None, None, None).unwrap();
+        assert_eq!(opts.sources.bits(), SOURCE_MONITOR);
+        assert_eq!(opts.cursor, CursorMode::Hidden);
+        assert_eq!(opts.persist, PersistMode::None);
+    }
+
+    #[test]
+    fn cursor_and_persist_values_map_to_modes() {
+        assert_eq!(CursorMode::parse(2), Ok(CursorMode::Embedded));
+        assert_eq!(CursorMode::parse(4), Ok(CursorMode::Metadata));
+        assert_eq!(PersistMode::parse(1), Ok(PersistMode::Application));
+        assert_eq!(PersistMode::parse(2), Ok(PersistMode::ExplicitlyRevoked));
+    }
+
+    #[test]
+    fn fail_closed_denies_every_start_and_keeps_session_selected() {
+        let mut table = SessionTable::default();
+        session_in_selected(&mut table);
+        assert_eq!(
+            table.start(HANDLE, &FailClosed),
+            Err(Refusal::NoConsentSource)
+        );
+        assert_eq!(table.phase(HANDLE), Some(Phase::Selected(monitor_opts())));
+    }
+
+    #[test]
+    fn locked_session_is_refused_without_asking_for_consent() {
+        let consent = granting();
+        let gate = ConsentGate {
+            lock: &Locked,
+            consent: &consent,
+        };
+        let mut table = SessionTable::default();
+        session_in_selected(&mut table);
+        assert_eq!(table.start(HANDLE, &gate), Err(Refusal::Locked));
+        assert_eq!(consent.asked.get(), 0);
+    }
+
+    #[test]
+    fn declined_start_is_refused_and_can_be_retried() {
+        let mut table = SessionTable::default();
+        session_in_selected(&mut table);
+        let declined = Answer::new(Consent::Declined);
+        let no = ConsentGate {
+            lock: &Unlocked,
+            consent: &declined,
+        };
+        assert_eq!(table.start(HANDLE, &no), Err(Refusal::ConsentDeclined));
+        let yes = granting();
+        let gate = ConsentGate {
+            lock: &Unlocked,
+            consent: &yes,
+        };
+        assert!(table.start(HANDLE, &gate).is_ok());
+    }
+
+    #[test]
+    fn consent_is_asked_on_every_start_not_remembered() {
+        let consent = granting();
+        let gate = ConsentGate {
+            lock: &Unlocked,
+            consent: &consent,
+        };
+        let mut table = SessionTable::default();
+        session_in_selected(&mut table);
+        table.start(HANDLE, &gate).unwrap();
+        table.close(HANDLE);
+        table.create(HANDLE, APP).unwrap();
+        table.select(HANDLE, monitor_opts()).unwrap();
+        table.start(HANDLE, &gate).unwrap();
+        assert_eq!(consent.asked.get(), 2);
+    }
+
+    #[test]
+    fn gate_sees_app_sources_and_cursor_embedding() {
+        struct Capture;
+        impl CaptureGate for Capture {
+            fn allow(&self, req: &CaptureRequest) -> GateDecision {
+                assert_eq!(req.app_id, APP);
+                assert_eq!(req.sources.bits(), SOURCE_WINDOW);
+                assert!(req.cursor_embedded);
+                GateDecision::Allow
+            }
+        }
+        let mut table = SessionTable::default();
+        table.create(HANDLE, APP).unwrap();
+        let opts = SelectOpts::parse(Some(SOURCE_WINDOW), Some(2), None).unwrap();
+        table.select(HANDLE, opts).unwrap();
+        assert_eq!(table.start(HANDLE, &Capture), Ok(opts));
+    }
+
+    #[test]
+    fn metadata_cursor_is_not_embedded() {
+        struct NotEmbedded;
+        impl CaptureGate for NotEmbedded {
+            fn allow(&self, req: &CaptureRequest) -> GateDecision {
+                assert!(!req.cursor_embedded);
+                GateDecision::Allow
+            }
+        }
+        let mut table = SessionTable::default();
+        table.create(HANDLE, APP).unwrap();
+        table
+            .select(HANDLE, SelectOpts::parse(None, Some(4), None).unwrap())
+            .unwrap();
+        assert!(table.start(HANDLE, &NotEmbedded).is_ok());
+    }
+}

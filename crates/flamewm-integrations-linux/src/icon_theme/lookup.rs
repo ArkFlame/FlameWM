@@ -58,8 +58,8 @@ pub struct IconLookupIndex {
     /// and pixmaps, all produced on the first lookup so processes that never
     /// resolve a themed icon keep no copy.
     pub(super) scan: std::sync::OnceLock<IconScan>,
-    /// Top-level roots `mtime` snapshot + last check (5s cooldown owner).
-    pub watch_mtime: Option<std::time::SystemTime>,
+    /// Watched directories with their captured mtimes (5s cooldown owner for checks).
+    pub(crate) watch: WatchSet,
     pub last_mtime_check: std::sync::Mutex<Option<std::time::Instant>>,
     /// Build inputs needed for atomic rebuild on invalidation.
     pub theme_names: Vec<String>,
@@ -130,7 +130,7 @@ impl IconLookupIndex {
                 files,
                 pixmaps,
             }),
-            watch_mtime: None,
+            watch: WatchSet::default(),
             last_mtime_check: std::sync::Mutex::new(None),
             theme_names,
             data_dirs,
@@ -140,6 +140,13 @@ impl IconLookupIndex {
             hits: std::sync::atomic::AtomicU64::new(0),
             misses: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Forces the next `needs_rebuild` to produce a replacement snapshot. Test seam for
+    /// the staleness path; production code never calls it.
+    #[doc(hidden)]
+    pub fn mark_watch_stale(&mut self) {
+        self.watch.force_stale();
     }
 
     /// Builds a snapshot from live theme state (does FS I/O once).
@@ -236,8 +243,8 @@ impl IconLookupIndex {
             generation,
         );
         index.scan = std::sync::OnceLock::new();
-        index.watch_mtime =
-            current_watch_mtime(&index.roots, &index.data_dirs, listings.as_deref());
+        // Captured before the lazy scan, so a change during the scan is caught by the next check.
+        index.watch = WatchSet::capture(&index.roots, &index.data_dirs, listings.as_deref());
         index.listings = listings;
         index
     }
@@ -455,8 +462,7 @@ impl IconLookupIndex {
             return None;
         }
         *guard = Some(now);
-        let current = current_watch_mtime(&self.roots, &self.data_dirs, None);
-        if current == self.watch_mtime {
+        if !self.watch.changed(self.watch.budget()) {
             return None;
         }
         let mut next = Self::build(

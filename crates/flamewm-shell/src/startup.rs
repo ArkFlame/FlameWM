@@ -4,6 +4,301 @@ use super::notification_host::{
 };
 use super::*;
 
+/// Reconnect policy for the launch-feedback X observer. A lost or refused connection is retried
+/// with doubling delays. The observer stops for the rest of the session only after
+/// `BADGE_RETRY_LIMIT` failures in a row with no stable connection in between.
+const BADGE_RETRY_BASE: Duration = Duration::from_millis(250);
+const BADGE_RETRY_CAP: Duration = Duration::from_secs(30);
+const BADGE_RETRY_LIMIT: u32 = 8;
+/// A connection that stayed up this long starts a new failure count, so one rare drop does not
+/// spend the retry budget of the next one.
+const BADGE_STABLE_AFTER: Duration = Duration::from_secs(30);
+
+type BadgeObserver = Rc<RefCell<launch_feedback::LaunchFeedback>>;
+type BadgeLinkRef = Rc<RefCell<BadgeLink>>;
+
+/// Owns the launch-feedback observer for the shell's lifetime.
+///
+/// `current` is the only owner of a live connection. The reactor fd source holds a `Weak` link
+/// and no descriptor. When a connection is lost, it moves to `retired` before its source is
+/// removed, and the next retry timer drops it. Dropping it inside the callback that was reading
+/// it would close the fd while calloop still holds the registration.
+struct BadgeLink {
+    loader_root: PathBuf,
+    current: Option<BadgeObserver>,
+    retired: Option<BadgeObserver>,
+    /// Consecutive failures without a stable connection in between.
+    failures: u32,
+    connected_at: Option<std::time::Instant>,
+    /// Error of the initial connect, reported by the first retry.
+    last_error: String,
+    /// Permanent stop: no further connection attempts.
+    stopped: bool,
+    /// Overlay/XShape failure in the tick path: badges disabled for the session, no reconnect.
+    disabled: bool,
+}
+
+impl BadgeLink {
+    fn new(
+        loader_root: PathBuf,
+        first: Result<launch_feedback::LaunchFeedback, String>,
+    ) -> BadgeLinkRef {
+        let (current, connected_at, last_error) = match first {
+            Ok(observer) => (
+                Some(Rc::new(RefCell::new(observer))),
+                Some(std::time::Instant::now()),
+                String::new(),
+            ),
+            Err(error) => {
+                eprintln!("flamewm-shell: launch feedback unavailable: {error}");
+                (None, None, error)
+            }
+        };
+        Rc::new(RefCell::new(Self {
+            loader_root,
+            current,
+            retired: None,
+            failures: 0,
+            connected_at,
+            last_error,
+            stopped: false,
+            disabled: false,
+        }))
+    }
+
+    /// Observer that tick and pointer queries may use: `None` while disconnected or disabled.
+    fn live_observer(&self) -> Option<BadgeObserver> {
+        if self.disabled {
+            None
+        } else {
+            self.current.clone()
+        }
+    }
+}
+
+/// Delay before reconnect attempt `failures` (1-based), or `None` once the budget is spent.
+fn badge_retry_delay(failures: u32) -> Option<Duration> {
+    if failures == 0 || failures > BADGE_RETRY_LIMIT {
+        return None;
+    }
+    let doubled = BADGE_RETRY_BASE.saturating_mul(1_u32 << (failures - 1));
+    Some(doubled.min(BADGE_RETRY_CAP))
+}
+
+/// Failure count after one more failure. A connection that stayed up for `BADGE_STABLE_AFTER`
+/// starts a new count, so the budget only ever covers a flapping server.
+fn next_failure_count(failures: u32, lived_for: Option<Duration>) -> u32 {
+    let base = if lived_for.is_some_and(|lived| lived >= BADGE_STABLE_AFTER) {
+        0
+    } else {
+        failures
+    };
+    base.saturating_add(1)
+}
+
+/// Starts the link on the reactor: registers the live observer, or books the initial failure
+/// and arms the first retry.
+fn badge_attach(link: &BadgeLinkRef, handle: &flamewm_reactor::ReactorHandle) {
+    let current = link.borrow().current.clone();
+    match current {
+        Some(observer) => {
+            if let Err(error) = badge_watch(link, handle, &observer) {
+                // Not registered, so dropping the observer closes nothing the reactor holds.
+                link.borrow_mut().current = None;
+                badge_failed(link, handle, None, &error);
+            }
+        }
+        None => {
+            let error = link.borrow().last_error.clone();
+            badge_failed(link, handle, None, &error);
+        }
+    }
+}
+
+/// Registers the observer's fd. The source owns no descriptor; `current` keeps it open.
+fn badge_watch(
+    link: &BadgeLinkRef,
+    handle: &flamewm_reactor::ReactorHandle,
+    observer: &BadgeObserver,
+) -> Result<(), String> {
+    let fd = observer.borrow().fd();
+    let weak = Rc::downgrade(link);
+    let source_handle = handle.clone();
+    handle
+        .register_raw_fd_with_action(fd, flamewm_reactor::Interest::READ, move |_, _| match weak
+            .upgrade()
+        {
+            Some(link) => badge_ready(&link, &source_handle),
+            None => flamewm_reactor::FdAction::Remove,
+        })
+        .map(|_| ())
+        .map_err(|error| format!("register launch observer: {error}"))
+}
+
+fn badge_ready(
+    link: &BadgeLinkRef,
+    handle: &flamewm_reactor::ReactorHandle,
+) -> flamewm_reactor::FdAction {
+    let current = link.borrow().current.clone();
+    let Some(observer) = current else {
+        return flamewm_reactor::FdAction::Remove;
+    };
+    let result = observer.borrow_mut().on_ready();
+    match result {
+        Ok(()) => flamewm_reactor::FdAction::Continue,
+        Err(error) => {
+            badge_lost(link, handle, observer, &error);
+            // Returning Remove detaches the source; the observer is dropped later by a timer.
+            flamewm_reactor::FdAction::Remove
+        }
+    }
+}
+
+/// Connection lost: retire the observer, then book the failure.
+fn badge_lost(
+    link: &BadgeLinkRef,
+    handle: &flamewm_reactor::ReactorHandle,
+    observer: BadgeObserver,
+    error: &str,
+) {
+    let lived_for = {
+        let mut l = link.borrow_mut();
+        let lived = l.connected_at.take().map(|at| at.elapsed());
+        l.current = None;
+        l.retired = Some(observer);
+        lived
+    };
+    badge_failed(link, handle, lived_for, error);
+}
+
+/// Books one failure and arms the next attempt, or stops for good once the budget is spent.
+/// `lived_for` is how long a lost connection stayed up (`None` for a refused connect).
+fn badge_failed(
+    link: &BadgeLinkRef,
+    handle: &flamewm_reactor::ReactorHandle,
+    lived_for: Option<Duration>,
+    error: &str,
+) {
+    let delay = {
+        let mut l = link.borrow_mut();
+        l.failures = next_failure_count(l.failures, lived_for);
+        let delay = if l.disabled {
+            None
+        } else {
+            badge_retry_delay(l.failures)
+        };
+        match delay {
+            Some(delay) => {
+                eprintln!(
+                    "flamewm-shell: launch feedback reconnect {}/{BADGE_RETRY_LIMIT} in {}ms: {error}",
+                    l.failures,
+                    delay.as_millis()
+                );
+            }
+            None => {
+                l.stopped = true;
+                eprintln!("flamewm-shell: launch notification observer ended, launch badges stop until the next session: {error}");
+            }
+        }
+        delay
+    };
+    badge_arm(link, handle, delay.unwrap_or(Duration::ZERO));
+}
+
+/// One-shot retry timer. It runs in its own dispatch, after any fd source that was reading the
+/// retired observer has been removed.
+fn badge_arm(link: &BadgeLinkRef, handle: &flamewm_reactor::ReactorHandle, delay: Duration) {
+    let weak = Rc::downgrade(link);
+    let timer_handle = handle.clone();
+    let armed = handle.register_timer(delay, move || {
+        if let Some(link) = weak.upgrade() {
+            badge_retry(&link, &timer_handle);
+        }
+    });
+    if let Err(error) = armed {
+        // No timer means no retry. The retired observer is kept rather than dropped, because
+        // its fd source may still be registered; this is the only path that keeps it.
+        let mut l = link.borrow_mut();
+        l.stopped = true;
+        eprintln!("flamewm-shell: launch notification observer ended, launch badges stop until the next session: arm retry: {error}");
+    }
+}
+
+fn badge_retry(link: &BadgeLinkRef, handle: &flamewm_reactor::ReactorHandle) {
+    let (dead, wanted, root) = {
+        let mut l = link.borrow_mut();
+        let dead = l.retired.take();
+        let wanted = l.current.is_none() && !l.stopped && !l.disabled;
+        (dead, wanted, l.loader_root.clone())
+    };
+    // Its fd source was removed before this timer ran, so closing the dead connection is safe.
+    drop(dead);
+    if !wanted {
+        return;
+    }
+    let observer = match launch_feedback::LaunchFeedback::connect(root) {
+        Ok(observer) => Rc::new(RefCell::new(observer)),
+        Err(error) => {
+            badge_failed(link, handle, None, &error);
+            return;
+        }
+    };
+    match badge_watch(link, handle, &observer) {
+        Ok(()) => {
+            let mut l = link.borrow_mut();
+            l.current = Some(observer);
+            l.connected_at = Some(std::time::Instant::now());
+            eprintln!("flamewm-shell: launch feedback reconnected");
+        }
+        Err(error) => badge_failed(link, handle, None, &error),
+    }
+}
+
+#[cfg(test)]
+mod badge_link_tests {
+    use super::*;
+
+    #[test]
+    fn retry_delays_double_cap_and_stop_after_the_limit() {
+        assert_eq!(badge_retry_delay(1), Some(Duration::from_millis(250)));
+        assert_eq!(badge_retry_delay(2), Some(Duration::from_millis(500)));
+        assert_eq!(badge_retry_delay(4), Some(Duration::from_secs(2)));
+        assert_eq!(badge_retry_delay(BADGE_RETRY_LIMIT), Some(BADGE_RETRY_CAP));
+        assert_eq!(badge_retry_delay(0), None);
+        assert_eq!(badge_retry_delay(BADGE_RETRY_LIMIT + 1), None);
+    }
+
+    #[test]
+    fn total_retry_time_before_permanent_stop_is_bounded() {
+        let total: Duration = (1..=BADGE_RETRY_LIMIT).filter_map(badge_retry_delay).sum();
+        assert!(total <= Duration::from_secs(62), "total {total:?}");
+    }
+
+    #[test]
+    fn stable_connection_starts_a_new_failure_count() {
+        let stable = Some(BADGE_STABLE_AFTER);
+        assert_eq!(next_failure_count(5, stable), 1);
+        assert_eq!(next_failure_count(5, Some(Duration::from_secs(1))), 6);
+        assert_eq!(next_failure_count(5, None), 6);
+        assert_eq!(next_failure_count(0, None), 1);
+    }
+
+    #[test]
+    fn flapping_server_exhausts_budget_then_stops_for_the_session() {
+        let mut failures = 0;
+        let mut delays = Vec::new();
+        loop {
+            failures = next_failure_count(failures, Some(Duration::from_secs(1)));
+            match badge_retry_delay(failures) {
+                Some(delay) => delays.push(delay),
+                None => break,
+            }
+        }
+        assert_eq!(delays.len(), BADGE_RETRY_LIMIT as usize);
+        assert_eq!(failures, BADGE_RETRY_LIMIT + 1);
+    }
+}
+
 pub(super) fn execute() -> Result<(), String> {
     flamewm_profiler::init_process("flamewm-shell");
     flamewm_debug::init_process("flamewm-shell");
@@ -92,14 +387,12 @@ pub(super) fn execute() -> Result<(), String> {
     let loader_root = flamewm_api::paths::workspace_packaged_root();
     // Separate X connection observes freedesktop startup notifications from
     // Flame launchers *and* compliant external launchers (Dolphin/xdg-open).
-    // Failure is nonfatal: a missing X observer must not stop the desktop.
-    let badge = match launch_feedback::LaunchFeedback::connect(loader_root.clone()) {
-        Ok(observer) => Some(Rc::new(RefCell::new(observer))),
-        Err(error) => {
-            eprintln!("flamewm-shell: launch feedback disabled: {error}");
-            None
-        }
-    };
+    // Failure is nonfatal: a missing X observer must not stop the desktop. The link retries
+    // with bounded backoff (see `BadgeLink`) once the reactor is available.
+    let badge_link = BadgeLink::new(
+        loader_root.clone(),
+        launch_feedback::LaunchFeedback::connect(loader_root.clone()),
+    );
     let notifications = match NotificationHost::connect(
         &mut runtime,
         &snapshot,
@@ -353,21 +646,7 @@ pub(super) fn execute() -> Result<(), String> {
     if let Some(signal_client) = signal_client {
         register_signal_source(&reactor.handle(), &state, signal_client)?;
     }
-    if let Some(observer) = badge.as_ref() {
-        let observer = Rc::clone(observer);
-        let fd = observer.borrow().fd();
-        reactor
-            .register_raw_fd_with_action(fd, calloop::Interest::READ, move |_, _| {
-                match observer.borrow_mut().on_ready() {
-                    Ok(()) => flamewm_reactor::FdAction::Continue,
-                    Err(error) => {
-                        eprintln!("flamewm-shell: launch notification observer ended, launch badges stop until the next session: {error}");
-                        flamewm_reactor::FdAction::Remove
-                    }
-                }
-            })
-            .map_err(|error| format!("register launch observer: {error}"))?;
-    }
+    badge_attach(&badge_link, &reactor.handle());
     // Volume OSD and weather: the tick publishes their deadlines to the reactor wake slot.
     state.borrow_mut().attach_wake(reactor.wake_deadline());
     // First profiler window. A disabled profiler reports nothing, so the shell must not
@@ -432,7 +711,7 @@ pub(super) fn execute() -> Result<(), String> {
             })
             .map_err(|error| format!("register profile timer: {error}"))?;
     }
-    let mut badge_tick = badge;
+    let badge_tick = Rc::clone(&badge_link);
     let shared_wake = reactor.wake_deadline();
     // Tray-only slot: a silent dbusmenu item sends no D-Bus event, so the loop needs its own
     // one-shot wake at the layout deadline. A separate slot keeps it from clobbering shared_wake.
@@ -466,8 +745,9 @@ pub(super) fn execute() -> Result<(), String> {
                 if tick_profile.swap(false, Ordering::Acquire) {
                     let _ = flamewm_profiler::report_window();
                 }
+                let observer = badge_tick.borrow().live_observer();
                 let pointer = if tick_state.borrow().needs_output_pointer() {
-                    badge_tick
+                    observer
                         .as_ref()
                         .and_then(|observer| observer.borrow().pointer_position())
                 } else {
@@ -502,7 +782,7 @@ pub(super) fn execute() -> Result<(), String> {
                         eprintln!("flamewm-shell: notification UI update failed: {error}");
                     }
                 }
-                let badge_result = badge_tick.as_ref().map(|observer| {
+                let badge_result = observer.as_ref().map(|observer| {
                     let state = tick_state.borrow();
                     observer.borrow_mut().tick(
                         runtime,
@@ -517,9 +797,10 @@ pub(super) fn execute() -> Result<(), String> {
                     }
                     Some(Err(error)) => {
                         // An unavailable XShape/input overlay may disable the badge,
-                        // but must never terminate the shell or its taskbar.
+                        // but must never terminate the shell or its taskbar. Disabled is
+                        // final: the fd keeps draining, no reconnect follows.
                         eprintln!("flamewm-shell: launch feedback disabled: {error:?}");
-                        badge_tick = None;
+                        badge_tick.borrow_mut().disabled = true;
                     }
                     _ => {}
                 }

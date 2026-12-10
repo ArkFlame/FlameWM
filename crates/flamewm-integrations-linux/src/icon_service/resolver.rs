@@ -374,7 +374,7 @@ mod theme_tests {
             3,
         );
         // Epoch mtime never matches the real root, so the check must rebuild.
-        stale.watch_mtime = Some(std::time::UNIX_EPOCH);
+        stale.watch.force_stale();
         (root, stale)
     }
 

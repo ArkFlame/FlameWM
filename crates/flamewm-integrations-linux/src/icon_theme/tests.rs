@@ -179,41 +179,111 @@ fn name_memo_is_bounded_by_pair_count() {
     assert_eq!(memo.get("apps", 4), Some(&vec![PathBuf::from("y")]));
 }
 
-#[test]
-fn shallow_watch_detects_nested_icon_directory_change() {
-    let root = fixture_root("watch", line!());
-    let nested = root.join("Theme/16x16/apps");
-    fs::create_dir_all(&nested).expect("nested theme dirs");
-    let before = current_watch_mtime(std::slice::from_ref(&root), &[], None);
-    // Force a distinct mtime on the nested directory so the check does
-    // not depend on filesystem timestamp granularity.
+/// Moves a directory's mtime into the future so the check never depends on
+/// filesystem timestamp granularity.
+fn bump_mtime(dir: &Path) {
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-    fs::write(nested.join("new-app.png"), b"x").expect("add icon");
-    fs::File::open(&nested)
-        .and_then(|dir| dir.set_modified(later))
-        .expect("set nested mtime");
-    let after = current_watch_mtime(std::slice::from_ref(&root), &[], None);
-    let _ = fs::remove_dir_all(&root);
-    assert_ne!(before, after);
-    assert_eq!(after, Some(later));
+    fs::File::open(dir)
+        .and_then(|handle| handle.set_modified(later))
+        .expect("set dir mtime");
 }
 
 #[test]
-fn watch_dirs_covers_depth_three_under_last_theme_past_cap() {
+fn hot_watch_detects_theme_size_directory_change_without_cold_window() {
+    let root = fixture_root("watch-hot", line!());
+    let size_dir = root.join("Theme/16x16");
+    fs::create_dir_all(size_dir.join("apps")).expect("theme dirs");
+    let set = WatchSet::capture(std::slice::from_ref(&root), &[], None);
+    assert!(!set.changed(0), "untouched set must not report a change");
+    bump_mtime(&size_dir);
+    // Budget zero: only the always-checked tier may report this.
+    assert!(
+        set.changed(0),
+        "hot depth-2 change must be seen every check"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cold_watch_detects_category_change_in_full_sweep() {
+    let root = fixture_root("watch-cold", line!());
+    let category = root.join("Theme/16x16/apps");
+    fs::create_dir_all(&category).expect("category dir");
+    let set = WatchSet::capture(std::slice::from_ref(&root), &[], None);
+    bump_mtime(&category);
+    let changed = set.changed(usize::MAX);
+    let _ = fs::remove_dir_all(&root);
+    assert!(changed, "depth-3 category change must trigger a rebuild");
+}
+
+#[test]
+fn cold_sweep_reaches_every_category_within_budgeted_checks() {
+    let root = fixture_root("watch-sweep", line!());
+    // 600 cold category dirs under one size dir: more than one budget window.
+    for i in 0..600 {
+        fs::create_dir_all(root.join("Theme/16x16").join(format!("cat{i}")))
+            .expect("cold category dirs");
+    }
+    let set = WatchSet::capture(std::slice::from_ref(&root), &[], None);
+    assert_eq!(set.budget(), WATCH_COLD_MIN_BUDGET);
+    assert_eq!(set.cold.len(), 600);
+    // Listing order is not sorted, so locate the target by its position in the set.
+    let target = root.join("Theme/16x16/cat599");
+    let index = set
+        .cold
+        .iter()
+        .position(|(path, _)| *path == target)
+        .expect("target is a cold directory");
+    bump_mtime(&target);
+    // Window k covers indices k*256..(k+1)*256; the change is seen in window index/256.
+    let window = index / WATCH_COLD_MIN_BUDGET;
+    let results: Vec<bool> = (0..=window)
+        .map(|_| set.changed(WATCH_COLD_MIN_BUDGET))
+        .collect();
+    let _ = fs::remove_dir_all(&root);
+    assert!(results[..window].iter().all(|seen| !seen));
+    assert!(
+        results[window],
+        "the window holding the target must report it"
+    );
+}
+
+#[test]
+fn watch_set_keeps_category_dirs_past_former_cap() {
     let root = fixture_root("watch-cap", line!());
-    // First theme alone holds more than WATCH_DIR_CAP directories.
+    // A theme with more size dirs than the old per-depth cap (512) and total cap (2048).
     for i in 0..2100 {
         fs::create_dir_all(root.join("A").join(format!("s{i}"))).expect("wide theme dirs");
     }
     // Last theme: a depth-3 category directory (theme/size/category).
     let category = root.join("B").join("16x16").join("apps");
     fs::create_dir_all(&category).expect("last theme category dir");
-    let watched = watch_dirs(std::slice::from_ref(&root), &[], None);
+    let set = WatchSet::capture(std::slice::from_ref(&root), &[], None);
+    let watched: Vec<PathBuf> = set.paths().cloned().collect();
     let _ = fs::remove_dir_all(&root);
     assert!(
         watched.contains(&category),
-        "depth-3 category under last theme must be watched past the cap"
+        "depth-3 category under last theme must stay in the set"
     );
+    assert!(watched.len() >= 2100, "no directory may be dropped");
+}
+
+#[test]
+fn watch_budget_scales_with_cold_set_within_floor_and_ceiling() {
+    use std::sync::atomic::AtomicUsize;
+    let with_cold = |n: usize| WatchSet {
+        hot: Vec::new(),
+        cold: (0..n)
+            .map(|i| (PathBuf::from(i.to_string()), None))
+            .collect(),
+        cursor: AtomicUsize::new(0),
+    };
+    // Floor: tiny sets still get a full window.
+    assert_eq!(WatchSet::default().budget(), WATCH_COLD_MIN_BUDGET);
+    // Scaling: ceil(3000 / WATCH_SWEEP_CHECKS) = 500, between floor and ceiling.
+    assert_eq!(with_cold(3000).budget(), 500);
+    // Ceiling: ceil(20_000 / 6) = 3334 clamps to WATCH_COLD_MAX_BUDGET.
+    assert_eq!(with_cold(20_000).budget(), WATCH_COLD_MAX_BUDGET);
 }
 
 #[test]
@@ -246,7 +316,7 @@ fn needs_rebuild_bumps_generation_when_watch_mtime_is_stale() {
         HashMap::new(),
         3,
     );
-    index.watch_mtime = Some(std::time::UNIX_EPOCH);
+    index.watch.force_stale();
     let next = index.needs_rebuild();
     let throttled = index.needs_rebuild();
     let _ = fs::remove_dir_all(&root);
@@ -619,7 +689,8 @@ fn watch_dirs_skips_cursor_dirs_and_their_symlink_stats() {
     fs::create_dir_all(root.join("Theme/cursors")).unwrap();
     fs::create_dir_all(root.join("Theme/cursors_scalable")).unwrap();
     fs::create_dir_all(root.join("Theme/48x48")).unwrap();
-    let watched = watch_dirs(std::slice::from_ref(&root), &[], None);
+    let set = WatchSet::capture(std::slice::from_ref(&root), &[], None);
+    let watched: Vec<PathBuf> = set.paths().cloned().collect();
     assert!(watched.contains(&root.join("Theme/48x48")));
     assert!(!watched.iter().any(|p| p.ends_with("cursors")));
     let _ = fs::remove_dir_all(&root);

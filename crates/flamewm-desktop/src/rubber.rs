@@ -1,18 +1,109 @@
 use super::*;
 use crate::entry::settings_values::{accent_color, percent_alpha, setting_percent};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Side of one spatial bucket in px. A band step visits only the items in the buckets its old and
+/// new rects touch. Any positive size is correct; this one is about one icon tile.
+const RUBBER_BUCKET: i32 = 128;
 
 /// One model item's rubber target, frozen at gesture start. `slot` is the visual node id
-/// (`desktop-item-{index}`), formatted once here instead of on every toggle.
+/// (`desktop-item-{index}`), formatted once here instead of on every toggle. `gesture` is the spatial
+/// index shared by every item frozen in the same snapshot, so the index always matches the items.
 pub(super) struct RubberItem {
     slot: &'static str,
     id: String,
     rect: Rect,
+    gesture: Rc<GestureIndex>,
+}
+
+/// The band whose hit set the selection currently equals. `selected_len` detects a selection change
+/// made outside the band (a removed item, a click), which invalidates the basis.
+#[derive(Clone, Copy)]
+struct AppliedBand {
+    rect: Rect,
+    selected_len: usize,
+}
+
+/// Spatial bucket index over one frozen snapshot. Positions index the snapshot's `Vec<RubberItem>`.
+/// Items outside both the old and the new band cannot change membership, so a band step visits only
+/// the items in the buckets of those two rects (the swept-region idea of xfdesktop's two-pass rubber
+/// update in `xfdesktop-icon-view.c`, which re-tests only the slots the band crossed).
+struct GestureIndex {
+    buckets: HashMap<(i32, i32), Vec<u32>>,
+    /// Band the selection last equalled, if no later change invalidated it.
+    applied: Cell<Option<AppliedBand>>,
+}
+
+impl GestureIndex {
+    /// Indexes `rects` by position. A new index has no basis, so its first step is a full pass.
+    fn new(rects: &[Rect]) -> Self {
+        let mut buckets: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        for (index, rect) in rects.iter().enumerate() {
+            for key in bucket_keys(*rect) {
+                buckets.entry(key).or_default().push(index as u32);
+            }
+        }
+        Self {
+            buckets,
+            applied: Cell::new(None),
+        }
+    }
+
+    /// The basis, only while the selection still has the size it had when the band was applied.
+    fn applied_for(&self, selection: &SelectionModel) -> Option<AppliedBand> {
+        self.applied
+            .get()
+            .filter(|applied| applied.selected_len == selection.selected().len())
+    }
+
+    /// Positions of items whose buckets `old` or `new` touches, each once, ascending. Every item
+    /// that intersects either rect is among them.
+    fn touched(&self, old: Rect, new: Rect) -> Vec<u32> {
+        let mut out = Vec::new();
+        for rect in [old, new] {
+            for key in bucket_keys(rect) {
+                if let Some(list) = self.buckets.get(&key) {
+                    out.extend_from_slice(list);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// Every bucket a rect can touch. The rect is widened by one px on each side so that the
+/// half-open `Rect::intersects` test, including zero-sized edges, never misses a bucket.
+fn bucket_keys(rect: Rect) -> impl Iterator<Item = (i32, i32)> {
+    let x0 = (rect.x - 1).div_euclid(RUBBER_BUCKET);
+    let y0 = (rect.y - 1).div_euclid(RUBBER_BUCKET);
+    let x1 = (rect.x + rect.width.max(1)).div_euclid(RUBBER_BUCKET);
+    let y1 = (rect.y + rect.height.max(1)).div_euclid(RUBBER_BUCKET);
+    (x0..=x1).flat_map(move |bx| (y0..=y1).map(move |by| (bx, by)))
+}
+
+/// Freezes `(slot, id, rect)` entries into items that share one spatial index.
+fn freeze(entries: Vec<(&'static str, String, Rect)>) -> Vec<RubberItem> {
+    let rects: Vec<Rect> = entries.iter().map(|entry| entry.2).collect();
+    let gesture = Rc::new(GestureIndex::new(&rects));
+    entries
+        .into_iter()
+        .map(|(slot, id, rect)| RubberItem {
+            slot,
+            id,
+            rect,
+            gesture: Rc::clone(&gesture),
+        })
+        .collect()
 }
 
 /// Projects every item once; the rubber gesture then tests against these frozen rects.
 pub(super) fn rubber_snapshot(state: &DesktopState) -> Vec<RubberItem> {
     let cells = projected_cells(state);
-    let mut items = Vec::with_capacity(cells.len());
+    let mut entries = Vec::with_capacity(cells.len());
     // Items are laid out output by output; resolve the grid once per run instead of once
     // per item.
     let mut last_output: Option<OutputId> = None;
@@ -27,13 +118,13 @@ pub(super) fn rubber_snapshot(state: &DesktopState) -> Vec<RubberItem> {
             grid
         };
         let point = grid.cell_to_pixel(*cell);
-        items.push(RubberItem {
-            slot: projection::item_slot_id(index),
-            id: item.id.clone(),
-            rect: Rect::new(point.x, point.y, grid.cell_width, grid.cell_height),
-        });
+        entries.push((
+            projection::item_slot_id(index),
+            item.id.clone(),
+            Rect::new(point.x, point.y, grid.cell_width, grid.cell_height),
+        ));
     }
-    items
+    freeze(entries)
 }
 
 pub(super) fn rubber_bounds(state: &DesktopState) -> Rect {
@@ -67,16 +158,31 @@ pub(super) fn end_rubber_gesture(state: &mut DesktopState) {
     state.rubber_items.clear();
 }
 
-/// Moves the selection to `rubber`'s hit set by flipping only the items whose membership
-/// changed (symmetric difference against the current selection). `on_toggle(slot, selected)`
-/// runs once per changed item and is the only place visuals are mutated.
+/// Moves the selection to `rubber`'s hit set, flipping only the items whose membership changed.
+/// `on_toggle(slot, selected)` runs once per changed item and is the only place visuals mutate.
+///
+/// With a valid basis (the band last applied, same selection size) only the items in the buckets of
+/// the old and new rect are visited: any other item intersects neither, so its membership is
+/// unchanged. Without a basis (gesture start, layout change, selection changed by someone else)
+/// every item is tested once and the basis is rebuilt.
 fn diff_rubber_hits(
     items: &[RubberItem],
     selection: &mut SelectionModel,
     rubber: Rect,
     mut on_toggle: impl FnMut(&str, bool) -> Result<(), String>,
 ) -> Result<(), String> {
-    for item in items {
+    // Every item of a snapshot shares its index; no items means no hit can change.
+    let Some(first) = items.first() else {
+        return Ok(());
+    };
+    let index = Rc::clone(&first.gesture);
+    let touched = match index.applied_for(selection) {
+        Some(applied) => index.touched(applied.rect, rubber),
+        None => (0..items.len() as u32).collect(),
+    };
+    let mut outcome = Ok(());
+    for position in touched {
+        let item = &items[position as usize];
         let hit = item.rect.intersects(rubber);
         if hit == selection.selected().contains(&item.id) {
             continue;
@@ -87,9 +193,18 @@ fn diff_rubber_hits(
         } else {
             selection.deselect(&item.id);
         }
-        on_toggle(item.slot, hit)?;
+        if let Err(error) = on_toggle(item.slot, hit) {
+            outcome = Err(error);
+            break;
+        }
     }
-    Ok(())
+    // A failed step leaves the selection half-applied, so it has no basis and the next step re-tests
+    // everything.
+    index.applied.set(outcome.is_ok().then_some(AppliedBand {
+        rect: rubber,
+        selected_len: selection.selected().len(),
+    }));
+    outcome
 }
 
 pub(super) fn apply_rubber_hits(
@@ -109,7 +224,7 @@ pub(super) fn apply_rubber_hits(
 
 /// Applies one rect against the frozen items. An equal rect is a complete no-op: its hit set,
 /// selection and overlay are already current, so repeated identical motion and a trailing release
-/// skip the full per-item scan instead of re-testing every tile.
+/// skip the scan instead of re-testing every tile.
 pub(super) fn update_rubber_selection(
     document: &mut impl UiDocumentAccess,
     items: &[RubberItem],
@@ -117,12 +232,19 @@ pub(super) fn update_rubber_selection(
     rect: Rect,
     style: (u8, UiColor),
 ) -> Result<(), String> {
-    if selection.rubber() == Some(rect) {
+    selection.set_rubber(rect);
+    let Some(first) = items.first() else {
+        return Ok(());
+    };
+    if first
+        .gesture
+        .applied_for(selection)
+        .is_some_and(|applied| applied.rect == rect)
+    {
         rubber_scan_hit();
         rubber_noop_hit();
         return Ok(());
     }
-    selection.set_rubber(rect);
     let (fill_alpha, accent) = style;
     let _scan = rubber_scan_point().start();
     diff_rubber_hits(items, selection, rect, |slot, selected| {
@@ -272,24 +394,31 @@ impl MarqueeWire {
 
     /// Delivers the deferred rect once the frame interval has passed.
     pub(crate) fn on_flush_tick(&mut self, now: std::time::Instant) -> Option<MarqueeWireAction> {
-        let rect = self.pending?;
-        if !self.shown || !self.due(now) {
+        self.pending.as_ref()?;
+        if !self.shown {
+            // No band to update: a deferred rect has nothing to reach. Dropping it here keeps the
+            // loop from waking for it again.
+            self.pending = None;
             return None;
         }
-        self.pending = None;
+        if !self.due(now) {
+            return None;
+        }
+        let rect = self.pending.take()?;
         Some(MarqueeWireAction::Update(rect))
     }
 
-    /// When a deferred rect becomes due, so the caller can wake up for it.
+    /// When a deferred rect becomes due, so the caller can wake up for it. `None` when nothing is
+    /// deferred or no band is shown to receive it.
     pub(crate) fn next_flush(&self) -> Option<std::time::Instant> {
         match (self.pending, self.last_sent) {
-            (Some(_), Some(last)) => Some(last + MARQUEE_UPDATE_INTERVAL),
+            (Some(_), Some(last)) if self.shown => Some(last + MARQUEE_UPDATE_INTERVAL),
             _ => None,
         }
     }
 
     /// Records a sent action. A refused Begin or Update drops the band, so the next overlay
-    /// begins again.
+    /// begins again and any deferred rect for the dropped band is discarded.
     pub(crate) fn record(
         &mut self,
         action: MarqueeWireAction,
@@ -305,6 +434,7 @@ impl MarqueeWire {
             MarqueeWireAction::Begin(_) | MarqueeWireAction::Update(_) | MarqueeWireAction::End => {
                 self.shown = false;
                 self.sent = None;
+                self.pending = None;
             }
         }
     }
@@ -320,6 +450,11 @@ pub(crate) struct MarqueeLink {
     capable: Option<bool>,
     /// Coalescing state of the outgoing band.
     wire: MarqueeWire,
+    /// Whether this link has made the document band node visible. Starts false, matching the hidden
+    /// node `initialize_transient_visibility` leaves. Every document write marks the desktop surface
+    /// dirty, so a hide or show that changes nothing would commit the window for no pixels; this flag
+    /// skips those writes.
+    node_visible: bool,
 }
 
 impl MarqueeLink {
@@ -425,21 +560,35 @@ pub(super) fn set_selection_overlay(
     state.marquee.ensure_capable();
     if state.marquee.draws_band() {
         // The compositor draws the band: the document node stays hidden so it never draws twice.
-        document.visible("desktop-selection", false)?;
+        hide_selection_node(document, state)?;
         state.marquee.sync(overlay);
     } else {
         match overlay {
             Some(rect) => {
-                if state.selection_overlay.is_none() {
+                if !state.marquee.node_visible {
                     document.visible("desktop-selection", true)?;
+                    state.marquee.node_visible = true;
                 }
                 document.position("desktop-selection", rect.x as f32, rect.y as f32)?;
                 document.size("desktop-selection", rect.width as f32, rect.height as f32)?;
             }
-            None => document.visible("desktop-selection", false)?,
+            None => hide_selection_node(document, state)?,
         }
     }
     state.selection_overlay = overlay;
+    Ok(())
+}
+
+/// Hides the document band node only when this link showed it (see `MarqueeLink::node_visible`).
+fn hide_selection_node(
+    document: &mut impl UiDocumentAccess,
+    state: &mut DesktopState,
+) -> Result<(), String> {
+    if !state.marquee.node_visible {
+        return Ok(());
+    }
+    document.visible("desktop-selection", false)?;
+    state.marquee.node_visible = false;
     Ok(())
 }
 
@@ -599,6 +748,41 @@ mod marquee_wire_tests {
         let action = wire.on_flush_tick(tick).expect("final rect delivered");
         assert!(matches!(action, MarqueeWireAction::Update(r) if r.x == 99));
     }
+
+    #[test]
+    fn a_refused_deferred_update_leaves_no_flush_to_wake_for() {
+        let t0 = Instant::now();
+        let mut wire = MarqueeWire::default();
+        begun(&mut wire, t0);
+        assert!(
+            wire.on_overlay(Some(rect(1)), t0 + Duration::from_millis(2))
+                .is_none()
+        );
+        let action = wire
+            .on_flush_tick(t0 + MARQUEE_UPDATE_INTERVAL)
+            .expect("deferred rect due");
+        wire.record(action, false, t0 + MARQUEE_UPDATE_INTERVAL);
+        // Nothing is shown and nothing is deferred: the loop must not keep waking for the rect.
+        assert!(wire.next_flush().is_none());
+        assert!(
+            wire.on_flush_tick(t0 + Duration::from_millis(500))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_deferred_rect_is_not_kept_past_its_band() {
+        let t0 = Instant::now();
+        let mut wire = MarqueeWire::default();
+        begun(&mut wire, t0);
+        assert!(
+            wire.on_overlay(Some(rect(1)), t0 + Duration::from_millis(2))
+                .is_none()
+        );
+        let refused = MarqueeWireAction::End;
+        wire.record(refused, false, t0 + Duration::from_millis(3));
+        assert!(wire.next_flush().is_none());
+    }
 }
 
 #[cfg(test)]
@@ -606,13 +790,24 @@ mod rubber_tests {
     use super::*;
 
     fn grid_items() -> Vec<RubberItem> {
-        (0_usize..100)
-            .map(|i| RubberItem {
-                slot: projection::item_slot_id(i),
-                id: format!("item-{i:03}"),
-                rect: Rect::new(((i % 10) * 20) as _, ((i / 10) * 20) as _, 16, 16),
-            })
-            .collect()
+        freeze(
+            (0_usize..100)
+                .map(|i| {
+                    (
+                        projection::item_slot_id(i),
+                        format!("item-{i:03}"),
+                        Rect::new(((i % 10) * 20) as _, ((i / 10) * 20) as _, 16, 16),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// A reference hit set computed from scratch, independent of the incremental path.
+    fn reference_hits(items: &[RubberItem], rubber: Rect) -> BTreeSet<String> {
+        let mut reference = SelectionModel::default();
+        reference.set_rubber(rubber);
+        reference.hit_test(items.iter().map(|item| (item.id.as_str(), item.rect)))
     }
 
     #[test]
@@ -965,5 +1160,164 @@ mod rubber_tests {
             "BENCH marquee_release_extra_writes={}",
             document.writes - after_motion
         );
+    }
+
+    /// A wide, irregular layout of 128 items (the `SLOT_COUNT` slot table limit) spread over about
+    /// 2000 x 1000 px, so a band touches only a few buckets and most items are far from any step.
+    fn wide_items() -> Vec<RubberItem> {
+        freeze(
+            (0_usize..128)
+                .map(|i| {
+                    (
+                        projection::item_slot_id(i),
+                        format!("item-{i:03}"),
+                        Rect::new(
+                            ((i % 16) * 130) as i32 - 60 + ((i * 7) % 11) as i32,
+                            ((i / 16) * 130) as i32 - 30 + ((i * 5) % 9) as i32,
+                            16 + (i % 7) as i32 * 9,
+                            16 + (i % 5) as i32 * 13,
+                        ),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn incremental_steps_match_a_full_scan_on_an_irregular_layout() {
+        let items = wide_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        // A stale selection outside the band: the first step must clear it like a full scan.
+        selection.select("item-127");
+        for step in 0..300_i32 {
+            let rect = Rect::new(
+                (step * 7) % 1000 - 200,
+                (step * 11) % 700 - 60,
+                1 + (step * 13) % 260,
+                1 + (step * 5) % 180,
+            );
+            update(&mut document, &items, &mut selection, rect);
+            assert_eq!(
+                selection.selected(),
+                &reference_hits(&items, rect),
+                "step {step} rect {rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_step_visits_only_items_near_the_band_edge() {
+        let items = wide_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        update(
+            &mut document,
+            &items,
+            &mut selection,
+            Rect::new(0, 0, 50, 50),
+        );
+        let touched = items[0]
+            .gesture
+            .touched(Rect::new(0, 0, 50, 50), Rect::new(1, 0, 50, 50));
+        assert!(
+            touched.len() < 40,
+            "a one-px step visited {} of 128 items",
+            touched.len()
+        );
+        // The step itself still matches the reference.
+        update(
+            &mut document,
+            &items,
+            &mut selection,
+            Rect::new(1, 0, 50, 50),
+        );
+        assert_eq!(
+            selection.selected(),
+            &reference_hits(&items, Rect::new(1, 0, 50, 50))
+        );
+        eprintln!("BENCH rubber_one_px_step_touched={} of 128", touched.len());
+    }
+
+    #[test]
+    fn a_layout_change_mid_gesture_retests_every_item_once() {
+        let before = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        let rect = Rect::new(0, 0, 60, 60);
+        update(&mut document, &before, &mut selection, rect);
+        // Refresh replaces the snapshot: the same band now hits a different set.
+        let after = freeze(
+            before
+                .iter()
+                .map(|item| {
+                    (
+                        item.slot,
+                        item.id.clone(),
+                        Rect::new(
+                            item.rect.x + 90,
+                            item.rect.y,
+                            item.rect.width,
+                            item.rect.height,
+                        ),
+                    )
+                })
+                .collect(),
+        );
+        update(&mut document, &after, &mut selection, rect);
+        assert_eq!(selection.selected(), &reference_hits(&after, rect));
+    }
+
+    #[test]
+    fn a_selection_changed_outside_the_band_forces_a_full_pass() {
+        let items = grid_items();
+        let mut document = CountingDoc::default();
+        let mut selection = SelectionModel::default();
+        let rect = Rect::new(0, 0, 60, 60);
+        update(&mut document, &items, &mut selection, rect);
+        selection.select("item-099");
+        update(&mut document, &items, &mut selection, rect);
+        assert!(
+            !selection.selected().contains("item-099"),
+            "an item outside the band is cleared, as in a full scan"
+        );
+        assert_eq!(selection.selected(), &reference_hits(&items, rect));
+    }
+
+    #[test]
+    fn a_failed_step_has_no_basis_and_the_next_step_is_exact() {
+        let items = grid_items();
+        let mut selection = SelectionModel::default();
+        let rect = Rect::new(0, 0, 200, 200);
+        let failed = diff_rubber_hits(&items, &mut selection, rect, |_, _| {
+            Err("sync failed".to_owned())
+        });
+        assert!(failed.is_err());
+        let mut document = CountingDoc::default();
+        update(&mut document, &items, &mut selection, rect);
+        assert_eq!(selection.selected(), &reference_hits(&items, rect));
+    }
+
+    #[test]
+    fn bucket_index_never_misses_an_intersecting_pair() {
+        let mut rects = Vec::new();
+        for x in [-300, -128, -127, -1, 0, 1, 127, 128, 255, 300] {
+            for y in [-130, 0, 127, 128, 300] {
+                for w in [0, 1, 50, 128, 200] {
+                    rects.push(Rect::new(x, y, w, w / 2));
+                }
+            }
+        }
+        for a in &rects {
+            let keys_a: Vec<_> = bucket_keys(*a).collect();
+            for b in &rects {
+                if a.intersects(*b) {
+                    assert!(
+                        bucket_keys(*b).any(|key| keys_a.contains(&key)),
+                        "{a:?} and {b:?} intersect but share no bucket"
+                    );
+                }
+            }
+        }
     }
 }

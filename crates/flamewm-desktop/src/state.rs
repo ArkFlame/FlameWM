@@ -109,7 +109,8 @@ pub(crate) struct DesktopState {
     /// Latest rubber pointer position; applied once per flush so motion never redraws per event.
     pub(crate) rubber_pending: Option<Point>,
     pub(crate) selection_output: Option<OutputId>,
-    /// Item rects frozen at rubber-gesture start; empty outside a gesture.
+    /// Item rects frozen at rubber-gesture start; empty outside a gesture. Each item shares the
+    /// gesture's spatial index (see `crate::rubber::RubberItem`).
     pub(crate) rubber_items: Vec<RubberItem>,
     /// Overlay rect currently shown; `None` while hidden (initially hidden by the first-paint guard).
     pub(crate) selection_overlay: Option<Rect>,

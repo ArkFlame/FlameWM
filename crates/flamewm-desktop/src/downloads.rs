@@ -8,6 +8,8 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use flamewm_downloads_core::{
@@ -34,6 +36,15 @@ const BASELINE_DEADLINE: Duration = Duration::from_millis(50);
 const DRAIN_MAX_EVENTS: usize = 256;
 /// Wall-clock budget for one inotify drain turn on the reactor thread.
 const DRAIN_BUDGET: Duration = Duration::from_millis(4);
+/// Baseline scans that may still be blocked in the kernel (dead mount). Past this the organizer
+/// refuses to enable rather than leak another thread per toggle.
+const MAX_OUTSTANDING_BASELINE: usize = 4;
+/// First re-check delay while the baseline worker runs; doubles up to the cap. Bounded backoff, so
+/// a stuck mount costs two wakes a second at most, never a tight poll.
+const BASELINE_RETRY_MIN: Duration = Duration::from_millis(5);
+const BASELINE_RETRY_MAX: Duration = Duration::from_millis(500);
+/// Ignored names are checked against the filesystem at most this often, not on every settle tick.
+const IGNORED_PRUNE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The enable-time set of names that are never moved. `incomplete` is the "baseline incomplete"
 /// flag: names past the cap or deadline are not in `names`, so they are organised like any other
@@ -44,17 +55,21 @@ struct Baseline {
     incomplete: bool,
 }
 
-/// Collects baseline names until the entry cap or the time budget is reached. Pure over its
-/// iterator, so the cap and deadline are testable without a real directory.
+/// Collects baseline names until the entry cap, the time budget or cancellation is reached. Pure
+/// over its iterator, so the cap and deadline are testable without a real directory.
 fn bounded_baseline(
     entries: impl Iterator<Item = String>,
     max_entries: usize,
     budget: Duration,
+    cancel: &AtomicBool,
 ) -> Baseline {
     let started = Instant::now();
     let mut names = BTreeSet::new();
     for name in entries {
-        if names.len() >= max_entries || started.elapsed() >= budget {
+        if names.len() >= max_entries
+            || started.elapsed() >= budget
+            || cancel.load(Ordering::Relaxed)
+        {
             return Baseline {
                 names,
                 incomplete: true,
@@ -68,13 +83,78 @@ fn bounded_baseline(
     }
 }
 
-/// Reads the directory's baseline under the entry cap and time budget. Unreadable entries are
-/// skipped, as before; an unreadable directory is an error the caller reports.
-fn read_baseline(dir: &Path, max_entries: usize, budget: Duration) -> io::Result<Baseline> {
+/// Reads the directory's baseline under the entry cap and time budget. Runs on the baseline
+/// worker only: `read_dir` can block forever on a dead network mount, so it never runs on the
+/// reactor thread. Unreadable entries are skipped; an unreadable directory is an error.
+fn read_baseline(
+    dir: &Path,
+    max_entries: usize,
+    budget: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<Baseline> {
     let entries = fs::read_dir(dir)?
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().into_string().ok());
-    Ok(bounded_baseline(entries, max_entries, budget))
+    Ok(bounded_baseline(entries, max_entries, budget, cancel))
+}
+
+/// Decrements the outstanding-scan count when a worker exits, including on spawn failure or panic.
+struct WorkerSlot(Arc<AtomicUsize>);
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// One enable-time baseline scan in flight. `generation` tags the scan; `cancel` is set when the
+/// organizer is disabled so a late result can never be applied to a newer session.
+struct PendingBaseline {
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    result: mpsc::Receiver<(u64, io::Result<Baseline>)>,
+    next_check: Instant,
+    retry: Duration,
+}
+
+/// Starts the baseline scan on its own thread. Fails without spawning when too many earlier scans
+/// are still blocked, so repeated enables on a dead mount cannot accumulate threads.
+fn spawn_baseline(
+    dir: PathBuf,
+    generation: u64,
+    outstanding: &Arc<AtomicUsize>,
+) -> io::Result<PendingBaseline> {
+    if outstanding.load(Ordering::Acquire) >= MAX_OUTSTANDING_BASELINE {
+        return Err(io::Error::new(
+            ErrorKind::WouldBlock,
+            "earlier baseline scans are still blocked",
+        ));
+    }
+    outstanding.fetch_add(1, Ordering::AcqRel);
+    let slot = WorkerSlot(Arc::clone(outstanding));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let (sender, result) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("flamewm-downloads-baseline".to_owned())
+        .spawn(move || {
+            let _slot = slot;
+            let outcome = read_baseline(
+                &dir,
+                BASELINE_MAX_ENTRIES,
+                BASELINE_DEADLINE,
+                &worker_cancel,
+            );
+            // A receiver dropped by a newer generation makes this send fail; that is intended.
+            let _ = sender.send((generation, outcome));
+        })?;
+    Ok(PendingBaseline {
+        generation,
+        cancel,
+        result,
+        next_check: Instant::now(),
+        retry: BASELINE_RETRY_MIN,
+    })
 }
 
 /// True once a drain turn has handled enough events or run long enough to yield to the loop.
@@ -104,6 +184,14 @@ pub struct Organizer {
     tracked: BTreeMap<String, Tracked>,
     wake: WakeDeadline,
     armed: Option<Instant>,
+    /// The enable-time scan while it runs. No move happens until it is applied.
+    baseline: Option<PendingBaseline>,
+    /// Bumped on every enable so a scan from an earlier session can never be applied.
+    generation: u64,
+    /// Baseline scans still running, shared with their worker threads.
+    outstanding: Arc<AtomicUsize>,
+    /// When the ignore set was last checked against the filesystem.
+    next_prune: Option<Instant>,
 }
 
 impl Organizer {
@@ -125,6 +213,10 @@ impl Organizer {
             tracked: BTreeMap::new(),
             wake: WakeDeadline::default(),
             armed: None,
+            baseline: None,
+            generation: 0,
+            outstanding: Arc::new(AtomicUsize::new(0)),
+            next_prune: None,
         })
     }
 
@@ -161,37 +253,38 @@ impl Organizer {
         }
     }
 
-    fn start(&mut self) {
+    /// Starts a session: the baseline scan goes to a worker first, then the watch is installed.
+    /// Returns false (organizer stays disabled) when the scan cannot start or the watch fails.
+    fn start(&mut self) -> bool {
+        self.generation = self.generation.wrapping_add(1);
+        let pending = match spawn_baseline(self.dir.clone(), self.generation, &self.outstanding) {
+            Ok(pending) => pending,
+            Err(error) => {
+                eprintln!(
+                    "desktop: downloads organizer inactive: baseline {}: {error}",
+                    self.dir.display()
+                );
+                return false;
+            }
+        };
         match self.watches.add(&self.dir, WATCH_MASK) {
             Ok(watch) => self.watch = Some(watch),
             Err(error) => {
+                pending.cancel.store(true, Ordering::Relaxed);
                 eprintln!(
                     "desktop: downloads organizer inactive: watch {}: {error}",
                     self.dir.display()
                 );
-                return;
+                return false;
             }
         }
         self.enabled = true;
         self.queue.borrow_mut().clear();
         self.tracked.clear();
-        // Baseline: everything present when the organizer starts is never moved. The read is capped
-        // so a huge or network-mounted folder cannot stall input; a partial baseline is logged.
-        self.ignored = match read_baseline(&self.dir, BASELINE_MAX_ENTRIES, BASELINE_DEADLINE) {
-            Ok(baseline) => {
-                if baseline.incomplete {
-                    eprintln!(
-                        "desktop: downloads baseline partial after {} entries; later events are still organised",
-                        baseline.names.len()
-                    );
-                }
-                baseline.names
-            }
-            Err(error) => {
-                eprintln!("desktop: downloads baseline unreadable: {error}");
-                BTreeSet::new()
-            }
-        };
+        self.ignored.clear();
+        self.next_prune = None;
+        self.baseline = Some(pending);
+        true
     }
 
     fn stop(&mut self) {
@@ -200,11 +293,90 @@ impl Organizer {
         {
             eprintln!("desktop: downloads organizer unwatch failed: {error}");
         }
+        if let Some(pending) = self.baseline.take() {
+            pending.cancel.store(true, Ordering::Relaxed);
+        }
         self.enabled = false;
         self.queue.borrow_mut().clear();
         self.tracked.clear();
         self.ignored.clear();
+        self.next_prune = None;
         self.disarm();
+    }
+
+    /// Disables after an unrecoverable baseline failure. Without a baseline no file may be moved,
+    /// so the organizer fails closed rather than guessing what was there at enable time.
+    fn fail_closed(&mut self, reason: &str) {
+        eprintln!("desktop: downloads organizer stopped: {reason}");
+        self.set_enabled(false);
+    }
+
+    fn arm_wake(&mut self, at: Instant) {
+        self.wake.set(Some(at));
+        self.armed = Some(at);
+    }
+
+    /// True once the enable-time baseline is applied and moves may run. While the scan is pending
+    /// nothing is moved and the queue keeps its notes: a file present at enable time must never be
+    /// mistaken for a download. Re-checks back off from `BASELINE_RETRY_MIN` to `BASELINE_RETRY_MAX`.
+    fn baseline_ready(&mut self, now: Instant) -> bool {
+        let Some(pending) = self.baseline.as_mut() else {
+            return true;
+        };
+        if now < pending.next_check {
+            let due = pending.next_check;
+            self.arm_wake(due);
+            return false;
+        }
+        let expected = pending.generation;
+        let received = pending.result.try_recv();
+        match received {
+            Ok((generation, outcome)) if generation == expected => {
+                self.baseline = None;
+                match outcome {
+                    Ok(baseline) => {
+                        if baseline.incomplete {
+                            eprintln!(
+                                "desktop: downloads baseline partial after {} entries; later events are still organised",
+                                baseline.names.len()
+                            );
+                        }
+                        // The scan runs after the watch is installed, so a name whose CREATE note
+                        // arrived in that window was not present at enable time: it stays organisable
+                        // even if the scan happened to see it. CREATE is the only note that is neither
+                        // finished nor gone.
+                        let mut ignored = baseline.names;
+                        for (name, finished, gone) in self.queue.borrow().iter() {
+                            if !finished && !gone {
+                                ignored.remove(name);
+                            }
+                        }
+                        self.ignored = ignored;
+                        true
+                    }
+                    // Unreadable directory: reported, and organised from an empty baseline as before.
+                    Err(error) => {
+                        eprintln!("desktop: downloads baseline unreadable: {error}");
+                        self.ignored = BTreeSet::new();
+                        true
+                    }
+                }
+            }
+            // A result from an older generation cannot reach here: start and stop replace the slot.
+            Ok(_) => false,
+            Err(mpsc::TryRecvError::Empty) => {
+                let next = now + pending.retry;
+                pending.next_check = next;
+                pending.retry = (pending.retry * 2).min(BASELINE_RETRY_MAX);
+                self.arm_wake(next);
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.baseline = None;
+                self.fail_closed("baseline worker exited without a result");
+                false
+            }
+        }
     }
 
     /// Returns true once after the first real move so the desktop shows the notice.
@@ -214,7 +386,7 @@ impl Organizer {
 
     /// Settles candidate files and moves the ones that finished. Called from the desktop turn.
     pub fn tick(&mut self, now: Instant) {
-        if !self.enabled {
+        if !self.enabled || !self.baseline_ready(now) {
             return;
         }
         // Idle turns are free: without new notes, run the settle stat only once the armed
@@ -295,9 +467,14 @@ impl Organizer {
 
         // Bound the ignore set for long-running sessions: a name whose path has
         // vanished can no longer affect a move. Present files (baseline or failed
-        // moves) stay ignored so they are not retried on every settle pass.
-        self.ignored
-            .retain(|name| fs::symlink_metadata(self.dir.join(name)).is_ok());
+        // moves) stay ignored so they are not retried on every settle pass. The check
+        // stats every ignored name, so it runs at most once per IGNORED_PRUNE_INTERVAL;
+        // gone-notes already drop names immediately.
+        if self.next_prune.is_none_or(|due| now >= due) {
+            self.ignored
+                .retain(|name| fs::symlink_metadata(self.dir.join(name)).is_ok());
+            self.next_prune = Some(now + IGNORED_PRUNE_INTERVAL);
+        }
 
         for name in due.into_iter().take(MAX_MOVES_PER_TICK) {
             self.tracked.remove(&name);
@@ -617,20 +794,116 @@ mod tests {
         // prune, not the gone-note path, is what drops the vanished name.
         harness.pump();
 
+        settle_baseline(&mut harness.organizer);
         harness.organizer.ignored.insert("gone.pdf".to_owned());
         harness.organizer.ignored.insert(".present.pdf".to_owned());
+        // Prune is amortised: it runs once the interval has elapsed since the last check.
         harness
             .organizer
-            .tick(Instant::now() + POLL + Duration::from_secs(1));
+            .tick(Instant::now() + IGNORED_PRUNE_INTERVAL + Duration::from_secs(1));
 
         assert!(!harness.organizer.ignored.contains("gone.pdf"));
         assert!(harness.organizer.ignored.contains(".present.pdf"));
     }
 
+    /// Ticks until the baseline worker's result is applied (test-only; the reactor waits on wakes).
+    fn settle_baseline(organizer: &mut Organizer) {
+        let deadline = Instant::now() + FIVE_SECONDS;
+        while organizer.baseline.is_some() && Instant::now() < deadline {
+            organizer.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(organizer.baseline.is_none(), "baseline never applied");
+    }
+
+    #[test]
+    fn nothing_moves_while_the_baseline_scan_is_pending() {
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-dl-pending-{}-{}",
+            std::process::id(),
+            flamewm_api::clock::unix_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("stuck.pdf"), b"x").unwrap();
+        let mut organizer = Organizer::new(root.clone(), root.with_extension("notice")).unwrap();
+        // A scan that never answers stands in for a dead mount.
+        let (sender, result) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let now = Instant::now();
+        organizer.enabled = true;
+        organizer.baseline = Some(PendingBaseline {
+            generation: 1,
+            cancel,
+            result,
+            next_check: now + Duration::from_secs(3600),
+            retry: BASELINE_RETRY_MIN,
+        });
+        organizer
+            .queue
+            .borrow_mut()
+            .push(("stuck.pdf".to_owned(), true, false));
+        organizer.tick(now + STABLE_AFTER + Duration::from_secs(1));
+        assert!(
+            root.join("stuck.pdf").exists(),
+            "pending scan must hold moves"
+        );
+        assert!(organizer.baseline.is_some());
+        drop(sender);
+        // A worker that vanished without a result disables the organizer (fail closed).
+        organizer.baseline.as_mut().unwrap().next_check = now;
+        organizer.tick(now + Duration::from_secs(1));
+        assert!(!organizer.is_enabled());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(root.with_extension("notice"));
+    }
+
+    #[test]
+    fn spawn_refuses_when_earlier_scans_are_still_blocked() {
+        let outstanding = Arc::new(AtomicUsize::new(MAX_OUTSTANDING_BASELINE));
+        let error = spawn_baseline(PathBuf::from("/nonexistent"), 1, &outstanding)
+            .err()
+            .expect("cap must refuse");
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert_eq!(
+            outstanding.load(Ordering::Acquire),
+            MAX_OUTSTANDING_BASELINE
+        );
+    }
+
+    #[test]
+    fn worker_slot_is_released_when_the_scan_finishes() {
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-dl-slot-{}-{}",
+            std::process::id(),
+            flamewm_api::clock::unix_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let outstanding = Arc::new(AtomicUsize::new(0));
+        let pending = spawn_baseline(root.clone(), 7, &outstanding).unwrap();
+        let deadline = Instant::now() + FIVE_SECONDS;
+        let outcome = loop {
+            if let Ok(message) = pending.result.try_recv() {
+                break message;
+            }
+            assert!(Instant::now() < deadline, "scan never answered");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(outcome.0, 7);
+        assert!(outcome.1.is_ok());
+        // The slot drops with the worker closure, right after the send.
+        let released = Instant::now() + FIVE_SECONDS;
+        while outstanding.load(Ordering::Acquire) != 0 && Instant::now() < released {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(outstanding.load(Ordering::Acquire), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn baseline_stops_at_entry_cap_and_flags_partial() {
         let names = ["a", "b", "c", "d", "e"].map(str::to_owned);
-        let baseline = bounded_baseline(names.into_iter(), 3, FIVE_SECONDS);
+        let cancel = AtomicBool::new(false);
+        let baseline = bounded_baseline(names.into_iter(), 3, FIVE_SECONDS, &cancel);
         assert!(baseline.incomplete);
         assert_eq!(baseline.names.len(), 3);
         assert!(baseline.names.contains("c") && !baseline.names.contains("d"));
@@ -639,7 +912,8 @@ mod tests {
     #[test]
     fn baseline_exactly_at_cap_is_complete() {
         let names = ["x", "y"].map(str::to_owned);
-        let baseline = bounded_baseline(names.into_iter(), 2, FIVE_SECONDS);
+        let cancel = AtomicBool::new(false);
+        let baseline = bounded_baseline(names.into_iter(), 2, FIVE_SECONDS, &cancel);
         assert!(!baseline.incomplete);
         assert_eq!(baseline.names.len(), 2);
     }
@@ -647,7 +921,21 @@ mod tests {
     #[test]
     fn baseline_past_its_deadline_is_partial() {
         let names = ["x".to_owned()];
-        let baseline = bounded_baseline(names.into_iter(), 10, Duration::ZERO);
+        let baseline = bounded_baseline(
+            names.into_iter(),
+            10,
+            Duration::ZERO,
+            &AtomicBool::new(false),
+        );
+        assert!(baseline.incomplete);
+        assert!(baseline.names.is_empty());
+    }
+
+    #[test]
+    fn baseline_stops_when_cancelled() {
+        let names = ["x", "y"].map(str::to_owned);
+        let cancel = AtomicBool::new(true);
+        let baseline = bounded_baseline(names.into_iter(), 10, FIVE_SECONDS, &cancel);
         assert!(baseline.incomplete);
         assert!(baseline.names.is_empty());
     }
@@ -663,7 +951,7 @@ mod tests {
         for i in 0..5 {
             fs::write(root.join(format!("f{i}.pdf")), b"x").unwrap();
         }
-        let baseline = read_baseline(&root, 2, FIVE_SECONDS);
+        let baseline = read_baseline(&root, 2, FIVE_SECONDS, &AtomicBool::new(false));
         let _ = fs::remove_dir_all(&root);
         let baseline = baseline.unwrap();
         assert!(baseline.incomplete);

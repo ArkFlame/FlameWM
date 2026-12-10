@@ -679,7 +679,7 @@ mod tests {
             HashMap::new(),
             3,
         );
-        index.watch_mtime = Some(std::time::UNIX_EPOCH);
+        index.mark_watch_stale();
         let mut resolver = IconResolver::from_shared_index(
             root.clone(),
             Vec::new(),

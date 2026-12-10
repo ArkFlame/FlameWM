@@ -6,6 +6,12 @@
 //! registers the interface and answers every call with response 2 (other failure) and empty
 //! results. No session or stream is ever created, and the frontend gets a prompt, honest error
 //! instead of a timeout.
+//!
+//! `session` (S0, S1) and `frame_sink` (S2) hold the pure state machine, the fail-closed gate and
+//! the frame seam. The bus path does not use them yet (see `docs/VENDOR_FUSION_PORTAL_PLAN.md`).
+
+mod frame_sink;
+mod session;
 
 pub const INTERFACE: &str = "org.freedesktop.impl.portal.ScreenCast";
 pub const MEMBERS: [&str; 3] = ["CreateSession", "SelectSources", "Start"];
