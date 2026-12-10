@@ -15,11 +15,11 @@
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "multi-gpu")]
-use smithay::backend::allocator::Fourcc;
-#[cfg(feature = "multi-gpu")]
 use smithay::backend::allocator::dmabuf::Dmabuf;
 #[cfg(feature = "multi-gpu")]
 use smithay::backend::allocator::gbm::GbmDevice;
+#[cfg(feature = "multi-gpu")]
+use smithay::backend::allocator::{Format, Fourcc};
 #[cfg(feature = "multi-gpu")]
 use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 #[cfg(feature = "multi-gpu")]
@@ -142,6 +142,22 @@ impl GpuPool {
             .map_err(PoolError::Manager)
     }
 
+    /// Formats the render node imports, for the offload Scanout feedback (audit S3). Empty when the
+    /// node is not enumerated or the query fails: the caller then installs no offload snapshot.
+    pub(crate) fn render_formats(&mut self, render: u64) -> Vec<Format> {
+        use smithay::backend::renderer::ImportDma;
+        let Ok(node) = DrmNode::from_dev_id(render) else {
+            return Vec::new();
+        };
+        match self.gpus.single_renderer(&node) {
+            Ok(renderer) => ImportDma::dmabuf_formats(&renderer).into_iter().collect(),
+            Err(error) => {
+                eprintln!("flamewm-wayland: multi_gpu render formats unavailable: {error:?}");
+                Vec::new()
+            }
+        }
+    }
+
     /// Starts client-buffer imports early on the node that will read them, matching Anvil's
     /// `gpus.early_import(primary_gpu, surface)` (udev.rs:207). It is an optimisation only: a
     /// failed call leaves the normal commit-time `MultiRenderer::import_dmabuf` path intact.
@@ -237,6 +253,13 @@ impl RebuildBackoff {
     }
 }
 
+/// Whether an enumerated device list still holds both nodes of an offload pair (audit S9). Pure, so
+/// the health rule is tested without a GPU.
+#[cfg_attr(not(feature = "multi-gpu"), allow(dead_code))]
+pub(crate) fn nodes_cover(present: &[u64], render: u64, output: u64) -> bool {
+    present.contains(&render) && present.contains(&output)
+}
+
 /// The seat-wide selection and its pool. `generation` fences late frames: every invalidation bumps
 /// it, so a renderer obtained before a hotplug/modeset/resume is never reused after one.
 #[cfg(feature = "multi-gpu")]
@@ -249,6 +272,10 @@ pub(crate) struct GpuRuntime {
     /// Gates pool rebuilds after offload failures. `invalidate` leaves it alone, so the window
     /// survives the rebuild it is meant to pace.
     backoff: RebuildBackoff,
+    /// Formats the offload render node imports, captured at install (audit S3). Empty without a pool.
+    render_formats: Vec<Format>,
+    /// Set by `install`; the next `refresh` checks the pool once before it is trusted (audit S9).
+    health_pending: bool,
 }
 
 #[cfg(feature = "multi-gpu")]
@@ -260,6 +287,8 @@ impl Default for GpuRuntime {
             generation: 0,
             attempted: false,
             backoff: RebuildBackoff::default(),
+            render_formats: Vec::new(),
+            health_pending: false,
         }
     }
 }
@@ -284,8 +313,46 @@ impl GpuRuntime {
         self.pool = None;
         self.selection = None;
         self.attempted = false;
+        self.render_formats.clear();
+        self.health_pending = false;
         self.generation += 1;
         self.generation
+    }
+
+    /// The offload render device and the formats it imports (audit S3). `None` unless a pool was
+    /// installed for an `Offload` selection, so the output's scanout feedback never names a node
+    /// the pool does not hold.
+    pub(crate) fn offload_render(&self) -> Option<(u64, &[Format])> {
+        match self.selection {
+            Some(crate::drm::device::RenderGpuSelection::Offload { render, .. })
+                if self.pool.is_some() && !self.render_formats.is_empty() =>
+            {
+                Some((render, self.render_formats.as_slice()))
+            }
+            _ => None,
+        }
+    }
+
+    /// S9: the pool still lists both nodes of the offload pair. A failed enumeration is unhealthy.
+    fn pool_healthy(&mut self) -> bool {
+        let Some(crate::drm::device::RenderGpuSelection::Offload { render, output }) =
+            self.selection
+        else {
+            return false;
+        };
+        let Some(pool) = self.pool.as_mut() else {
+            return false;
+        };
+        match pool.nodes() {
+            Ok(nodes) => {
+                let present: Vec<u64> = nodes.iter().map(DrmNode::dev_id).collect();
+                nodes_cover(&present, render, output)
+            }
+            Err(error) => {
+                eprintln!("flamewm-wayland: multi_gpu health enumeration failed: {error}");
+                false
+            }
+        }
     }
 
     /// An offload frame failed or the device was lost. The pool is dropped like `invalidate`, and
@@ -316,11 +383,18 @@ impl GpuRuntime {
     pub(crate) fn install(
         &mut self,
         selection: crate::drm::device::RenderGpuSelection,
-        pool: GpuPool,
+        mut pool: GpuPool,
     ) {
+        self.render_formats = match selection {
+            crate::drm::device::RenderGpuSelection::Offload { render, .. } => {
+                pool.render_formats(render)
+            }
+            crate::drm::device::RenderGpuSelection::Local { .. } => Vec::new(),
+        };
         self.pool = Some(pool);
         self.selection = Some(selection);
         self.attempted = true;
+        self.health_pending = true;
         self.generation += 1;
     }
 
@@ -436,6 +510,16 @@ pub(crate) fn refresh(
         runtime.invalidate();
         nodes.clear();
     }
+    // S9: the first paint after an install proves the pool still holds both nodes. A lost node
+    // drops the pool and waits out the same backoff as a failed offload frame, not a tight loop.
+    if runtime.health_pending {
+        runtime.health_pending = false;
+        if runtime.selection().is_some() && !runtime.pool_healthy() {
+            runtime.note_offload_failure(Instant::now());
+            nodes.clear();
+            return;
+        }
+    }
     if runtime.attempted || runtime.selection().is_some() || !connected {
         return;
     }
@@ -514,7 +598,9 @@ where
 
     // The lock cover, cursor and compositor-drawn chrome are Glow elements. An empty result tells
     // the caller to use the unchanged Glow path instead of presenting a half-empty frame.
+    // The blue-light veil is a Glow solid pushed last by the Glow path; offload frames would lose it.
     if state.session_locked
+        || state.blue_light_intensity > 0
         || !matches!(
             &state.cursor_status,
             smithay::input::pointer::CursorImageStatus::Hidden
@@ -525,6 +611,10 @@ where
     }
     let scale = state.output_scale();
     let mut out = Vec::new();
+    // S1: chrome is judged per visible window, not from the whole cache. A titlebar cached for a
+    // minimised or other-output window does not block this output's offload; a titlebar that this
+    // output would actually draw does, because its Glow texture cannot be imported here.
+    let mut blocked = false;
     // Feed the scene visitor straight into the append body instead of materialising
     // `front_to_back_on`'s Vec of cloned surface handles. `walk_front_to_back_on` holds the
     // layer-map guard while it visits, so use the origin it already resolved for layer items.
@@ -562,6 +652,11 @@ where
                 else {
                     return None;
                 };
+                if managed.decorated() {
+                    // A server-side titlebar is Glow-only chrome: stop the walk and fall back.
+                    blocked = true;
+                    return Some(());
+                }
                 let frame = managed.frame();
                 let scale_for_surface = match state.window_stretch(id) {
                     Some((sx, sy)) => Scale::from((scale * sx, scale * sy)),
@@ -580,7 +675,7 @@ where
         }
         None
     });
-    out
+    if blocked { Vec::new() } else { out }
 }
 
 #[cfg(test)]
@@ -615,6 +710,30 @@ mod backoff_tests {
         backoff.record_success();
         assert_eq!(backoff, RebuildBackoff::default());
         assert!(backoff.allows(second), "success clears the window at once");
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::{RebuildBackoff, nodes_cover};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn pool_is_healthy_only_while_both_nodes_of_the_pair_are_present() {
+        assert!(nodes_cover(&[1, 2], 2, 1));
+        assert!(nodes_cover(&[2, 1, 3], 2, 1), "extra nodes are harmless");
+        assert!(!nodes_cover(&[1], 2, 1), "lost render node is unhealthy");
+        assert!(!nodes_cover(&[2], 2, 1), "lost output node is unhealthy");
+        assert!(!nodes_cover(&[], 2, 1), "empty enumeration is unhealthy");
+    }
+
+    #[test]
+    fn a_lost_node_waits_out_the_backoff_before_a_rebuild() {
+        let start = Instant::now();
+        let mut backoff = RebuildBackoff::default();
+        backoff.record_failure(start);
+        assert!(!backoff.allows(start + Duration::from_secs(1)));
+        assert!(backoff.allows(start + Duration::from_secs(2)));
     }
 }
 

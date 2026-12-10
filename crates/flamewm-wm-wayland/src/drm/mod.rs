@@ -1068,6 +1068,7 @@ impl Drm {
                         mode.map_or(0, |mode| (mode.size.w as u64) << 32 | mode.size.h as u64),
                     )
             });
+            let first_signature = self.surface_signature == 0;
             let changed = self.surface_signature != 0 && signature != self.surface_signature;
             self.surface_signature = signature;
             render::multi_gpu::refresh(
@@ -1080,6 +1081,12 @@ impl Drm {
                 true,
                 changed,
             );
+            // The offload tranche needs the pool's render node, so it is installed once the pool exists
+            // and again whenever the surface set changes (audit S3).
+            #[cfg(feature = "multi-gpu")]
+            if first_signature || changed {
+                outputs::refresh_scanout_feedback(self);
+            }
         }
         let stats_before = presentation_stats();
         // The protocol global belongs to the live scanout device: create it once, retarget its
@@ -1169,6 +1176,10 @@ impl Drm {
         // covers now, plus those it covered on the last drawn paint.
         let marquee_now = marquee_outputs(state);
         let marquee_drawn = MARQUEE_OUTPUTS.with(|cell| cell.borrow().clone());
+        // Read before `apply_motion` by design: the wake loop below decides which outputs to paint before
+        // pending motion is applied. Known gap: a ring that `apply_motion` moves in this same pass is
+        // judged on its pre-motion rect, so an output it newly reaches waits for the next paint. Reading
+        // after the motion would need the motion moved above the wake loop, which changes the batching.
         let snap_now = snap_outputs(state);
         let snap_last = snap_drawn();
         // One owned name per paint; the previous name is only borrowed until this loop ends.
@@ -1185,7 +1196,7 @@ impl Drm {
         // and where it is now, plus the rubber band's outputs. All other cases keep the mirrored
         // all-output wake.
         let mut callbacks = Vec::with_capacity(self.surfaces.len());
-        for (index, out) in self.surfaces.iter_mut().enumerate() {
+        for out in self.surfaces.iter_mut() {
             // DPMS gate: an output that is off, or whose power change is in flight, paints nothing and
             // answers no callback until the wake lands. Its stale dirty flag is cleared so draw_pass cannot
             // draw it either. A never-registered output is not gated (`applied_mode` is None), so a missing
@@ -1202,34 +1213,25 @@ impl Drm {
             if state.output_power.take_full_damage(&out_name) {
                 out.frames.dirty = true;
             }
-            // `layout_outputs` is rebuilt with the surface list, so it names this connector without
-            // `Output::name`'s per-output String allocation. A stale row is treated as unaffected,
-            // which only costs a full paint and never hides a cursor update.
-            // A window-scoped pixel paint wakes the outputs its window overlaps. A row missing from
-            // `layout_outputs` counts as affected, since skipping an output could hide its frame.
-            let name = state.layout_outputs.get(index);
-            let overlay = name.is_some_and(|name| {
-                marquee_touches(&marquee_now, &marquee_drawn, name)
-                    || snap_touches(&snap_now, &snap_last, name)
-            });
+            // The name comes from this surface, not from `layout_outputs[index]`: that list skips outputs
+            // without a mode, so its indices fall out of step with `self.surfaces` after the first one.
+            // A window-scoped pixel paint wakes the outputs its window overlaps, and a cursor paint wakes
+            // the outputs the cursor left or entered.
+            let name = out_name.as_str();
+            let overlay = marquee_touches(&marquee_now, &marquee_drawn, name)
+                || snap_touches(&snap_now, &snap_last, name);
             let affected = overlay
-                || match (fast_window, name) {
-                    (Some(id), Some(name)) => state.output_overlaps_window(name, id),
-                    (Some(_), None) => true,
-                    (None, Some(name)) => cursor_affected(previous_cursor, &cursor_name, name),
-                    (None, None) => false,
+                || match fast_window {
+                    Some(id) => state.output_overlaps_window(name, id),
+                    None => cursor_affected(previous_cursor, &cursor_name, name),
                 };
-            // A window on this output still holds a frame callback. A row without a name owes
-            // conservatively, since its rect cannot be checked.
-            let owed = match name {
-                Some(name) => {
-                    let output = state.output_rect_on(name);
-                    owing.iter().any(|frame| match *frame {
-                        None => true,
-                        Some(frame) => rects_overlap(frame, output),
-                    })
-                }
-                None => !owing.is_empty(),
+            // A window on this output still holds a frame callback, judged by its rect on this output.
+            let owed = {
+                let output = state.output_rect_on(name);
+                owing.iter().any(|frame| match *frame {
+                    None => true,
+                    Some(frame) => rects_overlap(frame, output),
+                })
             };
             if dirty && (!wake_scoped || affected) {
                 out.frames.dirty = true;
@@ -1572,15 +1574,15 @@ impl Drm {
         // The callbacks this pass answers: a scoped pass answers exactly the outputs it woke (affected
         // or owing), and a full mirror answers every output. A row list that does not line up with the
         // surfaces cannot name its outputs, so it answers all.
-        let answer: Option<Vec<crate::model::Rect>> =
-            (wake_scoped && state.layout_outputs.len() == self.surfaces.len()).then(|| {
-                callbacks
-                    .iter()
-                    .zip(state.layout_outputs.iter())
-                    .filter(|(woken, _)| **woken)
-                    .map(|(_, name)| state.output_rect_on(name))
-                    .collect()
-            });
+        // Built from the surfaces the callbacks were pushed for, so the two lists line up by construction.
+        let answer: Option<Vec<crate::model::Rect>> = wake_scoped.then(|| {
+            self.surfaces
+                .iter()
+                .zip(callbacks.iter())
+                .filter(|(_, woken)| **woken)
+                .map(|(out, _)| state.output_rect_on(&out.output.name()))
+                .collect()
+        });
         send_frame_callbacks(
             state,
             self.occluded.as_deref().unwrap_or_default(),

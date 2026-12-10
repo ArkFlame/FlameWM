@@ -684,6 +684,34 @@ pub fn install_scanout_feedback(
     }))
 }
 
+/// Caches the offload Scanout snapshot (audit S3): clients allocate on `render_device` and the
+/// output card gets a Scanout tranche limited to `plane_formats ∩ render_formats`. Same debounce and
+/// cache slot as `install_scanout_feedback`, so the caller must only use it once the offload pool
+/// can import client buffers (`settle_pending_with_pool`). Errors leave the previous snapshot alone.
+#[cfg_attr(not(feature = "multi-gpu"), allow(dead_code))]
+pub fn install_offload_feedback(
+    render_device: DevT,
+    render_formats: Vec<Format>,
+    output_device: DevT,
+    plane_formats: &[Format],
+    output: ScanoutOutput,
+) -> Result<bool, std::io::Error> {
+    let feedback =
+        match offload_feedback(render_device, render_formats, output_device, plane_formats) {
+            Ok(feedback) => feedback,
+            Err(error) => {
+                with_feedback_state_mut(|state| {
+                    state.clear_hint();
+                    state.pending_scanouts.remove(output);
+                });
+                return Err(error);
+            }
+        };
+    Ok(with_feedback_state_mut(|state| {
+        state.cache_scanout(output, Arc::new(feedback))
+    }))
+}
+
 /// Current feedback for per-surface preference updates: the default global snapshot from `init`/
 /// `refresh_feedback`, or the debounced Scanout snapshot installed by the DRM owner. `None` before
 /// `init` and after a failed init. `DmabufFeedback` is an `Arc`-backed immutable snapshot in
@@ -1505,6 +1533,37 @@ mod tests {
         )
         .unwrap();
         assert_ne!(plain, with_scanout);
+    }
+
+    #[test]
+    fn install_offload_feedback_accepts_plane_overlap_and_reports_no_overlap_as_default() {
+        use smithay::utils::Transform;
+        let output = super::ScanoutOutput {
+            id: 0x7f00_0001,
+            transform: Transform::Normal,
+            width: 1920,
+            height: 1080,
+        };
+        let render = vec![format(Fourcc::Argb8888, Modifier::Linear)];
+        let planes = [format(Fourcc::Argb8888, Modifier::Linear)];
+        let overlap = super::install_offload_feedback(
+            0x0100_0100,
+            render.clone(),
+            0x0100_0080,
+            &planes,
+            output,
+        );
+        assert!(
+            overlap.is_ok(),
+            "plane/render overlap builds the offload snapshot"
+        );
+        let no_overlap = [format(Fourcc::Xrgb8888, Modifier::Linear)];
+        let degraded =
+            super::install_offload_feedback(0x0100_0100, render, 0x0100_0080, &no_overlap, output);
+        assert!(
+            degraded.is_ok(),
+            "no plane overlap degrades to the render-device default, not an error"
+        );
     }
 
     #[test]

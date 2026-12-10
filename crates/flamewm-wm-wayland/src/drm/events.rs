@@ -462,16 +462,26 @@ mod kept_fd_retry_tests {
 /// Callback interval for a window fully covered by one above it (see `send_frame_callbacks`).
 const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Frame-callback throttle for the output's current refresh: nine tenths of one vblank period.
+/// Frame-callback throttle for `output`'s own current refresh: nine tenths of one vblank period.
 /// smithay sends when the last callback is strictly more than the throttle old, and timestamps have
 /// millisecond precision, so a full period could skip a vblank; the slack keeps one per vblank.
-fn refresh_throttle(state: &State) -> Duration {
-    let millihertz = state
-        .output
+fn refresh_throttle(output: &smithay::output::Output) -> Duration {
+    let millihertz = output
         .current_mode()
         .map_or(60_000, |mode| mode.refresh.max(1));
-    let period_ns = 1_000_000_000_000 / u64::try_from(millihertz).unwrap_or(60_000);
+    throttle_for_millihertz(millihertz)
+}
+
+/// The throttle for a refresh in millihertz (`60_000` is 60 Hz). Split out so the arithmetic is testable.
+fn throttle_for_millihertz(millihertz: i32) -> Duration {
+    let period_ns = 1_000_000_000_000 / u64::try_from(millihertz.max(1)).unwrap_or(60_000);
     Duration::from_nanos(period_ns * 9 / 10)
+}
+
+/// Whether a layer surface on an output gets its callback this pass: the output must be powered on
+/// and its rect must be one the pass answers (`answer`: `None` answers every output).
+fn layer_gets_callback(powered_on: bool, rect: Rect, answer: Option<&[Rect]>) -> bool {
+    powered_on && answered(Some(rect), answer)
 }
 
 /// Whether two layout rectangles share at least one pixel.
@@ -656,6 +666,17 @@ pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
             owed.push(frame);
         }
     }
+    // Unmanaged windows are answered on every pass with no visibility check (`send_frame_callbacks`),
+    // and their geometry is not tracked here, so an owing one counts as overlapping every output.
+    for entry in &state.unmanaged {
+        if entry
+            .surface
+            .wl_surface()
+            .is_some_and(|surface| owes_frame_callback(&surface))
+        {
+            owed.push(None);
+        }
+    }
     owed
 }
 
@@ -666,7 +687,7 @@ pub(super) fn pending_callback_frames(state: &State) -> Vec<Option<Rect>> {
 /// primary output and always answered.
 pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: Option<&[Rect]>) {
     let time = callback_time();
-    let refresh = Some(refresh_throttle(state));
+    let refresh = Some(refresh_throttle(&state.output));
     let output = &state.output;
     // An uncovered window keeps the refresh pacing: a window revealed by a raise is never held
     // behind a recent timestamp.
@@ -710,16 +731,24 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: 
     }
     // Every output's layer shells, not only the primary's: a panel or background on a second output
     // (`state.output_handles`) needs its callbacks too. Each layer is sent against its own output, since
-    // `send_frames_surface_tree` only answers surfaces whose primary scan-out output is that output. Layers
-    // are few, so they are answered on every pass, as before. Each map lock is scoped to its loop body.
+    // `send_frames_surface_tree` only answers surfaces whose primary scan-out output is that output, and
+    // paced by that output's own refresh. A powered-off output gets none, and a scoped pass answers only
+    // the outputs it woke (`answer`). Each map lock is scoped to its loop body.
     for layer_output in layer_outputs(output, state.output_handles.as_slice()) {
+        let layer_name = layer_output.name();
+        let powered_on = state.output_power.applied_mode(&layer_name).is_none()
+            || state.output_power.frame_allowed(&layer_name);
+        if !layer_gets_callback(powered_on, state.output_rect_on(&layer_name), answer) {
+            continue;
+        }
+        let layer_refresh = Some(refresh_throttle(layer_output));
         let map = layer_map_for_output(layer_output);
         for layer in map.layers() {
             send_frames_surface_tree(
                 layer.layer_surface().wl_surface(),
                 layer_output,
                 time,
-                refresh,
+                layer_refresh,
                 |_, _| Some(layer_output.clone()),
             );
         }
@@ -729,8 +758,50 @@ pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: 
 
 #[cfg(test)]
 mod tests {
-    use super::{answered, callback_time, layer_outputs};
+    use super::{
+        answered, callback_time, layer_gets_callback, layer_outputs, throttle_for_millihertz,
+    };
     use crate::model::Rect;
+    use std::time::Duration;
+
+    /// A secondary 144 Hz output is paced by its own vblank, not the 60 Hz primary's; 90% of a period.
+    #[test]
+    fn layer_throttle_follows_each_outputs_own_refresh() {
+        assert_eq!(
+            throttle_for_millihertz(60_000),
+            Duration::from_nanos(14_999_999)
+        );
+        assert_eq!(
+            throttle_for_millihertz(144_000),
+            Duration::from_nanos(6_249_999)
+        );
+        assert!(throttle_for_millihertz(144_000) < throttle_for_millihertz(60_000));
+    }
+
+    /// A powered-off output's layers get no callback, and a scoped pass skips layers on outputs it did
+    /// not wake, while a full mirror answers them.
+    #[test]
+    fn layer_callbacks_respect_power_and_the_answered_set() {
+        let rect = Rect {
+            x: 1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let woken_primary = [Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        }];
+        assert!(!layer_gets_callback(false, rect, None), "powered off");
+        assert!(layer_gets_callback(true, rect, None), "full mirror");
+        assert!(
+            !layer_gets_callback(true, rect, Some(&woken_primary[..])),
+            "output not woken"
+        );
+        assert!(layer_gets_callback(true, rect, Some(&[rect][..])));
+    }
 
     /// A ring spanning two outputs wakes both; a ring left of the second output wakes only the first;
     /// a ring that just touches an output edge does not wake it; a ring that left an output still wakes it.

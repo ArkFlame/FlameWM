@@ -40,13 +40,15 @@ pub(crate) mod stage_timers;
 #[cfg(feature = "drm")]
 pub(crate) mod multi_gpu;
 
-/// Whether the scene contains only client surfaces: the multi renderer cannot draw FlameWM's
-/// Glow-only chrome, backdrop or outline textures, so those frames stay on `GlowRenderer`.
+/// Whether the scene can be painted by the multi renderer. Glow-only chrome (backdrop, outline,
+/// dock, popup-tile textures) keeps the frame on `GlowRenderer`. Per-window titlebars are not
+/// checked here: `multi_gpu::offload_elements` walks the visible windows and bails only when one
+/// would draw a titlebar (audit S1), so a chrome-free output offloads even while other windows
+/// still hold cached bars.
 #[cfg(feature = "multi-gpu")]
 pub(crate) fn offload_scene_safe(state: &crate::state::State) -> bool {
     let decorations = state.decorations.borrow();
-    decorations.parts.is_empty()
-        && decorations.desktop.is_none()
+    decorations.desktop.is_none()
         && decorations.surfaces.is_empty()
         && decorations.docks.is_empty()
         && decorations.rings.is_empty()

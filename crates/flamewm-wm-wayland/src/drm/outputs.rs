@@ -755,6 +755,37 @@ pub(super) fn refresh_scanout_feedback(d: &Drm) {
         Ok(true) | Ok(false) => {} // `false` keeps the default feedback until debounce completes.
         Err(error) => eprintln!("flamewm-wayland: scanout feedback unavailable: {error}"),
     }
+    #[cfg(feature = "multi-gpu")]
+    install_offload_feedback(d, out, identity);
+}
+
+/// Publishes the offload Scanout snapshot once the pool holds the render node (audit S3): clients
+/// allocate on the render device, and this output's planes are the only Scanout tranche. The plane
+/// formats come from the live `DrmSurface`, so the tranche never names a format the planes cannot
+/// scan out. A no-op without an offload pool, which keeps the single-GPU feedback unchanged.
+#[cfg(feature = "multi-gpu")]
+fn install_offload_feedback(d: &Drm, out: &OutputSurface, identity: ScanoutOutput) {
+    let Some((render, render_formats)) = d.gpu.offload_render() else {
+        return;
+    };
+    let plane_formats: Vec<Format> = out
+        .compositor
+        .surface()
+        .plane_info()
+        .formats
+        .iter()
+        .copied()
+        .collect();
+    match crate::dmabuf::install_offload_feedback(
+        render,
+        render_formats.to_vec(),
+        d.primary_dev,
+        &plane_formats,
+        identity,
+    ) {
+        Ok(_) => {}
+        Err(error) => eprintln!("flamewm-wayland: offload feedback unavailable: {error}"),
+    }
 }
 
 /// Drops every output surface and its compositor. The connectors go back to `State`, which keeps
