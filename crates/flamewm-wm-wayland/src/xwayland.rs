@@ -310,13 +310,15 @@ impl Props {
             return Ok(());
         }
         EVENT_MASK_SELECTIONS.hit();
-        self.conn
-            .change_window_attributes(
-                window,
-                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-            )?
-            .check()?;
-        // `check()` already flushed and waited for the reply; a second flush only repeats a syscall.
+        self.conn.change_window_attributes(
+            window,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )?;
+        // No `check()`: it waits on XWayland, which can itself be waiting on the compositor (the
+        // deadlock class `unwatch_window` documents). X orders requests on one connection, so the
+        // mask is installed before any later property read; a late error for a window that died
+        // meanwhile reaches the event pump, which ignores it.
+        self.conn.flush()?;
         self.watched_docks.insert(window);
         Ok(())
     }
