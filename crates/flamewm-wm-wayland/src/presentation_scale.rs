@@ -54,9 +54,33 @@ pub fn logical_output_size(physical: (i32, i32), percent: u16) -> (i32, i32) {
     crate::output_layout::logical_size(physical, percent)
 }
 
-/// Frame period for an output mode given in millihertz; a zero rate is treated as 1 mHz.
+/// Frame period for an output mode given in millihertz, rounded to the nearest nanosecond.
+/// A zero rate is treated as 1 mHz.
 pub fn refresh_period(millihertz: i32) -> Duration {
-    Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz.max(1).unsigned_abs()))
+    let mhz = u64::from(millihertz.max(1).unsigned_abs());
+    Duration::from_nanos((1_000_000_000_000 + mhz / 2) / mhz)
+}
+
+/// The `wp_presentation` refresh for an output: its exact period, or unknown (zero on the wire)
+/// when the output has no current mode. Never a guessed rate.
+fn refresh_for(current_mode_mhz: Option<i32>) -> Refresh {
+    match current_mode_mhz {
+        Some(mhz) => Refresh::Fixed(refresh_period(mhz)),
+        None => Refresh::Unknown,
+    }
+}
+
+/// Feedback flags for a vblank. `HwClock` and `HwCompletion` are claimed only when the timestamp
+/// came from the kernel flip event; a clock read in userspace is not a hardware timestamp.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))] // live only on the drm backend
+fn vblank_kind(kernel_time: bool) -> wp_presentation_feedback::Kind {
+    if kernel_time {
+        wp_presentation_feedback::Kind::Vsync
+            | wp_presentation_feedback::Kind::HwClock
+            | wp_presentation_feedback::Kind::HwCompletion
+    } else {
+        wp_presentation_feedback::Kind::Vsync
+    }
 }
 
 impl FractionalScaleHandler for State {
@@ -227,30 +251,45 @@ pub fn collect_feedback(state: &State, output: &Output) -> OutputPresentationFee
             continue;
         }
         let surface = top.wl_surface();
-        take_presentation_feedback_surface_tree(
-            surface,
-            &mut feedback,
-            |_, _| Some(output.clone()),
-            |_, _| wp_presentation_feedback::Kind::empty(),
-        );
-        for (popup, _) in PopupManager::popups_for_surface(surface) {
-            take_presentation_feedback_surface_tree(
-                popup.wl_surface(),
-                &mut feedback,
-                |_, _| Some(output.clone()),
-                |_, _| wp_presentation_feedback::Kind::empty(),
-            );
+        // A window on another output is presented on that output's flip, not this one.
+        if !on_output(state, surface, output) {
+            continue;
         }
+        take_tree(surface, output, &mut feedback);
+        take_popups(surface, output, &mut feedback);
     }
     for layer in layer_map_for_output(output).layers() {
-        take_presentation_feedback_surface_tree(
-            layer.layer_surface().wl_surface(),
-            &mut feedback,
-            |_, _| Some(output.clone()),
-            |_, _| wp_presentation_feedback::Kind::empty(),
-        );
+        let surface = layer.layer_surface().wl_surface();
+        take_tree(surface, output, &mut feedback);
+        take_popups(surface, output, &mut feedback);
     }
     feedback
+}
+
+/// True when `surface`'s root sits on `output`. Compares `Output` handles by pointer, so the check
+/// allocates nothing; an unmapped surface belongs to the primary output, as `output_name_of` says.
+fn on_output(state: &State, surface: &WlSurface, output: &Output) -> bool {
+    let key = smithay::reexports::wayland_server::Resource::id(surface);
+    let owner = match state.surface_outputs.output_of(&key) {
+        Some(name) => state.output_handle_ref(name),
+        None => &state.output,
+    };
+    owner == output
+}
+
+fn take_tree(surface: &WlSurface, output: &Output, feedback: &mut OutputPresentationFeedback) {
+    take_presentation_feedback_surface_tree(
+        surface,
+        feedback,
+        |_, _| Some(output.clone()),
+        |_, _| wp_presentation_feedback::Kind::empty(),
+    );
+}
+
+fn take_popups(surface: &WlSurface, output: &Output, feedback: &mut OutputPresentationFeedback) {
+    for (popup, _) in PopupManager::popups_for_surface(surface) {
+        take_tree(popup.wl_surface(), output, feedback);
+    }
 }
 
 /// Reports the collected feedback as presented now (nested host: no hardware timestamp).
@@ -280,10 +319,8 @@ pub fn presented_on_vblank(
     time: Option<Duration>,
     sequence: u32,
 ) {
+    let kind = vblank_kind(time.is_some());
     let time = vblank_time(time, monotonic_now());
-    let kind = wp_presentation_feedback::Kind::Vsync
-        | wp_presentation_feedback::Kind::HwClock
-        | wp_presentation_feedback::Kind::HwCompletion;
     report(feedback, output, time, u64::from(sequence), kind);
 }
 
@@ -300,12 +337,8 @@ fn report(
     seq: u64,
     kind: wp_presentation_feedback::Kind,
 ) {
-    let refresh = output
-        .current_mode()
-        .map_or(Duration::from_millis(16), |mode| {
-            refresh_period(mode.refresh)
-        });
-    feedback.presented::<_, Monotonic>(time, Refresh::Fixed(refresh), seq, kind);
+    let refresh = refresh_for(output.current_mode().map(|mode| mode.refresh));
+    feedback.presented::<_, Monotonic>(time, refresh, seq, kind);
 }
 
 #[cfg(test)]
@@ -327,13 +360,35 @@ mod tests {
     }
 
     #[test]
-    fn refresh_period_matches_sixty_hertz_mode() {
-        assert_eq!(refresh_period(60_000), Duration::from_nanos(16_666_666));
+    fn refresh_period_rounds_to_nearest_nanosecond() {
+        // 1e12 / 60000 = 16_666_666.67 ns: nearest is ...667, not the truncated ...666.
+        assert_eq!(refresh_period(60_000), Duration::from_nanos(16_666_667));
+        // 1e12 / 59940 = 16_683_350.02 ns.
+        assert_eq!(refresh_period(59_940), Duration::from_nanos(16_683_350));
+        assert_eq!(refresh_period(144_000), Duration::from_nanos(6_944_444));
     }
 
     #[test]
     fn zero_refresh_does_not_divide_by_zero() {
         assert_eq!(refresh_period(0), Duration::from_secs(1_000));
+    }
+
+    #[test]
+    fn missing_mode_reports_unknown_refresh_not_a_guess() {
+        assert!(matches!(refresh_for(None), Refresh::Unknown));
+        assert_eq!(
+            refresh_for(Some(60_000)),
+            Refresh::Fixed(Duration::from_nanos(16_666_667))
+        );
+    }
+
+    #[test]
+    fn vblank_claims_hardware_flags_only_with_kernel_time() {
+        let hw = wp_presentation_feedback::Kind::Vsync
+            | wp_presentation_feedback::Kind::HwClock
+            | wp_presentation_feedback::Kind::HwCompletion;
+        assert_eq!(vblank_kind(true), hw);
+        assert_eq!(vblank_kind(false), wp_presentation_feedback::Kind::Vsync);
     }
 
     #[test]

@@ -68,20 +68,29 @@ pub(crate) fn clamp_to_capture_rect(x: f64, y: f64, rect: Rect) -> (f64, f64) {
     )
 }
 
-/// Output-space point of a surface-local cursor hint (a lock's `set_cursor_position_hint`). The
-/// hint is in the client's own units, measured from its surface origin. That origin is the client
-/// rect's top-left: a titlebar sits above the rect and is not part of the surface. A stretched
-/// client scales the hint out to its output rect. The result is clamped into the client rect, the
-/// area the hint names, so an out-of-range hint cannot land in a decoration or another window.
-pub(crate) fn hint_output_point(
-    hint: (f64, f64),
-    client: Rect,
+/// Output-space point of a surface-local point (a lock's `set_cursor_position_hint`, or a warp
+/// target). `origin` is where client (0,0) lands, `stretch` the per-axis scale (`None` for 1:1) and
+/// `extent` the client area in client units. The local point is clamped into that area, so an
+/// out-of-range hint cannot land in a letterbox bar, a decoration or another window. The inputs
+/// come from the window's canonical placement, the same mapping pointer focus uses.
+pub(crate) fn placed_output_point(
+    local: (f64, f64),
+    origin: (f64, f64),
     stretch: Option<(f64, f64)>,
+    extent: (f64, f64),
 ) -> (f64, f64) {
-    let origin = (f64::from(client.x), f64::from(client.y));
     let scale = stretch.unwrap_or((1.0, 1.0));
-    let (x, y) = crate::fullscreen_stretch::to_output_space(hint, origin, scale);
-    clamp_to_capture_rect(x, y, client)
+    let clamp_axis = |value: f64, size: f64| {
+        if size > 0.0 {
+            value.clamp(0.0, size.next_down())
+        } else {
+            value
+        }
+    };
+    (
+        origin.0 + clamp_axis(local.0, extent.0) * scale.0,
+        origin.1 + clamp_axis(local.1, extent.1) * scale.1,
+    )
 }
 
 /// The motion path's point under a cached capture rect. `None` (nothing captured) returns the
@@ -425,20 +434,22 @@ mod tests {
     fn hint_maps_from_the_client_origin_under_a_titlebar() {
         // The frame starts at y=20 with a 30px titlebar, so the surface (client area) starts at y=50.
         // A hint at surface (0,0) must land on the client origin, not the frame origin.
-        let client = Rect::new(100, 50, 640, 480);
-        assert_eq!(hint_output_point((0.0, 0.0), client, None), (100.0, 50.0));
+        let origin = (100.0, 50.0);
         assert_eq!(
-            hint_output_point((10.5, 20.25), client, None),
+            placed_output_point((0.0, 0.0), origin, None, (640.0, 480.0)),
+            (100.0, 50.0)
+        );
+        assert_eq!(
+            placed_output_point((10.5, 20.25), origin, None, (640.0, 480.0)),
             (110.5, 70.25)
         );
     }
 
     #[test]
     fn stretched_hint_scales_to_the_output_rect() {
-        // An 800x600 game on a 1366x768 output rect at the origin: the centre hint is the centre.
-        let out = Rect::new(0, 0, 1366, 768);
+        // An 800x600 game filling a 1366x768 output at the origin: the centre hint is the centre.
         let stretch = crate::fullscreen_stretch::stretch((800, 600), (1366, 768));
-        let (x, y) = hint_output_point((400.0, 300.0), out, stretch);
+        let (x, y) = placed_output_point((400.0, 300.0), (0.0, 0.0), stretch, (800.0, 600.0));
         assert!(
             (x - 683.0).abs() < 1e-9 && (y - 384.0).abs() < 1e-9,
             "got {x},{y}"
@@ -448,21 +459,31 @@ mod tests {
     #[test]
     fn stretched_hint_under_a_titlebar_offset_keeps_the_client_origin() {
         // Client area at (10,40), 1000x750, showing an 800x600 surface: scale 1.25 on both axes.
-        let client = Rect::new(10, 40, 1000, 750);
         let stretch = crate::fullscreen_stretch::stretch((800, 600), (1000, 750));
         assert_eq!(
-            hint_output_point((400.0, 300.0), client, stretch),
+            placed_output_point((400.0, 300.0), (10.0, 40.0), stretch, (800.0, 600.0)),
             (10.0 + 500.0, 40.0 + 375.0)
         );
     }
 
     #[test]
-    fn out_of_range_hint_is_clamped_into_the_client_rect() {
-        let client = Rect::new(10, 40, 1000, 750);
-        assert_eq!(
-            hint_output_point((-5.0, 9999.0), client, None),
-            (10.0, 790.0_f64.next_down())
+    fn centred_fit_hint_uses_the_placement_origin_not_the_window_rect() {
+        // An 800x600 client fitted (letterboxed) into a 1366x768 output: scale 1.28, origin centred at
+        // x=171. A hint at the client centre must land on the centre of the picture, not at the rect's
+        // left edge, which is where a rect-based mapping put it.
+        let stretch = crate::fullscreen_stretch::stretch((800, 600), (1024, 768));
+        let (x, y) = placed_output_point((400.0, 300.0), (171.0, 0.0), stretch, (800.0, 600.0));
+        assert!(
+            (x - 683.0).abs() < 1e-9 && (y - 384.0).abs() < 1e-9,
+            "got {x},{y}"
         );
+    }
+
+    #[test]
+    fn out_of_range_hint_is_clamped_into_the_client_area() {
+        let (x, y) = placed_output_point((-5.0, 9999.0), (10.0, 40.0), None, (1000.0, 750.0));
+        assert_eq!(x, 10.0);
+        assert!((y - 790.0).abs() < 1e-9, "got {y}");
     }
 
     #[test]

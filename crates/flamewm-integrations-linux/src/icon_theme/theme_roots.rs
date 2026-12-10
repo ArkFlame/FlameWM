@@ -111,6 +111,8 @@ pub(crate) fn unique_paths(values: Vec<PathBuf>) -> Vec<PathBuf> {
 /// Theme directory under one icon root. Exact name first, then a
 /// case-insensitive match so `Breeze` finds an installed `breeze`.
 pub(super) fn theme_dir(root: &Path, theme: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    THEME_DIR_CALLS.with(|c| c.set(c.get() + 1));
     let exact = root.join(theme);
     if exact.is_dir() {
         return Some(exact);

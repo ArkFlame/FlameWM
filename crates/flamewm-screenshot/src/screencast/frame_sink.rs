@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::os::fd::{AsFd, BorrowedFd};
+use std::time::Duration;
 
 use crate::capture::Image;
 use crate::record::FrameSource;
@@ -24,6 +25,122 @@ pub fn negotiate(producer: &[FrameFormat], sink: &[FrameFormat]) -> Option<Frame
         .iter()
         .copied()
         .find(|format| sink.contains(format))
+}
+
+/// Frame rate used when the consumer leaves `framerate` unset (SPA sends 0 for "any").
+pub const DEFAULT_FPS: u32 = 60;
+/// Upper bound on the cap, so a hostile consumer cannot ask for an unbounded pull rate.
+pub const MAX_FPS: u32 = 240;
+
+/// Decides, without any clock of its own, whether a producer should pull the next frame.
+///
+/// Two rules: a frame is pulled only when the screen has damage since the last pull (an idle
+/// desktop costs no captures), and pulls are at least one consumer frame interval apart. The
+/// caller supplies `now` as a monotonic offset, so the rule is testable without sleeping. A
+/// stream owner calls `admit` from its damage notification, not from a timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramePacer {
+    min_interval: Duration,
+    last_pull: Option<Duration>,
+}
+
+impl FramePacer {
+    /// A pacer for a consumer asking for `fps` frames per second. 0 means unset and takes
+    /// `DEFAULT_FPS`; anything above `MAX_FPS` is clamped.
+    pub fn new(fps: u32) -> Self {
+        let fps = match fps {
+            0 => DEFAULT_FPS,
+            n => n.min(MAX_FPS),
+        };
+        Self {
+            min_interval: Duration::from_nanos(1_000_000_000 / u64::from(fps)),
+            last_pull: None,
+        }
+    }
+
+    /// Returns true when the frame at `now` should be pulled, and records it as pulled.
+    /// `damaged` is false when nothing on screen changed since the last pull.
+    pub fn admit(&mut self, now: Duration, damaged: bool) -> bool {
+        if !damaged {
+            return false;
+        }
+        let due = match self.last_pull.and_then(|last| now.checked_sub(last)) {
+            // The clock did not move forward (or this is the first pull): admit and restart.
+            None => true,
+            Some(elapsed) => elapsed >= self.min_interval,
+        };
+        if due {
+            self.last_pull = Some(now);
+        }
+        due
+    }
+
+    /// The minimum spacing between two admitted pulls.
+    pub fn min_interval(&self) -> Duration {
+        self.min_interval
+    }
+}
+
+#[cfg(test)]
+mod pacer_tests {
+    use super::*;
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    #[test]
+    fn first_damaged_frame_is_admitted() {
+        let mut pacer = FramePacer::new(60);
+        assert!(pacer.admit(ms(0), true));
+    }
+
+    #[test]
+    fn undamaged_screen_pulls_nothing() {
+        let mut pacer = FramePacer::new(60);
+        assert!(!pacer.admit(ms(0), false));
+        assert!(!pacer.admit(ms(1_000), false));
+        // Nothing was recorded, so the first damaged frame still goes through at once.
+        assert!(pacer.admit(ms(1_001), true));
+    }
+
+    #[test]
+    fn pulls_are_spaced_by_the_consumer_interval() {
+        let mut pacer = FramePacer::new(50); // 20 ms
+        assert!(pacer.admit(ms(100), true));
+        assert!(!pacer.admit(ms(110), true));
+        assert!(!pacer.admit(ms(119), true));
+        assert!(pacer.admit(ms(120), true));
+    }
+
+    #[test]
+    fn a_skipped_damage_event_does_not_move_the_window() {
+        let mut pacer = FramePacer::new(50);
+        assert!(pacer.admit(ms(0), true));
+        assert!(!pacer.admit(ms(10), false));
+        assert!(!pacer.admit(ms(15), true));
+        assert!(pacer.admit(ms(20), true));
+    }
+
+    #[test]
+    fn unset_rate_takes_the_default_and_huge_rates_are_clamped() {
+        assert_eq!(
+            FramePacer::new(0).min_interval(),
+            Duration::from_nanos(16_666_666)
+        );
+        assert_eq!(
+            FramePacer::new(10_000).min_interval(),
+            Duration::from_nanos(1_000_000_000 / u64::from(MAX_FPS))
+        );
+    }
+
+    #[test]
+    fn clock_stepping_backwards_restarts_the_window() {
+        let mut pacer = FramePacer::new(60);
+        assert!(pacer.admit(ms(5_000), true));
+        assert!(pacer.admit(ms(100), true));
+        assert!(!pacer.admit(ms(101), true));
+    }
 }
 
 /// One frame, borrowed from the producer for the duration of `accept`.
@@ -86,7 +203,9 @@ pub enum SinkError {
 
 /// Receives frames. Implemented by the stream owner in S3; tests use a fake.
 pub trait FrameSink {
-    fn format_offer(&self) -> Vec<FrameFormat>;
+    /// The formats this sink accepts, in its preference order. Borrowed so negotiation on every
+    /// frame costs no allocation.
+    fn format_offer(&self) -> &[FrameFormat];
     fn accept(&mut self, frame: FrameRef<'_>) -> Result<(), SinkError>;
 }
 
@@ -121,7 +240,7 @@ pub fn feed_one<S: FrameSource + ?Sized>(
         .table
         .delivery_allowed(delivery.handle, delivery.owner, delivery.lock)
         .map_err(FeedError::Revoked)?;
-    negotiate(&[FrameFormat::ShmRgba8], &sink.format_offer())
+    negotiate(&[FrameFormat::ShmRgba8], sink.format_offer())
         .ok_or(FeedError::Sink(SinkError::NoCommonFormat))?;
     let image: Image = source.next_frame().map_err(FeedError::Source)?;
     let stride = image
@@ -146,7 +265,7 @@ pub fn feed_dmabuf<S: DmabufFrameSource + ?Sized>(
         .table
         .delivery_allowed(delivery.handle, delivery.owner, delivery.lock)
         .map_err(FeedError::Revoked)?;
-    let format = negotiate(&source.export_formats(), &sink.format_offer())
+    let format = negotiate(&source.export_formats(), sink.format_offer())
         .ok_or(FeedError::Sink(SinkError::NoCommonFormat))?;
     let FrameFormat::DmaBuf { modifier } = format else {
         return Err(FeedError::Sink(SinkError::NoCommonFormat));
@@ -264,8 +383,8 @@ mod tests {
     }
 
     impl FrameSink for Recorder {
-        fn format_offer(&self) -> Vec<FrameFormat> {
-            self.offer.clone()
+        fn format_offer(&self) -> &[FrameFormat] {
+            &self.offer
         }
 
         fn accept(&mut self, frame: FrameRef<'_>) -> Result<(), SinkError> {
@@ -545,8 +664,8 @@ mod tests {
     }
 
     impl FrameSink for DmabufSink {
-        fn format_offer(&self) -> Vec<FrameFormat> {
-            self.offer.clone()
+        fn format_offer(&self) -> &[FrameFormat] {
+            &self.offer
         }
 
         fn accept(&mut self, frame: FrameRef<'_>) -> Result<(), SinkError> {

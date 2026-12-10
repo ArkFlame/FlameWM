@@ -769,6 +769,12 @@ impl HiddenCache {
         }
     }
 
+    /// True while the window is covered (hidden since a change and not yet uncovered).
+    #[must_use]
+    pub fn is_hidden(&self) -> bool {
+        self.hidden_since.is_some()
+    }
+
     /// When the grace ends, so the caller arms a single wake instead of polling.
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {

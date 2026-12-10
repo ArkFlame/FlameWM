@@ -156,6 +156,14 @@ pub fn next_layout_wake(pending_since: Option<Instant>) -> Option<Instant> {
     pending_since?.checked_add(MENU_LAYOUT_DEADLINE + MENU_LAYOUT_WAKE_MARGIN)
 }
 
+/// Pure projection policy: repaint the panels only for a pending tray change, and never while
+/// game mode is active. A gated change stays pending (coalesced) and projects on the first tick
+/// after game mode exits, so the panel shows the current items without per-change repaints.
+#[must_use]
+pub const fn tray_projection_due(dirty: bool, game_mode_active: bool) -> bool {
+    dirty && !game_mode_active
+}
+
 /// A right-click waiting for its item's `GetLayout` reply.
 struct MenuRequest {
     key: ItemKey,
@@ -375,6 +383,13 @@ impl TrayHost {
     /// True once after any change that the panel must show.
     pub fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
+    }
+
+    /// Peeks the pending projection flag without consuming it, so a gated tick leaves the change
+    /// pending for the next ungated tick.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     /// Re-arms projection after a failed panel update.
@@ -653,6 +668,25 @@ mod tests {
         }
         assert_eq!(visited, vec![0, 5, 10, 0], "three pages, then page 1 again");
         assert_eq!(next_page(0, 0), 0, "no pages stays on page 0");
+    }
+
+    #[test]
+    fn tray_projection_is_gated_off_during_game_mode_and_coalesces_until_exit() {
+        // Idle: nothing pending, nothing to project.
+        assert!(!tray_projection_due(false, false));
+        assert!(!tray_projection_due(false, true));
+        // A pending change projects outside game mode.
+        assert!(tray_projection_due(true, false));
+        // Game mode suppresses the repaint, and the change stays pending across ticks.
+        let mut dirty = true;
+        for _ in 0..1000 {
+            assert!(!tray_projection_due(dirty, true));
+        }
+        assert!(dirty, "a gated tick must not consume the pending change");
+        // First tick after exit projects exactly once, then goes quiet.
+        assert!(tray_projection_due(dirty, false));
+        dirty = false;
+        assert!(!tray_projection_due(dirty, false));
     }
 
     #[test]

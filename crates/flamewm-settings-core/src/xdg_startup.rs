@@ -124,6 +124,11 @@ impl ApplicationSettings {
             .into_iter()
             .find(|entry| entry.id == id)
             .ok_or_else(|| not_found("autostart entry not found"))?;
+        // Unchanged delay: skip the rewrite entirely so repeated cycles on the same value cost
+        // no write, no fsync and no rename.
+        if startup_delay(&entry.text) == seconds {
+            return Ok(());
+        }
         let text = set_value(
             &entry.text,
             "Desktop Entry",
@@ -210,6 +215,24 @@ mod tests {
             fs::read_to_string(settings.config_dirs[0].join("autostart/alpha.desktop")).unwrap();
         assert_eq!(startup_delay(&reset), 0);
         assert!(settings.set_startup_delay("missing.desktop", 5).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn set_delay_to_the_current_value_does_not_rewrite_the_entry() {
+        let (root, settings) = roots("delay-noop");
+        let user_path = settings.config_dirs[0].join("autostart/beta.desktop");
+        // Deliberately unnormalized spacing: a real rewrite would reflow it through set_value.
+        let original =
+            "[Desktop Entry]\nType=Application\nName=Beta\nExec=beta\nX-GNOME-Autostart-Delay=7\n";
+        fs::write(&user_path, original).unwrap();
+
+        settings.set_startup_delay("beta.desktop", 7).unwrap();
+        assert_eq!(fs::read_to_string(&user_path).unwrap(), original);
+
+        settings.set_startup_delay("beta.desktop", 8).unwrap();
+        let text = fs::read_to_string(&user_path).unwrap();
+        assert_eq!(startup_delay(&text), 8);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -7,7 +7,9 @@
 
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::ConnectionExt as _;
-use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, ImageFormat, MapState};
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ConnectionExt, GetImageReply, ImageFormat, MapState,
+};
 
 use super::switcher_thumb_provider::{Capture, ThumbSource, WindowState};
 
@@ -69,14 +71,21 @@ impl<C: Connection> X11ThumbSource<'_, C> {
     /// Reads the frame's composite pixmap. `None` while the frame is unmapped (no pixmap exists).
     fn capture_redirected(&self, frame: u32, x: i16, y: i16, w: u16, h: u16) -> Option<Capture> {
         let pixmap = self.conn.generate_id().ok()?;
-        self.conn
-            .composite_name_window_pixmap(frame, pixmap)
-            .ok()?
-            .check()
-            .ok()?;
-        let capture = self.capture_drawable(pixmap, x, y, w, h);
-        self.conn.free_pixmap(pixmap).ok()?.check().ok()?;
-        capture
+        // X executes requests in order, so name, read and free go out back to back and the
+        // pixmap is freed after the read. One round trip instead of three.
+        let name = self.conn.composite_name_window_pixmap(frame, pixmap).ok();
+        let image = self
+            .conn
+            .get_image(ImageFormat::Z_PIXMAP, pixmap, x, y, w, h, !0)
+            .ok();
+        let free = self.conn.free_pixmap(pixmap).ok();
+        let image = image.and_then(|cookie| cookie.reply().ok());
+        let named = name.and_then(|cookie| cookie.check().ok()).is_some();
+        free.and_then(|cookie| cookie.check().ok());
+        if !named {
+            return None;
+        }
+        capture_from_image(image?, w, h)
     }
 
     fn capture_drawable(&self, drawable: u32, x: i16, y: i16, w: u16, h: u16) -> Option<Capture> {
@@ -86,14 +95,20 @@ impl<C: Connection> X11ThumbSource<'_, C> {
             .ok()?
             .reply()
             .ok()?;
-        let stride = image.data.len().checked_div(usize::from(h))?;
-        Some(Capture {
-            width: u32::from(w),
-            height: u32::from(h),
-            stride,
-            data: image.data,
-        })
+        capture_from_image(image, w, h)
     }
+}
+
+/// Wraps a `GetImage` reply as a capture of `w` x `h`. `None` when the pixel buffer is empty or
+/// does not divide into rows.
+fn capture_from_image(image: GetImageReply, w: u16, h: u16) -> Option<Capture> {
+    let stride = image.data.len().checked_div(usize::from(h))?;
+    Some(Capture {
+        width: u32::from(w),
+        height: u32::from(h),
+        stride,
+        data: image.data,
+    })
 }
 
 #[cfg(test)]

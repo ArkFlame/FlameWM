@@ -49,6 +49,19 @@ pub fn burst_forced(burst_start: Option<Instant>, now: Instant) -> bool {
     burst_start.is_some_and(|since| now.duration_since(since) >= MAX_WAIT)
 }
 
+/// Whether a directory change must wait instead of relisting now. A hidden window paints nothing, so
+/// its relist is deferred to uncover; a navigation, a running batch job or an open dialog would be
+/// overwritten or interrupted by a relist, so those defer too.
+#[must_use]
+pub fn defer_directory_change(
+    hidden: bool,
+    navigating: bool,
+    busy: bool,
+    dialog_open: bool,
+) -> bool {
+    hidden || navigating || busy || dialog_open
+}
+
 /// Native event to the shared watcher contract. Cookie-bearing moves keep their pair identity;
 /// overflow and watch invalidation become rescan signals with no path.
 fn watch_event(event: &inotify::Event<&OsStr>) -> Option<WatchEvent> {
@@ -299,6 +312,27 @@ mod tests {
             poll_timeout_ms(None, None, t0),
             None,
             "an idle watch blocks with no timeout"
+        );
+    }
+
+    #[test]
+    fn hidden_or_busy_window_defers_directory_change() {
+        assert!(!defer_directory_change(false, false, false, false));
+        assert!(
+            defer_directory_change(true, false, false, false),
+            "hidden window relists on uncover"
+        );
+        assert!(
+            defer_directory_change(false, true, false, false),
+            "navigation owns the listing"
+        );
+        assert!(
+            defer_directory_change(false, false, true, false),
+            "a batch job must not be interrupted"
+        );
+        assert!(
+            defer_directory_change(false, false, false, true),
+            "an open dialog must not be relisted under"
         );
     }
 

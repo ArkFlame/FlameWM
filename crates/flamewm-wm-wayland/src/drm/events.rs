@@ -229,7 +229,34 @@ pub(super) fn on_drm_event(
                 // A paint is in flight and replans this output itself.
                 return;
             };
+            // S0 flip telemetry. Off by default: no sample is taken unless FLAMEWM_FLIP_TRACE=1.
+            let sample = if super::frame_timing::enabled() {
+                vblank.and_then(|m| match m.time {
+                    DrmEventTime::Monotonic(tv) => Some((m.sequence, tv)),
+                    _ => None,
+                })
+            } else {
+                None
+            };
             d.on_vblank(state, crtc, drm, vblank);
+            if let Some((seq, tv)) = sample {
+                if let Some(out) = d.surfaces.iter().find(|out| out.crtc == crtc) {
+                    let path = if out.scanout_hold.held() {
+                        super::frame_timing::FlipPath::Scanout
+                    } else {
+                        super::frame_timing::FlipPath::Composition
+                    };
+                    super::frame_timing::record_flip(
+                        u32::from(crtc),
+                        &out.output.name(),
+                        refresh_interval(&out.output),
+                        seq,
+                        tv,
+                        path,
+                        false,
+                    );
+                }
+            }
         }
         DrmEvent::Error(error) => {
             let Ok(mut d) = drm.try_borrow_mut() else {

@@ -16,6 +16,22 @@ pub(super) fn log_gpu_fallback(reason: &str) {
     }
 }
 
+/// Unpacks premultiplied ARGB32 words into RGBA8 bytes (R, G, B, A per pixel). The output is sized
+/// once up front; the iterator form grew its buffer repeatedly because `flat_map` reports no
+/// lower size bound. The bytes are identical.
+pub(super) fn argb_words_to_rgba(words: &[u32]) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(words.len() * 4);
+    for &word in words {
+        rgba.extend_from_slice(&[
+            (word >> 16) as u8,
+            (word >> 8) as u8,
+            word as u8,
+            (word >> 24) as u8,
+        ]);
+    }
+    rgba
+}
+
 impl X11App {
     /// Full clear, surface backdrop, every command, node backdrops, then present.
     /// Whole-frame GPU paint for `renderAcceleration=gpu`: one upload of the transparent scene,
@@ -362,17 +378,7 @@ impl X11App {
                         }),
                     ),
                 };
-                let rgba: Vec<u8> = words
-                    .iter()
-                    .flat_map(|&word| {
-                        [
-                            (word >> 16) as u8,
-                            (word >> 8) as u8,
-                            word as u8,
-                            (word >> 24) as u8,
-                        ]
-                    })
-                    .collect();
+                let rgba = argb_words_to_rgba(&words);
                 Some(FrameSource::Image {
                     x,
                     y,
@@ -383,5 +389,23 @@ impl X11App {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod argb_pack_tests {
+    use super::argb_words_to_rgba;
+
+    #[test]
+    fn unpacks_premultiplied_argb_words_to_rgba_bytes_in_order() {
+        assert_eq!(
+            argb_words_to_rgba(&[0x8011_2233, 0x0000_0000, 0xFFAA_BBCC]),
+            vec![0x11, 0x22, 0x33, 0x80, 0, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0xFF]
+        );
+    }
+
+    #[test]
+    fn empty_words_give_empty_bytes() {
+        assert!(argb_words_to_rgba(&[]).is_empty());
     }
 }

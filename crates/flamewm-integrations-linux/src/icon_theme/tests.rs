@@ -457,6 +457,31 @@ fn build_parses_each_chained_index_theme_once() {
 }
 
 #[test]
+fn scan_resolves_theme_dir_per_root_not_per_declared_directory() {
+    let data = fixture_root("scan-theme-dir", line!());
+    let mine = data.join("icons").join("Mine");
+    let dirs: Vec<String> = (0..40).map(|i| format!("{0}x{0}/apps", 8 + i)).collect();
+    let mut text = format!("[Icon Theme]\nName=Mine\nDirectories={}\n", dirs.join(","));
+    for dir in &dirs {
+        text.push_str(&format!("\n[{dir}]\nSize=16\nType=Fixed\n"));
+        fs::create_dir_all(mine.join(dir)).expect("declared dir");
+    }
+    fs::write(mine.join("index.theme"), text).expect("index.theme");
+    fs::write(mine.join("8x8/apps/scan-app.png"), b"").expect("png");
+    let index = IconLookupIndex::build(&["Mine".to_owned()], std::slice::from_ref(&data), 1);
+    THEME_DIR_CALLS.with(|c| c.set(0));
+    let (paths, hit) = index.lookup("scan-app", 16);
+    let calls = THEME_DIR_CALLS.with(std::cell::Cell::get);
+    let _ = fs::remove_dir_all(&data);
+    assert!(hit && paths[0].ends_with("Mine/8x8/apps/scan-app.png"));
+    assert!(
+        calls < dirs.len(),
+        "scan resolved the theme dir {calls} times for {} declared directories",
+        dirs.len()
+    );
+}
+
+#[test]
 fn indexed_file_record_stays_compact() {
     assert!(std::mem::size_of::<IndexedIconFile>() <= 8);
 }

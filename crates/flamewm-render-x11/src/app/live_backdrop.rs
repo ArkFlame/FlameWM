@@ -33,8 +33,8 @@ pub(crate) const LIVE_INTERVAL: Duration = Duration::from_millis(50);
 static GAME_MODE_PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// Sets the live-backdrop pause. Called by the shell on game-mode edges.
-#[allow(dead_code)] // The shell re-export is wired in flamewm-ui-x11, outside this unit.
-pub(crate) fn set_live_backdrop_paused(paused: bool) {
+
+pub fn set_live_backdrop_paused(paused: bool) {
     GAME_MODE_PAUSED.store(paused, Ordering::Release);
 }
 

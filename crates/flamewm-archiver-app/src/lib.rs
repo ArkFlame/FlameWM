@@ -13,7 +13,10 @@ pub enum Command {
     Open(PathBuf),
     /// Create `out` from `inputs` (`--create OUT PATH...`).
     Create { out: PathBuf, inputs: Vec<PathBuf> },
-    /// No usable arguments.
+    /// No file argument (the menu launch, where the desktop entry's `%f` expands to nothing):
+    /// open the window empty.
+    Empty,
+    /// Malformed arguments.
     Usage,
 }
 
@@ -27,6 +30,7 @@ pub fn parse_args(args: &[String]) -> Command {
         },
         [flag, ..] if flag == "--create" => Command::Usage,
         [path, ..] if !path.is_empty() => Command::Open(PathBuf::from(path)),
+        [] => Command::Empty,
         _ => Command::Usage,
     }
 }
@@ -54,7 +58,8 @@ mod tests {
 
     #[test]
     fn parses_open_and_usage() {
-        assert_eq!(parse_args(&[]), Command::Usage);
+        // Menu launch passes no file: the window opens empty instead of exiting with usage.
+        assert_eq!(parse_args(&[]), Command::Empty);
         assert_eq!(parse_args(&[String::new()]), Command::Usage);
         assert_eq!(
             parse_args(&["a.zip".into()]),

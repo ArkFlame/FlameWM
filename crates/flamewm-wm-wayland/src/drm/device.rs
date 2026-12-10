@@ -2,6 +2,10 @@
 
 use super::*;
 
+use super::gpu_select::{
+    self, ApiPreference, ApiSet, Exclusions, Failure, GpuFacts, OutputFacts, PlanError, RenderPlan,
+    SelectionInput, parse_api_preference,
+};
 use crate::logind::LogindSession;
 use smithay::backend::drm::DrmNode;
 use smithay::backend::egl::EGLDevice;
@@ -237,29 +241,174 @@ pub(crate) fn choose_render_gpu(
     output: u64,
     preferred: Option<u64>,
 ) -> Option<RenderGpuSelection> {
-    let output_caps = caps
-        .iter()
-        .find(|caps| caps.dev_id == output && caps.scanout)?;
-    let capable = |dev_id: u64| {
-        caps.iter()
-            .any(|caps| caps.dev_id == dev_id && caps.render_node && !caps.software)
-    };
-    if let Some(render) = preferred
-        && render != output
-        && capable(render)
-    {
-        return Some(RenderGpuSelection::Offload { render, output });
+    startup_decision(caps, output, preferred, ApiPreference::Auto)
+        .map(|decision| decision.selection(output))
+}
+
+/// Compiled render APIs of this build. The renderer in this tree is GLES only; Vulkan has no
+/// renderer yet and there is no CPU raster renderer, so neither is offered to the planner.
+pub(crate) const COMPILED_APIS: ApiSet = ApiSet {
+    vulkan: false,
+    gles: true,
+    cpu: false,
+};
+
+/// Reads `FLAMEWM_RENDER_API`. An unknown value is logged and treated as `Auto`.
+pub(crate) fn render_api_preference() -> ApiPreference {
+    let raw = std::env::var("FLAMEWM_RENDER_API").ok();
+    match parse_api_preference(raw.as_deref()) {
+        Ok(preference) => preference,
+        Err(bad) => {
+            eprintln!("flamewm-wayland: render_api value={bad} unknown, using auto");
+            ApiPreference::Auto
+        }
     }
-    if output_caps.render_node && !output_caps.software {
-        return Some(RenderGpuSelection::Local { output });
-    }
+}
+
+/// Maps probed card facts to the planner's facts. Until a DMA-BUF probe exists, export and import
+/// both follow the render-node check. A card with no render node or a software rasterizer has no
+/// API at all. `integrated` uses the internal-panel flag as its proxy, since `GpuCaps` has no iGPU bit.
+fn gpu_facts(caps: &[GpuCaps]) -> Vec<GpuFacts> {
     caps.iter()
-        .find(|caps| caps.dev_id != output && capable(caps.dev_id))
-        .map(|caps| RenderGpuSelection::Offload {
-            render: caps.dev_id,
-            output,
+        .map(|cap| {
+            let gles = cap.render_node && !cap.software;
+            GpuFacts {
+                dev_id: cap.dev_id,
+                apis: ApiSet {
+                    vulkan: false,
+                    gles,
+                    cpu: false,
+                },
+                software: cap.software,
+                integrated: cap.internal_panel,
+                scanout_outputs: u32::from(cap.scanout),
+                dmabuf_export: gles,
+                dmabuf_import: gles,
+            }
         })
-        .or(Some(RenderGpuSelection::Local { output }))
+        .collect()
+}
+
+/// The startup render decision and the facts it was made from, so a runtime failure can re-plan
+/// through `gpu_select::recover` without the caller rebuilding anything.
+#[derive(Clone, Debug)]
+pub(crate) struct RenderDecision {
+    gpus: Vec<GpuFacts>,
+    outputs: Vec<OutputFacts>,
+    render_override: Option<u64>,
+    api: ApiPreference,
+    excluded: Exclusions,
+    pub(crate) plan: RenderPlan,
+}
+
+impl RenderDecision {
+    fn build(
+        caps: &[GpuCaps],
+        output: u64,
+        render_override: Option<u64>,
+        api: ApiPreference,
+    ) -> Self {
+        let gpus = gpu_facts(caps);
+        let outputs = vec![OutputFacts {
+            connector: output,
+            card: output,
+            game: false,
+        }];
+        let excluded = Exclusions::default();
+        let planned = gpu_select::plan_render(
+            &SelectionInput {
+                gpus: &gpus,
+                outputs: &outputs,
+                render_override,
+                api,
+                compiled: COMPILED_APIS,
+                allow_cpu: false,
+            },
+            &excluded,
+        );
+        let plan = planned.unwrap_or_else(|_| gpu_select::output_only(output));
+        Self {
+            gpus,
+            outputs,
+            render_override,
+            api,
+            excluded,
+            plan,
+        }
+    }
+
+    /// The render-side selection the existing renderer and pool code consume.
+    pub(crate) fn selection(&self, output: u64) -> RenderGpuSelection {
+        if self.plan.render == output {
+            RenderGpuSelection::Local { output }
+        } else {
+            RenderGpuSelection::Offload {
+                render: self.plan.render,
+                output,
+            }
+        }
+    }
+
+    /// Re-plans after one runtime failure. A DMA-BUF failure only downgrades its route.
+    pub(crate) fn recover(&mut self, failure: Failure) -> Result<(), PlanError> {
+        let input = SelectionInput {
+            gpus: &self.gpus,
+            outputs: &self.outputs,
+            render_override: self.render_override,
+            api: self.api,
+            compiled: COMPILED_APIS,
+            allow_cpu: false,
+        };
+        gpu_select::recover(&input, &mut self.excluded, &mut self.plan, failure)
+    }
+
+    /// The one line that records the decision, in the `flamewm-wayland:` log style.
+    pub(crate) fn log_line(&self) -> String {
+        let plan = &self.plan;
+        let routes = plan
+            .routes
+            .iter()
+            .map(|route| format!("{}:{:?}", route.card, route.copy))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "flamewm-wayland: render_plan render={} api={:?} reason={:?} note={:?} routes=[{}] needs_copy={} cpu_copies={}",
+            plan.render,
+            plan.api,
+            plan.reason,
+            plan.note,
+            routes,
+            plan.needs_copy(),
+            plan.cpu_copies()
+        )
+    }
+}
+
+/// Plans the startup render path for the scanout card. `None` when the output card is not
+/// scanning out, because then there is nothing to present on and no renderer should be built.
+pub(crate) fn startup_decision(
+    caps: &[GpuCaps],
+    output: u64,
+    preferred: Option<u64>,
+    api: ApiPreference,
+) -> Option<RenderDecision> {
+    caps.iter()
+        .any(|cap| cap.dev_id == output && cap.scanout)
+        .then(|| RenderDecision::build(caps, output, preferred, api))
+}
+
+/// Applies one runtime failure and logs the new plan when it changed. An exhausted ladder is logged
+/// and the caller keeps its existing error path.
+pub(crate) fn recover_render(decision: &mut RenderDecision, failure: Failure) {
+    match decision.recover(failure) {
+        Ok(()) => eprintln!(
+            "flamewm-wayland: render_recover failure={failure:?} {}",
+            decision.log_line()
+        ),
+        Err(error) => {
+            eprintln!("flamewm-wayland: render_recover failure={failure:?} exhausted={error:?}")
+        }
+    }
 }
 
 /// Recovery from a failed offload (renderer creation, import or copy): the display card keeps
@@ -757,5 +906,118 @@ mod pool_tests {
             !pool_event_affects(UdevKind::Added, true, true),
             "output uses rescan"
         );
+    }
+}
+
+#[cfg(test)]
+mod render_decision_tests {
+    use super::gpu_select::CopyPath;
+    use super::gpu_select::{ApiNote, ApiPreference, Failure, PlanReason, RenderApi};
+    use super::{GpuCaps, RenderDecision, RenderGpuSelection, startup_decision};
+
+    fn cap(dev_id: u64, render_node: bool, scanout: bool, software: bool) -> GpuCaps {
+        GpuCaps {
+            dev_id,
+            render_node,
+            scanout,
+            software,
+            internal_panel: false,
+        }
+    }
+
+    /// Display-only output on card 10 with a dedicated render card 20: the PRIME shape.
+    fn prime_caps() -> [GpuCaps; 2] {
+        [cap(10, false, true, false), cap(20, true, false, false)]
+    }
+
+    fn decide(caps: &[GpuCaps], preferred: Option<u64>, api: ApiPreference) -> RenderDecision {
+        startup_decision(caps, 10, preferred, api).expect("output card scans out")
+    }
+
+    /// An API the build does not compile is never chosen; the automatic order lands on GLES and
+    /// says so, so the log shows why the forced value was ignored.
+    #[test]
+    fn forced_vulkan_without_a_vulkan_build_uses_gles_and_says_so() {
+        let caps = [cap(10, true, true, false)];
+        let decision = decide(&caps, None, ApiPreference::Force(RenderApi::Vulkan));
+        assert_eq!(decision.plan.api, RenderApi::Gles);
+        assert_eq!(decision.plan.note, ApiNote::ForcedUnavailable);
+        assert_eq!(
+            decision.selection(10),
+            RenderGpuSelection::Local { output: 10 }
+        );
+    }
+
+    /// The PRIME shape routes the frame through the render card, and the output card receives it
+    /// by CPU upload because it cannot import a DMA-BUF without a render node.
+    #[test]
+    fn display_only_output_gets_a_cpu_upload_route_from_the_render_card() {
+        let decision = decide(&prime_caps(), None, ApiPreference::Auto);
+        assert_eq!(
+            decision.selection(10),
+            RenderGpuSelection::Offload {
+                render: 20,
+                output: 10,
+            }
+        );
+        assert_eq!(decision.plan.routes[0].copy, CopyPath::CpuUpload);
+        assert!(decision.plan.needs_copy());
+        assert_eq!(decision.plan.cpu_copies(), 1);
+    }
+
+    /// Two render-capable cards with an explicit override: the frame goes through a DMA-BUF.
+    #[test]
+    fn capable_output_with_an_override_routes_by_dmabuf() {
+        let caps = [cap(10, true, true, false), cap(20, true, false, false)];
+        let decision = decide(&caps, Some(20), ApiPreference::Auto);
+        assert_eq!(decision.plan.reason, PlanReason::Override);
+        assert_eq!(decision.plan.routes[0].copy, CopyPath::DmaBuf);
+        assert_eq!(decision.plan.cpu_copies(), 0);
+    }
+
+    /// A failed render card leaves no capable path for a display-only output, so the ladder is
+    /// exhausted: the error is reported and the last plan is kept for the log.
+    #[test]
+    fn a_failed_render_card_with_no_other_path_is_exhausted_and_keeps_the_plan() {
+        let mut decision = decide(&prime_caps(), None, ApiPreference::Auto);
+        let before = decision.plan.clone();
+        let result = decision.recover(Failure::Card(20));
+        assert!(result.is_err());
+        assert_eq!(decision.plan, before);
+    }
+
+    /// With no capable card at all the output card keeps the legacy GLES attempt, reason
+    /// `OutputOnly`, and no copy is planned.
+    #[test]
+    fn no_capable_card_keeps_the_output_card_as_the_legacy_attempt() {
+        let caps = [cap(10, false, true, false)];
+        let decision = decide(&caps, None, ApiPreference::Auto);
+        assert_eq!(decision.plan.reason, PlanReason::OutputOnly);
+        assert_eq!(decision.plan.render, 10);
+        assert_eq!(decision.plan.api, RenderApi::Gles);
+        assert!(!decision.plan.needs_copy());
+        assert_eq!(
+            decision.selection(10),
+            RenderGpuSelection::Local { output: 10 }
+        );
+    }
+
+    /// A software rasterizer is never a render target, even when it is the only other card.
+    #[test]
+    fn software_card_is_never_planned_as_a_render_target() {
+        let caps = [cap(10, false, true, false), cap(20, true, false, true)];
+        let decision = decide(&caps, Some(20), ApiPreference::Auto);
+        assert_eq!(decision.plan.render, 10);
+        assert_eq!(decision.plan.reason, PlanReason::OutputOnly);
+    }
+
+    /// The log line names the card, the API, the reason and the copy count in one line.
+    #[test]
+    fn log_line_records_the_decision_once_in_one_line() {
+        let decision = decide(&prime_caps(), None, ApiPreference::Auto);
+        let line = decision.log_line();
+        assert!(line.starts_with("flamewm-wayland: render_plan render=20 api=Gles"));
+        assert!(line.contains("needs_copy=true cpu_copies=1"));
+        assert!(!line.contains('\n'));
     }
 }

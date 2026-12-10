@@ -9,6 +9,7 @@ fn main() {
             );
             std::process::exit(2);
         }
+        Command::Empty => Start::Empty,
         Command::Open(path) => Start::Browse(path),
         Command::Create { out, inputs } => Start::Create { out, inputs },
     };

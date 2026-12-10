@@ -18,6 +18,68 @@ pub(super) const RESIZE_PAINT_CAP_PER_SEC: u32 = 60;
 pub(super) const RESIZE_PAINT_INTERVAL: Duration =
     Duration::from_millis(1_000_u64.div_ceil(RESIZE_PAINT_CAP_PER_SEC as u64));
 
+/// Full-scene rebuild ceiling, in mHz. A scene rebuild follows the output refresh up to this cap; the
+/// cap is a CPU budget guard, not a refresh assumption (240 Hz covers every panel FlameWM targets).
+pub(super) const SCENE_PAINT_MAX_MHZ: i32 = 240_000;
+
+/// Pixel-only game fast path ceiling, in mHz. It rebuilds one window's run, so it may follow faster
+/// panels than a full scene rebuild.
+pub(super) const PIXEL_PAINT_MAX_MHZ: i32 = 360_000;
+
+/// Lowest refresh the pacing will trust, in mHz. Anything below falls back to 60 Hz.
+const MIN_PAINT_MHZ: i32 = 30_000;
+
+/// Scene repaint ceiling derived from the output refresh, in mHz.
+///
+/// `None` (no mode known yet) and out-of-range values fall back to 60 Hz. A 60 Hz output gets 60,
+/// a 75 Hz output gets 75 and a 144 Hz output gets 144: the ceiling follows the panel instead of
+/// capping it. The result is clamped to the full-scene or pixel-path maximum.
+pub(super) fn scene_paint_ceiling_mhz(refresh_mhz: Option<i32>, pixel_fast: bool) -> i32 {
+    let max = if pixel_fast {
+        PIXEL_PAINT_MAX_MHZ
+    } else {
+        SCENE_PAINT_MAX_MHZ
+    };
+    let refresh = match refresh_mhz {
+        Some(mhz) if mhz > 0 => mhz,
+        _ => 60_000,
+    };
+    refresh.clamp(MIN_PAINT_MHZ, max)
+}
+
+/// Exact frame period for a refresh in mHz (`1e12 / mHz` nanoseconds). A zero or negative refresh
+/// returns the 60 Hz period.
+pub(super) fn frame_period(refresh_mhz: i32) -> Duration {
+    let mhz = if refresh_mhz > 0 { refresh_mhz } else { 60_000 };
+    Duration::from_nanos(1_000_000_000_000 / u64::try_from(mhz).unwrap_or(60_000))
+}
+
+/// Moves `due` onto the vblank grid: the first `anchor + k * period` at or after `due`.
+///
+/// `anchor` is a known vblank instant. When it is `None` the deadline is returned unchanged, so an
+/// unknown grid never delays a paint. A `due` at or before the anchor lands on the anchor itself.
+pub(super) fn snap_to_vblank_grid(
+    due: Instant,
+    anchor: Option<Instant>,
+    period: Duration,
+) -> Instant {
+    let Some(anchor) = anchor else {
+        return due;
+    };
+    let period_ns = period.as_nanos();
+    if period_ns == 0 {
+        return due;
+    }
+    if due <= anchor {
+        return anchor;
+    }
+    let steps = due.duration_since(anchor).as_nanos().div_ceil(period_ns);
+    match u64::try_from(steps * period_ns) {
+        Ok(offset_ns) => anchor + Duration::from_nanos(offset_ns),
+        Err(_) => due,
+    }
+}
+
 /// What one resize motion's repaint request does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PaintDecision {
@@ -93,6 +155,25 @@ impl<T: Copy> ResizePaintGate<T> {
     pub(super) fn clear(&mut self) {
         self.trailing = None;
         self.last_paint = None;
+    }
+
+    /// Grid anchor for vblank alignment: the last admitted paint. Once a true flip timestamp is
+    /// plumbed in, it replaces this anchor without changing the callers.
+    #[must_use]
+    pub(super) fn anchor(&self) -> Option<Instant> {
+        self.last_paint
+    }
+
+    /// Timer deadline for a queued trailing paint. A scene rebuild (`scene_dirty`) snaps onto the
+    /// vblank grid. A cursor or drag repaint keeps its exact deadline, so pointer feedback is never
+    /// delayed by alignment.
+    #[must_use]
+    pub(super) fn wait_target(&self, due: Instant, scene_dirty: bool) -> Instant {
+        if scene_dirty {
+            snap_to_vblank_grid(due, self.anchor(), self.interval)
+        } else {
+            due
+        }
     }
 }
 
@@ -198,5 +279,110 @@ mod tests {
             gate.note(start + Duration::from_secs(1), 3),
             PaintDecision::Now
         );
+    }
+
+    #[test]
+    fn scene_ceiling_follows_the_output_refresh_at_60_75_and_144_hz() {
+        assert_eq!(scene_paint_ceiling_mhz(Some(60_000), false), 60_000);
+        assert_eq!(scene_paint_ceiling_mhz(Some(75_000), false), 75_000);
+        assert_eq!(scene_paint_ceiling_mhz(Some(144_000), false), 144_000);
+        assert_eq!(scene_paint_ceiling_mhz(Some(144_000), true), 144_000);
+        assert_eq!(scene_paint_ceiling_mhz(Some(360_000), true), 360_000);
+        assert_eq!(scene_paint_ceiling_mhz(Some(360_000), false), 240_000);
+    }
+
+    #[test]
+    fn unknown_or_implausible_refresh_falls_back_to_60_hz() {
+        assert_eq!(scene_paint_ceiling_mhz(None, false), 60_000);
+        assert_eq!(scene_paint_ceiling_mhz(Some(0), false), 60_000);
+        assert_eq!(scene_paint_ceiling_mhz(Some(-5), true), 60_000);
+        assert_eq!(scene_paint_ceiling_mhz(Some(10_000), false), 30_000);
+    }
+
+    #[test]
+    fn frame_period_is_exact_at_60_75_and_144_hz() {
+        assert_eq!(frame_period(60_000), Duration::from_nanos(16_666_666));
+        assert_eq!(frame_period(75_000), Duration::from_nanos(13_333_333));
+        assert_eq!(frame_period(144_000), Duration::from_nanos(6_944_444));
+        assert_eq!(frame_period(0), frame_period(60_000));
+    }
+
+    #[test]
+    fn vblank_snap_rounds_up_to_the_next_grid_point() {
+        let anchor = Instant::now();
+        let period = Duration::from_nanos(6_944_444); // 144 Hz
+        // No known vblank: the deadline is untouched.
+        let due = anchor + Duration::from_millis(3);
+        assert_eq!(snap_to_vblank_grid(due, None, period), due);
+        // Mid-period deadline moves up to the next vblank.
+        let snapped = snap_to_vblank_grid(due, Some(anchor), period);
+        assert_eq!(snapped, anchor + period);
+        // A deadline already on the grid stays put.
+        let on_grid = anchor + period * 3;
+        assert_eq!(snap_to_vblank_grid(on_grid, Some(anchor), period), on_grid);
+        // A deadline before the anchor lands on the anchor.
+        assert_eq!(
+            snap_to_vblank_grid(anchor - Duration::from_millis(1), Some(anchor), period),
+            anchor
+        );
+    }
+
+    #[test]
+    fn snapped_deadline_is_never_earlier_than_the_gate_deadline_and_within_one_period() {
+        let anchor = Instant::now();
+        for hz in [60_000, 75_000, 144_000] {
+            let period = frame_period(hz);
+            for step in 1..200u64 {
+                let due = anchor + Duration::from_micros(step * 137);
+                let snapped = snap_to_vblank_grid(due, Some(anchor), period);
+                assert!(snapped >= due, "{hz} mHz snapped before the deadline");
+                assert!(
+                    snapped.duration_since(due) < period,
+                    "{hz} mHz snap moved more than one period"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_and_drag_repaints_keep_their_exact_deadline() {
+        let start = Instant::now();
+        let mut gate = ResizePaintGate::<u32>::default();
+        gate.set_interval(frame_period(144_000));
+        assert_eq!(gate.note(start, 1), PaintDecision::Now);
+        let due = start + Duration::from_millis(2);
+        let PaintDecision::Wait(gate_due) = gate.note(due, 2) else {
+            panic!("a second motion inside the interval must wait");
+        };
+        assert_eq!(gate.wait_target(gate_due, false), gate_due);
+        assert!(gate.wait_target(gate_due, true) >= gate_due);
+    }
+
+    #[test]
+    fn scene_repaints_at_144_hz_are_paced_by_the_panel_not_60() {
+        let start = Instant::now();
+        let mut gate = ResizePaintGate::<u32>::default();
+        gate.set_interval(frame_period(144_000));
+        let mut paints = 0u32;
+        let mut pending = None;
+        for us in (0..1_000_000u64).step_by(1_000) {
+            let now = start + Duration::from_micros(us);
+            if let Some((due, _)) = pending
+                && now >= due
+            {
+                assert!(gate.take_due(now).is_some());
+                paints += 1;
+                pending = None;
+            }
+            match gate.note(now, us as u32) {
+                PaintDecision::Now => paints += 1,
+                PaintDecision::Wait(due) => pending = Some((due, us as u32)),
+            }
+        }
+        assert!(
+            paints > 60,
+            "144 Hz must exceed the old 60/s ceiling, got {paints}"
+        );
+        assert!(paints <= 144, "144 Hz ceiling exceeded: {paints}");
     }
 }

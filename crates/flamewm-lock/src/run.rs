@@ -15,7 +15,7 @@ use flamewm_api::Rect;
 use flamewm_api::display::DisplaySnapshot;
 use flamewm_api::session::SessionCapabilities;
 use flamewm_control_dbus::{ControlSignal, ControlSignalClient};
-use flamewm_reactor::{FdAction, Reactor, WakeDeadline};
+use flamewm_reactor::{FdAction, Reactor, ReactorHandle, WakeDeadline};
 use flamewm_ui_x11::{
     ActionPhase, RuntimeImage, SurfaceConfig, SurfaceHandle, SurfaceInputMode, SurfaceRole,
     SurfaceRuntime, UiBackendError, run_surface_runtime_with_reactor_access,
@@ -263,9 +263,7 @@ fn lock_on(
             FdAction::Continue
         })
         .map_err(|error| format!("watch frame pacer: {error}"))?;
-    let clock_flag = Rc::clone(&clock_due);
-    reactor
-        .register_timer(minute_timer_delay(), true, move || clock_flag.set(true))
+    arm_minute_clock(&reactor.handle(), Rc::clone(&clock_due))
         .map_err(|error| format!("register minute clock: {error}"))?;
     let safety_flag = Rc::clone(&safety_due);
     reactor
@@ -386,6 +384,22 @@ struct LockLoop {
     outcome_tx: Sender<Outcome>,
     outcome_rx: Receiver<Outcome>,
     unlocked: bool,
+}
+
+/// Arms a one-shot wake for the next wall-clock minute boundary. Each firing re-arms from a
+/// fresh clock read, so the wake stays on the boundary. A repeating timer keeps its first
+/// period and drifts off the minute, which shows the old minute for up to a minute and wakes
+/// the loop on times that change nothing.
+fn arm_minute_clock(handle: &ReactorHandle, flag: Rc<Cell<bool>>) -> calloop::Result<()> {
+    let next = handle.clone();
+    handle
+        .register_timer(minute_timer_delay(), move || {
+            flag.set(true);
+            if let Err(error) = arm_minute_clock(&next, Rc::clone(&flag)) {
+                eprintln!("flamewm-lock: re-arm minute clock: {error}");
+            }
+        })
+        .map(|_| ())
 }
 
 /// Ribbons frame cadence. The lock loop attaches a reactor [`WakeDeadline`], so frames
@@ -546,6 +560,19 @@ mod wake_tests {
         safety.set(true);
         assert!(safety.replace(false));
         assert!(!safety.replace(false));
+    }
+
+    #[test]
+    fn minute_clock_arms_a_one_shot_on_the_reactor() {
+        let reactor = Reactor::new().expect("reactor");
+        let flag = Rc::new(Cell::new(false));
+        arm_minute_clock(&reactor.handle(), Rc::clone(&flag)).expect("arm minute clock");
+        assert!(
+            !flag.get(),
+            "the minute flag is set by the timer, not at arm time"
+        );
+        let delay = minute_timer_delay();
+        assert!(delay > Duration::ZERO && delay <= Duration::from_secs(60));
     }
 
     #[test]

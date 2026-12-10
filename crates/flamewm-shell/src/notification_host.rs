@@ -80,6 +80,11 @@ pub(super) struct NotificationHost {
     /// True when the loader's wake fd is registered on the reactor, so icon arrival wakes the
     /// tick instead of a short poll. A loader spawned later has no registered source.
     icon_event_wake: bool,
+    /// Set by the shell's game mode. While true, `tick` does no projection, icon poll or deadline
+    /// publish, so no periodic wake is armed; toasts queue in the provider until exit.
+    game_active: bool,
+    /// True when a suspended turn skipped work, so the exit edge owes one flush.
+    game_deferred: bool,
 }
 
 /// How long a toast waits for its named icon before keeping the fallback glyph.
@@ -108,6 +113,31 @@ fn icon_poll_deadline(requested_at: Instant, now: Instant) -> Instant {
         ICON_SLOW_POLL
     };
     (now + step).min(limit.max(now + ICON_FAST_POLL))
+}
+
+/// True when leaving game mode owes one flush: the host skipped work while suspended. Pure so the
+/// exit edge is unit-testable; the host performs the single projection it names.
+#[must_use]
+fn game_exit_flush_due(was_active: bool, now_active: bool, deferred: bool) -> bool {
+    was_active && !now_active && deferred
+}
+
+#[cfg(test)]
+mod game_mode_tests {
+    use super::game_exit_flush_due;
+
+    #[test]
+    fn only_a_real_exit_with_deferred_work_flushes_once() {
+        // Exit after suppressed turns flushes exactly once (the caller clears `deferred`).
+        assert!(game_exit_flush_due(true, false, true));
+        // Nothing was skipped while active: no flush.
+        assert!(!game_exit_flush_due(true, false, false));
+        // Entering or staying active never flushes.
+        assert!(!game_exit_flush_due(false, true, true));
+        assert!(!game_exit_flush_due(true, true, true));
+        // Staying inactive never flushes.
+        assert!(!game_exit_flush_due(false, false, true));
+    }
 }
 
 #[cfg(test)]
@@ -393,7 +423,28 @@ impl NotificationHost {
             icons,
             icon_root,
             icon_wait: None,
+            game_active: false,
+            game_deferred: false,
         }))
+    }
+
+    /// Feeds the shell's game-mode state. Entering only sets the flag. Exiting, after suppressed
+    /// turns, runs one flush: the toast, icon and centre are projected from the queued provider
+    /// state in a single pass.
+    pub(super) fn set_game_mode(&mut self, runtime: &mut SurfaceRuntime, active: bool) {
+        let was_active = self.game_active;
+        if was_active == active {
+            return;
+        }
+        self.game_active = active;
+        if game_exit_flush_due(was_active, active, self.game_deferred) {
+            self.game_deferred = false;
+            self.active_dirty = true;
+            self.center_revision = None;
+            if let Err(error) = self.tick(runtime, None) {
+                eprintln!("flamewm-shell: notification game-mode flush failed: {error}");
+            }
+        }
     }
 
     pub(super) fn watch(&self) -> BusWatch {
@@ -750,10 +801,10 @@ impl NotificationHost {
                 None => return Ok(()),
             }
         }
-        let active_ids: Vec<u32> = match active {
-            Some(views) => views.iter().map(|view| view.id).collect(),
-            None => self.center_active.clone(),
-        };
+        // Reuse the stored ids when no fresh set was given: no clone of the id list per projection.
+        let fresh_ids: Option<Vec<u32>> =
+            active.map(|views| views.iter().map(|view| view.id).collect());
+        let active_ids: &[u32] = fresh_ids.as_deref().unwrap_or(&self.center_active);
         let mut view = notification_center::view(self.provider.history());
         notification_center::hide_inactive_actions(&mut view, |id| active_ids.contains(&id));
         let nodes = notification_center::nodes_with_focus(&view, self.center_focus);
@@ -786,7 +837,9 @@ impl NotificationHost {
             .map_err(|error| format!("project notification center: {error:?}"))?;
         self.center_view = view;
         self.center_revision = Some(revision);
-        self.center_active = active_ids;
+        if let Some(ids) = fresh_ids {
+            self.center_active = ids;
+        }
         Ok(())
     }
 
@@ -918,6 +971,12 @@ impl NotificationHost {
         runtime: &mut SurfaceRuntime,
         wake: Option<&flamewm_reactor::WakeDeadline>,
     ) -> Result<(), String> {
+        if self.game_active {
+            // Game mode: no expiry, icon poll, projection or deadline publish. The provider keeps
+            // its queued updates; the exit flush applies them all at once.
+            self.game_deferred = true;
+            return Ok(());
+        }
         // `expire` only removes entries past their own deadline, so skipping it until the
         // earliest deadline is due is behavior-preserving; the deadline is still published.
         let now = std::time::Instant::now();

@@ -236,7 +236,6 @@ pub(crate) fn glyph_colors_for(ink: flamewm_skin::palette::Palette) -> Vec<u32> 
 /// press or theme switch never runs the SVG rasteriser on the frame path. Bounded: four roles times
 /// the few colours from [`glyph_colors_for`], well under the cache limit. Call at startup and whenever
 /// the titlebar ink changes; repeated calls find the entries cached and do no work.
-#[allow(dead_code)] // Call site lives in render/state; remove this attribute once it is wired.
 pub(crate) fn prewarm_glyphs(edge: u32) {
     let ink = titlebar_ink();
     for role in [
@@ -284,6 +283,26 @@ mod tests {
 
     const W: usize = 80;
     const H: usize = 40;
+
+    #[test]
+    fn prewarm_fills_every_role_and_ink_colour_pair() {
+        let edge = glyph_edge();
+        prewarm_glyphs(edge);
+        let ink = titlebar_ink();
+        for role in [
+            WindowControlRole::Minimize,
+            WindowControlRole::Maximize,
+            WindowControlRole::Restore,
+            WindowControlRole::Close,
+        ] {
+            for rgb in glyph_colors_for(ink) {
+                let pixels = glyph_pixels(role, edge, rgb);
+                assert!(pixels.is_some(), "prewarm missed {role:?} rgb {rgb:#08x}");
+            }
+        }
+        // A repeated call finds the entries cached and must complete without panicking.
+        prewarm_glyphs(edge);
+    }
 
     fn px(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
         let at = (y * W + x) * 4;

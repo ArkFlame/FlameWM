@@ -165,6 +165,10 @@ use outputs::*;
 mod allocator;
 mod events;
 use events::*;
+mod fence_tracker;
+mod frame_clock;
+mod frame_timing;
+mod gpu_select;
 mod resume;
 use resume::*;
 
@@ -695,6 +699,84 @@ fn refresh_interval(output: &Output) -> Duration {
         })
 }
 
+/// Render budget a clock-driven retry reserves before the vblank it targets. A fixed reserve
+/// until the render journal is fed into the clock; the clock clamps it to two vblanks.
+const RETRY_RENDER_BUDGET: Duration = Duration::from_millis(4);
+
+fn saturating_ns(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Flip clock mode for an output: its current refresh in millihertz. Fixed until the VRR range
+/// reaches this seam; a VRR output is still paced on the refresh it is driven at.
+fn clock_mode(output: &Output) -> frame_clock::Mode {
+    let refresh_mhz = output
+        .current_mode()
+        .and_then(|mode| u32::try_from(mode.refresh).ok())
+        .filter(|&refresh| refresh > 0)
+        .unwrap_or(60_000);
+    frame_clock::Mode::Fixed { refresh_mhz }
+}
+
+/// Keeps the clock's mode in step with the output's mode. A changed mode drops the clock phase
+/// (`FrameClock::set_mode`), so the fallback applies until the next real flip.
+fn sync_frame_clock(out: &mut OutputSurface) {
+    out.frame_clock.set_mode(clock_mode(&out.output));
+}
+
+/// Feeds one real flip completion into the output's vblank clock. Only a presented flip with
+/// DRM metadata counts; a flip without a monotonic timestamp leaves the clock on its fallback.
+fn feed_frame_clock(out: &mut OutputSurface, vblank: Option<DrmEventMetadata>, observed: Instant) {
+    sync_frame_clock(out);
+    let Some(meta) = vblank else {
+        return;
+    };
+    let DrmEventTime::Monotonic(time) = meta.time else {
+        return;
+    };
+    let ts_ns = saturating_ns(time);
+    out.frame_clock.on_flip(u64::from(meta.sequence), ts_ns);
+    out.flip_epoch = Some((observed, ts_ns));
+}
+
+/// Maps a wall instant into the flip clock's timebase through the last observed flip. `None`
+/// before any flip was observed.
+fn flip_clock_now_ns(out: &OutputSurface, now: Instant) -> Option<u64> {
+    let (observed, ts_ns) = out.flip_epoch?;
+    let elapsed = saturating_ns(now.saturating_duration_since(observed));
+    Some(ts_ns.saturating_add(elapsed))
+}
+
+/// Delay until the render for the next vblank the budget can make should start. `None` before
+/// the first real flip, so the caller keeps the fixed fallback.
+fn clock_retry_delay(
+    clock: &frame_clock::FrameClock,
+    now_ns: u64,
+    budget: Duration,
+    safety: Duration,
+) -> Option<Duration> {
+    clock.last_flip()?;
+    let plan = clock.plan(now_ns, saturating_ns(budget), saturating_ns(safety));
+    Some(Duration::from_nanos(
+        plan.render_start_ns.saturating_sub(now_ns),
+    ))
+}
+
+/// Retry instant for an output that owes a paint: its render start on the vblank clock.
+fn clock_retry_at(out: &OutputSurface, now: Instant) -> Option<Instant> {
+    let now_ns = flip_clock_now_ns(out, now)?;
+    let safety = Duration::from_nanos(out.frame_clock.interval_ns() / 4);
+    let delay = clock_retry_delay(&out.frame_clock, now_ns, RETRY_RENDER_BUDGET, safety)?;
+    Some(now + delay)
+}
+
+/// Next vblank of the output's clock as an instant. `None` before the first real flip.
+fn clock_next_vblank_at(out: &OutputSurface, now: Instant) -> Option<Instant> {
+    let now_ns = flip_clock_now_ns(out, now)?;
+    let next_ns = out.frame_clock.next_vblank(now_ns)?;
+    Some(now + Duration::from_nanos(next_ns.saturating_sub(now_ns)))
+}
+
 /// Next vblank-grid deadline anchored on the last present, from gamescope
 /// `src/Utils/VBlankSchedule.h:37 TargetFloor` and `src/Utils/PresentTiming.h:44
 /// PredictFixedPresentTime`. A deadline already past is due now, so a delayed frame cannot skip
@@ -719,13 +801,19 @@ fn planned_target(
 }
 
 /// One shared retry delay from the earliest owed output; no target means the fixed fallback.
-fn retry_delay_from(targets: impl IntoIterator<Item = Instant>, now: Instant) -> Duration {
+/// `cap` bounds the delay: the fallback retry cap, or the longest vblank interval when a clock
+/// drives the retry (a clock retry must not fire early and burn its attempt budget).
+fn retry_delay_from(
+    targets: impl IntoIterator<Item = Instant>,
+    now: Instant,
+    cap: Duration,
+) -> Duration {
     targets
         .into_iter()
         .min()
         .map(|target| target.saturating_duration_since(now))
         .unwrap_or(FRAME_RETRY)
-        .clamp(Duration::from_millis(1), FRAME_RETRY)
+        .clamp(Duration::from_millis(1), cap)
 }
 
 /// Hardware/software cursor update state, from `.vendor/jay/src/output_schedule.rs:20-29`
@@ -816,7 +904,9 @@ mod frame_flag_tests {
         }
     }
 }
-/// Delay of the retry armed only for a real sync or buffer error.
+
+/// Delay of the retry armed only for a real sync or buffer error, and the fallback before the
+/// output's vblank clock has seen its first real flip.
 const FRAME_RETRY: Duration = Duration::from_millis(16);
 /// How often one error may be retried before the output is left alone.
 const MAX_RETRIES: u32 = 3;
@@ -903,6 +993,10 @@ struct OutputSurface {
     /// One-shot timer that wakes this output on the next vblank grid after a cursor update.
     refresh_token: Option<RegistrationToken>,
     last_present: Option<Instant>,
+    /// Per-CRTC vblank clock, fed by real flip metadata in `on_vblank` (render path v2 S1).
+    frame_clock: frame_clock::FrameClock,
+    /// Last observed flip timestamp (flip clock ns) and the wall instant it was observed at.
+    flip_epoch: Option<(Instant, u64)>,
     /// The primary-plane rung that succeeded at init, reused after resume to rebuild feedback.
     scanout_rung: Option<ScanoutRung>,
     /// Earliest vblank this output may present; late reschedules never push it out.
@@ -1730,6 +1824,7 @@ impl Drm {
         let mut owed_targets: Vec<(Instant, u32, u64)> = Vec::new();
         let mut escalations = Vec::new();
         for (index, out) in self.surfaces.iter_mut().enumerate() {
+            sync_frame_clock(out);
             let proposed = next_refresh_deadline(
                 out.last_present.unwrap_or(now),
                 now,
@@ -1747,11 +1842,12 @@ impl Drm {
             if owed || first_owed {
                 out.frame_target = target;
                 if out.retry_attempts < MAX_RETRIES {
-                    owed_targets.push((
-                        target.unwrap_or(now + FRAME_RETRY),
-                        u32::from(out.crtc),
-                        out.generation,
-                    ));
+                    // Clock first: render start for the next vblank the budget can make. Without a
+                    // real flip yet, the paced target, then the fixed fallback.
+                    let retry_at = clock_retry_at(out, now)
+                        .or(target)
+                        .unwrap_or(now + FRAME_RETRY);
+                    owed_targets.push((retry_at, u32::from(out.crtc), out.generation));
                 } else {
                     escalations.push(index);
                 }
@@ -1764,7 +1860,16 @@ impl Drm {
         if escalated {
             state.request_full_redraw();
         }
-        let retry_delay = retry_delay_from(owed_targets.iter().map(|(at, _, _)| *at), now);
+        // A clock-driven retry may sit up to one vblank out; the fallback keeps the 16 ms cap.
+        let retry_cap = self
+            .surfaces
+            .iter()
+            .filter(|out| out.frame_clock.last_flip().is_some())
+            .map(|out| Duration::from_nanos(out.frame_clock.interval_ns()))
+            .max()
+            .map_or(FRAME_RETRY, |vblank| vblank.max(FRAME_RETRY));
+        let retry_delay =
+            retry_delay_from(owed_targets.iter().map(|(at, _, _)| *at), now, retry_cap);
         if !owed_targets.is_empty() && !self.retry_scheduled {
             self.retry_scheduled = true;
             let (_, crtc, generation) = owed_targets
@@ -2363,6 +2468,7 @@ impl Drm {
         };
         match disposition {
             VblankDisposition::Presented => {
+                feed_frame_clock(&mut self.surfaces[index], vblank, Instant::now());
                 // Only the flip that completed retires the watchdog and restarts the stall count.
                 {
                     let out = &mut self.surfaces[index];
@@ -2434,13 +2540,17 @@ impl Drm {
         let now = Instant::now();
         // The guarded frame target is authoritative: a late reschedule has already been refused a
         // later deadline by `plan_frame_not_before`/`present_not_before`.
-        let deadline = out.frame_target.unwrap_or_else(|| {
-            next_refresh_deadline(
-                out.last_present.unwrap_or(now),
-                now,
-                refresh_interval(&out.output),
-            )
-        });
+        // The clock's next vblank is the grid point; the last-present grid is the fallback.
+        let deadline = out
+            .frame_target
+            .or_else(|| clock_next_vblank_at(out, now))
+            .unwrap_or_else(|| {
+                next_refresh_deadline(
+                    out.last_present.unwrap_or(now),
+                    now,
+                    refresh_interval(&out.output),
+                )
+            });
         let delay = deadline
             .saturating_duration_since(now)
             .max(Duration::from_millis(1));
@@ -2909,10 +3019,84 @@ mod tests {
         );
         let later = target + Duration::from_millis(8);
         assert_eq!(
-            retry_delay_from([later, target], now),
+            retry_delay_from([later, target], now, FRAME_RETRY),
             Duration::from_millis(12).clamp(Duration::from_millis(1), FRAME_RETRY)
         );
-        assert_eq!(retry_delay_from([], now), FRAME_RETRY);
+        assert_eq!(retry_delay_from([], now, FRAME_RETRY), FRAME_RETRY);
+    }
+
+    /// Clock-driven retries: 60 Hz, first flip at 16.67 ms. The render start always lands before
+    /// the vblank it targets, and a missing flip keeps the fallback.
+    mod frame_clock_retry {
+        use super::*;
+        use crate::drm::frame_clock::{FrameClock, Mode};
+        use crate::drm::{clock_retry_delay, saturating_ns};
+        use std::time::Instant;
+
+        const VBLANK_NS: u64 = 16_666_666;
+        const BUDGET: Duration = Duration::from_millis(4);
+
+        fn clock_with_flip() -> FrameClock {
+            let mut clock = FrameClock::new(Mode::Fixed {
+                refresh_mhz: 60_000,
+            });
+            clock.on_flip(1, VBLANK_NS);
+            clock
+        }
+
+        #[test]
+        fn no_flip_seen_falls_back() {
+            let clock = FrameClock::new(Mode::Fixed {
+                refresh_mhz: 60_000,
+            });
+            assert_eq!(clock_retry_delay(&clock, 20_000_000, BUDGET, BUDGET), None);
+        }
+
+        #[test]
+        fn retry_starts_render_before_next_vblank() {
+            let clock = clock_with_flip();
+            let now_ns = 20_000_000;
+            let delay = clock_retry_delay(&clock, now_ns, BUDGET, BUDGET).unwrap();
+            let next = clock.next_vblank(now_ns).unwrap();
+            assert!(delay > Duration::ZERO);
+            assert!(now_ns + saturating_ns(delay) < next);
+            // Render budget (clamped plus safety) reserved before the vblank: 4 ms + 4 ms.
+            let reserved = next - (now_ns + saturating_ns(delay));
+            assert!(reserved >= saturating_ns(BUDGET));
+        }
+
+        #[test]
+        fn late_render_moves_to_following_vblank() {
+            let clock = clock_with_flip();
+            // 0.33 ms before the vblank at 33.33 ms: 8 ms (budget plus safety) cannot be met, so the
+            // render start moves to the vblank at 50.0 ms: start at 42.0 ms, after the missed one.
+            let now_ns = 33_000_000;
+            let delay = clock_retry_delay(&clock, now_ns, BUDGET, BUDGET).unwrap();
+            let start = now_ns + saturating_ns(delay);
+            assert!(start > 33_333_332);
+            assert!(start < 49_999_998);
+            assert_eq!(start, 41_999_998);
+        }
+
+        #[test]
+        fn mode_change_drops_phase_back_to_fallback() {
+            let mut clock = clock_with_flip();
+            clock.set_mode(Mode::Fixed {
+                refresh_mhz: 144_000,
+            });
+            assert_eq!(clock_retry_delay(&clock, 20_000_000, BUDGET, BUDGET), None);
+        }
+
+        #[test]
+        fn retry_cap_allows_one_vblank_interval() {
+            // A 60 Hz clock retry at 16.67 ms is not clipped to the 16 ms fallback.
+            let delay = retry_delay_from(
+                [Instant::now() + Duration::from_micros(16_500)],
+                Instant::now(),
+                Duration::from_nanos(VBLANK_NS),
+            );
+            assert!(delay >= Duration::from_millis(15));
+        }
     }
 }
 
@@ -3009,7 +3193,7 @@ mod input_retry_tests {
             assert!(owed);
             let (decision, _) = plan_frame_not_before(false, true, false, false, Some(target), now);
             assert_eq!(decision, FrameDecision::Draw);
-            assert!(retry_delay_from([kept.unwrap()], now) <= FRAME_RETRY);
+            assert!(retry_delay_from([kept.unwrap()], now, FRAME_RETRY) <= FRAME_RETRY);
             if attempts[0] >= MAX_RETRIES {
                 escalated[0] = true;
             } else {
@@ -3024,7 +3208,7 @@ mod input_retry_tests {
         assert!(owed);
         let (decision, _) = plan_frame_not_before(false, true, false, false, None, now);
         assert_eq!(decision, FrameDecision::Draw);
-        assert!(retry_delay_from([kept.unwrap()], now) <= FRAME_RETRY);
+        assert!(retry_delay_from([kept.unwrap()], now, FRAME_RETRY) <= FRAME_RETRY);
         assert!(attempts[1] < MAX_RETRIES);
     }
 }

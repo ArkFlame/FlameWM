@@ -18,9 +18,16 @@ impl ShellLoop {
                 eprintln!("flamewm-shell: tray menu open failed: {error:?}");
             }
         }
-        if !tray.borrow_mut().take_dirty() {
+        // Game mode gates the repaint: the change stays pending (one coalesced projection) and
+        // lands on the first tick after exit. Menu opens above are not gated.
+        let due = {
+            let host = tray.borrow();
+            crate::tray_host::tray_projection_due(host.is_dirty(), self.game_mode.active())
+        };
+        if !due {
             return;
         }
+        tray.borrow_mut().take_dirty();
         self.project_tray_panels(runtime);
     }
 

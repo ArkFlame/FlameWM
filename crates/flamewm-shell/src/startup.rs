@@ -777,6 +777,7 @@ pub(super) fn execute() -> Result<(), String> {
                         // centre picks up the shell's live settings here, once per revision.
                         let state = tick_state.borrow();
                         host.sync_settings(runtime, state.settings_cache.as_ref());
+                        host.set_game_mode(runtime, state.game_mode.active());
                     }
                     if let Err(error) = host.tick(runtime, Some(&shared_wake)) {
                         eprintln!("flamewm-shell: notification UI update failed: {error}");

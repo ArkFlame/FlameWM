@@ -27,6 +27,58 @@ pub(super) fn object_path(path: &str) -> Result<dbus::Path<'static>, LogindError
         .map_err(|error| LogindError::plain(format!("invalid object path {path}: {error}")))
 }
 
+/// A `Session` method call marked `NO_REPLY_EXPECTED`, ready to queue without a round trip.
+fn notify_message<A: dbus::arg::AppendAll>(
+    session_path: &str,
+    method: &str,
+    args: A,
+) -> Result<dbus::Message, LogindError> {
+    let path = object_path(session_path)?;
+    let mut msg = dbus::Message::new_method_call(LOGIN, path, SESSION_IF, method)
+        .map_err(|error| LogindError::plain(format!("logind {method}: {error}")))?;
+    msg.set_no_reply(true);
+    msg.append_all(args);
+    Ok(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notify_message_expects_no_reply_and_targets_the_session() {
+        let session = "/org/freedesktop/login1/session/_31";
+        let msg = notify_message(session, "PauseDeviceComplete", (226u32, 0u32))
+            .expect("valid session path");
+        assert!(msg.get_no_reply());
+        assert_eq!(
+            msg.member().map(|member| member.to_string()).as_deref(),
+            Some("PauseDeviceComplete")
+        );
+        assert_eq!(
+            msg.interface().map(|iface| iface.to_string()).as_deref(),
+            Some(SESSION_IF)
+        );
+        assert_eq!(
+            msg.path().map(|path| path.to_string()).as_deref(),
+            Some(session)
+        );
+    }
+
+    #[test]
+    fn notify_message_rejects_an_invalid_session_path() {
+        let error = notify_message("not a path", "ReleaseControl", ())
+            .expect_err("an object path must start with /");
+        assert!(error.to_string().starts_with("invalid object path"));
+    }
+
+    #[test]
+    fn object_path_accepts_logind_session_paths() {
+        assert!(object_path("/org/freedesktop/login1/session/_3").is_ok());
+        assert!(object_path("no-leading-slash").is_err());
+    }
+}
+
 impl SystemBus {
     /// Opens the private system-bus connection with watch tracking enabled.
     ///
@@ -78,6 +130,26 @@ impl SystemBus {
         session.method_call::<(), _, _, _>(SESSION_IF, method, args)?;
         Ok(())
     }
+
+    /// Queues a session method call that needs no reply (`NO_REPLY_EXPECTED`) and returns at once.
+    ///
+    /// Used for the calls on the VT-switch and teardown paths (`PauseDeviceComplete`,
+    /// `ReleaseDevice`, `ReleaseControl`): a blocking round trip there would stall the render and
+    /// input loop for as long as logind takes to answer. The message is written by [`Bus::pump`],
+    /// which never blocks; a failure to write is reported by the bus connection, not by a reply.
+    fn session_notify<A: dbus::arg::AppendAll>(
+        &self,
+        session_path: &str,
+        method: &str,
+        args: A,
+    ) -> Result<(), LogindError> {
+        let msg = notify_message(session_path, method, args)?;
+        self.conn
+            .channel()
+            .send(msg)
+            .map(|_serial| ())
+            .map_err(|()| LogindError::plain(format!("logind {method}: message not queued")))
+    }
 }
 
 impl Bus for SystemBus {
@@ -119,8 +191,9 @@ impl Bus for SystemBus {
         self.session_call(session_path, "TakeControl", (false,))
     }
 
+    /// Fire-and-forget: also runs from `Drop`, where blocking on logind would stall teardown.
     fn release_control(&self, session_path: &str) -> Result<(), LogindError> {
-        self.session_call(session_path, "ReleaseControl", ())
+        self.session_notify(session_path, "ReleaseControl", ())
     }
 
     /// `org.freedesktop.login1.Session.Activate()`, no arguments: makes this session the active
@@ -135,7 +208,8 @@ impl Bus for SystemBus {
         major: u32,
         minor: u32,
     ) -> Result<(), LogindError> {
-        self.session_call(session_path, "PauseDeviceComplete", (major, minor))
+        // Logind only needs the message; waiting for its (empty) reply would hold the VT switch.
+        self.session_notify(session_path, "PauseDeviceComplete", (major, minor))
     }
 
     fn take_device(
@@ -162,7 +236,7 @@ impl Bus for SystemBus {
         major: u32,
         minor: u32,
     ) -> Result<(), LogindError> {
-        self.session_call(session_path, "ReleaseDevice", (major, minor))
+        self.session_notify(session_path, "ReleaseDevice", (major, minor))
     }
 
     fn switch_to(&self, seat_path: &str, vt: u32) -> Result<(), LogindError> {
@@ -253,8 +327,20 @@ impl Bus for SystemBus {
                 "logind system bus connection closed".to_owned(),
             ));
         }
-        // Flush anything queued for sending; blocking calls flush themselves, this covers the rest.
-        self.conn.channel().flush();
+        // Write whatever is queued, without blocking: `Channel::flush` is `dbus_connection_flush`, which
+        // waits until the socket drains and would stall the loop on a congested bus. A zero-timeout
+        // `read_write` writes what the socket accepts now and leaves the rest to `wants_write`.
+        if self.conn.channel().has_messages_to_send()
+            && self
+                .conn
+                .channel()
+                .read_write(Some(Duration::ZERO))
+                .is_err()
+        {
+            return Err(LogindError::plain(
+                "logind system bus connection closed".to_owned(),
+            ));
+        }
         Ok(())
     }
 

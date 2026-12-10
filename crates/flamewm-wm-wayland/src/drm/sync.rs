@@ -1,4 +1,7 @@
+use super::fence_tracker::{FencePoll, classify_readiness};
 use super::*;
+use calloop::generic::Generic;
+use calloop::{Interest, Mode as CalloopMode, PostAction, RegistrationToken};
 use smithay::backend::renderer::sync::Fence;
 use smithay::reexports::wayland_server::Resource as _;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -6,8 +9,39 @@ use smithay::wayland::compositor::{Blocker, BlockerState, add_blocker, with_stat
 use smithay::wayland::drm_syncobj::{
     DrmSyncPointBlocker, DrmSyncPointSource, DrmSyncobjCachedState,
 };
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Watches an exported render-fence fd (`EGLFence::export`) on the loop without blocking it. The
+/// kernel-side wait is the atomic commit's `IN_FENCE_FD`; this source only learns when the fence is
+/// readable so the caller can decide present, retry or drop. `Pending` wakes are swallowed and the
+/// source stays. Any other outcome removes the source, which closes the fd exactly once.
+/// The caller keeps the returned token and removes the source with `handle.remove` when it
+/// supersedes or drops the frame.
+#[allow(dead_code)] // Wired by docs/fusion/hunks/async-fence.md.
+pub(crate) fn watch_render_fence<F>(
+    handle: &LoopHandle<'static, State>,
+    fence: OwnedFd,
+    mut on_poll: F,
+) -> Result<RegistrationToken, String>
+where
+    F: FnMut(&mut State, FencePoll) + 'static,
+{
+    handle
+        .insert_source(
+            Generic::new(fence, Interest::READ, CalloopMode::Level),
+            move |readiness, _fd, state| {
+                let poll = classify_readiness(readiness.readable, readiness.error);
+                if poll == FencePoll::Pending {
+                    return Ok(PostAction::Continue);
+                }
+                on_poll(state, poll);
+                Ok(PostAction::Remove)
+            },
+        )
+        .map_err(|error| error.to_string())
+}
 
 thread_local! {
     /// Sources generated during a commit, registered once the DRM loop is available.

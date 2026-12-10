@@ -126,6 +126,7 @@ impl ShellLoop {
         };
         if game_edge != flamewm_shell::game_mode::GameModeEdge::Unchanged {
             self.clock_settings_key = None;
+            flamewm_ui_x11::set_live_backdrop_paused(self.game_mode.active());
         }
         let now_instant = Instant::now();
         let settled = self.zone_settle_at.is_some_and(|at| now_instant >= at);

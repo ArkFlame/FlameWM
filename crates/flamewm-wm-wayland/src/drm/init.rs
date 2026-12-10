@@ -1,3 +1,4 @@
+use super::gpu_select::{Failure, RenderApi};
 use super::*;
 use std::os::unix::process::CommandExt;
 
@@ -113,48 +114,56 @@ pub(super) fn init_backend(
     #[cfg(feature = "multi-gpu")]
     let (mut gpu_runtime, mut render_nodes) =
         (crate::render::multi_gpu::GpuRuntime::default(), Vec::new());
-    if let Some(selection) =
-        device::choose_render_gpu(&caps, primary_dev, device::preferred_render_device())
+    // The render plan is made once here (card, API, routes) and logged as a single `render_plan` line.
+    // It is kept so a runtime failure can re-plan through the recovery ladder in `device.rs`.
+    let mut decision = device::startup_decision(
+        &caps,
+        primary_dev,
+        device::preferred_render_device(),
+        device::render_api_preference(),
+    );
+    match decision.as_ref() {
+        Some(decision) => eprintln!("{}", decision.log_line()),
+        None => eprintln!("flamewm-wayland: render_plan none output_card_not_scanning"),
+    }
+    let selection = decision
+        .as_ref()
+        .map(|decision| decision.selection(primary_dev));
+    if let Some(selection) = selection
+        && let device::RenderGpuSelection::Offload { .. } = selection
     {
-        match selection {
-            device::RenderGpuSelection::Local { output } => {
-                eprintln!("flamewm-wayland: gpu_selection render=local output={output}");
-            }
-            device::RenderGpuSelection::Offload { render, output } => {
-                eprintln!(
-                    "flamewm-wayland: gpu_selection render=offload render_node={render} output={output}"
-                );
-                // S8 allocator ownership: the output card's GBM allocates every scanout buffer, and the
-                // render card only renders. `renderer_split=owed` marks that the startup renderer is still
-                // built on the output card (see docs/fusion/hunks/s8-multigpu.md); frames use the pool.
-                let plan = allocator::AllocatorPlan::for_selection(selection);
-                eprintln!(
-                    "flamewm-wayland: gpu_role allocator={} render={} display_only={} renderer_split=owed",
-                    plan.allocator,
-                    plan.render,
-                    plan.display_only(&caps)
-                );
-                #[cfg(feature = "multi-gpu")]
-                if device::has_pool_candidates(&caps, selection) {
-                    match crate::render::multi_gpu::GpuRuntime::build(
-                        &session,
-                        &seat,
-                        primary_dev,
-                        &gbm,
-                        &caps,
-                        selection,
-                    ) {
-                        Ok((built, taken)) => {
-                            eprintln!(
-                                "flamewm-wayland: multi_gpu pool built generation={}",
-                                built.generation()
-                            );
-                            gpu_runtime = built;
-                            render_nodes = taken;
-                        }
-                        Err(error) => {
-                            eprintln!("flamewm-wayland: multi_gpu pool unavailable: {error}")
-                        }
+        // S8 allocator ownership: the output card's GBM allocates every scanout buffer, and the
+        // render card only renders. `renderer_split=owed` marks that the startup renderer is still
+        // built on the output card (see docs/fusion/hunks/s8-multigpu.md); frames use the pool.
+        let plan = allocator::AllocatorPlan::for_selection(selection);
+        eprintln!(
+            "flamewm-wayland: gpu_role allocator={} render={} display_only={} renderer_split=owed",
+            plan.allocator,
+            plan.render,
+            plan.display_only(&caps)
+        );
+        #[cfg(feature = "multi-gpu")]
+        if device::has_pool_candidates(&caps, selection) {
+            match crate::render::multi_gpu::GpuRuntime::build(
+                &session,
+                &seat,
+                primary_dev,
+                &gbm,
+                &caps,
+                selection,
+            ) {
+                Ok((built, taken)) => {
+                    eprintln!(
+                        "flamewm-wayland: multi_gpu pool built generation={}",
+                        built.generation()
+                    );
+                    gpu_runtime = built;
+                    render_nodes = taken;
+                }
+                Err(error) => {
+                    eprintln!("flamewm-wayland: multi_gpu pool unavailable: {error}");
+                    if let Some(decision) = decision.as_mut() {
+                        device::recover_render(decision, Failure::Card(plan.render));
                     }
                 }
             }
@@ -165,7 +174,22 @@ pub(super) fn init_backend(
     let step = Instant::now();
     eprintln!("flamewm-wayland: init phase=renderer");
     // SAFETY: the context is current only on this thread, the single compositor thread.
-    let mut renderer = unsafe { GlowRenderer::new(context)? };
+    let mut renderer = match unsafe { GlowRenderer::new(context) } {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            // Ladder: GLES on the output card failed. Re-plan (no CPU rung exists) and log the result.
+            if let Some(decision) = decision.as_mut() {
+                device::recover_render(
+                    decision,
+                    Failure::Api {
+                        card: primary_dev,
+                        api: RenderApi::Gles,
+                    },
+                );
+            }
+            return Err(error.into());
+        }
+    };
     crate::render::log_gl_renderer(&mut renderer, "drm");
     crate::dmabuf::init(state, &mut renderer);
     let formats: Vec<Format> = renderer.dmabuf_formats().into_iter().collect();

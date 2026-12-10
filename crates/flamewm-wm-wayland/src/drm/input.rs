@@ -74,6 +74,9 @@ pub(super) fn must_flush_before(event_is_motion: bool) -> bool {
 /// Applies the accumulated pointer motion to the scene, once. A no-op when nothing is pending or the
 /// backend is mid-borrow (the batch then waits for the next flush point, never drops).
 pub(super) fn flush_pending_motion(state: &mut State, drm: &Rc<RefCell<Drm>>) {
+    // Relative reports live in the state, not behind the drm borrow, so they flush even when the
+    // absolute batch has to wait for the next flush point.
+    state.flush_relative_motion();
     let Ok(mut d) = drm.try_borrow_mut() else {
         return;
     };
@@ -89,6 +92,9 @@ pub(super) fn flush_pending_motion(state: &mut State, drm: &Rc<RefCell<Drm>>) {
 /// clients get one `wl_pointer.motion` per frame however many libinput reports arrived.
 pub(super) fn apply_motion(state: &mut State, motion: Motion) {
     crate::pointer_stats::bump(crate::pointer_stats::Event::MotionApplied);
+    // The relative batch goes out before the lock check: a locked game still needs its counts, and
+    // the absolute path below is skipped under a lock.
+    state.flush_relative_motion();
     // A capture change deferred out of smithay's pointer dispatch must be in force before this
     // motion reads the constraint and clamps.
     state.drain_capture_resync();
@@ -131,10 +137,10 @@ pub(super) fn handle_input(
                 (event.delta_x(), event.delta_y()).into();
             let unaccel: smithay::utils::Point<f64, smithay::utils::Logical> =
                 (event.delta_x_unaccel(), event.delta_y_unaccel()).into();
-            // Relative motion is never batched: each device report reaches the focused client at once.
-            if state.on_device_report(delta, unaccel, event.time_msec()) {
-                return;
-            }
+            // Relative reports join the state's batch; the paint (`Drm::paint` -> `apply_motion`) sends
+            // them as one event per frame. Under a lock the absolute batch is still queued and ignored
+            // by `apply_motion`, which keeps the wake and the flush in one place.
+            state.on_device_report(delta, unaccel, event.time_msec());
             // Accumulate; the paint that draws the cursor applies the batch (`Drm::paint`). Requesting
             // only a cursor repaint keeps the scene untouched until that paint decides what changed.
             if let Ok(mut d) = drm.try_borrow_mut() {

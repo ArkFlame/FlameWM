@@ -246,6 +246,8 @@ thread_local! {
 
 /// What the window starts with.
 pub enum Start {
+    /// No archive yet: the window opens empty and waits for one.
+    Empty,
     /// Browse `path`.
     Browse(PathBuf),
     /// Create `out` from `inputs` immediately, showing progress.
@@ -356,6 +358,7 @@ pub fn run(start: Start) -> Result<(), String> {
         })
         .map_err(|error| error.to_string())?;
     match start {
+        Start::Empty => app.set_status("Open an archive from the file manager", false),
         Start::Browse(path) => app.open(&path)?,
         Start::Create { out, inputs } => app.start_create(out, inputs)?,
     }

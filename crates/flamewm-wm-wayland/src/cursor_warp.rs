@@ -32,17 +32,11 @@ pub(crate) fn warp_accepted<S: PartialEq>(
     focused && inside && last_enter.is_some_and(|last| last == request)
 }
 
-/// Whether a surface-local point lies inside the surface. `client` is the surface size in output
-/// logical pixels; a stretched window maps local points by `stretch` (output = local * stretch), so
-/// the test is done in output space, where the window rect is.
-pub(crate) fn inside_surface(
-    local: Point<f64, Logical>,
-    client: (i32, i32),
-    stretch: Option<(f64, f64)>,
-) -> bool {
-    let (sx, sy) = stretch.unwrap_or((1.0, 1.0));
-    let (ox, oy) = (local.x * sx, local.y * sy);
-    ox >= 0.0 && oy >= 0.0 && ox < f64::from(client.0) && oy < f64::from(client.1)
+/// Whether a surface-local point lies inside the client area. `extent` is that area in client units
+/// (the fitted client's bounds, or its whole drawn size), the same space the placement maps from.
+/// Half-open: the far edge is outside.
+pub(crate) fn local_inside(local: Point<f64, Logical>, extent: (f64, f64)) -> bool {
+    local.x >= 0.0 && local.y >= 0.0 && local.x < extent.0 && local.y < extent.1
 }
 
 impl GlobalDispatch<WpPointerWarpV1, ()> for State {
@@ -103,27 +97,20 @@ mod tests {
     }
 
     #[test]
-    fn unstretched_point_is_inside_the_half_open_surface() {
-        let size = (640, 480);
-        assert!(inside_surface(Point::from((0.0, 0.0)), size, None));
-        assert!(inside_surface(Point::from((639.5, 479.9)), size, None));
-        assert!(!inside_surface(Point::from((640.0, 10.0)), size, None));
-        assert!(!inside_surface(Point::from((-0.1, 10.0)), size, None));
+    fn point_is_inside_the_half_open_client_area() {
+        let extent = (640.0, 480.0);
+        assert!(local_inside(Point::from((0.0, 0.0)), extent));
+        assert!(local_inside(Point::from((639.5, 479.9)), extent));
+        assert!(!local_inside(Point::from((640.0, 10.0)), extent));
+        assert!(!local_inside(Point::from((-0.1, 10.0)), extent));
     }
 
     #[test]
-    fn stretched_point_is_tested_in_output_space() {
-        // A 320x240 client stretched 2x to a 640x480 output: local (300, 200) is output (600, 400).
-        let size = (640, 480);
-        assert!(inside_surface(
-            Point::from((300.0, 200.0)),
-            size,
-            Some((2.0, 2.0))
-        ));
-        assert!(!inside_surface(
-            Point::from((330.0, 200.0)),
-            size,
-            Some((2.0, 2.0))
-        ));
+    fn stretched_client_is_tested_in_client_units() {
+        // A 320x240 client drawn 2x to 640x480: the client area is 320x240 in client units, so
+        // local (300, 200) is inside and (330, 200) is not, whatever the stretch.
+        let extent = (320.0, 240.0);
+        assert!(local_inside(Point::from((300.0, 200.0)), extent));
+        assert!(!local_inside(Point::from((330.0, 200.0)), extent));
     }
 }

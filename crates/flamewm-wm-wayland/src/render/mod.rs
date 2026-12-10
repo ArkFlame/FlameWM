@@ -339,6 +339,19 @@ pub(crate) fn titlebar_ink() -> flamewm_skin::palette::Palette {
     ink_for_material(TITLEBAR_LIGHT.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Warms the titlebar glyph cache once per (glyph edge, titlebar material), so the first hover, press
+/// or theme switch never rasterises an SVG on the frame path. Repeated frames find the key unchanged
+/// and do no work.
+fn prewarm_chrome_glyphs() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WARMED: AtomicU64 = AtomicU64::new(u64::MAX);
+    let edge = crate::chrome_buttons::glyph_edge();
+    let key = (u64::from(edge) << 1) | u64::from(TITLEBAR_LIGHT.load(Ordering::Relaxed));
+    if WARMED.swap(key, Ordering::Relaxed) != key {
+        crate::chrome_buttons::prewarm_glyphs(edge);
+    }
+}
+
 const BORDER: u32 = flamewm_skin::recipes::window_chrome::WINDOW_CHROME.border.0;
 
 /// Keep one premultiplied ARGB bitmap per managed window. No raster work or allocations on
@@ -1529,6 +1542,7 @@ pub fn render_frame(state: &mut State) {
         state.request_paint();
     }
     let scene_dirty = state.take_scene_dirty() || state.snap_preview.scrub_owed();
+    prewarm_chrome_glyphs();
     // A frame-only commit (no pixels) still owes its client a callback, which only a paint sends.
     let frame_owed = state.take_frame_only_owed();
     // The gate now comes from the typed frame-pacing facade shared with the tty backend. Its inputs
@@ -1692,9 +1706,14 @@ fn render_into(
     // zoom 1) draws the window tracker path unchanged.
     let composite = filter != ColourFilter::None || zoom > ZOOM_LEVEL_MIN;
     let damage_swap = WINIT_DAMAGE_SWAP.load(std::sync::atomic::Ordering::Relaxed);
-    let cursor_only_inputs =
-        !scene_dirty && state.dump.is_none() && !state.session_locked && !composite;
-    let cursor_only = cursor_only_inputs && damage_swap;
+    // The nested backend has no hardware cursor plane, so the cursor path is the overlay damage path
+    // exactly when nothing forces a scene paint and the winit swap proved damage-capable.
+    let pointer_path = cursor_path(
+        scene_dirty || state.dump.is_some() || state.session_locked || composite,
+        false,
+        damage_swap,
+    );
+    let cursor_only = pointer_path == CursorPath::OverlayDamage;
     let fallback_age = if buffer_age_probe_allowed(
         FIRST_FRAME_SUBMITTED.load(std::sync::atomic::Ordering::Relaxed),
         BUFFER_AGE_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
@@ -1706,7 +1725,7 @@ fn render_into(
     } else {
         0
     };
-    let age = frame_age(cursor_only_inputs, damage_swap, fallback_age);
+    let age = frame_age(cursor_only, damage_swap, fallback_age);
     // A retained texture + full blit was measured slower than direct window damage under llvmpipe
     // (marquee 142% vs 89% CPU, one run each), so the window path stays the only one.
     if composite && state.colour_program.is_none() {

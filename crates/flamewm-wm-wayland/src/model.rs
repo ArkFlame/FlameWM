@@ -874,6 +874,11 @@ impl WindowModel {
         }
     }
 
+    /// True while show-desktop hides windows, so the next toggle restores them.
+    pub fn show_desktop_shown(&self) -> bool {
+        !self.show_desktop_hidden.is_empty()
+    }
+
     /// Show desktop: minimize every visible window, or restore exactly those it hid.
     pub fn toggle_show_desktop(&mut self) {
         if self.show_desktop_hidden.is_empty() {

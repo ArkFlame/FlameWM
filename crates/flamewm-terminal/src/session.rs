@@ -7,7 +7,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -177,6 +177,22 @@ pub const FRAME: Duration = Duration::from_millis(16);
 const BATCH_BYTES: usize = 32 * 1024;
 /// Output bytes allowed in flight to the UI before the reader pauses (about 16 ms of a fast flood).
 const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
+/// Kernel read size. Matches `BATCH_BYTES`, so one full batch is one `read` with no re-slicing on the flood path.
+const READ_BYTES: usize = BATCH_BYTES;
+
+/// Whether the frame-cadence wake byte is owed now: output is pending and no wake went out within the last `FRAME`.
+fn wake_due(unsent: bool, last_wake: Option<Instant>, now: Instant) -> bool {
+    unsent && last_wake.is_none_or(|at| now >= at + FRAME)
+}
+
+/// How long the reader may block in `poll`: until the next frame boundary while a wake is owed, otherwise without a
+/// deadline so an idle tab costs no wakeups.
+fn poll_budget(unsent: bool, last_wake: Option<Instant>, now: Instant) -> Option<Duration> {
+    if !unsent {
+        return None;
+    }
+    last_wake.and_then(|at| (at + FRAME).checked_duration_since(now))
+}
 
 /// Batches at or below this size sample the line-discipline flags: smaller output is where a prompt echo arrives, and
 /// a flood batch would otherwise pay an ioctl per 32 KiB just to read flags a running program is not changing.
@@ -200,32 +216,36 @@ fn read_loop(
         events: events.clone(),
         wake: notice_wake,
     };
-    let mut buffer = vec![0_u8; 16 * 1024];
+    let mut buffer = vec![0_u8; READ_BYTES];
     let mut batch = Vec::new();
+    // A buffer handed back while backpressured, kept for the next batch instead of being re-fetched.
+    let mut spare: Option<Vec<u8>> = None;
     // Set while the UI is owed a wake; cleared when the byte is written.
     let mut unsent = false;
     let mut last_wake: Option<Instant> = None;
     loop {
         // The wake covers every batch queued before this pass, exactly as the pacer drained its queue.
-        if unsent && last_wake.is_none_or(|at| Instant::now() >= at + FRAME) {
+        if wake_due(unsent, last_wake, Instant::now()) {
             if wake.write_all(&[1]).is_err() {
                 return;
             }
             last_wake = Some(Instant::now());
             unsent = false;
         }
-        // Backpressure: the UI has not parsed enough of what was already sent. Stop reading (the PTY
-        // fills and the child blocks) and keep the frame-cadence wake above going until it catches up.
+        // Backpressure: the UI has not parsed enough of what was already sent. Stop reading (the PTY fills and the
+        // child blocks). Park on the recycle channel instead of sleeping: the UI returns a buffer right after it
+        // parses a batch, which is exactly when the queue may have drained. One frame is the cap, so the cadence wake
+        // above still goes out while parked.
         if queued.load(Ordering::Relaxed) >= MAX_QUEUED_BYTES {
-            std::thread::sleep(FRAME);
+            match recycled.recv_timeout(FRAME) {
+                Ok(returned) => spare = Some(returned),
+                Err(RecvTimeoutError::Timeout) => {}
+                // The session is gone; nothing will ever drain the queue again.
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
             continue;
         }
-        let timeout = if unsent {
-            last_wake.and_then(|at| (at + FRAME).checked_duration_since(Instant::now()))
-        } else {
-            // Nothing owed: block in `poll`, so an idle tab costs no wakeups.
-            None
-        };
+        let timeout = poll_budget(unsent, last_wake, Instant::now());
         let timespec = timeout.map(|wait| Timespec {
             tv_sec: wait.as_secs() as _,
             tv_nsec: wait.subsec_nanos().into(),
@@ -262,7 +282,10 @@ fn read_loop(
                 // Send the filled batch and take a buffer the UI handed back: a flood then reuses allocations instead
                 // of growing a fresh `Vec` for every event. A missing recycled buffer keeps the old pre-sizing.
                 let next = batch.len().min(BATCH_BYTES);
-                let mut fresh = recycled.try_recv().unwrap_or_default();
+                let mut fresh = spare
+                    .take()
+                    .or_else(|| recycled.try_recv().ok())
+                    .unwrap_or_default();
                 fresh.reserve(next);
                 let bytes = std::mem::replace(&mut batch, fresh);
                 queued.fetch_add(bytes.len(), Ordering::Relaxed);
@@ -275,6 +298,42 @@ fn read_loop(
             // EIO is how Linux ends a PTY once the child's session is gone; any other error also ends the tab.
             Err(_) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn wake_is_owed_only_with_pending_output_and_a_passed_frame() {
+        let t0 = Instant::now();
+        // Nothing pending: never wake, whatever the history.
+        assert!(!wake_due(false, None, t0));
+        assert!(!wake_due(false, Some(t0), t0 + FRAME * 10));
+        // Pending output with no earlier wake: wake at once.
+        assert!(wake_due(true, None, t0));
+        // Pending output inside the frame window waits; at the boundary it is due.
+        assert!(!wake_due(true, Some(t0), t0 + FRAME / 2));
+        assert!(wake_due(true, Some(t0), t0 + FRAME));
+    }
+
+    #[test]
+    fn poll_blocks_forever_when_idle_and_stops_at_the_frame_boundary_when_owed() {
+        let t0 = Instant::now();
+        // Idle tab: no deadline at all, so no periodic wakeups.
+        assert_eq!(poll_budget(false, Some(t0), t0), None);
+        assert_eq!(poll_budget(false, None, t0), None);
+        // Owed a wake one half-frame after the last: the poll deadline is the remaining half frame.
+        assert_eq!(poll_budget(true, Some(t0), t0 + FRAME / 2), Some(FRAME / 2));
+        // Past the boundary the budget is exhausted: the loop writes the wake instead of waiting.
+        assert_eq!(poll_budget(true, Some(t0), t0 + FRAME * 2), None);
+    }
+
+    #[test]
+    fn read_size_matches_the_batch_size() {
+        assert_eq!(READ_BYTES, BATCH_BYTES);
+        assert!(MAX_QUEUED_BYTES >= BATCH_BYTES * 2);
     }
 }
 

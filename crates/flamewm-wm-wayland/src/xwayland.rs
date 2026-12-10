@@ -156,7 +156,8 @@ pub struct Props {
     /// Set once the Dock property event source is registered. Every Dock strut, corner and band
     /// change then reaches `refresh_dock_strut_ids` through that source, so input paths need no re-read.
     event_driven: std::cell::Cell<bool>,
-    /// Mapped Dock XIDs selected for property notifications on this connection.
+    /// Mapped Dock, override-redirect and managed XIDs selected for property notifications on this
+    /// connection. Override-redirect entries feed `_NET_WM_STATE` invalidation through `state_dirty`.
     watched_docks: HashSet<X11Window>,
     /// Last complete X11 bottom-to-top stack sent by `sync_xwayland_stacking`. An unchanged order
     /// then re-issues no `ConfigureWindow` per window. `None` until a full pass succeeds.
@@ -173,6 +174,13 @@ pub struct Props {
     /// applied/pending configure rect, so FlameWM caches the rect it actually sent and drops a
     /// repeated request for the same rect instead of reconfiguring the client.
     configures: std::cell::RefCell<HashMap<X11Window, Rectangle<i32, Logical>>>,
+    /// Last applied fullscreen intent and the client size it was decided at, per XID. Every
+    /// fullscreen path reads its previous intent here and writes the next one, so one
+    /// [`fullscreen::transition`] history drives Enter/Leave/Resize for all of them.
+    fullscreen_records: std::cell::RefCell<HashMap<X11Window, (fullscreen::Intent, (i32, i32))>>,
+    /// XIDs whose `_NET_WM_STATE` property changed since the last drain. Filled by the watcher
+    /// drain, emptied by the event callback, so a same-geometry configure never has to guess.
+    state_dirty: HashSet<X11Window>,
 }
 
 /// Outcome of the `_NET_WM_CM_S0` claim on the private `XWayland` display.
@@ -309,6 +317,8 @@ impl Props {
             managed_ids: std::cell::RefCell::new(HashMap::new()),
             lifecycles: std::cell::RefCell::new(HashMap::new()),
             configures: std::cell::RefCell::new(HashMap::new()),
+            fullscreen_records: std::cell::RefCell::new(HashMap::new()),
+            state_dirty: HashSet::new(),
             conn,
         };
         Ok(props)
@@ -461,17 +471,50 @@ impl Props {
             drained += 1;
             if let X11Event::PropertyNotify(event) = event
                 && self.watched_docks.contains(&event.window)
-                && (is_strut_property(event.atom, self.strut, self.strut_partial)
+            {
+                if event.atom == self.net_wm_state {
+                    self.state_dirty.insert(event.window);
+                } else if is_strut_property(event.atom, self.strut, self.strut_partial)
                     || event.atom == self.corner_radius
                     || event.atom == self.dock_band
-                    || event.atom == self.window_material)
-            {
-                affected
-                    .get_or_insert_with(HashSet::new)
-                    .insert(event.window);
+                    || event.atom == self.window_material
+                {
+                    affected
+                        .get_or_insert_with(HashSet::new)
+                        .insert(event.window);
+                }
             }
         }
         Ok(affected.unwrap_or_default())
+    }
+
+    /// Removes and returns the XIDs whose `_NET_WM_STATE` changed since the last call.
+    fn take_state_dirty(&mut self) -> Vec<X11Window> {
+        if self.state_dirty.is_empty() {
+            return Vec::new();
+        }
+        self.state_dirty.drain().collect()
+    }
+
+    /// Last applied fullscreen intent and client size for an XID. `None` intent and size when the
+    /// XID has no record yet (not yet decided, or forgotten after unmap).
+    fn fullscreen_previous(&self, window: X11Window) -> (fullscreen::Intent, Option<(i32, i32)>) {
+        self.fullscreen_records
+            .borrow()
+            .get(&window)
+            .map_or((fullscreen::Intent::None, None), |&(intent, size)| {
+                (intent, Some(size))
+            })
+    }
+
+    fn note_fullscreen(&self, window: X11Window, intent: fullscreen::Intent, size: (i32, i32)) {
+        self.fullscreen_records
+            .borrow_mut()
+            .insert(window, (intent, size));
+    }
+
+    fn forget_fullscreen(&self, window: X11Window) {
+        self.fullscreen_records.borrow_mut().remove(&window);
     }
 
     /// Advertises ARGB compositing on this *private `XWayland` display* by taking `_NET_WM_CM_S0`.
@@ -1345,6 +1388,17 @@ impl State {
                         };
                         state.refresh_window_material_ids(affected.iter().copied());
                         state.refresh_dock_strut_ids(affected);
+                        // `_NET_WM_STATE` changed behind the client message path: re-decide those
+                        // override-redirect windows now, so their next same-geometry configure
+                        // needs no property read of its own.
+                        let state_xids = state
+                            .props
+                            .as_mut()
+                            .map(Props::take_state_dirty)
+                            .unwrap_or_default();
+                        for xid in state_xids {
+                            state.or_state_changed(xid);
+                        }
                         Ok(PostAction::Continue)
                     }) {
                         eprintln!(
@@ -1380,6 +1434,7 @@ impl State {
     /// transient parent and, for override-redirect windows, only at the output origin.
     fn x11_fullscreen_intent(
         &self,
+        previous: fullscreen::Intent,
         probe: Rect,
         explicit: bool,
         menu_like: bool,
@@ -1394,7 +1449,8 @@ impl State {
             size: (probe.w, probe.h),
             at_output_origin: !override_redirect || (probe.x, probe.y) == (output.x, output.y),
         };
-        let intent = fullscreen::classify(evidence, Some((output.w, output.h)));
+        // History-aware: a client that drops the state while still covering the output stays windowed.
+        let intent = fullscreen::transition(previous, evidence, Some((output.w, output.h)));
         if transient && intent == fullscreen::Intent::CoversOutput {
             fullscreen::Intent::None
         } else {
@@ -1402,30 +1458,119 @@ impl State {
         }
     }
 
-    /// Placed output rect for an override-redirect window that is fullscreen by intent, else `None`.
-    /// Menus, tooltips and other typed override-redirect windows never qualify.
-    fn or_fullscreen_placement(&self, window: &X11Surface) -> Option<Rect> {
+    /// Fullscreen intent for a window, its edge, and the placed rect when fullscreen. The previous
+    /// intent comes from the shared record and the new one is written back, so every fullscreen path
+    /// (map, configure, state property) sees one history. Menus never qualify.
+    fn or_fullscreen_step(&self, window: &X11Surface) -> (Option<Rect>, fullscreen::Edge) {
         let geometry = window.geometry();
+        let xid = window.window_id();
         let probe = Rect::new(
             geometry.loc.x,
             geometry.loc.y,
             geometry.size.w,
             geometry.size.h,
         );
-        let (explicit, menu_like) = self.props.as_ref().map_or((false, false), |props| {
-            props.fullscreen_evidence(window.window_id())
-        });
+        let (explicit, menu_like) = self
+            .props
+            .as_ref()
+            .map_or((false, false), |props| props.fullscreen_evidence(xid));
         let transient = window.is_transient_for().is_some();
-        let intent = self.x11_fullscreen_intent(probe, explicit, menu_like, transient, true);
-        intent
+        let (previous, last_size) = self
+            .props
+            .as_ref()
+            .map_or((fullscreen::Intent::None, None), |props| {
+                props.fullscreen_previous(xid)
+            });
+        let intent =
+            self.x11_fullscreen_intent(previous, probe, explicit, menu_like, transient, true);
+        let size_changed = last_size.is_some_and(|size| size != (probe.w, probe.h));
+        let edge = fullscreen::edge(previous, intent, size_changed);
+        if let Some(props) = self.props.as_ref() {
+            props.note_fullscreen(xid, intent, (probe.w, probe.h));
+        }
+        let placed = intent
             .is_fullscreen()
-            .then(|| self.output_rect_for_xwindow(probe))
+            .then(|| self.output_rect_for_xwindow(probe));
+        (placed, edge)
+    }
+
+    /// Placed output rect for an override-redirect window that is fullscreen by intent, else `None`.
+    fn or_fullscreen_placement(&self, window: &X11Surface) -> Option<Rect> {
+        self.or_fullscreen_step(window).0
+    }
+
+    /// A raw `_NET_WM_STATE` change on an override-redirect window: re-decide it now, whatever its
+    /// geometry, because the state can flip without any configure.
+    pub(crate) fn or_state_changed(&mut self, xid: X11Window) {
+        let Some(window) = self
+            .unmanaged
+            .iter()
+            .find(|entry| entry.kind == Kind::Other && entry.surface.window_id() == xid)
+            .map(|entry| entry.surface.clone())
+        else {
+            return;
+        };
+        self.reevaluate_or_placement(&window, true);
+    }
+
+    /// `_NET_WM_STATE` client messages (add, remove, toggle) for one window. A managed window goes
+    /// through [`State::x11_fullscreen_request`]; an override-redirect one is re-decided from its
+    /// state, so a request that arrives before or without a configure still takes effect.
+    fn x11_fullscreen_or_state(&mut self, window: &X11Surface, on: bool) {
+        match self.x11_id(window) {
+            Some(id) => self.x11_fullscreen_request(id, on),
+            None => self.reevaluate_or_placement(window, true),
+        }
+    }
+
+    /// The single explicit-fullscreen entry for a managed X11 window. `_NET_WM_STATE` client messages,
+    /// the Alt+Enter shortcut (through `set_fullscreen_id`) and late requests all end here: the shared
+    /// record gives the edge, the model follows it, and the client's `_NET_WM_STATE` is written back
+    /// when it disagrees, so Wine and SDL read the state they asked for.
+    pub(crate) fn x11_fullscreen_request(&mut self, id: WindowId, on: bool) {
+        let Some(window) = self.x11_window(id).cloned() else {
+            return;
+        };
+        let xid = window.window_id();
+        let previous = self
+            .props
+            .as_ref()
+            .map_or(fullscreen::Intent::None, |props| {
+                props.fullscreen_previous(xid).0
+            });
+        let step = fullscreen::explicit_request(previous, on);
+        let size = self
+            .model
+            .get(id)
+            .map_or((0, 0), |managed| (managed.rect.w, managed.rect.h));
+        if let Some(props) = self.props.as_ref() {
+            props.note_fullscreen(xid, step.intent, size);
+        }
+        if window.is_fullscreen() != on {
+            // smithay ignores an unchanged state, so this only writes a real difference.
+            let _ = window.set_fullscreen(on);
+        }
+        match step.edge {
+            fullscreen::Edge::Resize => {
+                self.apply_geometry(id);
+            }
+            // Enter, Leave and None: the model call is idempotent, so a repeat changes nothing.
+            fullscreen::Edge::Enter | fullscreen::Edge::Leave | fullscreen::Edge::None => {
+                self.set_fullscreen_requested(id, None, on);
+            }
+        }
     }
 
     /// Re-evaluates an override-redirect window's placement after it moved or resized. Only the
     /// windows that could change state are re-read: placed ones, and ones whose size now equals an
     /// output size. Every other menu or tooltip costs no property round trip.
     fn refresh_or_placement(&mut self, window: &X11Surface) {
+        self.reevaluate_or_placement(window, false);
+    }
+
+    /// Shared body for configure-driven and state-property-driven re-evaluation. `state_event` skips
+    /// the geometry gates and the same-rect cache, because the state changed regardless of geometry.
+    fn reevaluate_or_placement(&mut self, window: &X11Surface, state_event: bool) {
         let wid = window.window_id();
         let Some(index) = self
             .unmanaged
@@ -1443,23 +1588,28 @@ impl State {
         );
         let placed = self.unmanaged[index].placed;
         let output = self.output_rect_for_xwindow(probe);
-        let size_is_output = (output.w, output.h) == (probe.w, probe.h);
-        if placed.is_none() && !size_is_output {
-            return;
+        if !state_event {
+            let size_is_output = (output.w, output.h) == (probe.w, probe.h);
+            if placed.is_none() && !size_is_output {
+                return;
+            }
+            // Unchanged geometry on an already placed window: no fullscreen property read per configure.
+            if !placement_reread_needed(
+                self.unmanaged[index].placement_key,
+                probe,
+                output,
+                placed.is_some(),
+            ) {
+                return;
+            }
         }
-        // Unchanged geometry on an already placed window: no fullscreen property read per configure.
-        if !placement_reread_needed(
-            self.unmanaged[index].placement_key,
-            probe,
-            output,
-            placed.is_some(),
-        ) {
-            return;
-        }
-        let next = self.or_fullscreen_placement(window);
+        let (next, edge) = self.or_fullscreen_step(window);
         self.unmanaged[index].placement_key = Some((probe, output));
         if next != placed {
             self.unmanaged[index].placed = next;
+            self.request_redraw();
+        } else if edge != fullscreen::Edge::None {
+            // Same placed rect but a different edge (a Resize of an already-placed game): redraw it.
             self.request_redraw();
         }
     }
@@ -1488,15 +1638,25 @@ impl State {
         let menu_like = properties
             .as_ref()
             .is_some_and(|properties| properties.menu_like);
-        let wants_fullscreen = self
-            .x11_fullscreen_intent(
-                Rect::new(cascade.x, cascade.y, w, h),
-                explicit,
-                menu_like,
-                window.is_transient_for().is_some(),
-                false,
-            )
-            .is_fullscreen();
+        let xid = window.window_id();
+        let previous = self
+            .props
+            .as_ref()
+            .map_or(fullscreen::Intent::None, |props| {
+                props.fullscreen_previous(xid).0
+            });
+        let intent = self.x11_fullscreen_intent(
+            previous,
+            Rect::new(cascade.x, cascade.y, w, h),
+            explicit,
+            menu_like,
+            window.is_transient_for().is_some(),
+            false,
+        );
+        if let Some(props) = self.props.as_ref() {
+            props.note_fullscreen(xid, intent, (w, h));
+        }
+        let wants_fullscreen = intent.is_fullscreen();
         self.model
             .add(id, Rect::new(cascade.x, cascade.y, w, h), workspace);
         let client_side = crate::model::x11_client_side(
@@ -1551,11 +1711,13 @@ impl State {
 
     fn map_unmanaged(&mut self, window: X11Surface, kind: Kind, placed: Option<Rect>) {
         let wid = window.window_id();
-        if kind == Kind::Dock
+        // Docks and override-redirect windows are watched: a Dock for its strut and band, an
+        // override-redirect window for `_NET_WM_STATE` changes that carry no configure.
+        if matches!(kind, Kind::Dock | Kind::Other)
             && let Some(props) = self.props.as_mut()
             && let Err(error) = props.watch_window(wid)
         {
-            eprintln!("flamewm-wayland: cannot watch Dock properties for 0x{wid:x}: {error}");
+            eprintln!("flamewm-wayland: cannot watch X11 properties for 0x{wid:x}: {error}");
         }
         // One pipelined batch for a Dock's strut, corner radius and band; other kinds only need
         // the corner radius (desktop surfaces carry no backdrop at all).
@@ -1703,6 +1865,34 @@ impl State {
     /// windows bottom-to-top, then override-redirect docks/menus bottom-to-top. Smithay synchronizes
     /// its internal stack in `raise_window`; failures are reported with the affected XID so input
     /// routing cannot silently drift from the scene order.
+    /// The X11 bottom-to-top order the compositor scene implies, as a lazy iterator. Hidden managed
+    /// windows, then unmanaged below, then visible managed (bottom to top), then unmanaged above.
+    fn stacking_order(&self) -> impl Iterator<Item = X11Window> + '_ {
+        let model = &self.model;
+        let x11 = &self.x11;
+        let unmanaged = &self.unmanaged;
+        x11_stacking_order(
+            x11.iter()
+                .filter(move |(id, _)| {
+                    !model.visible_top_first_iter().any(|visible| visible == *id)
+                })
+                .map(|(_, window)| window.window_id()),
+            unmanaged
+                .iter()
+                .filter(|entry| entry.below)
+                .map(|entry| entry.surface.window_id()),
+            model.visible_top_first_iter().rev().filter_map(move |id| {
+                x11.iter()
+                    .find(|(managed, _)| *managed == id)
+                    .map(|(_, window)| window.window_id())
+            }),
+            unmanaged
+                .iter()
+                .filter(|entry| !entry.below)
+                .map(|entry| entry.surface.window_id()),
+        )
+    }
+
     pub(crate) fn sync_xwayland_stacking(&mut self) {
         // `set_focus` restacks on every focus change. If the X11 focus latch still names a window
         // that is no longer canonically focused, focus moved to a Wayland window or cleared; the
@@ -1714,38 +1904,23 @@ impl State {
                 .map(X11Surface::window_id);
             props.reconcile_focus(focused_xid);
         }
+        if self.xwm.is_none() {
+            return;
+        }
+        // The common focus case repeats the last order: compare it in place, allocating nothing.
+        if self.props.as_ref().is_some_and(|props| {
+            props
+                .last_stack
+                .borrow()
+                .as_deref()
+                .is_some_and(|last| order_matches(last, self.stacking_order()))
+        }) {
+            return;
+        }
+        let order: Vec<X11Window> = self.stacking_order().collect();
         let Some(xwm) = self.xwm.as_mut() else {
             return;
         };
-        let visible: HashSet<WindowId> = self.model.visible_top_first_iter().collect();
-        let xid_by_id: HashMap<WindowId, X11Window> = self
-            .x11
-            .iter()
-            .map(|(id, window)| (*id, window.window_id()))
-            .collect();
-        let order = x11_stacking_order(
-            self.x11
-                .iter()
-                .filter(|(id, _)| !visible.contains(id))
-                .map(|(_, window)| window.window_id()),
-            self.unmanaged
-                .iter()
-                .filter(|entry| entry.below)
-                .map(|entry| entry.surface.window_id()),
-            self.model
-                .visible_top_first_iter()
-                .rev()
-                .filter_map(|id| xid_by_id.get(&id).copied()),
-            self.unmanaged
-                .iter()
-                .filter(|entry| !entry.below)
-                .map(|entry| entry.surface.window_id()),
-        );
-        if let Some(props) = self.props.as_ref()
-            && props.last_stack.borrow().as_deref() == Some(order.as_slice())
-        {
-            return;
-        }
         RESTACKS.hit();
         let mut current_top = self.props.as_ref().and_then(|props| {
             props
@@ -1799,6 +1974,7 @@ impl State {
         if let Some(props) = self.props.as_ref() {
             props.forget_focus();
             props.forget_configure(wid);
+            props.forget_fullscreen(wid);
         }
         let unmanaged_index = self
             .unmanaged
@@ -1810,7 +1986,7 @@ impl State {
             .position(|(_, managed)| managed.window_id() == wid);
         let was_dock =
             unmanaged_index.is_some_and(|index| self.unmanaged[index].kind == Kind::Dock);
-        if (was_dock || managed_index.is_some())
+        if (unmanaged_index.is_some() || managed_index.is_some())
             && let Some(props) = self.props.as_mut()
         {
             props.unwatch_window(wid);
@@ -1864,13 +2040,18 @@ fn x11_stacking_order(
     unmanaged_below: impl IntoIterator<Item = X11Window>,
     managed_visible_bottom_to_top: impl IntoIterator<Item = X11Window>,
     unmanaged_above: impl IntoIterator<Item = X11Window>,
-) -> Vec<X11Window> {
+) -> impl Iterator<Item = X11Window> {
     managed_hidden
         .into_iter()
         .chain(unmanaged_below)
         .chain(managed_visible_bottom_to_top)
         .chain(unmanaged_above)
-        .collect()
+}
+
+/// Whether `last` is exactly the sequence `order` yields, without collecting `order`.
+fn order_matches(last: &[X11Window], order: impl IntoIterator<Item = X11Window>) -> bool {
+    let mut order = order.into_iter();
+    last.iter().all(|xid| order.next() == Some(*xid)) && order.next().is_none()
 }
 
 impl XWaylandShellHandler for State {
@@ -2167,15 +2348,11 @@ impl XwmHandler for State {
     }
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(id) = self.x11_id(&window) {
-            self.set_fullscreen_id(id, true);
-        }
+        self.x11_fullscreen_or_state(&window, true);
     }
 
     fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(id) = self.x11_id(&window) {
-            self.set_fullscreen_id(id, false);
-        }
+        self.x11_fullscreen_or_state(&window, false);
     }
 
     fn send_selection(
@@ -2426,7 +2603,7 @@ mod stacking_tests {
 
     #[test]
     fn docks_are_restacked_above_desktops_and_managed_x11_windows() {
-        let order = x11_stacking_order([5], [10], [20, 21], [30]);
+        let order: Vec<u32> = x11_stacking_order([5], [10], [20, 21], [30]).collect();
         assert_eq!(order, [5, 10, 20, 21, 30]);
         assert_eq!(
             order.last(),
@@ -2439,10 +2616,11 @@ mod stacking_tests {
     fn clearing_visible_stack_and_unmapping_windows_rebuilds_remaining_order() {
         // A cleared/empty visible model stack leaves managed windows hidden below the desktop;
         // it must not leave a formerly visible X11 window above the desktop.
-        assert_eq!(x11_stacking_order([5, 6], [10], [], [30]), [5, 6, 10, 30]);
+        let cleared: Vec<u32> = x11_stacking_order([5, 6], [10], [], [30]).collect();
+        assert_eq!(cleared, [5, 6, 10, 30]);
 
         // An unmapped managed or unmanaged surface is absent on the next complete restack.
-        let after_unmap = x11_stacking_order([5], [10], [20], []);
+        let after_unmap: Vec<u32> = x11_stacking_order([5], [10], [20], []).collect();
         assert_eq!(after_unmap, [5, 10, 20]);
         assert!(!after_unmap.contains(&30));
     }
@@ -2812,5 +2990,38 @@ mod retired_xwm_tests {
             strut_from_values(&[u32::MAX, 0, 40, 0], &[]),
             Some([i32::MAX, 0, 40, 0])
         );
+    }
+}
+
+#[cfg(test)]
+mod stack_compare_tests {
+    use super::{order_matches, x11_stacking_order};
+
+    #[test]
+    fn unchanged_order_matches_without_collecting() {
+        let last = [5u32, 10, 20, 30];
+        assert!(order_matches(
+            &last,
+            x11_stacking_order([5], [10], [20], [30])
+        ));
+    }
+
+    #[test]
+    fn any_difference_in_length_or_value_is_a_change() {
+        let last = [5u32, 10, 20, 30];
+        assert!(!order_matches(
+            &last,
+            x11_stacking_order([5], [10], [20], [])
+        ));
+        assert!(!order_matches(
+            &last,
+            x11_stacking_order([5], [10], [21], [30])
+        ));
+        assert!(!order_matches(
+            &last,
+            x11_stacking_order([5], [10], [20, 30, 40], [])
+        ));
+        assert!(!order_matches(&[], x11_stacking_order([5], [], [], [])));
+        assert!(order_matches(&[], std::iter::empty::<u32>()));
     }
 }

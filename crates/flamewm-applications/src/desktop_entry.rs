@@ -179,6 +179,111 @@ pub(super) fn desktop_id(root: &Path, path: &Path) -> DesktopAppId {
     DesktopAppId::new(rel)
 }
 
+/// Splits a desktop file into its `[Section]` maps. Repeated headers merge; keys before the first header are ignored.
+pub(super) fn desktop_sections(
+    text: &str,
+) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
+    let mut sections: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, String>,
+    > = std::collections::BTreeMap::new();
+    let mut current: Option<String> = None;
+    for line in text.lines().map(|line| line.trim_end_matches('\r')) {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            let name = line[1..line.len() - 1].to_owned();
+            sections.entry(name.clone()).or_default();
+            current = Some(name);
+            continue;
+        }
+        let Some(section) = current.as_ref() else {
+            continue;
+        };
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            sections
+                .entry(section.clone())
+                .or_default()
+                .insert(key.trim().to_owned(), value.trim().to_owned());
+        }
+    }
+    sections
+}
+
+/// One `[Desktop Action <id>]` block from a desktop file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DesktopActionDetails {
+    pub id: String,
+    pub name: String,
+    pub exec: String,
+}
+
+/// Every field the Properties view shows for a `.desktop` file. Read without the launcher
+/// filters (NoDisplay, Hidden, TryExec, OnlyShowIn), so hidden entries still describe themselves.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DesktopFileDetails {
+    pub name: String,
+    pub comment: String,
+    pub exec: String,
+    pub try_exec: String,
+    pub icon: String,
+    pub terminal: bool,
+    pub categories: Vec<String>,
+    /// The `Path=` working directory key.
+    pub working_dir: String,
+    pub mime_types: Vec<String>,
+    pub hidden: bool,
+    pub no_display: bool,
+    pub actions: Vec<DesktopActionDetails>,
+}
+
+/// Pure parser behind [`desktop_file_details`].
+#[must_use]
+pub fn parse_desktop_details(text: &str) -> DesktopFileDetails {
+    let mut sections = desktop_sections(text);
+    let entry = sections.remove("Desktop Entry").unwrap_or_default();
+    let get = |key: &str| entry.get(key).cloned().unwrap_or_default();
+    let actions = list_value(entry.get("Actions"))
+        .into_iter()
+        .map(|id| {
+            let section = sections.get(&format!("Desktop Action {id}"));
+            DesktopActionDetails {
+                name: section
+                    .and_then(|s| s.get("Name").cloned())
+                    .unwrap_or_else(|| id.clone()),
+                exec: section
+                    .and_then(|s| s.get("Exec").cloned())
+                    .unwrap_or_default(),
+                id,
+            }
+        })
+        .collect();
+    DesktopFileDetails {
+        name: get("Name"),
+        comment: get("Comment"),
+        exec: get("Exec"),
+        try_exec: get("TryExec"),
+        icon: get("Icon"),
+        terminal: is_true(entry.get("Terminal")),
+        categories: list_value(entry.get("Categories")),
+        working_dir: get("Path"),
+        mime_types: list_value(entry.get("MimeType")),
+        hidden: is_true(entry.get("Hidden")),
+        no_display: is_true(entry.get("NoDisplay")),
+        actions,
+    }
+}
+
+/// Reads a `.desktop` file's fields for the Properties view.
+pub fn desktop_file_details(path: &Path) -> FlameResult<DesktopFileDetails> {
+    let text = fs::read_to_string(path).map_err(|error| {
+        FlameError::new(ErrorCode::IoFailure, format!("read desktop entry: {error}"))
+    })?;
+    Ok(parse_desktop_details(&text))
+}
+
 pub(super) fn parse_desktop_entry(
     path: &Path,
     id: DesktopAppId,
@@ -187,21 +292,9 @@ pub(super) fn parse_desktop_entry(
     let text = fs::read_to_string(path).map_err(|error| {
         FlameError::new(ErrorCode::IoFailure, format!("read desktop entry: {error}"))
     })?;
-    let mut values = std::collections::BTreeMap::new();
-    let mut section = false;
-    for line in text.lines().map(|line| line.trim_end_matches('\r')) {
-        let line = line.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            section = &line[1..line.len() - 1] == "Desktop Entry";
-            continue;
-        }
-        if !section || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            values.insert(key.trim().to_owned(), value.trim().to_owned());
-        }
-    }
+    let mut values = desktop_sections(&text)
+        .remove("Desktop Entry")
+        .unwrap_or_default();
     if values.get("Type").map_or("Application", String::as_str) != "Application"
         || is_true(values.get("Hidden"))
         || (!handlers && is_true(values.get("NoDisplay")))
@@ -553,5 +646,75 @@ mod desktop_scan_loop_tests {
         assert!(!files.is_empty());
         assert!(files.len() <= MAX_DESKTOP_SCAN_DEPTH + 1);
         fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod details_tests {
+    use super::*;
+
+    const SAMPLE: &str = "[Desktop Entry]\r\nType=Application\r\nName=Demo App\r\nComment=Does things\r\nExec=demo --flag %U\r\nTryExec=/no/such/binary\r\nIcon=demo-icon\r\nTerminal=true\r\nNoDisplay=true\r\nCategories=Utility;Network;\r\nPath=/srv/demo\r\nMimeType=text/plain;image/png;\r\nActions=New;Quit;Missing;\r\n\r\n[Desktop Action New]\r\nName=New Window\r\nExec=demo --new\r\n\r\n[Desktop Action Quit]\r\nName=Quit Demo\r\nExec=demo --quit\r\n";
+
+    #[test]
+    fn details_expose_all_fields_even_when_launcher_filters_hide_the_entry() {
+        let d = parse_desktop_details(SAMPLE);
+        assert_eq!(d.name, "Demo App");
+        assert_eq!(d.comment, "Does things");
+        assert_eq!(d.exec, "demo --flag %U");
+        assert_eq!(d.try_exec, "/no/such/binary");
+        assert_eq!(d.icon, "demo-icon");
+        assert!(d.terminal);
+        assert!(d.no_display);
+        assert!(!d.hidden);
+        assert_eq!(d.categories, vec!["Utility", "Network"]);
+        assert_eq!(d.working_dir, "/srv/demo");
+        assert_eq!(d.mime_types, vec!["text/plain", "image/png"]);
+    }
+
+    #[test]
+    fn actions_resolve_names_and_fall_back_to_id_when_section_missing() {
+        let d = parse_desktop_details(SAMPLE);
+        assert_eq!(d.actions.len(), 3);
+        assert_eq!(
+            d.actions[0],
+            DesktopActionDetails {
+                id: "New".into(),
+                name: "New Window".into(),
+                exec: "demo --new".into()
+            }
+        );
+        assert_eq!(d.actions[1].name, "Quit Demo");
+        assert_eq!(
+            d.actions[2],
+            DesktopActionDetails {
+                id: "Missing".into(),
+                name: "Missing".into(),
+                exec: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn keys_outside_desktop_entry_are_ignored_and_missing_fields_default() {
+        let d = parse_desktop_details("[Other]\nName=Wrong\n[Desktop Entry]\nHidden=true\n");
+        assert_eq!(d.name, "");
+        assert!(d.hidden);
+        assert!(!d.terminal);
+        assert!(d.actions.is_empty());
+        assert_eq!(
+            parse_desktop_details("Name=Before header\n"),
+            DesktopFileDetails::default()
+        );
+    }
+
+    #[test]
+    fn desktop_file_details_reads_from_disk() {
+        let file =
+            std::env::temp_dir().join(format!("flame-details-{}.desktop", std::process::id()));
+        fs::write(&file, SAMPLE).unwrap();
+        let d = desktop_file_details(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        assert_eq!(d.name, "Demo App");
+        assert!(desktop_file_details(&file).is_err());
     }
 }

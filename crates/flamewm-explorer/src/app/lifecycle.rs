@@ -47,7 +47,12 @@ impl ExplorerApp {
     /// wake is added while the window is covered.
     pub(crate) fn visibility(&mut self,obscured:bool) {
         self.hidden.set_hidden(obscured,Instant::now());
-        if !obscured {return;}
+        if !obscured {
+            // Relist once for every directory change deferred while covered, not once per burst.
+            let idle=self.pending_navigation.is_none() && !self.busy && self.dialog.is_none();
+            if idle && self.pending_directory_dirty {self.request_listing();}
+            return;
+        }
         if self.hidden_timer.is_none() {
             let events=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?)));
             self.hidden_timer=Some(spawn_frame_ticker(thumbs::HIDDEN_CACHE_GRACE,move||{

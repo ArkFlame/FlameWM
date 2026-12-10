@@ -55,11 +55,24 @@ pub struct Evidence {
 /// fullscreen.
 #[must_use]
 pub fn classify(evidence: Evidence, output_size: Option<(i32, i32)>) -> Intent {
+    transition(Intent::None, evidence, output_size)
+}
+
+/// Classifies a window given its previous intent. This is what the caller must use after the first
+/// classification: a client that drops `_NET_WM_STATE_FULLSCREEN` (leave fullscreen) while its
+/// window still covers the output must not be re-derived as `CoversOutput`. Without this history
+/// the implied cover would silently pull a Wine/SDL game straight back into fullscreen.
+#[must_use]
+pub fn transition(previous: Intent, evidence: Evidence, output_size: Option<(i32, i32)>) -> Intent {
     if evidence.menu_like {
         return Intent::None;
     }
     if evidence.explicit_state {
         return Intent::Explicit;
+    }
+    if previous == Intent::Explicit {
+        // The client explicitly left fullscreen. An output-sized windowed size must not re-enter.
+        return Intent::None;
     }
     let Some(output) = output_size else {
         return Intent::None;
@@ -73,6 +86,79 @@ pub fn classify(evidence: Evidence, output_size: Option<(i32, i32)>) -> Intent {
         return Intent::CoversOutput;
     }
     Intent::None
+}
+
+/// What a change of intent means for the compositor. The caller acts once per edge, so a rapid
+/// enter/leave/enter sequence is applied in order without double-saving or double-restoring the
+/// windowed rect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    None,
+    /// Windowed -> fullscreen: save the windowed rect, then cover the output.
+    Enter,
+    /// Fullscreen -> windowed: restore the saved windowed rect.
+    Leave,
+    /// Still fullscreen but the client size changed (mode switch): re-cover the output, keep the
+    /// saved windowed rect untouched.
+    Resize,
+}
+
+/// Maps a previous and next intent (plus whether the client size changed) to the action edge.
+#[must_use]
+pub fn edge(previous: Intent, next: Intent, size_changed: bool) -> Edge {
+    match (previous.is_fullscreen(), next.is_fullscreen()) {
+        (false, true) => Edge::Enter,
+        (true, false) => Edge::Leave,
+        (true, true) if size_changed => Edge::Resize,
+        _ => Edge::None,
+    }
+}
+
+/// One state-machine step: the intent that results and the compositor edge it implies. Every
+/// fullscreen path (EWMH client message, property change, Alt+Enter, override-redirect placement)
+/// produces a `Step` from the previously applied intent, so the edge sequence is the same for all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    pub intent: Intent,
+    pub edge: Edge,
+}
+
+/// Step for an explicit request (`_NET_WM_STATE` add/remove/toggle, or a compositor toggle). An
+/// explicit `off` always lands on `None`: an implied output cover must not survive a client or user
+/// leave, even when the windowed size equals the output.
+#[must_use]
+pub fn explicit_request(previous: Intent, on: bool) -> Step {
+    let intent = if on { Intent::Explicit } else { Intent::None };
+    Step {
+        intent,
+        edge: edge(previous, intent, false),
+    }
+}
+
+/// Step for an observed window (state property plus geometry), through [`transition`].
+#[must_use]
+pub fn observed_step(
+    previous: Intent,
+    evidence: Evidence,
+    output_size: Option<(i32, i32)>,
+    size_changed: bool,
+) -> Step {
+    let intent = transition(previous, evidence, output_size);
+    Step {
+        intent,
+        edge: edge(previous, intent, size_changed),
+    }
+}
+
+/// Top-left origin that centres a windowed client inside the output. Used when a game switches to
+/// a smaller mode and expects letterboxing rather than pinning to the top-left corner. A client
+/// larger than the output is pinned to the origin.
+#[must_use]
+pub fn centered_origin(window: (i32, i32), output: (i32, i32)) -> (i32, i32) {
+    (
+        (output.0 - window.0).max(0) / 2,
+        (output.1 - window.1).max(0) / 2,
+    )
 }
 
 /// Whether a `_NET_WM_WINDOW_TYPE` list contains any menu-like type. The caller passes the
@@ -180,5 +266,164 @@ mod tests {
         assert!(Intent::Explicit.is_fullscreen());
         assert!(Intent::CoversOutput.is_fullscreen());
         assert!(!Intent::None.is_fullscreen());
+    }
+
+    #[test]
+    fn leaving_fullscreen_while_output_sized_stays_windowed() {
+        // Wine/SDL: alt+enter drops _NET_WM_STATE_FULLSCREEN but the windowed client still covers
+        // the output. classify alone would re-derive CoversOutput; transition must not.
+        let was_fs = Intent::Explicit;
+        assert_eq!(transition(was_fs, managed(FHD), Some(FHD)), Intent::None);
+        assert_eq!(classify(managed(FHD), Some(FHD)), Intent::CoversOutput);
+    }
+
+    #[test]
+    fn reenter_after_leave_is_explicit_again() {
+        let left = transition(Intent::Explicit, managed(FHD), Some(FHD));
+        assert_eq!(left, Intent::None);
+        let mut ev = managed((800, 600));
+        ev.explicit_state = true;
+        assert_eq!(transition(left, ev, Some(FHD)), Intent::Explicit);
+    }
+
+    #[test]
+    fn rapid_toggle_sequence_produces_ordered_edges() {
+        // enter, leave, enter, leave in quick succession with the same window size.
+        let mut prev = Intent::None;
+        let mut edges = Vec::new();
+        let mut on = managed(FHD);
+        on.explicit_state = true;
+        let off = managed(FHD);
+        for ev in [on, off, on, off] {
+            let next = transition(prev, ev, Some(FHD));
+            edges.push(edge(prev, next, false));
+            prev = next;
+        }
+        assert_eq!(
+            edges,
+            vec![Edge::Enter, Edge::Leave, Edge::Enter, Edge::Leave]
+        );
+    }
+
+    #[test]
+    fn size_change_while_fullscreen_is_resize_not_toggle() {
+        let prev = Intent::Explicit;
+        let mut ev = managed((1280, 720));
+        ev.explicit_state = true;
+        let next = transition(prev, ev, Some(FHD));
+        assert_eq!(next, Intent::Explicit);
+        assert_eq!(edge(prev, next, true), Edge::Resize);
+        assert_eq!(edge(prev, next, false), Edge::None);
+    }
+
+    #[test]
+    fn explicit_to_implied_cover_while_fullscreen_is_not_a_leave() {
+        // Still fullscreen by implied cover after the state flag changed shape: no restore.
+        assert_eq!(
+            edge(Intent::Explicit, Intent::CoversOutput, false),
+            Edge::None
+        );
+    }
+
+    #[test]
+    fn edges_for_enter_and_leave() {
+        assert_eq!(edge(Intent::None, Intent::Explicit, true), Edge::Enter);
+        assert_eq!(edge(Intent::CoversOutput, Intent::None, true), Edge::Leave);
+        assert_eq!(edge(Intent::None, Intent::None, true), Edge::None);
+    }
+
+    #[test]
+    fn mode_switch_to_smaller_window_centres() {
+        assert_eq!(centered_origin((800, 600), FHD), (560, 240));
+        assert_eq!(centered_origin((1280, 720), FHD), (320, 180));
+    }
+
+    #[test]
+    fn oversized_or_exact_window_pins_to_origin() {
+        assert_eq!(centered_origin((1920, 1080), FHD), (0, 0));
+        assert_eq!(centered_origin((2560, 1440), FHD), (0, 0));
+    }
+
+    #[test]
+    fn odd_difference_floors_toward_origin() {
+        // 1921 wide client on 1920 output stays at 0; 1919 on 1920 leaves 1px, floored to 0.
+        assert_eq!(centered_origin((1919, 1079), FHD), (0, 0));
+        assert_eq!(centered_origin((1000, 1), (1001, 4)), (0, 1));
+    }
+
+    #[test]
+    fn explicit_toggles_in_quick_succession_order_their_edges() {
+        // Alt+Enter, EWMH remove, add, toggle-off in one burst: each edge follows the applied intent.
+        let mut prev = Intent::None;
+        let mut edges = Vec::new();
+        for on in [true, false, true, false] {
+            let step = explicit_request(prev, on);
+            edges.push(step.edge);
+            prev = step.intent;
+        }
+        assert_eq!(
+            edges,
+            vec![Edge::Enter, Edge::Leave, Edge::Enter, Edge::Leave]
+        );
+        assert_eq!(prev, Intent::None);
+    }
+
+    #[test]
+    fn late_explicit_request_on_covering_window_is_not_a_second_enter() {
+        // The window already covers the output (implied). A late client request must not save
+        // the windowed rect a second time.
+        let step = explicit_request(Intent::CoversOutput, true);
+        assert_eq!(step.intent, Intent::Explicit);
+        assert_eq!(step.edge, Edge::None);
+    }
+
+    #[test]
+    fn explicit_leave_from_implied_cover_is_a_leave_even_at_output_size() {
+        // A user toggle off on a window sized to the output must restore, not stay implied.
+        let step = explicit_request(Intent::CoversOutput, false);
+        assert_eq!(step.intent, Intent::None);
+        assert_eq!(step.edge, Edge::Leave);
+    }
+
+    #[test]
+    fn override_redirect_wine_fullscreen_then_shrink_is_one_enter_one_leave() {
+        let or_cover = Evidence {
+            override_redirect: true,
+            at_output_origin: true,
+            ..managed(FHD)
+        };
+        let or_small = Evidence {
+            override_redirect: true,
+            at_output_origin: true,
+            ..managed((800, 600))
+        };
+        let first = observed_step(Intent::None, or_cover, Some(FHD), false);
+        assert_eq!(
+            (first.intent, first.edge),
+            (Intent::CoversOutput, Edge::Enter)
+        );
+        let second = observed_step(first.intent, or_small, Some(FHD), true);
+        assert_eq!((second.intent, second.edge), (Intent::None, Edge::Leave));
+    }
+
+    #[test]
+    fn explicit_size_change_while_fullscreen_is_resize_only() {
+        let mut ev = managed((1280, 720));
+        ev.explicit_state = true;
+        let step = observed_step(Intent::Explicit, ev, Some(FHD), true);
+        assert_eq!(step.intent, Intent::Explicit);
+        assert_eq!(step.edge, Edge::Resize);
+        let same = observed_step(Intent::Explicit, ev, Some(FHD), false);
+        assert_eq!(same.edge, Edge::None);
+    }
+
+    #[test]
+    fn menu_stays_none_across_transition_history() {
+        let menu = Evidence {
+            menu_like: true,
+            explicit_state: true,
+            ..managed(FHD)
+        };
+        assert_eq!(transition(Intent::Explicit, menu, Some(FHD)), Intent::None);
     }
 }

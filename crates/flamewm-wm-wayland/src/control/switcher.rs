@@ -9,6 +9,23 @@ use std::time::{Duration, Instant};
 /// (`crates/flamewm-wm-x11/src/wm/switcher_thumbs.rs`).
 const THUMB_CAP: usize = 24;
 
+/// Sentinel entry for the virtual Desktop row. It is appended after every real window, has no
+/// preview and no capture, and selecting it reveals the desktop (`reveal_desktop`) instead of
+/// focusing a window. `WindowId::MAX` is never a model id.
+pub(crate) const DESKTOP_ENTRY: WindowId = WindowId::MAX;
+
+/// Title the shell shows on the Desktop row.
+const DESKTOP_TITLE: &str = "Desktop";
+
+/// The switcher list for `windows` (MRU order): empty when there is no window to show, otherwise
+/// every window followed by the Desktop row, so one window still has a target.
+fn switcher_list(mut windows: Vec<WindowId>) -> Vec<WindowId> {
+    if !windows.is_empty() {
+        windows.push(DESKTOP_ENTRY);
+    }
+    windows
+}
+
 /// Shortest gap between two captures of one window while the switcher is open. Repaints inside it
 /// wait for the next due moment, so a busy client cannot cost a readback per commit.
 const MIN_REFRESH: Duration = Duration::from_millis(200);
@@ -121,7 +138,7 @@ fn capture_queue(order: &[WindowId], hidden: impl Fn(WindowId) -> bool) -> VecDe
     order
         .iter()
         .copied()
-        .filter(|id| !hidden(*id))
+        .filter(|id| *id != DESKTOP_ENTRY && !hidden(*id))
         .take(THUMB_CAP)
         .collect()
 }
@@ -131,6 +148,24 @@ impl Switcher {
     fn view(&self, cache: &mut ThumbCache) -> SwitcherView {
         let thumbs = self.order.iter().map(|id| cache.wire(*id)).collect();
         (self.order.clone(), self.selected, thumbs)
+    }
+}
+
+/// Shows the desktop by hiding the visible windows through the show-desktop toggle, which keeps
+/// the hidden set so a later pick restores exactly those windows. Nothing is closed. A desktop
+/// that is already shown stays shown.
+fn reveal_desktop(state: &mut State) {
+    if !state.model.show_desktop_shown() {
+        state.model.toggle_show_desktop();
+    }
+    state.request_redraw();
+}
+
+/// Ends a shown desktop before a window is focused, restoring the windows it hid.
+fn leave_desktop(state: &mut State) {
+    if state.model.show_desktop_shown() {
+        state.model.toggle_show_desktop();
+        state.request_redraw();
     }
 }
 
@@ -178,14 +213,16 @@ impl Service {
         let mut thumbs = self.thumbs.borrow_mut();
         let immediate = match slot.as_mut() {
             Some(switcher) => {
-                prune_gone(switcher, |id| state.model.get(id).is_some());
+                prune_gone(switcher, |id| {
+                    id == DESKTOP_ENTRY || state.model.get(id).is_some()
+                });
                 switcher.selected =
                     advance_selection(switcher.selected, switcher.order.len(), reverse);
                 true
             }
             None => {
-                let order = state.model.switcher_order();
-                if order.len() < 2 {
+                let order = switcher_list(state.model.switcher_order());
+                if order.is_empty() {
                     return;
                 }
                 thumbs.begin_open();
@@ -335,12 +372,20 @@ impl Service {
         };
         // A window destroyed since the last Tab must not be activated: the highlight falls to a live
         // neighbour, or nothing is focused when none is left.
-        prune_gone(&mut switcher, |id| state.model.get(id).is_some());
+        prune_gone(&mut switcher, |id| {
+            id == DESKTOP_ENTRY || state.model.get(id).is_some()
+        });
         self.emit_switcher(None, false);
         // The overlay is gone: the next frame must return to scanout / the window beneath it.
         state.request_redraw();
-        if let Some(id) = switcher.order.get(switcher.selected).copied() {
-            apply_command(state, Command::Activate(id));
+        match switcher.order.get(switcher.selected).copied() {
+            Some(DESKTOP_ENTRY) => reveal_desktop(state),
+            Some(id) => {
+                // A window pick leaves the shown desktop first, so its windows come back.
+                leave_desktop(state);
+                apply_command(state, Command::Activate(id));
+            }
+            None => {}
         }
     }
 
@@ -356,18 +401,22 @@ impl Service {
                     .zip(thumbs)
                     .map(|(id, thumb)| {
                         let active = i32::try_from(windows.active_workspace).unwrap_or(-1);
-                        let (title, app_id, minimised, other_workspace) = windows
-                            .windows
-                            .iter()
-                            .find(|window| window.reference.id == *id)
-                            .map_or((String::new(), String::new(), false, false), |window| {
-                                (
-                                    window.title.clone(),
-                                    window.app_id.as_str().to_owned(),
-                                    window.state == WindowState::Minimized,
-                                    !window.sticky && window.workspace.index != active,
-                                )
-                            });
+                        let (title, app_id, minimised, other_workspace) = if *id == DESKTOP_ENTRY {
+                            (DESKTOP_TITLE.to_owned(), String::new(), false, false)
+                        } else {
+                            windows
+                                .windows
+                                .iter()
+                                .find(|window| window.reference.id == *id)
+                                .map_or((String::new(), String::new(), false, false), |window| {
+                                    (
+                                        window.title.clone(),
+                                        window.app_id.as_str().to_owned(),
+                                        window.state == WindowState::Minimized,
+                                        !window.sticky && window.workspace.index != active,
+                                    )
+                                })
+                        };
                         SwitcherEntry {
                             title,
                             app_id,
@@ -474,6 +523,40 @@ mod popup_focus_tests {
     #[test]
     fn without_x_tracking_the_recorded_popup_is_not_reasserted_every_turn() {
         assert!(!popup_focus_needed(Some(0x30), 0x30, false, None));
+    }
+}
+
+#[cfg(test)]
+mod desktop_row_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_row_follows_the_windows_and_needs_one_window() {
+        assert_eq!(switcher_list(vec![]), Vec::<WindowId>::new());
+        assert_eq!(switcher_list(vec![5]), vec![5, DESKTOP_ENTRY]);
+        assert_eq!(switcher_list(vec![5, 6]), vec![5, 6, DESKTOP_ENTRY]);
+    }
+
+    #[test]
+    fn one_window_opens_on_the_desktop_row() {
+        // Forward open selects index 1, which is the Desktop row for a single window.
+        let order = switcher_list(vec![5]);
+        assert_eq!(order[open_selection(order.len(), false)], DESKTOP_ENTRY);
+    }
+
+    #[test]
+    fn desktop_row_never_gets_a_capture_and_survives_pruning() {
+        let queue = capture_queue(&[1, DESKTOP_ENTRY, 3], |_| false);
+        assert_eq!(queue, VecDeque::from([1, 3]));
+        let mut switcher = Switcher {
+            order: vec![10, DESKTOP_ENTRY],
+            selected: 1,
+            pending: VecDeque::from([10]),
+            dirty: vec![10],
+        };
+        prune_gone(&mut switcher, |id| id == DESKTOP_ENTRY);
+        assert_eq!(switcher.order, vec![DESKTOP_ENTRY]);
+        assert_eq!(switcher.selected, 0);
     }
 }
 

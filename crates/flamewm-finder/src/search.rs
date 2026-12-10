@@ -209,37 +209,68 @@ impl PartialOrd for Candidate<'_> {
     }
 }
 
+/// Result of a ranking pass: the displayed hits, and every matching index so the next keystroke can
+/// narrow its scan to them instead of rescoring the whole index.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Ranked {
+    pub hits: Hits,
+    /// All matching index positions, unordered. Empty for the recent-files view.
+    pub matches: Vec<usize>,
+}
+
+/// True when every file matching `next` must also match `prev`, so `prev`'s match set is a valid
+/// candidate pool for `next`. Holds when the filters are identical and every term of `prev` is
+/// still a term of `next` (AND semantics). An empty `prev` is never a pool: its view is not a match set.
+#[must_use]
+pub fn narrows(prev: &Query, next: &Query) -> bool {
+    !prev.is_empty()
+        && prev.types == next.types
+        && prev.scope == next.scope
+        && prev.terms.iter().all(|term| next.terms.contains(term))
+}
+
 /// Ranks the index for `query`. An empty query returns the recent-files view.
 #[must_use]
 pub fn rank(index: &Index, query: &Query, now: i64) -> Hits {
+    rank_pool(index, query, now, None).hits
+}
+
+/// Ranks `query`, scanning only `pool` when given. The pool must be a superset of the true matches
+/// (see [`narrows`]) and must come from the same index revision and the same `now` day, or the
+/// result is wrong. `None` scans the whole index.
+#[must_use]
+pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>) -> Ranked {
     if query.is_empty() {
-        // Recently used documents lead, then the newest files that are not already listed.
+        // Recently used documents lead, then the newest files that are not already listed. A set
+        // replaces the per-item `contains` scan, which was quadratic in the recent list.
+        let mut seen = std::collections::HashSet::with_capacity(index.docs.len());
         let mut indices = index.docs.clone();
-        indices.extend(
-            index
-                .recent
-                .iter()
-                .copied()
-                .filter(|i| !index.docs.contains(i)),
-        );
-        return Hits {
-            total: indices.len(),
-            indices,
+        seen.extend(index.docs.iter().copied());
+        indices.extend(index.recent.iter().copied().filter(|i| seen.insert(*i)));
+        return Ranked {
+            hits: Hits {
+                total: indices.len(),
+                indices,
+            },
+            matches: Vec::new(),
         };
     }
     // Keep only the display limit in a min-heap, so a query over the whole index allocates a few
     // kilobytes instead of one tuple per entry, and sorts the kept matches only.
     let mut best: BinaryHeap<Reverse<Candidate<'_>>> = BinaryHeap::with_capacity(DISPLAY_LIMIT + 1);
-    let mut total = 0usize;
-    for (index, entry) in index.entries.iter().enumerate() {
-        let Some(value) = score(entry, query, now) else {
-            continue;
+    let mut matches = Vec::with_capacity(pool.map_or(0, <[usize]>::len));
+    let mut visit = |pos: usize| {
+        let Some(entry) = index.entries.get(pos) else {
+            return;
         };
-        total += 1;
+        let Some(value) = score(entry, query, now) else {
+            return;
+        };
+        matches.push(pos);
         let candidate = Candidate {
             score: value,
             path: entry.path.as_str(),
-            index,
+            index: pos,
         };
         if best.len() < DISPLAY_LIMIT {
             best.push(Reverse(candidate));
@@ -247,12 +278,20 @@ pub fn rank(index: &Index, query: &Query, now: i64) -> Hits {
             best.pop();
             best.push(Reverse(candidate));
         }
+    };
+    match pool {
+        Some(pool) => pool.iter().copied().for_each(&mut visit),
+        None => (0..index.entries.len()).for_each(&mut visit),
     }
+    let total = matches.len();
     let mut scored: Vec<Candidate<'_>> = best.into_iter().map(|Reverse(item)| item).collect();
     scored.sort_unstable_by(|a, b| b.cmp(a));
-    Hits {
-        total,
-        indices: scored.into_iter().map(|item| item.index).collect(),
+    Ranked {
+        hits: Hits {
+            total,
+            indices: scored.into_iter().map(|item| item.index).collect(),
+        },
+        matches,
     }
 }
 
@@ -532,6 +571,68 @@ mod tests {
         let hits = rank(&idx, &Query::parse("report 2024", "/h"), NOW);
         assert_eq!(hits.total, 1);
         assert_eq!(idx.entries[hits.indices[0]].name(), "report-2024.pdf");
+    }
+
+    #[test]
+    fn narrowed_pool_matches_full_scan_for_every_typed_prefix() {
+        let idx = index(vec![
+            entry("/h/projects/report-2024.pdf", false, NOW),
+            entry("/h/projects/report-2023.pdf", false, NOW - 9_000_000),
+            entry("/h/notes/report draft.txt", false, NOW),
+            entry("/h/notes/quarterly-budget.xlsx", false, 0),
+            entry("/h/projects", true, NOW),
+            entry("/h/projects/x/readme.md", false, NOW),
+        ]);
+        // Each step appends a term, the way typing does: the pool from the previous step must
+        // give exactly the result a full scan gives.
+        let steps = [
+            "r",
+            "re",
+            "report",
+            "report 2024",
+            "report 2024 pdf",
+            "report 202",
+        ];
+        let mut prev: Option<(Query, Vec<usize>)> = None;
+        for text in steps {
+            let query = Query::parse(text, "/h");
+            let full = rank_pool(&idx, &query, NOW, None);
+            let pool = prev
+                .as_ref()
+                .filter(|(old, _)| narrows(old, &query))
+                .map(|(_, matches)| matches.as_slice());
+            let narrowed = rank_pool(&idx, &query, NOW, pool);
+            assert_eq!(narrowed.hits, full.hits, "query {text:?}");
+            let mut a = narrowed.matches.clone();
+            let mut b = full.matches.clone();
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b, "matches for {text:?}");
+            prev = Some((query, full.matches));
+        }
+    }
+
+    #[test]
+    fn narrows_only_when_filters_match_and_terms_are_kept() {
+        let base = Query::parse("report", "/h");
+        assert!(narrows(&base, &Query::parse("report 2024", "/h")));
+        assert!(!narrows(&base, &Query::parse("other 2024", "/h")));
+        assert!(!narrows(&base, &Query::parse("report type:pdf", "/h")));
+        assert!(!narrows(&Query::parse("", "/h"), &base));
+    }
+
+    #[test]
+    fn recent_view_lists_docs_first_without_duplicates() {
+        let mut idx = index(vec![
+            entry("/h/a.txt", false, 0),
+            entry("/h/b.txt", false, 0),
+            entry("/h/c.txt", false, 0),
+        ]);
+        idx.docs = vec![2];
+        idx.recent = vec![0, 2, 1, 0];
+        let hits = rank(&idx, &Query::default(), NOW);
+        assert_eq!(hits.indices, [2, 0, 1]);
+        assert_eq!(hits.total, 3);
     }
 
     #[test]

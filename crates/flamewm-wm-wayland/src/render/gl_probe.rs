@@ -44,10 +44,39 @@ pub(crate) const fn buffer_age_probe_allowed(first_frame_submitted: bool, refuse
     first_frame_submitted && !refused
 }
 
+/// How a pointer-only change reaches the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorPath {
+    /// The cursor sits on the DRM hardware cursor plane: nothing is composited for it. Unchanged.
+    Hardware,
+    /// Software cursor, pointer-only change, primary is direct-scanout: damage only the old and new
+    /// cursor rectangles as a cursor-slice overlay. No scene rebuild and no new primary buffer.
+    OverlayDamage,
+    /// Anything else (scene changed, or a composited primary): the existing path, unchanged.
+    Unchanged,
+}
+
+/// Decide the cursor path for one frame. The hardware plane always wins, so its behaviour is
+/// untouched; the overlay path needs a pointer-only frame over a direct-scanout primary.
+pub(crate) const fn cursor_path(
+    scene_dirty: bool,
+    hardware_cursor: bool,
+    direct_scanout: bool,
+) -> CursorPath {
+    if hardware_cursor {
+        CursorPath::Hardware
+    } else if !scene_dirty && direct_scanout {
+        CursorPath::OverlayDamage
+    } else {
+        CursorPath::Unchanged
+    }
+}
+
 /// Age handed to the damage tracker for one nested frame. A cursor-only frame (no scene rebuild,
 /// no dump, no lock, no colour/magnifier composite) on a damage-capable swap uses 1, which makes
 /// smithay report the moved cursor's old and new rectangles only. Every other frame keeps the
-/// caller's real or fallback age.
+/// caller's real or fallback age. The caller derives `cursor_only_inputs` from [`cursor_path`]:
+/// it is `CursorPath::OverlayDamage` with `damage_swap` as the direct-scanout input.
 pub(crate) const fn frame_age(
     cursor_only_inputs: bool,
     damage_swap: bool,
@@ -57,6 +86,41 @@ pub(crate) const fn frame_age(
         1
     } else {
         fallback_age
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_path_table() {
+        assert_eq!(cursor_path(false, false, true), CursorPath::OverlayDamage);
+        assert_eq!(cursor_path(true, false, true), CursorPath::Unchanged);
+        assert_eq!(cursor_path(false, false, false), CursorPath::Unchanged);
+        assert_eq!(cursor_path(true, false, false), CursorPath::Unchanged);
+        // The hardware plane wins regardless of the other inputs.
+        for scene in [false, true] {
+            for scanout in [false, true] {
+                assert_eq!(cursor_path(scene, true, scanout), CursorPath::Hardware);
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_path_drives_age_one_only_with_damage_swap() {
+        let overlay = cursor_path(false, false, true) == CursorPath::OverlayDamage;
+        assert_eq!(frame_age(overlay, true, 0), 1);
+        assert_eq!(frame_age(overlay, false, 2), 2);
+        let scene = cursor_path(true, false, true) == CursorPath::OverlayDamage;
+        assert_eq!(frame_age(scene, true, 2), 2);
+    }
+
+    #[test]
+    fn buffer_age_probe_needs_a_submitted_frame_and_no_refusal() {
+        assert!(buffer_age_probe_allowed(true, false));
+        assert!(!buffer_age_probe_allowed(false, false));
+        assert!(!buffer_age_probe_allowed(true, true));
     }
 }
 

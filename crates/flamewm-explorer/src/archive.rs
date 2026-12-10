@@ -81,9 +81,184 @@ pub fn default_archive_base(items: &[PathBuf]) -> String {
     }
 }
 
+/// Suffixes the native extractor reads (the archiver's format table). `.rar`, `.jar` and `.deb` stay out.
+const NATIVE_SUFFIXES: &[&str] = &[
+    ".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz",
+    ".tar.zst", ".tzst",
+];
+
+/// Whether the native extractor can open `path`, judged by its file name.
+#[must_use]
+pub fn is_native_archive(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    NATIVE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+}
+
+/// Top-level names an archive writes, from its raw entry paths (the first normal component).
+#[must_use]
+pub fn top_level_names(entries: &[PathBuf]) -> Vec<OsString> {
+    let mut names: Vec<OsString> = entries
+        .iter()
+        .filter_map(|entry| {
+            entry.components().find_map(|part| match part {
+                std::path::Component::Normal(name) => Some(name.to_os_string()),
+                _ => None,
+            })
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Where "Extract here" writes: `dir` itself when no top-level name exists there yet, otherwise a new
+/// folder named after the archive (`<name>`, `<name> (2)`, ...) so no existing file is replaced.
+#[must_use]
+pub fn extract_here_destination(archive: &Path, dir: &Path, top_level: &[OsString]) -> PathBuf {
+    if top_level
+        .iter()
+        .all(|name| dir.join(name).symlink_metadata().is_err())
+    {
+        return dir.to_path_buf();
+    }
+    let name = archive
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let lower = name.to_ascii_lowercase();
+    let cut = NATIVE_SUFFIXES
+        .iter()
+        .filter(|suffix| lower.ends_with(*suffix))
+        .map(|suffix| suffix.len())
+        .max()
+        .unwrap_or(0);
+    let base = name[..name.len() - cut].to_owned();
+    let base = if base.is_empty() {
+        "Extracted".to_owned()
+    } else {
+        base
+    };
+    let first = dir.join(&base);
+    if first.symlink_metadata().is_err() {
+        return first;
+    }
+    (2_u32..=u32::MAX)
+        .map(|n| dir.join(format!("{base} ({n})")))
+        .find(|candidate| candidate.symlink_metadata().is_err())
+        .unwrap_or(first)
+}
+
+/// Extracts every entry of `archive` into its own folder, with the archiver's path-safety and caps.
+/// Encrypted zips fail with a message instead of prompting; no dialog is shown.
+pub fn extract_here(archive: &Path) -> Result<PathBuf, String> {
+    let dir = archive
+        .parent()
+        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+    let entries = flamewm_archiver::list(archive).map_err(|error| error.to_string())?;
+    let paths: Vec<PathBuf> = entries.into_iter().map(|entry| entry.path).collect();
+    let dest = extract_here_destination(archive, &dir, &top_level_names(&paths));
+    flamewm_archiver::extract(
+        archive,
+        &dest,
+        &[],
+        &flamewm_archiver::CancelToken::new(),
+        &mut |_| {},
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_here_is_offered_for_zip_7z_and_tar_family_by_extension() {
+        for name in [
+            "a.zip",
+            "A.ZIP",
+            "b.7z",
+            "c.tar",
+            "d.tar.gz",
+            "e.tgz",
+            "f.tar.bz2",
+            "g.tbz2",
+            "h.tar.xz",
+            "i.txz",
+            "j.tar.zst",
+            "k.tzst",
+        ] {
+            assert!(
+                is_native_archive(Path::new(&format!("/x/{name}"))),
+                "{name}"
+            );
+        }
+        for name in [
+            "a.rar",
+            "a.jar",
+            "a.deb",
+            "a.txt",
+            "zip",
+            "a.zip.txt",
+            "a.gz",
+        ] {
+            assert!(
+                !is_native_archive(Path::new(&format!("/x/{name}"))),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_here_menu_item_is_in_explorer_menu_markup() {
+        let html = include_str!("../../../ui/explorer/explorer.html");
+        assert!(html.contains(r#"id="menu-extracthere""#));
+        assert!(html.contains(r#"data-action="explorer.menu.extracthere""#));
+    }
+
+    #[test]
+    fn top_level_names_use_first_normal_component() {
+        let entries = [
+            PathBuf::from("./docs/a.txt"),
+            PathBuf::from("docs/b.txt"),
+            PathBuf::from("/abs/c.txt"),
+            PathBuf::from("single.txt"),
+        ];
+        assert_eq!(
+            top_level_names(&entries),
+            vec![
+                OsString::from("abs"),
+                OsString::from("docs"),
+                OsString::from("single.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_here_destination_avoids_existing_top_level_names() {
+        let dir = std::env::temp_dir().join(format!("flamewm-extract-here-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("bundle.tar.gz");
+        let names = [OsString::from("notes.txt")];
+        assert_eq!(extract_here_destination(&archive, &dir, &names), dir);
+        std::fs::write(dir.join("notes.txt"), b"keep").unwrap();
+        assert_eq!(
+            extract_here_destination(&archive, &dir, &names),
+            dir.join("bundle")
+        );
+        std::fs::create_dir(dir.join("bundle")).unwrap();
+        assert_eq!(
+            extract_here_destination(&archive, &dir, &names),
+            dir.join("bundle (2)")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ark_is_found_only_as_executable_absolute_path_entry() {

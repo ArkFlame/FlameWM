@@ -21,6 +21,33 @@ pub fn preferred_file_opener(
     ("xdg-open", &[])
 }
 
+/// True when `name` is an executable regular file on `PATH`.
+fn path_has_executable(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        dir.join(name).metadata().is_ok_and(|meta| {
+            use std::os::unix::fs::PermissionsExt;
+            meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        })
+    })
+}
+
+/// The opener is chosen from `PATH` once per session: the binaries do not appear mid-session,
+/// and every open used to stat up to four `PATH` entries per candidate.
+pub(super) fn file_opener() -> (&'static str, &'static [&'static str]) {
+    static OPENER: std::sync::OnceLock<(&'static str, &'static [&'static str])> =
+        std::sync::OnceLock::new();
+    *OPENER.get_or_init(|| preferred_file_opener(path_has_executable))
+}
+
+/// MIME type per lowercase file extension. `xdg-mime query filetype` is a process spawn, and a
+/// repeat open of the same kind of file should not pay it again.
+pub(super) static MIME_BY_EXTENSION: std::sync::Mutex<
+    Option<std::collections::BTreeMap<String, String>>,
+> = std::sync::Mutex::new(None);
+
 /// Window in which an identical `open_target` request is treated as a repeat.
 pub(super) const REPEAT_OPEN_WINDOW: std::time::Duration = std::time::Duration::from_millis(1000);
 /// Most recent `open_target` request, for the repeat guard.
@@ -64,18 +91,7 @@ pub fn open_target(target: &std::ffi::OsStr) -> FlameResult<()> {
     if folder.is_dir() {
         return directory_open::open_directory(folder);
     }
-    let (program, prefix) = preferred_file_opener(|name| {
-        let Some(path) = std::env::var_os("PATH") else {
-            return false;
-        };
-        std::env::split_paths(&path).any(|dir| {
-            let binary = dir.join(name);
-            binary.metadata().is_ok_and(|meta| {
-                use std::os::unix::fs::PermissionsExt;
-                meta.is_file() && meta.permissions().mode() & 0o111 != 0
-            })
-        })
-    });
+    let (program, prefix) = file_opener();
     let mut command = Command::new(program);
     command.args(prefix).arg(target);
     // The desktop provider still resolves and opens the target. MIME metadata
@@ -132,14 +148,34 @@ pub(super) fn startup_identity_for_target(
         }
         format!("x-scheme-handler/{scheme}")
     } else {
-        short_command_output(
-            "xdg-mime",
-            &[
-                std::ffi::OsStr::new("query"),
-                std::ffi::OsStr::new("filetype"),
-                target,
-            ],
-        )?
+        let extension = Path::new(target)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        let known = extension
+            .as_ref()
+            .and_then(|ext| MIME_BY_EXTENSION.lock().ok()?.as_ref()?.get(ext).cloned());
+        match known {
+            Some(mime) => mime,
+            None => {
+                let mime = short_command_output(
+                    "xdg-mime",
+                    &[
+                        std::ffi::OsStr::new("query"),
+                        std::ffi::OsStr::new("filetype"),
+                        target,
+                    ],
+                )?;
+                if let Some(ext) = extension
+                    && let Ok(mut guard) = MIME_BY_EXTENSION.lock()
+                {
+                    guard
+                        .get_or_insert_with(std::collections::BTreeMap::new)
+                        .insert(ext, mime.clone());
+                }
+                mime
+            }
+        }
     };
     let defaults = DEFAULTS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
     let cached = { defaults.lock().ok()?.get(&mime).cloned() };

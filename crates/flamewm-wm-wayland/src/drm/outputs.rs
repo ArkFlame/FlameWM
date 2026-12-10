@@ -793,6 +793,7 @@ pub(super) fn build_output(
         );
     }
     let generation = d.next_surface_generation();
+    let frame_clock = super::frame_clock::FrameClock::new(super::clock_mode(&output));
     Ok(OutputSurface {
         connector: conn,
         crtc,
@@ -817,6 +818,8 @@ pub(super) fn build_output(
         cursor_change: CursorChange::None,
         refresh_token: None,
         last_present: None,
+        frame_clock,
+        flip_epoch: None,
         scanout_rung: Some(rung),
         scanout_hold: ScanoutHysteresis::default(),
         frame_target: None,

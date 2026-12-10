@@ -378,6 +378,7 @@ impl ExplorerApp {
             "paste"=>true,
             "emptytrash"=>in_trash,
             "extract"=>self.ark && self.context_on_entry && !many && selected.is_some_and(is_archive),
+            "extracthere"=>self.context_on_entry && !many && selected.is_some_and(|p|!remote::is_remote(p) && crate::archive::is_native_archive(p)),
             "compress"=>self.ark && self.context_on_entry && selected.is_some(),
             "copy"|"cut"|"trash"|"duplicate"=>self.context_on_entry && selected.is_some(),
             "open"|"openwith"|"rename"|"properties"=>self.context_on_entry && !many && selected.is_some(),
@@ -893,16 +894,21 @@ impl ExplorerApp {
     /// Title, body lines and the four button slots (`None` hides a slot) for an open dialog.
     pub(crate) fn dialog_model(dialog:&Dialog)->(String,Vec<String>,[Option<&'static str>;4]) {
         match dialog {
-            Dialog::Properties{props,size,..}=>(
-                props.path.file_name().unwrap_or(props.path.as_os_str()).to_string_lossy().into_owned(),
-                vec![
+            Dialog::Properties{props,size,..}=>{
+                let mut lines=vec![
                     props.path.display().to_string(),
                     format!("Size: {}",size.map_or("calculating…".to_owned(),flamewm_api::format::human_size)),
+                    format!("Modified: {}",props.modified.map_or("unknown".to_owned(),properties::format_modified)),
                     format!("Permissions: {}",properties::mode_string(props.mode)),
                     format!("Owner: uid {} · group {}",props.uid,props.gid),
-                ],
-                [Some("Edit Permissions"),None,None,Some("Close")],
-            ),
+                ];
+                if let Some(desktop)=&props.desktop {lines.extend(properties::desktop_lines(desktop));}
+                (
+                    props.path.file_name().unwrap_or(props.path.as_os_str()).to_string_lossy().into_owned(),
+                    lines,
+                    [Some("Edit Permissions"),None,None,Some("Close")],
+                )
+            },
             Dialog::Conflicts{count,..}=>(
                 "Items already exist".into(),
                 vec![

@@ -21,6 +21,23 @@ use std::hash::{Hash, Hasher};
 /// Most-recently-focused windows remembered for the switcher order.
 const MRU_LIMIT: usize = 64;
 
+/// Sentinel entry for the virtual Desktop row: X resource id 0 is never a real window. The row is
+/// appended after every real window, has no preview, and selecting it reveals the desktop
+/// (`reveal_desktop`) instead of focusing a window.
+pub(crate) const DESKTOP_ENTRY: Window = 0;
+
+/// Title the shell shows on the Desktop row.
+const DESKTOP_TITLE: &str = "Desktop";
+
+/// The switcher list for `windows` (MRU order): empty when there is no window to show, otherwise
+/// every window followed by the Desktop row, so one window still leaves a target.
+pub(crate) fn switcher_list(mut windows: Vec<Window>) -> Vec<Window> {
+    if !windows.is_empty() {
+        windows.push(DESKTOP_ENTRY);
+    }
+    windows
+}
+
 /// Captures the event loop may run per turn while the switcher is open. One keeps a full-size
 /// window (about 10 ms to read and downscale at 1920x1080) under the 16 ms turn budget.
 pub(crate) const SWITCHER_CAPTURES_PER_TURN: u32 = 1;
@@ -105,6 +122,23 @@ pub(crate) enum KeyboardHold {
 pub(crate) struct Switcher {
     session: Option<Session>,
     hold: KeyboardHold,
+    /// Result of the DAMAGE version query, asked once per WM lifetime instead of once per window.
+    damage_version: Option<bool>,
+}
+
+/// Sends one request per item before reading any reply, so a batch costs one round trip instead
+/// of one per item. `send` returns `None` when the request could not be sent; `read` turns the
+/// cookie into a value. Output order matches `items`.
+pub(crate) fn batch_map<I, S, R>(
+    items: &[I],
+    mut send: impl FnMut(&I) -> Option<S>,
+    mut read: impl FnMut(S) -> Option<R>,
+) -> Vec<Option<R>> {
+    let pending: Vec<Option<S>> = items.iter().map(|item| send(item)).collect();
+    pending
+        .into_iter()
+        .map(|cookie| cookie.and_then(|c| read(c)))
+        .collect()
 }
 
 #[derive(Debug)]
@@ -237,6 +271,38 @@ pub(crate) fn thumb_rgba(width: u32, height: u32, bgrx: &[u8]) -> Option<Vec<u8>
     Some(out)
 }
 
+#[cfg(test)]
+mod desktop_row_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_row_is_last_and_absent_without_windows() {
+        assert!(switcher_list(Vec::new()).is_empty());
+        assert_eq!(switcher_list(vec![0x10]), vec![0x10, DESKTOP_ENTRY]);
+        assert_eq!(
+            switcher_list(vec![0x10, 0x20]),
+            vec![0x10, 0x20, DESKTOP_ENTRY]
+        );
+    }
+
+    #[test]
+    fn one_window_forward_open_lands_on_the_desktop_row() {
+        let mut switcher = Switcher::default();
+        assert!(switcher.open(switcher_list(vec![0x10]), Step::Next));
+        assert_eq!(switcher.commit(), Some(DESKTOP_ENTRY));
+    }
+
+    #[test]
+    fn desktop_row_is_reached_by_stepping_and_wraps() {
+        let mut switcher = Switcher::default();
+        assert!(switcher.open(switcher_list(vec![0x10, 0x20]), Step::Next));
+        switcher.advance(Step::Next);
+        assert_eq!(switcher.view().map(|(_, s)| s), Some(2));
+        switcher.advance(Step::Next);
+        assert_eq!(switcher.commit(), Some(0x10));
+    }
+}
+
 fn closed_signal() -> ControlSignal {
     ControlSignal::WindowSwitcherChanged {
         open: false,
@@ -319,7 +385,7 @@ impl<C: Connection> Wm<'_, C> {
         if self.switcher.is_open() {
             self.switcher.advance(step);
         } else {
-            let windows = self.switcher_candidates()?;
+            let windows = switcher_list(self.switcher_candidates()?);
             if !self.switcher.open(windows, step) {
                 return Ok(());
             }
@@ -339,7 +405,7 @@ impl<C: Connection> Wm<'_, C> {
                 .view()
                 .map(|(windows, _)| windows.to_vec())
                 .unwrap_or_default();
-            for window in listed {
+            for window in listed.into_iter().filter(|w| *w != DESKTOP_ENTRY) {
                 self.watch_switcher_damage(window);
             }
             self.acquire_switcher_keyboard()?;
@@ -419,11 +485,25 @@ impl<C: Connection> Wm<'_, C> {
             self.switcher_signal = Some(closed_signal());
             return;
         };
+        // Every thumbnail's geometry goes out in one batch: one round trip per publish, not one
+        // per window (this runs on every Alt+Tab step).
+        let thumb_count = windows.len().min(MAX_THUMBS);
+        // The Desktop row sends no geometry request: it has no window to read.
+        let geoms = batch_map(
+            &windows[..thumb_count],
+            |window| {
+                (*window != DESKTOP_ENTRY)
+                    .then(|| self.conn.get_geometry(*window).ok())
+                    .flatten()
+            },
+            |cookie| cookie.reply().ok().map(|g| (g.width, g.height)),
+        );
         let mut entries = Vec::with_capacity(windows.len());
         for (index, window) in windows.iter().enumerate() {
             let mut entry = self.switcher_entry(*window);
-            if index < MAX_THUMBS {
-                entry.thumb = self.switcher_thumb(*window);
+            if index < thumb_count && *window != DESKTOP_ENTRY {
+                let geom = geoms.get(index).copied().flatten();
+                entry.thumb = self.switcher_thumb(*window, geom);
             }
             entries.push(entry);
         }
@@ -437,6 +517,15 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     fn switcher_entry(&self, window: Window) -> SwitcherEntry {
+        if window == DESKTOP_ENTRY {
+            return SwitcherEntry {
+                title: DESKTOP_TITLE.to_owned(),
+                app_id: String::new(),
+                thumb: None,
+                minimised: false,
+                other_workspace: false,
+            };
+        }
         match self.clients.get(&window) {
             Some(state) => SwitcherEntry {
                 title: state.title.to_string(),
@@ -456,13 +545,17 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     /// Ready preview for `window`, or `None` (and a capture is queued). Never reads pixels here:
-    /// only the geometry round trip, which yields the cache key's size.
-    fn switcher_thumb(&mut self, window: Window) -> Option<SwitcherThumb> {
-        let geom = self.conn.get_geometry(window).ok()?.reply().ok()?;
+    /// `geom` is the batched geometry read (width, height), which yields the cache key's size.
+    fn switcher_thumb(
+        &mut self,
+        window: Window,
+        geom: Option<(u16, u16)>,
+    ) -> Option<SwitcherThumb> {
+        let (src_w, src_h) = geom?;
         let key = ThumbKey {
             window,
-            src_w: u32::from(geom.width),
-            src_h: u32::from(geom.height),
+            src_w: u32::from(src_w),
+            src_h: u32::from(src_h),
         };
         let Some((w, h, px)) = self.switcher_thumbs.request(key) else {
             self.switcher_previews.forget(window);
@@ -497,10 +590,17 @@ impl<C: Connection> Wm<'_, C> {
         let Ok(id) = self.conn.generate_id() else {
             return;
         };
-        let version_ok = damage::query_version(&self.conn, 1, 1)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .is_some();
+        let version_ok = match self.switcher.damage_version {
+            Some(known) => known,
+            None => {
+                let known = damage::query_version(&self.conn, 1, 1)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .is_some();
+                self.switcher.damage_version = Some(known);
+                known
+            }
+        };
         if version_ok
             && damage::create(&self.conn, id, window, damage::ReportLevel::NON_EMPTY).is_ok()
         {
@@ -591,9 +691,16 @@ impl<C: Connection> Wm<'_, C> {
     pub(super) fn switcher_commit(&mut self) -> Result<(), ReplyError> {
         let target = self.switcher.commit();
         self.end_switcher_session()?;
+        if target == Some(DESKTOP_ENTRY) {
+            return self.reveal_desktop();
+        }
         let Some(target) = target.filter(|target| self.clients.contains_key(target)) else {
             return Ok(());
         };
+        // A window pick leaves a shown desktop first, so the windows it hid come back.
+        if self.show_desktop.is_shown() {
+            self.toggle_show_desktop()?;
+        }
         let others: Vec<Window> = self
             .fullscreen_clients()
             .into_iter()
@@ -613,6 +720,16 @@ impl<C: Connection> Wm<'_, C> {
             self.restore_minimized(target)?;
         }
         self.focus(target)
+    }
+
+    /// Desktop row: shows the desktop through the reversible show-desktop toggle, which hides the
+    /// visible windows and keeps them for the next window pick. Nothing is closed. A desktop that
+    /// is already shown stays shown.
+    fn reveal_desktop(&mut self) -> Result<(), ReplyError> {
+        if self.show_desktop.is_shown() {
+            return Ok(());
+        }
+        self.toggle_show_desktop()
     }
 
     /// Escape: closes the overlay and leaves focus where it was.
@@ -647,6 +764,46 @@ impl<C: Connection> Wm<'_, C> {
 mod tests {
     use super::*;
     use flamewm_x11_desktop::shortcuts::{MOD_CONTROL, MOD_SHIFT};
+
+    #[test]
+    fn batch_map_sends_everything_before_reading_anything() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let items = [1u32, 2, 3];
+        let out = batch_map(
+            &items,
+            |&i| {
+                log.borrow_mut().push(format!("send{i}"));
+                Some(i * 10)
+            },
+            |cookie| {
+                log.borrow_mut().push(format!("read{cookie}"));
+                Some(cookie + 1)
+            },
+        );
+        assert_eq!(out, vec![Some(11), Some(21), Some(31)]);
+        assert_eq!(
+            log.into_inner(),
+            vec!["send1", "send2", "send3", "read10", "read20", "read30"]
+        );
+    }
+
+    #[test]
+    fn batch_map_keeps_failed_sends_as_none_in_order() {
+        let items = [1u32, 2, 3];
+        let out = batch_map(
+            &items,
+            |&i| (i != 2).then_some(i),
+            |c| (c != 3).then_some(c * 2),
+        );
+        assert_eq!(out, vec![Some(2), None, None]);
+    }
+
+    #[test]
+    fn batch_map_of_nothing_is_nothing() {
+        let items: [u32; 0] = [];
+        let out: Vec<Option<u32>> = batch_map(&items, |_| Some(0u32), |c| Some(c));
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn mru_touch_moves_to_front_without_duplicates() {

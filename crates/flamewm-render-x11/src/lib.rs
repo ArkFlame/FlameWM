@@ -43,6 +43,7 @@ use flamewm_render_core::RuntimeDocument;
 pub use flamewm_render_core::{ActionEvent, ActionPhase, ControllerEvent};
 
 mod app;
+pub use app::live_backdrop::set_live_backdrop_paused;
 mod config;
 mod external_decoration;
 mod external_drawable;

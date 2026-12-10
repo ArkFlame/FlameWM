@@ -1215,6 +1215,10 @@ impl State {
 
     /// Fullscreen on or off for `id` on the output the window sits on (keyboard and shortcut paths).
     pub fn set_fullscreen_id(&mut self, id: crate::model::WindowId, on: bool) {
+        if self.x11_window(id).is_some() {
+            self.x11_fullscreen_request(id, on);
+            return;
+        }
         self.set_fullscreen_requested(id, None, on);
     }
 
@@ -1228,8 +1232,9 @@ impl State {
         on: bool,
     ) {
         let (owner, output) = self.fullscreen_target(id, requested);
-        // An idempotent request (already fullscreen at this output size) changes nothing, so it
-        // must not re-read Dock struts or send another configure.
+        // An idempotent request (already fullscreen at this output size) or a refused one (zero-sized
+        // output) changes nothing, so it must not re-read Dock struts or re-apply the lease. It still
+        // owes the client a configure for the newest request: a game waiting for it would stall.
         if !self.model.set_fullscreen_on(
             id,
             Some(owner.as_str()),
@@ -1237,6 +1242,7 @@ impl State {
             on,
             crate::model::FullscreenIntent::Requested,
         ) {
+            self.answer_geometry_request(id);
             return;
         }
         self.refresh_dock_struts();
@@ -1256,12 +1262,17 @@ impl State {
         id: crate::model::WindowId,
         requested: Option<&str>,
     ) -> (String, crate::model::Rect) {
-        let name = match requested {
-            Some(name) if self.layout_outputs.iter().any(|known| known == name) => name,
-            _ => self.window_output_name(id),
-        };
-        (name.to_owned(), self.output_rect_on(name))
+        let name = resolve_fullscreen_output(requested, &self.layout_outputs)
+            .map_or_else(|| self.window_output_name(id).to_owned(), str::to_owned);
+        let rect = self.output_rect_on(&name);
+        (name, rect)
     }
+}
+
+/// Output a fullscreen request lands on: the requested name when it is a live output, else `None`
+/// so the caller falls back to the window's own output. Pure so the fallback rule is unit-tested.
+fn resolve_fullscreen_output<'a>(requested: Option<&'a str>, live: &[String]) -> Option<&'a str> {
+    requested.filter(|name| live.iter().any(|known| known.as_str() == *name))
 }
 
 delegate_xdg_shell!(State);
@@ -1693,6 +1704,37 @@ fn toplevel_facts(surface: &ToplevelSurface) -> ToplevelFacts {
             })
             .unwrap_or_default()
     })
+}
+
+#[cfg(test)]
+mod fullscreen_output_tests {
+    use super::resolve_fullscreen_output;
+
+    fn live() -> Vec<String> {
+        vec!["DP-1".to_owned(), "HDMI-A-1".to_owned()]
+    }
+
+    /// No output named (the shortcut path and clients passing NULL): the window's own output wins.
+    #[test]
+    fn missing_output_falls_back_to_window_output() {
+        assert_eq!(resolve_fullscreen_output(None, &live()), None);
+    }
+
+    /// A game naming a live monitor gets that monitor, not the window's current one.
+    #[test]
+    fn live_named_output_is_honoured() {
+        assert_eq!(
+            resolve_fullscreen_output(Some("HDMI-A-1"), &live()),
+            Some("HDMI-A-1")
+        );
+    }
+
+    /// A stale or unplugged output name is ignored rather than guessed at.
+    #[test]
+    fn unknown_output_falls_back_to_window_output() {
+        assert_eq!(resolve_fullscreen_output(Some("DP-9"), &live()), None);
+        assert_eq!(resolve_fullscreen_output(Some("DP-1"), &[]), None);
+    }
 }
 
 #[cfg(test)]

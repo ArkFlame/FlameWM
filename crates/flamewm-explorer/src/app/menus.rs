@@ -126,6 +126,33 @@ impl ExplorerApp {
         }
     }
 
+    /// "Extract here": runs the native extractor on a worker with no dialog; the UI hears the outcome
+    /// through `WorkerResult::ExtractedHere`.
+    pub(crate) fn start_extract_here(&mut self,archive:PathBuf) {
+        let Some((tx,mut wake))=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?))) else {
+            self.model.status="Extract unavailable".into();
+            return;
+        };
+        let name=archive.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.model.status=format!("Extracting {name}…");
+        aux_pool().submit(move||{
+            let outcome=crate::archive::extract_here(&archive);
+            if tx.send(WorkerResult::ExtractedHere(outcome)).is_ok() {let _=wake.write_all(&[1]);}
+        });
+    }
+
+    /// Reports the finished extraction and refreshes the folder so the extracted files appear.
+    pub(crate) fn extract_here_finished(&mut self,outcome:Result<PathBuf,String>) {
+        match outcome {
+            Ok(dest)=>{
+                let name=dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                self.model.status=format!("Extracted to {name}");
+                self.scan();
+            },
+            Err(error)=>self.model.status=format!("Extract failed: {error}"),
+        }
+    }
+
     pub(crate) fn compress_selected(&mut self) {
         let paths=self.selected_files();
         if paths.is_empty() {return;}
@@ -153,7 +180,7 @@ impl ExplorerApp {
         }
         let selected=self.selected();
         let paths=self.selected_files();
-        if paths.len()>1 && ["open","openwith","rename","properties","extract"].contains(&cmd) {
+        if paths.len()>1 && ["open","openwith","rename","properties","extract","extracthere"].contains(&cmd) {
             self.model.status="Select one item for this action".into();
             self.context=None;
             return;
@@ -194,6 +221,7 @@ impl ExplorerApp {
             "trash"=>self.request_trash(paths),
             "terminal"=>{let directory=self.target_directory();self.spawn_terminal(directory);},
             "compress"=>self.compress_selected(),
+            "extracthere"=>if let Some(path)=selected {self.start_extract_here(path)},
             "extract"=>if let Some(path)=selected.as_deref() {
                 // Ark opens a destination dialog; no implicit overwrites in Explorer.
                 self.spawn_ark(&["--batch","--dialog"],path);

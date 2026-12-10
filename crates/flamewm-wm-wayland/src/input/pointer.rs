@@ -9,7 +9,8 @@ use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
 use smithay::utils::Serial;
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
 
-use crate::cursor_warp::{inside_surface, warp_accepted};
+use crate::cursor_warp::{local_inside, warp_accepted};
+use crate::state::RelativeCoalescer;
 
 /// Scroll events accumulated until the end of one event-loop turn (jay `PendingScroll`).
 /// `AxisFrame::value` accumulates but `v120` overwrites, so steps are summed explicitly.
@@ -708,6 +709,34 @@ impl State {
         Point::from(client)
     }
 
+    /// The surface-to-output frame of managed window `id`: `(origin, stretch, extent)`, where `origin`
+    /// is where client (0,0) lands, `stretch` the scale (`None` for 1:1) and `extent` the client area
+    /// in client units. Taken from the canonical placement that pointer focus uses (`client_origin`,
+    /// `on_client_area`), so warps and lock hints cannot disagree with hit testing. A fitted, centred
+    /// or letterboxed client has its origin offset from the window rect; that offset is the point.
+    pub(crate) fn window_surface_frame(
+        &self,
+        id: WindowId,
+    ) -> Option<((f64, f64), Option<(f64, f64)>, (f64, f64))> {
+        let rect = self.model.get(id)?.rect;
+        Some(match self.window_placement(id) {
+            Some(placement) => {
+                let stretch = placement.stretch();
+                let origin = placement.origin();
+                let extent = placement.bounds().map_or(
+                    (f64::from(rect.w) / stretch.0, f64::from(rect.h) / stretch.1),
+                    |bounds| (bounds.w, bounds.h),
+                );
+                ((origin.x, origin.y), Some(stretch), extent)
+            }
+            None => (
+                (f64::from(rect.x), f64::from(rect.y)),
+                None,
+                (f64::from(rect.w), f64::from(rect.h)),
+            ),
+        })
+    }
+
     /// Called by the `PointerConstraintsHandler::new_constraint` hook for every constraint a client
     /// creates, focused or not: a constraint on an unfocused surface must still be found later.
     pub(crate) fn note_pointer_constraint(&mut self, surface: &WlSurface) {
@@ -745,31 +774,45 @@ impl State {
             .and_then(|(surface, motion)| (motion == MotionConstraint::Locked).then_some(surface))
     }
 
-    /// One libinput report, delivered at device rate. Relative motion goes to the pointer's focused
-    /// surface now, whatever its constraint: zwp_relative_pointer_v1 is independent of lock and
-    /// confine. Returns `true` when a lock holds the cursor, so the caller must not queue the report
-    /// for the absolute cursor path (the cursor does not move under a lock). A locked report also
-    /// advances the raw position without clamping to the output, so a game sees every count.
+    /// One libinput report, delivered at device rate. The report joins the relative batch and is not
+    /// sent here: `flush_relative_motion` sends the batch once per frame, before the paint and before
+    /// any non-motion input. A locked report also advances the raw position without clamping to the
+    /// output, so a game sees every count when the batch is flushed.
     pub(crate) fn on_device_report(
         &mut self,
         delta: Point<f64, Logical>,
         unaccel: Point<f64, Logical>,
         time: u32,
-    ) -> bool {
-        let constrained = self.motion_constraint();
-        let locked = matches!(constrained, Some((_, MotionConstraint::Locked)));
-        if locked {
+    ) {
+        if matches!(
+            self.motion_constraint(),
+            Some((_, MotionConstraint::Locked))
+        ) {
             self.raw_pointer = locked_raw_step(self.raw_pointer, delta);
         }
-        let focus = constrained.map(|(surface, _)| surface).or_else(|| {
-            self.seat
-                .get_pointer()
-                .and_then(|pointer| pointer.current_focus())
-        });
+        self.relative_motion
+            .push((delta.x, delta.y), (unaccel.x, unaccel.y), time);
+    }
+
+    /// Sends the pending relative batch to the focused surface as one `relative_motion` plus frame.
+    /// Relative motion goes to the focus whatever its constraint (zwp_relative_pointer_v1 is
+    /// independent of lock and confine). A no-op when nothing is pending; with no focus the batch has
+    /// no recipient and is dropped, as an unfocused report always was.
+    pub(crate) fn flush_relative_motion(&mut self) {
+        let Some(((dx, dy), (ux, uy), time)) = self.relative_motion.take() else {
+            return;
+        };
+        let focus = self
+            .motion_constraint()
+            .map(|(surface, _)| surface)
+            .or_else(|| {
+                self.seat
+                    .get_pointer()
+                    .and_then(|pointer| pointer.current_focus())
+            });
         if let Some(surface) = focus {
-            self.send_relative_motion(&surface, delta, unaccel, time);
+            self.send_relative_motion(&surface, Point::from((dx, dy)), Point::from((ux, uy)), time);
         }
-        locked
     }
 
     /// Whether a pointer lock is active on the focused surface. The DRM path uses it to skip the
@@ -806,16 +849,15 @@ impl State {
         let Some(id) = self.window_for_surface(&surface) else {
             return;
         };
-        let Some(rect) = self.model.get(id).map(|window| window.rect) else {
+        let Some((origin, stretch, extent)) = self.window_surface_frame(id) else {
             return;
         };
-        let stretch = self.window_stretch(id);
         let focused = seat_pointer.current_focus().as_ref() == Some(&surface);
-        let inside = inside_surface(pos, (rect.w, rect.h), stretch);
+        let inside = local_inside(pos, extent);
         if !warp_accepted(seat_pointer.last_enter(), serial, focused, inside) {
             return;
         }
-        let (x, y) = super::capture::hint_output_point((pos.x, pos.y), rect, stretch);
+        let (x, y) = super::capture::placed_output_point((pos.x, pos.y), origin, stretch, extent);
         let location = Point::from((x, y));
         self.pointer = location;
         self.raw_pointer = location;
@@ -1050,11 +1092,11 @@ impl State {
         let Some(id) = self.window_for_surface(surface) else {
             return false;
         };
-        let Some(rect) = self.model.get(id).map(|window| window.rect) else {
+        let Some((origin, stretch, extent)) = self.window_surface_frame(id) else {
             return false;
         };
-        let stretch = self.window_placement(id).map(|p| p.stretch());
-        let (px, py) = super::capture::hint_output_point((hint.x, hint.y), rect, stretch);
+        let (px, py) =
+            super::capture::placed_output_point((hint.x, hint.y), origin, stretch, extent);
         let location = Point::from((px, py));
         self.pointer = location;
         self.raw_pointer = location;
@@ -1909,6 +1951,50 @@ mod constraint_gate_tests {
         let mut recorded = vec![5];
         prune_constraint_surfaces(&mut recorded, |_| true);
         assert_eq!(recorded, vec![5]);
+    }
+}
+
+#[cfg(test)]
+mod relative_coalescer_tests {
+    use super::RelativeCoalescer;
+
+    #[test]
+    fn empty_coalescer_flushes_nothing() {
+        let mut coalescer = RelativeCoalescer::default();
+        assert_eq!(coalescer.take(), None);
+    }
+
+    #[test]
+    fn batch_keeps_every_count_of_a_high_rate_burst() {
+        // 8000 Hz for one millisecond: 8 reports of one count each, plus a second axis.
+        let mut coalescer = RelativeCoalescer::default();
+        for step in 0..8 {
+            coalescer.push((1.0, -2.0), (1.0, -2.0), 100 + step);
+        }
+        let (delta, unaccel, time) = coalescer.take().expect("pending batch");
+        assert_eq!(delta, (8.0, -16.0));
+        assert_eq!(unaccel, (8.0, -16.0));
+        assert_eq!(time, 107, "the batch carries the newest report's time");
+    }
+
+    #[test]
+    fn unaccelerated_sum_is_independent_of_the_accelerated_one() {
+        let mut coalescer = RelativeCoalescer::default();
+        coalescer.push((3.0, 0.0), (1.0, 0.0), 1);
+        coalescer.push((5.0, 0.0), (2.0, 0.0), 2);
+        let (delta, unaccel, _) = coalescer.take().expect("pending batch");
+        assert_eq!(delta, (8.0, 0.0));
+        assert_eq!(unaccel, (3.0, 0.0));
+    }
+
+    #[test]
+    fn take_empties_the_batch() {
+        let mut coalescer = RelativeCoalescer::default();
+        coalescer.push((4.0, 4.0), (4.0, 4.0), 9);
+        assert!(coalescer.take().is_some());
+        assert_eq!(coalescer.take(), None);
+        coalescer.push((1.0, 0.0), (1.0, 0.0), 10);
+        assert_eq!(coalescer.take().map(|(d, _, _)| d), Some((1.0, 0.0)));
     }
 }
 

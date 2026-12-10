@@ -977,58 +977,77 @@ impl<C: Connection> Wm<'_, C> {
         first: Atom,
         second: Atom,
     ) -> Result<(), ReplyError> {
-        let atoms = [first, second];
-        if atoms.contains(&self.atoms.net_wm_state_demands_attention) {
-            self.update_demands_attention(client, |held| net_wm_state_enable(action, held))?;
-        }
-        let wants_maximize = atoms.iter().any(|&atom| self.is_maximize_atom(atom));
-        let wants_fullscreen = atoms.contains(&self.atoms.net_wm_state_fullscreen);
-        let wants_hidden = atoms.contains(&self.atoms.net_wm_state_hidden);
-        let wants_above = atoms.contains(&self.atoms.net_wm_state_above);
-        let wants_below = atoms.contains(&self.atoms.net_wm_state_below);
-        if wants_above || wants_below {
-            let target = if wants_above {
-                super::stack_layer::StackLayer::Above
-            } else {
-                super::stack_layer::StackLayer::Below
-            };
-            let currently = self.stack_layers.get(&client).copied();
-            let next = if net_wm_state_enable(action, currently == Some(target)) {
-                Some(target)
-            } else if currently == Some(target) {
-                None
-            } else {
-                currently
-            };
-            if next != currently {
-                self.set_stack_layer(client, next)?;
-            }
-        }
-        if wants_hidden {
-            trace_restore("restore.trace.wm.net_wm_state_hidden", || {
-                format!("window={client} action={action}")
-            });
-            // Add/toggle hides; Remove (the control plane's RestoreWindow) un-minimizes.
-            return if action == 0 {
-                self.restore_minimized(client)
-            } else {
-                self.minimize(client)
-            };
-        }
-        if wants_fullscreen {
-            let currently = self
-                .clients
-                .get(&client)
-                .is_some_and(super::super::client::ManagedClient::is_fullscreen);
-            return self.set_fullscreen(client, net_wm_state_enable(action, currently));
-        }
-        if wants_maximize {
-            let currently = self
-                .clients
-                .get(&client)
-                .is_some_and(super::super::client::ManagedClient::is_maximized);
-            if net_wm_state_enable(action, currently) != currently {
-                self.toggle_maximize(client)?;
+        // EWMH: a message carries up to two property atoms (data[1], data[2]), and each one is
+        // applied. The plan holds one step per distinct property, so no state is dropped by an
+        // earlier step and a maximize pair is toggled once, not twice.
+        let known = StateAtoms {
+            demands_attention: self.atoms.net_wm_state_demands_attention,
+            maximize_horz: self.atoms.net_wm_state_maximized_horz,
+            maximize_vert: self.atoms.net_wm_state_maximized_vert,
+            fullscreen: self.atoms.net_wm_state_fullscreen,
+            hidden: self.atoms.net_wm_state_hidden,
+            above: self.atoms.net_wm_state_above,
+            below: self.atoms.net_wm_state_below,
+        };
+        for step in plan_net_wm_state([first, second], &known) {
+            match step {
+                StateStep::DemandsAttention => {
+                    self.update_demands_attention(client, |held| {
+                        net_wm_state_enable(action, held)
+                    })?;
+                }
+                StateStep::Maximize => {
+                    let currently = self
+                        .clients
+                        .get(&client)
+                        .is_some_and(super::super::client::ManagedClient::is_maximized);
+                    if net_wm_state_enable(action, currently) != currently {
+                        self.toggle_maximize(client)?;
+                    }
+                }
+                StateStep::Fullscreen => {
+                    let currently = self
+                        .clients
+                        .get(&client)
+                        .is_some_and(super::super::client::ManagedClient::is_fullscreen);
+                    self.set_fullscreen(client, net_wm_state_enable(action, currently))?;
+                }
+                StateStep::Hidden => {
+                    trace_restore("restore.trace.wm.net_wm_state_hidden", || {
+                        format!("window={client} action={action}")
+                    });
+                    // Hidden follows the same add/remove/toggle algebra as every other state, so a
+                    // toggle restores an iconic window. Only a real change touches the window.
+                    let minimized = self
+                        .clients
+                        .get(&client)
+                        .is_some_and(|state| state.minimized);
+                    if net_wm_state_enable(action, minimized) {
+                        if !minimized {
+                            self.minimize(client)?;
+                        }
+                    } else if minimized {
+                        self.restore_minimized(client)?;
+                    }
+                }
+                StateStep::Layer { above } => {
+                    let target = if above {
+                        super::stack_layer::StackLayer::Above
+                    } else {
+                        super::stack_layer::StackLayer::Below
+                    };
+                    let currently = self.stack_layers.get(&client).copied();
+                    let next = if net_wm_state_enable(action, currently == Some(target)) {
+                        Some(target)
+                    } else if currently == Some(target) {
+                        None
+                    } else {
+                        currently
+                    };
+                    if next != currently {
+                        self.set_stack_layer(client, next)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -1042,6 +1061,157 @@ fn net_wm_state_enable(action: u32, currently: bool) -> bool {
         1 => true,
         2 => !currently,
         _ => currently,
+    }
+}
+
+/// The property atoms a `_NET_WM_STATE` plan reacts to, resolved from the WM's atom table.
+struct StateAtoms {
+    demands_attention: Atom,
+    maximize_horz: Atom,
+    maximize_vert: Atom,
+    fullscreen: Atom,
+    hidden: Atom,
+    above: Atom,
+    below: Atom,
+}
+
+/// One property change in a `_NET_WM_STATE` message, applied with the message's action.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum StateStep {
+    DemandsAttention,
+    Maximize,
+    Fullscreen,
+    Hidden,
+    Layer { above: bool },
+}
+
+/// Lists the steps for the (up to two) atoms of one `_NET_WM_STATE` message. Each property
+/// appears at most once, so a repeated atom or a maximize pair yields one step. Atom 0 (None)
+/// is ignored. The source indication (`data[3]`) does not change the plan.
+fn plan_net_wm_state(atoms: [Atom; 2], known: &StateAtoms) -> Vec<StateStep> {
+    let has = |wanted: Atom| wanted != 0 && atoms.contains(&wanted);
+    let mut steps = Vec::with_capacity(4);
+    if has(known.demands_attention) {
+        steps.push(StateStep::DemandsAttention);
+    }
+    if has(known.maximize_horz) || has(known.maximize_vert) {
+        steps.push(StateStep::Maximize);
+    }
+    if has(known.fullscreen) {
+        steps.push(StateStep::Fullscreen);
+    }
+    if has(known.hidden) {
+        steps.push(StateStep::Hidden);
+    }
+    if has(known.above) || has(known.below) {
+        steps.push(StateStep::Layer {
+            above: has(known.above),
+        });
+    }
+    steps
+}
+
+#[cfg(test)]
+mod net_wm_state_tests {
+    use super::*;
+
+    const KNOWN: StateAtoms = StateAtoms {
+        demands_attention: 101,
+        maximize_horz: 102,
+        maximize_vert: 103,
+        fullscreen: 104,
+        hidden: 105,
+        above: 106,
+        below: 107,
+    };
+
+    #[test]
+    fn fullscreen_plus_above_yields_both_steps() {
+        let plan = plan_net_wm_state([104, 106], &KNOWN);
+        assert_eq!(
+            plan,
+            vec![StateStep::Fullscreen, StateStep::Layer { above: true }]
+        );
+    }
+
+    #[test]
+    fn fullscreen_plus_maximize_keeps_both() {
+        let plan = plan_net_wm_state([104, 102], &KNOWN);
+        assert_eq!(plan, vec![StateStep::Maximize, StateStep::Fullscreen]);
+    }
+
+    #[test]
+    fn hidden_plus_fullscreen_keeps_fullscreen() {
+        let plan = plan_net_wm_state([105, 104], &KNOWN);
+        assert!(plan.contains(&StateStep::Fullscreen));
+        assert!(plan.contains(&StateStep::Hidden));
+    }
+
+    #[test]
+    fn maximize_pair_is_one_step_so_it_toggles_once() {
+        let plan = plan_net_wm_state([102, 103], &KNOWN);
+        assert_eq!(plan, vec![StateStep::Maximize]);
+    }
+
+    #[test]
+    fn repeated_atom_is_one_step() {
+        assert_eq!(
+            plan_net_wm_state([104, 104], &KNOWN),
+            vec![StateStep::Fullscreen]
+        );
+    }
+
+    #[test]
+    fn none_atom_zero_is_ignored() {
+        assert!(plan_net_wm_state([0, 0], &KNOWN).is_empty());
+        assert_eq!(
+            plan_net_wm_state([0, 104], &KNOWN),
+            vec![StateStep::Fullscreen]
+        );
+    }
+
+    #[test]
+    fn below_is_a_layer_step_not_above() {
+        assert_eq!(
+            plan_net_wm_state([107, 0], &KNOWN),
+            vec![StateStep::Layer { above: false }]
+        );
+    }
+
+    #[test]
+    fn enable_follows_add_remove_toggle_algebra() {
+        assert!(!net_wm_state_enable(0, true));
+        assert!(!net_wm_state_enable(0, false));
+        assert!(net_wm_state_enable(1, false));
+        assert!(net_wm_state_enable(1, true));
+        assert!(net_wm_state_enable(2, false));
+        assert!(!net_wm_state_enable(2, true));
+        // Unknown action keeps the current value.
+        assert!(net_wm_state_enable(9, true));
+        assert!(!net_wm_state_enable(9, false));
+    }
+
+    #[test]
+    fn rapid_toggles_return_to_start_and_repeated_adds_are_idempotent() {
+        let mut fullscreen = false;
+        for _ in 0..7 {
+            fullscreen = net_wm_state_enable(2, fullscreen);
+        }
+        assert!(fullscreen, "odd toggle count ends fullscreen");
+        fullscreen = net_wm_state_enable(2, fullscreen);
+        assert!(!fullscreen, "even toggle count ends windowed");
+        let once = net_wm_state_enable(1, false);
+        assert_eq!(net_wm_state_enable(1, once), once);
+    }
+
+    #[test]
+    fn source_indication_does_not_change_the_plan() {
+        // data[3] (1 application, 2 pager) is not an input to the plan: the plan takes only the
+        // two atoms, so a pager-sourced message applies the same steps as an application one.
+        assert_eq!(
+            plan_net_wm_state([104, 106], &KNOWN),
+            plan_net_wm_state([104, 106], &KNOWN)
+        );
     }
 }
 

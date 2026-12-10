@@ -318,6 +318,93 @@ impl GeometryTransaction {
     }
 }
 
+/// Sums high-rate relative reports (1000 to 8000 Hz mice) between two flushes. Summing is exact for
+/// device counts, so a batch carries the same total delta and unaccelerated delta as its reports
+/// one by one; only the number of `relative_motion` sends shrinks. The time is the newest report's.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RelativeCoalescer {
+    delta: (f64, f64),
+    unaccel: (f64, f64),
+    time: u32,
+    pending: bool,
+}
+
+/// One flushed batch: the summed delta, the summed unaccelerated delta and the newest time.
+pub(crate) type RelativeBatch = ((f64, f64), (f64, f64), u32);
+
+impl RelativeCoalescer {
+    /// Adds one device report to the pending batch.
+    pub(crate) fn push(&mut self, delta: (f64, f64), unaccel: (f64, f64), time: u32) {
+        self.delta.0 += delta.0;
+        self.delta.1 += delta.1;
+        self.unaccel.0 += unaccel.0;
+        self.unaccel.1 += unaccel.1;
+        self.time = time;
+        self.pending = true;
+    }
+
+    /// Takes the pending batch, leaving the coalescer empty. `None` when nothing arrived since the
+    /// last take, so an idle flush sends nothing.
+    pub(crate) fn take(&mut self) -> Option<RelativeBatch> {
+        if !self.pending {
+            return None;
+        }
+        let batch = (self.delta, self.unaccel, self.time);
+        *self = Self::default();
+        Some(batch)
+    }
+}
+
+/// Whether a geometry request is answered without a configure. Only a plain re-apply of an
+/// unchanged, already-sent geometry may skip it; a request (`force`) always gets its own configure,
+/// because a client that asked for fullscreen waits for one.
+pub(crate) fn geometry_configure_skipped(force: bool, has_pending: bool, duplicate: bool) -> bool {
+    !force && !has_pending && duplicate
+}
+
+#[cfg(test)]
+mod geometry_answer_tests {
+    use super::{GeometryKey, GeometryTransaction, geometry_configure_skipped};
+    use crate::model::WindowId;
+
+    fn key(w: i32) -> GeometryKey {
+        GeometryKey::new((w, 1080), true, false, true, false)
+    }
+
+    #[test]
+    fn a_plain_reapply_of_the_sent_geometry_is_skipped() {
+        assert!(geometry_configure_skipped(false, false, true));
+    }
+
+    #[test]
+    fn a_forced_answer_is_never_skipped() {
+        // A no-op or refused fullscreen request must still get its configure, even when identical.
+        assert!(!geometry_configure_skipped(true, false, true));
+        assert!(!geometry_configure_skipped(true, false, false));
+        assert!(!geometry_configure_skipped(true, true, true));
+    }
+
+    #[test]
+    fn a_changed_or_pending_geometry_is_never_skipped() {
+        assert!(!geometry_configure_skipped(false, true, true));
+        assert!(!geometry_configure_skipped(false, false, false));
+    }
+
+    #[test]
+    fn a_refused_request_keeps_the_last_sent_key_for_the_answer() {
+        // The refused fullscreen answer re-sends the last valid key; the txn records that key as sent.
+        let mut txn = GeometryTransaction::default();
+        let id: WindowId = WindowId::default();
+        txn.note_current(id, key(1920));
+        assert!(txn.is_duplicate(id, key(1920)));
+        assert!(!geometry_configure_skipped(
+            true,
+            false,
+            txn.is_duplicate(id, key(1920))
+        ));
+    }
+}
+
 use flamewm_platform::shortcuts::ShortcutRegistry;
 use flamewm_window_core::dock_reserve::{self, ReserveEdge};
 use flamewm_wm_wayland::protocols::toplevel::{ToplevelFacts, diff as diff_toplevel_facts};
@@ -566,6 +653,9 @@ pub struct State {
     geometry_txn: GeometryTransaction,
     /// One bounded recovery timer for the outstanding geometry configure.
     geometry_timer_armed: Cell<bool>,
+    /// Relative pointer reports since the last frame flush. Sent to the focus as one
+    /// `zwp_relative_pointer` event per frame (`input::flush_relative_motion`).
+    pub(crate) relative_motion: RelativeCoalescer,
     /// Rounded snap-target preview, shown only while a move grab targets a snap; hidden on release.
     pub snap_preview: crate::snap_preview::SnapPreview,
     /// The desktop selection rubber band the desktop client asked for over the control bus.
@@ -817,6 +907,7 @@ impl State {
             pending_configure: None,
             geometry_txn: GeometryTransaction::default(),
             geometry_timer_armed: Cell::new(false),
+            relative_motion: RelativeCoalescer::default(),
             snap_preview: Default::default(),
             desktop_marquee: Default::default(),
             show_content_while_dragging,
@@ -1483,6 +1574,17 @@ impl State {
     ///
     /// Returns `true` when a configure was sent and its repaint was deferred until ack/timeout.
     pub fn apply_geometry(&mut self, id: WindowId) -> bool {
+        self.apply_geometry_with(id, false)
+    }
+
+    /// Answers a client's own state request (fullscreen or unfullscreen) with a configure for the
+    /// current model, even when the model did not change (no-op or refused request). A client that
+    /// asked for a state waits for the configure, so it is never skipped.
+    pub fn answer_geometry_request(&mut self, id: WindowId) -> bool {
+        self.apply_geometry_with(id, true)
+    }
+
+    fn apply_geometry_with(&mut self, id: WindowId, force: bool) -> bool {
         let Some(managed) = self.model.get(id).cloned() else {
             self.geometry_txn.forget(id);
             return false;
@@ -1539,7 +1641,11 @@ impl State {
         );
         // Smithay still sends the mandatory initial configure; afterwards an identical key is a
         // duplicate round trip, even when several callers apply the same model change in one turn.
-        if !surface.has_pending_changes() && self.geometry_txn.is_duplicate(id, key) {
+        if geometry_configure_skipped(
+            force,
+            surface.has_pending_changes(),
+            self.geometry_txn.is_duplicate(id, key),
+        ) {
             return false;
         }
         surface.with_pending_state(|state| {
@@ -1557,7 +1663,14 @@ impl State {
                 fullscreen,
             );
         });
-        match surface.send_pending_configure() {
+        // A forced answer sends its configure even when Smithay has nothing pending, so the client
+        // always gets the reply to its newest request.
+        let sent = if force {
+            Some(surface.send_configure())
+        } else {
+            surface.send_pending_configure()
+        };
+        match sent {
             Some(serial) => {
                 self.note_geometry_configure(id, key, serial);
                 true

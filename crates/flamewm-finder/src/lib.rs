@@ -169,6 +169,10 @@ struct Finder {
     hits_revision: u64,
     hits_day: i64,
     hits_query: String,
+    /// Parsed form of `hits_query` and every index position it matched, so a query that only adds
+    /// terms rescans those matches instead of the whole index (see `search::narrows`).
+    hits_parsed: Query,
+    hits_matches: Vec<usize>,
     selected: usize,
     first: usize,
     navigating: bool,

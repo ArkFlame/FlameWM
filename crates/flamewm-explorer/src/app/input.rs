@@ -436,6 +436,7 @@ impl ExplorerApp {
                 }
             },
             WorkerResult::Converted(outcome)=>self.conversion_finished(outcome),
+            WorkerResult::ExtractedHere(outcome)=>self.extract_here_finished(outcome),
             WorkerResult::DefaultSaved(outcome)=>{
                 if let Err(error)=outcome {self.model.status=format!("MIME default was not saved: {error}");}
             },
@@ -533,8 +534,10 @@ impl ExplorerApp {
                 Err(message)=>self.model.status=message,
             },
             WorkerResult::DirChanged=>{
-                if self.pending_navigation.is_some() {self.pending_directory_dirty=true;}
-                else if !self.busy && self.dialog.is_none() {self.request_listing();}
+                // Deferred changes keep the dirty flag: uncover, or the next listing, consumes it.
+                // A busy or dialog-blocked change used to be dropped, leaving a stale listing.
+                if flamewm_explorer::refresh::defer_directory_change(self.hidden.is_hidden(),self.pending_navigation.is_some(),self.busy,self.dialog.is_some()) {self.pending_directory_dirty=true;}
+                else {self.request_listing();}
             },
             WorkerResult::ScrollTick=>self.step_scroll(),
             WorkerResult::ResizeFlush=>self.flush_resize(),

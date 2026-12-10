@@ -73,6 +73,12 @@ fn is_super_keysym(code: u32) -> bool {
     code == KEYSYM_SUPER_L || code == KEYSYM_SUPER_R
 }
 
+/// Whether the modified keysym needs its own name lookup. Equal keysym codes name the same key, so a
+/// second lookup would repeat the first one and only allocate.
+fn modified_name_needed(raw_code: Option<u32>, modified_code: u32) -> bool {
+    raw_code != Some(modified_code)
+}
+
 /// Remembers a keycode whose press a shortcut or grab consumed, so its release is consumed too.
 fn record_swallowed(swallowed: &mut Vec<u32>, keycode: u32) {
     swallowed.push(keycode);
@@ -307,10 +313,19 @@ impl State {
                         .raw_latin_sym_or_raw_current_sym()
                         .map_or_else(String::new, xkb::keysym_get_name);
                     raw.make_ascii_lowercase();
-                    let mut modified = xkb::keysym_get_name(handle.modified_sym());
-                    modified.make_ascii_lowercase();
+                    // The modified name is built only when it can differ from the raw one; on an
+                    // unshifted, unmodified key both keysyms are equal and the second String is skipped.
+                    let modified_owned: String;
+                    let modified: &str = if modified_name_needed(raw_code, modified_code) {
+                        let mut name = xkb::keysym_get_name(handle.modified_sym());
+                        name.make_ascii_lowercase();
+                        modified_owned = name;
+                        &modified_owned
+                    } else {
+                        &raw
+                    };
                     let mods = mods_of(mods);
-                    let found = name_candidates(&raw, &modified)
+                    let found = name_candidates(&raw, modified)
                         .find_map(|name| shortcuts.action_for(mods, name))
                         .map(str::to_owned);
                     return match found {
@@ -339,6 +354,26 @@ impl State {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod modified_name_tests {
+    use super::modified_name_needed;
+
+    #[test]
+    fn equal_keysyms_skip_the_second_lookup() {
+        assert!(!modified_name_needed(Some(0x61), 0x61));
+    }
+
+    #[test]
+    fn shifted_keysym_needs_its_own_name() {
+        assert!(modified_name_needed(Some(0x61), 0x41));
+    }
+
+    #[test]
+    fn missing_raw_name_needs_the_modified_one() {
+        assert!(modified_name_needed(None, 0x41));
     }
 }
 

@@ -301,6 +301,14 @@ impl PowerRegistry {
         self.idle_inhibitors > 0
     }
 
+    /// True when the idle timer has work: some controllable output is still meant to be on. When
+    /// false, arming the idle clock only produces a timer that fires and does nothing.
+    pub fn has_idle_candidates(&self) -> bool {
+        self.outputs
+            .values()
+            .any(|s| s.capability != Capability::None && s.target == PowerMode::On)
+    }
+
     /// Idle timer fired. Turns off every on output, unless an inhibitor is active. Outputs already
     /// off keep their reason, so a client-off is never re-labelled as idle.
     pub fn idle_timeout(&mut self) -> Vec<Apply> {
@@ -364,6 +372,13 @@ pub fn idle_step(idle_for: Duration, after: Duration, inhibited: bool) -> IdleSt
     } else {
         IdleStep::Off
     }
+}
+
+/// Whether the idle timer must be inserted now: idle-off is enabled, no timer is armed, and some
+/// output is still on and controllable. Otherwise no timer exists, so an idle session with
+/// nothing left to turn off wakes the loop zero times.
+pub fn idle_timer_wanted(armed: bool, after: Option<Duration>, has_candidates: bool) -> bool {
+    !armed && after.is_some() && has_candidates
 }
 
 #[cfg(test)]
@@ -688,6 +703,31 @@ mod tests {
         );
         assert_eq!(idle_step(after, after, false), IdleStep::Off);
         assert_eq!(idle_step(after, after, true), IdleStep::Recheck(after));
+    }
+
+    #[test]
+    fn idle_timer_wanted_only_when_enabled_unarmed_and_has_work() {
+        let after = Some(Duration::from_secs(60));
+        assert!(idle_timer_wanted(false, after, true));
+        assert!(!idle_timer_wanted(true, after, true), "no re-insert");
+        assert!(!idle_timer_wanted(false, None, true), "feature off");
+        assert!(
+            !idle_timer_wanted(false, after, false),
+            "all outputs already off"
+        );
+    }
+
+    #[test]
+    fn idle_candidates_exclude_off_and_unsupported_outputs() {
+        let mut reg = PowerRegistry::default();
+        assert!(!reg.has_idle_candidates(), "no outputs");
+        reg.register("DP-1", Capability::None);
+        assert!(!reg.has_idle_candidates(), "unsupported is not a candidate");
+        reg.register("HDMI-A-1", Capability::ConnectorDpms);
+        assert!(reg.has_idle_candidates());
+        reg.idle_timeout();
+        reg.finish_apply("HDMI-A-1", PowerMode::Off, true).unwrap();
+        assert!(!reg.has_idle_candidates(), "already off");
     }
 
     #[test]

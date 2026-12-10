@@ -25,6 +25,28 @@ fn non_cursor_frames_keep_the_real_or_fallback_age() {
 }
 
 #[test]
+fn hardware_cursor_path_is_unchanged_whatever_the_scene_does() {
+    use super::{CursorPath, cursor_path};
+    assert_eq!(cursor_path(false, true, true), CursorPath::Hardware);
+    assert_eq!(cursor_path(true, true, true), CursorPath::Hardware);
+    assert_eq!(cursor_path(false, true, false), CursorPath::Hardware);
+}
+
+#[test]
+fn pointer_only_software_cursor_over_scanout_uses_overlay_damage() {
+    use super::{CursorPath, cursor_path};
+    assert_eq!(cursor_path(false, false, true), CursorPath::OverlayDamage);
+}
+
+#[test]
+fn scene_change_or_composited_primary_keeps_the_existing_path() {
+    use super::{CursorPath, cursor_path};
+    assert_eq!(cursor_path(true, false, true), CursorPath::Unchanged);
+    assert_eq!(cursor_path(false, false, false), CursorPath::Unchanged);
+    assert_eq!(cursor_path(true, false, false), CursorPath::Unchanged);
+}
+
+#[test]
 fn mesa_cpu_rasterizers_are_software() {
     assert!(is_software_renderer("llvmpipe (LLVM 19.1.0, 256 bits)"));
     assert!(is_software_renderer("Software Rasterizer"));

@@ -878,6 +878,7 @@ dependencies = [
  "chrono",
  "flamewm-api",
  "flamewm-applications",
+ "flamewm-archiver",
  "flamewm-clipboard",
  "flamewm-control-core",
  "flamewm-control-dbus",

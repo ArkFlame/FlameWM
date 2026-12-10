@@ -18,6 +18,8 @@ impl Finder {
             parsed: Query::default(),
             hits: Hits::default(),
             hits_query: String::new(),
+            hits_parsed: Query::default(),
+            hits_matches: Vec::new(),
             hits_revision: 0,
             // No real index predates the epoch, so the first rerank always ranks.
             hits_day: -1,
@@ -70,21 +72,30 @@ impl Finder {
         // to rescore every entry again for the same text.
         let fresh = if files {
             let view = self.view();
-            let reused = view.revision == self.hits_revision
-                && day == self.hits_day
-                && self.hits_query == self.query;
+            let same_index = view.revision == self.hits_revision && day == self.hits_day;
+            let reused = same_index && self.hits_query == self.query;
             if reused {
                 None
             } else {
-                Some((search::rank(&view, &self.parsed, now), view.revision))
+                // Typing only appends terms, so the previous matches are the candidate pool. Any
+                // other change (new index, new day, filters edited) scans the whole index.
+                let pool = (same_index && search::narrows(&self.hits_parsed, &self.parsed))
+                    .then_some(self.hits_matches.as_slice());
+                Some((
+                    search::rank_pool(&view, &self.parsed, now, pool),
+                    view.revision,
+                ))
             }
         } else {
             None
         };
         if !files {
             self.hits = Hits::default();
-        } else if let Some((hits, revision)) = fresh {
-            self.hits = hits;
+            self.hits_matches.clear();
+        } else if let Some((ranked, revision)) = fresh {
+            self.hits = ranked.hits;
+            self.hits_matches = ranked.matches;
+            self.hits_parsed.clone_from(&self.parsed);
             self.hits_revision = revision;
             self.hits_day = day;
             self.hits_query.clone_from(&self.query);

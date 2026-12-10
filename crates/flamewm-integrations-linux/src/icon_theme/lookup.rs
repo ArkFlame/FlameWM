@@ -77,6 +77,8 @@ pub struct IconLookupIndex {
 thread_local! {
     /// Test seam: `index.theme` reads performed by the current thread.
     pub(super) static INDEX_THEME_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test seam: `theme_dir` resolutions (stat plus, on a miss, a root listing) on this thread.
+    pub(super) static THEME_DIR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Live count of [`IconLookupIndex::build`] calls (one-time index proof).
@@ -265,14 +267,17 @@ impl IconLookupIndex {
             let Some(roots_for_theme) = self.theme_roots.get(theme) else {
                 continue;
             };
+            // Resolve the theme directory once per root, not once per declared
+            // directory: `theme_dir` stats and, on a case-insensitive miss, lists the root.
+            let theme_paths: Vec<PathBuf> = roots_for_theme
+                .iter()
+                .filter_map(|root| theme_dir(root, theme))
+                .collect();
             for (directory_rank, dir) in index.directories.iter().enumerate() {
                 if !index.dirs.contains_key(dir) {
                     continue;
                 }
-                for root in roots_for_theme {
-                    let Some(theme_path) = theme_dir(root, theme) else {
-                        continue;
-                    };
+                for theme_path in &theme_paths {
                     let dir_path = theme_path.join(dir);
                     for item in dir_items(&dir_path, self.listings.as_deref()).iter() {
                         files.push(

@@ -288,34 +288,33 @@ impl State {
             let mut gate = self.resize_pacing.get();
             gate.set_interval(self.paint_interval());
             let decision = gate.note(now, ());
-            self.resize_pacing.set(gate);
             if let super::resize_pacing::PaintDecision::Wait(due) = decision {
-                self.arm_resize_paint_timer(due.saturating_duration_since(now));
+                // A scene rebuild lands on the vblank grid; cursor and drag deadlines stay exact.
+                let target = gate.wait_target(due, self.scene_dirty.get());
+                self.resize_pacing.set(gate);
+                self.arm_resize_paint_timer(target.saturating_duration_since(now));
                 return;
             }
+            self.resize_pacing.set(gate);
         }
         self.redraw_dirty.set(true);
         self.request_winit_frame();
         self.ping_drm();
     }
 
-    /// Minimum spacing of scene repaints: one output refresh, never faster than 60/s. A 144 Hz panel
-    /// gains nothing from rebuilding the scene faster than a person can see it change, and a slow
-    /// CPU pays for every rebuild; cursor-only motion is not gated and still tracks at input rate.
+    /// Minimum spacing of scene repaints: one frame of the output refresh. The ceiling follows the
+    /// panel (60, 75, 144 Hz), so a high-refresh output is not capped at 60/s. A pixel-only game
+    /// fast-path request rebuilds one window's run and may follow the faster 360 Hz ceiling. Cursor
+    /// only motion is not gated by this interval and still tracks at input rate.
     fn paint_interval(&self) -> Duration {
-        // A pixel-only game fast-path request rebuilds one window's run only, so it may follow a
-        // higher output refresh. Every other scene rebuild keeps the 60/s ceiling.
-        let ceiling_mhz = if self.pixel_scene_window().is_some() {
-            360_000
-        } else {
-            60_000
-        };
+        let pixel_fast = self.pixel_scene_window().is_some();
         let refresh_mhz = self
             .output
             .current_mode()
-            .map_or(60_000, |mode| mode.refresh)
-            .clamp(30_000, ceiling_mhz);
-        Duration::from_micros(1_000_000_000 / u64::try_from(refresh_mhz).unwrap_or(60_000))
+            .map(|mode| mode.refresh)
+            .filter(|mhz| *mhz > 0);
+        let ceiling_mhz = super::resize_pacing::scene_paint_ceiling_mhz(refresh_mhz, pixel_fast);
+        super::resize_pacing::frame_period(ceiling_mhz)
     }
 
     /// Pings the tty backend; a closed source only reports an error, which is nothing the
