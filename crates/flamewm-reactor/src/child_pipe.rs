@@ -1,16 +1,27 @@
-//! Child-process stdio as a reactor source. The source owns the `Child`, its stdin and its stdout;
-//! the reactor owns the registration. Dropping the source closes stdin and, if the child is still
-//! running, hands it to a detached reaper that kills and reaps it after a grace period.
-//! [`ChildPipe::wait`] is idempotent for callers that reap earlier.
+//! Child-process or socket stdio as a reactor source. The source owns the transport (a `Child` with
+//! its stdin and stdout, or a connected `UnixStream`) and the reactor owns the registration. Dropping
+//! a process source closes stdin and, if the child is still running, hands it to a detached reaper
+//! that kills and reaps it after a grace period. [`ChildPipe::wait`] is idempotent for callers that
+//! reap earlier.
+//!
+//! Two transports share one API so the caller's conversation code does not change:
+//! - [`ChildPipe::spawn`]: a child process with piped stdin and stdout.
+//! - [`ChildPipe::connect_unix`]: a connected stream socket, for socket-activated helpers. It has no
+//!   pid and no exit status; see the method docs for what `pid`, `wait` and `kill` mean there.
 
 use std::cell::Cell;
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
 
 /// Longest [`ChildPipe::wait`] blocks its caller. The shell calls it on the event-loop thread, so it
 /// never waits longer than this. A child still running at the limit is not killed: `wait` returns
@@ -36,13 +47,52 @@ pub fn reset_wait_calls() {
     WAIT_CALLS.with(|count| count.set(0));
 }
 
+/// The I/O behind a [`ChildPipe`].
+enum Transport {
+    Process {
+        /// `None` only after the drop has handed the child away.
+        child: Option<Child>,
+        pid: u32,
+        stdin: Option<ChildStdin>,
+        stdout: ChildStdout,
+    },
+    Socket {
+        stream: UnixStream,
+        write_open: bool,
+    },
+}
+
 pub struct ChildPipe {
-    /// `None` only after the drop has handed the child away.
-    child: Option<Child>,
-    pid: u32,
-    stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
+    transport: Transport,
     reaped: bool,
+}
+
+/// Stops the peer of a [`ChildPipe`] from another owner, such as a timer. It holds no borrow of the
+/// pipe. A `Process` handle is only as current as its pid: the caller must check that the child is
+/// still unreaped before it calls [`KillHandle::kill`].
+#[derive(Debug)]
+pub enum KillHandle {
+    /// SIGKILL to a child process.
+    Process(u32),
+    /// Shuts down both directions of a socket. The helper sees end of input, and the pipe reads end
+    /// of file on its next readiness event.
+    Socket(UnixStream),
+}
+
+impl KillHandle {
+    /// Stops the peer. Shutting down a socket that is already closed is not an error.
+    ///
+    /// # Errors
+    /// Returns the kill error, or `InvalidInput` for pid 0.
+    pub fn kill(&self) -> io::Result<()> {
+        match self {
+            Self::Process(pid) => ChildPipe::kill_pid(*pid),
+            Self::Socket(stream) => match stream.shutdown(Shutdown::Both) {
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+                other => other,
+            },
+        }
+    }
 }
 
 impl ChildPipe {
@@ -66,18 +116,70 @@ impl ChildPipe {
         let flags = fcntl_getfl(stdout.as_fd()).map_err(io::Error::from)?;
         fcntl_setfl(stdout.as_fd(), flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
         Ok(Self {
-            pid: child.id(),
-            child: Some(child),
-            stdin: Some(stdin),
-            stdout,
+            transport: Transport::Process {
+                pid: child.id(),
+                child: Some(child),
+                stdin: Some(stdin),
+                stdout,
+            },
             reaped: false,
         })
     }
 
-    /// Writes `line` plus a newline to the child's stdin.
+    /// Connects a nonblocking stream socket at `path`.
     ///
-    /// Typical (short) lines are staged into a stack buffer so the line and its newline leave in a
-    /// single write instead of two. The pipe is unbuffered, so no flush is needed.
+    /// The socket is created nonblocking and `connect` is retried until `deadline`, so a full listen
+    /// backlog cannot block the caller longer than that. Nothing is written by this call.
+    ///
+    /// A socket transport has no child process. [`pid`](Self::pid) returns 0, which
+    /// [`ChildPipe::kill_pid`] refuses. [`wait`](Self::wait) never blocks: it closes the write side
+    /// and returns a synthetic success status (code 0) that carries no information about the peer;
+    /// a socket helper reports its outcome on the wire, not through an exit status.
+    ///
+    /// # Errors
+    /// Returns `NotFound` when nothing listens at `path`, `TimedOut` when the backlog stayed full
+    /// past `deadline`, or the socket error.
+    pub fn connect_unix(path: &Path, deadline: Duration) -> io::Result<Self> {
+        let addr = SocketAddrUnix::new(path).map_err(io::Error::from)?;
+        let fd = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(io::Error::from)?;
+        let until = Instant::now() + deadline;
+        loop {
+            match connect(fd.as_fd(), &addr) {
+                Ok(()) => break,
+                Err(error) => {
+                    let error = io::Error::from(error);
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        return Err(error);
+                    }
+                    if Instant::now() >= until {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "helper socket backlog full past the connect deadline",
+                        ));
+                    }
+                    thread::sleep(POLL_INTERVAL);
+                }
+            }
+        }
+        Ok(Self {
+            transport: Transport::Socket {
+                stream: UnixStream::from(fd),
+                write_open: true,
+            },
+            reaped: false,
+        })
+    }
+
+    /// Writes `line` plus a newline to the peer's stdin (or socket).
+    ///
+    /// Typical (short) process lines are staged into a stack buffer so the line and its newline
+    /// leave in a single write instead of two. The pipe is unbuffered, so no flush is needed.
     ///
     /// # Errors
     /// Returns `BrokenPipe` after [`close_stdin`](Self::close_stdin), or the write error.
@@ -85,57 +187,110 @@ impl ChildPipe {
         // Longer lines fall back to two writes rather than copying a large payload.
         const STACK_LINE_MAX: usize = 512;
 
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "child stdin closed"))?;
-        let bytes = line.as_bytes();
-        if bytes.len() < STACK_LINE_MAX {
-            let mut buf = [0u8; STACK_LINE_MAX];
-            let len = bytes.len();
-            buf[..len].copy_from_slice(bytes);
-            buf[len] = b'\n';
-            stdin.write_all(&buf[..=len])
-        } else {
-            stdin.write_all(bytes)?;
-            stdin.write_all(b"\n")
+        match &mut self.transport {
+            Transport::Process { stdin, .. } => {
+                let stdin = stdin.as_mut().ok_or_else(stdin_closed)?;
+                let bytes = line.as_bytes();
+                if bytes.len() < STACK_LINE_MAX {
+                    let mut buf = [0u8; STACK_LINE_MAX];
+                    let len = bytes.len();
+                    buf[..len].copy_from_slice(bytes);
+                    buf[len] = b'\n';
+                    stdin.write_all(&buf[..=len])
+                } else {
+                    stdin.write_all(bytes)?;
+                    stdin.write_all(b"\n")
+                }
+            }
+            Transport::Socket { stream, write_open } => {
+                if !*write_open {
+                    return Err(stdin_closed());
+                }
+                let mut buf = Vec::with_capacity(line.len() + 1);
+                buf.extend_from_slice(line.as_bytes());
+                buf.push(b'\n');
+                stream.write_all(&buf)
+            }
         }
     }
 
-    /// Closes the child's stdin, signalling end of input.
+    /// Closes the peer's input: the child's stdin, or the socket's write side.
     pub fn close_stdin(&mut self) {
-        self.stdin = None;
+        match &mut self.transport {
+            Transport::Process { stdin, .. } => *stdin = None,
+            Transport::Socket { stream, write_open } => {
+                if *write_open {
+                    let _ = stream.shutdown(Shutdown::Write);
+                    *write_open = false;
+                }
+            }
+        }
     }
 
-    /// Reads what is available from the child's stdout. `Ok(0)` is end of file;
+    /// Reads what is available from the peer's stdout (or socket). `Ok(0)` is end of file;
     /// `WouldBlock` means nothing is ready yet.
     ///
     /// # Errors
     /// Returns the read error.
     pub fn read_some(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stdout.read(buf)
+        match &mut self.transport {
+            Transport::Process { stdout, .. } => stdout.read(buf),
+            Transport::Socket { stream, .. } => stream.read(buf),
+        }
     }
 
-    /// Kills the child if it is still running.
+    /// Kills the child if it is still running, or shuts the socket down both ways.
     ///
     /// # Errors
     /// Returns the kill error.
     pub fn kill(&mut self) -> io::Result<()> {
-        self.child_mut()?.kill()
+        match &mut self.transport {
+            Transport::Process { child, .. } => child
+                .as_mut()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "child already released"))?
+                .kill(),
+            Transport::Socket { stream, .. } => match stream.shutdown(Shutdown::Both) {
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+                other => other,
+            },
+        }
     }
 
-    /// Process id of the child. Valid until the child is reaped with [`ChildPipe::wait`].
+    /// Process id of the child. Valid until the child is reaped with [`ChildPipe::wait`]. A socket
+    /// transport has no process and returns 0; callers must not pass that to [`kill_pid`](Self::kill_pid).
     #[must_use]
     pub fn pid(&self) -> u32 {
-        self.pid
+        match &self.transport {
+            Transport::Process { pid, .. } => *pid,
+            Transport::Socket { .. } => 0,
+        }
+    }
+
+    /// A handle that stops this pipe's peer from another owner. For a process the handle carries
+    /// the pid, so the same reuse rule as [`kill_pid`](Self::kill_pid) applies.
+    ///
+    /// # Errors
+    /// Returns the error from duplicating the socket descriptor.
+    pub fn kill_handle(&self) -> io::Result<KillHandle> {
+        match &self.transport {
+            Transport::Process { pid, .. } => Ok(KillHandle::Process(*pid)),
+            Transport::Socket { stream, .. } => Ok(KillHandle::Socket(stream.try_clone()?)),
+        }
     }
 
     /// Sends SIGKILL to `pid`. For a timer that holds no pipe. The caller must pass the pid of a
     /// child it has not reaped, and must check that the child is still pending before calling.
+    /// Pid 0 names the caller's own process group and is refused.
     ///
     /// # Errors
-    /// Returns `InvalidInput` for a pid that does not fit a process id, or the kill error.
+    /// Returns `InvalidInput` for pid 0 or a pid that does not fit a process id, or the kill error.
     pub fn kill_pid(pid: u32) -> io::Result<()> {
+        if pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pid 0 names the caller's process group; refusing to kill it",
+            ));
+        }
         let raw = i32::try_from(pid)
             .ok()
             .and_then(rustix::process::Pid::from_raw)
@@ -144,7 +299,8 @@ impl ChildPipe {
     }
 
     /// Closes stdin and waits for the child to exit, for at most [`REAP_LIMIT`]. Repeated calls do
-    /// not wait twice; they return `NotFound` after the first successful reap.
+    /// not wait twice; they return `NotFound` after the first successful reap. A socket transport
+    /// returns at once with a synthetic success status (see [`connect_unix`](Self::connect_unix)).
     ///
     /// # Errors
     /// Returns the wait error, or `TimedOut` when the child is still running at the deadline. A
@@ -163,17 +319,24 @@ impl ChildPipe {
                 "child already reaped",
             ));
         }
-        let deadline = Instant::now() + limit;
-        let child = self.child_mut()?;
-        let status = loop {
-            match child.try_wait()? {
-                Some(status) => break status,
-                None if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "child still running at the wait deadline; not killed",
-                    ));
+        let status = match &mut self.transport {
+            Transport::Socket { .. } => ExitStatus::from_raw(0),
+            Transport::Process { child, .. } => {
+                let deadline = Instant::now() + limit;
+                let child = child.as_mut().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "child already released")
+                })?;
+                loop {
+                    match child.try_wait()? {
+                        Some(status) => break status,
+                        None if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+                        None => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "child still running at the wait deadline; not killed",
+                            ));
+                        }
+                    }
                 }
             }
         };
@@ -181,23 +344,24 @@ impl ChildPipe {
         WAIT_CALLS.with(|count| count.set(count.get() + 1));
         Ok(status)
     }
+}
 
-    fn child_mut(&mut self) -> io::Result<&mut Child> {
-        self.child
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "child already released"))
-    }
+fn stdin_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "child stdin closed")
 }
 
 impl Drop for ChildPipe {
     /// Never blocks. A child that already exited is reaped here; a running child is handed to a
-    /// detached reaper, which kills and reaps it after [`REAPER_GRACE`].
+    /// detached reaper, which kills and reaps it after [`REAPER_GRACE`]. A socket is closed.
     fn drop(&mut self) {
         if self.reaped {
             return;
         }
         self.close_stdin();
-        let Some(mut child) = self.child.take() else {
+        let Transport::Process { child, .. } = &mut self.transport else {
+            return;
+        };
+        let Some(mut child) = child.take() else {
             return;
         };
         if !matches!(child.try_wait(), Ok(Some(_))) {
@@ -235,20 +399,25 @@ fn reap_or_kill(mut child: Child, grace: Duration) {
 
 impl AsFd for ChildPipe {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.stdout.as_fd()
+        match &self.transport {
+            Transport::Process { stdout, .. } => stdout.as_fd(),
+            Transport::Socket { stream, .. } => stream.as_fd(),
+        }
     }
 }
 
 impl AsRawFd for ChildPipe {
     fn as_raw_fd(&self) -> RawFd {
-        self.stdout.as_raw_fd()
+        self.as_fd().as_raw_fd()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::path::Path;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
@@ -272,6 +441,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         true
+    }
+
+    /// A directory under the system temp dir, removed on drop. Holds a test's listening socket.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!(
+                "flamewm-child-pipe-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+
+        fn socket(&self) -> PathBuf {
+            self.0.join("helper.socket")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -343,6 +539,100 @@ mod tests {
         let err = pipe.write_line("x").expect_err("closed");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         pipe.wait().expect("wait");
+    }
+
+    #[test]
+    fn kill_pid_refuses_pid_zero_before_any_syscall() {
+        let err = ChildPipe::kill_pid(0).expect_err("pid 0 must not reach kill(2)");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Accepts one connection, reads the two framing lines, echoes them back, then closes.
+    fn serve_echo_once(listener: UnixListener) -> thread::JoinHandle<Vec<String>> {
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut lines = Vec::new();
+            for _ in 0..2 {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read");
+                lines.push(line);
+            }
+            let mut writer = stream;
+            let reply: String = lines.iter().map(|l| format!("got {l}")).collect();
+            writer.write_all(reply.as_bytes()).expect("reply");
+            lines
+        })
+    }
+
+    #[test]
+    fn socket_round_trip_reports_no_pid_and_a_synthetic_wait() {
+        let dir = TempDir::new("round-trip");
+        let listener = UnixListener::bind(dir.socket()).expect("bind");
+        let server = serve_echo_once(listener);
+        let mut pipe =
+            ChildPipe::connect_unix(&dir.socket(), Duration::from_secs(2)).expect("connect");
+        assert_eq!(pipe.pid(), 0, "socket transport has no pid");
+        pipe.write_line("alice").expect("write user");
+        pipe.write_line("cookie-1").expect("write cookie");
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut buf = [0u8; 64];
+        loop {
+            match pipe.read_some(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "socket reply timed out");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        assert_eq!(String::from_utf8_lossy(&out), "got alice\ngot cookie-1\n");
+        assert_eq!(
+            server.join().expect("server"),
+            vec!["alice\n".to_owned(), "cookie-1\n".to_owned()]
+        );
+        assert!(pipe.wait().expect("synthetic wait").success());
+        assert_eq!(
+            pipe.wait().expect_err("reaped once").kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn socket_kill_handle_shuts_the_socket_and_read_reports_end_of_file() {
+        let dir = TempDir::new("kill");
+        let listener = UnixListener::bind(dir.socket()).expect("bind");
+        let holder = thread::spawn(move || {
+            // Hold the accepted connection open until the client shuts it down.
+            let (_stream, _) = listener.accept().expect("accept");
+            thread::sleep(Duration::from_secs(2));
+        });
+        let mut pipe =
+            ChildPipe::connect_unix(&dir.socket(), Duration::from_secs(2)).expect("connect");
+        let handle = pipe.kill_handle().expect("handle");
+        handle.kill().expect("shutdown");
+        let mut buf = [0u8; 8];
+        assert_eq!(pipe.read_some(&mut buf).expect("eof"), 0);
+        assert_eq!(
+            pipe.write_line("late").expect_err("closed").kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        drop(pipe);
+        holder.join().expect("holder");
+    }
+
+    #[test]
+    fn connect_to_missing_socket_fails_at_once() {
+        let dir = TempDir::new("missing");
+        let started = Instant::now();
+        let err = ChildPipe::connect_unix(&dir.socket(), Duration::from_secs(2))
+            .err()
+            .expect("nothing listens");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

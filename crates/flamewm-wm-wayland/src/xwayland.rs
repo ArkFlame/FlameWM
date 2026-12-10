@@ -328,11 +328,18 @@ impl Props {
             return;
         }
         EVENT_MASK_SELECTIONS.hit();
-        if let Ok(cookie) = self.conn.change_window_attributes(
-            window,
-            &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
-        ) {
-            let _ = cookie.check();
+        // Fire and forget: this runs on the compositor thread while the window is being torn
+        // down, and a blocking `check()` here waits on XWayland, which can itself be waiting on
+        // the compositor. A late X error for the dead XID is ignored by the event pump.
+        if self
+            .conn
+            .change_window_attributes(
+                window,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+            )
+            .is_ok()
+        {
+            let _ = self.conn.flush();
         }
     }
 

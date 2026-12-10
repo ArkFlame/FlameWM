@@ -6,12 +6,21 @@
 //! lines are `PAM_PROMPT_ECHO_OFF <text>`, `PAM_PROMPT_ECHO_ON <text>`, `PAM_ERROR_MSG <text>`,
 //! `PAM_TEXT_INFO <text>`, then `SUCCESS` or `FAILURE`. Each prompt is answered with one stdin line.
 //! Token confirmation: the four `PAM_*` tokens and `SUCCESS`/`FAILURE` appear as literal strings in
-//! the installed `/usr/lib/polkit-1/polkit-agent-helper-1` binary. The framing (one line per token,
-//! cookie first) is spec-recalled and checked against a fake helper only.
+//! the installed `/usr/lib/polkit-1/polkit-agent-helper-1` binary.
+//!
+//! Two transports carry the same conversation:
+//! - Setuid direct: the helper binary is setuid root, so FlameWM runs it with argv[1] = user and
+//!   the cookie as the first stdin line.
+//! - Socket: on systemd hosts polkit >= 0.121 ships the helper as a socket-activated root service
+//!   (`/run/polkit/agent-helper.socket`). The helper binary is then not setuid (it refuses to run
+//!   as the user), so a direct spawn always fails with "Not authorized". Over the socket, the first
+//!   line is the user name, the second the cookie, and the rest is the same line protocol.
 
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use flamewm_reactor::ChildPipe;
 
@@ -22,6 +31,13 @@ pub const HELPER_PATHS: [&str; 2] = [
     "/usr/lib/polkit-1/polkit-agent-helper-1",
     "/usr/libexec/polkit-agent-helper-1",
 ];
+
+/// Socket of the socket-activated root helper (polkit >= 0.121).
+pub const AGENT_SOCKET: &str = "/run/polkit/agent-helper.socket";
+
+/// How long connecting to the helper socket may take. A healthy socket accepts at once; this only
+/// bounds a full listen backlog so the shell's event loop cannot stall on it.
+pub const CONNECT_DEADLINE: Duration = Duration::from_millis(250);
 
 /// One parsed helper output line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +117,15 @@ fn helper_path_in(candidates: &[&str], exists: impl Fn(&Path) -> bool) -> Option
 /// (a newline would inject an extra line into the helper's stdin protocol), or the spawn/write
 /// error.
 pub fn spawn_helper(mut command: Command, user: &str, cookie: &str) -> io::Result<ChildPipe> {
+    check_user_and_cookie(user, cookie)?;
+    let mut pipe = ChildPipe::spawn(command.arg(user))?;
+    pipe.write_line(cookie)?;
+    Ok(pipe)
+}
+
+/// Rejects an empty user or cookie, and any control character in either. Both are written as whole
+/// lines, so a newline or NUL in them would inject extra protocol lines.
+fn check_user_and_cookie(user: &str, cookie: &str) -> io::Result<()> {
     if user.is_empty() || cookie.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -113,7 +138,76 @@ pub fn spawn_helper(mut command: Command, user: &str, cookie: &str) -> io::Resul
             "helper user and cookie must not contain control characters",
         ));
     }
-    let mut pipe = ChildPipe::spawn(command.arg(user))?;
+    Ok(())
+}
+
+/// How the conversation with the polkit helper is carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperTransport {
+    /// Run this setuid-root helper binary directly.
+    Setuid(PathBuf),
+    /// Connect to this socket-activated helper.
+    Socket(PathBuf),
+}
+
+/// Picks the transport. A helper binary that is setuid root wins and keeps the direct spawn. Else
+/// the agent socket is used when it exists. Else there is no usable helper and the caller gets a
+/// `NotFound` error naming both places.
+///
+/// # Errors
+/// Returns `NotFound` when neither transport is available.
+pub fn select_transport(helper: Option<&Path>, socket: &Path) -> io::Result<HelperTransport> {
+    if let Some(helper) = helper {
+        if is_setuid_root(helper) {
+            return Ok(HelperTransport::Setuid(helper.to_path_buf()));
+        }
+    }
+    if socket.exists() {
+        return Ok(HelperTransport::Socket(socket.to_path_buf()));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "no polkit helper available: {} is not setuid root and there is no agent socket at {}",
+            helper.map_or_else(
+                || "no helper binary".to_owned(),
+                |p| p.display().to_string()
+            ),
+            socket.display()
+        ),
+    ))
+}
+
+fn is_setuid_root(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o4000 != 0)
+}
+
+/// Starts the helper conversation for `user` and `cookie` over the transport that
+/// [`select_transport`] chooses on this machine. The caller registers the returned pipe.
+///
+/// # Errors
+/// Returns `NotFound` when no helper is available, `InvalidInput` for a bad user or cookie, or the
+/// spawn, connect and write error.
+pub fn start_helper(user: &str, cookie: &str) -> io::Result<ChildPipe> {
+    check_user_and_cookie(user, cookie)?;
+    let helper = helper_path();
+    match select_transport(helper.as_deref(), Path::new(AGENT_SOCKET))? {
+        HelperTransport::Setuid(path) => spawn_helper(Command::new(path), user, cookie),
+        HelperTransport::Socket(path) => start_socket_helper(&path, user, cookie),
+    }
+}
+
+/// Connects to the socket-activated helper at `path` and sends the framing lines: the user name,
+/// then the cookie. The connect is bounded by [`CONNECT_DEADLINE`]. Validation runs before any
+/// connect, so an injected newline never reaches the socket.
+///
+/// # Errors
+/// Returns `InvalidInput` for a bad user or cookie, `NotFound` or `TimedOut` from the connect, or
+/// the write error.
+pub fn start_socket_helper(path: &Path, user: &str, cookie: &str) -> io::Result<ChildPipe> {
+    check_user_and_cookie(user, cookie)?;
+    let mut pipe = ChildPipe::connect_unix(path, CONNECT_DEADLINE)?;
+    pipe.write_line(user)?;
     pipe.write_line(cookie)?;
     Ok(pipe)
 }
@@ -244,6 +338,9 @@ fn name_in_passwd(text: &str, uid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::rc::Rc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -466,5 +563,190 @@ fi
                 HelperEvent::Success,
             ]
         );
+    }
+
+    /// A directory under the system temp dir, removed on drop. Holds a test's listening socket.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!(
+                "flamewm-polkit-helper-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+
+        fn socket(&self) -> PathBuf {
+            self.0.join("agent-helper.socket")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Binds `path` and serves exactly one connection with `script` on a thread.
+    fn serve_once(
+        path: &Path,
+        script: impl FnOnce(UnixStream) + Send + 'static,
+    ) -> thread::JoinHandle<()> {
+        let listener = UnixListener::bind(path).expect("bind fake helper socket");
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            script(stream);
+        })
+    }
+
+    /// Fake socket helper: reads the user and cookie lines, prompts once, checks the answer, reports.
+    fn fake_socket_helper(stream: UnixStream) {
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut user = String::new();
+        reader.read_line(&mut user).expect("user line");
+        let mut cookie = String::new();
+        reader.read_line(&mut cookie).expect("cookie line");
+        assert_eq!(user, "alice\n");
+        assert_eq!(cookie, "cookie-1\n");
+        let mut writer = stream;
+        writer
+            .write_all(b"PAM_PROMPT_ECHO_OFF Password: \n")
+            .expect("prompt");
+        let mut answer = String::new();
+        reader.read_line(&mut answer).expect("answer line");
+        let reply: &[u8] = if answer == "hunter2\n" {
+            b"PAM_TEXT_INFO ok\nSUCCESS\n"
+        } else {
+            b"PAM_ERROR_MSG wrong\nFAILURE\n"
+        };
+        writer.write_all(reply).expect("reply");
+    }
+
+    /// Reads the two framing lines, then closes without a prompt.
+    fn close_after_framing(stream: UnixStream) {
+        let mut reader = BufReader::new(stream);
+        for expected in ["alice\n", "cookie-1\n"] {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("framing line");
+            assert_eq!(line, expected);
+        }
+    }
+
+    /// Drives a started socket conversation the way the shell does, answering with `typed`.
+    fn converse(pipe: &mut ChildPipe, typed: &str) -> AuthOutcome {
+        let mut conv = HelperConversation::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "socket helper conversation timed out"
+            );
+            match drive(pipe, &mut conv).expect("drive") {
+                HelperStep::NeedsPassword => {
+                    pipe.write_line(typed).expect("answer");
+                    conv.answered();
+                }
+                HelperStep::Done(outcome) => break outcome,
+                HelperStep::Idle => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    #[test]
+    fn socket_helper_prompt_then_success() {
+        let dir = TempDir::new("success");
+        let server = serve_once(&dir.socket(), fake_socket_helper);
+        let mut pipe = start_socket_helper(&dir.socket(), "alice", "cookie-1").expect("start");
+        assert_eq!(converse(&mut pipe, "hunter2"), AuthOutcome::Success);
+        server.join().expect("fake helper");
+        assert!(pipe.wait().expect("synthetic wait").success());
+    }
+
+    #[test]
+    fn socket_helper_prompt_then_failure() {
+        let dir = TempDir::new("failure");
+        let server = serve_once(&dir.socket(), fake_socket_helper);
+        let mut pipe = start_socket_helper(&dir.socket(), "alice", "cookie-1").expect("start");
+        assert_eq!(converse(&mut pipe, "nope"), AuthOutcome::Failed);
+        server.join().expect("fake helper");
+    }
+
+    #[test]
+    fn socket_helper_closing_early_fails_without_answer() {
+        let dir = TempDir::new("early-close");
+        let server = serve_once(&dir.socket(), close_after_framing);
+        let mut pipe = start_socket_helper(&dir.socket(), "alice", "cookie-1").expect("start");
+        assert_eq!(converse(&mut pipe, "hunter2"), AuthOutcome::Failed);
+        server.join().expect("fake helper");
+    }
+
+    #[test]
+    fn socket_helper_refuses_injected_lines_before_connecting() {
+        // No listener exists at this path: a missing socket would report NotFound, so InvalidInput
+        // proves the check ran before any connect.
+        let dir = TempDir::new("inject");
+        for (user, cookie) in [
+            ("alice", "cookie\nhunter2"),
+            ("al\nice", "cookie-1"),
+            ("alice", "cookie\0"),
+            ("", "cookie-1"),
+        ] {
+            let error = start_socket_helper(&dir.socket(), user, cookie)
+                .err()
+                .expect("refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn transport_is_socket_when_helper_is_not_setuid_and_socket_exists() {
+        let dir = TempDir::new("select");
+        let helper = dir.0.join("helper");
+        std::fs::write(&helper, b"#!/bin/sh\n").expect("helper file");
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let socket = dir.socket();
+        assert_eq!(
+            select_transport(Some(&helper), &socket)
+                .expect_err("neither transport")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            select_transport(None, &socket)
+                .expect_err("no helper binary, no socket")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        let _listener = UnixListener::bind(&socket).expect("bind");
+        assert_eq!(
+            select_transport(Some(&helper), &socket).expect("socket"),
+            HelperTransport::Socket(socket.clone())
+        );
+        assert_eq!(
+            select_transport(None, &socket).expect("socket"),
+            HelperTransport::Socket(socket.clone())
+        );
+    }
+
+    /// Only a setuid binary owned by root selects the direct spawn. The setuid bit alone does not.
+    #[test]
+    fn setuid_bit_selects_direct_spawn_only_when_root_owned() {
+        let dir = TempDir::new("setuid");
+        let helper = dir.0.join("helper");
+        std::fs::write(&helper, b"#!/bin/sh\n").expect("helper file");
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o4755)).expect("chmod");
+        let socket = dir.socket();
+        let _listener = UnixListener::bind(&socket).expect("bind");
+        let chosen = select_transport(Some(&helper), &socket).expect("some transport");
+        if std::fs::metadata(&helper).expect("metadata").uid() == 0 {
+            assert_eq!(chosen, HelperTransport::Setuid(helper.clone()));
+        } else {
+            assert_eq!(chosen, HelperTransport::Socket(socket.clone()));
+        }
     }
 }

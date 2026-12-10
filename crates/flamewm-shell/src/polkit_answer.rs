@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use flamewm_integrations_linux::polkit_agent::{AuthOutcome, PolkitAgent, PolkitEvent};
 use flamewm_integrations_linux::polkit_helper::{
-    drive, helper_path, spawn_helper, user_name_for_uid, HelperConversation, HelperStep,
+    drive, spawn_helper, start_helper, user_name_for_uid, HelperConversation, HelperStep,
 };
+use flamewm_reactor::child_pipe::KillHandle;
 use flamewm_reactor::{ChildPipe, FdAction, ReactorHandle};
 
 use crate::polkit_dialog::{PolkitDialog, Submission};
@@ -23,9 +24,13 @@ use crate::polkit_dialog::{PolkitDialog, Submission};
 /// Time the helper gets after the password is written before it is killed and the answer fails.
 pub const HELPER_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Longest a helper conversation may run from its start to its result. A helper that never prompts,
+/// or stalls after the password, is cut off here so the dialog cannot hang on it.
+pub const HELPER_CONVERSATION_LIMIT: Duration = Duration::from_secs(120);
+
 struct ActiveAuth {
     cookie: String,
-    pid: u32,
+    kill: Rc<KillHandle>,
     finished: Rc<Cell<bool>>,
 }
 
@@ -62,7 +67,7 @@ pub(crate) fn cancel_running(cookie: &str) {
             .filter(|auth| auth.cookie == cookie)
         {
             auth.finished.set(true);
-            let _ = ChildPipe::kill_pid(auth.pid);
+            let _ = auth.kill.kill();
         }
     });
     clear_active(cookie);
@@ -84,15 +89,14 @@ pub fn start(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "identity has no uid"))?;
     let user = user_name_for_uid(uid)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no account for identity uid"))?;
-    let program = helper_path()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "polkit-agent-helper-1 missing"))?;
-    start_with(
+    // The transport (setuid helper or agent socket) is chosen when the helper starts.
+    start_with_spawn(
         reactor,
-        Command::new(program),
-        &user,
         submission,
         HELPER_ANSWER_TIMEOUT,
+        HELPER_CONVERSATION_LIMIT,
         move |cookie, outcome| finish_and_dismiss(&agent, &dialog, cookie, outcome),
+        move |cookie| start_helper(&user, cookie),
     )
 }
 
@@ -113,6 +117,7 @@ pub fn finish_and_dismiss(
 /// Runs `command` (the helper, or a test double) for `user` and answers its prompt with the
 /// submitted password. `settle` gets the cookie and the outcome exactly once. If the helper is
 /// still running `answer_timeout` after the password is written, it is killed and settles `Failed`.
+/// The whole conversation is also bounded by [`HELPER_CONVERSATION_LIMIT`].
 ///
 /// # Errors
 /// Returns the spawn or registration error. Errors after registration are reported as `Failed`.
@@ -127,11 +132,54 @@ pub fn start_with<F>(
 where
     F: FnMut(&str, AuthOutcome) + 'static,
 {
+    let user = user.to_owned();
+    start_with_spawn(
+        reactor,
+        submission,
+        answer_timeout,
+        HELPER_CONVERSATION_LIMIT,
+        settle,
+        move |cookie| spawn_helper(command, &user, cookie),
+    )
+}
+
+/// [`start_with`] with the helper supplied by `spawn`, which receives the submitted cookie, so the
+/// transport is whatever `spawn` builds. `conversation_limit` bounds the whole conversation from
+/// this call: at the limit a still-pending helper is killed through its [`KillHandle`] and settles
+/// `Failed`.
+///
+/// # Errors
+/// Returns the spawn or registration error. Errors after registration are reported as `Failed`.
+pub fn start_with_spawn<F, S>(
+    reactor: &ReactorHandle,
+    submission: Submission,
+    answer_timeout: Duration,
+    conversation_limit: Duration,
+    settle: F,
+    spawn: S,
+) -> io::Result<()>
+where
+    F: FnMut(&str, AuthOutcome) + 'static,
+    S: FnOnce(&str) -> io::Result<ChildPipe>,
+{
     let cookie = submission.cookie.clone();
-    let pipe = spawn_helper(command, user, &cookie)?;
+    let pipe = spawn(&cookie)?;
     let auth_cookie = cookie.clone();
-    let pid = pipe.pid();
+    // Every kill goes through `finished` first: it is set when the helper settles, before the pipe
+    // is reaped, so a reaped process pid is never signalled by a late timer.
+    let kill = Rc::new(pipe.kill_handle()?);
     let finished = Rc::new(Cell::new(false));
+    let limit_guard = Rc::clone(&finished);
+    let limit_kill = Rc::clone(&kill);
+    reactor
+        .register_timer(conversation_limit, move || {
+            if !limit_guard.get() {
+                let _ = limit_kill.kill();
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| io::Error::other(format!("arm polkit conversation limit: {error}")))?;
+    let answer_kill = Rc::clone(&kill);
     let mut settle = settle;
     let mut settle_once = {
         let finished = Rc::clone(&finished);
@@ -177,11 +225,12 @@ where
                     }
                     conversation.answered();
                     let guard = Rc::clone(&callback_finished);
+                    let timer_kill = Rc::clone(&answer_kill);
                     let armed = handle.register_timer(answer_timeout, move || {
                         // Only a helper that is still pending is killed; a finished one may have
                         // been reaped, and its pid could then belong to another process.
                         if !guard.get() {
-                            let _ = ChildPipe::kill_pid(pid);
+                            let _ = timer_kill.kill();
                         }
                     });
                     if armed.is_err() {
@@ -204,11 +253,15 @@ where
             }
         })
         .map(|_| ())
-        .map_err(|error| io::Error::other(format!("register polkit helper: {error}")))?;
+        .map_err(|error| {
+            // The pipe is gone and its pid may be reclaimed: no timer may signal it any more.
+            finished.set(true);
+            io::Error::other(format!("register polkit helper: {error}"))
+        })?;
     ACTIVE_AUTH.with(|active| {
         *active.borrow_mut() = Some(ActiveAuth {
             cookie: auth_cookie,
-            pid,
+            kill,
             finished: Rc::clone(&finished),
         });
     });
@@ -522,5 +575,61 @@ exec sleep 30
             .is_empty());
         let rendered = format!("{:?} {:?}", dialog.borrow(), submission);
         assert!(!rendered.contains("s3cret-value"), "{rendered}");
+    }
+
+    /// A socket helper that accepts and then never prompts is cut off at the conversation limit:
+    /// the socket is shut down, the read sees end of file, and the request settles `Failed` once.
+    #[test]
+    fn silent_socket_helper_is_cut_off_at_the_conversation_limit() {
+        use std::os::unix::net::UnixListener;
+
+        use flamewm_integrations_linux::polkit_helper::start_socket_helper;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-polkit-answer-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let socket = dir.join("agent-helper.socket");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        // Accept and hold the connection without ever writing a prompt.
+        std::thread::spawn(move || {
+            let (_held, _) = listener.accept().expect("accept");
+            thread::sleep(Duration::from_secs(10));
+        });
+
+        let settled = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&settled);
+        let mut reactor = Reactor::new().expect("reactor");
+        start_with_spawn(
+            &reactor.handle(),
+            submission("hunter2"),
+            Duration::from_secs(30),
+            Duration::from_millis(200),
+            move |cookie, outcome| sink.borrow_mut().push((cookie.to_owned(), outcome)),
+            |cookie| start_socket_helper(&socket, "alice", cookie),
+        )
+        .expect("start");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while settled.borrow().is_empty() {
+            assert!(Instant::now() < deadline, "conversation limit never fired");
+            reactor
+                .dispatch(Some(Duration::from_millis(20)))
+                .expect("dispatch");
+        }
+        let until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < until {
+            reactor
+                .dispatch(Some(Duration::from_millis(20)))
+                .expect("dispatch");
+        }
+        assert_eq!(
+            settled.take(),
+            vec![("cookie-x".to_owned(), AuthOutcome::Failed)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

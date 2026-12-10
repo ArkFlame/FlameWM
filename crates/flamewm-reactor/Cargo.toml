@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 calloop.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["net"] }
 
 [lints.rust]
 unsafe_code = "allow"
