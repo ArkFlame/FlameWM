@@ -37,6 +37,7 @@ ui/
 @exec scripts/tests/measure-idle-steady-state.sh
 @exec scripts/tests/wayland-session-matrix.sh
 @exec scripts/tests/session-recovery.sh
+@exec scripts/tests/session-failure-notice.sh
 @exec scripts/tests/session-handoff.sh
 @exec scripts/tests/flamewm-session-concurrency.sh
 @exec scripts/tests/flamewm-session-systemd.sh
