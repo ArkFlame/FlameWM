@@ -24,6 +24,10 @@ if [[ "$(type -t session_is_chain_child)" != function ]]; then
     printf 'flamewm-session-wrapper: concurrency helper missing or unreadable: %s\n' "$_flamewm_conc" >&2
     exit 78
 fi
+# Per-session systemd units (fail-open: a missing helper or user manager only skips the units).
+_flamewm_sysd="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-systemd.sh"
+if [[ -r "$_flamewm_sysd" ]]; then . "$_flamewm_sysd"; fi
+SYSD_STEM=""
 
 # Private per-user runtime dir for sessions started without logind/elogind/pam_systemd (sysvinit,
 # runit, bare startx). Only ever a dir this uid owns with mode 0700; prints its path, or returns 1.
@@ -627,6 +631,10 @@ session_preflight_missing_libs() { # [binary] -> 0 clean; otherwise the next fal
 if (( CHAIN_WANTED )); then
     chain_supervisor "$@"; chain_rc=$?
     chain_cleanup 2
+    # Idempotent: the stage already stopped its own units; this catches a stage that died without doing so.
+    if [[ "$(type -t flamewm_session_systemd_stop)" == function ]]; then
+        flamewm_session_systemd_stop "$(flamewm_session_unit_stem "${FLAMEWM_SESSION_TOKEN:-}" 2>/dev/null)"
+    fi
     chain_release_session
     rm -f "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" 2>/dev/null || :
     exit "$chain_rc"
@@ -693,6 +701,16 @@ fi
 # The session is started as the leader of its own process group (setsid, when installed), so the group
 # id equals session_pid and every descendant (bridge children, shell clients, XWayland) can be signalled
 # or reaped together. Without setsid the pid is signalled alone, as before.
+# Per-session units: the environment unit is created before launch; the target waits for readiness.
+if [[ "$(type -t flamewm_session_systemd_start)" == function ]] && flamewm_systemd_available; then
+    if SYSD_STEM="$(flamewm_session_unit_stem "${FLAMEWM_SESSION_TOKEN:-}")"; then
+        mapfile -t _sysd_env < <(flamewm_session_env_assignments)
+        if ! flamewm_session_systemd_start "$SYSD_STEM" ${_sysd_env[@]+"${_sysd_env[@]}"}; then
+            chain_lifecycle systemd_start_failed "stem=$SYSD_STEM"
+            SYSD_STEM=""
+        fi
+    fi
+fi
 launch_prefix=()
 if command -v setsid >/dev/null 2>&1; then launch_prefix=(setsid); fi
 if [[ -n "$ready_file" ]]; then launch_prefix+=(env "FLAMEWM_SESSION_READY_FILE=$ready_file"); fi
@@ -733,6 +751,9 @@ if [[ -n "$ready_file" ]]; then
             if [[ -e "$ready_file" ]]; then
                 # Tell the supervising chain this stage reached readiness (ran-then-exit evidence).
                 [[ -n "${FLAMEWM_SESSION_CHAIN_READY_MARK:-}" ]] && : >"$FLAMEWM_SESSION_CHAIN_READY_MARK" 2>/dev/null
+                if [[ -n "$SYSD_STEM" ]] && flamewm_session_systemd_ready "$SYSD_STEM"; then
+                    chain_lifecycle systemd_ready "stem=$SYSD_STEM"
+                fi
                 exit 0
             fi
             kill -s 0 "$session_pid" 2>/dev/null || exit 0
@@ -771,6 +792,10 @@ if [[ -n "$ready_file" ]]; then
     fi
     rm -f "$ready_file" "$ready_file.timeout" 2>/dev/null || :
     rmdir "$ready_dir" 2>/dev/null || :
+fi
+# Stop this session's own units (exact names only); a failed stage must not leave its target active.
+if [[ -n "$SYSD_STEM" && "$(type -t flamewm_session_systemd_stop)" == function ]]; then
+    flamewm_session_systemd_stop "$SYSD_STEM"
 fi
 if [[ -n "$bridge_pid" ]]; then
     kill -TERM "$bridge_pid" 2>/dev/null || :

@@ -1,8 +1,11 @@
 [Unit]
 Description=FlameWM Session Target
 Documentation=man:systemd.special(7)
-# Same shape as cosmic-session.target. Installed but NOT yet started by any session script: the
-# start/stop calls (systemctl --user start --no-block after envsync, stop at chain exit) are a separate
-# unit that needs a live user manager to verify. Never enabled by the package.
+# Template for the shape of a FlameWM session. The shipped file is never started or enabled: each
+# login gets its own transient flamewm-session-<token>.target (and -env.service), written to
+# $XDG_RUNTIME_DIR/systemd/transient by scripts/flamewm-session-systemd.sh. Those units are started
+# only when the window manager reports readiness and stopped by the session wrapper on exit.
+# They never bind graphical-session.target, which is shared by every same-UID session.
+# Same shape as cosmic-session.target. Installed but NOT started by any session script; never enabled.
 BindsTo=graphical-session.target
 Before=graphical-session.target
