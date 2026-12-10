@@ -27,3 +27,6 @@ Candidates: 1 imageviewer unused dep imagesize; 2 drm/pacing.rs unwired; 3-5 cra
 
 ## USER DELIVERY ORDER (2026-12-10, genuine user message)
 When a good build exists: bump to 0.2.39, build the .deb, copy to /run/media/linsaftw/KINGSTON/, and upload it to a GitHub release marked latest. "Good build" = green gates (inner exits parsed), fmt, packaged hash/version verified. Release only from committed+pushed verified tree.
+
+## DELIVERED 2026-12-10
+Commits b4a00ac80 (V10 cohort), version 0.2.39, a357d323a (arch guard). Tests 9152/0. .deb sha256 54a06bd686d4881f63de8e61867ff287b6e7031309a838d0bcd7b5da62e7548a on KINGSTON and GitHub release v0.2.39 (latest). Next (V0.0.11): cursor-plane framebuffer + atomic commit, wire drm/pacing.rs, tearing, commit-timing, ping_drm coalescing hook (drm/init.rs), imageviewer viewport decode, golden scope review, hardware measurements.
