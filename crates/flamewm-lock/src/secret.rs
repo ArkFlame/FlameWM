@@ -1,34 +1,67 @@
+use std::ptr;
+
+/// Fixed byte capacity of every [`PasswordBuffer`]. Input that would exceed it is refused, so the
+/// backing storage is never reallocated and no stale copy of the secret is left in freed memory.
+const CAPACITY: usize = 1024;
+
 /// Typed password entry. The text never leaves this type except through
 /// [`PasswordBuffer::as_str`] for the PAM call, and is wiped on clear and drop.
-#[derive(Default)]
+///
+/// The backing storage is one zero-filled allocation of [`CAPACITY`] bytes. Bytes past `len` are
+/// always zero, so clear, backspace and drop only have to wipe the live region they remove.
 pub struct PasswordBuffer {
-    text: String,
+    /// Always `CAPACITY` bytes long. Bytes `..len` hold valid UTF-8, the rest are zero.
+    bytes: Box<[u8]>,
+    len: usize,
+}
+
+impl Default for PasswordBuffer {
+    fn default() -> Self {
+        Self {
+            bytes: vec![0; CAPACITY].into_boxed_slice(),
+            len: 0,
+        }
+    }
 }
 
 impl PasswordBuffer {
+    /// Appends one character. Control characters, and characters that would exceed the fixed
+    /// capacity, are ignored; the buffer never grows.
     pub fn push(&mut self, character: char) {
-        if !character.is_control() {
-            self.text.push(character);
+        if character.is_control() {
+            return;
+        }
+        let width = character.len_utf8();
+        if self.len + width > self.bytes.len() {
+            return;
+        }
+        let _ = character.encode_utf8(&mut self.bytes[self.len..self.len + width]);
+        self.len += width;
+    }
+
+    /// Removes the last character; a no-op when empty. The removed bytes are overwritten with zero.
+    pub fn backspace(&mut self) {
+        if let Some(last) = self.as_str().chars().next_back() {
+            let start = self.len - last.len_utf8();
+            wipe_bytes(&mut self.bytes[start..self.len]);
+            self.len = start;
         }
     }
 
-    /// Removes the last character; a no-op when empty.
-    pub fn backspace(&mut self) {
-        self.text.pop();
-    }
-
+    /// Wipes the whole backing capacity and empties the buffer.
     pub fn clear(&mut self) {
-        wipe(&mut self.text);
+        wipe_bytes(&mut self.bytes);
+        self.len = 0;
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.text.chars().count()
+        self.as_str().chars().count()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        self.len == 0
     }
 
     /// One mask dot per entered character; the secret itself is never rendered.
@@ -39,13 +72,22 @@ impl PasswordBuffer {
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.text
+        // The invariant (`..len` is always whole characters written by `push`) makes this infallible.
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
     }
 }
 
 impl Drop for PasswordBuffer {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+/// Overwrites every byte with zero using volatile writes, so the optimiser cannot elide the wipe.
+fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, exclusive, aligned reference to an initialised u8.
+        unsafe { ptr::write_volatile(byte, 0) };
     }
 }
 
@@ -62,6 +104,14 @@ pub(crate) fn wipe(text: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn backing(buffer: &PasswordBuffer) -> &[u8] {
+        &buffer.bytes
+    }
+
+    fn backing_ptr(buffer: &PasswordBuffer) -> *const u8 {
+        buffer.bytes.as_ptr()
+    }
 
     #[test]
     fn masks_one_dot_per_character() {
@@ -86,5 +136,55 @@ mod tests {
         buffer.push('y');
         buffer.clear();
         assert_eq!(buffer.masked(), "");
+    }
+
+    #[test]
+    fn backspace_zeroes_removed_bytes_across_whole_capacity() {
+        let mut buffer = PasswordBuffer::default();
+        buffer.push('x');
+        buffer.push('\u{e9}');
+        buffer.push('y');
+        buffer.backspace();
+        assert_eq!(buffer.as_str(), "x\u{e9}");
+        assert_eq!(&backing(&buffer)[..3], &[b'x', 0xc3, 0xa9]);
+        assert!(backing(&buffer)[3..].iter().all(|&b| b == 0));
+        buffer.backspace();
+        buffer.backspace();
+        assert!(buffer.is_empty());
+        assert!(backing(&buffer).iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn clear_wipes_entire_backing_capacity() {
+        let mut buffer = PasswordBuffer::default();
+        for character in "hunter2\u{e9}".chars() {
+            buffer.push(character);
+        }
+        buffer.clear();
+        assert!(buffer.is_empty());
+        assert_eq!(backing(&buffer).len(), CAPACITY);
+        assert!(backing(&buffer).iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn pushing_past_capacity_never_reallocates() {
+        let mut buffer = PasswordBuffer::default();
+        let pointer = backing_ptr(&buffer);
+        for _ in 0..CAPACITY + 16 {
+            buffer.push('a');
+        }
+        assert_eq!(buffer.len(), CAPACITY);
+        assert_eq!(backing_ptr(&buffer), pointer);
+
+        let mut wide = PasswordBuffer::default();
+        let wide_pointer = backing_ptr(&wide);
+        for _ in 0..CAPACITY / 2 {
+            wide.push('\u{e9}');
+        }
+        wide.push('a');
+        assert_eq!(wide.len(), CAPACITY / 2);
+        assert_eq!(backing_ptr(&wide), wide_pointer);
+        assert_eq!(backing(&wide).len(), CAPACITY);
+        assert!(wide.as_str().chars().all(|c| c == '\u{e9}'));
     }
 }
