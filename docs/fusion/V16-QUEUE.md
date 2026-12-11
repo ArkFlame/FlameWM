@@ -20,3 +20,4 @@ V16-009 scouts harvested: cadence (mxidcpo1): per-vblank timeline: frame_pacing.
 - V16-015 wake swallow: should_swallow_wake in input/activity.rs:84-90; wiring in process_input NOT applied (needs idle-off accessor on PowerRegistry). next.
 - BLOCKER 2026-12-11: OpenCode free tier returned provider.free-limit 429 (FreeUsageLimitError) on mxie27gd; other SubQ runs still active. Record; fall back to native only if SubQ stops accepting runs.
 - Push still blocked by pre-push cargo fmt --check; python3 used by scripts/version, check, lint, release-gate, pre-push guard (user decision needed).
+- QUOTA 2026-12-11 02:51Z: SubQ free limit now refuses NEW runs (retryAfterMs 79563000, ~22h). In-flight runs continue. Native Claude takes over only coordination/review; wake-swallow wiring (V16-015) intentionally left unwired: swallow changes press/release pairing and needs a compile + runtime check, call sites input/keyboard.rs:288, drm/input.rs:141,178.
