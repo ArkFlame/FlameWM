@@ -32,6 +32,21 @@ pub const DEFAULT_FPS: u32 = 60;
 /// Upper bound on the cap, so a hostile consumer cannot ask for an unbounded pull rate.
 pub const MAX_FPS: u32 = 240;
 
+/// The pull rate for a consumer that asked for `requested` fps on an output refreshing at
+/// `output_refresh` Hz. `requested == 0` means no value was negotiated and falls back to
+/// `DEFAULT_FPS`. `output_refresh == 0` means the refresh is unknown and caps nothing. The result
+/// is never above the refresh, never above `MAX_FPS`, and never zero.
+pub fn consumer_fps(requested: u32, output_refresh: u32) -> u32 {
+    let wanted = match requested {
+        0 => DEFAULT_FPS,
+        n => n.min(MAX_FPS),
+    };
+    match output_refresh {
+        0 => wanted,
+        refresh => wanted.min(refresh),
+    }
+}
+
 /// Decides, without any clock of its own, whether a producer should pull the next frame.
 ///
 /// Two rules: a frame is pulled only when the screen has damage since the last pull (an idle
@@ -48,10 +63,13 @@ impl FramePacer {
     /// A pacer for a consumer asking for `fps` frames per second. 0 means unset and takes
     /// `DEFAULT_FPS`; anything above `MAX_FPS` is clamped.
     pub fn new(fps: u32) -> Self {
-        let fps = match fps {
-            0 => DEFAULT_FPS,
-            n => n.min(MAX_FPS),
-        };
+        Self::for_consumer(fps, 0)
+    }
+
+    /// A pacer for a consumer's negotiated `requested` rate, capped at `output_refresh` Hz
+    /// (0 = unknown). See `consumer_fps` for the fallback and clamping rules.
+    pub fn for_consumer(requested: u32, output_refresh: u32) -> Self {
+        let fps = consumer_fps(requested, output_refresh);
         Self {
             min_interval: Duration::from_nanos(1_000_000_000 / u64::from(fps)),
             last_pull: None,
@@ -215,6 +233,25 @@ mod pacer_tests {
             FramePacer::new(10_000).min_interval(),
             Duration::from_nanos(1_000_000_000 / u64::from(MAX_FPS))
         );
+    }
+
+    #[test]
+    fn consumer_rate_is_capped_at_output_refresh() {
+        assert_eq!(consumer_fps(30, 60), 30);
+        assert_eq!(consumer_fps(120, 60), 60);
+        // Nothing negotiated: the default 60, but never above a 30 Hz output.
+        assert_eq!(consumer_fps(0, 0), 60);
+        assert_eq!(consumer_fps(0, 30), 30);
+        assert_eq!(consumer_fps(10_000, 0), MAX_FPS);
+    }
+
+    #[test]
+    fn thirty_fps_consumer_is_paced_at_thirty() {
+        let mut pacer = FramePacer::for_consumer(30, 60);
+        assert_eq!(pacer.min_interval(), Duration::from_nanos(33_333_333));
+        assert!(pacer.admit(ms(0), true));
+        assert!(!pacer.admit(ms(16), true));
+        assert!(pacer.admit(ms(34), true));
     }
 
     #[test]

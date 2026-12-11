@@ -144,6 +144,15 @@ impl FrameRing {
         Self::new(FRAME_SLOTS, budget)
     }
 
+    /// Re-paces this stream for its consumer's negotiated `requested` rate, capped at
+    /// `output_refresh` Hz (0 = unknown). An unchanged interval keeps the current pull window.
+    pub fn set_framerate(&mut self, requested: u32, output_refresh: u32) {
+        let next = FramePacer::for_consumer(requested, output_refresh);
+        if next.min_interval() != self.pacer.min_interval() {
+            self.pacer = next;
+        }
+    }
+
     /// Resizes the byte budget once the mode is known. Shrinking evicts the oldest frames.
     pub fn set_budget(&mut self, max_bytes: usize) {
         self.max_bytes = max_bytes;
@@ -300,6 +309,18 @@ impl StreamTable {
                 if ring.max_bytes() != budget {
                     ring.set_budget(budget);
                 }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Paces one live stream for its consumer's negotiated framerate, capped at the output
+    /// refresh. False when no such stream exists. Without a negotiated rate the stream runs at 60.
+    pub fn set_framerate(&mut self, handle: &str, requested: u32, output_refresh: u32) -> bool {
+        match self.streams.get_mut(handle) {
+            Some(ring) => {
+                ring.set_framerate(requested, output_refresh);
                 true
             }
             None => false,
