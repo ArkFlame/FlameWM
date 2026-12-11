@@ -115,6 +115,8 @@ impl<C: Connection> Wm<'_, C> {
                 }
                 self.handle_raw_event(&bytes)?;
             }
+            // XSync idle alarms; `idle` ignores ids that are not the armed pair.
+            Event::SyncAlarmNotify(event) => crate::idle::note_alarm_notify(event.alarm),
             _ => {}
         }
         Ok(())
