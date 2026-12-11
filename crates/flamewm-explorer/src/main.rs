@@ -595,7 +595,7 @@ fn run()->Result<(),String>{
                 // Enter/over/leave do not change the list layout.
                 UiControllerEvent::Drag(_)=>{},
                 UiControllerEvent::Visibility{obscured}=>app.visibility(*obscured),
-                UiControllerEvent::FocusLost=>{},
+                UiControllerEvent::FocusLost=>app.focus_lost(),
             }
             // A row dragged out of the window starts the XDND drag here, once the event is handled.
             if let Some(paths)=app.file_drag_out.take()
