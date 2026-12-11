@@ -716,7 +716,7 @@ impl Props {
     /// queued before the first reply is awaited, so a managed map costs one round trip, not four.
     fn map_properties(&self, window: X11Window) -> MapProperties {
         READ32_MANY_GROUPS.hit();
-        PROPERTY_READS.add(5);
+        PROPERTY_READS.add(6);
         let queue = |property: Atom, ty: AtomEnum, len: u32| {
             self.conn
                 .get_property(false, window, property, ty, 0, len)
@@ -2623,11 +2623,7 @@ mod dock_poll_tests {
     fn polling_reads_are_spaced_by_the_interval() {
         let start = Instant::now();
         let interval = Duration::from_millis(250);
-        assert!(!dock_poll_due(
-            Some(start),
-            start + Duration::from_millis(249),
-            interval
-        ));
+        assert!(!dock_poll_due(Some(start), start + Duration::from_millis(249), interval));
         assert!(dock_poll_due(Some(start), start + interval, interval));
         assert_eq!(DOCK_POLL_INTERVAL, interval);
     }
