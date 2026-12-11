@@ -203,3 +203,6 @@ drm/mod.rs cursor-only plan site: if plane_move_may_bypass(opt_in, path, plan, i
 
 ## Review fixes (a6b19c555293f0abc) UNBUILT
 explorer main.rs: `_ => false` (E0004). switcher_thumb_provider.rs: capture_fits_key accepts source size OR thumb_size (pub(crate) in switcher_thumbs.rs) + test render_scaled_thumb_size_capture_is_stored. Check: test helper `request` return type unread. a904b61e0ff0edc95 running: dead serve_screencopy removal, is_none_or, scoped Rect arm refreshes_mirror.
+
+## Wayland review fixes (a904b61e0ff0edc95) UNBUILT
+Deleted dead serve_screencopy; drm/mod.rs:399 is_none_or; redraw.rs scene arm via pure scene_paint_plan: any refreshes_mirror -> FullRedraw (Decoration loses scoped paint when FLAMEWM_SCOPED_PIXEL_PAINT=1; perf cost, not correctness) + tests. redraw.rs:853,:1072 still map_or(true (pre-existing? clippy may flag; fix next round).
