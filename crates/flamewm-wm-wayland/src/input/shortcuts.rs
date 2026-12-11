@@ -266,7 +266,8 @@ impl State {
         let Some(id) = self.focused else {
             return;
         };
-        let output = self.output_rect();
+        // The window's own output: a fullscreen target is the output it sits on, not the primary one.
+        let output = self.output_rect_of(id);
         if output.w <= 0 || output.h <= 0 {
             return;
         }

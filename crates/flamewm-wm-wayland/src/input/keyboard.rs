@@ -119,18 +119,14 @@ struct AltReturnFocus {
     /// The focused client has asked for fullscreen at some point (`Managed::fullscreen_requested`),
     /// so Alt+Return may enter it from a windowed state.
     asked_fullscreen: bool,
-    /// The focused window is borderless: a detached borderless placement, or a non-fullscreen
-    /// window that covers its output (the same 9/10 rule as `hidden_capture_allowed`). It may enter
-    /// true fullscreen without asking for it and without capturing the pointer.
+    /// The focused window is borderless: a detached borderless placement, including an inferred
+    /// output cover (`Managed::borderless_detached`). A large windowed window is not borderless. It
+    /// may enter true fullscreen without asking for it.
     borderless: bool,
-}
-
-/// Whether `client` covers at least 9/10 of `output`, the same integer rule as `covers_most_of`
-/// in `capture.rs`. Kept local so the Alt+Return route stays a pure function of its facts.
-fn covers_output(client: crate::model::Rect, output: crate::model::Rect) -> bool {
-    let output_area = i64::from(output.w.max(0)) * i64::from(output.h.max(0));
-    let client_area = i64::from(client.w.max(0)) * i64::from(client.h.max(0));
-    output_area > 0 && client_area * 10 >= output_area * 9
+    /// The focused window holds pointer capture (its own hidden cursor or an active lock or confine),
+    /// read from the capture owner (`State::refresh_capture`). A captured windowed game may enter
+    /// fullscreen the same way.
+    captured: bool,
 }
 
 /// Outcome of a bare Alt+Return press.
@@ -145,15 +141,15 @@ enum AltReturnRoute {
     Toggle,
 }
 
-/// Two-way Alt+Return toggle, independent of pointer capture. A window that is fullscreen now (game
-/// or X11 client included, so it toggles back out), borderless, or asked for fullscreen toggles.
-/// An open switcher or an active shortcut inhibitor keeps the key. Terminals, dialogs and other
-/// never-fullscreen windowed windows receive Alt+Return.
+/// Two-way Alt+Return toggle. A window that is fullscreen now (game or X11 client included, so it
+/// toggles back out), borderless, captured, or asked for fullscreen toggles. An open switcher or an
+/// active shortcut inhibitor keeps the key. Terminals, dialogs and other windowed windows that hold
+/// no capture receive Alt+Return.
 fn alt_return_route(focus: AltReturnFocus) -> AltReturnRoute {
     if focus.switcher_open || focus.shortcuts_inhibited {
         return AltReturnRoute::Forward;
     }
-    if focus.fullscreen_now || focus.asked_fullscreen || focus.borderless {
+    if focus.fullscreen_now || focus.asked_fullscreen || focus.borderless || focus.captured {
         AltReturnRoute::Toggle
     } else {
         AltReturnRoute::Registry
@@ -162,20 +158,15 @@ fn alt_return_route(focus: AltReturnFocus) -> AltReturnRoute {
 
 /// Reads the Alt+Return facts from the live compositor state.
 fn alt_return_focus(state: &State) -> AltReturnFocus {
-    let focused = state.focused;
-    let focused_window = focused.and_then(|id| state.model.get(id));
+    let focused_window = state.focused.and_then(|id| state.model.get(id));
     let fullscreen_now = focused_window.is_some_and(|window| window.mode == Mode::Fullscreen);
     let asked_fullscreen = focused_window.is_some_and(|window| window.asked_fullscreen());
-    let borderless = match (focused, focused_window) {
-        (Some(id), Some(window)) => {
-            window.mode == Mode::Normal
-                && (window.borderless_detached()
-                    || covers_output(window.rect, state.output_rect_of(id)))
-        }
-        _ => false,
-    };
+    let borderless = focused_window.is_some_and(|window| window.borderless_detached());
     AltReturnFocus {
         borderless,
+        // Capture owner of the focused window: `refresh_capture` is `Some` only for the focused window
+        // that holds a constraint or hidden cursor while it owns the keyboard.
+        captured: state.refresh_capture().is_some(),
         switcher_open: state
             .control
             .as_ref()
@@ -652,6 +643,7 @@ mod alt_return_tests {
         fullscreen_now: false,
         asked_fullscreen: false,
         borderless: false,
+        captured: false,
     };
 
     #[test]
@@ -668,10 +660,23 @@ mod alt_return_tests {
 
     #[test]
     fn borderless_without_pointer_capture_still_toggles() {
-        // Capture is not an input to the route: a borderless window that holds no lock, confine or
-        // hidden-cursor capture is routed the same way.
-        let focus = AltReturnFocus { borderless: true, asked_fullscreen: false, ..IDLE };
+        // A borderless window that holds no lock, confine or hidden-cursor capture is routed the same way.
+        let focus = AltReturnFocus { borderless: true, captured: false, ..IDLE };
         assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
+    }
+
+    #[test]
+    fn captured_windowed_window_toggles_in() {
+        // A windowed game that owns a hidden cursor or a constraint (captured) toggles like a borderless one.
+        let focus = AltReturnFocus { captured: true, ..IDLE };
+        assert!(!focus.fullscreen_now && !focus.asked_fullscreen && !focus.borderless);
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
+    }
+
+    #[test]
+    fn captured_window_behind_open_switcher_forwards() {
+        let focus = AltReturnFocus { captured: true, switcher_open: true, ..IDLE };
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Forward);
     }
 
     #[test]
@@ -695,14 +700,10 @@ mod alt_return_tests {
     }
 
     #[test]
-    fn covers_output_uses_the_nine_tenths_rule() {
-        use crate::model::Rect;
-        let out = Rect::new(0, 0, 1920, 1080);
-        assert!(super::covers_output(Rect::new(0, 0, 1920, 1080), out));
-        assert!(super::covers_output(Rect::new(0, 0, 1920, 972), out));
-        assert!(!super::covers_output(Rect::new(0, 0, 1920, 971), out));
-        assert!(!super::covers_output(Rect::new(100, 100, 640, 480), out));
-        assert!(!super::covers_output(Rect::new(0, 0, 1920, 1080), Rect::new(0, 0, 0, 1080)));
+    fn large_windowed_window_without_cover_forwards_to_registry() {
+        // Covering most of the output is not enough: only a detached borderless placement is borderless.
+        let focus = AltReturnFocus { borderless: false, captured: false, ..IDLE };
+        assert_eq!(alt_return_route(focus), AltReturnRoute::Registry);
     }
 
     #[test]

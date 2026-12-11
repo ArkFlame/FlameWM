@@ -369,3 +369,53 @@ fn snapping_a_detached_window_clears_the_borderless_flag() {
     assert!(!window.detached_borderless);
     assert!(!window.borderless_detached());
 }
+
+#[test]
+fn inferred_cover_round_trip_restores_borderless_cover() {
+    // An inferred cover (also the X11 implied-cover path) entered fullscreen with Alt+Return and left
+    // with Alt+Return must come back as the same borderless cover: no band, still movable.
+    let mut model = WindowModel::new(1);
+    model.configure(true, 2);
+    model.add(1, floating(), 0);
+    assert!(model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Borderless));
+    assert!(model.get(1).unwrap().borderless_cover());
+
+    // Alt+Return in: a real fullscreen request on the cover.
+    assert!(model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested));
+    assert_eq!(model.get(1).unwrap().mode, Mode::Fullscreen);
+    assert!(model.get(1).unwrap().fullscreen_restore_borderless);
+
+    // Alt+Return out: the cover returns at its pre-cover rect, band-free.
+    assert!(model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested));
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Normal);
+    assert_eq!(window.rect, floating());
+    assert!(window.borderless_detached());
+    assert!(window.borderless_cover());
+    assert!(!window.decorated(), "exit from a cover must not draw a band");
+    assert!(!window.fullscreen_restore_borderless);
+
+    // Second Alt+Return cycle behaves the same way.
+    assert!(model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested));
+    assert!(model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested));
+    let window = model.get(1).unwrap();
+    assert!(window.borderless_cover());
+    assert!(!window.decorated());
+    assert_eq!(window.rect, floating());
+}
+
+#[test]
+fn super_detached_round_trip_ends_decorated_not_borderless() {
+    // A Super-detached window is not a cover: its fullscreen round trip ends decorated.
+    let mut model = WindowModel::new(1);
+    model.configure(true, 2);
+    model.add(1, floating(), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
+    assert!(model.detach_fullscreen_borderless(1, (960, 540)));
+    assert!(model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested));
+    assert!(!model.get(1).unwrap().fullscreen_restore_borderless);
+    assert!(model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested));
+    let window = model.get(1).unwrap();
+    assert!(!window.borderless_detached());
+    assert!(window.decorated());
+}

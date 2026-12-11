@@ -196,6 +196,10 @@ pub struct Managed {
     /// [`Self::borderless_detached`]. Cleared when fullscreen is requested again, or when the
     /// window is maximized or snapped, so the later exit to `Normal` restores the decorated placement.
     pub detached_borderless: bool,
+    /// Whether fullscreen was entered from a borderless cover (`detached_borderless` was set). Written
+    /// on every fullscreen entry, read on exit: the exit restores the cover, band-free, instead of a
+    /// decorated `Normal` window. Cleared with the other fullscreen state.
+    pub fullscreen_restore_borderless: bool,
     /// The client has ever asked for fullscreen (xdg `set_fullscreen`, or X11
     /// `_NET_WM_STATE_FULLSCREEN` add). Set only by client requests, never by a compositor toggle,
     /// and cleared only when the window is removed on unmap. Alt+Return reads it to admit a windowed
@@ -237,6 +241,7 @@ impl Managed {
         self.fullscreen_owner = None;
         self.fullscreen_restore_mode = Mode::Normal;
         self.fullscreen_restore_rect = self.restore;
+        self.fullscreen_restore_borderless = false;
     }
 
     /// Frame rectangle as drawn: no band when the window is fullscreen or titlebars are off.
@@ -618,6 +623,7 @@ impl WindowModel {
             fullscreen_intent: FullscreenIntent::Requested,
             fullscreen_owner: None,
             detached_borderless: false,
+            fullscreen_restore_borderless: false,
             fullscreen_requested: false,
         });
         self.bump_revision();
@@ -1315,9 +1321,23 @@ impl WindowModel {
                 // restore mode. `restore` is only refreshed on maximize, so it can be stale for a
                 // Normal window that was moved or resized before going fullscreen.
                 window.rect = window.fullscreen_restore_rect;
-                window.fullscreen_phase = FullscreenPhase::RestorePending;
+                // A cover entered fullscreen through Alt+Return: leaving it returns the cover, with no
+                // band and no client fullscreen state (no ack to wait for, so the phase is settled).
+                let back_to_cover =
+                    window.fullscreen_restore_borderless && window.mode == Mode::Normal;
+                window.detached_borderless = back_to_cover;
+                window.fullscreen_restore_borderless = false;
+                window.fullscreen_phase = if back_to_cover {
+                    FullscreenPhase::Effective
+                } else {
+                    FullscreenPhase::RestorePending
+                };
                 window.fullscreen_owner = None;
-                window.fullscreen_intent = FullscreenIntent::Requested;
+                window.fullscreen_intent = if back_to_cover {
+                    FullscreenIntent::Borderless
+                } else {
+                    FullscreenIntent::Requested
+                };
                 true
             }
             // An inferred borderless cover is a floating placement, not a fullscreen request: it
@@ -1336,6 +1356,8 @@ impl WindowModel {
                     }
                     retarget || rect_changed
                 } else {
+                    // Entering from a cover remembers the borderless placement for the exit.
+                    window.fullscreen_restore_borderless = true;
                     window.detached_borderless = false;
                     window.mode = Mode::Fullscreen;
                     window.rect = output;
@@ -1359,6 +1381,7 @@ impl WindowModel {
             {
                 window.fullscreen_restore_mode = window.mode;
                 window.fullscreen_restore_rect = window.rect;
+                window.fullscreen_restore_borderless = false;
                 window.mode = Mode::Normal;
                 window.rect = output;
                 window.detached_borderless = true;
@@ -1371,6 +1394,8 @@ impl WindowModel {
                 window.fullscreen_restore_mode = window.mode;
                 // Floating restore remains independent of the placement under fullscreen.
                 window.fullscreen_restore_rect = window.rect;
+                // A Super-detached or decorated window leaves fullscreen decorated, never borderless.
+                window.fullscreen_restore_borderless = false;
                 window.detached_borderless = false;
                 window.mode = Mode::Fullscreen;
                 window.rect = output;

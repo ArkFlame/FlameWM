@@ -1270,21 +1270,28 @@ impl State {
         requested: Option<&str>,
         on: bool,
     ) {
-        if on {
+        let accepted = self.reapply_fullscreen_on(id, requested, on);
+        // The sticky mark is set once the model accepted the request or the window already is
+        // fullscreen (an idempotent repeat), never for a refused request such as a zero-sized output.
+        let already = self
+            .model
+            .get(id)
+            .is_some_and(|w| w.mode == crate::model::Mode::Fullscreen);
+        if on && (accepted || already) {
             self.model.note_fullscreen_requested(id);
         }
-        self.reapply_fullscreen_on(id, requested, on);
     }
 
     /// Same as [`Self::set_fullscreen_requested`] without the sticky `fullscreen_requested` mark.
     /// Use it for compositor-driven fullscreen (output return, toggles): only a client request
-    /// (xdg `set_fullscreen`, X11 `_NET_WM_STATE_FULLSCREEN`) may mark the window.
+    /// (xdg `set_fullscreen`, X11 `_NET_WM_STATE_FULLSCREEN`) may mark the window. Returns whether the
+    /// model accepted the request (`WindowModel::set_fullscreen_on`).
     pub fn reapply_fullscreen_on(
         &mut self,
         id: crate::model::WindowId,
         requested: Option<&str>,
         on: bool,
-    ) {
+    ) -> bool {
         let (owner, output) = self.fullscreen_target(id, requested);
         // An idempotent request (already fullscreen at this output size) or a refused one (zero-sized
         // output) changes nothing, so it must not re-read Dock struts or re-apply the lease. It still
@@ -1297,7 +1304,7 @@ impl State {
             crate::model::FullscreenIntent::Requested,
         ) {
             self.answer_geometry_request(id);
-            return;
+            return false;
         }
         self.refresh_dock_struts();
         self.apply_geometry(id);
@@ -1313,6 +1320,7 @@ impl State {
             self.drop_hidden_cursor_if_not_allowed(id);
             self.capture_owner_transition();
         }
+        true
     }
 
     /// Owner name and full output rect a fullscreen request for `id` resolves to. A name that is not
