@@ -511,6 +511,23 @@ pub(crate) fn region_paint_enabled(desktop_role: bool, override_value: Option<&s
     }
 }
 
+/// Roles whose default is the region path. The desktop repaints a marquee locally, menus repaint one
+/// hovered row, and the dock repaints only its two hover-scaled icon rects (its icons are absolute,
+/// isolated nodes, so a hover write is a geometry change with no relayout). The dock surface is ARGB:
+/// its region clear is the same transparent pixel as the Full clear (`surface_clear_pixel`), and any
+/// backdrop, translucency, viewport, first-frame or non-local case still falls back to Full in
+/// `plan_region_paint`.
+pub(crate) fn region_paint_role_default(role: crate::config::X11WindowRole) -> bool {
+    use crate::config::X11WindowRole;
+    matches!(
+        role,
+        X11WindowRole::Desktop
+            | X11WindowRole::PopupMenu
+            | X11WindowRole::DropdownMenu
+            | X11WindowRole::Dock
+    )
+}
+
 /// Whether translucent fills and images may take the region path. A window backdrop snapshot that
 /// is absent or unchanged, and a surface backdrop that is absent or unchanged, means nothing
 /// outside the region is sampled differently from the backbuffer's last paint. Region paints
@@ -3044,6 +3061,113 @@ mod tests {
         );
         assert!(region_paint_enabled(false, Some("1")));
         assert!(!region_paint_enabled(true, Some("0")), "the override wins");
+    }
+
+    /// An opaque square icon at `(x, y)` with side `size`, as the dock lays out one slot.
+    fn dock_rect_command(x: f32, y: f32, size: f32) -> PaintCommand {
+        PaintCommand::FillRect {
+            rect: Rect::new(x, y, size, size),
+            color: Color::rgb(200, 120, 40),
+            radius: 0.0,
+        }
+    }
+
+    #[test]
+    fn region_paint_role_default_covers_dock_and_menus_but_not_normal_windows() {
+        use crate::config::X11WindowRole as R;
+        assert!(region_paint_role_default(R::Desktop));
+        assert!(region_paint_role_default(R::PopupMenu));
+        assert!(region_paint_role_default(R::DropdownMenu));
+        assert!(
+            region_paint_role_default(R::Dock),
+            "dock hover repaints two icon rects"
+        );
+        assert!(!region_paint_role_default(R::Normal));
+        assert!(!region_paint_role_default(R::Overlay));
+    }
+
+    #[test]
+    fn dock_hover_scale_write_plans_region_when_the_command_diff_is_local() {
+        // Dock hover: the paint revision moved (stale), so interaction_only is false. The region
+        // path must still be chosen from the command diff alone, with the same gates as a menu.
+        let old = vec![
+            dock_rect_command(0.0, 0.0, 32.0),
+            dock_rect_command(40.0, 0.0, 32.0),
+        ];
+        let mut new = old.clone();
+        new[1] = dock_rect_command(40.0, -2.0, 36.0);
+        let input = RegionInput {
+            old: Some(old.as_slice()),
+            new: &new,
+            scale: 1.0,
+            viewport: (200, 64),
+            enabled: region_paint_role_default(crate::config::X11WindowRole::Dock),
+            viewport_unchanged: true,
+            backdrops: false,
+            surface_backdrop_unchanged: true,
+            translucent: true,
+            interaction_only: false,
+            full_latched: false,
+            base_valid: true,
+        };
+        assert!(
+            matches!(plan_region_paint(input), RedrawPlan::Region(_)),
+            "a local dock icon change repaints a region"
+        );
+    }
+
+    #[test]
+    fn dock_region_falls_back_to_full_on_backdrop_resize_and_first_frame() {
+        let old = vec![
+            dock_rect_command(0.0, 0.0, 32.0),
+            dock_rect_command(40.0, 0.0, 32.0),
+        ];
+        let mut new = old.clone();
+        new[1] = dock_rect_command(40.0, -2.0, 36.0);
+        let base = RegionInput {
+            old: Some(old.as_slice()),
+            new: &new,
+            scale: 1.0,
+            viewport: (200, 64),
+            enabled: true,
+            viewport_unchanged: true,
+            backdrops: false,
+            surface_backdrop_unchanged: true,
+            translucent: true,
+            interaction_only: false,
+            full_latched: false,
+            base_valid: true,
+        };
+        assert!(matches!(plan_region_paint(base), RedrawPlan::Region(_)));
+        assert_eq!(
+            plan_region_paint(RegionInput {
+                backdrops: true,
+                ..base
+            }),
+            RedrawPlan::Full,
+            "a window backdrop or clip stack samples beyond the region"
+        );
+        assert_eq!(
+            plan_region_paint(RegionInput {
+                viewport_unchanged: false,
+                ..base
+            }),
+            RedrawPlan::Full,
+            "resize or scale change"
+        );
+        assert_eq!(
+            plan_region_paint(RegionInput { old: None, ..base }),
+            RedrawPlan::Full,
+            "first frame has no previous commands"
+        );
+        assert_eq!(
+            plan_region_paint(RegionInput {
+                base_valid: false,
+                ..base
+            }),
+            RedrawPlan::Full,
+            "invalid planning base"
+        );
     }
 }
 

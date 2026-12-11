@@ -873,12 +873,10 @@ impl X11App {
             pending_damage: SurfaceDamage::Full,
             // Region paint: opt-in through `FLAMEWM_RENDER_REGION` (see `region_paint_enabled`),
             // and on by default for the desktop (a moving marquee otherwise repaints the whole
-            // wallpaper) and for menus (a hover change touches one row, not the whole popup). Any unsupported command falls back to a full frame.
+            // wallpaper), menus (a hover change touches one row) and the dock (a hover-scale write
+            // touches two icon rects). Any unsupported command falls back to a full frame.
             region_paint: damage_plan::region_paint_enabled(
-                matches!(
-                    config.role,
-                    X11WindowRole::Desktop | X11WindowRole::PopupMenu | X11WindowRole::DropdownMenu
-                ),
+                damage_plan::region_paint_role_default(config.role),
                 std::env::var_os("FLAMEWM_RENDER_REGION")
                     .and_then(|value| value.to_str().map(str::to_owned))
                     .as_deref(),
