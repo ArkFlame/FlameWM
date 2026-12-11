@@ -158,11 +158,7 @@ impl ShellLoop {
                 let epoch_sec = now.timestamp();
                 if clock_forced || self.clock_projected_sec != Some(epoch_sec) {
                     self.clock_projected_sec = Some(epoch_sec);
-                    let clock = self
-                        .settings_cache
-                        .as_ref()
-                        .map(crate::entry::settings_projection::clock_display)
-                        .unwrap_or_default();
+                    let clock = self.clock_display_cached();
                     let date = (now.year(), now.month() as u8, now.day() as u8);
                     let date_changed = self.date_tracker.date_changed(date);
                     if date_changed {
@@ -173,17 +169,36 @@ impl ShellLoop {
                     // seconds mode does not format the unchanged date string once per second.
                     let write_date = date_changed || clock_forced;
                     // One format for every panel: the clock setting is global, so a
-                    // multi-monitor tick used to format the same String once per panel.
-                    let time_text = (!write_date).then(|| projection::clock_time_text(clock, now));
+                    // multi-monitor tick formats the same String once, not once per panel.
+                    let time_text = projection::clock_time_text(clock, now);
+                    // The shared TextCache holds one value, so it answers "changed" once, for
+                    // the first panel. Later panels reuse that answer: a changed time is written
+                    // to them too (the cache would otherwise skip them), and an unchanged time
+                    // repaints nothing.
+                    let mut time_changed: Option<bool> = None;
                     for handle in self.surfaces.panel_handles() {
-                        let changed =
-                            runtime.with_document(handle, |document| match &time_text {
-                                Some(text) => {
-                                    self.clock_text_cache.set(document, "clock-time", text)
+                        let changed = runtime.with_document(handle, |document| {
+                            if write_date {
+                                self.clock_text_cache
+                                    .set(document, "clock-time", &time_text)?;
+                                return projection::project_clock_at(document, now, clock)
+                                    .map(|()| true);
+                            }
+                            match time_changed {
+                                None => {
+                                    let first =
+                                        self.clock_text_cache.set(document, "clock-time", &time_text)?;
+                                    time_changed = Some(first);
+                                    Ok(first)
                                 }
-                                None => projection::project_clock_at(document, now, clock)
-                                    .map(|()| true),
-                            })?;
+                                Some(known) => {
+                                    if known {
+                                        document.text_ref("clock-time", &time_text)?;
+                                    }
+                                    Ok(known)
+                                }
+                            }
+                        })?;
                         if changed {
                             runtime.redraw(handle)?;
                         }

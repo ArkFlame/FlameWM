@@ -380,12 +380,13 @@ fn snapshot_already_applied<T>(seen: Option<&std::sync::Weak<T>>, current: &Arc<
     seen.is_some_and(|previous| std::sync::Weak::ptr_eq(previous, &Arc::downgrade(current)))
 }
 
-/// Applies the global feedback snapshot to a surface that requested feedback; surfaces without it
+/// Applies the feedback snapshot for the output the surface is shown on (`output_name`; `None` when
+/// unknown, which gives the global slot) to a surface that requested feedback; surfaces without it
 /// stay on the global default. Per-commit feedback publish. Smithay's `set_feedback` rebuilds and resends the table, so it runs
-/// only when the global snapshot changed since this surface last got it. A surface without a feedback
+/// only when the snapshot changed since this surface last got it. A surface without a feedback
 /// object is skipped and records nothing, so a later object still receives the current snapshot.
-pub fn publish_surface_feedback(surface: &WlSurface) {
-    let Some(snapshot) = current_feedback_snapshot() else {
+pub fn publish_surface_feedback(surface: &WlSurface, output_name: Option<&str>) {
+    let Some(snapshot) = current_feedback_snapshot_for(output_name) else {
         return;
     };
     with_states(surface, |states| {
@@ -568,12 +569,18 @@ impl PendingScanouts {
 
 #[derive(Debug)]
 struct FeedbackState {
+    /// Global slot: the default feedback, or the hint of the most recently installed output.
     default_snapshot: Option<Arc<DmabufFeedback>>,
     snapshot: Option<Arc<DmabufFeedback>>,
     primary_output: Option<ScanoutOutput>,
     hint_output: Option<ScanoutOutput>,
     pending_scanouts: PendingScanouts,
     holds: HashMap<ScanoutOutput, ScanoutHold>,
+    /// Per-output slot keyed by connector id: the Scanout feedback that output advertises while its
+    /// own hold is active. Connectors are few, so the map stays small without an explicit bound.
+    output_slots: HashMap<u64, (ScanoutOutput, Arc<DmabufFeedback>)>,
+    /// Output name (as the WM sees it on a surface's output) to connector id.
+    output_names: HashMap<String, u64>,
 }
 
 impl FeedbackState {
@@ -585,7 +592,26 @@ impl FeedbackState {
             hint_output: None,
             pending_scanouts: PendingScanouts::new(),
             holds: HashMap::new(),
+            output_slots: HashMap::new(),
+            output_names: HashMap::new(),
         }
+    }
+
+    /// Feedback for a surface shown on `output_name`. An unknown name gets the global slot. A known
+    /// output gets its own slot, or the default when it has no active hint: another output's hint
+    /// describes different planes.
+    fn snapshot_for(&self, output_name: Option<&str>) -> Option<Arc<DmabufFeedback>> {
+        let Some(id) = output_name.and_then(|name| self.output_names.get(name)) else {
+            return self.snapshot.clone();
+        };
+        match self.output_slots.get(id) {
+            Some((_, feedback)) => Some(feedback.clone()),
+            None => self.default_snapshot.clone(),
+        }
+    }
+
+    fn bind_output_name(&mut self, name: &str, output: ScanoutOutput) {
+        self.output_names.insert(name.to_owned(), output.id);
     }
 
     fn set_default(&mut self, feedback: DmabufFeedback) {
@@ -606,6 +632,7 @@ impl FeedbackState {
         self.hint_output = None;
         self.pending_scanouts.clear();
         self.holds.clear();
+        self.output_slots.clear();
     }
 
     fn hold_active(&self, output: ScanoutOutput) -> bool {
@@ -637,6 +664,8 @@ impl FeedbackState {
     fn clear_stale_holds(&mut self, output: ScanoutOutput) {
         self.holds
             .retain(|key, _| key.id != output.id || *key == output);
+        self.output_slots
+            .retain(|id, (key, _)| *id != output.id || *key == output);
     }
 
     /// Restores the default snapshot without discarding other outputs' cached feedback or holds.
@@ -645,15 +674,34 @@ impl FeedbackState {
         self.snapshot = self.default_snapshot.clone();
         if let Some(output) = self.hint_output.take() {
             self.holds.remove(&output);
+            self.output_slots.remove(&output.id);
             self.clear_stale_holds(output);
         }
     }
 
+    /// A changed identity of the hinted connector (modeset, rotation) invalidates its hint. Other
+    /// connectors keep their hints and holds, so switching the primary output no longer clears them.
+    fn retire_stale_identity(&mut self, output: ScanoutOutput) {
+        if let Some(hint) = self.hint_output {
+            if hint.id == output.id && hint != output {
+                self.clear_hint();
+            }
+        }
+        self.clear_stale_holds(output);
+    }
+
+    /// Withdraws `output`'s announced hint and slot. The global hint is cleared only when it belongs
+    /// to this connector; a sibling output's hint is left alone.
+    fn withdraw(&mut self, output: ScanoutOutput) {
+        if self.hint_output.is_some_and(|hint| hint.id == output.id) {
+            self.clear_hint();
+        }
+        self.output_slots.remove(&output.id);
+    }
+
     fn note_scanout(&mut self, output: ScanoutOutput, now: Duration) {
         if self.primary_output != Some(output) {
-            // Switching outputs clears the active hint, not the other outputs' cached feedback.
-            self.clear_hint();
-            self.clear_stale_holds(output);
+            self.retire_stale_identity(output);
         }
         self.primary_output = Some(output);
         let mut hold = self.holds.get(&output).copied().unwrap_or_default();
@@ -672,19 +720,24 @@ impl FeedbackState {
         }
         let mut hold = self.holds.get(&output).copied().unwrap_or_default();
         let edge = hold.sample(now, false);
-        if edge == HoldEdge::Dropped && self.hint_output == Some(output) {
-            // Only this output's hint is withdrawn; sibling outputs keep their holds.
-            self.clear_hint();
+        if edge == HoldEdge::Dropped {
+            // Only this output's hint and slot are withdrawn; sibling outputs keep their holds.
+            self.withdraw(output);
         }
         self.touch_hold(output, hold);
     }
 
+    /// Installs `feedback` as `output`'s slot while its hold is active. The global slot follows only
+    /// when `output` is the primary one; other outputs keep their own slot without displacing it.
     fn install(&mut self, output: ScanoutOutput, feedback: Arc<DmabufFeedback>) -> bool {
-        if self.primary_output != Some(output) || !self.hold_active(output) {
+        if !self.hold_active(output) {
             return false;
         }
-        self.snapshot = Some(feedback);
-        self.hint_output = Some(output);
+        self.output_slots.insert(output.id, (output, feedback.clone()));
+        if self.primary_output == Some(output) {
+            self.snapshot = Some(feedback);
+            self.hint_output = Some(output);
+        }
         true
     }
 
@@ -699,9 +752,8 @@ impl FeedbackState {
     /// deferred to the frame path; a runtime reinstall with the bound already reached applies now.
     fn cache_scanout(&mut self, output: ScanoutOutput, feedback: Arc<DmabufFeedback>) -> bool {
         if self.primary_output != Some(output) {
-            self.clear_hint();
+            self.retire_stale_identity(output);
             self.holds.remove(&output);
-            self.clear_stale_holds(output);
         }
         self.primary_output = Some(output);
         self.pending_scanouts.insert(output, feedback);
@@ -773,7 +825,7 @@ pub fn install_scanout_feedback(
 ) -> Result<bool, std::io::Error> {
     let Some(main) = main_device(renderer) else {
         with_feedback_state_mut(|state| {
-            state.clear_hint();
+            state.withdraw(output);
             state.pending_scanouts.remove(output);
         });
         return Err(std::io::Error::new(
@@ -791,7 +843,7 @@ pub fn install_scanout_feedback(
         Err(error) => {
             // Never let a previously cached hint survive a failed reconfiguration.
             with_feedback_state_mut(|state| {
-                state.clear_hint();
+                state.withdraw(output);
                 state.pending_scanouts.remove(output);
             });
             return Err(error);
@@ -819,7 +871,7 @@ pub fn install_offload_feedback(
             Ok(feedback) => feedback,
             Err(error) => {
                 with_feedback_state_mut(|state| {
-                    state.clear_hint();
+                    state.withdraw(output);
                     state.pending_scanouts.remove(output);
                 });
                 return Err(error);
@@ -834,8 +886,22 @@ pub fn install_offload_feedback(
 /// `refresh_feedback`, or the time-held Scanout snapshot installed by the DRM owner. `None` before
 /// `init` and after a failed init. `DmabufFeedback` is an `Arc`-backed immutable snapshot in
 /// Smithay 0.7, so clones are cheap.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn current_feedback_snapshot() -> Option<Arc<DmabufFeedback>> {
     with_feedback_state(|state| state.snapshot.clone())
+}
+
+/// Feedback for a surface shown on the output called `output_name`: that output's own Scanout slot,
+/// or its default when it has no hint. `None` name, or a name never bound, gives the global slot.
+pub fn current_feedback_snapshot_for(output_name: Option<&str>) -> Option<Arc<DmabufFeedback>> {
+    with_feedback_state(|state| state.snapshot_for(output_name))
+}
+
+/// Records which connector backs the output called `output_name`, so surfaces shown on it resolve
+/// to that connector's slot. Called by the DRM owner whenever it builds or refreshes an output.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub fn bind_output_name(output_name: &str, output: ScanoutOutput) {
+    with_feedback_state_mut(|state| state.bind_output_name(output_name, output));
 }
 
 fn store_feedback_snapshot(feedback: DmabufFeedback) {
@@ -1598,6 +1664,100 @@ mod tests {
         assert!(!state.hold_active(b));
         assert_eq!(state.hint_output, Some(a));
         assert_eq!(state.preferred_transform(), Transform::_90);
+    }
+
+    #[test]
+    fn each_output_keeps_its_own_scanout_slot_and_surfaces_resolve_by_name() {
+        let mut state = FeedbackState::new();
+        state.set_default(
+            default_feedback(
+                0x0100_0080,
+                vec![format(Fourcc::Argb8888, Modifier::Linear)],
+            )
+            .unwrap(),
+        );
+        let a = output(1, Transform::_90, 1920, 1080);
+        let b = output(2, Transform::_270, 1280, 720);
+        state.bind_output_name("DP-1", a);
+        state.bind_output_name("HDMI-A-1", b);
+        state.bind_output_name("DP-2", output(3, Transform::Normal, 800, 600));
+        state.cache_scanout(a, Arc::new(preferred_feedback()));
+        state.cache_scanout(b, Arc::new(preferred_feedback()));
+        run(&mut state, a, true, 0, 512);
+        run(&mut state, b, true, 528, 1040);
+
+        let slot_a = state.output_slots[&1].1.clone();
+        let slot_b = state.output_slots[&2].1.clone();
+        assert!(!Arc::ptr_eq(&slot_a, &slot_b));
+        // A keeps its hint after B became primary and installed its own.
+        assert_eq!(state.hint_output, Some(b));
+        assert!(Arc::ptr_eq(
+            &state.snapshot_for(Some("DP-1")).unwrap(),
+            &slot_a
+        ));
+        assert!(Arc::ptr_eq(
+            &state.snapshot_for(Some("HDMI-A-1")).unwrap(),
+            &slot_b
+        ));
+        // A known output without a hint gets the default, never a sibling's hint.
+        assert!(Arc::ptr_eq(
+            &state.snapshot_for(Some("DP-2")).unwrap(),
+            state.default_snapshot.as_ref().unwrap()
+        ));
+        // Unknown output (no name) falls back to the global slot, which follows the primary hint.
+        assert!(Arc::ptr_eq(&state.snapshot_for(None).unwrap(), &slot_b));
+        assert!(Arc::ptr_eq(
+            &state.snapshot_for(Some("unbound")).unwrap(),
+            &slot_b
+        ));
+
+        // A's composition outlasts its drop hold: only A's slot is withdrawn, B's stays.
+        run(&mut state, a, false, 1056, 2100);
+        assert!(!state.output_slots.contains_key(&1));
+        assert!(state.output_slots.contains_key(&2));
+        assert!(Arc::ptr_eq(
+            &state.snapshot_for(Some("DP-1")).unwrap(),
+            state.default_snapshot.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &state.snapshot_for(Some("HDMI-A-1")).unwrap(),
+            &slot_b
+        ));
+    }
+
+    #[test]
+    fn single_output_resolves_to_the_global_slot_at_every_step() {
+        let mut state = FeedbackState::new();
+        state.set_default(
+            default_feedback(
+                0x0100_0080,
+                vec![format(Fourcc::Argb8888, Modifier::Linear)],
+            )
+            .unwrap(),
+        );
+        let out = output(7, Transform::_90, 1920, 1080);
+        state.bind_output_name("DP-1", out);
+        state.cache_scanout(out, Arc::new(preferred_feedback()));
+        // Before the hint: named lookup equals the default, which is the global slot.
+        assert!(Arc::ptr_eq(
+            &state.snapshot_for(Some("DP-1")).unwrap(),
+            state.snapshot.as_ref().unwrap()
+        ));
+        run(&mut state, out, true, 0, 512);
+        assert!(Arc::ptr_eq(
+            &state.snapshot_for(Some("DP-1")).unwrap(),
+            state.snapshot.as_ref().unwrap()
+        ));
+        run(&mut state, out, false, 528, 1536);
+        assert!(state.output_slots.is_empty());
+        assert!(Arc::ptr_eq(
+            &state.snapshot_for(Some("DP-1")).unwrap(),
+            state.snapshot.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            state.snapshot.as_ref().unwrap(),
+            state.default_snapshot.as_ref().unwrap()
+        ));
     }
 
     #[test]

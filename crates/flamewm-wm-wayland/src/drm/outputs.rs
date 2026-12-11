@@ -841,6 +841,8 @@ pub(super) fn build_output(
     let scanout = rung_scanout_formats(&plane_formats, &renderer_formats, rung);
     let (drm_width, drm_height) = drm_mode.size();
     let identity = scanout_identity(conn, &output, u32::from(drm_width), u32::from(drm_height));
+    // Surfaces resolve their output by name (`State::output_name_of`); bind it to this connector's slot.
+    crate::dmabuf::bind_output_name(&output.name(), identity);
     match crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout, identity) {
         Ok(true) => {}
         Ok(false) => {} // Not debounced yet: keep the default global feedback.
@@ -1012,6 +1014,7 @@ pub(super) fn refresh_scanout_feedback(d: &Drm) {
             .copied()
             .collect();
         let scanout = rung_scanout_formats(&plane_formats, &renderer_formats, rung);
+        crate::dmabuf::bind_output_name(&out.output.name(), identity);
         match crate::dmabuf::install_scanout_feedback(
             &d.renderer,
             d.primary_dev,
