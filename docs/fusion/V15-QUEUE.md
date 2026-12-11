@@ -11,3 +11,6 @@ rename_hidden_written/drag_ghost_hidden_written on DesktopState (state.rs); clos
 ## V15-003 lock relaunch race (native a68d7a3ae8eb7faf9) UNBUILT
 drm/init.rs: pure lock_poll_decision (KeepPolling/Relaunch/Stop); exit latched (take_exited clears on read) so a reaper exit before surface teardown no longer drops the relaunch; relaunch only when surface gone + allowed; stops on unlock (client not killed); parse_lock_on_sleep doc restored; 5 tests. From Terra review mxict2dd-ceea19 (2 more behavior findings + 1 scope mismatch not recovered: re-read its log).
 ## V15 Terra scouts done: render/state (mxick3zb), shell idle (mxicp717), screenshot (mxicp8v1), text/cache (mxicqxrf), xwayland (mxicqy14). Writers running: dock_backdrop mxicuzs3, render/mod mxicv1u2, xwayland mxicv3w0, widgets-proc mxicvlc9, screenshot-buf mxicvne9.
+
+## V15-004 sleep-hold timer generation (native a2edc7273b5e2e93e) UNBUILT
+drm/init.rs: held-sleep timer carries a generation captured at Prepare; Resumed arm bumps the counter first; timer drops itself when stale; pure sleep_generation_current(armed,current) + sleep_generation_tests. Flags unchanged. Reviewer mxict2dd finding 3 (X11 tile plan Desktop-role gate) -> Terra mxicynia-158852 running.

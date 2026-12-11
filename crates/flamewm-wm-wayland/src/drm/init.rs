@@ -302,6 +302,10 @@ pub(super) fn init_backend(
     // timer that finishes a held sleep, so it is a cell.
     let sleep_quiesced = Rc::new(std::cell::Cell::new(false));
     let hold_quiesced = Rc::clone(&sleep_quiesced);
+    // Bumped by every `Prepare` and every `Resumed`. A held-sleep timer captures the value it was armed
+    // with and drops itself when it no longer matches, so a resume that arrives first cannot be undone.
+    let sleep_gen = Rc::new(std::cell::Cell::new(0_u64));
+    let hold_gen = Rc::clone(&sleep_gen);
     let hold_drm = Rc::clone(&drm);
     let hold_handle = handle.clone();
     // Set when a lock client was spawned; suppresses a second spawn for LOCK_SPAWN_SUPPRESS.
@@ -382,6 +386,8 @@ pub(super) fn init_backend(
             for sleep in sleeps {
                 match sleep {
                     crate::logind::SleepEvent::Prepare => {
+                        let generation = sleep_gen.get().wrapping_add(1);
+                        sleep_gen.set(generation);
                         let now = Instant::now();
                         let live = state.lock_surface().is_some();
                         let suppressed = spawn_suppressed(lock_spawn_pending, now);
@@ -425,10 +431,15 @@ pub(super) fn init_backend(
                                     eprintln!(
                                         "flamewm-wayland: logind PrepareForSleep hold_for_locker detail=sleep_wait_lock_paint"
                                     );
-                                    let (drm_t, quiesced_t) = (Rc::clone(&hold_drm), Rc::clone(&hold_quiesced));
+                                    let (drm_t, quiesced_t, gen_t) =
+                                        (Rc::clone(&hold_drm), Rc::clone(&hold_quiesced), Rc::clone(&hold_gen));
                                     let inserted = hold_handle.insert_source(
                                         smithay::reexports::calloop::timer::Timer::from_duration(SLEEP_LOCK_POLL),
                                         move |_, _, state| {
+                                            // A Resumed (or a newer Prepare) since arming makes this hold stale: drop it.
+                                            if !sleep_generation_current(generation, gen_t.get()) {
+                                                return smithay::reexports::calloop::timer::TimeoutAction::Drop;
+                                            }
                                             if hold_inhibitor(spawned_at, Instant::now(), state.lock_surface().is_some()) {
                                                 smithay::reexports::calloop::timer::TimeoutAction::ToDuration(SLEEP_LOCK_POLL)
                                             } else {
@@ -452,6 +463,8 @@ pub(super) fn init_backend(
                         }
                     }
                     crate::logind::SleepEvent::Resumed => {
+                        // Invalidate any held-sleep timer still pending from the Prepare being resumed.
+                        sleep_gen.set(sleep_gen.get().wrapping_add(1));
                         session_drm.borrow().session.retake_sleep_inhibitor();
                         eprintln!("flamewm-wayland: logind resumed from sleep detail=sleep_resume");
                         if sleep_quiesced.replace(false) {
@@ -721,6 +734,12 @@ pub(super) fn spawn_suppressed(pending: Option<Instant>, now: Instant) -> bool {
 #[must_use]
 pub(super) fn hold_inhibitor(spawned_at: Instant, now: Instant, surface_live: bool) -> bool {
     !surface_live && now.saturating_duration_since(spawned_at) < SLEEP_LOCK_HOLD
+}
+
+/// Whether a held-sleep timer armed at generation `armed` is still for the current sleep cycle. Pure.
+#[must_use]
+pub(super) fn sleep_generation_current(armed: u64, current: u64) -> bool {
+    armed == current
 }
 
 /// Quiesces scanout, then releases the sleep inhibitor so logind proceeds with the suspend.
@@ -1071,5 +1090,23 @@ mod active_wait_tests {
     fn inactive_at_the_budget_gives_up() {
         assert_eq!(active_wait_step(false, ACTIVE_WAIT), ActiveStep::GiveUp);
         assert_eq!(active_wait_step(false, ACTIVE_WAIT * 2), ActiveStep::GiveUp);
+    }
+}
+
+#[cfg(test)]
+mod sleep_generation_tests {
+    use super::sleep_generation_current;
+
+    /// A hold armed in the current cycle stays valid.
+    #[test]
+    fn armed_generation_is_current() {
+        assert!(sleep_generation_current(3, 3));
+    }
+
+    /// A Resumed or a newer Prepare bumps the generation, so the older hold is stale.
+    #[test]
+    fn resume_or_new_sleep_invalidates_pending_hold() {
+        assert!(!sleep_generation_current(3, 4));
+        assert!(!sleep_generation_current(3, 2));
     }
 }
