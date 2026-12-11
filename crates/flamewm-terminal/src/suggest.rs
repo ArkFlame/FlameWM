@@ -1008,8 +1008,8 @@ mod tests {
         second.record("git commit -m x").unwrap();
         second.flush().unwrap();
         first.flush().unwrap();
-        // `second.flush()` only waits for second's own writer: first's queued lines may land after it. The
-        // final sync applies everything in the store, so `second` sees first's uses too.
+        // `second.flush()` waits only for second's own writer, so first's queued lines may land
+        // after it. This sync, after `first.flush()`, applies the whole store to `second`.
         second.sync().unwrap();
         assert_eq!(first.uses("git status"), Some(2));
         assert_eq!(first.uses("git commit -m x"), Some(3));

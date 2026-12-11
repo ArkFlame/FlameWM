@@ -308,15 +308,19 @@ pub(super) fn execute() -> Result<(), String> {
     let total = flamewm_profiler::ProfilePoint::new("shell.startup.total");
     let total_guard = total.start();
     let root = flamewm_ui_x11::root_geometry().unwrap_or((0, 0));
+    let bootstrap_started = std::time::Instant::now();
+    // `Some(timed_out)` when the bus is offline. A bootstrap that hit its call timeout is a slow
+    // but live bus, so its first retry comes sooner (see `bus_retry_link_delay`).
     let (snapshot, signal_client, bus_offline) = match load_panels_bootstrap() {
-        Ok((snapshot, signal_client)) => (snapshot, Some(signal_client), false),
+        Ok((snapshot, signal_client)) => (snapshot, Some(signal_client), None),
         Err(error) => {
             // Logged once. The retry timer below attaches the bus if it appears later.
             eprintln!(
                 "flamewm-shell: session control bus unavailable, running without it (retry backoff from {}s): {error}",
                 BUS_RETRY_INTERVAL.as_secs()
             );
-            (bus_offline::offline_snapshot(root), None, true)
+            let timed_out = bootstrap_started.elapsed() >= BOOTSTRAP_CALL_TIMEOUT;
+            (bus_offline::offline_snapshot(root), None, Some(timed_out))
         }
     };
     // The panel's first frame needs the bootstrap, not the settings snapshot: fetch the live
@@ -477,8 +481,8 @@ pub(super) fn execute() -> Result<(), String> {
         current_exe_program(),
     )?));
     // StatusNotifier host: shares this reactor's bus source, no thread or timer.
-    if bus_offline {
-        arm_bus_retry(&reactor.handle(), Rc::clone(&state))?;
+    if let Some(timed_out) = bus_offline {
+        arm_bus_retry(&reactor.handle(), Rc::clone(&state), timed_out)?;
     }
     let tray_host =
         flamewm_shell::tray_host::TrayHost::connect().map(|host| Rc::new(RefCell::new(host)));
@@ -993,28 +997,59 @@ fn fetch_settings(client: &ControlClient) -> Option<SettingsSnapshot> {
     }
 }
 
+/// First retry after a bootstrap that timed out on a slow but live bus. Short, and one-shot.
+const BUS_RETRY_FAST_DELAY: Duration = Duration::from_millis(500);
+
+/// Delay of one link of the bus retry chain. A `fast` link is the one-shot probe after a timed-out
+/// bootstrap; every other link keeps the normal doubling schedule from [`bus_retry_delay`].
+fn bus_retry_link_delay(attempt: u32, fast: bool) -> Duration {
+    if fast {
+        BUS_RETRY_FAST_DELAY
+    } else {
+        bus_retry_delay(attempt)
+    }
+}
+
+#[cfg(test)]
+mod bus_retry_link_tests {
+    use super::{bus_retry_link_delay, BUS_RETRY_FAST_DELAY};
+    use std::time::Duration;
+
+    #[test]
+    fn fast_probe_is_half_a_second_and_the_chain_keeps_its_schedule() {
+        assert_eq!(bus_retry_link_delay(0, true), Duration::from_millis(500));
+        assert_eq!(bus_retry_link_delay(7, true), BUS_RETRY_FAST_DELAY);
+        assert_eq!(bus_retry_link_delay(0, false), Duration::from_secs(30));
+        assert_eq!(bus_retry_link_delay(1, false), Duration::from_secs(60));
+    }
+}
+
 /// Arms the degraded-start bus attach retry chain at its base delay. A repeating timer would keep
 /// a wake forever after the bus came back (its callback only checked a flag and returned); this
 /// one-shot chain stops the moment an attach succeeds, so the recovered shell parks at zero timer
-/// wakeups and any later chain starts back at [`BUS_RETRY_INTERVAL`].
+/// wakeups and any later chain starts back at [`BUS_RETRY_INTERVAL`]. `timed_out` (the bootstrap
+/// hit its call timeout) arms a fast one-shot first; its failure then continues at the normal base.
 fn arm_bus_retry(
     reactor: &flamewm_reactor::ReactorHandle,
     state: Rc<RefCell<ShellLoop>>,
+    timed_out: bool,
 ) -> Result<(), String> {
-    arm_bus_retry_attempt(reactor, state, 0)
+    arm_bus_retry_attempt(reactor, state, 0, timed_out)
 }
 
 /// One link of the retry chain. `attempt` counts consecutive failures so far and sets this link's
-/// delay through [`bus_retry_delay`]; a success ends the chain instead of re-arming it.
+/// delay through [`bus_retry_link_delay`]; a success ends the chain instead of re-arming it. A
+/// `fast` link is the one-shot probe for a slow bus; when it fails, the chain restarts at 0.
 fn arm_bus_retry_attempt(
     reactor: &flamewm_reactor::ReactorHandle,
     state: Rc<RefCell<ShellLoop>>,
     attempt: u32,
+    fast: bool,
 ) -> Result<(), String> {
     let retry_reactor = reactor.clone();
     let retry_state = Rc::clone(&state);
     reactor
-        .register_timer(bus_retry_delay(attempt), move || {
+        .register_timer(bus_retry_link_delay(attempt, fast), move || {
             // Only the cheap subscribe and worker spawn happen here; both blocking bootstrap
             // calls run on a worker and land through the wake FD. A failed spawn re-arms the
             // chain; a failed load re-arms it from the wake callback.
@@ -1022,11 +1057,9 @@ fn arm_bus_retry_attempt(
                 // Inserting a fresh one-shot from inside this callback is supported; the source
                 // that just fired drops itself after the callback returns. The next attempt waits
                 // longer, bounded by `bus_retry_delay`.
-                let _ = arm_bus_retry_attempt(
-                    &retry_reactor,
-                    Rc::clone(&retry_state),
-                    attempt.saturating_add(1),
-                );
+                let next = if fast { 0 } else { attempt.saturating_add(1) };
+                let _ =
+                    arm_bus_retry_attempt(&retry_reactor, Rc::clone(&retry_state), next, false);
             }
         })
         .map(|_| ())
@@ -1108,6 +1141,7 @@ fn attach_control_bus_async(
                         &wake_reactor,
                         Rc::clone(&wake_state),
                         attempt.saturating_add(1),
+                        false,
                     );
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1124,6 +1158,7 @@ fn attach_control_bus_async(
                         &wake_reactor,
                         Rc::clone(&wake_state),
                         attempt.saturating_add(1),
+                        false,
                     );
                 }
             }
@@ -1168,7 +1203,10 @@ fn register_signal_source(
                     // The fd is level-triggered: a dead bus would keep it readable and spin the
                     // loop. Drop the source and re-attach through the bounded bus retry chain,
                     // which opens a fresh client and re-registers this source on success.
-                    if let Err(error) = arm_bus_retry(&retry_reactor, Rc::clone(&retry_state)) {
+                    // A dropped control source is a live bus that failed: no fast probe.
+                    if let Err(error) =
+                        arm_bus_retry(&retry_reactor, Rc::clone(&retry_state), false)
+                    {
                         eprintln!("flamewm-shell: control bus re-attach not armed: {error}");
                     }
                     let mut retired = retired;
