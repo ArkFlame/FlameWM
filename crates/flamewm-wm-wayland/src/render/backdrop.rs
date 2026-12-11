@@ -702,6 +702,14 @@ struct ReduceTargets {
 
 thread_local! {
     static REDUCE_TARGETS: std::cell::RefCell<Option<ReduceTargets>> = const { std::cell::RefCell::new(None) };
+    /// Storage of the last replaced reduced capture, handed back to the next `read_reduced_gpu`.
+    static SPARE_CAPTURE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// Keeps a replaced reduced capture's storage for the next capture to reuse. Only the newest is kept,
+/// so the spare is one capture's worth of memory.
+pub(super) fn recycle_capture(pixels: Vec<u8>) {
+    SPARE_CAPTURE.set(pixels);
 }
 
 /// Draws `source` into `target` at exactly half size. Linear filtering samples the midpoint of every 2x2
@@ -774,7 +782,10 @@ fn read_reduced_gpu(
         (fw, fh),
     )?;
     clock.split("gpu_downscale");
-    let mut stored = vec![0u8; sw * sh * 4];
+    // The reduced image reuses the storage of the capture it replaces; only a size change allocates.
+    let mut stored = SPARE_CAPTURE.take();
+    stored.clear();
+    stored.resize(sw * sh * 4, 0);
     {
         let target = renderer.bind(&mut targets.quarter)?;
         let region =

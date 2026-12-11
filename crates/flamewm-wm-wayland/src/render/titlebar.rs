@@ -383,19 +383,58 @@ fn desktop_crop_region(stored: (usize, usize), rect: Rect, scale: f64) -> Option
     })
 }
 
-/// Opaque BGRA bytes of the `size` texels at `origin` in the stored capture `pixels` (straight RGBA,
-/// `stored` texels wide). Writes whole pixels into the preallocated buffer, one row at a time.
-fn desktop_crop_bytes(
+/// Stored texels a fresh upload extends past the bar's own crop on each side. A bar that moves
+/// within this margin keeps its upload and only takes a new sampling rect
+/// (see [`upload_offset`]).
+const UPLOAD_MARGIN_TEXELS: usize = 8;
+
+/// `needed` widened by [`UPLOAD_MARGIN_TEXELS`] on each side, clamped to the capture. The sampled
+/// texels and their values are unchanged; the upload just holds more of them for reuse.
+fn padded_crop_region(stored: (usize, usize), needed: CropRegion) -> CropRegion {
+    let (sw, sh) = stored;
+    let x0 = needed.origin.0.saturating_sub(UPLOAD_MARGIN_TEXELS);
+    let y0 = needed.origin.1.saturating_sub(UPLOAD_MARGIN_TEXELS);
+    let x1 = (needed.origin.0 + needed.size.0 + UPLOAD_MARGIN_TEXELS).min(sw);
+    let y1 = (needed.origin.1 + needed.size.1 + UPLOAD_MARGIN_TEXELS).min(sh);
+    let shift = ((needed.origin.0 - x0) as f64, (needed.origin.1 - y0) as f64);
+    CropRegion {
+        origin: (x0, y0),
+        size: (x1 - x0, y1 - y0),
+        src: Rectangle::new(
+            (needed.src.loc.x + shift.0, needed.src.loc.y + shift.1).into(),
+            needed.src.size,
+        ),
+    }
+}
+
+/// Texel offset of the `needed` crop inside an upload holding `cached` (both as `(origin, size)` in
+/// stored texels), or `None` when the upload lacks a texel the bar samples. Same capture plus this
+/// offset means the same pixels: the bar only moves its sampling rect by the offset.
+fn upload_offset(
+    cached: ((usize, usize), (usize, usize)),
+    needed: ((usize, usize), (usize, usize)),
+) -> Option<(usize, usize)> {
+    let ((cx, cy), (cw, ch)) = cached;
+    let ((nx, ny), (nw, nh)) = needed;
+    let covers_x = nx >= cx && nx + nw <= cx + cw;
+    let covers_y = ny >= cy && ny + nh <= cy + ch;
+    (covers_x && covers_y).then_some((nx - cx, ny - cy))
+}
+
+/// Writes the opaque BGRA bytes of the `size` texels at `origin` in the stored capture `pixels`
+/// (straight RGBA, `stored` texels wide) into `out`, one row at a time. `out` is the upload's own
+/// memory, so no intermediate copy is made.
+fn desktop_crop_into(
+    out: &mut [u8],
     pixels: &[u8],
     stored: (usize, usize),
     origin: (usize, usize),
     size: (usize, usize),
-) -> Vec<u8> {
+) {
     let sw = stored.0;
     let (x0, y0) = origin;
     let (cw, ch) = size;
-    let mut bytes = vec![0_u8; cw * ch * 4];
-    for (y, out_row) in bytes.chunks_exact_mut(cw * 4).enumerate() {
+    for (y, out_row) in out[..cw * ch * 4].chunks_exact_mut(cw * 4).enumerate() {
         let row = ((y0 + y) * sw + x0) * 4;
         for (out, px) in out_row
             .as_chunks_mut::<4>()
@@ -406,7 +445,6 @@ fn desktop_crop_bytes(
             *out = [px[2], px[1], px[0], 255];
         }
     }
-    bytes
 }
 
 impl Decorations {
@@ -425,12 +463,17 @@ impl Decorations {
             "capture must be stored at the reduced size"
         );
         self.surfaces.clear();
+        let generation = self.desktop.as_ref().map_or(1, |d| d.generation + 1);
+        // The replaced capture's storage becomes the next capture's scratch (see `read_reduced_gpu`).
+        if let Some(old) = self.desktop.take() {
+            super::backdrop::recycle_capture(old.pixels);
+        }
         self.desktop = Some(DesktopBackdrop {
             width: size.0,
             height: size.1,
             commits,
             pending_damage: PendingDamage::default(),
-            generation: self.desktop.as_ref().map_or(1, |d| d.generation + 1),
+            generation,
             pixels,
             captured_at: Instant::now(),
         });
@@ -599,33 +642,43 @@ impl Decorations {
         let stored = stored_size((desktop.width, desktop.height));
         let region = desktop_crop_region(stored, rect, scale)?;
         let part = self.parts.get_mut(&window)?;
-        // The upload holds the same pixels while it came from this capture and covers the same
-        // texels. A moved bar over unchanged texels only takes the new sampling rect: no crop copy,
-        // no new buffer, so no upload.
-        let same_pixels = part.desktop.as_ref().is_some_and(|upload| {
-            upload.generation == generation
-                && upload.origin == region.origin
-                && upload.size == region.size
-        });
-        if same_pixels {
-            if let Some(upload) = part.desktop.as_mut() {
-                upload.src = region.src;
-            }
-        } else {
-            let bytes = desktop_crop_bytes(&desktop.pixels, stored, region.origin, region.size);
-            let buffer = MemoryRenderBuffer::from_slice(
-                &bytes,
-                Fourcc::Argb8888,
-                (region.size.0 as i32, region.size.1 as i32),
-                1,
-                Transform::Normal,
-                None,
-            );
+        // The upload holds the same pixels while it came from this capture and still holds every
+        // texel this crop samples, wherever the bar now sits. Then the bar only takes a new sampling
+        // rect (offset into the upload): no crop, no buffer, no upload.
+        let reused = part
+            .desktop
+            .as_mut()
+            .filter(|upload| upload.generation == generation)
+            .and_then(|upload| {
+                let (dx, dy) = upload_offset(
+                    (upload.origin, upload.size),
+                    (region.origin, region.size),
+                )?;
+                upload.src = Rectangle::new(
+                    (region.src.loc.x + dx as f64, region.src.loc.y + dy as f64).into(),
+                    region.src.size,
+                );
+                Some(())
+            })
+            .is_some();
+        if !reused {
+            // Rebuild with a margin so the next few texels of drag are covered (see
+            // `UPLOAD_MARGIN_TEXELS`). The crop is written straight into the render buffer.
+            let padded = padded_crop_region(stored, region);
+            let size = (padded.size.0 as i32, padded.size.1 as i32);
+            let mut buffer =
+                MemoryRenderBuffer::new(Fourcc::Argb8888, size, 1, Transform::Normal, None);
+            let mut ctx = buffer.render();
+            let _ = ctx.draw(|mem| {
+                desktop_crop_into(mem, &desktop.pixels, stored, padded.origin, padded.size);
+                Ok::<_, std::convert::Infallible>(vec![Rectangle::from_size(Size::from(size))])
+            });
+            drop(ctx);
             part.desktop = Some(DesktopUpload {
                 generation,
-                origin: region.origin,
-                src: region.src,
-                size: region.size,
+                origin: padded.origin,
+                src: padded.src,
+                size: padded.size,
                 buffer,
             });
         }
@@ -1482,8 +1535,39 @@ mod crop_stamp_tests {
     fn crop_copies_only_its_texels_as_opaque_bgra() {
         // Stored 2x2 RGBA texels; the crop is the right column (x = 1), both rows.
         let pixels = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        let bytes = desktop_crop_bytes(&pixels, (2, 2), (1, 0), (1, 2));
+        let mut bytes = [0_u8; 8];
+        desktop_crop_into(&mut bytes, &pixels, (2, 2), (1, 0), (1, 2));
         assert_eq!(bytes, [7, 6, 5, 255, 15, 14, 13, 255]);
+    }
+
+    #[test]
+    fn upload_is_reused_at_an_offset_while_it_covers_the_crop() {
+        // Upload holds texels x 10..30, y 4..12. A crop inside it reuses it at that offset.
+        let cached = ((10, 4), (20, 8));
+        assert_eq!(upload_offset(cached, ((12, 5), (5, 3))), Some((2, 1)));
+        // Exactly the cached range is still covered.
+        assert_eq!(upload_offset(cached, ((10, 4), (20, 8))), Some((0, 0)));
+        // One texel past either edge is not.
+        assert_eq!(upload_offset(cached, ((9, 4), (5, 3))), None);
+        assert_eq!(upload_offset(cached, ((28, 4), (3, 3))), None);
+        assert_eq!(upload_offset(cached, ((12, 3), (5, 3))), None);
+        assert_eq!(upload_offset(cached, ((12, 10), (5, 3))), None);
+    }
+
+    #[test]
+    fn padded_region_keeps_sampled_texels_and_shifts_src_to_match() {
+        let needed = CropRegion {
+            origin: (20, 6),
+            size: (10, 5),
+            src: Rectangle::new((1.5, 1.25).into(), (8.0, 3.0).into()),
+        };
+        let padded = padded_crop_region((100, 100), needed);
+        assert_eq!(padded.origin, (12, 0));
+        assert_eq!(padded.size, (26, 19));
+        // Same absolute sample position: needed origin + src, relative to the padded origin.
+        assert_eq!(padded.src.loc.x, 1.5 + 8.0);
+        assert_eq!(padded.src.loc.y, 1.25 + 6.0);
+        assert_eq!(padded.src.size, needed.src.size);
     }
 
     #[test]
