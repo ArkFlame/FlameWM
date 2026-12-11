@@ -1,0 +1,18 @@
+# V20 checkpoint
+
+- Base HEAD 9046d952c, workspace 0.2.47. Working tree had only untracked scratch files at start (not ours).
+- Done: V20-HANDOFF.md (contract), V20-QUEUE.md, 10 research/design workers launched (terra).
+- Existing game-mode source: crates/flamewm-shell/src/game_mode.rs (pure focused+fullscreen edge helper); consumers in flamewm-shell app/timers/usage/tray, flamewm-desktop widgets, flamewm-render-x11 backdrops, flamewm-wm-x11 window_ops.rs.
+- Resume point: read the 10 docs, decide crate ownership from V20-scout-wiring.md, then launch implementation wave. No commits for V20 yet.
+- Nothing built, tested or run.
+
+## Ownership decision (from V20-scout-wiring)
+- Pure policy + snapshot + status DTO: flamewm-api (backend-free module). Backend + single worker + settings fields (ProductSettings): flamewm-platform. Settings editing: flamewm-settings-core. Both WMs already depend on api + platform.
+- Docs landed: sampler, policy, recovery, identity(partial), compositor(partial, retry running), backend(blocked, retry running), wiring. Reviewers running for sampler/policy/recovery.
+- Implementation not started; waits for review fixes (one writer per doc/path).
+
+## Source landed (UNBUILT, uncommitted as of this entry)
+- crates/flamewm-api/src/resource_policy.rs (policy; reviewed once, fix: debounce overflow), resource_sampler.rs (reviewing), resource_status.rs (DTO); mods registered in flamewm-api/src/lib.rs.
+- crates/flamewm-platform: Cargo.toml + Cargo.lock gained rustix(fs) for the journal; settings fields in settings/{product,types,slots,stable}.rs (partial; v20-i-settings2 finishing).
+- Decisions: backend + process_identity + conflicts in flamewm-integrations-linux; lease model + journal in flamewm-platform; backend writes only FlameWM-created owned scopes behind closed MutationGate/QuotaGate (recovery supervisor slice opens them).
+- Pending: lease model, journal, backend3, identity, conflicts, wayland/x11 trace retries, wl-identity trace.
