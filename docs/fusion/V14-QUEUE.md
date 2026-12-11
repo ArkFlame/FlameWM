@@ -391,3 +391,7 @@ Premise partly wrong: scene is already memoized per node (PaintNodeCache/paint_m
 
 ## backdrop_shape crop (a78698004a89b12b6): NO EDIT, correct
 desktop_backdrop crop runs once per popup first show (not per repaint), Vec is mutated then dropped; threading an out-buffer would touch popup_backdrop_words/popup_backdrop_for for a cold path. Kept allocating crop. crop_into/CropScratch still serve the repaint path in desktop.rs.
+
+## Event loop (a0fec6de40f20d048) UNBUILT
+window_backdrop.rs: ConfigureKey(x,y,w,h,above) + configure_requires_refresh(prev,new) + WindowBackdropState.last_configure; event_loop.rs ConfigureNotify marks stale/refresh only on key change (first always); release reuses first hit_test only when no dispatch ran; hover_dispatch_needed + HOVER_OWNERS_TRACK_POSITION=true (behavior identical, item 4 NOT reduced: needs a per-owner position-sensitivity flag). Unverified: whether the backdrop depends on stacking (above included conservatively); window_backdrop.rs 31 KB only partly read.
+## Dispatched: cross-review abb2364f41f6d8897, wm-x11/platform scout ad1f55a0aa38d09a8, HANDOFF/CHECKPOINT docs a23ab2a4d64f77a9d.
