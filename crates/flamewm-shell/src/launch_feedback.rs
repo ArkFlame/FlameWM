@@ -370,12 +370,7 @@ impl LaunchFeedback {
                 continue;
             };
             let surface = self.surface(runtime)?;
-            let image = RuntimeImage {
-                source: raster.source,
-                width: raster.width,
-                height: raster.height,
-                pixels: raster.pixels,
-            };
+            let image = RuntimeImage::from(raster);
             // XShape clips the 24-bit overlay at real PNG/SVG alpha boundaries, so
             // pixels outside the app glyph reveal the desktop instead of opaque black.
             let Some(shape) = alpha_shape_spans(&image.pixels, image.width, image.height) else {

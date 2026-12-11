@@ -933,12 +933,7 @@ impl NotificationHost {
         }
         if let Some(raster) = arrived {
             self.icon_wait = None;
-            let icon = raster.map(|raster| RuntimeImage {
-                source: raster.source,
-                width: raster.width,
-                height: raster.height,
-                pixels: raster.pixels,
-            });
+            let icon = raster.map(RuntimeImage::from);
             self.set_icon(runtime, icon)
         } else if icon_wait_expired(requested_at, Instant::now()) {
             // The loader never answered (dropped or mismatched request): stop the icon poll and

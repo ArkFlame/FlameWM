@@ -182,12 +182,7 @@ pub(super) fn apply_ready_icons(
         if let Some(raster) = state.icons.cached(&key) {
             document.image_rgba8(
                 "desktop-convert-preview-icon",
-                flamewm_ui_x11::RuntimeImage {
-                    source: raster.source,
-                    width: raster.width,
-                    height: raster.height,
-                    pixels: raster.pixels,
-                },
+                flamewm_ui_x11::RuntimeImage::from(raster),
             )?;
         }
     }

@@ -240,7 +240,7 @@ fn choice_icon(resolver: &mut IconResolver, name: &str) -> Option<ChoiceIcon> {
     if !visible_raster(&raster.pixels) {
         return None;
     }
-    Some(ChoiceIcon { width: raster.width, height: raster.height, pixels: Arc::new(raster.pixels) })
+    Some(ChoiceIcon { width: raster.width, height: raster.height, pixels: Arc::new(raster.pixels.to_vec()) })
 }
 
 /// One file's XDG lookup (MIME type, default handler) plus the catalog once it has been read.

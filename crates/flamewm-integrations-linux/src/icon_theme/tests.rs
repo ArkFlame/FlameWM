@@ -170,13 +170,16 @@ fn exists_cache_frees_a_dead_generation_before_live_entries() {
 fn name_memo_is_bounded_by_pair_count() {
     let mut memo = NameMemo::default();
     for i in 0..5u32 {
-        memo.insert("apps", i, vec![PathBuf::from("x")], 3);
+        memo.insert("apps", i, vec![PathBuf::from("x")].into(), 3);
     }
     assert_eq!(memo.len, 3);
     assert!(memo.get("apps", 4).is_some());
-    memo.insert("apps", 4, vec![PathBuf::from("y")], 3);
+    memo.insert("apps", 4, vec![PathBuf::from("y")].into(), 3);
     assert_eq!(memo.len, 3);
-    assert_eq!(memo.get("apps", 4), Some(&vec![PathBuf::from("y")]));
+    assert_eq!(
+        memo.get("apps", 4).map(|paths| &paths[..]),
+        Some(&[PathBuf::from("y")][..])
+    );
 }
 
 /// Moves a directory's mtime into the future so the check never depends on
