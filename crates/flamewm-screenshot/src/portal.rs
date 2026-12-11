@@ -289,17 +289,64 @@ fn answer(request: &Request) -> (u32, Option<String>) {
     }
 }
 
+/// Longest the D-Bus loop waits for the refresh probe. The probe talks to a compositor or X server,
+/// which may be hung; past this deadline the session paces at the default instead of blocking.
+const REFRESH_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Set while a refresh probe thread is outstanding. A hung server then leaves at most one probe
+/// thread behind: later `Start` calls read 0 (unknown) at once instead of spawning more.
+static REFRESH_PROBE_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Frees the in-flight slot when the probe ends, including when it panics.
+struct RefreshProbeSlot;
+
+impl Drop for RefreshProbeSlot {
+    fn drop(&mut self) {
+        REFRESH_PROBE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Refresh of the output a screencast paces against, in whole Hz; 0 when unknown. Wayland is asked
 /// under a Wayland session and X11 otherwise, so a session never reads XWayland's timing by mistake.
+/// The probe runs on a worker thread with a `REFRESH_PROBE_TIMEOUT` deadline; a timeout, a panic or
+/// a busy probe slot all yield 0 (paced at 60). Only the pacing rate depends on this value: consent
+/// and lock checks run in `answer` and are not touched here.
 fn current_output_refresh_hz() -> u32 {
+    use std::sync::atomic::Ordering;
+
     let wayland_session = std::env::var_os("WAYLAND_DISPLAY").is_some()
         || std::env::var_os("WAYLAND_SOCKET").is_some();
-    let millihz = if wayland_session {
-        wayland::output_refresh_millihz()
-    } else {
-        capture::output_refresh_millihz()
-    };
-    millihz.map_or(0, screencast::refresh_hz_from_millihz)
+    if REFRESH_PROBE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return 0;
+    }
+    let (sender, receiver) = std::sync::mpsc::channel::<Option<i32>>();
+    let spawned = std::thread::Builder::new()
+        .name("screencast-refresh-probe".into())
+        .spawn(move || {
+            let millihz = {
+                let _slot = RefreshProbeSlot;
+                if wayland_session {
+                    wayland::output_refresh_millihz()
+                } else {
+                    capture::output_refresh_millihz()
+                }
+            };
+            // The receiver may already have timed out and gone; the value is then simply dropped.
+            let _ = sender.send(millihz);
+        });
+    if spawned.is_err() {
+        REFRESH_PROBE_IN_FLIGHT.store(false, Ordering::Release);
+        return 0;
+    }
+    match receiver.recv_timeout(REFRESH_PROBE_TIMEOUT) {
+        Ok(millihz) => millihz.map_or(0, screencast::refresh_hz_from_millihz),
+        // Timed out, or the worker died before sending: unknown refresh.
+        Err(_) => 0,
+    }
 }
 
 /// Messages on the portal object: `ScreenCast` calls first, then Screenshot.

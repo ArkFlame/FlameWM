@@ -8,7 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use x11rb::connection::Connection;
-use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, ImageFormat, ImageOrder, Window};
@@ -161,8 +161,9 @@ impl Image {
     }
 }
 
-/// Refresh in millihertz of the first active CRTC on the X11 root, from its RandR mode timing
-/// (dot clock over total pixels per frame). `None` without an X11 server or an active mode.
+/// Refresh in millihertz of the X11 root's primary output: the CRTC that output drives, then every
+/// other CRTC in server order. A CRTC that is off, or whose mode is missing from the resources, is
+/// skipped rather than failing the whole probe. `None` without an X11 server or any usable mode.
 pub fn output_refresh_millihz() -> Option<i32> {
     let (conn, screen) = x11rb::connect(None).ok()?;
     let root = conn.setup().roots.get(screen)?.root;
@@ -171,24 +172,68 @@ pub fn output_refresh_millihz() -> Option<i32> {
         .ok()?
         .reply()
         .ok()?;
-    for crtc in resources.crtcs.iter() {
-        let info = conn
-            .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
-            .ok()?
-            .reply()
-            .ok()?;
+    let primary_crtc = conn
+        .randr_get_output_primary(root)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.output)
+        .filter(|output| *output != 0)
+        .and_then(|output| {
+            conn.randr_get_output_info(output, x11rb::CURRENT_TIME)
+                .ok()?
+                .reply()
+                .ok()
+        })
+        .map(|info| info.crtc)
+        .filter(|crtc| *crtc != 0);
+    for crtc in primary_crtc
+        .into_iter()
+        .chain(resources.crtcs.iter().copied())
+    {
+        let Some(info) = conn
+            .randr_get_crtc_info(crtc, x11rb::CURRENT_TIME)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        else {
+            continue;
+        };
         if info.mode == 0 {
             continue;
         }
-        let mode = resources.modes.iter().find(|mode| mode.id == info.mode)?;
-        let pixels = u64::from(mode.htotal) * u64::from(mode.vtotal);
-        if pixels == 0 || mode.dot_clock == 0 {
+        let Some(mode) = resources.modes.iter().find(|mode| mode.id == info.mode) else {
             continue;
+        };
+        if let Some(millihz) = mode_refresh_millihz(mode) {
+            return Some(millihz);
         }
-        let millihz = u64::from(mode.dot_clock) * 1000 / pixels;
-        return i32::try_from(millihz).ok();
     }
     None
+}
+
+/// xrandr's `mode_refresh`: dot clock over total pixels per frame, doubled for `INTERLACE` and
+/// halved for `DOUBLE_SCAN` (`ModeFlag` values from x11rb-protocol 0.14 `randr.rs`). Computed as one
+/// integer fraction so the halving and doubling lose no precision. `None` for a degenerate mode.
+fn mode_refresh_millihz(mode: &randr::ModeInfo) -> Option<i32> {
+    let pixels = u64::from(mode.htotal) * u64::from(mode.vtotal);
+    if pixels == 0 || mode.dot_clock == 0 {
+        return None;
+    }
+    let flags = u32::from(mode.mode_flags);
+    let (numerator_scale, denominator_scale) = (
+        if flags & u32::from(randr::ModeFlag::INTERLACE) != 0 {
+            2
+        } else {
+            1
+        },
+        if flags & u32::from(randr::ModeFlag::DOUBLE_SCAN) != 0 {
+            2
+        } else {
+            1
+        },
+    );
+    let numerator = u64::from(mode.dot_clock) * 1000 * numerator_scale;
+    let millihz = numerator / (pixels * denominator_scale);
+    i32::try_from(millihz).ok().filter(|millihz| *millihz > 0)
 }
 
 /// Full X11 root: the `XWayland` root on a Wayland session, for callers without a window selection.
