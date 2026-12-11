@@ -260,11 +260,18 @@ struct CacheKey {
 }
 
 /// Request-level cache slot. `stamp` is the recency tick of the last hit or insert.
+/// `cost` is the byte charge taken against the request budget at insert time, so
+/// eviction and replacement release exactly what was added.
 #[derive(Clone, Debug)]
 struct RequestEntry {
     result: Result<Rgba8Raster, IconError>,
     stamp: u64,
+    cost: usize,
 }
+
+/// Default byte budget for the request cache of one resolver (one worker).
+/// The pixel `Arc` is shared with the raster LRU, so this charge is conservative.
+pub(super) const REQUEST_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 struct Candidate {
@@ -318,7 +325,12 @@ pub struct IconResolver {
     cache: HashMap<CacheKey, RequestEntry>,
     /// Monotonic recency clock for `cache` (LRU stamp source).
     request_clock: u64,
+    /// Count backstop for `cache`; the byte budget below is the primary bound.
     max_entries: usize,
+    /// Byte budget for `cache` (key + result charge per entry).
+    request_budget_bytes: usize,
+    /// Sum of `RequestEntry::cost` over `cache`; always exact.
+    request_used_bytes: usize,
     theme_caches: ThemeLookupCaches,
     path_listings: PathListingCache,
     raster: RasterCache,

@@ -34,7 +34,7 @@ impl IconResolver {
     }
 
     /// Worker fork seam: shares the immutable lookup index + theme config
-    /// with fresh small private caches (128 entries / 512 KiB raster).
+    /// with fresh small private caches (128 entries / 32 MiB request bytes / 512 KiB raster).
     #[must_use]
     pub fn from_shared_index(
         packaged_root: impl Into<PathBuf>,
@@ -52,6 +52,8 @@ impl IconResolver {
             cache: HashMap::new(),
             request_clock: 0,
             max_entries: 128,
+            request_budget_bytes: REQUEST_BUDGET_BYTES,
+            request_used_bytes: 0,
             theme_caches: ThemeLookupCaches::default(),
             path_listings: PathListingCache::default(),
             raster: RasterCache {
@@ -171,19 +173,31 @@ impl IconResolver {
             + self.request_bytes()
     }
 
-    /// Evicts the least recently used request (smallest stamp) while over bound.
+    /// Least recently used request key (smallest stamp). Entries are only inserted
+    /// after their resolve has returned, so every cached entry is idle: none is
+    /// pending, and the caller already holds an owned clone of its result.
+    fn oldest_request_key(&self) -> Option<CacheKey> {
+        self.cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.stamp)
+            .map(|(key, _)| key.clone())
+    }
+
+    /// Removes one request entry and releases its charged bytes.
+    fn remove_request(&mut self, key: &CacheKey) {
+        if let Some(removed) = self.cache.remove(key) {
+            self.request_used_bytes = self.request_used_bytes.saturating_sub(removed.cost);
+        }
+    }
+
+    /// Evicts the least recently used requests while over the count backstop.
     /// The scan is O(`max_entries`) and runs only after a miss overflowed the bound.
     pub(super) fn enforce_request_bound(&mut self) {
         while self.cache.len() > self.max_entries {
-            let Some(oldest) = self
-                .cache
-                .iter()
-                .min_by_key(|(_, entry)| entry.stamp)
-                .map(|(key, _)| key.clone())
-            else {
+            let Some(oldest) = self.oldest_request_key() else {
                 break;
             };
-            self.cache.remove(&oldest);
+            self.remove_request(&oldest);
         }
     }
 
@@ -195,17 +209,39 @@ impl IconResolver {
         Some(entry.result.clone())
     }
 
+    /// Inserts a freshly resolved result, evicting LRU entries until it fits the
+    /// byte budget. The new entry is charged only after eviction, so it can never
+    /// evict itself. A result larger than the whole budget is not cached; the
+    /// caller still receives it.
     pub(super) fn cache_put(&mut self, key: CacheKey, result: Result<Rgba8Raster, IconError>) {
+        // Replacing an existing key releases its charge first, keeping the sum exact.
+        self.remove_request(&key);
+        let cost = key_memory(&key) + result_memory(&result) + 96;
+        if cost > self.request_budget_bytes {
+            return;
+        }
+        while self.request_used_bytes + cost > self.request_budget_bytes {
+            let Some(oldest) = self.oldest_request_key() else {
+                break;
+            };
+            self.remove_request(&oldest);
+        }
         self.request_clock = self.request_clock.wrapping_add(1);
         let stamp = self.request_clock;
-        self.cache.insert(key, RequestEntry { result, stamp });
+        self.request_used_bytes += cost;
+        self.cache.insert(
+            key,
+            RequestEntry {
+                result,
+                stamp,
+                cost,
+            },
+        );
     }
 
+    /// Exact bytes charged to the request cache (maintained on put/evict).
     fn request_bytes(&self) -> usize {
-        self.cache
-            .iter()
-            .map(|(k, entry)| key_memory(k) + result_memory(&entry.result) + 96)
-            .sum()
+        self.request_used_bytes
     }
 }
 
