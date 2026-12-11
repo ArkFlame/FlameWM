@@ -106,8 +106,8 @@ class KWalletActivation(unittest.TestCase):
         self.session = (ROOT / 'crates/flamewm-wm/src/bin/flamewm-session.rs').read_text()
 
     def test_session_publishes_activation_environment_before_children(self):
-        self.assertIn('sync_activation_environment(&activation_environment)', self.session)
-        self.assertLess(self.session.index('sync_activation_environment(&activation_environment)'),
+        self.assertIn('run_pre_wm_commands(&activation_environment)', self.session)
+        self.assertLess(self.session.index('run_pre_wm_commands(&activation_environment)'),
                         self.session.index('for process in &mut plan.processes'))
 
     def test_session_runs_pam_kwallet_handoff_without_starting_a_daemon(self):

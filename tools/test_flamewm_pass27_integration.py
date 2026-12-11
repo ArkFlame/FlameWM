@@ -65,7 +65,7 @@ class Pass27Contracts(unittest.TestCase):
         runner = source('crates/flamewm-wm/src/bin/flamewm-session.rs') + source_dir('crates/flamewm-wm/src/bin/flamewm-session')
         order = source('crates/flamewm-session-core/src/display_order.rs')
         wm = source('crates/flamewm-wm/src/main.rs')
-        self.assertIn('restore_saved_display_order();', runner)
+        self.assertIn('run_pre_wm_commands(', runner)
         self.assertIn('display_order::load_order()', runner)
         self.assertIn('"--right-of"', runner)
         self.assertIn('save_order(order: &[String])', order)

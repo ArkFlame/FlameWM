@@ -910,6 +910,20 @@ pub(super) fn run_pre_wm_commands(
         report_display_order(result);
     }
     if activation.is_none() {
+        for (step, name) in [
+            (PreWmStep::BusctlProbe, "busctl --version"),
+            (PreWmStep::ManagerBaseline, "systemctl --user show-environment"),
+        ] {
+            match done.get(&step) {
+                Some(Err(error)) => eprintln!("{SESSION_LOG_PREFIX}: {name} failed: {error}"),
+                Some(Ok(output)) if !output.status.success() => {
+                    eprintln!("{SESSION_LOG_PREFIX}: {name} failed: {}", output.status);
+                }
+                _ => (),
+            }
+        }
+    }
+    if activation.is_none() {
         eprintln!(
             "{SESSION_LOG_PREFIX}: activation environment not synchronized: unable to snapshot user manager"
         );
