@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use smithay::reexports::calloop::{
-    self, EventSource, Poll, PostAction, Readiness, Token, TokenFactory,
+    self, EventIterator, EventSource, Poll, PostAction, Readiness, Token, TokenFactory,
 };
 
 /// Stale heartbeat limit used when `FLAMEWM_WATCHDOG_MS` is unset or unparsable.
@@ -34,7 +34,8 @@ pub const ENV_LIMIT: &str = "FLAMEWM_WATCHDOG_MS";
 static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 /// Set while the session is intentionally paused (VT switched away or logind inactive).
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
-/// Set by [`ParkedMarker`] just before the loop polls, cleared after each dispatch.
+/// Set by [`ParkedMarker`] just before the loop polls, cleared as soon as the poll returns
+/// (before the events are handled) and again after each dispatch.
 static PARKED: AtomicBool = AtomicBool::new(false);
 /// Thread id of the event loop thread, recorded when the watchdog starts.
 static MAIN_TID: AtomicU64 = AtomicU64::new(0);
@@ -77,14 +78,17 @@ pub enum Verdict {
     /// The last beat is older than the limit and the loop is not parked: a freeze.
     Stale { stale_ms: u64 },
     /// The last beat is older than the limit, the loop is parked, and the main thread is in a
-    /// poll-family wait (or its syscall state is unreadable): an idle loop, not a freeze.
+    /// poll-family wait: an idle loop, not a freeze.
     Parked { stale_ms: u64 },
-    /// The last beat is older than the limit, the loop is parked, and the main thread is in a
-    /// non-poll state. Aborts only after [`PARKED_STRIKES_TO_ABORT`] consecutive samples.
+    /// The last beat is older than the limit, the loop is parked, and the main thread is not in
+    /// a poll-family wait (or its syscall state is unreadable). Aborts only after
+    /// [`PARKED_STRIKES_TO_ABORT`] consecutive samples.
     ParkedStale { stale_ms: u64 },
 }
 
-/// Consecutive [`Verdict::ParkedStale`] samples before the process aborts.
+/// Consecutive [`Verdict::ParkedStale`] samples before the process aborts. With check period `P`
+/// and limit `L`, the first strike lands in `(L, L + P]` and the abort in `(L + P, L + 2P]`: one
+/// period of extra tolerance over the plain [`Verdict::Stale`] abort, which lands in `(L, L + P]`.
 pub const PARKED_STRIKES_TO_ABORT: u8 = 2;
 
 /// Pure staleness decision.
@@ -120,8 +124,8 @@ pub fn evaluate(
     if !parked {
         return Verdict::Stale { stale_ms };
     }
-    let wait = main_wait();
-    if matches!(wait, SyscallState::Unreadable) || is_poll_wait(&wait) {
+    // An unreadable syscall file is not proof of an idle poll: it strikes like any non-poll state.
+    if is_poll_wait(&main_wait()) {
         Verdict::Parked { stale_ms }
     } else {
         Verdict::ParkedStale { stale_ms }
@@ -133,7 +137,18 @@ pub fn is_poll_wait(state: &SyscallState) -> bool {
     matches!(
         state,
         SyscallState::Blocked { nr, .. }
-            if matches!(syscall_name(*nr), Some("poll" | "ppoll" | "epoll_wait" | "epoll_pwait"))
+            if matches!(
+                syscall_name(*nr),
+                Some(
+                    "poll"
+                        | "ppoll"
+                        | "select"
+                        | "pselect6"
+                        | "epoll_wait"
+                        | "epoll_pwait"
+                        | "epoll_pwait2"
+                )
+            )
     )
 }
 
@@ -192,20 +207,30 @@ impl EventSource for ParkedMarker {
         set_parked(true);
         Ok(None)
     }
+
+    // calloop calls this once the poll returns, before any event is handled (`loop_logic.rs`,
+    // after the poll). Without it, a stall inside a dispatch would still read as parked.
+    fn before_handle_events(&mut self, _events: EventIterator<'_>) {
+        set_parked(false);
+    }
 }
 
-/// True when this thread's syscall state can be read from `/proc`. Checked once at startup: the
-/// parked path replaces the 1 Hz heartbeat timer only when this holds.
-pub fn parked_probe_available() -> bool {
-    std::fs::read_to_string("/proc/thread-self/syscall")
-        .is_ok_and(|text| parse_syscall(&text) != SyscallState::Unreadable)
-}
-
-/// Reads the loop thread's syscall state from `/proc/self/task/<tid>/syscall`.
-fn main_thread_wait() -> SyscallState {
-    let tid = MAIN_TID.load(Ordering::Relaxed);
+/// Reads the syscall state of thread `tid` of this process. The probe and the runtime reader
+/// both go through here, so a readable probe means the runtime reader can read too.
+fn syscall_state_of(tid: u64) -> SyscallState {
     std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall"))
         .map_or(SyscallState::Unreadable, |text| parse_syscall(&text))
+}
+
+/// True when this thread's syscall state can be read from `/proc`. Checked once at startup, on the
+/// loop thread: the parked path replaces the 1 Hz heartbeat timer only when this holds.
+pub fn parked_probe_available() -> bool {
+    syscall_state_of(current_tid()) != SyscallState::Unreadable
+}
+
+/// Reads the loop thread's syscall state, using the tid recorded by [`start`].
+fn main_thread_wait() -> SyscallState {
+    syscall_state_of(MAIN_TID.load(Ordering::Relaxed))
 }
 
 /// Thread check period for a stale `limit_ms`: a quarter of the limit, clamped to 1..=10 s. A
@@ -348,10 +373,13 @@ pub fn syscall_name(nr: i64) -> Option<&'static str> {
         (0, "read"),
         (1, "write"),
         (7, "poll"),
+        (23, "select"),
         (202, "futex"),
         (232, "epoll_wait"),
+        (270, "pselect6"),
         (271, "ppoll"),
         (281, "epoll_pwait"),
+        (441, "epoll_pwait2"),
     ];
     #[cfg(target_arch = "aarch64")]
     const TABLE: &[(i64, &'static str)] = &[
@@ -359,7 +387,9 @@ pub fn syscall_name(nr: i64) -> Option<&'static str> {
         (64, "write"),
         (73, "ppoll"),
         (22, "epoll_pwait"),
+        (72, "pselect6"),
         (98, "futex"),
+        (441, "epoll_pwait2"),
     ];
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     const TABLE: &[(i64, &'static str)] = &[];
@@ -656,11 +686,11 @@ mod tests {
     }
 
     #[test]
-    fn parked_stale_with_unreadable_syscall_is_not_a_strike() {
-        assert_eq!(
-            evaluate(9_002, 2, 8_000, false, true, || SyscallState::Unreadable),
-            Verdict::Parked { stale_ms: 9_001 }
-        );
+    fn parked_stale_with_unreadable_syscall_strikes() {
+        // An unreadable syscall file is not proof of an idle poll: it strikes like a non-poll wait.
+        let first = evaluate(9_002, 2, 8_000, false, true, || SyscallState::Unreadable);
+        assert_eq!(first, Verdict::ParkedStale { stale_ms: 9_001 });
+        assert_eq!(next_strikes(0, first), 1);
     }
 
     #[test]
@@ -691,16 +721,29 @@ mod tests {
         assert!(!is_poll_wait(&SyscallState::Idle));
         assert!(!is_poll_wait(&SyscallState::Unreadable));
         assert!(!is_poll_wait(&blocked(-5)));
+        // epoll_pwait2 is 441 on both architectures.
+        assert!(is_poll_wait(&blocked(441)), "epoll_pwait2");
+        assert_eq!(syscall_name(441), Some("epoll_pwait2"));
     }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn x86_64_poll_family_numbers() {
-        for nr in [7, 271, 232, 281] {
+        for nr in [7, 23, 232, 270, 271, 281, 441] {
             assert!(is_poll_wait(&blocked(nr)), "nr {nr}");
         }
         assert!(!is_poll_wait(&blocked(202)), "futex is not a poll wait");
         assert!(!is_poll_wait(&blocked(0)), "read is not a poll wait");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn aarch64_poll_family_numbers() {
+        for nr in [73, 22, 72, 441] {
+            assert!(is_poll_wait(&blocked(nr)), "nr {nr}");
+        }
+        assert!(!is_poll_wait(&blocked(98)), "futex is not a poll wait");
+        assert!(!is_poll_wait(&blocked(63)), "read is not a poll wait");
     }
 
     #[test]

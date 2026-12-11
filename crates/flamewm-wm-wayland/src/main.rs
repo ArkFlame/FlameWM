@@ -748,6 +748,9 @@ fn run() -> Result<i32, Box<dyn Error>> {
             service.after_dispatch(state);
         }
     });
+    // The loop has returned, including the `?` error path that skips the callback above. Nothing is
+    // parked any more, so teardown must not be read as an idle poll.
+    watchdog::set_parked(false);
     // A backend that decided the run cannot continue (the tty first-frame escape hatch) has to exit
     // non-zero after the backend is torn down, so the session wrapper reports a failure and the
     // console comes back instead of a dead black VT.
