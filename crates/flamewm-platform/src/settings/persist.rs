@@ -6,9 +6,13 @@
 //! propagates: the in-memory settings remain authoritative and the user gets one error-line notice.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use super::{ConfigStore, ProductSettings};
+
+/// Mode the atomic writer gives every settings file (`mode(0o600)` in `storage.rs`).
+const SETTINGS_FILE_MODE: u32 = 0o600;
 
 /// Outcome of a persistence attempt. `Degraded` carries the single notice already emitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,8 +63,18 @@ fn report(notice: String) -> PersistOutcome {
     PersistOutcome::Degraded(notice)
 }
 
-/// True when `path` already holds exactly `text`. A missing or unreadable file never matches.
+/// True when `path` already holds exactly `text` with the owned mode. A missing, unreadable,
+/// symlinked, non-regular, wrong-length or wrong-mode file never matches, so the write repairs it.
 pub(crate) fn already_persisted(path: &Path, text: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file()
+        || meta.len() != text.len() as u64
+        || meta.permissions().mode() & 0o777 != SETTINGS_FILE_MODE
+    {
+        return false;
+    }
     fs::read_to_string(path).is_ok_and(|current| current == text)
 }
 
@@ -187,6 +201,25 @@ mod tests {
         fs::write(&path, "a=1\n").expect("seed settings");
         assert!(already_persisted(&path, "a=1\n"));
         assert!(!already_persisted(&path, "a=2\n"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn already_persisted_requires_owned_mode_length_and_regular_file() {
+        let dir = std::env::temp_dir().join(format!("flamewm-persist-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create fixture dir");
+        let path = dir.join("settings");
+        fs::write(&path, "a=1\n").expect("seed settings");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("owned mode");
+        assert!(already_persisted(&path, "a=1\n"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("wrong mode");
+        assert!(!already_persisted(&path, "a=1\n"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("owned mode");
+        assert!(!already_persisted(&path, "a=1\nb=2\n"));
+        let link = dir.join("settings-link");
+        std::os::unix::fs::symlink(&path, &link).expect("create symlink");
+        assert!(!already_persisted(&link, "a=1\n"));
         let _ = fs::remove_dir_all(&dir);
     }
 

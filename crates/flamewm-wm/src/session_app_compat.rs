@@ -17,9 +17,28 @@ fn installed(executable: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
+/// Mode every owned file is written with (`OpenOptions::mode` below). An identical file must carry
+/// it too, or the skip would leave a wrong mode in place that a rewrite would have repaired.
+const OWNED_FILE_MODE: u32 = 0o600;
+
+/// True only when `path` is a regular, non-symlink file of exactly `contents.len()` bytes with
+/// mode 0600 and identical bytes. The metadata checks come first and bound the read.
+fn owned_file_matches(path: &Path, contents: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file()
+        || meta.len() != contents.len() as u64
+        || meta.permissions().mode() & 0o777 != OWNED_FILE_MODE
+    {
+        return false;
+    }
+    fs::read(path).is_ok_and(|existing| existing == contents.as_bytes())
+}
+
 fn atomic_owned_file(path: &Path, contents: &str) -> Result<(), String> {
-    // Identical bytes: skip write, fsync and rename. A missing or unreadable file writes as before.
-    if fs::read(path).is_ok_and(|existing| existing == contents.as_bytes()) {
+    // Identical bytes with the owned mode: skip write, fsync and rename. Anything else rewrites.
+    if owned_file_matches(path, contents) {
         return Ok(());
     }
     let parent = path.parent().ok_or("invalid compatibility destination")?;
@@ -589,16 +608,27 @@ mod tests {
 
     #[test]
     fn atomic_owned_file_skips_identical_bytes_and_rewrites_changed_ones() {
+        use std::os::unix::fs::MetadataExt;
         let root = std::env::temp_dir().join(format!("flamewm-owned-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let path = root.join("menus/flamewm-applications.menu");
         atomic_owned_file(&path, "first\n").expect("first write");
-        // Rewriting produces mode 0600, so a changed mode marks a write that must not happen.
+        // A correct 0600 identical file is skipped: same inode and mtime before and after.
+        let before = std::fs::metadata(&path).expect("metadata");
+        atomic_owned_file(&path, "first\n").expect("identical bytes, owned mode");
+        let after = std::fs::metadata(&path).expect("metadata");
+        assert_eq!(before.ino(), after.ino());
+        assert_eq!(before.modified().expect("mtime"), after.modified().expect("mtime"));
+        // Identical bytes under a wrong mode must repair to 0600, not be skipped.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
             .expect("mark file");
-        atomic_owned_file(&path, "first\n").expect("identical bytes");
+        atomic_owned_file(&path, "first\n").expect("identical bytes, wrong mode");
         let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o640);
+        assert_eq!(mode, 0o600);
+        // A same-prefix file of the wrong length is rewritten, not matched by prefix.
+        std::fs::write(&path, "first\nextra\n").expect("grow file");
+        atomic_owned_file(&path, "first\n").expect("wrong length");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "first\n");
         atomic_owned_file(&path, "second\n").expect("changed bytes");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "second\n");
         let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
