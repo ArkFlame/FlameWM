@@ -239,3 +239,6 @@ device.rs: GpuCaps.integrated from sysfs (/sys/dev/char/M:m/device) via pure par
 
 ## Screencast hardening (a238b5dcf675e6465) UNBUILT
 screencast.rs: explicit dispatch() (unknown member refused), select_opts reads output + restore_token presence; stream.rs: queue_budget(w,h)=min(2*w*h*4,64MiB), FrameRing buffer pool + RingStats{dropped,reused}, 1080p default budget until set_mode wired (no producer caller yet); session.rs SelectOpts.output, restore_token_offered (presence only, never grants consent). Not done: clock unification (FramePacer Duration offset by design), restore_token issuance. Long line in FrameRing::with_defaults may need fmt.
+
+## canvas crop_into (a71a090120bce5b0f) UNBUILT
+backdrop/canvas.rs: crop delegates to new crop_into(&self, origin, size, &mut Vec<u32>) + equality test (Scaled/Full, off-canvas origin, junk-prefilled buffer). live_backdrop.rs call site UNCHANGED: compose returns LiveFrame::Pixels(Vec<u32>) by value, owned downstream (surface_controller/backdrop_shape.rs:171, window_backdrop.rs:309); reuse needs LiveFrame contract change handing buffer back (touches those two files). from_scaled does no upscale alloc; crop's cols/top/bottom/out remain.
