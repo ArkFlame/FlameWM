@@ -407,3 +407,6 @@ wm/pointer.rs tick_edge_drag(cached, drained_events): reuses the turn's QueryPoi
 
 ## Cross-review (abb2364f41f6d8897): fixed by me, UNBUILT
 Fixed: widgets/tests.rs struct-update on private `drawn` (E0451) -> default+assign; shell app/dock.rs test import catalog_idle_stale (E0425); widgets/paint_test.rs missing samples.commit() after cpu_percent set; drm/mod.rs drop(pool) before note_cross_copy_failures (borrow). Dispatched: samples-only path dead with per-second clock (render.rs). OPEN: init.rs:119 `let mut decision` unused_mut on non-multi-gpu builds (warning); switcher.rs:268 comment says empty list -> no bound but only empty pointer_layout yields None. Review verified OK: Drm field cfg gating, gpu_failure, crop_into/_with equality, XDamageNotifyFields offsets, catalog revision, icon_node_id.
+
+## Samples-only path with clock (a414cf1b550f65603) UNBUILT
+render.rs: wall-time slot loop extracted to sync_wall_time_slots; samples-only branch drops the key.time==time_key gate, redraws wall-time slots when time changed (calendar skip kept), stores key.time. No pure test (needs a UiDocumentAccess document).
