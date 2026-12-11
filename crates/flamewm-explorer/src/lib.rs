@@ -244,7 +244,7 @@ struct PathIndex { revision: u64, rows: HashMap<PathBuf, usize> }
 /// One rubber-band drag. `base` is the selection frozen at press; `applied` is the window band last
 /// written on top of it, with the state it was cut from (the basis that decides incremental or full).
 #[derive(Clone, Debug)]
-struct BandDrag { base: HashSet<PathBuf>, applied: Option<BandApplied> }
+struct BandDrag { base: HashSet<PathBuf>, pre: HashSet<PathBuf>, applied: Option<BandApplied> }
 
 #[derive(Clone, Debug)]
 struct BandApplied { rows: Option<(usize, usize)>, scroll: usize, search: String, revision: u64, selected_len: usize }
@@ -435,15 +435,16 @@ impl Tab {
     /// selection, as the release always has, so its base is empty and the selection clears now.
     /// `additive` keeps the current selection as the base instead; no caller passes it yet.
     pub fn band_begin(&mut self, additive: bool) {
-        let base = if additive { self.selected_paths.clone() } else { self.clear_selection(); HashSet::new() };
-        self.band = Some(BandDrag { base, applied: None });
+        let pre = self.selected_paths.clone();
+        let base = if additive { pre.clone() } else { self.clear_selection(); HashSet::new() };
+        self.band = Some(BandDrag { base, pre, applied: None });
     }
     /// Applies the drag's window band (inclusive slots from the scroll offset; `None` for a click)
     /// on top of the base. While the basis holds (same scroll, query, listing and selection size as
     /// the last write) only rows in the symmetric difference with the last band are toggled. Otherwise
     /// the window is rewritten from the base. Returns true when the applied rows changed.
     pub fn band_update(&mut self, desired: Option<(usize, usize)>, rows: usize) -> bool {
-        let mut drag = self.band.take().unwrap_or_else(|| BandDrag { base: HashSet::new(), applied: None });
+        let mut drag = self.band.take().unwrap_or_else(|| BandDrag { base: HashSet::new(), pre: HashSet::new(), applied: None });
         let start = self.window_start(rows);
         let window_len = self.visible_slice(start, rows).len();
         let wanted = desired.and_then(|(a, b)| {
@@ -482,7 +483,7 @@ impl Tab {
     /// Right-click ends the drag without a commit: the base selection comes back.
     pub fn band_cancel(&mut self) {
         let Some(drag) = self.band.take() else { return };
-        self.selected_paths = drag.base;
+        self.selected_paths = drag.pre;
         self.reconcile_selection();
     }
     /// Release commits the drag. A click under 5px (`desired` None) clears the selection. Otherwise the
