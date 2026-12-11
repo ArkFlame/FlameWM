@@ -16,3 +16,9 @@
 - crates/flamewm-platform: Cargo.toml + Cargo.lock gained rustix(fs) for the journal; settings fields in settings/{product,types,slots,stable}.rs (partial; v20-i-settings2 finishing).
 - Decisions: backend + process_identity + conflicts in flamewm-integrations-linux; lease model + journal in flamewm-platform; backend writes only FlameWM-created owned scopes behind closed MutationGate/QuotaGate (recovery supervisor slice opens them).
 - Pending: lease model, journal, backend3, identity, conflicts, wayland/x11 trace retries, wl-identity trace.
+
+## Wave 2 status (parent)
+- Landed UNBUILT: resource_lease/journal (platform, mods registered), process_identity/resource_conflicts/resource_backend (integrations-linux, mods registered; backend = contract+Noop only, gates closed), resource_sampler/status (api, registered).
+- packaging/systemd/user/flamewm-resource-worker@.service exists but is NOT SAFE TO SHIP: the session binary has no worker/recovery mode dispatch (would start a normal session). Do not wire into packaging until the dispatch + recovery sweep land.
+- BLOCKED/open: systemd backend implementation (split: trait submit/poll, resource_systemd.rs codec), worker coordinator (needs mailbox + FactSource), settings bounds/UI, control status hunks, wayland/x11 emit hunks (sender decision: Mailbox in flamewm-api), consolidation.
+- Nothing built or tested. Local commit 2aaa31c09 is slice 1; later slices uncommitted.

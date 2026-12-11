@@ -17,6 +17,16 @@ pub(super) fn from_text_value<T: Slot>(value: &SettingValue, key: &str) -> Flame
     }
 }
 
+fn scheduler_bounds(key: &str) -> Option<(i64, i64)> {
+    match key {
+        "fullscreenWeight" | "foregroundWeight" => Some((100, 10_000)),
+        "visibleWeight" => Some((10, 10_000)),
+        "backgroundWeight" => Some((1, 1_000)),
+        "backgroundQuotaPercent" => Some((5, 100)),
+        _ => None,
+    }
+}
+
 impl Slot for String {
     fn to_value(&self) -> SettingValue {
         SettingValue::Text(self.clone())
@@ -71,11 +81,19 @@ impl Slot for u8 {
     }
 
     fn from_text(text: &str, key: &str) -> FlameResult<Self> {
+        if let Some((min, max)) = scheduler_bounds(key) {
+            let value: i64 = parse(text, key)?;
+            return u8::try_from(value.clamp(min, max))
+                .map_err(|_| FlameError::invalid("setting is out of range"));
+        }
         parse(text, key)
     }
 
-    fn from_value(value: &SettingValue, _key: &str) -> FlameResult<Self> {
+    fn from_value(value: &SettingValue, key: &str) -> FlameResult<Self> {
         match value {
+            SettingValue::Percent(percent) if key == "backgroundQuotaPercent" => {
+                Ok((*percent).clamp(5, 100))
+            }
             SettingValue::Percent(percent) => Ok(*percent),
             _ => invalid("setting requires percent"),
         }
@@ -90,14 +108,23 @@ macro_rules! integer_slot {
             }
 
             fn from_text(text: &str, key: &str) -> FlameResult<Self> {
+                if let Some((min, max)) = scheduler_bounds(key) {
+                    let value: i64 = parse(text, key)?;
+                    return value.clamp(min, max).try_into().map_err(|_| {
+                        FlameError::new(ErrorCode::InvalidArgument, format!("{key} is out of range"))
+                    });
+                }
                 parse(text, key)
             }
 
             fn from_value(value: &SettingValue, key: &str) -> FlameResult<Self> {
                 match value {
-                    SettingValue::Integer(number) => (*number).try_into().map_err(|_| {
-                        FlameError::new(ErrorCode::InvalidArgument, format!("{key} is out of range"))
-                    }),
+                    SettingValue::Integer(number) => scheduler_bounds(key)
+                        .map_or(*number, |(min, max)| (*number).clamp(min, max))
+                        .try_into()
+                        .map_err(|_| {
+                            FlameError::new(ErrorCode::InvalidArgument, format!("{key} is out of range"))
+                        }),
                     _ => invalid("setting requires integer"),
                 }
             }
@@ -168,8 +195,37 @@ text_enum_slot!(
     ScreensaverMode,
     HotCornerAction,
     NightShiftMode,
-    FullscreenScaling
+    FullscreenScaling,
+    GameModeProfile
 );
+
+impl Slot for GameModeExclusions {
+    fn to_value(&self) -> SettingValue {
+        SettingValue::Text(self.0.join(","))
+    }
+
+    fn from_text(text: &str, key: &str) -> FlameResult<Self> {
+        if text.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut ids = Vec::new();
+        for id in text.split(',') {
+            if ids.len() >= 64
+                || id.len() > 128
+                || !is_valid_dock_app_id(id)
+                || ids.iter().any(|existing| existing == id)
+            {
+                return invalid_owned(format!("bad {key} app id"));
+            }
+            ids.push(id.to_owned());
+        }
+        Ok(Self(ids))
+    }
+
+    fn from_value(value: &SettingValue, key: &str) -> FlameResult<Self> {
+        from_text_value(value, key)
+    }
+}
 
 /// Comma-separated app ids. Each id is validated; duplicates are dropped; capped at `DOCK_PINNED_MAX`.
 impl Slot for Vec<String> {

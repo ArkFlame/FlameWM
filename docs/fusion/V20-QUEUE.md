@@ -26,3 +26,5 @@ Rule: one writer per path; shared files (state/mod.rs, settings schema roots, Ca
 - Briefing lesson: "docs only" wording made workers refuse to read Rust; briefs now say read all source, write one doc.
 - Implementation running: v20-i-policy (flamewm-api/src/resource_policy.rs), v20-i-sampler (resource_sampler.rs), v20-i-lease (flamewm-platform/src/resource_lease.rs). Parent adds `mod` lines in lib.rs files after files land.
 - Traces running: v20-t-wayland, v20-t-x11; retries: backend2, settings2, consolidate2; provenance, packaging.
+- RULE: workers must NOT author tests (goal: no test authoring). Parent stripped cfg(test) modules added by v20-rv-policy-status from resource_policy.rs/resource_status.rs.
+- RULE: workers must NOT author tests (goal). Parent stripped cfg(test) modules from resource_policy.rs/resource_status.rs.

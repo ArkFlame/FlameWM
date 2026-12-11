@@ -7,8 +7,8 @@ inside the X11 WM runtime, not in `flamewm-render-x11`.
 
 ## One emission boundary
 
-Use the `run_with_hook` closure in `crates/flamewm-wm-x11/src/runtime/mod.rs::run`,
-immediately after `flush_wm_changes` at line 743. The caller,
+Use the end of the `run_with_hook` closure in `crates/flamewm-wm-x11/src/runtime/mod.rs::run`,
+after `set_output_work_areas` at lines 795-798. The caller,
 `wm/event_loop.rs::run_with_hook` lines 110-135, drains the buffered event
 batch, commits the Super tap and runs ticks before taking `WmChangeSet` and
 calling this hook. The closure refreshes the display cache and handles display
@@ -64,11 +64,9 @@ adoption also reaches manage. Do not wait for the reply on motion or block the
 WM reactor. Associate the request and reply with X server connection epoch and
 window lifetime generation; ignore replies after unmanage or XID reuse.
 
-Cache by X server connection and canonical X client ID, with references from
-window associations; multiple windows of a single client share the result.
-Deriving that canonical ID and coalescing first associations must be designed
-against the negotiated X resource ID mask and verified protocol behavior; a
-window XID alone is not a client ID. Remove window references at
+Cache by X server connection epoch and window lifetime, not a guessed canonical
+client ID. Cap the cache and in-flight work together at 256 entries; overflow
+is `None` and does not enqueue. Remove window references at
 `wm/manage.rs:757`; evict when the client lifetime ends or can no longer be
 proved, and clear everything on reconnect. Distinguish lookup pending, failed,
 remote and valid. Reject absent, malformed, zero, remote or unverified PID
@@ -89,29 +87,7 @@ Feature change, exact existing line:
 +x11rb = { workspace = true, features = ["screensaver", "damage", "composite", "randr", "render", "shape", "sync", "res"] }
 ```
 
-Emission anchor, exact existing line; the added method is an interface sketch,
-not an existing or compilable implementation:
-
-```diff
---- a/crates/flamewm-wm-x11/src/runtime/mod.rs
-+++ b/crates/flamewm-wm-x11/src/runtime/mod.rs
-@@
-             flush_wm_changes(host, &control_for_hook, &integrations_for_hook, changes)?;
-+            v20_snapshot_owner.emit_if_dirty(wm, host)?;
-```
-
-Association anchor, exact existing line; the added method is likewise a
-proposed interface, not existing code:
-
-```diff
---- a/crates/flamewm-wm-x11/src/wm/manage.rs
-+++ b/crates/flamewm-wm-x11/src/wm/manage.rs
-@@
-         self.clients.insert(window, client);
-+        self.v20_identity.associate(window);
-```
-
-These anchors deliberately do not pretend to implement the owner, asynchronous
+The feature hunk does not pretend to implement the owner, asynchronous
 XRes transport, dirty propagation, cancellation, session feeds or snapshot
 types. Their borrowing, error behavior and exact insertion ordering require a
 complete implementation design. In particular, association must be rolled
@@ -120,9 +96,200 @@ the lifetime before any stale reply can be applied.
 
 ## Evidence limits
 
-The requested exhaustive read of all Rust source and full implementation-ready
-before/after hunks are not complete. Lock/session receiver, verified output
-power, actual visibility, client-ID extraction, async XRes integration and
-post-second-drain wake behavior need further source tracing and tests. No build,
-test, executable, installation, Git command, runtime probe or product-code
-change was performed.
+### Follow-up source findings
+
+* Lock: `crates/flamewm-x11-desktop/src/lib.rs:116-167` creates a separate
+  connection and writes the root `_FLAMEWM_SESSION_LOCKED` property before
+  the lock child exists; clean unlock writes zero then deletes it. The atom is
+  registered at `crates/flamewm-wm-x11/src/atoms.rs:156`. This is a writer,
+  not an established trusted resource-policy receiver; X root properties can
+  also be modified by other X clients. A missing property or lost supervisor
+  must not alone prove unlocked. The lock and active-seat receiver, initial
+  state, disconnect handling, and trust boundary remain unproven.
+* Power: `docs/fusion/V19-CHECKPOINT.md:313` records that the existing X11
+  idle code uses the screensaver query, not DPMS, and that DPMS integration was
+  not started. RandR geometry alone does not establish powered state.
+  `Output.powered` remains `Unknown` until a validated power source exists;
+  global DPMS state must not be silently treated as individual connector power.
+* Visibility: `crates/flamewm-wm-x11/src/client.rs:87-89` stores frame
+  unredirection, and `wm/unredirect.rs:48-85` gates it on a mapped fullscreen
+  frame, output coverage, opacity and switcher state. It is not a visibility
+  verdict: the feature is optional, another window may cover a frame, and a
+  failed redirect is recorded as false even when server state is unknown
+  (`wm/unredirect.rs:136-161`). The searches of the WM and X11 renderer did not
+  find a managed-window covered-region or `VisibilityNotify` verdict. Thus
+  `visible` remains unknown unless another authoritative source is established;
+  do not infer obscuration from redirection, mapping, or output coverage.
+* Wake: `crates/flamewm-wm-x11/src/wm/event_loop.rs:127-135` takes changes
+  and calls the hook before the second drain. That drain can consume the last
+  readable X event and mark fresh changes. The following dispatch at line 153
+  may then block indefinitely when `wait` is `None`: already-buffered work is
+  not itself an fd wake. A conservative proposed correction, not applied, is:
+
+```diff
+--- a/crates/flamewm-wm-x11/src/wm/event_loop.rs
++++ b/crates/flamewm-wm-x11/src/wm/event_loop.rs
+@@
+         let drained = drain_pumped_events(&mut wm, &mut pump, conn.as_ref())?;
+         wm.commit_super_tap();
+         wm.tick_edge_drag(edge_sample, drained)?;
++        let wait = if drained > 0 {
++            Some(std::time::Duration::ZERO)
++        } else {
++            wait
++        };
+         // After the drain: an effect begun by a drained event (e.g. try_start_open) must cap the wait.
+```
+
+  This forces another turn after any second-drain event, not a second emission
+  on the current turn. It has not been compiled or exercised, and other
+  post-hook producers must also wake or cap the wait when they dirty policy
+  state. `docs/fusion/V20-HANDOFF.md:3` identifies the base as `9046d952c`;
+  the checkpoint does not establish that commit's diff.
+
+## Narrow closure: concrete proposed changes
+
+The WM connection is `x11rb::connect(None)` in
+`crates/flamewm-wm-x11/src/wm/event_loop.rs:48-60`, wrapped in
+`Rc<RustConnection>`, with the selected root at lines 65-73. It is not a
+thread-shareable worker connection. Workspace x11rb is pinned with defaults
+disabled (`Cargo.toml:28`); the exact currently enabled extensions and `res`
+addition are shown above. A worker must open its own connection to the **same**
+server; it must not move this `Rc` across threads. If that server identity or
+local transport cannot be verified, return `None`.
+
+The minimal request-site hunk below replaces the earlier association sketch.
+The inserted symbol is proposed, not present in the source:
+
+```diff
+--- a/crates/flamewm-wm-x11/src/wm/manage.rs
++++ b/crates/flamewm-wm-x11/src/wm/manage.rs
+@@
+         self.clients.insert(window, client);
++        self.v20_identity.enqueue_once(window, self.next_client_lifetime);
+         if rule.as_ref().and_then(|rule| rule.floating) == Some(false) {
+```
+
+`enqueue_once` allocates at most one slot for this `(epoch, window,
+lifetime)`, initially `None`, and uses a nonblocking bounded worker queue.
+Queue failure, capacity exhaustion, unsupported XRes, failure, and malformed
+or remote replies stay `None`; do not retry during this window lifetime.
+The worker negotiates XRes 1.2 once and performs this request once per
+accepted new window, never per motion or snapshot:
+
+```rust
+use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
+
+let spec = ClientIdSpec { client: window, mask: ClientIdMask::LOCAL_CLIENT_PID };
+let reply = conn.res_query_client_ids(&[spec])?.reply()?;
+```
+
+This is a proposed worker-side hunk, not compiled code; the imports, reply
+decoding, version negotiation and connection setup do not exist in the WM
+today. Decode exactly one matching local PID as a nonzero `u32`, otherwise
+`None`. `LOCAL_CLIENT_PID` alone is not proof of a trustworthy local owner:
+accept `Some(pid)` only after independently verifying the same local X server,
+local owner and live process, including a process-start identity fence to avoid
+PID reuse. Unknown or failed verification is `None`, never `_NET_WM_PID`.
+Worker completion wakes the reactor, which checks epoch and lifetime before
+applying it, marks the snapshot dirty, and discards stale replies. Remove the
+slot on unmanage (`manage.rs:757`), invalidate on any later manage failure,
+and clear all slots on connection loss. The existing lifetime counter
+(`manage.rs:591,621`) saturates, so do not reuse it as a unique fence after
+overflow: disable identity or introduce a checked epoch/lifetime counter.
+The 256 bound includes queued, running and cached entries; no unbounded
+completion queue is permitted. A worker can deliver completions through a
+bounded queue and a reactor wake; full/disconnected means fail closed.
+
+### Lock, session and power receivers
+
+There **is** an existing X11 lock-property receiver:
+`crates/flamewm-wm-x11/src/wm/events.rs:658-675` handles root
+`PropertyNotify` and invalidates switcher thumbnails; `events.rs:940-943`
+reads the typed property. The renderer independently reads it at
+`crates/flamewm-render-x11/src/app/live_backdrop.rs:367-376,683-687`.
+Neither receiver authenticates the X property writer, and the existing bool
+maps missing/malformed to false. Do not reuse that bool as a trusted unlock.
+The writer is `crates/flamewm-x11-desktop/src/lib.rs:116-160`. Add a typed,
+authenticated lock-supervisor lifecycle receiver with an initial state and
+disconnect-to-Unknown; `PropertyNotify` may conservatively mark locked or
+invalidate but must never establish trusted unlocked. Deliver changes and loss
+through a bounded reactor-waking channel. A trusted active-session receiver
+and suspend receiver are not present in the inspected WM/session paths: add
+one authenticated session-manager subscription with initial Active and
+suspend state, owner-loss invalidation and reactor wake; until connected,
+both are Unknown. The precise session-manager integration and authentication
+symbol do not exist in the traced code.
+
+RandR notifications already dirty topology (`wm/events.rs:113-115`) and are
+reconciled at `runtime/mod.rs:687-724`. They are not a power receiver. No
+DPMS receiver or per-output powered-state field was found in the inspected
+WM, renderer and session paths. Add a separately negotiated DPMS state reader
+on its own connection, with initial query, loss-to-Unknown and bounded
+timer-triggered refresh plus reactor wake; X11 DPMS is global, not evidence
+that a particular connector is powered. RandR output/CRTC changes invalidate
+per-output power and geometry; per-output power stays Unknown absent a
+trusted per-connector source. Never treat connected as powered.
+
+### Visibility and stack
+
+`wm/unredirect.rs:48-85` records a fullscreen frame eligible for bypass only
+after coverage, mapping, opacity and switcher checks; `:136-161` records
+request outcome, with failed redirect not proof of server state. This is not
+proof of visibility. `wm/publish.rs:194-221` obtains root `QueryTree` order
+bottom-to-top and maps managed frames to client IDs. `wm/stack_layer.rs:54-59,
+74-94` invalidates that tree after restacking. A fresh complete root tree can
+prove that one root child is above another at query time; the published
+managed-client list omits unmanaged covering windows, shapes, transparency
+and later changes. It cannot alone prove full coverage or lack of coverage.
+Use `Unknown` for visibility and obscuration unless fresh complete root
+stack, mapping, shapes, opacity, geometry, output and intervening mutations
+are all validated; never promote unredirected fullscreen to visible.
+
+### Single emission and latest-wins handoff
+
+Replace the earlier after-flush sketch with exactly one publication after
+work-area reconciliation:
+
+```diff
+--- a/crates/flamewm-wm-x11/src/runtime/mod.rs
++++ b/crates/flamewm-wm-x11/src/runtime/mod.rs
+@@
+             if let Some(areas) = areas {
+                 wm.set_output_work_areas(areas)?;
+             }
++            if v20_snapshot_owner.is_dirty() {
++                let snapshot = v20_snapshot_owner.build_checked(wm)?;
++                v20_latest.publish(snapshot);
++            }
+             // Wake the reactor at the pending display revert deadline; None when nothing is pending.
+```
+
+These are new interfaces, not existing symbols: `build_checked` uses cached
+state only, emits initially, increments generation with checked overflow and
+clears dirty only on successful publication. For the bounded latest-wins
+sender, use one shared `Mutex<Option<Snapshot>>` and one coalesced wake:
+under the lock replace the slot with the newer snapshot, release the lock,
+then signal the consumer; the consumer takes the slot under the same lock and
+rechecks it while coordinating wake reset so a concurrent publish cannot
+lose a wake. Never hold the lock across I/O or consumer processing. The slot
+contains at most one snapshot; each replacement drops the superseded one.
+Handle poisoned lock or disconnected consumer by invalidating the stream and
+withdrawing eligibility, not pretending delivery succeeded. This mutex may
+briefly contend, so consumer critical sections must remain bounded. Both
+sender and owner are proposed and require implementation and verification.
+The second-drain wake correction above remains necessary.
+
+### Remaining gaps
+
+* XRes reply decoding, local-owner authentication, process lifetime checks and
+  same-server worker transport are not implemented or verified.
+* Trusted lock, active-session, suspend and per-output power feeds do not
+  exist in the traced paths; Unknown is mandatory until integrated.
+* Complete stack/shape/opacity evidence and invalidation needed for an
+  occlusion verdict are not implemented.
+* Dirty propagation, sender wake coordination, disconnect handling and the
+  second-drain wake correction remain unimplemented and untested.
+
+No build, test, executable, installation, Git command, runtime probe or
+product-code change was performed.

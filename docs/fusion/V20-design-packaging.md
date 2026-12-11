@@ -1,7 +1,8 @@
 # V20 recovery packaging design
 
-Status: proposal only; source-only, unbuilt and untested. None of the hunks
-below has been applied. Workspace version is 0.2.47. The handoff and
+Status: unit template added; packaging and command modes remain proposals,
+unbuilt and untested. None of the existing-file hunks below has been applied.
+Workspace version is 0.2.47. The handoff and
 `V20-design-recovery.md` govern safety; this document does not enable resource
 mutations or assert that the proposed command-line modes exist.
 
@@ -29,16 +30,18 @@ recorded prefix files, without coordinating user sessions.
 
 ## Proposed files and hunks
 
-These are implementation targets, not instructions to apply them in this
-source-only scout. Implement the command modes and supervisor before shipping
-the unit. The instance is a fresh, validated, unguessable session token in a
+These are implementation targets; the template exists but is not staged or
+enabled. Implement the command modes and supervisor before shipping the unit.
+The current session binary does not recognize either mode and can start the
+normal session instead, so never start this template yet. The instance is a
+fresh, validated, unguessable session token in a
 restricted unit-instance-safe alphabet; the recovery implementation validates
 it against the journal and authenticated session identity, never trusts the
 instance alone. The worker's cgroup must contain only the worker and its own
 helpers, not application processes. No `[Install]` section: do not globally
 enable this template.
 
-New `packaging/systemd/user/flamewm-resource-worker@.service`:
+Added `packaging/systemd/user/flamewm-resource-worker@.service`:
 
 ```ini
 [Unit]
@@ -60,6 +63,15 @@ not restart/reapply before recovery and a fresh snapshot. No assumptions about
 logout stopping a shared user manager are allowed. Actual executable paths,
 mode parsing, timeout and systemd compatibility must be verified before
 actuation; missing systemd or any missing guarantee means no-op.
+
+The existing `crates/flamewm-wm/src/bin/flamewm-session.rs` needs early,
+strict mode dispatch before normal session initialization. Exact mode-dispatch
+hunks cannot yet be specified safely: the current public lease API plans
+recovery but does not provide authenticated session identity, manager operations,
+or conditional restoration, and the journal does not encode all required
+write-ahead identity and operation state. No separate recovery binary is
+specified by this design. Complete those interfaces and supervision first;
+do not treat the template as a functioning recovery mechanism.
 
 Add to `packaging/install-manifest.txt` next to the existing session target:
 

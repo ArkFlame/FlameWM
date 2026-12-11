@@ -458,7 +458,6 @@ impl Policy {
                     deadline = Some(deadline.map_or(due, |previous| previous.min(due)));
                 }
                 target.class = old.class;
-                target.cap_eligible = false;
             }
         }
         self.current = desired.units.clone();

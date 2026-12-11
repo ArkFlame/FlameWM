@@ -37,6 +37,40 @@ wire_enum!(LockClockFormat { TwentyFour => "24h", Twelve => "12h" });
 /// API crate, so the compositor, the settings app and this validator read the same enum.
 pub use flamewm_api::settings::FullscreenScaling;
 
+/// Resource scheduling profile; Balanced permits weights only by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameModeProfile {
+    Off,
+    Balanced,
+    Aggressive,
+    Custom,
+}
+
+wire_enum!(GameModeProfile {
+    Off => "off",
+    Balanced => "balanced",
+    Aggressive => "aggressive",
+    Custom => "custom",
+});
+
+/// Application identifiers excluded from resource scheduling.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GameModeExclusions(pub Vec<String>);
+
+/// Resource scheduler preferences; a quota is effective only after explicit opt-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceSchedulerPrefs {
+    pub adaptive_priority: bool,
+    pub fullscreen_gamemode: bool,
+    pub profile: GameModeProfile,
+    pub exclusions: GameModeExclusions,
+    pub fullscreen_weight: u16,
+    pub foreground_weight: u16,
+    pub visible_weight: u16,
+    pub background_weight: u16,
+    pub background_quota_percent: Option<u8>,
+}
+
 /// Lock-screen idle action after the Ribbons screensaver (`screensaverMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreensaverMode {

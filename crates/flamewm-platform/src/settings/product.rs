@@ -9,6 +9,25 @@ pub const DEFAULT_ACCENT: &str = flamewm_api::settings::DEFAULT_ACCENT;
 /// `stable_settings!` row for `ProductSettings::start_favorites`.
 pub const START_FAVORITES_KEY: &str = "startFavorites";
 
+impl ProductSettings {
+    #[must_use]
+    pub fn resource_scheduler_prefs(&self) -> ResourceSchedulerPrefs {
+        ResourceSchedulerPrefs {
+            adaptive_priority: self.adaptive_priority,
+            fullscreen_gamemode: self.fullscreen_gamemode,
+            profile: self.game_mode_profile,
+            exclusions: self.game_mode_exclusions.clone(),
+            fullscreen_weight: self.fullscreen_weight,
+            foreground_weight: self.foreground_weight,
+            visible_weight: self.visible_weight,
+            background_weight: self.background_weight,
+            background_quota_percent: self
+                .hard_quota_opt_in
+                .then_some(self.background_quota_percent),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProductSettings {
     pub revision: u64,
@@ -58,6 +77,16 @@ pub struct ProductSettings {
     /// `fullscreenScaling`: fit of a fullscreen client that keeps its mode size. `stretch` (default)
     /// fills the output, `fit` keeps the aspect with black bars, `integer` uses a whole-number scale.
     pub fullscreen_scaling: FullscreenScaling,
+    pub adaptive_priority: bool,
+    pub fullscreen_gamemode: bool,
+    pub hard_quota_opt_in: bool,
+    pub game_mode_profile: GameModeProfile,
+    pub game_mode_exclusions: GameModeExclusions,
+    pub fullscreen_weight: u16,
+    pub foreground_weight: u16,
+    pub visible_weight: u16,
+    pub background_weight: u16,
+    pub background_quota_percent: u8,
     /// `titlebars`: draw the Flame titlebar; when off, windows keep only resize edges.
     pub titlebars: bool,
     pub focus_follows_mouse: bool,
@@ -336,6 +365,16 @@ impl Default for ProductSettings {
             window_margin: 2,
             show_content_while_dragging: false,
             fullscreen_scaling: FullscreenScaling::Stretch,
+            adaptive_priority: true,
+            fullscreen_gamemode: false,
+            hard_quota_opt_in: false,
+            game_mode_profile: GameModeProfile::Balanced,
+            game_mode_exclusions: GameModeExclusions::default(),
+            fullscreen_weight: 2000,
+            foreground_weight: 500,
+            visible_weight: 200,
+            background_weight: 50,
+            background_quota_percent: 10,
             titlebars: true,
             focus_follows_mouse: false,
             font_family: "IBM Plex Sans".to_owned(),
