@@ -150,14 +150,8 @@ pub(super) fn apply_ready_icons(
     if ready.is_empty() {
         return Ok(());
     }
-    // Item kinds indexed once; the previous loop re-walked the model for every slot of every
-    // completed icon, and cloned each slot's key just to compare it.
-    let kinds: Vec<DesktopItemKind> = state
-        .model
-        .items()
-        .take(SLOT_COUNT)
-        .map(|item| item.kind)
-        .collect();
+    // The model is not mutated inside this loop, so the kind of slot `index` is looked up only when
+    // a slot actually expects the completed key. A batch that matches no slot allocates nothing.
     for (key, raster) in ready {
         let Some(raster) = raster else { continue };
         for index in 0..SLOT_COUNT {
@@ -165,7 +159,7 @@ pub(super) fn apply_ready_icons(
             if !slot_expects_key(expected, &key) {
                 continue;
             }
-            let Some(&kind) = kinds.get(index) else {
+            let Some(kind) = state.model.items().nth(index).map(|item| item.kind) else {
                 continue;
             };
             state
