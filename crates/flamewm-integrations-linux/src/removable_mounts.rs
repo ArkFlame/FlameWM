@@ -446,6 +446,7 @@ impl RemovableMountWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn device(uuid: &str, block: &str, removable: bool, mounted: bool) -> Device {
         Device {

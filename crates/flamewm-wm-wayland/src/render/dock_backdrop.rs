@@ -369,9 +369,7 @@ fn stamp_matches(
     seen == cached.len()
 }
 
-/// Physical damage an element committed since `cached`, in output coordinates. A commit that
-/// changed no pixels reports [`StampDamage::None`]; a commit smithay can no longer resolve
-/// reports the element's whole geometry, which intersects the region and recaptures.
+/// Whether an element's damage since `cached` reaches the capture region.
 fn stamp_damage(
     element: &Elem,
     scale: f64,
@@ -379,18 +377,26 @@ fn stamp_damage(
     region: Rectangle<i32, Physical>,
 ) -> StampDamage {
     let geometry = element.geometry(Scale::from(scale));
-    if element
-        .damage_since(Scale::from(scale), Some(cached))
-        .into_iter()
-        .any(|mut rect| {
-            rect.loc += geometry.loc;
-            region.overlaps(rect)
-        })
-    {
+    if damage_overlaps(
+        element.damage_since(Scale::from(scale), Some(cached)),
+        geometry.loc,
+        region,
+    ) {
         StampDamage::Unknown
     } else {
         StampDamage::None
     }
+}
+
+fn damage_overlaps(
+    damage: impl IntoIterator<Item = Rectangle<i32, Physical>>,
+    origin: Point<i32, Physical>,
+    region: Rectangle<i32, Physical>,
+) -> bool {
+    damage.into_iter().any(|mut rect| {
+        rect.loc += origin;
+        region.overlaps(rect)
+    })
 }
 
 static CAPTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -431,15 +437,13 @@ fn capture_dock(
     clock.split("texture");
     // The scene is positioned in output space; shift it so the Dock region starts at the origin.
     let mut shifted = RELOCATED.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-    shifted.extend(elements
-        .drain(..)
-        .map(|element| {
-            RelocateRenderElement::from_element(
-                element,
-                (-region.loc.x, -region.loc.y),
-                Relocate::Relative,
-            )
-        }));
+    shifted.extend(elements.drain(..).map(|element| {
+        RelocateRenderElement::from_element(
+            element,
+            (-region.loc.x, -region.loc.y),
+            Relocate::Relative,
+        )
+    }));
     give_scene_buffer(elements);
     let rendered = (|| -> Result<(), Box<dyn Error>> {
         let mut target = renderer.bind(&mut texture)?;
@@ -561,12 +565,18 @@ pub(crate) fn refresh_dock_backdrops(
     };
     // Position of each scene item, built on first use: the scans below otherwise walked the
     // whole scene once per site and once per translucent window (O(sites * scene)).
-    let mut unmanaged_positions = UNMANAGED_POSITIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let mut unmanaged_positions =
+        UNMANAGED_POSITIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
     if !sites.is_empty() {
-        unmanaged_positions.extend(scene_order.iter().enumerate().filter_map(|(position, item)| match item {
-            crate::scene::SceneItem::Unmanaged(index) => Some((*index, position)),
-            _ => None,
-        }));
+        unmanaged_positions.extend(
+            scene_order
+                .iter()
+                .enumerate()
+                .filter_map(|(position, item)| match item {
+                    crate::scene::SceneItem::Unmanaged(index) => Some((*index, position)),
+                    _ => None,
+                }),
+        );
     }
     for site in &mut sites {
         if let Some(position) = unmanaged_positions.get(&site.index) {
@@ -580,7 +590,8 @@ pub(crate) fn refresh_dock_backdrops(
     if !glass_flat() {
         let scale = state.output_scale();
         let visible = client_backdrop_rect(state.output_rect(), scale);
-        let mut managed_positions = MANAGED_POSITIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        let mut managed_positions =
+            MANAGED_POSITIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         let mut positions_built = false;
         // Reused by every window: only one window's occluders are examined at a time.
         let mut occluders = Vec::with_capacity(MAX_OCCLUDERS);
@@ -602,13 +613,15 @@ pub(crate) fn refresh_dock_backdrops(
                 continue;
             }
             if !positions_built {
-                managed_positions.extend(scene_order
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(position, item)| match item {
-                        crate::scene::SceneItem::Managed(id) => Some((*id, position)),
-                        _ => None,
-                    }));
+                managed_positions.extend(
+                    scene_order
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(position, item)| match item {
+                            crate::scene::SceneItem::Managed(id) => Some((*id, position)),
+                            _ => None,
+                        }),
+                );
                 positions_built = true;
             }
             let Some(index) = managed_positions.get(&id).copied() else {
@@ -832,6 +845,17 @@ impl Decorations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damage_overlap_uses_output_coordinates() {
+        let region = Rectangle::<i32, Physical>::new((10, 20).into(), (10, 10).into());
+        let hit = Rectangle::<i32, Physical>::new((2, 3).into(), (2, 2).into());
+        let miss = Rectangle::<i32, Physical>::new((30, 30).into(), (2, 2).into());
+        assert!(!damage_overlaps([], (10, 20).into(), region));
+        assert!(!damage_overlaps([miss], (10, 20).into(), region));
+        assert!(damage_overlaps([miss, hit], (10, 20).into(), region));
+        assert!(!damage_overlaps([hit], (0, 0).into(), region));
+    }
 
     fn key(
         rect: RectKey,

@@ -168,4 +168,35 @@ mod tests {
         assert_eq!((h.id, h.opcode, h.size, h.seq, h.n_fds), (4, 1, 4, 5, 1));
         assert_eq!(&msg[HEADER_LEN..], &[9, 8, 7, 6]);
     }
+
+    #[test]
+    fn encode_message_into_matches_allocating_encoding() {
+        let long_body: Vec<u8> = (0..=255).collect();
+        let cases: [(u32, u8, u32, &[u8], u32); 3] = [
+            (0, 0, 0, &[], 0),
+            (4, 1, 5, &[9, 8, 7, 6], 1),
+            (u32::MAX, 0xFF, u32::MAX, &long_body[..], 7),
+        ];
+        let mut buf = Vec::new();
+        for (id, opcode, seq, body, n_fds) in cases {
+            encode_message_into(&mut buf, id, opcode, seq, body, n_fds).expect("into");
+            assert_eq!(
+                buf,
+                encode_message(id, opcode, seq, body, n_fds).expect("message"),
+                "encodings differ for id={id} opcode={opcode} len={}",
+                body.len()
+            );
+        }
+    }
+
+    #[test]
+    fn encode_message_into_reuses_allocation_and_overwrites() {
+        let mut buf = Vec::with_capacity(64);
+        let capacity = buf.capacity();
+        encode_message_into(&mut buf, 1, 2, 3, &[4, 5], 0).expect("first");
+        assert_eq!(buf, encode_message(1, 2, 3, &[4, 5], 0).expect("message"));
+        encode_message_into(&mut buf, 1, 2, 3, &[4, 5], 0).expect("second");
+        assert_eq!(buf, encode_message(1, 2, 3, &[4, 5], 0).expect("message"));
+        assert_eq!(buf.capacity(), capacity, "buffer was reallocated");
+    }
 }
