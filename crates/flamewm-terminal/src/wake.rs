@@ -314,7 +314,7 @@ mod tests {
             "the quiet tab's output lands in the first dispatch"
         );
         assert!(
-            backlog.len() > 0,
+            !backlog.is_empty(),
             "the flood is still queued past the budget"
         );
     }

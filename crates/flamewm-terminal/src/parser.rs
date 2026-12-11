@@ -628,7 +628,7 @@ mod tests {
         // Overlong C0/C1 leads and F5..F7 leads never take the fast path; each still yields U+FFFD per the byte path.
         let recorder = parse(&[0xc0, 0xaf, 0xf5, 0x80, 0x80, 0x80]);
         assert!(recorder.printed.chars().all(|c| c == '\u{fffd}'));
-        assert!(!recorder.printed.is_empty());
+        assert_ne!(recorder.printed, "");
         assert_eq!(whole_utf8_len(&[0xc0, 0x80]), None);
         assert_eq!(whole_utf8_len(&[0xe6, 0xbc]), None);
         assert_eq!(whole_utf8_len("漢".as_bytes()), Some(3));
@@ -674,7 +674,15 @@ mod tests {
         bytes.push(b'm');
         parser.advance(&bytes, &mut recorder);
         assert!(parser.params.iter().all(|g| g.len() <= MAX_CSI_SUBPARAMS));
-        assert!(recorder.csi.is_empty());
+        assert_eq!(
+            recorder.csi,
+            [] as [(
+                std::option::Option<u8>,
+                std::vec::Vec<std::vec::Vec<u16>>,
+                std::vec::Vec<u8>,
+                u8
+            ); 0]
+        );
     }
 
     #[test]
@@ -698,7 +706,15 @@ mod tests {
             over_cap.extend_from_slice(b"0;");
         }
         over_cap.extend_from_slice(b"0m");
-        assert!(parse(&over_cap).csi.is_empty());
+        assert_eq!(
+            parse(&over_cap).csi,
+            [] as [(
+                std::option::Option<u8>,
+                std::vec::Vec<std::vec::Vec<u16>>,
+                std::vec::Vec<u8>,
+                u8
+            ); 0]
+        );
     }
 
     #[test]
@@ -710,14 +726,22 @@ mod tests {
         parser.advance(&bytes, &mut recorder);
         assert!(parser.intermediates.len() <= MAX_INTERMEDIATES);
         parser.advance(b"q", &mut recorder);
-        assert!(recorder.csi.is_empty());
+        assert_eq!(
+            recorder.csi,
+            [] as [(
+                std::option::Option<u8>,
+                std::vec::Vec<std::vec::Vec<u16>>,
+                std::vec::Vec<u8>,
+                u8
+            ); 0]
+        );
 
         // Escape-level flood is bounded and dropped the same way.
         let mut esc = b"\x1b".to_vec();
         esc.extend(std::iter::repeat_n(b'!', 1_000_000));
         esc.push(b'7');
         let esc_recorder = parse(&esc);
-        assert!(esc_recorder.esc.is_empty());
+        assert_eq!(esc_recorder.esc, [] as [(std::vec::Vec<u8>, u8); 0]);
 
         // Up to the cap still dispatches.
         let ok = parse(b"\x1b[ !q");
