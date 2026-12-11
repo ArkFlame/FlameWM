@@ -1,10 +1,12 @@
 //! Per-second counters of the pointer path: motion in, motion applied, paints by kind and frames
-//! queued. A bump is one relaxed atomic add, so the counters stay on in every run; the one-second
-//! profiler tick (`profile::install_compose_dump`) prints them as `FLAMEWM-WAYLAND-POINTER` and resets
-//! them, so each line is the rate for that second.
+//! queued. The one-second profiler tick (`profile::install_compose_dump`) prints them as
+//! `FLAMEWM-WAYLAND-POINTER` and resets them, so each line is the rate for that second. A bump is
+//! one relaxed atomic add, and only when that tick is installed: without a consumer nothing reads
+//! the counts, so a bump is a single cached flag read and no read-modify-write on the motion path.
 
 #![cfg_attr(not(feature = "drm"), allow(dead_code))]
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The counted events. Each names one step of the motion-to-frame chain.
@@ -36,9 +38,23 @@ const EVENTS: usize = 10;
 
 static COUNTS: [AtomicU64; EVENTS] = [const { AtomicU64::new(0) }; EVENTS];
 
-/// Adds one occurrence of `event`.
+/// Whether the compose tick that drains these counters is installed. Same condition as
+/// `profile::install_compose_dump`, read once: the env var and the profiler switch do not change
+/// while the process runs. Tests always count, so their assertions do not depend on the environment.
+fn consumer_present() -> bool {
+    static PRESENT: OnceLock<bool> = OnceLock::new();
+    cfg!(test)
+        || *PRESENT.get_or_init(|| {
+            std::env::var("FLAMEWM_PROFILE_COMPOSE").is_ok_and(|value| value == "1")
+                && flamewm_profiler::enabled()
+        })
+}
+
+/// Adds one occurrence of `event` when a consumer reads the counts; otherwise nothing happens.
 pub fn bump(event: Event) {
-    COUNTS[event as usize].fetch_add(1, Ordering::Relaxed);
+    if consumer_present() {
+        COUNTS[event as usize].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The counts since the last call, reset to zero. Read once per second by the profiler tick.

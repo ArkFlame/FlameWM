@@ -964,16 +964,16 @@ impl State {
         if self.drain_capture_resync() {
             self.request_cursor_paint();
         }
-        if matches!(
-            self.motion_constraint(),
-            Some((_, MotionConstraint::Locked))
-        ) {
+        // One constraint read serves both the locked raw step and the batch target: nothing between
+        // the two changes the constraint, and this runs once per libinput report (device rate).
+        let constrained = self.motion_constraint();
+        if matches!(constrained, Some((_, MotionConstraint::Locked))) {
             self.raw_pointer = locked_raw_step(self.raw_pointer, delta);
         }
         // The batch is for the surface that holds motion now. A report for another surface, or one
         // that has waited past the age bound, sends the batch it joins first (order and recipient).
         // The flush reads the usec time of the batch it sends, so it runs before this report's is set.
-        let target = self.relative_target();
+        let target = self.relative_target_for(constrained);
         if self.relative_motion.must_send_before(target.as_ref(), time) {
             self.flush_relative_motion();
         }
@@ -1016,15 +1016,17 @@ impl State {
 
     /// The surface relative motion goes to: the constraint's surface, else the pointer focus. It is
     /// independent of lock and confine (`zwp_relative_pointer_v1` ignores them).
-    fn relative_target(&self) -> Option<WlSurface> {
-        self.motion_constraint()
-            .map(|(surface, _)| surface)
-            .or_else(|| {
-                let surface = self.seat.get_pointer()?.current_focus()?;
-                // A managed window that lost keyboard ownership (Alt+Tab to Desktop) gets no deltas
-                // while the pointer focus still lags behind; the focus transition re-syncs it.
-                self.relative_deliverable(&surface).then_some(surface)
-            })
+    /// The constraint is read by the caller, so one report reads it once.
+    fn relative_target_for(
+        &self,
+        constrained: Option<(WlSurface, MotionConstraint)>,
+    ) -> Option<WlSurface> {
+        constrained.map(|(surface, _)| surface).or_else(|| {
+            let surface = self.seat.get_pointer()?.current_focus()?;
+            // A managed window that lost keyboard ownership (Alt+Tab to Desktop) gets no deltas
+            // while the pointer focus still lags behind; the focus transition re-syncs it.
+            self.relative_deliverable(&surface).then_some(surface)
+        })
     }
 
     /// Whether `surface` may receive the relative batch now. The same rule gates the report's target
@@ -1037,7 +1039,7 @@ impl State {
 
     /// Sends the pending relative batch as one `relative_motion` plus frame, to the surface it was
     /// collected for. A no-op when nothing is pending. A batch is dropped, not sent, only when its
-    /// surface is gone. Focus was already gated when the batch was collected (`relative_target`), and
+    /// surface is gone. Focus was already gated when the batch was collected (`relative_target_for`), and
     /// the keyboard-focus handler flushes after focus moved, so a live owner still gets its last batch.
     pub(crate) fn flush_relative_motion(&mut self) {
         // The age timer of this batch is cancelled here, whether the batch flushes now or is empty.

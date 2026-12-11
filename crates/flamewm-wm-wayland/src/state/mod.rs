@@ -28,11 +28,14 @@ mod tests;
 
 /// The facts `ext-foreign-toplevel-list` may show for a window: blank while the session is locked,
 /// so a same-session client cannot read titles or app ids off the lock screen.
-pub(crate) fn foreign_facts_visible(locked: bool, real: &ToplevelFacts) -> ToplevelFacts {
+pub(crate) fn foreign_facts_visible(
+    locked: bool,
+    real: &ToplevelFacts,
+) -> std::borrow::Cow<'_, ToplevelFacts> {
     if locked {
-        ToplevelFacts::default()
+        std::borrow::Cow::Owned(ToplevelFacts::default())
     } else {
-        real.clone()
+        std::borrow::Cow::Borrowed(real)
     }
 }
 
@@ -55,7 +58,8 @@ fn push_foreign_facts(
         handle.send_app_id(&shown.app_id);
     }
     handle.send_done();
-    *sent = shown;
+    // Reuses the last-sent String buffers; `shown` only clones `real` here, after a real change.
+    sent.clone_from(&*shown);
 }
 
 #[cfg(test)]
@@ -72,7 +76,7 @@ mod foreign_redaction_tests {
     #[test]
     fn unlocked_facts_pass_through_unchanged() {
         assert_eq!(
-            foreign_facts_visible(false, &facts("Firefox", "firefox")),
+            foreign_facts_visible(false, &facts("Firefox", "firefox")).into_owned(),
             facts("Firefox", "firefox")
         );
     }
@@ -80,7 +84,7 @@ mod foreign_redaction_tests {
     #[test]
     fn locked_facts_are_blanked() {
         assert_eq!(
-            foreign_facts_visible(true, &facts("Firefox", "firefox")),
+            foreign_facts_visible(true, &facts("Firefox", "firefox")).into_owned(),
             ToplevelFacts::default()
         );
     }
@@ -88,10 +92,10 @@ mod foreign_redaction_tests {
     #[test]
     fn lock_then_unlock_produces_blank_then_real_delta() {
         let real = facts("term", "foot");
-        let mut sent = foreign_facts_visible(false, &real);
+        let mut sent = foreign_facts_visible(false, &real).into_owned();
         let locked_shown = foreign_facts_visible(true, &real);
         assert!(!diff_toplevel_facts(&sent, &locked_shown).is_empty());
-        sent = locked_shown;
+        sent = locked_shown.into_owned();
         let unlocked_shown = foreign_facts_visible(false, &real);
         let delta = diff_toplevel_facts(&sent, &unlocked_shown);
         assert!(delta.title && delta.app_id);
@@ -1203,7 +1207,7 @@ impl State {
 
     /// Announces a new window to `ext-foreign-toplevel-list` clients.
     pub fn foreign_toplevel_open(&mut self, id: WindowId, facts: ToplevelFacts) {
-        let shown = foreign_facts_visible(self.session_locked, &facts);
+        let shown = foreign_facts_visible(self.session_locked, &facts).into_owned();
         let handle = self
             .foreign_toplevels
             .new_toplevel::<State>(shown.title.as_str(), shown.app_id.as_str());

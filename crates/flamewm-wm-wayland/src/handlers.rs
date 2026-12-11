@@ -1216,9 +1216,18 @@ impl XdgShellHandler for State {
 
 impl State {
     fn foreign_toplevel_refresh(&mut self, surface: &ToplevelSurface) {
-        if let Some(id) = self.window_for_surface(surface.wl_surface()) {
-            self.foreign_toplevel_sync(id, toplevel_facts(surface));
+        let Some(id) = self.window_for_surface(surface.wl_surface()) else {
+            return;
+        };
+        // Sync sends nothing for an unchanged snapshot, so skip building the owned facts (String clones)
+        // when the role data still equals what the handle last stored.
+        let Some((_, _, real)) = self.foreign_toplevel_handles.get(&id) else {
+            return;
+        };
+        if toplevel_facts_match(surface, real) {
+            return;
         }
+        self.foreign_toplevel_sync(id, toplevel_facts(surface));
     }
 
     /// Maximize or restore by explicit request, idempotent in both directions.
@@ -1901,6 +1910,23 @@ impl ForeignToplevelListHandler for State {
     fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
         &mut self.foreign_toplevels
     }
+}
+
+/// Whether the surface's title and app id still equal `known`, compared in place without cloning.
+fn toplevel_facts_match(surface: &ToplevelSurface, known: &ToplevelFacts) -> bool {
+    with_states(surface.wl_surface(), |states| {
+        match states.data_map.get::<XdgToplevelSurfaceData>() {
+            Some(data) => {
+                // Same poisoned-lock policy as `toplevel_facts`.
+                let data = data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                data.title.as_deref().unwrap_or_default() == known.title
+                    && data.app_id.as_deref().unwrap_or_default() == known.app_id
+            }
+            None => known.title.is_empty() && known.app_id.is_empty(),
+        }
+    })
 }
 
 /// The title and app id a toplevel surface currently holds, read from its xdg role data.

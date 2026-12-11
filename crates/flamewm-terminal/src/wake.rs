@@ -14,6 +14,11 @@ pub const ALL_TABS_CLOSED: &str = "all tabs closed";
 /// (for example `cat` of a large file) cannot hold keyboard and pointer input behind it.
 pub const OUTPUT_BUDGET: usize = 256 * 1024;
 
+/// Wall time one dispatch may spend parsing. Parsing is far slower than a memcpy, so a byte budget alone can hold the
+/// loop for many milliseconds on dense escape-heavy output; this bound returns to the event loop (input, resize,
+/// expose, repaint) well inside one frame. At least one event is always applied, so progress is guaranteed.
+pub const DISPATCH_TIME_BUDGET: Duration = Duration::from_millis(4);
+
 /// The tab an event belongs to; `None` for ticks.
 fn tab_of(event: &SessionEvent) -> Option<u64> {
     match event {
@@ -121,13 +126,20 @@ pub fn drain_and_commit(
     changed: bool,
     commit: impl FnOnce(&mut App) -> Result<(), String>,
 ) -> Result<(), String> {
+    let started = Instant::now();
     let mut parsed = 0;
+    let mut served = 0_usize;
     backlog.fill(events);
     backlog.dirty |= changed;
     while parsed < OUTPUT_BUDGET {
+        // Byte and time budgets both yield to the event loop; the first event is always applied so the backlog advances.
+        if served > 0 && started.elapsed() >= DISPATCH_TIME_BUDGET {
+            break;
+        }
         let Some(event) = backlog.next_event() else {
             break;
         };
+        served += 1;
         if let SessionEvent::Output { bytes, .. } = &event {
             parsed += bytes.len();
         }

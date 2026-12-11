@@ -95,6 +95,22 @@ pub fn delta(previous: &[WorkspaceView], next: &[WorkspaceView]) -> Delta {
     }
 }
 
+/// [`delta`] between two model states given as `(count, current)`. Identical to
+/// `delta(&view(previous), &view(next))`, but when both states normalise to the same pair it returns
+/// an empty delta without building any view, so an unchanged model costs no allocation.
+#[must_use]
+pub fn delta_for_model(previous: (usize, usize), next: (usize, usize)) -> Delta {
+    let normalise = |(count, current): (usize, usize)| {
+        let count = count.clamp(1, MAX_WORKSPACES);
+        (count, current.min(count - 1))
+    };
+    let (before, now) = (normalise(previous), normalise(next));
+    if before == now {
+        return Delta::default();
+    }
+    delta(&view(before.0, before.1), &view(now.0, now.1))
+}
+
 /// Index a client's `activate` request selects, or `None` when the id names no workspace of a
 /// model with `count` workspaces.
 #[must_use]
@@ -167,6 +183,31 @@ mod tests {
         let d = delta(&view(3, 0), &view(3, 2));
         assert_eq!(d.activated.as_deref(), Some("flamewm-workspace-3"));
         assert!(d.created.is_empty() && d.removed.is_empty());
+    }
+
+    #[test]
+    fn model_delta_matches_the_view_delta_and_skips_equal_states() {
+        let states = [
+            (0, 0),
+            (1, 0),
+            (2, 1),
+            (3, 2),
+            (3, 9),
+            (MAX_WORKSPACES + 4, 0),
+            (5, 3),
+        ];
+        for &previous in &states {
+            for &next in &states {
+                let expected = delta(&view(previous.0, previous.1), &view(next.0, next.1));
+                assert_eq!(
+                    delta_for_model(previous, next),
+                    expected,
+                    "{previous:?} -> {next:?}"
+                );
+            }
+        }
+        // Out-of-range current and count normalise to the same state, so nothing is sent.
+        assert!(delta_for_model((3, 9), (3, 2)).is_empty());
     }
 
     #[test]

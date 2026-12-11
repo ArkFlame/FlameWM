@@ -138,7 +138,14 @@ pub fn panel_ignored_for_scanout(
 #[must_use]
 pub fn layer_intersects_output(geometry: (i32, i32, i32, i32), out_w: i32, out_h: i32) -> bool {
     let (x, y, w, h) = geometry;
-    w > 0 && h > 0 && out_w > 0 && out_h > 0 && x < out_w && y < out_h && x + w > 0 && y + h > 0
+    w > 0
+        && h > 0
+        && out_w > 0
+        && out_h > 0
+        && x < out_w
+        && y < out_h
+        && i64::from(x) + i64::from(w) > 0
+        && i64::from(y) + i64::from(h) > 0
 }
 
 /// Whether the Alt+Tab card, given as `(x, y, w, h)`, paints over a scanned-out surface of the same
@@ -158,10 +165,10 @@ pub fn switcher_card_overlaps(
         && ch > 0
         && sw > 0
         && sh > 0
-        && cx < sx + sw
-        && cy < sy + sh
-        && cx + cw > sx
-        && cy + ch > sy
+        && i64::from(cx) < i64::from(sx) + i64::from(sw)
+        && i64::from(cy) < i64::from(sy) + i64::from(sh)
+        && i64::from(cx) + i64::from(cw) > i64::from(sx)
+        && i64::from(cy) + i64::from(ch) > i64::from(sy)
 }
 
 /// Overlay state on one output, gathered by the caller from shell, layer map and popups.
@@ -222,6 +229,19 @@ mod tests {
             layer_intersects_output((-10, 0, 40, 32), 1920, 1080),
             "partly on the output"
         );
+    }
+
+    #[test]
+    fn overlap_geometry_does_not_overflow() {
+        assert!(layer_intersects_output(
+            (1, 1, i32::MAX, i32::MAX),
+            1920,
+            1080
+        ));
+        assert!(switcher_card_overlaps(
+            Some((i32::MAX - 1, 0, 10, 10)),
+            (i32::MAX - 2, 0, 10, 10)
+        ));
     }
 
     #[test]

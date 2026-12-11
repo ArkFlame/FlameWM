@@ -140,7 +140,11 @@ impl BlurPool {
         key: PoolKey,
         passes: usize,
     ) -> Result<(), GlesError> {
-        if pool_action(self.key, key) != PoolAction::Reuse {
+        if pool_action(self.key, key) == PoolAction::Reuse {
+            if self.down.len() >= passes {
+                return Ok(());
+            }
+        } else {
             self.down.clear();
             self.up.clear();
         }

@@ -67,24 +67,59 @@ pub fn channel_gains(kelvin: f64) -> [f64; 3] {
 /// The ramp for `size` entries per channel at a slider intensity. `size == 0` gives empty tables.
 #[must_use]
 pub fn ramp_for_intensity(intensity: u8, size: usize) -> GammaRamp {
+    let mut ramp = GammaRamp::default();
+    fill_ramp_for_intensity(&mut ramp, intensity, size);
+    ramp
+}
+
+/// Writes the same ramp as [`ramp_for_intensity`] into the tables of `ramp`. The vectors are cleared
+/// and refilled, so a ramp that is rebuilt at the same size keeps its allocation.
+pub fn fill_ramp_for_intensity(ramp: &mut GammaRamp, intensity: u8, size: usize) {
     let [red_gain, green_gain, blue_gain] = channel_gains(kelvin_for_intensity(intensity));
-    let table = |gain: f64| -> Vec<u16> {
-        (0..size)
-            .map(|index| {
-                let linear = if size == 1 {
-                    f64::from(u16::MAX)
-                } else {
-                    index as f64 * f64::from(u16::MAX) / (size - 1) as f64
-                };
-                // Clamped to the u16 range, so the cast cannot truncate.
-                (linear * gain).round().clamp(0.0, f64::from(u16::MAX)) as u16
-            })
-            .collect()
+    let fill = |table: &mut Vec<u16>, gain: f64| {
+        table.clear();
+        table.extend((0..size).map(|index| {
+            let linear = if size == 1 {
+                f64::from(u16::MAX)
+            } else {
+                index as f64 * f64::from(u16::MAX) / (size - 1) as f64
+            };
+            // Clamped to the u16 range, so the cast cannot truncate.
+            (linear * gain).round().clamp(0.0, f64::from(u16::MAX)) as u16
+        }));
     };
-    GammaRamp {
-        red: table(red_gain),
-        green: table(green_gain),
-        blue: table(blue_gain),
+    fill(&mut ramp.red, red_gain);
+    fill(&mut ramp.green, green_gain);
+    fill(&mut ramp.blue, blue_gain);
+}
+
+/// Remembers the ramp last handed out, so an unchanged setting is never rebuilt or re-uploaded.
+///
+/// The key is the slider intensity clamped to `0..=100` (values above 100 produce the same ramp)
+/// together with the table size. [`RampCache::changed`] returns the ramp only when the key differs
+/// from the previous call; [`RampCache::reset`] forgets it, for example when a gamma control client
+/// is released and the next client must receive a fresh upload.
+#[derive(Debug, Default)]
+pub struct RampCache {
+    key: Option<(u8, usize)>,
+    ramp: GammaRamp,
+}
+
+impl RampCache {
+    /// The ramp for `(intensity, size)` when it differs from the last one returned, else `None`.
+    pub fn changed(&mut self, intensity: u8, size: usize) -> Option<&GammaRamp> {
+        let key = (intensity.min(100), size);
+        if self.key == Some(key) {
+            return None;
+        }
+        fill_ramp_for_intensity(&mut self.ramp, key.0, size);
+        self.key = Some(key);
+        Some(&self.ramp)
+    }
+
+    /// Forgets the last ramp, so the next [`RampCache::changed`] call returns one unconditionally.
+    pub fn reset(&mut self) {
+        self.key = None;
     }
 }
 
@@ -144,6 +179,38 @@ mod tests {
         for table in [&ramp.red, &ramp.green, &ramp.blue] {
             assert!(table.windows(2).all(|pair| pair[0] <= pair[1]));
         }
+    }
+
+    #[test]
+    fn fill_matches_the_allocating_ramp_and_reuses_storage() {
+        let mut ramp = ramp_for_intensity(40, 128);
+        let capacity = ramp.red.capacity();
+        fill_ramp_for_intensity(&mut ramp, 40, 128);
+        assert_eq!(ramp, ramp_for_intensity(40, 128));
+        assert_eq!(ramp.red.capacity(), capacity);
+        fill_ramp_for_intensity(&mut ramp, 0, 0);
+        assert!(ramp.red.is_empty());
+    }
+
+    #[test]
+    fn cache_returns_a_ramp_only_when_the_setting_changes() {
+        let mut cache = RampCache::default();
+        assert!(cache.changed(60, 256).is_some());
+        assert!(cache.changed(60, 256).is_none());
+        assert!(cache.changed(60, 512).is_some());
+        assert!(cache.changed(61, 512).is_some());
+        // Intensities above 100 saturate to the same ramp, so they do not force an upload.
+        assert!(cache.changed(100, 512).is_some());
+        assert!(cache.changed(255, 512).is_none());
+        cache.reset();
+        assert!(cache.changed(255, 512).is_some());
+    }
+
+    #[test]
+    fn cached_ramp_is_the_ramp_for_the_requested_setting() {
+        let mut cache = RampCache::default();
+        let ramp = cache.changed(75, 64).expect("first call uploads");
+        assert_eq!(*ramp, ramp_for_intensity(75, 64));
     }
 
     #[test]

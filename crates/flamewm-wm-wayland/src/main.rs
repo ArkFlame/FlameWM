@@ -229,6 +229,7 @@ fn main() {
 fn tune_malloc() {
     const M_TRIM_THRESHOLD: i32 = -1;
     const M_MMAP_THRESHOLD: i32 = -3;
+    const M_ARENA_MAX: i32 = -8;
     const THRESHOLD: i32 = 128 * 1024;
     unsafe extern "C" {
         fn mallopt(param: i32, value: i32) -> i32;
@@ -238,6 +239,7 @@ fn tune_malloc() {
     unsafe {
         mallopt(M_MMAP_THRESHOLD, THRESHOLD);
         mallopt(M_TRIM_THRESHOLD, THRESHOLD);
+        mallopt(M_ARENA_MAX, 1);
     }
 }
 
