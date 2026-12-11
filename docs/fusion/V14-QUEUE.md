@@ -115,3 +115,6 @@ OutputSurface.cursor_verdict set in outputs.rs from probe; cursor-only plan loop
 
 ## Desktop panel gate + startup client (a54869197da3b7347) UNBUILT
 output_layout.rs panel_layout_key/PanelLayoutGate (+4 tests); main.rs PanelsSnapshotChanged sets panels_flag only on key change (legacy/display signals unconditional); one shared startup ControlClient for settings/workspaces/weather. RISK: late reply after timeout on shared connection (verify serial discard). Remaining from scout: dock catalog async+refresh (app/dock.rs:207), usage probe mtime cache, startup GetSettings in finder/imageviewer/task-manager/archiver.
+
+## Dock catalog + usage probe (a1a9a53225249c7ef) UNBUILT
+dock.rs reads SharedApplicationCatalog::current() (no UI-thread discover), catalog_source staleness via Arc change (+3 tests); usage.rs probe_widget_visible_cached keyed on provider+credential mtimes, 10 min backstop (+4 tests). OPEN: no watcher wired (invalidate_from_watch only test caller), so dock refresh only when refresh_if_dirs_changed runs; static Mutex cache; COMMAND_CODE_API_KEY not in key; empty fallback before shared catalog ready.
