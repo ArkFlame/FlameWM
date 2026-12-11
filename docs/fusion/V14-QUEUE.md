@@ -309,3 +309,8 @@ dead_code allows; COMPOSITOR_LOCK_LAUNCHER doc states real gating; LockSpawnHand
 
 ## init.rs lock hook fixes (abf31a7867e1126d8) UNBUILT
 Sleep inhibitor held after a locker spawn until lock_surface live or 2 s (50 ms calloop Timer; shared finish_sleep_quiesce; sleep_quiesced now Rc<Cell<bool>>); lock_spawn_pending suppresses duplicate spawn 5 s on Lock and PrepareForSleep; pure spawn_suppressed/hold_inhibitor + sleep_hold_tests; default no-spawn path unchanged. Finding 5: session_lock.rs doc was fixed to the real gating. COMPILE RISK: timer closure borrow of state.lock_surface(). Relaunch wiring dispatched.
+
+## Relaunch wiring (ad98ea797c601a458) UNBUILT
+init.rs track_lock_spawn stores handle+plan+Instant in Rc<RefCell<LockRelaunch>>, arms 250 ms Timer; poll_lock_relaunch relaunches only when session_locked && lock_surface().is_none() && relaunch_allowed; never unlocks; logs per relaunch/limit. NOTE timer keeps polling until the current client exits even after normal unlock. LockCommand: Clone / handle signatures checked by grep only.
+## DELIVERY (user choice) 
+Copied EXISTING flamewm_0.2.45_amd64.deb to /run/media/linsaftw/KINGSTON/ (built 20:50, never verified, contains NO V14 source). V14 source is unbuilt; no new package made.
