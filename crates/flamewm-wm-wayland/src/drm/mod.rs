@@ -286,6 +286,51 @@ const fn callback_owes_paint(scoped: bool, affected: bool, owed: bool) -> bool {
     !scoped || affected || owed
 }
 
+/// Whether a scene-skipped output may clear its `dirty` flag. It may not while a retry is owed
+/// (`needs_retry`), a fence wait has accrued time (`sync_waited_ms > 0`), or a watched render fence
+/// is live (`watching`): each of those plans its frame from `dirty`, so clearing it would strand the frame.
+const fn scene_skip_may_clear_dirty(
+    needs_retry: bool,
+    sync_waited_ms: u128,
+    watching: bool,
+) -> bool {
+    !(needs_retry || sync_waited_ms > 0 || watching)
+}
+
+#[cfg(test)]
+mod scene_skip_dirty_tests {
+    use super::scene_skip_may_clear_dirty;
+
+    #[test]
+    fn all_clear_may_clear_dirty() {
+        assert!(scene_skip_may_clear_dirty(false, 0, false));
+    }
+
+    #[test]
+    fn needs_retry_blocks_clearing() {
+        assert!(!scene_skip_may_clear_dirty(true, 0, false));
+    }
+
+    #[test]
+    fn sync_wait_blocks_clearing() {
+        assert!(!scene_skip_may_clear_dirty(false, 1, false));
+        assert!(!scene_skip_may_clear_dirty(false, u128::MAX, false));
+    }
+
+    #[test]
+    fn watched_fence_blocks_clearing() {
+        assert!(!scene_skip_may_clear_dirty(false, 0, true));
+    }
+
+    #[test]
+    fn any_combination_blocks_clearing() {
+        assert!(!scene_skip_may_clear_dirty(true, 5, false));
+        assert!(!scene_skip_may_clear_dirty(true, 0, true));
+        assert!(!scene_skip_may_clear_dirty(false, 5, true));
+        assert!(!scene_skip_may_clear_dirty(true, 5, true));
+    }
+}
+
 /// Whether the frame-callback answer must name outputs. A scoped pass always names the outputs it
 /// woke; a full mirror names them only once an output is asleep, so the sleeping output's windows keep
 /// their callbacks owed instead of being answered against a dark CRTC.
@@ -2580,10 +2625,11 @@ impl Drm {
                 // An output that waits on a deferred or watched frame keeps its owed repaint: its
                 // retry or fence timer plans from `dirty`, so clearing it here would strand that frame.
                 // UNBUILT (V18): static fix from the frame-lifecycle scout.
-                if !(out.frames.needs_retry
-                    || out.frames.sync_waited_ms > 0
-                    || out.render_watch.is_some())
-                {
+                if scene_skip_may_clear_dirty(
+                    out.frames.needs_retry,
+                    out.frames.sync_waited_ms,
+                    out.render_watch.is_some(),
+                ) {
                     out.frames.dirty = false;
                 }
                 callbacks.push(false);
