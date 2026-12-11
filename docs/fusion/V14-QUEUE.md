@@ -169,3 +169,6 @@ Real site: flamewm-integrations-linux/src/audio_helper.rs. Backoff existed but d
 
 ## Launch feedback tombstones (a83fb3bd0ed354e8f) UNBUILT
 flamewm-applications launch_feedback.rs: completed ring -> tombstones BTreeMap<String,Instant>, 60 s window (matches pending_changes merge), pruned in expire(), MAX_TOMBSTONES 1024 backstop; 3 tests.
+
+## Screencopy output/cursor (ab118880ca7a0bddc) UNBUILT
+screencopy.rs: PendingCopy.output:String + overlay_cursor:bool; capture_output_name pure fn; CaptureOutput refuses unknown/non-exported outputs (+4 tests); CaptureOutputRegion still refuses. TODO readers: render/mod.rs serve_screencopy ~2306-2318 partition by copy.output == state.output.name(), fail mismatched, pass overlay_cursor into readback elements; drm/mod.rs ~807 per-output veto (dispatched to a5d1de0ee841ccaae, owner of drm/mod.rs). Only primary output exported; non-primary refused. ASSUMED wlr field order (frame, overlay_cursor:i32, output).
