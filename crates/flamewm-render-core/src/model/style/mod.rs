@@ -107,6 +107,15 @@ pub enum Position {
     Absolute,
 }
 
+/// CSS `pointer-events`: `None` removes the node (and, by inheritance, its subtree) from hit
+/// testing. Paint is unaffected. Only `auto` and `none` are in the supported CSS subset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PointerEvents {
+    #[default]
+    Auto,
+    None,
+}
+
 /// Raw X button translated once at the native boundary (ui-x11 input).
 /// Wheel buttons never act as press/release; Button4/5 map to scroll delta.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +235,7 @@ pub struct Style {
     /// CSS `scrollbar-width: none`: scrolling still works, no track or thumb is painted.
     pub hide_scrollbars: bool,
     pub image_treatment: ImageTreatment,
+    pub pointer_events: PointerEvents,
 }
 
 impl Default for Style {
@@ -267,6 +277,7 @@ impl Default for Style {
             overflow_y: Overflow::Visible,
             hide_scrollbars: false,
             image_treatment: ImageTreatment::Original,
+            pointer_events: PointerEvents::Auto,
         }
     }
 }
@@ -287,6 +298,7 @@ impl Style {
         probe.opacity = other.opacity;
         probe.cursor = other.cursor;
         probe.image_treatment = other.image_treatment;
+        probe.pointer_events = other.pointer_events;
         probe != *other
     }
 }

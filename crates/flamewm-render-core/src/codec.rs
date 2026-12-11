@@ -85,6 +85,7 @@ fn decode_with(bytes: &[u8], borrow: Option<&'static [u8]>) -> Result<CompiledDo
     // rejected explicitly; no silent reinterpretation of pixel bytes.
     let bytes_per_pixel: u32 = match version {
         FORMAT_VERSION
+        | FORMAT_VERSION_POINTER_EVENTS_LEGACY
         | FORMAT_VERSION_OVERFLOW_LEGACY
         | FORMAT_VERSION_FOCUS_LEGACY
         | FORMAT_VERSION_BLUR_LEGACY

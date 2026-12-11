@@ -217,6 +217,11 @@ impl<'a> Reader<'a> {
             } else {
                 false
             },
+            pointer_events: if version > FORMAT_VERSION_POINTER_EVENTS_LEGACY {
+                self.tag()?
+            } else {
+                PointerEvents::Auto
+            },
             text_shadow: if version >= FORMAT_VERSION_SHADOW_LEGACY {
                 match self.u8()? {
                     0 => None,
@@ -224,7 +229,8 @@ impl<'a> Reader<'a> {
                         offset_x: self.f32()?,
                         offset_y: self.f32()?,
                         color: self.color_value()?,
-                        blur_radius: if version >= FORMAT_VERSION {
+                        // Blur radius arrived with v10, the revision before the current one.
+                        blur_radius: if version > FORMAT_VERSION_OVERFLOW_LEGACY {
                             self.f32()?
                         } else {
                             0.0

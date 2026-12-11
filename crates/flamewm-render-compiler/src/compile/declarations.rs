@@ -154,6 +154,13 @@ impl<'a> Compiler<'a> {
                 }
                 other => return self.unsupported(format!("overflow-wrap: {other}")),
             },
+            "pointer-events" => {
+                style.pointer_events = match value {
+                    "auto" => PointerEvents::Auto,
+                    "none" => PointerEvents::None,
+                    other => return self.unsupported(format!("pointer-events: {other}")),
+                }
+            }
             "box-sizing" if value == "border-box" => {}
             "overflow" | "overflow-x" | "overflow-y" => {
                 let overflow = match value {

@@ -36,5 +36,8 @@ pub(super) fn inherit_text_style(target: &mut Style, inherited: &Style) {
     target.text_wrap = inherited.text_wrap;
     target.break_anywhere = inherited.break_anywhere;
     target.text_overflow = inherited.text_overflow;
+    // CSS pointer-events is an inherited property: a `none` subtree stays inert unless a
+    // descendant sets `auto`.
+    target.pointer_events = inherited.pointer_events;
     target.opacity = inherited.opacity;
 }

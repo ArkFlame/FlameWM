@@ -222,7 +222,7 @@ fn v3_style_decodes_with_original_treatment_default() {
     bytes[4..6].copy_from_slice(&FORMAT_VERSION_RGBA8_LEGACY.to_le_bytes());
     // v6 adds one shadow-presence byte in addition to the v5
     // treatment+wrap+break fields. Strip four bytes for v3.
-    assert_eq!(FORMAT_VERSION, 10);
+    assert_eq!(FORMAT_VERSION, 11);
     let tail = bytes.len() - 6;
     bytes.drain(tail..tail + 4);
     let decoded = decode(&bytes).unwrap();
@@ -240,7 +240,7 @@ fn v3_style_decodes_with_original_treatment_default() {
 fn v4_style_decodes_with_wrap_defaults() {
     let document = roundtrip_node(ImageTreatment::SymbolicForeground);
     let mut bytes = encode_pre_v8(&document);
-    assert_eq!(FORMAT_VERSION, 10);
+    assert_eq!(FORMAT_VERSION, 11);
     bytes[4..6].copy_from_slice(&FORMAT_VERSION_TREATMENT_LEGACY.to_le_bytes());
     // Strip v5 wrap+break and v6 shadow flag after treatment.
     let tail = bytes.len() - 5;
@@ -311,7 +311,7 @@ fn v5_style_decodes_without_text_shadow() {
 fn v2_style_decodes_with_original_treatment_and_overflow_defaults() {
     let document = roundtrip_node(ImageTreatment::Original);
     let mut bytes = encode_pre_v8(&document);
-    assert_eq!(FORMAT_VERSION, 10);
+    assert_eq!(FORMAT_VERSION, 11);
     // Convert to v2: strip treatment, wrap, break, shadow, and two
     // overflow bytes from the single-node style.
     let style_tail = bytes.len() - 8;

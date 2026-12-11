@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use flamewm_render_core::{
     fnv1a64, AlignItems, Color, ColorValue, ColorVariable, CompiledDocument, CompiledNode,
     CursorKind, Display, Edges, FlexDirection, ImageAsset, ImageTreatment, JustifyContent, Length,
-    NodeKind, Overflow, Position, Style, TextOverflow, TextShadow, TextWrap,
+    NodeKind, Overflow, PointerEvents, Position, Style, TextOverflow, TextShadow, TextWrap,
 };
 
 use crate::cache;

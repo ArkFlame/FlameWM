@@ -79,6 +79,11 @@ impl LayoutResult {
             if node.action.is_empty() {
                 continue;
             }
+            // CSS `pointer-events: none` (inherited at compile time): the node is not a target at
+            // all, so it neither wins the hit nor ends the search for the node beneath it.
+            if node.style.pointer_events == PointerEvents::None {
+                continue;
+            }
             // The rect test is a few compares; visibility walks the ancestors. Hit-test runs on every
             // pointer motion over every actionable node, so test the rect first and ask visibility
             // only for the nodes under the pointer. A missing box keeps its old meaning: it ends the

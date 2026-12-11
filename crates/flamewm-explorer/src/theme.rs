@@ -329,7 +329,7 @@ mod tests {
             ".selection-rectangle { position:absolute; background:transparent; border:2px solid var(--preview-outline); border-radius:3px; }"
         ));
         assert!(include_str!("../../../ui/explorer/explorer.css")
-            .contains(".selection-edge { position:absolute; background:var(--preview-outline); }"));
+            .contains(".selection-edge { position:absolute; background:var(--preview-outline); pointer-events:none; }"));
     }
 
     #[test]

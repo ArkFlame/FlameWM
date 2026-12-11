@@ -46,3 +46,4 @@ wire_enum!("overflow" Overflow { Visible = 0, Hidden = 1, Auto = 2, Scroll = 3 }
 wire_enum!("image treatment" ImageTreatment { Original = 0, SymbolicForeground = 1 });
 wire_enum!("text wrap" TextWrap { NoWrap = 0, Wrap = 1 });
 wire_enum!("text overflow" TextOverflow { Clip = 0, Ellipsis = 1 });
+wire_enum!("pointer events" PointerEvents { Auto = 0, None = 1 });

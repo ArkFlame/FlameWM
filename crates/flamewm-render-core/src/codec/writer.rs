@@ -130,6 +130,10 @@ impl Writer {
         if version > FORMAT_VERSION_BLUR_LEGACY {
             self.u8(u8::from(style.hide_scrollbars));
         }
+        // v11-only field: pre-v11 layouts have no pointer-events tag.
+        if version > FORMAT_VERSION_POINTER_EVENTS_LEGACY {
+            self.tag(style.pointer_events);
+        }
         match style.text_shadow {
             Some(shadow) => {
                 self.u8(1);
