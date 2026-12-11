@@ -399,6 +399,16 @@ impl<C: Connection> Wm<'_, C> {
                     .randr_get_output_info(output, resources.config_timestamp)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // Sent before any reply is read so outputs, CRTCs and the root geometry share one round trip.
+        let crtc_cookies = resources
+            .crtcs
+            .iter()
+            .map(|&crtc| {
+                self.conn
+                    .randr_get_crtc_info(crtc, resources.config_timestamp)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let geometry_cookie = self.conn.get_geometry(root)?;
         let mut outputs: Vec<(u32, String, bool)> = Vec::with_capacity(output_cookies.len());
         for (&output, cookie) in resources.outputs.iter().zip(output_cookies) {
             let info = cookie.reply()?;
@@ -408,14 +418,6 @@ impl<C: Connection> Wm<'_, C> {
                 u8::from(info.connection) == u8::from(randr::Connection::CONNECTED),
             ));
         }
-        let crtc_cookies = resources
-            .crtcs
-            .iter()
-            .map(|&crtc| {
-                self.conn
-                    .randr_get_crtc_info(crtc, resources.config_timestamp)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let mut live = Vec::new();
         for (&crtc, cookie) in resources.crtcs.iter().zip(crtc_cookies) {
             let info = cookie.reply()?;
@@ -442,7 +444,7 @@ impl<C: Connection> Wm<'_, C> {
             .filter(|(_, _, connected)| *connected)
             .map(|(_, name, _)| name.clone())
             .collect();
-        let geometry = self.conn.get_geometry(root)?.reply()?;
+        let geometry = geometry_cookie.reply()?;
         Ok(LiveState {
             crtcs: live,
             connected,
