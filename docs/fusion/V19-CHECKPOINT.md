@@ -376,3 +376,42 @@ Source-only ledger of the 35 commits in `f092f3ca9..HEAD` (the range after the `
 - Gate list to run once builds are authorized (not run): `.agents/runtime/pk-build-scheduler.sh <workdir> fmt --check`, `test --offline`, and `build --offline`, once per crate touched. Crates touched in this segment include flamewm-render-x11, flamewm-wm-wayland, flamewm-x11-desktop, flamewm-desktop, flamewm-shell, flamewm-explorer, flamewm-terminal, flamewm-lock, flamewm-wm-x11, flamewm-screenshot, flamewm-control-dbus, flamewm-render-core and flamewm-ui-x11. Use the crate list from `git show --stat` for each hash to confirm.
 
 Status: docs only. Nothing above is tested.
+
+## 16 Segment 8 ledger (UNBUILT, UNTESTED)
+
+Source-only ledger of the 14 commits in `5c131527e..HEAD`, from `git log --format='%h|%s' 5c131527e..HEAD` (read only). Hashes and subjects are copied from git. No cargo, tests, captures or git writes were run for this segment. Docs-only commits have no code to build, so they are UNBUILT, UNTESTED too.
+
+- `4bd3962d8` perf(v19): node backdrop miss blurs the captured pixels by borrow instead of deep-cloning them - UNBUILT, UNTESTED
+- `172e683a0` perf(v19): wayland fullscreen root skips the translucent wrapper only for provably opaque wl_shm Xrgb8888/Xbgr8888 buffers, so the primary plane can scan out - UNBUILT, UNTESTED
+- `34929e426` perf(v19): xft face_runs reuses a thread-local run buffer - UNBUILT, UNTESTED
+- `5d280d48d` perf(v19): render-x11 batch-end event reuses its action name slot - UNBUILT, UNTESTED
+- `4e77bafa4` perf(v19): toast expiry deadline is published even when a tick step errors; docs: notification image wake fd design - UNBUILT, UNTESTED
+- `fac07d1e9` perf(v19): notification image decode poll backs off 16->50->100 ms with the 2 s give-up unchanged - UNBUILT, UNTESTED
+- `92af25a75` docs(v19): text damage bound contract check (top gap above 1.0 em, pre-existing) - UNBUILT, UNTESTED
+- `471378cde` perf(v19): interest-gated retry helper for absent audio server (unwired) - UNBUILT, UNTESTED
+- `fc9a16bc3` perf(v19): region repaint plan pre-sized; docs: render-core allocation audit - UNBUILT, UNTESTED
+- `b7bf58d77` docs(v19): shell toast/OSD/launch-feedback deadline audit - UNBUILT, UNTESTED
+- `0b9191314` refactor(v19): remove write-only HelperSurfaces.slide field - UNBUILT, UNTESTED
+- `452edd150` perf(v19): terminal glide keeps one tick chain; scroll_ticking clears only when a tick is consumed - UNBUILT, UNTESTED
+- `14f6c7a63` docs(v19): explorer idle wake audit - UNBUILT, UNTESTED
+- `8fd11a11f` perf(v19): lock display-on retry capped at one attempt per 250 ms with its own wake deadline; input still retries immediately; deadlines cleared on unlock and DisplayOff - UNBUILT, UNTESTED
+
+### Open items (Segment 8)
+
+- 30 vs 60 fps experiment (not run). Recipe and numbers are in `docs/fusion/V19-30fps-analysis.md`. Capture with `FLAMEWM_CADENCE_DIAG=1 FLAMEWM_FLIP_TRACE=1`, then A/B with `FLAMEWM_LEGACY_WAIT_CAP=1`. Same clip and duration per run. Read the `late_queue` counter from `6cf98b053` in the cadence summary before reporting.
+- Cursor offset recipe (not run). `docs/fusion/V19-cursor-offset.md` and `V19-cursor-offset-analysis.md` find no proven defect for a 20 px single-output offset. Capture once with `FLAMEWM_CURSOR=software FLAMEWM_DEBUG_CURSOR=1` and once with the default, at the same scale. Compare the logged `G` with the observed pixel. Print `Named.hotspot` and `CursorImageSurfaceData.hotspot`. Candidate causes: run-time scale other than 1, a hotspot difference, or a click-point mismatch.
+- Taskbar hover capture (not run). Capture with `FLAMEWM_DEBUG_PLAN=1` and `FLAMEWM_PARANOID_DAMAGE=1`. Hover trace is in `bdb79b4a1` docs, design in `docs/fusion/V19-taskbar-hover-damage.md`.
+- Wayland scanout wrapper: `172e683a0` now skips the translucent wrapper only for Xrgb8888/Xbgr8888 wl_shm buffers. ARGB Vulkan swapchains keep the wrapper. Blockers are recorded in `docs/fusion/V19-wayland-scanout-blockers.md`. dmabuf-backed games still keep the wrapper: next unit (not started).
+- Cursor plane default decision: `docs/fusion/V19-cursor-plane-default.md` now exists (Segment 7 said it was absent). It asks the user to choose default-on with guards P1 to P7, or keep opt-in. No decision recorded. `FLAMEWM_CURSOR_PLANE_MOVE` stays opt-in (default off). No default flip before capture evidence.
+- Unredirect opt-in: `FLAMEWM_UNREDIRECT_FULLSCREEN=1` (`e15a5a61b`), default off. Needs an A/B capture of opaque fullscreen frames before any default change.
+- Text damage top gap: `92af25a75` is a contract check only (`docs/fusion/V19-text-bounds.md`). The top gap above 1.0 em is pre-existing and not fixed. Next unit.
+- Notification wake fd: design only in `docs/fusion/V19-notification-wake-fd.md` (`4e77bafa4`). The fd wake is not implemented.
+- Pulse interest gate: `471378cde` adds the interest-gated retry helper for an absent audio server, unwired. Next: wire it to the audio path and capture.
+- Stale goldens: `docs/fusion/V19-golden-inventory.md` is absent. The two pins in `flamewm-render-compiler/src/utilities.rs` (section 13) are still stale after the FORMAT_VERSION 10 to 11 bump. Not recomputed.
+- First-gate checklist (not run; needs user authorization for builds). Per touched crate, from `git diff --stat v0.2.47..HEAD | rg crates/ | cut -d/ -f2 | sort -u` (39 crates: flamewm-api, flamewm-applications, flamewm-archiver, flamewm-archiver-app, flamewm-assistant, flamewm-audio-helper, flamewm-clipboard, flamewm-control-dbus, flamewm-control-wire, flamewm-conversion-core, flamewm-desktop, flamewm-desktop-core, flamewm-explorer, flamewm-finder, flamewm-frame-source, flamewm-image-core, flamewm-imageviewer, flamewm-integrations-core, flamewm-integrations-linux, flamewm-lock, flamewm-pipewire, flamewm-platform, flamewm-reactor, flamewm-render-compiler, flamewm-render-core, flamewm-render-x11, flamewm-screenshot, flamewm-settings, flamewm-shell, flamewm-shell-core, flamewm-task-manager, flamewm-terminal, flamewm-tray, flamewm-ui-document, flamewm-usage, flamewm-wm, flamewm-wm-wayland, flamewm-wm-x11, flamewm-x11-desktop):
+  - `cargo fmt -p <crate> -- --check`
+  - `cargo clippy -p <crate> -- -W clippy::pedantic -D warnings`
+  - `cargo test -p <crate>`
+  - Note: that range is wider than this segment. `flamewm-ui-x11` from Segment 7 is not in its output. Segment 7 also names `.agents/runtime/pk-build-scheduler.sh`, which the ArkFlame contract documents for PK plugins. Confirm it is the FlameWM gate path before using it.
+
+Status: docs only. Nothing above is tested.
