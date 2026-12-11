@@ -225,6 +225,9 @@ fn syscall_state_of(tid: u64) -> SyscallState {
 /// True when this thread's syscall state can be read from `/proc`. Checked once at startup, on the
 /// loop thread: the parked path replaces the 1 Hz heartbeat timer only when this holds.
 pub fn parked_probe_available() -> bool {
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        return false;
+    }
     syscall_state_of(current_tid()) != SyscallState::Unreadable
 }
 

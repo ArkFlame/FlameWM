@@ -733,6 +733,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
             },
         )?;
     }
+    // Beat once before the watchdog thread starts, so a hang before the first poll returns is seen.
+    watchdog::beat();
     watchdog::start();
     let result = event_loop.run(None, &mut state, |state| {
         watchdog::beat();
