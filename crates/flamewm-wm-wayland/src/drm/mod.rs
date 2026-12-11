@@ -1931,7 +1931,7 @@ pub struct Drm {
     /// Occluded windows of the last full scene, reused by cursor-only paints: the window stack is
     /// part of the scene, so a paint that reuses the scene can reuse this answer too.
     occluded: Option<Vec<crate::model::WindowId>>,
-    /// Vblank sequence of the event being handled, read by the opt-in callback-before-wait answer so it
+    /// Vblank sequence of the event being handled, read by the callback-before-wait answer so it
     /// shares the per-output prepaint memory. `None` outside a vblank.
     vblank_sequence: Option<u32>,
     /// The queue/present boundary of this session: what reached KMS and what came back from it. It is
@@ -3285,7 +3285,11 @@ impl Drm {
             }
         }
 
-        if self.draw_pass(state, elements, &callbacks, &asleep, cursor_only, drm) {
+        // Covered skips the in-loop callback-before-wait sends left pending, across every draw pass of this
+        // paint. The final callback pass below merges them in before it settles the rechecks.
+        let (draw_rejected, mut early_skips) =
+            self.draw_pass(state, elements, &callbacks, &asleep, cursor_only, drm);
+        if draw_rejected {
             // The kernel rejected an atomic state. That is a leftover from whoever owned the CRTCs
             // before us rather than an unusable output, so the device state is reset and the pass
             // is repeated once, exactly like anvil's `render_surface`. It cannot loop: the second
@@ -3317,7 +3321,10 @@ impl Drm {
                             );
                         }
                     }
-                    if self.draw_pass(state, elements, &callbacks, &asleep, cursor_only, drm) {
+                    let (retry_rejected, retry_skips) =
+                        self.draw_pass(state, elements, &callbacks, &asleep, cursor_only, drm);
+                    merge_throttle_skips(&mut early_skips, retry_skips);
+                    if retry_rejected {
                         // Refused twice: nothing is queued, so no vblank will come. Hand the still-owed outputs
                         // to the bounded retry instead of leaving them waiting for the next input event.
                         for out in &mut self.surfaces {
@@ -3474,11 +3481,14 @@ impl Drm {
         // A full mirror answers everything only while every output is awake. With an output asleep the
         // answer names the awake outputs, so a window homed on the dark one keeps its callback owed.
         let answer = frame_answer(state, &self.surfaces, wake_scoped, &asleep, &callbacks);
-        let skips = send_frame_callbacks(
+        let mut skips = send_frame_callbacks(
             state,
             self.occluded.as_deref().unwrap_or_default(),
             answer.as_deref(),
         );
+        // Skips the in-loop sends recorded are still pending covered callbacks: settle them with this pass's,
+        // so a recheck armed earlier is not cancelled as "visited with no skip". Empty in the default path.
+        merge_throttle_skips(&mut skips, early_skips);
         settle_throttle_rechecks(
             &self.handle,
             drm,
@@ -3516,6 +3526,10 @@ impl Drm {
     /// Returns true when the kernel rejected an atomic state for one of them (`DrmError::TestFailed`
     /// inside the render error): that output stays dirty instead of being handed to the retry timer,
     /// because `paint` resets the device state and repeats the pass once.
+    ///
+    /// The second value is the covered-callback skips the in-loop callback-before-wait sends left pending.
+    /// They are returned rather than settled here, because the final callback pass of `paint` is what
+    /// settles the rechecks, and it may not visit an output this pass already answered.
     fn draw_pass(
         &mut self,
         state: &State,
@@ -3524,8 +3538,9 @@ impl Drm {
         asleep: &[bool],
         cursor_only: bool,
         drm: &Rc<RefCell<Drm>>,
-    ) -> bool {
+    ) -> (bool, ThrottleSkips) {
         let mut test_failed = false;
+        let mut early_skips = ThrottleSkips::new();
         // One entry per flip handed to KMS in this pass: the queue boundary, recorded after the loop
         // so the gate is never mutated while an output is borrowed.
         let mut queued: Vec<u32> = Vec::new();
@@ -3814,11 +3829,12 @@ impl Drm {
                                                 owed,
                                             ) {
                                                 let rect = state.output_rect_on(&out.output.name());
-                                                send_frame_callbacks(
+                                                let answered = send_frame_callbacks(
                                                     state,
                                                     self.occluded.as_deref().unwrap_or_default(),
                                                     Some(&[rect]),
                                                 );
+                                                merge_throttle_skips(&mut early_skips, answered);
                                                 out.frames.prepaint_vblank = self.vblank_sequence;
                                             }
                                         }
@@ -3836,7 +3852,7 @@ impl Drm {
                                 }
                                 // Ready or legacy: `frame_sync_wait` returns at once when nothing is outstanding;
                                 // only an unexportable fence still blocks, bounded by `budget`.
-                                // Opt-in (`FLAMEWM_CALLBACK_BEFORE_WAIT=1`, default off): answer this output's
+                                // On by default (`FLAMEWM_CALLBACK_BEFORE_WAIT=0` disables): answer this output's
                                 // owed callbacks before that blocking wait. The send consumes them, so the
                                 // answer at the end of the pass sends nothing twice; feedback stays on the flip.
                                 let legacy_would_block = match &result.primary_element {
@@ -3855,11 +3871,12 @@ impl Drm {
                                     owed,
                                 ) {
                                     let rect = state.output_rect_on(&out.output.name());
-                                    send_frame_callbacks(
+                                    let answered = send_frame_callbacks(
                                         state,
                                         self.occluded.as_deref().unwrap_or_default(),
                                         Some(&[rect]),
                                     );
+                                    merge_throttle_skips(&mut early_skips, answered);
                                     out.frames.prepaint_vblank = self.vblank_sequence;
                                 }
                                 let (decision, waited) =
@@ -4066,7 +4083,7 @@ impl Drm {
         for crtc in queued {
             self.note_queued(crtc);
         }
-        test_failed
+        (test_failed, early_skips)
     }
 
     /// The **queue** boundary: a flip was handed to KMS.

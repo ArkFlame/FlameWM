@@ -1041,6 +1041,16 @@ pub(super) fn send_frame_callbacks(
 /// wait)`). Empty, and allocation-free, when the pass held nothing back.
 pub(super) type ThrottleSkips = Vec<(String, Duration)>;
 
+/// Folds the skips of one send into `into`, keeping one entry per output (the first wins). An empty `from`
+/// is a no-op that allocates nothing, so the default path, which holds nothing back, pays no cost here.
+pub(super) fn merge_throttle_skips(into: &mut ThrottleSkips, from: ThrottleSkips) {
+    for (name, wait) in from {
+        if !into.iter().any(|(known, _)| *known == name) {
+            into.push((name, wait));
+        }
+    }
+}
+
 /// `FLAMEWM_EARLY_CALLBACK` path: answers the callbacks owed by the outputs in `answer` at the vblank
 /// `time` (`None`: now), before that output's paint. The covered-streak map is only read here, on a
 /// copy, because the paint pass that follows is the one that advances it: a vblank must not count as a

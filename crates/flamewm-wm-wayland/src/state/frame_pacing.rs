@@ -492,9 +492,9 @@ fn prepaint_answer(
     enabled && presented && (sequence.is_none() || sequence != answered)
 }
 
-/// Opt-in gate for answering frame callbacks before the draw pass enters a blocking legacy fence
-/// wait. `FLAMEWM_CALLBACK_BEFORE_WAIT=1` turns it on; read once. Unset or any other value keeps the
-/// default behaviour.
+/// Gate for answering frame callbacks before the draw pass enters a blocking legacy fence wait. On by
+/// default (V19, commit c1b225164). `FLAMEWM_CALLBACK_BEFORE_WAIT=0` disables it; read once. Unset or
+/// any other value keeps it on.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub(crate) fn callback_before_wait_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1646,7 +1646,7 @@ mod callback_before_wait_tests {
     }
 
     #[test]
-    fn default_off_never_answers_early() {
+    fn disabled_flag_never_answers_early() {
         assert!(!callback_before_wait_due(false, true, false, true));
     }
 
