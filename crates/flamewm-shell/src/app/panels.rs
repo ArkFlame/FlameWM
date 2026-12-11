@@ -210,6 +210,11 @@ impl ShellLoop {
                 flamewm_shell::runtime::projection_counter(ProjectionKind::Start).increment();
                 // A changed application set changes the row count: keep the popup fitted.
                 self.refit_start_surface(runtime);
+                // The rail projection repaints the open-category fill unconditionally; the
+                // selection pass clears it again while an app row holds the highlight.
+                if let Err(error) = self.project_start_selection(runtime) {
+                    eprintln!("flamewm-shell: start selection after app set change failed (nonfatal): {error:?}");
+                }
                 let _ = runtime.redraw(self.surfaces.start);
                 if self.surfaces.is_start_flyout_shown() {
                     let _ = runtime.redraw(self.surfaces.start_flyout);
