@@ -121,7 +121,7 @@ impl Finder {
         let cached = self
             .quick_key
             .as_ref()
-            .map(|(query, inputs)| (query.as_str(), *inputs));
+            .map(|(query, cached_inputs)| (query.as_str(), *cached_inputs));
         if !quick_rows_current(cached, &self.query, inputs) {
             self.answer = quick.then(|| quick::calculate(&self.query)).flatten();
             // Applications rank only once the launch-frequency table is in, so no row is ordered

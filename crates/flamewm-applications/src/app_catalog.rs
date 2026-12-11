@@ -333,14 +333,16 @@ impl CatalogRefresh {
         force: bool,
     ) -> FlameResult<Arc<ApplicationCatalog>> {
         let checked = Instant::now();
-        let files_fresh = self
-            .validated
-            .is_some_and(|at| checked.duration_since(at) < file_window);
+        // Directory and desktop-file stamps are trusted inside `file_window`, so a new or edited
+        // launcher is seen at most `file_window` after it lands. `force` and a zero window
+        // (watch-driven refresh paths) always stat every stamp.
+        let stamps_fresh = within_revalidate_window(self.validated, checked, file_window);
         if force
             || !self.inputs.as_ref().is_some_and(|inputs| {
                 inputs.roots == dirs
-                    && inputs.dirs.iter().all(stamp_unchanged)
-                    && (files_fresh || inputs.files.values().all(stamp_unchanged))
+                    && (stamps_fresh
+                        || (inputs.dirs.iter().all(stamp_unchanged)
+                            && inputs.files.values().all(stamp_unchanged)))
             })
         {
             #[cfg(test)]
@@ -350,7 +352,7 @@ impl CatalogRefresh {
             self.inputs = Some(inputs);
             self.dirty_views.fill(true);
             self.validated = Some(checked);
-        } else if !files_fresh {
+        } else if !stamps_fresh {
             self.validated = Some(checked);
         }
         let slot = usize::from(handlers);
@@ -385,6 +387,12 @@ fn path_stamp(path: &Path) -> PathStamp {
 
 fn stamp_unchanged((path, stamp): &(PathBuf, PathStamp)) -> bool {
     path_stamp(path).eq(stamp)
+}
+
+/// True while the stamps last validated at `validated` are younger than `window`. A zero window
+/// is never fresh, and a never-validated cache is never fresh.
+fn within_revalidate_window(validated: Option<Instant>, now: Instant, window: Duration) -> bool {
+    validated.is_some_and(|at| now.duration_since(at) < window)
 }
 
 fn discovery_cache() -> &'static Arc<Mutex<CatalogRefresh>> {
@@ -942,8 +950,8 @@ mod discovery_cache_tests {
         assert!(std::sync::Arc::ptr_eq(&after_window, &settled));
         assert_eq!(reads(), 2);
 
-        // A new launcher changes the directory mtime, which is checked on every hit, so it is
-        // seen without waiting for the window.
+        // A new launcher changes the directory mtime. Directory stamps share the revalidation
+        // window, so the addition is deferred until the window lapses (at most one window late).
         std::fs::write(
             root.join("second.desktop"),
             "[Desktop Entry]\nType=Application\nName=Added\nExec=added\n",
@@ -953,14 +961,39 @@ mod discovery_cache_tests {
             .expect("open dir")
             .set_modified(SystemTime::now() + Duration::from_secs(5))
             .expect("bump dir mtime");
+        let deferred = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
+        assert!(std::sync::Arc::ptr_eq(&settled, &deferred));
+        assert_eq!(reads(), 2, "directory change is deferred inside the window");
+        assert_eq!(names(&deferred), ["Other"]);
+        expire_file_windows();
         let added = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
-        assert_eq!(
-            reads(),
-            3,
-            "directory change forces a refresh inside the window"
-        );
+        assert_eq!(reads(), 3, "lapsed window re-stats directories and re-parses");
         assert_eq!(names(&added), ["Other", "Added"]);
         std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn revalidate_window_decides_reuse_of_stamps() {
+        let base = Instant::now();
+        let window = Duration::from_secs(1);
+        // Never validated: always stat.
+        assert!(!within_revalidate_window(None, base, window));
+        // Inside the window: trust the stamps.
+        assert!(within_revalidate_window(
+            Some(base),
+            base + Duration::from_millis(999),
+            window
+        ));
+        // At or past the window edge: stat again (strict `<`).
+        assert!(!within_revalidate_window(Some(base), base + window, window));
+        // A zero window (watch and explicit refresh paths) never trusts the stamps.
+        assert!(!within_revalidate_window(Some(base), base, Duration::ZERO));
+        // A clock step backwards saturates to zero elapsed, which is inside a real window.
+        assert!(within_revalidate_window(
+            Some(base + window),
+            base,
+            window
+        ));
     }
 
     #[test]
