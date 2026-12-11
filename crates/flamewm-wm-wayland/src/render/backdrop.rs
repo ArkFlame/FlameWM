@@ -6,7 +6,8 @@ use smithay::backend::renderer::utils::{
     DamageSnapshot, RendererSurfaceStateUserData, SurfaceView,
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
+use smithay::utils::{Physical, Rectangle};
+use smithay::wayland::compositor::{TraversalAction, with_states, with_surface_tree_downward};
 
 /// Masks a straight-RGBA popup tile to the popup's rounded silhouette: every pixel outside the arc
 /// gets alpha 0 and the antialiased ring gets partial alpha, so the live scene beneath (windows
@@ -61,6 +62,80 @@ pub(super) fn unmanaged_backdrop_tile(
         BackdropTile::Popup(radius)
     } else {
         BackdropTile::None
+    }
+}
+
+/// Everything [`skip_translucent_wrapper`] reads, gathered by the call sites in `render/mod.rs`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct WrapperSkip {
+    /// The window is fullscreen: `Mode::Fullscreen` (managed) or a stretched placement (override-redirect).
+    pub fullscreen: bool,
+    /// The element's alpha. Only exactly opaque (1.0) qualifies.
+    pub alpha: f32,
+    /// No clip program is active: no corner radius and no dock band.
+    pub unclipped: bool,
+    /// `buffer_has_alpha` of the surface's current buffer. Only `Some(false)` is provably opaque.
+    pub buffer_has_alpha: Option<bool>,
+    /// One declared opaque rectangle covers the whole element geometry.
+    pub opaque_covers_geometry: bool,
+    /// The element geometry covers the output it is shown on.
+    pub covers_output: bool,
+    /// No element is stacked above this one on the output (the list is front to back).
+    pub nothing_above: bool,
+}
+
+/// Whether a surface element may be drawn without its [`TranslucentPopupElement`] wrapper.
+///
+/// The wrapper exists because a client's declared opaque region can cover pixels with alpha 0
+/// (rounded corners), which would then paint black. That cannot happen when the buffer carries no
+/// alpha channel: every sampled pixel is then opaque, so the wrapper's empty opaque claim protects
+/// nothing and dropping it leaves the composited pixels unchanged. Dropping it lets the DRM
+/// compositor see an opaque, output-covering element and consider the primary plane for scanout.
+///
+/// Pure: every input is precomputed, so the rule is testable on the host.
+pub(super) fn skip_translucent_wrapper(skip: WrapperSkip) -> bool {
+    skip.fullscreen
+        && skip.alpha >= 1.0
+        && skip.unclipped
+        && skip.buffer_has_alpha == Some(false)
+        && skip.opaque_covers_geometry
+        && skip.covers_output
+        && skip.nothing_above
+}
+
+/// Whether one declared opaque rectangle covers `geometry` on its own. Conservative: a region made
+/// of several rectangles that together cover it reports `false`, which only keeps the wrapper.
+pub(super) fn opaque_covers(
+    opaque: &[Rectangle<i32, Physical>],
+    geometry: Rectangle<i32, Physical>,
+) -> bool {
+    opaque.iter().any(|rect| super::covers(*rect, geometry))
+}
+
+/// Whether the surface's current buffer is provably opaque. Returns `Some(false)` only for a wl_shm
+/// X format (`Xrgb8888`, `Xbgr8888`) that the code below recognises. Everything else returns `None`:
+/// no buffer, dmabuf, single-pixel, EGL, and every unlisted format. smithay's own `buffer_has_alpha`
+/// is NOT used because it maps any unrecognised shm or dmabuf format to `Some(false)`.
+pub(super) fn surface_buffer_has_alpha(surface: &WlSurface) -> Option<bool> {
+    with_states(surface, |states| {
+        let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
+        let state = data.lock().ok()?;
+        let buffer = state.buffer()?;
+        shm_x_format_opaque(buffer)
+    })
+}
+
+/// `Some(false)` only when `buffer` is a wl_shm buffer in an X (no-alpha) format this module knows.
+/// dmabuf buffers fail `with_buffer_contents` and fall through to `None`.
+fn shm_x_format_opaque(
+    buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+) -> Option<bool> {
+    use smithay::reexports::wayland_server::protocol::wl_shm::Format;
+    let format =
+        smithay::wayland::shm::with_buffer_contents(buffer, |_, _, data| data.format).ok()?;
+    match format {
+        Format::Xrgb8888 | Format::Xbgr8888 => Some(false),
+        _ => None,
     }
 }
 
@@ -1752,5 +1827,69 @@ mod marquee_tests {
         let b = rect(30, 5, 5, 20);
         assert_eq!(union_rect(a, b), rect(10, 5, 25, 20));
         assert_eq!(union_rect(b, a), rect(10, 5, 25, 20));
+    }
+}
+
+#[cfg(test)]
+mod wrapper_skip_tests {
+    use super::*;
+
+    fn all_true() -> WrapperSkip {
+        WrapperSkip {
+            fullscreen: true,
+            alpha: 1.0,
+            unclipped: true,
+            buffer_has_alpha: Some(false),
+            opaque_covers_geometry: true,
+            covers_output: true,
+            nothing_above: true,
+        }
+    }
+
+    fn output() -> Rectangle<i32, Physical> {
+        Rectangle::new((0, 0).into(), (1920, 1080).into())
+    }
+
+    #[test]
+    fn fullscreen_opaque_unclipped_uncovered_root_skips_the_wrapper() {
+        assert!(skip_translucent_wrapper(all_true()));
+    }
+
+    #[test]
+    fn each_required_condition_keeps_the_wrapper() {
+        let cases: [(&str, fn(&mut WrapperSkip)); 7] = [
+            ("not fullscreen", |s| s.fullscreen = false),
+            ("translucent alpha", |s| s.alpha = 0.99),
+            ("clip program active", |s| s.unclipped = false),
+            ("buffer has alpha", |s| s.buffer_has_alpha = Some(true)),
+            ("buffer opacity unknown", |s| s.buffer_has_alpha = None),
+            ("opaque region short of geometry", |s| {
+                s.opaque_covers_geometry = false
+            }),
+            ("geometry short of output", |s| s.covers_output = false),
+        ];
+        for (name, tweak) in cases {
+            let mut skip = all_true();
+            tweak(&mut skip);
+            assert!(
+                !skip_translucent_wrapper(skip),
+                "{name} must keep the wrapper"
+            );
+        }
+        let mut stacked = all_true();
+        stacked.nothing_above = false;
+        assert!(
+            !skip_translucent_wrapper(stacked),
+            "an element above must keep the wrapper"
+        );
+    }
+
+    #[test]
+    fn opaque_covers_needs_one_rectangle_over_the_whole_geometry() {
+        let geometry = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        assert!(opaque_covers(&[output()], geometry));
+        assert!(!opaque_covers(&[], geometry));
+        let half = Rectangle::new((0, 0).into(), (960, 1080).into());
+        assert!(!opaque_covers(&[half], geometry));
     }
 }

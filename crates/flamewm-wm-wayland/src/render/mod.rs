@@ -900,9 +900,37 @@ fn shift_offset(value: usize, delta: isize) -> usize {
     usize::try_from(value as isize + delta).unwrap_or(0)
 }
 
+/// Whether a window's root surface element may skip its `TranslucentPopupElement` wrapper. The
+/// precomputed facts come from the element and its surface; the rule itself is
+/// [`backdrop::skip_translucent_wrapper`]. Only the root is ever eligible: subsurfaces keep the wrapper.
+fn root_skips_wrapper(
+    inner: &smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<GlowRenderer>,
+    surface: &WlSurface,
+    scale: f64,
+    visible: Rectangle<i32, Physical>,
+    fullscreen: bool,
+    unclipped: bool,
+    nothing_above: bool,
+) -> bool {
+    let scale = smithay::utils::Scale::from((scale, scale));
+    let geometry = inner.geometry(scale);
+    let opaque = inner.opaque_regions(scale);
+    backdrop::skip_translucent_wrapper(backdrop::WrapperSkip {
+        fullscreen,
+        alpha: inner.alpha(),
+        unclipped,
+        buffer_has_alpha: backdrop::surface_buffer_has_alpha(surface),
+        opaque_covers_geometry: backdrop::opaque_covers(&opaque, geometry),
+        covers_output: covers(geometry, visible),
+        nothing_above,
+    })
+}
+
 /// A managed window's client elements, appended to `out` in the walk's order: the rounded or translucent
 /// wrapper a managed window gets, and the corner radii its backdrop needs. The full walk and the game fast
 /// path both call this, so a rebuilt run is element-for-element what a full build emits.
+/// `nothing_above` is true only when no element is stacked above this run on the output; the caller
+/// knows that from the front-to-back list. The fast path passes `false`, which keeps the wrapper.
 fn managed_client_run_into(
     state: &State,
     id: crate::model::WindowId,
@@ -911,6 +939,7 @@ fn managed_client_run_into(
     surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     scale: f64,
     out: &mut Vec<Elem>,
+    nothing_above: bool,
 ) -> Option<[u8; 4]> {
     let managed = state.model.get(id)?;
     let radii = if managed.client_side {
@@ -935,22 +964,43 @@ fn managed_client_run_into(
     // Only the toplevel's own surface carries the window silhouette: a subsurface is
     // clipped by its parent's rounded edge, not by arcs around its own smaller rect.
     let root = Id::from_wayland_resource(surface);
+    // Front to back: anything seen before the root in this run is stacked above it.
+    let fullscreen = managed.mode == Mode::Fullscreen;
+    let visible = client_backdrop_rect(state.output_rect(), scale);
+    let unclipped = program.is_none();
+    let mut seen_other = false;
     out.extend(
         managed_client_elements(state, id, renderer, surface, managed.rect, scale)
             .into_iter()
-            .map(|element| match (element, &program) {
-                (Elem::Surface(inner), Some(program))
-                    if inner.id() == &root && RoundedSurfaceElement::clippable(&inner) =>
-                {
-                    Elem::Rounded(RoundedSurfaceElement::new(inner, program, radii))
+            .map(|element| {
+                let is_root = matches!(&element, Elem::Surface(inner) if inner.id() == &root);
+                let root_free = nothing_above && !seen_other;
+                if !is_root {
+                    seen_other = true;
                 }
-                // A client drawing its own rounded corners may declare an opaque
-                // region that includes them; honouring it paints their zero-alpha
-                // pixels black instead of blending the scene behind.
-                (Elem::Surface(inner), _) if managed.client_side => {
-                    Elem::Translucent(backdrop::TranslucentPopupElement::new(inner))
+                match (element, &program) {
+                    (Elem::Surface(inner), Some(program))
+                        if inner.id() == &root && RoundedSurfaceElement::clippable(&inner) =>
+                    {
+                        Elem::Rounded(RoundedSurfaceElement::new(inner, program, radii))
+                    }
+                    // A client drawing its own rounded corners may declare an opaque
+                    // region that includes them; honouring it paints their zero-alpha
+                    // pixels black instead of blending the scene behind. A fullscreen root whose
+                    // buffer has no alpha channel cannot have such pixels, so it keeps its direct
+                    // (scanout-eligible) form.
+                    (Elem::Surface(inner), _)
+                        if managed.client_side
+                            && !(is_root
+                                && root_skips_wrapper(
+                                    &inner, surface, scale, visible, fullscreen, unclipped,
+                                    root_free,
+                                )) =>
+                    {
+                        Elem::Translucent(backdrop::TranslucentPopupElement::new(inner))
+                    }
+                    (element, _) => element,
                 }
-                (element, _) => element,
             }),
     );
     Some(radii)
@@ -970,7 +1020,19 @@ pub(crate) fn rebuild_window_client_run(
     };
     let scale = state.output_scale();
     let mut decorations = state.decorations.borrow_mut();
-    managed_client_run_into(state, id, renderer, &mut *decorations, &surface, scale, out).is_some()
+    // The fast path does not know the run's absolute position in the cached list, so it keeps the
+    // wrapper (`false`). Pixels are identical either way; only the scanout eligibility differs.
+    managed_client_run_into(
+        state,
+        id,
+        renderer,
+        &mut *decorations,
+        &surface,
+        scale,
+        out,
+        false,
+    )
+    .is_some()
 }
 
 /// Builds the frame's scene like `build_elements_into` and also reports each managed window's client run
@@ -1656,7 +1718,21 @@ fn scene_elements_with(
                             // A popup (not a Dock, not a desktop surface) is translucent by design: its
                             // declared opaque region is ignored so the windows beneath it are never culled.
                             let popup = entry.strut.is_none() && !entry.below;
+                            // Stretched placement means fullscreen (a game or an OR fullscreen). The
+                            // root may skip the wrapper only when nothing precedes it in `out`, which
+                            // holds the cursor, snap ring and earlier windows in front-to-back order.
+                            let fullscreen = entry.placed_stretch().is_some();
+                            let unclipped = program.is_none();
+                            let nothing_above = out.is_empty();
+                            let root = Id::from_wayland_resource(&surface);
+                            let mut seen_other = false;
                             out.extend(elements.into_iter().map(|element| {
+                                let is_root =
+                                    matches!(&element, Elem::Surface(inner) if inner.id() == &root);
+                                let root_free = nothing_above && !seen_other;
+                                if !is_root {
+                                    seen_other = true;
+                                }
                                 match (element, &program) {
                                     (Elem::Surface(inner), Some(program))
                                         if RoundedSurfaceElement::clippable(&inner) =>
@@ -1668,9 +1744,18 @@ fn scene_elements_with(
                                             None => rounded,
                                         })
                                     }
-                                    (Elem::Surface(inner), _) if popup => Elem::Translucent(
-                                        backdrop::TranslucentPopupElement::new(inner),
-                                    ),
+                                    (Elem::Surface(inner), _)
+                                        if popup
+                                            && !(is_root
+                                                && root_skips_wrapper(
+                                                    &inner, &surface, scale, visible, fullscreen,
+                                                    unclipped, root_free,
+                                                )) =>
+                                    {
+                                        Elem::Translucent(backdrop::TranslucentPopupElement::new(
+                                            inner,
+                                        ))
+                                    }
                                     (element, _) => element,
                                 }
                             }));
@@ -1771,6 +1856,9 @@ fn scene_elements_with(
                         // The client run is shared with the game fast path (`managed_client_run_into`), so its
                         // element order and wrappers stay identical to what a fast-path rebuild emits.
                         let run_start = out.len();
+                        // Nothing is stacked above this run only when the list is still empty here:
+                        // the cursor, snap ring, outline and decorations all precede it in `out`.
+                        let nothing_above = run_start == 0;
                         let Some(radii) = managed_client_run_into(
                             state,
                             id,
@@ -1779,6 +1867,7 @@ fn scene_elements_with(
                             &surface,
                             scale,
                             out,
+                            nothing_above,
                         ) else {
                             return;
                         };
