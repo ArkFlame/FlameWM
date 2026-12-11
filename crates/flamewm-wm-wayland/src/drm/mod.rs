@@ -130,6 +130,7 @@ use smithay::backend::renderer::ImportDma;
 use smithay::backend::renderer::buffer_has_alpha;
 use smithay::backend::renderer::glow::GlowRenderer;
 use smithay::backend::renderer::sync::SyncPoint;
+use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::backend::session::Session;
 use smithay::backend::udev::{self, UdevBackend, UdevEvent};
 use smithay::desktop::PopupManager;
@@ -149,7 +150,9 @@ use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::utils::{DeviceFd, Physical, Point, Size, Transform};
-use smithay::wayland::compositor::{BufferAssignment, SurfaceAttributes, with_states};
+use smithay::wayland::compositor::{
+    BufferAssignment, RectangleKind, RegionAttributes, SurfaceAttributes, with_states,
+};
 
 use crate::Stage;
 use crate::StageStatus;
@@ -492,6 +495,10 @@ struct ScanoutEligibility {
     /// The switcher overlay is drawn by the shell client, outside the scene walk. While it is open
     /// the fullscreen window is not the top of what the user sees, so scanout drops to composition.
     no_switcher_overlay: bool,
+    /// No software pointer is drawn on this output: the cursor is hidden, the pointer is off this output,
+    /// or the pointer rides the hardware cursor plane (`CursorPath::Hardware`). A drawn software pointer is
+    /// a scene element above the fullscreen buffer, so it forces composition (reason `software_cursor`).
+    no_software_cursor: bool,
     /// First overlay reason from `scanout_overlay_veto` (lock cover, top layer, popup, OSD), gathered
     /// per output. Any `Some` drops scanout on the same frame.
     overlay_veto: Option<&'static str>,
@@ -556,31 +563,74 @@ fn scanout_eligible(candidate: ScanoutEligibility) -> Result<(), &'static str> {
     if !candidate.no_switcher_overlay {
         return Err("switcher_overlay");
     }
+    if !candidate.no_software_cursor {
+        return Err("software_cursor");
+    }
     Ok(())
 }
 
-/// Opacity from the actual committed buffer format and the window's material/blur, not from a
-/// model assumption. `buffer_has_alpha` is conservative: it only returns `Some(false)` for a
-/// format that cannot carry alpha (`.vendor/smithay/src/backend/renderer/mod.rs:919`).
-fn opaque_candidate(buffer_alpha: Option<bool>, opacity: u8, blur: u8) -> bool {
-    buffer_alpha == Some(false) && opacity >= 100 && blur == 0
+/// Opacity from the actual committed buffer format, the client's opaque region and the window's
+/// material/blur, not from a model assumption. A buffer format that cannot carry alpha
+/// (`Some(false)`, `.vendor/smithay/src/backend/renderer/mod.rs:919`) is opaque on its own. An
+/// alpha-capable buffer (`Some(true)`) is opaque only when the client's opaque region covers the
+/// whole surface. Unknown format (`None`) is never opaque.
+fn opaque_candidate(
+    buffer_alpha: Option<bool>,
+    region_covers: bool,
+    opacity: u8,
+    blur: u8,
+) -> bool {
+    let opaque_pixels = buffer_alpha == Some(false) || (buffer_alpha.is_some() && region_covers);
+    opaque_pixels && opacity >= 100 && blur == 0
 }
 
+/// True when the client's opaque region certainly covers the whole `w`x`h` surface. Smithay's
+/// `RegionAttributes::contains` is a point query, so this uses a conservative rectangle test: one
+/// `Add` rectangle spans the surface and the region has no `Subtract` rectangle at all. A region
+/// that is only covered by a union of several rectangles is reported as not covering (safe: composite).
+fn region_covers(region: &RegionAttributes, w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let no_subtract = region
+        .rects
+        .iter()
+        .all(|(kind, _)| matches!(kind, RectangleKind::Add));
+    no_subtract
+        && region.rects.iter().any(|(_, rect)| {
+            rect.loc.x <= 0
+                && rect.loc.y <= 0
+                && rect.loc.x.saturating_add(rect.size.w) >= w
+                && rect.loc.y.saturating_add(rect.size.h) >= h
+        })
+}
+
+/// Opacity of the top window's committed surface. The opaque region is in surface-local logical
+/// coordinates, so it is measured against the surface's own logical size (`surface_size`: the viewport
+/// destination, or the buffer's logical size), not the window frame. No known surface size means no cover.
 fn surface_opaque(state: &State, id: crate::model::WindowId) -> bool {
     let Some(surface) = state.window_wl_surface(id) else {
         return false;
     };
-    let buffer_alpha = with_states(&surface, |states| {
+    // Read before `with_states`: both lock the surface's data, so they must not nest.
+    let surface_size =
+        with_renderer_surface_state(&surface, |renderer| renderer.surface_size()).flatten();
+    let (buffer_alpha, covers) = with_states(&surface, |states| {
         let mut guard = states.cached_state.get::<SurfaceAttributes>();
-        match &guard.current().buffer {
+        let current = guard.current();
+        let buffer_alpha = match &current.buffer {
             Some(BufferAssignment::NewBuffer(buffer)) => buffer_has_alpha(buffer),
             _ => None,
-        }
+        };
+        let covers = match (current.opaque_region.as_ref(), surface_size) {
+            (Some(region), Some(size)) => region_covers(region, size.w, size.h),
+            _ => false,
+        };
+        (buffer_alpha, covers)
     });
-    state
-        .model
-        .get(id)
-        .is_some_and(|window| opaque_candidate(buffer_alpha, window.material.0, window.material.1))
+    state.model.get(id).is_some_and(|window| {
+        opaque_candidate(buffer_alpha, covers, window.material.0, window.material.1)
+    })
 }
 
 /// Counters for the presentation fast paths. They are per-process because the DRM session has one
@@ -597,8 +647,43 @@ struct PresentationStats {
     frames_directly_presented: u64,
     vrr_eligible: u64,
     vrr_enabled: u64,
-    rejections: [(&'static str, u64); 14],
+    /// Transitions into and out of the direct-scanout fast path, summed over outputs (Finding 5).
+    scanout_enters: u64,
+    scanout_exits: u64,
+    /// Reason and held-frame count of the most recent exit, from whichever output exited last.
+    last_scanout_exit: &'static str,
+    last_exit_held_frames: u64,
+    rejections: [(&'static str, u64); REJECTION_SLOTS],
 }
+
+/// Every reason string a scanout rejection can carry: the `scanout_eligible` reasons, the overlay
+/// veto reasons it forwards (`scanout_overlay_veto::veto_reason`), and the three reasons recorded by
+/// the paint path. The table is sized from this list so a new reason cannot silently overflow it.
+const REJECTION_REASONS: &[&str] = &[
+    "not_fullscreen",
+    "topmost_not_buffer",
+    "translucent",
+    "partial_coverage",
+    "transform_or_mirror",
+    "scaling",
+    "occluded",
+    "session_locked",
+    "screencopy_pending",
+    "colour_postprocess",
+    "blue_light",
+    "software_cursor",
+    "lock_cover",
+    "top_layer_overlay",
+    "notification_overlay",
+    "popup_overlay",
+    "switcher_overlay",
+    "failed_scanout_cached",
+    "plane_not_assigned",
+    "atomic_test_failed",
+];
+
+/// Number of rejection slots, derived from [`REJECTION_REASONS`].
+const REJECTION_SLOTS: usize = REJECTION_REASONS.len();
 
 impl PresentationStats {
     /// Const so the thread-local can be initialised without a runtime `Default` call.
@@ -612,7 +697,11 @@ impl PresentationStats {
         frames_directly_presented: 0,
         vrr_eligible: 0,
         vrr_enabled: 0,
-        rejections: [("", 0); 14],
+        scanout_enters: 0,
+        scanout_exits: 0,
+        last_scanout_exit: "",
+        last_exit_held_frames: 0,
+        rejections: [("", 0); REJECTION_SLOTS],
     };
 }
 
@@ -666,7 +755,8 @@ fn presentation_line(stats: &PresentationStats) -> String {
         .collect();
     format!(
         "flamewm-wayland: presentation eligible={} attempted={} succeeded={} rejected={} \
-         overlay={} composited={} direct={} vrr_eligible={} vrr_enabled={} reasons={}",
+         overlay={} composited={} direct={} vrr_eligible={} vrr_enabled={} enters={} exits={} \
+         last_exit={} last_exit_frames={} reasons={}",
         stats.scanout_eligible,
         stats.scanout_attempted,
         stats.scanout_succeeded,
@@ -676,6 +766,14 @@ fn presentation_line(stats: &PresentationStats) -> String {
         stats.frames_directly_presented,
         stats.vrr_eligible,
         stats.vrr_enabled,
+        stats.scanout_enters,
+        stats.scanout_exits,
+        if stats.last_scanout_exit.is_empty() {
+            "-"
+        } else {
+            stats.last_scanout_exit
+        },
+        stats.last_exit_held_frames,
         reasons.join(",")
     )
 }
@@ -859,6 +957,11 @@ mod scanout_enter_frames_tests {
 pub(super) struct ScanoutHysteresis {
     held: bool,
     eligible_frames: u32,
+    /// Frames presented on the fast path since the last enter, the entering frame included (0 while out of
+    /// scanout). Per output.
+    held_frames: u32,
+    /// Reason of this output's most recent exit from the fast path (`""` before the first one). Per output.
+    last_exit: &'static str,
 }
 
 impl ScanoutHysteresis {
@@ -866,22 +969,60 @@ impl ScanoutHysteresis {
         self.held
     }
 
-    /// Feeds one frame's raw eligibility and returns the decision for that frame.
-    pub(super) fn update(&mut self, eligible: bool, _now: Instant) -> bool {
-        if !eligible {
-            self.held = false;
-            self.eligible_frames = 0;
-            return false;
-        }
+    /// Feeds one frame's decision and returns whether that frame may use direct scanout. `ineligible` is
+    /// `None` when the frame is eligible, or the reason it is not (recorded as the exit reason).
+    pub(super) fn update(&mut self, ineligible: Option<&'static str>, _now: Instant) -> bool {
+        let Some(reason) = ineligible else {
+            if self.held {
+                self.held_frames = self.held_frames.saturating_add(1);
+                return true;
+            }
+            self.eligible_frames += 1;
+            if self.eligible_frames >= scanout_enter_frames() {
+                self.held = true;
+                self.eligible_frames = 0;
+                // The entering frame is itself returned as scanout, so it is the first held frame.
+                self.held_frames = 1;
+            }
+            return self.held;
+        };
+        self.leave(reason);
+        false
+    }
+
+    /// The kernel refused a frame that was requested for scanout: the frame is composited and the
+    /// re-entry debounce restarts, so the next scanout needs a full hold again.
+    pub(super) fn refuse(&mut self, reason: &'static str) {
+        self.leave(reason);
+    }
+
+    fn leave(&mut self, reason: &'static str) {
         if self.held {
-            return true;
+            self.last_exit = reason;
         }
-        self.eligible_frames += 1;
-        if self.eligible_frames >= scanout_enter_frames() {
-            self.held = true;
-            self.eligible_frames = 0;
-        }
-        self.held
+        self.held = false;
+        self.eligible_frames = 0;
+        self.held_frames = 0;
+    }
+}
+
+/// Mirrors one output's scanout transition into the process-wide presentation counters (the same
+/// mechanism as `note_rejection`). Compares the state before and after a decision; a frame that does not
+/// change the state costs two bool reads and no stats update.
+fn record_scanout_transition(before: &ScanoutHysteresis, after: &ScanoutHysteresis) {
+    if before.held == after.held {
+        return;
+    }
+    if after.held {
+        note_stats(|stats| stats.scanout_enters += 1);
+    } else {
+        let reason = after.last_exit;
+        let held_frames = u64::from(before.held_frames);
+        note_stats(|stats| {
+            stats.scanout_exits += 1;
+            stats.last_scanout_exit = reason;
+            stats.last_exit_held_frames = held_frames;
+        });
     }
 }
 
@@ -895,7 +1036,7 @@ mod scanout_hysteresis_tests {
 
     fn enter(state: &mut ScanoutHysteresis, base: Instant) {
         for frame in 0..SCANOUT_ENTER_FRAMES {
-            state.update(true, at(base, u64::from(frame)));
+            state.update(None, at(base, u64::from(frame)));
         }
         assert!(state.held());
     }
@@ -905,14 +1046,14 @@ mod scanout_hysteresis_tests {
         let base = Instant::now();
         let mut state = ScanoutHysteresis::default();
         for frame in 0..SCANOUT_ENTER_FRAMES - 1 {
-            assert!(!state.update(true, at(base, u64::from(frame))));
+            assert!(!state.update(None, at(base, u64::from(frame))));
         }
         // An ineligible frame restarts the count.
-        assert!(!state.update(false, at(base, 100)));
+        assert!(!state.update(Some("translucent"), at(base, 100)));
         for frame in 0..SCANOUT_ENTER_FRAMES - 1 {
-            assert!(!state.update(true, at(base, 200 + u64::from(frame))));
+            assert!(!state.update(None, at(base, 200 + u64::from(frame))));
         }
-        assert!(state.update(true, at(base, 300)));
+        assert!(state.update(None, at(base, 300)));
     }
 
     #[test]
@@ -921,7 +1062,7 @@ mod scanout_hysteresis_tests {
         let mut state = ScanoutHysteresis::default();
         enter(&mut state, base);
         // Any ineligibility composites on the same frame: no hold window.
-        assert!(!state.update(false, at(base, 1_000)));
+        assert!(!state.update(Some("translucent"), at(base, 1_000)));
         assert!(!state.held());
     }
 
@@ -930,12 +1071,63 @@ mod scanout_hysteresis_tests {
         let base = Instant::now();
         let mut state = ScanoutHysteresis::default();
         enter(&mut state, base);
-        assert!(!state.update(false, at(base, 1_000)));
+        assert!(!state.update(Some("translucent"), at(base, 1_000)));
         for frame in 0..SCANOUT_ENTER_FRAMES - 1 {
-            assert!(!state.update(true, at(base, 2_000 + u64::from(frame))));
+            assert!(!state.update(None, at(base, 2_000 + u64::from(frame))));
         }
-        assert!(state.update(true, at(base, 2_100)));
+        assert!(state.update(None, at(base, 2_100)));
         assert!(state.held());
+    }
+
+    #[test]
+    fn exit_records_reason_and_held_frames_then_resets_the_count() {
+        let base = Instant::now();
+        let mut state = ScanoutHysteresis::default();
+        enter(&mut state, base);
+        assert_eq!(state.held_frames, 1);
+        state.update(None, at(base, 1_000));
+        state.update(None, at(base, 1_001));
+        assert_eq!(state.held_frames, 3);
+        assert!(!state.update(Some("occluded"), at(base, 1_002)));
+        assert_eq!(state.last_exit, "occluded");
+        assert_eq!(state.held_frames, 0);
+        // A refused frame leaves through the same path and keeps the reason it was given.
+        enter(&mut state, at(base, 2_000));
+        state.refuse("plane_not_assigned");
+        assert_eq!(state.last_exit, "plane_not_assigned");
+        assert!(!state.held());
+    }
+
+    #[test]
+    fn transition_mirror_counts_enters_and_exits_process_wide() {
+        let base = Instant::now();
+        let mut state = ScanoutHysteresis::default();
+        for frame in 0..SCANOUT_ENTER_FRAMES {
+            let before = state;
+            state.update(None, at(base, u64::from(frame)));
+            record_scanout_transition(&before, &state);
+        }
+        let mid = presentation_stats();
+        assert_eq!(mid.scanout_enters, 1);
+        assert_eq!(mid.scanout_exits, 0);
+        for _ in 0..3 {
+            let before = state;
+            state.update(None, base);
+            record_scanout_transition(&before, &state);
+        }
+        let before = state;
+        state.update(Some("screencopy_pending"), base);
+        record_scanout_transition(&before, &state);
+        let stats = presentation_stats();
+        assert_eq!(stats.scanout_enters, 1);
+        assert_eq!(stats.scanout_exits, 1);
+        assert_eq!(stats.last_scanout_exit, "screencopy_pending");
+        assert_eq!(stats.last_exit_held_frames, 4);
+        // A frame that leaves the state unchanged counts nothing.
+        let before = state;
+        state.update(Some("occluded"), base);
+        record_scanout_transition(&before, &state);
+        assert_eq!(presentation_stats().scanout_exits, 1);
     }
 }
 
@@ -1020,6 +1212,28 @@ fn scanout_key(state: &State, output: &Output) -> Option<failed_scanout::Scanout
         plane: 0,
         geometry: (rect.x, rect.y, rect.w, rect.h),
     })
+}
+
+/// Logical px a pointer may sit outside an output and still draw its image inside it. A cursor image hangs
+/// off its hotspot, so the test is widened by this margin; a false positive only keeps composition.
+const CURSOR_EDGE_MARGIN: i32 = 256;
+
+/// True when a software pointer is drawn on `output_rect`: the cursor is not `Hidden` and the pointer lies
+/// within the output widened by [`CURSOR_EDGE_MARGIN`]. A hidden pointer (a game with the cursor hidden) draws
+/// nothing, so it must not block scanout.
+fn software_cursor_drawn_on(state: &State, output_rect: crate::model::Rect) -> bool {
+    if matches!(
+        state.cursor_status,
+        smithay::input::pointer::CursorImageStatus::Hidden
+    ) {
+        return false;
+    }
+    let pointer = state.pointer;
+    let m = CURSOR_EDGE_MARGIN;
+    pointer.x >= f64::from(output_rect.x - m)
+        && pointer.x < f64::from(output_rect.x + output_rect.w + m)
+        && pointer.y >= f64::from(output_rect.y - m)
+        && pointer.y < f64::from(output_rect.y + output_rect.h + m)
 }
 
 fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
@@ -1157,6 +1371,10 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
         // scanout is gated on the shared veil state.
         blue_light_off: state.blue_light_intensity == 0 || state.blue_light_veil_suppressed,
         no_switcher_overlay: !switcher_over_surface,
+        // A software pointer is a scene element (`CursorPath::Software`), so it blocks scanout only while it
+        // is actually drawn on this output. The hardware plane and a hidden pointer both leave the buffer clean.
+        no_software_cursor: state.cursors.path() == crate::cursor::CursorPath::Hardware
+            || !software_cursor_drawn_on(state, output_rect),
     }
 }
 
@@ -1809,6 +2027,7 @@ fn cancel_surface_timers(handle: &LoopHandle<'static, State>, out: &mut OutputSu
     if let Some(token) = out.fence_repaint.take() {
         handle.remove(token);
     }
+    cancel_throttle_recheck(handle, u32::from(out.crtc));
 }
 
 /// Removes one output's render-fence watch and its guard. A cancelled watch's held frame is never
@@ -2714,10 +2933,18 @@ impl Drm {
                     .map(|decision| *decision == FrameDecision::CallbackOnly)
                     .collect();
                 let answer = frame_answer(state, &self.surfaces, wake_scoped, &asleep, &answering);
-                send_frame_callbacks(
+                let skips = send_frame_callbacks(
                     state,
                     self.occluded.as_deref().unwrap_or_default(),
                     answer.as_deref(),
+                );
+                settle_throttle_rechecks(
+                    &self.handle,
+                    drm,
+                    &self.surfaces,
+                    state,
+                    answer.as_deref(),
+                    &skips,
                 );
             }
             return;
@@ -3247,10 +3474,18 @@ impl Drm {
         // A full mirror answers everything only while every output is awake. With an output asleep the
         // answer names the awake outputs, so a window homed on the dark one keeps its callback owed.
         let answer = frame_answer(state, &self.surfaces, wake_scoped, &asleep, &callbacks);
-        send_frame_callbacks(
+        let skips = send_frame_callbacks(
             state,
             self.occluded.as_deref().unwrap_or_default(),
             answer.as_deref(),
+        );
+        settle_throttle_rechecks(
+            &self.handle,
+            drm,
+            &self.surfaces,
+            state,
+            answer.as_deref(),
+            &skips,
         );
         // Remember where the cursor was drawn so the next cursor-only request can clear it when
         // the pointer has moved to another output. Motion was applied above, so read the final
@@ -3394,25 +3629,29 @@ impl Drm {
                 note_overlay_scanout_requested();
             }
             let candidate_key = scanout_key(state, &out.output);
-            let eligible = if candidate_key.is_some_and(|key| out.failed_scanout.contains(&key)) {
+            // `None` when the frame may scan out, else the reason it may not (the hysteresis keeps it as the
+            // exit reason, so no string is built on this path).
+            let ineligible = if candidate_key.is_some_and(|key| out.failed_scanout.contains(&key)) {
                 // The kernel already refused this exact candidate: composite instead of asking again.
                 note_rejection("failed_scanout_cached");
-                false
+                Some("failed_scanout_cached")
             } else {
                 match scanout_eligible(candidate) {
                     Ok(()) => {
                         note_stats(|stats| stats.scanout_eligible += 1);
-                        true
+                        None
                     }
                     Err(reason) => {
                         note_rejection(reason);
-                        false
+                        Some(reason)
                     }
                 }
             };
             // The decision drives both the plane permission and VRR. Ineligibility drops both on this
             // frame; only re-entry waits for SCANOUT_ENTER_FRAMES.
-            let scanout = out.scanout_hold.update(eligible, now);
+            let before = out.scanout_hold;
+            let scanout = out.scanout_hold.update(ineligible, now);
+            record_scanout_transition(&before, &out.scanout_hold);
             let flags = frame_flags(cursor_path, scanout, overlay_requested);
             if scanout {
                 note_stats(|stats| stats.scanout_attempted += 1);
@@ -3487,6 +3726,11 @@ impl Drm {
                                     }
                                     PrimaryPlaneElement::Swapchain(_) => {
                                         note_rejection("plane_not_assigned");
+                                        // The kernel did not take the buffer: the frame was composited. The
+                                        // re-entry debounce restarts, so the next scanout needs a full hold again.
+                                        let before = out.scanout_hold;
+                                        out.scanout_hold.refuse("plane_not_assigned");
+                                        record_scanout_transition(&before, &out.scanout_hold);
                                     }
                                 }
                             }
@@ -4053,7 +4297,15 @@ impl Drm {
                 _ => None,
             };
             let covered = self.occluded.as_deref().unwrap_or_default();
-            send_frame_callbacks_at_vblank(&*state, covered, &[rect], vblank_time);
+            let skips = send_frame_callbacks_at_vblank(&*state, covered, &[rect], vblank_time);
+            settle_throttle_rechecks(
+                &self.handle,
+                drm,
+                &self.surfaces,
+                &*state,
+                Some(&[rect]),
+                &skips,
+            );
             if sync::early_callback_log_due() {
                 eprintln!(
                     "flamewm-wayland: early frame callbacks sent output={} rect_w={}",
@@ -4150,7 +4402,15 @@ impl Drm {
                 _ => None,
             };
             let covered = self.occluded.as_deref().unwrap_or_default();
-            send_frame_callbacks_at_vblank(&*state, covered, &[rect], vblank_time);
+            let skips = send_frame_callbacks_at_vblank(&*state, covered, &[rect], vblank_time);
+            settle_throttle_rechecks(
+                &self.handle,
+                drm,
+                &self.surfaces,
+                &*state,
+                Some(&[rect]),
+                &skips,
+            );
         }
         self.paint(state, drm);
         // The field is set for this vblank only: the paint above is the last reader.
@@ -4352,11 +4612,19 @@ mod tests {
             unfiltered: true,
             blue_light_off: true,
             no_switcher_overlay: true,
+            no_software_cursor: true,
             overlay_veto: None,
             overlay_plane_requested: false,
         };
         assert_eq!(scanout_eligible(eligible), Ok(()));
         let cases = [
+            (
+                ScanoutEligibility {
+                    no_software_cursor: false,
+                    ..eligible
+                },
+                "software_cursor",
+            ),
             (
                 ScanoutEligibility {
                     blue_light_off: false,
@@ -4494,11 +4762,64 @@ mod tests {
     /// model says the window is fullscreen and opaque.
     #[test]
     fn translucent_buffer_and_backdrop_are_not_scanout_eligible() {
-        assert!(opaque_candidate(Some(false), 100, 0));
-        assert!(!opaque_candidate(Some(true), 100, 0));
-        assert!(!opaque_candidate(None, 100, 0));
-        assert!(!opaque_candidate(Some(false), 99, 0));
-        assert!(!opaque_candidate(Some(false), 100, 40));
+        assert!(opaque_candidate(Some(false), false, 100, 0));
+        assert!(!opaque_candidate(Some(true), false, 100, 0));
+        assert!(!opaque_candidate(None, false, 100, 0));
+        assert!(!opaque_candidate(Some(false), false, 99, 0));
+        assert!(!opaque_candidate(Some(false), false, 100, 40));
+    }
+
+    /// An alpha-capable (ARGB) buffer is opaque for scanout only when its wl_surface opaque region
+    /// covers the whole surface. Holes, a partial region, an unknown format or a backdrop keep it out.
+    #[test]
+    fn opaque_region_covering_the_surface_makes_an_argb_buffer_opaque() {
+        use smithay::utils::{Logical, Rectangle};
+        let full: Rectangle<i32, Logical> = Rectangle::new((0, 0).into(), (100, 50).into());
+        let partial: Rectangle<i32, Logical> = Rectangle::new((0, 0).into(), (100, 49).into());
+        let hole: Rectangle<i32, Logical> = Rectangle::new((10, 10).into(), (5, 5).into());
+        let covering = RegionAttributes {
+            rects: vec![(RectangleKind::Add, full)],
+        };
+        assert!(region_covers(&covering, 100, 50));
+        assert!(!region_covers(&covering, 101, 50));
+        let short = RegionAttributes {
+            rects: vec![(RectangleKind::Add, partial)],
+        };
+        assert!(!region_covers(&short, 100, 50));
+        let holed = RegionAttributes {
+            rects: vec![(RectangleKind::Add, full), (RectangleKind::Subtract, hole)],
+        };
+        assert!(!region_covers(&holed, 100, 50));
+        assert!(opaque_candidate(Some(true), true, 100, 0));
+        assert!(!opaque_candidate(Some(true), false, 100, 0));
+        assert!(!opaque_candidate(None, true, 100, 0));
+        assert!(!opaque_candidate(Some(true), true, 99, 0));
+    }
+
+    /// The rejection table has a slot for every reason the paint path can record, and none is dropped.
+    #[test]
+    fn rejection_table_holds_every_reason() {
+        assert_eq!(REJECTION_SLOTS, REJECTION_REASONS.len());
+        let mut seen = std::collections::HashSet::new();
+        assert!(REJECTION_REASONS.iter().all(|reason| seen.insert(*reason)));
+        let before = presentation_stats().scanout_rejected;
+        for reason in REJECTION_REASONS {
+            note_rejection(*reason);
+        }
+        let after = presentation_stats();
+        assert_eq!(
+            after.scanout_rejected,
+            before + REJECTION_REASONS.len() as u64
+        );
+        for reason in REJECTION_REASONS {
+            assert!(
+                after
+                    .rejections
+                    .iter()
+                    .any(|(name, count)| name == reason && *count >= 1),
+                "reason {reason} was not counted"
+            );
+        }
     }
 
     /// GAMESCOPE-05: VRR follows both the connector capability and the fullscreen eligibility, so

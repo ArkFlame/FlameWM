@@ -543,14 +543,6 @@ mod kept_fd_retry_tests {
     }
 }
 
-/// Reclaims the DRM device we already hold. Cheap path: the descriptor logind hands back belongs to
-/// the same card (`dev_t` matched by the caller), so the existing device, GBM device, EGL stack and
-/// compositors are kept and only master and scanout state are re-established.
-///
-/// Master is re-taken through the device we hold: this smithay version exposes no
-/// `ControlDevice::set_master` on `DrmDevice` (E0599), so `activate` on the existing fd is the
-/// operation that fails on a revoked descriptor — and that failure is what routes the resume to
-/// Frame callbacks for every surface that can be on screen; same set as the nested backend.
 /// Callback interval for a window fully covered by one above it (see `send_frame_callbacks`).
 const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -679,26 +671,48 @@ pub(super) fn remember_snap_outputs(names: Vec<String>) {
 /// `OCCLUDED_FRAME_INTERVAL` instead of one per refresh. Computed only when the scene was rebuilt;
 /// a cursor-only paint reuses the answer (`Drm::paint`), since the window stack did not change.
 pub(super) fn occluded_windows(state: &State) -> Vec<WindowId> {
-    let order: Vec<(WindowId, Rect, bool)> = state
-        .model
-        .visible_top_first_iter()
-        .filter_map(|id| {
+    // Both input lists live in a thread-local scratch, taken for the call and put back after it. Nothing
+    // reached from `with_occluded` calls this function again, so the take never finds an empty slot in use.
+    let mut scratch = OCCLUSION_INPUT.with(|cell| cell.take());
+    scratch.order.clear();
+    scratch
+        .order
+        .extend(state.model.visible_top_first_iter().filter_map(|id| {
             state
                 .model
                 .get(id)
                 .map(|window| (id, window.frame(), window.material.0 >= OPAQUE_PERCENT))
-        })
-        .collect();
-    let plain: Vec<(WindowId, Rect)> = order.iter().map(|&(id, rect, _)| (id, rect)).collect();
-    let covered = occlusion::occluded(&plain);
-    // A cover that is translucent does not hide what is under it, so only opaque covers count.
-    order
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &(id, rect, _))| {
-            (covered.contains(&id) && covered_by_opaque_above(&order[..index], rect)).then_some(id)
-        })
-        .collect()
+        }));
+    scratch.plain.clear();
+    scratch
+        .plain
+        .extend(scratch.order.iter().map(|&(id, rect, _)| (id, rect)));
+    let order = &scratch.order;
+    let covered_ids = occlusion::with_occluded(&scratch.plain, |covered| {
+        // A cover that is translucent does not hide what is under it, so only opaque covers count.
+        order
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &(id, rect, _))| {
+                (covered.contains(&id) && covered_by_opaque_above(&order[..index], rect))
+                    .then_some(id)
+            })
+            .collect()
+    });
+    OCCLUSION_INPUT.with(|cell| cell.replace(scratch));
+    covered_ids
+}
+
+thread_local! {
+    /// Reusable input of [`occluded_windows`]: the topmost-first frames with their opacity flag, and the
+    /// same frames without it (the shape `occlusion::with_occluded` takes). Both are rebuilt each call.
+    static OCCLUSION_INPUT: RefCell<OcclusionInput> = RefCell::new(OcclusionInput::default());
+}
+
+#[derive(Default)]
+struct OcclusionInput {
+    order: Vec<(WindowId, Rect, bool)>,
+    plain: Vec<(WindowId, Rect)>,
 }
 
 /// Opacity percentage at or above which a window is treated as opaque (`material.0`, 100 by default).
@@ -1014,10 +1028,18 @@ fn output_callbacks_allowed(state: &State, name: &str) -> bool {
 /// callback: that output is not woken for it, and the callback is answered by its own output's pass
 /// (`pending_callback_frames` wakes it for exactly this). Layer surfaces and the cursor frame are per
 /// primary output and always answered.
-pub(super) fn send_frame_callbacks(state: &State, covered: &[WindowId], answer: Option<&[Rect]>) {
+pub(super) fn send_frame_callbacks(
+    state: &State,
+    covered: &[WindowId],
+    answer: Option<&[Rect]>,
+) -> ThrottleSkips {
     let throttled = covered_throttled_ids(state, covered);
-    send_frame_callbacks_with(state, &throttled, answer, callback_time());
+    send_frame_callbacks_with(state, &throttled, answer, callback_time())
 }
+
+/// Covered callbacks a pass left pending on the covered throttle, one entry per output (`(output name,
+/// wait)`). Empty, and allocation-free, when the pass held nothing back.
+pub(super) type ThrottleSkips = Vec<(String, Duration)>;
 
 /// `FLAMEWM_EARLY_CALLBACK` path: answers the callbacks owed by the outputs in `answer` at the vblank
 /// `time` (`None`: now), before that output's paint. The covered-streak map is only read here, on a
@@ -1028,7 +1050,7 @@ pub(super) fn send_frame_callbacks_at_vblank(
     covered: &[WindowId],
     answer: &[Rect],
     time: Option<Duration>,
-) {
+) -> ThrottleSkips {
     let mut streaks = COVER_STREAKS.with(|cell| cell.borrow().clone());
     let throttled = step_covered_streaks(state, covered, &mut streaks);
     send_frame_callbacks_with(
@@ -1036,7 +1058,24 @@ pub(super) fn send_frame_callbacks_at_vblank(
         &throttled,
         Some(answer),
         time.unwrap_or_else(callback_time),
-    );
+    )
+}
+
+/// Records a covered callback still pending after a send on `on`. Only a covered (`limited`) surface is ever
+/// held back by the throttle, and smithay answers it again once `OCCLUDED_FRAME_INTERVAL` has passed.
+fn note_if_throttled(
+    skips: &mut ThrottleSkips,
+    on: &smithay::output::Output,
+    limited: bool,
+    surface: &WlSurface,
+) {
+    if !limited || !has_pending_frame_callback(surface) {
+        return;
+    }
+    let name = on.name();
+    if !skips.iter().any(|(known, _)| *known == name) {
+        skips.push((name, OCCLUDED_FRAME_INTERVAL));
+    }
 }
 
 fn send_frame_callbacks_with(
@@ -1044,8 +1083,9 @@ fn send_frame_callbacks_with(
     throttled: &[WindowId],
     answer: Option<&[Rect]>,
     time: Duration,
-) {
+) -> ThrottleSkips {
     let output = &state.output;
+    let mut skips = ThrottleSkips::new();
     cadence_diag::note_callback_send();
     // Each surface is answered against the output it is homed on, paced by that output's own
     // refresh: `send_frames_surface_tree` only answers surfaces whose scan-out output equals the
@@ -1065,12 +1105,14 @@ fn send_frame_callbacks_with(
             send_frames_surface_tree(surface, &on, time, throttle, |_, _| {
                 callback_primary(limited, &on)
             });
+            note_if_throttled(&mut skips, &on, limited, surface);
         }
         for (popup, _) in PopupManager::popups_for_surface(surface) {
             if has_pending_frame_callback(popup.wl_surface()) {
                 send_frames_surface_tree(popup.wl_surface(), &on, time, throttle, |_, _| {
                     callback_primary(limited, &on)
                 });
+                note_if_throttled(&mut skips, &on, limited, popup.wl_surface());
             }
         }
     }
@@ -1078,10 +1120,17 @@ fn send_frame_callbacks_with(
         let hidden = pass_answer(state, *id, answer)?;
         Some((hidden || throttled.contains(id), window.wl_surface()?))
     });
-    let unmanaged_x11 = state
-        .unmanaged
-        .iter()
-        .filter_map(|entry| Some((false, entry.surface.wl_surface()?)));
+    // A Dock or below-window the scene hides under a fullscreen cover (`walk_scene_on` skips them once the
+    // walk stops at the cover) gets the occluded cadence. The set is `handlers::surface_is_hidden`'s, and it
+    // needs a cover on every output: an entry is painted on any output the walk does not cover. Menus and
+    // tooltips stay visible above the cover and keep the refresh cadence. Desktop entries are left as they
+    // are: `xwayland_occlusion` suspends them.
+    let all_covered = crate::scene::covered_on_every_output(state);
+    let unmanaged_x11 = state.unmanaged.iter().filter_map(|entry| {
+        let surface = entry.surface.wl_surface()?;
+        let hidden = (entry.kind == crate::xwayland::Kind::Dock || entry.below) && all_covered;
+        Some((hidden, surface))
+    });
     for (is_covered, surface) in managed_x11.chain(unmanaged_x11) {
         if !has_pending_frame_callback(&surface) {
             continue;
@@ -1091,6 +1140,7 @@ fn send_frame_callbacks_with(
         send_frames_surface_tree(&surface, &on, time, throttle, |_, _| {
             callback_primary(is_covered, &on)
         });
+        note_if_throttled(&mut skips, &on, is_covered, &surface);
     }
     // Every output's layer shells, not only the primary's: a panel or background on a second output
     // (`state.output_handles`) needs its callbacks too. Each layer is sent against its own output, since
@@ -1103,16 +1153,25 @@ fn send_frame_callbacks_with(
         if !layer_gets_callback(powered_on, state.output_rect_on(&layer_name), answer) {
             continue;
         }
-        let layer_refresh = Some(refresh_throttle(layer_output));
+        // Under this output's fullscreen cover the scene hides its Top, Bottom and Background layers (Overlay
+        // stays visible). A hidden layer is not on screen, so it takes the occluded cadence (`is_covered`).
+        let cover_here = crate::scene::walk_cover_on(state, layer_output).is_some();
         let map = layer_map_for_output(layer_output);
         for layer in map.layers() {
             let surface = layer.layer_surface().wl_surface();
             if !has_pending_frame_callback(surface) {
                 continue;
             }
-            send_frames_surface_tree(surface, layer_output, time, layer_refresh, |_, _| {
-                Some(layer_output.clone())
+            let hidden = cover_here
+                && matches!(
+                    layer.layer(),
+                    Layer::Top | Layer::Bottom | Layer::Background
+                );
+            let throttle = toplevel_throttle(hidden, output_millihertz(layer_output));
+            send_frames_surface_tree(surface, layer_output, time, throttle, |_, _| {
+                callback_primary(hidden, layer_output)
             });
+            note_if_throttled(&mut skips, layer_output, hidden, surface);
         }
     }
     // Session-lock surfaces: the locker draws on each locked output and needs its callbacks while locked.
@@ -1134,6 +1193,131 @@ fn send_frame_callbacks_with(
         });
     }
     render::send_cursor_frame(state, time);
+    skips
+}
+
+thread_local! {
+    /// The covered-callback recheck armed per CRTC: its token, the instant it is due and the surface generation
+    /// it was armed under. At most one per output (see `arm_throttle_recheck`). Kept here rather than on
+    /// `OutputSurface`, as `SNAP_OUTPUTS` is.
+    static THROTTLE_RECHECKS: RefCell<HashMap<u32, (RegistrationToken, Instant, u64)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Removes the covered-callback recheck armed for `crtc`, if one is.
+pub(super) fn cancel_throttle_recheck(handle: &LoopHandle<'static, State>, crtc: u32) {
+    if let Some((token, _, _)) = THROTTLE_RECHECKS.with(|cell| cell.borrow_mut().remove(&crtc)) {
+        handle.remove(token);
+    }
+}
+
+/// The wait a pass recorded for output `name`, if that pass skipped one of its covered callbacks.
+fn skip_for(skips: &[(String, Duration)], name: &str) -> Option<Duration> {
+    skips
+        .iter()
+        .find(|(known, _)| known == name)
+        .map(|(_, wait)| *wait)
+}
+
+/// Arms the one-shot recheck of `crtc`'s covered callbacks, due `wait` from now. One per CRTC: a recheck already
+/// armed for a time no later than this one stays, a later one is replaced, so no timers stack.
+fn arm_throttle_recheck(
+    handle: &LoopHandle<'static, State>,
+    drm: &Rc<RefCell<Drm>>,
+    crtc: u32,
+    generation: u64,
+    wait: Duration,
+) {
+    let due = Instant::now() + wait;
+    // Only a recheck of the same surface generation can stand in for this one: an older generation's source
+    // would be dropped unread when it fires, so it is replaced.
+    let armed_sooner = THROTTLE_RECHECKS.with(|cell| {
+        cell.borrow()
+            .get(&crtc)
+            .is_some_and(|(_, armed, armed_gen)| *armed_gen == generation && *armed <= due)
+    });
+    if armed_sooner {
+        return;
+    }
+    cancel_throttle_recheck(handle, crtc);
+    let again = Rc::clone(drm);
+    match handle.insert_source(Timer::from_duration(wait), move |_, (), state| {
+        on_throttle_recheck(state, &again, crtc, generation)
+    }) {
+        Ok(token) => THROTTLE_RECHECKS.with(|cell| {
+            cell.borrow_mut().insert(crtc, (token, due, generation));
+        }),
+        Err(error) => eprintln!("flamewm-wayland: covered callback recheck unavailable: {error}"),
+    }
+}
+
+/// The recheck's firing. It sends the callbacks the output still owes through the callback pass alone, with no
+/// paint, and re-arms only while a covered callback is still held back. A stale generation or a dark output
+/// drops out without a pass.
+fn on_throttle_recheck(
+    state: &mut State,
+    drm: &Rc<RefCell<Drm>>,
+    crtc: u32,
+    generation: u64,
+) -> TimeoutAction {
+    let Ok(mut d) = drm.try_borrow_mut() else {
+        // Busy: keep the source alive and look again in a millisecond.
+        return TimeoutAction::ToDuration(Duration::from_millis(1));
+    };
+    // This source is consumed by its firing: the token is dropped by returning `Drop`. Its map entry goes on every
+    // path below, so a fired source never blocks a later arm for the same CRTC.
+    THROTTLE_RECHECKS.with(|cell| cell.borrow_mut().remove(&crtc));
+    let Some(index) = d.surfaces.iter().position(|out| {
+        u32::from(out.crtc) == crtc
+            && timer_generation_matches((crtc, generation), u32::from(out.crtc), out.generation)
+    }) else {
+        return TimeoutAction::Drop;
+    };
+    let name = d.surfaces[index].output.name();
+    if d.paused || !output_callbacks_allowed(state, &name) {
+        return TimeoutAction::Drop;
+    }
+    let rect = state.output_rect_on(&name);
+    let covered = d.occluded.clone().unwrap_or_default();
+    let skips = send_frame_callbacks(state, &covered, Some(&[rect]));
+    if let Some(wait) = skip_for(&skips, &name) {
+        arm_throttle_recheck(&d.handle, drm, crtc, generation, wait);
+    }
+    TimeoutAction::Drop
+}
+
+/// Brings each output's recheck in line with the callback pass that just ran over `answer` (`None`: every
+/// output). A skipped output arms its recheck. An output the pass visited with no skip drops one. A dark
+/// output drops its own. An output outside `answer` keeps its recheck, since that pass did not reach it.
+pub(super) fn settle_throttle_rechecks(
+    handle: &LoopHandle<'static, State>,
+    drm: &Rc<RefCell<Drm>>,
+    surfaces: &[OutputSurface],
+    state: &State,
+    answer: Option<&[Rect]>,
+    skips: &[(String, Duration)],
+) {
+    if skips.is_empty() && THROTTLE_RECHECKS.with(|cell| cell.borrow().is_empty()) {
+        return;
+    }
+    for out in surfaces {
+        let name = out.output.name();
+        let crtc = u32::from(out.crtc);
+        if !output_callbacks_allowed(state, &name) {
+            cancel_throttle_recheck(handle, crtc);
+            continue;
+        }
+        match skip_for(skips, &name) {
+            Some(wait) => arm_throttle_recheck(handle, drm, crtc, out.generation, wait),
+            None => {
+                let visited =
+                    answer.is_none_or(|rects| rects.contains(&state.output_rect_on(&name)));
+                if visited {
+                    cancel_throttle_recheck(handle, crtc);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

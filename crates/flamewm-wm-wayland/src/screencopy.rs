@@ -509,10 +509,11 @@ fn write_buffer(buffer: &WlBuffer, width: u32, height: u32, xrgb: &[u8]) -> Resu
 /// Finishes queued copies from one readback. Each live frame gets `ready` on success or `failed`
 /// when its buffer cannot take the pixels; a `copy_with_damage` frame also gets a full-frame
 /// `damage` event between `flags` and `ready`, as in wlroots and jay. Dead frames are skipped.
-pub fn serve(pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8], flip_rows: bool) {
+pub fn serve(mut pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8], flip_rows: bool) {
     // Dead frames take no pixels, so a readback whose copies all died skips the frame-sized
-    // conversion entirely.
-    let live = live_pending(pending, |copy: &PendingCopy| copy.frame.is_alive());
+    // conversion entirely. `retain` filters in place: no second Vec is allocated per readback.
+    pending.retain(|copy: &PendingCopy| copy.frame.is_alive());
+    let live = pending;
     if live.is_empty() {
         return;
     }

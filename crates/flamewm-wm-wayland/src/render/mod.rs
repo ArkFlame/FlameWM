@@ -2295,22 +2295,46 @@ fn render_into(
     Ok(())
 }
 
-/// The offscreen slot: texture key, tracker key, texture and the damage tracker that rendered it.
-type OffscreenSlot = Option<(
-    crate::colour_pass::TargetKey,
-    dock_backdrop::TrackerKey,
-    GlesTexture,
-    OutputDamageTracker,
-)>;
-
-thread_local! {
-    /// The texture and tracker `with_offscreen_pixels` reuses between calls.
-    static OFFSCREEN: RefCell<OffscreenSlot> = const { RefCell::new(None) };
+/// One cached offscreen target: its texture key, tracker key, texture and the damage tracker that
+/// rendered it. An entry is only ever handed back for the exact key it was stored under.
+struct OffscreenEntry {
+    key: crate::colour_pass::TargetKey,
+    tracker_key: dock_backdrop::TrackerKey,
+    texture: GlesTexture,
+    tracker: OutputDamageTracker,
 }
 
-/// Drops the cached offscreen target. Called after the renderer is replaced on a device resume.
+/// How many offscreen targets the cache keeps. Alternating readback sizes (PPM dumps, screencopy,
+/// switcher thumbnails) each keep their own texture, so none reallocates on every call.
+const OFFSCREEN_CAPACITY: usize = 3;
+
+thread_local! {
+    /// The most recently used offscreen targets, most recent first, at most `OFFSCREEN_CAPACITY`.
+    static OFFSCREEN: RefCell<Vec<OffscreenEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Removes and returns the cached entry whose keys match `key` and `tracker_key`, if any.
+fn take_offscreen_entry(
+    entries: &mut Vec<OffscreenEntry>,
+    key: &crate::colour_pass::TargetKey,
+    tracker_key: dock_backdrop::TrackerKey,
+) -> Option<OffscreenEntry> {
+    let index = entries.iter().position(|entry| {
+        crate::colour_pass::may_reuse(Some(&entry.key), key) && entry.tracker_key == tracker_key
+    })?;
+    Some(entries.remove(index))
+}
+
+/// Puts `entry` at the front of the cache and drops the least recently used entries beyond the
+/// capacity. The entry is stored under its own keys, so no entry can hold a texture of another key.
+fn store_offscreen_entry(entries: &mut Vec<OffscreenEntry>, entry: OffscreenEntry) {
+    entries.insert(0, entry);
+    entries.truncate(OFFSCREEN_CAPACITY);
+}
+
+/// Drops every cached offscreen target. Called after the renderer is replaced on a device resume.
 pub(crate) fn drop_offscreen_cache() {
-    let _ = OFFSCREEN.try_with(|slot| slot.borrow_mut().take());
+    let _ = OFFSCREEN.try_with(|slot| slot.borrow_mut().clear());
 }
 
 /// Renders `elements` into an offscreen texture and hands its readback to `read` as RGBA rows
@@ -2325,8 +2349,9 @@ pub fn with_offscreen_pixels<R>(
     read: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, Box<dyn Error>> {
     // The texture and tracker survive between calls (screencopy runs every frame while a client
-    // waits). The slot is keyed by the texture target and by the output's scale and transform, so a
-    // rebuilt renderer or a changed output never reuses them. Rendering is at age 0: full repaint.
+    // waits). Each cache entry is keyed by the texture target and by the output's scale and
+    // transform, so a rebuilt renderer or a changed output never reuses them. Rendering is at age 0:
+    // full repaint.
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
     let key = crate::colour_pass::TargetKey::new(renderer, size, Fourcc::Abgr8888);
     let tracker_key = dock_backdrop::tracker_key(
@@ -2334,18 +2359,12 @@ pub fn with_offscreen_pixels<R>(
         output.current_scale().fractional_scale(),
         output.current_transform(),
     );
-    let cached =
-        crate::colour_pass::cached_slot_value(OFFSCREEN.try_with(|slot| slot.borrow_mut().take()));
-    let reusable = match &cached {
-        Some((cached_key, cached_tracker_key, _, _)) => {
-            crate::colour_pass::may_reuse(Some(cached_key), &key)
-                && *cached_tracker_key == tracker_key
-        }
-        None => false,
-    };
+    let cached = crate::colour_pass::cached_slot_value(
+        OFFSCREEN.try_with(|slot| take_offscreen_entry(&mut slot.borrow_mut(), &key, tracker_key)),
+    );
     let (mut texture, mut tracker) = match cached {
-        Some((_, _, texture, tracker)) if reusable => (texture, tracker),
-        _ => (
+        Some(entry) => (entry.texture, entry.tracker),
+        None => (
             renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?,
             OutputDamageTracker::from_output(output),
         ),
@@ -2370,7 +2389,15 @@ pub fn with_offscreen_pixels<R>(
     };
     // A slot that cannot be reached drops the texture, so the next call allocates.
     let _ = OFFSCREEN.try_with(|slot| {
-        *slot.borrow_mut() = Some((key, tracker_key, texture, tracker));
+        store_offscreen_entry(
+            &mut slot.borrow_mut(),
+            OffscreenEntry {
+                key,
+                tracker_key,
+                texture,
+                tracker,
+            },
+        );
     });
     Ok(out)
 }
@@ -2435,7 +2462,13 @@ pub fn serve_screencopy_frame(
     if state.screencopy_pending.is_empty() {
         return;
     }
-    let pending = std::mem::take(&mut state.screencopy_pending);
+    // Dead frames are dropped before any readback: they get no event and take no pixels, and none
+    // stays queued, so the scanout `no_screencopy` veto clears with the queue. A frame that dies
+    // during the readback is still filtered by `serve`/`fail`.
+    let pending = crate::screencopy::live_copies(std::mem::take(&mut state.screencopy_pending));
+    if pending.is_empty() {
+        return;
+    }
     let output = state.output.name();
     let (mine, others) = split_for_output(pending, |copy| copy.output.as_str(), &output);
     crate::screencopy::fail(others);
@@ -2514,13 +2547,16 @@ struct CallbackScratch {
 }
 
 /// The covered windows of the last callback pass, keyed by the exact `(id, frame)` list they were
-/// computed from. `occlusion::occluded` is a pure function of that list, so an equal list yields an
-/// equal set. Keying by the content rather than by the scene generation is exact: a frame, stacking
+/// computed from. `occlusion::occluded_into` (production) is a pure function of that list, so an
+/// equal list yields an equal set. The allocating `occlusion::occluded` is test-only. Keying by the content rather than by the scene generation is exact: a frame, stacking
 /// or visibility change always alters the list, and a cursor-only paint leaves it identical.
 #[derive(Default)]
 struct OcclusionCache {
     key: Vec<WindowFrame>,
     covered: std::collections::HashSet<crate::model::WindowId>,
+    /// Reused scratch for `occlusion::occluded_into`, so a recompute allocates nothing.
+    covers_seen: Vec<crate::model::Rect>,
+    covered_ids: Vec<crate::model::WindowId>,
 }
 
 /// One toplevel as the occlusion pass sees it: its id and the frame it occupies.
@@ -2529,19 +2565,24 @@ type WindowFrame = (crate::model::WindowId, crate::model::Rect);
 impl OcclusionCache {
     /// Recomputes the covered set only when `order` differs from the cached key. Returns whether it
     /// recomputed. `occluded` is a parameter so tests can count recomputations; production passes
-    /// `occlusion::occluded`.
+    /// `occlusion::occluded_into`, which fills the cache's own scratch buffers.
     fn refresh(
         &mut self,
         order: &[WindowFrame],
-        occluded: impl FnOnce(&[WindowFrame]) -> Vec<crate::model::WindowId>,
+        occluded: impl FnOnce(
+            &[WindowFrame],
+            &mut Vec<crate::model::Rect>,
+            &mut Vec<crate::model::WindowId>,
+        ),
     ) -> bool {
         if self.key.as_slice() == order {
             return false;
         }
         self.key.clear();
         self.key.extend_from_slice(order);
+        occluded(order, &mut self.covers_seen, &mut self.covered_ids);
         self.covered.clear();
-        self.covered.extend(occluded(order));
+        self.covered.extend(self.covered_ids.iter().copied());
         true
     }
 
@@ -2553,7 +2594,10 @@ impl OcclusionCache {
 #[cfg(test)]
 mod occlusion_cache_tests {
     use super::{OcclusionCache, WindowFrame};
-    use crate::model::{Rect, occlusion::occluded};
+    use crate::model::{
+        Rect, WindowId,
+        occlusion::{occluded, occluded_into},
+    };
     use std::cell::Cell;
 
     const BIG: Rect = Rect::new(0, 0, 1000, 800);
@@ -2564,15 +2608,12 @@ mod occlusion_cache_tests {
         let mut cache = OcclusionCache::default();
         let calls = Cell::new(0);
         let order: [WindowFrame; 2] = [(2, BIG), (1, SMALL)];
-        let count = |o: &[WindowFrame]| {
+        let count = |o: &[WindowFrame], s: &mut Vec<Rect>, out: &mut Vec<WindowId>| {
             calls.set(calls.get() + 1);
-            occluded(o)
+            occluded_into(o, s, out)
         };
         assert!(cache.refresh(&order, count), "first frame computes");
-        assert!(!cache.refresh(&order, |o| {
-            calls.set(calls.get() + 1);
-            occluded(o)
-        }));
+        assert!(!cache.refresh(&order, count));
         assert_eq!(calls.get(), 1);
         assert!(cache.is_covered(1));
         assert!(!cache.is_covered(2));
@@ -2581,15 +2622,15 @@ mod occlusion_cache_tests {
     #[test]
     fn a_moved_or_restacked_window_invalidates_the_cache() {
         let mut cache = OcclusionCache::default();
-        cache.refresh(&[(2, BIG), (1, SMALL)], occluded);
+        cache.refresh(&[(2, BIG), (1, SMALL)], occluded_into);
         assert!(cache.is_covered(1));
         // The same windows, with the small one moved out past the big one's edge.
         let moved = Rect::new(900, 100, 200, 200);
-        assert!(cache.refresh(&[(2, BIG), (1, moved)], occluded));
+        assert!(cache.refresh(&[(2, BIG), (1, moved)], occluded_into));
         assert!(!cache.is_covered(1));
         // The same frames with the stacking swapped: the small one now sits on top, and the big one
         // is not inside it, so neither window is covered.
-        assert!(cache.refresh(&[(1, SMALL), (2, BIG)], occluded));
+        assert!(cache.refresh(&[(1, SMALL), (2, BIG)], occluded_into));
         assert!(!cache.is_covered(1));
         assert!(!cache.is_covered(2));
     }
@@ -2597,8 +2638,8 @@ mod occlusion_cache_tests {
     #[test]
     fn a_window_leaving_the_list_is_no_longer_covered() {
         let mut cache = OcclusionCache::default();
-        cache.refresh(&[(2, BIG), (1, SMALL)], occluded);
-        assert!(cache.refresh(&[(2, BIG)], occluded));
+        cache.refresh(&[(2, BIG), (1, SMALL)], occluded_into);
+        assert!(cache.refresh(&[(2, BIG)], occluded_into));
         assert!(!cache.is_covered(1));
     }
 
@@ -2606,12 +2647,12 @@ mod occlusion_cache_tests {
     fn an_empty_stack_covers_nothing_and_a_repeat_is_not_a_recompute() {
         let mut cache = OcclusionCache::default();
         assert!(
-            !cache.refresh(&[], occluded),
+            !cache.refresh(&[], occluded_into),
             "empty key matches the default cache"
         );
         assert!(!cache.is_covered(1));
-        assert!(cache.refresh(&[(1, SMALL)], occluded));
-        assert!(!cache.refresh(&[(1, SMALL)], occluded));
+        assert!(cache.refresh(&[(1, SMALL)], occluded_into));
+        assert!(!cache.refresh(&[(1, SMALL)], occluded_into));
     }
 
     #[test]
@@ -2623,7 +2664,7 @@ mod occlusion_cache_tests {
             (1, Rect::new(950, 10, 40, 40)),
         ];
         let mut cache = OcclusionCache::default();
-        cache.refresh(&stack, occluded);
+        cache.refresh(&stack, occluded_into);
         let fresh = occluded(&stack);
         for id in 1..=4 {
             assert_eq!(cache.is_covered(id), fresh.contains(&id), "window {id}");
@@ -2727,7 +2768,7 @@ fn send_frame_callbacks(state: &State) {
                 .filter(|(_, frame)| frame_reaches_output(*frame, scale, visible)),
         );
         // Steady-state frames with an unchanged window stack reuse the covered set outright.
-        occlusion.refresh(order.as_slice(), crate::model::occlusion::occluded);
+        occlusion.refresh(order.as_slice(), crate::model::occlusion::occluded_into);
         // Every non-hidden toplevel that reaches the output is already in `order`: reuse that set
         // instead of re-projecting each window's frame through `frame_reaches_output` below.
         on_output.clear();

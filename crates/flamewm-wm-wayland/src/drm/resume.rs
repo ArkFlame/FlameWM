@@ -1,5 +1,12 @@
 use super::*;
 
+/// Reclaims the DRM device we already hold. Cheap path: the descriptor logind hands back belongs to
+/// the same card (`dev_t` matched by the caller), so the existing device, GBM device, EGL stack and
+/// compositors are kept and only master and scanout state are re-established.
+///
+/// Master is re-taken through the device we hold: this smithay version exposes no
+/// `ControlDevice::set_master` on `DrmDevice` (E0599), so `activate` on the existing fd is the
+/// operation that fails on a revoked descriptor — and that failure is what routes the resume to
 /// the rebuild path instead of pretending the device works.
 pub(super) fn kept_fd_resume(
     d: &mut Drm,

@@ -6,6 +6,7 @@
 //! callers throttle covered windows instead of stopping them; a translucent cover only delays a
 //! frame, it never freezes a window.
 use super::{Rect, WindowId};
+use std::cell::RefCell;
 
 /// True when `inner` lies entirely within `outer`. Empty rectangles are never covered.
 #[must_use]
@@ -27,18 +28,63 @@ pub fn covers(outer: Rect, inner: Rect) -> bool {
 /// cover nothing, so they are not kept either. The cost is `n * u` for `n` windows and `u`
 /// uncovered windows, which is linear for a stack that is mostly covered and never worse than the
 /// old all-pairs scan.
-#[must_use]
-pub fn occluded(top_first: &[(WindowId, Rect)]) -> Vec<WindowId> {
-    let mut covers_seen: Vec<Rect> = Vec::with_capacity(top_first.len());
-    let mut covered_ids = Vec::new();
+///
+/// Allocation-free in steady state: `covers_seen` is scratch and `out` receives the ids. Both are
+/// cleared first and keep their capacity, so a caller that reuses them per frame allocates nothing.
+pub fn occluded_into(
+    top_first: &[(WindowId, Rect)],
+    covers_seen: &mut Vec<Rect>,
+    out: &mut Vec<WindowId>,
+) {
+    covers_seen.clear();
+    out.clear();
+    covers_seen.reserve(top_first.len());
     for &(id, rect) in top_first {
         if covers_seen.iter().any(|outer| covers(*outer, rect)) {
-            covered_ids.push(id);
+            out.push(id);
         } else if rect.w > 0 && rect.h > 0 {
             covers_seen.push(rect);
         }
     }
-    covered_ids
+}
+
+/// Allocating convenience over [`occluded_into`], kept for tests and as the reference result.
+#[cfg(test)]
+#[must_use]
+pub fn occluded(top_first: &[(WindowId, Rect)]) -> Vec<WindowId> {
+    let mut covers_seen = Vec::new();
+    let mut out = Vec::new();
+    occluded_into(top_first, &mut covers_seen, &mut out);
+    out
+}
+
+#[derive(Default)]
+struct Scratch {
+    covers_seen: Vec<Rect>,
+    covered_ids: Vec<WindowId>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+}
+
+/// Runs `f` on the covered ids of `top_first`, using this thread's reusable buffers.
+///
+/// The buffers are taken out of the thread-local cell for the duration of `f`, so a nested call on
+/// the same thread finds an empty default and never double-borrows. The buffers are put back after
+/// `f` returns. If `f` panics they are simply dropped and rebuilt on the next call.
+pub fn with_occluded<R>(top_first: &[(WindowId, Rect)], f: impl FnOnce(&[WindowId]) -> R) -> R {
+    let mut scratch = SCRATCH.with(|cell| cell.take());
+    occluded_into(
+        top_first,
+        &mut scratch.covers_seen,
+        &mut scratch.covered_ids,
+    );
+    let result = f(&scratch.covered_ids);
+    SCRATCH.with(|cell| {
+        cell.replace(scratch);
+    });
+    result
 }
 
 #[cfg(test)]
