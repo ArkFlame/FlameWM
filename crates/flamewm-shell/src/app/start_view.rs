@@ -425,6 +425,12 @@ impl ShellLoop {
             self.start_category,
             &self.start_query,
         );
+        self.start_scroll_rows_for(total)
+    }
+
+    /// Scroll offset clamped against a row total the caller already counted, so one pointer or
+    /// keyboard step counts the Start list once and reuses that total.
+    fn start_scroll_rows_for(&self, total: usize) -> usize {
         projection::start_scroll_step(self.start_scroll, 0, projection::start_scroll_max(total))
     }
 
@@ -440,8 +446,9 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         slot: usize,
     ) -> Result<(), UiBackendError> {
-        // One count and one row lookup per pointer motion: no Start row list is built.
-        // Same result as start_selectable_window / start_scroll_rows.
+        // One count per pointer motion. Every Start row is an application row (selectable),
+        // and a row exists exactly when its index is below the count, so the row lookup is
+        // not needed: the scroll offset and the selectable test both derive from `total`.
         let total = projection::start_program_row_count(
             &self.start_model,
             self.start_category,
@@ -452,14 +459,7 @@ impl ShellLoop {
             0,
             projection::start_scroll_max(total),
         );
-        let selectable = slot < async_projection::START_APP_SLOT_COUNT
-            && projection::start_program_row_at(
-                &self.start_model,
-                self.start_category,
-                &self.start_query,
-                scroll + slot,
-            )
-            .is_some_and(|row| row.is_selectable());
+        let selectable = slot < async_projection::START_APP_SLOT_COUNT && scroll + slot < total;
         let count = total
             .saturating_sub(scroll)
             .min(async_projection::START_APP_SLOT_COUNT);

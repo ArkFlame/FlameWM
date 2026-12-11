@@ -28,11 +28,24 @@ pub fn start_visible_results<'a>(
             model.category_view(flamewm_shell_core::start_menu::StartCategory::Favorites)
         }
         _ => {
-            // Retain in place: the filtered view must not be a second Vec over the first.
-            let mut base = model.results_view();
-            base.retain(|application| application_matches_category(application, category));
-            base
+            // One pass over the sorted order: the bucket check and the collect share one iterator.
+            let applications = model.applications();
+            model
+                .sorted_order()
+                .iter()
+                .filter(|&&index| index_matches_category(model, index, category))
+                .map(|&index| &applications[index])
+                .collect()
         }
+    }
+}
+
+/// `application_matches_category` by application index. Reads the bucket cached in the model
+/// at set build, so the hot paths never re-derive it from the raw desktop categories.
+fn index_matches_category(model: &StartModel, index: usize, category: StartCategory) -> bool {
+    match category_bucket(category) {
+        None => category == StartCategory::All,
+        Some(bucket) => model.bucket_at(index) == bucket,
     }
 }
 
@@ -52,10 +65,8 @@ fn start_visible_count(model: &StartModel, category: StartCategory, query: &str)
         StartCategory::Favorites => {
             model.filtered_count(flamewm_shell_core::start_menu::StartCategory::Favorites, "")
         }
-        _ => model
-            .applications()
-            .iter()
-            .filter(|application| application_matches_category(application, category))
+        _ => (0..model.applications().len())
+            .filter(|&index| index_matches_category(model, index, category))
             .count(),
     }
 }
@@ -93,11 +104,9 @@ fn start_visible_nth<'a>(
         _ => model
             .sorted_order()
             .iter()
-            .filter_map(|&sorted| {
-                let application = &model.applications()[sorted];
-                application_matches_category(application, category).then_some(application)
-            })
-            .nth(index),
+            .filter(|&&sorted| index_matches_category(model, sorted, category))
+            .nth(index)
+            .map(|&sorted| &model.applications()[sorted]),
     }
 }
 
@@ -424,6 +433,7 @@ pub fn start_program_row_at<'a>(
 }
 
 /// Per-slot selectability for the window of `count` rows starting at `first`: `false` for headers.
+/// One filtered pass produces the rows; the window is sliced from it, not looked up per slot.
 #[must_use]
 pub fn start_selectable_window(
     model: &StartModel,
@@ -432,11 +442,12 @@ pub fn start_selectable_window(
     first: usize,
     count: usize,
 ) -> Vec<bool> {
-    let total = start_program_row_count(model, category, query);
-    let end = first.saturating_add(count).min(total);
-    (first..end)
-        .filter_map(|index| start_program_row_at(model, category, query, index))
-        .map(|row| row.is_selectable())
+    let rows = start_visible_results(model, category, query);
+    let end = first.saturating_add(count).min(rows.len());
+    rows.get(first..end)
+        .unwrap_or_default()
+        .iter()
+        .map(|&application| ProgramRow::App(application).is_selectable())
         .collect()
 }
 
@@ -1088,5 +1099,60 @@ mod direct_access_tests {
             start_selectable_window(&model, StartCategory::All, "", 4, 5),
             Vec::<bool>::new()
         );
+    }
+
+    #[test]
+    fn one_pass_window_equals_the_per_slot_lookup_for_every_window() {
+        let model = catalog();
+        let categories = [
+            StartCategory::All,
+            StartCategory::Games,
+            StartCategory::Utilities,
+            StartCategory::Development,
+        ];
+        for category in categories {
+            for query in ["", "chess", "ar"] {
+                let total = start_program_row_count(&model, category, query);
+                for first in 0..=total + 1 {
+                    for count in 0..=total + 1 {
+                        let expected: Vec<bool> = (first..first.saturating_add(count).min(total))
+                            .filter_map(|index| {
+                                start_program_row_at(&model, category, query, index)
+                            })
+                            .map(|row| row.is_selectable())
+                            .collect();
+                        assert_eq!(
+                            start_selectable_window(&model, category, query, first, count),
+                            expected,
+                            "query {query:?} window {first}+{count}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_bucket_predicate_matches_the_category_oracle() {
+        let model = catalog();
+        let categories = [
+            StartCategory::All,
+            StartCategory::Development,
+            StartCategory::Games,
+            StartCategory::Graphics,
+            StartCategory::Internet,
+            StartCategory::Multimedia,
+            StartCategory::System,
+            StartCategory::Utilities,
+        ];
+        for category in categories {
+            for (index, application) in model.applications().iter().enumerate() {
+                assert_eq!(
+                    index_matches_category(&model, index, category),
+                    application_matches_category(application, category),
+                    "application {index}"
+                );
+            }
+        }
     }
 }

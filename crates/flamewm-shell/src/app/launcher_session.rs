@@ -181,7 +181,7 @@ impl ShellLoop {
             return Ok(());
         }
         let (id, name) = (application.id.clone(), application.name.clone());
-        self.launcher.note_launch(&id);
+        self.launcher.note_launch(&self.start_model, &id);
         // Launch feedback and the mutation go through the same path as Start.
         flamewm_shell::control_actions::enqueue_start_launch(
             self.dispatcher.as_ref(),

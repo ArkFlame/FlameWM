@@ -205,6 +205,8 @@ impl StartEntry {
                 .map(|value| value.to_lowercase())
                 .collect(),
             category: StartCategory::from_application(application),
+            bucket: bucket_for_application(application),
+            favorite: false,
         }
     }
 
@@ -383,7 +385,18 @@ impl StartModel {
             }
         }
         self.favorites = kept;
+        self.sync_favorite_flags();
         self.generation = fresh_generation();
+    }
+
+    /// Copies Favorites membership onto the per-entry flags (one list scan per application
+    /// per favorites change, instead of one per application per query).
+    fn sync_favorite_flags(&mut self) {
+        let favorites = &self.favorites;
+        for (entry, application) in self.entries.iter_mut().zip(&self.applications) {
+            let id = application.id.as_str();
+            entry.favorite = favorites.iter().any(|favorite| favorite == id);
+        }
     }
 
     #[must_use]
@@ -393,9 +406,14 @@ impl StartModel {
 
     /// Whether application `index` is listed in `category`, using the stored favorites.
     fn admits(&self, category: StartCategory, index: usize) -> bool {
-        let id = self.applications[index].id.as_str();
-        let favorite = self.favorites.iter().any(|favorite| favorite == id);
-        category.accepts(self.entries[index].category, favorite)
+        let entry = &self.entries[index];
+        category.accepts(entry.category, entry.favorite)
+    }
+
+    /// Presentation bucket of application `index` (cached per application at set build).
+    #[must_use]
+    pub fn bucket_at(&self, index: usize) -> StartBucket {
+        self.entries[index].bucket
     }
 
     /// Borrowed generation view: all applications in alpha order, no clone.
@@ -496,6 +514,7 @@ impl StartModel {
 
     fn rebuild(&mut self) {
         self.entries = self.applications.iter().map(StartEntry::build).collect();
+        self.sync_favorite_flags();
         self.sorted = sorted_indices(&self.entries);
         self.generation = fresh_generation();
     }
@@ -788,6 +807,40 @@ mod tests {
         model.set_favorites(vec!["ghost.desktop".into()]);
         assert_eq!(model.favorites().len(), 0);
         assert_eq!(model.category_view(StartCategory::Favorites).len(), 0);
+    }
+
+    #[test]
+    fn cached_favorite_flags_follow_set_favorites_and_application_replacement() {
+        let mut model = StartModel::new(vec![
+            named("calc.desktop", "Calculator", &["Utility"]),
+            named("gimp.desktop", "GIMP", &["Graphics"]),
+        ]);
+        model.set_favorites(vec!["gimp.desktop".into()]);
+        // Reordered replacement: the flags must follow the ids, not the old indices.
+        model.replace_applications(vec![
+            named("gimp.desktop", "GIMP", &["Graphics"]),
+            named("calc.desktop", "Calculator", &["Utility"]),
+        ]);
+        let names: Vec<&str> = model
+            .category_view(StartCategory::Favorites)
+            .iter()
+            .map(|app| app.name.as_str())
+            .collect();
+        assert_eq!(names, ["GIMP"]);
+        model.set_favorites(Vec::new());
+        assert_eq!(model.category_view(StartCategory::Favorites).len(), 0);
+    }
+
+    #[test]
+    fn cached_bucket_matches_bucket_for_application() {
+        let model = StartModel::new(vec![
+            named("calc.desktop", "Calculator", &["Utility"]),
+            named("gimp.desktop", "GIMP", &["Graphics"]),
+            named("odd.desktop", "Odd", &["Unknown"]),
+        ]);
+        for (index, application) in model.applications().iter().enumerate() {
+            assert_eq!(model.bucket_at(index), bucket_for_application(application));
+        }
     }
 
     #[test]

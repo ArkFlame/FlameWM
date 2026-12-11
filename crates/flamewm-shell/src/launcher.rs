@@ -155,12 +155,19 @@ impl LauncherState {
             .map(|&application| &applications[application])
     }
 
-    /// Records a launch so it leads the empty-query list.
-    pub fn note_launch(&mut self, id: &DesktopAppId) {
+    /// Records a launch so it leads the empty-query list. The order is rebuilt here, once, so the
+    /// next projection reads the cache instead of filtering the whole catalog again.
+    pub fn note_launch(&mut self, model: &StartModel, id: &DesktopAppId) {
         self.recent.retain(|recent| recent != id);
         self.recent.insert(0, id.clone());
         self.recent.truncate(RECENT_LIMIT);
-        self.order = None;
+        let indices = ordered_indices(model, &self.query, &self.recent);
+        self.count = indices.len();
+        self.order = Some(OrderCache {
+            generation: model.generation(),
+            query: self.query.clone(),
+            indices,
+        });
     }
 
     /// Result order for the current query. Uses the cache filled by `refresh` while the
@@ -632,23 +639,30 @@ mod tests {
         let model = model();
         let mut state = LauncherState::default();
         state.open(&model);
-        state.note_launch(&DesktopAppId::new("gamma.desktop"));
+        state.note_launch(&model, &DesktopAppId::new("gamma.desktop"));
         assert_eq!(state.app_at(&model, 0).unwrap().name, "Gamma Editor");
         assert_eq!(state.app_at(&model, 1).unwrap().name, "Alpha");
+        assert_eq!(
+            &*state.order(&model),
+            ordered_indices(&model, "", &state.recent).as_slice(),
+            "rebuilt cache equals an uncached filter"
+        );
+        assert_eq!(state.count(), model.applications().len());
     }
 
     #[test]
     fn launch_history_is_most_recent_first_and_bounded() {
+        let model = model();
         let mut state = LauncherState::default();
         for index in 0..(RECENT_LIMIT + 3) {
-            state.note_launch(&DesktopAppId::new(format!("app-{index}.desktop")));
+            state.note_launch(&model, &DesktopAppId::new(format!("app-{index}.desktop")));
         }
         assert_eq!(state.recent.len(), RECENT_LIMIT);
         assert_eq!(
             state.recent[0].as_str(),
             format!("app-{}.desktop", RECENT_LIMIT + 2)
         );
-        state.note_launch(&DesktopAppId::new("app-4.desktop"));
+        state.note_launch(&model, &DesktopAppId::new("app-4.desktop"));
         assert_eq!(state.recent[0].as_str(), "app-4.desktop");
         assert_eq!(
             state

@@ -87,17 +87,6 @@ pub(crate) enum MarqueeDamage {
     Whole,
 }
 
-impl MarqueeDamage {
-    /// Bounding union of the exact pieces, or `None` when there is nothing to paint.
-    #[must_use]
-    pub(crate) fn union(&self) -> Option<Piece> {
-        match self {
-            Self::Edges(pieces) => union(pieces),
-            Self::None | Self::Whole => None,
-        }
-    }
-}
-
 /// Positive-area intersection of `piece` with `output`; `None` when they do not overlap.
 #[must_use]
 pub(crate) fn clip_piece(piece: Piece, output: OutputRect) -> Option<Piece> {

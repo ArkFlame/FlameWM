@@ -152,14 +152,12 @@ impl RectSet {
 fn pick_join(rects: &[SceneRect]) -> Option<(usize, usize)> {
     let n = rects.len();
     let mut cheapest: Option<(i64, usize, usize)> = None;
-    for i in 0..n {
-        for j in i + 1..n {
-            if rects_overlap(rects[i], rects[j]) {
+    for (i, &a) in rects.iter().enumerate() {
+        for (j, &b) in rects.iter().enumerate().skip(i + 1) {
+            if rects_overlap(a, b) {
                 return Some((i, j));
             }
-            let added = rect_area(rect_union(rects[i], rects[j]))
-                - rect_area(rects[i])
-                - rect_area(rects[j]);
+            let added = rect_area(rect_union(a, b)) - rect_area(a) - rect_area(b);
             if cheapest.is_none_or(|(best, _, _)| added < best) {
                 cheapest = Some((added, i, j));
             }
@@ -383,7 +381,6 @@ impl State {
     /// Scene repaint whose changed region is known. `rect` is global physical space, and it must already
     /// include every pixel that can spill out of the changed element (shadow, blur halo). The paint then
     /// only has to reach the outputs the rect overlaps; see [`State::paint_scene_damage`].
-    #[allow(dead_code)] // Called by the tty/nested callers listed in docs/fusion/hunks/scene-damage.md.
     pub fn request_paint_in(&self, rect: SceneRect) {
         note_scene_damage(rect_damage(rect));
         self.request_paint_scoped();
@@ -1142,13 +1139,14 @@ pub(crate) const fn scene_paint_plan(refreshes_mirror: bool, damage: SceneDamage
     match (refreshes_mirror, damage) {
         (true, _) => ScenePaint::FullRedraw,
         (false, SceneDamage::Rect(rect)) => ScenePaint::Rect(rect),
+        (false, SceneDamage::Rects(_)) => ScenePaint::Full,
         (false, SceneDamage::Full) => ScenePaint::Full,
     }
 }
 
 #[cfg(test)]
 mod scene_paint_plan_tests {
-    use super::{SceneDamage, ScenePaint, scene_paint_plan};
+    use super::{RectSet, SceneDamage, ScenePaint, scene_paint_plan};
 
     const RECT: (i32, i32, i32, i32) = (1, 2, 3, 4);
 
@@ -1162,6 +1160,14 @@ mod scene_paint_plan_tests {
     fn pixel_only_invalidation_keeps_scoped_rect_or_full_paint() {
         assert_eq!(scene_paint_plan(false, SceneDamage::Rect(RECT)), ScenePaint::Rect(RECT));
         assert_eq!(scene_paint_plan(false, SceneDamage::Full), ScenePaint::Full);
+    }
+
+    #[test]
+    fn pixel_only_multi_rect_damage_takes_full_paint() {
+        let mut set = RectSet::empty();
+        set.insert((0, 0, 1, 1));
+        set.insert((10, 10, 1, 1));
+        assert_eq!(scene_paint_plan(false, SceneDamage::Rects(set)), ScenePaint::Full);
     }
 }
 
