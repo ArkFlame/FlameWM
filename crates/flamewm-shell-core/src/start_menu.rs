@@ -180,6 +180,11 @@ struct StartEntry {
     keywords: Vec<String>,
     categories: Vec<String>,
     category: StartCategory,
+    /// Presentation bucket, computed once per application (`bucket_for_application`).
+    bucket: StartBucket,
+    /// Whether the application is in the stored Favorites list; kept in sync by
+    /// `rebuild` and `set_favorites` so `admits` never scans the list.
+    favorite: bool,
 }
 
 impl StartEntry {

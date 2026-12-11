@@ -104,6 +104,15 @@ impl LockState for LockWatch {
     }
 }
 
+/// Most request-map entries one session may hold. A healthy session holds two (Create, Select),
+/// so the cap only limits a caller that keeps sending calls against one session.
+pub const MAX_REQUESTS_PER_SESSION: usize = 4;
+
+/// True while a session holding `held` request entries may record one more.
+pub fn request_slot_free(held: usize) -> bool {
+    held < MAX_REQUESTS_PER_SESSION
+}
+
 /// The ScreenCast surface: one session table, keyed by handle and bound to the caller's bus name,
 /// plus the consent source every start asks and the stream owner that holds each started
 /// session's stream.
@@ -214,6 +223,15 @@ impl Backend {
         self.requests
             .retain(|_, (owner, session)| table.phase(session, owner).is_some());
         stopped
+    }
+
+    /// Request entries currently held for `session`. A session holds its CreateSession request
+    /// and at most one SelectSources request; a repeat is refused before it reaches the table.
+    fn requests_for(&self, session: &str) -> usize {
+        self.requests
+            .values()
+            .filter(|(_, held)| held.as_str() == session)
+            .count()
     }
 
     /// Ends one session of `owner` and its stream. False when the handle was not live for `owner`.
@@ -384,6 +402,9 @@ impl Backend {
         };
         let request = (&**request).to_owned();
         let session = (&**session).to_owned();
+        if !request_slot_free(self.requests_for(&session)) {
+            return refuse("SelectSources", "too many requests for this session");
+        }
         let parsed = select_opts(options);
         let result = parsed.and_then(|opts| self.table.select(&session, owner, opts));
         match result {
@@ -1042,6 +1063,51 @@ mod owner_tests {
         ));
         assert!(backend.streams.contains(&session));
         assert!(destroyed.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn repeated_select_on_a_selected_session_records_no_request() {
+        let mut backend = Backend::new();
+        let Answer::Created(session) = backend.create(OWNER, &create_items("org.example.Twice"))
+        else {
+            panic!("create must succeed");
+        };
+        assert_eq!(
+            backend.select(OWNER, &select_call_items(&session)),
+            Answer::Ok
+        );
+        let held = backend.requests.len();
+        assert!(matches!(
+            backend.select(OWNER, &select_call_items(&session)),
+            Answer::Error { .. }
+        ));
+        assert_eq!(backend.requests.len(), held);
+    }
+
+    #[test]
+    fn request_cap_refuses_select_once_the_session_is_full() {
+        assert!(request_slot_free(0));
+        assert!(request_slot_free(MAX_REQUESTS_PER_SESSION - 1));
+        assert!(!request_slot_free(MAX_REQUESTS_PER_SESSION));
+
+        let mut backend = Backend::new();
+        let Answer::Created(session) = backend.create(OWNER, &create_items("org.example.Cap"))
+        else {
+            panic!("create must succeed");
+        };
+        for n in 0..MAX_REQUESTS_PER_SESSION {
+            let path = format!("/org/freedesktop/portal/desktop/request/fill{n}");
+            backend
+                .requests
+                .insert(path, (OWNER.to_owned(), session.clone()));
+        }
+        let held = backend.requests.len();
+        assert!(matches!(
+            backend.select(OWNER, &select_call_items(&session)),
+            Answer::Error { .. }
+        ));
+        assert_eq!(backend.requests.len(), held);
+        assert!(backend.table.phase(&session, OWNER).is_some());
     }
 
     #[test]
