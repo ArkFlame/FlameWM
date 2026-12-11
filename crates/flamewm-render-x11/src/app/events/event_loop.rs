@@ -415,6 +415,9 @@ impl X11App {
                     // SAFETY: The discriminator identifies XCrossingEvent in this match arm.
                     let crossing = unsafe { event.xcrossing };
                     self.pointer_pos = None;
+                    // A queued hover enter must reach its owner before the leave, or it would fire
+                    // after the pointer left and leave a stuck highlight. UNBUILT (V18).
+                    self.flush_pending_hover(document, on_action, &mut buffers)?;
                     let left = self.interaction.hover.take();
                     self.set_cursor(CursorKind::Default);
                     if let Some(index) = left {

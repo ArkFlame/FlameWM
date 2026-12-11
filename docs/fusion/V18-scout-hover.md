@@ -1,0 +1,11 @@
+# V18 scout: taskbar hover and Start menu (static, UNVERIFIED; saved by the integrator from the scout's reply)
+
+- F1 (main cost, medium-high): dock hover-scale writes position/size on two icon nodes (`crates/flamewm-shell/src/app/dock.rs:1280-1282, 1358-1363`), bumping the revision so `input_only` is false (`flamewm-render-x11/src/app/render/frame.rs:96`); `region_paint` is on only for Desktop/PopupMenu/DropdownMenu (`app/mod.rs:878-881`), the dock is `SurfaceRole::Dock`, so each hover repaints the whole dock window. Fix: treat geometry-only hover writes as interaction-only, or add Dock to the region-paint roles behind a test (`damage_plan.rs:5-8` records earlier region bugs; dock is ARGB). Also check `render-core/src/model/geometry.rs:73` (flow children force relayout). UNVERIFIED estimate.
+- F2: Hover dispatched on every motion (`HOVER_OWNERS_TRACK_POSITION = true`, `render-x11/src/app/events/event_loop.rs:359-373, 861-867`); makes one owner dispatch and one wake per motion; make the flag per owner (radial wheel and terminal need it).
+- F3 (race, correctness): a queued `pending_hover` enter survives LEAVE_NOTIFY (`event_loop.rs:414-436`) and fires after the pointer left (`retest_hover_after_paint`, `render/frame.rs:105-128`), leaving a stuck highlight. Fix: flush pending hover at the top of the LEAVE_NOTIFY arm.
+- F4: `HoverChange::then` can emit a spurious leave (`flamewm-render-core/src/hover.rs:24-29`).
+- F5: Start hover-note invalidation documented but `cancel_hover` has no production caller (`shell/src/async_projection/start_view.rs:207-232`); wire it in `end_start_session` (`app/control.rs:104-107`) and the outside-hover branch (`event_router/route.rs:578-580`). Unverified whether a flyout fails to reopen.
+- F6: Start row highlight clears the old row on the right surface and the category rail has no hover ghost in source; keyboard and hover share one `start_selection` and one style (design gap, not a ghost cause found).
+- F7: drag-hover arms and wakes on every Over (`event_router/file_drag_hover.rs:52`); arm only on key change (low).
+- F8: dock label change may paint twice (`app/dock.rs:778-866`); unverified.
+- The user's ghost fill/outline in the Start menu was NOT explained statically.
