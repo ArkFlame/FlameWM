@@ -175,7 +175,7 @@ fn lock_on(
     let reactor_wakes = Rc::new(Cell::new(0));
     let clock_due = Rc::new(Cell::new(false));
     let safety_due = Rc::new(Cell::new(false));
-    let visibility_seen = Rc::new(Cell::new(None::<bool>));
+    let visibility_inbox = Rc::new(RefCell::new(Vec::<(SurfaceHandle, bool)>::new()));
     let mut lock = LockLoop {
         waker,
         surfaces,
@@ -207,7 +207,8 @@ fn lock_on(
         reactor_wakes: Rc::clone(&reactor_wakes),
         clock_due: Rc::clone(&clock_due),
         safety_due: Rc::clone(&safety_due),
-        visibility_seen: Rc::clone(&visibility_seen),
+        visibility_inbox: Rc::clone(&visibility_inbox),
+        obscured_windows: Vec::new(),
         obscured: false,
         saver_deadline: None,
         wakes: WakeBookkeeping::default(),
@@ -287,8 +288,11 @@ fn lock_on(
         move |event, _runtime| {
             // The window's VisibilityNotify verdict is server state, not user input: it must not
             // wake a dark display or reset the idle clock. The next tick applies it.
+            // Each lock window reports its own verdict; the inbox keeps them keyed by handle.
             if let Some(obscured) = surface_visibility(&event) {
-                visibility_seen.set(Some(obscured));
+                visibility_inbox
+                    .borrow_mut()
+                    .push((event.surface, obscured));
                 return Ok(());
             }
             // Power icons, the confirm strip and the Other list are action nodes; only
@@ -387,9 +391,11 @@ struct LockLoop {
     /// One-shot reactor deadline for the next screensaver phase change; set after the
     /// reactor exists. `None` means no phase change is pending.
     saver_deadline: Option<WakeDeadline>,
-    /// Latest VisibilityNotify verdict (`Some(true)` obscured) from the event callback, taken by the next tick.
-    visibility_seen: Rc<Cell<Option<bool>>>,
-    /// The lock window is fully obscured. Ribbons frames stop while it is set; see `set_obscured`.
+    /// VisibilityNotify verdicts `(window, obscured)` from the event callback, drained by the next tick.
+    visibility_inbox: Rc<RefCell<Vec<(SurfaceHandle, bool)>>>,
+    /// Latest verdict per lock window, pruned to the live window set; see `apply_visibility`.
+    obscured_windows: Vec<(SurfaceHandle, bool)>,
+    /// Every lock window is fully obscured. Ribbons frames stop while it is set; see `set_obscured`.
     obscured: bool,
     wakes: WakeBookkeeping,
     /// Last grab/stacking safety-net pass; see [`HOUSEKEEPING`].

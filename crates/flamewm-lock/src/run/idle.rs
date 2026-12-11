@@ -81,7 +81,7 @@ impl LockLoop {
         }
     }
 
-    /// Records whether the lock window is fully obscured. While obscured the frame cadence is
+    /// Records whether every lock window is fully obscured. While obscured the frame cadence is
     /// parked: the reactor gets no frame wake and no frame is rendered into a hidden window. The
     /// screensaver phase timers are unaffected, so DisplayOff still arrives on schedule. On uncover
     /// the next frame is due at once, so the first frame after the uncover is a catch-up frame.
@@ -96,6 +96,42 @@ impl LockLoop {
             self.next_frame = now;
             self.frame_pacer.set_running(true);
         }
+    }
+
+    /// Folds queued VisibilityNotify verdicts into the per-window table, drops windows that are no
+    /// longer lock windows, and parks the cadence only when ALL lock windows (the full-root coverage
+    /// window included) are fully obscured. A window with no verdict counts as visible, so an
+    /// unknown window never parks the cadence. One visible monitor keeps Ribbons running.
+    pub(super) fn apply_visibility(&mut self, verdicts: Vec<(SurfaceHandle, bool)>, now: Instant) {
+        for (handle, obscured) in verdicts {
+            match self
+                .obscured_windows
+                .iter()
+                .position(|(seen, _)| *seen == handle)
+            {
+                Some(index) => self.obscured_windows[index].1 = obscured,
+                None => self.obscured_windows.push((handle, obscured)),
+            }
+        }
+        let windows = self.lock_window_handles();
+        self.obscured_windows
+            .retain(|(handle, _)| windows.contains(handle));
+        let all_obscured = !windows.is_empty()
+            && windows.iter().all(|window| {
+                self.obscured_windows
+                    .iter()
+                    .any(|(seen, obscured)| seen == window && *obscured)
+            });
+        self.set_obscured(all_obscured, now);
+    }
+
+    /// Every window the lock owns: the coverage window and each output window.
+    fn lock_window_handles(&self) -> Vec<SurfaceHandle> {
+        self.fallback
+            .iter()
+            .chain(self.surfaces.iter())
+            .map(|surface| surface.handle)
+            .collect()
     }
 
     /// Renders the next Ribbons frame into the background when one is due.

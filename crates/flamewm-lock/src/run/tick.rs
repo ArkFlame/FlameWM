@@ -67,12 +67,13 @@ impl LockLoop {
         {
             self.apply_display_snapshot(runtime, &snapshot);
         }
-        // A rebuilt surface set is new windows whose visibility is not known yet. The old verdict
-        // described destroyed windows, so drop it; otherwise a latched "obscured" parks the
-        // Ribbons cadence on the new windows until some unrelated uncover arrives.
+        // A rebuilt surface set is new windows whose visibility is not known yet. The old verdicts
+        // described destroyed windows, so drop them; otherwise a latched "obscured" parks the
+        // Ribbons cadence on the new windows until some unrelated uncover arrives. Verdicts already
+        // queued in the inbox are kept: they are applied below and pruned to the live window set.
         let handles_now: Vec<_> = self.surfaces.iter().map(|surface| surface.handle).collect();
         if handles_now != handles_before {
-            self.visibility_seen.set(None);
+            self.obscured_windows.clear();
             self.set_obscured(false, now);
         }
         self.sync_live_settings(runtime);
@@ -135,8 +136,9 @@ impl LockLoop {
             crate::document::release_wallpaper_caches();
             return Ok(());
         }
-        if let Some(obscured) = self.visibility_seen.take() {
-            self.set_obscured(obscured, now);
+        let verdicts = std::mem::take(&mut *self.visibility_inbox.borrow_mut());
+        if !verdicts.is_empty() {
+            self.apply_visibility(verdicts, now);
         }
         self.settle_display();
         self.sync_ui_visibility(runtime);
@@ -175,7 +177,7 @@ impl LockLoop {
             || !control.is_empty()
             || self.pending_root_geometry.is_some()
             || self.pending_display_snapshot.is_some()
-            || self.visibility_seen.get().is_some()
+            || !self.visibility_inbox.borrow().is_empty()
             || self.pending_auth_success
             || self.background_stale
             || self.display_on_pending
