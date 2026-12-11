@@ -51,11 +51,35 @@ pub(super) fn desktop_names_match(names: &[u8], count: usize) -> bool {
     rest.is_empty()
 }
 
-/// Mapping a frame is necessary only when workspace membership changes its
-/// actual visibility. In particular, a minimized frame remains unmapped when
-/// moved, and a hidden frame must not accumulate unmatched `ignore_unmap` counts.
+/// Mapping a frame is necessary only when its server-side state differs from the wanted one.
+/// `before` is `ManagedClient::frame_mapped` (what the WM last requested), never the
+/// workspace-derived visibility, which is false mid-flight while the frame is still mapped.
+/// A hidden frame must not accumulate unmatched `ignore_unmap` counts.
 pub(super) fn frame_visibility_delta(before: bool, after: bool) -> Option<bool> {
     (before != after).then_some(after)
+}
+
+#[cfg(test)]
+mod frame_mapped_delta_tests {
+    use super::frame_visibility_delta;
+
+    #[test]
+    fn mapped_frame_hidden_by_workspace_is_unmapped_once() {
+        assert_eq!(frame_visibility_delta(true, false), Some(false));
+    }
+
+    #[test]
+    fn mid_flight_unmapped_frame_is_not_unmapped_again() {
+        // A minimize flight already unmapped the frame, so visibility is false but
+        // `frame_mapped` is false too: no second unmap, no stale ignore count.
+        assert_eq!(frame_visibility_delta(false, false), None);
+    }
+
+    #[test]
+    fn unmapped_frame_that_becomes_visible_is_mapped() {
+        // A restore that lands mid-flight: the frame is unmapped, the target is visible.
+        assert_eq!(frame_visibility_delta(false, true), Some(true));
+    }
 }
 
 /// Windows need re-publishing only when a client's visibility flipped across a

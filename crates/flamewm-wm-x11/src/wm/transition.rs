@@ -118,8 +118,11 @@ impl<C: Connection> Wm<'_, C> {
         };
         if effect == Effect::Minimize && !hidden {
             // The overlay now shows the window; hide the real frame (counted like minimize does).
-            if let Some(state) = self.clients.get_mut(&client) {
+            if let Some(state) = self.clients.get_mut(&client)
+                && state.frame_mapped
+            {
                 state.ignore_unmap = state.ignore_unmap.saturating_add(1);
+                state.frame_mapped = false;
                 let frame = state.frame;
                 self.conn.unmap_window(frame)?;
             }
@@ -169,6 +172,16 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
+    /// Maps a frame that a flight unmapped for its backdrop snapshot, recording the new state.
+    fn map_frame_for_flight(&mut self, client: Window) -> Result<(), ReplyError> {
+        if let Some(state) = self.clients.get_mut(&client) {
+            let frame = state.frame;
+            state.frame_mapped = true;
+            self.conn.map_window(frame)?;
+        }
+        Ok(())
+    }
+
     /// Releases the overlay and applies `effect`'s end state exactly once.
     pub(super) fn finish_transition(
         &mut self,
@@ -194,9 +207,7 @@ impl<C: Connection> Wm<'_, C> {
             Effect::Maximize | Effect::Unmaximize => {
                 if hidden {
                     // The frame was unmapped for the backdrop snapshot; show it again.
-                    if let Some(frame) = self.clients.get(&client).map(|state| state.frame) {
-                        self.conn.map_window(frame)?;
-                    }
+                    self.map_frame_for_flight(client)?;
                 }
                 self.commit_maximize(client)?;
                 self.linger_overlay(client, flight);
@@ -205,9 +216,7 @@ impl<C: Connection> Wm<'_, C> {
             Effect::Open => {
                 if hidden {
                     // The frame was unmapped for the backdrop snapshot; show it again.
-                    if let Some(frame) = self.clients.get(&client).map(|state| state.frame) {
-                        self.conn.map_window(frame)?;
-                    }
+                    self.map_frame_for_flight(client)?;
                 }
                 self.linger_overlay(client, flight);
                 Ok(())

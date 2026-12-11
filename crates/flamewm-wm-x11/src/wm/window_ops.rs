@@ -228,7 +228,7 @@ impl<C: Connection> Wm<'_, C> {
         client: Window,
         hidden: bool,
     ) -> Result<(), ReplyError> {
-        let frame = {
+        {
             let Some(state) = self.clients.get_mut(&client) else {
                 return Ok(());
             };
@@ -236,13 +236,12 @@ impl<C: Connection> Wm<'_, C> {
                 return Ok(());
             }
             state.minimized = true;
-            if !hidden {
+            // A frame still mapped here (not hidden by a flight) gets exactly one unmap, counted.
+            if !hidden && state.frame_mapped {
                 state.ignore_unmap = state.ignore_unmap.saturating_add(1);
+                state.frame_mapped = false;
+                self.conn.unmap_window(state.frame)?;
             }
-            state.frame
-        };
-        if !hidden {
-            self.conn.unmap_window(frame)?;
         }
         self.set_wm_state(client, WM_STATE_ICONIC)?;
         self.mark_windows();
@@ -292,6 +291,7 @@ impl<C: Connection> Wm<'_, C> {
                 return Ok(());
             };
             state.minimized = false;
+            state.frame_mapped = true;
             state.frame
         };
         // Mapping the frame produces no UnmapNotify, so no ignore count is added here.

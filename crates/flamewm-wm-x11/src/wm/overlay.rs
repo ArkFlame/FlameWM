@@ -64,15 +64,22 @@ impl<C: Connection> Wm<'_, C> {
         // there. Its backdrop is the desktop frame, which never holds the frame, so nothing waits
         // for the unmap; the overlay is mapped above the frame anyway.
         // Restore needs no hide: its frame is already unmapped while minimized.
+        // Only a frame the WM currently maps is unmapped here: an unmap of an unmapped frame
+        // gets no UnmapNotify, so its ignore count would never be consumed.
         let hide = !renderer.borrow().warp_argb_usable()
             && matches!(
                 effect,
                 Effect::Minimize | Effect::Maximize | Effect::Unmaximize | Effect::Open
-            );
+            )
+            && self
+                .clients
+                .get(&client)
+                .is_some_and(|state| state.frame_mapped);
         if hide {
             self.conn.unmap_window(frame).map_err(|e| e.to_string())?;
             if let Some(state) = self.clients.get_mut(&client) {
                 state.ignore_unmap = state.ignore_unmap.saturating_add(1);
+                state.frame_mapped = false;
             }
             self.conn.flush().map_err(|e| e.to_string())?;
         }
@@ -134,6 +141,9 @@ impl<C: Connection> Wm<'_, C> {
             Err(error) => {
                 if hide {
                     let _ = self.conn.map_window(frame);
+                    if let Some(state) = self.clients.get_mut(&client) {
+                        state.frame_mapped = true;
+                    }
                 }
                 return Err(error);
             }
@@ -150,6 +160,9 @@ impl<C: Connection> Wm<'_, C> {
         if let Err(error) = overlay.paint(animation::overlay_t(0.0, mirrored)) {
             if hide {
                 let _ = self.conn.map_window(frame);
+                if let Some(state) = self.clients.get_mut(&client) {
+                    state.frame_mapped = true;
+                }
             }
             return Err(error);
         }

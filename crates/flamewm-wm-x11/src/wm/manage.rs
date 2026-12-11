@@ -596,6 +596,7 @@ impl<C: Connection> Wm<'_, C> {
             minimized: false,
             sticky: false,
             ignore_unmap: 1,
+            frame_mapped: false,
             kind,
             hover_control: None,
             decoration,
@@ -678,6 +679,9 @@ impl<C: Connection> Wm<'_, C> {
             }
         }
         self.conn.map_window(frame)?;
+        if let Some(state) = self.clients.get_mut(&window) {
+            state.frame_mapped = true;
+        }
         self.mark_windows();
         self.publish_client_list()?;
         let recent_input = self.focus_guard.recent_input(std::time::Instant::now());

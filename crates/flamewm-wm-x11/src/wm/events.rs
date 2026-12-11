@@ -465,6 +465,9 @@ impl<C: Connection> Wm<'_, C> {
             if let Some(client) = self.clients.get(&event.window) {
                 self.conn.map_window(client.frame)?;
             }
+            if let Some(state) = self.clients.get_mut(&event.window) {
+                state.frame_mapped = true;
+            }
             self.publish_client_list()?;
             return Ok(());
         }
@@ -662,10 +665,9 @@ impl<C: Connection> Wm<'_, C> {
                 && let Some(state) = self.clients.get_mut(&window)
                 && state.workspace != target
             {
-                let was_visible = state.visible_on(self.current_workspace);
                 state.workspace = target;
                 self.mark_windows();
-                self.sync_client_visibility(window, was_visible)?;
+                self.sync_client_visibility(window)?;
             }
             return Ok(());
         }

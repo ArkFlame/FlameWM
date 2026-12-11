@@ -49,6 +49,9 @@ pub struct ManagedClient {
     /// Edge-tile resize result for a snapped client; valid only while the placement still matches.
     pub snap_resize: Option<SnapResize>,
     pub ignore_unmap: u8,
+    /// Whether the WM last sent the frame a map (true) or an unmap (false) request. This is the
+    /// real server-side state, not the workspace or minimize state, which lags mid-flight.
+    pub frame_mapped: bool,
     pub kind: WindowKind,
     /// All-control hover target: `Some` when the pointer is inside the
     /// titlebar over a control button, else `None`. Motion feeds it;
@@ -214,6 +217,7 @@ mod tests {
             minimized: false,
             sticky: false,
             ignore_unmap: 0,
+            frame_mapped: false,
             kind: WindowKind::Normal,
             hover_control: None,
             decoration: Decoration::Server,
