@@ -395,3 +395,6 @@ desktop_backdrop crop runs once per popup first show (not per repaint), Vec is m
 ## Event loop (a0fec6de40f20d048) UNBUILT
 window_backdrop.rs: ConfigureKey(x,y,w,h,above) + configure_requires_refresh(prev,new) + WindowBackdropState.last_configure; event_loop.rs ConfigureNotify marks stale/refresh only on key change (first always); release reuses first hit_test only when no dispatch ran; hover_dispatch_needed + HOVER_OWNERS_TRACK_POSITION=true (behavior identical, item 4 NOT reduced: needs a per-owner position-sensitivity flag). Unverified: whether the backdrop depends on stacking (above included conservatively); window_backdrop.rs 31 KB only partly read.
 ## Dispatched: cross-review abb2364f41f6d8897, wm-x11/platform scout ad1f55a0aa38d09a8, HANDOFF/CHECKPOINT docs a23ab2a4d64f77a9d.
+
+## X11 zoom early-out (a737583612e9520d9) UNBUILT
+wm-x11 zoom_transform.rs: IDENTITY/is_identity/needs_apply(level,last_sent_identity,force); apply() returns early at level 1.0 once identity was sent (skips get_geometry + query_pointer every reactor turn), clears LAST on that path; return to 1.0 sends identity once; 5 tests. No geometry cache at zoom!=1.0 (unsafe without ConfigureNotify hook). Scout ad1f55a0aa38d09a8 ranks 3-5 writers a4479293bc3360c11 (pointer queries), a38550f738a16ed22 (desktop metadata echo + geometry cookies) running.
