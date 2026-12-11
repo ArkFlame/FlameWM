@@ -7,3 +7,7 @@ mod.rs: out_path from verdict_for_image so oversize HW cursor falls to Software 
 
 ## V15-002 desktop hidden-write gate (native a8c7cd7bb878ffa1e) UNBUILT
 rename_hidden_written/drag_ghost_hidden_written on DesktopState (state.rs); closed-state visible(false) writes in rename.rs/drag.rs skip when already hidden; flags clear on open/show, start false; predicate hidden_write_due in refresh.rs + 2 tests. sync_rename_editor now takes &mut DesktopState (callers already pass &mut). Scope widened to state.rs and widgets/paint_test.rs. Risk: document rebuild paths must clear the flags (writer checked construction only; re-verify on first build).
+
+## V15-003 lock relaunch race (native a68d7a3ae8eb7faf9) UNBUILT
+drm/init.rs: pure lock_poll_decision (KeepPolling/Relaunch/Stop); exit latched (take_exited clears on read) so a reaper exit before surface teardown no longer drops the relaunch; relaunch only when surface gone + allowed; stops on unlock (client not killed); parse_lock_on_sleep doc restored; 5 tests. From Terra review mxict2dd-ceea19 (2 more behavior findings + 1 scope mismatch not recovered: re-read its log).
+## V15 Terra scouts done: render/state (mxick3zb), shell idle (mxicp717), screenshot (mxicp8v1), text/cache (mxicqxrf), xwayland (mxicqy14). Writers running: dock_backdrop mxicuzs3, render/mod mxicv1u2, xwayland mxicv3w0, widgets-proc mxicvlc9, screenshot-buf mxicvne9.

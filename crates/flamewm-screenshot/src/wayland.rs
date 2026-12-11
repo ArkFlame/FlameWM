@@ -502,15 +502,29 @@ fn read_region_with(
     let total = row_bytes * rect.h as usize;
     buf.clear();
     buf.resize(total, 0);
-    for row in 0..rect.h {
-        let offset = region_row_offset(stride, height, rect.x as u32, rect.y as u32, row, y_invert);
-        let at = row as usize * row_bytes;
-        let dst = &mut buf[at..at + row_bytes];
-        read_at(&mut *dst, offset)?;
-        for pixel in dst.as_chunks_mut::<BPP>().0.iter_mut() {
-            pixel.swap(0, 2);
-            pixel[3] = 0xff;
+    if row_bytes == stride {
+        let first = if y_invert { rect.h - 1 } else { 0 };
+        let offset = region_row_offset(stride, height, rect.x as u32, rect.y as u32, first, y_invert);
+        read_at(&mut buf, offset)?;
+        if y_invert {
+            for row in 0..rect.h as usize / 2 {
+                let opposite = (rect.h as usize - 1 - row) * row_bytes;
+                let (before, after) = buf.split_at_mut(opposite);
+                before[row * row_bytes..(row + 1) * row_bytes]
+                    .swap_with_slice(&mut after[..row_bytes]);
+            }
         }
+    } else {
+        for row in 0..rect.h {
+            let offset =
+                region_row_offset(stride, height, rect.x as u32, rect.y as u32, row, y_invert);
+            let at = row as usize * row_bytes;
+            read_at(&mut buf[at..at + row_bytes], offset)?;
+        }
+    }
+    for pixel in buf.as_chunks_mut::<BPP>().0.iter_mut() {
+        pixel.swap(0, 2);
+        pixel[3] = 0xff;
     }
     Ok(Image {
         width: rect.w,
@@ -776,6 +790,12 @@ mod tests {
             },
             Rect {
                 x: 0,
+                y: 1,
+                w: 5,
+                h: 3,
+            },
+            Rect {
+                x: 0,
                 y: 3,
                 w: 5,
                 h: 1,
@@ -811,6 +831,57 @@ mod tests {
                 assert_eq!((read.width, read.height), (expected.width, expected.height));
                 assert_eq!(read.rgba, expected.rgba, "{rect:?} invert={y_invert}");
                 spare = read.rgba;
+            }
+        }
+    }
+
+    #[test]
+    fn region_reads_batch_only_contiguous_rows() {
+        let frame: Vec<u8> = (0..80).collect();
+        for y_invert in [false, true] {
+            for (rect, expected_reads) in [
+                (
+                    Rect {
+                        x: 0,
+                        y: 1,
+                        w: 5,
+                        h: 2,
+                    },
+                    1,
+                ),
+                (
+                    Rect {
+                        x: 1,
+                        y: 1,
+                        w: 3,
+                        h: 2,
+                    },
+                    2,
+                ),
+            ] {
+                let mut reads = 0;
+                let image = read_region_with(
+                    |dst, offset| {
+                        reads += 1;
+                        let start = offset as usize;
+                        dst.copy_from_slice(&frame[start..start + dst.len()]);
+                        Ok(())
+                    },
+                    (5, 4),
+                    rect,
+                    Vec::new(),
+                    y_invert,
+                )
+                .unwrap();
+                let expected = Image {
+                    width: 5,
+                    height: 4,
+                    rgba: xrgb_to_rgba(&frame, 5, 4, y_invert).unwrap(),
+                }
+                .crop(rect)
+                .unwrap();
+                assert_eq!(reads, expected_reads);
+                assert_eq!(image.rgba, expected.rgba);
             }
         }
     }

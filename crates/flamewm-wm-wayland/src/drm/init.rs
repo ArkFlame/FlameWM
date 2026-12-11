@@ -736,20 +736,51 @@ fn finish_sleep_quiesce(session_drm: &Rc<RefCell<Drm>>, sleep_quiesced: &std::ce
     session_drm.borrow().session.release_sleep_inhibitor();
 }
 
-/// Parses `FLAMEWM_LOCK_ON_SLEEP`. Only an explicit affirmative enables it; anything else, including
-/// unset, keeps the lock-before-suspend policy off. Pure, so the parsing is tested without the env.
-#[must_use]
 /// A tracked lock client: its exit flag, the plan to relaunch it, and launch instants.
+/// `exit_latched` keeps an exit seen once, because `take_exited` clears the reaper flag on read.
 #[derive(Default)]
 struct LockRelaunch {
     handle: Option<crate::session_lock::LockSpawnHandle>,
     command: Option<crate::session_lock::LockCommand>,
     history: Vec<Instant>,
     timer_armed: bool,
+    exit_latched: bool,
 }
 
 /// Poll period for a live lock-client handle: one atomic load per tick.
 const LOCK_RELAUNCH_POLL: Duration = Duration::from_millis(250);
+
+/// What one poll tick does. Pure so the decision is tested without a Wayland state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockPollDecision {
+    /// Keep the timer alive: client still running, or exited while its surface is not yet torn down.
+    KeepPolling,
+    /// Client exited, session still locked, no lock surface left, and the limit allows another launch.
+    Relaunch,
+    /// Stop polling and drop the handle: unlocked, or exited with no relaunch allowed.
+    Stop,
+}
+
+/// Decides one poll tick. Unlock always stops. An exit is only acted on once the lock surface is gone,
+/// because Wayland tears the dead client's surface down after the reaper reports the exit.
+fn lock_poll_decision(
+    exit_latched: bool,
+    session_locked: bool,
+    lock_surface_present: bool,
+    relaunch_allowed: bool,
+) -> LockPollDecision {
+    if !session_locked {
+        return LockPollDecision::Stop;
+    }
+    if !exit_latched || lock_surface_present {
+        return LockPollDecision::KeepPolling;
+    }
+    if relaunch_allowed {
+        LockPollDecision::Relaunch
+    } else {
+        LockPollDecision::Stop
+    }
+}
 
 /// Spawns `command` tracked so its exit is seen, and arms the poll timer while the handle is live.
 fn track_lock_spawn(
@@ -764,6 +795,7 @@ fn track_lock_spawn(
         r.handle = Some(handle);
         r.command = Some(command);
         r.history.push(now);
+        r.exit_latched = false;
     }
     arm_lock_relaunch_timer(relaunch, loop_handle);
 }
@@ -787,45 +819,61 @@ fn arm_lock_relaunch_timer(relaunch: &Rc<RefCell<LockRelaunch>>, loop_handle: &L
     }
 }
 
-/// One poll tick. Relaunches the same plan only while still locked with no lock surface and inside the
-/// limit; otherwise drops the handle and stops polling. Never unlocks.
+/// One poll tick. Latches the client's exit, then applies [`lock_poll_decision`]. Relaunches the same
+/// plan only once the lock surface is gone and the limit allows it. Never unlocks.
 fn poll_lock_relaunch(
     relaunch: &RefCell<LockRelaunch>,
     state: &mut State,
 ) -> smithay::reexports::calloop::timer::TimeoutAction {
     use smithay::reexports::calloop::timer::TimeoutAction;
     let mut r = relaunch.borrow_mut();
-    let Some(exited) = r.handle.as_ref().map(|h| h.take_exited()) else {
+    let Some(exited_now) = r.handle.as_ref().map(|h| h.take_exited()) else {
         r.timer_armed = false;
         return TimeoutAction::Drop;
     };
-    if !exited {
-        return TimeoutAction::ToDuration(LOCK_RELAUNCH_POLL);
-    }
+    r.exit_latched |= exited_now;
     let now = Instant::now();
-    let locked_bare = state.session_locked && state.lock_surface().is_none();
     r.history
         .retain(|at| now.saturating_duration_since(*at) < crate::session_lock::RELAUNCH_WINDOW);
-    if locked_bare && crate::session_lock::relaunch_allowed(&r.history, now) {
-        if let Some(command) = r.command.clone() {
-            eprintln!(
-                "flamewm-wayland: lock client exited while locked detail=relaunch attempt={}",
-                r.history.len() + 1
-            );
-            r.handle = Some(crate::session_lock::spawn_lock_client_tracked(command));
-            r.history.push(now);
-            return TimeoutAction::ToDuration(LOCK_RELAUNCH_POLL);
+    let allowed = crate::session_lock::relaunch_allowed(&r.history, now);
+    let surface_present = state.lock_surface().is_some();
+    let decision = lock_poll_decision(r.exit_latched, state.session_locked, surface_present, allowed);
+    match decision {
+        LockPollDecision::KeepPolling => TimeoutAction::ToDuration(LOCK_RELAUNCH_POLL),
+        LockPollDecision::Relaunch => match r.command.clone() {
+            Some(command) => {
+                eprintln!(
+                    "flamewm-wayland: lock client exited while locked detail=relaunch attempt={}",
+                    r.history.len() + 1
+                );
+                r.handle = Some(crate::session_lock::spawn_lock_client_tracked(command));
+                r.history.push(now);
+                r.exit_latched = false;
+                TimeoutAction::ToDuration(LOCK_RELAUNCH_POLL)
+            }
+            None => stop_lock_relaunch(&mut r),
+        },
+        LockPollDecision::Stop => {
+            if state.session_locked && r.exit_latched && !surface_present {
+                eprintln!("flamewm-wayland: lock client exited while locked detail=relaunch_limit");
+            }
+            stop_lock_relaunch(&mut r)
         }
     }
-    if locked_bare {
-        eprintln!("flamewm-wayland: lock client exited while locked detail=relaunch_limit");
-    }
-    r.handle = None;
-    r.command = None;
-    r.timer_armed = false;
-    TimeoutAction::Drop
 }
 
+/// Drops the tracked handle and plan and disarms the timer. The client itself is not killed.
+fn stop_lock_relaunch(r: &mut LockRelaunch) -> smithay::reexports::calloop::timer::TimeoutAction {
+    r.handle = None;
+    r.command = None;
+    r.exit_latched = false;
+    r.timer_armed = false;
+    smithay::reexports::calloop::timer::TimeoutAction::Drop
+}
+
+/// Parses `FLAMEWM_LOCK_ON_SLEEP`. Only an explicit affirmative enables it; anything else, including
+/// unset, keeps the lock-before-suspend policy off. Pure, so the parsing is tested without the env.
+#[must_use]
 pub(super) fn parse_lock_on_sleep(value: Option<&str>) -> bool {
     matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -948,6 +996,41 @@ mod sleep_lock_policy_tests {
     #[test]
     fn resume_never_locks() {
         assert_eq!(sleep_lock_policy(false, ON), SleepLockAction::None);
+    }
+}
+
+#[cfg(test)]
+mod lock_relaunch_decision_tests {
+    use super::{LockPollDecision, lock_poll_decision};
+
+    #[test]
+    fn exit_with_surface_still_present_keeps_polling() {
+        // Reaper reported the exit before Wayland tore down the dead client's surface.
+        assert_eq!(lock_poll_decision(true, true, true, true), LockPollDecision::KeepPolling);
+        assert_eq!(lock_poll_decision(true, true, true, false), LockPollDecision::KeepPolling);
+    }
+
+    #[test]
+    fn running_client_keeps_polling_while_locked() {
+        assert_eq!(lock_poll_decision(false, true, false, true), LockPollDecision::KeepPolling);
+        assert_eq!(lock_poll_decision(false, true, true, true), LockPollDecision::KeepPolling);
+    }
+
+    #[test]
+    fn surface_gone_after_exit_and_allowed_relaunches() {
+        assert_eq!(lock_poll_decision(true, true, false, true), LockPollDecision::Relaunch);
+    }
+
+    #[test]
+    fn surface_gone_after_exit_at_limit_stops() {
+        assert_eq!(lock_poll_decision(true, true, false, false), LockPollDecision::Stop);
+    }
+
+    #[test]
+    fn unlocked_always_stops() {
+        assert_eq!(lock_poll_decision(false, false, false, true), LockPollDecision::Stop);
+        assert_eq!(lock_poll_decision(true, false, false, true), LockPollDecision::Stop);
+        assert_eq!(lock_poll_decision(true, false, true, true), LockPollDecision::Stop);
     }
 }
 

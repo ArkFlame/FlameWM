@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 
 #[derive(Debug, Default)]
 pub(super) struct Samples {
@@ -14,6 +15,7 @@ pub(super) struct Samples {
     pub(super) net_previous: Option<(u64, u64, Instant)>,
     pub(super) net_rx_history: VecDeque<u64>,
     pub(super) net_tx_history: VecDeque<u64>,
+    proc_buffer: String,
     /// Hash of the drawn values recorded by the last `commit`.
     drawn: u64,
     /// Bumped by `commit` only when the drawn values differ from `drawn`.
@@ -125,22 +127,30 @@ impl Samples {
     }
 
     pub(super) fn refresh(&mut self, cpu: bool, memory: bool, network: bool, uptime: bool) {
-        if cpu && let Ok(stat) = fs::read_to_string("/proc/stat") {
-            let current = parse_cpu_times(&stat);
-            if let (Some(previous), Some(current)) = (self.cpu_previous, current) {
-                self.cpu_percent = cpu_percent(previous, current).or(self.cpu_percent);
+        if cpu {
+            self.proc_buffer.clear();
+            if fs::File::open("/proc/stat")
+                .and_then(|mut file| file.read_to_string(&mut self.proc_buffer))
+                .is_ok()
+            {
+                let current = parse_cpu_times(&self.proc_buffer);
+                if let (Some(previous), Some(current)) = (self.cpu_previous, current) {
+                    self.cpu_percent = cpu_percent(previous, current).or(self.cpu_percent);
+                }
+                self.cpu_previous = current.or(self.cpu_previous);
+                // The core count does not change while the session runs, so parse it once.
+                if self.cpu_count == 0 {
+                    self.cpu_count = count_cpus(&self.proc_buffer);
+                }
+                push_history(&mut self.cpu_history, self.cpu_percent);
             }
-            self.cpu_previous = current.or(self.cpu_previous);
-            // The core count does not change while the session runs, so parse it once.
-            if self.cpu_count == 0 {
-                self.cpu_count = count_cpus(&stat);
-            }
-            push_history(&mut self.cpu_history, self.cpu_percent);
         }
         if memory {
-            self.memory = fs::read_to_string("/proc/meminfo")
+            self.proc_buffer.clear();
+            self.memory = fs::File::open("/proc/meminfo")
+                .and_then(|mut file| file.read_to_string(&mut self.proc_buffer))
                 .ok()
-                .and_then(|text| parse_meminfo(&text));
+                .and_then(|_| parse_meminfo(&self.proc_buffer));
             push_history(
                 &mut self.memory_history,
                 self.memory.and_then(MemoryUsage::percent),

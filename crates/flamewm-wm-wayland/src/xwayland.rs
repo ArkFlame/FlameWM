@@ -1380,6 +1380,9 @@ impl State {
                                 eprintln!(
                                     "flamewm-wayland: X11 Dock property watcher stopped: {error}"
                                 );
+                                if let Some(props) = state.props.as_ref() {
+                                    props.event_driven.set(false);
+                                }
                                 return Ok(PostAction::Remove);
                             }
                             None => return Ok(PostAction::Remove),

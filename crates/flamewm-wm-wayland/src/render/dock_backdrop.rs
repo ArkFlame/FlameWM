@@ -670,20 +670,16 @@ pub(crate) fn refresh_dock_backdrops(
             // rect (the marquee line moving elsewhere under it) only advances the stored
             // commit, so it no longer forces a recapture.
             if same_fields {
-                let overlapping: Vec<&Elem> = elements
-                    .iter()
-                    .filter(|element| region.overlaps(element.geometry(Scale::from(scale))))
-                    .collect();
                 reused = stamp_matches_damage(
                     std::slice::from_ref(&region),
                     &mut backing.key.scene,
-                    overlapping.iter().map(|element| {
+                    elements.iter().map(|element| {
                         (
                             rect_key(element.geometry(Scale::from(scale))),
                             element.current_commit(),
                         )
                     }),
-                    |index, cached| stamp_damage(overlapping[index], scale, cached),
+                    |index, cached| stamp_damage(&elements[index], scale, cached),
                 )
                 .is_some();
             }
