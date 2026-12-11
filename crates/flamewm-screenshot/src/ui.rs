@@ -105,13 +105,14 @@ fn pack_rows(
             };
             let value = red | green | blue;
             let offset = row_offset + column * pixel_bytes;
-            for byte in 0..pixel_bytes {
-                let shift = if little {
-                    byte * 8
-                } else {
-                    (pixel_bytes - 1 - byte) * 8
-                };
-                buffer[offset + byte] = (value >> shift) as u8;
+            // One word encode per pixel: the low `pixel_bytes` of the little-endian word, or the
+            // high `pixel_bytes` of the big-endian word, is exactly the server's byte order.
+            if little {
+                buffer[offset..offset + pixel_bytes]
+                    .copy_from_slice(&value.to_le_bytes()[..pixel_bytes]);
+            } else {
+                buffer[offset..offset + pixel_bytes]
+                    .copy_from_slice(&value.to_be_bytes()[4 - pixel_bytes..]);
             }
         }
     }
@@ -437,7 +438,24 @@ impl<'a, C: Connection> Overlay<'a, C> {
         if let Some(r) = selection {
             restore(r, self.original)?;
         }
-        self.repaint()
+        Ok(())
+    }
+    fn repaint_rect(&self, rect: Rect) -> Result<()> {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            w: u32::from(self.width),
+            h: u32::from(self.height),
+        };
+        if let Some(r) = rect.intersect(bounds) {
+            self.conn
+                .copy_area(
+                    self.work, self.win, self.gc, r.x as i16, r.y as i16, r.x as i16, r.y as i16,
+                    r.w as u16, r.h as u16,
+                )
+                .map_err(err)?;
+        }
+        Ok(())
     }
     fn repaint(&self) -> Result<()> {
         self.conn
@@ -454,6 +472,14 @@ impl<'a, C: Connection> Overlay<'a, C> {
             )
             .map_err(err)?;
         Ok(())
+    }
+    /// Releases the pointer and keyboard grabs and unmaps the editor window. The backing pixmaps
+    /// stay valid, so `rgba` can still read the frame after this.
+    fn release(&self) {
+        let _ = self.conn.ungrab_pointer(CURRENT_TIME);
+        let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
+        let _ = self.conn.unmap_window(self.win);
+        let _ = self.conn.flush();
     }
     fn rgba(&self) -> Result<Image> {
         let result = self
@@ -523,13 +549,14 @@ pub fn fit(image: &Image, width: u32, height: u32) -> Option<Image> {
         return None;
     }
     let (dw, dh) = (width as usize, height as usize);
-    let mut rgba =
-        Vec::with_capacity(crate::capture::bounded_frame_len(dw.checked_mul(4)?, height).ok()?);
-    for y in 0..dh {
-        let row = (y * sh / dh) * sw * 4;
-        for x in 0..dw {
-            let at = row + (x * sw / dw) * 4;
-            rgba.extend_from_slice(&image.rgba[at..at + 4]);
+    let len = crate::capture::bounded_frame_len(dw.checked_mul(4)?, height).ok()?;
+    // Source byte offset per destination column is the same for every row: compute it once.
+    let columns: Vec<usize> = (0..dw).map(|x| (x * sw / dw) * 4).collect();
+    let mut rgba = vec![0u8; len];
+    for (y, out_row) in rgba.chunks_exact_mut(dw * 4).enumerate() {
+        let source = &image.rgba[(y * sh / dh) * sw * 4..][..sw * 4];
+        for (out, &at) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            out.copy_from_slice(&source[at..at + 4]);
         }
     }
     Some(Image {
@@ -638,8 +665,31 @@ fn draw_selection<C: Connection>(
     pens: &Pens,
     previous: Option<Rect>,
     selection: Option<Rect>,
+    exposed: bool,
 ) -> Result<()> {
     o.paint_selection(previous, selection)?;
+    if exposed {
+        o.repaint()?;
+    } else {
+        for r in [previous, selection].into_iter().flatten() {
+            o.repaint_rect(Rect {
+                x: r.x - 1,
+                y: r.y - 1,
+                w: r.w + 2,
+                h: r.h + 2,
+            })?;
+        }
+        if let Some(r) = previous.filter(|_| pens.text != 0) {
+            let width = label_width(&label_text(r));
+            let (x, y) = label_origin(r, width, u32::from(o.width));
+            o.repaint_rect(Rect {
+                x: i32::from(x),
+                y: i32::from(y),
+                w: width,
+                h: LABEL_H as u32,
+            })?;
+        }
+    }
     if let Some(r) = selection {
         conn.poly_rectangle(o.win, pens.border, &[border_rect(r)])
             .map_err(err)?;
@@ -693,6 +743,7 @@ pub fn select_region<C: Connection + EventFd>(
     let mut state = region::SelectionState::default();
     let mut shown_selection: Option<Rect> = None;
     let mut dirty = true;
+    let mut exposed = true;
     let mut ready = false;
     let mut next = o.pending.pop_front();
     let outcome = loop {
@@ -720,6 +771,7 @@ pub fn select_region<C: Connection + EventFd>(
                 state.apply(region::SelectionEvent::Cancel, bounds)
             }
             Event::Expose(e) if e.window == o.win && e.count == 0 => {
+                exposed = true;
                 if !ready {
                     // Readiness signal for drivers: the overlay is mapped and can receive input.
                     ready = true;
@@ -741,11 +793,16 @@ pub fn select_region<C: Connection + EventFd>(
         };
         if paint_due(dirty, next.is_some()) {
             let selection = state.live(bounds);
-            draw_selection(conn, &o, &pens, shown_selection, selection)?;
+            if exposed || selection != shown_selection {
+                draw_selection(conn, &o, &pens, shown_selection, selection, exposed)?;
+            }
             shown_selection = selection;
             dirty = false;
+            exposed = false;
         }
     };
+    // The selection is decided: take the overlay off screen before the caller crops and encodes.
+    o.release();
     let _ = conn.free_gc(pens.border);
     let _ = conn.free_gc(pens.label);
     if pens.text != 0 {
@@ -919,8 +976,53 @@ fn draw_bar<C: Connection>(conn: &C, window: u32, gc: u32, tool: Tool, color: u3
     Ok(())
 }
 
+/// Margin around a stroke's points: half the 12 px redaction width plus arrow-head reach.
+const STROKE_PAD: i32 = 16;
+
+/// Smallest rectangle covering both `a` and `b`.
+fn union(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.w as i32).max(b.x + b.w as i32);
+    let y1 = (a.y + a.h as i32).max(b.y + b.h as i32);
+    Rect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0) as u32,
+        h: (y1 - y0) as u32,
+    }
+}
+
+/// Pixels a stroke can paint, or `None` for a stroke with no points yet.
+fn stroke_bounds(s: &Stroke) -> Option<Rect> {
+    let mut bounds: Option<Rect> = None;
+    for p in &s.points {
+        let point = Rect {
+            x: i32::from(p.x),
+            y: i32::from(p.y),
+            w: 1,
+            h: 1,
+        };
+        bounds = Some(bounds.map_or(point, |b| union(b, point)));
+    }
+    bounds.map(|b| Rect {
+        x: b.x - STROKE_PAD,
+        y: b.y - STROKE_PAD,
+        w: b.w + 2 * STROKE_PAD as u32,
+        h: b.h + 2 * STROKE_PAD as u32,
+    })
+}
+
+/// Grows the pending repaint area by `r`, if any.
+fn add_damage(damage: &mut Option<Rect>, r: Option<Rect>) {
+    if let Some(r) = r {
+        *damage = Some(damage.map_or(r, |d| union(d, r)));
+    }
+}
+
 /// Edit directly on the server pixmap; the final PNG reads that same pixmap.
 /// Arrow/rectangle/ellipse/pen/redaction all use one retained stroke history.
+/// Pointer motion repaints only the damaged stroke area; undo and expose repaint the whole frame.
 pub fn annotate<C: Connection + EventFd>(
     conn: &C,
     screen: usize,
@@ -946,6 +1048,9 @@ pub fn annotate<C: Connection + EventFd>(
     draw_bar(conn, o.win, o.gc, tool, colors[color_index])?;
     conn.flush().map_err(err)?;
     let mut dirty = false;
+    // Whole-frame repaint pending (expose, undo). Otherwise only `damage` needs repainting.
+    let mut full = false;
+    let mut damage: Option<Rect> = None;
     let mut next = o.pending.pop_front();
     loop {
         let event = match next.take() {
@@ -953,11 +1058,18 @@ pub fn annotate<C: Connection + EventFd>(
             None => conn.wait_for_event().map_err(err)?,
         };
         match event {
-            Event::Expose(e) if e.window == o.win && e.count == 0 => dirty = true,
+            Event::Expose(e) if e.window == o.win && e.count == 0 => {
+                full = true;
+                dirty = true;
+            }
             Event::KeyPress(e) => {
                 match sym(conn, e.detail) {
                     0xff1b => return Ok(None),
-                    0xff0d | 0xff8d => return o.rgba().map(Some),
+                    0xff0d | 0xff8d => {
+                        // Take the editor off screen before the frame is read and encoded.
+                        o.release();
+                        return o.rgba().map(Some);
+                    }
                     0x70 => tool = Tool::Pen,
                     0x6c => tool = Tool::Line,
                     0x72 => tool = Tool::Rect,
@@ -972,6 +1084,7 @@ pub fn annotate<C: Connection + EventFd>(
                         for s in &strokes {
                             draw(conn, o.work, o.gc, s)?;
                         }
+                        full = true;
                     }
                     _ => {}
                 }
@@ -993,6 +1106,8 @@ pub fn annotate<C: Connection + EventFd>(
                         x: e.event_x.max(0),
                         y: e.event_y.max(36),
                     };
+                    // Old and new extents of the stroke: both areas must be repainted.
+                    add_damage(&mut damage, stroke_bounds(s));
                     let freehand = matches!(s.tool, Tool::Pen | Tool::Blackout);
                     if freehand || s.points.len() < 2 {
                         let far = s.points.last().is_none_or(|last| freehand_step(*last, p));
@@ -1003,6 +1118,7 @@ pub fn annotate<C: Connection + EventFd>(
                         s.points[1] = p;
                     }
                     bound_freehand(&mut s.points);
+                    add_damage(&mut damage, stroke_bounds(s));
                     dirty = true;
                 }
             }
@@ -1022,6 +1138,8 @@ pub fn annotate<C: Connection + EventFd>(
                         s.points.push(p);
                     }
                     bound_freehand(&mut s.points);
+                    // The committed stroke may differ from the last motion drawn on the window.
+                    add_damage(&mut damage, stroke_bounds(&s));
                     draw(conn, o.work, o.gc, &s)?;
                     strokes.push(s);
                     dirty = true;
@@ -1034,12 +1152,18 @@ pub fn annotate<C: Connection + EventFd>(
             None => conn.poll_for_event().map_err(err)?,
         };
         if paint_due(dirty, next.is_some()) {
-            o.repaint()?;
+            if full {
+                o.repaint()?;
+            } else if let Some(r) = damage {
+                o.repaint_rect(r)?;
+            }
             if let Some(s) = current.as_ref() {
                 draw(conn, o.win, o.gc, s)?;
             }
             draw_bar(conn, o.win, o.gc, tool, colors[color_index])?;
             dirty = false;
+            full = false;
+            damage = None;
         }
         conn.flush().map_err(err)?;
     }

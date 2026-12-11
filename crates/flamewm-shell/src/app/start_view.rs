@@ -532,6 +532,15 @@ impl ShellLoop {
         runtime.with_document(new_surface, |document| {
             async_projection::project_start_highlight_delta(document, previous_on_new, highlighted)
         })?;
+        // One selection visual at a time: the open category's rail fill steps aside while an app
+        // row owns the highlight (keyboard or pointer) and returns once the highlight clears.
+        let category = self.start_category;
+        let open_lit = highlighted.is_none()
+            && !in_rail
+            && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories;
+        runtime.with_document(self.surfaces.start, |document| {
+            async_projection::project_open_category_fill(document, category, open_lit)
+        })?;
         self.start_highlight = highlighted;
         self.start_highlight_in_rail = in_rail;
         Ok(())

@@ -232,8 +232,9 @@ pub fn rank(index: &Index, query: &Query, now: i64) -> Hits {
 }
 
 /// Ranks `query`, scanning only `pool` when given. The pool must be a superset of the true matches
-/// (see [`narrows`]) and must come from the same index revision and the same `now` second, or the
-/// result is wrong. `None` scans the whole index.
+/// (see [`narrows`]) and must come from the same index revision. `now` only orders the matches (the
+/// recency bonus), never decides whether one matches, so a pool stays valid across seconds. `None`
+/// scans the whole index.
 #[must_use]
 pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>) -> Ranked {
     if query.is_empty() {
@@ -830,5 +831,19 @@ mod tests {
             assert_eq!(slots[7].text, expected, "row {row}");
             assert!(!slots[7].hit, "row {row}");
         }
+    }
+
+    #[test]
+    fn pool_from_an_earlier_second_ranks_like_a_full_scan() {
+        let idx = index(vec![
+            entry("/h/a/notes-old.txt", false, 0),
+            entry("/h/a/notes.txt", false, 0),
+            entry("/h/a/other.txt", false, 0),
+        ]);
+        let query = Query::parse("notes", "/h");
+        let earlier = rank_pool(&idx, &query, NOW, None);
+        let later = NOW + 3;
+        let pooled = rank_pool(&idx, &query, later, Some(earlier.matches.as_slice()));
+        assert_eq!(pooled, rank_pool(&idx, &query, later, None));
     }
 }

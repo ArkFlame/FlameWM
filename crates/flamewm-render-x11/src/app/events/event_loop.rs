@@ -284,11 +284,13 @@ impl X11App {
                     // last frame at the current size. Otherwise a retained scene can predate a size
                     // or document change (a shrink), so the last Expose of a run relayouts and
                     // repaints. Coalesce counts.
+                    // Latch the Full repaint instead of painting per run: a drained batch of Expose
+                    // runs paints once at the queue-empty point below. mark_full keeps damage
+                    // pending, so the reactor wait stays at zero until that paint consumes it.
                     if unsafe { event.xexpose.count } == 0
                         && !self.exposure_restored_by_background()
                     {
-                        // SAFETY: The caller owns a live X11 display and app resources.
-                        unsafe { self.repaint_full(document)? };
+                        self.mark_full();
                     }
                 }
                 VISIBILITY_NOTIFY => {
@@ -995,6 +997,8 @@ impl X11App {
                     unsafe { self.redraw_if_dirty(document)? };
                 }
                 unsafe { self.flush_pending_window_resize(document, on_action)? };
+                // The settled-size hand-off latches a full repaint: paint it here, once.
+                unsafe { self.redraw_if_dirty(document)? };
             }
             if std::mem::take(&mut self.pending_focus_lost) {
                 let focus_lost = ActionEvent {

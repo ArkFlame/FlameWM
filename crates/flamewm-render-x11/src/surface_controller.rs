@@ -604,6 +604,10 @@ impl SurfaceController {
                 }
             }
         }
+        // Every finished entry on a live surface was landed by the loop above. What remains
+        // finished is an orphan whose surface was destroyed mid-slide; drop it so it cannot
+        // hold one of the bounded timeline slots.
+        self.slides.prune(now);
         unsafe { XFlush(display) };
     }
 }

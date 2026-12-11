@@ -1,6 +1,8 @@
 use super::*;
+use flamewm_reactor::pidfd;
 use flamewm_wm_x11::startup_safety::{KILL_REAP_LIMIT, reap_after_kill};
 use std::fs;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 pub(super) fn add_app_compatibility_environment(
@@ -546,6 +548,9 @@ pub(super) fn run_bounded_activation_command(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| format!("{program} could not start"))?;
+    // Opened while the child is still unreaped, so the pid cannot have been recycled. None means
+    // the kernel refused pidfd_open and the wait falls back to the 25ms sleep.
+    let mut watch: Option<OwnedFd> = pidfd::usable(pidfd::open(child.id()));
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match child.try_wait() {
@@ -555,7 +560,10 @@ pub(super) fn run_bounded_activation_command(
                 reap_after_kill(&mut child, KILL_REAP_LIMIT);
                 return Err("child status unavailable".to_owned());
             }
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            Ok(None) if Instant::now() < deadline => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                wait_for_activation_exit(&mut watch, remaining);
+            }
             Ok(None) => {
                 let reaped = reap_after_kill(&mut child, KILL_REAP_LIMIT);
                 return Err(if reaped {
@@ -566,6 +574,18 @@ pub(super) fn run_bounded_activation_command(
             }
         }
     }
+}
+
+/// One wait step of the activation loop: sleeps in poll(2) on the pidfd for at most `remaining`,
+/// or for 25ms when there is no usable pidfd. A poll error drops the pidfd for the rest of the wait.
+fn wait_for_activation_exit(watch: &mut Option<OwnedFd>, remaining: Duration) {
+    if let Some(fd) = watch.as_ref() {
+        match pidfd::wait_readable(fd.as_fd(), remaining) {
+            Ok(_) => return,
+            Err(_) => *watch = None,
+        }
+    }
+    thread::sleep(Duration::from_millis(25));
 }
 
 /// Upper bound for every subprocess the session runs before the window manager exists. A wedged

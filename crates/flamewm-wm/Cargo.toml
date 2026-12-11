@@ -17,6 +17,7 @@ flamewm-xsettings = { path = "../flamewm-xsettings" }
 flamewm-control-dbus = { path = "../flamewm-control-dbus" }
 flamewm-control-core = { path = "../flamewm-control-core" }
 flamewm-dbus-reactor = { path = "../flamewm-dbus-reactor" }
+flamewm-reactor = { path = "../flamewm-reactor" }
 x11rb.workspace = true
 rustix = { workspace = true, features = ["fs", "process", "std"] }
 signal-hook.workspace = true

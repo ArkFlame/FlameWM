@@ -7,11 +7,14 @@
 
 use std::fs::OpenOptions;
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use flamewm_reactor::pidfd;
 
 /// How long a child may linger after `SIGKILL` before it is abandoned (logged, never waited on).
 pub const KILL_REAP_LIMIT: Duration = Duration::from_secs(2);
@@ -94,13 +97,38 @@ pub fn reap_after_kill(child: &mut Child, limit: Duration) -> bool {
 /// deadline; the child is left running for the caller to decide what to do with.
 pub fn wait_bounded(child: &mut Child, limit: Duration) -> io::Result<Option<ExitStatus>> {
     let deadline = Instant::now() + limit;
+    let mut watch: Option<OwnedFd> = None;
+    let mut watch_opened = false;
     loop {
         match child.try_wait()? {
             Some(status) => return Ok(Some(status)),
-            None if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+            None if Instant::now() < deadline => {
+                // Reaching here means try_wait saw the child still running, so it is unreaped and
+                // its pid is ours. The pidfd is opened once, on the first wait.
+                if !watch_opened {
+                    watch = pidfd::usable(pidfd::open(child.id()));
+                    watch_opened = true;
+                }
+                wait_for_exit(
+                    &mut watch,
+                    deadline.saturating_duration_since(Instant::now()),
+                );
+            }
             None => return Ok(None),
         }
     }
+}
+
+/// One wait step: sleeps in poll(2) on the pidfd for at most `remaining`, or for `POLL_INTERVAL`
+/// when there is no usable pidfd. A poll error drops the pidfd for the rest of the wait.
+fn wait_for_exit(watch: &mut Option<OwnedFd>, remaining: Duration) {
+    if let Some(fd) = watch.as_ref() {
+        match pidfd::wait_readable(fd.as_fd(), remaining) {
+            Ok(_) => return,
+            Err(_) => *watch = None,
+        }
+    }
+    thread::sleep(POLL_INTERVAL);
 }
 
 /// Runs `work` on a helper thread and returns its result, or a `TimedOut` error after `limit`.

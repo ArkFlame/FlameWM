@@ -249,7 +249,7 @@ unsafe fn read_atoms(display: *mut Display, window: Window, property: Atom) -> V
 /// # Safety
 ///
 /// `display` must be live; `to` and `window` must be valid window ids.
-unsafe fn send_client(
+unsafe fn send_client_unflushed(
     display: *mut Display,
     to: Window,
     message: Atom,
@@ -278,6 +278,24 @@ unsafe fn send_client(
             },
         };
         XSendEvent(display, to, 0, 0, &mut event);
+    }
+}
+
+/// Sends one client message and flushes it to the server immediately.
+///
+/// # Safety
+///
+/// `display` must be live; `to` and `window` must be valid window ids.
+unsafe fn send_client(
+    display: *mut Display,
+    to: Window,
+    message: Atom,
+    window: Window,
+    payload: [c_long; 4],
+) {
+    // SAFETY: forwarded contract; the flush follows the queued send on the same live display.
+    unsafe {
+        send_client_unflushed(display, to, message, window, payload);
         XFlush(display);
     }
 }
@@ -595,7 +613,7 @@ impl X11App {
         for reply in replies {
             match *reply {
                 Reply::Status { source, accepted } => unsafe {
-                    send_client(
+                    send_client_unflushed(
                         self.display,
                         source as Window,
                         atoms.status,
@@ -613,7 +631,7 @@ impl X11App {
                     );
                 },
                 Reply::Finished { source, accepted } => unsafe {
-                    send_client(
+                    send_client_unflushed(
                         self.display,
                         source as Window,
                         atoms.finished,
@@ -639,9 +657,14 @@ impl X11App {
                         self.window,
                         time as Time,
                     );
-                    XFlush(self.display);
                 },
             }
+        }
+        // One flush for the whole reply batch: the messages are queued in order with no blocking
+        // call between them, so a single flush delivers the same sequence as a flush per message.
+        if !replies.is_empty() {
+            // SAFETY: display is this app's live connection.
+            unsafe { XFlush(self.display) };
         }
     }
 

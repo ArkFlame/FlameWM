@@ -76,6 +76,22 @@ const TILE_META_IDS: [&str; ROW_SLOTS] = [
     "tile-meta-7",
 ];
 
+/// Everything the file result rows paint from. The document keeps the rows of the last paint, so an
+/// equal key means the rows already shown are still right and the row repaint is skipped. List
+/// contents and index contents are tracked by revision; `now` covers the relative ages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RowsKey {
+    pub(super) query: String,
+    pub(super) list_revision: u64,
+    pub(super) index_revision: u64,
+    pub(super) walking: bool,
+    pub(super) now: i64,
+    pub(super) first: usize,
+    pub(super) selected: usize,
+    pub(super) tiles: bool,
+    pub(super) palette: Palette,
+}
+
 /// Reusable text buffers for one row list. Created once per paint instead of once per row: the old
 /// path allocated an id, a separate `String` per name piece, a parent and a joined meta line for
 /// each of the eight visible rows on every keystroke and repaint.
@@ -150,8 +166,29 @@ impl Finder {
         doc.foreground("section", UiColor::from_rgb(self.palette.subtle, 255))
     }
 
-    pub(super) fn paint_items(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+    pub(super) fn paint_items(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         let mode = palette::mode(&self.query);
+        let now = now_secs();
+        let tiles = self.tiles_shown();
+        let key = RowsKey {
+            query: self.query.clone(),
+            list_revision: self.list_revision,
+            index_revision: self.view().revision,
+            walking: self.walking,
+            now,
+            first: self.first,
+            selected: self.selected,
+            tiles,
+            palette: self.palette,
+        };
+        // Command and folder rows are rebuilt from the filesystem and commands on every paint, so
+        // only the file view takes the skip.
+        let cacheable = mode == Mode::Files;
+        if !cacheable {
+            self.rows_key = None;
+        } else if self.rows_key.as_ref() == Some(&key) {
+            return Ok(());
+        }
         // One row list for the whole paint: `item_at` used to rebuild (and, for scopes, re-stat
         // every folder of) the matching list for each of the eight rows.
         let mode_items = match &mode {
@@ -172,7 +209,6 @@ impl Finder {
         let count = mode_items
             .as_ref()
             .map_or_else(|| self.item_count(), std::vec::Vec::len);
-        let tiles = self.tiles_shown();
         doc.visible("grid", tiles)?;
         doc.visible("list", !tiles)?;
         doc.visible("empty", count == 0)?;
@@ -187,7 +223,6 @@ impl Finder {
             Mode::Files => "No files match",
         };
         doc.text_ref("empty-text", empty_text)?;
-        let now = now_secs();
         let mut lower = String::new();
         let mut ranges = Vec::new();
         let mut tail = String::new();
@@ -215,6 +250,8 @@ impl Finder {
                 self.paint_row(doc, slot, item.as_ref(), selected, now, &view, scratch)?;
             }
         }
+        drop(view);
+        self.rows_key = cacheable.then_some(key);
         Ok(())
     }
 

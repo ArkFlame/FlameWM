@@ -897,10 +897,7 @@ impl NetworkManagerProvider {
             };
         }
         self.status.snapshot.availability = flamewm_api::system::ServiceAvailability::Available;
-        let generation = self.controller.generation();
-        let _ = self
-            .controller
-            .inject_status(self.status.clone(), generation);
+        self.publish_status();
     }
 
     pub(super) fn apply_secret_agent_call(&mut self, call: SecretAgentCall) -> FlameResult<()> {

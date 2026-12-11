@@ -510,6 +510,22 @@ impl ExplorerApp {
                 let vanished=entries.as_ref().is_err_and(|error|error.kind()==std::io::ErrorKind::NotFound);
                 // A refused first load (startup into a locked folder, or a refresh that finds it locked) explains itself too.
                 let refused=entries.as_ref().err().map(std::io::Error::kind).filter(|kind|flamewm_explorer::access::is_access_error(*kind));
+                // A current live refresh whose complete listing is already on screen (same rows, same order,
+                // same name, kind, size, time and lock: `listing_unchanged` compares every `Entry` field) would
+                // make `apply_refresh` a no-op. Skip the merge and the repaint, and end the load the way
+                // `apply_listing` does for a current `Ok` listing. The sort check keeps the fresh order equal
+                // to the display order (otherwise `apply_refresh` replaces rather than merges). Stale generations
+                // and other folders still take the `apply_listing` path, which ignores them.
+                if let Ok(items)=&entries
+                    && generation==self.model.generation && path==*self.model.tab().path()
+                    && !self.model.tab().streaming
+                    && view::is_sorted_by(items,self.column_sort)
+                    && flamewm_explorer::refresh::listing_unchanged(&self.model.tab().entries,items)
+                {
+                    self.model.tab_mut().loading=false;
+                    self.model.status.clear();
+                    return;
+                }
                 let applied=self.model.apply_listing(generation,&path,entries,self.column_sort);
                 if applied {
                     // The worker sorted in the display column order; re-sort here only when the user

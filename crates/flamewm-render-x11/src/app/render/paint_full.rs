@@ -109,6 +109,7 @@ impl X11App {
 
     /// Full relayout and repaint for a window size change or Expose. A retained scene can
     /// predate the new size or the document state the resize hand-off just applied.
+    #[allow(dead_code)]
     pub(crate) unsafe fn repaint_full(
         &mut self,
         document: &mut RuntimeDocument,

@@ -51,6 +51,8 @@ impl Finder {
             apps_revision: 0,
             frecency_revision: 0,
             quick_key: None,
+            list_revision: 0,
+            rows_key: None,
         };
         app.refresh();
         app
@@ -79,15 +81,18 @@ impl Finder {
         // boundaries, so a day-granular key would keep a stale tier. The worker delivers
         // application, session and watcher messages in bursts, and each one used to rescore every
         // entry again for the same text.
+        let mut list_changed = false;
         let fresh = if files {
             let view = self.view();
-            let same_index = view.revision == self.hits_revision && now == self.hits_now;
-            let reused = same_index && self.hits_query == self.query;
+            // The match set does not depend on the second (only the order does), so the pool of
+            // matches survives a second boundary. Only a new index revision or edited terms rescan.
+            let same_index = view.revision == self.hits_revision;
+            let reused = same_index && now == self.hits_now && self.hits_query == self.query;
             if reused {
                 None
             } else {
                 // Typing only appends terms, so the previous matches are the candidate pool. Any
-                // other change (new index, new second, filters edited) scans the whole index.
+                // other change (new index, edited filters, removed terms) scans the whole index.
                 let pool = (same_index && search::narrows(&self.hits_parsed, &self.parsed))
                     .then_some(self.hits_matches.as_slice());
                 Some((
@@ -99,9 +104,16 @@ impl Finder {
             None
         };
         if !files {
+            list_changed |= self.hits != Hits::default();
             self.hits = Hits::default();
             self.hits_matches.clear();
+            // The cached ranking was dropped above; a later return to files mode must not
+            // reuse it, even for the same text in the same second.
+            self.hits_revision = u64::MAX;
+            self.hits_query.clear();
+            self.hits_parsed = Query::default();
         } else if let Some((ranked, revision)) = fresh {
+            list_changed |= self.hits != ranked.hits;
             self.hits = ranked.hits;
             self.hits_matches = ranked.matches;
             self.hits_parsed.clone_from(&self.parsed);
@@ -124,20 +136,29 @@ impl Finder {
             .as_ref()
             .map(|(query, cached_inputs)| (query.as_str(), *cached_inputs));
         if !quick_rows_current(cached, &self.query, inputs) {
-            self.answer = quick.then(|| quick::calculate(&self.query)).flatten();
+            let answer = quick.then(|| quick::calculate(&self.query)).flatten();
             // Applications rank only once the launch-frequency table is in, so no row is ordered
             // by an empty table that is about to change.
-            self.app_hits = if quick && self.frecency_ready {
+            let app_hits = if quick && self.frecency_ready {
                 quick::rank_apps(&self.apps, &self.query, &self.frecency, now)
             } else {
                 Vec::new()
             };
-            self.actions = if quick {
+            let actions = if quick {
                 quick::actions_matching(&self.query, self.logout)
             } else {
                 Vec::new()
             };
+            list_changed |=
+                answer != self.answer || app_hits != self.app_hits || actions != self.actions;
+            self.answer = answer;
+            self.app_hits = app_hits;
+            self.actions = actions;
             self.quick_key = Some((self.query.clone(), inputs));
+        }
+        // Rows repaint only when something they show changed; see `paint::RowsKey`.
+        if list_changed {
+            self.list_revision += 1;
         }
         let len = self.item_count();
         self.selected = self.selected.min(len.saturating_sub(1));
@@ -167,6 +188,8 @@ impl Finder {
     pub(super) fn accept_apps(&mut self, apps: Vec<DesktopApplication>) {
         self.apps = apps;
         self.apps_revision += 1;
+        // Application rows index into `apps`, so new contents repaint even at the same positions.
+        self.list_revision += 1;
         self.refresh();
     }
 

@@ -649,6 +649,32 @@ pub fn project_start_highlight(
     Ok(())
 }
 
+/// Paints (`lit`) or clears the rail fill of the open category. The highlight pass owns it:
+/// while an app row holds the highlight the open category steps aside, so the Start menu shows
+/// one hover or selection visual at a time.
+pub fn project_open_category_fill(
+    document: &mut impl UiDocumentAccess,
+    category: crate::start::StartCategory,
+    lit: bool,
+) -> Result<(), String> {
+    let Some((name, _)) = crate::start::PRESENTATION_CATEGORIES
+        .iter()
+        .find(|(_, value)| *value == category)
+    else {
+        return Ok(());
+    };
+    let node = format!("start-category-{name}");
+    if lit {
+        let accent = crate::projection::task_accent();
+        document.background(&node, UiColor { a: 0x66, ..accent })?;
+        document.border(&node, UiColor { a: 0x99, ..accent })?;
+    } else {
+        document.background_clear(&node)?;
+        document.border_clear(&node)?;
+    }
+    Ok(())
+}
+
 /// Repaints only the rows whose highlight changed: the previous row is cleared and
 /// the next one painted. Pointer hover used to rewrite all eight backgrounds per move.
 pub fn project_start_highlight_delta(

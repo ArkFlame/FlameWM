@@ -216,6 +216,10 @@ struct Finder {
     frecency_revision: u64,
     /// Query and inputs the calculator, application and action rows were last built for.
     quick_key: Option<(String, state::QuickInputs)>,
+    /// Bumped whenever a result, quick or application row would paint differently.
+    list_revision: u64,
+    /// What the result rows last painted; an identical key skips the row repaint (see `paint`).
+    rows_key: Option<paint::RowsKey>,
 }
 
 fn now_secs() -> i64 {
@@ -532,6 +536,8 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                 UiControllerEvent::Key(key) => app.key(key, doc),
                 UiControllerEvent::Visibility { obscured } => {
                     if event_obscured.replace(*obscured) && !*obscured {
+                        // Coming back into view repaints every row, whatever the key says.
+                        app.rows_key = None;
                         app.paint(doc)?;
                     }
                     Ok(())

@@ -291,7 +291,7 @@ pub struct Tab {
     pub loading: bool,
     /// True while a load started from an empty listing paints streamed batches. A live refresh keeps
     /// the rows on screen and applies one diff when the complete listing lands.
-    streaming: bool,
+    pub streaming: bool,
     /// Bumped by every entries mutation; with the query it keys `filter_cache`.
     revision: u64,
     filter_cache: RefCell<Option<FilterIndex>>,

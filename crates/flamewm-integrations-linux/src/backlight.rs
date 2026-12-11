@@ -481,17 +481,9 @@ fn discover(root: &Path) -> Option<BacklightDevice> {
 }
 
 fn read_text(path: &Path) -> Option<String> {
-    let mut text = std::fs::read_to_string(path).ok()?;
-    let trimmed = text.trim();
-    if trimmed.len() != text.len() {
-        let start = text.len() - text.trim_start().len();
-        let end = start + trimmed.len();
-        if start > 0 {
-            text.drain(..start);
-        }
-        text.truncate(end - start);
-    }
-    Some(text)
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_owned())
 }
 
 fn read_u32(path: &Path) -> Option<u32> {

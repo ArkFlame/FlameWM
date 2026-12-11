@@ -1,25 +1,35 @@
 # V19 checkpoint (SOURCE-ONLY FUSION, UNBUILT/UNTESTED)
 
-Rules: zero builds/tests/test authoring until the user authorizes. Baseline 0.2.47 (9c2c37b81) preserved. V18 ledger: docs/fusion/V18-QUEUE.md, V18-CHECKPOINT.md.
-Pool: OpenCode MCP, model openai/gpt-6.1-terra (verified listed+healthy), shared checkout, forbid git/cargo/rustc/make/python/sleep. Native Claude agent fallback on quota.
+Status: all V19 work is UNBUILT and UNTESTED. No cargo, rustc, make, tests, captures, git commit/push, python or sleep loops have run for V19. Compile, test and capture verification is deferred until the user authorizes it.
 
-## Workers launched (10), owned paths
-| run_id | brief | owns |
-|---|---|---|
-| mxj1ubol-e14f54 | W-OCC compositor | wm-wayland xwayland*.rs, model/occlusion.rs, new xwayland_desktop_cover.rs |
-| mxj1udse-c7684c | W-OCC render-x11 | render-x11 events/event_loop.rs, ui-x11 lib.rs |
-| mxj1ui7j-3ab27f | gaming callbacks/pacing | wm-wayland state/frame_pacing.rs, drm/events.rs, drm/frame_result.rs |
-| mxj1umm7-810edd | Start ghost | render-x11 surface_backdrop/window_backdrop/paint_region, shell start_view |
-| mxj1ur1t-512b9b | dock/tray hover | shell app/dock.rs, timers.rs, shell-core dock.rs, flamewm-tray |
-| mxj1uv26-ba442f | Explorer exact rows | flamewm-explorer |
-| mxj1uzau-c803e0 | terminal T3/T4/T5 | flamewm-terminal |
-| mxj1v33g-7a2b61 | idle apps | finder, settings, task-manager, imageviewer, assistant |
-| mxj1v7xc-2a126d | scanout vetoes | wm-wayland drm/scanout_overlay_veto.rs + new drm files |
-| mxj1vcmx-81af0e | cross-review+repair | render-core hover.rs, shell event_router, app/control.rs, desktop widgets |
+Baseline: 0.2.47 (9c2c37b81). V18 ledger: docs/fusion/V18-QUEUE.md, docs/fusion/V18-CHECKPOINT.md.
 
-## Landed since V18 checkpoint
-- 62ac4ce10..d26e527f5 V18 slices; e3c8e2399 drm dirty-guard fn; 1e9c4c470 explorer release point; a53ee5798/d26e527f5 Esc/FocusLost cancel; render-x11 lost-release path (V19 commit).
-- Caveat: V18 slices added test code before the no-tests rule; no new tests are authored from here.
+## Commits on main since 85f4dba84^ (oldest first)
 
-## Ready briefs (20+ queue) after the current ten
-hub integration of drm/mod.rs edits reported by gaming workers; dock region-vs-full equivalence by reading; compositor HW cursor plane path; XWayland copy audit; blur/gamma capture cost; notification/OSD/autohide timers; flamewm-shell-core autohide; Start menu keyboard-selection vs hover visual; settings panels per-frame cost; widgets shared-sampler decision; wm Alt+Tab/capture hidden work; .vendor KWin/COSMIC frame scheduling comparison; icon loader/thumbnail workers; clipboard/DnD paths; session startup heap trim.
+All five are marked UNBUILT, UNTESTED.
+
+| commit | slice summary |
+|---|---|
+| 85f4dba84 | X11 desktop `_NET_WM_STATE_HIDDEN` feeds obscured; hover `then()` empty short-circuit; single-rect damage when box unchanged; lazy decoration hover hit; screencopy frame-destroyed cleanup; autohide deadline gate |
+| 96f94f636 | XWayland desktop suspended while fully covered by fullscreen windows (W-OCC, scene hook); settings font picker synced only on Fonts page; thumb queue single lock order |
+| c1b225164 | Wayland answers owed frame callbacks before a blocking fence wait by default (`FLAMEWM_CALLBACK_BEFORE_WAIT=0` disables); V19 hub handoff docs |
+| 46a421147 | Failed-scanout refusals expire; pointer-lock drops queued motion; dock strut refresh skips non-dock; clipboard/desktop/lock/terminal/render-core worker slices |
+| 9ab452f7c | Explorer cached clock and alloc-free icon kinds; platform system revision gate before snapshot clone; timeline deadline ignores finished entries; dock layout key without hover; usage refetch with equal state does not reproject; keysym name cache; unmapped decoration configure dedupe |
+
+## Open items
+
+1. `drm/mod.rs` hub edits unapplied. Sources: docs/fusion/V19-hub-frame-callbacks.md, docs/fusion/V19-hub-render-budget.md, docs/fusion/V19-hub-cursor.md.
+2. Start ghost not fixed. Brief: docs/fusion/V19-start-ghost.md.
+3. Cursor offset undiagnosed.
+4. 30 fps root cause unconfirmed.
+5. Compile, test and capture verification deferred until the user authorizes.
+6. Tray-button hover damage uses static position; needs a fix.
+7. Idle-notify smithay re-arm needs an upstream `is_idle` accessor.
+8. Ribbons 30 fps is a user decision, not yet made.
+9. `render/mod.rs` per-frame clones at about lines 2747, 2777, 2786, 2842, 2866 remain.
+
+## Notes
+
+- The earlier 10-run OpenCode worker ledger was removed from this file. Which runs landed in which commit was not re-verified here; treat every commit above as unverified.
+- V18 slices added test code before the no-tests rule. No new tests are authored from this checkpoint.
+- Ready briefs for the next queue: docs/fusion/V19-hub-present.md, docs/fusion/V19-hub-scanout.md, docs/fusion/V19-start-ghost.md, plus the 20+ ready briefs listed in the V19 queue.

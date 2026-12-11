@@ -194,14 +194,29 @@ fn card_text_unchanged(snapshots: &[ProviderSnapshot], now: i64) -> bool {
     slot.as_ref() == Some(&key)
 }
 
+/// Credentials-probe period for the current state: the short interval normally, the long backstop
+/// while a focused fullscreen window (game mode) is active, since the widget is not on screen then.
+#[must_use]
+pub(super) const fn usage_probe_period(game_active: bool) -> Duration {
+    if game_active {
+        USAGE_PROBE_BACKSTOP
+    } else {
+        USAGE_PROBE_INTERVAL
+    }
+}
+
 /// Next credentials-probe deadline. Armed only while the widget is visible: a hidden widget has
 /// nothing to refresh, and a settings change re-probes on the next tick without any timer.
 #[must_use]
-pub(super) fn usage_probe_deadline(probed_at: Option<Instant>, visible: bool) -> Option<Instant> {
+pub(super) fn usage_probe_deadline(
+    probed_at: Option<Instant>,
+    visible: bool,
+    period: Duration,
+) -> Option<Instant> {
     if !visible {
         return None;
     }
-    probed_at?.checked_add(USAGE_PROBE_INTERVAL)
+    probed_at?.checked_add(period)
 }
 
 impl ShellLoop {
@@ -257,11 +272,14 @@ impl ShellLoop {
     pub(super) fn usage_probe_wake(&self) -> Option<Instant> {
         let visible = self.usage_probed_at.is_some()
             && crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
-        usage_probe_deadline(self.usage_probed_at, visible)
+        let period = usage_probe_period(self.game_mode.active());
+        usage_probe_deadline(self.usage_probed_at, visible, period)
     }
 
     /// Credentials probe for the tray widget: local file reads only, run on a settings change and
-    /// every `USAGE_PROBE_INTERVAL`. A changed result reprojects the panel tray at once.
+    /// every `usage_probe_period`. A changed result reprojects the panel tray at once. While the
+    /// taskbar usage item is off there is no probe at all; turning it on is a settings change, so
+    /// the first tick after it probes at once and the deadline re-arms from that probe.
     fn probe_usage_widget(
         &mut self,
         runtime: &mut SurfaceRuntime,
@@ -281,9 +299,6 @@ impl ShellLoop {
                 }
             }
         }
-        let due = self
-            .usage_probed_at
-            .is_none_or(|at| now.duration_since(at) >= USAGE_PROBE_INTERVAL);
         // One probe at a time. `usage_probed_at` is set when a probe spawns. A settings change that
         // lands while a probe runs clears it, so the first call after that result probes again with
         // the new settings.
@@ -293,6 +308,17 @@ impl ShellLoop {
             }
             return;
         }
+        // Hidden item: nothing to show, so no credential read. Visibility is re-probed when the item
+        // is turned on (a settings change), so the cached result never serves a stale on-screen state.
+        let item_on =
+            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
+        if !item_on {
+            return;
+        }
+        let period = usage_probe_period(self.game_mode.active());
+        let due = self
+            .usage_probed_at
+            .is_none_or(|at| now.duration_since(at) >= period);
         if !(due || settings_changed) {
             return;
         }
@@ -348,20 +374,37 @@ mod tests {
     #[test]
     fn hidden_usage_widget_arms_no_probe_deadline() {
         let probed = Instant::now();
-        assert_eq!(usage_probe_deadline(Some(probed), false), None);
-        assert_eq!(usage_probe_deadline(None, false), None);
+        assert_eq!(
+            usage_probe_deadline(Some(probed), false, USAGE_PROBE_INTERVAL),
+            None
+        );
+        assert_eq!(
+            usage_probe_deadline(None, false, USAGE_PROBE_INTERVAL),
+            None
+        );
     }
 
     #[test]
     fn visible_usage_widget_probes_one_interval_after_the_last_probe() {
         let probed = Instant::now();
-        let wake = usage_probe_deadline(Some(probed), true).expect("probe deadline");
+        let wake = usage_probe_deadline(Some(probed), true, usage_probe_period(false))
+            .expect("probe deadline");
         assert_eq!(wake.duration_since(probed), USAGE_PROBE_INTERVAL);
     }
 
     #[test]
+    fn game_mode_stretches_the_probe_period_to_the_backstop() {
+        assert_eq!(usage_probe_period(false), USAGE_PROBE_INTERVAL);
+        assert_eq!(usage_probe_period(true), USAGE_PROBE_BACKSTOP);
+        let probed = Instant::now();
+        let wake = usage_probe_deadline(Some(probed), true, usage_probe_period(true))
+            .expect("probe deadline");
+        assert_eq!(wake.duration_since(probed), USAGE_PROBE_BACKSTOP);
+    }
+
+    #[test]
     fn visible_usage_widget_without_a_probe_yet_arms_nothing() {
-        assert_eq!(usage_probe_deadline(None, true), None);
+        assert_eq!(usage_probe_deadline(None, true, USAGE_PROBE_INTERVAL), None);
     }
 
     fn key(providers: &[UsageProvider], mtime: Option<SystemTime>) -> ProbeKey {

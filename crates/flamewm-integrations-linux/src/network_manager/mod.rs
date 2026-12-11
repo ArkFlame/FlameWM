@@ -231,6 +231,9 @@ pub struct NetworkManagerProvider {
     vpn_active: BTreeSet<String>,
     /// The `NetworkManager` daemon's unique name. Only it may call the `SecretAgent` object.
     secret_agent_owner: crate::sender_pin::OwnerPin,
+    /// Generation and un-normalised status of the last successful controller injection. Equal
+    /// state re-injected by a reply that changed nothing is skipped (see `publish_status`).
+    last_injected: Option<(u64, NetworkStatus)>,
 }
 
 impl NetworkManagerProvider {
@@ -255,6 +258,7 @@ impl NetworkManagerProvider {
             vpn_profiles: BTreeMap::new(),
             vpn_active: BTreeSet::new(),
             secret_agent_owner: crate::sender_pin::OwnerPin::default(),
+            last_injected: None,
         }
     }
 
@@ -292,6 +296,7 @@ impl NetworkManagerProvider {
         self.secret_prompt = None;
         self.secret_context = None;
         self.attempts.clear();
+        self.last_injected = None;
     }
 
     #[must_use]
@@ -362,7 +367,24 @@ impl NetworkManagerProvider {
                 .then_with(|| left.uuid.cmp(&right.uuid))
         });
         self.status.snapshot.vpn_profiles = profiles;
+        self.publish_status();
+    }
+
+    /// Hands `self.status` to the controller unless it is exactly what the last accepted injection
+    /// carried at the same generation. A controller injection replaces its status and rebuilds the
+    /// known-profile set, so skipping an identical one changes nothing it holds, while it avoids the
+    /// clone, the normalisation pass and the downstream republish for a reply that changed nothing.
+    /// A generation change (service appeared or vanished) always injects.
+    fn publish_status(&mut self) {
         let generation = self.controller.generation();
+        if self
+            .last_injected
+            .as_ref()
+            .is_some_and(|(injected, status)| *injected == generation && *status == self.status)
+        {
+            return;
+        }
+        self.last_injected = Some((generation, self.status.clone()));
         let _ = self
             .controller
             .inject_status(self.status.clone(), generation);
@@ -458,10 +480,7 @@ impl NetworkManagerProvider {
     fn mark_degraded(&mut self) {
         self.reconcile_pending = false;
         self.status.snapshot.availability = flamewm_api::system::ServiceAvailability::Unknown;
-        let generation = self.controller.generation();
-        let _ = self
-            .controller
-            .inject_status(self.status.clone(), generation);
+        self.publish_status();
     }
 
     fn publish_access_points(&mut self) {
@@ -500,10 +519,7 @@ impl NetworkManagerProvider {
         self.status.snapshot.strength_percent = connected
             .or_else(|| self.status.visible_access_points.first())
             .map_or(0, |ap| ap.strength_percent);
-        let generation = self.controller.generation();
-        let _ = self
-            .controller
-            .inject_status(self.status.clone(), generation);
+        self.publish_status();
     }
 }
 

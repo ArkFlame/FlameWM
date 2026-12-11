@@ -718,6 +718,56 @@ fn isolated_geometry_change_dirties_only_the_moved_node() {
 }
 
 #[test]
+fn isolated_size_change_dirties_only_the_resized_node() {
+    let mut doc = isolated_pair_doc();
+    let viewport = (200.0, 200.0);
+    let interaction = InteractionState::default();
+    let old = LayoutEngine::compute(&doc.document, viewport.0, viewport.1, interaction);
+    let layout_revision = doc.document.layout_revision();
+    let sibling_box = doc.layout_box_by_id("sibling", viewport).expect("sibling");
+    let old_marquee = doc.layout_box_by_id("marquee", viewport).expect("marquee");
+    let _ = doc
+        .document
+        .take_incremental_damage(&old, &old, interaction, viewport_rect(viewport));
+
+    // Size-only write on an absolute leaf: same isolation contract as the position write above.
+    doc.size("marquee", 64.0, 30.0).expect("resize");
+    let new = LayoutEngine::compute(&doc.document, viewport.0, viewport.1, interaction);
+    let damage =
+        doc.document
+            .take_incremental_damage(&old, &new, interaction, viewport_rect(viewport));
+    assert!(
+        !matches!(damage, SurfaceDamage::Full | SurfaceDamage::None),
+        "one isolated resize must stay node-local damage: {damage:?}"
+    );
+    assert_eq!(
+        doc.document.layout_revision(),
+        layout_revision,
+        "absolute resize must not advance the layout revision"
+    );
+    assert_eq!(doc.layout_box_by_id("sibling", viewport), Some(sibling_box));
+    let new_marquee = doc.layout_box_by_id("marquee", viewport).expect("marquee");
+    assert_ne!(new_marquee, old_marquee);
+
+    // Every damaged rect lies inside the union of the old and new marquee boxes.
+    let x0 = old_marquee.0.min(new_marquee.0);
+    let y0 = old_marquee.1.min(new_marquee.1);
+    let x1 = (old_marquee.0 + old_marquee.2).max(new_marquee.0 + new_marquee.2);
+    let y1 = (old_marquee.1 + old_marquee.3).max(new_marquee.1 + new_marquee.3);
+    let rects: Vec<Rect> = match damage {
+        SurfaceDamage::Region(rect) => vec![rect],
+        SurfaceDamage::Regions(set) => set.as_slice().to_vec(),
+        other => panic!("expected region damage, got {other:?}"),
+    };
+    for rect in rects {
+        assert!(
+            rect.x >= x0 && rect.y >= y0 && rect.x + rect.width <= x1 && rect.y + rect.height <= y1,
+            "damage {rect:?} escapes the marquee boxes ({x0},{y0})-({x1},{y1})"
+        );
+    }
+}
+
+#[test]
 fn progress_fill_validation_and_clear_are_unchanged_by_the_early_out() {
     let mut doc = isolated_pair_doc();
     let fill = UiProgress {

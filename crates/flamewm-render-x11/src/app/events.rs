@@ -406,11 +406,11 @@ impl X11App {
             text: None,
         };
         on_action(&resize, document)?;
-        // The resize hand-off relayouts the document after the paint above. Repaint
-        // now, so a shrink shows the new layout (status strip) without waiting for
-        // the next event.
-        // SAFETY: the display and retained scene belong to this app's event loop.
-        unsafe { self.repaint_full(document)? };
+        // The resize hand-off relayouts the document, so the whole window is stale. Latch a
+        // full repaint only; the caller runs the one retained paint gate right after this
+        // (event_loop.rs and window.rs both do), so a shrink shows the new layout with exactly
+        // one paint and no second repaint here.
+        self.mark_full();
         Ok(())
     }
 
