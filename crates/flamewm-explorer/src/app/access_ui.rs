@@ -29,23 +29,31 @@ impl ExplorerApp {
         match fix {
             Fix::FixPermissions => {
                 let path = diagnosis.path.clone();
-                // The recursive unlock walks the tree: run it on the aux pool, the result comes back as
-                // `PermissionsFixed`. Without an event loop (tests) it runs in place.
+                // The folder the popup was opened from; a success navigates there only if the tab still shows it.
+                let origin = self.model.tab().path().to_path_buf();
+                // The recursive unlock walks the tree: run it on its own named thread (an unbounded walk
+                // must not hold the shared aux lanes), the result comes back as `PermissionsFixed`.
+                // Without an event loop (tests) it runs in place.
                 let Some((tx, wake)) = self
                     .events
                     .as_ref()
                     .and_then(|(tx, wake)| Some((tx.clone(), wake.try_clone().ok()?)))
                 else {
                     let result = access::unlock_owned_tree(&path).map_err(|e| e.to_string());
-                    self.permissions_fixed(path, result);
+                    self.permissions_fixed(path, origin, result);
                     return;
                 };
                 self.model.status = format!("Fixing permissions: {}…", path.display());
-                aux_pool().submit(move || {
-                    let mut wake = wake;
-                    let result = access::unlock_owned_tree(&path).map_err(|e| e.to_string());
-                    send_wake(&mut wake, &tx, WorkerResult::PermissionsFixed { path, result });
-                });
+                let spawned = std::thread::Builder::new()
+                    .name("flamewm-explorer-unlock".into())
+                    .spawn(move || {
+                        let mut wake = wake;
+                        let result = access::unlock_owned_tree(&path).map_err(|e| e.to_string());
+                        send_wake(&mut wake, &tx, WorkerResult::PermissionsFixed { path, origin, result });
+                    });
+                if let Err(error) = spawned {
+                    self.model.status = format!("Fix permissions failed: could not start worker: {error}");
+                }
             }
             Fix::TakeOwnership | Fix::DeleteAsAdministrator => {
                 // polkit may wait for an authentication agent: run it off the UI thread and report back.
@@ -67,11 +75,14 @@ impl ExplorerApp {
         }
     }
     /// Outcome of "Fix permissions": enters the folder on success, otherwise keeps the error in the status.
-    pub(crate) fn permissions_fixed(&mut self, path: PathBuf, result: Result<(), String>) {
+    pub(crate) fn permissions_fixed(&mut self, path: PathBuf, origin: PathBuf, result: Result<(), String>) {
         match result {
             Ok(()) => {
                 self.model.status = format!("Permissions fixed: {}", path.display());
-                self.navigate(path);
+                // Navigate only if the tab still shows the folder the popup came from; otherwise the status is enough.
+                if self.model.tab().path() == origin.as_path() {
+                    self.navigate(path);
+                }
             }
             Err(error) => self.model.status = format!("Fix permissions failed: {error}"),
         }

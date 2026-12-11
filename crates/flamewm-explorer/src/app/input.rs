@@ -606,7 +606,7 @@ impl ExplorerApp {
                 }
             }
             WorkerResult::PasteResolved(resolved)=>self.apply_paste(resolved),
-            WorkerResult::PermissionsFixed{path,result}=>self.permissions_fixed(path,result),
+            WorkerResult::PermissionsFixed{path,origin,result}=>self.permissions_fixed(path,origin,result),
             WorkerResult::TransferChecked{sources,directory,move_it,count}=>self.transfer_checked(sources,directory,move_it,count),
             WorkerResult::OpenResolved{path,result}=>{
                 // The "Opening…" status set by navigation is only ever cleared here.

@@ -50,3 +50,34 @@ fn folder_at_rejects_non_finite_coordinates() {
     assert!(app.folder_at(f32::NAN, 100.0).is_none());
     assert!(app.folder_at(100.0, f32::INFINITY).is_none());
 }
+
+#[test]
+fn transfer_checked_while_busy_cancels_with_status_and_opens_nothing() {
+    let (mut app, _scan_rx) = app_at("/tmp");
+    app.model.status = "Checking existing names…".into();
+    app.busy = true;
+    app.wake(WorkerResult::TransferChecked {
+        sources: vec![PathBuf::from("/tmp/flamewm-nav-src")],
+        directory: PathBuf::from("/tmp/flamewm-nav-dst"),
+        move_it: false,
+        count: 0,
+    });
+    assert_eq!(app.model.status, "Transfer cancelled: another operation started first");
+    assert!(app.dialog.is_none());
+    assert!(app.deferred_transfer.is_none());
+}
+
+#[test]
+fn a_paste_while_busy_is_deferred_and_the_latest_one_wins() {
+    let (mut app, _scan_rx) = app_at("/tmp");
+    app.busy = true;
+    app.start_transfer_to(vec![PathBuf::from("/tmp/first")], PathBuf::from("/tmp/dst"), false);
+    app.start_transfer_to(vec![PathBuf::from("/tmp/second")], PathBuf::from("/tmp/dst"), true);
+    assert_eq!(
+        app.deferred_transfer,
+        Some((vec![PathBuf::from("/tmp/second")], PathBuf::from("/tmp/dst"), true))
+    );
+    // Still held while busy: replay waits for the operation to finish.
+    app.resume_deferred_transfer();
+    assert!(app.deferred_transfer.is_some());
+}

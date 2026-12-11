@@ -270,6 +270,7 @@ impl ExplorerApp {
             self.model.status="Transfer cancelled: another operation started first".into();
             return;
         }
+        if self.model.status=="Checking existing names…" {self.model.status.clear();}
         self.plan_transfer(sources,directory,move_it,count);
     }
 
