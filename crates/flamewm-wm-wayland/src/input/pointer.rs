@@ -2292,6 +2292,18 @@ mod relative_order_tests {
     }
 
     #[test]
+    fn switcher_open_flushes_relative_motion_before_input_is_rerouted() {
+        let capture = include_str!("capture.rs");
+        let sync = body_of(capture, "fn sync_switcher_active(");
+        assert!(at(&sync, "flush_relative_motion()") < at(&sync, "self.switcher_active = open"));
+        let switcher = include_str!("../control/switcher.rs");
+        let step = body_of(switcher, "pub fn switcher_step(");
+        assert!(
+            at(&step, "state.flush_relative_motion()") < at(&step, "state.switcher_active = true")
+        );
+    }
+
+    #[test]
     fn relative_batch_sends_the_exact_libinput_microseconds() {
         let pointer = include_str!("pointer.rs");
         let drm = include_str!("../drm/input.rs");

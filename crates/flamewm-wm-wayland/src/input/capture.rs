@@ -498,6 +498,11 @@ impl State {
         if open == self.switcher_active {
             return false;
         }
+        // Motion collected for the game is sent while the game still holds the pointer. The batch
+        // ends here, before the switcher's routing starts, so no stray delta follows the open.
+        if open {
+            self.flush_relative_motion();
+        }
         self.switcher_active = open;
         self.capture_owner_transition();
         true

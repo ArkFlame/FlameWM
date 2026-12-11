@@ -395,6 +395,8 @@ impl Service {
                 };
                 opened.queue_highlight(&thumbs, Instant::now());
                 *slot = Some(opened);
+                // Collected relative motion reaches the game before the switcher takes input.
+                state.flush_relative_motion();
                 // Pointer capture and constraints on managed windows are off while the switcher is up.
                 state.switcher_active = true;
                 opened_now = true;
