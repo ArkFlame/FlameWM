@@ -872,7 +872,10 @@ mod tests {
         let lookup = FakeLookup::standard();
         let mut backend = FakeBackend::default();
         let mut grabs = ShortcutGrabs::new();
-        let pairs = [(ACTION_WINDOW_CLOSE, "Super+Q"), ("WorkspaceLeft", "Ctrl+Super+Left")];
+        let pairs = [
+            (ACTION_WINDOW_CLOSE, "Super+Q"),
+            ("WorkspaceLeft", "Ctrl+Super+Left"),
+        ];
         install(&mut grabs, &mut backend, &pairs);
         let held_before = backend.held.clone();
         let active_before = grabs.active().to_vec();
@@ -890,7 +893,10 @@ mod tests {
         assert_eq!(backend.held, held_before);
         assert_eq!(grabs.active(), active_before.as_slice());
         assert_eq!(grabs.generation(), generation_before);
-        assert_eq!(grabs.action_for_key(24, MOD_SUPER), Some(ACTION_WINDOW_CLOSE));
+        assert_eq!(
+            grabs.action_for_key(24, MOD_SUPER),
+            Some(ACTION_WINDOW_CLOSE)
+        );
         assert_eq!(
             grabs.action_for_key(113, MOD_CONTROL | MOD_SUPER),
             Some("WorkspaceLeft")
