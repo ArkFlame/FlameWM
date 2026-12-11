@@ -145,6 +145,15 @@ pub(crate) const fn relative_focus_allowed(managed: bool, keyboard_owner: bool) 
     !managed || keyboard_owner
 }
 
+/// A relative batch is delivered only to a live surface that still holds relative motion.
+pub(crate) const fn relative_deliverable_for(
+    alive: bool,
+    managed: bool,
+    keyboard_owner: bool,
+) -> bool {
+    alive && relative_focus_allowed(managed, keyboard_owner)
+}
+
 /// Whether the client's hidden cursor must be replaced by the desktop cursor after an owner change:
 /// the cursor is hidden and its owner no longer holds the keyboard. The pointer's hover is not an input:
 /// a hover on the keyboard surface must not keep a hidden cursor that belongs to another surface.
@@ -936,6 +945,11 @@ impl State {
         time_usec: u64,
     ) {
         let time = u32::try_from(time_usec / 1000).unwrap_or(u32::MAX);
+        // A hidden cursor image that arrived since the last turn owns the capture before this report
+        // is judged: sync it now, so the batch below is not sent under the previous owner's rules.
+        if self.drain_capture_resync() {
+            self.request_cursor_paint();
+        }
         if matches!(
             self.motion_constraint(),
             Some((_, MotionConstraint::Locked))
@@ -995,15 +1009,22 @@ impl State {
                 let surface = self.seat.get_pointer()?.current_focus()?;
                 // A managed window that lost keyboard ownership (Alt+Tab to Desktop) gets no deltas
                 // while the pointer focus still lags behind; the focus transition re-syncs it.
-                let managed = self.window_for_surface(&surface).is_some();
-                let keyboard_owner = self.constraint_focus_allowed(&surface);
-                relative_focus_allowed(managed, keyboard_owner).then_some(surface)
+                self.relative_deliverable(&surface).then_some(surface)
             })
     }
 
+    /// Whether `surface` may receive the relative batch now. The same rule gates the report's target
+    /// and the flush, so a batch whose owner lost relative motion in the meantime is dropped.
+    fn relative_deliverable(&self, surface: &WlSurface) -> bool {
+        let managed = self.window_for_surface(surface).is_some();
+        let keyboard_owner = self.constraint_focus_allowed(surface);
+        relative_deliverable_for(surface.is_alive(), managed, keyboard_owner)
+    }
+
     /// Sends the pending relative batch as one `relative_motion` plus frame, to the surface it was
-    /// collected for. A no-op when nothing is pending; a batch whose surface has since been destroyed
-    /// is dropped, as an unfocused report always was.
+    /// collected for. A no-op when nothing is pending. A batch is dropped, not sent, when its surface
+    /// is gone or no longer holds relative motion (Alt+Tab, an open switcher, a constraint whose window
+    /// lost keyboard focus): deltas collected for the old owner must not reach it late.
     pub(crate) fn flush_relative_motion(&mut self) {
         // The age timer of this batch is cancelled here, whether the batch flushes now or is empty.
         if let Some(token) = self.relative_motion.take_timer() {
@@ -1013,7 +1034,8 @@ impl State {
             return;
         };
         let utime = RELATIVE_UTIME_USEC.with(Cell::get);
-        if let Some(surface) = target.filter(|surface| surface.is_alive()) {
+        let deliver = target.filter(|surface| self.relative_deliverable(surface));
+        if let Some(surface) = deliver {
             self.send_relative_motion(
                 &surface,
                 Point::from((dx, dy)),
@@ -2472,6 +2494,17 @@ mod capture_owner_tests {
         // Keyboard owner keeps its feed, and unmanaged or layer surfaces are never gated.
         assert!(relative_focus_allowed(true, true));
         assert!(relative_focus_allowed(false, false));
+    }
+
+    #[test]
+    fn queued_batch_is_dropped_once_its_owner_loses_relative_motion() {
+        // A destroyed surface never receives its batch, whatever its focus says.
+        assert!(!relative_deliverable_for(false, false, true));
+        // Alt+Tab took the keyboard from a managed owner: its batch stays unsent.
+        assert!(!relative_deliverable_for(true, true, false));
+        // The keyboard owner still gets its batch, and unmanaged surfaces are never gated.
+        assert!(relative_deliverable_for(true, true, true));
+        assert!(relative_deliverable_for(true, false, false));
     }
 
     #[test]

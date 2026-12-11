@@ -1310,6 +1310,11 @@ impl State {
         }
         self.refresh_dock_struts();
         self.apply_geometry(id);
+        // The toggle moved the window, so a confine region the client set in the old coordinates is
+        // stale until its next commit: re-check it against the new rect now.
+        if let Some(surface) = self.window_wl_surface(id) {
+            self.recheck_constraint_region(&surface);
+        }
         // Temporary-mode lease (G19): the DRM dispatch decides; default keeps the desktop mode.
         if on {
             // Entering fullscreen moves the window: re-sync the capture to its new rect at once.

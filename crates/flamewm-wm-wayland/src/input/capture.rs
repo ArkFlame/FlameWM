@@ -265,6 +265,13 @@ impl State {
     /// On resume, drops the hidden-cursor owner when its surface died while the seat was away. The
     /// desktop cursor is restored; a live owner keeps its hidden cursor and capture.
     pub(crate) fn drop_dead_hidden_cursor(&mut self) {
+        // A released owner whose client died has no return to make: forget its record too.
+        RELEASED_OWNER.with(|cell| {
+            let mut released = cell.borrow_mut();
+            if released.as_ref().is_some_and(|owner| !owner.surface.alive()) {
+                *released = None;
+            }
+        });
         let dead = HIDDEN_CURSOR.with(|cell| {
             cell.borrow()
                 .as_ref()
