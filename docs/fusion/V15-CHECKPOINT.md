@@ -5,3 +5,4 @@
 - Providers: native Claude + OpenCode openai/gpt-6.1-terra (listed healthy). Favourite luna is in cooldown.
 - Ban: no cargo/rustc/build/test/package/live session.
 - Carry-over: docs/fusion/V14-{HANDOFF,QUEUE,CHECKPOINT}.md. Open: drm/{sync,events,cursor_plane,gpu_select} review (ab7759c6f675fc4c5).
+- Tried direct `rustfmt --edition 2024` on changed files: it cascaded through child modules and rewrote ~60 files (explorer alone ~7k lines), so it was reverted (git checkout HEAD -- .). Do NOT run rustfmt by hand; format with `cargo fmt` at the first allowed build, then push.
