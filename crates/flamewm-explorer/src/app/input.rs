@@ -172,7 +172,9 @@ impl ExplorerApp {
                         self.model.tab_mut().band_update(rubber_rows(start,p,top,rows),rows);
                     },
                     UiActionPhase::Release => {
-                        if let Some((start,end))=self.rubber.take() {
+                        if let Some((start,_))=self.rubber.take() {
+                            // The band ends where the button was released, not at the last Motion.
+                            let end=self.clamp_to_list(e.x,e.y);
                             let top=list_top(self.model.tabs.len()>1);
                             let rows=self.visible_rows();
                             self.model.tab_mut().band_release(rubber_rows(start,end,top,rows),rows);
