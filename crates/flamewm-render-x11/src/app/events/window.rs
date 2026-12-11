@@ -1,5 +1,10 @@
 use super::*;
 
+/// Most consecutive reactor turns that may defer the reactor callback while X input is queued.
+/// A pointer burst coalesces inside the owner until the queue drains; the bound keeps timers and
+/// reactor ticks from starving behind a sustained stream of input.
+const REACTOR_DEFERRAL_LIMIT: u32 = 64;
+
 impl X11App {
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn event_loop_with_reactor<F, R, P>(
@@ -18,6 +23,8 @@ impl X11App {
         P: FnMut(&RawPress, &mut RuntimeDocument) -> Result<(), String>,
     {
         // No unconditional redraw on entry; reactor ticks/damage drive paints.
+        // Consecutive turns that deferred the reactor callback behind queued input.
+        let mut deferred_reactor_turns: u32 = 0;
         loop {
             // SAFETY: the press watch is only read here; sync touches this app's live display.
             unsafe { self.sync_raw_press_observer(press_watch) };
@@ -50,7 +57,17 @@ impl X11App {
             }
             // SAFETY: the display is live and owned by this app.
             unsafe { self.expire_stalled_drop(document, on_action)? };
-            on_reactor(document)?;
+            // Queued X input defers the reactor callback. Its owner flushes held pointer motion
+            // before the callback, so running it per event would stop the burst from coalescing.
+            // Each deferred turn consumes one event; the bound forces a callback at least every
+            // REACTOR_DEFERRAL_LIMIT + 1 turns. An empty queue always runs it; event_loop emits the
+            // batch end when the queue drains, which delivers the motion held since the burst began.
+            if self.input_backlog() && deferred_reactor_turns < REACTOR_DEFERRAL_LIMIT {
+                deferred_reactor_turns += 1;
+            } else {
+                deferred_reactor_turns = 0;
+                on_reactor(document)?;
+            }
             // A backdrop requested in this reactor turn is installed before the paint gate below.
             self.apply_window_backdrop_request(document);
             // Pending geometry request (if any) is applied before the damage

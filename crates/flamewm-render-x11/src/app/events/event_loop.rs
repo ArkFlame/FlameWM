@@ -213,6 +213,50 @@ impl X11App {
         Ok(true)
     }
 
+    /// Reports the end of a drained X batch to the reactor owner, when this app has one. The action
+    /// carries no input: the owner delivers what it held back during the batch.
+    fn emit_batch_end<F>(
+        &mut self,
+        document: &mut RuntimeDocument,
+        on_action: &mut F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
+    {
+        if !crate::runtime::BatchEndScope::owns(self) {
+            return Ok(());
+        }
+        let event = ActionEvent {
+            action: crate::runtime::BATCH_END_ACTION.to_string(),
+            phase: ActionPhase::Release,
+            button: 0,
+            modifiers: 0,
+            x: 0.0,
+            y: 0.0,
+            inside: false,
+            time_ms: 0,
+            text: None,
+        };
+        on_action(&event, document)
+    }
+
+    /// Batch end for an early single-event return: reported only when the X queue has drained.
+    fn end_batch_if_drained<F>(
+        &mut self,
+        document: &mut RuntimeDocument,
+        on_action: &mut F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
+    {
+        // SAFETY: the display is live; the queue probe does not consume events.
+        if unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) } <= 0 {
+            self.emit_batch_end(document, on_action)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) unsafe fn event_loop<F>(
         &mut self,
         document: &mut RuntimeDocument,
@@ -240,6 +284,7 @@ impl X11App {
                     unsafe { self.record_raw_press(&event, document.ui_scale()) };
                 }
                 if self.single_event {
+                    self.end_batch_if_drained(document, on_action)?;
                     return Ok(());
                 }
                 continue;
@@ -248,6 +293,7 @@ impl X11App {
             // window of ours; handle them before the window filter, which would put them back.
             if self.note_live_backdrop_event(&event) {
                 if self.single_event {
+                    self.end_batch_if_drained(document, on_action)?;
                     return Ok(());
                 }
                 continue;
@@ -265,6 +311,7 @@ impl X11App {
                     unsafe { XRefreshKeyboardMapping(&mut mapping) };
                 }
                 if self.single_event {
+                    self.end_batch_if_drained(document, on_action)?;
                     return Ok(());
                 }
                 continue;
@@ -275,6 +322,7 @@ impl X11App {
                 // Putting it back would hand the same event to the next pass forever: the loop
                 // spins at full CPU and never reads input, paints or resizes again.
                 note_foreign_event_dropped(&event);
+                self.end_batch_if_drained(document, on_action)?;
                 return Ok(());
             }
             // SAFETY: type_ is the common discriminator at the start of every XEvent variant.
@@ -539,6 +587,7 @@ impl X11App {
                             // cannot be proven from this path, so the input repaint is owed when it fired.
                             self.mark_input_repaint();
                             if self.single_event && !self.input_backlog() {
+                                self.emit_batch_end(document, on_action)?;
                                 unsafe { self.redraw_if_dirty(document)? };
                                 return Ok(());
                             }
@@ -1018,6 +1067,8 @@ impl X11App {
             // both the paint and the settled-size flush: painting cannot add X input events.
             let queue_empty = unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) } <= 0;
             if queue_empty {
+                // The batch ends here: the owner delivers its held motion before the paint below.
+                self.emit_batch_end(document, on_action)?;
                 unsafe { self.redraw_if_dirty(document)? };
                 // A post-layout re-test may have moved hover: deliver it, then repaint once for
                 // the owners' response. The repaint is input-only, so it cannot re-test again.

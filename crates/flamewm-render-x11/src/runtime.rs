@@ -54,8 +54,74 @@ pub struct RawPress {
 /// and read by the X11 event loop on each turn. `true` arms the observer.
 pub type RawPressWatch = std::rc::Rc<std::cell::Cell<bool>>;
 
+/// Action name the reactor loop reports once per drained X batch. The reactor runtime routes it to
+/// the batch-end hook and never forwards it as a user action.
+pub(crate) const BATCH_END_ACTION: &str = "__flamewm.batch_end";
+
+thread_local! {
+    /// Address of the reactor-driven `X11App` that asked for batch-end signals on this thread, or 0.
+    static BATCH_END_OWNER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Opts one reactor-driven app in to batch-end signals for the guard's lifetime. Other callers of
+/// `event_loop` (single-event pumps) keep receiving only their usual actions.
+pub(crate) struct BatchEndScope {
+    previous: usize,
+}
+
+impl BatchEndScope {
+    pub(crate) fn enter(app: &X11App) -> Self {
+        let previous =
+            BATCH_END_OWNER.with(|owner| owner.replace(std::ptr::from_ref(app) as usize));
+        Self { previous }
+    }
+
+    /// Whether `app` is the opted-in owner on this thread.
+    pub(crate) fn owns(app: &X11App) -> bool {
+        BATCH_END_OWNER.with(|owner| owner.get()) == std::ptr::from_ref(app) as usize
+    }
+}
+
+impl Drop for BatchEndScope {
+    fn drop(&mut self) {
+        BATCH_END_OWNER.with(|owner| owner.set(self.previous));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_controller_events_with_reactor_geometry<F, P, R>(
+    document: RuntimeDocument,
+    config: X11Config,
+    reactor: &mut Reactor,
+    geometry: WindowGeometrySlot,
+    press_watch: RawPressWatch,
+    on_event: F,
+    on_press: P,
+    on_reactor: R,
+) -> Result<(), String>
+where
+    F: FnMut(&ControllerEvent, &mut RuntimeDocument) -> Result<(), String>,
+    P: FnMut(&RawPress, &mut RuntimeDocument) -> Result<(), String>,
+    R: FnMut(&mut RuntimeDocument) -> Result<(), String>,
+{
+    run_with_controller_events_with_reactor_geometry_batched(
+        document,
+        config,
+        reactor,
+        geometry,
+        press_watch,
+        on_event,
+        on_press,
+        on_reactor,
+        |_document: &mut RuntimeDocument| Ok(()),
+    )
+}
+
+/// The reactor loop with an end-of-batch hook. `on_batch_end` runs once each time the X queue
+/// drains, after the last action of that batch and before any paint, so an owner can deliver what
+/// it held back during the batch (for example the newest coalesced pointer motion).
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_controller_events_with_reactor_geometry_batched<F, P, R, B>(
     mut document: RuntimeDocument,
     config: X11Config,
     reactor: &mut Reactor,
@@ -64,11 +130,13 @@ pub fn run_with_controller_events_with_reactor_geometry<F, P, R>(
     mut on_event: F,
     mut on_press: P,
     mut on_reactor: R,
+    mut on_batch_end: B,
 ) -> Result<(), String>
 where
     F: FnMut(&ControllerEvent, &mut RuntimeDocument) -> Result<(), String>,
     P: FnMut(&RawPress, &mut RuntimeDocument) -> Result<(), String>,
     R: FnMut(&mut RuntimeDocument) -> Result<(), String>,
+    B: FnMut(&mut RuntimeDocument) -> Result<(), String>,
 {
     unsafe {
         let display = XOpenDisplay(ptr::null());
@@ -96,15 +164,23 @@ where
                     return Err(error.to_string());
                 }
             };
-        let result = app.event_loop_with_reactor(
-            &mut document,
-            &mut |event, document| on_event(&ControllerEvent::Action(event.clone()), document),
-            reactor,
-            &mut on_reactor,
-            &geometry,
-            &press_watch,
-            &mut on_press,
-        );
+        let result = {
+            let _batch_end = BatchEndScope::enter(&app);
+            app.event_loop_with_reactor(
+                &mut document,
+                &mut |event, document| {
+                    if event.action == BATCH_END_ACTION {
+                        return on_batch_end(document);
+                    }
+                    on_event(&ControllerEvent::Action(event.clone()), document)
+                },
+                reactor,
+                &mut on_reactor,
+                &geometry,
+                &press_watch,
+                &mut on_press,
+            )
+        };
         let remove_result = reactor.remove(token).map_err(|error| error.to_string());
         let deferred_native = app.take_deferred_native_libraries();
         drop(app);

@@ -164,3 +164,43 @@ fn t21_settled_resize_is_delivered_on_the_reactor_turn_that_drains_the_queue() {
         "the flush lives in one helper, not duplicated inline"
     );
 }
+
+#[test]
+fn t22_queued_pointer_burst_defers_the_reactor_callback_within_a_bound() {
+    // The owner holds one pure motion per X batch and flushes it before every reactor callback.
+    // Running the callback per queued event would deliver each motion alone, so the callback must
+    // wait while input is queued, with a bound so reactor ticks cannot starve.
+    let source = reactor_loop_source();
+    let backlog = source
+        .find("self.input_backlog()")
+        .expect("reactor turn probes the queued-input backlog");
+    let callback = source
+        .find("on_reactor(document)?")
+        .expect("reactor callback is the document mutation boundary");
+    assert!(
+        backlog < callback,
+        "the backlog probe must gate the reactor callback before it runs"
+    );
+    assert!(
+        source.contains("deferred_reactor_turns < REACTOR_DEFERRAL_LIMIT"),
+        "deferral must be bounded so timers and reactor ticks cannot starve"
+    );
+    assert!(
+        source.contains("deferred_reactor_turns = 0;"),
+        "a run of the reactor callback must reset the deferral count"
+    );
+    let window = include_str!("../window.rs");
+    assert!(
+        window.contains("const REACTOR_DEFERRAL_LIMIT: u32 = 64;"),
+        "the deferral bound is a named constant"
+    );
+    // The batch end still fires when the queue drains: event_loop emits it on its empty-queue branch.
+    let events = include_str!("../event_loop.rs");
+    let drained = events
+        .find("if queue_empty {")
+        .expect("event loop has an empty-queue batch end");
+    assert!(
+        events[drained..].contains("self.emit_batch_end(document, on_action)?;"),
+        "batch end must fire when the X queue drains, so held motion is delivered"
+    );
+}

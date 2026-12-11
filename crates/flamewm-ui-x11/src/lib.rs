@@ -44,8 +44,12 @@ pub use surface_runtime::{
     SurfaceRuntime, UiBackendError,
 };
 
+use std::cell::RefCell;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
+use std::rc::Rc;
+
+use flamewm_ui_document::KeyboardCapture;
 
 pub use flamewm_render_x11::{
     AccelerationStatus, RenderAcceleration, probe_gpu_renderer, render_acceleration,
@@ -363,6 +367,116 @@ pub fn root_geometry() -> Result<(u32, u32), String> {
     flamewm_render_x11::root_geometry()
 }
 
+/// Whether an action is a pointer motion one X batch may coalesce. XDnD drag samples are motions
+/// too, but each is a protocol step the owner must see in order, so they bypass the slot. Wheel
+/// ticks are motions too, but their `dx,dy` payload is a relative delta: merging two ticks would
+/// drop a scroll step, so every tick is delivered.
+fn coalescible_motion(action: &flamewm_render_core::ActionEvent) -> bool {
+    action.phase == flamewm_render_core::ActionPhase::Motion
+        && drag_event(action).is_none()
+        && !matches!(
+            pointer_button_from_raw(action.button),
+            PointerButton::WheelUp | PointerButton::WheelDown
+        )
+}
+
+/// Two motions form one stream when they come from the same action on the same button. Only a
+/// newer motion of the same stream replaces a held one.
+fn same_motion_stream(
+    held: &flamewm_render_core::ActionEvent,
+    next: &flamewm_render_core::ActionEvent,
+) -> bool {
+    held.action == next.action && held.button == next.button
+}
+
+/// Ordering for one X batch. A pure motion is held in `pending`: a newer motion of the same stream
+/// replaces it, and any other action first delivers the held one. `deliver` receives actions in
+/// the order the owner must see them.
+fn sequence_action<D>(
+    pending: &mut Option<flamewm_render_core::ActionEvent>,
+    action: &flamewm_render_core::ActionEvent,
+    mut deliver: D,
+) -> Result<(), String>
+where
+    D: FnMut(&flamewm_render_core::ActionEvent) -> Result<(), String>,
+{
+    if coalescible_motion(action)
+        && let Some(held) = pending.as_mut()
+        && same_motion_stream(held, action)
+    {
+        held.clone_from(action);
+        return Ok(());
+    }
+    if let Some(held) = pending.take() {
+        deliver(&held)?;
+    }
+    if coalescible_motion(action) {
+        *pending = Some(action.clone());
+        return Ok(());
+    }
+    deliver(action)
+}
+
+/// Owner-side state shared by the window's action, press, reactor and batch-end hooks.
+struct ActionRoute<F> {
+    on_event: F,
+    keyboard: KeyboardRouter,
+    keyboard_focus: bool,
+    keyboard_capture: Option<KeyboardCapture>,
+    file_drag: Option<flamewm_render_x11::FileDragSlot>,
+    /// The newest pure motion of the current X batch, not yet delivered to the owner.
+    pending_motion: Option<flamewm_render_core::ActionEvent>,
+}
+
+impl<F> ActionRoute<F>
+where
+    F: for<'a> FnMut(&UiControllerEvent, &mut UiDocumentView<'a>) -> Result<(), String>,
+{
+    /// Routes one action from the X loop, holding a pure motion back for the rest of the batch.
+    fn action(
+        &mut self,
+        action: &flamewm_render_core::ActionEvent,
+        document: &mut flamewm_render_core::RuntimeDocument,
+    ) -> Result<(), String> {
+        let mut pending = self.pending_motion.take();
+        let result = sequence_action(&mut pending, action, |ready| self.deliver(ready, document));
+        self.pending_motion = pending;
+        result
+    }
+
+    /// Delivers the held motion. Called at batch end and before any press, reactor tick or key.
+    fn flush(&mut self, document: &mut flamewm_render_core::RuntimeDocument) -> Result<(), String> {
+        match self.pending_motion.take() {
+            Some(held) => self.deliver(&held, document),
+            None => Ok(()),
+        }
+    }
+
+    fn deliver(
+        &mut self,
+        action: &flamewm_render_core::ActionEvent,
+        document: &mut flamewm_render_core::RuntimeDocument,
+    ) -> Result<(), String> {
+        let event = controller_event(action);
+        let events = if self.keyboard_focus {
+            let captured = self
+                .keyboard_capture
+                .as_ref()
+                .is_some_and(|capture| capture());
+            self.keyboard.route(document, event, captured)
+        } else {
+            vec![event]
+        };
+        for event in &events {
+            (self.on_event)(
+                event,
+                &mut UiDocumentView::from_runtime(document, self.file_drag.clone()),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Reactor-backed window loop with a root press observer: while `press_watch` is armed, each root press is delivered to
 /// `on_press` (logical px, observed only, never consumed).
 #[allow(clippy::too_many_arguments)]
@@ -390,8 +504,18 @@ where
     x11.file_drag.clone_from(&file_drag);
     let press_drag = file_drag.clone();
     let reactor_drag = file_drag.clone();
-    let mut keyboard = KeyboardRouter::default();
-    flamewm_render_x11::run_with_controller_events_with_reactor_geometry(
+    let route = Rc::new(RefCell::new(ActionRoute {
+        on_event,
+        keyboard: KeyboardRouter::default(),
+        keyboard_focus,
+        keyboard_capture,
+        file_drag,
+        pending_motion: None,
+    }));
+    let press_route = Rc::clone(&route);
+    let reactor_route = Rc::clone(&route);
+    let batch_route = Rc::clone(&route);
+    flamewm_render_x11::run_with_controller_events_with_reactor_geometry_batched(
         runtime,
         x11,
         reactor,
@@ -399,34 +523,159 @@ where
         press_watch,
         move |event, document| {
             let flamewm_render_core::ControllerEvent::Action(action) = event;
-            let event = controller_event(action);
-            let events = if keyboard_focus {
-                let captured = keyboard_capture.as_ref().is_some_and(|capture| capture());
-                keyboard.route(document, event, captured)
-            } else {
-                vec![event]
-            };
-            for event in &events {
-                on_event(
-                    event,
-                    &mut UiDocumentView::from_runtime(document, file_drag.clone()),
-                )?;
-            }
-            Ok(())
+            route.borrow_mut().action(action, document)
         },
         move |press, document| {
+            press_route.borrow_mut().flush(document)?;
             on_press(
                 press,
                 &mut UiDocumentView::from_runtime(document, press_drag.clone()),
             )
         },
         move |document| {
+            reactor_route.borrow_mut().flush(document)?;
             on_reactor(&mut UiDocumentView::from_runtime(
                 document,
                 reactor_drag.clone(),
             ))
         },
+        move |document| batch_route.borrow_mut().flush(document),
     )
+}
+
+#[cfg(test)]
+mod motion_batch_tests {
+    use super::*;
+    use flamewm_render_core::ActionPhase;
+
+    fn action(
+        name: &str,
+        phase: ActionPhase,
+        button: u32,
+        x: f32,
+    ) -> flamewm_render_core::ActionEvent {
+        flamewm_render_core::ActionEvent {
+            action: name.to_string(),
+            phase,
+            button,
+            modifiers: 0,
+            x,
+            y: 0.0,
+            inside: true,
+            time_ms: 0,
+            text: None,
+        }
+    }
+
+    /// Feeds `steps` through the sequencer and returns what the owner saw, in order. `end_batch`
+    /// models the batch-end flush that follows the last step.
+    fn owner_sees(
+        steps: &[flamewm_render_core::ActionEvent],
+        end_batch: bool,
+    ) -> Vec<(String, f32)> {
+        let mut pending = None;
+        let mut seen = Vec::new();
+        for step in steps {
+            sequence_action(&mut pending, step, |ready| {
+                seen.push((ready.action.clone(), ready.x));
+                Ok(())
+            })
+            .unwrap();
+        }
+        if end_batch && let Some(held) = pending.take() {
+            seen.push((held.action, held.x));
+        }
+        seen
+    }
+
+    #[test]
+    fn motions_of_one_stream_coalesce_to_the_newest_until_batch_end() {
+        let steps = [
+            action("pointer", ActionPhase::Motion, 1, 1.0),
+            action("pointer", ActionPhase::Motion, 1, 2.0),
+            action("pointer", ActionPhase::Motion, 1, 3.0),
+        ];
+        assert_eq!(owner_sees(&steps, false), Vec::<(String, f32)>::new());
+        assert_eq!(owner_sees(&steps, true), vec![("pointer".to_string(), 3.0)]);
+    }
+
+    #[test]
+    fn a_non_motion_action_delivers_the_held_motion_first() {
+        let steps = [
+            action("pointer", ActionPhase::Motion, 1, 5.0),
+            action("button", ActionPhase::Press, 1, 6.0),
+        ];
+        assert_eq!(
+            owner_sees(&steps, false),
+            vec![("pointer".to_string(), 5.0), ("button".to_string(), 6.0)]
+        );
+    }
+
+    #[test]
+    fn a_motion_of_another_stream_delivers_the_held_one_first() {
+        let steps = [
+            action("slider", ActionPhase::Motion, 1, 1.0),
+            action("pointer", ActionPhase::Motion, 1, 2.0),
+        ];
+        assert_eq!(
+            owner_sees(&steps, true),
+            vec![("slider".to_string(), 1.0), ("pointer".to_string(), 2.0)]
+        );
+    }
+
+    #[test]
+    fn a_button_change_starts_a_new_stream() {
+        let steps = [
+            action("pointer", ActionPhase::Motion, 0, 1.0),
+            action("pointer", ActionPhase::Motion, 1, 2.0),
+        ];
+        assert_eq!(
+            owner_sees(&steps, true),
+            vec![("pointer".to_string(), 1.0), ("pointer".to_string(), 2.0)]
+        );
+    }
+
+    #[test]
+    fn xdnd_drag_samples_bypass_the_slot_in_order() {
+        let steps = [
+            action("pointer", ActionPhase::Motion, 1, 1.0),
+            action(
+                flamewm_render_x11::FILE_DRAG_OVER_ACTION,
+                ActionPhase::Motion,
+                0,
+                9.0,
+            ),
+        ];
+        assert_eq!(
+            owner_sees(&steps, false),
+            vec![
+                ("pointer".to_string(), 1.0),
+                (flamewm_render_x11::FILE_DRAG_OVER_ACTION.to_string(), 9.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn wheel_ticks_of_one_batch_are_all_delivered() {
+        let steps = [
+            action("scroll", ActionPhase::Motion, 4, 1.0),
+            action("scroll", ActionPhase::Motion, 4, 1.0),
+            action("scroll", ActionPhase::Motion, 4, 1.0),
+        ];
+        assert_eq!(
+            owner_sees(&steps, true),
+            vec![
+                ("scroll".to_string(), 1.0),
+                ("scroll".to_string(), 1.0),
+                ("scroll".to_string(), 1.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_batch_delivers_nothing() {
+        assert_eq!(owner_sees(&[], true), Vec::<(String, f32)>::new());
+    }
 }
 
 /// Whether a caller-owned readable descriptor stays registered after one drain.
