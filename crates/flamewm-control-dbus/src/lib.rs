@@ -858,7 +858,7 @@ fn read_array(iter: &mut Iter<'_>) -> FlameResult<WireValue> {
         let bytes = iter
             .get::<&[u8]>()
             .ok_or_else(|| FlameError::invalid("D-Bus byte array is malformed"))?;
-        return Ok(WireValue::Bytes(bytes.to_vec()));
+        return Ok(WireValue::Bytes(std::sync::Arc::new(bytes.to_vec())));
     }
     if &*signature == "as" {
         // A non-string element from a client fails the get; it is an error, never a panic.
@@ -976,7 +976,10 @@ mod tests {
     fn byte_payload_round_trips_as_one_byte_array_inside_a_dict() {
         let pixels: Vec<u8> = (0..=255u8).cycle().take(160 * 100 * 4).collect();
         let mut fields = std::collections::BTreeMap::new();
-        fields.insert("rgba".to_owned(), WireValue::Bytes(pixels.clone()));
+        fields.insert(
+            "rgba".to_owned(),
+            WireValue::Bytes(std::sync::Arc::new(pixels.clone())),
+        );
         fields.insert("width".to_owned(), WireValue::U32(160));
         let value = WireValue::Dict(fields);
         let mut message =
@@ -1091,8 +1094,8 @@ mod tests {
         use flamewm_api::workspace::WorkspaceSnapshot;
         let published = RefCell::new(PublishedState::default());
         let sent = RefCell::new(0);
-        let workspaces = |revision, occupancy: Vec<usize>| {
-            ControlSignal::WorkspacesSnapshotChanged {
+        let workspaces =
+            |revision, occupancy: Vec<usize>| ControlSignal::WorkspacesSnapshotChanged {
                 snapshot: WorkspaceSnapshot {
                     revision,
                     count: 2,
@@ -1101,8 +1104,7 @@ mod tests {
                     occupancy,
                     names: Vec::new(),
                 },
-            }
-        };
+            };
         let displays = |generation| ControlSignal::DisplaysSnapshotChanged {
             snapshot: DisplaySnapshot {
                 generation,
@@ -1116,15 +1118,27 @@ mod tests {
         };
 
         // First publish of each family always sends.
-        assert!(publish_counted(&published, &workspaces(5, vec![1, 0]), &sent));
+        assert!(publish_counted(
+            &published,
+            &workspaces(5, vec![1, 0]),
+            &sent
+        ));
         assert!(publish_counted(&published, &displays(1), &sent));
         assert!(publish_counted(&published, &windows(9), &sent));
         // Exact repeats are dropped.
-        assert!(!publish_counted(&published, &workspaces(5, vec![1, 0]), &sent));
+        assert!(!publish_counted(
+            &published,
+            &workspaces(5, vec![1, 0]),
+            &sent
+        ));
         assert!(!publish_counted(&published, &displays(1), &sent));
         assert!(!publish_counted(&published, &windows(9), &sent));
         // Same revision with different content is a real change and must send.
-        assert!(publish_counted(&published, &workspaces(5, vec![0, 1]), &sent));
+        assert!(publish_counted(
+            &published,
+            &workspaces(5, vec![0, 1]),
+            &sent
+        ));
         // A changed revision with identical content still sends: the revision is part of the payload.
         assert!(publish_counted(&published, &windows(10), &sent));
         assert!(publish_counted(&published, &displays(2), &sent));

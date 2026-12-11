@@ -72,6 +72,25 @@ impl SwitcherFrame {
                     _ => false,
                 })
     }
+
+    /// True when the rows painted for `self` and `other` would be identical: the same entries and
+    /// previews in the same visible window. A selection move inside that window only changes the
+    /// highlight, so the row nodes are left alone.
+    fn same_rows(&self, other: &Self) -> bool {
+        self.entries == other.entries
+            && self.previews.len() == other.previews.len()
+            && visible_window(self.entries.len(), self.selected)
+                == visible_window(other.entries.len(), other.selected)
+            && self
+                .previews
+                .iter()
+                .zip(&other.previews)
+                .all(|(left, right)| match (left, right) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => left.same_content(right),
+                    _ => false,
+                })
+    }
 }
 
 /// Rows shown for `count` windows with `selected` in view: the window scrolls only once the
@@ -162,8 +181,21 @@ pub struct AppliedSwitcher {
 }
 
 impl AppliedSwitcher {
-    /// Full content equality on the raw signal: visibility, selection and every entry field,
-    /// including thumbnail pixels, so a thumb becoming ready always differs.
+    /// Records an applied signal. A tracked preview (non-zero generation) keeps no pixels: its
+    /// generation names them, so the record never copies preview bytes.
+    #[must_use]
+    pub fn record(open: bool, immediate: bool, selected: u32, entries: &[SwitcherEntry]) -> Self {
+        Self {
+            open,
+            immediate,
+            selected,
+            entries: entries.iter().map(identity_entry).collect(),
+        }
+    }
+
+    /// Content equality on the raw signal: visibility, selection and every entry field. Untracked
+    /// pixels (generation `0`) compare byte for byte; a tracked preview compares by generation and
+    /// size, since the WM never reuses a generation for different pixels.
     #[must_use]
     pub fn matches(
         &self,
@@ -175,8 +207,50 @@ impl AppliedSwitcher {
         self.open == open
             && self.immediate == immediate
             && self.selected == selected
-            && self.entries.as_slice() == entries
+            && self.entries.len() == entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(entries)
+                .all(|(held, incoming)| same_signal_entry(held, incoming))
     }
+}
+
+/// The entry as recorded for comparison: text and flags kept, tracked pixels dropped.
+fn identity_entry(entry: &SwitcherEntry) -> SwitcherEntry {
+    SwitcherEntry {
+        title: entry.title.clone(),
+        app_id: entry.app_id.clone(),
+        minimised: entry.minimised,
+        other_workspace: entry.other_workspace,
+        thumb: entry.thumb.as_ref().map(|thumb| SwitcherThumb {
+            width: thumb.width,
+            height: thumb.height,
+            generation: thumb.generation,
+            rgba: if thumb.generation == 0 {
+                Arc::clone(&thumb.rgba)
+            } else {
+                Arc::new(Vec::new())
+            },
+        }),
+    }
+}
+
+fn same_signal_entry(held: &SwitcherEntry, incoming: &SwitcherEntry) -> bool {
+    held.title == incoming.title
+        && held.app_id == incoming.app_id
+        && held.minimised == incoming.minimised
+        && held.other_workspace == incoming.other_workspace
+        && match (&held.thumb, &incoming.thumb) {
+            (None, None) => true,
+            (Some(held), Some(incoming)) => {
+                held.width == incoming.width
+                    && held.height == incoming.height
+                    && held.generation == incoming.generation
+                    && (incoming.generation != 0 || held.rgba == incoming.rgba)
+            }
+            _ => false,
+        }
 }
 
 /// One resolved preview: shared pixel buffer plus its size. The shell hands these to the UI
@@ -223,7 +297,8 @@ impl SwitcherPreview {
 
 /// Takes one thumb's pixels as a preview, leaving the entry as a metadata-only reference.
 fn take_preview(thumb: &mut SwitcherThumb) -> Option<SwitcherPreview> {
-    let pixels = Arc::new(std::mem::take(&mut thumb.rgba));
+    // The WM's buffer moves into the preview without a copy; the entry keeps an empty buffer.
+    let pixels = std::mem::take(&mut thumb.rgba);
     let expected = u64::from(thumb.width) * u64::from(thumb.height) * 4;
     (thumb.width > 0 && thumb.height > 0 && pixels.len() as u64 == expected).then_some({
         SwitcherPreview {
@@ -328,6 +403,9 @@ pub struct SwitcherController {
     visible: bool,
     dirty: bool,
     surface: Option<SurfaceHandle>,
+    /// The frame whose rows the document last painted. Resolved entries carry no pixel bytes, so
+    /// keeping this copy costs only labels and shared handles.
+    painted: Option<SwitcherFrame>,
 }
 
 impl SwitcherController {
@@ -376,7 +454,12 @@ impl SwitcherController {
         let Some(frame) = self.frame.take() else {
             return Ok(());
         };
-        let result = self.paint_and_show(runtime, &frame, target, settings, icons);
+        let rows_changed = self
+            .painted
+            .as_ref()
+            .is_none_or(|painted| !painted.same_rows(&frame));
+        let result = self.paint_and_show(runtime, &frame, rows_changed, target, settings, icons);
+        self.painted = result.is_ok().then(|| frame.clone());
         self.frame = Some(frame);
         result
     }
@@ -426,6 +509,7 @@ impl SwitcherController {
         &mut self,
         runtime: &mut SurfaceRuntime,
         frame: &SwitcherFrame,
+        rows_changed: bool,
         target: impl FnOnce() -> (Rect, f32),
         settings: Option<&SettingsSnapshot>,
         icons: SwitcherIcons<'_>,
@@ -450,7 +534,14 @@ impl SwitcherController {
             let (opacity, blur) = settings_projection::surface_backdrop_percents(settings);
             runtime.set_popup_backdrop(surface, Some((opacity, blur)))?;
         }
-        runtime.with_document(surface, |document| paint(document, frame, icons))?;
+        runtime.with_document(surface, |document| {
+            if rows_changed {
+                paint(document, frame, icons)
+            } else {
+                // Same rows: only the highlight moved, so the row nodes keep what they show.
+                paint_highlight(document, frame)
+            }
+        })?;
         runtime.move_resize(
             surface,
             card.x,
@@ -507,22 +598,31 @@ pub fn thumb_fit(w: u32, h: u32) -> (f32, f32) {
     (w * scale, h * scale)
 }
 
-fn paint(
+/// Moves the highlight to the selected row's slot in the visible window.
+fn paint_highlight(
     document: &mut impl UiDocumentAccess,
     frame: &SwitcherFrame,
-    icons: SwitcherIcons<'_>,
 ) -> Result<(), String> {
-    let SwitcherIcons {
-        applications,
-        mut loader,
-    } = icons;
     let window = visible_window(frame.entries.len(), frame.selected);
     let highlight = frame.selected.saturating_sub(window.start);
     document.position(
         "switcher-highlight",
         0.0,
         (highlight as i32 * ROW_HEIGHT) as f32,
-    )?;
+    )
+}
+
+fn paint(
+    document: &mut impl UiDocumentAccess,
+    frame: &SwitcherFrame,
+    icons: SwitcherIcons<'_>,
+) -> Result<(), String> {
+    paint_highlight(document, frame)?;
+    let SwitcherIcons {
+        applications,
+        mut loader,
+    } = icons;
+    let window = visible_window(frame.entries.len(), frame.selected);
     let ids = row_node_ids();
     for (slot, node) in ids.iter().enumerate().take(ROWS) {
         let row = slot + 1;
@@ -678,7 +778,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 generation,
-                rgba,
+                rgba: Arc::new(rgba),
             }),
         }
     }
@@ -733,6 +833,23 @@ mod tests {
             rec.texts.get("switcher-row-3-state").map(String::as_str),
             Some("other workspace")
         );
+    }
+
+    // A tracked preview is identified by generation: the record keeps no pixels and an equal repeat matches.
+    #[test]
+    fn applied_record_matches_tracked_previews_without_pixels() {
+        let signal = vec![thumb_entry(7, vec![9, 9, 9, 255])];
+        let applied = AppliedSwitcher::record(true, false, 0, &signal);
+        assert!(applied.entries[0]
+            .thumb
+            .as_ref()
+            .is_some_and(|t| t.rgba.is_empty()));
+        assert!(applied.matches(true, false, 0, &signal));
+        let mut reference = thumb_entry(7, Vec::new());
+        assert!(applied.matches(true, false, 0, std::slice::from_ref(&reference)));
+        assert!(!applied.matches(true, false, 1, &signal));
+        reference.thumb = None;
+        assert!(!applied.matches(true, false, 0, std::slice::from_ref(&reference)));
     }
 
     // Regression: an unchanged preview arrives as a reference and the shell reuses the same

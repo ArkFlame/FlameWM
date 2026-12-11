@@ -562,7 +562,7 @@ fn run()->Result<(),String>{
                     let rubber_before=app.rubber;
                     let band_before=app.model.tab().band_epoch;
                     // Selection flags of the painted rows as they stand before a rubber step (see `project_rubber_step`).
-                    let marquee_before=if app.rubber.is_some() {Some(app.marquee_selected_slots())} else {None};
+                    let marquee_before=if app.rubber.is_some() {Some((app.marquee_selected_slots(),app.model.tab().selected_paths.len()))} else {None};
                     // Sidebar and breadcrumb boxes come from the layout engine; read them once per pointer event of a row drag.
                     if app.row_drag.is_some() && matches!(action.phase,UiActionPhase::Motion|UiActionPhase::Release) {app.refresh_drop_zones(&*document);}
                     app.event(action);
@@ -584,7 +584,7 @@ fn run()->Result<(),String>{
                         if app.rubber==rubber_before && !band_changed {return Ok(());}
                         if !band_changed {return app.project_rubber(document);}
                         // Rows joined or left the band: repaint only the rows whose selection flipped, the count and the overlay.
-                        if let Some(before)=marquee_before {return app.project_rubber_step(document,&before);}
+                        if let Some((before,count_before))=marquee_before {return app.project_rubber_step(document,&before,count_before);}
                     }
                 },
                 UiControllerEvent::Key(key)=>{app.key(key);app.sync_scroll();},

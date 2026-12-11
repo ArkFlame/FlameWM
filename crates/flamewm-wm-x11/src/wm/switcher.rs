@@ -481,7 +481,7 @@ pub(crate) fn carry_pixels(previous: Option<ControlSignal>, entries: &mut [Switc
         return;
     };
     // Generations are unique per window content, so each buffer is taken at most once.
-    let mut carried: HashMap<u64, Vec<u8>> = old_entries
+    let mut carried: HashMap<u64, std::sync::Arc<Vec<u8>>> = old_entries
         .into_iter()
         .filter_map(|entry| entry.thumb)
         .filter(|thumb| thumb.generation != 0 && !thumb.is_reference())
@@ -716,7 +716,7 @@ impl<C: Connection> Wm<'_, C> {
                 width: w,
                 height: h,
                 generation,
-                rgba: Vec::new(),
+                rgba: std::sync::Arc::new(Vec::new()),
             });
         }
         let rgba = thumb_rgba(w, h, &thumb.pixels)?;
@@ -725,7 +725,7 @@ impl<C: Connection> Wm<'_, C> {
             width: w,
             height: h,
             generation,
-            rgba,
+            rgba: std::sync::Arc::new(rgba),
         })
     }
 
@@ -1220,7 +1220,7 @@ mod tests {
             width: 1,
             height: 1,
             generation: 4,
-            rgba: vec![9, 9, 9, 255],
+            rgba: std::sync::Arc::new(vec![9, 9, 9, 255]),
         };
         let previous = ControlSignal::WindowSwitcherChanged {
             open: true,
@@ -1235,7 +1235,7 @@ mod tests {
             }],
         };
         let reference = SwitcherThumb {
-            rgba: Vec::new(),
+            rgba: std::sync::Arc::new(Vec::new()),
             ..pixels.clone()
         };
         let mut entries = vec![SwitcherEntry {

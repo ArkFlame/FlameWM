@@ -337,7 +337,7 @@ impl ExplorerApp {
     /// A rubber step that moved the selection: the overlay, each painted row whose selection flipped against
     /// `before` (read by `marquee_selected_slots` before the event), and the selection count. Rows that did not
     /// flip keep their text, icon and fill; a full pass would rewrite all of them.
-    pub(crate) fn project_rubber_step(&self, doc:&mut impl UiDocumentAccess, before:&[bool;ROW_SLOTS])->Result<(),String>{
+    pub(crate) fn project_rubber_step(&self, doc:&mut impl UiDocumentAccess, before:&[bool;ROW_SLOTS], count_before:usize)->Result<(),String>{
         self.project_rubber(doc)?;
         let rows=self.visible_rows();
         let origin=self.origin(rows);
@@ -352,7 +352,10 @@ impl ExplorerApp {
                 self.theme.selected()
             } else if index%2==0 {self.theme.clear()} else {self.theme.row_alternate()})?;
         }
-        doc.text_ref("status-count",cached_count(tab.entries.len(),tab.selected_paths.len()).as_str())?;
+        // The count text only changes when the selection size does; a band step that swaps rows keeps it.
+        if tab.selected_paths.len()!=count_before {
+            doc.text_ref("status-count",cached_count(tab.entries.len(),tab.selected_paths.len()).as_str())?;
+        }
         Ok(())
     }
 

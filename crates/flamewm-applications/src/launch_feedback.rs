@@ -1,6 +1,7 @@
 //! Freedesktop startup notification: bounded wire parsing and Flame-launched sequences.
 //! Window readiness is observed by the shell, never inferred from a successful spawn.
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,6 +9,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, WindowClass,
 };
+use x11rb::rust_connection::RustConnection;
 
 const MAX_MESSAGE: usize = 4096;
 const MAX_SEQUENCES: usize = 64;
@@ -311,14 +313,21 @@ pub fn new_id() -> String {
     )
 }
 
-/// Native broadcast uses a unique unmapped sender window; no cursor mutation or X grab.
-/// Failure to contact X is nonfatal and must never prevent the actual launch.
-#[must_use]
-pub fn broadcast(kind: MessageKind, id: &str, name: &str, icon: &str, wm_class: &str) -> bool {
-    let Ok((conn, screen)) = x11rb::connect(None) else {
-        return false;
-    };
-    let root = conn.setup().roots[screen].root;
+/// X connection plus the resolved screen root and startup atoms, reused across broadcasts.
+struct BroadcastSession {
+    conn: RustConnection,
+    screen: usize,
+    root: u32,
+    begin: u32,
+    cont: u32,
+}
+
+/// One cached session per process; a transport error drops it so the next call reconnects.
+static BROADCAST_SESSION: Mutex<Option<BroadcastSession>> = Mutex::new(None);
+
+fn open_broadcast_session() -> Option<BroadcastSession> {
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
     let atom = |name: &[u8]| {
         conn.intern_atom(false, name)
             .ok()?
@@ -326,31 +335,44 @@ pub fn broadcast(kind: MessageKind, id: &str, name: &str, icon: &str, wm_class: 
             .ok()
             .map(|r| r.atom)
     };
-    let (Some(begin), Some(cont)) = (atom(b"_NET_STARTUP_INFO_BEGIN"), atom(b"_NET_STARTUP_INFO"))
-    else {
-        return false;
-    };
-    let Ok(sender) = conn.generate_id() else {
-        return false;
-    };
-    if conn
-        .create_window(
-            0,
-            sender,
-            root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_ONLY,
-            0,
-            &CreateWindowAux::new(),
-        )
-        .is_err()
-    {
-        return false;
-    }
+    let begin = atom(b"_NET_STARTUP_INFO_BEGIN")?;
+    let cont = atom(b"_NET_STARTUP_INFO")?;
+    Some(BroadcastSession {
+        conn,
+        screen,
+        root,
+        begin,
+        cont,
+    })
+}
+
+/// Sends one startup message on `session`. `None` means the X connection failed and the
+/// session must be rebuilt.
+fn send_on_session(
+    session: &BroadcastSession,
+    kind: MessageKind,
+    id: &str,
+    name: &str,
+    icon: &str,
+    wm_class: &str,
+) -> Option<()> {
+    let conn = &session.conn;
+    let root = session.root;
+    let sender = conn.generate_id().ok()?;
+    conn.create_window(
+        0,
+        sender,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .ok()?;
     let verb = match kind {
         MessageKind::New => "new",
         MessageKind::Change => "change",
@@ -360,28 +382,58 @@ pub fn broadcast(kind: MessageKind, id: &str, name: &str, icon: &str, wm_class: 
         format!("remove: ID={}", quote_field(id))
     } else {
         format!(
-            "{verb}: ID={} NAME={} SCREEN={screen} ICON={} WMCLASS={}",
+            "{verb}: ID={} NAME={} SCREEN={} ICON={} WMCLASS={}",
             quote_field(id),
             quote_field(name),
+            session.screen,
             quote_field(icon),
             quote_field(wm_class)
         )
     };
     let mut payload = msg.into_bytes();
     payload.push(0);
-    let ok = payload.chunks(20).enumerate().all(|(index, chunk)| {
+    for (index, chunk) in payload.chunks(20).enumerate() {
         let mut data = [0_u8; 20];
         data[..chunk.len()].copy_from_slice(chunk);
+        let atom = if index == 0 {
+            session.begin
+        } else {
+            session.cont
+        };
         conn.send_event(
             false,
             root,
             EventMask::PROPERTY_CHANGE,
-            ClientMessageEvent::new(8, sender, if index == 0 { begin } else { cont }, data),
+            ClientMessageEvent::new(8, sender, atom, data),
         )
-        .is_ok()
-    });
+        .ok()?;
+    }
     let _ = conn.destroy_window(sender);
-    ok && conn.flush().is_ok()
+    conn.flush().ok()?;
+    Some(())
+}
+
+/// Native broadcast uses a unique unmapped sender window; no cursor mutation or X grab.
+/// Failure to contact X is nonfatal and must never prevent the actual launch.
+/// The X connection and atoms are cached; a transport error rebuilds them once per call.
+#[must_use]
+pub fn broadcast(kind: MessageKind, id: &str, name: &str, icon: &str, wm_class: &str) -> bool {
+    let mut guard = BROADCAST_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for _ in 0..2 {
+        if guard.is_none() {
+            *guard = open_broadcast_session();
+        }
+        let Some(session) = guard.as_ref() else {
+            return false;
+        };
+        if send_on_session(session, kind, id, name, icon, wm_class).is_some() {
+            return true;
+        }
+        *guard = None;
+    }
+    false
 }
 
 #[cfg(test)]

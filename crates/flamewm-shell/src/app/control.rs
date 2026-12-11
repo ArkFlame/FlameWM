@@ -237,6 +237,10 @@ impl ShellLoop {
                             // Reopening the menu clears any stale launch error.
                             self.start_error = None;
                             self.active_start_launch = None;
+                            // Reset before projection: open_start_surface only resets on a
+                            // fresh session, and a Transfer arrives with start_open still set.
+                            self.start_scroll = 0;
+                            self.start_selection.reset();
                         } else {
                             self.surfaces
                                 .close_transients(runtime)

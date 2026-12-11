@@ -48,6 +48,35 @@ pub(super) static MIME_BY_EXTENSION: std::sync::Mutex<
     Option<std::collections::BTreeMap<String, String>>,
 > = std::sync::Mutex::new(None);
 
+/// How long a failed `xdg-mime query filetype` is remembered before it is queried again.
+const MIME_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Extension (empty for none) to the time its MIME query last failed. Failures are not cached in
+/// `MIME_BY_EXTENSION`, so without this every open of such a file would re-run the blocking query.
+static MIME_FAILURES: std::sync::Mutex<std::collections::BTreeMap<String, std::time::Instant>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// True when the MIME query for `key` failed within `MIME_FAILURE_TTL` of `now`.
+fn mime_query_recently_failed(key: &str, now: std::time::Instant) -> bool {
+    let Ok(mut failures) = MIME_FAILURES.lock() else {
+        return false;
+    };
+    match failures.get(key) {
+        Some(at) if now.saturating_duration_since(*at) < MIME_FAILURE_TTL => true,
+        Some(_) => {
+            failures.remove(key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn record_mime_failure(key: String, now: std::time::Instant) {
+    if let Ok(mut failures) = MIME_FAILURES.lock() {
+        failures.retain(|_, at| now.saturating_duration_since(*at) < MIME_FAILURE_TTL);
+        failures.insert(key, now);
+    }
+}
+
 /// Window in which an identical `open_target` request is treated as a repeat.
 pub(super) const REPEAT_OPEN_WINDOW: std::time::Duration = std::time::Duration::from_millis(1000);
 /// Most recent `open_target` request, for the repeat guard.
@@ -158,14 +187,22 @@ pub(super) fn startup_identity_for_target(
         if let Some(mime) = known {
             mime
         } else {
-            let mime = short_command_output(
+            let now = std::time::Instant::now();
+            let failure_key = extension.clone().unwrap_or_default();
+            if mime_query_recently_failed(&failure_key, now) {
+                return None;
+            }
+            let Some(mime) = short_command_output(
                 "xdg-mime",
                 &[
                     std::ffi::OsStr::new("query"),
                     std::ffi::OsStr::new("filetype"),
                     target,
                 ],
-            )?;
+            ) else {
+                record_mime_failure(failure_key, now);
+                return None;
+            };
             if let Some(ext) = extension
                 && let Ok(mut guard) = MIME_BY_EXTENSION.lock()
             {

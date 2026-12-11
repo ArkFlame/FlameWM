@@ -110,12 +110,9 @@ impl ShellRuntime {
                     .as_ref()
                     .is_some_and(|applied| applied.matches(*open, *immediate, *selected, entries));
                 if !unchanged {
-                    self.switcher_applied = Some(crate::switcher::AppliedSwitcher {
-                        open: *open,
-                        immediate: *immediate,
-                        selected: *selected,
-                        entries: entries.clone(),
-                    });
+                    self.switcher_applied = Some(crate::switcher::AppliedSwitcher::record(
+                        *open, *immediate, *selected, entries,
+                    ));
                     let mut entries = entries.clone();
                     let previews = self.switcher_thumbs.resolve(&mut entries);
                     self.switcher = Some(crate::switcher::SwitcherFrame {

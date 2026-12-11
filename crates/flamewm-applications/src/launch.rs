@@ -136,6 +136,12 @@ pub(super) fn spawn_with_startup(
     }
 }
 
+/// Spawns `command` for a caller that keeps no `Child` handle, reaping it when it exits.
+/// Use this for every WM-side spawn; a dropped `Child` otherwise stays a zombie until the WM exits.
+pub fn spawn_reaped(command: &mut Command) -> FlameResult<u32> {
+    spawn_reaped_with_id(command, None)
+}
+
 /// Spawns `command` and gives the child to a detached waiter thread that calls
 /// `wait()`, so the child is reaped when it exits. Returns the child pid.
 ///
@@ -144,12 +150,6 @@ pub(super) fn spawn_with_startup(
 /// handle does not help because callers discard it. `SIGCHLD = SIG_IGN` would
 /// reap globally and disturb the WM's own children. One blocked-in-`waitpid`
 /// thread per launched application exits as soon as that application exits.
-/// Spawns `command` for a caller that keeps no `Child` handle, reaping it when it exits.
-/// Use this for every WM-side spawn; a dropped `Child` otherwise stays a zombie until the WM exits.
-pub fn spawn_reaped(command: &mut Command) -> FlameResult<u32> {
-    spawn_reaped_with_id(command, None)
-}
-
 pub(super) fn spawn_reaped_with_id(
     command: &mut Command,
     startup_id: Option<String>,

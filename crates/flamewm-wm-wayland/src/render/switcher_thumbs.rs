@@ -116,7 +116,7 @@ fn capture_window(
         width,
         height,
         generation: 0,
-        rgba,
+        rgba: std::sync::Arc::new(rgba),
     }))
 }
 

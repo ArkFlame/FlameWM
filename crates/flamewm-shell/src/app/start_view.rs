@@ -20,6 +20,13 @@ impl ShellLoop {
         started: Instant,
     ) -> Result<bool, UiBackendError> {
         self.reset_start_view();
+        // A fresh session opens at the top with no highlight. The caller resets these only after
+        // this projection, so a scroll offset kept from the last session would paint one list
+        // while the hit-test and launch index use another. A context-menu restore keeps its state.
+        if !self.start_open {
+            self.start_scroll = 0;
+            self.start_selection.reset();
+        }
         self.project_start(runtime)?;
         let _measure = shell_stage!("shell.start.open.measure");
         let _place = shell_stage!("shell.start.open.place");

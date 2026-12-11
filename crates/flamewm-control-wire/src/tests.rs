@@ -1060,7 +1060,7 @@ fn switcher_thumb_round_trips_and_rejects_mismatched_pixels() {
         width: 2,
         height: 1,
         generation: 0,
-        rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+        rgba: std::sync::Arc::new(vec![255, 0, 0, 255, 0, 0, 255, 255]),
     };
     let signal = ControlSignal::WindowSwitcherChanged {
         open: true,
@@ -1089,7 +1089,7 @@ fn switcher_thumb_round_trips_and_rejects_mismatched_pixels() {
                 width: 2,
                 height: 2,
                 generation: 0,
-                rgba: vec![0; 8],
+                rgba: std::sync::Arc::new(vec![0; 8]),
             }),
         }],
     });
@@ -1104,13 +1104,13 @@ fn switcher_reference_thumb_round_trips_without_pixels() {
         width: 64,
         height: 36,
         generation: 9,
-        rgba: Vec::new(),
+        rgba: std::sync::Arc::new(Vec::new()),
     };
     let fresh = SwitcherThumb {
         width: 1,
         height: 1,
         generation: 10,
-        rgba: vec![1, 2, 3, 255],
+        rgba: std::sync::Arc::new(vec![1, 2, 3, 255]),
     };
     let signal = ControlSignal::WindowSwitcherChanged {
         open: true,
@@ -1168,7 +1168,10 @@ fn switcher_thumb_without_generation_decodes_as_untracked_pixels() {
                     WireValue::Dict(dict_of([
                         ("width", WireValue::U32(1)),
                         ("height", WireValue::U32(1)),
-                        ("rgba", WireValue::Bytes(vec![255, 0, 0, 255])),
+                        (
+                            "rgba",
+                            WireValue::Bytes(std::sync::Arc::new(vec![255, 0, 0, 255])),
+                        ),
                     ])),
                 ),
             ]))]),
@@ -1179,7 +1182,7 @@ fn switcher_thumb_without_generation_decodes_as_untracked_pixels() {
     };
     let thumb = entries[0].thumb.clone().expect("thumb");
     assert_eq!(thumb.generation, 0);
-    assert_eq!(thumb.rgba, vec![255, 0, 0, 255]);
+    assert_eq!(*thumb.rgba, vec![255, 0, 0, 255]);
 }
 
 // CONTRACT-REGRESSION: T05 SystemSnapshotChanged carries the complete authoritative snapshot.

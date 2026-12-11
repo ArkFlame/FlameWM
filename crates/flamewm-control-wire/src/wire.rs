@@ -11,8 +11,9 @@ pub enum WireValue {
     I64(i64),
     String(String),
     StringArray(Vec<String>),
-    /// Raw byte blob (D-Bus `ay`): thumbnail pixels.
-    Bytes(Vec<u8>),
+    /// Raw byte blob (D-Bus `ay`): thumbnail pixels. Shared, so a producer that already owns an
+    /// `Arc<Vec<u8>>` (the switcher thumbnail) hands it over with a reference-count bump, not a copy.
+    Bytes(std::sync::Arc<Vec<u8>>),
     Array(Vec<WireValue>),
     Dict(WireDict),
 }

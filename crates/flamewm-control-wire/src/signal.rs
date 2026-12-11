@@ -350,7 +350,10 @@ pub(crate) fn switcher_entry_wire_value(entry: &SwitcherEntry) -> WireValue {
             ("generation", WireValue::U64(thumb.generation)),
         ]);
         if !thumb.is_reference() {
-            fields.insert("rgba".to_owned(), WireValue::Bytes(thumb.rgba.clone()));
+            fields.insert(
+                "rgba".to_owned(),
+                WireValue::Bytes(std::sync::Arc::clone(&thumb.rgba)),
+            );
         }
         dict.insert("thumb".to_owned(), WireValue::Dict(fields));
     }
@@ -385,9 +388,9 @@ fn switcher_thumb(value: &WireValue) -> Result<flamewm_api::switcher::SwitcherTh
         None => 0,
     };
     let rgba = match dict.get("rgba") {
-        Some(WireValue::Bytes(bytes)) => bytes.clone(),
+        Some(WireValue::Bytes(bytes)) => std::sync::Arc::clone(bytes),
         Some(_) => return Err(invalid("switcher thumb rgba must be bytes")),
-        None if generation != 0 => Vec::new(),
+        None if generation != 0 => std::sync::Arc::new(Vec::new()),
         None => return Err(invalid("switcher thumb rgba missing")),
     };
     let thumb = flamewm_api::switcher::SwitcherThumb {

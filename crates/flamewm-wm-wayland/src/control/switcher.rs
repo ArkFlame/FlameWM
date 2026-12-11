@@ -115,7 +115,7 @@ impl ThumbCache {
                 width: thumb.width,
                 height: thumb.height,
                 generation: thumb.generation,
-                rgba: Vec::new(),
+                rgba: std::sync::Arc::new(Vec::new()),
             });
         }
         self.announced.push(id);
@@ -796,7 +796,7 @@ mod thumb_tests {
             width,
             height,
             generation,
-            rgba: vec![0; (width * height * 4) as usize],
+            rgba: std::sync::Arc::new(vec![0; (width * height * 4) as usize]),
         }
     }
 
@@ -807,14 +807,14 @@ mod thumb_tests {
         assert!(!cache.store(
             8,
             SwitcherThumb {
-                rgba: Vec::new(),
+                rgba: std::sync::Arc::new(Vec::new()),
                 ..thumb(1, 4, 2)
             }
         ));
         assert!(!cache.store(
             8,
             SwitcherThumb {
-                rgba: vec![0; 3],
+                rgba: std::sync::Arc::new(vec![0; 3]),
                 ..thumb(1, 4, 2)
             }
         ));
