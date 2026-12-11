@@ -239,6 +239,10 @@ pub struct NetworkManagerProvider {
     snapshot_cache: NetworkSnapshot,
     /// Bumped only when `snapshot_cache` content changes. Read via [`Self::revision`].
     revision: u64,
+    /// Bumped whenever a wireless device reports a new `LastScan`. Strengths only move with scans.
+    scan_epoch: u64,
+    /// `scan_epoch` at which every access point's properties were last read. `None` forces a full read.
+    ap_props_epoch: Option<u64>,
 }
 
 impl NetworkManagerProvider {
@@ -266,6 +270,8 @@ impl NetworkManagerProvider {
             last_injected: None,
             snapshot_cache: NetworkSnapshot::default(),
             revision: 0,
+            scan_epoch: 0,
+            ap_props_epoch: None,
         };
         provider.snapshot_cache = provider.controller.snapshot();
         provider
@@ -316,6 +322,7 @@ impl NetworkManagerProvider {
         self.secret_context = None;
         self.attempts.clear();
         self.last_injected = None;
+        self.ap_props_epoch = None;
         self.refresh_snapshot_cache();
     }
 
@@ -457,8 +464,13 @@ impl NetworkManagerProvider {
         if let Some(error) = parse_error.into_inner() {
             return Err(error);
         }
-        dispatch_incoming(incoming.into_inner(), |event| self.apply(event));
-        self.refresh_snapshot_cache();
+        // The snapshot can only change through a decoded event; a turn that decoded none skips the rebuild.
+        let events = incoming.into_inner();
+        let changed = !events.is_empty();
+        dispatch_incoming(events, |event| self.apply(event));
+        if changed {
+            self.refresh_snapshot_cache();
+        }
         let _ = self.reconcile()?;
         Ok(count)
     }

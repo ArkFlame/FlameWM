@@ -181,6 +181,30 @@ pub(super) struct AccessPointProperties {
     pub(super) secured: bool,
 }
 
+/// Strength change (percentage points) below which an access-point reply does not republish.
+const STRENGTH_PUBLISH_DELTA: u8 = 5;
+
+/// Wifi icon band of a strength value. Mirrors `wifi_icon` in `flamewm-shell-core`: a move between
+/// bands changes the rendered icon, so it must always publish.
+const fn strength_band(strength: u8) -> u8 {
+    match strength {
+        0..=10 => 0,
+        11..=35 => 1,
+        36..=60 => 2,
+        61..=85 => 3,
+        _ => 4,
+    }
+}
+
+/// True when `next` differs from `cached` only by a strength move under `STRENGTH_PUBLISH_DELTA`
+/// that stays inside one icon band.
+fn strength_only_change(cached: &AccessPointProperties, next: &AccessPointProperties) -> bool {
+    cached.ssid == next.ssid
+        && cached.secured == next.secured
+        && cached.strength_percent.abs_diff(next.strength_percent) < STRENGTH_PUBLISH_DELTA
+        && strength_band(cached.strength_percent) == strength_band(next.strength_percent)
+}
+
 pub(super) fn parse_message(message: &Message) -> Option<Result<Incoming, FlameError>> {
     if message.msg_type() == MessageType::MethodReturn || message.msg_type() == MessageType::Error {
         return message.get_reply_serial().map(|serial| {
@@ -498,8 +522,10 @@ impl NetworkManagerProvider {
                     self.secret_prompt = None;
                     self.attempts.clear();
                     self.reconcile_pending = false;
+                    self.ap_props_epoch = None;
                 } else if old_owner != new_owner {
                     self.controller.service_appeared();
+                    self.ap_props_epoch = None;
                     self.status = NetworkStatus {
                         snapshot: NetworkSnapshot {
                             availability: flamewm_api::system::ServiceAvailability::Available,
@@ -523,10 +549,16 @@ impl NetworkManagerProvider {
                 {
                     let generation = self.controller.generation();
                     let refresh = device_signal_refresh(self.wifi_devices.get(&path), &properties);
+                    let mut scan_advanced = false;
                     if let Some(device) = self.wifi_devices.get_mut(&path)
                         && let Some(scan) = properties.last_scan
+                        && device.last_scan != Some(scan)
                     {
                         device.last_scan = Some(scan);
+                        scan_advanced = true;
+                    }
+                    if scan_advanced {
+                        self.scan_epoch = self.scan_epoch.wrapping_add(1);
                     }
                     if properties.last_scan.is_some() {
                         let _ = self.controller.complete_scan(generation);
@@ -812,8 +844,18 @@ impl NetworkManagerProvider {
                     .into_iter()
                     .collect::<BTreeSet<_>>();
                 self.access_points.retain(|path, _| current.contains(path));
+                // Strengths only move with scans, so every AP is re-read once per scan epoch. Other
+                // list replies (ActiveAccessPoint changes) read only unseen APs and the connected one.
+                let full = self.ap_props_epoch != Some(self.scan_epoch);
+                self.ap_props_epoch = Some(self.scan_epoch);
                 for access_point in current {
-                    self.queue_access_point_properties(generation, access_point)?;
+                    let connected = self
+                        .wifi_devices
+                        .values()
+                        .any(|wifi| wifi.active_access_point == access_point);
+                    if full || connected || !self.access_points.contains_key(&access_point) {
+                        self.queue_access_point_properties(generation, access_point)?;
+                    }
                 }
                 self.publish_access_points();
                 Ok(())
@@ -825,9 +867,22 @@ impl NetworkManagerProvider {
                 if generation != self.controller.generation() {
                     return Ok(());
                 }
-                self.access_points
-                    .insert(access_point, parse_access_point_properties(items.first())?);
-                self.publish_access_points();
+                let properties = parse_access_point_properties(items.first())?;
+                // A small in-band strength move is stored but not published. The connected AP always
+                // publishes: its percentage is shown in the status row, not only as an icon band.
+                let connected = self
+                    .wifi_devices
+                    .values()
+                    .any(|wifi| wifi.active_access_point == access_point);
+                let quiet = !connected
+                    && self
+                        .access_points
+                        .get(&access_point)
+                        .is_some_and(|cached| strength_only_change(cached, &properties));
+                self.access_points.insert(access_point, properties);
+                if !quiet {
+                    self.publish_access_points();
+                }
                 Ok(())
             }
             PendingRequest::Profiles { generation } => {
