@@ -17,7 +17,27 @@ pub(super) const MANAGER_PATH: &str = "/org/freedesktop/login1";
 pub(super) const MANAGER_IF: &str = "org.freedesktop.login1.Manager";
 pub(super) const SESSION_IF: &str = "org.freedesktop.login1.Session";
 pub(super) const SEAT_IF: &str = "org.freedesktop.login1.Seat";
+/// Budget for method calls that logind may legitimately take a while to answer (`TakeDevice`,
+/// `TakeControl`, and the manager calls).
 pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
+/// Budget for a property read. `Get` answers from logind's memory, so a longer wait only stalls
+/// the main thread.
+pub(super) const PROPERTY_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// The two kinds of bus call this module makes, each with its own budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallKind {
+    Property,
+    Method,
+}
+
+/// The reply budget for one call. Pure, so the selection is tested without a bus.
+pub(super) fn timeout_for(kind: CallKind) -> Duration {
+    match kind {
+        CallKind::Property => PROPERTY_TIMEOUT,
+        CallKind::Method => TIMEOUT,
+    }
+}
 
 /// The system-bus implementation of [`Bus`].
 pub(super) struct SystemBus {
@@ -92,6 +112,13 @@ mod tests {
             assert!(text_rule.contains(&format!("member='{text}'")));
             assert!(text_rule.contains(&format!("path='{session}'")));
         }
+    }
+
+    #[test]
+    fn property_reads_get_the_short_budget_and_method_calls_keep_the_long_one() {
+        assert_eq!(timeout_for(CallKind::Property), Duration::from_millis(1500));
+        assert_eq!(timeout_for(CallKind::Method), Duration::from_secs(5));
+        assert!(timeout_for(CallKind::Property) < timeout_for(CallKind::Method));
     }
 
     #[test]
@@ -172,9 +199,11 @@ impl SystemBus {
         session_path: &str,
         property: &str,
     ) -> Result<R, LogindError> {
-        let session = self
-            .conn
-            .with_proxy(LOGIN, object_path(session_path)?, TIMEOUT);
+        let session = self.conn.with_proxy(
+            LOGIN,
+            object_path(session_path)?,
+            timeout_for(CallKind::Property),
+        );
         Ok(session.get(SESSION_IF, property)?)
     }
 
@@ -184,9 +213,11 @@ impl SystemBus {
         method: &str,
         args: A,
     ) -> Result<(), LogindError> {
-        let session = self
-            .conn
-            .with_proxy(LOGIN, object_path(session_path)?, TIMEOUT);
+        let session = self.conn.with_proxy(
+            LOGIN,
+            object_path(session_path)?,
+            timeout_for(CallKind::Method),
+        );
         session.method_call::<(), _, _, _>(SESSION_IF, method, args)?;
         Ok(())
     }
@@ -278,9 +309,12 @@ impl Bus for SystemBus {
         major: u32,
         minor: u32,
     ) -> Result<(OwnedFd, bool), LogindError> {
-        let session = self
-            .conn
-            .with_proxy(LOGIN, object_path(session_path)?, TIMEOUT);
+        // `TakeDevice` keeps the long budget: a slow answer must not fail a device that is valid.
+        let session = self.conn.with_proxy(
+            LOGIN,
+            object_path(session_path)?,
+            timeout_for(CallKind::Method),
+        );
         let (fd, paused): (DbusFd, bool) =
             session.method_call(SESSION_IF, "TakeDevice", (major, minor))?;
         // SAFETY: `into_raw_fd` gives up dbus's ownership of the descriptor, so the `OwnedFd`

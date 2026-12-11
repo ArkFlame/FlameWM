@@ -48,7 +48,7 @@ pub(super) fn init_backend(
     // sessions while inactive), and activation reaches us as a logind signal, so the wait is bounded and
     // pumps the bus. The events drained while waiting are kept and replayed once the bus source exists.
     let mut early_events = Vec::new();
-    if !session.is_active() {
+    if activation_wait_needed(session.is_active()) {
         stage_line(Stage::Seat, StageStatus::Ok, "waiting_for_active");
         if !await_active(&session, &mut early_events) {
             stage_line(Stage::Seat, StageStatus::Fail, "inactive_after_wait");
@@ -479,11 +479,17 @@ pub fn finish(handle: &DrmHandle) {
 }
 
 /// How long init waits for an inactive own session before it refuses to take DRM master. The logind
-/// validation has already waited about five seconds by the time this runs, so this only covers the
-/// window in which the activation signal is still on its way.
-const ACTIVE_WAIT: Duration = Duration::from_secs(3);
-/// Pause between two bus pumps while waiting for activation.
+/// validation has already waited for its property reads by the time this runs, so this only covers
+/// the window in which the activation signal is still on its way.
+const ACTIVE_WAIT: Duration = Duration::from_secs(2);
+/// Pause between two bus pumps while waiting for activation. Only slept while still inactive.
 const ACTIVE_POLL: Duration = Duration::from_millis(50);
+
+/// Whether init must wait for activation at all. An already-active session skips the wait, so the
+/// common case pays no pump and no sleep.
+pub(super) fn activation_wait_needed(active: bool) -> bool {
+    !active
+}
 
 /// One decision of the activation wait.
 #[derive(Debug, PartialEq, Eq)]
@@ -1245,8 +1251,21 @@ mod lock_relaunch_decision_tests {
 
 #[cfg(test)]
 mod active_wait_tests {
-    use super::{ACTIVE_POLL, ACTIVE_WAIT, ActiveStep, active_wait_step};
+    use super::{ACTIVE_POLL, ACTIVE_WAIT, ActiveStep, activation_wait_needed, active_wait_step};
     use std::time::Duration;
+
+    /// An already-active session never enters the wait; an inactive one must.
+    #[test]
+    fn an_already_active_session_skips_the_wait() {
+        assert!(!activation_wait_needed(true));
+        assert!(activation_wait_needed(false));
+    }
+
+    /// The first probe of an already-active session is a ready answer with no pause at all.
+    #[test]
+    fn an_already_active_probe_has_no_pause() {
+        assert_eq!(active_wait_step(true, Duration::ZERO), ActiveStep::Ready);
+    }
 
     /// The case the refusal used to kill: the session becomes active after one poll, and the wait ends
     /// at once, before any device is opened.
