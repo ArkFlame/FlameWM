@@ -163,3 +163,6 @@ screencopy.rs timestamp() uses smithay Clock<Monotonic> (like presentation_scale
 ## Switcher card bound tests (ac790b970721ae503) UNBUILT
 control/switcher.rs card_bound_for_focus pure fn (cfg drm) + card_bound_tests; scanout_overlay_veto.rs tests (None vetoes, other output no veto, overlap vetoes, touching edge no veto, 1px overlap vetoes). State::switcher_card_bound itself untested (needs State).
 ## Launch feedback: shell file blocked (accept lives in flamewm-applications/src/launch_feedback.rs); tombstone writer dispatched (a83fb3bd0ed354e8f).
+
+## Audio helper respawn backoff (a048ee3bba15f9c0d) UNBUILT
+Real site: flamewm-integrations-linux/src/audio_helper.rs. Backoff existed but deliver() reset failures on every accepted stdin write so a helper dying at PulseAudio connect stuck at ~600 ms. Fix: pure backoff_delay 1,2,4,8,16,30 s cap; only an Available snapshot (read_events) resets failures (+test). UNVERIFIED: helper sends no Available snapshot on connect failure (confirm in audio-helper main.rs).
