@@ -378,3 +378,6 @@ desktop widgets: Samples::commit() hashes drawn values, bumps generation on chan
 
 ## GS-3 wired (aa4e8506b2cefaad0) UNBUILT
 drm/mod.rs: Drm gains render_decision, cross_failure_streaks, cross_failure_generation (cfg multi-gpu); settle count feeds Drm::note_cross_copy_failures which downgrades a DmaBuf route once via device::recover_render (Failure::DmaBufCopy); init.rs moves the local decision into Drm; gpu_failure.rs dead_code allow removed (tests need --features multi-gpu); gpu_select keeps allow(dead_code) for non-multi-gpu builds. Risks: RenderDecision/CopyPath paths assumed in scope; streak reset in drop_outputs/rebuild dispatched.
+
+## Streak reset (a5254ef180ac1a18c) UNBUILT
+outputs.rs drop_outputs (cfg multi-gpu): clears cross_failure_streaks, cross_failure_generation = next_surface_generation(); resume.rs rebuild already goes through drop_outputs, kept_fd_resume keeps surfaces. GS-3 source-complete pending first build.
