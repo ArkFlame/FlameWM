@@ -222,10 +222,9 @@ impl App {
         {
             let button = event.button.saturating_sub(1).min(2) as u8;
             if let Some(bytes) = mouse_report(sgr, button, event.phase, pane_col, pane_row, mode) {
-                // A motion report only goes to the child; any visible effect comes back as PTY output and commits then.
-                let motion = matches!(event.phase, UiActionPhase::Motion | UiActionPhase::Hover);
+                // A report only goes to the child. Nothing the terminal projects changes here: any visible effect
+                // comes back as PTY output, which marks the backlog dirty and commits its own frame.
                 self.send_to(target, bytes);
-                changed |= !motion;
             }
             return changed;
         }
@@ -237,14 +236,23 @@ impl App {
         };
         match event.phase {
             UiActionPhase::Press if event.button == 1 => {
-                changed = true;
-                if let Some(pane) = self.pane_mut(target) {
+                // Only a selection that this press clears changes the projection; a plain press just anchors a drag,
+                // which is not drawn. Word and line selections below always change it.
+                changed |= self.pane_mut(target).is_some_and(|pane| {
+                    let had = pane.selection.is_some();
                     pane.selection = None;
                     pane.drag_anchor = None;
-                }
+                    had
+                });
                 match self.register_click(target, abs_row, pane_col) {
-                    2 => self.select_word(target, abs_row, pane_col),
-                    3 => self.select_line(target, abs_row),
+                    2 => {
+                        changed = true;
+                        self.select_word(target, abs_row, pane_col);
+                    }
+                    3 => {
+                        changed = true;
+                        self.select_line(target, abs_row);
+                    }
                     _ => {
                         if let Some(pane) = self.pane_mut(target) {
                             pane.drag_anchor = Some((abs_row, pane_col));
@@ -273,12 +281,15 @@ impl App {
                     .pane_mut(target)
                     .and_then(|pane| pane.drag_anchor.take())
                 {
-                    changed = true;
                     if anchor == (abs_row, pane_col) {
-                        if let Some(pane) = self.pane_mut(target) {
+                        // A click without a drag only clears the selection, so it repaints only if one was shown.
+                        changed |= self.pane_mut(target).is_some_and(|pane| {
+                            let had = pane.selection.is_some();
                             pane.selection = None;
-                        }
+                            had
+                        });
                     } else {
+                        changed = true;
                         self.select_span(target, Span::normalised(anchor, (abs_row, pane_col)));
                     }
                 }
@@ -289,7 +300,8 @@ impl App {
     }
 
     /// Wheel over a pane: mouse report or arrow keys to that pane, else its scrollback moves. The pane under the
-    /// pointer is used, so scrolling a pane never needs a click first. Returns true when something was sent or moved.
+    /// pointer is used, so scrolling a pane never needs a click first. Returns true only when this pane's scrollback
+    /// or scroll animation changed; bytes sent to the child repaint through its PTY output instead.
     fn wheel(&mut self, up: bool, event: &UiActionEvent) -> bool {
         let pointer_col = (event.x / self.cell_w).floor().max(0.0) as usize;
         let pointer_row = ((event.y / self.cell_h).floor().max(0.0) as usize)
@@ -320,7 +332,7 @@ impl App {
             let button = if up { 64 } else { 65 };
             let report = mouse_report_raw(sgr, button, true, col, row);
             self.send_to(id, report);
-            true
+            false
         } else if alt {
             let arrow = match (up, app_cursor) {
                 (true, true) => "\x1bOA",
@@ -330,7 +342,7 @@ impl App {
             };
             let bytes = arrow.repeat(SCROLL_LINES_PER_NOTCH).into_bytes();
             self.send_to(id, bytes);
-            true
+            false
         } else if let Some(from) = self.pane(id).map(|pane| pane.view_offset) {
             let target = if up {
                 (from + SCROLL_LINES_PER_NOTCH).min(max)

@@ -75,12 +75,7 @@ fn custom_template_without_placeholders_neither_ticks_nor_samples() {
 #[test]
 fn custom_clock_placeholders_tick_by_minute_without_sampling() {
     // Every clock placeholder renders at minute or coarser resolution, so none may wake the 1 Hz tick.
-    for template in [
-        "<gray>%date% · %TIME%</gray>",
-        "%weekday%",
-        "%day%",
-        "%DATE%",
-    ] {
+    for template in ["<gray>%date% · %TIME%</gray>", "%TIME%"] {
         let mut state = custom_state(template);
         state.arm(Instant::now());
         assert_eq!(
@@ -91,6 +86,41 @@ fn custom_clock_placeholders_tick_by_minute_without_sampling() {
         assert!(state.due.is_some(), "{template:?} needs a minute deadline");
         assert_eq!(state.sample_due, None, "{template:?} reads no procfs stats");
     }
+}
+
+#[test]
+fn date_only_custom_and_calendar_tick_only_at_local_midnight() {
+    // The date placeholders change at local midnight, never between, so they wake on a day tick.
+    for template in ["%weekday%", "%day%", "%DATE%"] {
+        let mut state = custom_state(template);
+        state.arm(Instant::now());
+        assert_eq!(
+            state.tick,
+            Some(TickRate::Day),
+            "{template:?} is date-only and must not wake each minute"
+        );
+        assert!(
+            state.due.is_some(),
+            "{template:?} needs a midnight deadline"
+        );
+        assert_eq!(state.sample_due, None, "{template:?} reads no procfs stats");
+    }
+    let mut store = WidgetStore::default();
+    store
+        .add(
+            WidgetKind::Calendar,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 320,
+            },
+        )
+        .expect("calendar fits");
+    let mut state = WidgetState::new(store, PathBuf::new());
+    state.arm(Instant::now());
+    assert_eq!(state.tick, Some(TickRate::Day));
+    assert!(state.due.is_some());
 }
 
 #[test]

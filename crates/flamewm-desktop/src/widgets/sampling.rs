@@ -49,7 +49,7 @@ impl WidgetState {
         }
         // One pass decides both the sampling need and the tick rate; the old code walked the
         // widget list twice for the same kinds.
-        let (mut sampling, mut second, mut minute) = (false, false, false);
+        let (mut sampling, mut second, mut minute, mut day) = (false, false, false, false);
         for widget in self.store.widgets() {
             match widget.kind {
                 WidgetKind::Cpu
@@ -59,11 +59,12 @@ impl WidgetState {
                 | WidgetKind::Network => sampling = true,
                 // A custom card wakes only for the placeholders its template names. Every clock
                 // placeholder renders at minute (or coarser) resolution, so it needs the minute
-                // tick, never the 1 Hz one.
+                // tick, never the 1 Hz one. A date-only template changes just at local midnight.
                 WidgetKind::Custom => {
                     let needs = custom_needs(&widget.template);
                     sampling |= needs.any_sample();
-                    minute |= needs.clock;
+                    minute |= needs.minute;
+                    day |= needs.clock && !needs.minute;
                 }
                 WidgetKind::Clock => {
                     if widget.flag("showSeconds") || is_analog(widget) {
@@ -72,7 +73,8 @@ impl WidgetState {
                         minute = true;
                     }
                 }
-                WidgetKind::Calendar => minute = true,
+                // A calendar's cells depend only on the date, which changes at local midnight.
+                WidgetKind::Calendar => day = true,
                 _ => {}
             }
         }
@@ -81,20 +83,28 @@ impl WidgetState {
             Some(TickRate::Second)
         } else if minute {
             Some(TickRate::Minute)
+        } else if day {
+            Some(TickRate::Day)
         } else {
             None
         };
         self.tick = rate;
         self.due = rate.map(|rate| {
-            let epoch_ms = (flamewm_api::clock::unix_nanos() / 1_000_000) as u64;
+            // Each boundary is recomputed from the wall clock on every arm, so a DST shift or a
+            // time-zone change is picked up by the next arm. The deadline itself is monotonic: a
+            // suspend that spans a boundary delays that tick until the next arm or wake.
+            let delay_ms = match rate {
+                TickRate::Second | TickRate::Minute => {
+                    let epoch_ms = (flamewm_api::clock::unix_nanos() / 1_000_000) as u64;
+                    wall_clock_delay_ms(epoch_ms, rate == TickRate::Second)
+                }
+                TickRate::Day => ms_until_next_local_midnight(Local::now()),
+            };
             // Anchor the monotonic deadline after the wall-clock read. Reading it first can put
             // the deadline a few microseconds before the displayed boundary, so the tick paints
             // the previous value and stays stale until the following minute or second.
             let clock_now = Instant::now();
-            clock_now
-                + Duration::from_millis(
-                    wall_clock_delay_ms(epoch_ms, rate == TickRate::Second).max(1),
-                )
+            clock_now + Duration::from_millis(delay_ms.max(1))
         });
         self.wake
             .set([self.due, self.sample_due].into_iter().flatten().min());
@@ -173,7 +183,10 @@ impl WidgetState {
 /// case-insensitively against the same `Placeholders::lookup` names.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CustomNeeds {
+    /// Any wall-clock placeholder (`%time%`, `%date%`, `%weekday%`, `%day%`).
     pub(super) clock: bool,
+    /// `%time%` alone renders hours and minutes, so it changes each minute.
+    pub(super) minute: bool,
     pub(super) cpu: bool,
     pub(super) memory: bool,
     pub(super) uptime: bool,
@@ -203,6 +216,7 @@ pub(super) fn custom_needs(template: &str) -> CustomNeeds {
                     .any(|value| name.eq_ignore_ascii_case(value)) =>
                 {
                     needs.clock = true;
+                    needs.minute |= name.eq_ignore_ascii_case("time");
                     true
                 }
                 name if name.eq_ignore_ascii_case("cpu") => {

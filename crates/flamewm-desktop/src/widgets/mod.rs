@@ -82,6 +82,8 @@ use render::*;
 enum TickRate {
     Second,
     Minute,
+    /// Local midnight only: the one boundary a date-only card (calendar, `%date%`) changes on.
+    Day,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +228,7 @@ pub(crate) struct WidgetState {
     media_dirty: bool,
     wake: WakeDeadline,
     due: Option<Instant>,
-    /// Tick rate chosen by the last `arm`; `None` when no widget shows a clock.
+    /// Tick rate chosen by the last `arm`; `None` when no widget shows the clock or the date.
     tick: Option<TickRate>,
     /// Next sampler refresh; `None` when no widget reads CPU, memory, uptime or network.
     sample_due: Option<Instant>,

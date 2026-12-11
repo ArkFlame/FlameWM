@@ -13,6 +13,27 @@ pub(super) fn local_wall_time() -> WallTime {
     }
 }
 
+/// Milliseconds from `now` to the next local midnight, the only instant a date-derived card
+/// changes. The boundary is built from the zoned calendar, so DST and zone offsets are honoured
+/// and the result is recomputed on every arm. A zone whose DST gap swallows midnight starts its
+/// day at the first valid local hour, so the search falls through 01:00, 02:00 and 03:00.
+pub(super) fn ms_until_next_local_midnight(now: chrono::DateTime<Local>) -> u64 {
+    const FALLBACK_MS: u64 = 60 * 60 * 1000;
+    let Some(next_day) = now.date_naive().succ_opt() else {
+        return FALLBACK_MS;
+    };
+    for hour in 0..=3 {
+        let Some(naive) = next_day.and_hms_opt(hour, 0, 0) else {
+            continue;
+        };
+        if let Some(boundary) = naive.and_local_timezone(Local).earliest() {
+            let delta_ms = boundary.signed_duration_since(now).num_milliseconds();
+            return u64::try_from(delta_ms).unwrap_or(0);
+        }
+    }
+    FALLBACK_MS
+}
+
 pub(super) fn is_analog(widget: &Widget) -> bool {
     widget.kind == WidgetKind::Clock && widget.value("style") == CLOCK_STYLE_ANALOG
 }
