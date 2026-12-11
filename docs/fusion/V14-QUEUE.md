@@ -103,3 +103,6 @@ drm/events.rs: drop_capture_for_pause on Pause, refresh_capture on Resume/Activa
 
 ## Scene element pooling (ac20720f8edfa8214) UNBUILT
 render/mod.rs SCENE_BUFFER take/give (+test); dock_backdrop.rs scene_beneath and per-window occluder build use pooled buffer. NOT done: reuse check before scene_beneath (stamp needs elements; needs test), HashMap/front_to_back rebuild, overlapping Vec.
+
+## Dock pointer early-out (a1be8586e186e210a) UNBUILT
+shell app/dock.rs: dock_idle extracted from sync_dock; DockStage.pointer_last; pure pointer_state_changed (+5 tests); dock_pointer skips sync_dock when unchanged and idle. Verify with cargo test -p flamewm-shell and clippy Option<AutoHide> compare when ban lifts.
