@@ -95,17 +95,21 @@ pub(super) fn sync_drag_ghost(
         state.drag_ghost_hidden_written = true;
         return document.visible("desktop-drag-ghost", false);
     };
-    if !ghost.chrome_projected || ghost.icon_resolved {
-        // Nothing left to project (or the chrome was not fully shown): keep source tiles
-        // hidden, since a slot sync may have re-projected them visible. The hide is one-shot
-        // per ghost; a steady drag no longer rewrites every slot on each flush.
-        if !hidden_write_due(ghost.sources_hidden) {
-            return Ok(());
-        }
+    // Keep source tiles hidden for every visible ghost, including while its icon is still
+    // unresolved: a slot sync (theme change, mid-drag re-projection) may have re-shown them.
+    // The hide is one-shot per ghost; a steady drag does not rewrite every slot on each flush.
+    let (hide_due, idle) = (
+        hidden_write_due(ghost.sources_hidden),
+        !ghost.chrome_projected || ghost.icon_resolved,
+    );
+    if hide_due {
         set_source_tiles_visible(document, state.model.items(), &ghost.source_ids, false)?;
         if let Some(ghost) = state.drag_ghost.as_mut() {
             ghost.sources_hidden = true;
         }
+    }
+    if idle {
+        // Nothing left to project (or the chrome was not fully shown).
         return Ok(());
     }
     let Some(output) = state.drag_ghost.as_ref().map(|ghost| ghost.output.clone()) else {

@@ -68,6 +68,11 @@ pub(super) fn project_slots(
                 state.icon_slots[index] = Some(key);
             }
             state.slot_inputs[index] = Some(inputs);
+            // A re-projection may have made a dragged source tile visible again; allow
+            // sync_drag_ghost to hide the source tiles once more.
+            if let Some(ghost) = state.drag_ghost.as_mut() {
+                ghost.sources_hidden = false;
+            }
         } else {
             if !empty_slot_needs_clear(state.slots_primed, state.slot_inputs[index].is_some()) {
                 continue;
