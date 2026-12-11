@@ -112,3 +112,6 @@ handlers.rs: set_fullscreen_requested marks then delegates to reapply_fullscreen
 
 ## Cursor max-size wiring (af8e5e40138c809b1) UNBUILT
 OutputSurface.cursor_verdict set in outputs.rs from probe; cursor-only plan loop calls verdict_for_image and log_software_reason_once. Log only; plane programming unchanged (HW cursor explicit programming still OPEN).
+
+## Desktop panel gate + startup client (a54869197da3b7347) UNBUILT
+output_layout.rs panel_layout_key/PanelLayoutGate (+4 tests); main.rs PanelsSnapshotChanged sets panels_flag only on key change (legacy/display signals unconditional); one shared startup ControlClient for settings/workspaces/weather. RISK: late reply after timeout on shared connection (verify serial discard). Remaining from scout: dock catalog async+refresh (app/dock.rs:207), usage probe mtime cache, startup GetSettings in finder/imageviewer/task-manager/archiver.
