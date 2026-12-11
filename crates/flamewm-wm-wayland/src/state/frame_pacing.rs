@@ -464,8 +464,8 @@ impl OutputFrames {
     }
 }
 
-/// Gate for answering frame callbacks at the vblank before the paint. On by default;
-/// `FLAMEWM_PREPAINT_CALLBACK=0` turns it off; read once. Unset or any other value keeps it on.
+/// Gate for answering frame callbacks at the vblank before the paint. Off by default (v0.2.47
+/// behaviour); `FLAMEWM_PREPAINT_CALLBACK=1` turns it on; read once. Unset or any other value keeps it off.
 fn prepaint_callback_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -473,10 +473,10 @@ fn prepaint_callback_enabled() -> bool {
     })
 }
 
-/// Pure parse of the flag value: on by default (V19, KWin and COSMIC answer a frame before the GPU
-/// finishes it, so the client's next frame overlaps the wait); only the exact value `0` disables it.
+/// Pure parse of the flag value: only the exact value `1` enables it, matching v0.2.47. Default
+/// stays off so the default pacing path is unchanged from the release.
 fn prepaint_flag_from_env(value: Option<&str>) -> bool {
-    value != Some("0")
+    value == Some("1")
 }
 
 /// Whether the opt-in prepaint path may answer this vblank: the flag is on, the vblank presented a

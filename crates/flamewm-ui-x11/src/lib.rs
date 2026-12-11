@@ -956,7 +956,7 @@ mod tests {
     fn readable_fd_seam_is_a_reactor_source_not_a_timer() {
         let source = include_str!("lib.rs");
         let production = source
-            .split("\n#[cfg(test)]")
+            .split("\n#[cfg(test)]\nmod tests {")
             .next()
             .expect("ui production source");
         assert!(

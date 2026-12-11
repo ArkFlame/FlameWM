@@ -170,8 +170,9 @@ fn route_event_takes_one_snapshot_handle_per_event() {
         .nth(1)
         .and_then(|tail| tail.split("// Presses are queued").next())
         .expect("route_event origin handling exists");
-    assert_eq!(origin.matches("self.shell.snapshot()").count(), 0);
-    assert_eq!(origin.matches("self.shell.snapshot_rc()").count(), 1);
+    // One borrowed handle per event (no Rc refcount bump; see route.rs).
+    assert_eq!(origin.matches("self.shell.snapshot()").count(), 1);
+    assert_eq!(origin.matches("self.shell.snapshot_rc()").count(), 0);
     assert!(origin.contains("snapshot.displays.generation"));
 }
 

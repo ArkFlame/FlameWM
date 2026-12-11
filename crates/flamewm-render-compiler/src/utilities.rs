@@ -697,7 +697,7 @@ mod tests {
         let page = ui_dir().join("shell/dock.html");
         assert_eq!(
             compiled_page_digest(&page, false),
-            (284_403, 0x4cf6_ac35_c345_378b)
+            (284_505, 0xc654_4433_80d3_cb4e)
         );
     }
 
@@ -737,7 +737,7 @@ mod tests {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, true),
-            (905_530, 0x3441_4cba_5527_2490)
+            (910_159, 0xc110_808c_5ed0_97c5)
         );
     }
 

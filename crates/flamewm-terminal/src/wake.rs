@@ -348,8 +348,11 @@ mod tests {
         })
         .expect("second cat tab");
         let quiet_id = app.tabs[1].id;
-        let chunk = vec![b'x'; 64 * 1024];
-        for _ in 0..8 {
+        // The reader caps each `Output` event at `session::BATCH_BYTES` (8 KiB), so the flood is sent in events of that
+        // size; larger events would take longer than the dispatch time budget to parse on their own.
+        let chunk = vec![b'x'; 8 * 1024];
+        let chunks = OUTPUT_BUDGET / chunk.len() + 2;
+        for _ in 0..chunks {
             tx.send(output(flood_id, &chunk)).unwrap();
         }
         tx.send(output(quiet_id, b"b")).unwrap();

@@ -830,13 +830,14 @@ mod tests {
     }
 
     #[test]
-    fn hide_drops_the_tiles_and_reports_only_real_changes() {
+    fn hide_keeps_the_paint_cache_and_reports_only_real_changes() {
         let mut preview = SnapPreview::default();
         assert!(!preview.hide(), "hiding a hidden preview is a no-op");
         preview.show(FRAME);
         assert!(preview.hide());
-        assert!(preview.paint.corners.is_empty());
-        assert!(preview.paint.key.is_none());
+        assert!(preview.pieces().is_empty(), "hidden ring draws no pieces");
+        assert!(preview.paint.key.is_some(), "bounded cache survives hide");
+        assert!(!preview.paint.corners.is_empty());
         assert!(preview.shown.is_none());
     }
 
