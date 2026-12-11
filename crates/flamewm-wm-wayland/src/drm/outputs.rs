@@ -838,11 +838,7 @@ pub(super) fn build_output(
         .copied()
         .collect();
     let renderer_formats: Vec<Format> = d.formats.iter().copied().collect();
-    let scanout: Vec<Format> =
-        crate::dmabuf::scanout_tranche_formats(&plane_formats, &renderer_formats)
-            .into_iter()
-            .filter(|format| rung.allows(format.modifier))
-            .collect();
+    let scanout = rung_scanout_formats(&plane_formats, &renderer_formats, rung);
     let (drm_width, drm_height) = drm_mode.size();
     let identity = scanout_identity(conn, &output, u32::from(drm_width), u32::from(drm_height));
     match crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout, identity) {
@@ -989,42 +985,47 @@ pub(super) fn scanout_identity(
 /// Reinstalls Scanout-preference feedback from the live rung and renderer formats. Called at init
 /// and again after resume, before any client commits against the new render node.
 pub(super) fn refresh_scanout_feedback(d: &Drm) {
-    let Some(out) = d.surfaces.first() else {
-        return;
-    };
-    let Some(rung) = out.scanout_rung else {
-        return;
-    };
-    let Some(mode) = out.output.current_mode() else {
-        return;
-    };
-    let identity = scanout_identity(
-        out.connector,
-        &out.output,
-        u32::try_from(mode.size.w).unwrap_or(0),
-        u32::try_from(mode.size.h).unwrap_or(0),
-    );
-    // Same intersection as the startup path (audit S4): planes AND renderer, then the rung filter.
-    let plane_formats: Vec<Format> = out
-        .compositor
-        .surface()
-        .plane_info()
-        .formats
-        .iter()
-        .copied()
-        .collect();
+    // Each output installs from its own planes and its own rung, in surface order. With one output
+    // this is the same single pass as before. The snapshot slot is still shared (one hint at a time),
+    // so the last output in the loop is what clients see until the per-output hint lands.
     let renderer_formats: Vec<Format> = d.formats.iter().copied().collect();
-    let scanout: Vec<Format> =
-        crate::dmabuf::scanout_tranche_formats(&plane_formats, &renderer_formats)
-            .into_iter()
-            .filter(|format| rung.allows(format.modifier))
+    for out in &d.surfaces {
+        let Some(rung) = out.scanout_rung else {
+            continue;
+        };
+        let Some(mode) = out.output.current_mode() else {
+            continue;
+        };
+        let identity = scanout_identity(
+            out.connector,
+            &out.output,
+            u32::try_from(mode.size.w).unwrap_or(0),
+            u32::try_from(mode.size.h).unwrap_or(0),
+        );
+        // Same intersection as the startup path (audit S4): planes AND renderer, then the rung filter.
+        let plane_formats: Vec<Format> = out
+            .compositor
+            .surface()
+            .plane_info()
+            .formats
+            .iter()
+            .copied()
             .collect();
-    match crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout, identity) {
-        Ok(true) | Ok(false) => {} // `false` keeps the default feedback until debounce completes.
-        Err(error) => eprintln!("flamewm-wayland: scanout feedback unavailable: {error}"),
+        let scanout = rung_scanout_formats(&plane_formats, &renderer_formats, rung);
+        match crate::dmabuf::install_scanout_feedback(
+            &d.renderer,
+            d.primary_dev,
+            scanout,
+            identity,
+        ) {
+            Ok(true) | Ok(false) => {} // `false` keeps the default feedback until debounce completes.
+            Err(error) => eprintln!("flamewm-wayland: scanout feedback unavailable: {error}"),
+        }
+        // Offload uses the same single slot, so it is installed per output right after its scanout
+        // snapshot, the order the single-output path always used.
+        #[cfg(feature = "multi-gpu")]
+        install_offload_feedback(d, out, identity);
     }
-    #[cfg(feature = "multi-gpu")]
-    install_offload_feedback(d, out, identity);
 }
 
 /// Copy format for the offload cross-GPU copy (audit S5), chosen from the first output's plane
@@ -1299,6 +1300,31 @@ impl ScanoutRung {
             Modifiers::LinearOnly => modifier == Modifier::Linear,
         }
     }
+
+    /// Whether a scanout format belongs to the rung: its modifier passes [`Self::allows`], and a
+    /// linear-only rung also admits nothing but its own fourcc. Without that, the `Xrgb8888` linear
+    /// rung would advertise `Argb8888` linear, which the rung never tried. The full rungs keep every
+    /// fourcc the plane lists, so a single-output tranche is unchanged.
+    pub(super) fn admits(self, format: Format) -> bool {
+        let fourcc_ok = match self.modifiers {
+            Modifiers::Any => true,
+            Modifiers::LinearOnly => format.code == self.format,
+        };
+        fourcc_ok && self.allows(format.modifier)
+    }
+}
+
+/// The Scanout-preference formats one output advertises: planes AND renderer (audit S4), then the
+/// rung filter. Shared by the startup install and the refresh, so both agree.
+pub(super) fn rung_scanout_formats(
+    plane_formats: &[Format],
+    renderer_formats: &[Format],
+    rung: ScanoutRung,
+) -> Vec<Format> {
+    crate::dmabuf::scanout_tranche_formats(plane_formats, renderer_formats)
+        .into_iter()
+        .filter(|format| rung.admits(*format))
+        .collect()
 }
 
 /// The ladder [`build_output`] walks: the two formats of [`scanout_format_order`] with every modifier,
@@ -1630,6 +1656,44 @@ mod tests {
         assert!(linear.allows(Modifier::Linear));
         assert!(!linear.allows(Modifier::I915_y_tiled));
         assert!(rung(Fourcc::Xrgb8888, Modifiers::Any).allows(Modifier::I915_y_tiled));
+    }
+
+    /// Item 7: the Xrgb linear-only rung must not advertise Argb8888 linear, and still admits its own
+    /// fourcc in linear. A tiled Xrgb format is refused by the modifier rule.
+    #[test]
+    fn linear_rung_admits_only_its_own_fourcc_in_linear() {
+        let linear = rung(Fourcc::Xrgb8888, Modifiers::LinearOnly);
+        let argb_linear = Format {
+            code: Fourcc::Argb8888,
+            modifier: Modifier::Linear,
+        };
+        let xrgb_linear = Format {
+            code: Fourcc::Xrgb8888,
+            modifier: Modifier::Linear,
+        };
+        let xrgb_tiled = Format {
+            code: Fourcc::Xrgb8888,
+            modifier: Modifier::I915_y_tiled,
+        };
+        assert!(!linear.admits(argb_linear));
+        assert!(linear.admits(xrgb_linear));
+        assert!(!linear.admits(xrgb_tiled));
+    }
+
+    /// Item 7: the full rungs keep every fourcc and modifier they were given, so the modern
+    /// tranche is unchanged.
+    #[test]
+    fn full_rungs_admit_every_fourcc_and_modifier() {
+        let argb_tiled = Format {
+            code: Fourcc::Argb8888,
+            modifier: Modifier::I915_y_tiled,
+        };
+        let xrgb_linear = Format {
+            code: Fourcc::Xrgb8888,
+            modifier: Modifier::Linear,
+        };
+        assert!(rung(Fourcc::Argb8888, Modifiers::Any).admits(argb_tiled));
+        assert!(rung(Fourcc::Argb8888, Modifiers::Any).admits(xrgb_linear));
     }
 
     /// #6: a plane where only the linear rung succeeds is started by the ladder, and the earlier rungs
