@@ -246,6 +246,8 @@ pub(crate) struct DragGhost {
     pub(crate) chrome_projected: bool,
     /// The icon raster currently shown came from the warm cache, so a drain can still replace it.
     pub(crate) icon_resolved: bool,
+    /// Source tiles were already written hidden for this ghost; later flushes skip the rewrite.
+    pub(crate) sources_hidden: bool,
 }
 
 #[derive(Clone)]

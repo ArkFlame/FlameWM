@@ -9,7 +9,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use flamewm_api::applications::DesktopApplication;
@@ -495,45 +495,44 @@ fn paint(
         0.0,
         (highlight as i32 * ROW_HEIGHT) as f32,
     )?;
+    let ids = row_node_ids();
     for slot in 0..ROWS {
         let row = slot + 1;
-        let row_id = format!("switcher-row-{row}");
-        let label_id = format!("switcher-row-{row}-label");
-        let icon_id = format!("switcher-row-{row}-icon");
-        let thumb_id = format!("switcher-row-{row}-thumb");
+        let node = &ids[slot];
+        let (row_id, label_id, icon_id, thumb_id, state_id) =
+            (&node.row, &node.label, &node.icon, &node.thumb, &node.state);
         let index = window.start + slot;
         match frame.entries.get(index).filter(|_| index < window.end) {
             Some(entry) => {
-                document.text_ref(&label_id, row_label(entry))?;
-                document.visible(&row_id, true)?;
+                document.text_ref(label_id, row_label(entry))?;
+                document.visible(row_id, true)?;
                 let hidden = entry.minimised || entry.other_workspace;
                 let dim = if hidden { HIDDEN_PREVIEW_OPACITY } else { 1.0 };
-                document.opacity(&icon_id, dim)?;
-                document.opacity(&thumb_id, dim)?;
-                let state_id = format!("switcher-row-{row}-state");
-                document.text_ref(&state_id, state_label(entry))?;
-                document.visible(&state_id, hidden)?;
+                document.opacity(icon_id, dim)?;
+                document.opacity(thumb_id, dim)?;
+                document.text_ref(state_id, state_label(entry))?;
+                document.visible(state_id, hidden)?;
                 if let Some(preview) = frame.previews.get(index).and_then(Option::as_ref) {
                     let (w, h) = thumb_fit(preview.width, preview.height);
                     // Shared pixels: the document keeps the same buffer, so an unchanged preview
                     // is not copied or re-uploaded on the next repaint.
                     document.image_rgba8_shared(
-                        &thumb_id,
+                        thumb_id,
                         preview.source(),
                         preview.width,
                         preview.height,
                         Arc::clone(&preview.pixels),
                     )?;
-                    document.size(&thumb_id, w, h)?;
-                    document.visible(&icon_id, false)?;
-                    document.visible(&thumb_id, true)?;
+                    document.size(thumb_id, w, h)?;
+                    document.visible(icon_id, false)?;
+                    document.visible(thumb_id, true)?;
                 } else {
-                    document.visible(&icon_id, true)?;
-                    document.visible(&thumb_id, false)?;
+                    document.visible(icon_id, true)?;
+                    document.visible(thumb_id, false)?;
                     let name = switcher_icon_name(&entry.app_id, applications);
                     crate::async_projection::schedule_visible(
                         document,
-                        &icon_id,
+                        icon_id,
                         &mut loader,
                         IconTarget::SwitcherRow(row as u8),
                         &name,
@@ -542,10 +541,50 @@ fn paint(
                     )?;
                 }
             }
-            None => document.visible(&row_id, false)?,
+            None => document.visible(row_id, false)?,
         }
     }
     Ok(())
+}
+
+/// Node ids for one switcher row. They depend only on the row number, so they are formatted once
+/// instead of four times per row on every selection change.
+struct RowNodeIds {
+    row: String,
+    label: String,
+    icon: String,
+    thumb: String,
+    state: String,
+}
+
+fn row_node_ids() -> &'static [RowNodeIds; ROWS] {
+    static IDS: OnceLock<[RowNodeIds; ROWS]> = OnceLock::new();
+    IDS.get_or_init(|| {
+        std::array::from_fn(|slot| {
+            let row = slot + 1;
+            RowNodeIds {
+                row: format!("switcher-row-{row}"),
+                label: format!("switcher-row-{row}-label"),
+                icon: format!("switcher-row-{row}-icon"),
+                thumb: format!("switcher-row-{row}-thumb"),
+                state: format!("switcher-row-{row}-state"),
+            }
+        })
+    })
+}
+
+#[cfg(test)]
+mod row_node_id_tests {
+    use super::row_node_ids;
+
+    #[test]
+    fn row_ids_match_the_formatted_row_names() {
+        let ids = row_node_ids();
+        assert_eq!(ids[0].row, "switcher-row-1");
+        assert_eq!(ids[0].state, "switcher-row-1-state");
+        assert_eq!(ids[7].icon, "switcher-row-8-icon");
+        assert_eq!(ids[7].thumb, "switcher-row-8-thumb");
+    }
 }
 
 #[cfg(test)]

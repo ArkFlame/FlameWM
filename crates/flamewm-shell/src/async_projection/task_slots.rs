@@ -272,14 +272,14 @@ pub fn desktop_icon_for_wm_class(
     applications: &[flamewm_api::applications::DesktopApplication],
     name: &str,
 ) -> Option<String> {
-    crate::icon_loader::icon_name_candidates(name)
-        .iter()
+    // Walks the allocation-free candidate order directly; the same order as `icon_name_candidates`.
+    crate::icon_loader::candidate_names(name)
         .find_map(|candidate| {
             applications
                 .iter()
                 .find(|application| {
                     !application.icon_name.is_empty()
-                        && application.startup_wm_class.eq_ignore_ascii_case(candidate)
+                        && application.startup_wm_class.eq_ignore_ascii_case(&candidate)
                 })
                 .map(|application| application.icon_name.clone())
         })

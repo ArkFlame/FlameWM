@@ -465,6 +465,7 @@ pub(crate) fn handle_item(
                     visible: false,
                     chrome_projected: false,
                     icon_resolved: false,
+                    sources_hidden: false,
                 });
             }
             if let Some(drag_state) = state.item_drag.as_mut() {

@@ -69,6 +69,7 @@ pub(super) fn show_drag_ghost(
     // leaving them painted makes the drag appear frozen at its start cell.
     // Hiding is a one-time transition: repeated flushes keep them hidden.
     set_source_tiles_visible(document, state.model.items(), &ghost.source_ids, false)?;
+    ghost.sources_hidden = true;
     ghost.chrome_projected = true;
     // Resolve the icon from the warm cache once; a miss stays on the fallback
     // and `sync_drag_ghost` swaps in the drained raster later.
@@ -96,8 +97,16 @@ pub(super) fn sync_drag_ghost(
     };
     if !ghost.chrome_projected || ghost.icon_resolved {
         // Nothing left to project (or the chrome was not fully shown): keep source tiles
-        // hidden, since a slot sync may have re-projected them visible.
-        return set_source_tiles_visible(document, state.model.items(), &ghost.source_ids, false);
+        // hidden, since a slot sync may have re-projected them visible. The hide is one-shot
+        // per ghost; a steady drag no longer rewrites every slot on each flush.
+        if !hidden_write_due(ghost.sources_hidden) {
+            return Ok(());
+        }
+        set_source_tiles_visible(document, state.model.items(), &ghost.source_ids, false)?;
+        if let Some(ghost) = state.drag_ghost.as_mut() {
+            ghost.sources_hidden = true;
+        }
+        return Ok(());
     }
     let Some(output) = state.drag_ghost.as_ref().map(|ghost| ghost.output.clone()) else {
         return Ok(());

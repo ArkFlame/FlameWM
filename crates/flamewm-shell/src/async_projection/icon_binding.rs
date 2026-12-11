@@ -1,4 +1,6 @@
 //! Icon target bindings: exact node binding, epochs and worker-result application.
+use std::borrow::Cow;
+
 use super::*;
 
 /// Start and task slot ranges; prewarm sentinels past the range never bind a node.
@@ -82,9 +84,57 @@ pub(super) fn epoch_for_target(target: IconTarget) -> u64 {
     }
 }
 
-/// Exact image node id for one icon target, using source ids only.
+/// Per-family icon node ids, built once. Index 0 is the first slot (or switcher row 1).
+struct IconNodeIds {
+    start: [String; START_APP_SLOT_COUNT],
+    launcher: [String; crate::launcher::LAUNCHER_ROWS],
+    task: [String; TASK_SLOT_COUNT],
+    tray: [String; crate::tray_host::SLOT_COUNT],
+    switcher: [String; crate::switcher::ROWS],
+}
+
+fn icon_node_ids() -> &'static IconNodeIds {
+    static IDS: OnceLock<IconNodeIds> = OnceLock::new();
+    IDS.get_or_init(|| IconNodeIds {
+        start: std::array::from_fn(|i| format!("start-app-slot-{}-icon", i + 1)),
+        launcher: std::array::from_fn(|i| format!("launcher-row-{}-icon", i + 1)),
+        task: std::array::from_fn(|i| format!("task-slot-{}-icon", i + 1)),
+        tray: std::array::from_fn(|i| format!("tray-sni-{}-icon", i + 1)),
+        switcher: std::array::from_fn(|i| format!("switcher-row-{}-icon", i + 1)),
+    })
+}
+
+/// Exact image node id for one icon target, using source ids only. In-range ids borrow the
+/// once-built table; a target past its table formats the same text as before.
 #[must_use]
-pub fn icon_node_id_for_target(target: IconTarget) -> String {
+pub fn icon_node_id_for_target(target: IconTarget) -> Cow<'static, str> {
+    let ids = icon_node_ids();
+    let cached = match target {
+        IconTarget::StartSlot(n) => ids.start.get(usize::from(n)),
+        IconTarget::LauncherSlot(n) => ids.launcher.get(usize::from(n)),
+        IconTarget::TaskSlot(n) => ids.task.get(usize::from(n)),
+        IconTarget::DockSlot(n) => return dock_node_id(usize::from(n)),
+        IconTarget::TraySlot(n) => ids.tray.get(usize::from(n)),
+        IconTarget::SwitcherRow(n) => usize::from(n)
+            .checked_sub(1)
+            .and_then(|index| ids.switcher.get(index)),
+    };
+    match cached {
+        Some(id) => Cow::Borrowed(id.as_str()),
+        None => Cow::Owned(formatted_icon_node_id(target)),
+    }
+}
+
+/// Dock slot ids come from the dock's own table (`dock-slot-N-icon`), shared with `app/dock.rs`.
+fn dock_node_id(index: usize) -> Cow<'static, str> {
+    match crate::dock::icon_node_id(index) {
+        Some(id) => Cow::Borrowed(id),
+        None => Cow::Owned(format!("dock-slot-{}-icon", index + 1)),
+    }
+}
+
+/// Formatting fallback for a target past its table; keeps the exact id text for every value.
+fn formatted_icon_node_id(target: IconTarget) -> String {
     match target {
         IconTarget::StartSlot(n) => format!("start-app-slot-{}-icon", u32::from(n) + 1),
         IconTarget::LauncherSlot(n) => format!("launcher-row-{}-icon", u32::from(n) + 1),
@@ -326,7 +376,7 @@ mod tests {
             44,
         )
         .expect("miss ok");
-        assert_eq!(doc.images, vec![icon_node_id_for_target(target)]);
+        assert_eq!(doc.images, vec![icon_node_id_for_target(target).into_owned()]);
     }
 
     #[test]

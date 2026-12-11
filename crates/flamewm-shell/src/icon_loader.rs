@@ -64,7 +64,7 @@ pub fn icon_name_candidates(name: &str) -> Vec<String> {
 /// Allocation-free candidate order shared by the resolver and the public `Vec` view. Only the
 /// lowercase forms that are actually reached allocate, so a resolve that hits the raw name (the
 /// common case) builds no throwaway `String`s and no candidate `Vec`.
-fn candidate_names(name: &str) -> impl Iterator<Item = Cow<'_, str>> {
+pub(crate) fn candidate_names(name: &str) -> impl Iterator<Item = Cow<'_, str>> {
     let raw = name.trim();
     let class_segment = raw.rsplit('.').next().unwrap_or(raw);
     let lowered_raw = lowercase_if_needed(raw);
