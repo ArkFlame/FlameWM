@@ -139,6 +139,69 @@ fn shm_x_format_opaque(
     }
 }
 
+/// Classifies a dmabuf fourcc. `Some(false)` only for the explicit allow-list of X (no-alpha) formats
+/// below. Alpha-capable formats (`Argb*`, `Abgr*`), the multi-plane `*_a8` variants, and every
+/// unknown or unlisted code return `None`. Pure, so the classification is testable on the host.
+///
+/// Not wired into [`surface_buffer_has_alpha`] yet: smithay's GLES import only forces alpha to 1.0
+/// (its `NO_ALPHA` shader variant) when the dmabuf format is in the renderer's `dmabuf_render_formats`
+/// (see `gles/mod.rs`, `is_external = !dmabuf_render_formats().contains(..)`). Otherwise it samples
+/// `EXTERNAL` and does not force alpha. That check needs the renderer, which this module does not have.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn dmabuf_fourcc_opaque(code: Fourcc) -> Option<bool> {
+    match code {
+        Fourcc::Xrgb8888
+        | Fourcc::Xbgr8888
+        | Fourcc::Rgbx8888
+        | Fourcc::Bgrx8888
+        | Fourcc::Xrgb2101010
+        | Fourcc::Xbgr2101010
+        | Fourcc::Rgb888
+        | Fourcc::Bgr888
+        | Fourcc::Rgb565
+        | Fourcc::Bgr565 => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod dmabuf_fourcc_tests {
+    use super::*;
+
+    #[test]
+    fn x_formats_are_opaque() {
+        for code in [
+            Fourcc::Xrgb8888,
+            Fourcc::Xbgr8888,
+            Fourcc::Rgbx8888,
+            Fourcc::Bgrx8888,
+            Fourcc::Xrgb2101010,
+            Fourcc::Xbgr2101010,
+            Fourcc::Rgb888,
+            Fourcc::Bgr888,
+            Fourcc::Rgb565,
+            Fourcc::Bgr565,
+        ] {
+            assert_eq!(dmabuf_fourcc_opaque(code), Some(false), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn alpha_capable_and_unknown_formats_are_none() {
+        for code in [
+            Fourcc::Argb8888,
+            Fourcc::Abgr8888,
+            Fourcc::Argb2101010,
+            Fourcc::Abgr2101010,
+            Fourcc::Xrgb8888_a8,
+            Fourcc::Xbgr8888_a8,
+            Fourcc::Yuyv,
+        ] {
+            assert_eq!(dmabuf_fourcc_opaque(code), None, "{code:?}");
+        }
+    }
+}
+
 /// A popup's client surface with its declared opaque region ignored. A client may mark its whole
 /// rectangle opaque while its corners are transparent. The renderer then skips redrawing what lies
 /// beneath that rectangle, and the stale framebuffer shows the desktop through the corners. A popup
