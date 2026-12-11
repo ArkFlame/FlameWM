@@ -1,37 +1,86 @@
-# V19 Explorer rubber-band (marquee) selection
+# V19 Explorer rubber band: edge strips
 
-Status: PARTIAL. Source-only, not built or run. Coalescing is NOT implemented (see Open items).
+Status: source-only change, not built or run (V19 rule: no cargo, no tests in this unit).
 
-## Current mechanism (read from source)
+## Problem
 
-- `crates/flamewm-explorer/src/app/input.rs` `event()`: a `explorer.surface` press starts `rubber`
-  and calls `Tab::band_begin(false)`. Each Motion clamps the pointer (`clamp_to_list`), stores the rect,
-  and calls `Tab::band_update(rubber_rows(...))`. Release calls `band_release`. Right-click calls `band_cancel`.
-- `crates/flamewm-explorer/src/lib.rs` `Tab::band_update`: keeps a `BandDrag { base, pre, applied }`.
-  On a valid basis (same scroll, query, listing revision and selection size) it toggles only the symmetric
-  difference of the old and new row spans. Otherwise it rewrites the window from `base`.
-- `crates/flamewm-explorer/src/main.rs` event closure: `marquee_selected_slots()` is read before each
-  rubber event. If `band_epoch` moved, `project_rubber_step` repaints only the rows whose selection flipped,
-  the overlay, and the count when its size changed. An unchanged rect or band skips projection.
-- Auto-scroll: none on the rubber path. The pointer is clamped to the list area. Wheel during a drag goes
-  through the full projection path.
+Explorer drew the rubber band as one bordered node (`#selection-rectangle`, 2px border, transparent
+fill) and moved/resized it on every motion. `resolve_node_damage` in
+`crates/flamewm-render-core/src/model/damage.rs` (around line 695) damages the old box and the new box
+of every node that moved. Each of those is the full band rect, so each motion repainted the whole
+band area, not just the stroke.
 
-## Changed in this slice
+## Desktop reference
 
-- `lib.rs` `Tab::band_update`: an early return when the basis is valid and the desired rows equal the
-  applied rows. It returns `false` with no `band_epoch` bump. It skips the `BandApplied` rebuild and the
-  search-string clone that ran on every sub-row motion. Semantics are unchanged: the old path made no
-  selection change on that branch and reported `changed == false`.
+`rg marquee crates/flamewm-desktop` shows two paths:
 
-## Open items (outside this crate's paths)
+- Compositor path (`desktop.marquee-overlay` capability): the band is sent over the control bus
+  (`DesktopMarqueeBegin/Update/End`, `crates/flamewm-desktop/src/rubber.rs` `MarqueeWire`). The
+  document gets zero writes. This is the proven path and it never damages the document.
+- Document fallback (`paint_overlay`, rubber.rs ~897): one `desktop-selection` node is moved and
+  resized, the same single-box approach Explorer had. It has no edge decomposition to port.
 
-1. Coalescing to one recompute and one projection per frame needs a controller change in
-   `crates/flamewm-ui-x11/src/lib.rs`. `run_with_controller_events_role_with_presses_and_reactor_geometry`
-   calls `on_event` synchronously for every X action. Nothing in the explorer can tell when a frame ends.
-   Needed: drain all queued Motion actions in one reactor pass, or expose a frame-done hook, then deliver
-   only the latest Motion per button state. The explorer side is then a pending-point field flushed once per
-   frame, which is easy to add once that hook exists.
-2. Damage union of old and new marquee rects: the overlay is one node moved with `position` and `size`.
-   Union damage is the renderer's responsibility in `flamewm-render-x11`, not in the explorer.
-3. Measurement: no build or frame capture was run. Before/after frame time needs the scoped perf test
-   from `.agents/skills/scoped-perf-tests/SKILL.md`.
+So Explorer cannot copy an edge-strip mechanism from desktop. The strips are new, built on the
+damage rule above.
+
+## Mechanism (implemented)
+
+Four 2px strips, no fill, same colour as the old stroke (`var(--preview-outline)`):
+
+| node id | rect (rubber rect x,y,w,h, stroke s=2, inner = h-2s clamped at 0) |
+| --- | --- |
+| `selection-top` | (x, y, w, s) |
+| `selection-right` | (x+w-s, y+s, s, inner) |
+| `selection-bottom` | (x, y+h-s, w, s) |
+| `selection-left` | (x, y+s, s, inner) |
+
+- Top and bottom span the full width; the sides fill the gap. No two strips overlap, because the
+  outline colour is translucent and an overlap would double its alpha at the corners.
+- The strips sit inside the rect, matching the CSS `border` inset of the old node.
+- Visibility rule is unchanged: shown when width > 5 or height > 5, all four hidden otherwise or on release.
+- A motion that changes only the corner moves the strips whose boxes changed. Each changed strip
+  damages its old and new box, so the repaint is the old and new strip areas, not the interior.
+  A dragged corner changes two adjacent strips' extents (for example, growing the width changes the
+  top and bottom strips), so their full lengths are repainted, but only 2px thick each.
+
+Files changed:
+
+- `ui/explorer/explorer.html`: `#selection-rectangle` replaced by `#selection-top`, `#selection-right`,
+  `#selection-bottom`, `#selection-left` (class `selection-edge`, same `data-action`, `hidden`).
+- `ui/explorer/explorer.css`: new `.selection-edge` rule. The old `.selection-rectangle` rule is kept
+  verbatim (see Risks).
+- `crates/flamewm-explorer/src/app/projection.rs`: `project_rubber` writes the four strips; `EDGE_IDS`.
+- `crates/flamewm-explorer/src/theme.rs`: test asserts the `.selection-edge` rule.
+
+`main.rs` already skips the selection scan when the clamped corner is unchanged; that is kept.
+`project_rubber` and `project_rubber_step` keep their signatures.
+
+## Render layer
+
+No change needed in `flamewm-render-core` or `flamewm-ui-x11`. `resolve_node_damage` already damages
+old and new boxes separately (not one union), so strips damage thin areas. Its bounding-rect fallback
+(`union_two`, damage.rs ~754) runs only when `DamageRegions::new` rejects the set, which four strips
+never trigger. The Full promotion (`DAMAGE_FULL_AREA_FRACTION`) is by disjoint area, so strips stay
+Region/Regions.
+
+Still to measure when a build is allowed: damage area per motion for a typical 300x200 band, before
+and after, through the damage plan counter in the render layer.
+
+## Risks
+
+- Corners: the old node had `border-radius:3px`. Four straight strips give square corners. Visible
+  but small; rounding would need corner nodes or a different approach.
+- Dead CSS: `.selection-rectangle` is no longer used by Explorer. It is kept because
+  `crates/flamewm-desktop/src/tests/accent_token_tests.rs` (not owned here) asserts that exact rule
+  text in `ui/explorer/explorer.css`. Remove both together when that test is updated.
+- Python contract `tools/test_flamewm_pass58_finder_ux_contract.py` still expects the id
+  `selection-rectangle` and `doc.visible("selection-rectangle",false)`. It is a stale tool, not a gate
+  here; it will fail until it is updated.
+- Hit testing: the old transparent box was hit on its border; the strips are hit on the same 2px
+  lines, so behaviour is near identical. Not verified in a running session.
+- Four `visible` calls per motion instead of one. Each is a cheap attribute write; not measured.
+
+## Not verified
+
+No build, no test run, no frame capture (V19 source-only rule). Visual parity and damage numbers
+still need a capture when a build is allowed.

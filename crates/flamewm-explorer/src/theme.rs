@@ -328,6 +328,8 @@ mod tests {
         assert!(include_str!("../../../ui/explorer/explorer.css").contains(
             ".selection-rectangle { position:absolute; background:transparent; border:2px solid var(--preview-outline); border-radius:3px; }"
         ));
+        assert!(include_str!("../../../ui/explorer/explorer.css")
+            .contains(".selection-edge { position:absolute; background:var(--preview-outline); }"));
     }
 
     #[test]

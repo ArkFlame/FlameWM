@@ -102,6 +102,9 @@ button:active { background:var(--pressed-fill); }
 
 .list-surface { position:absolute; }
 .selection-rectangle { position:absolute; background:transparent; border:2px solid var(--preview-outline); border-radius:3px; }
+/* Rubber band as four 2px edge strips (no fill). A move damages only the strips whose box changed,
+   not the whole band rect. Same colour and 2px inset stroke as .selection-rectangle. */
+.selection-edge { position:absolute; background:var(--preview-outline); }
 
 /* Header dividers: 1px light overlay between cells, with a wider invisible grip centred on each line. */
 .col-sep { position:absolute; top:5px; width:1px; height:19px; background:var(--pressed-fill); }
