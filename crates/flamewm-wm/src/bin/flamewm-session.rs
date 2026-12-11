@@ -550,13 +550,14 @@ fn execute() -> Result<(), String> {
     // Without updating it, a portal or KWallet service activated after login
     // can inherit stale KDE identity, DISPLAY and desktop id.
     // This never starts an additional session bus or modifies saved wallets.
+    // The probes, the activation publish and the saved monitor order run as dependency waves
+    // (see `PreWmStep` in session_env.rs); all of them finish before the WM starts.
     let activation_environment = plan.processes[0].environment.clone();
-    let activation_restore = sync_activation_environment(&activation_environment);
+    let activation_restore = run_pre_wm_commands(&activation_environment);
     session_app_compat::finalize_pam_kwallet_login(&activation_environment);
     for process in &mut plan.processes {
         clear_kde_session_identity(&mut process.environment);
     }
-    restore_saved_display_order();
     let mut role_plans = plan.processes;
     let mut running: Vec<Running> = Vec::new();
 
@@ -584,44 +585,3 @@ fn execute() -> Result<(), String> {
     combine_activation_restore_result(session_result, activation_restore_result)
 }
 
-/// The saved left-to-right order belongs to `FlameWM`, not Plasma/KScreen.
-/// Restore only when EVERY connector in it is currently active. A stale
-/// hotplug preference does not cause a mode-set or block login. One xrandr
-/// call places each output right of its predecessor.
-fn restore_saved_display_order() {
-    let Some(order) = flamewm_session_core::display_order::load_order() else {
-        return;
-    };
-    let Ok(snapshot) = output_bounded(Command::new("xrandr").arg("--query"), PRE_WM_COMMAND_LIMIT)
-    else {
-        return;
-    };
-    if !snapshot.status.success() {
-        return;
-    }
-    let output = String::from_utf8_lossy(&snapshot.stdout);
-    let connected = |connector: &str| {
-        output.lines().any(|line| {
-            line.strip_prefix(connector).is_some_and(|rest| {
-                rest.starts_with(" connected ")
-                    && rest
-                        .split_whitespace()
-                        .any(|token| token.contains('x') && token.contains('+'))
-            })
-        })
-    };
-    if !order.iter().all(|connector| connected(connector)) {
-        return;
-    }
-    let args: Vec<&str> = order
-        .windows(2)
-        .flat_map(|pair| ["--output", pair[1].as_str(), "--right-of", pair[0].as_str()])
-        .collect();
-    match output_bounded(Command::new("xrandr").args(&args), PRE_WM_COMMAND_LIMIT)
-        .map(|output| output.status)
-    {
-        Ok(status) if status.success() => (),
-        Ok(status) => eprintln!("{SESSION_LOG_PREFIX}: monitor order restore rejected: {status}"),
-        Err(error) => eprintln!("{SESSION_LOG_PREFIX}: monitor order restore unavailable: {error}"),
-    }
-}

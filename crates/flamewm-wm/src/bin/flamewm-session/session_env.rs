@@ -682,9 +682,9 @@ pub(super) fn pre_wm_waves(steps: &[PreWmStep]) -> Vec<Vec<PreWmStep>> {
             .iter()
             .copied()
             .filter(|step| {
-                prerequisites(*step)
-                    .iter()
-                    .all(|prerequisite| placed.contains(prerequisite) || !steps.contains(prerequisite))
+                prerequisites(*step).iter().all(|prerequisite| {
+                    placed.contains(prerequisite) || !steps.contains(prerequisite)
+                })
             })
             .collect();
         if ready.is_empty() {
@@ -867,8 +867,8 @@ fn report_display_order(result: std::io::Result<Output>) {
 }
 
 /// Runs the pre-WM probes, the activation publish and the saved monitor order as dependency
-/// waves. Returns the activation baseline when the user manager was synchronized, which the
-/// restore path uses. Replaces the serial `sync_activation_environment` and `restore_saved_display_order`.
+/// waves. Returns the activation baseline when the user manager was synchronized; the restore
+/// path uses it. Replaces the serial `sync_activation_environment` and the old display restore.
 pub(super) fn run_pre_wm_commands(
     environment: &BTreeMap<String, String>,
 ) -> Option<ActivationEnvironmentSnapshot> {
