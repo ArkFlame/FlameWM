@@ -235,20 +235,28 @@ impl LockClient {
         qh: &QueueHandle<Self>,
     ) -> Result<bool, LockError> {
         let shm = self.shm.clone().ok_or(LockError::NoGlobal)?;
-        let mut frame =
-            (self.frame)(&self.view, surface.width, surface.height).map_err(LockError::Paint)?;
-        if frame.width != surface.width || frame.height != surface.height {
-            return Err(LockError::Paint(format!(
-                "frame is {}x{} but the surface is {}x{}",
-                frame.width, frame.height, surface.width, surface.height
-            )));
-        }
+        // Acquire first: a frame with no free buffer to go into is never painted and thrown away.
+        // A miss marks the arena deferred, so the caller keeps the dirty flag and retries.
         let Some(slot) = self
             .buffers
             .acquire(&shm, qh, surface.width, surface.height)?
         else {
             return Ok(false);
         };
+        let mut frame = match (self.frame)(&self.view, surface.width, surface.height) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.buffers.release_acquired(&slot);
+                return Err(LockError::Paint(error));
+            }
+        };
+        if frame.width != surface.width || frame.height != surface.height {
+            self.buffers.release_acquired(&slot);
+            return Err(LockError::Paint(format!(
+                "frame is {}x{} but the surface is {}x{}",
+                frame.width, frame.height, surface.width, surface.height
+            )));
+        }
         // `frame.pixels` is owned here: swapping channels in place avoids a second full-size
         // RGBA -> ARGB copy on every repaint.
         rgba_to_wl_argb8888(&mut frame.pixels);

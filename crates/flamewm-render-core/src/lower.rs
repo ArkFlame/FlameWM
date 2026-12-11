@@ -700,4 +700,146 @@ mod tests {
             LowerError::BackdropSize
         );
     }
+
+    #[test]
+    fn in_place_snap_matches_the_per_field_expectation_for_every_variant() {
+        // At 1.5 the rounding moves values: 0.4 and 0.6 both land on 1 / 1.5.
+        let scale = 1.5_f32;
+        let snap = |value: f32| (value * scale).round() / scale;
+        let expect_rect = |r: Rect| {
+            let x = snap(r.x);
+            let y = snap(r.y);
+            Rect {
+                x,
+                y,
+                width: (snap(r.x + r.width) - x).max(1.0 / scale),
+                height: (snap(r.y + r.height) - y).max(1.0 / scale),
+            }
+        };
+        let r = rect(0.4, 0.4, 10.3, 0.2);
+        let r2 = rect(20.7, 3.1, 0.3, 5.5);
+        let text: std::sync::Arc<str> = std::sync::Arc::from("ab");
+        let mut commands = vec![
+            PaintCommand::NodeBackdrop {
+                rect: r,
+                radius: 2.3,
+                blur_percent: 10,
+                opacity: 128,
+                node: 1,
+            },
+            PaintCommand::FillRect {
+                rect: r2,
+                color: color(9, 9, 9, 255),
+                radius: 2.3,
+            },
+            PaintCommand::StrokeRect {
+                rect: r,
+                color: color(9, 9, 9, 255),
+                width: 0.3,
+                radius: 2.3,
+            },
+            PaintCommand::Image {
+                rect: r2,
+                asset: 3,
+                node: 2,
+                revision: 7,
+                treatment: crate::model::ImageTreatment::Original,
+                tint: None,
+            },
+            PaintCommand::Text {
+                x: 1.23,
+                y: 4.56,
+                color: color(9, 9, 9, 255),
+                size: 14.0,
+                weight: 400,
+                text: text.clone(),
+                family: None,
+            },
+            PaintCommand::TextShadow {
+                x: 1.23,
+                y: 4.56,
+                color: color(9, 9, 9, 255),
+                size: 14.0,
+                weight: 400,
+                blur_radius: 2.0,
+                text: text.clone(),
+            },
+            PaintCommand::PushClip { rect: r },
+            PaintCommand::PopClip,
+            PaintCommand::ScrollbarTrack {
+                rect: r2,
+                horizontal: true,
+            },
+            PaintCommand::ScrollbarThumb {
+                rect: r2,
+                horizontal: false,
+            },
+        ];
+        let original = commands.clone();
+        let expected = vec![
+            PaintCommand::NodeBackdrop {
+                rect: expect_rect(r),
+                radius: snap(2.3),
+                blur_percent: 10,
+                opacity: 128,
+                node: 1,
+            },
+            PaintCommand::FillRect {
+                rect: expect_rect(r2),
+                color: color(9, 9, 9, 255),
+                radius: snap(2.3),
+            },
+            PaintCommand::StrokeRect {
+                rect: expect_rect(r),
+                color: color(9, 9, 9, 255),
+                width: snap(0.3).max(1.0 / scale),
+                radius: snap(2.3),
+            },
+            PaintCommand::Image {
+                rect: expect_rect(r2),
+                asset: 3,
+                node: 2,
+                revision: 7,
+                treatment: crate::model::ImageTreatment::Original,
+                tint: None,
+            },
+            PaintCommand::Text {
+                x: snap(1.23),
+                y: snap(4.56),
+                color: color(9, 9, 9, 255),
+                size: 14.0,
+                weight: 400,
+                text: text.clone(),
+                family: None,
+            },
+            PaintCommand::TextShadow {
+                x: snap(1.23),
+                y: snap(4.56),
+                color: color(9, 9, 9, 255),
+                size: 14.0,
+                weight: 400,
+                blur_radius: 2.0,
+                text: text.clone(),
+            },
+            PaintCommand::PushClip {
+                rect: expect_rect(r),
+            },
+            PaintCommand::PopClip,
+            PaintCommand::ScrollbarTrack {
+                rect: expect_rect(r2),
+                horizontal: true,
+            },
+            PaintCommand::ScrollbarThumb {
+                rect: expect_rect(r2),
+                horizontal: false,
+            },
+        ];
+        snap_commands_in_place(&mut commands, scale);
+        assert_eq!(commands, expected, "in-place snap must match the per-field values");
+        assert_eq!(
+            snap_commands(&original, scale),
+            expected,
+            "the copying wrapper must agree with the in-place snap"
+        );
+    }
 }

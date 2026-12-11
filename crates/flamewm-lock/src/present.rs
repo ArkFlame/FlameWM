@@ -418,9 +418,7 @@ mod tests {
 
     #[test]
     fn a_failed_lowering_returns_mask_coverage_to_the_pool() {
-        let Some(warm) = glyphs::text_mask("A", 24.0, 0.0, 24.0) else {
-            return;
-        };
+        let warm = glyphs::text_mask("A", 24.0, 0.0, 24.0).expect("font required for this test");
         glyphs::reclaim_coverage(warm.coverage);
         let before = glyphs::pooled_coverage_buffers();
 

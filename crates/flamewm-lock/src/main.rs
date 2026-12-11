@@ -154,9 +154,13 @@ fn present_wayland(username: &str) -> ExitCode {
     struct FrameBase {
         /// The compiled lock template, decoded on the first paint and kept.
         template: Option<RuntimeDocument>,
-        /// The template with the settings-derived content applied, for one output size.
-        sized: Option<(u32, u32, RuntimeDocument)>,
+        /// The template with the settings-derived content applied, per output size. Oldest first;
+        /// capped so two or more outputs of different sizes do not evict each other every frame.
+        sized: Vec<(u32, u32, RuntimeDocument)>,
     }
+
+    /// Output sizes whose applied document stays cached at once.
+    const MAX_SIZED_DOCUMENTS: usize = 4;
 
     // Settings load after the lock request (see `wayland::run_with`) and feed the frame closure.
     let shared = Rc::new(RefCell::new(flamewm_lock::settings::LockSettings::default()));
@@ -166,15 +170,14 @@ fn present_wayland(username: &str) -> ExitCode {
     // 90% of a repaint, about 200 ms at 1080p), the layout and the icons. Those change only with the
     // settings or the output size, so a repaint clones the cached document and applies just the view.
     let bases: Rc<RefCell<FrameBase>> = Rc::new(RefCell::new(FrameBase::default()));
-    let stale = Rc::clone(&bases);
     // A second handle survives the frame closure so the cache can be emptied on unlock, before
     // this function returns, rather than at process teardown.
     let cache = Rc::clone(&bases);
+    // `wayland::run` calls this once, before the first frame, so the per-size cache is still empty
+    // here and needs no reset.
     let load = move || {
         let loaded = session::load_settings();
         *shared.borrow_mut() = loaded.clone();
-        // Settings feed the applied document, so the per-size entry goes; the template does not.
-        stale.borrow_mut().sized = None;
         loaded
     };
     let result = wayland::run(load, username, move |view, width, height| {
@@ -185,7 +188,7 @@ fn present_wayland(username: &str) -> ExitCode {
         if base.template.is_none() {
             base.template = Some(document::template()?.into_runtime_document());
         }
-        if !matches!(&base.sized, Some((w, h, _)) if (*w, *h) == (width, height)) {
+        if !base.sized.iter().any(|(w, h, _)| (*w, *h) == (width, height)) {
             let template = base
                 .template
                 .as_ref()
@@ -196,9 +199,16 @@ fn present_wayland(username: &str) -> ExitCode {
                 let mut access = UiDocumentView::from_runtime(&mut runtime, None);
                 document::apply_document(&mut access, settings, width, height, background)?;
             }
-            base.sized = Some((width, height, runtime));
+            if base.sized.len() >= MAX_SIZED_DOCUMENTS {
+                base.sized.remove(0);
+            }
+            base.sized.push((width, height, runtime));
         }
-        let Some((_, _, sized)) = base.sized.as_ref() else {
+        let Some((_, _, sized)) = base
+            .sized
+            .iter()
+            .find(|(w, h, _)| (*w, *h) == (width, height))
+        else {
             return Err("lock document missing for this size".to_string());
         };
         let mut runtime = sized.clone();
