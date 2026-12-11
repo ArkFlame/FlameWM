@@ -596,6 +596,12 @@ impl<C: Connection> Wm<'_, C> {
             self.publish_workspace_metadata()?;
             return Ok(());
         }
+        if atom == AtomEnum::WM_HINTS.into()
+            && let Some(state) = self.clients.get(&window)
+        {
+            // The input flag can flip at runtime; the focus path re-reads it on next use.
+            state.input_hint.set(None);
+        }
         if atom == self.atoms.wm_protocols {
             // A client can add/remove WM_DELETE_WINDOW or WM_TAKE_FOCUS at runtime.
             if let Some(state) = self.clients.get(&window) {

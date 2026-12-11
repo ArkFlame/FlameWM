@@ -72,6 +72,9 @@ pub struct ManagedClient {
     /// `WM_PROTOCOLS` cached on first use; `PropertyNotify` invalidates it. Focus
     /// and close decisions otherwise pay a synchronous `GetProperty` each time.
     pub protocols: std::cell::RefCell<Option<Vec<Atom>>>,
+    /// `WM_HINTS` input flag cached on first focus; `None` until read, `Some(None)` when the
+    /// hint is absent or unreadable. `PropertyNotify(WM_HINTS)` resets it to `None`.
+    pub input_hint: std::cell::Cell<Option<Option<bool>>>,
     /// Frame and client configure payloads last sent by `apply_frame_geometry`; an
     /// unchanged pair skips both `ConfigureWindow` requests.
     pub frame_configured: Option<((i32, i32, u32, u32, u32), (i32, i32, u32, u32))>,
@@ -219,6 +222,7 @@ mod tests {
             input_layout: None,
             notified: std::cell::Cell::new(None),
             protocols: std::cell::RefCell::new(None),
+            input_hint: std::cell::Cell::new(None),
             frame_configured: None,
         };
         assert!(!client.is_maximized());
@@ -236,5 +240,14 @@ mod tests {
         assert_eq!(client.protocols.borrow().as_deref(), Some(&[42u32][..]));
         client.protocols.borrow_mut().take();
         assert!(client.protocols.borrow().is_none());
+        // WM_HINTS input cache: None = unread, Some(None) = read and absent. A
+        // PropertyNotify(WM_HINTS) resets to None, so a toggled hint is re-read.
+        assert_eq!(client.input_hint.get(), None);
+        client.input_hint.set(Some(None));
+        assert_eq!(client.input_hint.get(), Some(None));
+        client.input_hint.set(Some(Some(true)));
+        assert_eq!(client.input_hint.get(), Some(Some(true)));
+        client.input_hint.set(None);
+        assert_eq!(client.input_hint.get(), None);
     }
 }

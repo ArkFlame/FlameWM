@@ -31,15 +31,31 @@ pub(super) fn parse_input_hint(values: &[u32]) -> Option<bool> {
 }
 
 impl<C: Connection> Wm<'_, C> {
+    /// The `WM_HINTS` input flag, cached on the client after the first focus read. A failed
+    /// read is not cached, so the next focus retries it.
     pub(super) fn read_input_hint(&self, client: Window) -> Option<bool> {
+        if let Some(state) = self.clients.get(&client)
+            && let Some(cached) = state.input_hint.get()
+        {
+            return cached;
+        }
+        let fetched = self.fetch_input_hint(client)?;
+        if let Some(state) = self.clients.get(&client) {
+            state.input_hint.set(Some(fetched));
+        }
+        fetched
+    }
+
+    /// One synchronous `GetProperty(WM_HINTS)`. Outer `None` is a failed request or reply.
+    fn fetch_input_hint(&self, client: Window) -> Option<Option<bool>> {
         let reply = self
             .conn
             .get_property(false, client, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, 0, 9)
             .ok()?
             .reply()
             .ok()?;
-        let values: Vec<u32> = reply.value32()?.collect();
-        parse_input_hint(&values)
+        let values: Vec<u32> = reply.value32().map_or_else(Vec::new, Iterator::collect);
+        Some(parse_input_hint(&values))
     }
 }
 

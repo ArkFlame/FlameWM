@@ -408,12 +408,17 @@ impl<C: Connection> Wm<'_, C> {
                 u8::from(info.connection) == u8::from(randr::Connection::CONNECTED),
             ));
         }
+        let crtc_cookies = resources
+            .crtcs
+            .iter()
+            .map(|&crtc| {
+                self.conn
+                    .randr_get_crtc_info(crtc, resources.config_timestamp)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut live = Vec::new();
-        for crtc in resources.crtcs {
-            let info = self
-                .conn
-                .randr_get_crtc_info(crtc, resources.config_timestamp)?
-                .reply()?;
+        for (&crtc, cookie) in resources.crtcs.iter().zip(crtc_cookies) {
+            let info = cookie.reply()?;
             if info.mode == 0 {
                 continue;
             }

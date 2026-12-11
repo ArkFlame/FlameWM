@@ -652,12 +652,6 @@ impl Props {
             .collect()
     }
 
-    /// `_NET_WM_STATE_FULLSCREEN` set before the map request, which smithay does not report.
-    pub fn is_fullscreen(&self, window: X11Window) -> bool {
-        self.read32(window, self.net_wm_state, AtomEnum::ATOM)
-            .contains(&self.fullscreen)
-    }
-
     /// `_GTK_FRAME_EXTENTS` has a non-zero edge: a GTK client draws its own frame (CSD). With the
     /// property source live the verdict is cached until its `PropertyNotify` drains; otherwise every
     /// call reads, as before.

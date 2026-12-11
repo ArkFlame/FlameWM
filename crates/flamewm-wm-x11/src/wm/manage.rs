@@ -604,6 +604,7 @@ impl<C: Connection> Wm<'_, C> {
             input_layout: None,
             notified: std::cell::Cell::new(None),
             protocols: std::cell::RefCell::new(None),
+            input_hint: std::cell::Cell::new(None),
             frame_configured: None,
         };
         self.frame_to_client.insert(frame, window);
