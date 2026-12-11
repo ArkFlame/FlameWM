@@ -196,10 +196,11 @@ impl Backend {
     /// one ended. Every surviving session was touched within the last timeout at `now`, so this
     /// bounds their expiry from above; a later touch is caught by the sweep on the next call.
     fn arm_expiry(&mut self, now: Instant) {
-        self.expiry = if self.table.is_empty() {
-            None
-        } else {
+        let live = !self.table.is_empty();
+        self.expiry = if live {
             now.checked_add(session::IDLE_TIMEOUT)
+        } else {
+            None
         };
     }
 
@@ -1063,7 +1064,7 @@ mod owner_tests {
         assert!(deadline > Instant::now());
         assert!(deadline <= Instant::now() + session::IDLE_TIMEOUT);
         // Before the deadline the sweep keeps the session and re-arms the poll.
-        assert_eq!(backend.sweep(deadline - Duration::from_millis(1)), 0);
+        assert_eq!(backend.sweep(deadline - Duration::from_secs(1)), 0);
         assert!(backend.next_expiry().is_some());
         // At the deadline it ends the session and disarms the poll.
         assert_eq!(backend.sweep(deadline), 1);

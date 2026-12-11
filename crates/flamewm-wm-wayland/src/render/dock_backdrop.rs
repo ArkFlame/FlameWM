@@ -14,7 +14,12 @@ use super::backing_element::RoundedMemoryElement;
 use super::*;
 use crate::state::Grab;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
-use smithay::utils::Scale;
+use smithay::backend::renderer::utils::{
+    DamageSnapshot, RendererSurfaceStateUserData, SurfaceView,
+};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Buffer, Point, Scale, Size, Transform};
+use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -24,6 +29,8 @@ thread_local! {
     static RELOCATED: RefCell<Vec<RelocateRenderElement<Elem>>> = const { RefCell::new(Vec::new()) };
     static UNMANAGED_POSITIONS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
     static MANAGED_POSITIONS: RefCell<HashMap<WindowId, usize>> = RefCell::new(HashMap::new());
+    /// Cheap scene stamp, refilled per site and reused so a steady frame allocates nothing.
+    static CHEAP_STAMP: RefCell<Vec<CheapProbe>> = const { RefCell::new(Vec::new()) };
 }
 
 const MAX_POSITION_CAPACITY: usize = 256;
@@ -122,6 +129,9 @@ pub(super) struct BackdropKey {
 /// A cached site backdrop: the key it was captured under and the rendered buffer.
 pub(super) struct DockBacking {
     pub(super) key: BackdropKey,
+    /// Cheap stamp the cached pixels were built under, read from surface state without building
+    /// elements. `None` when the scene beneath had no cheap source, so only [`BackdropKey`] decides.
+    pub(super) cheap: Option<Vec<CheapEntry>>,
     pub(super) buffer: MemoryRenderBuffer,
     /// Pixel size of `buffer`, the reduced capture the GPU upscales.
     pub(super) reduced: (usize, usize),
@@ -353,6 +363,302 @@ fn scene_stamp(
     stamp
 }
 
+/// Identity of one scene owner in a cheap stamp. The stamp follows the same front-to-back slice as
+/// the element build, so the sequence records stacking and the owner records which window or
+/// surface an entry belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheapOwner {
+    Managed(WindowId),
+    Unmanaged(usize),
+    Layer,
+    Popup,
+}
+
+/// One entry of a cheap stamp: an owner, a physical rect and the commit counter of one surface in
+/// its tree. Comparable without any element, texture or allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CheapEntry {
+    owner: CheapOwner,
+    rect: RectKey,
+    commit: CommitCounter,
+}
+
+/// A cheap stamp entry read this frame: [`CheapEntry`] plus the damage history and mapping needed
+/// to tell a commit that misses the site from one that reaches it.
+struct CheapProbe {
+    owner: CheapOwner,
+    rect: RectKey,
+    commit: CommitCounter,
+    location: Point<f64, Physical>,
+    buffer_size: Size<i32, Buffer>,
+    buffer_scale: i32,
+    buffer_transform: Transform,
+    view: Option<SurfaceView>,
+    damage: DamageSnapshot<i32, Buffer>,
+}
+
+impl CheapProbe {
+    fn entry(&self) -> CheapEntry {
+        CheapEntry {
+            owner: self.owner,
+            rect: self.rect,
+            commit: self.commit,
+        }
+    }
+}
+
+/// Appends one probe per mapped surface in `surface`'s subtree at `location`, in the order the
+/// renderer emits elements. Surfaces that paint nothing, or whose rect misses `region`, cannot
+/// change the captured pixels and are skipped.
+fn probe_tree(
+    surface: &WlSurface,
+    location: Point<f64, Physical>,
+    owner: CheapOwner,
+    scale: f64,
+    region: Rectangle<i32, Physical>,
+    out: &mut Vec<CheapProbe>,
+) {
+    with_surface_tree_downward(
+        surface,
+        location,
+        |_, states, location| {
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                return TraversalAction::SkipChildren;
+            };
+            let Ok(data) = data.lock() else {
+                return TraversalAction::SkipChildren;
+            };
+            match data.view() {
+                Some(view) => {
+                    let mut location = *location;
+                    location += view.offset.to_f64().to_physical(scale);
+                    TraversalAction::DoChildren(location)
+                }
+                None => TraversalAction::SkipChildren,
+            }
+        },
+        |_, states, location| {
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                return;
+            };
+            let Ok(data) = data.lock() else { return };
+            let Some(view) = data.view() else { return };
+            if data.buffer().is_none() {
+                return;
+            }
+            let Some(logical_size) = data.buffer_size() else {
+                return;
+            };
+            let buffer_scale = data.buffer_scale();
+            let buffer_transform = data.buffer_transform();
+            let mut location = *location;
+            location += view.offset.to_f64().to_physical(scale);
+            let rect =
+                Rectangle::new(location, view.dst.to_f64().to_physical(scale)).to_i32_round();
+            if !region.overlaps(rect) {
+                return;
+            }
+            out.push(CheapProbe {
+                owner,
+                rect: rect_key(rect),
+                commit: data.current_commit(),
+                location,
+                buffer_size: logical_size.to_buffer(buffer_scale, buffer_transform),
+                buffer_scale,
+                buffer_transform,
+                view: Some(view),
+                damage: data.damage(),
+            });
+        },
+        |_, _, _| true,
+    );
+}
+
+/// Appends the cheap stamp of every owner beneath a site, read from surface state without building
+/// one element. Returns `false` when an owner has no cheap commit source (window chrome, a fitted
+/// fullscreen client), so the element build stays the only authority.
+fn cheap_stamp(
+    state: &State,
+    decorations: &Decorations,
+    below: &[crate::scene::SceneItem],
+    region: Rectangle<i32, Physical>,
+    scale: f64,
+    out: &mut Vec<CheapProbe>,
+) -> bool {
+    use crate::scene::SceneItem;
+    let outlines = decorations.outline.is_some();
+    for item in below {
+        match item {
+            SceneItem::Layer { surface, origin } => {
+                let Some(wl) = surface.wl_surface() else {
+                    continue;
+                };
+                probe_tree(
+                    wl,
+                    physical_point(origin.x, origin.y, scale).to_f64(),
+                    CheapOwner::Layer,
+                    scale,
+                    region,
+                    out,
+                );
+            }
+            SceneItem::Unmanaged(index) => {
+                let Some(entry) = state.unmanaged.get(*index) else {
+                    continue;
+                };
+                let Some(wl) = entry.surface.wl_surface() else {
+                    continue;
+                };
+                let geometry = entry.surface.geometry();
+                probe_tree(
+                    &wl,
+                    physical_point(geometry.loc.x, geometry.loc.y, scale).to_f64(),
+                    CheapOwner::Unmanaged(*index),
+                    scale,
+                    region,
+                    out,
+                );
+            }
+            SceneItem::Popup { surface, origin } => {
+                probe_tree(
+                    surface,
+                    physical_point(origin.x, origin.y, scale).to_f64(),
+                    CheapOwner::Popup,
+                    scale,
+                    region,
+                    out,
+                );
+            }
+            SceneItem::Managed(id) => {
+                let (Some(managed), Some(surface)) =
+                    (state.model.get(*id), state.window_wl_surface(*id))
+                else {
+                    continue;
+                };
+                // The frame bound includes the titlebar and outline bands.
+                if !client_backdrop_rect(managed.frame(), scale).overlaps(region) {
+                    continue;
+                }
+                // Titlebar and outline elements are memory/solid elements with their own commit
+                // counters, and a fitted client's letterbox bars move with the output: only the
+                // client surface tree has a cheap commit source.
+                if managed.decorated() || outlines || state.window_stretch(*id).is_some() {
+                    return false;
+                }
+                probe_tree(
+                    &surface,
+                    physical_point(managed.rect.x, managed.rect.y, scale).to_f64(),
+                    CheapOwner::Managed(*id),
+                    scale,
+                    region,
+                    out,
+                );
+            }
+        }
+    }
+    true
+}
+
+/// Maps one buffer-space damage rect of a probed surface to output physical coordinates, the way
+/// its render element places the surface. `None` when the viewport crops the damage away.
+fn map_probe_damage(
+    rect: Rectangle<i32, Buffer>,
+    buffer_size: Size<i32, Buffer>,
+    buffer_scale: i32,
+    buffer_transform: Transform,
+    view: Option<SurfaceView>,
+    location: Point<f64, Physical>,
+    output_scale: f64,
+) -> Option<Rectangle<i32, Physical>> {
+    let mut logical = rect.to_f64().to_logical(
+        f64::from(buffer_scale),
+        buffer_transform,
+        &buffer_size.to_f64(),
+    );
+    if let Some(view) = view {
+        logical = logical.intersection(view.src)?;
+        if view.src.size.w <= 0.0 || view.src.size.h <= 0.0 {
+            return None;
+        }
+        let scale = Scale::from((
+            f64::from(view.dst.w) / view.src.size.w,
+            f64::from(view.dst.h) / view.src.size.h,
+        ));
+        logical.loc -= view.src.loc;
+        logical = logical.upscale(scale);
+    }
+    let physical = logical.to_physical(output_scale);
+    let mapped = Rectangle::new(physical.loc + location, physical.size).to_i32_up();
+    (mapped.size.w > 0 && mapped.size.h > 0).then_some(mapped)
+}
+
+/// Physical damage a probed surface committed since `cached`, in output coordinates.
+fn probe_damage(
+    probe: &CheapProbe,
+    cached: CommitCounter,
+    output_scale: f64,
+    regions: &[Rectangle<i32, Physical>],
+) -> StampDamage {
+    let Some(damage) = probe.damage.damage_since(Some(cached)) else {
+        return StampDamage::Unknown;
+    };
+    let mut ignored = Vec::new();
+    for rect in damage.iter().filter_map(|rect| {
+        map_probe_damage(
+            *rect,
+            probe.buffer_size,
+            probe.buffer_scale,
+            probe.buffer_transform,
+            probe.view,
+            probe.location,
+            output_scale,
+        )
+    }) {
+        if regions.iter().any(|region| region.overlaps(rect)) {
+            return StampDamage::Unknown;
+        }
+        ignored.push(rect);
+    }
+    StampDamage::Rects(ignored)
+}
+
+/// Whether `current` still matches `cached`: same owners and rects in order, and every advanced
+/// commit either changed no pixels or damaged only outside `regions`. Advanced cached commits are
+/// refreshed in place, mirroring [`stamp_matches_damage`].
+fn cheap_matches(
+    regions: &[Rectangle<i32, Physical>],
+    cached: &mut [CheapEntry],
+    current: impl Iterator<Item = CheapEntry>,
+    mut damage_since: impl FnMut(usize, CommitCounter) -> StampDamage,
+) -> bool {
+    let mut seen = 0;
+    for now in current {
+        let Some(entry) = cached.get_mut(seen) else {
+            return false;
+        };
+        if entry.owner != now.owner || entry.rect != now.rect {
+            return false;
+        }
+        if entry.commit != now.commit {
+            match damage_since(seen, entry.commit) {
+                StampDamage::None => {}
+                StampDamage::Rects(rects) => {
+                    if rects
+                        .iter()
+                        .any(|damage| regions.iter().any(|region| region.overlaps(*damage)))
+                    {
+                        return false;
+                    }
+                }
+                StampDamage::Unknown => return false,
+            }
+            entry.commit = now.commit;
+        }
+        seen += 1;
+    }
+    seen == cached.len()
+}
+
 /// Whether `wanted` is exactly the cached stamp, in order and length.
 #[cfg(test)]
 fn stamp_matches(
@@ -490,6 +796,7 @@ fn capture_dock(
     clock.report(dims.1);
     Ok(DockBacking {
         key,
+        cheap: None,
         buffer,
         reduced: (sw, sh),
         captured_at: Instant::now(),
@@ -708,14 +1015,46 @@ pub(crate) fn refresh_dock_backdrops(
             live.push(site.site);
             continue;
         }
-        // The stamp and refresh paths need the scene beneath. Front-to-back order is shared with the
-        // loop above: the site's own item is skipped, so only what lies beneath it is walked.
+        // The scene beneath, front to back: the site's own item is skipped, so only what lies
+        // beneath it is walked.
         let below = scene_order.get(site.index + 1..).unwrap_or_default();
+        // Cheap stamp first: surface state alone proves a static scene unchanged, so the element
+        // build, render, readback and blur are all skipped.
+        let mut probes = CHEAP_STAMP.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        probes.clear();
+        let cheap_known = cheap_stamp(state, &decorations, below, region, scale, &mut probes);
+        let mut cheap_reused = false;
+        if cheap_known {
+            if let Some(backing) = decorations.docks.get_mut(&site.site) {
+                if same_visual_fields(&backing.key, &wanted) {
+                    if let Some(cheap) = backing.cheap.as_mut() {
+                        cheap_reused = cheap_matches(
+                            std::slice::from_ref(&region),
+                            cheap,
+                            probes.iter().map(CheapProbe::entry),
+                            |index, cached| {
+                                probe_damage(
+                                    &probes[index],
+                                    cached,
+                                    scale,
+                                    std::slice::from_ref(&region),
+                                )
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if cheap_reused {
+            CHEAP_STAMP.with(|slot| *slot.borrow_mut() = probes);
+            live.push(site.site);
+            continue;
+        }
         let elements = scene_beneath(state, renderer, &mut decorations, below, region, scale);
         let mut reused = false;
         if let Some(backing) = decorations.docks.get_mut(&site.site) {
             let same_fields = same_visual_fields(&backing.key, &wanted);
-            // Check the static exact-key path first. A commit whose damage misses the Dock
+            // Check the static exact-key path next. A commit whose damage misses the Dock
             // rect (the marquee line moving elsewhere under it) only advances the stored
             // commit, so it no longer forces a recapture.
             if same_fields {
@@ -731,6 +1070,11 @@ pub(crate) fn refresh_dock_backdrops(
                     |index, cached| stamp_damage(&elements[index], scale, cached, region),
                 )
                 .is_some();
+                // The cheap stamp is current now too; keeping it fresh avoids a rebuild next frame
+                // when a commit outside the Dock only advanced a cached commit.
+                if reused && cheap_known {
+                    backing.cheap = Some(probes.iter().map(CheapProbe::entry).collect());
+                }
             }
             // Same window, only the scene beneath changed: refresh within the capture-cost budget.
             if !reused
@@ -744,6 +1088,7 @@ pub(crate) fn refresh_dock_backdrops(
         if reused {
             // The cached backdrop stands, so the beneath scene is not needed: return its buffer.
             give_scene_buffer(elements);
+            CHEAP_STAMP.with(|slot| *slot.borrow_mut() = probes);
             live.push(site.site);
             continue;
         }
@@ -758,11 +1103,13 @@ pub(crate) fn refresh_dock_backdrops(
                 .get(&site.site)
                 .map(|backing| &backing.key),
         ) {
-            let backing = capture_dock(renderer, &mut decorations, elements, key, region)?;
+            let mut backing = capture_dock(renderer, &mut decorations, elements, key, region)?;
+            backing.cheap = cheap_known.then(|| probes.iter().map(CheapProbe::entry).collect());
             decorations.docks.insert(site.site, backing);
         } else {
             give_scene_buffer(elements);
         }
+        CHEAP_STAMP.with(|slot| *slot.borrow_mut() = probes);
         live.push(site.site);
     }
     decorations.docks.retain(|site, _| live.contains(site));

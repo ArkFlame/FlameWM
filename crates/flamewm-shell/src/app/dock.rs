@@ -294,6 +294,93 @@ mod dock_icon_node_id_tests {
     }
 }
 
+#[cfg(test)]
+mod dock_layout_key_tests {
+    use super::{DockLayoutKey, autohide_key};
+    use flamewm_shell_core::autohide::AutoHide;
+    use std::time::{Duration, Instant};
+
+    fn key() -> DockLayoutKey {
+        DockLayoutKey {
+            settings: (7, true),
+            catalog: Some(3),
+            output: (0, 0, 1920, 1080, 100),
+            autohide: (0, false),
+            hover: None,
+        }
+    }
+
+    #[test]
+    fn identical_inputs_share_one_key() {
+        assert_eq!(key(), key());
+    }
+
+    #[test]
+    fn every_input_changes_the_key() {
+        let base = key();
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                settings: (8, true),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                catalog: Some(4),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                catalog: None,
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                output: (0, 0, 1920, 1080, 125),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                output: (0, 0, 2560, 1080, 100),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                autohide: (1, false),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            DockLayoutKey {
+                hover: Some(2),
+                ..base
+            }
+        );
+    }
+
+    #[test]
+    fn autohide_state_changes_once_the_slide_moves() {
+        let t0 = Instant::now();
+        let shown = AutoHide::new(true, t0);
+        let mut hidden = shown;
+        hidden.step(t0 + Duration::from_secs(3600));
+        assert!(hidden.is_hidden());
+        assert_eq!(autohide_key(Some(shown)), (0.0_f32.to_bits(), false));
+        assert_ne!(autohide_key(Some(shown)), autohide_key(Some(hidden)));
+    }
+}
+
 /// Writes `aria-label` on `dock-slot-N` (1-based) for each slot label, in slot order.
 pub(crate) fn set_slot_labels(
     labels: &[String],
@@ -442,8 +529,10 @@ impl ShellLoop {
             hover: self.dock_hover,
         };
         // Windows are not in the key: a changed window domain bypasses the cache instead of
-        // fingerprinting the whole list.
+        // fingerprinting the whole list. The entry is dropped on a bypass so a later call with
+        // no changed domain cannot reuse a layout built from older windows.
         let cached = if force || changed.windows || changed.panels {
+            self.dock_stage.layout_cache = None;
             None
         } else {
             self.dock_stage
@@ -455,8 +544,7 @@ impl ShellLoop {
             Some(cache) => (cache.layout, cache.frame),
             None => {
                 let layout = dock::layout_for(&settings, &snapshot.windows);
-                let running: Vec<bool> =
-                    layout.entries.iter().map(|entry| entry.running).collect();
+                let running: Vec<bool> = layout.entries.iter().map(|entry| entry.running).collect();
                 let frame = dock::dock_frame(
                     &running,
                     layout.separator_after,

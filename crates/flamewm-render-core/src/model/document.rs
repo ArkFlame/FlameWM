@@ -174,6 +174,32 @@ pub struct ProgressFill {
     pub color: Color,
 }
 
+/// Key of the document-owned layout memo: the layout-relevant revisions plus the viewport. Any
+/// change replaces the memo, so a stale layout is never read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayoutMemoKey {
+    pub layout_revision: u64,
+    pub geometry_revision: u64,
+    pub viewport: (f32, f32),
+}
+
+impl LayoutMemoKey {
+    #[must_use]
+    pub fn of(document: &RuntimeDocument, viewport: (f32, f32)) -> Self {
+        Self {
+            layout_revision: document.layout_revision,
+            geometry_revision: document.geometry_revision,
+            viewport,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LayoutMemo {
+    key: LayoutMemoKey,
+    layout: LayoutResult,
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeDocument {
     pub document: CompiledDocument,
@@ -216,6 +242,9 @@ pub struct RuntimeDocument {
     /// successful `patch_layout`). `None` means a layout-affecting change happened and a full
     /// compute is required.
     pub(crate) layout_patch: RefCell<Option<BTreeSet<u32>>>,
+    /// Whole-document layout reused across views while `LayoutMemoKey` is unchanged. Views are
+    /// recreated per callback, so the memo belongs to the document, not the view.
+    layout_memo: RefCell<Option<LayoutMemo>>,
     /// Node indices with non-empty ids, sorted by id. Keys live in `nodes`, not duplicated here.
     pub(super) id_index: Vec<u32>,
     /// Variable indices sorted by (name, index). Keys live in `document.variables`.
@@ -293,6 +322,7 @@ impl RuntimeDocument {
             layout_revision: 0,
             geometry_revision: 0,
             layout_patch: RefCell::new(None),
+            layout_memo: RefCell::new(None),
             id_index,
             variable_index,
             ui_font_family: "IBM Plex Sans".to_string(),
@@ -357,6 +387,8 @@ impl RuntimeDocument {
         self.revision = previous.revision + 1;
         self.layout_revision = previous.layout_revision + 1;
         self.geometry_revision = previous.geometry_revision + 1;
+        // The counters now belong to a different document; drop any memo computed for the old one.
+        *self.layout_memo.get_mut() = None;
     }
 
     /// Revision of the layout-relevant document state. Retained layout is valid while this is
@@ -367,6 +399,32 @@ impl RuntimeDocument {
 
     pub fn geometry_revision(&self) -> u64 {
         self.geometry_revision
+    }
+
+    /// Whole-document layout at `viewport`, computed at most once per
+    /// (`layout_revision`, `geometry_revision`, viewport). The memo is owned by the document, so
+    /// views recreated for every callback reuse the same pass; any revision change or document
+    /// replacement misses it.
+    #[must_use]
+    pub fn cached_layout(&self, viewport: (f32, f32)) -> std::cell::Ref<'_, LayoutResult> {
+        let key = LayoutMemoKey::of(self, viewport);
+        {
+            let mut memo = self.layout_memo.borrow_mut();
+            if !memo.as_ref().is_some_and(|memo| memo.key == key) {
+                *memo = Some(LayoutMemo {
+                    key,
+                    layout: crate::layout::LayoutEngine::compute(
+                        self,
+                        viewport.0,
+                        viewport.1,
+                        crate::InteractionState::default(),
+                    ),
+                });
+            }
+        }
+        std::cell::Ref::map(self.layout_memo.borrow(), |memo| {
+            &memo.as_ref().expect("layout memo was just filled").layout
+        })
     }
 
     pub(super) fn touch(&mut self) {
@@ -664,5 +722,38 @@ impl RuntimeDocument {
             };
             index = parent;
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_memo_tests {
+    use super::LayoutMemoKey;
+
+    fn key(layout_revision: u64, geometry_revision: u64, viewport: (f32, f32)) -> LayoutMemoKey {
+        LayoutMemoKey {
+            layout_revision,
+            geometry_revision,
+            viewport,
+        }
+    }
+
+    #[test]
+    fn same_pass_matches() {
+        assert_eq!(key(3, 2, (640.0, 480.0)), key(3, 2, (640.0, 480.0)));
+    }
+
+    #[test]
+    fn layout_revision_change_misses() {
+        assert_ne!(key(3, 2, (640.0, 480.0)), key(4, 2, (640.0, 480.0)));
+    }
+
+    #[test]
+    fn geometry_revision_change_misses() {
+        assert_ne!(key(3, 2, (640.0, 480.0)), key(3, 3, (640.0, 480.0)));
+    }
+
+    #[test]
+    fn viewport_change_misses() {
+        assert_ne!(key(3, 2, (640.0, 480.0)), key(3, 2, (800.0, 480.0)));
     }
 }

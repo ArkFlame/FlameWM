@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use flamewm_render_core::RuntimeDocument;
@@ -10,9 +9,6 @@ pub type KeyboardCapture = Box<dyn Fn() -> bool>;
 
 pub struct UiDocument {
     document: RuntimeDocument,
-    /// Last whole-document layout, reused by `layout_box_by_id` while the
-    /// document revision and viewport are unchanged.
-    layout_memo: RefCell<Option<LayoutMemo>>,
     /// Whole-window pseudo-transparency, consumed when the window is created.
     window_backdrop: Option<flamewm_render_core::backdrop::WindowBackdrop>,
     /// Opt-in XDND (drop target + drag source) for the window created from this document.
@@ -21,41 +17,6 @@ pub struct UiDocument {
     keyboard_focus: bool,
     /// Optional owner-state gate consulted per key while keyboard focus is on.
     keyboard_capture: Option<KeyboardCapture>,
-}
-
-struct LayoutMemo {
-    revision: (u64, u64),
-    viewport: (f32, f32),
-    layout: flamewm_render_core::LayoutResult,
-}
-
-/// Lays out `document` at `viewport` unless the memo already holds that exact pass. The cache key is
-/// layout plus geometry revision, so paint-only edits reuse the retained boxes and isolated absolute
-/// moves re-measure exactly as before.
-fn cached_layout<'m>(
-    document: &RuntimeDocument,
-    viewport: (f32, f32),
-    memo: &'m mut Option<LayoutMemo>,
-) -> &'m flamewm_render_core::LayoutResult {
-    // Isolated absolute boxes move and re-measure without a layout revision, so their geometry
-    // revision counts too.
-    let revision = (document.layout_revision(), document.geometry_revision());
-    let fresh = memo
-        .as_ref()
-        .is_some_and(|memo| memo.revision == revision && memo.viewport == viewport);
-    if !fresh {
-        *memo = Some(LayoutMemo {
-            revision,
-            viewport,
-            layout: flamewm_render_core::LayoutEngine::compute(
-                document,
-                viewport.0,
-                viewport.1,
-                flamewm_render_core::InteractionState::default(),
-            ),
-        });
-    }
-    &memo.as_ref().expect("layout memo was just filled").layout
 }
 
 /// Whether `id` already holds the exact geometry override a setter would write.
@@ -76,9 +37,6 @@ pub struct UiDocumentView<'a> {
     pub(crate) document: &'a mut RuntimeDocument,
     /// Outgoing-drag request slot; `None` for windows without XDND.
     pub(crate) file_drag: Option<flamewm_render_core::backdrop::FileDragSlot>,
-    /// Layout for repeated `layout_box` reads inside one event; handlers query several boxes in a
-    /// row and the full document layout must not be rebuilt for each one.
-    layout_memo: RefCell<Option<LayoutMemo>>,
 }
 
 impl UiDocument {
@@ -122,7 +80,6 @@ impl<'a> UiDocumentView<'a> {
         Self {
             document,
             file_drag,
-            layout_memo: RefCell::new(None),
         }
     }
 }
@@ -345,7 +302,6 @@ impl UiDocument {
     fn new(document: RuntimeDocument) -> Self {
         Self {
             document,
-            layout_memo: RefCell::new(None),
             window_backdrop: None,
             file_drop_target: false,
             keyboard_focus: false,
@@ -405,8 +361,7 @@ impl UiDocument {
     pub fn layout_box_by_id(&self, id: &str, viewport: (f32, f32)) -> Option<(f32, f32, f32, f32)> {
         let index = self.document.node_by_id(id)?;
         // Layout-keyed: paint-only edits (colors) keep the retained boxes valid.
-        let mut memo = self.layout_memo.borrow_mut();
-        let layout = cached_layout(&self.document, viewport, &mut memo);
+        let layout = self.document.cached_layout(viewport);
         let rect = layout.boxes.get(index as usize)?.rect;
         Some((rect.x, rect.y, rect.width, rect.height))
     }
@@ -741,8 +696,7 @@ impl UiDocumentAccess for UiDocumentView<'_> {
     fn layout_box(&self, id: &str, viewport: (f32, f32)) -> Option<(f32, f32, f32, f32)> {
         let document: &RuntimeDocument = &*self.document;
         let index = document.node_by_id(id)?;
-        let mut memo = self.layout_memo.borrow_mut();
-        let layout = cached_layout(document, viewport, &mut memo);
+        let layout = document.cached_layout(viewport);
         let rect = layout.boxes.get(index as usize)?.rect;
         Some((rect.x, rect.y, rect.width, rect.height))
     }

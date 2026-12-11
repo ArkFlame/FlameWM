@@ -3513,7 +3513,10 @@ impl Drm {
         // for the next one. Same output/visibility filtering as the paint path; off by default.
         let prepaint_sequence = vblank.map(|m| m.sequence);
         let prepaint_presented = matches!(disposition, VblankDisposition::Presented);
-        if self.surfaces[index].frames.prepaint_due(prepaint_presented, prepaint_sequence) {
+        if self.surfaces[index]
+            .frames
+            .prepaint_due(prepaint_presented, prepaint_sequence)
+        {
             let rect = state.output_rect_on(&self.surfaces[index].output.name());
             let vblank_time = match vblank.map(|m| m.time) {
                 Some(DrmEventTime::Monotonic(time)) => Some(time),

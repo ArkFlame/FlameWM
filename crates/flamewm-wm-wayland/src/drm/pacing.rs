@@ -10,8 +10,9 @@
 //! Wired into the DRM paint loop through `plan_frame_if_wanted` and `wait_for_render_start`;
 //! `PacingState::record_presentation` runs on each accepted flip.
 
-// Some variants and fields (`Async`, `AdaptiveSync`, `AdaptiveAsync`, `PendingFrame`) have no
-// constructor yet: the VRR path renders on dirty and never plans, and nothing tracks a pending frame.
+// Some variants and fields (`Async`, `AdaptiveSync`, `AdaptiveAsync`, `ScheduledFrame`) have no
+// constructor yet: the VRR path renders on dirty and never plans, and the pending-frame tracker is
+// not wired into the paint loop.
 #![allow(dead_code)]
 
 /// Mirrors KWin's `PresentationMode`.
@@ -29,9 +30,72 @@ pub(crate) enum PresentationMode {
 
 /// Frame already scheduled and not yet presented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PendingFrame {
+pub(crate) struct ScheduledFrame {
     pub next_present_ns: u64,
     pub present_not_before_ns: u64,
+}
+
+/// Default cap on frames in flight: one, which preserves today's single-frame behavior.
+pub(crate) const DEFAULT_MAX_PENDING: u64 = 1;
+
+/// A frame queued for a target vblank (KWin's `pendingFrameCount` bookkeeping).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingFrame {
+    /// Monotonic nanoseconds when the frame was queued.
+    pub queued_at: u64,
+    /// Vblank index this frame targets.
+    pub target_vblank: u64,
+}
+
+/// Opt-in pending-frame tracker. The default tracks nothing and allows one frame in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingFrameTracker {
+    pub pending: Option<PendingFrame>,
+    pub max_pending: u64,
+}
+
+impl Default for PendingFrameTracker {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            max_pending: DEFAULT_MAX_PENDING,
+        }
+    }
+}
+
+impl PendingFrameTracker {
+    pub(crate) fn with_max_pending(max_pending: u64) -> Self {
+        Self {
+            pending: None,
+            max_pending: max_pending.max(1),
+        }
+    }
+
+    pub(crate) fn pending_count(&self) -> u64 {
+        u64::from(self.pending.is_some())
+    }
+
+    /// KWin's `pendingFrameCount < effectiveMaxPendingFrameCount` gate.
+    pub(crate) fn can_start_next(&self) -> bool {
+        can_start_next(self.pending_count(), self.max_pending)
+    }
+
+    /// Drops the queued frame once `vblank` reaches its target.
+    pub(crate) fn clear_on_vblank(&mut self, vblank: u64) {
+        if self.pending.is_some_and(|p| p.target_vblank <= vblank) {
+            self.pending = None;
+        }
+    }
+}
+
+/// KWin's pending-frame gate. A zero cap still admits one frame so the loop cannot deadlock.
+pub(crate) fn can_start_next(pending_count: u64, max_pending: u64) -> bool {
+    pending_count < max_pending.max(1)
+}
+
+/// One vblank presents at most one queued frame, so the count drops by one.
+pub(crate) fn clear_on_vblank(pending_count: u64) -> u64 {
+    pending_count.saturating_sub(1)
 }
 
 #[derive(Clone, Copy, Debug)]

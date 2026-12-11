@@ -190,10 +190,10 @@ pub struct Managed {
     /// Name of the output whose full rect this window fills; `None` when it is not fullscreen or
     /// the request named no known output.
     pub fullscreen_owner: Option<String>,
-    /// A borderless window detached from fullscreen by a Super grab. It stays a floating `Normal`
-    /// placement without a server-side band; see [`Self::borderless_detached`]. Cleared when
-    /// fullscreen is requested again, or when the window is maximized or snapped, so the later
-    /// exit to `Normal` restores the decorated placement.
+    /// A borderless window detached from fullscreen by a Super grab, or an inferred output cover.
+    /// It stays a floating `Normal` placement without a server-side band; see
+    /// [`Self::borderless_detached`]. Cleared when fullscreen is requested again, or when the
+    /// window is maximized or snapped, so the later exit to `Normal` restores the decorated placement.
     pub detached_borderless: bool,
     /// The client has ever asked for fullscreen (xdg `set_fullscreen`, or X11
     /// `_NET_WM_STATE_FULLSCREEN` add). Set only by client requests, never by a compositor toggle,
@@ -208,9 +208,17 @@ impl Managed {
         self.fullscreen_requested
     }
 
-    /// Detached borderless floating window: no band is drawn while it stays `Normal`.
+    /// Borderless floating window: no band is drawn while it stays `Normal`. It is either a
+    /// fullscreen window detached by a Super grab or an inferred output cover.
     pub const fn borderless_detached(&self) -> bool {
         self.detached_borderless && matches!(self.mode, Mode::Normal)
+    }
+
+    /// Inferred borderless cover: a `Normal` placement that fills an output without a fullscreen
+    /// request and without a band. Unlike [`Mode::Fullscreen`] it stays movable and resizable.
+    pub const fn borderless_cover(&self) -> bool {
+        self.borderless_detached()
+            && matches!(self.fullscreen_intent, FullscreenIntent::Borderless)
     }
 
     /// Whether the client must be told it is fullscreen (xdg `fullscreen` state). A borderless
@@ -1309,6 +1317,53 @@ impl WindowModel {
                 window.fullscreen_phase = FullscreenPhase::RestorePending;
                 window.fullscreen_owner = None;
                 window.fullscreen_intent = FullscreenIntent::Requested;
+                true
+            }
+            // An inferred borderless cover is a floating placement, not a fullscreen request: it
+            // keeps `Normal` mode so it stays movable and resizable, fills the output and draws no
+            // band. Restating it only moves the rect; a real request upgrades it to fullscreen.
+            (Mode::Normal, true) if window.borderless_cover() => {
+                if intent == FullscreenIntent::Borderless {
+                    let new_owner = owner.map(str::to_owned);
+                    let retarget = owner.is_some() && window.fullscreen_owner != new_owner;
+                    if retarget {
+                        window.fullscreen_owner = new_owner;
+                    }
+                    let rect_changed = window.rect != output;
+                    if rect_changed {
+                        window.rect = output;
+                    }
+                    retarget || rect_changed
+                } else {
+                    window.detached_borderless = false;
+                    window.mode = Mode::Fullscreen;
+                    window.rect = output;
+                    window.fullscreen_phase = FullscreenPhase::Pending;
+                    window.fullscreen_intent = FullscreenIntent::Requested;
+                    window.fullscreen_owner = owner.map(str::to_owned);
+                    true
+                }
+            }
+            // The client left a fullscreen state the cover never advertised: restore what was
+            // underneath it, exactly like leaving a real fullscreen.
+            (Mode::Normal, false) if window.borderless_cover() => {
+                window.rect = window.fullscreen_restore_rect;
+                window.mode = window.fullscreen_restore_mode;
+                window.clear_fullscreen_state();
+                window.detached_borderless = false;
+                true
+            }
+            (Mode::Normal | Mode::Snapped(_) | Mode::Maximized, true)
+                if intent == FullscreenIntent::Borderless =>
+            {
+                window.fullscreen_restore_mode = window.mode;
+                window.fullscreen_restore_rect = window.rect;
+                window.mode = Mode::Normal;
+                window.rect = output;
+                window.detached_borderless = true;
+                window.fullscreen_phase = FullscreenPhase::Effective;
+                window.fullscreen_intent = FullscreenIntent::Borderless;
+                window.fullscreen_owner = owner.map(str::to_owned);
                 true
             }
             (Mode::Normal | Mode::Snapped(_) | Mode::Maximized, true) => {

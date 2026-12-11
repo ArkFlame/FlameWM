@@ -42,6 +42,15 @@
 //! that have nothing to do with a VT switch — is tracked separately in [`Inner::paused_devices`] and
 //! never clears it. Stopping scanout on a pause is the tty backend's own decision, so a single device
 //! pause can no longer strand the session in a permanently inactive state.
+//!
+//! # Bus loss
+//!
+//! A failed bus starts a bounded reconnect with exponential backoff (see [`Backoff`]): the
+//! connection, the signal subscriptions and the session state are rebuilt before the new
+//! connection becomes live. While it retries, [`LogindSession::bus_fd`] is `None` and device
+//! acquisition is refused (fail closed). A spent attempt budget makes the failure terminal
+//! through [`LogindSession::bus_error`], which is what the caller used to get on the first
+//! failure.
 
 #![cfg_attr(not(feature = "drm"), allow(unused_imports))]
 
@@ -55,7 +64,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "drm")]
 use crate::drm::acquire;
@@ -310,6 +319,86 @@ pub(crate) trait Bus {
     }
 }
 
+/// Builds a fresh bus connection for a reconnect attempt. `None` on a bus that cannot be re-made
+/// (a custom or test bus), where a failure stays terminal.
+type BusFactory = Rc<dyn Fn() -> Result<Rc<dyn Bus>, LogindError>>;
+
+/// First wait after a failed reconnect attempt.
+const RECONNECT_BASE: Duration = Duration::from_secs(1);
+/// Upper bound on one wait, so a long outage still retries at a steady rate.
+const RECONNECT_MAX: Duration = Duration::from_secs(30);
+/// Attempts after which the bus is declared gone for the rest of the session.
+const RECONNECT_ATTEMPTS: u32 = 8;
+
+/// Bounded exponential backoff for a lost bus: 1 s, 2 s, 4 s, ... capped at [`RECONNECT_MAX`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Backoff {
+    /// Failed attempts so far.
+    failures: u32,
+}
+
+impl Backoff {
+    /// Wait before the next attempt: the previous wait doubled, never above [`RECONNECT_MAX`].
+    fn delay(self) -> Duration {
+        if self.failures == 0 {
+            return Duration::ZERO;
+        }
+        let doublings = (self.failures - 1).min(5);
+        RECONNECT_BASE
+            .saturating_mul(1 << doublings)
+            .min(RECONNECT_MAX)
+    }
+
+    fn failed(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    /// Whether the attempt budget is spent.
+    fn exhausted(self) -> bool {
+        self.failures >= RECONNECT_ATTEMPTS
+    }
+}
+
+/// A lost bus being retried.
+#[derive(Debug)]
+struct Reconnect {
+    backoff: Backoff,
+    /// Earliest time of the next attempt.
+    due: Instant,
+    /// Last failure, kept so giving up reports a cause instead of a generic message.
+    last_error: Option<LogindError>,
+}
+
+impl Reconnect {
+    fn new(now: Instant, error: LogindError) -> Self {
+        Self {
+            backoff: Backoff::default(),
+            due: now,
+            last_error: Some(error),
+        }
+    }
+
+    /// Whether an attempt may run now.
+    fn due(&self, now: Instant) -> bool {
+        now >= self.due
+    }
+
+    /// The wait until the next attempt, for the caller's timer.
+    fn wait(&self, now: Instant) -> Duration {
+        self.due.saturating_duration_since(now)
+    }
+
+    fn failed(&mut self, now: Instant, error: LogindError) {
+        self.backoff.failed();
+        self.last_error = Some(error);
+        self.due = now + self.backoff.delay();
+    }
+
+    fn exhausted(&self) -> bool {
+        self.backoff.exhausted()
+    }
+}
+
 struct Inner {
     bus: Rc<dyn Bus>,
     session_path: String,
@@ -330,9 +419,16 @@ struct Inner {
     /// resume path (a resume for a device that was never paused is logged) and by the tests.
     #[cfg_attr(not(test), allow(dead_code))]
     paused_devices: BTreeSet<(u32, u32)>,
-    /// Set once the bus failed. Pumping stops, the descriptor is no longer offered, and the reason
-    /// stays available through [`LogindSession::bus_error`].
+    /// Set once the bus is gone for good. Pumping stops, the descriptor is no longer offered, and
+    /// the reason stays available through [`LogindSession::bus_error`].
     bus_error: Option<LogindError>,
+    /// A lost bus being retried: backoff and the earliest time of the next attempt. While set the
+    /// bus is not usable: no descriptor is offered, device acquisition is refused, and the dead
+    /// connection is never pumped.
+    reconnect: Option<Reconnect>,
+    /// Builds a fresh connection for [`Inner::reconnect`]. `None` for a bus that cannot be
+    /// re-made (custom or test buses): a failure is then terminal, as it always was.
+    reconnect_bus: Option<BusFactory>,
     /// The sleep delay inhibitor, held while the session is live. `None` after a release for suspend
     /// and when `Inhibit` failed (fail open: suspend then proceeds without waiting for us).
     sleep_inhibitor: Option<OwnedFd>,
@@ -674,7 +770,12 @@ impl LogindSession {
         let bus: Rc<dyn Bus> = Rc::new(system::SystemBus::connect()?);
         let session_id = std::env::var("XDG_SESSION_ID").ok();
         let seat = std::env::var("XDG_SEAT").ok();
-        Self::open_with_bus(bus, session_id.as_deref(), seat.as_deref())
+        let session = Self::open_with_bus(bus, session_id.as_deref(), seat.as_deref())?;
+        // A lost system bus is rebuilt through a fresh private connection to the same daemon.
+        session.inner.borrow_mut().reconnect_bus = Some(Rc::new(|| {
+            Ok(Rc::new(system::SystemBus::connect()?) as Rc<dyn Bus>)
+        }));
+        Ok(session)
     }
 
     /// Session discovery, validation, `TakeControl`, activation and signal subscription over any
@@ -723,6 +824,8 @@ impl LogindSession {
             pending: Vec::new(),
             paused_devices: BTreeSet::new(),
             bus_error: None,
+            reconnect: None,
+            reconnect_bus: None,
             sleep_inhibitor: None,
         }));
         let events = EventQueue::new();
@@ -774,25 +877,173 @@ impl LogindSession {
 
     /// Dispatches pending bus messages without blocking. Callbacks only enqueue.
     ///
-    /// A bus failure is recorded once, as a typed error (see [`Self::bus_error`]). From then on this
-    /// is a no-op and [`Self::bus_fd`] returns `None`, so the caller drops its watch instead of
-    /// spinning on a dead descriptor. Events queued before the failure are still delivered by
-    /// [`Self::take_events`].
+    /// A bus failure starts a bounded reconnect (see [`Self::reconnect`]); while it retries, this
+    /// drives one attempt when the backoff is due. [`Self::bus_error`] is only set once the attempts
+    /// are spent (or the bus cannot be re-made), and [`Self::bus_fd`] is `None` for the whole outage
+    /// so the caller drops its watch instead of spinning on a dead descriptor. Events queued before
+    /// the failure are still delivered by [`Self::take_events`].
     pub fn pump(&self) {
         let bus = {
             let inner = self.inner.borrow();
             if inner.bus_error.is_some() {
                 return;
             }
+            if inner.reconnect.is_some() {
+                drop(inner);
+                self.reconnect();
+                return;
+            }
             Rc::clone(&inner.bus)
         };
         if let Err(error) = bus.pump() {
-            eprintln!("flamewm-wayland: logind bus lost: {error} detail=bus_lost");
-            self.inner.borrow_mut().bus_error = Some(error);
+            self.bus_lost(error);
         }
     }
 
-    /// The failure that ended the bus connection, as text, or `None` while it is healthy.
+    /// Records a lost bus and starts the retry, or makes the failure terminal on a bus that cannot
+    /// be re-made.
+    fn bus_lost(&self, error: LogindError) {
+        eprintln!("flamewm-wayland: logind bus lost: {error} detail=bus_lost");
+        let mut inner = self.inner.borrow_mut();
+        if inner.reconnect_bus.is_none() {
+            inner.bus_error = Some(error);
+            return;
+        }
+        if inner.reconnect.is_none() {
+            inner.reconnect = Some(Reconnect::new(Instant::now(), error));
+        }
+    }
+
+    /// Whether a lost bus is still being retried.
+    pub fn reconnecting(&self) -> bool {
+        self.inner.borrow().reconnect.is_some()
+    }
+
+    /// How long until the next reconnect attempt, for the caller's timer. `None` when no reconnect
+    /// is pending.
+    pub fn next_reconnect_wait(&self) -> Option<Duration> {
+        self.inner
+            .borrow()
+            .reconnect
+            .as_ref()
+            .map(|state| state.wait(Instant::now()))
+    }
+
+    /// One reconnect tick: when the backoff is due, rebuilds the connection, the signal
+    /// subscriptions and the session state, then makes it the live bus again. Returns whether the
+    /// bus is usable afterwards. A failed attempt is logged and scheduled with the next backoff;
+    /// after [`RECONNECT_ATTEMPTS`] the failure becomes terminal ([`Self::bus_error`]).
+    pub fn reconnect(&self) -> bool {
+        let now = Instant::now();
+        let (factory, due, exhausted) = {
+            let inner = self.inner.borrow();
+            let Some(state) = inner.reconnect.as_ref() else {
+                return true;
+            };
+            (
+                inner.reconnect_bus.clone(),
+                state.due(now),
+                state.exhausted(),
+            )
+        };
+        if !due {
+            return false;
+        }
+        if exhausted {
+            self.give_up_reconnect();
+            return false;
+        }
+        let Some(factory) = factory else {
+            self.give_up_reconnect();
+            return false;
+        };
+        match factory().and_then(|bus| self.reestablish(bus)) {
+            Ok(()) => {
+                self.inner.borrow_mut().reconnect = None;
+                eprintln!("flamewm-wayland: logind bus reconnected detail=bus_reconnected");
+                true
+            }
+            Err(error) => {
+                eprintln!(
+                    "flamewm-wayland: logind bus reconnect failed: {error} detail=reconnect_retry"
+                );
+                if let Some(state) = self.inner.borrow_mut().reconnect.as_mut() {
+                    state.failed(now, error);
+                }
+                false
+            }
+        }
+    }
+
+    /// Ends the reconnect: the bus stays failed and the caller stops watching it.
+    fn give_up_reconnect(&self) {
+        let mut inner = self.inner.borrow_mut();
+        let error = inner
+            .reconnect
+            .as_mut()
+            .and_then(|state| state.last_error.take())
+            .unwrap_or_else(|| LogindError::plain("logind bus reconnect exhausted".to_owned()));
+        inner.reconnect = None;
+        inner.bus_error = Some(LogindError::plain(format!(
+            "logind bus reconnect exhausted: {error}"
+        )));
+    }
+
+    /// Rebuilds everything the dead connection owned on `bus`, then swaps it in. The candidate is
+    /// dropped (and its connection closed) when a step fails, so a half-restored bus never becomes
+    /// live.
+    fn reestablish(&self, bus: Rc<dyn Bus>) -> Result<(), LogindError> {
+        let (session_path, had_inhibitor) = {
+            let inner = self.inner.borrow();
+            (inner.session_path.clone(), inner.sleep_inhibitor.is_some())
+        };
+        // Subscriptions first: a pause or sleep signal that arrives while the rest is rebuilt must
+        // still be queued.
+        bus.subscribe(&session_path, self.events.clone())?;
+        bus.subscribe_sleep(self.sleep.clone())?;
+        if let Err(error) = bus.subscribe_session_lock(&session_path, self.locks.clone()) {
+            eprintln!(
+                "flamewm-wayland: logind session lock signals unavailable after reconnect: {error} detail=fail_open"
+            );
+        }
+        // Control went away with the old connection.
+        bus.take_control(&session_path)?;
+        let active = bus.session_active(&session_path)?;
+        // The old inhibitor belonged to the dead connection, so it is replaced. A deliberate
+        // release for suspend is not undone: only a held inhibitor is taken again.
+        let inhibitor = if had_inhibitor {
+            acquire_sleep_inhibitor(bus.as_ref())
+        } else {
+            None
+        };
+        let mut inner = self.inner.borrow_mut();
+        inner.bus = bus;
+        inner.active = active;
+        inner.controlled = true;
+        if had_inhibitor {
+            inner.sleep_inhibitor = inhibitor;
+        }
+        Ok(())
+    }
+
+    /// Refuses device work while the bus is lost or reconnecting: a device taken over a dead
+    /// connection would never be tracked, so acquisition fails closed until the bus is back.
+    fn ensure_bus(&self) -> Result<(), LogindError> {
+        let inner = self.inner.borrow();
+        if let Some(state) = inner.reconnect.as_ref() {
+            return Err(LogindError::plain(format!(
+                "logind bus reconnecting: device acquisition refused (next attempt in {:?})",
+                state.wait(Instant::now())
+            )));
+        }
+        if let Some(error) = inner.bus_error.as_ref() {
+            return Err(LogindError::plain(format!("logind bus lost: {error}")));
+        }
+        Ok(())
+    }
+
+    /// The failure that ended the bus connection for good, as text, or `None` while it is healthy
+    /// or reconnecting.
     pub fn bus_error(&self) -> Option<String> {
         self.inner
             .borrow()
@@ -801,21 +1052,21 @@ impl LogindSession {
             .map(ToString::to_string)
     }
 
-    /// The bus descriptor, so the caller can sleep until logind has something to say. `None` once the
-    /// bus has failed: the caller must remove its source rather than wait on it.
+    /// The bus descriptor, so the caller can sleep until logind has something to say. `None` while
+    /// the bus is failed or reconnecting: the caller must remove its source rather than wait on it.
     pub fn bus_fd(&self) -> Option<RawFd> {
         let inner = self.inner.borrow();
-        if inner.bus_error.is_some() {
+        if inner.bus_error.is_some() || inner.reconnect.is_some() {
             return None;
         }
         inner.bus.watch_fd()
     }
 
     /// Whether the bus holds queued outgoing data, so the caller should also watch for writability.
-    /// Always `false` once the bus has failed.
+    /// Always `false` while the bus is failed or reconnecting.
     pub fn bus_wants_write(&self) -> bool {
         let inner = self.inner.borrow();
-        inner.bus_error.is_none() && inner.bus.wants_write()
+        inner.bus_error.is_none() && inner.reconnect.is_none() && inner.bus.wants_write()
     }
 
     /// Whether the sleep delay inhibitor is currently held, so logind waits for this process before
@@ -836,7 +1087,10 @@ impl LogindSession {
     pub fn retake_sleep_inhibitor(&self) {
         let bus = {
             let inner = self.inner.borrow();
-            if inner.sleep_inhibitor.is_some() || inner.bus_error.is_some() {
+            if inner.sleep_inhibitor.is_some()
+                || inner.bus_error.is_some()
+                || inner.reconnect.is_some()
+            {
                 return;
             }
             Rc::clone(&inner.bus)
@@ -1021,6 +1275,7 @@ impl smithay::backend::session::Session for LogindSession {
         path: &Path,
         _flags: smithay::reexports::rustix::fs::OFlags,
     ) -> Result<OwnedFd, Self::Error> {
+        self.ensure_bus()?;
         let (major, minor) = device_numbers(path)?;
         let mut inner = self.inner.borrow_mut();
         let session_path = inner.session_path.clone();
@@ -1189,5 +1444,116 @@ mod session_lock_queue_tests {
         let (session, bus) = open(true);
         assert!(bus.locks.borrow().is_none());
         assert!(session.take_session_lock_events().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::tests::{Call, session};
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_from_one_second_and_caps() {
+        let mut backoff = Backoff::default();
+        assert_eq!(backoff.delay(), Duration::ZERO);
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            backoff.failed();
+            waits.push(backoff.delay());
+        }
+        assert_eq!(
+            waits,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(16),
+                RECONNECT_MAX,
+                RECONNECT_MAX,
+                RECONNECT_MAX,
+            ]
+        );
+    }
+
+    #[test]
+    fn backoff_budget_is_bounded() {
+        let mut backoff = Backoff::default();
+        for _ in 0..RECONNECT_ATTEMPTS - 1 {
+            backoff.failed();
+        }
+        assert!(!backoff.exhausted());
+        backoff.failed();
+        assert!(backoff.exhausted());
+    }
+
+    #[test]
+    fn reconnect_waits_between_attempts() {
+        let now = Instant::now();
+        let mut state = Reconnect::new(now, LogindError::plain("bus down".to_owned()));
+        assert!(state.due(now), "the first attempt is immediate");
+        state.failed(now, LogindError::plain("still down".to_owned()));
+        assert!(!state.due(now));
+        assert_eq!(state.wait(now), Duration::from_secs(1));
+        assert!(state.due(now + Duration::from_secs(1)));
+    }
+
+    /// The state machine rebuilds subscriptions, control, activation and the inhibitor on a fresh
+    /// bus, and swaps it in only after every step succeeded.
+    #[test]
+    fn reconnect_reestablishes_the_session_on_a_fresh_bus() {
+        let (session, old) = session();
+        let fresh = Rc::new(super::tests::FakeBus::new());
+        fresh.active.set(false);
+        let fresh_bus: Rc<dyn Bus> = fresh.clone();
+        session.inner.borrow_mut().reconnect_bus = Some(Rc::new(move || Ok(fresh_bus.clone())));
+
+        *old.pump_fault.borrow_mut() = Some("connection closed".to_owned());
+        session.pump();
+        assert!(session.reconnecting());
+        assert!(
+            session.bus_error().is_none(),
+            "a retry is not a terminal failure"
+        );
+        assert!(
+            session.bus_fd().is_none(),
+            "the dead descriptor is withdrawn"
+        );
+
+        assert!(session.reconnect(), "the first attempt is immediate");
+        assert!(!session.reconnecting());
+        assert_eq!(fresh.count(&Call::Subscribe), 1);
+        assert_eq!(fresh.count(&Call::SubscribeSleep), 1);
+        assert_eq!(fresh.count(&Call::TakeControl), 1);
+        assert_eq!(fresh.count(&Call::Inhibit), 1);
+        assert!(!session.is_active_flag(), "Active is re-read from logind");
+    }
+
+    /// A refused reconnect keeps the session in the retry state, and device acquisition stays
+    /// closed until it succeeds.
+    #[test]
+    fn device_acquisition_is_refused_while_reconnecting() {
+        let (session, old) = session();
+        let refused: BusFactory = Rc::new(|| Err(LogindError::plain("logind down".to_owned())));
+        session.inner.borrow_mut().reconnect_bus = Some(refused);
+        *old.pump_fault.borrow_mut() = Some("lost".to_owned());
+        session.pump();
+        assert!(session.ensure_bus().is_err());
+        assert!(!session.reconnect(), "the daemon is still down");
+        assert!(session.reconnecting());
+        assert!(session.ensure_bus().is_err());
+    }
+
+    /// Without a factory the old behavior is kept: the first failure is terminal.
+    #[test]
+    fn failure_without_a_factory_stays_terminal() {
+        let (session, old) = session();
+        *old.pump_fault.borrow_mut() = Some("connection closed".to_owned());
+        session.pump();
+        assert!(!session.reconnecting());
+        assert_eq!(
+            session.bus_error().as_deref(),
+            Some("connection closed")
+        );
     }
 }

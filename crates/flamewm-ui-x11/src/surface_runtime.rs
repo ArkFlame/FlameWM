@@ -825,8 +825,7 @@ impl SurfaceRuntime {
         let extent = self
             .controller
             .with_document_text_measure(surface.0, |document| {
-                memo.layout(document)
-                    .content_extent(document.document.root)
+                memo.layout(document).content_extent(document.document.root)
             })
             .map_err(UiBackendError::Document)?;
         Ok((extent.width.max(0.0), extent.height.max(0.0)))
@@ -963,23 +962,11 @@ impl LayoutMemo {
         &mut self,
         document: &RuntimeDocument,
     ) -> &flamewm_render_core::LayoutResult {
-        if self.valid(document).is_none() {
-            let (width, height) = document_space_extent(document);
-            self.entry = Some((
-                LayoutKey::capture(document),
-                flamewm_render_core::LayoutEngine::compute(
-                    document,
-                    width,
-                    height,
-                    flamewm_render_core::InteractionState::default(),
-                ),
-            ));
+        let stale = self.valid(document).is_none();
+        if stale {
+            self.entry = Some((LayoutKey::capture(document), default_layout(document)));
         }
-        &self
-            .entry
-            .as_ref()
-            .expect("layout memo was just filled")
-            .1
+        &self.entry.as_ref().expect("layout memo was just filled").1
     }
 }
 
@@ -1112,5 +1099,115 @@ mod intrinsic_tests {
             }
             other => panic!("must be a typed Document error, got {other:?}"),
         }
+    }
+
+    fn memo_fixture() -> flamewm_render_core::RuntimeDocument {
+        let root = element_node(None, None, "root", flamewm_render_core::Style::default());
+        flamewm_render_core::RuntimeDocument::new(flamewm_render_core::CompiledDocument {
+            source_fingerprint: 0,
+            root: 0,
+            variables: Vec::new(),
+            assets: Vec::new(),
+            nodes: vec![root],
+        })
+        .expect("fixture validates")
+    }
+
+    #[test]
+    fn layout_key_matches_only_the_captured_document_state() {
+        let document = memo_fixture();
+        document.set_live_viewport((400.0, 300.0));
+        let key = LayoutKey::capture(&document);
+        assert_eq!(
+            LayoutKey::capture(&document),
+            key,
+            "unchanged document and viewport keep the key"
+        );
+        document.set_live_viewport((401.0, 300.0));
+        assert_ne!(
+            LayoutKey::capture(&document),
+            key,
+            "viewport change invalidates"
+        );
+    }
+
+    #[test]
+    fn layout_key_invalidates_on_layout_revision() {
+        let mut document = memo_fixture();
+        document.set_live_viewport((400.0, 300.0));
+        let key = LayoutKey::capture(&document);
+        document
+            .set_visible("root", false)
+            .expect("root toggles visibility");
+        assert_ne!(
+            LayoutKey::capture(&document),
+            key,
+            "layout revision change invalidates"
+        );
+    }
+
+    #[test]
+    fn layout_key_compares_every_component() {
+        let base = LayoutKey {
+            layout_revision: 1,
+            geometry_revision: 2,
+            viewport_bits: (3, 4),
+            scale_bits: 5,
+        };
+        assert_ne!(
+            base,
+            LayoutKey {
+                layout_revision: 9,
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            LayoutKey {
+                geometry_revision: 9,
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            LayoutKey {
+                viewport_bits: (9, 4),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            LayoutKey {
+                scale_bits: 9,
+                ..base
+            }
+        );
+    }
+
+    #[test]
+    fn layout_memo_reuses_until_the_key_changes() {
+        let document = memo_fixture();
+        document.set_live_viewport((400.0, 300.0));
+        let mut memo = LayoutMemo::default();
+        let passes = flamewm_render_core::layout_passes_on_this_thread();
+        memo.layout(&document);
+        memo.layout(&document);
+        assert_eq!(
+            flamewm_render_core::layout_passes_on_this_thread(),
+            passes + 1,
+            "same key reuses the retained layout"
+        );
+        assert!(memo.valid(&document).is_some());
+        document.set_live_viewport((500.0, 300.0));
+        assert!(
+            memo.valid(&document).is_none(),
+            "viewport change invalidates"
+        );
+        memo.layout(&document);
+        assert_eq!(
+            flamewm_render_core::layout_passes_on_this_thread(),
+            passes + 2,
+            "changed key recomputes exactly once"
+        );
     }
 }

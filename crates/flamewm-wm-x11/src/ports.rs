@@ -11,7 +11,8 @@
 use super::*;
 use x11rb::cookie::Cookie;
 use x11rb::errors::ReplyError;
-use x11rb::protocol::xproto::{ErrorKind, GetGeometryReply, GetPropertyReply, QueryTreeReply};
+use x11rb::protocol::xproto::{GetGeometryReply, GetPropertyReply, QueryTreeReply};
+use x11rb::protocol::ErrorKind;
 
 /// A window-snapshot stage failure. `Skip` is an X request that raced a window the
 /// client destroyed (`BadWindow` and friends); `Fatal` is everything else, including a
@@ -91,10 +92,7 @@ impl X11Desktop {
     /// Stage 1 of a snapshot: sends one window's tree and property requests without awaiting
     /// any reply. `snapshot()` runs this for every window before any reply is read.
     fn query_window(&self, window: Window) -> Result<QueriedWindow<'_>, WindowSnapshotError> {
-        let tree = self
-            .conn
-            .query_tree(window)
-            .map_err(classify_reply_error)?;
+        let tree = self.conn.query_tree(window).map_err(classify_reply_error)?;
         let props = self.request_window_props(window)?;
         Ok(QueriedWindow {
             window,
@@ -343,6 +341,7 @@ impl WindowPort for X11Desktop {
         let queried = self.query_window(window)?;
         let located = self.locate_window(queried)?;
         self.finish_window(located, &display, &workspace, active)
+            .map_err(WindowSnapshotError::into_error)
     }
     fn snapshot(&self) -> FlameResult<Vec<flamewm_api::window::WindowSnapshot>> {
         let windows = self.managed_windows()?;

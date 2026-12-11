@@ -74,6 +74,21 @@ pub(crate) fn counts_as_activity_event<I: InputBackend>(event: &InputEvent<I>) -
     activity_class(event).is_some_and(counts_as_activity)
 }
 
+/// Whether an input event only wakes a dark output and must not also reach the client.
+///
+/// The first key or pointer button while outputs are off wakes them and is swallowed.
+/// `power_off` is sampled before the wake is requested: the wake flips the target on, so the
+/// matching release is forwarded. Media keys belong to the platform service and neither wake nor
+/// are swallowed; the caller must skip [`State::note_input_activity`] for them. Motion and every
+/// other class wake without being swallowed.
+pub(crate) fn should_swallow_wake(
+    power_off: bool,
+    class: ActivityClass,
+    is_media_key: bool,
+) -> bool {
+    power_off && !is_media_key && matches!(class, ActivityClass::Key | ActivityClass::PointerButton)
+}
+
 impl State {
     /// Records user activity: resumes ext-idle-notify notifications and wakes idle-off outputs.
     /// Call exactly once per physical input event, from the common entry for that path.
@@ -86,7 +101,7 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::{ActivityClass, counts_as_activity};
+    use super::{ActivityClass, counts_as_activity, should_swallow_wake};
 
     #[test]
     fn every_real_input_class_counts() {
@@ -109,5 +124,36 @@ mod tests {
         assert!(counts_as_activity(ActivityClass::PointerMotion { dx: 0.0, dy: -2.0 }));
         assert!(!counts_as_activity(ActivityClass::PointerMotion { dx: 0.0, dy: 0.0 }));
         assert!(!counts_as_activity(ActivityClass::PointerMotion { dx: -0.0, dy: -0.0 }));
+    }
+
+    #[test]
+    fn wake_swallows_a_key_or_button_only_while_off() {
+        assert!(should_swallow_wake(true, ActivityClass::Key, false));
+        assert!(should_swallow_wake(true, ActivityClass::PointerButton, false));
+        assert!(!should_swallow_wake(false, ActivityClass::Key, false));
+        assert!(!should_swallow_wake(false, ActivityClass::PointerButton, false));
+    }
+
+    #[test]
+    fn media_keys_neither_wake_nor_swallow() {
+        assert!(!should_swallow_wake(true, ActivityClass::Key, true));
+        assert!(!should_swallow_wake(false, ActivityClass::Key, true));
+    }
+
+    #[test]
+    fn wake_does_not_swallow_motion_or_non_button_classes() {
+        for class in [
+            ActivityClass::PointerMotion { dx: 1.0, dy: 1.0 },
+            ActivityClass::PointerMotionAbsolute,
+            ActivityClass::PointerAxis,
+            ActivityClass::Touch,
+            ActivityClass::Gesture,
+            ActivityClass::Tablet,
+        ] {
+            assert!(
+                !should_swallow_wake(true, class, false),
+                "{class:?} wakes without being swallowed"
+            );
+        }
     }
 }

@@ -122,17 +122,55 @@ fn moving_a_fullscreen_window_leaves_no_fullscreen_residue() {
 #[test]
 fn borderless_covers_the_output_without_advertising_fullscreen() {
     let mut model = WindowModel::new(1);
+    model.configure(true, 2);
     model.add(1, floating(), 0);
-    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Borderless);
+    assert!(model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Borderless));
     let window = model.get(1).unwrap();
-    assert_eq!(window.mode, Mode::Fullscreen);
+    // A cover is a floating placement, not a fullscreen one: `Normal` keeps it movable and
+    // resizable, and the detached flag keeps the band (and its gap) off.
+    assert_eq!(window.mode, Mode::Normal);
     assert_eq!(window.rect, RECT_A);
+    assert!(window.borderless_detached());
+    assert!(!window.decorated(), "no band or gap around a cover");
     assert!(!window.fullscreen_advertised());
+    assert_eq!(model.fullscreen_windows().count(), 0, "never a scanout candidate");
 
     // The same placement upgraded to a real request is a change: the client must now be told.
     assert!(model.set_fullscreen_on(1, None, RECT_A, true, FullscreenIntent::Requested));
+    assert_eq!(model.get(1).unwrap().mode, Mode::Fullscreen);
     assert!(model.get(1).unwrap().fullscreen_advertised());
     assert!(!model.set_fullscreen_on(1, None, RECT_A, true, FullscreenIntent::Requested));
+}
+
+#[test]
+fn borderless_cover_is_movable_and_resizable() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Borderless);
+    model.nudge(1, D::Right);
+    assert_eq!(
+        model.get(1).unwrap().rect,
+        Rect::new(RECT_A.x + 40, RECT_A.y, RECT_A.w, RECT_A.h)
+    );
+    model.resize_step(1, true);
+    assert_eq!(model.get(1).unwrap().rect.w, RECT_A.w + 40);
+    assert!(
+        model.get(1).unwrap().borderless_detached(),
+        "a moved cover stays borderless"
+    );
+}
+
+#[test]
+fn leaving_a_borderless_cover_restores_the_floating_placement() {
+    let mut model = WindowModel::new(1);
+    model.add(1, floating(), 0);
+    model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Borderless);
+    assert!(model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested));
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Normal);
+    assert_eq!(window.rect, floating());
+    assert!(!window.borderless_detached());
+    assert_eq!(window.fullscreen_intent, FullscreenIntent::Requested);
 }
 
 #[test]

@@ -5,7 +5,7 @@
 
 use flamewm_ui_document::focus::{FocusKey, FocusOwner, action_for};
 
-use crate::surface_runtime::{self, LayoutMemo};
+use crate::surface_runtime::LayoutMemo;
 use crate::{UiActionEvent, UiActionPhase, UiControllerEvent, UiKeyPhase};
 
 /// Text the X11 layer types for a key press, delivered as a `keyboard.input` action right after
@@ -82,6 +82,7 @@ fn is_keyboard_text(event: &UiControllerEvent) -> bool {
 fn route_focus(
     document: &mut flamewm_render_core::RuntimeDocument,
     event: UiControllerEvent,
+    layout: &mut LayoutMemo,
 ) -> Option<UiControllerEvent> {
     let UiControllerEvent::Key(key) = &event else {
         return Some(event);
@@ -97,7 +98,7 @@ fn route_focus(
     match owner.handle_key_where(&document.document, &key.key, shift, visible) {
         FocusKey::Moved => {
             document.set_focus(owner.focus());
-            reveal_focus(document);
+            reveal_focus(document, layout);
             None
         }
         FocusKey::Ignored if traversal => None,
@@ -121,11 +122,11 @@ fn route_focus(
 /// Scrolls each `overflow-y: auto|scroll` ancestor of the focused node just enough to show it, so
 /// Tab never lands on a clipped row (the Settings nav case). Same walk and `reveal_delta` rule as
 /// render-x11 `reveal_focus`: browser `scrollIntoView` nearest alignment, WAI-ARIA focus visibility.
-fn reveal_focus(document: &mut flamewm_render_core::RuntimeDocument) {
+fn reveal_focus(document: &mut flamewm_render_core::RuntimeDocument, layout: &mut LayoutMemo) {
     let Some(focus) = document.focus() else {
         return;
     };
-    let layout = surface_runtime::default_layout(document);
+    let layout = layout.layout(document);
     let Some(entry) = layout.boxes.get(focus as usize) else {
         return;
     };
@@ -182,6 +183,7 @@ pub fn tab_to_action_for_test(
     let (mut runtime, _, _, _, _) = document.into_parts();
     // The render path records the window extent before laying out; mirror it here.
     runtime.set_live_viewport(extent);
+    let mut layout_memo = LayoutMemo::default();
     for _ in 0..max_presses {
         let tab = UiControllerEvent::Key(crate::UiKeyEvent {
             phase: UiKeyPhase::Press,
@@ -189,14 +191,14 @@ pub fn tab_to_action_for_test(
             key: "Tab".to_owned(),
             text: None,
         });
-        if route_focus(&mut runtime, tab).is_some() {
+        if route_focus(&mut runtime, tab, &mut layout_memo).is_some() {
             return None;
         }
         let focus = runtime.focus()?;
         if action_for(&runtime.document, focus) != Some(action) {
             continue;
         }
-        let layout = surface_runtime::default_layout(&runtime);
+        let layout = layout_memo.layout(&runtime);
         let row = layout.boxes.get(focus as usize)?.rect;
         let mut ancestor = runtime.document.nodes[focus as usize].parent;
         while let Some(index) = ancestor {
@@ -229,8 +231,17 @@ mod tests {
         RuntimeDocument, Style,
     };
 
-    use super::{KEYBOARD_INPUT_ACTION, KeyboardRouter, route_focus};
+    use super::{KEYBOARD_INPUT_ACTION, KeyboardRouter, LayoutMemo};
     use crate::{UiActionEvent, UiActionPhase, UiControllerEvent, UiKeyEvent, UiKeyPhase};
+
+    /// Routes one event with a fresh layout memo; memo reuse itself is covered
+    /// by the validity-key tests in `surface_runtime`.
+    fn route_focus(
+        document: &mut RuntimeDocument,
+        event: UiControllerEvent,
+    ) -> Option<UiControllerEvent> {
+        super::route_focus(document, event, &mut LayoutMemo::default())
+    }
 
     fn button(action: &'static str) -> CompiledNode {
         CompiledNode {
