@@ -136,9 +136,10 @@ pub(super) fn handle_input(
         InputEvent::PointerMotion { event } => {
             crate::pointer_stats::bump(crate::pointer_stats::Event::MotionIn);
             // Relative motion never reaches `process_input`, so the idle clocks and DPMS wake are noted
-            // here. Zero-delta reports are filtered by the shared classifier.
+            // here. Zero-delta reports are filtered by the shared classifier; the rest share one note
+            // per window, and any report while an output is idle-off notes at once.
             if counts_activity {
-                state.note_input_activity();
+                state.note_relative_input_activity();
             }
             let delta: smithay::utils::Point<f64, smithay::utils::Logical> =
                 (event.delta_x(), event.delta_y()).into();

@@ -2,9 +2,29 @@
 //! idle-off timer). One shared entry point, [`State::note_input_activity`], is called from every
 //! input path; the classification is pure so the rule is testable without a seat.
 
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+
 use smithay::backend::input::{InputBackend, InputEvent, PointerMotionEvent};
 
 use crate::state::State;
+
+/// Relative motion reports arrive at device rate (up to 1 kHz). The idle clocks are second-scale,
+/// so one activity note per window is enough while the pointer moves.
+const RELATIVE_NOTE_WINDOW: Duration = Duration::from_millis(50);
+
+thread_local! {
+    /// When the idle clocks were last noted from a relative pointer report. The compositor's input
+    /// runs on one thread, so a thread-local keeps `State` free of a new field.
+    static LAST_RELATIVE_NOTE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Whether a relative-motion report must note activity now. Due when no note was made in the window,
+/// and always when an output is off for idle: the first input after idle must wake it at once.
+pub(crate) fn relative_note_due(last: Option<Instant>, now: Instant, wakes: bool) -> bool {
+    wakes
+        || last.is_none_or(|last| now.saturating_duration_since(last) >= RELATIVE_NOTE_WINDOW)
+}
 
 /// The physical input classes the idle clocks distinguish.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,11 +119,37 @@ impl State {
         #[cfg(feature = "drm")]
         self.on_input_for_power();
     }
+
+    /// Activity from one relative-motion report. Device-rate reports within the window share one
+    /// note, so the notify timers and the DPMS clock are not re-armed per report. A report while an
+    /// output is idle-off always notes at once, so the wake is never delayed.
+    pub(crate) fn note_relative_input_activity(&mut self) {
+        let now = Instant::now();
+        let last = LAST_RELATIVE_NOTE.with(Cell::get);
+        let wakes = self.output_power.wakes_on_input();
+        if !relative_note_due(last, now, wakes) {
+            return;
+        }
+        LAST_RELATIVE_NOTE.with(|cell| cell.set(Some(now)));
+        self.note_input_activity();
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ActivityClass, counts_as_activity, should_swallow_wake};
+    use super::{ActivityClass, counts_as_activity, relative_note_due, should_swallow_wake};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn relative_notes_coalesce_inside_the_window_but_never_while_outputs_are_off() {
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_millis(10);
+        let later = t0 + Duration::from_millis(60);
+        assert!(relative_note_due(None, t0, false), "first report notes");
+        assert!(!relative_note_due(Some(t0), soon, false), "inside the window");
+        assert!(relative_note_due(Some(t0), later, false), "window elapsed");
+        assert!(relative_note_due(Some(t0), soon, true), "outputs off: wake now");
+    }
 
     #[test]
     fn every_real_input_class_counts() {
