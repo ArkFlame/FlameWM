@@ -203,7 +203,7 @@ impl<C: Connection> Wm<'_, C> {
                     self.minimized_captures.insert(client, capture, size);
                 }
                 // Unmaps the frame only if it is still mapped (a switch back may have remapped it).
-                self.commit_minimize(client, false)
+                self.commit_minimize(client)
             }
             Effect::Restore => {
                 self.commit_restore(client)?;

@@ -218,16 +218,11 @@ impl<C: Connection> Wm<'_, C> {
         if self.begin_transition(client, Effect::Minimize)? {
             return Ok(());
         }
-        self.commit_minimize(client, false)
+        self.commit_minimize(client)
     }
 
-    /// Applies the minimize end state. `hidden` means the frame was already unmapped
-    /// when the transition began, so no second unmap (and no second ignore count) occurs.
-    pub(super) fn commit_minimize(
-        &mut self,
-        client: Window,
-        hidden: bool,
-    ) -> Result<(), ReplyError> {
+    /// Applies the minimize end state. A frame still mapped here gets exactly one counted unmap.
+    pub(super) fn commit_minimize(&mut self, client: Window) -> Result<(), ReplyError> {
         {
             let Some(state) = self.clients.get_mut(&client) else {
                 return Ok(());
@@ -236,8 +231,7 @@ impl<C: Connection> Wm<'_, C> {
                 return Ok(());
             }
             state.minimized = true;
-            // A frame still mapped here (not hidden by a flight) gets exactly one unmap, counted.
-            if !hidden && state.frame_mapped {
+            if state.frame_mapped {
                 state.ignore_unmap = state.ignore_unmap.saturating_add(1);
                 state.frame_mapped = false;
                 self.conn.unmap_window(state.frame)?;
@@ -267,6 +261,11 @@ impl<C: Connection> Wm<'_, C> {
         };
         if !state.minimized && self.animator.running(client).is_none() {
             return Ok(());
+        }
+        // A client on another workspace has no visible restore: skip the overlay and only
+        // clear its state, so no Restore overlay is created and left to linger.
+        if !(state.sticky || state.workspace == self.current_workspace) {
+            return self.commit_restore(client);
         }
         let owned_by_flight = self.begin_transition(client, Effect::Restore)?;
         trace_restore("restore.trace.wm.begin_transition", || {
