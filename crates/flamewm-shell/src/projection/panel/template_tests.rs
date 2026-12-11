@@ -626,7 +626,7 @@ fn tray_battery_button_follows_power_bucket_on_real_artifact() {
     ];
     for (power, expected) in cases {
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.power = power;
+        std::rc::Rc::make_mut(&mut snapshot.system).power = power;
         let paths: [(&str, Projector); 3] = [
             ("sync project", |document, snapshot| {
                 let mut resolver = flamewm_integrations_linux::icons::IconResolver::new(

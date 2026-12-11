@@ -121,8 +121,8 @@ mod media_projection_tests {
     #[test]
     fn media_projects_title_only_without_artist_node() {
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.media.title = "Song Title".to_owned();
-        snapshot.system.media.artist = "Some Artist".to_owned();
+        std::rc::Rc::make_mut(&mut snapshot.system).media.title = "Song Title".to_owned();
+        std::rc::Rc::make_mut(&mut snapshot.system).media.artist = "Some Artist".to_owned();
         let mut document = FakeDoc::default();
 
         project_media(&mut document, &snapshot).expect("media projection must succeed");
@@ -139,7 +139,7 @@ mod media_projection_tests {
 
     fn media_title_text(title: &str) -> String {
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.media.title = title.to_owned();
+        std::rc::Rc::make_mut(&mut snapshot.system).media.title = title.to_owned();
         let mut document = FakeDoc::default();
         project_media(&mut document, &snapshot).expect("media projection must succeed");
         document
@@ -152,12 +152,17 @@ mod media_projection_tests {
     #[test]
     fn media_popup_projects_title_and_controls_only_no_artist_node() {
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.media.title = "Song Title".to_owned();
-        snapshot.system.media.artist = "Some Artist".to_owned();
-        snapshot.system.media.availability = flamewm_api::system::ServiceAvailability::Available;
-        snapshot.system.media.playback = flamewm_api::system::PlaybackState::Playing;
-        snapshot.system.media.can_previous = true;
-        snapshot.system.media.can_next = true;
+        std::rc::Rc::make_mut(&mut snapshot.system).media.title = "Song Title".to_owned();
+        std::rc::Rc::make_mut(&mut snapshot.system).media.artist = "Some Artist".to_owned();
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .media
+            .availability = flamewm_api::system::ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system).media.playback =
+            flamewm_api::system::PlaybackState::Playing;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .media
+            .can_previous = true;
+        std::rc::Rc::make_mut(&mut snapshot.system).media.can_next = true;
         let mut document = FakeDoc::default();
 
         project_media(&mut document, &snapshot).expect("media projection must succeed");
@@ -219,9 +224,11 @@ mod media_projection_tests {
     #[test]
     fn media_controls_swap_to_disabled_twins_by_capability() {
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.media.availability = flamewm_api::system::ServiceAvailability::Available;
-        snapshot.system.media.can_next = true;
-        snapshot.system.media.can_play = true;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .media
+            .availability = flamewm_api::system::ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system).media.can_next = true;
+        std::rc::Rc::make_mut(&mut snapshot.system).media.can_play = true;
         let mut document = FakeDoc::default();
 
         project_media(&mut document, &snapshot).expect("media projection must succeed");

@@ -467,9 +467,15 @@ mod tests {
         crate::taskbar_scale::set_factor(1.0);
         let _guard = icon_test_lock().lock();
         let mut snapshot = ShellSnapshot::default();
-        snapshot.system.media.availability = ServiceAvailability::Available;
-        snapshot.system.audio.availability = ServiceAvailability::Available;
-        snapshot.system.network.availability = ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .media
+            .availability = ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .audio
+            .availability = ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .availability = ServiceAvailability::Available;
 
         for (
             playback,
@@ -516,9 +522,11 @@ mod tests {
                 false,
             ),
         ] {
-            snapshot.system.media.playback = playback;
-            snapshot.system.audio.muted = muted;
-            snapshot.system.network.availability = if network_available {
+            std::rc::Rc::make_mut(&mut snapshot.system).media.playback = playback;
+            std::rc::Rc::make_mut(&mut snapshot.system).audio.muted = muted;
+            std::rc::Rc::make_mut(&mut snapshot.system)
+                .network
+                .availability = if network_available {
                 ServiceAvailability::Available
             } else {
                 ServiceAvailability::Unavailable
@@ -616,7 +624,7 @@ mod tests {
         use flamewm_api::system::{PowerSnapshot, PowerState, ServiceAvailability};
         let _guard = icon_test_lock().lock();
         let mut snapshot = ShellSnapshot::default();
-        snapshot.system.power = PowerSnapshot {
+        std::rc::Rc::make_mut(&mut snapshot.system).power = PowerSnapshot {
             available: ServiceAvailability::Available,
             present: true,
             percent: 45,
@@ -635,8 +643,8 @@ mod tests {
 
         // Unknown (plugged in, not charging) stays shown by default; only the
         // battery-only-when-relevant setting hides it.
-        snapshot.system.power.percent = 87;
-        snapshot.system.power.state = PowerState::Unknown;
+        std::rc::Rc::make_mut(&mut snapshot.system).power.percent = 87;
+        std::rc::Rc::make_mut(&mut snapshot.system).power.state = PowerState::Unknown;
         let doc = project_changed(PanelView::first(&snapshot), changed);
         assert_eq!(doc.visible.get("tray-battery"), Some(&true));
         let relevant_only = TaskbarItems {
@@ -650,14 +658,14 @@ mod tests {
         assert_eq!(doc.visible.get("tray-battery"), Some(&false));
 
         // Charging shows the charging glyph, at 80% too.
-        snapshot.system.power.percent = 45;
-        snapshot.system.power.state = PowerState::Charging;
+        std::rc::Rc::make_mut(&mut snapshot.system).power.percent = 45;
+        std::rc::Rc::make_mut(&mut snapshot.system).power.state = PowerState::Charging;
         let doc = project_changed(PanelView::first(&snapshot), changed);
         assert_eq!(doc.visible.get("tray-battery"), Some(&true));
         assert_eq!(doc.visible.get("tray-battery-050-charging"), Some(&true));
         assert_eq!(doc.visible.get("tray-battery-050"), Some(&false));
 
-        snapshot.system.power.percent = 80;
+        std::rc::Rc::make_mut(&mut snapshot.system).power.percent = 80;
         let doc = project_changed(PanelView::first(&snapshot), changed);
         assert_eq!(doc.visible.get("tray-battery"), Some(&true));
         assert_eq!(doc.visible.get("tray-battery-080-charging"), Some(&true));
@@ -787,7 +795,7 @@ mod tests {
         use flamewm_api::system::{PowerSnapshot, PowerState, ServiceAvailability};
         let _guard = icon_test_lock().lock();
         let mut snapshot = ShellSnapshot::default();
-        snapshot.system.power = PowerSnapshot {
+        std::rc::Rc::make_mut(&mut snapshot.system).power = PowerSnapshot {
             available: ServiceAvailability::Available,
             present: true,
             percent: 45,
@@ -809,7 +817,7 @@ mod tests {
             "an unchanged tray state writes nothing"
         );
 
-        snapshot.system.power.percent = 87;
+        std::rc::Rc::make_mut(&mut snapshot.system).power.percent = 87;
         project_status_tray_async(&mut doc, &snapshot, items, true, &mut retained).unwrap();
         assert_eq!(doc.visible.get("tray-battery-090"), Some(&true));
         assert_eq!(doc.visible.get("tray-battery-050"), Some(&false));

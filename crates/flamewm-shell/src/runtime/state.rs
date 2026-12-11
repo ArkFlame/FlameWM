@@ -70,8 +70,8 @@ impl ShellRuntime {
             }
             ControlSignal::SystemSnapshotChanged { snapshot } => {
                 let _s = crate::runtime::shell_span("shell.signal_to_visual.system").start();
-                if snapshot != &self.snapshot.system {
-                    Rc::make_mut(&mut self.snapshot).system = snapshot.clone();
+                if snapshot != self.snapshot.system.as_ref() {
+                    Rc::make_mut(&mut self.snapshot).system = Rc::new(snapshot.clone());
                     self.dirty.system = true;
                 }
             }

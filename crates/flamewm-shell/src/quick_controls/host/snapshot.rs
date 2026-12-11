@@ -5,7 +5,7 @@ use super::*;
 /// via the `SecretAgent` snapshot, never in this struct or the protocol.
 #[derive(Debug, Clone)]
 pub struct QuickControlSnapshot {
-    pub system: flamewm_api::system::SystemSnapshot,
+    pub system: std::rc::Rc<flamewm_api::system::SystemSnapshot>,
     pub audio_tab: AudioTab,
     pub audio_settings: AudioSettings,
     /// Audio row whose slider holds the pointer (press..release).
@@ -53,7 +53,7 @@ impl QuickControlSnapshot {
     #[must_use]
     pub fn new(system: flamewm_api::system::SystemSnapshot) -> Self {
         Self {
-            system,
+            system: std::rc::Rc::new(system),
             audio_tab: AudioTab::default(),
             audio_settings: AudioSettings::default(),
             audio_drag_slot: None,

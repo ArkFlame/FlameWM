@@ -22,7 +22,7 @@ pub(crate) fn project_snapshot(
         applications: Vec::new(),
         workspaces: None,
         session: flamewm_api::session::SessionCapabilities::default(),
-        system: snapshot.system.clone(),
+        system: std::rc::Rc::clone(&snapshot.system),
     };
     runtime
         .with_document(surface, |document| {

@@ -28,10 +28,10 @@ fn secret_never_in_logs_or_protocol() {
 #[test]
 fn system_snapshot_update_is_direct_and_deduplicated() {
     let mut quick = blank_snapshot();
-    let mut next = quick.system.clone();
+    let mut next = (*quick.system).clone();
     next.revision = 7;
     assert!(apply_system_snapshot(&mut quick, next.clone()));
-    assert_eq!(quick.system, next);
+    assert_eq!(*quick.system, next);
     assert!(!apply_system_snapshot(&mut quick, next));
 }
 
@@ -112,7 +112,7 @@ fn filtered_sorted_scrolled_network_slot_resolves_the_projected_ap() {
         })
         .collect();
     let quick = QuickControlSnapshot {
-        system,
+        system: std::rc::Rc::new(system),
         audio_tab: AudioTab::Devices,
         network_query: NetworkQuery {
             filter: "MATCH".to_owned(),
@@ -538,7 +538,9 @@ fn background_for(settings: &SettingsSnapshot) -> (flamewm_ui_x11::UiColor, (u8,
 fn network_open_projects_unavailable_backend_without_refusal() {
     let mut document = decode_document(NETWORK_ARTIFACT).expect("network artifact must decode");
     let mut shell = crate::ShellSnapshot::default();
-    shell.system.network.availability = flamewm_api::system::ServiceAvailability::Unavailable;
+    std::rc::Rc::make_mut(&mut shell.system)
+        .network
+        .availability = flamewm_api::system::ServiceAvailability::Unavailable;
     crate::projection::project_network_full(&mut document, &shell, &NetworkQuery::default(), 0)
         .expect("unavailable network projects");
     crate::projection::project_network_secret(&mut document, "").expect("secret prompt projects");

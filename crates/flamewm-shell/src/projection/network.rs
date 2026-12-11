@@ -367,13 +367,22 @@ mod network_template_tests {
     fn projected_access_points_reach_slot_name_and_visible_flags() {
         let mut document = network_document();
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.network.availability = ServiceAvailability::Available;
-        snapshot.system.network.wifi_enabled = true;
-        snapshot.system.network.networking_enabled = true;
-        snapshot.system.network.label = "LinsaFTW".to_owned();
-        snapshot.system.network.active_access_point_path =
-            "/org/freedesktop/NetworkManager/AccessPoint/1".to_owned();
-        snapshot.system.network.access_points = vec![
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .availability = ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .wifi_enabled = true;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .networking_enabled = true;
+        std::rc::Rc::make_mut(&mut snapshot.system).network.label = "LinsaFTW".to_owned();
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .active_access_point_path = "/org/freedesktop/NetworkManager/AccessPoint/1".to_owned();
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .access_points = vec![
             flamewm_api::system::NetworkAccessPointSnapshot {
                 path: "/org/freedesktop/NetworkManager/AccessPoint/1".to_owned(),
                 ssid: "LinsaFTW".to_owned(),
@@ -418,17 +427,19 @@ mod network_template_tests {
 
         let mut disconnected =
             network_snapshot("", "Not connected", vec![("/ap/2", "Neighbor", 40)]);
-        disconnected.system.network.kind = flamewm_api::system::NetworkKind::Disconnected;
+        std::rc::Rc::make_mut(&mut disconnected.system).network.kind =
+            flamewm_api::system::NetworkKind::Disconnected;
         project_network(&mut recorder, &disconnected).expect("projection must succeed");
         assert_eq!(recorder.texts["wifi-connected-name"], "Not connected");
 
         let mut off = network_snapshot("", "", vec![]);
-        off.system.network.wifi_enabled = false;
+        std::rc::Rc::make_mut(&mut off.system).network.wifi_enabled = false;
         project_network(&mut recorder, &off).expect("projection must succeed");
         assert_eq!(recorder.texts["wifi-connected-name"], "Wi-Fi is off");
 
         let mut connecting = network_snapshot("", "", vec![]);
-        connecting.system.network.kind = flamewm_api::system::NetworkKind::Connecting;
+        std::rc::Rc::make_mut(&mut connecting.system).network.kind =
+            flamewm_api::system::NetworkKind::Connecting;
         project_network(&mut recorder, &connecting).expect("projection must succeed");
         assert_eq!(recorder.texts["wifi-connected-name"], "Connecting");
     }
@@ -498,14 +509,27 @@ mod network_template_tests {
         access_points: Vec<(&str, &str, u8)>,
     ) -> crate::ShellSnapshot {
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.network.availability = ServiceAvailability::Available;
-        snapshot.system.network.wifi_enabled = true;
-        snapshot.system.network.networking_enabled = true;
-        snapshot.system.network.label = label.to_owned();
-        snapshot.system.network.kind = flamewm_api::system::NetworkKind::Wireless;
-        snapshot.system.network.strength_percent = 72;
-        snapshot.system.network.active_access_point_path = active_ap.to_owned();
-        snapshot.system.network.access_points = access_points
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .availability = ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .wifi_enabled = true;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .networking_enabled = true;
+        std::rc::Rc::make_mut(&mut snapshot.system).network.label = label.to_owned();
+        std::rc::Rc::make_mut(&mut snapshot.system).network.kind =
+            flamewm_api::system::NetworkKind::Wireless;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .strength_percent = 72;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .active_access_point_path = active_ap.to_owned();
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .access_points = access_points
             .into_iter()
             .map(
                 |(path, ssid, strength)| flamewm_api::system::NetworkAccessPointSnapshot {
@@ -647,7 +671,9 @@ mod network_template_tests {
     fn wifi_toggle_projects_disabled_state_as_off() {
         let mut document = network_document();
         let mut snapshot = network_snapshot("/ap/1", "LinsaFTW", vec![("/ap/1", "LinsaFTW", 72)]);
-        snapshot.system.network.wifi_enabled = false;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .wifi_enabled = false;
         let mut recorder = NetworkRecorder::new(&mut document);
         project_network(&mut recorder, &snapshot).expect("network projection must succeed");
         assert_eq!(recorder.visible.get("network-wifi-toggle"), Some(&true));
@@ -719,10 +745,17 @@ mod network_template_tests {
     fn only_the_visible_window_reaches_the_slot_rows() {
         let mut document = network_document();
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.network.availability = ServiceAvailability::Available;
-        snapshot.system.network.wifi_enabled = true;
-        snapshot.system.network.kind = flamewm_api::system::NetworkKind::Wireless;
-        snapshot.system.network.access_points = (0..20)
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .availability = ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .wifi_enabled = true;
+        std::rc::Rc::make_mut(&mut snapshot.system).network.kind =
+            flamewm_api::system::NetworkKind::Wireless;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .access_points = (0..20)
             .map(|index| flamewm_api::system::NetworkAccessPointSnapshot {
                 path: format!("/ap/{index}"),
                 ssid: format!("Net{index}"),
@@ -779,11 +812,12 @@ mod network_template_tests {
             "LinsaFTW",
             vec![("/ap/2", "StubNeighbor", 42), ("/ap/3", "OtherStub", 30)],
         );
-        snapshot.system.network.pending_secret =
-            Some(flamewm_api::system::NetworkSecretRequestSnapshot {
-                request_id: 7,
-                access_point_path: "/ap/2".to_owned(),
-            });
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .network
+            .pending_secret = Some(flamewm_api::system::NetworkSecretRequestSnapshot {
+            request_id: 7,
+            access_point_path: "/ap/2".to_owned(),
+        });
         let mut recorder = NetworkRecorder::new(&mut document);
         project_network(&mut recorder, &snapshot).expect("network projection must succeed");
         assert_eq!(
@@ -800,14 +834,17 @@ mod network_template_tests {
     #[test]
     fn static_connection_states_are_borrowed() {
         let mut off = crate::ShellSnapshot::default();
-        off.system.network.wifi_enabled = false;
+        std::rc::Rc::make_mut(&mut off.system).network.wifi_enabled = false;
         assert!(matches!(
             connection_sentence(&off.system),
             std::borrow::Cow::Borrowed(_)
         ));
         let mut connecting = crate::ShellSnapshot::default();
-        connecting.system.network.wifi_enabled = true;
-        connecting.system.network.kind = flamewm_api::system::NetworkKind::Connecting;
+        std::rc::Rc::make_mut(&mut connecting.system)
+            .network
+            .wifi_enabled = true;
+        std::rc::Rc::make_mut(&mut connecting.system).network.kind =
+            flamewm_api::system::NetworkKind::Connecting;
         assert!(matches!(
             connection_sentence(&connecting.system),
             std::borrow::Cow::Borrowed(_)

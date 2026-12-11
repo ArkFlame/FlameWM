@@ -14,6 +14,7 @@ use flamewm_api::applications::{ApplicationLaunchOptions, DesktopApplication};
 use flamewm_api::display::DisplaySnapshot;
 use flamewm_api::panels::PanelsSnapshot;
 use flamewm_api::session::{SessionAction, SessionCapabilities};
+use flamewm_api::shell_bootstrap::ShellBootstrapSnapshot;
 use flamewm_api::system::{SystemAction, SystemSnapshot};
 use flamewm_api::window::WindowSnapshot;
 use flamewm_api::workspace::WorkspaceSnapshot;
@@ -69,7 +70,7 @@ pub struct ShellSnapshot {
     pub applications: Vec<DesktopApplication>,
     pub workspaces: Option<WorkspaceSnapshot>,
     pub session: SessionCapabilities,
-    pub system: SystemSnapshot,
+    pub system: Rc<SystemSnapshot>,
 }
 
 impl Default for ShellSnapshot {
@@ -90,7 +91,7 @@ impl Default for ShellSnapshot {
             applications: Vec::new(),
             workspaces: None,
             session: SessionCapabilities::default(),
-            system: SystemSnapshot {
+            system: Rc::new(SystemSnapshot {
                 power_profiles: Default::default(),
                 revision: 0,
                 network: Default::default(),
@@ -99,7 +100,7 @@ impl Default for ShellSnapshot {
                 power: Default::default(),
                 brightness: Default::default(),
                 bluetooth: Default::default(),
-            },
+            }),
         }
     }
 }
@@ -119,22 +120,35 @@ impl ShellSnapshot {
         client: &ControlClient,
         timeout: std::time::Duration,
     ) -> Result<Self, String> {
-        let request = ControlRequest::GetShellBootstrap;
-        let bootstrap = match client.call_with_timeout(&request, timeout) {
-            Ok(ControlResponse::ShellBootstrap(snapshot)) => snapshot,
-            Ok(response) => return Err(format!("GetShellBootstrap returned {response:?}")),
-            Err(error) => return Err(format!("GetShellBootstrap failed: {}", error.message)),
-        };
+        Self::fetch_bootstrap(client, timeout).map(Self::from_bootstrap)
+    }
 
-        Ok(Self {
+    /// The wire half of the load: one `GetShellBootstrap` round trip. The result holds no `Rc`, so
+    /// it may cross the worker-thread boundary; [`Self::from_bootstrap`] runs on the shell thread.
+    pub fn fetch_bootstrap(
+        client: &ControlClient,
+        timeout: std::time::Duration,
+    ) -> Result<ShellBootstrapSnapshot, String> {
+        let request = ControlRequest::GetShellBootstrap;
+        match client.call_with_timeout(&request, timeout) {
+            Ok(ControlResponse::ShellBootstrap(snapshot)) => Ok(snapshot),
+            Ok(response) => Err(format!("GetShellBootstrap returned {response:?}")),
+            Err(error) => Err(format!("GetShellBootstrap failed: {}", error.message)),
+        }
+    }
+
+    /// Shell-thread conversion of a fetched bootstrap; wraps the system domain in its `Rc`.
+    #[must_use]
+    pub fn from_bootstrap(bootstrap: ShellBootstrapSnapshot) -> Self {
+        Self {
             displays: bootstrap.displays,
             panels: bootstrap.panels,
             windows: bootstrap.windows,
             applications: bootstrap.applications,
             workspaces: Some(bootstrap.workspaces),
             session: bootstrap.session,
-            system: bootstrap.system,
-        })
+            system: Rc::new(bootstrap.system),
+        }
     }
 }
 

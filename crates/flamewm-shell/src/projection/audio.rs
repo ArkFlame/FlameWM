@@ -322,8 +322,10 @@ mod audio_template_tests {
     // input at 70%, and two app streams at 80% and 25%.
     fn fixture(tab: AudioTab, raise_maximum: bool) -> Recorded {
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.audio.availability = ServiceAvailability::Available;
-        snapshot.system.audio.endpoints = vec![
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .audio
+            .availability = ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system).audio.endpoints = vec![
             AudioEndpointSnapshot {
                 id: 1,
                 kind: AudioEndpointKind::Sink,
@@ -352,7 +354,7 @@ mod audio_template_tests {
                 is_default: false,
             },
         ];
-        snapshot.system.audio.streams = vec![
+        std::rc::Rc::make_mut(&mut snapshot.system).audio.streams = vec![
             AudioStreamSnapshot {
                 id: 10,
                 endpoint_id: 1,
@@ -558,7 +560,9 @@ mod audio_template_tests {
     #[test]
     fn applications_tab_without_streams_shows_empty_state() {
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.audio.availability = ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .audio
+            .availability = ServiceAvailability::Available;
         let recorded = project(&snapshot, AudioTab::Applications, AudioSettings::default());
         assert_eq!(recorded.visible.get("audio-empty"), Some(&true));
         assert_eq!(text(&recorded, "audio-empty"), "No active applications");
@@ -614,8 +618,10 @@ mod audio_template_tests {
     #[test]
     fn identical_repeat_projection_skips_every_write() {
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.audio.availability = ServiceAvailability::Available;
-        snapshot.system.audio.endpoints = vec![AudioEndpointSnapshot {
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .audio
+            .availability = ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system).audio.endpoints = vec![AudioEndpointSnapshot {
             id: 1,
             kind: AudioEndpointKind::Sink,
             name: "speakers".to_owned(),
@@ -637,7 +643,7 @@ mod audio_template_tests {
         assert!(second.toggles.is_empty(), "{:?}", second.toggles);
         assert!(second.backgrounds.is_empty(), "{:?}", second.backgrounds);
         // A visible change still rewrites the row.
-        snapshot.system.audio.endpoints[0].volume_percent = 60;
+        std::rc::Rc::make_mut(&mut snapshot.system).audio.endpoints[0].volume_percent = 60;
         let third = project_keeping_cache(&snapshot, AudioTab::Devices, AudioSettings::default());
         assert_eq!(text(&third, "audio-slot-1-value"), "60%");
     }
@@ -651,9 +657,12 @@ mod audio_template_tests {
     #[test]
     fn popup_hides_raw_sink_name_and_devices_row_uses_description() {
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.audio.availability = ServiceAvailability::Available;
-        snapshot.system.audio.sink_name = "alsa_output.pci-x".to_owned();
-        snapshot.system.audio.endpoints = vec![AudioEndpointSnapshot {
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .audio
+            .availability = ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system).audio.sink_name =
+            "alsa_output.pci-x".to_owned();
+        std::rc::Rc::make_mut(&mut snapshot.system).audio.endpoints = vec![AudioEndpointSnapshot {
             id: 1,
             kind: AudioEndpointKind::Sink,
             name: "alsa_output.pci-x".to_owned(),
@@ -719,8 +728,10 @@ mod audio_template_tests {
 
     fn layout_snapshot() -> crate::ShellSnapshot {
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.audio.availability = ServiceAvailability::Available;
-        snapshot.system.audio.endpoints = vec![
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .audio
+            .availability = ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system).audio.endpoints = vec![
             AudioEndpointSnapshot {
                 id: 1,
                 kind: AudioEndpointKind::Sink,
@@ -749,7 +760,7 @@ mod audio_template_tests {
                 is_default: false,
             },
         ];
-        snapshot.system.audio.streams = vec![AudioStreamSnapshot {
+        std::rc::Rc::make_mut(&mut snapshot.system).audio.streams = vec![AudioStreamSnapshot {
             id: 10,
             endpoint_id: 1,
             name: "Loud App".to_owned(),
@@ -876,8 +887,10 @@ mod audio_render_tests {
 
     fn output_snapshot(percent: u8) -> crate::ShellSnapshot {
         let mut snapshot = crate::ShellSnapshot::default();
-        snapshot.system.audio.availability = ServiceAvailability::Available;
-        snapshot.system.audio.endpoints = vec![AudioEndpointSnapshot {
+        std::rc::Rc::make_mut(&mut snapshot.system)
+            .audio
+            .availability = ServiceAvailability::Available;
+        std::rc::Rc::make_mut(&mut snapshot.system).audio.endpoints = vec![AudioEndpointSnapshot {
             id: 1,
             kind: AudioEndpointKind::Sink,
             name: "speakers".to_owned(),

@@ -314,12 +314,12 @@ fn panel_snapshot_signal_updates_task_model_without_fetch() {
 #[test]
 fn system_snapshot_signal_updates_model_without_fetch() {
     let mut runtime = ShellRuntime::default();
-    let mut snapshot = runtime.snapshot().system.clone();
+    let mut snapshot = (*runtime.snapshot().system).clone();
     snapshot.revision = 9;
     runtime.mark_signal(&ControlSignal::SystemSnapshotChanged {
         snapshot: snapshot.clone(),
     });
-    assert_eq!(runtime.snapshot().system, snapshot);
+    assert_eq!(*runtime.snapshot().system, snapshot);
     let changed = runtime.reconcile_dirty();
     assert!(changed.system);
     assert!(!runtime.dirty().any());

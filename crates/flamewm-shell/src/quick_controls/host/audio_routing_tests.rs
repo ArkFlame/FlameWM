@@ -133,7 +133,7 @@ fn quick(tab: AudioTab, raise_maximum: bool) -> QuickControlSnapshot {
         ..Default::default()
     }];
     QuickControlSnapshot {
-        system,
+        system: std::rc::Rc::new(system),
         audio_tab: tab,
         audio_settings: AudioSettings { raise_maximum },
         ..super::tests::blank_snapshot()
@@ -144,15 +144,18 @@ fn quick(tab: AudioTab, raise_maximum: bool) -> QuickControlSnapshot {
 fn wheel_scroll_moves_audio_rows_by_whole_rows_and_clamps_to_the_model() {
     let mut quick = quick(AudioTab::Devices, false);
     for id in 2..=6 {
-        quick.system.audio.endpoints.push(AudioEndpointSnapshot {
-            id,
-            kind: AudioEndpointKind::Sink,
-            name: format!("sink{id}"),
-            description: format!("Sink {id}"),
-            volume_percent: 10,
-            muted: false,
-            is_default: false,
-        });
+        std::rc::Rc::make_mut(&mut quick.system)
+            .audio
+            .endpoints
+            .push(AudioEndpointSnapshot {
+                id,
+                kind: AudioEndpointKind::Sink,
+                name: format!("sink{id}"),
+                description: format!("Sink {id}"),
+                volume_percent: 10,
+                muted: false,
+                is_default: false,
+            });
     }
     // Six device rows in a four-row viewport: two rows of scroll room.
     scroll_audio_rows(&mut quick, 48.0);
@@ -233,15 +236,18 @@ fn row_mute_routes_to_the_projected_tab_row() {
 #[test]
 fn input_row_mute_and_step_target_the_default_source() {
     let mut quick = quick(AudioTab::Devices, false);
-    quick.system.audio.endpoints.push(AudioEndpointSnapshot {
-        id: 7,
-        kind: AudioEndpointKind::Source,
-        name: "mic".to_owned(),
-        description: "Microphone".to_owned(),
-        volume_percent: 40,
-        muted: false,
-        is_default: true,
-    });
+    std::rc::Rc::make_mut(&mut quick.system)
+        .audio
+        .endpoints
+        .push(AudioEndpointSnapshot {
+            id: 7,
+            kind: AudioEndpointKind::Source,
+            name: "mic".to_owned(),
+            description: "Microphone".to_owned(),
+            volume_percent: 40,
+            muted: false,
+            is_default: true,
+        });
     assert_eq!(
         target_of(helper_control_request("input.mute", &quick)),
         Some(AudioTarget::Endpoint {

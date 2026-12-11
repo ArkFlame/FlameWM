@@ -929,10 +929,14 @@ fn connect_control() -> Result<ControlClient, String> {
         .map_err(|error| format!("connect control session: {}", error.message))
 }
 
-fn load_shell_snapshot(client: &ControlClient) -> Result<ShellSnapshot, String> {
+/// Worker-side fetch: the bootstrap wire payload has no `Rc`, so it can cross the thread boundary.
+/// The shell thread converts it with `ShellSnapshot::from_bootstrap` when the wake fires.
+fn load_shell_bootstrap(
+    client: &ControlClient,
+) -> Result<flamewm_api::shell_bootstrap::ShellBootstrapSnapshot, String> {
     let scope = flamewm_profiler::ProfilePoint::new("shell.startup.bootstrap_call");
     let _s = scope.start();
-    ShellSnapshot::load(client)
+    ShellSnapshot::fetch_bootstrap(client, Duration::from_secs(10))
 }
 
 /// Bound on the first-frame bootstrap call (was the 10 s default). Panel geometry and struts come from this
@@ -967,9 +971,15 @@ fn load_startup_settings() -> Option<SettingsSnapshot> {
 
 /// Control bootstrap and startup settings. Settings are not part of the bootstrap aggregate; a
 /// failed settings fetch is nonfatal and leaves defaults in effect.
-fn load_bootstrap_and_settings() -> Result<(ShellSnapshot, Option<SettingsSnapshot>), String> {
+fn load_bootstrap_and_settings() -> Result<
+    (
+        flamewm_api::shell_bootstrap::ShellBootstrapSnapshot,
+        Option<SettingsSnapshot>,
+    ),
+    String,
+> {
     let client = connect_control()?;
-    let snapshot = load_shell_snapshot(&client)?;
+    let snapshot = load_shell_bootstrap(&client)?;
     Ok((snapshot, fetch_settings(&client)))
 }
 
@@ -1077,8 +1087,15 @@ fn attach_control_bus_async(
 ) -> Result<(), String> {
     let signal_client = ControlSignalClient::connect(BusKind::Session)
         .map_err(|error| format!("subscribe control signals: {error}"))?;
+    // Carries the Rc-free wire bootstrap: `ShellSnapshot` holds an `Rc` and is not `Send`.
     let (tx, rx) = std::sync::mpsc::sync_channel::<
-        Result<(ShellSnapshot, Option<SettingsSnapshot>), String>,
+        Result<
+            (
+                flamewm_api::shell_bootstrap::ShellBootstrapSnapshot,
+                Option<SettingsSnapshot>,
+            ),
+            String,
+        >,
     >(1);
     let (mut ready, mut done) = std::os::unix::net::UnixStream::pair()
         .map_err(|error| format!("create bus recovery wake: {error}"))?;
@@ -1109,8 +1126,9 @@ fn attach_control_bus_async(
                 return flamewm_reactor::FdAction::Remove;
             }
             match rx.try_recv() {
-                Ok(Ok((snapshot, settings))) => {
+                Ok(Ok((bootstrap, settings))) => {
                     applied.set(true);
+                    let snapshot = ShellSnapshot::from_bootstrap(bootstrap);
                     let current = wake_state.borrow().settings_cache.clone();
                     let settings = settings
                         .filter(|incoming| !bootstrap_settings_stale(current.as_ref(), incoming));
