@@ -1301,6 +1301,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.sync_taskbar_outputs(document);
         self.sync_hotkeys(document);
         self.sync_api_key(document)?;
+        self.sync_exclusions(document)?;
         optional_text(
             document,
             ABOUT_VERSION_NODE,

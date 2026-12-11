@@ -146,6 +146,8 @@ pub(crate) enum SettingsAction {
     ApiKeyFocus,
     /// Clears `assistant.apiKey` so the assistant uses the built-in default key.
     ApiKeyReset,
+    /// Opens the exclusions draft (seeded from the saved list) so typed keys edit it.
+    ExclusionsFocus,
     /// Spawns `flamewm-assistant`, which toggles its own window.
     AssistantOpen,
     /// Sets a `#RRGGBB` setting to one fixed preset value in one transaction.
@@ -196,7 +198,7 @@ pub(crate) fn accent_color(value: &str) -> Result<UiColor, String> {
 }
 
 /// Every non-Appearance page by its `--page` / node slug: the one name table (Appearance has tabs).
-pub(crate) const PAGE_NAMES: [(&str, SettingsPage); 12] = [
+pub(crate) const PAGE_NAMES: [(&str, SettingsPage); 13] = [
     ("desktop", SettingsPage::Desktop),
     ("taskbar", SettingsPage::Taskbar),
     ("dock", SettingsPage::Dock),
@@ -208,6 +210,7 @@ pub(crate) const PAGE_NAMES: [(&str, SettingsPage); 12] = [
     ("defaults", SettingsPage::Defaults),
     ("assistant", SettingsPage::Assistant),
     ("usage", SettingsPage::Usage),
+    ("performance", SettingsPage::Performance),
     ("about", SettingsPage::About),
 ];
 
@@ -303,7 +306,10 @@ pub(crate) fn integer_choice_action(
 }
 
 /// Keys that `settings.toggle.<key>` may flip, in no particular order.
-pub(crate) const TOGGLE_KEYS: [&str; 78] = [
+pub(crate) const TOGGLE_KEYS: [&str; 81] = [
+    "adaptivePriorityEnabled",
+    "gameModeQuotasEnabled",
+    "fullscreenGameModeEnabled",
     "taskbar.enabled",
     "dock.enabled",
     "dock.reserveSpace",
@@ -809,6 +815,7 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
         }),
         "settings.assistant.key.focus" => Ok(SettingsAction::ApiKeyFocus),
         "settings.assistant.key.reset" => Ok(SettingsAction::ApiKeyReset),
+        "settings.exclusions.focus" => Ok(SettingsAction::ExclusionsFocus),
         "settings.assistant.open" => Ok(SettingsAction::AssistantOpen),
         value if value.starts_with("settings.usage.refresh.") => integer_choice_action(
             "usage.refreshSeconds",
@@ -823,6 +830,22 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
         "settings.wallpaper.fit" => Ok(SettingsAction::TextCycle {
             key: "wallpaperFit",
             values: &WALLPAPER_FITS,
+        }),
+        "settings.performance.profile.off" => Ok(SettingsAction::TextSelect {
+            key: "gameModeProfile",
+            value: "off",
+        }),
+        "settings.performance.profile.balanced" => Ok(SettingsAction::TextSelect {
+            key: "gameModeProfile",
+            value: "balanced",
+        }),
+        "settings.performance.profile.aggressive" => Ok(SettingsAction::TextSelect {
+            key: "gameModeProfile",
+            value: "aggressive",
+        }),
+        "settings.performance.profile.custom" => Ok(SettingsAction::TextSelect {
+            key: "gameModeProfile",
+            value: "custom",
         }),
         "settings.screensaver.mode.ribbons" => Ok(SettingsAction::TextSelect {
             key: "screensaverMode",

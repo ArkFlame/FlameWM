@@ -18,7 +18,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             SettingsPage::Defaults => 14,
             SettingsPage::Assistant => 15,
             SettingsPage::Usage => 16,
-            SettingsPage::About => 17,
+            SettingsPage::Performance => 17,
+            SettingsPage::About => 18,
         }
     }
 
@@ -572,6 +573,18 @@ impl<T: ControlTransport> SettingsApplication<T> {
             ],
             accent,
         )?;
+        let profile = self.text_setting("gameModeProfile").ok();
+        highlight_options(
+            document,
+            profile.as_deref(),
+            &[
+                ("off", "performance-profile-off"),
+                ("balanced", "performance-profile-balanced"),
+                ("aggressive", "performance-profile-aggressive"),
+                ("custom", "performance-profile-custom"),
+            ],
+            accent,
+        )?;
         Ok(())
     }
 
@@ -582,6 +595,21 @@ impl<T: ControlTransport> SettingsApplication<T> {
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
         for (key, on_id, off_id) in [
+            (
+                "adaptivePriorityEnabled",
+                "adaptive-priority-on",
+                "adaptive-priority-off",
+            ),
+            (
+                "gameModeQuotasEnabled",
+                "hard-cpu-quota-on",
+                "hard-cpu-quota-off",
+            ),
+            (
+                "fullscreenGameModeEnabled",
+                "fullscreen-game-mode-on",
+                "fullscreen-game-mode-off",
+            ),
             (
                 "stickyNotesEnabled",
                 "sticky-toggle-on",

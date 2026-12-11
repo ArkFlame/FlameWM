@@ -45,6 +45,7 @@ mod app_impl_3;
 mod consts;
 mod default_apps_page;
 mod dock_page;
+mod exclusions_editor;
 mod hotkeys;
 mod input;
 mod installed_fonts;
@@ -143,6 +144,8 @@ pub struct SettingsApplication<T: ControlTransport> {
     nav_search_focused: bool,
     /// Edit buffer for `assistant.apiKey`; `Some` while the field takes typed text.
     api_key_draft: Option<ApiKeyDraft>,
+    /// Game-mode exclusions text being typed; `Some` while the field takes typed text.
+    exclusions_draft: Option<exclusions_editor::ExclusionsDraft>,
     /// Custom startup command being typed; `Some` while the field takes typed text.
     startup_command: Option<startup_extras::StartupCommandDraft>,
     /// Result line of the last Rendering "Check" child probe; `None` until the button is pressed.

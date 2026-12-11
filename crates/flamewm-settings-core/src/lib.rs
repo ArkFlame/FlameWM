@@ -37,6 +37,7 @@ pub enum SettingsPage {
     Defaults,
     Assistant,
     Usage,
+    Performance,
     About,
 }
 

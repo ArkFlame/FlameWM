@@ -87,6 +87,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             nav_query: String::new(),
             nav_search_focused: false,
             api_key_draft: None,
+            exclusions_draft: None,
             startup_command: None,
             render_probe: None,
             startup_pick: 0,
@@ -211,6 +212,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.api_key_draft.is_some() {
             self.api_key_text(event.text.as_deref().unwrap_or_default());
+            return self.settle(document);
+        }
+        if event.action == KEYBOARD_INPUT_ACTION && self.exclusions_draft.is_some() {
+            self.exclusions_text(event.text.as_deref().unwrap_or_default());
             return self.settle(document);
         }
         if event.action == KEYBOARD_INPUT_ACTION && self.startup_command.is_some() {
@@ -634,6 +639,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             || self.nav_search_focused
             || self.font_search_focused
             || self.api_key_draft.is_some()
+            || self.exclusions_draft.is_some()
             || self.startup_command.is_some()
             || self.color_picker.is_some()
     }
@@ -1283,6 +1289,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         if !matches!(
             action,
+            SettingsAction::ExclusionsFocus | SettingsAction::NativeKeyEvent
+        ) {
+            self.exclusions_draft = None;
+        }
+        if !matches!(
+            action,
             SettingsAction::StartupCommandFocus | SettingsAction::NativeKeyEvent
         ) {
             self.startup_command = None;
@@ -1338,6 +1350,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 if self.api_key_draft.is_none() {
                     let buffer = self.text_setting("assistant.apiKey").unwrap_or_default();
                     self.api_key_draft = Some(ApiKeyDraft {
+                        buffer,
+                        error: None,
+                    });
+                }
+            }
+            SettingsAction::ExclusionsFocus => {
+                if self.exclusions_draft.is_none() {
+                    let buffer = self.text_setting("gameModeExclusions").unwrap_or_default();
+                    self.exclusions_draft = Some(exclusions_editor::ExclusionsDraft {
                         buffer,
                         error: None,
                     });

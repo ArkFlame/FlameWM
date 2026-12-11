@@ -157,6 +157,7 @@ mod tests {
         "defaults",
         "assistant",
         "usage",
+        "performance",
         "about",
     ];
 
