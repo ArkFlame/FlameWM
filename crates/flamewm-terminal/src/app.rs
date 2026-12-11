@@ -472,10 +472,24 @@ impl App {
                     repaint: true,
                 }
             }
-            SessionEvent::Tick => EventOutcome {
-                closed: false,
-                repaint: true,
-            },
+            SessionEvent::Tick => {
+                // The glide ticker is the only producer of ticks. A glide is only ever finished or cancelled inside
+                // `project` (`advance_scroll`), so `is_active()` false here means nothing is left to paint. Clear the
+                // pending-tick flag too, or the next `schedule_scroll_tick` would think a tick is still in flight and
+                // never request one, stalling the next glide.
+                if self.scroll.is_active() {
+                    EventOutcome {
+                        closed: false,
+                        repaint: true,
+                    }
+                } else {
+                    self.scroll_ticking = false;
+                    EventOutcome {
+                        closed: false,
+                        repaint: false,
+                    }
+                }
+            }
         }
     }
 
