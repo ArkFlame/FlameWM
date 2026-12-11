@@ -150,6 +150,11 @@ impl PanelService {
                 "panel size must be 34..72",
             ));
         }
+        // `set_logical_size` reports success for any in-range value, so an unchanged size
+        // must be filtered here or a no-op would still move the revision.
+        if panel.logical_size == logical_size {
+            return Ok(());
+        }
         if !panel.set_logical_size(logical_size) {
             return Ok(());
         }
@@ -619,5 +624,253 @@ mod tests {
         );
         assert_eq!(service.snapshot().panels.len(), 3);
         assert!(!service.sync_outputs(&snapshot));
+    }
+
+    fn contract_output(
+        name: &str,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        primary: bool,
+    ) -> OutputSnapshot {
+        OutputSnapshot {
+            id: OutputId::new(name),
+            connector: name.to_owned(),
+            edid_identity: name.to_owned(),
+            connected: true,
+            primary,
+            geometry: Rect::new(x, y, width, height),
+            current_mode: ModeId(1),
+            modes: Vec::new(),
+            shell_scale_percent: 100,
+            rotation: flamewm_api::display::Rotation::Normal,
+        }
+    }
+
+    fn contract_display(generation: u64, outputs: Vec<OutputSnapshot>) -> DisplaySnapshot {
+        DisplaySnapshot {
+            generation,
+            outputs,
+            pending: None,
+        }
+    }
+
+    fn contract_window(id: u64, generation: u64, app: &str) -> flamewm_api::window::WindowSnapshot {
+        flamewm_api::window::WindowSnapshot {
+            reference: flamewm_api::WindowRef::new(id, generation),
+            title: String::new(),
+            app_id: flamewm_api::DesktopAppId(app.to_owned()),
+            outer_geometry: Rect::new(0, 0, 800, 600),
+            restore_geometry: Rect::new(0, 0, 800, 600),
+            state: flamewm_api::window::WindowState::Normal,
+            sticky: false,
+            focused: false,
+            workspace: Default::default(),
+            output: OutputId::new("DP-1"),
+            state_generation: 0,
+            unresponsive: false,
+            skip_taskbar: false,
+            attention: false,
+        }
+    }
+
+    /// Runs one mutation under the revision contract. A change to the panel snapshot must move
+    /// the revision. A mutation that leaves manager and task state identical must not move it.
+    /// A change the snapshot does not carry (primary output, taskbar reserve) may move it.
+    fn observe<T>(
+        service: &mut PanelService,
+        label: &str,
+        mutate: impl FnOnce(&mut PanelService) -> T,
+    ) -> T {
+        let before = service.clone();
+        let output = mutate(service);
+        if before.snapshot() != service.snapshot() {
+            assert_ne!(
+                before.revision(),
+                service.revision(),
+                "{label}: snapshot changed without a revision bump"
+            );
+        }
+        if before.manager == service.manager && before.tasks == service.tasks {
+            assert_eq!(
+                before.revision(),
+                service.revision(),
+                "{label}: no-op mutation bumped the revision"
+            );
+        }
+        output
+    }
+
+    #[test]
+    fn sync_outputs_follows_the_revision_contract() {
+        let mut service = PanelService::default();
+        let one = contract_display(1, vec![contract_output("DP-1", 0, 0, 1920, 1080, true)]);
+        assert!(observe(&mut service, "sync add", |s| s.sync_outputs(&one)));
+        assert!(!observe(&mut service, "sync same", |s| s.sync_outputs(&one)));
+        let two = contract_display(
+            2,
+            vec![
+                contract_output("DP-1", 0, 0, 1920, 1080, true),
+                contract_output("HDMI-1", 1920, 0, 1920, 1080, false),
+            ],
+        );
+        assert!(observe(&mut service, "sync add output", |s| s.sync_outputs(&two)));
+        let resized = contract_display(
+            3,
+            vec![
+                contract_output("DP-1", 0, 0, 1920, 1080, true),
+                contract_output("HDMI-1", 1920, 0, 2560, 1440, false),
+            ],
+        );
+        assert!(observe(&mut service, "sync geometry", |s| s.sync_outputs(&resized)));
+        // Primary is not in the snapshot but is observable through work areas; a bump is correct.
+        let primary_flip = contract_display(
+            4,
+            vec![
+                contract_output("DP-1", 0, 0, 1920, 1080, false),
+                contract_output("HDMI-1", 1920, 0, 2560, 1440, true),
+            ],
+        );
+        assert!(observe(&mut service, "sync primary", |s| s
+            .sync_outputs(&primary_flip)));
+        assert!(!observe(&mut service, "sync primary same", |s| s
+            .sync_outputs(&primary_flip)));
+        assert!(observe(&mut service, "sync remove", |s| s.sync_outputs(&one)));
+    }
+
+    #[test]
+    fn edge_and_size_mutators_follow_the_revision_contract() {
+        let mut service = PanelService::default();
+        let display = contract_display(1, vec![contract_output("DP-1", 0, 0, 1920, 1080, true)]);
+        observe(&mut service, "sync", |s| s.sync_outputs(&display));
+        let out = OutputId::new("DP-1");
+        let top = flamewm_api::PanelEdge::Top;
+        observe(&mut service, "edge change", |s| {
+            s.set_edge(&out, top, s.revision()).unwrap()
+        });
+        observe(&mut service, "edge same", |s| {
+            s.set_edge(&out, top, s.revision()).unwrap()
+        });
+        observe(&mut service, "size change", |s| {
+            s.set_size(&out, 52, s.revision()).unwrap()
+        });
+        observe(&mut service, "size same", |s| {
+            s.set_size(&out, 52, s.revision()).unwrap()
+        });
+        observe(&mut service, "size out of range", |s| {
+            assert!(s.set_size(&out, 80, s.revision()).is_err());
+        });
+        observe(&mut service, "edge missing output", |s| {
+            assert!(
+                s.set_edge(&OutputId::new("nope"), top, s.revision())
+                    .is_err()
+            );
+        });
+        let stale = service.revision() + 100;
+        observe(&mut service, "edge stale revision", |s| {
+            assert!(
+                s.set_edge(&out, flamewm_api::PanelEdge::Left, stale)
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn reconcile_mutators_follow_the_revision_contract() {
+        let mut service = PanelService::default();
+        let display = contract_display(1, vec![contract_output("eDP-1", 0, 0, 1920, 1080, true)]);
+        observe(&mut service, "sync", |s| s.sync_outputs(&display));
+        assert!(observe(&mut service, "height", |s| s.reconcile_taskbar_height(52)));
+        assert!(!observe(&mut service, "height same", |s| s
+            .reconcile_taskbar_height(52)));
+        let floating = crate::panel::TaskbarFrame {
+            floating: true,
+            margin: 8,
+            radius: 12,
+        };
+        assert!(observe(&mut service, "frame", |s| s
+            .reconcile_taskbar_frame(floating)));
+        assert!(!observe(&mut service, "frame same", |s| {
+            s.reconcile_taskbar_frame(floating)
+        }));
+        assert!(observe(&mut service, "enabled", |s| s
+            .reconcile_taskbar_enabled(false)));
+        assert!(!observe(&mut service, "enabled same", |s| {
+            s.reconcile_taskbar_enabled(false)
+        }));
+    }
+
+    #[test]
+    fn task_strip_mutators_follow_the_revision_contract() {
+        let mut service = PanelService::default();
+        let display = contract_display(1, vec![contract_output("DP-1", 0, 0, 1920, 1080, true)]);
+        observe(&mut service, "sync", |s| s.sync_outputs(&display));
+        let app = |name: &str| flamewm_api::DesktopAppId(name.to_owned());
+        assert!(observe(&mut service, "window added", |s| {
+            s.reconcile_windows(&[contract_window(1, 1, "a")])
+        }));
+        assert!(!observe(&mut service, "window same", |s| {
+            s.reconcile_windows(&[contract_window(1, 1, "a")])
+        }));
+        assert!(observe(&mut service, "window generation", |s| {
+            s.reconcile_windows(&[contract_window(1, 2, "a")])
+        }));
+        assert!(observe(&mut service, "pin over window", |s| {
+            s.pin_app(app("a"), s.revision()).unwrap()
+        }));
+        assert!(!observe(&mut service, "pin again", |s| {
+            s.pin_app(app("a"), s.revision()).unwrap()
+        }));
+        assert!(observe(&mut service, "unpin keeps window", |s| {
+            s.unpin_app(&app("a"), s.revision()).unwrap()
+        }));
+        assert!(!observe(&mut service, "unpin again", |s| {
+            s.unpin_app(&app("a"), s.revision()).unwrap()
+        }));
+        assert!(observe(&mut service, "pin empty app", |s| {
+            s.pin_app(app("b"), s.revision()).unwrap()
+        }));
+        assert!(observe(&mut service, "unpin empty app", |s| {
+            s.unpin_app(&app("b"), s.revision()).unwrap()
+        }));
+        assert!(observe(&mut service, "window removed", |s| {
+            s.reconcile_windows(&[])
+        }));
+    }
+
+    #[test]
+    fn reorder_mutator_follows_the_revision_contract() {
+        let mut service = PanelService::default();
+        let display = contract_display(1, vec![contract_output("DP-1", 0, 0, 1920, 1080, true)]);
+        observe(&mut service, "sync", |s| s.sync_outputs(&display));
+        observe(&mut service, "pin a", |s| {
+            s.pin_app(flamewm_api::DesktopAppId("a".to_owned()), s.revision())
+                .unwrap()
+        });
+        observe(&mut service, "pin b", |s| {
+            s.pin_app(flamewm_api::DesktopAppId("b".to_owned()), s.revision())
+                .unwrap()
+        });
+        let a = flamewm_api::TaskEntryId::pinned(&flamewm_api::DesktopAppId("a".to_owned()));
+        assert!(observe(&mut service, "reorder a to 1", |s| {
+            s.reorder_entry(&a, 1, s.revision()).unwrap()
+        }));
+        assert!(!observe(&mut service, "reorder a to its index", |s| {
+            s.reorder_entry(&a, 1, s.revision()).unwrap()
+        }));
+    }
+
+    #[test]
+    fn start_menu_state_is_not_panel_state() {
+        let mut service = PanelService::default();
+        let display = contract_display(1, vec![contract_output("DP-1", 0, 0, 1920, 1080, true)]);
+        observe(&mut service, "sync", |s| s.sync_outputs(&display));
+        let revision = service.revision();
+        observe(&mut service, "toggle start", |s| {
+            s.toggle_start();
+        });
+        observe(&mut service, "close start", |s| s.close_start());
+        assert_eq!(service.revision(), revision);
     }
 }
