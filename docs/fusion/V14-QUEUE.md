@@ -178,3 +178,6 @@ CORRECTION: scene damage consumer IS wired (drm/mod.rs:2028 paint_scene_damage, 
 
 ## Dock backdrop reuse (a066df8d4a6a27352) UNBUILT
 dock_backdrop.rs: pure reuse_decision -> Reuse{SkipBuild,NeedElements}; skip real only for non-same-fields window moves/resizes (same-rect sites still build: stamp_matches_damage mutates commit counters); scene_beneath takes pre-sliced below from one scene_order walk (second front_to_back removed); 2 tests. Needs fmt --check; HashMap position maps left.
+
+## Per-output screencopy veto wired (adbf83a0f3f330f94) UNBUILT
+drm/mod.rs maps each PendingCopy to Some(c.output.as_str()) so only the targeted output is vetoed (+test cases); frame_pacing.rs dead_code allow -> cfg_attr(not drm). Remaining: render/mod.rs partition+overlay_cursor (dispatched a1294129052413c1a); game fast path overlay_clear still global.
