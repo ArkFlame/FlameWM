@@ -78,11 +78,13 @@ pub fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
 }
 
 /// Same answer as `Path::is_dir`, but a hung mount reads as "not a directory" after the deadline.
+#[must_use]
 pub fn is_dir(path: &Path) -> bool {
     metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// Same answer as `Path::is_file`, bounded like `is_dir`.
+#[must_use]
 pub fn is_file(path: &Path) -> bool {
     metadata(path).is_ok_and(|meta| meta.is_file())
 }

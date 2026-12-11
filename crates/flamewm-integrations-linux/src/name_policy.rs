@@ -1,9 +1,9 @@
-//! Shared policy for well-known D-Bus names FlameWM provides as the session desktop.
+//! Shared policy for well-known D-Bus names `FlameWM` provides as the session desktop.
 //!
 //! A desktop-owned server may replace a stale owner of its own name; a desktop that merely happens
 //! to see another server must not steal a name. Lingmo's notification server registers with
 //! `ReplaceExistingService` (`.vendor/LingmoOS-main/core/notificationd/notificationserver.cpp:32`,
-//! read-only reference). FlameWM applies the same idea only when the session identifies FlameWM.
+//! read-only reference). `FlameWM` applies the same idea only when the session identifies `FlameWM`.
 
 /// `DBUS_NAME_FLAG_ALLOW_REPLACEMENT`.
 pub const NAME_ALLOW_REPLACEMENT: u32 = 0x1;
@@ -12,7 +12,7 @@ pub const NAME_REPLACE_EXISTING: u32 = 0x2;
 /// `DBUS_NAME_FLAG_DO_NOT_QUEUE`.
 pub const NAME_DO_NOT_QUEUE: u32 = 0x4;
 
-/// How to request a well-known name owned by FlameWM's shell.
+/// How to request a well-known name owned by `FlameWM`'s shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameRequestPolicy {
     /// We are the session desktop: take over a stale owner and let a newer desktop replace us.
@@ -22,7 +22,7 @@ pub enum NameRequestPolicy {
 }
 
 impl NameRequestPolicy {
-    /// RequestName flags for this policy.
+    /// `RequestName` flags for this policy.
     #[must_use]
     pub const fn flags(self) -> u32 {
         match self {
@@ -34,7 +34,7 @@ impl NameRequestPolicy {
 
 /// Pure identity check for one `XDG_CURRENT_DESKTOP`/`DESKTOP_SESSION` value.
 ///
-/// Both variables may hold a colon-separated list; any FlameWM entry makes us the session desktop.
+/// Both variables may hold a colon-separated list; any `FlameWM` entry makes us the session desktop.
 #[must_use]
 pub fn is_flamewm_desktop(value: Option<&str>) -> bool {
     value.is_some_and(|text| {

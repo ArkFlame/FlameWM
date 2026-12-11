@@ -46,7 +46,7 @@ enum Step {
     Reserve,
 }
 
-/// XFixes reports `owner=None` when a selection vanishes, but a server may also report the
+/// `XFixes` reports `owner=None` when a selection vanishes, but a server may also report the
 /// destroyed/closing window itself in `owner`. Only a genuinely different live window is a new
 /// owner; the vanished window must still resolve to `Reserve`.
 fn step(note: &SelectionNotifyEvent) -> Step {

@@ -52,9 +52,9 @@ impl<K: Clone + Eq + Hash, V> BoundedLru<K, V> {
     /// Reads a value and refreshes its recency, or `None` on a miss.
     pub fn get(&mut self, key: &K) -> Option<&V> {
         let stamp = self.stamp();
-        match self.entries.get_mut(key) {
-            Some(entry) => entry.1 = stamp,
-            None => return None,
+        {
+            let entry = self.entries.get_mut(key)?;
+            entry.1 = stamp
         }
         self.order.push_back((key.clone(), stamp));
         self.compact();

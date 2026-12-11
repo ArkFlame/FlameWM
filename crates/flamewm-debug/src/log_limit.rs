@@ -40,7 +40,7 @@ struct Cached {
 
 thread_local! {
     static QUIET: RefCell<HashMap<&'static str, Cached>> = RefCell::new(HashMap::new());
-    static LOCAL_EMITS: Cell<u64> = Cell::new(0);
+    static LOCAL_EMITS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// `Some(n)` when this occurrence should print, with `n` repeats suppressed since the last print;
@@ -112,7 +112,7 @@ pub fn emit(key: &'static str, message: std::fmt::Arguments<'_>) {
         emits.set(tick.wrapping_add(1));
         tick
     });
-    match admit_cached(key, tick % REFRESH_EMITS == 0, || Instant::now()) {
+    match admit_cached(key, tick.is_multiple_of(REFRESH_EMITS), Instant::now) {
         Some(0) => eprintln!("{message}"),
         Some(suppressed) => eprintln!("{message} (+{suppressed} repeats suppressed)"),
         None => {}

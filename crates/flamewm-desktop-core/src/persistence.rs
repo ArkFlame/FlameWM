@@ -76,9 +76,7 @@ impl LayoutWriter {
     /// When the pending state must be written; `None` when nothing is pending.
     fn due_at(&self) -> Option<Instant> {
         let since = self.pending_since?;
-        if self.pending.is_none() {
-            return None;
-        }
+        self.pending.as_ref()?;
         if let Some(retry) = self.retry_after {
             return Some(retry);
         }
@@ -219,7 +217,7 @@ fn flush_worker() {
     let mut cache = lock_writers();
     loop {
         let now = Instant::now();
-        match cache.values().filter_map(|writer| writer.due_at()).min() {
+        match cache.values().filter_map(LayoutWriter::due_at).min() {
             None => cache = wait_flush(cache, None),
             Some(due) if due > now => cache = wait_flush(cache, Some(due - now)),
             Some(_) => {

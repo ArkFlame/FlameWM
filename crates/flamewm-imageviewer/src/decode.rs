@@ -150,7 +150,7 @@ fn declared_dimensions(bytes: &[u8], format: ImageSourceFormat) -> Option<(u64, 
             None
         }
         ImageSourceFormat::Webp => {
-            if bytes.len() < 20 || &bytes[..4] != &b"RIFF"[..] || &bytes[8..12] != &b"WEBP"[..] {
+            if bytes.len() < 20 || bytes[..4] != b"RIFF"[..] || bytes[8..12] != b"WEBP"[..] {
                 return None;
             }
             let mut pos = 12usize;
@@ -937,7 +937,7 @@ mod tests {
     fn missing_file_returns_an_error() {
         let missing = fixture("this-image-does-not-exist.png");
         let error = decode_file(&missing).expect_err("missing file is rejected");
-        assert!(!error.is_empty());
+        assert_ne!(error, "");
     }
 
     #[test]

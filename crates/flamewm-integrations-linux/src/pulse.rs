@@ -656,12 +656,11 @@ fn mark_disconnected(
         controller.next_reconnect_delay_ms()
     };
     emit_snapshot(controller, on_snapshot);
-    match retry_delay {
-        Some(delay) => restart_timer(timer, Duration::from_millis(delay)),
-        None => {
-            let delay = lock(controller).next_slow_retry_delay_ms();
-            restart_timer(timer, Duration::from_millis(delay));
-        }
+    if let Some(delay) = retry_delay {
+        restart_timer(timer, Duration::from_millis(delay))
+    } else {
+        let delay = lock(controller).next_slow_retry_delay_ms();
+        restart_timer(timer, Duration::from_millis(delay));
     }
 }
 

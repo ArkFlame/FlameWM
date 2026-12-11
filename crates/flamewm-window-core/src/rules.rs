@@ -10,15 +10,15 @@
 //! so a rule with no matchers is an explicit catch-all. Text matchers are case-sensitive and use one
 //! of three modes:
 //!
-//! - [`TextMode::Exact`]: the whole text equals the pattern (KWin `ExactMatch`).
-//! - [`TextMode::Substring`]: the text contains the pattern (KWin `SubstringMatch`).
-//! - [`TextMode::Glob`]: `*` and `?` wildcards, no regular expressions. This replaces KWin's
-//!   `RegExpMatch`, which FlameWM does not port (see `flamewm_api::rules::glob_matches`).
+//! - [`TextMode::Exact`]: the whole text equals the pattern (`KWin` `ExactMatch`).
+//! - [`TextMode::Substring`]: the text contains the pattern (`KWin` `SubstringMatch`).
+//! - [`TextMode::Glob`]: `*` and `?` wildcards, no regular expressions. This replaces `KWin`'s
+//!   `RegExpMatch`, which `FlameWM` does not port (see `flamewm_api::rules::glob_matches`).
 //!
 //! # Precedence
 //!
-//! Every matching rule is kept in declaration order (KWin `RuleBook::find`). For each action field,
-//! the first matching rule that mentions the field decides it (KWin `WindowRules::check*`):
+//! Every matching rule is kept in declaration order (`KWin` `RuleBook::find`). For each action field,
+//! the first matching rule that mentions the field decides it (`KWin` `WindowRules::check*`):
 //!
 //! - [`Set::Force`] sets the value and stops.
 //! - [`Set::Apply`] sets the value only when resolving at creation (`init`), and stops either way.
@@ -55,7 +55,7 @@ impl TextMatch {
     }
 }
 
-/// Window type, as KWin's `WindowType` names the EWMH `_NET_WM_WINDOW_TYPE_*` atoms.
+/// Window type, as `KWin`'s `WindowType` names the EWMH `_NET_WM_WINDOW_TYPE_*` atoms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowType {
     Normal,
@@ -76,7 +76,7 @@ pub enum WindowType {
 
 impl WindowType {
     /// Maps a `_NET_WM_WINDOW_TYPE_*` atom name. Unknown or absent names become
-    /// [`WindowType::Normal`], as KWin's `matchType` treats `Unknown` as `Normal`.
+    /// [`WindowType::Normal`], as `KWin`'s `matchType` treats `Unknown` as `Normal`.
     #[must_use]
     pub fn from_net_atom(atom: &str) -> Self {
         match atom {
@@ -99,7 +99,7 @@ impl WindowType {
 }
 
 /// What the window looks like to the matcher. `role` is empty when the window has none, the same
-/// as KWin's empty `windowRole()` QString.
+/// as `KWin`'s empty `windowRole()` `QString`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowFacts<'a> {
     pub app_id: &'a str,
@@ -118,48 +118,48 @@ pub struct WindowMatcher {
     pub class: Option<TextMatch>,
     pub title: Option<TextMatch>,
     pub role: Option<TextMatch>,
-    /// Empty means any type. Otherwise the window type must be one of these (KWin's `types` mask).
+    /// Empty means any type. Otherwise the window type must be one of these (`KWin`'s `types` mask).
     pub window_types: Vec<WindowType>,
-    /// `Some(true)` requires a transient parent, `Some(false)` requires none (KWin `ExactBoolMatch`).
+    /// `Some(true)` requires a transient parent, `Some(false)` requires none (`KWin` `ExactBoolMatch`).
     pub transient: Option<bool>,
 }
 
 impl WindowMatcher {
     #[must_use]
     pub fn matches(&self, facts: &WindowFacts<'_>) -> bool {
-        if let Some(app_id) = &self.app_id {
-            if !app_id.matches(facts.app_id) {
-                return false;
-            }
+        if let Some(app_id) = &self.app_id
+            && !app_id.matches(facts.app_id)
+        {
+            return false;
         }
-        if let Some(class) = &self.class {
-            if !class.matches(facts.class) {
-                return false;
-            }
+        if let Some(class) = &self.class
+            && !class.matches(facts.class)
+        {
+            return false;
         }
-        if let Some(title) = &self.title {
-            if !title.matches(facts.title) {
-                return false;
-            }
+        if let Some(title) = &self.title
+            && !title.matches(facts.title)
+        {
+            return false;
         }
-        if let Some(role) = &self.role {
-            if !role.matches(facts.role) {
-                return false;
-            }
+        if let Some(role) = &self.role
+            && !role.matches(facts.role)
+        {
+            return false;
         }
         if !self.window_types.is_empty() && !self.window_types.contains(&facts.window_type) {
             return false;
         }
-        if let Some(transient) = self.transient {
-            if transient != facts.transient {
-                return false;
-            }
+        if let Some(transient) = self.transient
+            && transient != facts.transient
+        {
+            return false;
         }
         true
     }
 }
 
-/// One action setting, with its policy (KWin `SetRule` / `ForceRule`).
+/// One action setting, with its policy (`KWin` `SetRule` / `ForceRule`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Set<T> {
     Force(T),
@@ -189,7 +189,7 @@ pub struct Resolved {
     pub size: Option<Size>,
 }
 
-/// Every rule whose matcher holds, in declaration order (KWin `RuleBook::find`).
+/// Every rule whose matcher holds, in declaration order (`KWin` `RuleBook::find`).
 pub fn find_matching<'a>(
     rules: &'a [WindowRule],
     facts: WindowFacts<'a>,

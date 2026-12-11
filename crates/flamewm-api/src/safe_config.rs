@@ -75,6 +75,7 @@ pub fn now_epoch_secs() -> u64 {
 ///
 /// `attempt` disambiguates same-second collisions without overwriting an earlier quarantine.
 /// Pure: no filesystem access.
+#[must_use]
 pub fn corrupt_name(path: &Path, epoch_secs: u64, attempt: u16) -> Option<PathBuf> {
     let stem = path.file_stem()?;
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
@@ -159,6 +160,7 @@ fn prune_quarantine(path: &Path) {
 }
 
 /// Quarantine an unusable file and print the one stderr notice. Returns the notice text.
+#[must_use]
 pub fn quarantine_and_warn(path: &Path, cause: &str, blast_radius: &str) -> String {
     let preserved = match quarantine(path, now_epoch_secs()) {
         Ok(backup) => format!("preserved at {}", backup.display()),
@@ -182,13 +184,14 @@ pub fn load_or_default<T: Default, E>(
     blast_radius: &str,
 ) -> T {
     match read_text(path) {
-        Ok(text) => match parse(&text) {
-            Ok(value) => value,
-            Err(_) => {
+        Ok(text) => {
+            if let Ok(value) = parse(&text) {
+                value
+            } else {
                 quarantine_and_warn(path, "unparsable", blast_radius);
                 T::default()
             }
-        },
+        }
         Err(ReadFailure::NotFound) => T::default(),
         Err(failure) => {
             quarantine_and_warn(path, failure_reason(failure), blast_radius);

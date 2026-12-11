@@ -133,10 +133,10 @@ impl RuntimeDocument {
     /// padding applies again; `Some(0.0)` is an explicit zero. Changes layout, so it touches the
     /// whole tree like the corner radius does. Equal values keep the revision.
     pub fn set_padding_px(&mut self, id: &str, padding: Option<f32>) -> Result<(), String> {
-        if let Some(px) = padding {
-            if !px.is_finite() || px < 0.0 {
-                return Err("runtime padding must be finite and non-negative".to_string());
-            }
+        if let Some(px) = padding
+            && (!px.is_finite() || px < 0.0)
+        {
+            return Err("runtime padding must be finite and non-negative".to_string());
         }
         let index = self.require_node(id)?;
         let value = padding.map(|px| Edges {

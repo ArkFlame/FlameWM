@@ -924,7 +924,7 @@ pub(crate) fn task_label<'a>(
 /// Borrowed app-id -> display-name index for one projection. The first
 /// duplicate wins, matching the order of the previous linear lookup.
 #[must_use]
-pub(crate) fn app_name_index<'a>(snapshot: &'a ShellSnapshot) -> HashMap<&'a str, &'a str> {
+pub(crate) fn app_name_index(snapshot: &ShellSnapshot) -> HashMap<&str, &str> {
     let mut index = HashMap::with_capacity(snapshot.applications.len());
     for application in &snapshot.applications {
         index
@@ -993,7 +993,7 @@ pub(crate) fn task_slot_split(total: usize, activities: bool, capacity: usize) -
 
 /// Cached `+N` labels for the counts seen in practice. Rare larger counts are
 /// rendered into a caller-owned stack buffer, so no projection allocates one.
-fn overflow_label<'a>(overflow: usize, buffer: &'a mut [u8; 24]) -> &'a str {
+fn overflow_label(overflow: usize, buffer: &mut [u8; 24]) -> &str {
     static LABELS: OnceLock<Vec<String>> = OnceLock::new();
     let labels = LABELS.get_or_init(|| (0..=64).map(|count| format!("+{count}")).collect());
     if let Some(label) = labels.get(overflow) {

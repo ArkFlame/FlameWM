@@ -46,7 +46,7 @@
 //! # Matching order
 //!
 //! Rules are evaluated in declaration order and the **first** rule that matches wins
-//! ([`resolve_monitor_rule`]; window rules resolve in `flamewm_window_core::rules`, which KWin's
+//! ([`resolve_monitor_rule`]; window rules resolve in `flamewm_window_core::rules`, which `KWin`'s
 //! precedence per field). Put the most specific rules first and any
 //! catch-all last. A rule with no matchers matches every candidate, which makes it an explicit
 //! default.
@@ -103,11 +103,11 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextMode {
-    /// The whole text equals the pattern (KWin `ExactMatch`).
+    /// The whole text equals the pattern (`KWin` `ExactMatch`).
     Exact,
-    /// The text contains the pattern, wildcards are literal (KWin `SubstringMatch`).
+    /// The text contains the pattern, wildcards are literal (`KWin` `SubstringMatch`).
     Substring,
-    /// `*` and `?` wildcards, see [`glob_matches`] (replaces KWin's `RegExpMatch`).
+    /// `*` and `?` wildcards, see [`glob_matches`] (replaces `KWin`'s `RegExpMatch`).
     #[default]
     Glob,
 }
@@ -145,7 +145,7 @@ pub enum WindowTypeSpec {
     Desktop,
 }
 
-/// How a rule's actions take effect (KWin `Force`, `Apply`, `DontAffect`).
+/// How a rule's actions take effect (`KWin` `Force`, `Apply`, `DontAffect`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SetPolicy {

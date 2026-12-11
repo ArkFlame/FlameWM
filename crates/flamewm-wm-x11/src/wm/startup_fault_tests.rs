@@ -7,11 +7,11 @@ use super::{
     randr_event_fault, second_wm_fault,
 };
 use super::{ExtensionQuery, is_destroyed_window_race, optional_extension_fault, renderer_fault};
+use crate::display::{empty_randr_resources, randr_resource_fault};
 use crate::startup_failure::{
     connect_cause, shortcut_grab_notice, startup_failure_line, startup_failure_report,
     startup_stage, startup_stage_timing_line,
 };
-use crate::{empty_randr_resources, randr_resource_fault};
 use x11rb::errors::ReplyOrIdError;
 use x11rb::x11_utils::X11Error;
 

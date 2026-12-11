@@ -57,6 +57,7 @@ fn report(notice: &str) -> String {
 /// non-UTF-8 or unparsable
 /// file is quarantined to `settings.corrupt-<epoch>` and reported once; defaults are used instead.
 /// This function never returns an `Err`, so a bad file or a read-only home cannot abort startup.
+#[must_use]
 pub fn load_settings(path: &Path, epoch_secs: u64) -> LoadOutcome {
     let defaults = ProductSettings::default();
     match decode_read(read_bounded(path)) {

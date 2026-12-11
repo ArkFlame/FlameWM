@@ -26,6 +26,7 @@ pub enum FollowMode {
 
 impl FollowMode {
     /// Parses the `zoomFollowMode` value. Unknown text is `None`, so the caller keeps the default.
+    #[must_use]
     pub fn from_setting(text: &str) -> Option<Self> {
         match text {
             "proportional" => Some(Self::Proportional),
@@ -46,6 +47,7 @@ pub struct Viewport {
 }
 
 /// The zoom level after a zoom shortcut, or `None` when `action` is not a zoom action.
+#[must_use]
 pub fn after_action(zoom: f64, action: &str) -> Option<f64> {
     match action {
         ACTION_ZOOM_IN => Some((zoom + STEP).min(ZOOM_LEVEL_MAX)),
@@ -58,6 +60,7 @@ pub fn after_action(zoom: f64, action: &str) -> Option<f64> {
 /// The source rectangle for `zoom` following `pointer`, in physical pixels of a `size` output.
 /// `previous` is the last origin: `Push` holds it, and `None` (first frame or after a zoom change)
 /// centres on the pointer. At zoom 1 it is the whole output, and it never leaves the output.
+#[must_use]
 pub fn viewport(
     mode: FollowMode,
     size: (f64, f64),

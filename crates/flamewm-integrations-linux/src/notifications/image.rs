@@ -206,10 +206,10 @@ impl ImageWorker {
             let Some(active) = notifications.get_mut(&result.id) else {
                 continue;
             };
-            if !active
+            if active
                 .image_ticket
                 .as_ref()
-                .is_some_and(|ticket| result.ticket.as_ptr() == Arc::as_ptr(ticket))
+                .is_none_or(|ticket| result.ticket.as_ptr() != Arc::as_ptr(ticket))
             {
                 continue;
             }

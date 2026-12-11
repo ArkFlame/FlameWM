@@ -95,10 +95,10 @@ impl StageTimingTable {
 /// replacing any older rotated copy, so this record starts a fresh bounded log. Failure to write
 /// is returned to the caller, never raised as a panic.
 pub fn append_record(path: &Path, record: &FailureRecord) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
     rotate_if_oversized(path)?;
     let mut file = open_log_no_follow(path)?;
@@ -154,7 +154,7 @@ fn rotate_if_oversized(path: &Path) -> io::Result<()> {
 thread_local! {
     /// Subsystem whose panic boundary is active on this thread; the hook reads it while the
     /// panicking thread is still unwinding.
-    static CURRENT_SUBSYSTEM: RefCell<Option<String>> = RefCell::new(None);
+    static CURRENT_SUBSYSTEM: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 static HOOK_INSTALLED: Once = Once::new();

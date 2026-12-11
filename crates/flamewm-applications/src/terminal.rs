@@ -276,7 +276,7 @@ fn cached_resolve_terminal(
     path_var: Option<&OsStr>,
     exe_dir: Option<&Path>,
 ) -> Option<String> {
-    let mut guard = terminal_cache();
+    let guard = terminal_cache();
     let forced = guard.forced_stale;
     let suspect = match guard.key.as_ref() {
         Some(cached_key)

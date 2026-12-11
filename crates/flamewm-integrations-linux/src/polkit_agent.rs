@@ -640,7 +640,7 @@ fn is_authority_request(message: &Message) -> bool {
     message.msg_type() == MessageType::MethodCall
         && message
             .interface()
-            .is_some_and(|iface| iface.to_string() == AGENT_IFACE)
+            .is_some_and(|iface| iface == AGENT_IFACE)
         && message
             .member()
             .is_some_and(|member| matches!(member.to_string().as_str(), BEGIN | CANCEL))

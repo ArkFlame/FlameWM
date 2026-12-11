@@ -2,7 +2,7 @@
 //!
 //! Split from `lib.rs`: the facade keeps connection state, window snapshots,
 //! workspace generation, and the window/workspace/input/session/shortcut ports.
-//! This module owns RandR display snapshots, mode transactions, and the shell
+//! This module owns `RandR` display snapshots, mode transactions, and the shell
 //! ports the X11 adapter does not own. `use super::*` keeps the existing
 //! `X11Desktop` helpers and imports in scope; no behaviour or visual result changes.
 
@@ -71,7 +71,7 @@ impl WorkAreaPort for X11Desktop {
     fn request_recompute(&mut self) {}
 }
 
-/// Pure: RandR resources failed, so output geometry falls back to the root window.
+/// Pure: `RandR` resources failed, so output geometry falls back to the root window.
 pub(crate) fn randr_resource_fault(error: String) -> crate::wm::StartupFault {
     crate::wm::StartupFault {
         stage: "randr-resources",
@@ -82,7 +82,7 @@ pub(crate) fn randr_resource_fault(error: String) -> crate::wm::StartupFault {
     }
 }
 
-/// Pure: values used when RandR resources are unavailable (no timestamp, no
+/// Pure: values used when `RandR` resources are unavailable (no timestamp, no
 /// outputs, no modes), so the single root-output fallback supplies geometry.
 pub(crate) fn empty_randr_resources() -> (u32, Vec<u32>, Vec<randr::ModeInfo>) {
     (0, Vec::new(), Vec::new())
@@ -105,7 +105,7 @@ impl DisplayPort for X11Desktop {
             .conn
             .randr_get_screen_resources_current(self.root)
             .map_err(ReplyError::from)
-            .and_then(|cookie| cookie.reply());
+            .and_then(x11rb::cookie::Cookie::reply);
         if let Err(error) = &resources {
             eprintln!("{}", randr_resource_fault(error.to_string()).message);
         }

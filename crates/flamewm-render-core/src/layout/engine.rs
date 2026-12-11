@@ -109,7 +109,7 @@ impl<'a> Engine<'a> {
         let inner_w = box_w.max(style.padding.horizontal()) - style.padding.horizontal();
         let inner_h =
             explicit_h.unwrap_or(avail_h).max(style.padding.vertical()) - style.padding.vertical();
-        let (content_w, content_h) = self.flow_extent(index, &style, inner_w, inner_h);
+        let (content_w, content_h) = self.flow_extent(index, style, inner_w, inner_h);
 
         let width = explicit_w.unwrap_or(content_w + style.padding.horizontal());
         let height = explicit_h.unwrap_or(content_h + style.padding.vertical());

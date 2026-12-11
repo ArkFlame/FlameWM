@@ -136,7 +136,7 @@ pub fn project_panel_geometry(
         .iter()
         .enumerate()
     {
-        document.visible(*id, index < rendered)?;
+        document.visible(id, index < rendered)?;
     }
     crate::projection::project_task_slots_extent(
         document,

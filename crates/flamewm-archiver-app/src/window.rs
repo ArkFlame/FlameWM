@@ -350,10 +350,10 @@ pub fn run(start: Start) -> Result<(), String> {
     std::thread::Builder::new()
         .name("flamewm-archiver-settings".into())
         .spawn(move || {
-            if let Some(snapshot) = initial_settings() {
-                if settings_tx.send(Reply::Settings(snapshot)).is_ok() {
-                    let _ = settings_wake.write(&[1]);
-                }
+            if let Some(snapshot) = initial_settings()
+                && settings_tx.send(Reply::Settings(snapshot)).is_ok()
+            {
+                let _ = settings_wake.write(&[1]);
             }
         })
         .map_err(|error| error.to_string())?;

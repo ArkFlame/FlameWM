@@ -53,6 +53,7 @@ pub fn window_geometry_aux(geometry: Rect) -> FlameResult<ConfigureWindowAux> {
 }
 
 /// The EWMH `_NET_WM_STATE_*` atom name a [`WindowFeature`] toggles; one owner for both `X11Desktop`s.
+#[must_use]
 pub fn window_feature_atom(feature: WindowFeature) -> &'static str {
     match feature {
         WindowFeature::Sticky => "_NET_WM_STATE_STICKY",

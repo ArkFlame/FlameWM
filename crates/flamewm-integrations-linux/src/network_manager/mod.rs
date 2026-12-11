@@ -229,7 +229,7 @@ pub struct NetworkManagerProvider {
     vpn_profiles: BTreeMap<String, vpn::VpnProfile>,
     /// UUIDs of active connections, filled from the root `ActiveConnections` probe.
     vpn_active: BTreeSet<String>,
-    /// The NetworkManager daemon's unique name. Only it may call the SecretAgent object.
+    /// The `NetworkManager` daemon's unique name. Only it may call the `SecretAgent` object.
     secret_agent_owner: crate::sender_pin::OwnerPin,
 }
 

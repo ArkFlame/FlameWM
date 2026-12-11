@@ -71,6 +71,7 @@ impl ShortcutService {
         self.revision
     }
 
+    #[must_use]
     pub fn snapshot(&self) -> ShortcutSnapshot {
         ShortcutSnapshot {
             revision: self.revision,

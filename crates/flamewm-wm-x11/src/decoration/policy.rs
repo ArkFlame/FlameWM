@@ -1,6 +1,6 @@
 //! Pure decoration-policy decision (no X calls, no rendering).
 //!
-//! Signals, in precedence order (mirrors KWin's X11 path, `.vendor/kwin-master`
+//! Signals, in precedence order (mirrors `KWin`'s X11 path, `.vendor/kwin-master`
 //! `X11Window::getMotifHints` and `isClientSideDecorated`):
 //! 1. override-redirect, or a menu/tooltip/desktop/dock kind: no Flame frame.
 //! 2. `_MOTIF_WM_HINTS` with the decorations flag and `decorations == 0`: no

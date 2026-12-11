@@ -19,7 +19,7 @@ use crate::{err, intern, next_event};
 
 const TICK_PROPERTY: &str = "_FLAMEWM_CLIPBOARD_TIME";
 const MAX_CHUNK: usize = 64 * 1024;
-/// Time allowed for the server timestamp round trip and the SetSelectionOwner check. A server that
+/// Time allowed for the server timestamp round trip and the `SetSelectionOwner` check. A server that
 /// never answers fails the claim instead of hanging the caller.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -34,10 +34,10 @@ pub(crate) fn spawn(
         .name("flamewm-clipboard-owner".into())
         .spawn(move || {
             // Report a post-readiness failure once: no caller remains to see it.
-            if let Err(error) = run(display.as_deref(), selection, payloads, &ready_tx) {
-                if ready_tx.send(Err(error.clone())).is_err() {
-                    eprintln!("flamewm: clipboard owner stopped: {error}");
-                }
+            if let Err(error) = run(display.as_deref(), selection, payloads, &ready_tx)
+                && ready_tx.send(Err(error.clone())).is_err()
+            {
+                eprintln!("flamewm: clipboard owner stopped: {error}");
             }
         })
         .map_err(err)?;

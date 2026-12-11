@@ -18,7 +18,7 @@ type Run = (u32, u32, f32);
 thread_local! {
     /// One row's run list, reused by every rounded fill on the display thread instead of
     /// allocating a fresh `Vec` per fill.
-    static ROW_RUNS: std::cell::RefCell<Vec<Run>> = std::cell::RefCell::new(Vec::new());
+    static ROW_RUNS: std::cell::RefCell<Vec<Run>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Fills a device-pixel rect with a solid color through the pinned backend.
@@ -284,11 +284,11 @@ pub(crate) unsafe fn fill_rounded_rect(
         let mut runs = scratch.borrow_mut();
         for row in 0..radius {
             let bottom_row = height - 1 - row;
-            fill_row_runs_into(&mut *runs, width, height, radius, row);
+            fill_row_runs_into(&mut runs, width, height, radius, row);
             // SAFETY: validated inputs above.
             unsafe { paint_runs(backend, (x, y), row, runs.as_slice(), color)? };
             if bottom_row != row {
-                fill_row_runs_into(&mut *runs, width, height, radius, bottom_row);
+                fill_row_runs_into(&mut runs, width, height, radius, bottom_row);
                 // SAFETY: validated inputs above.
                 unsafe { paint_runs(backend, (x, y), bottom_row, runs.as_slice(), color)? };
             }

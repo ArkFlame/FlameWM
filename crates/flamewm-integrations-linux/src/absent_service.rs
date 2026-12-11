@@ -25,6 +25,7 @@ impl AbsentRetry {
     pub const PORTAL: Self = Self::new(20, 2_000, 3);
 
     /// Build a policy with a base delay, a per-wait cap and a fixed number of retries.
+    #[must_use]
     pub const fn new(base_ms: u64, cap_ms: u64, retries: u8) -> Self {
         Self {
             base_ms,
@@ -48,6 +49,7 @@ impl AbsentRetry {
     }
 
     /// How many waits have been issued; useful to diagnostics and tests.
+    #[must_use]
     pub const fn used(&self) -> u8 {
         self.used
     }

@@ -1,5 +1,5 @@
 //! Pins an exported agent object to the unique bus name that owns the well-known service it talks
-//! to (polkit, BlueZ, NetworkManager). Only that owner may call the agent; any other sender gets
+//! to (polkit, `BlueZ`, `NetworkManager`). Only that owner may call the agent; any other sender gets
 //! `org.freedesktop.DBus.Error.AccessDenied` and the call has no effect.
 //!
 //! The owner is resolved with a bounded `GetNameOwner` on the same connection. A failed lookup

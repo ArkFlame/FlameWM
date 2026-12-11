@@ -9,7 +9,7 @@ mod helper;
 mod status;
 
 pub use backend::apply_render_backend_setting;
-pub use classifier::{GPU_ENV, render_acceleration, set_render_acceleration};
+pub use classifier::{render_acceleration, set_render_acceleration};
 pub use device::release_if_stale;
 pub use fallback::{blur_rgba, fill_rounded_rect, paint_batch, stroke_rounded_rect};
 pub use helper::serve_gpu_helper;

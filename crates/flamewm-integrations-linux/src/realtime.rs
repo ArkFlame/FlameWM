@@ -1,12 +1,12 @@
-//! Scheduling priority of the FlameWM shell, modelled on KWin.
+//! Scheduling priority of the `FlameWM` shell, modelled on `KWin`.
 //!
 //! The shell's main thread (compositor and libinput) asks for, in order: real-time scheduling
-//! through RealtimeKit (`MakeThreadRealtime`), a high-priority nice value through RealtimeKit
+//! through `RealtimeKit` (`MakeThreadRealtime`), a high-priority nice value through `RealtimeKit`
 //! (`MakeThreadHighPriority`), then a direct `setpriority` when `RLIMIT_NICE` allows it. Each rung
 //! degrades to the next and the last one is `Denied`: startup never fails for a refused rung, and
 //! the outcome is reported in one line by [`Boost::line`].
 //!
-//! Real-time is granted to the shell's main thread only. RealtimeKit applies `SCHED_RESET_ON_FORK`
+//! Real-time is granted to the shell's main thread only. `RealtimeKit` applies `SCHED_RESET_ON_FORK`
 //! and its own `RLIMIT_RTTIME` watchdog, and the priority is low, so a runaway thread cannot starve
 //! the machine. Children are not boosted: [`reset_child_priority`] puts every launched program back
 //! at nice 0 and `oom_score_adj` 0 before `exec`. Only the shell keeps the boost and the OOM shield.
@@ -24,7 +24,7 @@ const RTKIT_PATH: &str = "/org/freedesktop/RealtimeKit1";
 const RTKIT_IFACE: &str = "org.freedesktop.RealtimeKit1";
 const RTKIT_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// `SCHED_RR` priority asked of RealtimeKit. Deliberately low: it only has to beat ordinary work.
+/// `SCHED_RR` priority asked of `RealtimeKit`. Deliberately low: it only has to beat ordinary work.
 pub const REALTIME_PRIORITY: u32 = 5;
 /// Nice value asked for when real-time is refused. A boost, not a real-time class.
 pub const SHELL_NICE: i32 = -10;
@@ -42,9 +42,10 @@ pub enum Rung {
 
 /// Pure ladder: which rung the shell gets from what each attempt reported.
 ///
-/// `realtime_ok` is RealtimeKit's `MakeThreadRealtime` answer, `high_ok` its
+/// `realtime_ok` is `RealtimeKit`'s `MakeThreadRealtime` answer, `high_ok` its
 /// `MakeThreadHighPriority` answer (asked only when real-time was refused), `direct_nice_ok` whether
 /// `RLIMIT_NICE` lets this process set [`SHELL_NICE`] itself.
+#[must_use]
 pub const fn choose_rung(realtime_ok: bool, high_ok: bool, direct_nice_ok: bool) -> Rung {
     if realtime_ok {
         Rung::Realtime
@@ -59,6 +60,7 @@ pub const fn choose_rung(realtime_ok: bool, high_ok: bool, direct_nice_ok: bool)
 
 /// Lowest nice value the process may set, from the `RLIMIT_NICE` soft limit (`20 - limit`, the
 /// kernel's encoding). `None` is unlimited.
+#[must_use]
 pub fn nice_floor(soft_limit: Option<u64>) -> i32 {
     match soft_limit {
         None => -20,
@@ -70,6 +72,7 @@ pub fn nice_floor(soft_limit: Option<u64>) -> i32 {
 }
 
 /// Whether a soft `RLIMIT_NICE` lets the process reach `target`.
+#[must_use]
 pub fn can_reach_nice(target: i32, soft_limit: Option<u64>) -> bool {
     target >= nice_floor(soft_limit)
 }
@@ -84,6 +87,7 @@ pub struct Boost {
 
 impl Boost {
     /// The single startup line: what was granted, so a sluggish session can be diagnosed from the log.
+    #[must_use]
     pub fn line(self) -> String {
         let grant = match self.rung {
             Rung::Realtime => format!("realtime SCHED_RR prio={REALTIME_PRIORITY}"),
@@ -100,7 +104,7 @@ impl Boost {
     }
 }
 
-/// Asks RealtimeKit for one thread priority over the system bus. `false` on any refusal or error.
+/// Asks `RealtimeKit` for one thread priority over the system bus. `false` on any refusal or error.
 fn rtkit_grant(pump: &BusPump, method: &str, tid: u64, arg: RtkitArg) -> bool {
     let Ok(message) = Message::new_method_call(RTKIT_DEST, RTKIT_PATH, RTKIT_IFACE, method) else {
         return false;
@@ -112,7 +116,7 @@ fn rtkit_grant(pump: &BusPump, method: &str, tid: u64, arg: RtkitArg) -> bool {
     pump.call(message, RTKIT_TIMEOUT).is_ok()
 }
 
-/// The argument type each RealtimeKit method takes: `t`+`u` for real-time, `t`+`i` for nice.
+/// The argument type each `RealtimeKit` method takes: `t`+`u` for real-time, `t`+`i` for nice.
 enum RtkitArg {
     Realtime(u32),
     Nice(i32),
@@ -120,6 +124,7 @@ enum RtkitArg {
 
 /// Boosts the calling thread along the ladder and sets the OOM shield. Never fails: every refusal
 /// is a rung, not an error. Call once, from the shell's main thread, before the event loop runs.
+#[must_use]
 pub fn boost_shell_thread() -> Boost {
     let tid = u64::try_from(gettid().as_raw_nonzero().get()).unwrap_or(0);
     let pump = BusPump::connect(BusKind::System).ok();
@@ -196,22 +201,23 @@ pub fn reset_child_priority(pid: u32) -> io::Result<()> {
     let nice =
         nice_from_stat(&stat).ok_or_else(|| io::Error::other("child stat has no nice field"))?;
     let mut refusal = None;
-    if nice != 0 {
-        if let Err(error) = setpriority_process(Some(raw), 0) {
-            refusal = Some(io::Error::from(error));
-        }
+    if nice != 0
+        && let Err(error) = setpriority_process(Some(raw), 0)
+    {
+        refusal = Some(io::Error::from(error));
     }
     let oom = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"))?;
-    if oom.trim() != "0" {
-        if let Err(error) = std::fs::write(format!("/proc/{pid}/oom_score_adj"), "0\n") {
-            refusal.get_or_insert(error);
-        }
+    if oom.trim() != "0"
+        && let Err(error) = std::fs::write(format!("/proc/{pid}/oom_score_adj"), "0\n")
+    {
+        refusal.get_or_insert(error);
     }
     refusal.map_or(Ok(()), Err)
 }
 
 /// The `nice` value (field 19) of a `/proc/<pid>/stat` line. The command name may contain spaces
 /// and parentheses, so parsing starts after the last `)`.
+#[must_use]
 pub fn nice_from_stat(stat: &str) -> Option<i32> {
     let after_comm = &stat[stat.rfind(')')? + 1..];
     // Token 0 after `)` is the state (field 3), so `nice` (field 19) is token 16.

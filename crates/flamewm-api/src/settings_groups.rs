@@ -275,8 +275,7 @@ static GROUP_SWITCH_LOOKUP: &[(&str, &str)] = &[
 pub fn is_group_custom(snapshot: &SettingsSnapshot, group: &str) -> bool {
     GROUP_SWITCH_LOOKUP
         .binary_search_by(|(name, _)| (*name).cmp(group))
-        .ok()
-        .is_some_and(|index| switch_on(snapshot, GROUP_SWITCH_LOOKUP[index].1))
+        .is_ok_and(|index| switch_on(snapshot, GROUP_SWITCH_LOOKUP[index].1))
 }
 
 fn switch_on(snapshot: &SettingsSnapshot, switch: &str) -> bool {

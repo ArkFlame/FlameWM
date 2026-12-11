@@ -90,10 +90,10 @@ pub fn user_name_for_uid(uid: u32) -> Option<String> {
 /// The chown target is the current login name, not `$USER`: sudo sets that variable to `root`.
 #[must_use]
 pub fn foreign_message(path: &Path, owner_uid: u32) -> String {
-    let target = current_uid()
-        .and_then(user_name_for_uid)
-        .map(|name| shell_quote(Path::new(&name)))
-        .unwrap_or_else(|| "\"$USER\"".to_owned());
+    let target = current_uid().and_then(user_name_for_uid).map_or_else(
+        || "\"$USER\"".to_owned(),
+        |name| shell_quote(Path::new(&name)),
+    );
     format!(
         "Permission denied: {} belongs to uid {owner_uid}, not you. Run `sudo chown -R {target} {}` to take it back.",
         path.display(),

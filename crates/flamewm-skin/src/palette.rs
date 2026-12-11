@@ -320,10 +320,10 @@ pub fn on_accent(accent: Rgb) -> Rgb {
         static LAST_ON_ACCENT: std::cell::Cell<Option<(Rgb, Rgb)>> =
             const { std::cell::Cell::new(None) };
     }
-    if let Some((cached, ink)) = LAST_ON_ACCENT.with(|last| last.get()) {
-        if cached == accent {
-            return ink;
-        }
+    if let Some((cached, ink)) = LAST_ON_ACCENT.with(std::cell::Cell::get)
+        && cached == accent
+    {
+        return ink;
     }
     let resolved = on_accent_cached(accent);
     LAST_ON_ACCENT.with(|last| last.set(Some((accent, resolved))));

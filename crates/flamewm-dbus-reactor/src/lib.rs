@@ -264,6 +264,7 @@ fn ensure_watchable(channel: &mut Channel) -> FlameResult<()> {
     Ok(())
 }
 
+#[must_use]
 pub fn watch_contract(watch: Watch) -> BusWatch {
     let mut events = FdEvents::empty();
     if watch.read {

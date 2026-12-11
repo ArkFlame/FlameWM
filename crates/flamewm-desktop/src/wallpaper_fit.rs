@@ -1,6 +1,8 @@
 //! Desktop wallpaper placement: the shared owner lives in `flamewm_image_core::wallpaper`.
 
-pub use flamewm_image_core::wallpaper::{compose, parse};
+#[cfg(test)]
+pub use flamewm_image_core::wallpaper::compose;
+pub use flamewm_image_core::wallpaper::parse;
 
 #[cfg(test)]
 mod tests {

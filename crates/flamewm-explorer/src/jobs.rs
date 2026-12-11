@@ -476,11 +476,11 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
         .and_then(|()| rename_into(from, &parked, false).map_err(|error| {
             io::Error::new(error.kind(), format!("{}: {error}", from.display()))
         }))
-        .and_then(|()| publish(&staging, to, replace).or_else(|error| {
+        .and_then(|()| publish(&staging, to, replace).map_err(|error| {
             match rename_into(&parked, from, false) {
-                Ok(()) => Err(error),
-                Err(restore) => Err(io::Error::new(error.kind(), format!(
-                    "{error}; original kept at {}: {restore}", parked.display()))),
+                Ok(()) => error,
+                Err(restore) => io::Error::new(error.kind(), format!(
+                    "{error}; original kept at {}: {restore}", parked.display())),
             }
         }));
     forget_staging(&staging);

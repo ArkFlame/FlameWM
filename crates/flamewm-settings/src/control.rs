@@ -145,11 +145,11 @@ impl DragWriter {
     }
 
     /// Queues one write. `false` means the writer thread has already exited.
+    #[must_use]
     pub fn send(&self, key: &str, value: SettingValue) -> bool {
         self.commands.send((key.to_owned(), value)).is_ok()
     }
 
-    #[must_use]
     pub fn try_recv(&self) -> Result<DragWriteReply, TryRecvError> {
         self.replies.try_recv()
     }

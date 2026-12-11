@@ -56,7 +56,7 @@ fn is_adapter_name(adapter: &str) -> bool {
 /// Pure presence classification for the Bluetooth tray/popup. No bus, no clock, no IO.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BluetoothPresence {
-    /// BlueZ missing from D-Bus, no adapter object, or an rfkill switch blocks the radio.
+    /// `BlueZ` missing from D-Bus, no adapter object, or an rfkill switch blocks the radio.
     Absent,
     /// Adapter present and powered off.
     Off,
@@ -133,9 +133,7 @@ fn adapter_rfkill_blocked(adapter: &str) -> bool {
         }
         let switch = entry.path();
         let blocked = ["soft", "hard"].iter().any(|key| {
-            std::fs::read_to_string(switch.join(key))
-                .map(|value| value.trim() == "1")
-                .unwrap_or(false)
+            std::fs::read_to_string(switch.join(key)).is_ok_and(|value| value.trim() == "1")
         });
         if blocked {
             return true;
@@ -528,20 +526,17 @@ impl BluetoothDeviceControl {
             return false;
         }
         self.retry_at = None;
-        match BusPump::connect(BusKind::System) {
-            Ok(pump) => {
-                self.pump = Some(pump);
-                self.failures = 0;
-                if let Err(error) = self.subscribe() {
-                    eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
-                }
-                true
+        if let Ok(pump) = BusPump::connect(BusKind::System) {
+            self.pump = Some(pump);
+            self.failures = 0;
+            if let Err(error) = self.subscribe() {
+                eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
             }
-            Err(_) => {
-                self.failures = self.failures.saturating_add(1);
-                self.retry_at = Some(Instant::now() + retry_delay(self.failures));
-                false
-            }
+            true
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            self.retry_at = Some(Instant::now() + retry_delay(self.failures));
+            false
         }
     }
 

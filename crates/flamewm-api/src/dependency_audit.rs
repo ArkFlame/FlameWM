@@ -30,6 +30,7 @@ pub struct DuplicateCrate {
 ///
 /// Returns `None` for package headers, field lines, bracket lines and entries with trailing
 /// metadata. Input is a single line; the caller owns iteration and lifetime.
+#[must_use]
 pub fn parse_dependency_line(line: &str) -> Option<LockDependency<'_>> {
     let text = line.trim();
     let text = text

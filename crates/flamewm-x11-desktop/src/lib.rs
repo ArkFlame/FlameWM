@@ -359,8 +359,8 @@ impl X11Desktop {
         }
     }
     /// Builds the root-scoped state in one pass: every request (active window, workspace
-    /// properties, RandR resources and primary output) is sent before the first reply is
-    /// awaited, and the dependent RandR output and CRTC batches follow. The active window
+    /// properties, `RandR` resources and primary output) is sent before the first reply is
+    /// awaited, and the dependent `RandR` output and CRTC batches follow. The active window
     /// is one CARDINAL, so it is read with a one-word limit, not the whole property.
     fn frame(&self, atoms: &WindowAtoms) -> FlameResult<Frame> {
         let active =
@@ -425,7 +425,7 @@ impl X11Desktop {
             Err(_) => (self.text(window, "WM_NAME")?, false),
         };
         let named = !class_bytes.is_empty() || name_named;
-        let class = shared::text_from_bytes(&class_bytes)
+        let class = shared::text_from_bytes(class_bytes)
             .split('\0')
             .nth(1)
             .unwrap_or_default()

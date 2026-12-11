@@ -43,6 +43,7 @@ pub fn open_kernel_uevents() -> io::Result<OwnedFd> {
 
 /// Reads every queued uevent from a socket from [`open_kernel_uevents`]; returns true when one of them
 /// concerns the power-supply class. Stops at the first would-block, so it never waits.
+#[must_use]
 pub fn drain_power_supply(socket: &OwnedFd) -> bool {
     let mut buffer = [0_u8; 8192];
     let mut power = false;

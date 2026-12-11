@@ -20,7 +20,7 @@ use crate::weather_host::spawn_worker;
 /// How often enabled providers are refetched while the shell runs.
 pub const USAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
-/// Cap for retrying a refresh whose snapshots were all failed or unconfigured. CodexBar's
+/// Cap for retrying a refresh whose snapshots were all failed or unconfigured. `CodexBar`'s
 /// `.vendor/CodexBar-main/Sources/CodexBarCore/Providers/Claude/ClaudeOAuth/ClaudeOAuthRefreshFailureGate.swift`
 /// uses the same pattern: a transient base delay that doubles up to a cap.
 pub const USAGE_BACKOFF_CAP: Duration = Duration::from_secs(30 * 60);

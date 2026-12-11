@@ -1343,12 +1343,7 @@ impl ShellLoop {
                 continue;
             };
             #[allow(clippy::cast_precision_loss)]
-            let base = (
-                (icon.x - slot.x) as f32,
-                (icon.y - slot.y) as f32,
-                icon.w as f32,
-                icon.h as f32,
-            );
+            let base = ((icon.x - slot.x), (icon.y - slot.y), icon.w, icon.h);
             let rect = if scaled {
                 hover_scaled_rect(base, HOVER_SCALE, frame.edge)
             } else {

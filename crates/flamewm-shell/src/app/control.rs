@@ -11,12 +11,11 @@ impl ShellLoop {
         // Borrow the cached snapshot (or one stack default) instead of cloning the
         // whole settings map for a read-only projection.
         let fallback;
-        let settings = match self.settings_cache.as_ref() {
-            Some(settings) => settings,
-            None => {
-                fallback = flamewm_api::settings::SettingsSnapshot::new(0);
-                &fallback
-            }
+        let settings = if let Some(settings) = self.settings_cache.as_ref() {
+            settings
+        } else {
+            fallback = flamewm_api::settings::SettingsSnapshot::new(0);
+            &fallback
         };
         let highlight = self.overflow_row;
         runtime.with_document(self.surfaces.task_menu, |document| {
@@ -412,12 +411,11 @@ impl ShellLoop {
                     // mutates other shell fields without cloning the settings map.
                     let backdrop = {
                         let fallback;
-                        let settings = match self.settings_cache.as_ref() {
-                            Some(settings) => settings,
-                            None => {
-                                fallback = flamewm_api::settings::SettingsSnapshot::new(0);
-                                &fallback
-                            }
+                        let settings = if let Some(settings) = self.settings_cache.as_ref() {
+                            settings
+                        } else {
+                            fallback = flamewm_api::settings::SettingsSnapshot::new(0);
+                            &fallback
                         };
                         {
                             let _project = shell_stage!("shell.context.open.project");

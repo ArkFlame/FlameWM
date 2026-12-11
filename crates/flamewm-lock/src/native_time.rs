@@ -43,7 +43,9 @@ fn delay_to_next_minute(elapsed: Duration) -> Duration {
     if seconds == 0 && nanos == 0 {
         Duration::from_secs(60)
     } else {
-        Duration::from_secs(60 - seconds) - Duration::from_nanos(nanos)
+        Duration::from_secs(60 - seconds)
+            .checked_sub(Duration::from_nanos(nanos))
+            .unwrap()
     }
 }
 
@@ -53,8 +55,7 @@ fn delay_to_next_minute(elapsed: Duration) -> Duration {
 pub fn minute_timer_delay() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(delay_to_next_minute)
-        .unwrap_or(Duration::from_secs(60))
+        .map_or(Duration::from_secs(60), delay_to_next_minute)
 }
 
 /// Current local time, or `None` if the clock or C library cannot convert it.

@@ -9,3 +9,4 @@ PUSHED: wip/overnight-v15 -> origin (new branch) through the normal pre-push hoo
 
 ## Post-delivery slice (after built SHA 3fa4d23ea)
 Clippy triage over 133 changed files: crate warnings 1118 -> 600 (host rustc 1.97 vs repo 1.89, so -D warnings still not green). cargo check --workspace --all-features --all-targets exit 0; cargo test --workspace --all-features --all-targets: 9951 passed, 0 failed (was 9984; 33 fewer because a duplicate `mod xwayland_fullscreen` in wayland main.rs was removed). Source changed after the delivered .deb, which is NOT rebuilt; the next package must include this slice.
+Second clippy slice: cargo clippy --fix (machine-applicable) took crate warnings 600 -> 74. check exit 0, tests 9951 passed 0 failed. Delivered deb still built from 3fa4d23ea, not rebuilt.

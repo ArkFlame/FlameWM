@@ -9,7 +9,7 @@
 //! the installed `/usr/lib/polkit-1/polkit-agent-helper-1` binary.
 //!
 //! Two transports carry the same conversation:
-//! - Setuid direct: the helper binary is setuid root, so FlameWM runs it with argv[1] = user and
+//! - Setuid direct: the helper binary is setuid root, so `FlameWM` runs it with argv[1] = user and
 //!   the cookie as the first stdin line.
 //! - Socket: on systemd hosts polkit >= 0.121 ships the helper as a socket-activated root service
 //!   (`/run/polkit/agent-helper.socket`). The helper binary is then not setuid (it refuses to run
@@ -157,10 +157,10 @@ pub enum HelperTransport {
 /// # Errors
 /// Returns `NotFound` when neither transport is available.
 pub fn select_transport(helper: Option<&Path>, socket: &Path) -> io::Result<HelperTransport> {
-    if let Some(helper) = helper {
-        if is_setuid_root(helper) {
-            return Ok(HelperTransport::Setuid(helper.to_path_buf()));
-        }
+    if let Some(helper) = helper
+        && is_setuid_root(helper)
+    {
+        return Ok(HelperTransport::Setuid(helper.to_path_buf()));
     }
     if socket.exists() {
         return Ok(HelperTransport::Socket(socket.to_path_buf()));

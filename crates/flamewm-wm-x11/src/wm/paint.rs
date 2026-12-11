@@ -371,7 +371,7 @@ impl<C: Connection> Wm<'_, C> {
         }
         // One pixel inside the ring band, i.e. the client's outermost painted column/row.
         // All three samples are sent before any reply is awaited: one round trip, not three.
-        let conn = &*self.conn;
+        let conn = self.conn;
         let column = |x: u16| -> Option<_> {
             conn.get_image(
                 ImageFormat::Z_PIXMAP,

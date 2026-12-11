@@ -12,7 +12,7 @@ struct SettingsDictCache {
 
 thread_local! {
     static SETTINGS_DICT_CACHE: RefCell<SettingsDictCache> =
-        RefCell::new(SettingsDictCache { entry: None, misses: 0 });
+        const { RefCell::new(SettingsDictCache { entry: None, misses: 0 }) };
 }
 
 fn build_settings_dict(snapshot: &SettingsSnapshot) -> WireDict {
@@ -28,10 +28,10 @@ fn build_settings_dict(snapshot: &SettingsSnapshot) -> WireDict {
 pub fn settings_dict(snapshot: &SettingsSnapshot) -> WireDict {
     SETTINGS_DICT_CACHE.with(|slot| {
         let mut cache = slot.borrow_mut();
-        if let Some((cached, dict)) = cache.entry.as_ref() {
-            if cached == snapshot {
-                return dict.clone();
-            }
+        if let Some((cached, dict)) = cache.entry.as_ref()
+            && cached == snapshot
+        {
+            return dict.clone();
         }
         let dict = build_settings_dict(snapshot);
         cache.entry = Some((snapshot.clone(), dict.clone()));

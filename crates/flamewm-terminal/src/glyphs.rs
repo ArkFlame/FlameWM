@@ -204,7 +204,7 @@ fn powerline(code: u32, fg: u32) -> Rects {
     for row in 0..ROWS {
         let y0 = row as f32 / ROWS as f32;
         let y1 = (row + 1) as f32 / ROWS as f32;
-        let mid = (y0 + y1) / 2.0;
+        let mid = f32::midpoint(y0, y1);
         // 0 at the top and bottom edges, 1 at mid height: where a right-pointing edge reaches.
         let apex = 1.0 - (2.0 * mid - 1.0).abs();
         let (x0, x1) = match code {

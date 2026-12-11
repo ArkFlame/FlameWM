@@ -85,6 +85,7 @@ impl ThumbKey {
 
 /// Source kind for a path: raster (png/jpg/jpeg/gif/webp), SVG, ICO or `.desktop`.
 /// PPM stays excluded: it is a development format, not a document a file manager previews.
+#[must_use]
 pub fn thumb_format(path: &Path) -> Option<ThumbFormat> {
     // Case-fold in place: this runs for every visible row (and again at decode time),
     // so `to_ascii_lowercase` plus the decoder's own copy were two short String allocations per row.

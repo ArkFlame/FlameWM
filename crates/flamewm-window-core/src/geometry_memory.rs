@@ -77,9 +77,9 @@ impl GeometryMemory {
         use std::fmt::Write;
         let mut out = String::new();
         for (id, rect) in &self.entries {
-            let _ = write!(
+            let _ = writeln!(
                 out,
-                "{id} = {} {} {} {}\n",
+                "{id} = {} {} {} {}",
                 rect.x, rect.y, rect.width, rect.height
             );
         }

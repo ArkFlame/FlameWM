@@ -595,10 +595,9 @@ fn run_session(
                 power_cpu_due_for_hook.get(),
                 Instant::now(),
                 || {
-                    integrations_for_hook
-                        .borrow_mut()
-                        .as_mut()
-                        .is_some_and(|runtime| runtime.sample_power_cpu())
+                    integrations_for_hook.borrow_mut().as_mut().is_some_and(
+                        flamewm_integrations_linux::LinuxIntegrationRuntime::sample_power_cpu,
+                    )
                 },
             );
             let previous_cpu_due = power_cpu_due_for_hook.replace(next_cpu_due);
@@ -607,10 +606,10 @@ fn run_session(
             }
             if changed
                 && host.system_mut().update_power(
-                    integrations_for_hook
-                        .borrow()
-                        .as_ref()
-                        .map_or_else(Default::default, |runtime| runtime.power_snapshot()),
+                    integrations_for_hook.borrow().as_ref().map_or_else(
+                        Default::default,
+                        flamewm_integrations_linux::LinuxIntegrationRuntime::power_snapshot,
+                    ),
                 )
             {
                 emit_system_signals(host, &control_for_hook);
@@ -821,7 +820,7 @@ where
                 let brightness = integrations
                     .borrow_mut()
                     .as_mut()
-                    .map(|runtime| runtime.brightness_snapshot());
+                    .map(flamewm_integrations_linux::LinuxIntegrationRuntime::brightness_snapshot);
                 if let Some(brightness) = brightness
                     && host.system_mut().update_brightness(brightness)
                 {

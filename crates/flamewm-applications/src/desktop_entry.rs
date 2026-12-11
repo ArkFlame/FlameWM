@@ -321,7 +321,7 @@ pub struct DesktopActionDetails {
 }
 
 /// Every field the Properties view shows for a `.desktop` file. Read without the launcher
-/// filters (NoDisplay, Hidden, TryExec, OnlyShowIn), so hidden entries still describe themselves.
+/// filters (`NoDisplay`, Hidden, `TryExec`, `OnlyShowIn`), so hidden entries still describe themselves.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DesktopFileDetails {
     pub name: String,

@@ -144,7 +144,7 @@ pub(crate) struct Switcher {
 /// cookie into a value. Output order matches `items`.
 pub(crate) fn batch_map<I, S, R>(
     items: &[I],
-    mut send: impl FnMut(&I) -> Option<S>,
+    send: impl FnMut(&I) -> Option<S>,
     mut read: impl FnMut(S) -> Option<R>,
 ) -> Vec<Option<R>> {
     let pending: Vec<Option<S>> = items.iter().map(send).collect();

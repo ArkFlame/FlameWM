@@ -243,8 +243,8 @@ impl<C: Connection> Wm<'_, C> {
                             self.snap_preview.hide(self.conn);
                         }
                     }
-                    FrameEffect::DragOutline { rect } => match rect {
-                        Some(frame) => {
+                    FrameEffect::DragOutline { rect } => {
+                        if let Some(frame) = rect {
                             let geometry = flamewm_api::Rect {
                                 x: frame.x,
                                 y: frame.y,
@@ -261,13 +261,12 @@ impl<C: Connection> Wm<'_, C> {
                                     self.outline_pending = Some((due, frame));
                                 }
                             }
-                        }
-                        None => {
+                        } else {
                             self.outline_raster.clear();
                             self.outline_pending = None;
                             self.snap_preview.hide(self.conn);
                         }
-                    },
+                    }
                     FrameEffect::Noop => {}
                 }
             }
@@ -456,7 +455,7 @@ impl<C: Connection> Wm<'_, C> {
     /// Presents the newest outline geometry held back by the gate once its deadline elapses.
     /// One raster per due tick; nothing is scheduled while the gate is idle.
     fn flush_outline_raster(&mut self, now: std::time::Instant) {
-        if !self.outline_pending.is_some_and(|(due, _)| now >= due) {
+        if self.outline_pending.is_none_or(|(due, _)| now < due) {
             return;
         }
         let Some(geometry) = self.outline_raster.take_due(now) else {

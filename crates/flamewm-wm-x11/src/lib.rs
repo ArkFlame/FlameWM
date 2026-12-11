@@ -26,7 +26,6 @@ mod wm;
 mod zoom;
 mod zoom_transform;
 
-pub(crate) use display::{empty_randr_resources, randr_resource_fault};
 pub use flamewm_render_x11::{apply_cursor_appearance, apply_cursor_theme};
 pub use runtime::{
     SettingsObserver, SettingsWake, persisted_appearance, persisted_cursor_theme, run,

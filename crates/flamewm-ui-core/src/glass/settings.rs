@@ -11,7 +11,7 @@ const APPEARANCE_CACHE_CAP: usize = 8;
 
 thread_local! {
     static APPEARANCE_CACHE: RefCell<Vec<(BTreeMap<String, SettingValue>, Appearance)>> =
-        RefCell::new(Vec::new());
+        const { RefCell::new(Vec::new()) };
 }
 
 /// Resolver input from the persisted glass settings. The glass keys are the only authority. Legacy

@@ -273,10 +273,10 @@ pub fn reduce_owned_into(
     event: FrameEvent,
     out: &mut Vec<FrameEffect>,
 ) -> ControllerState {
-    if let FrameEvent::Motion { pointer } = event {
-        if let InteractionSession::Move(session) = state.session {
-            return move_step_into(state, session, pointer, false, out);
-        }
+    if let FrameEvent::Motion { pointer } = event
+        && let InteractionSession::Move(session) = state.session
+    {
+        return move_step_into(state, session, pointer, false, out);
     }
     let (next, effects) = reduce_owned(state, event);
     *out = effects;

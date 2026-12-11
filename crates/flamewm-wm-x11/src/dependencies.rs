@@ -1,4 +1,4 @@
-//! Inventory of external programs that FlameWM runs or probes, with one missing-dependency log
+//! Inventory of external programs that `FlameWM` runs or probes, with one missing-dependency log
 //! format and the install hint per distribution. `flamewm-session --check` reports this same list
 //! as OK, WARN (degraded) or FAIL (blocking), so the report and the runtime never disagree.
 //!

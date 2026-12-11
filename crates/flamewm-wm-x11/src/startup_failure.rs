@@ -31,12 +31,14 @@ pub fn startup_stage<E: fmt::Display>(stage: &'static str, error: E) -> AnyError
 
 /// Pure: the X connect failure cause. Connect failures are almost always a missing or
 /// unreachable DISPLAY, so the operator is told that first.
+#[must_use]
 pub fn connect_cause(error: &str) -> String {
     format!("DISPLAY unset or unreachable: {error}")
 }
 
 /// Pure: notice for startup shortcuts that could not be grabbed. The WM keeps running, so
 /// this is a notice rather than a fatal record; the blast radius names what the operator loses.
+#[must_use]
 pub fn shortcut_grab_notice(error: &str) -> String {
     format!(
         "flamewm: startup shortcuts were not grabbed: {error}; blast_radius=keyboard shortcuts are unavailable until the WM is restarted"
@@ -45,6 +47,7 @@ pub fn shortcut_grab_notice(error: &str) -> String {
 
 /// Pure: one non-fatal integration line. The WM keeps running without the named integration step;
 /// `blast_radius` says what the operator loses, so the degrade is visible in the session log.
+#[must_use]
 pub fn integration_degraded_line(stage: &str, cause: &str) -> String {
     let blast = match stage {
         "connect" => {
@@ -61,6 +64,7 @@ pub fn integration_degraded_line(stage: &str, cause: &str) -> String {
 
 /// Pure: one non-fatal catalog line. The WM keeps running with an empty application catalog,
 /// so the launcher and application menu show nothing until the session restarts.
+#[must_use]
 pub fn catalog_degraded_line(cause: &str) -> String {
     format!(
         "FLAMEWM-X11-CATALOG-DEGRADED stage=catalog cause={cause} blast_radius=application catalog is empty; launcher and application menu show nothing until restart, WM keeps running"
@@ -68,6 +72,7 @@ pub fn catalog_degraded_line(cause: &str) -> String {
 }
 
 /// Pure: one classified startup-failure line. Unknown stages are reported as `unclassified`.
+#[must_use]
 pub fn startup_failure_line(stage: &str, cause: &str) -> String {
     let (name, blast) = match stage {
         "connect" => ("connect", "WM cannot start; no X11 session is managed"),
@@ -151,6 +156,7 @@ mod integration_degraded_tests {
 /// line (`.vendor/smithay-master/anvil/src/udev.rs:1552-1553`): capture a monotonic origin once,
 /// subtract it at each stage, log the elapsed value. `elapsed_ms` is milliseconds since the
 /// first marked startup stage.
+#[must_use]
 pub fn startup_stage_timing_line(stage: &str, elapsed_ms: u128) -> String {
     format!("FLAMEWM-X11-STARTUP-STAGE stage={stage} elapsed_ms={elapsed_ms}")
 }

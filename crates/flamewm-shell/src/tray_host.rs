@@ -212,7 +212,7 @@ fn slot_image(slot: &mut SlotImage, pixmap: &IconPixmap, key: &IconCacheKey) -> 
     image
 }
 
-/// Append one diagnostics failure record when the StatusNotifier watcher cannot start. The tray
+/// Append one diagnostics failure record when the `StatusNotifier` watcher cannot start. The tray
 /// is the only lost capability: the shell, panel, dock and window management keep running.
 fn record_tray_unavailable(cause: impl std::fmt::Display) {
     use flamewm_session_core::diagnostics::{

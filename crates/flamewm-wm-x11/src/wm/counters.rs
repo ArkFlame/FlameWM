@@ -61,7 +61,7 @@ impl RasterRate {
         let mut start = self
             .window_start
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let elapsed = now.saturating_duration_since(*start);
         *start = now;
         let count = self.pending.swap(0, std::sync::atomic::Ordering::Relaxed);

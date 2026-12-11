@@ -12,14 +12,13 @@ mod ui_contract;
 const DESKTOP_ASSETS: [&str; 2] = ["wallpaper.ppm", "watermark.png"];
 
 fn main() {
-    let manifest = match env::var_os("CARGO_MANIFEST_DIR") {
-        Some(value) => PathBuf::from(value),
-        None => {
-            println!(
-                "cargo:warning=flamewm-desktop: CARGO_MANIFEST_DIR unavailable; using current dir"
-            );
-            env::current_dir().unwrap_or_default()
-        }
+    let manifest = if let Some(value) = env::var_os("CARGO_MANIFEST_DIR") {
+        PathBuf::from(value)
+    } else {
+        println!(
+            "cargo:warning=flamewm-desktop: CARGO_MANIFEST_DIR unavailable; using current dir"
+        );
+        env::current_dir().unwrap_or_default()
     };
     let root = manifest
         .parent()

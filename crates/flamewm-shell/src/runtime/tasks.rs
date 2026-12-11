@@ -207,9 +207,7 @@ impl ShellRuntime {
         output: &flamewm_api::OutputId,
     ) -> Option<Vec<ControlRequest>> {
         let target = self.task_target_for_slot_on_output(slot, output)?;
-        if target.window.is_none() {
-            return None;
-        }
+        target.window?;
         let requests = self.task_click_requests_for_target(&target)?;
         Some(without_launches(requests))
     }

@@ -171,7 +171,7 @@ impl Finder {
         };
         let count = mode_items
             .as_ref()
-            .map_or_else(|| self.item_count(), |items| items.len());
+            .map_or_else(|| self.item_count(), std::vec::Vec::len);
         let tiles = self.tiles_shown();
         doc.visible("grid", tiles)?;
         doc.visible("list", !tiles)?;

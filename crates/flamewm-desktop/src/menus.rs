@@ -213,7 +213,7 @@ pub(crate) fn sync_menu(
             let parts = blank_menu_parts(rows.len());
             let placed = parts_menu_rect(menu_bounds, menu_anchor, &parts);
             let settings = &state.settings;
-            let scale = menu_grid.visual_scale_percent() as f32 / 100.0;
+            let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
             let backdrop = popup_backdrop(settings);
             let popup = state
                 .menu_popup
@@ -269,7 +269,7 @@ pub(crate) fn sync_menu(
                 .map(|action| entry_row_id(*action))
                 .collect();
             let placed = plan.rect;
-            let scale = menu_grid.visual_scale_percent() as f32 / 100.0;
+            let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
             let settings = &state.settings;
             let backdrop = popup_backdrop(settings);
             let popup = state
@@ -324,7 +324,7 @@ pub(crate) fn sync_menu(
                 Rect::new(menu_anchor.x, menu_anchor.y, size.0, size.1),
                 size,
             );
-            let scale = menu_grid.visual_scale_percent() as f32 / 100.0;
+            let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
             let settings = &state.settings;
             let accent = accent_color(settings);
             let backdrop = popup_backdrop(settings);
@@ -387,7 +387,7 @@ pub(crate) fn sync_menu(
             }
             let parts = blank_menu_parts(rows);
             let placed = parts_menu_rect(menu_bounds, menu_anchor, &parts);
-            let scale = menu_grid.visual_scale_percent() as f32 / 100.0;
+            let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
             let settings = &state.settings;
             let backdrop = popup_backdrop(settings);
             let popup = state
@@ -431,7 +431,7 @@ pub(crate) fn sync_menu(
                 sticky_menu_parts()
             };
             let placed = parts_menu_rect(menu_bounds, menu_anchor, &parts);
-            let scale = menu_grid.visual_scale_percent() as f32 / 100.0;
+            let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
             let settings = &state.settings;
             let backdrop = popup_backdrop(settings);
             let popup = state

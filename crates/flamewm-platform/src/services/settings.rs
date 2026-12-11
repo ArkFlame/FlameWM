@@ -163,11 +163,9 @@ impl SettingsService {
         }
         // Queue the live bindings only after the write succeeds: a command queued before a failed
         // persistence would still be applied on the next bus drain while the stored defaults hold.
-        if changes_shortcuts {
-            if let Err(error) = shortcut_port.commit_shortcuts() {
-                shortcut_port.rollback_shortcuts();
-                return Err(error);
-            }
+        if changes_shortcuts && let Err(error) = shortcut_port.commit_shortcuts() {
+            shortcut_port.rollback_shortcuts();
+            return Err(error);
         }
         self.store.apply_snapshot(candidate)?;
         Ok(self.snapshot())

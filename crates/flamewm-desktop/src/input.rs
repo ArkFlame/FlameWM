@@ -225,9 +225,9 @@ pub(crate) fn set_wheel_slot_labels(
     remember_wheel_slot_count(mode, path, labels.len());
     for (slot, id) in convert_wheel::SLOT_IDS.iter().enumerate() {
         let label = labels.get(slot);
-        document.visible(*id, label.is_some())?;
+        document.visible(id, label.is_some())?;
         if let Some(label) = label {
-            document.text_ref(*id, label)?;
+            document.text_ref(id, label)?;
         }
     }
     Ok(())

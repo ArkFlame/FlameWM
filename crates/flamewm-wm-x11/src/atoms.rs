@@ -83,7 +83,7 @@ pub struct Atoms {
     pub net_request_frame_extents: Atom,
     /// EWMH `_NET_WM_USER_TIME` (CARDINAL, client-set); read-only, not advertised.
     pub net_wm_user_time: Atom,
-    /// Startup notification `_NET_STARTUP_ID` (UTF8_STRING, client-set); read-only, not advertised.
+    /// Startup notification `_NET_STARTUP_ID` (`UTF8_STRING`, client-set); read-only, not advertised.
     pub net_startup_id: Atom,
 }
 

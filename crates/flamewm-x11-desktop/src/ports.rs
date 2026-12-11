@@ -118,14 +118,14 @@ pub(crate) struct WorkspaceReads<'a> {
     names: Result<Cookie<'a, RustConnection, xproto::GetPropertyReply>, ConnectionError>,
 }
 
-/// RandR root reads in flight: the screen resources and the primary output.
+/// `RandR` root reads in flight: the screen resources and the primary output.
 pub(crate) struct DisplayRoot<'a> {
     resources:
         Result<Cookie<'a, RustConnection, randr::GetScreenResourcesCurrentReply>, ConnectionError>,
     primary: Result<Cookie<'a, RustConnection, randr::GetOutputPrimaryReply>, ConnectionError>,
 }
 
-/// An RandR output is listed when it is connected or still scans out from a CRTC. X lists
+/// An `RandR` output is listed when it is connected or still scans out from a CRTC. X lists
 /// the latter even when the driver cannot sense a sink (virtual heads, some docks).
 pub(crate) fn output_listed(connected: bool, crtc: u32) -> bool {
     connected || crtc != 0
@@ -150,7 +150,7 @@ impl X11Desktop {
         let bytes = collect_text(reads.names)?;
         Ok(shared::workspace_snapshot(count, active_index, &bytes, 0))
     }
-    /// Sends the RandR screen resources and primary-output requests.
+    /// Sends the `RandR` screen resources and primary-output requests.
     pub(crate) fn send_display_root(&self) -> DisplayRoot<'_> {
         DisplayRoot {
             resources: self.conn.randr_get_screen_resources_current(self.root),

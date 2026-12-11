@@ -676,7 +676,7 @@ fn placement(state: &DesktopState, width: i32, height: i32) -> (Rect, f32) {
     let y = area.y + (area.height - height).max(0) / 2;
     (
         Rect::new(x, y, width, height),
-        grid.visual_scale_percent() as f32 / 100.0,
+        f32::from(grid.visual_scale_percent()) / 100.0,
     )
 }
 

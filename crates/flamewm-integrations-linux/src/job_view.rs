@@ -51,7 +51,7 @@ struct JobView {
 }
 
 /// Event-driven implementation of KDE's `JobView` server side. It declines ownership when another
-/// desktop already provides either well-known name, and never queues behind it. When FlameWM is the
+/// desktop already provides either well-known name, and never queues behind it. When `FlameWM` is the
 /// session desktop it replaces a stale owner instead of giving up.
 pub struct KioJobViewProvider {
     pump: BusPump,
@@ -75,7 +75,7 @@ impl KioJobViewProvider {
     }
 
     /// Returns `false` when another desktop owns either KDE job-view name and cannot be replaced.
-    /// On a FlameWM session a stale owner is replaced; the name-owner watch then retries an
+    /// On a `FlameWM` session a stale owner is replaced; the name-owner watch then retries an
     /// unavailable provider when that owner disappears.
     pub fn start(&mut self) -> FlameResult<bool> {
         if self.state == JobViewProviderState::Started {
@@ -177,7 +177,7 @@ impl KioJobViewProvider {
     }
 }
 
-/// KIO job client for FlameWM apps that publish transfer progress to the shell's provider.
+/// KIO job client for `FlameWM` apps that publish transfer progress to the shell's provider.
 ///
 /// Calls block on `BusPump::call`; do not use this from a reactor callback.
 /// A missing provider is reported as a typed [`FlameError`], never a panic.
@@ -317,19 +317,23 @@ fn job_call(path: &str, interface: &str, member: &str, arg: Option<u32>) -> Flam
 fn is_missing_method(error: &dbus::Error) -> bool {
     matches!(
         error.name(),
-        Some("org.freedesktop.DBus.Error.UnknownMethod")
-            | Some("org.freedesktop.DBus.Error.UnknownObject")
-            | Some("org.freedesktop.DBus.Error.UnknownInterface")
+        Some(
+            "org.freedesktop.DBus.Error.UnknownMethod"
+                | "org.freedesktop.DBus.Error.UnknownObject"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+        )
     )
 }
 
 fn map_bus_error(context: &str, error: dbus::Error) -> FlameError {
     let code = match error.name() {
         Some("org.freedesktop.DBus.Error.ServiceUnknown") => ErrorCode::NotFound,
-        Some("org.freedesktop.DBus.Error.UnknownMethod")
-        | Some("org.freedesktop.DBus.Error.UnknownObject")
-        | Some("org.freedesktop.DBus.Error.UnknownInterface") => ErrorCode::Unsupported,
-        Some("org.freedesktop.DBus.Error.Timeout") | Some("org.freedesktop.DBus.Error.NoReply") => {
+        Some(
+            "org.freedesktop.DBus.Error.UnknownMethod"
+            | "org.freedesktop.DBus.Error.UnknownObject"
+            | "org.freedesktop.DBus.Error.UnknownInterface",
+        ) => ErrorCode::Unsupported,
+        Some("org.freedesktop.DBus.Error.Timeout" | "org.freedesktop.DBus.Error.NoReply") => {
             ErrorCode::Timeout
         }
         _ => ErrorCode::Unavailable,

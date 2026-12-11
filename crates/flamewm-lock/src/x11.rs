@@ -19,7 +19,7 @@ const MOTION_NOTIFY: c_int = 6;
 const FOCUS_OUT: c_int = 10;
 const KEYMAP_NOTIFY: c_int = 11;
 const MAPPING_NOTIFY: c_int = 34;
-/// X11 `GenericEvent`: XInput2 raw key/button/motion events arrive through this type.
+/// X11 `GenericEvent`: `XInput2` raw key/button/motion events arrive through this type.
 const GENERIC_EVENT: c_int = 35;
 const NOTIFY_NORMAL: c_int = 0;
 const FOCUS_CHANGE_MASK: c_long = 1 << 21;
@@ -377,7 +377,7 @@ impl Session {
         };
         // SAFETY: display and root are live; `watch.mask` points at the local array for
         // the duration of the call and the signature matches libXi's XISelectEvents.
-        unsafe { select(self.display, self.root, &watch, 1) };
+        unsafe { select(self.display, self.root, &raw const watch, 1) };
         // SAFETY: display is live; the selection becomes visible to the server with a flush.
         unsafe { XFlush(self.display) };
     }

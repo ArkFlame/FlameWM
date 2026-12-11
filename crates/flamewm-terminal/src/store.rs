@@ -550,11 +550,7 @@ const CONFIG_BLAST_RADIUS: &str = "terminal colors, font and shell settings rese
 /// terminal starts on defaults; the bad bytes are kept beside the original.
 #[must_use]
 pub fn load_config(path: &Path) -> TerminalConfig {
-    flamewm_api::safe_config::load_or_default(
-        path,
-        |text| TerminalConfig::from_toml(text),
-        CONFIG_BLAST_RADIUS,
-    )
+    flamewm_api::safe_config::load_or_default(path, TerminalConfig::from_toml, CONFIG_BLAST_RADIUS)
 }
 
 #[cfg(test)]

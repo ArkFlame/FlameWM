@@ -601,10 +601,10 @@ fn corner_tile(r: u32) -> Arc<[u8]> {
         static LAST_TILE: std::cell::RefCell<Option<(u32, Arc<[u8]>)>> =
             const { std::cell::RefCell::new(None) };
     }
-    if let Some((radius, tile)) = LAST_TILE.with(|last| last.borrow().clone()) {
-        if radius == r {
-            return tile;
-        }
+    if let Some((radius, tile)) = LAST_TILE.with(|last| last.borrow().clone())
+        && radius == r
+    {
+        return tile;
     }
     let tile = corner_tile_uncached(r);
     LAST_TILE.with(|last| *last.borrow_mut() = Some((r, Arc::clone(&tile))));

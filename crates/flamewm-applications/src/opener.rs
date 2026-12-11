@@ -155,26 +155,25 @@ pub(super) fn startup_identity_for_target(
         let known = extension
             .as_ref()
             .and_then(|ext| MIME_BY_EXTENSION.lock().ok()?.as_ref()?.get(ext).cloned());
-        match known {
-            Some(mime) => mime,
-            None => {
-                let mime = short_command_output(
-                    "xdg-mime",
-                    &[
-                        std::ffi::OsStr::new("query"),
-                        std::ffi::OsStr::new("filetype"),
-                        target,
-                    ],
-                )?;
-                if let Some(ext) = extension
-                    && let Ok(mut guard) = MIME_BY_EXTENSION.lock()
-                {
-                    guard
-                        .get_or_insert_with(std::collections::BTreeMap::new)
-                        .insert(ext, mime.clone());
-                }
-                mime
+        if let Some(mime) = known {
+            mime
+        } else {
+            let mime = short_command_output(
+                "xdg-mime",
+                &[
+                    std::ffi::OsStr::new("query"),
+                    std::ffi::OsStr::new("filetype"),
+                    target,
+                ],
+            )?;
+            if let Some(ext) = extension
+                && let Ok(mut guard) = MIME_BY_EXTENSION.lock()
+            {
+                guard
+                    .get_or_insert_with(std::collections::BTreeMap::new)
+                    .insert(ext, mime.clone());
             }
+            mime
         }
     };
     let defaults = DEFAULTS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));

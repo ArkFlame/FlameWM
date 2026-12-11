@@ -23,7 +23,7 @@ pub const REQUIRED_DESKTOP_IDS: &[&str] = &[
 
 /// Nodes of the separate popup window that hosts the blank and entry desktop menus
 /// (`ui/desktop/menu-popup.html`). Kept out of the main desktop document so the menus stack above
-/// windows as DropdownMenu popups.
+/// windows as `DropdownMenu` popups.
 pub const REQUIRED_MENU_POPUP_IDS: &[&str] = &[
     "desktop-menu",
     "menu-row-terminal",
