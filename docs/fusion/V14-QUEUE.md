@@ -32,3 +32,6 @@ state/mod.rs capture_resync_pending bool->Option<u64>; capture.rs on_client_curs
 
 ## Static launch badge (agent a0081a62c81363afc) UNBUILT
 launch_feedback.rs: frame cycling removed (pinned dot 0, painted once per key), no animation timer, GameMode gating via observe_focused_fullscreen + badge_shown, generic icon fallback; tests updated/added. Call site added in startup.rs (~787) by integrator. Residual: icon raster None keeps dots until expiry; Sequences::accept ring (flamewm-applications launch_feedback.rs:159, 128) could re-admit an evicted id; hide latency <=250 ms poll; run fmt --check later.
+
+## Marquee capability latch (agent a7f670c383b445880) UNBUILT
+rubber.rs: ensure_capable_at caches only definitive replies (true kept; false rechecked 60 s; failure backoff 1,2,4,8,16,30 s); mode latched at press (gesture_bus); stderr line on fallback/gain; tests. Open: send() reconnects per motion while bus down mid-drag; Motion 'fired' return lives in render-x11 event_loop.rs:320-324 (unowned, queued); icon-tile border writes, scale!=1.0 forces Full (damage_plan.rs:291).
