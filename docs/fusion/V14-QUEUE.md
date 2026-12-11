@@ -388,3 +388,6 @@ live_backdrop.rs: damage notify reads drawable via XDamageNotifyFields; pure dam
 
 ## Hover delta design (a7eda2f095f21e55c) static, NO CODE
 Premise partly wrong: scene is already memoized per node (PaintNodeCache/paint_memo, scroll.rs:413-432); hover change misses cache_valid (render.rs:273-278) but replays node commands. Remaining O(scene) = assembly pass + stroke_coverage_xor/plan_region_paint old/new diff (render.rs:322-392). Plan: (1) scoped composition measure first (clip_chains, order filter, out assembly, diff) -- needs a build; (2) only if emission is significant: hover_delta_nodes(old,new)->Option<[u32;2]>, per-node spans in CachedPaint (app/mod.rs:109), splice only for contiguous, clip-stable, non-container nodes, else full rebuild; FLAMEWM_RENDER_HOVER_DELTA=1 default off; invariant delta==full. Else cut the diff instead (e.g. diff only around spans). NOT implemented: unmeasured risk > benefit.
+
+## backdrop_shape crop (a78698004a89b12b6): NO EDIT, correct
+desktop_backdrop crop runs once per popup first show (not per repaint), Vec is mutated then dropped; threading an out-buffer would touch popup_backdrop_words/popup_backdrop_for for a cold path. Kept allocating crop. crop_into/CropScratch still serve the repaint path in desktop.rs.
