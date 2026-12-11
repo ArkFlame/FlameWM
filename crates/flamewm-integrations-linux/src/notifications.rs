@@ -43,7 +43,14 @@ const HISTORY_SAVE_INTERVAL: Duration = Duration::from_millis(250);
 const HISTORY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Longest shutdown waits for the history writer to land the final snapshot.
 const HISTORY_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
-const IMAGE_POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// Re-check cadence for an outstanding image decode, ramped by the age of the newest job: 16 ms for
+/// the first 50 ms, 50 ms until 250 ms, then 100 ms. A decode usually lands within the first ramp
+/// step, so the consumer wakes about 25 times over the 2 s give-up window instead of 125.
+const IMAGE_POLL_FAST: Duration = Duration::from_millis(16);
+const IMAGE_POLL_MEDIUM: Duration = Duration::from_millis(50);
+const IMAGE_POLL_SLOW: Duration = Duration::from_millis(100);
+const IMAGE_POLL_FAST_UNTIL: Duration = Duration::from_millis(50);
+const IMAGE_POLL_MEDIUM_UNTIL: Duration = Duration::from_millis(250);
 /// Action buttons shown per toast or row; the `default` action is not counted here.
 pub const MAX_VISIBLE_ACTIONS: usize = 3;
 pub const DEFAULT_ACTION_KEY: &str = "default";
@@ -529,9 +536,9 @@ impl NotificationProvider {
     fn apply_images(&mut self, now: Instant) {
         self.images
             .apply_ready(&mut self.notifications, &mut self.updates);
-        // The fast poll only runs while a recent decode is outstanding; `has_work` gives up on
-        // older jobs, so a stuck decode leaves no 16 ms wake behind.
-        self.image_deadline = self.images.has_work().then(|| now + IMAGE_POLL_INTERVAL);
+        // The ramped poll only runs while a recent decode is outstanding; `next_poll` gives up on
+        // older jobs, so a stuck decode leaves no wake behind.
+        self.image_deadline = self.images.next_poll(now);
     }
 
     /// Dismiss one active notification from the UI and report the standard close reason.

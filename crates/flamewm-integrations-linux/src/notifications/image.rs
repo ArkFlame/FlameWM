@@ -83,10 +83,22 @@ impl<B: AsRef<[u8]>> RawImage<B> {
 const MAX_IMAGE_JOBS: usize = 8;
 const MAX_IMAGE_JOBS_PER_SENDER: usize = 2;
 /// A job still outstanding this long after its submission is given up for polling purposes: it no
-/// longer keeps the reactor on the fast image poll, so a hung or queued-behind-hung decode cannot
-/// hold a wake every 16 ms forever. It still counts against the job limits, and its result is still
+/// longer keeps the reactor on the ramped image poll, so a hung or queued-behind-hung decode cannot
+/// hold a wake forever. It still counts against the job limits, and its result is still
 /// applied if it arrives later.
 const IMAGE_JOB_GIVE_UP: Duration = Duration::from_secs(2);
+
+/// Re-check interval for the newest outstanding job, given how long ago it was submitted. Ramps
+/// from `IMAGE_POLL_FAST` to `IMAGE_POLL_MEDIUM` to `IMAGE_POLL_SLOW` (see `notifications.rs`).
+fn image_poll_interval(age: Duration) -> Duration {
+    if age < IMAGE_POLL_FAST_UNTIL {
+        IMAGE_POLL_FAST
+    } else if age < IMAGE_POLL_MEDIUM_UNTIL {
+        IMAGE_POLL_MEDIUM
+    } else {
+        IMAGE_POLL_SLOW
+    }
+}
 
 struct ImageJob {
     id: u32,
@@ -121,6 +133,18 @@ impl ImageWorker {
         self.submitted
             .back()
             .is_some_and(|at| at.elapsed() < IMAGE_JOB_GIVE_UP)
+    }
+
+    /// Next instant the consumer should re-check for results, or `None` once `has_work` is false.
+    /// The wake is ramped by the newest job's age and never later than its give-up instant, so the
+    /// 2 s bound still ends polling on the same wake that observes it.
+    pub(super) fn next_poll(&self, now: Instant) -> Option<Instant> {
+        if !self.has_work() {
+            return None;
+        }
+        let newest = *self.submitted.back()?;
+        let interval = image_poll_interval(now.saturating_duration_since(newest));
+        Some((now + interval).min(newest + IMAGE_JOB_GIVE_UP))
     }
 
     pub(super) fn submit(
@@ -320,6 +344,33 @@ mod worker_tests {
         assert!(
             matches!(updates.front(), Some(NotificationUiUpdate::Upsert(view)) if view.image.is_some())
         );
+    }
+}
+
+#[cfg(test)]
+mod poll_interval_tests {
+    use super::*;
+
+    #[test]
+    fn image_poll_interval_ramps_at_exact_boundaries() {
+        assert_eq!(image_poll_interval(Duration::ZERO), IMAGE_POLL_FAST);
+        assert_eq!(
+            image_poll_interval(IMAGE_POLL_FAST_UNTIL - Duration::from_nanos(1)),
+            IMAGE_POLL_FAST
+        );
+        assert_eq!(
+            image_poll_interval(IMAGE_POLL_FAST_UNTIL),
+            IMAGE_POLL_MEDIUM
+        );
+        assert_eq!(
+            image_poll_interval(IMAGE_POLL_MEDIUM_UNTIL - Duration::from_nanos(1)),
+            IMAGE_POLL_MEDIUM
+        );
+        assert_eq!(
+            image_poll_interval(IMAGE_POLL_MEDIUM_UNTIL),
+            IMAGE_POLL_SLOW
+        );
+        assert_eq!(image_poll_interval(IMAGE_JOB_GIVE_UP), IMAGE_POLL_SLOW);
     }
 }
 
