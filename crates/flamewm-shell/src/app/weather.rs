@@ -3,6 +3,9 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+/// Delay before a refused weather feed is attempted again.
+const FEED_RETRY_DELAY: Duration = Duration::from_millis(500);
+
 /// Delays after a failed tray projection, in order. Once they are spent the tray waits for the
 /// next weather change instead of re-projecting on a timer.
 const TRAY_RETRY_DELAYS: [Duration; 3] = [
@@ -77,47 +80,54 @@ impl ShellLoop {
             self.weather_tray_retry.reset();
         }
         let retry_due = self.weather_tray_retry.is_due(now);
-        if !(changed || self.weather_feed_pending || retry_due) {
+        // A refused feed is attempted once its stored deadline passes. Wakes that arrive before
+        // it do not re-attempt, so they cannot push that deadline forward.
+        let feed_due =
+            self.weather_feed_pending && self.weather_feed_retry_at.is_none_or(|at| now >= at);
+        if !(changed || feed_due || retry_due) {
             return;
         }
         let feed = self.weather.feed();
-        let units = feed.settings.units;
-        let tint = flamewm_weather::weather_tint::tint_enabled(self.settings_cache.as_ref());
-        // All native monitor panels own independent retained documents. A weather
-        // tick must update every panel, not just the primary surface (a stale
-        // second monitor otherwise keeps the previous condition/temperature).
-        let mut tray_ok = true;
-        for panel in self.surfaces.panel_handles() {
-            let projected = runtime.with_document(panel, |document| {
-                projection::project_weather_tray(document, &feed.state, units, shown, tint)
-            });
-            if let Err(error) = &projected {
-                crate::log_limit::emit(
-                    "weather tray projection failed",
-                    format_args!("flamewm-shell: weather tray projection failed: {error:?}"),
-                );
-                tray_ok = false;
+        // A feed-only retry leaves the tray alone: its last projection already matches the data.
+        if changed || retry_due {
+            let units = feed.settings.units;
+            let tint = flamewm_weather::weather_tint::tint_enabled(self.settings_cache.as_ref());
+            // All native monitor panels own independent retained documents. A weather
+            // tick must update every panel, not just the primary surface (a stale
+            // second monitor otherwise keeps the previous condition/temperature).
+            let mut tray_ok = true;
+            for panel in self.surfaces.panel_handles() {
+                let projected = runtime.with_document(panel, |document| {
+                    projection::project_weather_tray(document, &feed.state, units, shown, tint)
+                });
+                if let Err(error) = &projected {
+                    crate::log_limit::emit(
+                        "weather tray projection failed",
+                        format_args!("flamewm-shell: weather tray projection failed: {error:?}"),
+                    );
+                    tray_ok = false;
+                }
+                if let Err(error) = runtime.redraw(panel) {
+                    crate::log_limit::emit(
+                        "weather tray redraw failed",
+                        format_args!("flamewm-shell: weather tray redraw failed: {error:?}"),
+                    );
+                    tray_ok = false;
+                }
             }
-            if let Err(error) = runtime.redraw(panel) {
+            if tray_ok {
+                self.weather_tray_retry.reset();
+            } else if self.weather_tray_retry.record_failure(now).is_none() {
                 crate::log_limit::emit(
-                    "weather tray redraw failed",
-                    format_args!("flamewm-shell: weather tray redraw failed: {error:?}"),
+                    "weather tray retries exhausted",
+                    format_args!(
+                        "flamewm-shell: weather tray still failing after retries; waiting for the next weather change"
+                    ),
                 );
-                tray_ok = false;
             }
         }
         self.publish_weather_feed(&feed);
         self.push_weather_feed_value(feed);
-        if tray_ok {
-            self.weather_tray_retry.reset();
-        } else if self.weather_tray_retry.record_failure(now).is_none() {
-            crate::log_limit::emit(
-                "weather tray retries exhausted",
-                format_args!(
-                    "flamewm-shell: weather tray still failing after retries; waiting for the next weather change"
-                ),
-            );
-        }
     }
 
     /// Publishes the same encoded feed to the control host, which caches it for the desktop
@@ -131,14 +141,20 @@ impl ShellLoop {
     /// Nonblocking feed push of an already-built feed (one build per changed tick).
     pub(super) fn push_weather_feed_value(&mut self, feed: flamewm_weather::weather::WeatherFeed) {
         match self.quick_control.push_weather(feed) {
-            Ok(()) => self.weather_feed_pending = false,
+            Ok(()) => {
+                self.weather_feed_pending = false;
+                self.weather_feed_retry_at = None;
+            }
             Err(flamewm_shell::quick_controls::SupervisorError::WouldBlock) => {
+                // The first refusal and every refused retry re-arm the one-shot deadline.
                 self.weather_feed_pending = true;
+                self.weather_feed_retry_at = Some(Instant::now() + FEED_RETRY_DELAY);
             }
             Err(error) => {
                 // A non-transient failure must not keep the 500 ms retry armed: clear the flag
                 // so the loop stops waking for a feed that cannot be sent.
                 self.weather_feed_pending = false;
+                self.weather_feed_retry_at = None;
                 crate::log_limit::emit(
                     "weather feed not sent",
                     format_args!("flamewm-shell: weather feed not sent (nonfatal): {error}"),

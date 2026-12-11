@@ -41,6 +41,8 @@ impl ShellLoop {
                 _ => None,
             });
         self.weather_feed_pending = true;
+        // A fresh settings push is attempted on the next tick, not after a stale retry deadline.
+        self.weather_feed_retry_at = None;
         let theme = crate::entry::settings_projection::icon_theme_name(Some(snapshot));
         if let Some(loader) = self.icon_loader.as_mut() {
             if loader.set_theme(&theme) {

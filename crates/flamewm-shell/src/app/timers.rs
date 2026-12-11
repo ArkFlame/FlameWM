@@ -374,9 +374,9 @@ impl ShellLoop {
                 .filter(|_| self.surfaces.is_usage_open() && !self.game_mode.active())
                 .map(|at| at + super::usage::USAGE_REPROJECT_INTERVAL),
             // A feed the pipe refused keeps the pending flag set and nothing else wakes the loop
-            // for it: retry on a short one-shot. Game mode defers it to exit.
-            self.weather_feed_pending
-                .then(|| now + std::time::Duration::from_millis(500))
+            // for it: the deadline is stored when the refusal happens, so wakes never push it out.
+            // Game mode defers it to exit.
+            self.weather_feed_retry_at
                 .filter(|_| !self.game_mode.active()),
             // A tray projection that keeps failing retries on a bounded backoff, then waits
             // for the next weather change. Game mode defers it to exit.
