@@ -229,6 +229,7 @@ pub(super) fn init_backend(
         scene: None,
         cursor_output: None,
         occluded: None,
+        vblank_sequence: None,
         first_frame: FirstFrameGate::new(),
         first_frame_deadline: None,
         timing: *timing,

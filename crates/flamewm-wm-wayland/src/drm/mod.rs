@@ -200,7 +200,7 @@ use crate::startup::{FIRST_FRAME_DEADLINE, FirstFrameGate, NO_FAILURE, PAGEFLIP_
 use crate::state::{
     FlipFifo, FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SYNC_WAIT_BUDGET,
     SceneBuild, State, SyncWait, VblankDisposition, VblankSubmission, apply_vblank,
-    next_generation, pick_gpu,
+    callback_before_wait_due, callback_before_wait_enabled, next_generation, pick_gpu,
     plan_frame_not_before, present_not_before, retry_owed_not_before, scan_failed, scene_build,
     sync_wait_budget, sync_wait_decision_with_budget, timer_generation_matches,
 };
@@ -1395,6 +1395,9 @@ pub struct Drm {
     /// Occluded windows of the last full scene, reused by cursor-only paints: the window stack is
     /// part of the scene, so a paint that reuses the scene can reuse this answer too.
     occluded: Option<Vec<crate::model::WindowId>>,
+    /// Vblank sequence of the event being handled, read by the opt-in callback-before-wait answer so it
+    /// shares the per-output prepaint memory. `None` outside a vblank.
+    vblank_sequence: Option<u32>,
     /// The queue/present boundary of this session: what reached KMS and what came back from it. It is
     /// also what the bounded startup deadline asks, and the only source of its counters.
     first_frame: FirstFrameGate,
@@ -3146,6 +3149,32 @@ impl Drm {
                                 }
                                 // Ready or legacy: `frame_sync_wait` returns at once when nothing is outstanding;
                                 // only an unexportable fence still blocks, bounded by `budget`.
+                                // Opt-in (`FLAMEWM_CALLBACK_BEFORE_WAIT=1`, default off): answer this output's
+                                // owed callbacks before that blocking wait. The send consumes them, so the
+                                // answer at the end of the pass sends nothing twice; feedback stays on the flip.
+                                let legacy_would_block = match &result.primary_element {
+                                    PrimaryPlaneElement::Swapchain(element) => {
+                                        result.needs_sync() && !element.sync.is_reached()
+                                    }
+                                    PrimaryPlaneElement::Element(_) => false,
+                                };
+                                let answered_this_sequence = self.vblank_sequence.is_some()
+                                    && self.vblank_sequence == out.frames.prepaint_vblank;
+                                let owed = callbacks.get(index).copied().unwrap_or(false);
+                                if callback_before_wait_due(
+                                    callback_before_wait_enabled(),
+                                    legacy_would_block,
+                                    answered_this_sequence,
+                                    owed,
+                                ) {
+                                    let rect = state.output_rect_on(&out.output.name());
+                                    send_frame_callbacks(
+                                        state,
+                                        self.occluded.as_deref().unwrap_or_default(),
+                                        Some(&[rect]),
+                                    );
+                                    out.frames.prepaint_vblank = self.vblank_sequence;
+                                }
                                 let (decision, waited) =
                                     frame_sync_wait(&result, already_waited, budget);
                                 cadence_diag::record_draw(paint_elapsed, waited.saturating_sub(already_waited), || refresh_interval(&out.output));
@@ -3640,6 +3669,7 @@ impl Drm {
         // callbacks at the vblank, before the paint, so a callback-driven client can commit in time
         // for the next one. Same output/visibility filtering as the paint path; off by default.
         let prepaint_sequence = vblank.map(|m| m.sequence);
+        self.vblank_sequence = prepaint_sequence;
         let prepaint_presented = matches!(disposition, VblankDisposition::Presented);
         if self.surfaces[index]
             .frames

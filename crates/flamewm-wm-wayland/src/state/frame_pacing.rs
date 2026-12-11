@@ -484,6 +484,39 @@ fn prepaint_answer(
     enabled && presented && (sequence.is_none() || sequence != answered)
 }
 
+/// Opt-in gate for answering frame callbacks before the draw pass enters a blocking legacy fence
+/// wait. `FLAMEWM_CALLBACK_BEFORE_WAIT=1` turns it on; read once. Unset or any other value keeps the
+/// default behaviour.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub(crate) fn callback_before_wait_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        callback_before_wait_flag_from_env(
+            std::env::var("FLAMEWM_CALLBACK_BEFORE_WAIT").ok().as_deref(),
+        )
+    })
+}
+
+/// Pure parse of the flag value: only the exact value `1` enables it.
+fn callback_before_wait_flag_from_env(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether the draw pass answers this output's owed frame callbacks before its legacy fence wait.
+/// It does only when the flag is on, the wait would block, the output owes a callback, and this
+/// vblank sequence was not answered yet (by the prepaint path or an earlier pass). The caller
+/// passes `answered_this_sequence = false` when no sequence is known, so the answer is then left
+/// to the callback-consuming sends, which never send the same callback twice.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+pub(crate) fn callback_before_wait_due(
+    enabled: bool,
+    would_block: bool,
+    answered_this_sequence: bool,
+    owed: bool,
+) -> bool {
+    enabled && would_block && !answered_this_sequence && owed
+}
+
 /// Most flips a surface can have in flight at once. `FLAMEWM_PENDING_FRAMES` clamps to this.
 pub const FLIP_FIFO_DEPTH: usize = 4;
 
@@ -1562,6 +1595,37 @@ pub(crate) fn scene_owed_to_output(
     output: super::redraw::SceneRect,
 ) -> bool {
     scene_dirty && !super::redraw::scene_damage_skips(damage, output)
+}
+
+#[cfg(test)]
+mod callback_before_wait_tests {
+    use super::{callback_before_wait_due, callback_before_wait_flag_from_env};
+
+    #[test]
+    fn only_the_exact_value_one_enables_the_flag() {
+        assert!(callback_before_wait_flag_from_env(Some("1")));
+        assert!(!callback_before_wait_flag_from_env(None));
+        assert!(!callback_before_wait_flag_from_env(Some("0")));
+        assert!(!callback_before_wait_flag_from_env(Some("true")));
+        assert!(!callback_before_wait_flag_from_env(Some("")));
+    }
+
+    #[test]
+    fn default_off_never_answers_early() {
+        assert!(!callback_before_wait_due(false, true, false, true));
+    }
+
+    #[test]
+    fn answers_only_when_the_wait_would_block_and_a_callback_is_owed() {
+        assert!(callback_before_wait_due(true, true, false, true));
+        assert!(!callback_before_wait_due(true, false, false, true));
+        assert!(!callback_before_wait_due(true, true, false, false));
+    }
+
+    #[test]
+    fn a_sequence_already_answered_is_not_answered_again() {
+        assert!(!callback_before_wait_due(true, true, true, true));
+    }
 }
 
 #[cfg(test)]
