@@ -230,3 +230,63 @@ the image top-left is `physical_origin = (P - H) * s` and the hotspot pixel sits
 
 Record the chosen numbers as a table (point, scale, P, H, physical_origin, expected tip, measured tip,
 offset) in this file. One run is enough to decide between image displacement, plane write, and hit point.
+
+## Ranked hypotheses (source-only pass, HEAD vs v0.2.47)
+
+Scope read: `crates/flamewm-wm-wayland/src/cursor.rs`, `drm/mod.rs`, `drm/cursor_plane.rs`,
+`render/mod.rs`, `input/pointer.rs`, `output_layout.rs`, `flamewm-render-x11/src/native/cursor.rs`,
+`flamewm-platform` and `flamewm-api` cursor settings. Nothing was built, run or edited.
+
+Baseline evidence: `git show v0.2.47:...` of cursor.rs and drm/mod.rs was compared line by line. The
+origin formula, `choose_cursor_path` default (`Hardware` when a plane exists), `DEFAULT_SIZE = 24`,
+`XCURSOR_SIZE` export and the element call sites are the same at both refs. The cursor-size reference
+list (`cursorSize`, `cursor_size`, `XCURSOR_SIZE`) across all crates is identical at both refs, ignoring
+line numbers.
+
+1. Hotspot handling (ruled out as a V19 change). `cursor.rs:77-78` computes
+   `origin = round((P - H) * scale)`. The surface path takes `H` from `CursorImageSurfaceData`
+   (`cursor.rs:344-351`). The named path takes `H` from the xcursor frame (`cursor.rs:495-498`, `decode_frame`).
+   Both are identical to v0.2.47 (baseline `cursor.rs:37-38`). The plane origin is taken from the
+   hotspot-adjusted element geometry (`drm/mod.rs:1155`, `geometry.loc`), so the plane is not missing the hotspot.
+   An error of 20 px from the hotspot alone would need H of about 20 px at scale 1, which no theme frame at
+   24/32/48/64 px gives.
+
+2. Fractional scale rounding (ruled out for 20 px). The V19 change in `c650a5998` affects only the pointer
+   hit rect. The drawn origin still rounds once (`cursor.rs:77-78`), so the error is at most 0.5 physical px
+   plus `H * (s - 1)`, and `H * (s - 1)` is zero here because the named buffer is drawn at output scale
+   (see the prior second-pass note in this file). This explains a few pixels, not 20.
+
+3. Plane offset not hotspot-adjusted (ruled out). `pointer_snapshot` takes `origin` from the merged
+   element geometry (`drm/mod.rs:1140-1157`). That geometry already has `cursor_origin` applied. The
+   plane move write is opt-in (`cursor_plane.rs:294-297`, `FLAMEWM_CURSOR_PLANE_MOVE=1`, default off).
+   With the default environment the cursor is drawn through the element render path, as in v0.2.47.
+
+4. Theme or size change, 64 vs 24 px (not a V19 code change). `DEFAULT_SIZE = 24` (`cursor.rs:91`),
+   `XCURSOR_SIZE` read at `cursor.rs:262-268`, saved size exported at `cursor.rs:596`. The settings
+   defaults are `cursor_size: 24` (`flamewm-platform/src/settings/product.rs:451`) and
+   `cursorSize` 24 (`flamewm-api/src/settings_groups.rs:91`). Validation accepts 24/32/48/64
+   (`product_validate.rs:220`). All unchanged at v0.2.47. A saved 64 px profile draws a 64 px image with the
+   64 px frame hotspot, so it does not move the tip. A size mismatch can make two pointers of different size
+   visible (compositor and X11 or client cursor) and be read as an offset, but no source path makes one of them
+   shift by a fixed amount.
+
+5. Single-output scale or origin mismatch in the render path (not found). The element is built once at the
+   primary scale (`drm/mod.rs:2989-2994`, `render/mod.rs:2019-2024`) with global `state.pointer`. The prior audit
+   found no per-output translate, which is pre-existing and only matters on a second output placed at a
+   non-zero logical origin. A 20 px offset on a single output at (0,0) is not produced by it.
+
+6. X11 render path (ruled out). `flamewm-render-x11/src/native/cursor.rs` loads cursors through libXcursor,
+   so the X server applies the hotspot. No V19 change touches the hotspot there (`git diff --stat` of
+   `flamewm-render-x11` shows no cursor file change).
+
+Conclusion: no V19 change in the cursor formula, hotspot, plane origin, theme size or default path explains a
+fixed 20 px shift. The defect is therefore a runtime input or a second drawn pointer, which a static read cannot
+prove. The most likely remaining cause is a runtime difference in the element path (for example a second pointer
+surface, or the `host_draws_pointer` branch at `render/mod.rs:2016-2025`), not the math.
+
+One-line isolating step (diagnosis, not applied): run one session with `FLAMEWM_CURSOR=software FLAMEWM_DEBUG_CURSOR=1`
+and one with the default, then compare the logged `physical_origin` against the captured pixel. A match with
+`software` and a 20 px gap with `hardware` points at the Smithay cursor plane; a gap in both points at the
+element origin or a second pointer.
+
+Status: DONE (audit complete; the 20 px cause is not proven from source and needs one live capture).
