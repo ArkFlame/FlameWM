@@ -198,8 +198,9 @@ use crate::render::{self, Elem};
 use crate::stage_line;
 use crate::startup::{FIRST_FRAME_DEADLINE, FirstFrameGate, NO_FAILURE, PAGEFLIP_STALL_WINDOW};
 use crate::state::{
-    FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SYNC_WAIT_BUDGET, SceneBuild, State,
-    SyncWait, VblankDisposition, VblankSubmission, apply_vblank, next_generation, pick_gpu,
+    FlipFifo, FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SYNC_WAIT_BUDGET,
+    SceneBuild, State, SyncWait, VblankDisposition, VblankSubmission, apply_vblank,
+    next_generation, pick_gpu,
     plan_frame_not_before, present_not_before, retry_owed_not_before, scan_failed, scene_build,
     sync_wait_budget, sync_wait_decision_with_budget, timer_generation_matches,
 };
@@ -1257,11 +1258,9 @@ struct OutputSurface {
     /// Changes when this surface is rebuilt or its flip fails; a vblank tagged with an older
     /// generation belongs to a surface that no longer exists.
     generation: u64,
-    /// When the flip now in flight was queued. `Some` only while a flip is outstanding; the steady-state
-    /// watchdog measures its stall from here.
-    flip_queued_at: Option<Instant>,
-    /// The generation of the surface that queued the flip in `flip_queued_at`.
-    flip_generation: Option<u64>,
+    /// Flips in flight, oldest first, each with the generation that queued it and when. Empty while no
+    /// flip is outstanding; the steady-state watchdog measures the oldest one's stall.
+    flips: FlipFifo,
     /// The armed watchdog timer for the flip in flight. Removed by its vblank, taken by its firing.
     stall_token: Option<RegistrationToken>,
     /// Device resets spent on the current stall run; a presented flip starts the count again.
@@ -1618,8 +1617,7 @@ fn submit_held_frame(state: &State, d: &mut Drm, index: usize, drm: &Rc<RefCell<
                 // The held frame was rendered before its watch ended, so damage that arrived meanwhile is not
                 // in it. Keep the output owed a paint: the vblank that presents this frame paints the next one.
                 out.frames.dirty = true;
-                out.flip_queued_at = Some(Instant::now());
-                out.flip_generation = Some(out.generation);
+                out.flips.push(out.generation, Instant::now());
                 crate::pointer_stats::bump(crate::pointer_stats::Event::FrameQueued);
                 // Same gate as the paint pass: the steady-state watchdog starts after the first frame.
                 if ready {
@@ -1827,7 +1825,7 @@ fn arm_stall_watchdog(
     out: &mut OutputSurface,
     drm: &Rc<RefCell<Drm>>,
 ) {
-    if out.flip_queued_at.is_none() || out.stall_token.is_some() {
+    if out.flips.is_empty() || out.stall_token.is_some() {
         return;
     }
     let crtc = u32::from(out.crtc);
@@ -1970,8 +1968,7 @@ impl Drm {
         out.retry_attempts = 0;
         out.frames.park();
         out.frames.wake();
-        out.flip_queued_at = None;
-        out.flip_generation = None;
+        out.flips.clear();
         // The flip the watchdog guarded is gone: remove its timer so a later flip can arm its own.
         if let Some(token) = out.stall_token.take() {
             self.handle.remove(token);
@@ -2046,8 +2043,7 @@ impl Drm {
             // Pending-frame counter: the flips in flight are gone with the session (resume follows a pause).
             out.pending_frames.reset();
             // The flip is gone with the session, so its stall is not ours to report any more.
-            out.flip_queued_at = None;
-            out.flip_generation = None;
+            out.flips.clear();
             // A paused session loses planes and VRR state: re-evaluate both on the next paint.
             out.vrr_enabled = false;
             out.vrr_candidate = false;
@@ -2671,8 +2667,7 @@ impl Drm {
                     for out in &mut self.surfaces {
                         out.frames.wake();
                         out.generation = generation;
-                        out.flip_queued_at = None;
-                        out.flip_generation = None;
+                        out.flips.clear();
                         cancel_surface_timers(&self.handle, out);
                         // The reset drops plane and VRR state: the cached flag would keep the next
                         // pass from re-applying VRR to the fresh atomic state.
@@ -2959,7 +2954,7 @@ impl Drm {
             // re-planned by the vblank that clears `queued`, and painting now would queue over it.
             // `callbacks` is the per-output share of the global callback debt prepared in `paint`.
             let (decision, target) = plan_frame_not_before(
-                out.frames.queued,
+                !queue_open,
                 out.frames.dirty,
                 callbacks[index],
                 self.paused,
@@ -3153,12 +3148,11 @@ impl Drm {
                                                 crate::profile::phase_start(),
                                             );
                                             out.frames.queue();
-                                            out.flip_queued_at = Some(Instant::now());
+                                            out.flips.push(out.generation, Instant::now());
                                             let queued_ns =
                                                 flip_clock_now_ns(out, Instant::now()).unwrap_or(0);
                                             out.pending_frames.note_queued(queued_ns);
                                             cadence_diag::on_queued();
-                                            out.flip_generation = Some(out.generation);
                                             queued.push(u32::from(out.crtc));
                                             crate::pointer_stats::bump(
                                                 crate::pointer_stats::Event::FrameQueued,
@@ -3516,8 +3510,7 @@ impl Drm {
                     };
                     let disposition = apply_vblank(
                         &mut out.frames,
-                        &mut out.flip_queued_at,
-                        &mut out.flip_generation,
+                        &mut out.flips,
                         out.generation,
                         submission,
                     );
@@ -3533,8 +3526,7 @@ impl Drm {
                     out.pending_frames.reset();
                     let disposition = apply_vblank(
                         &mut out.frames,
-                        &mut out.flip_queued_at,
-                        &mut out.flip_generation,
+                        &mut out.flips,
                         out.generation,
                         VblankSubmission::Failed,
                     );
@@ -3587,7 +3579,7 @@ impl Drm {
                     out.rollback.commit_succeeded();
                 }
                 // The stall source is not removed per flip: it stays registered and, when it fires, reads
-                // `flip_queued_at` and re-arms for the rest of the window of the newest flip
+                // the in-flight flips and re-arms for the rest of the window of the newest flip
                 // (`on_pageflip_stall`). A flip with no pending watchdog costs no insert or remove.
                 if let Some(feedback) = feedback {
                     let time = match vblank.map(|m| m.time) {

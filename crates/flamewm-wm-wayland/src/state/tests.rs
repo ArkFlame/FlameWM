@@ -110,7 +110,7 @@ fn dirty_after_idle_renders_once() {
     assert_eq!(frames.plan(false, false), FrameDecision::Draw);
     // The paint consumes the request, so the next plan is idle again.
     frames.queue();
-    frames.presented();
+    frames.presented(&mut super::frame_pacing::FlipFifo::default());
     assert_eq!(frames.plan(false, false), FrameDecision::Idle);
 }
 
@@ -126,7 +126,7 @@ fn request_while_queued_is_deferred_not_lost() {
         "a deferred request must not be cleared by planning"
     );
     // The vblank clears `queued`; the surviving request paints on the very next plan.
-    frames.presented();
+    frames.presented(&mut super::frame_pacing::FlipFifo::default());
     assert_eq!(frames.plan(false, false), FrameDecision::Draw);
 }
 

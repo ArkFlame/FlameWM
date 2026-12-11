@@ -125,7 +125,8 @@ pub(super) fn on_pageflip_stall(
         // firing source is dropped; the current surface's token may belong to a live flip.
         return TimeoutAction::Drop;
     }
-    let Some(queued_at) = d.surfaces[index].flip_queued_at else {
+    // The watchdog guards the oldest flip in flight: that is the one the next vblank answers.
+    let Some(queued_at) = d.surfaces[index].flips.oldest().map(|slot| slot.queued_at) else {
         // No flip for this generation: the fired source is dropped by the loop, so its token is stale.
         // Forget it, or `arm_stall_watchdog` would refuse every later flip on this surface.
         d.surfaces[index].stall_token = None;
@@ -179,8 +180,7 @@ pub(super) fn on_pageflip_stall(
                 out.generation = generation;
                 out.frames.park();
                 out.frames.wake();
-                out.flip_queued_at = None;
-                out.flip_generation = None;
+                out.flips.clear();
                 cancel_surface_timers(&inner.handle, out);
                 out.vrr_enabled = false;
                 out.vrr_candidate = false;

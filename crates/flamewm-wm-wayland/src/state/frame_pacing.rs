@@ -400,9 +400,13 @@ impl OutputFrames {
         }
     }
 
-    /// The vblank that presented the queued frame arrived.
-    pub fn presented(&mut self) {
-        self.queued = false;
+    /// The vblank that presented the oldest in-flight flip arrived. The oldest entry retires; the
+    /// output stops being queued only once no flip is left in flight. At depth 1 that is every vblank.
+    pub fn presented(&mut self, flips: &mut FlipFifo) {
+        flips.pop_oldest();
+        if flips.is_empty() {
+            self.queued = false;
+        }
     }
 
     /// Everything stopped (pause, device loss): no frame in flight, nothing owed.
@@ -467,6 +471,67 @@ fn prepaint_answer(
     enabled && presented && (sequence.is_none() || sequence != answered)
 }
 
+/// Most flips a surface can have in flight at once. `FLAMEWM_PENDING_FRAMES` clamps to this.
+pub const FLIP_FIFO_DEPTH: usize = 4;
+
+/// One flip handed to the kernel: the surface generation that queued it and when.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlipSlot {
+    pub generation: u64,
+    pub queued_at: Instant,
+}
+
+/// In-flight flips of one surface, oldest first. Depth 1 holds exactly the single flip the old pair of
+/// slots held. A push onto a full FIFO replaces the newest entry, which is what the single slot did.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlipFifo {
+    slots: [Option<FlipSlot>; FLIP_FIFO_DEPTH],
+    len: usize,
+}
+
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
+impl FlipFifo {
+    /// A flip went to the kernel.
+    pub fn push(&mut self, generation: u64, queued_at: Instant) {
+        if self.len == FLIP_FIFO_DEPTH {
+            self.len -= 1;
+        }
+        self.slots[self.len] = Some(FlipSlot { generation, queued_at });
+        self.len += 1;
+    }
+
+    /// The oldest flip in flight, the one the next vblank answers.
+    pub fn oldest(&self) -> Option<FlipSlot> {
+        if self.len == 0 { None } else { self.slots[0] }
+    }
+
+    /// The oldest flip retires (its vblank presented it).
+    pub fn pop_oldest(&mut self) -> Option<FlipSlot> {
+        let first = self.oldest()?;
+        self.slots.copy_within(1.., 0);
+        self.slots[FLIP_FIFO_DEPTH - 1] = None;
+        self.len -= 1;
+        Some(first)
+    }
+
+    /// Nothing is in flight.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Number of flips in flight.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Everything stopped, reset, or failed: no flip is in flight.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// What `DrmCompositor::frame_submitted` answered on a vblank. Only `Completed` is evidence that our
 /// queued flip reached the panel; `None` and `Err` are not.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
@@ -500,24 +565,23 @@ pub fn timer_generation_matches(timer: (u32, u64), crtc: u32, generation: u64) -
     timer == (crtc, generation)
 }
 
-/// Applies one vblank to the pure frame state. A flip is attributed to a surface only when its tagged
-/// generation still matches: a late vblank of an old surface cannot present the current one.
+/// Applies one vblank to the pure frame state. A flip is attributed to a surface only when the generation
+/// of the oldest in-flight flip still matches: a late vblank of an old surface cannot present the current
+/// one. Flips retire in queue order, so the vblank answers the oldest entry.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub fn apply_vblank(
     frames: &mut OutputFrames,
-    flip_queued_at: &mut Option<Instant>,
-    flip_generation: &mut Option<u64>,
+    flips: &mut FlipFifo,
     generation: u64,
     submission: VblankSubmission,
 ) -> VblankDisposition {
-    let matched = *flip_generation == Some(generation);
+    let matched = flips.oldest().is_some_and(|slot| slot.generation == generation);
     match submission {
         VblankSubmission::Failed if !matched => VblankDisposition::Ignored,
         VblankSubmission::Failed => {
             frames.park();
             frames.wake();
-            *flip_queued_at = None;
-            *flip_generation = None;
+            flips.clear();
             VblankDisposition::Failed
         }
         VblankSubmission::None | VblankSubmission::Completed if !matched => {
@@ -525,9 +589,7 @@ pub fn apply_vblank(
         }
         VblankSubmission::None => VblankDisposition::Ignored,
         VblankSubmission::Completed => {
-            frames.presented();
-            *flip_queued_at = None;
-            *flip_generation = None;
+            frames.presented(flips);
             VblankDisposition::Presented
         }
     }
@@ -820,26 +882,26 @@ mod tests {
         assert_eq!(kept, Some(target));
     }
 
+    /// A FIFO holding one flip of `generation`, queued now: what a depth-1 surface holds.
+    fn one_flip(generation: u64) -> FlipFifo {
+        let mut flips = FlipFifo::default();
+        flips.push(generation, Instant::now());
+        flips
+    }
+
     /// `frame_submitted` answering `None` is not a presentation: the queued flip survives.
     #[test]
     fn vblank_without_submitted_keeps_queued() {
         let mut frames = OutputFrames::default();
         frames.queue();
-        let mut at = Some(Instant::now());
-        let mut flip_generation = Some(7);
+        let mut flips = one_flip(7);
         assert_eq!(
-            apply_vblank(
-                &mut frames,
-                &mut at,
-                &mut flip_generation,
-                7,
-                VblankSubmission::None
-            ),
+            apply_vblank(&mut frames, &mut flips, 7, VblankSubmission::None),
             VblankDisposition::Ignored
         );
         assert!(frames.queued);
-        assert!(at.is_some());
-        assert_eq!(flip_generation, Some(7));
+        assert!(!flips.is_empty());
+        assert_eq!(flips.oldest().map(|slot| slot.generation), Some(7));
     }
 
     /// A second vblank for the same flip cannot present it twice: the generation tag was retired.
@@ -847,27 +909,14 @@ mod tests {
     fn duplicate_vblank_does_not_double_present() {
         let mut frames = OutputFrames::default();
         frames.queue();
-        let mut at = Some(Instant::now());
-        let mut flip_generation = Some(3);
+        let mut flips = one_flip(3);
         assert_eq!(
-            apply_vblank(
-                &mut frames,
-                &mut at,
-                &mut flip_generation,
-                3,
-                VblankSubmission::Completed,
-            ),
+            apply_vblank(&mut frames, &mut flips, 3, VblankSubmission::Completed),
             VblankDisposition::Presented
         );
         assert!(!frames.queued);
         assert_eq!(
-            apply_vblank(
-                &mut frames,
-                &mut at,
-                &mut flip_generation,
-                3,
-                VblankSubmission::Completed,
-            ),
+            apply_vblank(&mut frames, &mut flips, 3, VblankSubmission::Completed),
             VblankDisposition::Ignored
         );
         assert!(!frames.queued);
@@ -878,23 +927,96 @@ mod tests {
     fn err_parks_and_bumps_generation() {
         let mut frames = OutputFrames::default();
         frames.queue();
-        let mut at = Some(Instant::now());
-        let mut flip_generation = Some(5);
+        let mut flips = one_flip(5);
         assert_eq!(
-            apply_vblank(
-                &mut frames,
-                &mut at,
-                &mut flip_generation,
-                5,
-                VblankSubmission::Failed,
-            ),
+            apply_vblank(&mut frames, &mut flips, 5, VblankSubmission::Failed),
             VblankDisposition::Failed
         );
         assert!(!frames.queued);
         assert!(frames.dirty);
-        assert_eq!(at, None);
-        assert_eq!(flip_generation, None);
+        assert!(flips.is_empty());
         assert_eq!(next_generation(5), 6);
+    }
+
+    /// Depth 2: two flips in flight retire oldest first. `queued` clears only with the second vblank,
+    /// and a vblank for the newer flip while the older one is still ahead of it is not stale.
+    #[test]
+    fn two_flips_in_flight_retire_in_order() {
+        let base = Instant::now();
+        let mut frames = OutputFrames::default();
+        let mut flips = FlipFifo::default();
+        frames.queue();
+        flips.push(4, base);
+        frames.queue();
+        flips.push(4, base + std::time::Duration::from_millis(16));
+        assert_eq!(flips.len(), 2);
+        assert_eq!(
+            apply_vblank(&mut frames, &mut flips, 4, VblankSubmission::Completed),
+            VblankDisposition::Presented
+        );
+        assert!(frames.queued, "the second flip is still in flight");
+        assert_eq!(flips.len(), 1);
+        assert_eq!(
+            flips.oldest().map(|slot| slot.queued_at),
+            Some(base + std::time::Duration::from_millis(16))
+        );
+        assert_eq!(
+            apply_vblank(&mut frames, &mut flips, 4, VblankSubmission::Completed),
+            VblankDisposition::Presented
+        );
+        assert!(!frames.queued);
+        assert!(flips.is_empty());
+    }
+
+    /// Depth 2: a vblank whose generation is not the oldest entry's is stale and changes nothing.
+    #[test]
+    fn stale_generation_is_judged_against_the_oldest_flip() {
+        let mut frames = OutputFrames::default();
+        let mut flips = FlipFifo::default();
+        frames.queue();
+        flips.push(4, Instant::now());
+        frames.queue();
+        flips.push(5, Instant::now());
+        assert_eq!(
+            apply_vblank(&mut frames, &mut flips, 5, VblankSubmission::Completed),
+            VblankDisposition::Ignored
+        );
+        assert_eq!(flips.len(), 2);
+        assert!(frames.queued);
+    }
+
+    /// Reset empties the FIFO, so a vblank that follows a reset has nothing to answer.
+    #[test]
+    fn reset_clears_every_flip_in_flight() {
+        let mut frames = OutputFrames::default();
+        let mut flips = FlipFifo::default();
+        frames.queue();
+        flips.push(1, Instant::now());
+        frames.queue();
+        flips.push(1, Instant::now());
+        flips.clear();
+        frames.park();
+        frames.wake();
+        assert!(flips.is_empty());
+        assert_eq!(
+            apply_vblank(&mut frames, &mut flips, 1, VblankSubmission::Completed),
+            VblankDisposition::Ignored
+        );
+    }
+
+    /// A full FIFO keeps its depth: a push replaces the newest entry, as the single slot did at depth 1.
+    #[test]
+    fn push_onto_full_fifo_replaces_the_newest() {
+        let mut flips = FlipFifo::default();
+        for generation in 0..FLIP_FIFO_DEPTH as u64 {
+            flips.push(generation, Instant::now());
+        }
+        flips.push(99, Instant::now());
+        assert_eq!(flips.len(), FLIP_FIFO_DEPTH);
+        assert_eq!(flips.oldest().map(|slot| slot.generation), Some(0));
+        let first = flips.pop_oldest();
+        assert_eq!(first.map(|slot| slot.generation), Some(0));
+        assert_eq!(flips.len(), FLIP_FIFO_DEPTH - 1);
     }
 
     /// A timer armed for an old generation is ignored even when the CRTC was reused.
@@ -910,32 +1032,19 @@ mod tests {
     fn none_keeps_watchdog() {
         let mut frames = OutputFrames::default();
         frames.queue();
-        let queued_at = Instant::now();
-        let mut at = Some(queued_at);
-        let mut flip_generation = Some(9);
+        let mut flips = one_flip(9);
+        let queued_at = flips.oldest().map(|slot| slot.queued_at);
         assert_eq!(
-            apply_vblank(
-                &mut frames,
-                &mut at,
-                &mut flip_generation,
-                9,
-                VblankSubmission::None
-            ),
+            apply_vblank(&mut frames, &mut flips, 9, VblankSubmission::None),
             VblankDisposition::Ignored
         );
-        assert_eq!(at, Some(queued_at));
+        assert_eq!(flips.oldest().map(|slot| slot.queued_at), queued_at);
         // A vblank of a rebuilt surface cannot consume the watchdog of the old one.
         assert_eq!(
-            apply_vblank(
-                &mut frames,
-                &mut at,
-                &mut flip_generation,
-                10,
-                VblankSubmission::Completed
-            ),
+            apply_vblank(&mut frames, &mut flips, 10, VblankSubmission::Completed),
             VblankDisposition::Ignored
         );
-        assert_eq!(at, Some(queued_at));
+        assert_eq!(flips.oldest().map(|slot| slot.queued_at), queued_at);
     }
 
     /// A callback that arrives during a flip is taken by the pass that sees it, so the vblank plans with
@@ -948,16 +1057,9 @@ mod tests {
         assert_eq!(decision, FrameDecision::Deferred);
         frames.keep_callback_for_vblank(decision, true);
         assert!(frames.dirty, "the owed callback must survive as dirty");
-        let mut at = Some(Instant::now());
-        let mut flip_generation = Some(1);
+        let mut flips = one_flip(1);
         assert_eq!(
-            apply_vblank(
-                &mut frames,
-                &mut at,
-                &mut flip_generation,
-                1,
-                VblankSubmission::Completed,
-            ),
+            apply_vblank(&mut frames, &mut flips, 1, VblankSubmission::Completed),
             VblankDisposition::Presented
         );
         // The vblank's own paint has no request left, yet it draws and answers the callback.
@@ -1007,28 +1109,15 @@ mod tests {
         frames.park();
         frames.wake();
         frames.queue();
-        let mut at = Some(Instant::now());
-        let mut flip_generation = Some(5);
+        let mut flips = one_flip(5);
         assert_eq!(
-            apply_vblank(
-                &mut frames,
-                &mut at,
-                &mut flip_generation,
-                4,
-                VblankSubmission::Completed,
-            ),
+            apply_vblank(&mut frames, &mut flips, 4, VblankSubmission::Completed),
             VblankDisposition::Ignored
         );
         assert!(frames.queued);
-        assert_eq!(flip_generation, Some(5));
+        assert_eq!(flips.oldest().map(|slot| slot.generation), Some(5));
         assert_eq!(
-            apply_vblank(
-                &mut frames,
-                &mut at,
-                &mut flip_generation,
-                5,
-                VblankSubmission::Completed,
-            ),
+            apply_vblank(&mut frames, &mut flips, 5, VblankSubmission::Completed),
             VblankDisposition::Presented
         );
     }
@@ -1108,8 +1197,7 @@ mod wake_invariant_tests {
     struct Model {
         frames: OutputFrames,
         base: Instant,
-        queued_at: Option<Instant>,
-        flip_generation: Option<u64>,
+        flips: FlipFifo,
         generation: u64,
         callback: bool,
     }
@@ -1119,8 +1207,7 @@ mod wake_invariant_tests {
             Self {
                 frames: OutputFrames::default(),
                 base: Instant::now(),
-                queued_at: None,
-                flip_generation: None,
+                flips: FlipFifo::default(),
                 generation: 1,
                 callback: false,
             }
@@ -1133,13 +1220,7 @@ mod wake_invariant_tests {
 
     /// Applies one vblank and bumps the generation on failure, as the surface rebuild does.
     fn vblank(m: &mut Model, tag: u64, submission: VblankSubmission) {
-        let disposition = apply_vblank(
-            &mut m.frames,
-            &mut m.queued_at,
-            &mut m.flip_generation,
-            tag,
-            submission,
-        );
+        let disposition = apply_vblank(&mut m.frames, &mut m.flips, tag, submission);
         if disposition == VblankDisposition::Failed {
             m.generation = next_generation(m.generation);
         }
@@ -1161,8 +1242,7 @@ mod wake_invariant_tests {
             Op::Queue => {
                 if m.plan() == FrameDecision::Draw {
                     m.frames.queue();
-                    m.queued_at = Some(m.base);
-                    m.flip_generation = Some(m.generation);
+                    m.flips.push(m.generation, m.base);
                     m.callback = false;
                 }
             }
@@ -1226,20 +1306,20 @@ mod wake_invariant_tests {
     fn orphan(why: &str, trace: &[Op], m: &Model) -> ! {
         panic!(
             "wake invariant broken: {why}; ops {trace:?}; frames {:?}; callback {}; flip {:?}",
-            m.frames, m.callback, m.flip_generation
+            m.frames, m.callback, m.flips
         )
     }
 
     fn check(m: &Model, trace: &[Op]) {
         let f = m.frames;
         if f.queued {
-            if m.flip_generation.is_none() {
+            if m.flips.is_empty() {
                 orphan("queued flip has no generation tag", trace, m);
             }
             if has_owed_work(m) {
                 // The in-flight flip's vblank must leave the owed work servable.
                 let mut after = *m;
-                let tag = m.flip_generation.unwrap_or(m.generation);
+                let tag = m.flips.oldest().map_or(m.generation, |slot| slot.generation);
                 vblank(&mut after, tag, VblankSubmission::Completed);
                 if !can_progress(&after) {
                     orphan("queued debt not served by its vblank", trace, m);
@@ -1293,16 +1373,10 @@ mod wake_invariant_tests {
         f.queue();
         f.dirty = true;
         assert_eq!(f.plan(false, false), FrameDecision::Deferred);
-        let mut at = Some(base);
-        let mut generation = Some(1);
+        let mut flips = FlipFifo::default();
+        flips.push(1, base);
         assert_eq!(
-            apply_vblank(
-                &mut f,
-                &mut at,
-                &mut generation,
-                1,
-                VblankSubmission::Completed
-            ),
+            apply_vblank(&mut f, &mut flips, 1, VblankSubmission::Completed),
             VblankDisposition::Presented
         );
         assert_eq!(f.plan(false, false), FrameDecision::Draw);
@@ -1325,15 +1399,9 @@ mod wake_invariant_tests {
         let mut f = OutputFrames::default();
         f.queue();
         f.fail();
-        let mut at = Some(base);
-        let mut generation = Some(2);
-        apply_vblank(
-            &mut f,
-            &mut at,
-            &mut generation,
-            2,
-            VblankSubmission::Completed,
-        );
+        let mut flips = FlipFifo::default();
+        flips.push(2, base);
+        apply_vblank(&mut f, &mut flips, 2, VblankSubmission::Completed);
         assert!(!f.queued);
         assert!(arm_retry(f.needs_retry, f.dirty, false));
     }
@@ -1367,16 +1435,10 @@ mod wake_invariant_tests {
         f.dirty = true;
         assert_eq!(f.plan(false, false), FrameDecision::Draw);
         f.queue();
-        let mut at = Some(base);
-        let mut generation = Some(3);
+        let mut flips = FlipFifo::default();
+        flips.push(3, base);
         assert_eq!(
-            apply_vblank(
-                &mut f,
-                &mut at,
-                &mut generation,
-                3,
-                VblankSubmission::Completed
-            ),
+            apply_vblank(&mut f, &mut flips, 3, VblankSubmission::Completed),
             VblankDisposition::Presented
         );
         assert!(!f.queued && !f.dirty && !f.needs_retry);
