@@ -634,24 +634,188 @@ fn current_user_environment() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-pub(super) fn sync_activation_environment(
+/// Pre-WM subprocesses and their real data dependencies, read from each command's inputs and
+/// outputs rather than from the order the code used to run them in:
+/// - `BusctlProbe` (`busctl --version`): a capability gate for publishing. Its output is unused.
+/// - `ManagerBaseline` (`systemctl --user show-environment`): the user-manager values before this
+///   session publishes anything. It must be read before `ActivationPublish` changes them, or the
+///   compare-and-swap restore has no baseline. Input: none.
+/// - `ActivationPublish` (`dbus-update-activation-environment --systemd`): exports the final
+///   process environment, which already has the keyring variables merged in and is captured
+///   before the KDE identity is cleared. Input: that environment plus `ManagerBaseline`, gated on
+///   both probes succeeding. It finishes before the WM and portal activation start.
+/// - `DisplayQuery` (`xrandr --query`): reads the saved order file and X server state only.
+/// - `DisplayApply` (`xrandr --output ... --right-of ...`): input is `DisplayQuery`'s output. It
+///   reads no session environment, so it shares a wave with `ActivationPublish`.
+///
+/// Graph: {BusctlProbe, ManagerBaseline, DisplayQuery} -> {ActivationPublish, DisplayApply}.
+/// The WM starts only after the second wave has finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PreWmStep {
+    BusctlProbe,
+    ManagerBaseline,
+    DisplayQuery,
+    ActivationPublish,
+    DisplayApply,
+}
+
+pub(super) type PreWmResults = BTreeMap<PreWmStep, std::io::Result<Output>>;
+
+/// The steps a step must wait for. Prerequisites that are not part of the requested steps are
+/// not awaited, so a partial request still runs.
+pub(super) fn prerequisites(step: PreWmStep) -> &'static [PreWmStep] {
+    match step {
+        PreWmStep::BusctlProbe | PreWmStep::ManagerBaseline | PreWmStep::DisplayQuery => &[],
+        PreWmStep::ActivationPublish => &[PreWmStep::BusctlProbe, PreWmStep::ManagerBaseline],
+        PreWmStep::DisplayApply => &[PreWmStep::DisplayQuery],
+    }
+}
+
+/// Layers the requested steps into waves: a step lands in the first wave after all of its
+/// awaited prerequisites. Pure; the static table has no cycle, and a cycle would only drop steps.
+pub(super) fn pre_wm_waves(steps: &[PreWmStep]) -> Vec<Vec<PreWmStep>> {
+    let mut remaining = steps.to_vec();
+    let mut placed: Vec<PreWmStep> = Vec::new();
+    let mut waves = Vec::new();
+    while !remaining.is_empty() {
+        let ready: Vec<PreWmStep> = remaining
+            .iter()
+            .copied()
+            .filter(|step| {
+                prerequisites(*step)
+                    .iter()
+                    .all(|prerequisite| placed.contains(prerequisite) || !steps.contains(prerequisite))
+            })
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        remaining.retain(|step| !ready.contains(step));
+        placed.extend(ready.iter().copied());
+        waves.push(ready);
+    }
+    waves
+}
+
+/// Whether every awaited prerequisite of `step` finished with exit status 0.
+fn prerequisites_succeeded(step: PreWmStep, steps: &[PreWmStep], done: &PreWmResults) -> bool {
+    prerequisites(step)
+        .iter()
+        .filter(|prerequisite| steps.contains(*prerequisite))
+        .all(|prerequisite| {
+            done.get(prerequisite).is_some_and(|result| {
+                result
+                    .as_ref()
+                    .is_ok_and(|output| output.status.success())
+            })
+        })
+}
+
+/// Starts every command in the wave at once and waits for all of them. Each child gets
+/// `PRE_WM_COMMAND_LIMIT` from the same instant, so the wave ends within one shared deadline
+/// instead of the sum of the individual limits.
+pub(super) fn run_wave(commands: Vec<(PreWmStep, Command)>) -> PreWmResults {
+    thread::scope(|scope| {
+        let running: Vec<_> = commands
+            .into_iter()
+            .map(|(step, mut command)| {
+                let handle =
+                    scope.spawn(move || output_bounded(&mut command, PRE_WM_COMMAND_LIMIT));
+                (step, handle)
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|(step, handle)| {
+                let result = handle
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("pre-WM command panicked")));
+                (step, result)
+            })
+            .collect::<PreWmResults>()
+    })
+}
+
+/// Runs `steps` wave by wave. `command_for` builds a step's command from the results so far and
+/// may return `None` to skip it; a step also never runs unless its awaited prerequisites
+/// succeeded.
+pub(super) fn run_pre_wm_waves(
+    steps: &[PreWmStep],
+    mut command_for: impl FnMut(PreWmStep, &mut PreWmResults) -> Option<Command>,
+) -> PreWmResults {
+    let mut done = PreWmResults::new();
+    for wave in pre_wm_waves(steps) {
+        let mut commands = Vec::new();
+        for step in wave {
+            if !prerequisites_succeeded(step, steps, &done) {
+                continue;
+            }
+            if let Some(command) = command_for(step, &mut done) {
+                commands.push((step, command));
+            }
+        }
+        done.extend(run_wave(commands));
+    }
+    done
+}
+
+/// The `xrandr` arguments that chain the saved order left to right, or `None` when any saved
+/// connector is not connected and active in `query` (`xrandr --query` output). A stale saved
+/// order never mode-sets the outputs or blocks the login.
+pub(super) fn display_order_arguments(order: &[String], query: &str) -> Option<Vec<String>> {
+    let connected = |connector: &str| {
+        query.lines().any(|line| {
+            line.strip_prefix(connector).is_some_and(|rest| {
+                rest.starts_with(" connected ")
+                    && rest
+                        .split_whitespace()
+                        .any(|token| token.contains('x') && token.contains('+'))
+            })
+        })
+    };
+    if !order.iter().all(|connector| connected(connector)) {
+        return None;
+    }
+    let arguments: Vec<String> = order
+        .windows(2)
+        .flat_map(|pair| {
+            [
+                "--output".to_owned(),
+                pair[1].clone(),
+                "--right-of".to_owned(),
+                pair[0].clone(),
+            ]
+        })
+        .collect();
+    (!arguments.is_empty()).then_some(arguments)
+}
+
+fn program_command(
+    program: &str,
+    arguments: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> Command {
+    let mut command = Command::new(program);
+    command.args(arguments);
+    command
+}
+
+/// Records the activation baseline from the `ManagerBaseline` probe and builds the publish command.
+/// The registry claim is written here, before the publish runs, as it always was.
+fn prepare_activation_publish(
     environment: &BTreeMap<String, String>,
-) -> Option<ActivationEnvironmentSnapshot> {
+    done: &mut PreWmResults,
+) -> Option<(ActivationEnvironmentSnapshot, Command)> {
+    let baseline = done.remove(&PreWmStep::ManagerBaseline)?.ok()?;
     let inherited = env::vars().collect::<BTreeMap<_, _>>();
     let assignments = activation_assignments(environment, &inherited);
     let keys = activation_assignment_keys(&assignments);
     let registry = SessionRegistry::from_runtime_dir();
-    let mut snapshot = match ActivationEnvironmentSnapshot::capture(keys) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            eprintln!(
-                "{SESSION_LOG_PREFIX}: activation environment not synchronized: unable to snapshot user manager ({error})"
-            );
-            return None;
-        }
-    };
-    // A crashed session's values may still be in the manager. Keep the registry evidence if the
-    // capture fails, and otherwise exclude those values from this session's restore baseline.
+    let mut snapshot = ActivationEnvironmentSnapshot::from_show_environment(
+        keys,
+        &String::from_utf8_lossy(&baseline.stdout),
+    );
+    // A crashed session's values may still be in the manager. Exclude those values from this
+    // session's restore baseline; the registry keeps the evidence.
     let dead = registry
         .as_ref()
         .map(SessionRegistry::prune_dead)
@@ -672,7 +836,11 @@ pub(super) fn sync_activation_environment(
     snapshot.registry = registry;
     let mut command = Command::new("dbus-update-activation-environment");
     command.arg("--systemd").args(assignments);
-    match output_bounded(&mut command, PRE_WM_COMMAND_LIMIT).map(|output| output.status) {
+    Some((snapshot, command))
+}
+
+fn report_activation_publish(result: std::io::Result<Output>) {
+    match result.map(|output| output.status) {
         Ok(status) if status.success() => (),
         Ok(status) => {
             eprintln!(
@@ -686,7 +854,161 @@ pub(super) fn sync_activation_environment(
         }
         Err(error) => eprintln!("{SESSION_LOG_PREFIX}: activation environment: {error}"),
     }
-    Some(snapshot)
+}
+
+fn report_display_order(result: std::io::Result<Output>) {
+    match result.map(|output| output.status) {
+        Ok(status) if status.success() => (),
+        Ok(status) => {
+            eprintln!("{SESSION_LOG_PREFIX}: monitor order restore rejected: {status}");
+        }
+        Err(error) => eprintln!("{SESSION_LOG_PREFIX}: monitor order restore unavailable: {error}"),
+    }
+}
+
+/// Runs the pre-WM probes, the activation publish and the saved monitor order as dependency
+/// waves. Returns the activation baseline when the user manager was synchronized, which the
+/// restore path uses. Replaces the serial `sync_activation_environment` and `restore_saved_display_order`.
+pub(super) fn run_pre_wm_commands(
+    environment: &BTreeMap<String, String>,
+) -> Option<ActivationEnvironmentSnapshot> {
+    let order = flamewm_session_core::display_order::load_order();
+    let mut steps = vec![
+        PreWmStep::BusctlProbe,
+        PreWmStep::ManagerBaseline,
+        PreWmStep::ActivationPublish,
+    ];
+    if order.is_some() {
+        steps.extend([PreWmStep::DisplayQuery, PreWmStep::DisplayApply]);
+    }
+    let mut activation = None;
+    let mut done = run_pre_wm_waves(&steps, |step, results| match step {
+        PreWmStep::BusctlProbe => Some(program_command("busctl", ["--version"])),
+        PreWmStep::ManagerBaseline => Some(program_command(
+            "systemctl",
+            ["--user", "show-environment"],
+        )),
+        PreWmStep::DisplayQuery => Some(program_command("xrandr", ["--query"])),
+        PreWmStep::ActivationPublish => {
+            let (snapshot, command) = prepare_activation_publish(environment, results)?;
+            activation = Some(snapshot);
+            Some(command)
+        }
+        PreWmStep::DisplayApply => {
+            let query = results.remove(&PreWmStep::DisplayQuery)?.ok()?;
+            let arguments = display_order_arguments(
+                order.as_deref()?,
+                &String::from_utf8_lossy(&query.stdout),
+            )?;
+            Some(program_command("xrandr", arguments))
+        }
+    });
+    if let Some(result) = done.remove(&PreWmStep::ActivationPublish) {
+        report_activation_publish(result);
+    }
+    if let Some(result) = done.remove(&PreWmStep::DisplayApply) {
+        report_display_order(result);
+    }
+    if activation.is_none() {
+        eprintln!(
+            "{SESSION_LOG_PREFIX}: activation environment not synchronized: unable to snapshot user manager"
+        );
+    }
+    activation
+}
+
+#[cfg(test)]
+mod wave_tests {
+    use super::PreWmStep::{
+        ActivationPublish, BusctlProbe, DisplayApply, DisplayQuery, ManagerBaseline,
+    };
+    use super::*;
+
+    const QUERY: &str = "DP-1 connected primary 1920x1080+0+0 (normal left inverted)\n\
+        HDMI-1 connected 1920x1080+1920+0 (normal left inverted)\n\
+        DP-2 disconnected (normal left inverted)\n";
+
+    fn names(order: &[&str]) -> Vec<String> {
+        order.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn full_request_runs_probes_then_publish_and_display_apply() {
+        let steps = [BusctlProbe, ManagerBaseline, DisplayQuery, ActivationPublish, DisplayApply];
+        assert_eq!(
+            pre_wm_waves(&steps),
+            vec![
+                vec![BusctlProbe, ManagerBaseline, DisplayQuery],
+                vec![ActivationPublish, DisplayApply],
+            ]
+        );
+    }
+
+    #[test]
+    fn publish_waits_for_both_probes_and_every_step_runs_once() {
+        let steps = [ActivationPublish, ManagerBaseline, BusctlProbe, DisplayApply, DisplayQuery];
+        let waves = pre_wm_waves(&steps);
+        assert_eq!(waves.len(), 2);
+        assert!(waves[0].contains(&BusctlProbe) && waves[0].contains(&ManagerBaseline));
+        assert!(waves[1].contains(&ActivationPublish));
+        let mut flat = waves.concat();
+        flat.sort();
+        let mut expected = steps.to_vec();
+        expected.sort();
+        assert_eq!(flat, expected);
+    }
+
+    #[test]
+    fn without_a_saved_order_only_the_activation_chain_is_planned() {
+        assert_eq!(
+            pre_wm_waves(&[BusctlProbe, ManagerBaseline, ActivationPublish]),
+            vec![vec![BusctlProbe, ManagerBaseline], vec![ActivationPublish]]
+        );
+    }
+
+    #[test]
+    fn absent_prerequisites_are_not_awaited() {
+        assert_eq!(pre_wm_waves(&[ActivationPublish]), vec![vec![ActivationPublish]]);
+        assert_eq!(pre_wm_waves(&[DisplayApply]), vec![vec![DisplayApply]]);
+        assert!(pre_wm_waves(&[]).is_empty());
+    }
+
+    #[test]
+    fn display_order_chains_each_output_right_of_its_predecessor() {
+        let order = names(&["DP-1", "HDMI-1"]);
+        assert_eq!(
+            display_order_arguments(&order, QUERY),
+            Some(names(&["--output", "HDMI-1", "--right-of", "DP-1"]))
+        );
+    }
+
+    #[test]
+    fn display_order_is_skipped_when_a_saved_output_is_missing_or_inactive() {
+        assert_eq!(display_order_arguments(&names(&["DP-1", "DP-3"]), QUERY), None);
+        assert_eq!(display_order_arguments(&names(&["DP-1", "DP-2"]), QUERY), None);
+        let no_mode = "DP-1 connected (normal left inverted)\nHDMI-1 connected (normal)\n";
+        assert_eq!(display_order_arguments(&names(&["DP-1", "HDMI-1"]), no_mode), None);
+    }
+
+    #[test]
+    fn single_output_needs_no_xrandr_call() {
+        assert_eq!(display_order_arguments(&names(&["DP-1"]), QUERY), None);
+    }
+
+    #[test]
+    fn a_step_is_gated_on_its_prerequisites_succeeding() {
+        let steps = [BusctlProbe, ManagerBaseline, ActivationPublish];
+        let mut built = Vec::new();
+        let done = run_pre_wm_waves(&steps, |step, _| {
+            built.push(step);
+            // `true` and `false` stand in for a successful and a failed probe.
+            let program = if step == ManagerBaseline { "false" } else { "true" };
+            Some(program_command(program, Vec::<&str>::new()))
+        });
+        assert_eq!(built, vec![BusctlProbe, ManagerBaseline]);
+        assert!(done.get(&ActivationPublish).is_none());
+        assert!(done.get(&ManagerBaseline).is_some_and(|r| r.is_ok()));
+    }
 }
 
 /// Tells the supervising wrapper that the session is usable: the window manager passed its
