@@ -261,8 +261,21 @@ impl ShellLoop {
         self.tick_switcher(runtime, now_instant);
         self.tick_dock_bounce(runtime, now_instant);
         self.tick_drag_hover(now_instant);
+        // A bluetooth prompt past its timeout is rejected only by `expire_due`, which the bus
+        // pump and the card routes call. Nothing else consumes its deadline, so a due deadline
+        // would stay in the wake slot and zero-timeout every dispatch. Sync the card here.
+        if self.bluetooth_prompt_due(now_instant) {
+            self.sync_bluetooth(runtime)?;
+        }
         self.publish_wake(now_instant);
         Ok(())
+    }
+
+    /// True when a bluetooth prompt's timeout has passed and only `expire_due` can retire it.
+    fn bluetooth_prompt_due(&self, now: Instant) -> bool {
+        self.bluetooth_agent
+            .as_ref()
+            .is_some_and(|agent| agent.borrow().next_deadline().is_some_and(|at| at <= now))
     }
 
     /// Wires the reactor wake slot. OSD, weather, clock and auto-location share it, so the tick
