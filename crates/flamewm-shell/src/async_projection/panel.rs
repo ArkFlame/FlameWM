@@ -113,12 +113,17 @@ pub fn project_status_tray_async(
 /// task/pager projectors. Currently geometry is node-identical to the
 /// visibility pass, so this reuses the slot/pager visibility tails without
 /// labels, icons, or backgrounds.
-pub fn project_panel_geometry(
+pub(super) fn project_panel_geometry(
     document: &mut impl UiDocumentAccess,
     view: PanelView<'_>,
+    retained: &mut Option<PanelGeometryKey>,
 ) -> Result<(), String> {
     let snapshot = view.snapshot;
-    crate::projection::project_taskbar_height(document, view)?;
+    // The taskbar factor is one shared global set from this panel's height. Its
+    // side effect runs on every pass, including the passes whose writes are skipped.
+    crate::taskbar_scale::set_factor(crate::taskbar_scale::scale_for_height(
+        view.panel.map_or(0, |panel| panel.logical_size),
+    ));
     // Only the slot count is read here: skip building the full visual-state list.
     let slot_count = flamewm_shell_core::task_slot_count_on_output_and_workspace(
         &snapshot.panels,
@@ -132,6 +137,31 @@ pub fn project_panel_geometry(
     let capacity = crate::projection::task_slot_capacity_for_view(&view);
     let (rendered, overflow) =
         crate::projection::task_slot_split(slot_count, view.items.activities, capacity);
+    let key = PanelGeometryKey {
+        panel: view.panel.cloned(),
+        scale_percent: view.output.map_or(100, |output| output.shell_scale_percent),
+        factor_bits: crate::taskbar_scale::factor().to_bits(),
+        rendered,
+        overflow,
+        vertical: crate::projection::taskbar_is_vertical(&view),
+        items: view.items,
+        pager_count: snapshot
+            .workspaces
+            .as_ref()
+            .map_or(0, |workspaces| workspaces.count),
+        tray_visible: crate::projection::tray_any_visible(&snapshot.system, view.items),
+        surface: crate::projection::taskbar_surface(),
+        border: crate::projection::taskbar_border(),
+    };
+    // Equal inputs mean the owned nodes already hold this pass's values. The element statics
+    // still get this pass's slot/tray values, exactly as a full write would leave them.
+    if retained.as_ref() == Some(&key) {
+        crate::projection::record_element_inputs(rendered, key.tray_visible);
+        return Ok(());
+    }
+    // Forget the key before writing: a failed partial write must never be trusted.
+    *retained = None;
+    crate::projection::project_taskbar_height(document, view)?;
     for (index, id) in crate::projection::PanelView::TASK_SLOT_IDS
         .iter()
         .enumerate()
@@ -141,7 +171,7 @@ pub fn project_panel_geometry(
     crate::projection::project_task_slots_extent(
         document,
         rendered + usize::from(overflow > 0),
-        crate::projection::taskbar_is_vertical(&view),
+        key.vertical,
     )?;
     crate::projection::project_task_overflow(document, overflow)?;
     document.visible("task-slot-insert", view.items.activities)?;
@@ -150,10 +180,30 @@ pub fn project_panel_geometry(
         document,
         view.items,
         rendered,
-        crate::projection::tray_any_visible(&snapshot.system, view.items),
+        key.tray_visible,
         view.items.clock,
     )?;
+    *retained = Some(key);
     Ok(())
+}
+
+/// Inputs of one geometry pass, captured after the pass computed them. An equal key means the
+/// nodes this document owns already hold exactly what the pass would write again. Stored per
+/// panel document in `TaskIconCache::geometry`; never shared across outputs. The separate-mode
+/// capsule fill and contour are part of the key because the element pass paints them.
+#[derive(PartialEq)]
+pub(crate) struct PanelGeometryKey {
+    panel: Option<flamewm_api::panels::PanelSnapshot>,
+    scale_percent: u16,
+    factor_bits: u32,
+    rendered: usize,
+    overflow: usize,
+    vertical: bool,
+    items: TaskbarItems,
+    pager_count: usize,
+    tray_visible: bool,
+    surface: UiColor,
+    border: UiColor,
 }
 
 pub(super) fn project_panel_scoped(
@@ -167,7 +217,11 @@ pub(super) fn project_panel_scoped(
         project_task_slots_async(document, view, loader, icon_cache)?;
     }
     if scope.geometry {
-        project_panel_geometry(document, view)?;
+        // The full scope is the cold-start / snapshot-replace path: it always rewrites.
+        if scope == PanelScope::full() {
+            icon_cache.geometry = None;
+        }
+        project_panel_geometry(document, view, &mut icon_cache.geometry)?;
     }
     if scope.pager {
         project_pager_async(document, view.snapshot)?;
@@ -462,6 +516,7 @@ mod tests {
                 &mut sync,
                 PanelView::first(&snapshot).with_items(items),
                 &mut resolver,
+                &mut None,
             )
             .expect("sync panel projects");
 

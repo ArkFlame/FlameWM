@@ -42,6 +42,8 @@ pub(crate) fn set_obscured(
         }
         Some(VisibilityEffect::Resume) => {
             state.widgets.obscured = false;
+            // Media was only drained while covered: reconcile and publish it before the sample.
+            refresh_media(state);
             state.widgets.sync_key = None;
             state.widgets.sample();
             state.widgets.arm(Instant::now());
@@ -93,14 +95,21 @@ pub(crate) fn refresh_after_change(
 }
 
 pub(crate) fn refresh_media(state: &mut DesktopState) {
+    let obscured = state.widgets.obscured;
     let Some(provider) = state.widgets.mpris.as_mut() else {
         return;
     };
+    // The bus is always drained: the fd is level-triggered and an unread fd would wake the reactor
+    // on every turn. Reconcile and snapshot only feed the widgets, which are suspended while
+    // obscured. Pending player changes stay coalesced in the provider until the uncover turn.
     if let Err(error) = provider.on_ready() {
         super::super::log_limit::emit(
             "media widget update failed",
             format_args!("desktop: media widget update failed: {}", error.message),
         );
+    }
+    if obscured {
+        return;
     }
     provider.reconcile();
     let snapshot = provider.snapshot();

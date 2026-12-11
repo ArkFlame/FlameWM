@@ -296,7 +296,10 @@ impl StreamTable {
         };
         match self.streams.get_mut(handle) {
             Some(ring) => {
-                ring.set_budget(budget);
+                // Same mode as before: nothing to resize, so skip the eviction pass entirely.
+                if ring.max_bytes() != budget {
+                    ring.set_budget(budget);
+                }
                 true
             }
             None => false,

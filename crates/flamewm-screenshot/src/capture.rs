@@ -43,6 +43,17 @@ impl<C: Connection> Capture for X11Capture<'_, C> {
     }
 }
 
+impl<C: Connection> X11Capture<'_, C> {
+    /// Detaches the MIT-SHM segment once the owner has taken its last capture. The server otherwise
+    /// keeps a screen-sized buffer attached until the process exits, through encoding and the
+    /// notification. The pixels were already copied out of the segment by then.
+    pub fn finish(self) {
+        if let Some(old) = self.shm.into_inner().segment.take() {
+            let _ = self.conn.shm_detach(old.seg);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,

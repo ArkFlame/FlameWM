@@ -156,6 +156,14 @@ pub struct App {
     pub history: History,
     /// Grid runs of each pane, rebuilt only for the rows that changed. Panes that closed drop out each frame.
     pane_runs: HashMap<u64, RunCache>,
+    /// Title each pane last reported, so an output batch copies a title only when it changed.
+    pane_titles: HashMap<u64, String>,
+    /// Tab bar row and hit areas, rebuilt only when their inputs change.
+    bar_cache: tabs::TabBarCache,
+    /// Settings body rows, rebuilt only when the settings view or its inputs change. Dropped outside settings.
+    settings_body: Option<grid::SettingsBody>,
+    /// Bumped by every theme reload, so the settings body knows its theme list is unchanged.
+    themes_rev: u64,
     /// Grid rows as last composed from the pane rows, reused while those pane rows are unchanged.
     grid_composed: Vec<GridRow>,
     /// Per-row pane inputs used while composing a frame, kept so a frame allocates no list per row.
@@ -220,6 +228,10 @@ impl App {
             packaged_root,
             ui: crate::ui::UiCache::default(),
             pane_runs: HashMap::new(),
+            pane_titles: HashMap::new(),
+            bar_cache: tabs::TabBarCache::unbuilt(),
+            settings_body: None,
+            themes_rev: 0,
             grid_composed: Vec::new(),
             grid_inputs: Vec::new(),
             frame_rows: Vec::new(),
@@ -248,6 +260,7 @@ impl App {
 
     pub fn reload_themes(&mut self) {
         self.themes = self.store.all_themes();
+        self.themes_rev = self.themes_rev.wrapping_add(1);
         self.palette =
             theme::resolve_palette(&self.config.theme, &self.themes, self.snapshot.as_ref());
         self.surface_alpha = theme::surface_alpha(self.config.background_opacity);
@@ -347,13 +360,6 @@ impl App {
         match event {
             SessionEvent::Output { id, bytes } => {
                 let shown = self.shows_pane(id);
-                // Background output can only change the tab strip, and only through the title it shows.
-                let title_before = if shown {
-                    None
-                } else {
-                    self.pane(id)
-                        .and_then(|pane| pane.session.screen.title.clone())
-                };
                 if let Some(pane) = self.pane_mut(id) {
                     pane.session.feed(&bytes);
                     pane.session.consumed(bytes.len());
@@ -361,10 +367,9 @@ impl App {
                     pane.session.recycle(bytes);
                 }
                 self.update_banner();
-                let title_moved = !shown
-                    && self
-                        .pane(id)
-                        .is_some_and(|pane| pane.session.screen.title != title_before);
+                // Background output can only change the tab strip, and only through the title it shows. The check
+                // runs for every batch so the recorded title always matches the screen.
+                let title_moved = self.note_pane_title(id);
                 EventOutcome {
                     closed: false,
                     repaint: shown || title_moved,
@@ -373,6 +378,7 @@ impl App {
             SessionEvent::Exited { id } => {
                 // Dropping the removed pane reaps the child that ended the reader thread.
                 self.remove_pane(id);
+                self.pane_titles.remove(&id);
                 EventOutcome {
                     closed: self.tabs.is_empty(),
                     repaint: true,
@@ -383,6 +389,27 @@ impl App {
                 repaint: true,
             },
         }
+    }
+
+    /// Compares pane `id`'s screen title with the one last recorded for it, and records the new one. The title is
+    /// copied only when it changed. Returns whether it changed.
+    fn note_pane_title(&mut self, id: u64) -> bool {
+        let Some(pane) = self.pane(id) else {
+            return false;
+        };
+        let title = pane.session.screen.title.as_deref();
+        if title == self.pane_titles.get(&id).map(String::as_str) {
+            return false;
+        }
+        match title.map(str::to_owned) {
+            Some(title) => {
+                self.pane_titles.insert(id, title);
+            }
+            None => {
+                self.pane_titles.remove(&id);
+            }
+        }
+        true
     }
 
     /// Whether output on pane `id` changes the frame now: the terminal view is up and the pane belongs to the active

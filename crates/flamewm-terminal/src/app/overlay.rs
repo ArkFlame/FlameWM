@@ -93,6 +93,11 @@ impl App {
 
     /// The banner goes once the shell output scrolls or reaches the rows the banner covers.
     pub(super) fn update_banner(&mut self) {
+        // Once the banner is gone nothing here can change it back, so an output batch costs one flag test. The
+        // screen is read only while the banner is still up.
+        if !self.banner {
+            return;
+        }
         let gone = match self.focused_pane() {
             Some(pane) => {
                 let (cursor_row, _) = pane.session.screen.cursor();
@@ -122,6 +127,10 @@ impl App {
 
     /// Banner rows, or nothing when the banner is off.
     pub(super) fn banner_lines_for(&self, rows: usize) -> Vec<Vec<Run>> {
+        // The common case (banner off, `rows == 0`) returns before any iterator or run is built.
+        if rows == 0 {
+            return Vec::new();
+        }
         BANNER[..rows]
             .iter()
             .enumerate()

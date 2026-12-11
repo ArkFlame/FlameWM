@@ -20,6 +20,9 @@ const CONVERSION_TIMEOUT: Duration = Duration::from_secs(90);
 /// Audio and video transcodes take minutes for long sources; the stalled-child
 /// guard still stops a hung ffmpeg, and the timeout kills its process group.
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// First and largest wait between two `try_wait` checks of a converter child.
+const CONVERTER_POLL_FIRST: Duration = Duration::from_millis(5);
+const CONVERTER_POLL_MAX: Duration = Duration::from_millis(200);
 
 /// A bounded provider slot prevents repeated menu clicks from starting an
 /// unlimited number of `ImageMagick` decoders. Every return path releases it.
@@ -116,6 +119,9 @@ fn wait_for_converter_with_timeout(
         .map_err(|err| format!("run ImageMagick: {err}"))?;
     let started = Instant::now();
     let epoch = CANCEL_EPOCH.load(Ordering::Acquire);
+    // Short first waits keep a quick tool's latency low; the wait doubles to a cap so a
+    // 30-minute transcode wakes about five times a second instead of twenty.
+    let mut wait = CONVERTER_POLL_FIRST;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
@@ -129,7 +135,10 @@ fn wait_for_converter_with_timeout(
                 let _ = child.wait();
                 return Err("image conversion timed out".to_owned());
             }
-            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                thread::sleep(wait);
+                wait = (wait * 2).min(CONVERTER_POLL_MAX);
+            }
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();

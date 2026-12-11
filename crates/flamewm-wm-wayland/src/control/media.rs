@@ -157,8 +157,23 @@ impl Service {
 
     /// Reads the sysfs battery when its poll is due and publishes the indicator snapshot on change.
     pub(super) fn drain_power(&self) {
+        self.drain_power_read(false);
+    }
+
+    /// Reads sysfs for a kernel `power_supply` uevent. A uevent can mean a battery was added or
+    /// removed, so the cached listing is dropped first; this is the same sequence as
+    /// `LinuxIntegrationRuntime::refresh_power_sysfs_uevent`, which the X11 runtime calls. The
+    /// timer and startup reads keep `drain_power`, which reuses the listing.
+    pub(super) fn drain_power_uevent(&self) {
+        self.drain_power_read(true);
+    }
+
+    fn drain_power_read(&self, relist: bool) {
         let snapshot = {
             let mut sysfs = self.power_sysfs.borrow_mut();
+            if relist {
+                sysfs.invalidate_listing();
+            }
             sysfs.poll(std::time::Instant::now());
             sysfs.snapshot()
         };

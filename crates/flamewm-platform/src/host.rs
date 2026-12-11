@@ -524,6 +524,13 @@ impl<E: EnginePorts> PlatformHost<E> {
         self.panels.revision()
     }
 
+    /// Generation of the settings data `settings_snapshot` is built from. It moves on every real
+    /// change (committed, scale, panel edge, derived), so a reader may reuse a snapshot it already took.
+    #[must_use]
+    pub fn settings_generation(&self) -> u64 {
+        self.settings.change_generation()
+    }
+
     #[must_use]
     pub fn panels_snapshot(&self) -> PanelsSnapshot {
         self.panels.snapshot()

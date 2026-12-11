@@ -892,6 +892,9 @@ pub struct State {
     pub titles: HashMap<WindowId, String>,
     /// Override-redirect windows, docks and the desktop; the last entry is the topmost.
     pub unmanaged: Vec<Unmanaged>,
+    /// Fullscreen window covering each output at the last `cover_flipped` check, indexed like
+    /// `output_handles` (one slot for the primary when that list is empty). Sized once, then compared.
+    pub(crate) cover_owners: RefCell<Vec<Option<WindowId>>>,
     /// DISPLAY number of the running `XWayland` server.
     pub display_number: Option<u32>,
     pub props: Option<Props>,
@@ -1101,6 +1104,7 @@ impl State {
             x11: Vec::new(),
             titles: HashMap::new(),
             unmanaged: Vec::new(),
+            cover_owners: RefCell::new(Vec::new()),
             display_number: None,
             props: None,
             autostart: std::env::var("FLAMEWM_WAYLAND_AUTOSTART")
@@ -1240,6 +1244,43 @@ impl State {
         if let Some((handle, _, _)) = self.foreign_toplevel_handles.remove(&id) {
             self.foreign_toplevels.remove_toplevel(&handle);
         }
+    }
+
+    /// Cover-flip detector for the redraw path. True when the fullscreen window covering any output
+    /// differs from the last call, or the output count changed. Commits under a cover owe no repaint
+    /// (`surface_is_hidden`), so the caller requests a full redraw on a flip: the uncovered layers and
+    /// docks then paint their latest buffers. Allocation-free per frame: the table is sized once and
+    /// compared, and a frame with no fullscreen window and no recorded cover returns early.
+    pub(crate) fn cover_flipped(&self) -> bool {
+        let outputs = self.output_handles.len().max(1);
+        let mut owners = self.cover_owners.borrow_mut();
+        let resized = owners.len() != outputs;
+        if resized {
+            owners.clear();
+            owners.resize(outputs, None);
+        }
+        if !resized
+            && owners.iter().all(Option::is_none)
+            && !self
+                .model
+                .managed()
+                .iter()
+                .any(|window| window.mode == Mode::Fullscreen)
+        {
+            return false;
+        }
+        let mut flipped = resized;
+        for (index, slot) in owners.iter_mut().enumerate() {
+            let output = self.output_handles.get(index).unwrap_or(&self.output);
+            // The walk's cover, not `covering_fullscreen`: that one runs `xwayland_occlusion::update` while
+            // `cover_owners` is borrowed, and it would flip on a windowless cover that hides nothing.
+            let now = crate::scene::walk_cover_on(self, output);
+            if *slot != now {
+                *slot = now;
+                flipped = true;
+            }
+        }
+        flipped
     }
 
     /// Cached lookup for commit classification. The first lookup of a surface scans the managed

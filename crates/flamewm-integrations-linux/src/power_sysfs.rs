@@ -9,7 +9,8 @@
 //! (uWh), then `charge_now/charge_full` (uAh, common on Bay Trail ACPI batteries), then the coarse
 //! `capacity_level` word. Each field is optional; nothing is fabricated when none is readable.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,15 @@ pub const POLL_INTERVAL_AC_FULL: Duration = Duration::from_secs(300);
 /// `present=0` during an ACPI re-probe does not flicker the tray.
 const ABSENT_READS_TO_HIDE: u8 = 2;
 
+/// Largest attribute read. Sysfs `show` callbacks write at most one page (4 KiB), so a whole
+/// attribute always fits and the bounded read matches `read_to_string` byte for byte.
+const ATTR_BUF_LEN: usize = 4096;
+
+/// Upper bound on how long the battery directory listing is reused. Battery removal is caught
+/// on the next poll by a directory check; this bound only catches a hot-added battery, and a
+/// kernel uevent can force an earlier re-list with [`SysfsPower::invalidate_listing`].
+const LISTING_MAX_AGE: Duration = Duration::from_secs(300);
+
 /// One system battery as read from its attribute files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Battery {
@@ -47,75 +57,123 @@ struct Battery {
 /// with no system battery is `Available` and not present (AC-only desktop).
 #[must_use]
 pub fn read_power_supply(root: &Path) -> PowerSnapshot {
-    let Ok(entries) = fs::read_dir(root) else {
-        return PowerSnapshot {
-            available: ServiceAvailability::Unavailable,
-            ..PowerSnapshot::default()
-        };
+    let mut reader = AttrReader::new();
+    let Some(dirs) = list_batteries(root, &mut reader) else {
+        return unavailable();
     };
+    let mut batteries = Vec::new();
+    read_listed(&mut reader, &dirs, &mut batteries)
+}
+
+fn unavailable() -> PowerSnapshot {
+    PowerSnapshot {
+        available: ServiceAvailability::Unavailable,
+        ..PowerSnapshot::default()
+    }
+}
+
+/// Lists the system battery directories under `root`, sorted, once. `None` when the root cannot
+/// be read. The sort gives BAT0 before BAT1 regardless of readdir order.
+fn list_batteries(root: &Path, reader: &mut AttrReader) -> Option<Vec<PathBuf>> {
+    let entries = fs::read_dir(root).ok()?;
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .collect();
-    // Deterministic order: BAT0 before BAT1 regardless of readdir order.
     paths.sort();
-    let batteries: Vec<Battery> = paths
-        .iter()
-        .filter(|path| path.is_dir() && is_system_battery(path))
-        .filter_map(|path| read_battery(path))
-        .collect();
-    aggregate(&batteries)
+    let mut batteries = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            reader.enter(&path);
+            if is_system_battery_in(reader, &path) {
+                batteries.push(path);
+            }
+        }
+    }
+    Some(batteries)
+}
+
+/// Reads each cached battery directory into `batteries` (cleared first, so a reused vector does
+/// not allocate in steady state) and aggregates them.
+fn read_listed(
+    reader: &mut AttrReader,
+    dirs: &[PathBuf],
+    batteries: &mut Vec<Battery>,
+) -> PowerSnapshot {
+    batteries.clear();
+    for dir in dirs {
+        if let Some(battery) = read_battery(reader, dir) {
+            batteries.push(battery);
+        }
+    }
+    aggregate(batteries.as_slice())
 }
 
 /// True for a battery that feeds the system indicator. Peripheral batteries (`scope=Device`) are
 /// excluded. A missing `type` falls back to the usual battery directory names.
 #[must_use]
 pub fn is_system_battery(dir: &Path) -> bool {
-    if read_attr(dir, "scope").is_some_and(|scope| scope.eq_ignore_ascii_case("Device")) {
+    let mut reader = AttrReader::new();
+    reader.enter(dir);
+    is_system_battery_in(&mut reader, dir)
+}
+
+fn is_system_battery_in(reader: &mut AttrReader, dir: &Path) -> bool {
+    if reader
+        .text("scope")
+        .is_some_and(|scope| scope.eq_ignore_ascii_case("Device"))
+    {
         return false;
     }
-    if let Some(kind) = read_attr(dir, "type") {
-        kind.eq_ignore_ascii_case("Battery")
-    } else {
-        let name = dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        name.starts_with("bat") || name.starts_with("cmb") || name.contains("battery")
+    match reader.text("type") {
+        Some(kind) => kind.eq_ignore_ascii_case("Battery"),
+        None => {
+            let name = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            name.starts_with("bat") || name.starts_with("cmb") || name.contains("battery")
+        }
     }
 }
 
 /// Reads one battery directory. `present=0` means the slot is empty, so it yields `None`.
-fn read_battery(dir: &Path) -> Option<Battery> {
-    if read_u64(dir, "present") == Some(0) {
+fn read_battery(reader: &mut AttrReader, dir: &Path) -> Option<Battery> {
+    reader.enter(dir);
+    if reader.u64("present") == Some(0) {
         return None;
     }
-    Some(Battery {
-        percent: percent_of(dir),
-        state: state_of(read_attr(dir, "status").as_deref()),
-        power_uw: read_u64(dir, "power_now").filter(|value| *value > 0),
-    })
+    let percent = percent_in(reader);
+    let state = state_of(reader.text("status"));
+    let power_uw = reader.u64("power_now").filter(|value| *value > 0);
+    Some(Battery { percent, state, power_uw })
 }
 
 /// Percentage from the first readable field: `capacity`, energy, charge, then `capacity_level`.
 #[must_use]
 pub fn percent_of(dir: &Path) -> Option<u8> {
-    if let Some(capacity) = read_u64(dir, "capacity") {
+    let mut reader = AttrReader::new();
+    reader.enter(dir);
+    percent_in(&mut reader)
+}
+
+fn percent_in(reader: &mut AttrReader) -> Option<u8> {
+    if let Some(capacity) = reader.u64("capacity") {
         return Some(clamp_percent(capacity));
     }
-    ratio_percent(dir, "energy_now", "energy_full")
-        .or_else(|| ratio_percent(dir, "charge_now", "charge_full"))
-        .or_else(|| {
-            read_attr(dir, "capacity_level")
-                .as_deref()
-                .and_then(level_percent)
-        })
+    if let Some(percent) = ratio_percent(reader, "energy_now", "energy_full") {
+        return Some(percent);
+    }
+    if let Some(percent) = ratio_percent(reader, "charge_now", "charge_full") {
+        return Some(percent);
+    }
+    level_percent(reader.text("capacity_level")?)
 }
 
 /// `now * 100 / full`, rounded, when `full` is a positive capacity.
-fn ratio_percent(dir: &Path, now: &str, full: &str) -> Option<u8> {
-    let now = read_u64(dir, now)?;
-    let full = read_u64(dir, full).filter(|value| *value > 0)?;
+fn ratio_percent(reader: &mut AttrReader, now: &str, full: &str) -> Option<u8> {
+    let now = reader.u64(now)?;
+    let full = reader.u64(full).filter(|value| *value > 0)?;
     let percent = now.saturating_mul(100).saturating_add(full / 2) / full;
     Some(clamp_percent(percent))
 }
@@ -155,19 +213,16 @@ fn aggregate(batteries: &[Battery]) -> PowerSnapshot {
             ..PowerSnapshot::default()
         };
     }
-    let readings: Vec<u32> = batteries
+    let (sum, count) = batteries
         .iter()
         .filter_map(|battery| battery.percent.map(u32::from))
-        .collect();
-    let percent = match readings.len() {
-        0 => 0,
-        count => {
-            let count = u32::try_from(count).unwrap_or(u32::MAX);
-            let sum: u32 = readings.iter().sum();
-            u8::try_from((sum + count / 2) / count)
-                .unwrap_or(100)
-                .min(100)
-        }
+        .fold((0u32, 0u32), |(sum, count), value| (sum + value, count + 1));
+    let percent = if count == 0 {
+        0
+    } else {
+        u8::try_from((sum + count / 2) / count)
+            .unwrap_or(100)
+            .min(100)
     };
     let state = if batteries
         .iter()
@@ -216,14 +271,57 @@ fn clamp_percent(value: u64) -> u8 {
     u8::try_from(value.min(100)).unwrap_or(100)
 }
 
-fn read_attr(dir: &Path, name: &str) -> Option<String> {
-    fs::read_to_string(dir.join(name))
-        .ok()
-        .map(|text| text.trim().to_owned())
+/// Reusable read state for one poll. `path` holds the current device directory and grows once;
+/// each attribute read pushes its name, reads into `buf`, and pops the name again. Steady-state
+/// polls therefore allocate nothing for paths or attribute contents.
+#[derive(Debug, Clone)]
+struct AttrReader {
+    path: PathBuf,
+    buf: Box<[u8; ATTR_BUF_LEN]>,
 }
 
-fn read_u64(dir: &Path, name: &str) -> Option<u64> {
-    read_attr(dir, name)?.parse().ok()
+impl AttrReader {
+    fn new() -> Self {
+        Self {
+            path: PathBuf::new(),
+            buf: Box::new([0; ATTR_BUF_LEN]),
+        }
+    }
+
+    /// Points the reader at one device directory, reusing the path buffer's capacity.
+    fn enter(&mut self, dir: &Path) {
+        self.path.clear();
+        self.path.push(dir);
+    }
+
+    /// Trimmed text of one attribute, or `None` when it is missing, unreadable or not UTF-8.
+    fn text(&mut self, name: &str) -> Option<&str> {
+        self.path.push(name);
+        let len = read_bounded(&self.path, &mut self.buf[..]);
+        self.path.pop();
+        let len = len?;
+        std::str::from_utf8(&self.buf[..len]).ok().map(str::trim)
+    }
+
+    fn u64(&mut self, name: &str) -> Option<u64> {
+        self.text(name)?.parse().ok()
+    }
+}
+
+/// Reads `path` into `buf` until end of file or a full buffer. `None` when the file cannot be
+/// opened or read, which are the same failure cases `read_to_string` reported.
+fn read_bounded(path: &Path, buf: &mut [u8]) -> Option<usize> {
+    let mut file = File::open(path).ok()?;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(filled)
 }
 
 /// Stateful sysfs poller. Owns the last published snapshot and the next poll deadline; the
@@ -238,6 +336,14 @@ pub struct SysfsPower {
     event_driven: bool,
     /// The last fallback tick could not use the event source, so its owner should retry it.
     resubscribe: bool,
+    /// Reusable path and byte buffers for attribute reads.
+    reader: AttrReader,
+    /// Battery directories from the last listing of `root`.
+    batteries: Vec<PathBuf>,
+    /// When `batteries` was listed; `None` forces a re-list on the next poll.
+    listed_at: Option<Instant>,
+    /// Reused per-poll battery readings, so steady polls do not allocate.
+    readings: Vec<Battery>,
 }
 
 /// One fallback tick's plan: keep the degraded timer and ask the owner to retry the kernel
@@ -272,7 +378,45 @@ impl SysfsPower {
             next_poll: None,
             event_driven: false,
             resubscribe: false,
+            reader: AttrReader::new(),
+            batteries: Vec::new(),
+            listed_at: None,
+            readings: Vec::new(),
         }
+    }
+
+    /// Forces the next poll to re-list `root`. The owner calls this on a power-supply uevent, so a
+    /// battery that was just added or removed is picked up without waiting for `LISTING_MAX_AGE`.
+    pub fn invalidate_listing(&mut self) {
+        self.listed_at = None;
+    }
+
+    /// Reads the battery attributes using the cached listing. The listing is rebuilt when it is
+    /// missing or older than `LISTING_MAX_AGE`, when `root` is no longer a directory, or when a
+    /// cached battery directory has vanished (so a removed battery never reads as present).
+    fn read_now(&mut self, now: Instant) -> PowerSnapshot {
+        let stale = match self.listed_at {
+            None => true,
+            Some(listed) => {
+                now.saturating_duration_since(listed) >= LISTING_MAX_AGE
+                    || !self.root.is_dir()
+                    || self.batteries.iter().any(|dir| !dir.is_dir())
+            }
+        };
+        if stale {
+            match list_batteries(&self.root, &mut self.reader) {
+                Some(dirs) => {
+                    self.batteries = dirs;
+                    self.listed_at = Some(now);
+                }
+                None => {
+                    self.batteries.clear();
+                    self.listed_at = None;
+                    return unavailable();
+                }
+            }
+        }
+        read_listed(&mut self.reader, &self.batteries, &mut self.readings)
     }
 
     /// Disarms the periodic fallback while a kernel uevent source delivers battery
@@ -307,7 +451,7 @@ impl SysfsPower {
     /// `POLL_INTERVAL_AC_FULL` while the battery is full on AC. Returns whether the published
     /// snapshot changed.
     pub fn poll(&mut self, now: Instant) -> bool {
-        let fresh = read_power_supply(&self.root);
+        let fresh = self.read_now(now);
         let next = if fresh.present {
             self.absent_reads = 0;
             fresh

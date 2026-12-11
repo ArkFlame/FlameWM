@@ -46,10 +46,10 @@ impl ShellLoop {
             InteractionOrigin::Ignore => return Ok(()),
             InteractionOrigin::Output(output) => output,
         };
-        // Pointer motion dominates this route. One shared snapshot handle serves the
-        // connectivity check and the interaction context; the second acquisition
-        // used to be a second borrow of the shell on every event.
-        let snapshot = self.shell.snapshot_rc();
+        // Pointer motion dominates this route. One snapshot borrow serves the connectivity check
+        // and the interaction context; its last use precedes the `&mut` shell call below, so no
+        // refcount bump is needed.
+        let snapshot = self.shell.snapshot();
         if !interaction_origin_is_connected(
             &output,
             snapshot

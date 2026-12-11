@@ -355,17 +355,38 @@ fn cache_is_bounded_lru_and_caches_failures() {
     );
     cache.complete(key("a", 1), None);
     assert!(matches!(cache.lookup(&key("a", 1)), Lookup::Failed));
-    for i in 0..CACHE_CAPACITY - 1 {
+    // A failure lives in its own map, never among the thumbnails.
+    assert_eq!(cache.failures.len(), 1);
+    assert!(cache.entries.is_empty());
+    // Filling the thumbnail cache past `CACHE_CAPACITY` evicts the least recently used thumbnail.
+    // The failure is not a thumbnail, so the pressure never pushes it out.
+    for i in 0..CACHE_CAPACITY {
         cache.complete(key(&format!("f{i}"), 1), Some(vec![0; 4]));
     }
     assert_eq!(cache.entries.len(), CACHE_CAPACITY);
-    // Touching "a" makes it the newest, so the insert that overflows the cache evicts "f0" instead.
     assert!(matches!(cache.lookup(&key("a", 1)), Lookup::Failed));
     cache.complete(key("new", 1), Some(vec![0; 4]));
     assert_eq!(cache.entries.len(), CACHE_CAPACITY);
     assert!(matches!(cache.lookup(&key("f0", 1)), Lookup::Missing));
     assert!(matches!(cache.lookup(&key("a", 1)), Lookup::Failed));
     assert!(matches!(cache.lookup(&key("new", 1)), Lookup::Ready(..)));
+    // Failures are bounded on their own at `FAILURE_CAPACITY`. "a" is the oldest failure but was just
+    // looked up, so the overflowing failure evicts "x0" instead.
+    for i in 0..FAILURE_CAPACITY - 1 {
+        cache.complete(key(&format!("x{i}"), 1), None);
+    }
+    assert_eq!(cache.failures.len(), FAILURE_CAPACITY);
+    assert!(matches!(cache.lookup(&key("a", 1)), Lookup::Failed));
+    cache.complete(key("x-new", 1), None);
+    assert_eq!(cache.failures.len(), FAILURE_CAPACITY);
+    assert!(matches!(cache.lookup(&key("x0", 1)), Lookup::Missing));
+    assert!(matches!(cache.lookup(&key("a", 1)), Lookup::Failed));
+    // The failure churn never touches the thumbnails.
+    assert_eq!(cache.entries.len(), CACHE_CAPACITY);
+    // A decode that now succeeds replaces its cached failure instead of leaving both behind.
+    cache.complete(key("a", 1), Some(vec![0; 4]));
+    assert!(matches!(cache.lookup(&key("a", 1)), Lookup::Ready(..)));
+    assert_eq!(cache.failures.len(), FAILURE_CAPACITY - 1);
 }
 
 #[test]
@@ -392,7 +413,8 @@ fn cache_evicts_least_recently_used_at_the_pixel_byte_budget() {
     // A cached failure costs no pixel bytes, so it never evicts a ready image.
     let ready = cache.entries.len();
     cache.complete(key("broken", 1), None);
-    assert_eq!(cache.entries.len(), ready + 1);
+    assert_eq!(cache.entries.len(), ready);
+    assert_eq!(cache.failures.len(), 1);
     assert_eq!(cache.bytes, CACHE_BYTES);
     assert!(matches!(cache.lookup(&key("broken", 1)), Lookup::Failed));
 }

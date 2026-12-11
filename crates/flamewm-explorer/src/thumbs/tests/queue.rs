@@ -149,3 +149,20 @@ fn pass_cancels_an_in_flight_decode_only_when_its_row_left_the_view() {
     assert!(!queue.wants(&key), "a scrolled-away decode is abandoned");
     queue.release(&key);
 }
+
+#[test]
+fn timed_pop_ends_when_a_retain_empties_the_queue() {
+    let queue = ThumbQueue::default();
+    queue.push(key_at(0));
+    // The UI drops the only job without any decode finishing: the timed pop must return, not block.
+    assert_eq!(queue.retain(|_| false).len(), 1);
+    assert!(queue.pop_timeout(Duration::from_millis(1)).is_none());
+    // A job queued afterwards is still delivered by the timed pop, and marked in flight.
+    queue.push(key_at(1));
+    let popped = queue
+        .pop_timeout(Duration::from_millis(1))
+        .expect("queued job");
+    assert_eq!(popped.path, PathBuf::from("img-001.png"));
+    assert!(queue.wants(&popped));
+    queue.release(&popped);
+}

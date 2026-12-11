@@ -886,7 +886,19 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
         move |doc| {
             let mut app = wake_app.borrow_mut();
             let mut changed = false;
+            // Text pieces that arrive together are joined before they reach the history, so a burst
+            // of tokens lays out the streaming bubble once instead of once per token. The joined
+            // text is flushed before any other message, so the order seen by the window is kept.
+            let mut streamed: Option<String> = None;
             while let Ok(msg) = rx.try_recv() {
+                if let Msg::Delta(text) = &msg {
+                    streamed.get_or_insert_with(String::new).push_str(text);
+                    changed = true;
+                    continue;
+                }
+                if let Some(text) = streamed.take() {
+                    app.history.append_pending(&text);
+                }
                 if matches!(msg, Msg::Tick) {
                     // A tick repaints only when the visible working label moves.
                     let before = app.phase;
@@ -896,6 +908,9 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
                     app.on_msg(msg);
                     changed = true;
                 }
+            }
+            if let Some(text) = streamed.take() {
+                app.history.append_pending(&text);
             }
             if changed {
                 app.paint(doc)?;

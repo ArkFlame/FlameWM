@@ -8,6 +8,8 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -419,12 +421,14 @@ impl BacklightProvider {
 
     fn observe(&self) -> BrightnessSnapshot {
         let observed = match &self.device {
-            Some(device) => read_u32(&brightness_path(&self.root, &device.name)).map(|raw| {
-                (
-                    ServiceAvailability::Available,
-                    percent_from_raw(raw, device.max_brightness),
-                )
-            }),
+            Some(device) => {
+                read_u32_bounded(&brightness_path(&self.root, &device.name)).map(|raw| {
+                    (
+                        ServiceAvailability::Available,
+                        percent_from_raw(raw, device.max_brightness),
+                    )
+                })
+            }
             None => None,
         };
         let (availability, percent) = observed.unwrap_or((ServiceAvailability::Unavailable, 0));
@@ -486,8 +490,28 @@ fn read_text(path: &Path) -> Option<String> {
         .map(|text| text.trim().to_owned())
 }
 
-fn read_u32(path: &Path) -> Option<u32> {
-    read_text(path)?.parse().ok()
+/// Largest brightness attribute accepted. A `u32` in decimal plus a newline is at most 11 bytes,
+/// so a longer read cannot parse and is treated as unreadable.
+const BRIGHTNESS_BUF_LEN: usize = 32;
+
+/// Parses a sysfs `u32` attribute through a stack buffer. `observe` runs on every reactor turn,
+/// so this avoids the `String` allocations of `read_to_string` plus `to_owned`.
+fn read_u32_bounded(path: &Path) -> Option<u32> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = [0u8; BRIGHTNESS_BUF_LEN];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    if filled == buf.len() {
+        return None;
+    }
+    std::str::from_utf8(&buf[..filled]).ok()?.trim().parse().ok()
 }
 
 fn write_sysfs(root: &Path, device: &str, raw: u32) -> FlameResult<()> {

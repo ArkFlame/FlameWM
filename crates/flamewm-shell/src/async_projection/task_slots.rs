@@ -7,6 +7,7 @@ use flamewm_api::window::WindowSnapshot;
 use flamewm_api::{OutputId, TaskEntryId, WindowRef};
 use flamewm_shell_core::TaskVisualState;
 
+use super::panel::PanelGeometryKey;
 use super::*;
 
 pub(super) const TASK_LINE_IDLE: UiColor = UiColor {
@@ -62,6 +63,8 @@ pub struct TaskIconCache {
     resolved: Vec<ResolvedTaskIcon>,
     content: TaskContent,
     applied: Option<AppliedTasks>,
+    /// Last applied panel geometry pass for this document; `None` forces the next pass to write.
+    pub(super) geometry: Option<PanelGeometryKey>,
 }
 
 impl TaskIconCache {
@@ -156,11 +159,46 @@ fn window_index(windows: &[WindowSnapshot], changed: bool) -> HashMap<WindowRef,
         .collect()
 }
 
+/// Which retained `TaskContent` inputs moved since the last sync.
+#[derive(Clone, Copy)]
+struct ContentDelta {
+    filter: bool,
+    windows: bool,
+    entries: bool,
+}
+
+impl ContentDelta {
+    fn any(self) -> bool {
+        self.filter || self.windows || self.entries
+    }
+}
+
 impl TaskContent {
+    /// Compares the snapshot with the retained inputs without touching them.
+    fn delta(&self, view: PanelView<'_>) -> ContentDelta {
+        let snapshot = view.snapshot;
+        let output = view.panel.map(|panel| &panel.output);
+        let workspace = snapshot
+            .workspaces
+            .as_ref()
+            .map(|workspaces| workspaces.active_index);
+        ContentDelta {
+            filter: self.output.as_ref() != output || self.workspace != workspace,
+            windows: self.windows.len() != snapshot.windows.len()
+                || !self
+                    .windows
+                    .iter()
+                    .zip(&snapshot.windows)
+                    .all(|(a, b)| same_window(a, b)),
+            entries: self.entries != snapshot.panels.tasks,
+        }
+    }
+
     fn sync(
         &mut self,
         view: PanelView<'_>,
         applications_changed: bool,
+        delta: ContentDelta,
         resolved: &mut Vec<ResolvedTaskIcon>,
     ) {
         let snapshot = view.snapshot;
@@ -169,15 +207,12 @@ impl TaskContent {
             .workspaces
             .as_ref()
             .map(|workspaces| workspaces.active_index);
-        let filter_changed = self.output.as_ref() != output || self.workspace != workspace;
-        let windows_changed = self.windows.len() != snapshot.windows.len()
-            || !self
-                .windows
-                .iter()
-                .zip(&snapshot.windows)
-                .all(|(a, b)| same_window(a, b));
-        let entries_changed = self.entries != snapshot.panels.tasks;
-        if !applications_changed && !filter_changed && !windows_changed && !entries_changed {
+        let ContentDelta {
+            filter: filter_changed,
+            windows: windows_changed,
+            entries: entries_changed,
+        } = delta;
+        if !applications_changed && !delta.any() {
             return;
         }
 
@@ -345,6 +380,22 @@ struct AppliedTasks {
     overflow: usize,
 }
 
+/// True when the applied state already matches this generation, layout and progress with no
+/// dropped icon request, so the projection has nothing new to write.
+fn applied_matches(
+    applied: Option<&AppliedTasks>,
+    generation: u64,
+    layout: &TaskLayout,
+    view: PanelView<'_>,
+) -> bool {
+    applied.is_some_and(|old| {
+        old.generation == generation
+            && old.layout == *layout
+            && old.progress == view.task_progress
+            && !old.slots.iter().flatten().any(|slot| slot.request_dropped)
+    })
+}
+
 /// Reconcile stable task entries into the retained positional panel slots.
 pub fn project_task_slots_async(
     document: &mut impl UiDocumentAccess,
@@ -355,9 +406,6 @@ pub fn project_task_slots_async(
     let _span = crate::runtime::shell_span("shell.tasks.project").start();
     let snapshot = view.snapshot;
     let applications_changed = icon_cache.sync_applications(&snapshot.applications);
-    icon_cache
-        .content
-        .sync(view, applications_changed, &mut icon_cache.resolved);
     let layout = TaskLayout {
         capacity: crate::projection::task_slot_capacity_for_view(&view),
         activities: view.items.activities,
@@ -367,13 +415,26 @@ pub fn project_task_slots_async(
         icon_px: crate::projection::task_icon_device_px(view.output),
         loader_generation: loader.as_ref().map(|loader| loader.generation()),
     };
+    // Layout and progress do not depend on the content sync, so when the content is unchanged
+    // the applied state is checked before the sync runs. An unchanged content sync leaves the
+    // generation alone, so this is the same decision the post-sync check makes.
+    let delta = icon_cache.content.delta(view);
+    if !applications_changed
+        && !delta.any()
+        && applied_matches(
+            icon_cache.applied.as_ref(),
+            icon_cache.content.generation,
+            &layout,
+            view,
+        )
+    {
+        return Ok(());
+    }
+    icon_cache
+        .content
+        .sync(view, applications_changed, delta, &mut icon_cache.resolved);
     let generation = icon_cache.content.generation;
-    if icon_cache.applied.as_ref().is_some_and(|old| {
-        old.generation == generation
-            && old.layout == layout
-            && old.progress == view.task_progress
-            && !old.slots.iter().flatten().any(|slot| slot.request_dropped)
-    }) {
+    if applied_matches(icon_cache.applied.as_ref(), generation, &layout, view) {
         return Ok(());
     }
 

@@ -187,7 +187,9 @@ pub(crate) fn set_taskbar_border(color: UiColor) {
     TASKBAR_BORDER_ARGB.store(packed, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn taskbar_border() -> UiColor {
+/// Current separate-capsule contour colour; part of the panel geometry key so a border change
+/// invalidates the retained geometry pass.
+pub(crate) fn taskbar_border() -> UiColor {
     let packed = TASKBAR_BORDER_ARGB.load(std::sync::atomic::Ordering::Relaxed);
     UiColor {
         a: (packed >> 24) as u8,
@@ -217,8 +219,7 @@ pub(crate) fn project_element_backgrounds(
     tray_visible: bool,
     clock_visible: bool,
 ) -> Result<(), String> {
-    RENDERED_SLOTS.store(rendered_slots, std::sync::atomic::Ordering::Relaxed);
-    TRAY_VISIBLE.store(tray_visible, std::sync::atomic::Ordering::Relaxed);
+    record_element_inputs(rendered_slots, tray_visible);
     let fill = if items.separate {
         taskbar_surface()
     } else {
@@ -300,7 +301,18 @@ pub(crate) fn tray_any_visible(
 static RENDERED_SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static TRAY_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Stores the slot count and tray visibility of the latest element pass. Every pass that leaves
+/// the capsules as they are (a retained geometry skip) must call this too, so the statics always
+/// hold the values the last pass would have stored. Without the skip-side call a skipped pass
+/// would leave another output's values behind.
+pub(crate) fn record_element_inputs(rendered_slots: usize, tray_visible: bool) {
+    RENDERED_SLOTS.store(rendered_slots, std::sync::atomic::Ordering::Relaxed);
+    TRAY_VISIBLE.store(tray_visible, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Re-applies the element capsules from a settings snapshot without a panel state pass.
+/// The slot count and tray visibility come from the latest element pass of any panel document
+/// (process-wide, last writer wins), which matches the behaviour before geometry skipping.
 pub fn reapply_element_backgrounds(
     document: &mut impl UiDocumentAccess,
     items: TaskbarItems,
@@ -789,14 +801,24 @@ pub fn project(
     snapshot: &ShellSnapshot,
     icon_resolver: &mut IconResolver,
 ) -> Result<(), String> {
-    project_panel(document, PanelView::first(snapshot), icon_resolver)
+    // No retained geometry key is available here, so the throwaway slot is cleared and dropped.
+    project_panel(
+        document,
+        PanelView::first(snapshot),
+        icon_resolver,
+        &mut None,
+    )
 }
 
+/// Full synchronous panel pass. It writes the geometry-owned nodes too, so it clears the
+/// document's retained geometry key first: a later geometry pass must not trust that key.
 pub fn project_panel(
     document: &mut impl UiDocumentAccess,
     view: PanelView<'_>,
     icon_resolver: &mut IconResolver,
+    retained_geometry: &mut Option<crate::async_projection::PanelGeometryKey>,
 ) -> Result<(), String> {
+    *retained_geometry = None;
     let snapshot = view.snapshot;
     let usage_fits = panel_usage_fits(&view);
     project_taskbar_height(document, view)?;

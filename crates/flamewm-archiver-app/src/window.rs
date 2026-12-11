@@ -743,6 +743,13 @@ impl App {
         self.wake_pending.store(false, Ordering::Relaxed);
         let mut changed = false;
         while let Ok(reply) = self.rx.try_recv() {
+            // A progress snapshot equal to the one on screen changes nothing to paint; skipping it
+            // keeps a wake that only repeats the bar from re-sending every text and size node.
+            if let Reply::Progress(progress) = &reply
+                && self.progress == Some(*progress)
+            {
+                continue;
+            }
             self.reply(reply);
             changed = true;
         }

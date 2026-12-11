@@ -241,6 +241,8 @@ pub struct ShellRuntime {
     switcher: Option<crate::switcher::SwitcherFrame>,
     /// Alt+Tab preview pixels by WM generation; references in a snapshot resolve against it.
     switcher_thumbs: crate::switcher::SwitcherThumbCache,
+    /// Raw form of the last applied Alt+Tab signal; an equal repeat is skipped before resolution.
+    switcher_applied: Option<crate::switcher::AppliedSwitcher>,
 }
 
 /// Domain dirty flags set by `ControlSignal` delivery and reconciled at most

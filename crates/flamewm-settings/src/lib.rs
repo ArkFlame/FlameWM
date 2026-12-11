@@ -181,8 +181,13 @@ pub struct SettingsApplication<T: ControlTransport> {
     /// Picker whose rows the last projection left visible. A closed picker hides its rows once
     /// instead of rewriting all slots on every settle.
     open_picker_rows: std::cell::Cell<Option<theme_picker::PickerKind>>,
+    /// Last-projected state of each theme picker row, so unchanged rows issue no document write.
+    theme_rows: std::cell::RefCell<theme_picker::ThemeRowCache>,
     /// Settings revision whose appearance tokens were last projected into the document.
     token_revision: std::cell::Cell<Option<u64>>,
+    /// Settings revision each settings-only section last projected (see `keyed_section`). A
+    /// section is skipped while its revision matches; `sync` clears every key on a recorded write failure.
+    section_revisions: std::cell::RefCell<std::collections::HashMap<&'static str, u64>>,
     /// Startup/Defaults XDG projections, reused across repaints until their stamp moves.
     xdg_cache: std::cell::RefCell<xdg_cache::XdgCache>,
 }

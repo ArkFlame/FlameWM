@@ -484,31 +484,22 @@ impl Worker {
         if display.0 >= source.width && display.1 >= source.height {
             return Ok(crop_with_runs(&source, display, rect, &mut self.runs));
         }
-        // Zoomed out: scale once per display size, then crop 1:1 from the reduced copy.
-        let full = rect.x == 0 && rect.y == 0 && rect.w == display.0 && rect.h == display.1;
+        // Zoomed out: scale once per display size and keep the reduced copy. A fit-size view is kept
+        // too: a resize that moves the placed box without changing the display size, or a repeat of
+        // the same view, copies the cached raster instead of running the area filter over the source
+        // again. The copy is display-sized, which is at most the stage.
         let fresh = matches!(&self.reduced, Some((p, size, _)) if p == path && *size == display);
         if !fresh {
             let scaled = scale_rgba(&source, display.0, display.1, ScaleFilter::Area)
                 .ok_or("requested size overflows")?;
-            if full {
-                // The scaled raster is the frame: hand its pixels over instead of copying it.
-                // A full rect means the whole image fits the stage, so nothing can pan next and
-                // the cache slot would only pin a second full-size buffer.
-                self.reduced = None;
-                return Ok(scaled.pixels);
-            }
             self.reduced = Some((path.to_path_buf(), display, Arc::new(scaled)));
-        } else if full {
-            // Same reduction, still cached: move it out (sole owner) rather than copy it per frame.
-            if let Some((cached, size, image)) = self.reduced.take() {
-                match Arc::try_unwrap(image) {
-                    Ok(image) => return Ok(image.pixels),
-                    Err(image) => self.reduced = Some((cached, size, image)),
-                }
-            }
         }
         let reduced = self.reduced.as_ref().map(|(_, _, image)| Arc::clone(image));
         let reduced = reduced.ok_or("reduced image missing")?;
+        let full = rect.x == 0 && rect.y == 0 && rect.w == display.0 && rect.h == display.1;
+        if full {
+            return Ok(reduced.pixels.clone());
+        }
         Ok(crop_with_runs(&reduced, display, rect, &mut self.runs))
     }
 }

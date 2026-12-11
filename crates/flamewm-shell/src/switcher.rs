@@ -151,6 +151,34 @@ pub fn row_label(entry: &SwitcherEntry) -> &str {
     }
 }
 
+/// The last `WindowSwitcherChanged` the shell applied, as delivered (before thumbnail resolution).
+/// A repeated signal equal to it skips resolution and the frame hand-off, so nothing repaints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedSwitcher {
+    pub open: bool,
+    pub immediate: bool,
+    pub selected: u32,
+    pub entries: Vec<SwitcherEntry>,
+}
+
+impl AppliedSwitcher {
+    /// Full content equality on the raw signal: visibility, selection and every entry field,
+    /// including thumbnail pixels, so a thumb becoming ready always differs.
+    #[must_use]
+    pub fn matches(
+        &self,
+        open: bool,
+        immediate: bool,
+        selected: u32,
+        entries: &[SwitcherEntry],
+    ) -> bool {
+        self.open == open
+            && self.immediate == immediate
+            && self.selected == selected
+            && self.entries.as_slice() == entries
+    }
+}
+
 /// One resolved preview: shared pixel buffer plus its size. The shell hands these to the UI
 /// document by shared handle, so a repaint never copies preview bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]

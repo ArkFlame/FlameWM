@@ -120,7 +120,32 @@ pub struct Reporter {
     cancel: CancellationToken,
     snapshot: Snapshot,
     last_sent: Option<Instant>,
+    /// What the UI painted last from this reporter; an identical paint is not sent again.
+    last_shown: Option<Shown>,
     out: Option<Box<dyn FnMut(Snapshot) + Send>>,
+}
+
+/// The parts of a snapshot the UI paints (labels, percent, byte text, state). Two snapshots
+/// that agree on these look identical, so the second one needs no wake and no repaint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Shown {
+    state: JobState,
+    percent: u8,
+    current: Option<String>,
+    bytes: String,
+    determinate: bool,
+}
+
+impl Shown {
+    fn of(snapshot: &Snapshot) -> Self {
+        Self {
+            state: snapshot.state,
+            percent: snapshot.percent(),
+            current: snapshot.current.clone(),
+            bytes: snapshot.bytes_text(),
+            determinate: snapshot.is_determinate(),
+        }
+    }
 }
 
 impl std::fmt::Debug for Reporter {
@@ -149,6 +174,7 @@ impl Reporter {
             cancel,
             snapshot,
             last_sent: None,
+            last_shown: None,
             out: None,
         }
     }
@@ -223,18 +249,31 @@ impl Reporter {
         Some(self.snapshot.clone())
     }
 
-    /// Throttled publish of the current counters to the connected sink.
+    /// Throttled publish of the current counters to the connected sink. Within `MIN_INTERVAL`
+    /// nothing is sent; after it, a snapshot whose painted parts equal the last sent one is
+    /// skipped, so a byte tick that does not change the shown text costs no wake or repaint.
     fn publish(&mut self, now: Instant) {
-        if let Some(snapshot) = self.emit(now)
-            && let Some(out) = self.out.as_mut()
+        if self
+            .last_sent
+            .is_some_and(|last| now.duration_since(last) < MIN_INTERVAL)
         {
-            out(snapshot);
+            return;
+        }
+        let shown = Shown::of(&self.snapshot);
+        if self.last_shown.as_ref() == Some(&shown) {
+            return;
+        }
+        self.last_shown = Some(shown);
+        self.last_sent = Some(now);
+        if let Some(out) = self.out.as_mut() {
+            out(self.snapshot.clone());
         }
     }
 
     /// Snapshot regardless of the throttle: used when the state changes.
     pub fn force(&mut self) -> Snapshot {
         self.last_sent = Some(Instant::now());
+        self.last_shown = Some(Shown::of(&self.snapshot));
         self.snapshot.clone()
     }
 
@@ -379,6 +418,30 @@ mod tests {
         assert!(reporter.emit(t0 + MIN_INTERVAL).is_some());
         let forced = reporter.force();
         assert_eq!(forced.state, JobState::Queued);
+    }
+
+    #[test]
+    fn unchanged_paint_is_not_sent_again_after_the_interval() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&sent);
+        let mut reporter = Reporter::connected(JobId(6), CancellationToken::new(), move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        reporter.set_totals(1 << 30, 1);
+        reporter.set_state(JobState::Running);
+        let t0 = Instant::now();
+        reporter.publish(t0);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        // Same percent, text and state after the interval: no wake.
+        reporter.publish(t0 + MIN_INTERVAL);
+        reporter.publish(t0 + MIN_INTERVAL * 2);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        // A visible change goes out.
+        reporter.add_bytes(1 << 30);
+        reporter.publish(t0 + MIN_INTERVAL * 3);
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
     }
 
     #[test]

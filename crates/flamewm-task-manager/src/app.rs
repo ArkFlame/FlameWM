@@ -52,7 +52,9 @@ fn visible_slots(first: usize, viewport: usize, hits: usize) -> std::ops::Range<
 pub(super) struct Application {
     snapshot: model::Snapshot,
     histories: Histories,
-    graphs_dirty: bool,
+    /// One flag per graph card (cpu, memory, network): a card whose history did not change keeps
+    /// its raster and its document image, and is not redrawn.
+    graphs_dirty: [bool; 3],
     pub(super) theme: SettingsSnapshot,
     pub(super) theme_dirty: bool,
     /// Metrics text and core meters change only with a new sample or a resize.
@@ -84,7 +86,9 @@ pub(super) struct Application {
     /// Two ping-pong raster buffers per graph card: `image_rgba8_shared` keeps the last raster
     /// alive, so the next sample draws into the uniquely-owned alternate instead of a new `Vec`.
     graph_rasters: [[Arc<Vec<u8>>; 2]; 3],
-    graph_phase: usize,
+    graph_phase: [usize; 3],
+    /// Process identity, nice value and name last written into the context and confirm menus.
+    menu_text: Option<(u32, i32, String)>,
     context: bool,
     confirm: bool,
     pub(super) viewport: usize,
@@ -98,7 +102,7 @@ impl Application {
         Self {
             snapshot: model::Snapshot::default(),
             histories: Histories::default(),
-            graphs_dirty: true,
+            graphs_dirty: [true; 3],
             theme,
             theme_dirty: true,
             metrics_dirty: true,
@@ -122,7 +126,8 @@ impl Application {
                 [Arc::default(), Arc::default()],
                 [Arc::default(), Arc::default()],
             ],
-            graph_phase: 0,
+            graph_phase: [0; 3],
+            menu_text: None,
             context: false,
             confirm: false,
             viewport: visible_rows(HEIGHT),
@@ -138,13 +143,16 @@ impl Application {
         } else {
             100.0 * snapshot.mem_used as f32 / snapshot.mem_total as f32
         };
-        self.histories.cpu.push(snapshot.cpu_total as f32);
-        self.histories.memory.push(memory);
-        self.histories.download.push(snapshot.net_rx as f32);
-        self.histories.upload.push(snapshot.net_tx as f32);
+        // Every history is pushed (no short circuit): each card's flag records its own change.
+        let cpu = self.histories.cpu.push(snapshot.cpu_total as f32);
+        let memory_changed = self.histories.memory.push(memory);
+        let download = self.histories.download.push(snapshot.net_rx as f32);
+        let upload = self.histories.upload.push(snapshot.net_tx as f32);
+        self.graphs_dirty[0] |= cpu;
+        self.graphs_dirty[1] |= memory_changed;
+        self.graphs_dirty[2] |= download | upload;
         self.snapshot = snapshot;
         self.hits_dirty = true;
-        self.graphs_dirty = true;
         self.metrics_dirty = true;
     }
     /// Matching processes in display order, rebuilt only after the snapshot, sort or query changed.
@@ -209,8 +217,9 @@ impl Application {
         if std::mem::take(&mut self.metrics_dirty) {
             self.paint_metrics(doc)?;
         }
-        if std::mem::take(&mut self.graphs_dirty) {
-            self.paint_graphs(doc)?;
+        let dirty = std::mem::replace(&mut self.graphs_dirty, [false; 3]);
+        if dirty.iter().any(|&card| card) {
+            self.paint_graphs(doc, dirty)?;
         }
         if self.window_visible {
             self.paint_table(doc, accent)?;
@@ -361,41 +370,53 @@ impl Application {
         );
         doc.text_ref("head-mem-pct", &text)
     }
-    fn paint_graphs(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let network_scale = self
-            .histories
-            .download
-            .peak()
-            .max(self.histories.upload.peak())
-            .max(MIN_NETWORK_SCALE);
-        // Alternate the two raster buffers so the one the document still holds from the previous
-        // sample is never the one being overwritten: `Arc::make_mut` then reuses it in place.
-        self.graph_phase ^= 1;
-        let phase = self.graph_phase;
-        {
-            let histories = &self.histories;
-            let cpu = Arc::make_mut(&mut self.graph_rasters[0][phase]);
-            graph::render_into(
+    /// Redraws and uploads only the cards whose history changed. An unchanged card keeps the raster
+    /// and document image it already shows, so a flat idle line costs no redraw and no upload.
+    fn paint_graphs(
+        &mut self,
+        doc: &mut impl UiDocumentAccess,
+        dirty: [bool; 3],
+    ) -> Result<(), String> {
+        let histories = &self.histories;
+        if dirty[0] {
+            paint_card(
+                doc,
+                "cpu-graph",
+                &mut self.graph_rasters[0],
+                &mut self.graph_phase[0],
                 &[graph::Series {
                     history: &histories.cpu,
                     rgb: CPU_RGB,
                     filled: true,
                 }],
                 100.0,
-                cpu,
-            );
-            let memory = Arc::make_mut(&mut self.graph_rasters[1][phase]);
-            graph::render_into(
+            )?;
+        }
+        if dirty[1] {
+            paint_card(
+                doc,
+                "mem-graph",
+                &mut self.graph_rasters[1],
+                &mut self.graph_phase[1],
                 &[graph::Series {
                     history: &histories.memory,
                     rgb: MEMORY_RGB,
                     filled: true,
                 }],
                 100.0,
-                memory,
-            );
-            let net = Arc::make_mut(&mut self.graph_rasters[2][phase]);
-            graph::render_into(
+            )?;
+        }
+        if dirty[2] {
+            let network_scale = histories
+                .download
+                .peak()
+                .max(histories.upload.peak())
+                .max(MIN_NETWORK_SCALE);
+            paint_card(
+                doc,
+                "net-graph",
+                &mut self.graph_rasters[2],
+                &mut self.graph_phase[2],
                 &[
                     graph::Series {
                         history: &histories.download,
@@ -409,19 +430,7 @@ impl Application {
                     },
                 ],
                 network_scale,
-                net,
-            );
-        }
-        let rasters = [
-            Arc::clone(&self.graph_rasters[0][phase]),
-            Arc::clone(&self.graph_rasters[1][phase]),
-            Arc::clone(&self.graph_rasters[2][phase]),
-        ];
-        for (id, pixels) in ["cpu-graph", "mem-graph", "net-graph"]
-            .into_iter()
-            .zip(rasters)
-        {
-            doc.image_rgba8_shared(id, id.to_owned(), graph::WIDTH, graph::HEIGHT, pixels)?;
+            )?;
         }
         Ok(())
     }
@@ -528,31 +537,35 @@ impl Application {
         }
         Ok(())
     }
-    fn paint_menus(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+    fn paint_menus(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         doc.visible("context", self.context)?;
         doc.visible("confirm", self.confirm)?;
         // No menu open: skip the title/label formatting and the selected-process scan entirely.
         if !self.context && !self.confirm {
             return Ok(());
         }
-        if let Some(process) = self.selected_process() {
-            doc.text(
-                "context-title",
-                format!("{} · PID {}", process.name, process.pid),
-            )?;
-            for (nice, label) in NICE_LEVELS {
-                let mark = if process.nice == nice {
-                    "✓  "
-                } else {
-                    "    "
-                };
-                doc.text(&format!("menu-nice-{nice}-text"), format!("{mark}{label}"))?;
-            }
-            doc.text(
-                "confirm-text",
-                format!("End {} (PID {})?", process.name, process.pid),
-            )?;
+        let Some((pid, nice, name)) = self
+            .selected_process()
+            .map(|process| (process.pid, process.nice, Arc::clone(&process.name)))
+        else {
+            return Ok(());
+        };
+        // The menu strings depend only on PID, nice value and name. A sample that leaves them
+        // unchanged (the usual case while a menu stays open) keeps the strings already in the document.
+        if self
+            .menu_text
+            .as_ref()
+            .is_some_and(|(p, n, s)| *p == pid && *n == nice && s.as_str() == name.as_ref())
+        {
+            return Ok(());
         }
+        doc.text("context-title", format!("{name} · PID {pid}"))?;
+        for (level, label) in NICE_LEVELS {
+            let mark = if nice == level { "✓  " } else { "    " };
+            doc.text(&format!("menu-nice-{level}-text"), format!("{mark}{label}"))?;
+        }
+        doc.text("confirm-text", format!("End {name} (PID {pid})?"))?;
+        self.menu_text = Some((pid, nice, name.to_string()));
         Ok(())
     }
     fn enqueue(&mut self, request: ProcessRequest) {
@@ -796,6 +809,26 @@ impl Application {
 fn cell_id(id: &mut String, slot: usize, cell: &str) {
     id.clear();
     let _ = write!(id, "r-{slot}-{cell}");
+}
+/// Renders one graph card into the ping-pong buffer the document does not hold, then uploads it.
+/// `Arc::make_mut` then reuses that buffer in place, so a redraw allocates nothing.
+fn paint_card(
+    doc: &mut impl UiDocumentAccess,
+    id: &'static str,
+    rasters: &mut [Arc<Vec<u8>>; 2],
+    phase: &mut usize,
+    series: &[graph::Series<'_>],
+    full_scale: f32,
+) -> Result<(), String> {
+    *phase ^= 1;
+    graph::render_into(series, full_scale, Arc::make_mut(&mut rasters[*phase]));
+    doc.image_rgba8_shared(
+        id,
+        id.to_owned(),
+        graph::WIDTH,
+        graph::HEIGHT,
+        Arc::clone(&rasters[*phase]),
+    )
 }
 fn rate_into(out: &mut String, bytes_per_second: f64) {
     out.clear();

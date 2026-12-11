@@ -9,6 +9,7 @@
 //! render path already owns the renderer, so it reads the frame back once through the shared
 //! offscreen path (`render::with_offscreen_pixels`) and hands the bytes to [`serve`].
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Seek, SeekFrom};
 use std::os::fd::OwnedFd;
@@ -149,17 +150,33 @@ impl DmabufExport {
         name: &str,
         slot: usize,
         buffer: DmabufFrame,
-        damage: Vec<DamageRect>,
+        damage: &[DamageRect],
     ) -> Result<u64, String> {
-        let size = fd_size(&buffer.fd).ok_or("cannot size dmabuf")?;
+        let (size, ino) = fd_stat(&buffer.fd).ok_or("cannot stat dmabuf")?;
         validate_dmabuf_size(buffer.width, buffer.height, buffer.stride, size)
             .map_err(|error| format!("{error:?}"))?;
-        let ino = inode_of(&buffer.fd).ok_or("cannot stat dmabuf")?;
         let locked = self.locked;
         let export = self
             .outputs
             .get_mut(name)
             .ok_or_else(|| format!("unknown output {name}"))?;
+        // Same buffer already current, nothing damaged, and no consumer holds it: the frame is
+        // identical to the one served, so skip the publish and keep the sequence number.
+        if !locked
+            && damage.is_empty()
+            && export.book.current() == Some(slot)
+            && export.book.leases(slot) == 0
+            && export.slots.get(slot).is_some_and(|held| {
+                matches!(held, Some((frame, held_ino))
+                    if *held_ino == ino
+                        && frame.width == buffer.width
+                        && frame.height == buffer.height
+                        && frame.stride == buffer.stride
+                        && frame.modifier == buffer.modifier)
+            })
+        {
+            return Ok(export.book.seq());
+        }
         let seq = export
             .book
             .publish(slot, damage, locked)
@@ -248,24 +265,17 @@ impl DmabufFrameSource for DmabufExport {
     }
 }
 
-/// Inode of the dmabuf behind `fd`. Dups of one buffer share it.
+/// Size and inode of the dmabuf behind `fd`, from one dup. Dups of one buffer share the inode.
+///
+/// The size is read the way wlroots reads plane sizes: `lseek(fd, 0, SEEK_END)`. dma-buf fds answer
+/// that seek with the buffer size; `fstat` does not reliably report it. The seek runs on a dup,
+/// which shares the file offset; a dmabuf fd is never read or written, so that is harmless.
 #[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
-fn inode_of(fd: &OwnedFd) -> Option<u64> {
-    let dup = fd.try_clone().ok()?;
-    std::fs::File::from(dup)
-        .metadata()
-        .ok()
-        .map(|meta| meta.ino())
-}
-
-/// Size of the buffer behind `fd`, read the way wlroots reads plane sizes: `lseek(fd, 0, SEEK_END)`.
-/// dma-buf fds answer that seek with the buffer size; `fstat` does not reliably report it. The seek
-/// runs on a dup, which shares the file offset; a dmabuf fd is never read or written, so that is
-/// harmless.
-#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
-fn fd_size(fd: &OwnedFd) -> Option<u64> {
-    let dup = fd.try_clone().ok()?;
-    std::fs::File::from(dup).seek(SeekFrom::End(0)).ok()
+fn fd_stat(fd: &OwnedFd) -> Option<(u64, u64)> {
+    let mut file = std::fs::File::from(fd.try_clone().ok()?);
+    let size = file.seek(SeekFrom::End(0)).ok()?;
+    let ino = file.metadata().ok()?.ino();
+    Some((size, ino))
 }
 
 /// Per-output view of a [`DmabufExport`]: one output's ring as a [`DmabufFrameSource`], so a
@@ -401,18 +411,27 @@ impl FrameData {
 
 /// Converts an RGBA readback (`Abgr8888` bytes in memory order R, G, B, A) into `Xrgb8888` rows
 /// with a stride of `width * 4`. `flip_rows` reverses row order for flipped outputs, matching the
-/// PPM dump. Returns `None` when `rgba` is not exactly `width * height * 4` bytes.
-#[must_use]
-pub fn xrgb_rows(rgba: &[u8], width: u32, height: u32, flip_rows: bool) -> Option<Vec<u8>> {
+/// PPM dump. Writes into `out`, reusing its allocation: every byte is overwritten, so a buffer that
+/// already has the right length is not zeroed first. Returns `false` when `rgba` is not exactly
+/// `width * height * 4` bytes.
+fn xrgb_rows_into(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    flip_rows: bool,
+    out: &mut Vec<u8>,
+) -> bool {
     let row = width as usize * BPP;
     if rgba.len() != row * height as usize {
-        return None;
+        return false;
     }
     if row == 0 {
-        return Some(Vec::new());
+        out.clear();
+        return true;
     }
-    // One allocation, sized once; every source pixel is swizzled straight into its slot.
-    let mut out = vec![0u8; rgba.len()];
+    if out.len() != rgba.len() {
+        out.resize(rgba.len(), 0);
+    }
     let rows = height as usize;
     for (index, line) in rgba.chunks_exact(row).enumerate() {
         let target = if flip_rows { rows - 1 - index } else { index };
@@ -430,7 +449,7 @@ pub fn xrgb_rows(rgba: &[u8], width: u32, height: u32, flip_rows: bool) -> Optio
             dst_px[3] = 0xff;
         }
     }
-    Some(out)
+    true
 }
 
 /// `CLOCK_MONOTONIC` now, split the way `ready` expects. Same clock domain as the
@@ -485,27 +504,35 @@ fn write_buffer(buffer: &WlBuffer, width: u32, height: u32, xrgb: &[u8]) -> Resu
 /// when its buffer cannot take the pixels; a `copy_with_damage` frame also gets a full-frame
 /// `damage` event between `flags` and `ready`, as in wlroots and jay. Dead frames are skipped.
 pub fn serve(pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8], flip_rows: bool) {
-    let Some(xrgb) = xrgb_rows(rgba, width, height, flip_rows) else {
-        fail(pending);
-        return;
-    };
-    for copy in live_pending(pending, |copy: &PendingCopy| copy.frame.is_alive()) {
-        match write_buffer(&copy.buffer, width, height, &xrgb) {
-            Ok(()) => {
-                let (hi, lo, nsec) = timestamp();
-                copy.frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
-                if copy.with_damage {
-                    let (x, y, damage_width, damage_height) = full_damage(width, height);
-                    copy.frame.damage(x, y, damage_width, damage_height);
+    XRGB_SCRATCH.with_borrow_mut(|xrgb| {
+        if !xrgb_rows_into(rgba, width, height, flip_rows, xrgb) {
+            fail(pending);
+            return;
+        }
+        for copy in live_pending(pending, |copy: &PendingCopy| copy.frame.is_alive()) {
+            match write_buffer(&copy.buffer, width, height, xrgb.as_slice()) {
+                Ok(()) => {
+                    let (hi, lo, nsec) = timestamp();
+                    copy.frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
+                    if copy.with_damage {
+                        let (x, y, damage_width, damage_height) = full_damage(width, height);
+                        copy.frame.damage(x, y, damage_width, damage_height);
+                    }
+                    copy.frame.ready(hi, lo, nsec);
                 }
-                copy.frame.ready(hi, lo, nsec);
-            }
-            Err(reason) => {
-                eprintln!("flamewm-wayland: screencopy refused: {reason}");
-                copy.frame.failed();
+                Err(reason) => {
+                    eprintln!("flamewm-wayland: screencopy refused: {reason}");
+                    copy.frame.failed();
+                }
             }
         }
-    }
+    });
+}
+
+thread_local! {
+    /// Xrgb conversion of the last readback. Kept between captures so a capture does not allocate a
+    /// frame-sized buffer each time; the render thread is the only caller of `serve`.
+    static XRGB_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Fails every live queued copy, used when the readback itself cannot run.
@@ -676,6 +703,12 @@ impl Dispatch<ZwlrScreencopyFrameV1, FrameData> for State {
 mod tests {
     use super::*;
 
+    /// Test wrapper: the conversion into a fresh buffer, `None` on a size mismatch.
+    fn xrgb_rows(rgba: &[u8], width: u32, height: u32, flip_rows: bool) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        xrgb_rows_into(rgba, width, height, flip_rows, &mut out).then_some(out)
+    }
+
     #[test]
     fn timestamp_split_carries_high_seconds_and_nanos() {
         assert_eq!(split_timestamp_nanos(0), (0, 0, 0));
@@ -840,7 +873,7 @@ mod tests {
     fn publish_refuses_a_buffer_smaller_than_its_geometry() {
         let mut export = export_with_output();
         let short = test_buffer_of_size("short", 31);
-        assert!(export.publish("DP-1", 0, short, Vec::new()).is_err());
+        assert!(export.publish("DP-1", 0, short, &[]).is_err());
         assert!(export.next_dmabuf().is_err(), "nothing was published");
         assert_eq!(export.render_target("DP-1"), Some(0), "the slot stays free");
     }
@@ -849,7 +882,7 @@ mod tests {
     fn unregister_output_drops_its_ring_and_keeps_lent_frames_valid() {
         let mut export = export_with_output();
         export
-            .publish("DP-1", 0, test_buffer("a"), Vec::new())
+            .publish("DP-1", 0, test_buffer("a"), &[])
             .expect("publish");
         let held = export.next_dmabuf().expect("lease");
         assert!(export.unregister_output("DP-1"));
@@ -857,7 +890,7 @@ mod tests {
         assert!(export.next_dmabuf().is_err(), "no output left to serve");
         assert!(export.next_dmabuf_for("DP-1").is_err());
         // The lent dup still names a live buffer, and releasing it after unplug is a no-op.
-        assert!(inode_of(&held.fd).is_some());
+        assert!(fd_stat(&held.fd).is_some());
         export.release(held);
     }
 
@@ -866,7 +899,7 @@ mod tests {
         let mut export = export_with_output();
         export.register_output("DP-2", 2);
         export
-            .publish("DP-2", 0, test_buffer("b"), Vec::new())
+            .publish("DP-2", 0, test_buffer("b"), &[])
             .expect("publish on DP-2");
         assert!(export.unregister_output("DP-1"));
         let frame = export.next_dmabuf().expect("DP-2 is now primary");
@@ -887,7 +920,7 @@ mod tests {
         let mut export = export_with_output();
         export.register_output("DP-2", 2);
         export
-            .publish("DP-2", 0, test_buffer("c"), Vec::new())
+            .publish("DP-2", 0, test_buffer("c"), &[])
             .expect("publish on DP-2");
         let mut source = OutputFrameSource::new(&mut export, "DP-1");
         assert!(source.next_dmabuf().is_err(), "DP-1 has no frame");
@@ -909,7 +942,7 @@ mod tests {
         assert!(export.next_dmabuf().is_err(), "nothing published yet");
         let slot = export.render_target("DP-1").expect("free slot");
         export
-            .publish("DP-1", slot, test_buffer("a"), vec![DamageRect::full(4, 2)])
+            .publish("DP-1", slot, test_buffer("a"), &[DamageRect::full(4, 2)])
             .expect("publish");
         assert_eq!(export.damage("DP-1"), [DamageRect::full(4, 2)]);
         let frame = export.next_dmabuf().expect("last frame");
@@ -923,15 +956,15 @@ mod tests {
     fn a_leased_buffer_is_not_overwritten_until_its_consumer_releases_it() {
         let mut export = export_with_output();
         export
-            .publish("DP-1", 0, test_buffer("a"), Vec::new())
+            .publish("DP-1", 0, test_buffer("a"), &[])
             .expect("publish a");
         let held = export.next_dmabuf().expect("lease a");
         export
-            .publish("DP-1", 1, test_buffer("b"), Vec::new())
+            .publish("DP-1", 1, test_buffer("b"), &[])
             .expect("publish b");
         assert!(
             export
-                .publish("DP-1", 0, test_buffer("c"), Vec::new())
+                .publish("DP-1", 0, test_buffer("c"), &[])
                 .is_err(),
             "slot 0 is leased by the consumer"
         );
@@ -943,13 +976,13 @@ mod tests {
     fn a_locked_session_exports_nothing_and_drops_the_pre_lock_frame() {
         let mut export = export_with_output();
         export
-            .publish("DP-1", 0, test_buffer("pre"), Vec::new())
+            .publish("DP-1", 0, test_buffer("pre"), &[])
             .expect("publish before lock");
         export.set_locked(true);
         assert!(export.next_dmabuf().is_err(), "no export while locked");
         assert!(
             export
-                .publish("DP-1", 1, test_buffer("locked"), Vec::new())
+                .publish("DP-1", 1, test_buffer("locked"), &[])
                 .is_err(),
             "no publish while locked"
         );
@@ -965,7 +998,7 @@ mod tests {
         let mut export = export_with_output();
         let mut empty = test_buffer("empty");
         empty.stride = 0;
-        assert!(export.publish("DP-1", 0, empty, Vec::new()).is_err());
+        assert!(export.publish("DP-1", 0, empty, &[]).is_err());
         assert!(export.next_dmabuf().is_err());
     }
 }

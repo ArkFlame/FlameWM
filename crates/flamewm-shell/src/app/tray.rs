@@ -43,7 +43,7 @@ impl ShellLoop {
         let loader = &mut self.icon_loader;
         for panel in self.surfaces.panel_handles() {
             let projected =
-                runtime.with_document(panel, |document| host.project(document, loader.as_mut()));
+                runtime.with_document(panel, |document| host.project_panel(panel, document, loader.as_mut()));
             let redrawn = projected.is_ok() && runtime.redraw(panel).is_ok();
             if let Err(error) = &projected {
                 eprintln!("flamewm-shell: tray projection failed: {error:?}");

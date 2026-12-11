@@ -374,8 +374,8 @@ impl CompositorHandler for State {
         // The accessor is a no-op before `dmabuf::init` or after a failed refresh.
         // Skipped per commit when this surface already holds the snapshot for its output.
         // The snapshot is the slot of the output the surface sits on (primary when unmapped).
-        let shown_on = self.output_name_of(surface);
-        crate::dmabuf::publish_surface_feedback(surface, Some(shown_on.as_str()));
+        let shown_on = self.output_name_ref(surface);
+        crate::dmabuf::publish_surface_feedback(surface, Some(shown_on));
         // Preferred buffer transform follows the debounced scanout hint; keep the client's own
         // buffer scale. Smithay ignores surfaces below version 6 and caches identical state.
         with_states(surface, |states| {
@@ -486,7 +486,9 @@ impl CompositorHandler for State {
                 && !resized
                 && !is_hidden
                 && !is_cursor)
-                .then(|| self.window_for_surface(surface))
+                // Cached lookup: this runs on every game-surface pixel commit, and the root check
+                // below rejects any stale id, so a cache miss only falls back to the full build.
+                .then(|| self.window_for_surface_cached(surface))
                 .flatten()
                 .filter(|&id| {
                     self.window_wl_surface(id)
@@ -521,11 +523,42 @@ impl State {
         }
     }
 
-    /// Whether the surface belongs to a window the model does not show (minimised or on another
-    /// workspace). Commits from such a window change no on-screen pixels, so they owe no repaint.
+    /// Whether the surface paints nothing on screen: a window the model does not show (minimised or on
+    /// another workspace), or a panel or dock that the scene walk drops beneath an opaque fullscreen
+    /// cover. Commits from such a surface change no on-screen pixels, so they owe no repaint. The cover
+    /// rules mirror `scene::walk_scene_on`: overlay layers and menus stay shown, and cursor and lock
+    /// surfaces never reach this (the caller excludes them).
     fn surface_is_hidden(&self, surface: &WlSurface) -> bool {
-        self.window_for_surface_cached(surface)
-            .is_some_and(|id| self.model.is_hidden(id))
+        if let Some(id) = self.window_for_surface_cached(surface) {
+            return self.model.is_hidden(id);
+        }
+        if get_role(surface) == Some(LAYER_SURFACE_ROLE) {
+            let out = self.output_handle_of(surface);
+            let layer = {
+                let map = layer_map_for_output(&out);
+                let found = map
+                    .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                    .map(|layer| layer.layer());
+                found
+            };
+            return match layer {
+                // Top, Bottom and Background are all skipped by the scene walk once the cover is hit.
+                // The walk's own cover (with a wl_surface): the same predicate the callback throttle uses.
+                Some(Layer::Top | Layer::Bottom | Layer::Background) => {
+                    crate::scene::walk_cover_on(self, &out).is_some()
+                }
+                _ => false,
+            };
+        }
+        // Unmanaged X11 entry: the scene walks every unmanaged entry on each output, so a dock or a
+        // below-window is hidden only when every output is covered (`scene::covered_on_every_output`).
+        self.unmanaged
+            .iter()
+            .find(|entry| entry.surface.wl_surface().as_ref() == Some(surface))
+            .is_some_and(|entry| {
+                (entry.kind == crate::xwayland::Kind::Dock || entry.below)
+                    && crate::scene::covered_on_every_output(self)
+            })
     }
 }
 
@@ -1595,13 +1628,16 @@ impl State {
     /// `apply_pointer_capture` keeps the focus-owned capture rules: it captures only a
     /// keyboard-owned window and never revives a released owner.
     fn recheck_constraint_region(&mut self, surface: &WlSurface) {
-        // A region change on a surface without keyboard focus must not reset the pointer.
-        if !self.constraint_focus_allowed(surface) {
-            return;
-        }
+        // Every client commit reaches here and almost none carry a constraint. The tracked check is a
+        // thread-local scan, so it runs first; the focus rule (switcher, window and keyboard lookups)
+        // is a pure read and is only paid by a surface that actually holds a constraint.
         let tracked = CONSTRAINT_REGIONS
             .with(|regions| regions.borrow().iter().any(|(seen, _)| seen == surface));
         if !tracked {
+            return;
+        }
+        // A region change on a surface without keyboard focus must not reset the pointer.
+        if !self.constraint_focus_allowed(surface) {
             return;
         }
         let Some(pointer) = self.seat.get_pointer() else {

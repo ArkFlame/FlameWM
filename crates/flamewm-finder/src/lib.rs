@@ -36,7 +36,7 @@ use flamewm_api::applications::{ApplicationLaunchOptions, DesktopApplication};
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_applications::ApplicationCatalog;
 use flamewm_control_dbus::initial_settings;
-use flamewm_reactor::{FdAction, Reactor};
+use flamewm_reactor::{FdAction, Reactor, WakeDeadline};
 use flamewm_ui_core::surface::surface_fill;
 use flamewm_ui_x11::{
     RawPressWatch, UiActionEvent, UiActionPhase, UiColor, UiControllerEvent, UiDocumentAccess,
@@ -339,6 +339,29 @@ fn placeholder_due(now: Instant, due: Instant) -> Option<Instant> {
     (now >= due).then(|| now + PLACEHOLDER_INTERVAL)
 }
 
+/// Arms or disarms the placeholder tick. It is armed only while it can change the paint: the query
+/// box is empty and the window is in view. Anywhere else a tick would wake the thread for nothing,
+/// so the reactor deadline is cleared instead (zero idle wakeups).
+fn sync_placeholder(
+    deadline: &WakeDeadline,
+    due: &Cell<Option<Instant>>,
+    wanted: bool,
+    now: Instant,
+) {
+    match (wanted, due.get()) {
+        (true, None) => {
+            let next = now + PLACEHOLDER_INTERVAL;
+            due.set(Some(next));
+            deadline.set(Some(next));
+        }
+        (false, Some(_)) => {
+            due.set(None);
+            deadline.set(None);
+        }
+        _ => {}
+    }
+}
+
 fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), String> {
     // Defaults for the first paint (the same value `initial_settings` falls back to); the live
     // snapshot arrives on the worker below and is applied from the wake pipe.
@@ -481,11 +504,13 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
     });
 
     // One reactor owns both wake sources: the index-ready descriptor and the placeholder deadline.
-    // The deadline is a reactor timer, so the placeholder adds no thread and no extra wake.
+    // The deadline is a reactor timer, so the placeholder adds no thread and no extra wake, and it
+    // is disarmed while the query is typed or the window is hidden (see `sync_placeholder`).
     let mut reactor = Reactor::new().map_err(|error| error.to_string())?;
     let placeholder_deadline = reactor.owned_wake_deadline();
-    let mut next_placeholder = Instant::now() + PLACEHOLDER_INTERVAL;
-    placeholder_deadline.set(Some(next_placeholder));
+    let placeholder_due_at: Rc<Cell<Option<Instant>>> =
+        Rc::new(Cell::new(Some(Instant::now() + PLACEHOLDER_INTERVAL)));
+    placeholder_deadline.set(placeholder_due_at.get());
     let _index_registration = reactor
         .register_raw_fd_with_action(index_reader.as_raw_fd(), Interest::READ, move |_, _| {
             match drain(&mut index_reader) {
@@ -510,6 +535,9 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
     let event_obscured = Rc::clone(&obscured);
     let incoming: Rc<RefCell<Receiver<Loaded>>> = Rc::new(RefCell::new(receiver));
     let wake_incoming = Rc::clone(&incoming);
+    let event_deadline = placeholder_deadline.clone();
+    let event_due_at = Rc::clone(&placeholder_due_at);
+    let wake_due_at = Rc::clone(&placeholder_due_at);
 
     run_with_controller_events_role_with_presses_and_reactor_geometry(
         document,
@@ -531,21 +559,30 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
         |_, _| Ok(()),
         move |event, doc| {
             let mut app = event_window.borrow_mut();
-            match event {
+            let result = match event {
                 UiControllerEvent::Action(action) => app.action(action, doc),
                 UiControllerEvent::Key(key) => app.key(key, doc),
                 UiControllerEvent::Visibility { obscured } => {
                     if event_obscured.replace(*obscured) && !*obscured {
                         // Coming back into view repaints every row, whatever the key says.
                         app.rows_key = None;
-                        app.paint(doc)?;
+                        app.paint(doc)
+                    } else {
+                        Ok(())
                     }
-                    Ok(())
                 }
                 UiControllerEvent::Resized { .. }
                 | UiControllerEvent::Drag(_)
                 | UiControllerEvent::FocusLost => Ok(()),
-            }
+            };
+            // Typing and visibility changes arm or disarm the tick here, not in the wake handler.
+            sync_placeholder(
+                &event_deadline,
+                &event_due_at,
+                app.query.is_empty() && !event_obscured.get(),
+                Instant::now(),
+            );
+            result
         },
         move |doc| {
             let mut app = wake_window.borrow_mut();
@@ -568,14 +605,22 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                 }
                 changed = true;
             }
-            if let Some(next) = placeholder_due(Instant::now(), next_placeholder) {
-                next_placeholder = next;
+            if let Some(due) = wake_due_at.get()
+                && let Some(next) = placeholder_due(Instant::now(), due)
+            {
+                wake_due_at.set(Some(next));
                 placeholder_deadline.set(Some(next));
                 if app.query.is_empty() {
                     app.placeholder = (app.placeholder + 1) % PLACEHOLDERS.len();
                     changed = true;
                 }
             }
+            sync_placeholder(
+                &placeholder_deadline,
+                &wake_due_at,
+                app.query.is_empty() && !obscured.get(),
+                Instant::now(),
+            );
             if changed && !obscured.get() {
                 app.paint(doc)?;
             }

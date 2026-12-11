@@ -34,6 +34,10 @@ pub const MAX_SOURCE_PIXELS: u64 = 25_000_000;
 pub const CACHE_CAPACITY: usize = 256;
 /// Pixel bytes kept across all cached thumbnails (LRU evicts past this, so large edges can never grow the cache).
 pub const CACHE_BYTES: usize = 256 * 1024;
+/// Failed decodes kept in their own bounded map, keyed by path plus mtime and size. Failures cost no
+/// pixel bytes and are kept apart from `CACHE_CAPACITY`, so a folder larger than the thumbnail cache
+/// never evicts a broken file and re-decodes it on every scroll back.
+pub const FAILURE_CAPACITY: usize = 4096;
 /// How long a covered or minimized window keeps its thumbnail cache before it is dropped. A quick
 /// uncover (an alt-tab back) still finds its rows ready; a window left hidden holds no pixels.
 pub const HIDDEN_CACHE_GRACE: Duration = Duration::from_secs(30);
@@ -470,16 +474,17 @@ pub enum Lookup {
     Ready(u64, Arc<Vec<u8>>),
 }
 
-/// One cached decode: its monotonic id, the pixels (`None` caches a failure), and the last-use tick.
+/// One cached thumbnail: its monotonic id, the pixels, and the last-use tick. Failures live in
+/// `Thumbnails::failures` instead, so every slot here holds pixels.
 struct Slot {
     id: u64,
-    pixels: Option<Arc<Vec<u8>>>,
+    pixels: Arc<Vec<u8>>,
     used: u64,
 }
 
 impl Slot {
     fn size(&self) -> usize {
-        self.pixels.as_ref().map_or(0, |pixels| pixels.len())
+        self.pixels.len()
     }
 }
 
@@ -522,6 +527,32 @@ impl ThumbQueue {
                 .ready
                 .wait(jobs)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Like `pop`, but returns `None` when no job is queued within `timeout`. The decoder uses it while a
+    /// finished result waits for its wake: a `retain` or `clear` can empty the queue without any decode
+    /// finishing, so the wait must end on its own instead of blocking until the next job arrives.
+    pub fn pop_timeout(&self, timeout: Duration) -> Option<ThumbKey> {
+        let deadline = Instant::now() + timeout;
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(key) = jobs.pop_front() {
+                *self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key.clone());
+                return Some(key);
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            jobs = self
+                .ready
+                .wait_timeout(jobs, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -616,11 +647,14 @@ impl ThumbQueue {
     }
 }
 
-/// Bounded LRU of decoded thumbnails plus the set of keys whose decode is queued.
+/// Bounded LRU of decoded thumbnails, a separate bounded LRU of failed decodes, plus the set of keys
+/// whose decode is queued. Failures never count against `CACHE_CAPACITY` or `CACHE_BYTES`.
 /// A lookup only bumps a tick (O(1)); the oldest tick is scanned for only when an insert overflows.
 #[derive(Default)]
 pub struct Thumbnails {
     entries: HashMap<ThumbKey, Slot>,
+    /// Failed decodes, keyed like `entries`, mapped to their last-use tick.
+    failures: HashMap<ThumbKey, u64>,
     pending: HashSet<ThumbKey>,
     /// Sum of cached pixel bytes; kept in step with `entries`.
     bytes: usize,
@@ -632,14 +666,15 @@ impl Thumbnails {
     /// Looks up `key` and marks it most recently used.
     pub fn lookup(&mut self, key: &ThumbKey) -> Lookup {
         self.clock += 1;
-        let Some(slot) = self.entries.get_mut(key) else {
-            return Lookup::Missing;
-        };
-        slot.used = self.clock;
-        match &slot.pixels {
-            Some(pixels) => Lookup::Ready(slot.id, Arc::clone(pixels)),
-            None => Lookup::Failed,
+        if let Some(slot) = self.entries.get_mut(key) {
+            slot.used = self.clock;
+            return Lookup::Ready(slot.id, Arc::clone(&slot.pixels));
         }
+        if let Some(used) = self.failures.get_mut(key) {
+            *used = self.clock;
+            return Lookup::Failed;
+        }
+        Lookup::Missing
     }
 
     /// Marks `key` as queued. Returns `true` only for the first request, so each file decodes once.
@@ -687,12 +722,28 @@ impl Thumbnails {
         // decode must not break the byte bound, so it is cached as a failure and the row keeps its
         // type icon. Real thumbnails are at most `THUMB_SIZE * THUMB_SIZE * 4` bytes, so no visible
         // row changes (FileWheel's hard-cap-at-insertion precedent).
-        let pixels = pixels
-            .filter(|canvas| canvas.len() <= CACHE_BYTES)
-            .map(Arc::new);
+        let Some(canvas) = pixels.filter(|canvas| canvas.len() <= CACHE_BYTES) else {
+            // A failure goes to its own bounded map: it costs no pixel bytes and must not push out
+            // positive thumbnails, nor be pushed out by them.
+            if let Some(old) = self.entries.remove(&key) {
+                self.bytes -= old.size();
+            }
+            self.failures.insert(key, self.clock);
+            while self.failures.len() > FAILURE_CAPACITY {
+                let oldest = self
+                    .failures
+                    .iter()
+                    .min_by_key(|(_, used)| **used)
+                    .map(|(key, _)| key.clone());
+                let Some(oldest) = oldest else { break };
+                self.failures.remove(&oldest);
+            }
+            return;
+        };
+        self.failures.remove(&key);
         let slot = Slot {
             id: self.next_id,
-            pixels,
+            pixels: Arc::new(canvas),
             used: self.clock,
         };
         self.bytes += slot.size();
@@ -726,6 +777,7 @@ impl Thumbnails {
     pub fn clear(&mut self) -> usize {
         let freed = self.bytes;
         self.entries.clear();
+        self.failures.clear();
         self.pending.clear();
         self.bytes = 0;
         freed

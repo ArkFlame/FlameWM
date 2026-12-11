@@ -512,6 +512,9 @@ fn save_capture(o: Options, rect: capture::Rect, captured: capture::Image) -> Re
         clipboard::spawn_owner(path, temporary)?;
         eprintln!("FlameWM: image copied to clipboard");
     }
+    // Encoding and the clipboard hand-off are done; free the full-size pixels before the
+    // notification opens its D-Bus connection.
+    drop(captured);
     notify::captured(saved.as_deref(), o.copy);
     Ok(())
 }
@@ -600,6 +603,8 @@ fn run(args: &[String]) -> Result<(), String> {
     } else {
         backend.capture(rect)?
     };
+    // The capture is in our memory now; release the shared-memory segment before encoding.
+    backend.finish();
     // The pointer is optional: a failed XFixes readback is reported once and the image is saved
     // without it, so a broken cursor extension cannot abort an otherwise valid capture.
     if o.cursor

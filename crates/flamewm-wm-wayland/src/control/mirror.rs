@@ -300,14 +300,50 @@ impl Service {
         changed
     }
 
-    /// Pushes `titlebars` and `windowMargin` from the committed settings into the model.
+    /// Pushes the settings-derived chrome into the model and the render caches.
+    ///
+    /// The chrome is applied only when `PlatformHost::settings_generation` moved, so an unchanged
+    /// turn neither copies the settings map nor re-applies the chrome. The first sync always applies.
+    /// The workspace count and the blue-light intensity stay outside the gate: the count is read from
+    /// its own file, and the blue-light schedule follows the time of day on every turn, using the
+    /// config cached by the last applied sync.
+    pub(super) fn sync_chrome_settings(&self, state: &mut State) {
+        let generation = self.host.borrow().settings_generation();
+        if self.settings_sync_key.get() != Some(generation) {
+            let snapshot = self.host.borrow().settings_snapshot();
+            self.blue_light_config.set(Some(
+                flamewm_api::blue_light::BlueLightConfig::from_snapshot(&snapshot),
+            ));
+            Self::apply_chrome_settings(state, snapshot);
+            self.settings_sync_key.set(Some(generation));
+        }
+        state.zoom_origin = None;
+        // The workspace topology is a product decision persisted beside the settings file, and X11
+        // already honours it. Adopting it here is what makes the pager's cells match the session
+        // instead of a compiled-in default.
+        if let Some(count) = self.host.borrow().workspace_count() {
+            let moved = state.model.set_count(count);
+            state.request_redraw();
+            if moved {
+                state.refocus();
+            }
+        }
+        // Blue light filter: the compositor has no DRM gamma ramp through Smithay, so it paints the
+        // shared amber veil instead. One comparison per turn keeps this off the paint path.
+        if let Some(config) = self.blue_light_config.get() {
+            let blue_light = resolve_at(config, now_minutes()).intensity;
+            if state.blue_light_intensity != blue_light {
+                state.blue_light_intensity = blue_light;
+                state.request_redraw();
+            }
+        }
+    }
+
+    /// Applies the settings-derived chrome for one committed settings snapshot.
     ///
     /// The values are read the way X11 `live_settings` reads them: a missing or ill-typed value
     /// keeps the product default, so a hand-edited file cannot put the model in an odd state.
-    pub(super) fn sync_chrome_settings(&self, state: &mut State) {
-        // One settings snapshot serves the chrome and blue-light reads below: building it copies the
-        // whole settings map, and this runs every bus turn.
-        let snapshot = self.host.borrow().settings_snapshot();
+    fn apply_chrome_settings(state: &mut State, snapshot: flamewm_api::settings::SettingsSnapshot) {
         let (titlebars, window_margin) = chrome_settings(&snapshot);
         if state.model.titlebars() != titlebars || state.model.window_margin() != window_margin {
             state.model.configure(titlebars, window_margin);
@@ -324,7 +360,6 @@ impl Service {
         state.colour_filter = colour_filter(&snapshot);
         state.zoom_level = zoom_level(&snapshot);
         state.zoom_follow = zoom_follow_mode(&snapshot);
-        state.zoom_origin = None;
         // Fullscreen fit is re-read on every sync; a change repaints the fitted windows at once.
         let fullscreen_scaling = flamewm_api::settings::fullscreen_scaling(&snapshot);
         if state.fullscreen_scaling != fullscreen_scaling {
@@ -397,27 +432,6 @@ impl Service {
                 .borrow_mut()
                 .set_outline(stroke.rgb, stroke.alpha, stroke.width);
         if outline_changed {
-            state.request_redraw();
-        }
-        // The workspace topology is a product decision persisted beside the settings file, and X11
-        // already honours it. Adopting it here is what makes the pager's cells match the session
-        // instead of a compiled-in default.
-        if let Some(count) = self.host.borrow().workspace_count() {
-            let moved = state.model.set_count(count);
-            state.request_redraw();
-            if moved {
-                state.refocus();
-            }
-        }
-        // Blue light filter: the compositor has no DRM gamma ramp through Smithay, so it paints the
-        // shared amber veil instead. One comparison per turn keeps this off the paint path.
-        let blue_light = resolve_at(
-            flamewm_api::blue_light::BlueLightConfig::from_snapshot(&snapshot),
-            now_minutes(),
-        )
-        .intensity;
-        if state.blue_light_intensity != blue_light {
-            state.blue_light_intensity = blue_light;
             state.request_redraw();
         }
     }

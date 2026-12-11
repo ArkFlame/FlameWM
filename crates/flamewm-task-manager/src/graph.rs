@@ -15,6 +15,10 @@ pub struct History {
     len: usize,
     /// Physical slot that the next push overwrites.
     head: usize,
+    /// Most recent sanitized value.
+    last: f32,
+    /// Trailing run of pushes equal to `last`, capped at `SAMPLES`.
+    run: usize,
 }
 
 impl Default for History {
@@ -23,21 +27,27 @@ impl Default for History {
             values: [0.0; SAMPLES],
             len: 0,
             head: 0,
+            last: 0.0,
+            run: 0,
         }
     }
 }
 
 impl History {
-    pub fn push(&mut self, value: f32) {
-        self.values[self.head] = if value.is_finite() {
-            value.max(0.0)
-        } else {
-            0.0
-        };
+    /// Appends one sample. Returns `false` when the logical history is unchanged, which only happens
+    /// when the whole window already holds this value: a flat idle line then needs no redraw.
+    pub fn push(&mut self, value: f32) -> bool {
+        let value = if value.is_finite() { value.max(0.0) } else { 0.0 };
+        let unchanged = self.run == SAMPLES && self.last == value;
+        let same = self.len > 0 && self.last == value;
+        self.run = if same { (self.run + 1).min(SAMPLES) } else { 1 };
+        self.last = value;
+        self.values[self.head] = value;
         self.head = (self.head + 1) % SAMPLES;
         if self.len < SAMPLES {
             self.len += 1;
         }
+        !unchanged
     }
 
     /// Logical order, oldest sample first. Two slice walks instead of a modulo per element:
@@ -202,6 +212,25 @@ mod tests {
         assert_eq!(history.len, SAMPLES);
         assert_eq!(history.in_order().last(), Some(0.0));
         assert_eq!(history.peak(), 99.0);
+    }
+
+    #[test]
+    fn flat_full_history_reports_no_change_until_a_value_moves() {
+        let mut history = History::default();
+        // Filling the window changes the logical history on every push.
+        for _ in 0..SAMPLES {
+            assert!(history.push(0.0));
+        }
+        // A full window of zeros pushing zero again is the same picture: no redraw.
+        assert!(!history.push(0.0));
+        assert!(!history.push(-3.0));
+        // Any different value changes the window, and it stays changed while the old one ages out.
+        assert!(history.push(5.0));
+        assert!(history.push(0.0));
+        for _ in 0..SAMPLES {
+            history.push(0.0);
+        }
+        assert!(!history.push(0.0));
     }
 
     #[test]

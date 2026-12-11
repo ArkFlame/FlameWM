@@ -195,6 +195,112 @@ pub fn preview_node(kind: PickerKind, slot: usize, index: usize) -> String {
     }
 }
 
+/// Image nodes a row of `kind` carries: one per icon example, one for a cursor.
+#[must_use]
+pub fn row_images(kind: PickerKind) -> usize {
+    match kind {
+        PickerKind::Icon => ICON_ROW_IMAGES,
+        PickerKind::Cursor => 1,
+    }
+}
+
+/// What the document holds for one node the picker projects. `Unknown` means no write
+/// has been issued for it yet, so the first projection always writes.
+#[derive(Clone, Debug, Default)]
+pub enum Cached<T> {
+    #[default]
+    Unknown,
+    Hidden,
+    Shown(T),
+}
+
+/// Typed key of a projected image: the values that decide the uploaded raster. Pixels
+/// compare by allocation identity, which is what a scan result or a re-scan replaces.
+#[derive(Clone, Debug)]
+pub struct PreviewKey {
+    source: String,
+    width: u32,
+    height: u32,
+    pixels: Arc<Vec<u8>>,
+}
+
+impl PreviewKey {
+    #[must_use]
+    pub fn of(image: &PreviewImage) -> Self {
+        Self {
+            source: image.source.clone(),
+            width: image.width,
+            height: image.height,
+            pixels: Arc::clone(&image.pixels),
+        }
+    }
+
+    #[must_use]
+    pub fn matches(&self, image: &PreviewImage) -> bool {
+        self.width == image.width
+            && self.height == image.height
+            && self.source == image.source
+            && Arc::ptr_eq(&self.pixels, &image.pixels)
+    }
+}
+
+/// Last-projected state of one visible row.
+#[derive(Clone, Debug, Default)]
+pub struct RowState {
+    pub name: Option<String>,
+    pub previews: Vec<Cached<PreviewKey>>,
+}
+
+/// Last-projected state of one picker: its container, count label and row slots.
+#[derive(Clone, Debug)]
+pub struct PickerRows {
+    pub open: Option<bool>,
+    pub count: Option<String>,
+    pub rows: Vec<Cached<RowState>>,
+}
+
+impl PickerRows {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            open: None,
+            count: None,
+            rows: vec![Cached::Unknown; THEME_ROW_SLOTS],
+        }
+    }
+}
+
+impl Default for PickerRows {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Per-row keyed cache for both pickers. A row whose typed key matches its cached state
+/// issues no document write.
+#[derive(Clone, Debug, Default)]
+pub struct ThemeRowCache {
+    pub icon: PickerRows,
+    pub cursor: PickerRows,
+}
+
+impl ThemeRowCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            icon: PickerRows::new(),
+            cursor: PickerRows::new(),
+        }
+    }
+
+    pub fn picker_mut(&mut self, kind: PickerKind) -> &mut PickerRows {
+        match kind {
+            PickerKind::Icon => &mut self.icon,
+            PickerKind::Cursor => &mut self.cursor,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ThemeRegistry {
     pub icon: Vec<ThemeItem>,

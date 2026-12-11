@@ -73,8 +73,18 @@ pub(crate) fn thumb_worker(
     wake:UnixStream,
 ) {
     let mut last_wake:Option<Instant>=None;
+    // A result whose wake was skipped because jobs were queued. The wake is still owed: a retain or clear
+    // can empty the queue without a decode finishing, and then nothing else would announce the result.
+    let mut unsent=false;
     loop {
-        let key=queue.pop();
+        let next=if unsent {queue.pop_timeout(THUMB_WAKE_INTERVAL)} else {Some(queue.pop())};
+        let Some(key)=next else {
+            // The wait ended with the queue still empty: send the owed wake now.
+            wake_byte(&wake);
+            last_wake=Some(Instant::now());
+            unsent=false;
+            continue;
+        };
         let rendered=thumbs::render_thumbnail_while(&key,&mut ||queue.wants(&key));
         queue.release(&key);
         let pixels=match rendered {
@@ -91,6 +101,9 @@ pub(crate) fn thumb_worker(
         if queue.is_empty() || due {
             wake_byte(&wake);
             last_wake=Some(Instant::now());
+            unsent=false;
+        } else {
+            unsent=true;
         }
     }
 }

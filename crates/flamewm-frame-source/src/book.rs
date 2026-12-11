@@ -109,10 +109,13 @@ impl SlotBook {
 
     /// Makes `slot` the current frame with `damage`. While `locked` the frame is refused and the
     /// previous current frame is dropped as well. Returns the new publish sequence number.
+    ///
+    /// The damage is copied into the book's own buffer, which keeps its capacity across frames, so
+    /// a steady publish cadence allocates nothing.
     pub fn publish(
         &mut self,
         slot: usize,
-        damage: Vec<DamageRect>,
+        damage: &[DamageRect],
         locked: bool,
     ) -> Result<u64, PublishError> {
         if locked {
@@ -126,7 +129,8 @@ impl SlotBook {
             return Err(PublishError::Busy);
         }
         self.current = Some(slot);
-        self.damage = damage;
+        self.damage.clear();
+        self.damage.extend_from_slice(damage);
         self.seq += 1;
         Ok(self.seq)
     }
@@ -198,11 +202,10 @@ mod tests {
     fn render_target_avoids_the_current_and_leased_slots() {
         let mut book = SlotBook::new(3);
         assert_eq!(book.render_target(), Some(0));
-        book.publish(0, vec![DamageRect::full(4, 4)], false)
-            .unwrap();
+        book.publish(0, &[DamageRect::full(4, 4)], false).unwrap();
         assert_eq!(book.render_target(), Some(1));
         assert_eq!(book.lease(false).map(LeaseToken::slot), Ok(0));
-        book.publish(1, Vec::new(), false).unwrap();
+        book.publish(1, &[], false).unwrap();
         // Slot 0 is leased, slot 1 is current, so only slot 2 is free.
         assert_eq!(book.render_target(), Some(2));
     }
@@ -210,20 +213,20 @@ mod tests {
     #[test]
     fn a_leased_slot_cannot_be_overwritten() {
         let mut book = SlotBook::new(2);
-        book.publish(0, Vec::new(), false).unwrap();
+        book.publish(0, &[], false).unwrap();
         let token = book.lease(false).unwrap();
-        book.publish(1, Vec::new(), false).unwrap();
-        assert_eq!(book.publish(0, Vec::new(), false), Err(PublishError::Busy));
+        book.publish(1, &[], false).unwrap();
+        assert_eq!(book.publish(0, &[], false), Err(PublishError::Busy));
         assert!(book.release(token));
-        assert!(book.publish(0, Vec::new(), false).is_ok());
+        assert!(book.publish(0, &[], false).is_ok());
     }
 
     #[test]
     fn every_slot_busy_means_no_render_target() {
         let mut book = SlotBook::new(2);
-        book.publish(0, Vec::new(), false).unwrap();
+        book.publish(0, &[], false).unwrap();
         book.lease(false).unwrap();
-        book.publish(1, Vec::new(), false).unwrap();
+        book.publish(1, &[], false).unwrap();
         // Slot 0 is leased and slot 1 is current: no slot is free.
         assert_eq!(book.render_target(), None);
     }
@@ -231,9 +234,8 @@ mod tests {
     #[test]
     fn locked_publish_is_refused_and_drops_the_current_frame() {
         let mut book = SlotBook::new(2);
-        book.publish(0, vec![DamageRect::full(8, 8)], false)
-            .unwrap();
-        assert_eq!(book.publish(1, Vec::new(), true), Err(PublishError::Locked));
+        book.publish(0, &[DamageRect::full(8, 8)], false).unwrap();
+        assert_eq!(book.publish(1, &[], true), Err(PublishError::Locked));
         assert_eq!(book.current(), None);
         assert_eq!(book.damage().len(), 0);
         // After unlock the pre-lock frame is not served again.
@@ -243,7 +245,7 @@ mod tests {
     #[test]
     fn locked_lease_is_refused_and_drops_the_current_frame() {
         let mut book = SlotBook::new(2);
-        book.publish(0, Vec::new(), false).unwrap();
+        book.publish(0, &[], false).unwrap();
         assert_eq!(book.lease(true), Err(LeaseError::Locked));
         assert_eq!(book.current(), None);
         assert_eq!(book.leases(0), 0);
@@ -252,7 +254,7 @@ mod tests {
     #[test]
     fn leases_are_counted_and_each_token_releases_once() {
         let mut book = SlotBook::new(2);
-        book.publish(0, Vec::new(), false).unwrap();
+        book.publish(0, &[], false).unwrap();
         let first = book.lease(false).unwrap();
         let second = book.lease(false).unwrap();
         assert_ne!(first, second, "every lease gets its own token");
@@ -267,7 +269,7 @@ mod tests {
     #[test]
     fn double_release_is_a_no_op() {
         let mut book = SlotBook::new(2);
-        book.publish(0, Vec::new(), false).unwrap();
+        book.publish(0, &[], false).unwrap();
         let held = book.lease(false).unwrap();
         let other = book.lease(false).unwrap();
         assert!(book.release(held));
@@ -286,11 +288,11 @@ mod tests {
     #[test]
     fn stale_token_cannot_release_a_re_leased_slot() {
         let mut book = SlotBook::new(2);
-        book.publish(0, Vec::new(), false).unwrap();
+        book.publish(0, &[], false).unwrap();
         let stale = book.lease(false).unwrap();
         assert!(book.release(stale));
         // Slot 0 is published again and leased by a new consumer.
-        book.publish(0, Vec::new(), false).unwrap();
+        book.publish(0, &[], false).unwrap();
         let fresh = book.lease(false).unwrap();
         assert_eq!(stale.slot(), fresh.slot(), "same slot, different lease");
         assert!(
@@ -305,8 +307,8 @@ mod tests {
     fn token_from_another_book_is_refused() {
         let mut first = SlotBook::new(1);
         let mut second = SlotBook::new(1);
-        first.publish(0, Vec::new(), false).unwrap();
-        second.publish(0, Vec::new(), false).unwrap();
+        first.publish(0, &[], false).unwrap();
+        second.publish(0, &[], false).unwrap();
         let token = first.lease(false).unwrap();
         assert!(!second.release(token), "ids are unique across books");
         assert_eq!(first.leases(0), 1);
@@ -316,8 +318,8 @@ mod tests {
     #[test]
     fn publish_replaces_damage_and_advances_the_sequence() {
         let mut book = SlotBook::new(2);
-        assert_eq!(book.publish(0, vec![DamageRect::full(2, 2)], false), Ok(1));
-        assert_eq!(book.publish(1, Vec::new(), false), Ok(2));
+        assert_eq!(book.publish(0, &[DamageRect::full(2, 2)], false), Ok(1));
+        assert_eq!(book.publish(1, &[], false), Ok(2));
         assert_eq!(book.seq(), 2);
         assert_eq!(book.damage().len(), 0);
     }
@@ -326,7 +328,7 @@ mod tests {
     fn unknown_slot_is_refused() {
         let mut book = SlotBook::new(1);
         assert_eq!(
-            book.publish(5, Vec::new(), false),
+            book.publish(5, &[], false),
             Err(PublishError::UnknownSlot)
         );
         assert_eq!(book.render_target(), Some(0));

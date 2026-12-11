@@ -58,7 +58,7 @@ const MIN_BYTE_STEP: u64 = 64 * 1024;
 /// Emissions per operation when the totals are known (the bar moves in 1% steps).
 const EMISSIONS_PER_OPERATION: u64 = 100;
 /// Minimum spacing between two emissions; a fast archive is capped at ten updates a second.
-const MIN_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Running totals plus cancel check for one operation.
 ///
@@ -83,6 +83,9 @@ pub struct Reporter<'a> {
     first_bytes_emitted: bool,
     /// When the sink last received a snapshot; the constructor's initial one counts.
     last_emit: Option<Instant>,
+    /// Last snapshot the sink received. A snapshot equal to it is never delivered again: the
+    /// sink already shows those values, and each delivery costs a channel send and a UI wake.
+    last_sent: Progress,
 }
 
 impl<'a> Reporter<'a> {
@@ -108,6 +111,7 @@ impl<'a> Reporter<'a> {
             entry_step: (entries_total / EMISSIONS_PER_OPERATION as usize).max(1),
             first_bytes_emitted: false,
             last_emit: Some(Instant::now()),
+            last_sent: state,
         }
     }
 
@@ -149,6 +153,11 @@ impl<'a> Reporter<'a> {
         if !complete && !stepped {
             return;
         }
+        // Nothing moved since the last delivery (for example a zero-byte read at completion), so
+        // there is nothing new to report. The pending counters are zero in that case too.
+        if self.state == self.last_sent {
+            return;
+        }
         let now = Instant::now();
         // Completion always reports. So does the first step that carries bytes: a caller learns
         // that real work has started without waiting out the interval. Every later step and
@@ -170,6 +179,7 @@ impl<'a> Reporter<'a> {
         self.last_emit = Some(now);
         self.pending_bytes = 0;
         self.pending_entries = 0;
+        self.last_sent = self.state;
         (self.sink)(self.state);
     }
 }

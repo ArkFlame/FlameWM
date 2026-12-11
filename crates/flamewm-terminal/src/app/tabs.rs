@@ -3,8 +3,15 @@
 use super::layout::PaneNode;
 use super::{App, Tab, View};
 use crate::pty::Launch;
+use crate::view::Row;
 use crate::view::Run;
 use crate::view::text_run;
+
+/// Characters of a tab title the bar shows.
+const TAB_TITLE_CHARS: usize = 24;
+
+/// Cursor drawn after the text of a tab being renamed.
+const RENAME_CURSOR: &str = "\u{258f}";
 
 /// Inline tab rename in progress: the tab index and the text typed so far.
 pub struct Rename {
@@ -26,6 +33,52 @@ pub enum Hit {
 /// reads this one value through `App::strip_rows`, so nothing is offset.
 pub const fn tab_strip_rows(tab_count: usize, forced: bool) -> usize {
     if forced || tab_count > 1 { 1 } else { 0 }
+}
+
+/// What the bar shows: the settings back button, the tab strip, or nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarShape {
+    /// No bar has been built yet; never equal to a built shape.
+    Unbuilt,
+    Back,
+    Strip,
+    Hidden,
+}
+
+/// Tab bar row and hit areas on row 0, kept with the inputs they were built from. Rebuilt only when the shape, the
+/// active tab, the colours the bar uses or a displayed title changed.
+pub(super) struct TabBarCache {
+    shape: BarShape,
+    active: usize,
+    /// Foreground, muted text and selection colours the labels were drawn with.
+    colours: (u32, u32, u32),
+    /// Title each tab showed when built, rename text and cursor included.
+    titles: Vec<String>,
+    /// The bar's runs as a shared row; frames hand this out as row 0.
+    pub(super) row: Row,
+    hits: Vec<(usize, usize, Hit)>,
+}
+
+impl TabBarCache {
+    pub(super) fn unbuilt() -> Self {
+        Self {
+            shape: BarShape::Unbuilt,
+            active: 0,
+            colours: (0, 0, 0),
+            titles: Vec::new(),
+            row: Row::from(Vec::<Run>::new()),
+            hits: Vec::new(),
+        }
+    }
+}
+
+/// Whether `shown` is the default title of tab number `number` (1-based), compared without building it.
+fn is_default_title(shown: &str, number: usize) -> bool {
+    let Some(digits) = shown.strip_prefix("Terminal ") else {
+        return false;
+    };
+    let width = number.checked_ilog10().map_or(1, |exp| exp as usize + 1);
+    digits.len() == width && digits.parse::<usize>() == Ok(number)
 }
 
 impl App {
@@ -78,6 +131,7 @@ impl App {
             // Release the closing tab's baked rows now instead of waiting for the next frame, and give the
             // map its buckets back so repeated open/close cycles do not keep the high-water mark.
             self.pane_runs.retain(|id, _| !tab.root.contains(*id));
+            self.pane_titles.retain(|id, _| !tab.root.contains(*id));
             self.pane_runs.shrink_to_fit();
             self.retarget_active(index);
             self.sync_grid();
@@ -107,51 +161,130 @@ impl App {
             .clone()
             .or(shell)
             .unwrap_or_else(|| format!("Terminal {}", index + 1));
-        title.chars().take(24).collect()
+        title.chars().take(TAB_TITLE_CHARS).collect()
+    }
+
+    /// Whether `shown` is the title tab `index` displays now, compared in place: the title is never built or copied.
+    fn title_is(&self, index: usize, shown: &str) -> bool {
+        if let Some(rename) = self.rename.as_ref().filter(|rename| rename.tab == index) {
+            return shown.strip_suffix(RENAME_CURSOR) == Some(rename.text.as_str());
+        }
+        let tab = &self.tabs[index];
+        let shell = tab
+            .root
+            .pane(tab.focused)
+            .or_else(|| tab.root.leaf())
+            .and_then(|pane| pane.session.screen.title.as_deref());
+        match tab.title.as_deref().or(shell) {
+            Some(title) => title.chars().take(TAB_TITLE_CHARS).eq(shown.chars()),
+            None => is_default_title(shown, index + 1),
+        }
+    }
+
+    /// Whether `titles` are the titles the tabs show now.
+    fn titles_match(&self, titles: &[String]) -> bool {
+        titles.len() == self.tabs.len()
+            && titles
+                .iter()
+                .enumerate()
+                .all(|(index, shown)| self.title_is(index, shown))
+    }
+
+    fn bar_shape(&self) -> BarShape {
+        if matches!(self.view, View::Settings(_)) {
+            BarShape::Back
+        } else if tab_strip_rows(self.tabs.len(), self.rename.is_some()) == 1 {
+            BarShape::Strip
+        } else {
+            BarShape::Hidden
+        }
+    }
+
+    /// Whether the cached bar still matches the current tabs, view, rename and colours.
+    fn bar_is_current(&self, shape: BarShape, colours: (u32, u32, u32)) -> bool {
+        let cache = &self.bar_cache;
+        cache.shape == shape
+            && cache.active == self.active
+            && cache.colours == colours
+            && (shape != BarShape::Strip || self.titles_match(&cache.titles))
+    }
+
+    /// Builds the tab bar for `shape`: labels, the new-tab button and their hit areas on row 0.
+    fn build_tab_bar(&self, shape: BarShape, colours: (u32, u32, u32)) -> TabBarCache {
+        let (fg, muted, selection) = colours;
+        let accent_bg = Some(selection);
+        let mut runs = Vec::new();
+        let mut hits = Vec::new();
+        let mut titles = Vec::new();
+        let mut col = 0;
+        match shape {
+            BarShape::Back => {
+                let label = " ← Back ";
+                runs.push(text_run(0, label, fg, accent_bg, true));
+                hits.push((0, label.chars().count(), Hit::Settings));
+            }
+            BarShape::Strip => {
+                for index in 0..self.tabs.len() {
+                    let active = index == self.active;
+                    let title = match &self.rename {
+                        Some(rename) if rename.tab == index => {
+                            format!("{}{RENAME_CURSOR}", rename.text)
+                        }
+                        _ => self.tab_title(index),
+                    };
+                    let label = format!(" {title} ");
+                    let width = label.chars().count() + 2;
+                    let bg = if active { accent_bg } else { None };
+                    let colour = if active { fg } else { muted };
+                    runs.push(text_run(col, &label, colour, bg, active));
+                    hits.push((col, col + label.chars().count(), Hit::Tab(index)));
+                    runs.push(text_run(
+                        col + label.chars().count(),
+                        "× ",
+                        colour,
+                        bg,
+                        false,
+                    ));
+                    hits.push((col + label.chars().count(), col + width, Hit::Close(index)));
+                    col += width;
+                    titles.push(title);
+                }
+                runs.push(text_run(col, " + ", fg, None, true));
+                hits.push((col, col + 3, Hit::NewTab));
+            }
+            BarShape::Hidden | BarShape::Unbuilt => {}
+        }
+        TabBarCache {
+            shape,
+            active: self.active,
+            colours,
+            titles,
+            row: Row::from(runs),
+            hits,
+        }
     }
 
     /// Tab bar layout: labels, the new-tab button and their hit areas on row 0. The tab strip shows only with more
-    /// than one tab (or while renaming). Settings opens with Ctrl+, or by typing `/theme`.
-    pub fn tab_bar(&self) -> (Vec<Run>, Vec<(usize, usize, Hit)>) {
-        let fg = self.palette.foreground;
-        let muted = self.palette.ansi[8];
-        let accent_bg = Some(self.palette.selection);
-        let mut runs = Vec::new();
-        let mut hits = Vec::new();
-        let mut col = 0;
-        if let View::Settings(_) = self.view {
-            let label = " ← Back ";
-            runs.push(text_run(0, label, fg, accent_bg, true));
-            hits.push((0, label.chars().count(), Hit::Settings));
-            return (runs, hits);
+    /// than one tab (or while renaming). Settings opens with Ctrl+, or by typing `/theme`. Returns copies of the
+    /// cached runs and hit areas.
+    pub fn tab_bar(&mut self) -> (Vec<Run>, Vec<(usize, usize, Hit)>) {
+        let cache = self.tab_bar_cached();
+        (cache.row.to_vec(), cache.hits.clone())
+    }
+
+    /// The cached tab bar, rebuilt only when its inputs changed. Frames take its row (the same allocation while
+    /// unchanged), and hit tests read its hit areas.
+    pub(super) fn tab_bar_cached(&mut self) -> &TabBarCache {
+        let shape = self.bar_shape();
+        let colours = (
+            self.palette.foreground,
+            self.palette.ansi[8],
+            self.palette.selection,
+        );
+        if !self.bar_is_current(shape, colours) {
+            self.bar_cache = self.build_tab_bar(shape, colours);
         }
-        if tab_strip_rows(self.tabs.len(), self.rename.is_some()) == 1 {
-            for index in 0..self.tabs.len() {
-                let active = index == self.active;
-                let title = match &self.rename {
-                    Some(rename) if rename.tab == index => format!("{}\u{258f}", rename.text),
-                    _ => self.tab_title(index),
-                };
-                let label = format!(" {title} ");
-                let width = label.chars().count() + 2;
-                let bg = if active { accent_bg } else { None };
-                let colour = if active { fg } else { muted };
-                runs.push(text_run(col, &label, colour, bg, active));
-                hits.push((col, col + label.chars().count(), Hit::Tab(index)));
-                runs.push(text_run(
-                    col + label.chars().count(),
-                    "× ",
-                    colour,
-                    bg,
-                    false,
-                ));
-                hits.push((col + label.chars().count(), col + width, Hit::Close(index)));
-                col += width;
-            }
-            runs.push(text_run(col, " + ", fg, None, true));
-            hits.push((col, col + 3, Hit::NewTab));
-        }
-        (runs, hits)
+        &self.bar_cache
     }
 
     /// Ends an inline rename. A blank name clears the custom title, so the shell's title shows again.

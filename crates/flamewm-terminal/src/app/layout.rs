@@ -483,6 +483,8 @@ impl App {
         let removed = tab.root.remove_leaf(id)?;
         // The pane is gone from every tree, so its cached rows can never be reused.
         self.pane_runs.remove(&id);
+        // Every pane-removal path (close, exit, tab close) drops the recorded title with the pane.
+        self.pane_titles.remove(&id);
         if matches!(tab.root, PaneNode::Vacant) {
             self.tabs.remove(index);
             self.pane_runs.shrink_to_fit();

@@ -639,6 +639,11 @@ impl State {
     /// the backend, so this sample does not include its duration.)
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
     pub fn take_scene_dirty(&self) -> bool {
+        // A change of the covering fullscreen window un-hides (or hides) layers whose commits
+        // were skipped meanwhile: repaint the whole scene once, in this same paint.
+        if self.cover_flipped() {
+            self.request_full_redraw();
+        }
         let taken = self.scene_dirty.replace(false);
         reset_scene_log();
         // A taken flag hands its accumulated damage to this paint; no scoped record means `Full`, so an

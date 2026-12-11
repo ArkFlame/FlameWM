@@ -13,6 +13,11 @@ impl ShellLoop {
         // Visibility first: a hidden tray suppresses periodic fetches, and showing a stale
         // tray refreshes once inside the same tick.
         self.weather.set_tray_visible(shown, now);
+        // Offline holds periodic and retry fetches; the network-up edge fetches once. Read from
+        // the borrowed snapshot, so this costs no clone.
+        let online = self.shell.snapshot().system.network.availability
+            != flamewm_api::system::ServiceAvailability::Unavailable;
+        self.weather.set_online(online, now);
         // Clone the wake writer only when a fetch actually starts: an idle tick with no
         // due fetch previously paid an Arc clone for a waker it never used.
         let wake = &self.result_wake;

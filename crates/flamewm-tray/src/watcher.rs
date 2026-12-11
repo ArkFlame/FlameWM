@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use flamewm_api::FlameResult;
 use flamewm_dbus_reactor::{
-    BusKind, BusPump, BusWatch, Message, MessageDisposition, MessageItem, MessageItemArray,
-    MessageType, Signature,
+    ArgType, BusKind, BusPump, BusWatch, Message, MessageDisposition, MessageItem,
+    MessageItemArray, MessageType, Signature,
 };
 
 use crate::icon_cache::{IconCache, IconCacheKey};
@@ -379,11 +379,11 @@ impl WatcherState {
         let Some(serial) = message.get_reply_serial() else {
             return;
         };
-        let items = message.get_items();
         match self.pending.remove(&serial) {
             Some(Pending::Props(key, refresh)) => {
-                if let [MessageItem::Dict(dict)] = items.as_slice() {
-                    let props = props_from_entries(dict, refresh);
+                // Lazy walk: entries outside `refresh` are stepped over undecoded, so a title or
+                // tooltip refresh never materialises the item's IconPixmap bytes.
+                if let Some(props) = props_from_reply(message, refresh) {
                     // Feed decoded ARGB into the one bounded cache before the snapshot
                     // reduces it to keys, so item clones cannot grow icon RAM.
                     if let Some(PropValue::Pixmaps(pixmaps)) = props.get("IconPixmap") {
@@ -411,11 +411,13 @@ impl WatcherState {
                 }
             }
             Some(Pending::Owner(key)) => {
+                let items = message.get_items();
                 if let [MessageItem::Str(owner)] = items.as_slice() {
                     self.registry.set_owner(&key, owner);
                 }
             }
             Some(Pending::Layout(key)) => {
+                let items = message.get_items();
                 let reply = layout_reply(&items).map_or(LayoutReply::Failed, LayoutReply::Menu);
                 self.layouts.insert(key, reply);
             }
@@ -653,7 +655,9 @@ fn single_string(message: &Message) -> Option<String> {
     }
 }
 
-/// Decodes only the entries `refresh` covers, so a title-only refresh never decodes `IconPixmap`.
+/// Entry-level reference for [`props_from_reply`]: the same covered-entries projection over an
+/// already decoded dict. Tests build replies as entries; production walks the wire lazily.
+#[cfg(test)]
 fn props_from_entries(
     entries: &[(MessageItem, MessageItem)],
     refresh: Refresh,
@@ -667,6 +671,36 @@ fn props_from_entries(
             _ => None,
         })
         .collect()
+}
+
+/// Decodes the single `a{sv}` argument of a `GetAll` reply, touching only the entries `refresh`
+/// covers. Uncovered entries are stepped over with the libdbus iterator, so their values (for a
+/// title-only refresh, the whole `IconPixmap` array) are never turned into `MessageItem`s. Returns
+/// `None` unless the reply is exactly one `a{sv}`.
+fn props_from_reply(message: &Message, refresh: Refresh) -> Option<BTreeMap<String, PropValue>> {
+    let mut args = message.iter_init();
+    let mut dict = args.recurse(ArgType::Array)?;
+    // Any other single array (e.g. `as`) would otherwise decode to an empty map and blank the
+    // cached title and icon; the old `MessageItem::Dict` match ignored such replies.
+    if args.signature() != "a{sv}" {
+        return None;
+    }
+    let mut props = BTreeMap::new();
+    while matches!(dict.arg_type(), ArgType::DictEntry) {
+        let mut entry = dict.recurse(ArgType::DictEntry)?;
+        let name = entry.get::<&str>();
+        entry.next();
+        if let Some(name) = name.filter(|name| refresh.covers(name)) {
+            if let Some(value) = entry.get::<MessageItem>() {
+                props.insert(name.to_owned(), prop_value(name, &value));
+            }
+        }
+        dict.next();
+    }
+    if args.next() {
+        return None;
+    }
+    Some(props)
 }
 
 /// The property names `ItemProps` projects; every other property is dropped while decoding, so

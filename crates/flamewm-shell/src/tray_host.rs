@@ -7,6 +7,7 @@
 //! secondary = `ContextMenu`.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,8 @@ use flamewm_tray::{
     ItemProps, LayoutReply, TrayMenuRow, TrayWatcher,
 };
 use flamewm_ui_x11::{
-    ActionPhase, PointerButton, RuntimeImage, SurfaceEvent, SurfaceRuntime, UiDocumentAccess,
+    ActionPhase, PointerButton, RuntimeImage, SurfaceEvent, SurfaceHandle, SurfaceRuntime,
+    UiDocumentAccess,
 };
 
 use crate::async_projection::schedule_visible;
@@ -328,6 +330,8 @@ pub struct TrayHost {
     /// Converted RGBA image per panel slot, indexed by slot. Evicted when the slot empties or its
     /// icon bytes leave the watcher cache, so it holds at most one image per slot.
     slot_images: RefCell<[SlotImage; SLOT_COUNT]>,
+    /// Applied tray state per panel document. Dropped on panel resync (`forget_panel_documents`).
+    paints: RefCell<HashMap<SurfaceHandle, PanelTrayPaint>>,
 }
 
 impl TrayHost {
@@ -347,6 +351,7 @@ impl TrayHost {
                     dirty: true,
                     menu_request: None,
                     slot_images: RefCell::new(std::array::from_fn(|_| None)),
+                    paints: RefCell::new(HashMap::new()),
                 })
             }
             Err(error) => {
@@ -374,8 +379,13 @@ impl TrayHost {
         let revision = self.watcher.revision();
         if self.revision != Some(revision) {
             self.revision = Some(revision);
-            self.entries = self.watcher.entries();
-            self.dirty = true;
+            let entries = self.watcher.entries();
+            // The watcher revision moves on any registry change; the panel only shows the typed
+            // item snapshot. An equal snapshot (a re-announced or unchanged item) projects nothing.
+            if entries != self.entries {
+                self.entries = entries;
+                self.dirty = true;
+            }
         }
         Ok(())
     }
@@ -548,9 +558,46 @@ impl TrayHost {
         true
     }
 
-    /// Projects visible item slots and the chevron into one panel document.
+    /// Projects visible item slots and the chevron into one panel document. Unkeyed: nothing is
+    /// remembered, so every slot and the chevron are written. Panel callers use `project_panel`.
     pub fn project(
         &self,
+        document: &mut impl UiDocumentAccess,
+        loader: Option<&mut IconLoader>,
+    ) -> Result<(), String> {
+        self.project_into(&mut PanelTrayPaint::default(), document, loader)
+    }
+
+    /// Projects into one panel document, writing only the slots and chevron whose applied state
+    /// changed since this panel's last projection. A first projection, a changed UI scale, or a
+    /// forgotten document (`forget_panel_documents`) starts from the default state and writes all.
+    pub fn project_panel(
+        &self,
+        panel: SurfaceHandle,
+        document: &mut impl UiDocumentAccess,
+        loader: Option<&mut IconLoader>,
+    ) -> Result<(), String> {
+        let scale = taskbar_scale::factor().to_bits();
+        let mut paints = self.paints.borrow_mut();
+        let paint = paints.entry(panel).or_default();
+        if paint.scale != Some(scale) {
+            *paint = PanelTrayPaint {
+                scale: Some(scale),
+                ..PanelTrayPaint::default()
+            };
+        }
+        self.project_into(paint, document, loader)
+    }
+
+    /// Drops every panel's applied-state record. Call when panel documents are rebuilt from the
+    /// template (resync), so the next projection rewrites every slot.
+    pub fn forget_panel_documents(&self) {
+        self.paints.borrow_mut().clear();
+    }
+
+    fn project_into(
+        &self,
+        paint: &mut PanelTrayPaint,
         document: &mut impl UiDocumentAccess,
         loader: Option<&mut IconLoader>,
     ) -> Result<(), String> {
@@ -560,8 +607,7 @@ impl TrayHost {
         // capsule visibility all read the same paging state.
         let window = self.window();
         SNI_SHOWN.store(window.shown > 0, std::sync::atomic::Ordering::Relaxed);
-        // `project` takes `&self` (callers hold a shared borrow of the host, one call per panel),
-        // so the per-slot image cache is a `RefCell` borrowed only for the length of this call.
+        // The per-slot image cache is a `RefCell` borrowed only for the length of this call.
         let mut slot_images = self.slot_images.borrow_mut();
         // Fixed node ids per slot: reuse two buffers instead of allocating a fresh
         // `String` pair for every slot on every tray projection.
@@ -578,16 +624,28 @@ impl TrayHost {
             else {
                 // An emptied slot drops its image: the next item in it converts fresh.
                 slot_images[slot] = None;
-                document.visible(&slot_id, false)?;
-                project_tray_button(document, &slot_id, false)?;
+                if paint.slots[slot] != Some(SlotPaint::Hidden) {
+                    document.visible(&slot_id, false)?;
+                    project_tray_button(document, &slot_id, false)?;
+                    paint.slots[slot] = Some(SlotPaint::Hidden);
+                }
                 continue;
             };
-            document.visible(&slot_id, true)?;
-            project_tray_button(document, &slot_id, true)?;
+            if !matches!(
+                paint.slots[slot],
+                Some(SlotPaint::Pixmap(_) | SlotPaint::Named)
+            ) {
+                document.visible(&slot_id, true)?;
+                project_tray_button(document, &slot_id, true)?;
+            }
             if let Some(key) = best_pixmap(&props.icon_pixmaps, edge) {
                 if let Some(pixmap) = self.watcher.cached_pixmap(key) {
-                    let image = slot_image(&mut slot_images[slot], pixmap, key);
-                    document.image_rgba8(&icon_id, image)?;
+                    // The node already shows this exact pixmap: nothing to convert or write.
+                    if paint.slots[slot] != Some(SlotPaint::Pixmap(*key)) {
+                        let image = slot_image(&mut slot_images[slot], pixmap, key);
+                        document.image_rgba8(&icon_id, image)?;
+                        paint.slots[slot] = Some(SlotPaint::Pixmap(*key));
+                    }
                     continue;
                 }
                 // A key whose bytes were LRU-evicted falls through to the item's
@@ -599,6 +657,8 @@ impl TrayHost {
             } else {
                 props.icon_name.as_str()
             };
+            // The named path is always re-run: its cache can gain the raster between projections
+            // without a node repaint, and `schedule_visible` already skips pending placeholders.
             schedule_visible(
                 document,
                 &icon_id,
@@ -608,12 +668,36 @@ impl TrayHost {
                 edge,
                 edge,
             )?;
+            paint.slots[slot] = Some(SlotPaint::Named);
         }
         let chevron = window.chevron;
-        document.visible("tray-sni-overflow", chevron)?;
-        project_tray_button(document, "tray-sni-overflow", chevron)?;
+        if paint.chevron != Some(chevron) {
+            document.visible("tray-sni-overflow", chevron)?;
+            project_tray_button(document, "tray-sni-overflow", chevron)?;
+            paint.chevron = Some(chevron);
+        }
         Ok(())
     }
+}
+
+/// What one slot's node was last written to show. A slot whose state already matches its new
+/// projection is not written again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SlotPaint {
+    /// Collapsed: hidden and zero-width.
+    Hidden,
+    /// Shown with the converted pixmap of this cache key.
+    Pixmap(IconCacheKey),
+    /// Shown through the named or fallback icon path.
+    Named,
+}
+
+/// One panel document's applied tray state. `scale` is the UI factor the sizes were written with.
+#[derive(Default)]
+struct PanelTrayPaint {
+    scale: Option<u32>,
+    slots: [Option<SlotPaint>; SLOT_COUNT],
+    chevron: Option<bool>,
 }
 
 /// Whether any `StatusNotifier` item is projected; keeps the tray capsule painted.

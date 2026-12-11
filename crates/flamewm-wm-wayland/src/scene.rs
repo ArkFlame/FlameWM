@@ -248,8 +248,14 @@ fn front_to_back_feed_with<T>(
 /// takes its output's full layout rect (`State::output_rect_of`), so the rect comparison is the
 /// per-output decision: a game on another connector returns `None` here. Minimised and other-workspace
 /// windows cover nothing.
-fn covering_fullscreen(state: &State, output: &Output) -> Option<WindowId> {
+pub(crate) fn covering_fullscreen(state: &State, output: &Output) -> Option<WindowId> {
     xwayland_occlusion::update(state);
+    fullscreen_cover_on(state, output)
+}
+
+/// `covering_fullscreen` without the `xwayland_occlusion::update` side effect: pure, allocation-free, and
+/// safe to call per output, per layer or inside a `RefCell` borrow. Same predicate as the walk's cover.
+pub(crate) fn fullscreen_cover_on(state: &State, output: &Output) -> Option<WindowId> {
     let output_rect = state.output_rect_on(&output.name());
     // One pass over the stack, topmost first, with the same visibility filter as
     // `visible_top_first_iter` (not minimised, current workspace). Reading the window it already
@@ -267,6 +273,27 @@ fn covering_fullscreen(state: &State, output: &Output) -> Option<WindowId> {
                 && rect_covers_output(window.rect, output_rect)
         })
         .map(|window| window.id)
+}
+
+/// The fullscreen window whose cover the scene walk reaches on `output`. `walk_scene_on` emits the cover
+/// only when it has a `wl_surface` and a model entry (it `continue`s past anything else), so a cover
+/// without either hides nothing beneath it. Pure, like `fullscreen_cover_on`.
+pub(crate) fn walk_cover_on(state: &State, output: &Output) -> Option<WindowId> {
+    let covering = fullscreen_cover_on(state, output)?;
+    state.window_wl_surface(covering)?;
+    state.model.get(covering)?;
+    Some(covering)
+}
+
+/// Whether every output has a walk cover, so an entry the walk drops beneath a cover (a Dock or a
+/// below-window) is off screen everywhere. One uncovered output keeps it on screen. Output indexing
+/// matches `State::cover_flipped`: one slot for the primary when `output_handles` is empty.
+pub(crate) fn covered_on_every_output(state: &State) -> bool {
+    let outputs = state.output_handles.len().max(1);
+    (0..outputs).all(|index| {
+        let output = state.output_handles.get(index).unwrap_or(&state.output);
+        walk_cover_on(state, output).is_some()
+    })
 }
 
 /// Whether a fullscreen window's `window` rect lies over the whole of `output`. Containment rather

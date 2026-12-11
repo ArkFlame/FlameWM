@@ -18,20 +18,38 @@ use flamewm_weather::weather::{
 
 use crate::weather_provider::{CurlFetcher, OpenMeteo};
 
-/// Default spacing between periodic weather fetches (opening the popup always fetches). Configurable through the `weatherRefreshMinutes` setting, 1 to 60.
-pub const WEATHER_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Default spacing between periodic weather fetches (opening the popup always fetches).
+/// Configurable through the `weatherRefreshMinutes` setting, 1 to 60. Current conditions
+/// update on a quarter-hour step upstream, so faster polling mostly re-reads the same payload.
+pub const WEATHER_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// First retry delay after a failed fetch. Each consecutive failure doubles it, up to
-/// [`WEATHER_REFRESH_INTERVAL`]. Mirrors the shared reconnect schedule in
+/// [`WEATHER_RETRY_CAP`]. Mirrors the shared reconnect schedule in
 /// `flamewm-integrations-core::backoff`; kept local so the shell does not gain a manifest edge.
 const WEATHER_RETRY_BASE: Duration = Duration::from_secs(30);
 
-/// Caps the shift so `1 << shift` stays small; the delay itself is capped separately.
-const WEATHER_RETRY_MAX_SHIFT: u32 = 6;
+/// Longest wait between retries while fetches keep failing (offline, upstream down).
+const WEATHER_RETRY_CAP: Duration = Duration::from_secs(60 * 60);
+
+/// Caps the shift so `1 << shift` stays small; 30 s << 7 already exceeds the one hour cap.
+const WEATHER_RETRY_MAX_SHIFT: u32 = 7;
 
 fn weather_retry_delay(consecutive_failures: u8, cap: Duration) -> Duration {
     let shift = u32::from(consecutive_failures.saturating_sub(1)).min(WEATHER_RETRY_MAX_SHIFT);
     WEATHER_RETRY_BASE.saturating_mul(1_u32 << shift).min(cap)
+}
+
+/// Same forecast content, ignoring the fetch timestamp. An unchanged payload keeps the
+/// previous state so nothing is re-projected or re-published.
+fn same_forecast(
+    a: &flamewm_weather::weather::WeatherSnapshot,
+    b: &flamewm_weather::weather::WeatherSnapshot,
+) -> bool {
+    a.location == b.location
+        && a.temperature_c == b.temperature_c
+        && a.condition == b.condition
+        && a.days == b.days
+        && a.is_day == b.is_day
 }
 
 /// Write end handed to worker threads. Shared, so one pipe serves every worker of a loop.
@@ -146,6 +164,9 @@ pub struct WeatherHost {
     tray_visible: bool,
     /// Enable or location change, or a stale tray becoming visible: fetch once the tray is shown.
     fetch_when_visible: bool,
+    /// Network is not reported unavailable. While false, periodic, retry and tray fetches wait;
+    /// a popup open still tries once. Unknown counts as online so startup is not held back.
+    online: bool,
 }
 
 impl WeatherHost {
@@ -162,6 +183,18 @@ impl WeatherHost {
             refresh_interval: WEATHER_REFRESH_INTERVAL,
             tray_visible: false,
             fetch_when_visible: false,
+            online: true,
+        }
+    }
+
+    /// Records network availability. Coming back online fetches once (on the next visible tick)
+    /// when the data is stale or a retry was pending; no fetch is started here.
+    pub fn set_online(&mut self, online: bool, now: Instant) {
+        let came_online = online && !self.online;
+        self.online = online;
+        if came_online && (self.retry_at.is_some() || self.is_stale(now)) {
+            self.retry_at = None;
+            self.fetch_when_visible = true;
         }
     }
 
@@ -205,7 +238,7 @@ impl WeatherHost {
     }
 
     /// Sets the periodic refresh spacing from the `weatherRefreshMinutes` setting (clamped to
-    /// 1..=60 minutes; `None` or unset keeps the 5 minute default).
+    /// 1..=60 minutes; `None` or unset keeps the 15 minute default).
     pub fn set_refresh_minutes(&mut self, minutes: Option<i64>) {
         self.refresh_interval = minutes.map_or(WEATHER_REFRESH_INTERVAL, |m| {
             Duration::from_secs(u64::try_from(m.clamp(1, 60)).unwrap_or(5) * 60)
@@ -242,7 +275,7 @@ impl WeatherHost {
         if self.fetch_on_open {
             return true;
         }
-        if !self.tray_visible {
+        if !self.tray_visible || !self.online {
             return false;
         }
         self.fetch_when_visible
@@ -269,7 +302,7 @@ impl WeatherHost {
         if self.fetch_on_open {
             return Some(now);
         }
-        if !self.tray_visible {
+        if !self.tray_visible || !self.online {
             return None;
         }
         if self.fetch_when_visible {
@@ -302,23 +335,35 @@ impl WeatherHost {
         if let Some(result) = polled {
             self.inflight = None;
             let failed = result.is_err();
-            let state = std::mem::replace(&mut self.state, WeatherState::Disabled);
-            self.state = state.finish_refresh(result);
+            let previous = std::mem::replace(&mut self.state, WeatherState::Disabled);
+            // Same forecast as the shown one: keep it, so no projection or feed publish follows.
+            let unchanged = match (&previous, &result) {
+                (WeatherState::Ready(old), Ok(fresh)) => same_forecast(old, fresh),
+                _ => false,
+            };
+            self.state = if unchanged {
+                previous
+            } else {
+                previous.finish_refresh(result)
+            };
+            changed |= !unchanged;
             if failed {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                 self.retry_at = Some(
-                    now + weather_retry_delay(self.consecutive_failures, self.refresh_interval),
+                    now + weather_retry_delay(self.consecutive_failures, WEATHER_RETRY_CAP),
                 );
             } else {
                 self.consecutive_failures = 0;
                 self.retry_at = None;
             }
-            changed = true;
         }
         if self.fetch_due(now) {
             if let Some(location) = self.settings.location.clone() {
+                let before = self.state.clone();
                 let state = std::mem::replace(&mut self.state, WeatherState::Disabled);
                 self.state = state.begin_refresh(&self.settings);
+                // Ready stays Ready while refreshing: starting a fetch is not a visible change.
+                changed |= self.state != before;
                 self.last_started = Some(now);
                 self.fetch_on_open = false;
                 self.fetch_when_visible = false;
@@ -326,7 +371,6 @@ impl WeatherHost {
                 // moves the counter forward again.
                 self.retry_at = None;
                 self.inflight = Some(Arc::new(Mutex::new(fetch(location))));
-                changed = true;
             }
         }
         changed
@@ -576,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn enabled_with_location_fetches_on_open_then_every_five_minutes() {
+    fn enabled_with_location_fetches_on_open_then_every_refresh_interval() {
         let mut host = WeatherHost::new();
         host.apply_settings(settings(true, true));
         assert_eq!(host.state, WeatherState::Loading);
@@ -603,8 +647,8 @@ mod tests {
         host.tick(start, fetch);
         assert_eq!(calls.get(), 2);
 
-        host.tick(start + Duration::from_secs(299), fetch);
-        assert_eq!(calls.get(), 2, "still inside the five minute window");
+        host.tick(start + WEATHER_REFRESH_INTERVAL - Duration::from_secs(1), fetch);
+        assert_eq!(calls.get(), 2, "still inside the refresh window");
         host.tick(start + WEATHER_REFRESH_INTERVAL, fetch);
         assert_eq!(calls.get(), 3);
     }
@@ -677,9 +721,9 @@ mod tests {
     }
 
     #[test]
-    fn refresh_minutes_setting_is_clamped_and_defaults_to_five() {
+    fn refresh_minutes_setting_is_clamped_and_defaults_to_fifteen() {
         let mut host = WeatherHost::new();
-        assert_eq!(host.refresh_interval, Duration::from_secs(300));
+        assert_eq!(host.refresh_interval, Duration::from_secs(900));
         host.set_refresh_minutes(Some(1));
         assert_eq!(host.refresh_interval, Duration::from_secs(60));
         host.set_refresh_minutes(Some(500));
@@ -687,7 +731,7 @@ mod tests {
         host.set_refresh_minutes(Some(-3));
         assert_eq!(host.refresh_interval, Duration::from_secs(60));
         host.set_refresh_minutes(None);
-        assert_eq!(host.refresh_interval, Duration::from_secs(300));
+        assert_eq!(host.refresh_interval, Duration::from_secs(900));
     }
 
     #[test]
@@ -710,7 +754,8 @@ mod tests {
 
         let mut at = start;
         let mut delay = WEATHER_RETRY_BASE;
-        for _ in 0..7 {
+        // 30 s doubling reaches the one hour cap on the eighth failure.
+        for _ in 0..8 {
             assert_eq!(host.next_deadline(at), Some(at + delay));
             assert!(!host.fetch_due(at + delay - Duration::from_secs(1)));
             assert!(host.fetch_due(at + delay));
@@ -718,12 +763,12 @@ mod tests {
             host.tick(at, fail);
             assert_eq!(host.next_deadline(at), None, "in flight arms no idle wake");
             host.tick(at, fail);
-            delay = (delay * 2).min(WEATHER_REFRESH_INTERVAL);
+            delay = (delay * 2).min(WEATHER_RETRY_CAP);
         }
-        assert_eq!(delay, WEATHER_REFRESH_INTERVAL, "backoff is capped");
-        assert_eq!(host.next_deadline(at), Some(at + WEATHER_REFRESH_INTERVAL));
+        assert_eq!(delay, WEATHER_RETRY_CAP, "backoff is capped at one hour");
+        assert_eq!(host.next_deadline(at), Some(at + WEATHER_RETRY_CAP));
 
-        let recovered = at + WEATHER_REFRESH_INTERVAL;
+        let recovered = at + WEATHER_RETRY_CAP;
         host.tick(recovered, |_| fixture_rx());
         host.tick(recovered, |_| fixture_rx());
         assert_eq!(
@@ -750,6 +795,45 @@ mod tests {
             calls.set(calls.get() + 1);
             fixture_rx()
         });
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn unchanged_forecast_is_not_a_visible_change() {
+        let mut host = WeatherHost::new();
+        host.apply_settings(settings(true, true));
+        let start = Instant::now();
+        host.set_tray_visible(true, start);
+        assert!(!host.tick(start, |_| fixture_rx()), "fetch start while Loading is quiet");
+        assert!(host.tick(start, |_| unreachable!()), "first forecast is a change");
+        let later = start + WEATHER_REFRESH_INTERVAL;
+        assert!(!host.tick(later, |_| fixture_rx()), "fetch start on Ready is quiet");
+        assert!(!host.tick(later, |_| unreachable!()), "same forecast is quiet");
+        assert!(matches!(host.state, WeatherState::Ready(_)));
+    }
+
+    #[test]
+    fn offline_holds_periodic_fetches_until_the_network_returns() {
+        let calls = Cell::new(0);
+        let fetch = |_: WeatherLocation| {
+            calls.set(calls.get() + 1);
+            fixture_rx()
+        };
+        let start = Instant::now();
+        let mut host = WeatherHost::new();
+        host.apply_settings(settings(true, true));
+        host.set_tray_visible(true, start);
+        host.set_online(false, start);
+        host.tick(start, fetch);
+        assert_eq!(calls.get(), 0, "offline does not fetch on enable");
+        assert_eq!(host.next_deadline(start), None, "offline arms no wake");
+        let later = start + WEATHER_REFRESH_INTERVAL;
+        host.set_online(false, later);
+        host.tick(later, fetch);
+        assert_eq!(calls.get(), 0, "offline does not fetch when due");
+        host.set_online(true, later);
+        assert_eq!(host.next_deadline(later), Some(later), "network back fetches now");
+        host.tick(later, fetch);
         assert_eq!(calls.get(), 1);
     }
 

@@ -149,7 +149,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
         &self,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
-        self.sync_color_rows(document)?;
+        // Colour rows read only the settings snapshot; the picker and glass rows below read UI state.
+        self.keyed_section(
+            "color-rows",
+            self.settings_revision(),
+            &mut *document,
+            |document| self.sync_color_rows(document),
+        )?;
         self.sync_color_picker(document)?;
         self.sync_glass_rows(document)?;
         for (key, id) in [
@@ -566,6 +572,140 @@ impl<T: ControlTransport> SettingsApplication<T> {
             ],
             accent,
         )?;
+        Ok(())
+    }
+
+    /// Settings-only switch rows: each toggle's on/off twins, the animation sub-rows and the
+    /// `SETTING_TWINS` pairs. Inputs: the settings snapshot only (keyed by the caller).
+    pub(crate) fn sync_setting_toggles(
+        &self,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        for (key, on_id, off_id) in [
+            (
+                "stickyNotesEnabled",
+                "sticky-toggle-on",
+                "sticky-toggle-off",
+            ),
+            ("fontBold", "font-toggle-on", "font-toggle-off"),
+            (
+                "textShadow",
+                "font-shadow-toggle-on",
+                "font-shadow-toggle-off",
+            ),
+            (
+                "highContrast",
+                "a11y-high-contrast-on",
+                "a11y-high-contrast-off",
+            ),
+            (
+                "reducedMotion",
+                "a11y-reduced-motion-on",
+                "a11y-reduced-motion-off",
+            ),
+            ("stickyKeys", "a11y-sticky-keys-on", "a11y-sticky-keys-off"),
+            ("slowKeys", "a11y-slow-keys-on", "a11y-slow-keys-off"),
+            (
+                "shakeToLocate",
+                "a11y-shake-locate-on",
+                "a11y-shake-locate-off",
+            ),
+            ("animationsEnabled", "anim-global-on", "anim-global-off"),
+            ("startAnimationEnabled", "anim-start-on", "anim-start-off"),
+            (
+                "windowOpenAnimationEnabled",
+                "anim-window-on",
+                "anim-window-off",
+            ),
+            (
+                "minimizeAnimationEnabled",
+                "anim-minimize-on",
+                "anim-minimize-off",
+            ),
+            (
+                "maximizeAnimationEnabled",
+                "anim-maximize-on",
+                "anim-maximize-off",
+            ),
+            ("lockShowDate", "lock-date-on", "lock-date-off"),
+            ("lockShowUsername", "lock-username-on", "lock-username-off"),
+            (
+                "organizeDownloads",
+                "downloads-organize-on",
+                "downloads-organize-off",
+            ),
+            (
+                "taskbarShowSeconds",
+                "taskbar-seconds-on",
+                "taskbar-seconds-off",
+            ),
+            ("taskbarShowDate", "taskbar-date-on", "taskbar-date-off"),
+            ("snapPreviewEnabled", "snap-preview-on", "snap-preview-off"),
+            (
+                "reduceTransparency",
+                "reduce-transparency-on",
+                "reduce-transparency-off",
+            ),
+            (
+                "showContentWhileDragging",
+                "show-content-on",
+                "show-content-off",
+            ),
+            ("focusFollowsMouse", "focus-mouse-on", "focus-mouse-off"),
+            (
+                "showAllProgramsByDefault",
+                "start-all-programs-on",
+                "start-all-programs-off",
+            ),
+        ] {
+            let enabled = self.setting_value(key).and_then(|value| match value {
+                SettingValue::Boolean(value) => Some(*value),
+                _ => None,
+            });
+            let checked = enabled == Some(true);
+            document.visible(on_id, checked)?;
+            document.visible(off_id, enabled == Some(false))?;
+            // The visible twin reports the live state; the off twin keeps its static aria-checked="false".
+            document.attribute(on_id, "aria-checked", &checked.to_string())?;
+        }
+        let animations_enabled = !matches!(
+            self.setting_value("animationsEnabled"),
+            Some(SettingValue::Boolean(false))
+        );
+        for id in [
+            "animation-speed-setting",
+            "animation-start-settings",
+            "animation-window-settings",
+            "animation-minmax-settings",
+        ] {
+            document.visible(id, animations_enabled)?;
+        }
+        for (key, on_id, off_id, default) in SETTING_TWINS {
+            let enabled = match self.setting_value(key) {
+                Some(SettingValue::Boolean(value)) => *value,
+                _ => *default,
+            };
+            document.visible(on_id, enabled)?;
+            document.visible(off_id, !enabled)?;
+        }
+        Ok(())
+    }
+
+    /// Applies the stored `fontFamily` to the document (a blank family falls back to the default).
+    /// Inputs: the settings snapshot only (keyed by the caller).
+    pub(crate) fn sync_font_family(
+        &self,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        if let Some(SettingValue::Text(family)) = self.setting_value("fontFamily") {
+            // A blank family would fail the whole page; the default keeps Settings drawing.
+            let family = if family.trim().is_empty() {
+                installed_fonts::DEFAULT_FAMILY.to_owned()
+            } else {
+                family.clone()
+            };
+            document.font_family(family)?;
+        }
         Ok(())
     }
 

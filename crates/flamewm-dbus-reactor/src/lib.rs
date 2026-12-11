@@ -10,6 +10,8 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 pub use dbus::arg::messageitem::{MessageItem, MessageItemArray, MessageItemDict};
+/// Lazy argument walking (`Message::iter_init`) for callers that must not decode a whole reply.
+pub use dbus::arg::{ArgType, Iter};
 use dbus::channel::{BusType, Channel, Watch, default_reply};
 pub use dbus::{Message, MessageType, Path, Signature};
 use flamewm_api::ports::FdEvents;

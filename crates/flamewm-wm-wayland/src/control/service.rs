@@ -205,6 +205,8 @@ impl Service {
             published_panels_key: std::cell::Cell::new(None),
             clipboard_sent: std::cell::Cell::new(None),
             write_watch: std::cell::Cell::new(None),
+            settings_sync_key: std::cell::Cell::new(None),
+            blue_light_config: std::cell::Cell::new(None),
         })
     }
 

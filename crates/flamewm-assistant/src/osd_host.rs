@@ -127,6 +127,9 @@ struct Host {
     surface: SurfaceHandle,
     rx: Receiver<String>,
     done: bool,
+    /// The frame last written to the document. A breathing tick whose frame is identical (the
+    /// triangle wave repeats a diameter at its turning points) skips the repaint.
+    painted: Option<OsdFrame>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +269,7 @@ pub fn run_host() -> Result<(), String> {
         surface,
         rx,
         done: false,
+        painted: None,
     }));
     let tick_host = Rc::clone(&host);
     let stop_host = Rc::clone(&host);
@@ -323,15 +327,15 @@ fn tick(
         return Err(error);
     }
     let pending = frames.borrow_mut().take_pending();
-    let mut advanced = false;
     for _ in 0..pending {
-        advanced |= host.osd.tick();
+        host.osd.tick();
     }
-    if host.osd.view().visible && (changed || advanced) {
-        let frame: OsdFrame = host.osd.view();
+    let frame: OsdFrame = host.osd.view();
+    if frame.visible && (changed || host.painted != Some(frame)) {
         runtime.with_document(host.surface, |doc| osd::paint(&frame, doc))?;
         runtime.mark_full(host.surface)?;
         runtime.redraw_dirty()?;
+        host.painted = Some(frame);
     }
     Ok(())
 }

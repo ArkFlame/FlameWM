@@ -132,6 +132,9 @@ struct App {
     seq: u64,
     /// Sequence and stage geometry of the last viewport request. Only that frame is placed.
     shown: Option<ShownFrame>,
+    /// Generation, display size, visible rect and stage origin of the last viewport request. A repeat
+    /// (a pan that clamped to the same place, a resize that changed nothing) is not sent again.
+    last_request: Option<(u64, (u32, u32), Rect, (u32, u32))>,
     drag: Option<(f32, f32)>,
     message: String,
     /// Set once a live settings snapshot is applied; a late startup answer is then dropped.
@@ -156,6 +159,7 @@ impl App {
             stage: (WIDTH, HEIGHT),
             seq: 0,
             shown: None,
+            last_request: None,
             drag: None,
             message: HELP.into(),
             live_settings_seen: false,
@@ -222,10 +226,11 @@ impl App {
     }
 
     fn navigate(&mut self, forward: bool, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        if self.images.len() > 1 {
-            self.index = view::step_index(self.images.len(), self.index, forward);
-            self.load();
+        if self.images.len() <= 1 {
+            return Ok(());
         }
+        self.index = view::step_index(self.images.len(), self.index, forward);
+        self.load();
         self.paint(doc)
     }
 
@@ -245,15 +250,22 @@ impl App {
         let display = view::display_size(w, h, self.zoom);
         let placement = view::place(self.stage, display, self.offset);
         self.offset = placement.offset;
-        self.seq += 1;
-        self.shown = Some((self.seq, placement.at, placement.size));
-        let path = self.images[self.index].clone();
         let rect = Rect {
             x: placement.src.0,
             y: placement.src.1,
             w: placement.size.0,
             h: placement.size.1,
         };
+        // Same image, size, visible part and place as the last request: the frame already shown or in
+        // flight is still right, so no decode, crop, texture upload or repaint is needed.
+        let key = (self.generation, display, rect, placement.at);
+        if self.last_request == Some(key) {
+            return Ok(());
+        }
+        self.last_request = Some(key);
+        self.seq += 1;
+        self.shown = Some((self.seq, placement.at, placement.size));
+        let path = self.images[self.index].clone();
         self.send(Job::View {
             seq: self.seq,
             path,
@@ -316,6 +328,8 @@ impl App {
             Reply::ViewFailed { seq, message }
                 if self.shown.is_some_and(|(shown, _, _)| shown == seq) =>
             {
+                // Let the next request for this view try again instead of being skipped as a repeat.
+                self.last_request = None;
                 self.message = message;
                 true
             }
@@ -326,6 +340,11 @@ impl App {
                 if shown != seq {
                     return Ok(());
                 }
+                // A pan or zoom frame changes only the pixels and the box, which are set below; the
+                // labels, colours and visibility that paint() writes change only on the first frame or
+                // when a status message clears.
+                let first_frame = !self.framed;
+                let had_message = !self.message.is_empty();
                 // Pixels, box position and box size go in one step: a frame is never drawn into
                 // another frame's box, so the image cannot show a stretched intermediate.
                 doc.image_rgba8(
@@ -342,7 +361,7 @@ impl App {
                 doc.visible(PHOTO, true)?;
                 self.framed = true;
                 self.message.clear();
-                true
+                first_frame || had_message
             }
             Reply::Siblings { path, images } => self.adopt_siblings(path, images),
             _ => false,
@@ -356,6 +375,8 @@ impl App {
         doc: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
         match (event.action.as_str(), event.phase) {
+            // Drag bookkeeping and pans change only the viewport request, never a label or colour,
+            // so a mouse move does not repaint the document.
             ("iv.pan", UiActionPhase::Press) => self.drag = Some((event.x, event.y)),
             ("iv.pan", UiActionPhase::Motion) => {
                 if let Some((last_x, last_y)) = self.drag {
@@ -367,8 +388,12 @@ impl App {
                         self.request_view()?;
                     }
                 }
+                return Ok(());
             }
-            ("iv.pan", UiActionPhase::Release) => self.drag = None,
+            ("iv.pan", UiActionPhase::Release) => {
+                self.drag = None;
+                return Ok(());
+            }
             // Wheel ticks arrive as "scroll" with text "dx,dy"; a negative dy is wheel up.
             ("scroll", _) => {
                 let dy = event
@@ -384,7 +409,7 @@ impl App {
                     self.zoom_to(self.zoom / view::ZOOM_STEP, point)?;
                 }
             }
-            _ => {}
+            _ => return Ok(()),
         }
         self.paint(doc)
     }
@@ -396,14 +421,14 @@ impl App {
         let center = (f64::from(self.stage.0) / 2.0, f64::from(self.stage.1) / 2.0);
         match key.key.as_str() {
             "escape" | "esc" => quit(),
-            "left" | "up" | "pageup" => self.navigate(false, doc)?,
-            "right" | "down" | "pagedown" | "space" => self.navigate(true, doc)?,
+            "left" | "up" | "pageup" => return self.navigate(false, doc),
+            "right" | "down" | "pagedown" | "space" => return self.navigate(true, doc),
             _ => match key.text.as_deref() {
                 Some("+" | "=") => self.zoom_to(self.zoom * view::ZOOM_STEP, center)?,
                 Some("-" | "_") => self.zoom_to(self.zoom / view::ZOOM_STEP, center)?,
                 Some("1") => self.zoom_to(1.0, center)?,
                 Some("0" | "f" | "F") => self.fit_to_window()?,
-                _ => {}
+                _ => return Ok(()),
             },
         }
         self.paint(doc)

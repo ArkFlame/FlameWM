@@ -227,6 +227,11 @@ impl Finder {
     }
 
     pub(super) fn set_query(&mut self, query: String) {
+        // A key that leaves the text unchanged (Backspace on an empty box, a control-only insert)
+        // would rank and repaint for nothing.
+        if query == self.query {
+            return;
+        }
         self.query = query;
         self.refresh();
     }

@@ -265,6 +265,11 @@ pub(crate) fn refresh_settings_projection(
     if !state.settings_visual_dirty {
         return Ok(());
     }
+    // A fully covered desktop paints nothing: keep the dirty flag armed so the uncover flush runs
+    // this projection once, instead of re-tinting and re-applying the theme while nobody can see it.
+    if widgets::is_obscured(state) {
+        return Ok(());
+    }
     loop {
         match state.wallpaper_loader.poll() {
             wallpaper_loader::PollOutcome::Idle => break,

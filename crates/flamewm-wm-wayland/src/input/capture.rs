@@ -191,12 +191,6 @@ pub(crate) fn capture_key_matches(
     focused == Some(cached.id) && cached.revision == revision && cached.layout == layout
 }
 
-/// A constraint on a managed window is wanted only while that window holds keyboard focus. Other
-/// surfaces (layers, popups, unmanaged) keep the protocol rule: active while the pointer is over them.
-fn surface_is_focus_gated(state: &State, surface: &WlSurface) -> bool {
-    state.window_for_surface(surface).is_some()
-}
-
 fn now_msec() -> u32 {
     let time: std::time::Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
         .now()
@@ -206,15 +200,22 @@ fn now_msec() -> u32 {
 
 impl State {
     /// Whether a constraint on `surface` may be active now: a managed window's constraint needs that
-    /// window to hold keyboard focus.
+    /// window to hold keyboard focus. A constraint on a managed window is wanted only while that window
+    /// holds keyboard focus. Other surfaces (layers, popups, unmanaged) keep the protocol rule: active
+    /// while the pointer is over them.
     /// Kill switch off restores the pre-0118aaa62 rule: constraints are not focus-gated.
     pub(crate) fn constraint_focus_allowed(&self, surface: &WlSurface) -> bool {
         if constraint_blocked_by_switcher(self.switcher_active, clamp_enabled()) {
             return false;
         }
-        !clamp_enabled()
-            || !surface_is_focus_gated(self, surface)
-            || (self.window_for_surface(surface) == self.focused && self.keyboard_on(surface))
+        if !clamp_enabled() {
+            return true;
+        }
+        // One lookup answers both "is this a managed window" and "does it hold focus".
+        match self.window_for_surface_cached(surface) {
+            None => true,
+            Some(window) => Some(window) == self.focused && self.keyboard_on(surface),
+        }
     }
 
     /// Whether the seat's keyboard focus is exactly `surface`. A layer or popup holding the

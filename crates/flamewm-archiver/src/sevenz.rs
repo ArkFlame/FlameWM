@@ -11,17 +11,24 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::create::collect;
 use crate::error::{ArchiveError, Result};
-use crate::progress::{CancelToken, Progress, Summary};
+use crate::progress::{CancelToken, MIN_INTERVAL, Progress, Summary};
 use crate::safe_path;
 use crate::visit::{Entry, Kind};
 use crate::writer::partial_path;
 
 const TOOL_NAMES: [&str; 2] = ["7zz", "7z"];
-const POLL: Duration = Duration::from_millis(25);
+/// First wait between two checks of a running child. Short, so a quick tool returns at once.
+const POLL_FIRST: Duration = Duration::from_millis(5);
+/// Longest wait between two checks. The wait doubles up to this cap, so a long job wakes about
+/// five times a second instead of forty, and cancel still takes effect within one cap.
+const POLL_MAX: Duration = Duration::from_millis(200);
+/// Read size for each child pipe. Matches the copy buffer so the tool's output is drained in
+/// large reads rather than 8 KiB ones.
+const PIPE_CHUNK: usize = 64 * 1024;
 /// Largest `7z l` output kept for parsing (about a million entries). Larger listings are refused.
 const LISTING_CAP: usize = 256 << 20;
 /// Stderr kept for an error message; the rest is drained and dropped.
@@ -78,6 +85,7 @@ fn run_capped(
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take().map(|pipe| drain(pipe, stdout_cap));
     let stderr = child.stderr.take().map(|pipe| drain(pipe, STDERR_CAP));
+    let mut wait = POLL_FIRST;
     loop {
         if let Some(status) = child.try_wait()? {
             let out = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
@@ -98,7 +106,8 @@ fn run_capped(
             let _ = child.wait();
             return Err(ArchiveError::Cancelled);
         }
-        thread::sleep(POLL);
+        thread::sleep(wait);
+        wait = (wait * 2).min(POLL_MAX);
     }
 }
 
@@ -114,7 +123,7 @@ pub(crate) struct Captured {
 pub(crate) fn drain<R: Read + Send + 'static>(mut pipe: R, cap: usize) -> JoinHandle<Captured> {
     thread::spawn(move || {
         let mut captured = Captured::default();
-        let mut chunk = [0u8; 8192];
+        let mut chunk = vec![0u8; PIPE_CHUNK];
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) => break,
@@ -354,7 +363,14 @@ fn stage_and_move(
         skipped,
         ..Summary::default()
     };
-    for (src, target) in pairs {
+    // The move loop reports on the same schedule as the other operations: the first move and the
+    // last always report, and in between a snapshot goes out only when the interval has passed and
+    // the values changed. An archive with thousands of top-level items would otherwise send one
+    // channel message and one UI wake per item.
+    let last_index = pairs.len().saturating_sub(1);
+    let mut last_emit: Option<Instant> = None;
+    let mut last_sent: Option<Progress> = None;
+    for (index, (src, target)) in pairs.into_iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(ArchiveError::Cancelled);
         }
@@ -363,12 +379,18 @@ fn stage_and_move(
         }
         fs::rename(&src, &target)?;
         tally(&target, &mut summary)?;
-        sink(Progress {
+        let snapshot = Progress {
             bytes_done: summary.bytes,
             bytes_total: totals.bytes,
             entries_done: summary.files + summary.dirs,
             entries_total: totals.entries,
-        });
+        };
+        let due = index == last_index || last_emit.is_none_or(|at| at.elapsed() >= MIN_INTERVAL);
+        if due && last_sent != Some(snapshot) {
+            sink(snapshot);
+            last_sent = Some(snapshot);
+            last_emit = Some(Instant::now());
+        }
     }
     Ok(summary)
 }

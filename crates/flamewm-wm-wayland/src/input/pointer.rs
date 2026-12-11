@@ -792,10 +792,14 @@ impl State {
         if self.focus_revision.resolved == key || !refocus_enabled() {
             return resynced;
         }
+        // A constraint already blocks, so the capture refresh (a full recompute that writes the cache)
+        // is read only when nothing constrained the pointer. Under a lock this key stays unequal for
+        // the whole lock (a blocked refocus never records it), so the refresh used to repeat every paint.
+        let constrained = self.motion_constraint().is_some();
         let blocked = refocus_blocked(
             self.grab.is_some(),
-            self.motion_constraint().is_some(),
-            self.refresh_capture().is_some(),
+            constrained,
+            !constrained && self.refresh_capture().is_some(),
             self.session_locked,
             self.seat.get_pointer().is_some(),
         );
@@ -951,13 +955,14 @@ impl State {
     /// One libinput report, delivered at device rate. The report joins the relative batch and is not
     /// sent here: `flush_relative_motion` sends the batch once per frame, before the paint and before
     /// any non-motion input. A locked report also advances the raw position without clamping to the
-    /// output, so a game sees every count when the batch is flushed.
+    /// output, so a game sees every count when the batch is flushed. Returns whether a pointer lock
+    /// holds at this report, from the same constraint read that gates the locked raw step.
     pub(crate) fn on_device_report(
         &mut self,
         delta: Point<f64, Logical>,
         unaccel: Point<f64, Logical>,
         time_usec: u64,
-    ) {
+    ) -> bool {
         let time = u32::try_from(time_usec / 1000).unwrap_or(u32::MAX);
         // A hidden cursor image that arrived since the last turn owns the capture before this report
         // is judged: sync it now, so the batch below is not sent under the previous owner's rules.
@@ -967,7 +972,8 @@ impl State {
         // One constraint read serves both the locked raw step and the batch target: nothing between
         // the two changes the constraint, and this runs once per libinput report (device rate).
         let constrained = self.motion_constraint();
-        if matches!(constrained, Some((_, MotionConstraint::Locked))) {
+        let locked = matches!(constrained, Some((_, MotionConstraint::Locked)));
+        if locked {
             self.raw_pointer = locked_raw_step(self.raw_pointer, delta);
         }
         // The batch is for the surface that holds motion now. A report for another surface, or one
@@ -984,6 +990,7 @@ impl State {
         if starts_batch {
             self.arm_relative_timer();
         }
+        locked
     }
 
     /// Arms the age bound for the batch that a report just started. The timer flushes the batch after
@@ -1032,9 +1039,13 @@ impl State {
     /// Whether `surface` may receive the relative batch now. The same rule gates the report's target
     /// and the flush, so a batch whose owner lost relative motion in the meantime is dropped.
     fn relative_deliverable(&self, surface: &WlSurface) -> bool {
-        let managed = self.window_for_surface(surface).is_some();
+        // An unmanaged or layer surface is never focus-gated (`relative_focus_allowed`), so only its
+        // liveness decides. Skipping the keyboard-ownership read saves its window scans per report.
+        if self.window_for_surface_cached(surface).is_none() {
+            return surface.is_alive();
+        }
         let keyboard_owner = self.constraint_focus_allowed(surface);
-        relative_deliverable_for(surface.is_alive(), managed, keyboard_owner)
+        relative_deliverable_for(surface.is_alive(), true, keyboard_owner)
     }
 
     /// Sends the pending relative batch as one `relative_motion` plus frame, to the surface it was

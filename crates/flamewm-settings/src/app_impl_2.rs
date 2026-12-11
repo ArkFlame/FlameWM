@@ -3,6 +3,67 @@
 use super::*;
 use flamewm_api::settings::SettingsChange;
 
+/// Projects one visible theme row, writing only the nodes whose cached key changed. A row
+/// whose name and preview keys match `row` issues no write.
+fn project_theme_row(
+    document: &mut impl UiDocumentAccess,
+    kind: theme_picker::PickerKind,
+    slot: usize,
+    item: &theme_picker::ThemeItem,
+    row: &mut theme_picker::Cached<theme_picker::RowState>,
+) -> Result<(), String> {
+    let node = kind.node();
+    let nodes = theme_picker::row_images(kind);
+    // The cache entry is taken out first, so a failed write leaves the row Unknown and the next
+    // projection rewrites it rather than trusting a half-applied state.
+    let mut state = match std::mem::replace(row, theme_picker::Cached::Unknown) {
+        theme_picker::Cached::Shown(state) => state,
+        _ => {
+            document.visible(&format!("{node}-row-{slot}"), true)?;
+            theme_picker::RowState {
+                name: None,
+                previews: vec![theme_picker::Cached::Unknown; nodes],
+            }
+        }
+    };
+    if state.name.as_deref() != Some(item.name.as_str()) {
+        document.text_ref(&format!("{node}-name-{slot}"), &item.name)?;
+        state.name = Some(item.name.clone());
+    }
+    for index in 0..nodes {
+        let preview = theme_picker::preview_node(kind, slot, index);
+        let want = item.previews.get(index);
+        let unchanged = match (&state.previews[index], want) {
+            (theme_picker::Cached::Shown(key), Some(image)) => key.matches(image),
+            (theme_picker::Cached::Hidden, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            continue;
+        }
+        match want {
+            Some(image) => {
+                document.visible(&preview, true)?;
+                document.image_rgba8_shared(
+                    &preview,
+                    image.source.clone(),
+                    image.width,
+                    image.height,
+                    Arc::clone(&image.pixels),
+                )?;
+                state.previews[index] =
+                    theme_picker::Cached::Shown(theme_picker::PreviewKey::of(image));
+            }
+            None => {
+                document.visible(&preview, false)?;
+                state.previews[index] = theme_picker::Cached::Hidden;
+            }
+        }
+    }
+    *row = theme_picker::Cached::Shown(state);
+    Ok(())
+}
+
 impl<T: ControlTransport> SettingsApplication<T> {
     pub(crate) fn start_file_chooser(&mut self, target: ChooserTarget) -> Result<(), String> {
         if self.wallpaper_chooser.is_some() {
@@ -95,19 +156,30 @@ impl<T: ControlTransport> SettingsApplication<T> {
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
         let projected = self.open_picker_rows.get();
+        // Every write is compared against the typed state the document already holds, so an
+        // unchanged row, count or container issues nothing. Projection inputs are the open
+        // picker and the registry only; a settings snapshot tick with no picker change is a no-op.
+        let mut cache = self.theme_rows.borrow_mut();
         for kind in [
             theme_picker::PickerKind::Icon,
             theme_picker::PickerKind::Cursor,
         ] {
             let open = self.theme_picker == Some(kind);
             let node = kind.node();
-            document.visible(&format!("{node}-picker"), open)?;
+            let picker = cache.picker_mut(kind);
+            if picker.open != Some(open) {
+                document.visible(&format!("{node}-picker"), open)?;
+                picker.open = Some(open);
+            }
             if !open {
-                // A closed picker hides its rows once, on the settle that closes it. While it
-                // stays closed, rewriting all 32 slots per event is pure id churn.
+                // A closed picker hides its rows once, on the settle that closes it. Rows already
+                // hidden in the cache are not rewritten while it stays closed.
                 if projected == Some(kind) {
                     for slot in 0..theme_picker::THEME_ROW_SLOTS {
-                        document.visible(&format!("{node}-row-{slot}"), false)?;
+                        if !matches!(picker.rows[slot], theme_picker::Cached::Hidden) {
+                            document.visible(&format!("{node}-row-{slot}"), false)?;
+                            picker.rows[slot] = theme_picker::Cached::Hidden;
+                        }
                     }
                 }
                 continue;
@@ -119,39 +191,27 @@ impl<T: ControlTransport> SettingsApplication<T> {
             } else {
                 format!("{} themes", items.len())
             };
-            document.text(&format!("{node}-count"), count)?;
+            if picker.count.as_deref() != Some(count.as_str()) {
+                document.text(&format!("{node}-count"), count.clone())?;
+                picker.count = Some(count);
+            }
             // Rows and their images are uploaded only while the picker is open; a
             // closed picker keeps its previews in the registry, not in the document.
             for slot in 0..theme_picker::THEME_ROW_SLOTS {
-                let row = format!("{node}-row-{slot}");
-                let Some(item) = items.get(slot) else {
-                    document.visible(&row, false)?;
-                    continue;
-                };
-                document.visible(&row, true)?;
-                document.text_ref(&format!("{node}-name-{slot}"), &item.name)?;
-                let nodes = match kind {
-                    theme_picker::PickerKind::Icon => theme_picker::ICON_ROW_IMAGES,
-                    theme_picker::PickerKind::Cursor => 1,
-                };
-                for index in 0..nodes {
-                    let preview = theme_picker::preview_node(kind, slot, index);
-                    match item.previews.get(index) {
-                        Some(image) => {
-                            document.visible(&preview, true)?;
-                            document.image_rgba8_shared(
-                                &preview,
-                                image.source.clone(),
-                                image.width,
-                                image.height,
-                                Arc::clone(&image.pixels),
-                            )?;
+                match items.get(slot) {
+                    Some(item) => {
+                        project_theme_row(document, kind, slot, item, &mut picker.rows[slot])?;
+                    }
+                    None => {
+                        if !matches!(picker.rows[slot], theme_picker::Cached::Hidden) {
+                            document.visible(&format!("{node}-row-{slot}"), false)?;
+                            picker.rows[slot] = theme_picker::Cached::Hidden;
                         }
-                        None => document.visible(&preview, false)?,
                     }
                 }
             }
         }
+        drop(cache);
         self.open_picker_rows.set(self.theme_picker);
         Ok(())
     }
@@ -859,6 +919,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
             failures: Vec::new(),
         };
         let result = self.sync_nodes(&mut nodes);
+        // A section keyed as projected may have had a write rejected; forget every key so the next
+        // sync re-projects all of them instead of trusting a document that lost a node.
+        if !nodes.failures.is_empty() {
+            self.section_revisions.borrow_mut().clear();
+        }
         match (result, nodes.into_result()) {
             (Ok(()), recorded) => recorded,
             (Err(error), Ok(())) => Err(error),
@@ -866,14 +931,48 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
     }
 
+    /// Runs one settings-only projection unless the settings revision it reads is unchanged since it
+    /// last completed. `None` (no snapshot) always projects and forgets the key. A key is recorded only
+    /// after `project` returns `Ok`, so a section that errored retries on the next sync.
+    pub(crate) fn keyed_section<D: UiDocumentAccess + ?Sized>(
+        &self,
+        name: &'static str,
+        revision: Option<u64>,
+        document: &mut D,
+        project: impl FnOnce(&mut D) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(revision) = revision else {
+            self.section_revisions.borrow_mut().remove(name);
+            return project(document);
+        };
+        if self.section_revisions.borrow().get(name) == Some(&revision) {
+            return Ok(());
+        }
+        project(document)?;
+        self.section_revisions.borrow_mut().insert(name, revision);
+        Ok(())
+    }
+
+    /// The settings snapshot revision, the input every keyed settings-only section is keyed on.
+    pub(crate) fn settings_revision(&self) -> Option<u64> {
+        self.client.settings().map(|snapshot| snapshot.revision)
+    }
+
     pub(crate) fn sync_nodes(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         if let Some(snapshot) = self.client.settings() {
-            flamewm_ui_x11::surface_style::project_surface_outline(
-                document,
-                "settings-root",
-                snapshot,
+            self.keyed_section(
+                "surface-root",
+                Some(snapshot.revision),
+                &mut *document,
+                |document| {
+                    flamewm_ui_x11::surface_style::project_surface_outline(
+                        document,
+                        "settings-root",
+                        snapshot,
+                    )?;
+                    project_glass_roles(document, snapshot)
+                },
             )?;
-            project_glass_roles(document, snapshot)?;
         }
         document.position("nav-selection", 8.0, nav_top(self.nav_index()))?;
         let filtering = !self.nav_query.is_empty();
@@ -917,15 +1016,24 @@ impl<T: ControlTransport> SettingsApplication<T> {
         };
         document.text("nav-search-text", search_text)?;
         if let (Some(accent), Some(color)) = (accent_text, accent_color) {
-            document.background("nav-selection", color)?;
-            sync_accent_nodes(document, accent)?;
-            for name in ["black", "white", "red", "blue", "purple", "teal"] {
-                let palette = accent_for_swatch(name);
-                document.visible(
-                    &format!("accent-selected-{name}"),
-                    palette.is_some_and(|value| value.eq_ignore_ascii_case(accent)),
-                )?;
-            }
+            // Inputs: the `accent` setting only. Swatch visibility and the accent nodes share that key.
+            self.keyed_section(
+                "accent-nodes",
+                self.settings_revision(),
+                &mut *document,
+                |document| {
+                    document.background("nav-selection", color)?;
+                    sync_accent_nodes(document, accent)?;
+                    for name in ["black", "white", "red", "blue", "purple", "teal"] {
+                        let palette = accent_for_swatch(name);
+                        document.visible(
+                            &format!("accent-selected-{name}"),
+                            palette.is_some_and(|value| value.eq_ignore_ascii_case(accent)),
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         self.sync_page_visibility(document)?;
         // One visual-order sort feeds every slot; `output_page_slot` would sort per lookup.
@@ -1057,135 +1165,43 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.sync_display_scale(document, None)?;
         }
         self.sync_display_modes(document)?;
-        for (key, on_id, off_id) in [
-            (
-                "stickyNotesEnabled",
-                "sticky-toggle-on",
-                "sticky-toggle-off",
-            ),
-            ("fontBold", "font-toggle-on", "font-toggle-off"),
-            (
-                "textShadow",
-                "font-shadow-toggle-on",
-                "font-shadow-toggle-off",
-            ),
-            (
-                "highContrast",
-                "a11y-high-contrast-on",
-                "a11y-high-contrast-off",
-            ),
-            (
-                "reducedMotion",
-                "a11y-reduced-motion-on",
-                "a11y-reduced-motion-off",
-            ),
-            ("stickyKeys", "a11y-sticky-keys-on", "a11y-sticky-keys-off"),
-            ("slowKeys", "a11y-slow-keys-on", "a11y-slow-keys-off"),
-            (
-                "shakeToLocate",
-                "a11y-shake-locate-on",
-                "a11y-shake-locate-off",
-            ),
-            ("animationsEnabled", "anim-global-on", "anim-global-off"),
-            ("startAnimationEnabled", "anim-start-on", "anim-start-off"),
-            (
-                "windowOpenAnimationEnabled",
-                "anim-window-on",
-                "anim-window-off",
-            ),
-            (
-                "minimizeAnimationEnabled",
-                "anim-minimize-on",
-                "anim-minimize-off",
-            ),
-            (
-                "maximizeAnimationEnabled",
-                "anim-maximize-on",
-                "anim-maximize-off",
-            ),
-            ("lockShowDate", "lock-date-on", "lock-date-off"),
-            ("lockShowUsername", "lock-username-on", "lock-username-off"),
-            (
-                "organizeDownloads",
-                "downloads-organize-on",
-                "downloads-organize-off",
-            ),
-            (
-                "taskbarShowSeconds",
-                "taskbar-seconds-on",
-                "taskbar-seconds-off",
-            ),
-            ("taskbarShowDate", "taskbar-date-on", "taskbar-date-off"),
-            ("snapPreviewEnabled", "snap-preview-on", "snap-preview-off"),
-            (
-                "reduceTransparency",
-                "reduce-transparency-on",
-                "reduce-transparency-off",
-            ),
-            (
-                "showContentWhileDragging",
-                "show-content-on",
-                "show-content-off",
-            ),
-            ("focusFollowsMouse", "focus-mouse-on", "focus-mouse-off"),
-            (
-                "showAllProgramsByDefault",
-                "start-all-programs-on",
-                "start-all-programs-off",
-            ),
-        ] {
-            let enabled = self.setting_value(key).and_then(|value| match value {
-                SettingValue::Boolean(value) => Some(*value),
-                _ => None,
-            });
-            let checked = enabled == Some(true);
-            document.visible(on_id, checked)?;
-            document.visible(off_id, enabled == Some(false))?;
-            // The visible twin reports the live state; the off twin keeps its static aria-checked="false".
-            document.attribute(on_id, "aria-checked", &checked.to_string())?;
-        }
-        let animations_enabled = !matches!(
-            self.setting_value("animationsEnabled"),
-            Some(SettingValue::Boolean(false))
-        );
-        for id in [
-            "animation-speed-setting",
-            "animation-start-settings",
-            "animation-window-settings",
-            "animation-minmax-settings",
-        ] {
-            document.visible(id, animations_enabled)?;
-        }
-        for (key, on_id, off_id, default) in SETTING_TWINS {
-            let enabled = match self.setting_value(key) {
-                Some(SettingValue::Boolean(value)) => *value,
-                _ => *default,
-            };
-            document.visible(on_id, enabled)?;
-            document.visible(off_id, !enabled)?;
-        }
-        if let Some(SettingValue::Text(family)) = self.setting_value("fontFamily") {
-            // A blank family would fail the whole page; the default keeps Settings drawing.
-            let family = if family.trim().is_empty() {
-                installed_fonts::DEFAULT_FAMILY.to_owned()
-            } else {
-                family.clone()
-            };
-            document.font_family(family)?;
-        }
+        self.keyed_section(
+            "toggles",
+            self.settings_revision(),
+            &mut *document,
+            |document| self.sync_setting_toggles(document),
+        )?;
+        self.keyed_section(
+            "font-family",
+            self.settings_revision(),
+            &mut *document,
+            |document| self.sync_font_family(document),
+        )?;
         if self.client.ui().page == SettingsPage::Fonts {
             self.sync_font_picker(document)?;
         }
-        document.ui_font_defaults(
-            self.integer_setting("fontSizeOffset").unwrap_or(0) as f32,
-            self.bool_setting("fontBold"),
+        self.keyed_section(
+            "ui-font-defaults",
+            self.settings_revision(),
+            &mut *document,
+            |document| {
+                document.ui_font_defaults(
+                    self.integer_setting("fontSizeOffset").unwrap_or(0) as f32,
+                    self.bool_setting("fontBold"),
+                )?;
+                document.ui_text_shadow(!matches!(
+                    self.setting_value("textShadow"),
+                    Some(SettingValue::Boolean(false))
+                ))
+            },
         )?;
-        document.ui_text_shadow(!matches!(
-            self.setting_value("textShadow"),
-            Some(SettingValue::Boolean(false))
-        ))?;
         self.sync_value_text(document)?;
-        self.sync_weather(document)?;
+        self.keyed_section(
+            "weather",
+            self.settings_revision(),
+            &mut *document,
+            |document| self.sync_weather(document),
+        )?;
         self.sync_time_zone(document)?;
         self.sync_theme_pickers(document)?;
         if let Some(status) = &self.theme_status {
@@ -1203,34 +1219,70 @@ impl<T: ControlTransport> SettingsApplication<T> {
             flamewm_ui_x11::project_nav_row_tokens(document, snapshot)?;
             self.token_revision.set(Some(snapshot.revision));
         }
-        self.sync_option_setting(
-            document,
-            "decoration",
-            &[
-                ("rounded", "decoration-rounded"),
-                ("squared", "decoration-squared"),
-            ],
+        self.keyed_section(
+            "option:decoration",
+            self.settings_revision(),
+            &mut *document,
+            |document| {
+                self.sync_option_setting(
+                    document,
+                    "decoration",
+                    &[
+                        ("rounded", "decoration-rounded"),
+                        ("squared", "decoration-squared"),
+                    ],
+                )
+            },
         )?;
-        self.sync_option_setting(
-            document,
-            "appearanceStyle",
-            &[
-                ("default", "appearance-style-default"),
-                ("inir", "appearance-style-inir"),
-            ],
+        self.keyed_section(
+            "option:appearanceStyle",
+            self.settings_revision(),
+            &mut *document,
+            |document| {
+                self.sync_option_setting(
+                    document,
+                    "appearanceStyle",
+                    &[
+                        ("default", "appearance-style-default"),
+                        ("inir", "appearance-style-inir"),
+                    ],
+                )
+            },
         )?;
         self.sync_render_backend(document)?;
-        self.sync_option_setting(
-            document,
-            "titlebarButtonStyle",
-            &[
-                ("circle", "titlebar-button-style-circle"),
-                ("square", "titlebar-button-style-square"),
-            ],
+        self.keyed_section(
+            "option:titlebarButtonStyle",
+            self.settings_revision(),
+            &mut *document,
+            |document| {
+                self.sync_option_setting(
+                    document,
+                    "titlebarButtonStyle",
+                    &[
+                        ("circle", "titlebar-button-style-circle"),
+                        ("square", "titlebar-button-style-square"),
+                    ],
+                )
+            },
         )?;
-        self.sync_animation_styles(document)?;
-        self.sync_lock_screen(document)?;
-        self.sync_segment_rows(document)?;
+        self.keyed_section(
+            "animation-styles",
+            self.settings_revision(),
+            &mut *document,
+            |document| self.sync_animation_styles(document),
+        )?;
+        self.keyed_section(
+            "lock-screen",
+            self.settings_revision(),
+            &mut *document,
+            |document| self.sync_lock_screen(document),
+        )?;
+        self.keyed_section(
+            "segment-rows",
+            self.settings_revision(),
+            &mut *document,
+            |document| self.sync_segment_rows(document),
+        )?;
         self.sync_taskbar_outputs(document);
         self.sync_hotkeys(document);
         self.sync_api_key(document)?;

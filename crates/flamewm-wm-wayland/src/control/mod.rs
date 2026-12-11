@@ -201,6 +201,12 @@ pub struct Service {
     /// is redacted by the lock, so the lock is part of the key. `None` until the first publish; left
     /// behind when a failed send restores the old cache, so the next turn compares and retries.
     published_panels_key: std::cell::Cell<Option<(u64, bool)>>,
+    /// `PlatformHost::settings_generation` the settings-derived chrome was last applied for. `None`
+    /// until the first sync, so the first sync applies everything.
+    settings_sync_key: std::cell::Cell<Option<u64>>,
+    /// Blue-light config resolved from the settings the last applied sync read. The time of day is
+    /// still resolved on every turn from this copy, so the schedule moves without a settings read.
+    blue_light_config: std::cell::Cell<Option<flamewm_api::blue_light::BlueLightConfig>>,
     /// `State::clipboard_history_revision` the host was last given. `None` until the first turn,
     /// so the first turn always publishes the list.
     clipboard_sent: std::cell::Cell<Option<(u64, bool)>>,
@@ -315,7 +321,7 @@ pub fn install(state: &mut State) -> Result<(), Box<dyn Error>> {
                 if flamewm_integrations_linux::device_watch::drain_power_supply(socket)
                     && let Some(service) = state.control.clone()
                 {
-                    service.drain_power();
+                    service.drain_power_uevent();
                 }
                 Ok(PostAction::Continue)
             },

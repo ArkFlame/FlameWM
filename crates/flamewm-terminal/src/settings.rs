@@ -269,6 +269,12 @@ impl SettingsView {
         true
     }
 
+    /// Whether the font list is the full scan rather than the loading placeholder. The settings rows read it, so
+    /// their cache keys on it.
+    pub(crate) fn fonts_settled(&self) -> bool {
+        self.fonts_settled
+    }
+
     /// Palette the view should preview while editing, if any.
     #[must_use]
     pub fn preview(&self) -> Option<&Palette> {

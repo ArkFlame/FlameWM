@@ -25,6 +25,9 @@ pub struct SettingsService {
     path: PathBuf,
     writer: SettingsWriter,
     derived: BTreeMap<String, SettingValue>,
+    /// Advances on every change to what `snapshot()` merges: the committed store, the scale and panel
+    /// edge adoptions, and the derived values. A reader that saw the same value may skip a rebuild.
+    change_generation: u64,
 }
 
 impl SettingsService {
@@ -36,6 +39,7 @@ impl SettingsService {
             path,
             writer,
             derived: BTreeMap::new(),
+            change_generation: 0,
         }
     }
 
@@ -59,15 +63,22 @@ impl SettingsService {
                 }
             }
         }
+        let mut changed = false;
         for change in changes {
             match change.value.as_ref() {
                 Some(value) => {
-                    self.derived.insert(change.key.clone(), value.clone());
+                    if self.derived.get(&change.key) != Some(value) {
+                        self.derived.insert(change.key.clone(), value.clone());
+                        changed = true;
+                    }
                 }
                 None => {
-                    self.derived.remove(&change.key);
+                    changed |= self.derived.remove(&change.key).is_some();
                 }
             }
+        }
+        if changed {
+            self.bump_generation();
         }
         Ok(self.snapshot())
     }
@@ -75,6 +86,16 @@ impl SettingsService {
     /// Writes any debounced live state to disk before returning.
     pub fn flush(&self) -> FlameResult<()> {
         self.writer.flush()
+    }
+
+    /// Generation of the data `snapshot()` merges; see the field. Moves only on a real change.
+    #[must_use]
+    pub fn change_generation(&self) -> u64 {
+        self.change_generation
+    }
+
+    fn bump_generation(&mut self) {
+        self.change_generation = self.change_generation.wrapping_add(1);
     }
 
     #[must_use]
@@ -94,7 +115,9 @@ impl SettingsService {
         if parsed.revision <= self.store.current().revision {
             parsed.revision = self.store.current().revision.saturating_add(1);
         }
-        self.store.apply_snapshot(parsed)
+        self.store.apply_snapshot(parsed)?;
+        self.bump_generation();
+        Ok(())
     }
 
     /// Apply one complete settings transaction with native shortcut state and persistence behaving
@@ -168,6 +191,7 @@ impl SettingsService {
             return Err(error);
         }
         self.store.apply_snapshot(candidate)?;
+        self.bump_generation();
         Ok(self.snapshot())
     }
 
@@ -204,7 +228,9 @@ impl SettingsService {
         }
         candidate.revision = self.store.current().revision.saturating_add(1);
         self.persist_now(&candidate)?;
-        self.store.apply_snapshot(candidate)
+        self.store.apply_snapshot(candidate)?;
+        self.bump_generation();
+        Ok(())
     }
 
     /// Persists one per-output shell scale through the same candidate, persist, and commit steps as
@@ -220,6 +246,7 @@ impl SettingsService {
         // Settings clients holding it are not made stale by an unannounced bump.
         self.persist_now(&candidate)?;
         self.store.adopt_scales(&candidate);
+        self.bump_generation();
         Ok(())
     }
 
@@ -233,6 +260,7 @@ impl SettingsService {
         candidate.panel_edges.insert(output.to_owned(), edge);
         self.persist_now(&candidate)?;
         self.store.adopt_panel_edges(&candidate);
+        self.bump_generation();
         Ok(())
     }
 
@@ -458,6 +486,70 @@ mod tests {
     fn api_snapshot_uses_stable_native_configuration_keys() {
         let snapshot = to_api_snapshot(&ProductSettings::default());
         assert!(snapshot.values.contains_key("wallpaper"));
+    }
+
+    #[test]
+    fn change_generation_moves_only_on_real_mutations() {
+        let path = temp_settings_path("flamewm-settings-change-generation");
+        let _ = std::fs::remove_file(&path);
+        let mut service = SettingsService::new(path.clone());
+        let mut shortcut_port = UnsupportedShortcutPort;
+        let start = service.change_generation();
+        let publish = |value: Option<SettingValue>| SettingsTransaction {
+            expected_revision: 0,
+            changes: vec![flamewm_api::settings::SettingsChange {
+                key: "wallpaperMeanRgb".to_owned(),
+                value,
+            }],
+            reset_section: None,
+        };
+
+        service
+            .apply(
+                &mut shortcut_port,
+                &publish(Some(SettingValue::Integer(0x0010_2030))),
+            )
+            .expect("derived publish");
+        let set = service.change_generation();
+        assert_ne!(set, start, "a new derived value is a change");
+
+        service
+            .apply(
+                &mut shortcut_port,
+                &publish(Some(SettingValue::Integer(0x0010_2030))),
+            )
+            .expect("unchanged derived publish");
+        assert_eq!(
+            service.change_generation(),
+            set,
+            "an unchanged value is not a change"
+        );
+
+        service
+            .apply(&mut shortcut_port, &publish(None))
+            .expect("derived removal");
+        assert_ne!(
+            service.change_generation(),
+            set,
+            "removing a derived value is a change"
+        );
+
+        let before_stale = service.change_generation();
+        let stale = SettingsTransaction {
+            expected_revision: 99,
+            changes: vec![flamewm_api::settings::SettingsChange {
+                key: "wallpaper".to_owned(),
+                value: Some(SettingValue::Text("/tmp/stale.png".to_owned())),
+            }],
+            reset_section: None,
+        };
+        assert!(service.apply(&mut shortcut_port, &stale).is_err());
+        assert_eq!(
+            service.change_generation(),
+            before_stale,
+            "a rejected transaction is not a change"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

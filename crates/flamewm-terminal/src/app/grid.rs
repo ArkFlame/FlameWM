@@ -4,10 +4,89 @@ use super::layout::Rect;
 use super::{App, View};
 use crate::glyphs::Arm;
 use crate::screen::CursorShape;
+use crate::settings::{Mode, SettingsView, Tab};
+use crate::store::TerminalConfig;
+use crate::themes::{Palette, Theme};
 use crate::view::GridOptions;
 use crate::view::Row;
 use crate::view::Run;
 use std::sync::Arc;
+
+/// Settings body rows with every input `SettingsView::render` reads, so an unchanged view hands its rows out again.
+pub(super) struct SettingsBody {
+    cols: usize,
+    rows: usize,
+    themes_rev: u64,
+    palette: Palette,
+    config: TerminalConfig,
+    /// Whether the font list was the full scan when the rows were built, as `SettingsView::render` reads it.
+    fonts_ready: bool,
+    tab: Tab,
+    selected: usize,
+    font_selected: usize,
+    opacity_selected: usize,
+    slot: usize,
+    mode: Mode,
+    edit: Option<Theme>,
+    message: String,
+    fonts: Vec<String>,
+    lines: Vec<Row>,
+}
+
+impl SettingsBody {
+    fn capture(
+        view: &SettingsView,
+        palette: &Palette,
+        (cols, rows): (usize, usize),
+        themes_rev: u64,
+        config: &TerminalConfig,
+        lines: Vec<Row>,
+    ) -> Self {
+        Self {
+            cols,
+            rows,
+            themes_rev,
+            palette: palette.clone(),
+            config: config.clone(),
+            fonts_ready: view.fonts_settled(),
+            tab: view.tab,
+            selected: view.selected,
+            font_selected: view.font_selected,
+            opacity_selected: view.opacity_selected,
+            slot: view.slot,
+            mode: view.mode.clone(),
+            edit: view.edit.clone(),
+            message: view.message.clone(),
+            fonts: view.fonts.clone(),
+            lines,
+        }
+    }
+
+    fn is_current(
+        &self,
+        view: &SettingsView,
+        palette: &Palette,
+        (cols, rows): (usize, usize),
+        themes_rev: u64,
+        config: &TerminalConfig,
+    ) -> bool {
+        self.cols == cols
+            && self.rows == rows
+            && self.themes_rev == themes_rev
+            && self.palette == *palette
+            && self.config == *config
+            && self.fonts_ready == view.fonts_settled()
+            && self.tab == view.tab
+            && self.selected == view.selected
+            && self.font_selected == view.font_selected
+            && self.opacity_selected == view.opacity_selected
+            && self.slot == view.slot
+            && self.mode == view.mode
+            && self.edit == view.edit
+            && self.message == view.message
+            && self.fonts == view.fonts
+    }
+}
 
 /// A pane's runs moved to its column, with the cells past its right edge dropped.
 fn place_runs(line: &[Run], rect: Rect) -> impl Iterator<Item = Run> + '_ {
@@ -111,21 +190,17 @@ impl App {
         let mut rows = std::mem::take(&mut self.frame_rows);
         // A tab added or removed since the last frame may have changed the strip height: re-fit before drawing.
         self.sync_grid();
-        // Row 0 is the tab bar, only when the strip shows. Its runs are rebuilt each frame but almost never change,
-        // so keep the previous allocation when they match and skip both the `Arc` allocation and the projector's
-        // re-comparison.
-        let previous_bar = rows.first().cloned();
+        // Row 0 is the tab bar, only when the strip shows. The cached row keeps its allocation until the bar's inputs
+        // change, so the projector sees the same row and skips its comparison.
         rows.clear();
         if self.strip_rows() == 1 {
-            let (bar, _) = self.tab_bar();
-            rows.push(match previous_bar {
-                Some(previous) if previous[..] == bar[..] => previous,
-                _ => Row::from(bar),
-            });
+            rows.push(self.tab_bar_cached().row.clone());
         }
         self.poll_font_scan();
         match &self.view {
             View::Terminal => {
+                // A closed settings view gives its rows back.
+                self.settings_body = None;
                 // The banner takes the top rows of the grid; the grid's bottom rows give way to it.
                 let banner = self.banner_rows();
                 rows.extend(self.banner_lines_for(banner).into_iter().map(Row::from));
@@ -139,18 +214,36 @@ impl App {
                 }
             }
             View::Settings(settings) => {
-                let palette = settings
-                    .preview()
-                    .cloned()
-                    .unwrap_or_else(|| self.palette.clone());
-                let body = settings.render(
-                    self.cols,
-                    self.grid_rows,
-                    &self.themes,
-                    &palette,
-                    &self.config,
-                );
-                rows.extend(body.into_iter().map(Row::from));
+                // The preview palette, or the window's, is borrowed for the render and the cache check.
+                let palette = settings.preview().unwrap_or(&self.palette);
+                let size = (self.cols, self.grid_rows);
+                let current = self.settings_body.as_ref().is_some_and(|body| {
+                    body.is_current(settings, palette, size, self.themes_rev, &self.config)
+                });
+                if !current {
+                    let lines: Vec<Row> = settings
+                        .render(
+                            self.cols,
+                            self.grid_rows,
+                            &self.themes,
+                            palette,
+                            &self.config,
+                        )
+                        .into_iter()
+                        .map(Row::from)
+                        .collect();
+                    self.settings_body = Some(SettingsBody::capture(
+                        settings,
+                        palette,
+                        size,
+                        self.themes_rev,
+                        &self.config,
+                        lines,
+                    ));
+                }
+                if let Some(body) = &self.settings_body {
+                    rows.extend(body.lines.iter().cloned());
+                }
             }
         }
         rows

@@ -35,12 +35,18 @@ impl State {
         Rect::new(0, 0, self.output_size.w, self.output_size.h)
     }
 
-    /// Name of the output a surface sits on, or the primary output when it is not mapped.
-    pub fn output_name_of(&self, surface: &WlSurface) -> String {
+    /// Borrowed name of the output a surface sits on, or the primary output when it is not mapped.
+    /// Allocates nothing; per-commit callers use this and own a `String` only when they must.
+    pub fn output_name_ref(&self, surface: &WlSurface) -> &str {
         let key = smithay::reexports::wayland_server::Resource::id(surface);
         self.surface_outputs
             .output_of(&key)
-            .map_or_else(|| self.primary_name.clone(), str::to_owned)
+            .unwrap_or_else(|| self.primary_name.as_str())
+    }
+
+    /// Owned name of the output a surface sits on, or the primary output when it is not mapped.
+    pub fn output_name_of(&self, surface: &WlSurface) -> String {
+        self.output_name_ref(surface).to_owned()
     }
 
     /// Borrowed handle for a connector name, primary included.

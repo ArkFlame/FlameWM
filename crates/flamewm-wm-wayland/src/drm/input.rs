@@ -149,8 +149,8 @@ pub(super) fn handle_input(
             // (`RELATIVE_MAX_AGE_MS` after its first report, armed in `on_device_report`), when it
             // changes surface, or at the next flush point (`apply_motion`, non-motion input). The timer
             // needs no paint, so a deferred flip never holds game motion for a frame.
-            state.on_device_report(delta, unaccel, event.time());
-            if state.pointer_locked() {
+            let locked = state.on_device_report(delta, unaccel, event.time());
+            if locked {
                 // A batch queued before the lock must not move the cursor after it is released.
                 if let Ok(mut d) = drm.try_borrow_mut() {
                     let _ = d.motion.take();

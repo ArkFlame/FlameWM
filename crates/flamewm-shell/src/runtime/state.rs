@@ -10,6 +10,7 @@ impl ShellRuntime {
             dirty: ShellDirty::default(),
             switcher: None,
             switcher_thumbs: Default::default(),
+            switcher_applied: None,
         }
     }
 
@@ -96,21 +97,35 @@ impl ShellRuntime {
                 });
             }
             // Latest snapshot wins; the overlay renders it and never decides the switch.
+            // An equal repeat of the applied signal changes nothing on screen: the held frame
+            // and its previews already stand, so resolution and the frame hand-off are skipped.
             ControlSignal::WindowSwitcherChanged {
                 open,
                 immediate,
                 selected,
                 entries,
             } => {
-                let mut entries = entries.clone();
-                let previews = self.switcher_thumbs.resolve(&mut entries);
-                self.switcher = Some(crate::switcher::SwitcherFrame {
-                    open: *open,
-                    immediate: *immediate,
-                    selected: usize::try_from(*selected).unwrap_or(0),
-                    entries,
-                    previews,
-                });
+                let unchanged = self
+                    .switcher_applied
+                    .as_ref()
+                    .is_some_and(|applied| applied.matches(*open, *immediate, *selected, entries));
+                if !unchanged {
+                    self.switcher_applied = Some(crate::switcher::AppliedSwitcher {
+                        open: *open,
+                        immediate: *immediate,
+                        selected: *selected,
+                        entries: entries.clone(),
+                    });
+                    let mut entries = entries.clone();
+                    let previews = self.switcher_thumbs.resolve(&mut entries);
+                    self.switcher = Some(crate::switcher::SwitcherFrame {
+                        open: *open,
+                        immediate: *immediate,
+                        selected: usize::try_from(*selected).unwrap_or(0),
+                        entries,
+                        previews,
+                    });
+                }
             }
             _ => {}
         }
