@@ -2280,6 +2280,24 @@ fn render_into(
     Ok(())
 }
 
+/// The offscreen slot: texture key, tracker key, texture and the damage tracker that rendered it.
+type OffscreenSlot = Option<(
+    crate::colour_pass::TargetKey,
+    dock_backdrop::TrackerKey,
+    GlesTexture,
+    OutputDamageTracker,
+)>;
+
+thread_local! {
+    /// The texture and tracker `offscreen_pixels` reuses between calls.
+    static OFFSCREEN: RefCell<OffscreenSlot> = const { RefCell::new(None) };
+}
+
+/// Drops the cached offscreen target. Called after the renderer is replaced on a device resume.
+pub(crate) fn drop_offscreen_cache() {
+    let _ = OFFSCREEN.try_with(|slot| slot.borrow_mut().take());
+}
+
 /// Renders `elements` into an offscreen texture and reads it back as RGBA rows (`Abgr8888`
 /// bytes, memory order R, G, B, A). The one readback path shared by PPM dumps and screencopy.
 pub fn offscreen_pixels(
@@ -2291,15 +2309,6 @@ pub fn offscreen_pixels(
     // The texture and tracker survive between calls (screencopy runs every frame while a client
     // waits). The slot is keyed by the texture target and by the output's scale and transform, so a
     // rebuilt renderer or a changed output never reuses them. Rendering is at age 0: full repaint.
-    type Slot = Option<(
-        crate::colour_pass::TargetKey,
-        dock_backdrop::TrackerKey,
-        GlesTexture,
-        OutputDamageTracker,
-    )>;
-    thread_local! {
-        static OFFSCREEN: RefCell<Slot> = const { RefCell::new(None) };
-    }
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
     let key = crate::colour_pass::TargetKey::new(renderer, size, Fourcc::Abgr8888);
     let tracker_key = dock_backdrop::tracker_key(
@@ -2307,7 +2316,9 @@ pub fn offscreen_pixels(
         output.current_scale().fractional_scale(),
         output.current_transform(),
     );
-    let cached = OFFSCREEN.with(|slot| slot.borrow_mut().take());
+    let cached = crate::colour_pass::cached_slot_value(
+        OFFSCREEN.try_with(|slot| slot.borrow_mut().take()),
+    );
     let reusable = match &cached {
         Some((cached_key, cached_tracker_key, _, _)) => {
             crate::colour_pass::may_reuse(Some(cached_key), &key)
@@ -2324,6 +2335,8 @@ pub fn offscreen_pixels(
     };
     {
         let mut target = renderer.bind(&mut texture)?;
+        // The tracker repaints only the mode rectangle; clear the rest so no stale pixels remain.
+        crate::colour_pass::clear_target(renderer, &mut target, size)?;
         tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
     }
     let pixels = {
@@ -2335,7 +2348,8 @@ pub fn offscreen_pixels(
         )?;
         renderer.map_texture(&mapping)?.to_vec()
     };
-    OFFSCREEN.with(|slot| {
+    // A slot that cannot be reached drops the texture, so the next call allocates.
+    let _ = OFFSCREEN.try_with(|slot| {
         *slot.borrow_mut() = Some((key, tracker_key, texture, tracker));
     });
     Ok(pixels)

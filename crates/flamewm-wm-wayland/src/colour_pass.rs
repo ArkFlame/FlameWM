@@ -138,16 +138,38 @@ pub(crate) fn may_reuse(cached: Option<&TargetKey>, wanted: &TargetKey) -> bool 
     cached == Some(wanted)
 }
 
+/// The value of a thread-local slot read with `try_with`. An inaccessible slot (being torn down)
+/// yields `None`, so the caller allocates a fresh target and skips caching instead of panicking.
+pub(crate) fn cached_slot_value<T, E>(taken: Result<Option<T>, E>) -> Option<T> {
+    taken.ok().flatten()
+}
+
+/// Clears all of `size` in `target` to `CLEAR`. The damage tracker paints only the output's mode
+/// rectangle, and the texture may be larger or hold pixels from an earlier frame, so the rest of
+/// the target must be cleared here or the readback and the composite would show stale pixels.
+pub(crate) fn clear_target(
+    renderer: &mut GlowRenderer,
+    target: &mut <GlowRenderer as Renderer>::Framebuffer<'_>,
+    size: Size<i32, Physical>,
+) -> Result<(), Box<dyn Error>> {
+    let full: Rectangle<i32, Physical> = Rectangle::from_size(size);
+    let mut frame = renderer.render(target, size, Transform::Normal)?;
+    frame.clear(CLEAR.into(), &[full])?;
+    let _sync = frame.finish()?;
+    Ok(())
+}
+
 /// Takes a full-output texture from `slot` when its key matches, else allocates one. Taking the
 /// texture out leaves the slot empty while it is in use, so no borrow is held across GL calls.
-/// Age 0 drawing repaints every pixel, so a reused texture never shows stale content.
+/// Reuse is safe only because every caller clears the whole target with [`clear_target`] after
+/// binding it: the tracker repaints just the mode rectangle.
 fn take_texture(
     renderer: &mut GlowRenderer,
     slot: &'static LocalKey<TextureSlot>,
     size: Size<i32, Physical>,
 ) -> Result<(TargetKey, GlesTexture), Box<dyn Error>> {
     let key = TargetKey::new(renderer, size, Fourcc::Abgr8888);
-    let cached = slot.with(|cell| cell.borrow_mut().take());
+    let cached = cached_slot_value(slot.try_with(|cell| cell.borrow_mut().take()));
     if let Some((cached_key, texture)) = cached {
         if may_reuse(Some(&cached_key), &key) {
             return Ok((key, texture));
@@ -158,9 +180,18 @@ fn take_texture(
     Ok((key, texture))
 }
 
-/// Stores `texture` back in `slot` for the next frame.
+/// Stores `texture` back in `slot` for the next frame. A slot that cannot be accessed drops the
+/// texture instead, so the next frame allocates.
 fn give_back(slot: &'static LocalKey<TextureSlot>, key: TargetKey, texture: GlesTexture) {
-    slot.with(|cell| *cell.borrow_mut() = Some((key, texture)));
+    let _ = slot.try_with(|cell| *cell.borrow_mut() = Some((key, texture)));
+}
+
+/// Drops the cached composite and readback textures. Called after the renderer is replaced on a
+/// device resume, so the next frame allocates from the new context.
+pub(crate) fn drop_cached_targets() {
+    for slot in [&SCRATCH, &OUTPUT] {
+        let _ = slot.try_with(|cell| cell.borrow_mut().take());
+    }
 }
 
 /// Readback of the composited frame: `elements` go to an offscreen texture, which is drawn through
@@ -180,6 +211,7 @@ pub fn composite_pixels(
     let mut tracker = OutputDamageTracker::from_output(output);
     {
         let mut target = renderer.bind(&mut source_tex)?;
+        clear_target(renderer, &mut target, size)?;
         tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
     }
     let (out_key, mut out_tex) = take_texture(renderer, &OUTPUT, size)?;
@@ -235,6 +267,7 @@ pub fn draw_composite(
     let (key, mut texture) = take_texture(renderer, &SCRATCH, size)?;
     {
         let mut target = renderer.bind(&mut texture)?;
+        clear_target(renderer, &mut target, size)?;
         tracker.render_output(renderer, &mut target, 0, elements, CLEAR)?;
     }
     let full: Rectangle<i32, Physical> = Rectangle::from_size(size);
@@ -332,6 +365,13 @@ mod tests {
             !may_reuse(Some(&base), &key(1920, 1080, Fourcc::Abgr8888, &other_display)),
             "a rebuilt display must not reuse textures of the old one"
         );
+    }
+
+    #[test]
+    fn an_inaccessible_slot_yields_no_cached_target() {
+        assert_eq!(cached_slot_value::<u8, ()>(Ok(Some(3))), Some(3));
+        assert_eq!(cached_slot_value::<u8, ()>(Ok(None)), None, "an empty slot allocates");
+        assert_eq!(cached_slot_value::<u8, ()>(Err(())), None, "a torn-down slot allocates");
     }
 
 }

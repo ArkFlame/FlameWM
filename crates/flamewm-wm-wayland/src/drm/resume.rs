@@ -158,6 +158,9 @@ pub(super) fn rebuild(
     d.device = device;
     d.gbm = gbm;
     d.renderer = renderer;
+    // The cached offscreen and composite textures belong to the replaced context: drop them.
+    crate::colour_pass::drop_cached_targets();
+    crate::render::drop_offscreen_cache();
     d.formats = formats;
     d.paused = false;
     if let Some(token) = d.retry_token.take() {
