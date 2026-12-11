@@ -2757,6 +2757,37 @@ mod region_tests {
     }
 
     #[test]
+    fn text_bounds_clamp_to_the_top_edge() {
+        let run = |y| PaintCommand::Text {
+            x: 10.0,
+            y,
+            color: Color {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: 255,
+            },
+            size: 10.0,
+            weight: 400,
+            text: "xyz".into(),
+            family: None,
+        };
+        // y = 2: top pad 4 (em 10), so the top is 2 - 10 - 4 = -12 and the height 34. The top clamps to
+        // row 0 and the bottom stays at y + 2 * size = 22, the same as before the pad was added.
+        assert_eq!(
+            command_bounds(&run(2.0), VIEW),
+            Some(PixelRegion {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 22,
+            })
+        );
+        // y = -100: the bottom is -100 + 2 * size = -80, above the viewport, so the bound is empty.
+        assert_eq!(command_bounds(&run(-100.0), VIEW), None);
+    }
+
+    #[test]
     fn moved_translucent_rect_over_unchanged_backdrop_stays_region() {
         let old = vec![fill(10.0, 10.0, 20.0, 20.0, 128)];
         let new = vec![fill(12.0, 10.0, 20.0, 20.0, 128)];
@@ -2895,8 +2926,10 @@ mod region_tests {
     #[test]
     fn shadow_bounds_cover_the_blur_mask_on_both_sides() {
         let bounds = command_bounds(&shadow(50.0, 60.0, 2.0), VIEW).expect("shadow");
-        // The coverage mask reaches `ceil(3 * blur) + 4` past the glyph box; `size` is 12.
-        assert!(bounds.x <= 50 - 12 - 10 && bounds.y <= 60 - 12 - 10);
+        // The coverage mask reaches `ceil(3 * blur) + 8` past the glyph box; `size` is 12, blur 2, so
+        // pad = 6 + 8 = 14. Left and top: 50 - 12 - 14 = 24, 60 - 12 - 14 = 34. Bottom: y + 3 * size + pad
+        // = 110, which the 100 px `region_tests` window clips to its edge.
+        assert_eq!((bounds.x, bounds.y), (24, 34));
         assert_eq!(bounds.x + bounds.width as i32, VIEW.0 as i32);
         assert_eq!(bounds.y + bounds.height as i32, VIEW.1 as i32);
     }
