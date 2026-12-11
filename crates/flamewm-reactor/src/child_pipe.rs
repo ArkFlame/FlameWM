@@ -221,7 +221,19 @@ impl ChildPipe {
                 let mut buf = Vec::with_capacity(line.len() + 1);
                 buf.extend_from_slice(line.as_bytes());
                 buf.push(b'\n');
-                stream.write_all(&buf)
+                let result = write_all_nonblocking(stream, &buf, |socket| {
+                    wait_for_writable(socket, SOCKET_WRITE_PATIENCE)
+                });
+                if let Err(error) = &result {
+                    // Only WouldBlock means nothing reached the peer. Any other failure, or a
+                    // stall after part of the line went out, ends the stream so the helper sees
+                    // end of input instead of a half line.
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        let _ = stream.shutdown(Shutdown::Write);
+                        *write_open = false;
+                    }
+                }
+                result
             }
         }
     }
@@ -391,6 +403,61 @@ impl ChildPipe {
 
 fn stdin_closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "child stdin closed")
+}
+
+/// How long a socket write may wait for room once part of a line is on the wire.
+const SOCKET_WRITE_PATIENCE: Duration = Duration::from_millis(50);
+
+/// Writes all of `bytes` to a nonblocking writer.
+///
+/// `WouldBlock` before any byte went out is returned as-is: nothing was sent, so the caller may
+/// retry the whole line. After a partial write, `WouldBlock` waits for room and resumes. If the
+/// wait gives up, the error is `TimedOut` and the caller must end the stream, because the peer has
+/// already received part of the line.
+fn write_all_nonblocking<W: Write>(
+    writer: &mut W,
+    mut bytes: &[u8],
+    mut wait_writable: impl FnMut(&W) -> bool,
+) -> io::Result<()> {
+    let mut started = false;
+    while !bytes.is_empty() {
+        match writer.write(bytes) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(sent) => {
+                started = true;
+                bytes = &bytes[sent..];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && !started => {
+                return Err(error);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if !wait_writable(&*writer) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "helper socket stayed full mid-line",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Waits up to `patience` for `socket` to accept more bytes. False when it still will not.
+fn wait_for_writable(socket: &UnixStream, patience: Duration) -> bool {
+    let Ok(timeout) = rustix::time::Timespec::try_from(patience) else {
+        return false;
+    };
+    let mut fds = [rustix::event::PollFd::new(
+        socket,
+        rustix::event::PollFlags::OUT,
+    )];
+    match rustix::event::poll(&mut fds, Some(&timeout)) {
+        Ok(ready) => ready > 0 && fds[0].revents().contains(rustix::event::PollFlags::OUT),
+        Err(_) => false,
+    }
 }
 
 impl Drop for ChildPipe {
@@ -631,6 +698,65 @@ mod tests {
         let err = pipe.write_line("x").expect_err("closed");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         pipe.wait().expect("wait");
+    }
+
+    /// Accepts the scripted room per call (0 means WouldBlock) and records what it took.
+    struct FakeSocket {
+        room: Vec<usize>,
+        taken: Vec<u8>,
+    }
+
+    impl Write for FakeSocket {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.room.is_empty() {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            match self.room.remove(0) {
+                0 => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                room => {
+                    let n = room.min(buf.len());
+                    self.taken.extend_from_slice(&buf[..n]);
+                    Ok(n)
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn partial_then_would_block_resumes_and_sends_the_whole_line() {
+        let mut socket = FakeSocket {
+            room: vec![3, 0, 100],
+            taken: Vec::new(),
+        };
+        let result = write_all_nonblocking(&mut socket, b"hello world\n", |_| true);
+        assert!(result.is_ok());
+        assert_eq!(socket.taken, b"hello world\n");
+    }
+
+    #[test]
+    fn would_block_before_any_byte_sends_nothing_and_is_retryable() {
+        let mut socket = FakeSocket {
+            room: vec![0],
+            taken: Vec::new(),
+        };
+        let error = write_all_nonblocking(&mut socket, b"line\n", |_| true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(socket.taken.is_empty());
+    }
+
+    #[test]
+    fn stall_after_a_partial_write_is_timed_out_not_a_silent_half_line() {
+        let mut socket = FakeSocket {
+            room: vec![4, 0],
+            taken: Vec::new(),
+        };
+        let error = write_all_nonblocking(&mut socket, b"abcdefgh\n", |_| false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(socket.taken, b"abcd");
     }
 
     #[test]

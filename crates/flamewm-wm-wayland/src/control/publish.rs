@@ -109,14 +109,15 @@ impl Service {
             }
         };
         if changed {
-            let before = self.published.borrow().clone();
             let windows = windows_for_bus(&self.mirror.borrow().windows, locked);
             let revision = windows
                 .iter()
                 .map(|window| window.state_generation)
                 .max()
                 .unwrap_or(0);
-            (*self.published.borrow_mut()).clone_from(&windows);
+            // The one copy: the published cache keeps its own. The previous cache comes back by
+            // move, so a failed emit restores it without a second clone.
+            let before = std::mem::replace(&mut *self.published.borrow_mut(), windows.clone());
             let sent = match self
                 .server
                 .emit_signal(&ControlSignal::WindowsSnapshotChanged { revision, windows })

@@ -16,7 +16,6 @@ use super::*;
 use flamewm_api::switcher::SwitcherThumb;
 use flamewm_control_wire::{ControlSignal, SwitcherEntry};
 use flamewm_x11_desktop::shortcuts::{MOD_ALT, MOD_LOCK, MOD_NUM_LOCK};
-use std::hash::{Hash, Hasher};
 
 /// Most-recently-focused windows remembered for the switcher order.
 const MRU_LIMIT: usize = 64;
@@ -455,15 +454,27 @@ impl PreviewLedger {
 
 /// Content hash of one preview's BGRX pixels and size.
 pub(crate) fn pixel_hash(width: u32, height: u32, bgrx: &[u8]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (width, height).hash(&mut hasher);
-    bgrx.hash(&mut hasher);
-    hasher.finish()
+    // Word-at-a-time multiply mix: several times cheaper than SipHash over a 64 KB preview, and
+    // equal inputs still hash equal. Size and length are folded in so a resized buffer differs.
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut hash = (u64::from(width) << 32) ^ u64::from(height) ^ (bgrx.len() as u64);
+    let mut chunks = bgrx.chunks_exact(8);
+    for chunk in &mut chunks {
+        if let Ok(word) = <[u8; 8]>::try_from(chunk) {
+            hash = (hash ^ u64::from_le_bytes(word)).wrapping_mul(MIX);
+            hash ^= hash >> 29;
+        }
+    }
+    for &byte in chunks.remainder() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(MIX);
+    }
+    hash ^ (hash >> 32)
 }
 
 /// Pixels for references whose generation an unflushed signal still holds. The reactor keeps
 /// only the latest signal, so a dropped pixel-bearing signal must not strand its references.
-pub(crate) fn carry_pixels(previous: Option<&ControlSignal>, entries: &mut [SwitcherEntry]) {
+/// The previous signal is consumed, so each carried buffer moves into its reference.
+pub(crate) fn carry_pixels(previous: Option<ControlSignal>, entries: &mut [SwitcherEntry]) {
     let Some(ControlSignal::WindowSwitcherChanged {
         entries: old_entries,
         ..
@@ -471,17 +482,18 @@ pub(crate) fn carry_pixels(previous: Option<&ControlSignal>, entries: &mut [Swit
     else {
         return;
     };
-    let carried: HashMap<u64, &SwitcherThumb> = old_entries
-        .iter()
-        .filter_map(|entry| entry.thumb.as_ref())
+    // Generations are unique per window content, so each buffer is taken at most once.
+    let mut carried: HashMap<u64, Vec<u8>> = old_entries
+        .into_iter()
+        .filter_map(|entry| entry.thumb)
         .filter(|thumb| thumb.generation != 0 && !thumb.is_reference())
-        .map(|thumb| (thumb.generation, thumb))
+        .map(|thumb| (thumb.generation, thumb.rgba))
         .collect();
     for entry in entries {
         if let Some(thumb) = entry.thumb.as_mut().filter(|t| t.is_reference())
-            && let Some(full) = carried.get(&thumb.generation)
+            && let Some(rgba) = carried.remove(&thumb.generation)
         {
-            thumb.rgba = full.rgba.clone();
+            thumb.rgba = rgba;
         }
     }
 }
@@ -645,7 +657,7 @@ impl<C: Connection> Wm<'_, C> {
             }
             entries.push(entry);
         }
-        carry_pixels(previous.as_ref(), &mut entries);
+        carry_pixels(previous, &mut entries);
         self.switcher_signal = Some(ControlSignal::WindowSwitcherChanged {
             open: true,
             immediate,
@@ -1236,7 +1248,7 @@ mod tests {
             other_workspace: false,
             thumb: Some(reference),
         }];
-        carry_pixels(Some(&previous), &mut entries);
+        carry_pixels(Some(previous), &mut entries);
         assert_eq!(entries[0].thumb, Some(pixels));
         carry_pixels(None, &mut entries);
     }

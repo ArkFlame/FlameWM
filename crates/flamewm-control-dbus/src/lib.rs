@@ -10,7 +10,8 @@ use std::cell::RefCell;
 use std::ffi::CString;
 use std::time::Duration;
 
-use dbus::arg::messageitem::{MessageItem, MessageItemArray};
+use dbus::arg::messageitem::MessageItem;
+use dbus::arg::{ArgType, Iter, IterAppend};
 use dbus::strings::ErrorName;
 use dbus::{Message, MessageType, Signature};
 use flamewm_api::ports::EnginePorts;
@@ -147,7 +148,7 @@ fn handle_call<E: EnginePorts>(
         .member()
         .ok_or_else(|| FlameError::invalid("missing member"))?
         .to_string();
-    let args = wire_args(message.get_items())?;
+    let args = read_args(message)?;
     let call = WireCall::new(interface, member, args).with_now_ms(now_ms);
     let request = decode_call(&call).map_err(to_flame_error)?;
     // The sender string is only meaningful for capture-lease authorization; formatting it for
@@ -540,7 +541,7 @@ impl ControlClient {
             .pump
             .send_with_reply(message, timeout)
             .map_err(control_error_from_transport)?;
-        let values = wire_args(reply.get_items())?;
+        let values = read_args(&reply)?;
         decode_reply(&call, &WireReply { values })
     }
 
@@ -632,124 +633,196 @@ pub fn decode_bus_signal(message: &Message) -> Option<ControlSignal> {
     }
     let interface = message.interface()?.to_string();
     let member = message.member()?.to_string();
-    let args = wire_args(message.get_items()).ok()?;
+    let args = read_args(message).ok()?;
     // Hand the decoded arguments over instead of re-cloning the whole snapshot into a
     // borrowed `WireSignal` first: every signal carries a full dictionary on the hot path.
     decode_signal_owned(interface, member, args).ok()
 }
-/// Appends already-encoded wire values, moving them into `MessageItem`s.
+/// Signature of a dictionary, which every snapshot writes as `a{sv}`.
+const DICT_SIGNATURE: &str = "a{sv}";
+
+/// Appends encoded wire values straight into the message.
 ///
-/// `encode_*` already produced an owned copy of the snapshot; taking it by value avoids a second
-/// deep clone of every string on the way out (the previous signature cloned the whole payload).
+/// A byte payload is one `ay` append (`dbus_message_iter_append_fixed_array`), not a
+/// `MessageItem` per byte. The bytes on the wire are unchanged.
 fn append_wire_values(message: &mut Message, values: Vec<WireValue>) -> FlameResult<()> {
-    let items = values
-        .into_iter()
-        .map(to_item)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| FlameError::invalid(&error))?;
-    message.append_items(&items);
+    values.iter().try_for_each(check_shape)?;
+    let mut out = IterAppend::new(message);
+    for value in &values {
+        append_value(&mut out, value).map_err(|error| FlameError::invalid(&error))?;
+    }
     Ok(())
 }
 
-fn to_item(value: WireValue) -> Result<MessageItem, String> {
+/// Rejects an array whose elements do not share one D-Bus type before any byte is written.
+fn check_shape(value: &WireValue) -> FlameResult<()> {
     match value {
-        WireValue::Bool(v) => Ok(MessageItem::Bool(v)),
-        WireValue::U32(v) => Ok(MessageItem::UInt32(v)),
-        WireValue::U64(v) => Ok(MessageItem::UInt64(v)),
-        WireValue::I32(v) => Ok(MessageItem::Int32(v)),
-        WireValue::I64(v) => Ok(MessageItem::Int64(v)),
-        WireValue::String(v) => Ok(MessageItem::Str(v)),
-        WireValue::StringArray(v) => array(v.into_iter().map(MessageItem::Str).collect(), "as"),
-        WireValue::Bytes(v) => array(v.into_iter().map(MessageItem::Byte).collect(), "ay"),
-        WireValue::Array(v) => {
-            let items = v.into_iter().map(to_item).collect::<Result<Vec<_>, _>>()?;
-            // The element signature follows the items (dict rows, or `u` for occupancy counts);
-            // an empty array keeps the dict-row default.
-            let element = items
-                .first()
-                .map_or_else(|| "a{sv}".to_owned(), |item| item.signature().to_string());
-            array(items, &format!("a{element}"))
+        WireValue::Array(items) => {
+            let element = element_signature(items);
+            for item in items {
+                check_shape(item)?;
+                if value_signature(item) != element {
+                    return Err(FlameError::invalid("D-Bus array elements must share one type"));
+                }
+            }
+            Ok(())
         }
-        WireValue::Dict(v) => {
-            MessageItem::from_dict(v.into_iter().map(|(k, v)| to_item(v).map(|v| (k, v))))
-                .map_err(|error| error.clone())
-        }
+        WireValue::Dict(entries) => entries.values().try_for_each(check_shape),
+        _ => Ok(()),
     }
 }
 
-fn array(values: Vec<MessageItem>, signature: &str) -> Result<MessageItem, String> {
-    MessageItemArray::new(
-        values,
-        Signature::new(signature).map_err(|error| error.clone())?,
-    )
-    .map(MessageItem::Array)
-    .map_err(|error| format!("{error:?}"))
-}
-
-/// Collects a D-Bus `as` array; a non-string element from a client is an error, never a panic.
-fn collect_string_array(values: Vec<WireValue>) -> Result<Vec<String>, FlameError> {
-    values
-        .into_iter()
-        .map(|value| match value {
-            WireValue::String(v) => Ok(v),
-            _ => Err(FlameError::invalid(
-                "D-Bus string array element must be string",
-            )),
-        })
-        .collect()
-}
-
-fn from_item(item: MessageItem) -> Result<WireValue, FlameError> {
-    match item {
-        MessageItem::Variant(value) => from_item(*value),
-        MessageItem::Bool(v) => Ok(WireValue::Bool(v)),
-        MessageItem::UInt32(v) => Ok(WireValue::U32(v)),
-        MessageItem::UInt64(v) => Ok(WireValue::U64(v)),
-        MessageItem::Int32(v) => Ok(WireValue::I32(v)),
-        MessageItem::Int64(v) => Ok(WireValue::I64(v)),
-        MessageItem::Str(v) => Ok(WireValue::String(v)),
-        // The element signature lives on the array itself; reading it there keeps the scalar
-        // arms (the common case in every snapshot) free of a formatted signature `String`.
-        MessageItem::Array(values) if *values.signature() == "ay" => {
-            let bytes = values
-                .into_vec()
-                .into_iter()
-                .map(|item| match item {
-                    MessageItem::Byte(byte) => Ok(byte),
-                    _ => Err(FlameError::invalid("D-Bus byte array element must be byte")),
-                })
-                .collect::<Result<Vec<u8>, _>>()?;
-            Ok(WireValue::Bytes(bytes))
-        }
-        MessageItem::Array(values) => {
-            let string_array = *values.signature() == "as";
-            let values = values
-                .into_vec()
-                .into_iter()
-                .map(from_item)
-                .collect::<Result<Vec<_>, _>>()?;
-            if string_array {
-                Ok(WireValue::StringArray(collect_string_array(values)?))
-            } else {
-                Ok(WireValue::Array(values))
-            }
-        }
-        MessageItem::Dict(values) => {
-            let mut out = std::collections::BTreeMap::new();
-            for (key, value) in values.into_vec() {
-                let MessageItem::Str(key) = key else {
-                    return Err(FlameError::invalid("D-Bus dictionary key must be string"));
-                };
-                out.insert(key, from_item(value)?);
-            }
-            Ok(WireValue::Dict(out))
-        }
-        _ => Err(FlameError::invalid("unsupported D-Bus value")),
+/// The D-Bus type of one encoded value. An empty array keeps the dict-row default.
+fn value_signature(value: &WireValue) -> String {
+    match value {
+        WireValue::Bool(_) => "b".to_owned(),
+        WireValue::U32(_) => "u".to_owned(),
+        WireValue::U64(_) => "t".to_owned(),
+        WireValue::I32(_) => "i".to_owned(),
+        WireValue::I64(_) => "x".to_owned(),
+        WireValue::String(_) => "s".to_owned(),
+        WireValue::StringArray(_) => "as".to_owned(),
+        WireValue::Bytes(_) => "ay".to_owned(),
+        WireValue::Array(items) => format!("a{}", element_signature(items)),
+        WireValue::Dict(_) => DICT_SIGNATURE.to_owned(),
     }
 }
 
-fn wire_args(items: Vec<MessageItem>) -> FlameResult<Vec<WireValue>> {
-    items.into_iter().map(from_item).collect()
+/// The element type of an array: the first item's type, or the dict-row default when empty.
+fn element_signature(items: &[WireValue]) -> String {
+    items
+        .first()
+        .map_or_else(|| DICT_SIGNATURE.to_owned(), value_signature)
+}
+
+fn append_value(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), String> {
+    match value {
+        WireValue::Bool(v) => out.append(*v),
+        WireValue::U32(v) => out.append(*v),
+        WireValue::U64(v) => out.append(*v),
+        WireValue::I32(v) => out.append(*v),
+        WireValue::I64(v) => out.append(*v),
+        WireValue::String(v) => out.append(v.as_str()),
+        WireValue::StringArray(v) => out.append(v.as_slice()),
+        WireValue::Bytes(v) => out.append(v.as_slice()),
+        WireValue::Array(items) => {
+            let element = Signature::new(element_signature(items))?;
+            let mut result: Result<(), String> = Ok(());
+            out.append_array(&element, |array| {
+                for item in items {
+                    result = append_value(array, item);
+                    if result.is_err() {
+                        return;
+                    }
+                }
+            });
+            return result;
+        }
+        WireValue::Dict(entries) => {
+            // Each row is a `{sv}` entry: the key, then the value boxed in a variant.
+            let row = Signature::new("{sv}")?;
+            let mut result: Result<(), String> = Ok(());
+            out.append_array(&row, |array| {
+                for (key, item) in entries {
+                    array.append_dict_entry(|pair| {
+                        pair.append(key.as_str());
+                        result = append_variant(pair, item);
+                    });
+                    if result.is_err() {
+                        return;
+                    }
+                }
+            });
+            return result;
+        }
+    }
+    Ok(())
+}
+
+fn append_variant(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), String> {
+    let inner = Signature::new(value_signature(value))?;
+    let mut result: Result<(), String> = Ok(());
+    out.append_variant(&inner, |boxed| result = append_value(boxed, value));
+    result
+}
+
+/// Reads a message's arguments straight from the wire. A byte payload is copied out of the
+/// message as one slice, not rebuilt as a `MessageItem` per byte.
+fn read_args(message: &Message) -> FlameResult<Vec<WireValue>> {
+    let mut iter = Iter::new(message);
+    let mut values = Vec::new();
+    while iter.arg_type() != ArgType::Invalid {
+        values.push(read_value(&mut iter)?);
+        if !iter.next() {
+            break;
+        }
+    }
+    Ok(values)
+}
+
+fn read_value(iter: &mut Iter<'_>) -> FlameResult<WireValue> {
+    let value = match iter.arg_type() {
+        ArgType::Boolean => iter.get::<bool>().map(WireValue::Bool),
+        ArgType::UInt32 => iter.get::<u32>().map(WireValue::U32),
+        ArgType::UInt64 => iter.get::<u64>().map(WireValue::U64),
+        ArgType::Int32 => iter.get::<i32>().map(WireValue::I32),
+        ArgType::Int64 => iter.get::<i64>().map(WireValue::I64),
+        ArgType::String => iter.get::<String>().map(WireValue::String),
+        ArgType::Array => return read_array(iter),
+        ArgType::Variant => {
+            let mut inner = iter
+                .recurse(ArgType::Variant)
+                .ok_or_else(|| FlameError::invalid("D-Bus variant has no value"))?;
+            return read_value(&mut inner);
+        }
+        _ => None,
+    };
+    value.ok_or_else(|| FlameError::invalid("unsupported D-Bus value"))
+}
+
+fn read_array(iter: &mut Iter<'_>) -> FlameResult<WireValue> {
+    let signature = iter.signature().to_string();
+    if signature == "ay" {
+        let bytes = iter
+            .get::<&[u8]>()
+            .ok_or_else(|| FlameError::invalid("D-Bus byte array is malformed"))?;
+        return Ok(WireValue::Bytes(bytes.to_vec()));
+    }
+    if signature == "as" {
+        // A non-string element from a client fails the get; it is an error, never a panic.
+        let strings = iter
+            .get::<Vec<String>>()
+            .ok_or_else(|| FlameError::invalid("D-Bus string array element must be string"))?;
+        return Ok(WireValue::StringArray(strings));
+    }
+    let mut elements = iter
+        .recurse(ArgType::Array)
+        .ok_or_else(|| FlameError::invalid("D-Bus array is malformed"))?;
+    if signature.starts_with("a{") {
+        let mut out = std::collections::BTreeMap::new();
+        while elements.arg_type() != ArgType::Invalid {
+            let mut pair = elements
+                .recurse(ArgType::DictEntry)
+                .ok_or_else(|| FlameError::invalid("D-Bus dictionary entry is malformed"))?;
+            let key = pair
+                .get::<String>()
+                .ok_or_else(|| FlameError::invalid("D-Bus dictionary key must be string"))?;
+            pair.next();
+            out.insert(key, read_value(&mut pair)?);
+            if !elements.next() {
+                break;
+            }
+        }
+        return Ok(WireValue::Dict(out));
+    }
+    let mut values = Vec::new();
+    while elements.arg_type() != ArgType::Invalid {
+        values.push(read_value(&mut elements)?);
+        if !elements.next() {
+            break;
+        }
+    }
+    Ok(WireValue::Array(values))
 }
 
 fn to_flame_error(error: ControlError) -> FlameError {
@@ -815,14 +888,29 @@ mod tests {
     use flamewm_control_wire::{SwitcherEntry, WireSignal, decode_signal, system_dict};
 
     #[test]
-    fn non_string_element_in_string_array_is_an_error_not_a_panic() {
-        assert_eq!(
-            collect_string_array(vec![WireValue::String("a".into())]).ok(),
-            Some(vec!["a".to_owned()])
-        );
-        assert!(
-            collect_string_array(vec![WireValue::String("a".into()), WireValue::I32(3)]).is_err()
-        );
+    fn mixed_element_array_is_an_error_not_a_panic() {
+        let mixed = WireValue::Array(vec![WireValue::String("a".into()), WireValue::I32(3)]);
+        let mut message =
+            Message::new_signal(OBJECT_PATH, "org.flamewm.Test", "Mixed").expect("signal");
+        assert!(append_wire_values(&mut message, vec![mixed]).is_err());
+        let string_array = WireValue::StringArray(vec!["a".to_owned()]);
+        let mut message =
+            Message::new_signal(OBJECT_PATH, "org.flamewm.Test", "Strings").expect("signal");
+        append_wire_values(&mut message, vec![string_array.clone()]).expect("append");
+        assert_eq!(read_args(&message).expect("read"), vec![string_array]);
+    }
+
+    #[test]
+    fn byte_payload_round_trips_as_one_byte_array_inside_a_dict() {
+        let pixels: Vec<u8> = (0..=255u8).cycle().take(160 * 100 * 4).collect();
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("rgba".to_owned(), WireValue::Bytes(pixels.clone()));
+        fields.insert("width".to_owned(), WireValue::U32(160));
+        let value = WireValue::Dict(fields);
+        let mut message =
+            Message::new_signal(OBJECT_PATH, "org.flamewm.Test", "Thumb").expect("signal");
+        append_wire_values(&mut message, vec![value.clone()]).expect("append");
+        assert_eq!(read_args(&message).expect("read"), vec![value]);
     }
 
     #[test]
@@ -1051,7 +1139,7 @@ mod tests {
         let mut message =
             Message::new_signal(OBJECT_PATH, "org.flamewm.Test", "Bootstrap").expect("signal");
         append_wire_values(&mut message, reply.values.clone()).expect("append");
-        let values = wire_args(message.get_items()).expect("decode items");
+        let values = read_args(&message).expect("decode items");
         let decoded =
             flamewm_control_wire::decode_reply(&call, &WireReply { values }).expect("decode reply");
         assert_eq!(decoded, ControlResponse::ShellBootstrap(source));
