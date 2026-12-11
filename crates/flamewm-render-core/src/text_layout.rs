@@ -361,23 +361,31 @@ pub fn layout_styled(
         measure: measure_source(),
     };
     let hash = hash_key(&key);
+    let hit = LAYOUT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.clock += 1;
+        let now = cache.clock;
+        cache.get(&key, hash, now)
+    });
+    if let Some(layout) = hit {
+        return layout;
+    }
+    // The cache borrow is released while the measure hook runs, so a measure that re-enters
+    // layout cannot hit a `BorrowMutError`.
+    LAYOUT_PASSES.with(|count| count.set(count.get() + 1));
+    let layout = Rc::new(layout_styled_uncached(
+        text,
+        font_size,
+        weight,
+        avail_width,
+        wrap,
+        break_anywhere,
+        overflow,
+    ));
     LAYOUT_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         cache.clock += 1;
         let now = cache.clock;
-        if let Some(layout) = cache.get(&key, hash, now) {
-            return layout;
-        }
-        LAYOUT_PASSES.with(|count| count.set(count.get() + 1));
-        let layout = Rc::new(layout_styled_uncached(
-            text,
-            font_size,
-            weight,
-            avail_width,
-            wrap,
-            break_anywhere,
-            overflow,
-        ));
         let owned = LayoutKey {
             text: text.to_owned(),
             size_bits: key.size_bits,
@@ -389,8 +397,8 @@ pub fn layout_styled(
             measure: key.measure,
         };
         cache.insert(owned, hash, Rc::clone(&layout), now);
-        layout
-    })
+    });
+    layout
 }
 
 fn layout_styled_uncached(

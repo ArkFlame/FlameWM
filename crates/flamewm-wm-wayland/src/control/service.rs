@@ -429,8 +429,8 @@ mod marquee_repaint_tests {
     use super::*;
     use crate::marquee::MarqueeDamage;
 
-    /// The band never sets `mirror_dirty` and never requests a scene: a known outline scopes the
-    /// paint, an unknown one keeps the cursor-slice paint, and a repeat is nothing.
+    /// The band never sets `mirror_dirty`: a known outline scopes the paint, an unknown one keeps
+    /// the cursor-slice paint, and a repeat is nothing.
     #[test]
     fn marquee_changes_pick_the_narrowest_repaint() {
         assert_eq!(marquee_repaint(&MarqueeDamage::None), MarqueeRepaint::None);

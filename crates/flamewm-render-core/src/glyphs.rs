@@ -878,7 +878,7 @@ impl Run<'_> {
                 (Some(left), Some(first)) => self.kern(left, first),
                 _ => 0.0,
             };
-            replay_chunk(&mut origins, &mut pen, boundary, &*steps);
+            replay_chunk(&mut origins, &mut pen, boundary, &steps);
             prev = chunk.chars().last();
             rest = tail;
         }
