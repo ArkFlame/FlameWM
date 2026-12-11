@@ -118,3 +118,6 @@ output_layout.rs panel_layout_key/PanelLayoutGate (+4 tests); main.rs PanelsSnap
 
 ## Dock catalog + usage probe (a1a9a53225249c7ef) UNBUILT
 dock.rs reads SharedApplicationCatalog::current() (no UI-thread discover), catalog_source staleness via Arc change (+3 tests); usage.rs probe_widget_visible_cached keyed on provider+credential mtimes, 10 min backstop (+4 tests). OPEN: no watcher wired (invalidate_from_watch only test caller), so dock refresh only when refresh_if_dirs_changed runs; static Mutex cache; COMMAND_CODE_API_KEY not in key; empty fallback before shared catalog ready.
+
+## Marquee scoped pixel paint (a549ac8bdea77c2f4) UNBUILT, opt-in FLAMEWM_SCOPED_PIXEL_PAINT=1
+redraw.rs: invalidate() routes SurfaceLocalPixels/Decoration via request_paint_in(window rect + CLIENT_OVERFLOW_MARGIN); marquee exempt from game_fast_path_overlay_clear only when flag on and ring rect unchanged (MARQUEE_PAINTED); pure helpers + tests. LIMITS: PAINT_DAMAGE has no consumer until the frame_pacing/scene_owed_to_output hunk lands (no paint saved yet); Decoration branch has no production call site; XWayland marquee surface may not set SCENE_CONTEXT (handlers.rs:480-493). Rect field types need compile check. NEXT: wire consumer in drm/mod.rs scene_owed_to_output + verify XWayland SCENE_CONTEXT.
