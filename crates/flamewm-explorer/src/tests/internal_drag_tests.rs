@@ -76,8 +76,8 @@ fn tab_header_and_other_panes_cannot_be_silent_drop_targets() {
         false,
         0,
         None,
-    ));
     )]);
+    assert!(app.folder_at(150.0, 80.0).is_none());
     assert!(app.folder_at(230.0, 45.0).is_none());
     assert_eq!(app.folder_at(230.0, list_top(false) + 1.0), Some(dir));
 }
