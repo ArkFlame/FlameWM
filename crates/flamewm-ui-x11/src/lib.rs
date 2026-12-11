@@ -287,6 +287,14 @@ pub fn surface_drag_target(event: &SurfaceEvent) -> Option<&str> {
     drag_hover_target(&event.action)
 }
 
+/// Visibility change carried by a surface's action stream: `Some(true)` when the window became
+/// fully obscured, `Some(false)` when it was uncovered, and `None` for every other event.
+#[must_use]
+pub fn surface_visibility(event: &SurfaceEvent) -> Option<bool> {
+    (event.action.action == flamewm_render_x11::WINDOW_VISIBILITY_ACTION)
+        .then_some(event.action.x > 0.5)
+}
+
 fn drag_hover_target(action: &flamewm_render_core::ActionEvent) -> Option<&str> {
     match action.action.as_str() {
         flamewm_render_x11::FILE_DRAG_ENTER_ACTION | flamewm_render_x11::FILE_DRAG_OVER_ACTION => {

@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flamewm_api::format::human_size;
 use flamewm_api::settings::SettingsSnapshot;
@@ -37,6 +37,8 @@ const WIDTH: u32 = 560;
 const HEIGHT: u32 = 520;
 /// Most entry slots the document has; `ui/archiver/archiver.html` declares `row-0` to `row-11`.
 const ROWS: usize = 12;
+/// Smallest gap between two progress replies from a job: about 30 per second at most.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(34);
 /// Geometry the stylesheet fixes, in logical px. Must match `.list`, `.row`, `.footer` and `.track`
 /// in `ui/archiver/archiver.css`; the layout functions below derive rows and track width from them.
 const LIST_TOP_PX: f32 = 88.0;
@@ -478,12 +480,31 @@ impl App {
                     }
                 };
                 let result = {
+                    // Progress is forwarded at most once per PROGRESS_INTERVAL, so a chunked job cannot wake
+                    // and repaint the window per chunk. A snapshot inside the window is held, not dropped:
+                    // the next one past the interval replaces it, and the flush below sends the newest held
+                    // snapshot before the Done reply, so the final step always reaches the window.
+                    let mut last_sent: Option<Instant> = None;
+                    let mut held: Option<Progress> = None;
                     let mut sink = |progress: Progress| {
+                        let now = Instant::now();
+                        if last_sent.is_some_and(|at| now.duration_since(at) < PROGRESS_INTERVAL) {
+                            held = Some(progress);
+                            return;
+                        }
+                        held = None;
+                        last_sent = Some(now);
                         if tx.send(Reply::Progress(progress)).is_ok() {
                             signal();
                         }
                     };
-                    work(&worker_cancel, &mut sink)
+                    let result = work(&worker_cancel, &mut sink);
+                    if let Some(progress) = held
+                        && tx.send(Reply::Progress(progress)).is_ok()
+                    {
+                        signal();
+                    }
+                    result
                 };
                 let stopped = worker_cancel.is_cancelled();
                 if tx

@@ -118,6 +118,8 @@ struct Assistant {
     speech_stop: Option<Stopper>,
     /// The header's clear-chat confirmation row is showing.
     clear_confirm: bool,
+    /// The window is fully covered. The working ticker stops and repaints wait for the uncover event.
+    obscured: bool,
 }
 
 impl model::Pager for ChatStore {
@@ -179,6 +181,7 @@ impl Assistant {
             speaking: false,
             speech_stop: None,
             clear_confirm: false,
+            obscured: false,
         })
     }
 
@@ -278,6 +281,10 @@ impl Assistant {
     fn start_ticker(&self) {
         use std::sync::atomic::Ordering;
         let generation = self.ticker_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        // A covered window wakes nothing: no ticker starts until the uncover event.
+        if self.obscured {
+            return;
+        }
         let (bus, ticker_gen) = (self.bus.clone(), self.ticker_gen.clone());
         thread::spawn(move || {
             while ticker_gen.load(Ordering::Acquire) == generation {
@@ -293,6 +300,21 @@ impl Assistant {
     fn stop_ticker(&self) {
         self.ticker_gen
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Covering the window stops the working ticker, so a covered window has no timer. Uncovering
+    /// restarts it while a turn still runs. The event handler paints right after this, which also
+    /// shows any change that arrived while the window was covered.
+    fn set_obscured(&mut self, obscured: bool) {
+        if self.obscured == obscured {
+            return;
+        }
+        self.obscured = obscured;
+        if obscured {
+            self.stop_ticker();
+        } else if self.working {
+            self.start_ticker();
+        }
     }
 
     fn finish_turn(&mut self, result: Result<String, AssistantError>, label: &str) {
@@ -876,9 +898,15 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
                 }
                 UiControllerEvent::Action(action) => app.action(action),
                 UiControllerEvent::Key(key) => app.key(key),
+                UiControllerEvent::Visibility { obscured } => {
+                    app.set_obscured(*obscured);
+                    // Covering paints nothing; the uncover event paints the state that piled up.
+                    if app.obscured {
+                        return Ok(());
+                    }
+                }
                 UiControllerEvent::Drag(_)
                 | UiControllerEvent::Resized { .. }
-                | UiControllerEvent::Visibility { .. }
                 | UiControllerEvent::FocusLost => {}
             }
             app.paint(doc)
@@ -912,7 +940,8 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
             if let Some(text) = streamed.take() {
                 app.history.append_pending(&text);
             }
-            if changed {
+            // A covered window keeps the changes; the uncover event paints them.
+            if changed && !app.obscured {
                 app.paint(doc)?;
             }
             Ok(())

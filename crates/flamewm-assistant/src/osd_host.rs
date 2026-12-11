@@ -17,6 +17,7 @@ use flamewm_reactor::{Reactor, ReactorHandle};
 use flamewm_ui_x11::{
     ActionPhase, SurfaceConfig, SurfaceEvent, SurfaceHandle, SurfaceInputMode, SurfaceRole,
     SurfaceRuntime, UiBackendError, UiTemplate, decode_document, run_surface_runtime_until,
+    surface_visibility,
 };
 
 use crate::osd::{self, Osd, OsdFrame, OsdState};
@@ -130,6 +131,8 @@ struct Host {
     /// The frame last written to the document. A breathing tick whose frame is identical (the
     /// triangle wave repeats a diameter at its turning points) skips the repaint.
     painted: Option<OsdFrame>,
+    /// Fully obscured (VisibilityNotify). The frame timer stops and nothing is painted until uncover.
+    obscured: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,13 +273,24 @@ pub fn run_host() -> Result<(), String> {
         rx,
         done: false,
         painted: None,
+        obscured: false,
     }));
+    let event_host = Rc::clone(&host);
     let tick_host = Rc::clone(&host);
     let stop_host = Rc::clone(&host);
     run_surface_runtime_until(
         &mut runtime,
         &mut reactor,
-        |event: SurfaceEvent, _runtime: &mut SurfaceRuntime| {
+        move |event: SurfaceEvent, _runtime: &mut SurfaceRuntime| {
+            if let Some(obscured) = surface_visibility(&event) {
+                let mut host = event_host.borrow_mut();
+                host.obscured = obscured;
+                if !obscured {
+                    // Uncover repaints once at the phase the frozen OSD was left on.
+                    host.painted = None;
+                }
+                return Ok(());
+            }
             if event.action.action == CLICK_ACTION && event.action.phase == ActionPhase::Release {
                 let mut out = stdout().lock();
                 let _ = writeln!(out, "{CLICK_LINE}").and_then(|()| out.flush());
@@ -319,8 +333,9 @@ fn tick(
         place(runtime, host.surface, state)?;
         runtime.show(host.surface)?;
     }
-    // The frame timer is registered only while breathing; a motion change may start or stop it.
-    let animating = host.osd.wants_timer();
+    // The frame timer is registered only while breathing and uncovered; a motion change or an
+    // obscure/uncover event may start or stop it.
+    let animating = host.osd.wants_timer() && !host.obscured;
     frames.borrow_mut().set_visible(animating);
     if animating && let Err(error) = arm_timer(handle, frames) {
         frames.borrow_mut().hide();
@@ -331,7 +346,8 @@ fn tick(
         host.osd.tick();
     }
     let frame: OsdFrame = host.osd.view();
-    if frame.visible && (changed || host.painted != Some(frame)) {
+    // While obscured nothing is painted; a state change stays unpainted and uncover repaints it.
+    if frame.visible && !host.obscured && (changed || host.painted != Some(frame)) {
         runtime.with_document(host.surface, |doc| osd::paint(&frame, doc))?;
         runtime.mark_full(host.surface)?;
         runtime.redraw_dirty()?;

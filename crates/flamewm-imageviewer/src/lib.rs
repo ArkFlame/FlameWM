@@ -277,11 +277,16 @@ impl App {
 
     fn zoom_to(&mut self, zoom: f64, point: (f64, f64)) -> Result<(), String> {
         let zoom = view::clamp_zoom(zoom);
-        if self.size.is_none() || (zoom - self.zoom).abs() < f64::EPSILON {
+        if self.size.is_none() {
             return Ok(());
         }
-        self.offset = view::zoom_about(self.offset, self.zoom, zoom, point);
-        self.zoom = zoom;
+        // An explicit zoom leaves fit mode even when it lands on the zoom already shown (a fit-mode
+        // image at 100% pressed with "1", or a wheel step clamped at a limit), so the label stops saying
+        // "Fit". The view only moves when the zoom really changed; a repeat request is deduplicated.
+        if (zoom - self.zoom).abs() >= f64::EPSILON {
+            self.offset = view::zoom_about(self.offset, self.zoom, zoom, point);
+            self.zoom = zoom;
+        }
         self.fit = false;
         self.request_view()
     }
@@ -299,9 +304,15 @@ impl App {
         height: u32,
         doc: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
+        let zoom = self.zoom;
         self.stage = (width.max(1), height.max(1));
         self.refit();
         self.request_view()?;
+        // The labels show the zoom percentage and nothing else the stage size touches, so a burst of
+        // resize events repaints only when a fit-mode refit actually moved the zoom.
+        if self.zoom == zoom {
+            return Ok(());
+        }
         self.paint(doc)
     }
 

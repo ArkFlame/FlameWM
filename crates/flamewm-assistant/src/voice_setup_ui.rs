@@ -21,7 +21,20 @@ pub fn spawn(
     on_done: impl FnOnce(Result<PathBuf, AssistantError>) + Send + 'static,
 ) {
     thread::spawn(move || {
-        let mut progress = |percent: u8, label: &str| on_progress(percent, label.to_owned());
+        // The model download reports once per network chunk, but the notice shows only the whole
+        // percent and the step. An identical step repeats no visible change, so it is not forwarded:
+        // one UI wake per visible change instead of one per chunk.
+        let mut last: Option<(u8, String)> = None;
+        let mut progress = |percent: u8, label: &str| {
+            if last
+                .as_ref()
+                .is_some_and(|(sent, text)| *sent == percent && text.as_str() == label)
+            {
+                return;
+            }
+            last = Some((percent, label.to_owned()));
+            on_progress(percent, label.to_owned());
+        };
         let result = match setup_default(&mut progress) {
             Err(AssistantError::Io(message)) if message == SETUP_BUSY => {
                 match default_voice_dir() {
