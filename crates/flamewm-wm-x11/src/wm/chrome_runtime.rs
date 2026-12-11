@@ -6,8 +6,11 @@
 use std::sync::Arc;
 
 use crate::chrome::IconImage;
-use crate::frame::chrome::{ChromeScene, plan_scene_with_titlebar, render, with_icon};
+use crate::frame::chrome::{
+    ChromeScene, plan_scene_with_titlebar, render, titlebar_fill_pixels, with_icon,
+};
 use crate::frame::model::FrameControl;
+use crate::frame::titlebar_backdrop;
 use flamewm_skin::recipes::decoration::ChromeTokens;
 
 /// Cached identity inputs owned outside paint (manage/property paths). `Arc<str>` makes the
@@ -40,6 +43,22 @@ pub fn state_changed(old: Option<ChromeState>, next: ChromeState) -> bool {
     old != Some(next)
 }
 
+/// Every input the titlebar base fill reads. Equal keys give identical bytes, so a hover, focus
+/// or title repaint on an unmoved frame reuses the fill instead of re-blurring the wallpaper crop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FillKey {
+    origin: (i32, i32),
+    root: (u32, u32),
+    frame_w: u32,
+    titlebar_height: u16,
+    bg: (u8, u8, u8),
+    bg_alpha: u8,
+    blur_percent: u8,
+    radius: u16,
+    stamp: (u32, u64),
+    saturation: u32,
+}
+
 /// Per-client chrome cache: last identity/state plus the planned scene.
 /// Paint clones out of the cache; invalidation only flips `dirty`.
 #[derive(Debug, Clone, Default)]
@@ -49,6 +68,8 @@ pub struct ChromeRuntime {
     icon_present: bool,
     scene: Option<ChromeScene>,
     dirty: bool,
+    /// Last titlebar base fill (before control backplates) and the key it was made for.
+    fill: Option<(FillKey, Vec<u8>)>,
 }
 
 impl ChromeRuntime {
@@ -59,9 +80,10 @@ impl ChromeRuntime {
     }
 
     /// Forces the next `scene_for` to rebuild the scene. Used when an input the state comparison
-    /// does not carry changed (INTERNAL live outline tuning radius).
+    /// does not carry changed (INTERNAL live outline tuning radius). The cached fill goes too.
     pub fn invalidate(&mut self) {
         self.dirty = true;
+        self.fill = None;
     }
 
     /// Rebuild (when dirty) and return the cached scene for these inputs.
@@ -104,7 +126,7 @@ impl ChromeRuntime {
     /// Paint bridge: execute the cached scene against the external renderer.
     /// Cached rasters only; no X round-trips, catalog, or decode work.
     pub fn paint_cached(
-        &self,
+        &mut self,
         renderer: &mut flamewm_render_x11::ExternalDecorationRenderer,
         frame_xid: u64,
         origin: (i32, i32),
@@ -112,18 +134,41 @@ impl ChromeRuntime {
         paint_ring: bool,
         client_edges: Option<&crate::frame::chrome::ClientEdges>,
     ) -> Result<(), String> {
-        match self.scene.as_ref() {
-            Some(scene) => render(
-                renderer,
-                frame_xid,
-                scene,
-                origin,
-                root,
-                paint_ring,
-                client_edges,
-            ),
-            None => Ok(()),
+        let Some(scene) = self.scene.as_ref() else {
+            return Ok(());
+        };
+        // Stamp and saturation are read before the fill is built: a backdrop change in between
+        // leaves a fill tagged with an older key, which the next paint rebuilds.
+        let key = FillKey {
+            origin,
+            root,
+            frame_w: scene.frame_w,
+            titlebar_height: scene.titlebar_height,
+            bg: scene.bg,
+            bg_alpha: scene.bg_alpha,
+            blur_percent: scene.tokens.titlebar_blur_percent,
+            radius: scene.radius,
+            stamp: titlebar_backdrop::backdrop_stamp(),
+            saturation: crate::live_settings::saturation_percent(),
+        };
+        if self.fill.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            let pixels =
+                titlebar_fill_pixels(scene, u32::from(scene.titlebar_height), origin, root);
+            self.fill = Some((key, pixels));
         }
+        let Some((_, fill)) = self.fill.as_ref() else {
+            return Ok(());
+        };
+        render(
+            renderer,
+            frame_xid,
+            scene,
+            origin,
+            root,
+            paint_ring,
+            client_edges,
+            fill,
+        )
     }
 }
 

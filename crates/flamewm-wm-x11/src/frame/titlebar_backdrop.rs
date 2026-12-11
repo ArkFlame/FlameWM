@@ -56,6 +56,9 @@ struct State {
     pending: Option<CanvasKey>,
     /// Output rects (root `x, y, w, h`) published by the WM.
     outputs: Vec<(i32, i32, u32, u32)>,
+    /// Bumped each time a built canvas is stored, so a cached titlebar fill made from the flat
+    /// fallback is never served once the real canvas is there.
+    epoch: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -84,7 +87,20 @@ fn store_built_canvas(state: &mut State, key: CanvasKey, canvas: Option<BlurredC
     }
     state.pending = None;
     state.canvas = Some((key, canvas));
+    state.epoch = state.epoch.wrapping_add(1);
     true
+}
+
+/// Identity of the desktop layer `titlebar_pixels` reads: the wallpaper generation and the canvas
+/// store epoch. Equal stamps mean the same arguments produce the same bytes.
+#[must_use]
+pub fn backdrop_stamp() -> (u32, u64) {
+    match STATE.lock() {
+        Ok(guard) => guard
+            .as_ref()
+            .map_or((0, 0), |state| (state.generation, state.epoch)),
+        Err(_) => (u32::MAX, u64::MAX),
+    }
 }
 
 /// Decode and blur the desktop canvas on a worker thread, then store it and wake the reactor.

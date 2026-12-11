@@ -259,7 +259,7 @@ pub fn effects_for(frame_xid: u64, scene: &ChromeScene) -> Vec<ChromeEffect> {
 }
 
 /// Opaque RGBA titlebar fill for `scene`: the surface colour over the desktop layer.
-fn titlebar_fill_pixels(
+pub(crate) fn titlebar_fill_pixels(
     scene: &ChromeScene,
     height: u32,
     origin: (i32, i32),
@@ -443,7 +443,10 @@ pub fn outline_blits(
 /// blits the native icon raster and the cached control glyphs at exact
 /// skin control geometry (38px buttons, 16px glyphs, icon slot at 6px
 /// left); title is centered with skin `center_title_x`. Pure/cached
-/// assets only: no application catalog lookup.
+/// assets only: no application catalog lookup. `fill` is the titlebar base
+/// from [`titlebar_fill_pixels`] for this scene and origin; the control backplates are
+/// composited onto a copy of it.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     renderer: &mut flamewm_render_x11::ExternalDecorationRenderer,
     frame_xid: u64,
@@ -452,6 +455,7 @@ pub fn render(
     root: (u32, u32),
     paint_ring: bool,
     client_edges: Option<&ClientEdges>,
+    fill: &[u8],
 ) -> Result<(), String> {
     use flamewm_render_core::{Color, Rect};
     // Order is the live paint contract: retarget, fill, icon blit, title
@@ -472,7 +476,7 @@ pub fn render(
     let fill_result = {
         let _guard = flamewm_profiler::start("wm.chrome.render.fill");
         let pixels_guard = flamewm_profiler::start("wm.chrome.render.fill.pixels");
-        let mut pixels = titlebar_fill_pixels(scene, titlebar_h as u32, origin, root);
+        let mut pixels = fill.to_vec();
         let plates = crate::chrome::control_backplates_for(
             scene.frame_w,
             scene.titlebar_height,
@@ -1139,7 +1143,18 @@ mod tests {
             true,
             &flamewm_skin::recipes::decoration::ChromeTokens::default(),
         );
-        let result = render(&mut renderer, 42, &scene, (0, 0), (800, 600), true, None);
+        let fill =
+            titlebar_fill_pixels(&scene, u32::from(scene.titlebar_height), (0, 0), (800, 600));
+        let result = render(
+            &mut renderer,
+            42,
+            &scene,
+            (0, 0),
+            (800, 600),
+            true,
+            None,
+            &fill,
+        );
         assert!(result.is_err());
         // Style params reached the draw-target contract before display touch.
         assert_eq!(renderer.last_title_style(), Some((12.0, 600)));
