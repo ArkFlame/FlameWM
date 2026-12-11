@@ -21,6 +21,9 @@ use crate::model::{Mode, Rect, WindowId};
 use crate::state::State;
 use crate::xwayland::Kind;
 
+#[path = "xwayland_occlusion.rs"]
+mod xwayland_occlusion;
+
 /// Sentinel for the compositor's own output (`State::output`); layout indices start at zero.
 /// wlroots (`wlr_scene.c:486-497`) and Sway (`output.c:152`) assign a surface to the output holding
 /// most of it, so frame callbacks are gated to that one output instead of every one a surface
@@ -229,6 +232,7 @@ fn front_to_back_feed_with<T>(
 /// per-output decision: a game on another connector returns `None` here. Minimised and other-workspace
 /// windows cover nothing.
 fn covering_fullscreen(state: &State, output: &Output) -> Option<WindowId> {
+    xwayland_occlusion::update(state);
     let output_rect = state.output_rect_on(&output.name());
     // One pass over the stack, topmost first, with the same visibility filter as
     // `visible_top_first_iter` (not minimised, current workspace). Reading the window it already

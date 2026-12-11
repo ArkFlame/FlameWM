@@ -506,26 +506,23 @@ impl ThumbQueue {
 
     /// Blocks until a job is queued, then takes the oldest one and marks it in flight.
     pub fn pop(&self) -> ThumbKey {
-        let key = {
-            let mut jobs = self
-                .jobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            loop {
-                if let Some(key) = jobs.pop_front() {
-                    break key;
-                }
-                jobs = self
-                    .ready
-                    .wait(jobs)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-        };
-        *self
-            .in_flight
+        let mut jobs = self
+            .jobs
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key.clone());
-        key
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(key) = jobs.pop_front() {
+                *self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key.clone());
+                return key;
+            }
+            jobs = self
+                .ready
+                .wait(jobs)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 
     /// True while `key` is still wanted: it is queued or it is the job being decoded. The decoder
@@ -562,6 +559,10 @@ impl ThumbQueue {
     /// flight whose row left the view is returned too, so the caller drops its pending mark and the
     /// row can be requested again when it scrolls back.
     pub fn retain(&self, mut keep: impl FnMut(&ThumbKey) -> bool) -> Vec<ThumbKey> {
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // The in-flight decode is cancelled when the new pass no longer shows its row; the worker
         // notices at its next `wants` check and skips the remaining read or decode.
         let cancelled = {
@@ -575,10 +576,6 @@ impl ThumbQueue {
             }
             key
         };
-        let mut jobs = self
-            .jobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut dropped: Vec<ThumbKey> = cancelled.into_iter().collect();
         jobs.retain(|key| {
             let kept = keep(key);
@@ -603,16 +600,16 @@ impl ThumbQueue {
     /// Drops every queued job and abandons the decode in flight, whose worker stops at its next
     /// `wants` check. Returns how many jobs were dropped, the in-flight one included.
     pub fn clear(&self) -> usize {
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let abandoned = self
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .is_some();
-        let mut jobs = self
-            .jobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let queued = jobs.len();
         jobs.clear();
         queued + usize::from(abandoned)

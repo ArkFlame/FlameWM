@@ -1146,7 +1146,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 }
             }
         }
-        self.sync_page_visibility(document)
+        self.sync_page_visibility(document)?;
+        if self.client.ui().page == SettingsPage::Fonts {
+            self.sync_font_picker(document)?;
+        }
+        Ok(())
     }
 
     /// Clamps both page cursors to the authoritative snapshots and stamps them with the

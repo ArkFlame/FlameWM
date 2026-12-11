@@ -1173,7 +1173,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
             };
             document.font_family(family)?;
         }
-        self.sync_font_picker(document)?;
+        if self.client.ui().page == SettingsPage::Fonts {
+            self.sync_font_picker(document)?;
+        }
         document.ui_font_defaults(
             self.integer_setting("fontSizeOffset").unwrap_or(0) as f32,
             self.bool_setting("fontBold"),
