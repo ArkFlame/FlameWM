@@ -28,9 +28,8 @@ fn partial_fill_clip(part: Rect, region: Option<Rect>) -> Option<Rect> {
 use super::damage_plan::{
     DamagePaintPlan, PixelRegion, RedrawPlan, RegionInput, damage_buffer_from_base,
     log_redraw_counters, plan_damage_paint, plan_exact_strip_paint, plan_region_paint,
-    planning_base_after_paint, pointer_gesture_ended, region_translucent,
-    stroke_coverage_xor_into, tile_damage_enabled, tile_damage_env_override,
-    tile_damage_strips_into,
+    planning_base_after_paint, pointer_gesture_ended, region_translucent, stroke_coverage_xor_into,
+    tile_damage_enabled, tile_damage_env_override, tile_damage_strips_into,
 };
 
 use flamewm_render_core::{ImageTreatment, PaintCommand};
@@ -241,15 +240,23 @@ impl X11App {
             scale_bits: scale.to_bits(),
         };
         let previous_key = self.cached_layout_key;
-        let reuse_layout = self.layout.is_some() && self.cached_layout_key == Some(layout_key);
+        // `LayoutKey` omits hover, so a `:hover` style that changes a box or text measure must
+        // relayout here: the retained layout would otherwise keep the old hover geometry.
+        let hover_relayout = self.cached_layout_hover != self.interaction.hover
+            && document.hover_moves_layout(self.cached_layout_hover, self.interaction.hover);
+        let reuse_layout =
+            self.layout.is_some() && self.cached_layout_key == Some(layout_key) && !hover_relayout;
         if !reuse_layout {
             // Same viewport, scale and layout revision: only isolated geometry moved since the
             // retained layout, so patch its boxes in place. Otherwise recompute and fit scrolls.
-            let same_base = previous_key.is_some_and(|key| {
-                key.layout_revision == layout_key.layout_revision
-                    && key.viewport == layout_key.viewport
-                    && key.scale_bits == layout_key.scale_bits
-            });
+            // A hover relayout never patches: `patch_layout` with no pending geometry reports
+            // success and would keep the stale hover boxes.
+            let same_base = !hover_relayout
+                && previous_key.is_some_and(|key| {
+                    key.layout_revision == layout_key.layout_revision
+                        && key.viewport == layout_key.viewport
+                        && key.scale_bits == layout_key.scale_bits
+                });
             // Layout widths are measured by this surface's Xft backend (same measure as paint).
             self.ensure_xft();
             let interaction = self.interaction;
@@ -271,6 +278,7 @@ impl X11App {
                 }
             }
             self.cached_layout_key = Some(layout_key);
+            self.cached_layout_hover = self.interaction.hover;
         }
         drop(layout_guard);
         let paint_guard = flamewm_profiler::start("render.paint");

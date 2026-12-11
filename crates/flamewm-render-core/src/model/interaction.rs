@@ -313,3 +313,26 @@ impl InteractionState {
             .unwrap_or(&node.style)
     }
 }
+
+impl RuntimeDocument {
+    /// Whether moving the hover from `previous` to `next` changes the box or text measure of
+    /// either node. Hover restyles resolve inside layout, so such a move must relayout. A colour,
+    /// opacity, shadow or cursor hover returns false and keeps the retained layout.
+    #[must_use]
+    pub fn hover_moves_layout(&self, previous: Option<u32>, next: Option<u32>) -> bool {
+        // The cached hover index can outlive the document it named (a surface swaps its document
+        // while the hover index survives until the next pointer event): an out-of-range index
+        // names no node, so no hover style applies to it and it cannot move the layout.
+        [previous, next].into_iter().flatten().any(|index| {
+            self.document
+                .nodes
+                .get(index as usize)
+                .and_then(|node| {
+                    node.hover_style
+                        .as_deref()
+                        .map(|hover| node.style.layout_differs(hover))
+                })
+                .unwrap_or(false)
+        })
+    }
+}

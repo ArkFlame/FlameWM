@@ -271,6 +271,26 @@ impl Default for Style {
     }
 }
 
+impl Style {
+    /// Whether restyle `other` of this node differs in a property that sizes, positions or
+    /// measures a box. Paint-only fields are masked first, so a colour, opacity, shadow, border
+    /// colour, radius, cursor or image change reports false. Any field not masked here compares
+    /// as layout, so a new field fails safe.
+    #[must_use]
+    pub fn layout_differs(&self, other: &Style) -> bool {
+        let mut probe = self.clone();
+        probe.background = other.background;
+        probe.color = other.color;
+        probe.border_color = other.border_color;
+        probe.border_radius = other.border_radius;
+        probe.text_shadow = other.text_shadow;
+        probe.opacity = other.opacity;
+        probe.cursor = other.cursor;
+        probe.image_treatment = other.image_treatment;
+        probe != *other
+    }
+}
+
 #[cfg(test)]
 mod length_tests {
     use super::Length;

@@ -32,7 +32,14 @@ pub(super) fn latest_control_snapshots(
     for signal in signals {
         match signal {
             ControlSignal::SettingsSnapshotChanged { snapshot } => settings = Some(snapshot),
-            ControlSignal::DisplaysSnapshotChanged { snapshot } => displays = Some(snapshot),
+            // The bootstrap read and a signal can land in one batch in either order: keep the
+            // newest generation, and the later arrival only on a tie.
+            ControlSignal::DisplaysSnapshotChanged { snapshot } => {
+                displays = match displays {
+                    Some(kept) if kept.generation > snapshot.generation => Some(kept),
+                    _ => Some(snapshot),
+                };
+            }
             _ => {}
         }
     }

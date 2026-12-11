@@ -43,6 +43,25 @@ fn control_signal_reducer_keeps_the_latest_typed_snapshots() {
 }
 
 #[test]
+fn display_reducer_keeps_the_newest_generation_in_either_order() {
+    let snapshot = |generation| DisplaySnapshot {
+        generation,
+        outputs: Vec::new(),
+        pending: None,
+    };
+    // Bootstrap (newer) queued before a late signal (older) in the same batch.
+    let (_, displays) = latest_control_snapshots([
+        ControlSignal::DisplaysSnapshotChanged {
+            snapshot: snapshot(5),
+        },
+        ControlSignal::DisplaysSnapshotChanged {
+            snapshot: snapshot(3),
+        },
+    ]);
+    assert_eq!(displays.expect("display snapshot").generation, 5);
+}
+
+#[test]
 fn display_rect_changes_rebuild_even_when_root_size_is_unchanged() {
     let root_before = Rect::new(0, 0, 1920, 1080);
     let root_after = Rect::new(0, 0, 1920, 1080);

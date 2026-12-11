@@ -46,7 +46,7 @@ use flamewm_desktop_core::trash::{Trash, TrashLocation, TrashScope};
 use flamewm_desktop_core::watcher::{WatchBatch, WatchEvent, WatchEventKind, reduce};
 use flamewm_integrations_linux::icons::IconKey;
 use flamewm_profiler::{CounterPoint, MemoryGauge, ProfilePoint, report_window};
-use flamewm_reactor::{FdAction, Reactor};
+use flamewm_reactor::{FdAction, Reactor, WakeDeadline};
 use flamewm_ui_core::context_menu::MenuPart;
 use flamewm_ui_x11::PointerButton;
 use flamewm_ui_x11::{
@@ -348,10 +348,11 @@ pub fn main() -> Result<(), String> {
         )
         .map_err(|error| format!("register startup heap trim: {error}"))?;
     sticky::attach_persist_wake(&mut state_cell.borrow_mut().sticky, &mut reactor);
+    // Shared handle: the flush turn clamps this slot while the widget pass is paced by a live drag.
+    let widgets_wake = reactor.owned_wake_deadline();
     {
-        let wake = reactor.owned_wake_deadline();
         let mut state = state_cell.borrow_mut();
-        state.widgets.attach_wake(wake);
+        state.widgets.attach_wake(widgets_wake.clone());
         let metrics = widgets::widget_metrics(&state);
         state.widgets.store.layout_grid(metrics);
     }
@@ -402,7 +403,7 @@ pub fn main() -> Result<(), String> {
         warn_degraded("workspace mutation", registration);
     }
     register_inotify(&mut reactor, inotify, dirty, changed)?;
-    register_downloads(&mut reactor, &state_cell)?;
+    let downloads_wake = register_downloads(&mut reactor, &state_cell)?;
     register_icon_and_wallpaper_wakes(&mut reactor, &state_cell, &icons_pending);
     register_menu_popup_wake(&mut reactor, &state_cell);
     register_trash_wake(&mut reactor, &state_cell);
@@ -507,6 +508,9 @@ pub fn main() -> Result<(), String> {
         },
         {
             let flush_cell = std::rc::Rc::clone(&state_cell);
+            let widgets_wake = widgets_wake.clone();
+            let downloads_wake = downloads_wake.clone();
+            let background_pace = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
             let marquee_wake = marquee_wake.clone();
             let panels_flag = std::rc::Rc::clone(&panels_dirty);
             let reactor_watch = std::rc::Rc::clone(&press_watch);
@@ -598,9 +602,16 @@ pub fn main() -> Result<(), String> {
                 // Only an enabled organizer can act; its own early return also needs a clock read,
                 // so the common disabled flush (the default) pays neither.
                 // Pointer first: while a marquee drag is live, background work (downloads organizer,
-                // widget refresh) waits so every cycle goes to the drag; it resumes on release.
+                // widget refresh) runs at most once per POINTER_BUSY_SERVICE_FLOOR so the drag keeps
+                // most cycles; skipped passes clamp their wake slots (see pointer_busy_service_due),
+                // and the pass resumes on release at its own due time.
                 let pointer_busy = state.selection_start.is_some();
-                if !obscured && !pointer_busy && state.downloads.is_enabled() {
+                let background_due = !pointer_busy
+                    || pointer_busy_service_due(
+                        &background_pace,
+                        &[&downloads_wake, &widgets_wake],
+                    );
+                if background_due && !obscured && state.downloads.is_enabled() {
                     state.downloads.tick(std::time::Instant::now());
                 }
                 if state.downloads.take_notice()
@@ -620,7 +631,7 @@ pub fn main() -> Result<(), String> {
                 } else if let Err(error) = refresh_all(document, &mut state) {
                     eprintln!("desktop: refresh failed (continuing): {error}");
                 }
-                if !pointer_busy && let Err(error) = widgets::poll(document, &mut state) {
+                if background_due && let Err(error) = widgets::poll(document, &mut state) {
                     eprintln!("desktop: widget refresh failed: {error}");
                 }
                 let result = sticky::flush_persist_if_due(document, &mut state);
@@ -982,15 +993,47 @@ fn register_drop_dialog_wakes(
     warn_degraded("drop completion", registration);
 }
 
+/// Coarsest cadence for deferred background passes (widget clock and sampling, downloads settle)
+/// while a marquee drag is live. Human-visible clocks still tick at their own rate; only the
+/// drag turns are paced.
+const POINTER_BUSY_SERVICE_FLOOR: Duration = Duration::from_millis(100);
+
+/// Decides whether a pointer-gated background pass may run this flush turn. The first turn of a
+/// drag, and any turn at least one floor after the last run, return true and record the run.
+/// Otherwise every skipped slot that is already past is clamped to the next run instant. A slot
+/// left in the past would make the reactor compute a zero dispatch timeout from a deadline this
+/// turn refused to service, which spins the desktop for the whole drag.
+fn pointer_busy_service_due(
+    last_run: &std::cell::Cell<Option<Instant>>,
+    skipped: &[&WakeDeadline],
+) -> bool {
+    let now = Instant::now();
+    if let Some(last) = last_run.get() {
+        let next = last + POINTER_BUSY_SERVICE_FLOOR;
+        if now < next {
+            for slot in skipped {
+                if slot.get().is_some_and(|at| at <= now) {
+                    slot.set(Some(next));
+                }
+            }
+            return false;
+        }
+    }
+    last_run.set(Some(now));
+    true
+}
+
 fn register_downloads(
     reactor: &mut Reactor,
     state_cell: &std::rc::Rc<std::cell::RefCell<DesktopState>>,
-) -> Result<(), String> {
+) -> Result<WakeDeadline, String> {
     // Downloads organizer: the same reactor owns its watch fd; the wake slot is its own, so the
-    // settle deadline can never overwrite (or clear) sticky persistence's deadline.
+    // settle deadline can never overwrite (or clear) sticky persistence's deadline. The returned
+    // handle shares that slot so the flush turn can clamp it while the organizer is paced.
+    let wake = reactor.owned_wake_deadline();
     let downloads_source = {
         let mut state = state_cell.borrow_mut();
-        state.downloads.attach_wake(reactor.owned_wake_deadline());
+        state.downloads.attach_wake(wake.clone());
         state.downloads.take_source()
     };
     if let Some(source) = downloads_source {
@@ -1002,7 +1045,7 @@ fn register_downloads(
             })
             .map_err(|error| format!("register downloads organizer: {error}"))?;
     }
-    Ok(())
+    Ok(wake)
 }
 
 /// The menu popup has its own X connection. Its events are pumped here and queued; the desktop

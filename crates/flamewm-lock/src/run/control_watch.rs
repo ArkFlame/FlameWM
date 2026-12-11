@@ -1,6 +1,7 @@
 //! Watches the session control bus for live settings and display snapshots.
 
 use super::*;
+use crate::session::{SERVICE_BUDGET, fetch_displays, within};
 
 pub(super) fn watch_control_signals(
     reactor: &mut Reactor,
@@ -13,6 +14,10 @@ pub(super) fn watch_control_signals(
             return;
         }
     };
+    // Subscribed above, queried here: a display change emitted during this read is buffered on
+    // the subscription and reaches `pending` after the snapshot. The reducer keeps the newest
+    // generation, so an older snapshot never overwrites a newer signal.
+    bootstrap_displays(&pending);
     let watch = client.watch();
     let interest = match (
         watch
@@ -41,5 +46,15 @@ pub(super) fn watch_control_signals(
     });
     if let Err(error) = result {
         eprintln!("flamewm-lock: live settings/display watch unavailable: {error}");
+    }
+}
+
+/// One bounded `GetDisplays` read for the state the lock missed before it subscribed. A timeout
+/// or error queues nothing: the lock keeps the outputs it already has and stays locked.
+fn bootstrap_displays(pending: &RefCell<Vec<ControlSignal>>) {
+    if let Some(snapshot) = within(SERVICE_BUDGET, fetch_displays) {
+        pending
+            .borrow_mut()
+            .push(ControlSignal::DisplaysSnapshotChanged { snapshot });
     }
 }

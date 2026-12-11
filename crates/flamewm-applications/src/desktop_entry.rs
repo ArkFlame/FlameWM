@@ -2,6 +2,7 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopEntry {
@@ -288,6 +289,7 @@ pub(super) fn desktop_sections(
         std::collections::BTreeMap<String, String>,
     > = std::collections::BTreeMap::new();
     let mut current: Option<String> = None;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for line in text.lines().map(|line| line.trim_end_matches('\r')) {
         let line = line.trim();
         if line.starts_with('[') && line.ends_with(']') {
@@ -318,6 +320,7 @@ pub(super) fn desktop_sections(
 pub(super) fn desktop_entry_group(text: &str) -> BTreeMap<&str, &str> {
     let mut values = BTreeMap::new();
     let mut in_entry = false;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for line in text.lines().map(|line| line.trim_end_matches('\r').trim()) {
         if line.starts_with('[') && line.ends_with(']') {
             in_entry = &line[1..line.len() - 1] == "Desktop Entry";
@@ -608,8 +611,12 @@ struct PathIndex {
     links: HashSet<OsString>,
 }
 
+/// A PATH snapshot is reused this long, then rebuilt, so a program installed or removed
+/// mid-session is seen by TryExec without a PATH change. Matches the terminal PATH stamp TTL.
+const PATH_INDEX_TTL: Duration = Duration::from_secs(2);
+
 fn path_names(paths: &OsStr) -> Arc<PathIndex> {
-    type Snapshots = HashMap<OsString, Arc<OnceLock<Arc<PathIndex>>>>;
+    type Snapshots = HashMap<OsString, (Instant, Arc<OnceLock<Arc<PathIndex>>>)>;
     static SNAPSHOTS: OnceLock<Mutex<Snapshots>> = OnceLock::new();
     let snapshots = SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()));
     let snapshot = {
@@ -620,7 +627,14 @@ fn path_names(paths: &OsStr) -> Arc<PathIndex> {
         if guard.len() >= 8 {
             guard.clear();
         }
-        Arc::clone(guard.entry(paths.to_os_string()).or_default())
+        let now = Instant::now();
+        let entry = guard
+            .entry(paths.to_os_string())
+            .or_insert_with(|| (now, Arc::default()));
+        if now.saturating_duration_since(entry.0) >= PATH_INDEX_TTL {
+            *entry = (now, Arc::default());
+        }
+        Arc::clone(&entry.1)
     };
     // No lock is held across the reads: concurrent callers may build the same
     // snapshot, but each publishes one identical Arc through the OnceLock.
@@ -833,6 +847,20 @@ mod desktop_scan_loop_tests {
 }
 
 #[cfg(test)]
+mod bom_tests {
+    use super::*;
+
+    #[test]
+    fn leading_utf8_bom_does_not_hide_the_entry_group() {
+        let text = "\u{feff}[Desktop Entry]\nType=Application\nName=Bom App\nExec=bom\n";
+        let sections = desktop_sections(text);
+        assert_eq!(sections["Desktop Entry"]["Name"], "Bom App");
+        let group = desktop_entry_group(text);
+        assert_eq!(group.get("Name"), Some(&"Bom App"));
+        assert_eq!(group.get("Exec"), Some(&"bom"));
+    }
+}
+
 mod details_tests {
     use super::*;
 

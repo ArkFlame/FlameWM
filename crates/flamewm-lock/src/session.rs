@@ -20,7 +20,7 @@ pub const SERVICE_BUDGET: Duration = Duration::from_millis(500);
 /// Runs `query` on its own thread and returns its answer within `budget`, or `None`. A D-Bus
 /// connect can block far longer than the call timeout when no service owns the name, so the
 /// bound lives here rather than in the bus client.
-fn within<T: Send + 'static>(
+pub(crate) fn within<T: Send + 'static>(
     budget: Duration,
     query: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> Option<T> {
@@ -107,7 +107,8 @@ pub(crate) fn lock_output_rects_from_snapshot(snapshot: &DisplaySnapshot, root: 
     output_rects_from_snapshot(Some(snapshot), root)
 }
 
-fn fetch_displays() -> Option<DisplaySnapshot> {
+/// One `GetDisplays` request on a fresh session connection. Bounded by the caller's budget.
+pub(crate) fn fetch_displays() -> Option<DisplaySnapshot> {
     let client = match ControlClient::connect(BusKind::Session) {
         Ok(client) => client,
         Err(error) => {

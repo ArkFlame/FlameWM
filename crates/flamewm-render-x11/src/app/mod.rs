@@ -355,6 +355,9 @@ pub(crate) struct X11App {
     pub(crate) gpu_frame_rgba: Vec<u8>,
     pub(crate) gpu_frame_words: Vec<u32>,
     pub(crate) cached_layout_key: Option<LayoutKey>,
+    /// Hover node whose `:hover` style the retained layout was built with. A hover move that
+    /// changes a box or text measure relayouts; colour-only hover keeps the layout.
+    pub(crate) cached_layout_hover: Option<u32>,
     /// Hash of the bounding-shape spans last applied to `window` (None = unknown/clipped).
     pub(crate) shape_applied: std::cell::Cell<Option<u64>>,
     /// Fixed dock/ring shape applied to this window. A paint does not change its geometry;
@@ -882,6 +885,7 @@ impl X11App {
             gpu_frame_rgba: Vec::new(),
             gpu_frame_words: Vec::new(),
             cached_layout_key: None,
+            cached_layout_hover: None,
             shape_applied: std::cell::Cell::new(None),
             static_shape_applied: std::cell::Cell::new(None),
             coverage_mask: RefCell::new(CoverageMaskCache::default()),

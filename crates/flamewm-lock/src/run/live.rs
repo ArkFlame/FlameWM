@@ -9,6 +9,9 @@ impl LockLoop {
         if let Some(snapshot) = latest_settings {
             self.update_live_settings(crate::session::lock_settings_from_snapshot(&snapshot));
         }
+        // Ordering is resolved inside the batch by `latest_control_snapshots`. No floor is kept
+        // across batches: a display service restart resets the generation lower, and a retained
+        // floor would drop every later display update for the rest of the lock.
         if let Some(snapshot) = latest_displays {
             self.pending_display_snapshot = Some(snapshot);
         }
