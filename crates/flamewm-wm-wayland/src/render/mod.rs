@@ -1865,7 +1865,7 @@ fn scene_elements_with(
             if marquee_pending {
                 marquee_elements(renderer, out);
             }
-            if state.blue_light_intensity > 0 {
+            if state.blue_light_intensity > 0 && !state.blue_light_veil_suppressed {
                 // The amber veil covers the whole output and sits last, so it warms every layer the
                 // compositor draws, including docks and XWayland clients. This is the Wayland stand-in for
                 // the X11 gamma ramp: Smithay exposes no DRM gamma, and an overlay is the only honest

@@ -1,11 +1,11 @@
-//! Hardware gamma LUT packing for the blue-light veil (V16-121 stage 2).
+//! Hardware gamma LUT for the blue-light veil (V16-121 stages 2 and 3).
 //!
-//! Inert by design: nothing calls these yet, and the whole path stays off unless
-//! `FLAMEWM_GAMMA_LUT=1` is set. The kernel reads the CRTC `GAMMA_LUT` blob as an array of
+//! Opt-in only: the whole path stays off unless `FLAMEWM_GAMMA_LUT=1` is set, and then an output
+//! takes it only when its CRTC has `GAMMA_LUT`. The kernel reads the table as an array of
 //! `struct drm_color_lut { __u16 red, green, blue, reserved; }`, eight bytes per entry, one
 //! entry per `GAMMA_LUT_SIZE`. The commit side lives in `outputs.rs` next to the power writes.
 
-#![allow(dead_code)] // stage 2: the writer that calls these is stage 3
+#![allow(dead_code)] // some helpers are only reached from tests on non-DRM builds
 
 /// Environment switch for the hardware GAMMA_LUT path. Unset or any value but `1` means off.
 pub(super) const GAMMA_LUT_ENV: &str = "FLAMEWM_GAMMA_LUT";
@@ -30,6 +30,44 @@ pub(super) struct ColorLut {
     pub(super) green: u16,
     pub(super) blue: u16,
     pub(super) reserved: u16,
+}
+
+/// Which blue-light path one output takes this paint (V16-121 stage 3). `Veil` is the software
+/// overlay and the only path while the opt-in is off; `Lut` puts the curve in the CRTC table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BlueLightPath {
+    Veil,
+    Lut,
+}
+
+/// Pure path choice. `Lut` needs the opt-in, a usable CRTC table, and no commit failure remembered
+/// for this output. Every other combination keeps the software veil.
+pub(super) const fn decide_blue_light_path(
+    opt_in: bool,
+    has_props: bool,
+    last_commit_failed: bool,
+) -> BlueLightPath {
+    if opt_in && has_props && !last_commit_failed {
+        BlueLightPath::Lut
+    } else {
+        BlueLightPath::Veil
+    }
+}
+
+/// The intensity last written to one output's CRTC table and whether a write ever failed. The
+/// default is the identity table (intensity 0) with no failure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct BlueLightLut {
+    /// Intensity currently in the hardware table.
+    pub(super) applied: u8,
+    /// Set by the first failed commit; the output then stays on the veil until it is rescanned.
+    pub(super) failed: bool,
+}
+
+/// True when the table must be rewritten for `intensity`: once per change, never per frame, and
+/// never after a failure (that would be a retry storm).
+pub(super) const fn lut_write_due(state: BlueLightLut, intensity: u8) -> bool {
+    !state.failed && state.applied != intensity
 }
 
 /// Packs the three per-channel curves (index = input code) into LUT entries. `None` when the
@@ -124,5 +162,49 @@ mod tests {
     #[test]
     fn the_flag_name_is_fixed() {
         assert_eq!(GAMMA_LUT_ENV, "FLAMEWM_GAMMA_LUT");
+    }
+
+    #[test]
+    fn opt_in_off_always_keeps_the_veil() {
+        for has in [false, true] {
+            for failed in [false, true] {
+                assert_eq!(
+                    decide_blue_light_path(false, has, failed),
+                    BlueLightPath::Veil
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_table_keeps_the_veil() {
+        assert_eq!(decide_blue_light_path(true, false, false), BlueLightPath::Veil);
+    }
+
+    #[test]
+    fn opt_in_with_table_takes_the_lut() {
+        assert_eq!(decide_blue_light_path(true, true, false), BlueLightPath::Lut);
+    }
+
+    #[test]
+    fn a_remembered_failure_falls_back_to_the_veil() {
+        assert_eq!(decide_blue_light_path(true, true, true), BlueLightPath::Veil);
+    }
+
+    #[test]
+    fn table_is_written_only_on_intensity_change() {
+        let fresh = BlueLightLut::default();
+        assert!(!lut_write_due(fresh, 0), "identity table already in place");
+        assert!(lut_write_due(fresh, 40));
+        let applied = BlueLightLut { applied: 40, failed: false };
+        assert!(!lut_write_due(applied, 40), "same intensity is not rewritten");
+        assert!(lut_write_due(applied, 0), "clearing back to identity is a write");
+    }
+
+    #[test]
+    fn a_failed_output_is_never_rewritten() {
+        let failed = BlueLightLut { applied: 0, failed: true };
+        assert!(!lut_write_due(failed, 40));
+        assert!(!lut_write_due(failed, 0));
     }
 }

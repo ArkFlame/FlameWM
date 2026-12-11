@@ -599,7 +599,7 @@ where
     // the caller to use the unchanged Glow path instead of presenting a half-empty frame.
     // The blue-light veil is a Glow solid pushed last by the Glow path; offload frames would lose it.
     if state.session_locked
-        || state.blue_light_intensity > 0
+        || (state.blue_light_intensity > 0 && !state.blue_light_veil_suppressed)
         || !matches!(
             &state.cursor_status,
             smithay::input::pointer::CursorImageStatus::Hidden

@@ -965,7 +965,7 @@ fn scanout_key(state: &State, output: &Output) -> Option<failed_scanout::Scanout
     })
 }
 
-fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
+fn scanout_candidate(state: &State, output: &Output, blue_light_lut: bool) -> ScanoutEligibility {
     let top = crate::scene::fullscreen_top_on(state, output);
     let output_rect = state.output_rect_on(&output.name());
     // Overlay facts that never appear as scene elements. Popups, menus and OSDs are already
@@ -1080,7 +1080,8 @@ fn scanout_candidate(state: &State, output: &Output) -> ScanoutEligibility {
         ),
         unfiltered: state.colour_filter == crate::colour_filter::ColourFilter::None
             && state.zoom_level <= ZOOM_LEVEL_MIN,
-        blue_light_off: state.blue_light_intensity == 0,
+        // A hardware-table output carries its tint in the CRTC, so only the veil path blocks scanout.
+        blue_light_off: state.blue_light_intensity == 0 || blue_light_lut,
         no_switcher_overlay: !switcher_over_surface,
     }
 }
@@ -1486,6 +1487,12 @@ struct OutputSurface {
     vrr_retry: VrrRetry,
     /// Power property handles looked up once at scan time (V16-063 item 9); empty falls back to a scan.
     power_props: outputs::PowerProps,
+    /// CRTC gamma table handles (V16-121 stage 2); empty unless `FLAMEWM_GAMMA_LUT=1`.
+    gamma: outputs::GammaProps,
+    /// Blue-light table state: the intensity in the table and any remembered commit failure.
+    blue_light: gamma::BlueLightLut,
+    /// This paint's blue-light path is the hardware table, so the veil is not the tint here.
+    blue_light_lut: bool,
     /// Held scanout decision: a menu or notification over a fullscreen game does not drop the fast
     /// path or VRR for the frames it covers.
     scanout_hold: ScanoutHysteresis,
@@ -2356,6 +2363,23 @@ impl Drm {
         sync::drain_pending_sources(&self.handle, state);
         // Temporary-mode lease requests from the focus and fullscreen paths (G19), default-off.
         self.apply_mode_leases(state);
+        // Blue-light path per output (V16-121 stage 3), settled before any element is built. The
+        // veil is one shared scene element, so it is suppressed only when every warm output is on
+        // the hardware table.
+        let mut every_warm_output_on_lut = true;
+        for out in self.surfaces.iter_mut() {
+            out.blue_light_lut = outputs::sync_blue_light(
+                &self.device,
+                out.crtc,
+                out.gamma,
+                &mut out.blue_light,
+                state.blue_light_intensity,
+            ) == gamma::BlueLightPath::Lut;
+            every_warm_output_on_lut &= out.blue_light_lut;
+        }
+        state.blue_light_veil_suppressed = state.blue_light_intensity > 0
+            && !self.surfaces.is_empty()
+            && every_warm_output_on_lut;
         // Client dmabufs queued by `DmabufHandler` are imported here, where the renderer is.
         #[cfg(feature = "multi-gpu")]
         {
@@ -3219,7 +3243,7 @@ impl Drm {
             // Explicit sync is handled by the commit blocker: the surface's pending state is not
             // applied until its acquire timeline signals, so every buffer reaching render_frame is
             // already safe to scan out. No per-frame cached-state poll or early deferral here.
-            let candidate = scanout_candidate(state, &out.output);
+            let candidate = scanout_candidate(state, &out.output, out.blue_light_lut);
             let overlay_requested = candidate.overlay_plane_requested;
             if overlay_requested {
                 note_overlay_scanout_requested();

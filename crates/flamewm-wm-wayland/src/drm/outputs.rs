@@ -5,7 +5,11 @@ use smithay::backend::allocator::Modifier;
 use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::drm::control::{AtomicCommitFlags, ResourceHandle, atomic, property};
 
-use super::gamma::{ColorLut, gamma_lut_enabled, pack_lut};
+use super::gamma::{
+    BlueLightLut, BlueLightPath, ColorLut, decide_blue_light_path, gamma_lut_enabled, lut_write_due,
+    pack_lut,
+};
+use flamewm_api::blue_light::gamma_lut;
 
 /// Power mechanism of one output, probed once when it comes up. The connector `DPMS` property is
 /// preferred: it blanks the panel without touching the CRTC. `ACTIVE` on the CRTC is the fallback.
@@ -61,7 +65,6 @@ pub(super) fn scan_power_props(
 /// CRTC `GAMMA_LUT` handle and `GAMMA_LUT_SIZE` value, looked up once per scan (V16-121 stage 2).
 /// Empty when the path is off (`FLAMEWM_GAMMA_LUT` unset) or the CRTC lacks either property, so
 /// no output can reach the hardware table by accident.
-#[allow(dead_code)] // stage 2: the stage 3 writer stores this per output
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct GammaProps {
     /// CRTC `GAMMA_LUT`; `None` when the CRTC has no hardware table.
@@ -71,7 +74,6 @@ pub(super) struct GammaProps {
 }
 
 /// Looks up the hardware gamma handles of a freshly scanned CRTC.
-#[allow(dead_code)] // stage 2: no call site until stage 3
 pub(super) fn scan_gamma_props(device: &DrmDevice, crtc: crtc::Handle) -> GammaProps {
     if !gamma_lut_enabled() {
         return GammaProps::default();
@@ -190,7 +192,6 @@ fn power_commit(device: &DrmDevice, out: &OutputSurface, write: HwWrite) -> bool
 /// Creates a kernel blob holding `entries` as an array of `drm_color_lut`. drm-rs 0.14 only takes
 /// sized types for `create_property_blob`, so each supported table length has its own arm. The
 /// kernel needs the blob to match `GAMMA_LUT_SIZE` exactly, so other lengths return `None`.
-#[allow(dead_code)] // stage 2: reached only through gamma_commit
 fn create_lut_blob(device: &DrmDevice, entries: &[ColorLut]) -> Option<u64> {
     fn blob<const N: usize>(device: &DrmDevice, entries: &[ColorLut]) -> Option<u64> {
         let fixed: &[ColorLut; N] = entries.try_into().ok()?;
@@ -214,7 +215,6 @@ fn create_lut_blob(device: &DrmDevice, entries: &[ColorLut]) -> Option<u64> {
 /// with no `ALLOW_MODESET`. The blob is destroyed after either commit: the kernel keeps its own
 /// reference once the state is checked, and a failure never leaves a blob behind. Returns the
 /// failing step as a reason string.
-#[allow(dead_code)] // stage 2: stage 3 is the first caller
 pub(super) fn gamma_commit(
     device: &DrmDevice,
     crtc: crtc::Handle,
@@ -256,6 +256,33 @@ pub(super) fn gamma_commit(
         let _ = device.destroy_property_blob(id);
     }
     result
+}
+
+/// Settles one output's blue-light path for this paint (V16-121 stage 3). The table is written only
+/// when the intensity changes, and a failed write is remembered: the output then takes the veil and
+/// the table is cleared back to identity, best effort, so a stale tint is never left behind.
+pub(super) fn sync_blue_light(
+    device: &DrmDevice,
+    crtc: crtc::Handle,
+    gamma: GammaProps,
+    lut: &mut BlueLightLut,
+    intensity: u8,
+) -> BlueLightPath {
+    let has_props = gamma.lut.is_some() && gamma.size >= 2;
+    if decide_blue_light_path(gamma_lut_enabled(), has_props, lut.failed) == BlueLightPath::Lut
+        && lut_write_due(*lut, intensity)
+    {
+        let curves = (intensity > 0).then(|| gamma_lut(intensity, gamma.size as usize));
+        match gamma_commit(device, crtc, gamma, curves.as_ref()) {
+            Ok(()) => lut.applied = intensity,
+            Err(_) => {
+                lut.failed = true;
+                lut.applied = 0;
+                let _ = gamma_commit(device, crtc, gamma, None);
+            }
+        }
+    }
+    decide_blue_light_path(gamma_lut_enabled(), has_props, lut.failed)
 }
 
 /// Whether power writes may touch the device now. False while the seat is paused or the session
@@ -1018,6 +1045,9 @@ pub(super) fn build_output(
         vrr_exit_left: 0,
         vrr_retry: Default::default(),
         power_props: scan_power_props(&d.device, conn, crtc),
+        gamma: scan_gamma_props(&d.device, crtc),
+        blue_light: BlueLightLut::default(),
+        blue_light_lut: false,
         cursor_change: CursorChange::None,
         refresh_token: None,
         last_present: None,

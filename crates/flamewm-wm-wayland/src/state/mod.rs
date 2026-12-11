@@ -704,6 +704,9 @@ pub struct State {
     /// Resolved blue-light intensity (0..=100). The compositor has no output gamma ramp through
     /// Smithay, so it paints the shared amber veil at this strength; see `flamewm_api::blue_light`.
     pub blue_light_intensity: u8,
+    /// Set per paint when every warm output takes the hardware gamma table (V16-121 stage 3); the
+    /// shared veil element is then not built. Always false with `FLAMEWM_GAMMA_LUT` unset.
+    pub blue_light_veil_suppressed: bool,
     /// Smithay toplevels keyed by the model identifier.
     pub toplevels: Vec<(WindowId, ToplevelSurface)>,
     /// O(1) surface-to-window answers for the commit hot path. Populated at map and on the first
@@ -1003,6 +1006,7 @@ impl State {
             damage,
             model,
             blue_light_intensity: 0,
+            blue_light_veil_suppressed: false,
             toplevels: Vec::new(),
             surface_window_cache: RefCell::default(),
             next_id: 1,
