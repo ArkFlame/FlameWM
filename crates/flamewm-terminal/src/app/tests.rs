@@ -98,6 +98,9 @@ fn test_app() -> App {
         history: History::open(None, &[]),
         banner: false,
         window: (640, 384),
+        pending_window: None,
+        last_window_layout: None,
+        window_timer_at: None,
     };
     app.refresh_metrics();
     app.set_window(640, 384);

@@ -35,6 +35,19 @@ const UI: [&[u8]; 3] = [
 const _: () = assert!(UI.len() == flamewm_terminal::pool::TIERS.len());
 const DEFAULT_WINDOW: (u32, u32) = (880, 540);
 
+/// Swaps the window's document when the pool tier the layout now needs differs from the one shown. Shared by the
+/// configure path and the wake path, which both lay out the window (see `App::window_resized`).
+macro_rules! sync_tier {
+    ($app:expr, $document:expr, $shown:expr) => {
+        if $app.pool_tier != $shown.get() {
+            // A replacement document starts with no projection: every node is written again.
+            $shown.set($app.pool_tier);
+            $document.replace_document(decode_document(UI[$shown.get()])?);
+            $app.ui = Default::default();
+        }
+    };
+}
+
 pub fn main() {
     let mut arguments = std::env::args().skip(1);
     if arguments.next().as_deref() == Some("--flamefetch-shell") {
@@ -173,9 +186,10 @@ fn run() -> Result<(), String> {
         launch
     };
     app.open_tab(launch)?;
-    let mut tier = app.pool_tier;
+    // The pool tier the window's document was built with. Both loop callbacks swap the document when a layout needs another.
+    let tier = Rc::new(std::cell::Cell::new(app.pool_tier));
     // Files dragged onto the window are pasted at the prompt (see `drop_target`).
-    let mut doc = decode_document(UI[tier])?.with_file_drop_target();
+    let mut doc = decode_document(UI[tier.get()])?.with_file_drop_target();
     if let Some(spec) = backdrop {
         doc = doc.with_window_backdrop(spec);
     }
@@ -183,6 +197,8 @@ fn run() -> Result<(), String> {
     let app = Rc::new(RefCell::new(app));
     let event_app = Rc::clone(&app);
     let wake_app = Rc::clone(&app);
+    let event_tier = Rc::clone(&tier);
+    let wake_tier = Rc::clone(&tier);
     let fd = reader.as_raw_fd();
     // Output keeps parsing while the window is fully obscured, but nothing it changes can be seen, so the frame is
     // projected once when the window is uncovered instead of on every burst.
@@ -257,21 +273,12 @@ fn run() -> Result<(), String> {
                     pressed
                 }
                 UiControllerEvent::Resized { width, height } => {
-                    // A configure that keeps the size moves nothing, so it asks for no frame.
-                    let resized = app.set_window(*width, *height);
-                    if app.pool_tier != tier {
-                        // A replacement document starts with no projection: every node is written again.
-                        tier = app.pool_tier;
-                        document.replace_document(decode_document(UI[tier])?);
-                        app.ui = Default::default();
-                    }
-                    resized
+                    // A configure that keeps the size moves nothing, so it asks for no frame. A held size lays out
+                    // from the wake path once per frame, which also projects it.
+                    app.window_resized(*width, *height)
                 }
                 UiControllerEvent::Drag(drag) => app.drag(drag),
-                UiControllerEvent::FocusLost => {
-                    app.focus_lost();
-                    true
-                }
+                UiControllerEvent::FocusLost => app.focus_lost(),
                 UiControllerEvent::Visibility { obscured } => {
                     let shown = !*obscured;
                     let was = event_visible.replace(shown);
@@ -281,6 +288,9 @@ fn run() -> Result<(), String> {
                     shown && !was
                 }
             };
+            // Keys, font and tab changes can move the pool tier through `set_window` too, so every event checks it
+            // before the frame is projected into the document.
+            sync_tier!(app, document, event_tier);
             if changed && event_visible.get() {
                 app.project(document)
             } else {
@@ -306,6 +316,9 @@ fn run() -> Result<(), String> {
                 ));
             }
             let _wake = flamewm_profiler::start("terminal.wake");
+            // A held window size lays out here once a frame has passed; the timer from `window_resized` wakes this path.
+            let window_changed = app.flush_window_layout();
+            sync_tier!(app, document, wake_tier);
             // ARK extractions that finished since the last wake are pasted here, on the UI thread.
             let drops_changed = app.poll_ark_drops();
             let mut backlog = wake_backlog.borrow_mut();
@@ -313,7 +326,7 @@ fn run() -> Result<(), String> {
                 &mut app,
                 &mut backlog,
                 &events,
-                settings_changed || drops_changed,
+                settings_changed || drops_changed || window_changed,
                 |app| {
                     if !wake_visible.get() {
                         return Ok(());

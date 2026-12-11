@@ -22,6 +22,7 @@ use crate::pool::Pool;
 use crate::pool::TIERS;
 use crate::pty::Launch;
 use crate::pty::PtySize;
+use crate::session::FRAME;
 use crate::session::Session;
 use crate::session::SessionEvent;
 use crate::settings::SettingsView;
@@ -36,10 +37,11 @@ use crate::view::RunCache;
 use crate::view::Span;
 use flamewm_api::settings::SettingsSnapshot;
 use std::collections::HashMap;
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Cell pitch as a fraction of the font size for the bundled monospace face (advance and line height).
 const CELL_WIDTH_RATIO: f32 = 0.6;
@@ -180,6 +182,12 @@ pub struct App {
     banner: bool,
     /// Window size in logical px, as last reported by the window. Grid and PTY size follow it.
     window: (u32, u32),
+    /// Latest size the window reported that is not laid out yet. A drag fills it many times per frame.
+    pending_window: Option<(u32, u32)>,
+    /// When the window was last laid out. `None` until the first configure after map, which lays out at once.
+    last_window_layout: Option<Instant>,
+    /// Deadline of the one-shot timer that wakes the loop to lay out a held size. `None` when none was started.
+    window_timer_at: Option<Instant>,
 }
 
 impl App {
@@ -243,6 +251,9 @@ impl App {
             history: History::open_default(),
             banner: false,
             window,
+            pending_window: None,
+            last_window_layout: None,
+            window_timer_at: None,
         };
         app.refresh_metrics();
         app.set_window(window.0, window.1);
@@ -302,6 +313,83 @@ impl App {
         }
         self.relayout();
         resized
+    }
+
+    /// Takes a size the window reported. A drag sends many configures per frame, so the latest size is kept and laid out
+    /// at most once per `FRAME`; a timer wakes the loop when the frame ends, so the final size is laid out within one
+    /// frame of the burst ending. The first configure after map, and any configure a frame after the last layout, lays
+    /// out at once. Returns whether the layout changed now: a held size returns `false` and is laid out by
+    /// `flush_window_layout`.
+    pub fn window_resized(&mut self, width: u32, height: u32) -> bool {
+        self.pending_window = Some((width, height));
+        match self.window_layout_wait(Instant::now()) {
+            None => self.layout_pending_window(),
+            Some(wait) => {
+                if self.arm_window_timer(wait) {
+                    false
+                } else {
+                    self.layout_pending_window()
+                }
+            }
+        }
+    }
+
+    /// Lays out a held window size once a frame has passed since the last layout. Runs on every wake, so the timer
+    /// armed by `window_resized` lands here. Returns whether the layout changed.
+    pub fn flush_window_layout(&mut self) -> bool {
+        if self.pending_window.is_none() {
+            return false;
+        }
+        match self.window_layout_wait(Instant::now()) {
+            None => self.layout_pending_window(),
+            Some(wait) => {
+                if self.arm_window_timer(wait) {
+                    false
+                } else {
+                    self.layout_pending_window()
+                }
+            }
+        }
+    }
+
+    /// Time until the next window layout may run, or `None` when one may run now.
+    fn window_layout_wait(&self, now: Instant) -> Option<Duration> {
+        let last = self.last_window_layout?;
+        (last + FRAME)
+            .checked_duration_since(now)
+            .filter(|wait| !wait.is_zero())
+    }
+
+    /// Lays out the held size, if any. Returns whether the layout changed.
+    fn layout_pending_window(&mut self) -> bool {
+        let Some((width, height)) = self.pending_window.take() else {
+            return false;
+        };
+        self.last_window_layout = Some(Instant::now());
+        self.set_window(width, height)
+    }
+
+    /// Starts a one-shot timer that writes the wake byte after `wait`, unless a timer already fires at or after that
+    /// point. Returns `false` when no timer could start, so the caller lays out now instead of holding the size.
+    fn arm_window_timer(&mut self, wait: Duration) -> bool {
+        let now = Instant::now();
+        if self.window_timer_at.is_some_and(|at| at > now) {
+            return true;
+        }
+        let Ok(mut wake) = self.wake.try_clone() else {
+            return false;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("flamewm-terminal-resize".into())
+            .spawn(move || {
+                std::thread::sleep(wait);
+                let _ = wake.write_all(&[1]);
+            });
+        if spawned.is_err() {
+            return false;
+        }
+        self.window_timer_at = Some(now + wait);
+        true
     }
 
     /// PTY size for a pane of `cols` x `rows` cells.

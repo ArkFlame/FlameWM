@@ -91,7 +91,11 @@ pub(crate) fn refresh_after_change(
     document: &mut impl UiDocumentAccess,
     state: &mut DesktopState,
 ) -> Result<(), String> {
-    state.widgets.sample();
+    // Covered: a sampler read would be wasted, since arm and sync both stay off until uncover,
+    // and the resume path samples once itself.
+    if !state.widgets.obscured {
+        state.widgets.sample();
+    }
     state.widgets.arm(Instant::now());
     state.widgets.persist();
     sync_widgets(document, state)
