@@ -38,3 +38,8 @@ rubber.rs: ensure_capable_at caches only definitive replies (true kept; false re
 
 ## render-x11 redraw gating (agent aa73cc8d6654c19ac) UNBUILT
 event_loop.rs: drag Motion no longer force-marks input repaint; non-drag Motion repaints only on hover-node change (motion_needs_repaint + test); fire_node bool (true on any actioned node = dispatch, not visible change) no longer drives repaint. damage_plan.rs: scale!=1.0 stays Full, documented (region path is opt-in FLAMEWM_RENDER_REGION=1 anyway). OPEN: per-motion Hover dispatch kept (consumers: desktop events.rs:61-73 convert wheel, terminal/pointer.rs, explorer main.rs:620, task-manager app.rs:606, dock.rs:734); needs per-node position-hover flag. RISK: handler mutating non-document state without revision bump would skip repaint; verify with menu hover + slider drag frames.
+
+## Cadence G1/G2 (agent a20826e8c2cc90d1a) UNBUILT, opt-in FLAMEWM_EARLY_CALLBACK=1 (default OFF)
+sync.rs: early_callback_enabled, flip_capped_budget (until_flip-2ms, floor 2ms, 250 ms max), rate-limited log, render_budget(until_flip), 3 tests. events.rs: send_frame_callbacks_with + send_frame_callbacks_at_vblank (streak step on a copy). mod.rs: on_vblank sends owed callbacks before paint; budget cap at render call site. G4 not a bug (closures already pass the window's own output).
+RISKS: more commits/period => CPU up on fast clients; hidden windows answered each vblank (1 s throttle); cursor frame each vblank; 2 ms wait can defer more on slow GPU. Compile risks: DrmEventTime::Monotonic(Duration), &mut->& coercions, WindowId: Clone, rustfmt widths.
+NEXT (needs builds lifted): cargo fmt/test, A/B capture flag on/off reading frame timing; also hold: drm/mod.rs ~2424 and ~3316 reset_state sites still lack cancel_fence_watch.
