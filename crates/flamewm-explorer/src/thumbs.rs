@@ -693,6 +693,12 @@ impl Thumbnails {
         true
     }
 
+    /// Forgets a finished decode without caching it (a covered window holds no pixels). The key leaves
+    /// `pending`, so a visible row requests it again on uncover.
+    pub fn discard(&mut self, key: &ThumbKey) {
+        self.pending.remove(key);
+    }
+
     /// Starts a full projection pass. Jobs still waiting in `queue` came from earlier passes; the pass
     /// re-requests every row it shows, so jobs whose row left the view are dropped (those rows never
     /// decode) and their keys leave `pending`, which lets a visible row request them again.
@@ -842,6 +848,12 @@ impl HiddenCache {
             return None;
         }
         self.hidden_since?.checked_add(HIDDEN_CACHE_GRACE)
+    }
+
+    /// True once the grace has dropped the cache for the current covered period. Cleared by an uncover.
+    #[must_use]
+    pub fn is_dropped(&self) -> bool {
+        self.dropped
     }
 
     /// True once the window has been hidden for the whole grace and the cache is still held.
