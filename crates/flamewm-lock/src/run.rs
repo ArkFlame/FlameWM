@@ -224,6 +224,8 @@ fn lock_on(
         ui_shown_wanted: true,
         ui_visibility_dirty: false,
         display_on_pending: false,
+        display_retry_last: None,
+        display_retry_at: None,
         username: username.to_string(),
         outcome_tx,
         outcome_rx,
@@ -240,6 +242,7 @@ fn lock_on(
     lock.frame_pacer.attach(reactor.owned_wake_deadline());
     lock.saver_deadline = Some(reactor.owned_wake_deadline());
     lock.arm_saver_deadline(Instant::now());
+    lock.display_retry_at = Some(reactor.owned_wake_deadline());
     watch_control_signals(&mut reactor, control_signals);
     let key_fd = session.borrow().fd();
     // Set once a genuine (non-synthetic) XI2 raw event has been read this session. Only observed
@@ -427,6 +430,10 @@ struct LockLoop {
     ui_visibility_dirty: bool,
     /// Set when waking a dead display; the next tick retries DPMS on.
     display_on_pending: bool,
+    /// Monotonic time of the last DPMS-on attempt; `None` (never tried, or reset by input) is due at once.
+    display_retry_last: Option<Instant>,
+    /// Reactor slot that wakes the loop for the next DPMS-on attempt; see `settle_display`.
+    display_retry_at: Option<WakeDeadline>,
     username: String,
     outcome_tx: Sender<Outcome>,
     outcome_rx: Receiver<Outcome>,

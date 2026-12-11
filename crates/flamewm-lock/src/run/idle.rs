@@ -41,6 +41,9 @@ impl LockLoop {
                 if self.frames.take().is_some() {
                     self.restore_background(runtime);
                 }
+                // A DPMS-on retry left from an earlier wake must not undo this intended power-off.
+                self.display_on_pending = false;
+                self.set_display_retry_deadline(None);
                 // Fail open on the display only: a refused DPMS call leaves the screen on, still locked.
                 self.session.borrow_mut().set_display_power(false);
             }
@@ -65,19 +68,37 @@ impl LockLoop {
             .is_some_and(|at| now >= at)
     }
 
-    /// Retries DPMS on until the server accepts it; a refused call is logged, never fatal.
-    pub(super) fn settle_display(&mut self) {
+    /// Retries DPMS on until the server accepts it. While the server refuses, attempts are spaced by
+    /// [`DISPLAY_RETRY_INTERVAL`]: the reactor deadline is armed for the next attempt, and every
+    /// attempt consumes it, so a refused display never turns every reactor cycle into a full turn.
+    /// A refused call is logged once, never fatal.
+    pub(super) fn settle_display(&mut self, now: Instant) {
         if !self.display_on_pending {
+            self.set_display_retry_deadline(None);
             return;
         }
+        if !display_retry_due(self.display_retry_last, now) {
+            self.set_display_retry_deadline(display_retry_deadline(self.display_retry_last));
+            return;
+        }
+        self.display_retry_last = Some(now);
+        self.set_display_retry_deadline(None);
         if self.session.borrow_mut().set_display_power(true) {
             self.display_on_pending = false;
         } else {
-            // Retried on every turn while refused; report the first refusal only, not one line per turn.
+            // Report the first refusal only, not one line per attempt.
             static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if WARNED.set(()).is_ok() {
-                eprintln!("flamewm-lock: display power on refused, retrying next turn");
+                eprintln!("flamewm-lock: display power on refused, retrying every 250 ms");
             }
+            self.set_display_retry_deadline(display_retry_deadline(self.display_retry_last));
+        }
+    }
+
+    /// Points the reactor's DPMS retry deadline at `at`; `None` clears it. No-op before the reactor exists.
+    pub(super) fn set_display_retry_deadline(&self, at: Option<Instant>) {
+        if let Some(deadline) = self.display_retry_at.as_ref() {
+            deadline.set(at);
         }
     }
 
@@ -173,5 +194,52 @@ impl LockLoop {
         if self.background_stale {
             self.restore_background(runtime);
         }
+    }
+}
+
+/// Spacing between DPMS-on attempts while the server keeps refusing them.
+pub(super) const DISPLAY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether a DPMS-on attempt may run at `now`. `None` (never tried, or reset by input) is due at once.
+#[must_use]
+pub(super) fn display_retry_due(last_attempt: Option<Instant>, now: Instant) -> bool {
+    last_attempt.is_none_or(|last| now.saturating_duration_since(last) >= DISPLAY_RETRY_INTERVAL)
+}
+
+/// Reactor deadline for the attempt after `last_attempt`; `None` when no attempt has run yet.
+#[must_use]
+pub(super) fn display_retry_deadline(last_attempt: Option<Instant>) -> Option<Instant> {
+    last_attempt.map(|last| last + DISPLAY_RETRY_INTERVAL)
+}
+
+#[cfg(test)]
+mod display_retry_tests {
+    use super::*;
+
+    #[test]
+    fn first_attempt_and_input_reset_are_due_at_once() {
+        assert!(display_retry_due(None, Instant::now()));
+    }
+
+    #[test]
+    fn refused_attempts_are_spaced_by_the_interval() {
+        let last = Instant::now();
+        assert!(!display_retry_due(Some(last), last));
+        assert!(!display_retry_due(
+            Some(last),
+            last + DISPLAY_RETRY_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(display_retry_due(Some(last), last + DISPLAY_RETRY_INTERVAL));
+        assert!(display_retry_due(Some(last), last + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn deadline_is_the_next_due_instant() {
+        let last = Instant::now();
+        assert_eq!(display_retry_deadline(None), None);
+        let at = display_retry_deadline(Some(last)).expect("deadline after an attempt");
+        assert_eq!(at, last + DISPLAY_RETRY_INTERVAL);
+        // Waking exactly at the deadline must find the attempt due, or the reactor would idle past it.
+        assert!(display_retry_due(Some(last), at));
     }
 }

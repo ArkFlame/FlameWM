@@ -6,6 +6,9 @@ impl LockLoop {
     /// Records input for the screensaver. `true` when it woke the screen: the input
     /// of this turn is consumed and must not reach the password or the power row.
     pub(super) fn wake(&mut self, runtime: &mut SurfaceRuntime) -> bool {
+        // Real input ends any DPMS retry backoff: the settle step of this same turn tries at once.
+        // Reset before the saver check, since input on a visible screen returns early below.
+        self.display_retry_last = None;
         let before = self.saver.phase();
         if !self.saver.input() {
             return false;

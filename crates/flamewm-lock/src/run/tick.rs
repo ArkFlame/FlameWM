@@ -45,7 +45,7 @@ impl LockLoop {
             clock: self.clock_due.replace(false),
             safety: self.safety_due.replace(false),
             saver: self.saver_due(now),
-            pending: self.pending_work(),
+            pending: self.pending_work(now),
         };
         if work.is_noop() {
             // Keep `last_tick`: the next full turn folds this idle span into `elapsed`.
@@ -130,6 +130,10 @@ impl LockLoop {
         }
         if self.unlocked {
             self.frame_pacer.set_running(false);
+            // Unlock returns before settle_display, so a DPMS retry left armed here would
+            // stay past-due in the reactor (zero-timeout dispatch) with no consumer.
+            self.display_on_pending = false;
+            self.set_display_retry_deadline(None);
             self.destroy_surfaces(runtime)?;
             // The surfaces and their copied pixels are gone; release the decoded source rasters
             // so the lock process does not keep them alive in its static caches after unlock.
@@ -140,7 +144,7 @@ impl LockLoop {
         if !verdicts.is_empty() {
             self.apply_visibility(verdicts, now);
         }
-        self.settle_display();
+        self.settle_display(now);
         self.sync_ui_visibility(runtime);
         // A refused restore keeps the Ribbons frame up; retried here, never while Ribbons runs.
         if self.saver.phase() != Phase::RibbonsActive {
@@ -166,8 +170,9 @@ impl LockLoop {
         Ok(())
     }
 
-    /// Cheap, side-effect-free state that must be handled on the next full turn.
-    fn pending_work(&self) -> bool {
+    /// Cheap, side-effect-free state that must be handled on the next full turn. A refused DPMS-on
+    /// counts only once its retry is due; until then the reactor deadline wakes the loop.
+    fn pending_work(&self, now: Instant) -> bool {
         let keys = self.keys.borrow();
         let clicks = self.clicks.borrow();
         let control = self.control_signals.borrow();
@@ -180,7 +185,8 @@ impl LockLoop {
             || !self.visibility_inbox.borrow().is_empty()
             || self.pending_auth_success
             || self.background_stale
-            || self.display_on_pending
+            || (self.display_on_pending
+                && super::idle::display_retry_due(self.display_retry_last, now))
             || self.ui_visibility_dirty
             || self.live_typography_dirty
             || self.live_background_dirty
