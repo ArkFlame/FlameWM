@@ -3,6 +3,7 @@
 //!
 //! Spans the whole lock surface (the root window), which covers every `RandR` output.
 //! Per-output independent ribbons are not implemented.
+use std::sync::Arc;
 use std::time::Instant;
 
 use flamewm_ribbons::{Config, Quality, Rasterizer, Rect, Ribbons};
@@ -22,12 +23,15 @@ pub struct RibbonFrames {
     width: u32,
     height: u32,
     started: Instant,
-    /// Reused render target. `render_rgba` overwrites every output pixel, so the raster never
-    /// needs a fresh zero-filled allocation per frame. The handoff is a clone because
-    /// `document::set_background` consumes the image's `Vec<u8>` (via `image_rgba8` ->
-    /// `replace_rgba8` -> `replace_image_for_node`); the scratch itself cannot be transferred.
-    scratch: Vec<u8>,
+    /// Render targets reused across frames (ping-pong). A slot is reused only when its strong
+    /// count is 1, i.e. the pool is the sole owner: every frame handed to a caller is still
+    /// readable by that caller, and `Arc::make_mut` clones instead of writing if it is shared.
+    /// `render_rgba` overwrites every output pixel, so a reused slot never needs zero-filling.
+    pool: Vec<Arc<Vec<u8>>>,
 }
+
+/// Source name the lock background image is registered under.
+pub const SOURCE: &str = "lock-ribbons";
 
 impl RibbonFrames {
     #[must_use]
@@ -54,24 +58,43 @@ impl RibbonFrames {
             width,
             height,
             started: now,
-            scratch: vec![0u8; width as usize * height as usize * 4],
+            pool: vec![Arc::new(vec![0u8; width as usize * height as usize * 4])],
         }
     }
 
-    /// Renders the animation at `now` as an opaque RGBA image of the lock surface size.
-    pub fn frame(&mut self, now: Instant) -> RuntimeImage {
+    /// Renders the animation at `now` into a pooled buffer and returns it shared. No pixel copy
+    /// is made: the caller holds an `Arc` to the pooled buffer, and the buffer is rendered into
+    /// again only after the caller has dropped its handle. Pair with
+    /// `RuntimeDocument::replace_image_for_node_shared` (via `image_rgba8_shared`) so the document
+    /// keeps the same allocation instead of copying it.
+    pub fn frame_shared(&mut self, now: Instant) -> Arc<Vec<u8>> {
         let t = now.saturating_duration_since(self.started).as_secs_f64();
         self.ribbons.step_to(t);
-        self.rasterizer
-            .render_rgba(&self.ribbons, &mut self.scratch);
+        let len = self.width as usize * self.height as usize * 4;
+        let slot = match self.pool.iter().position(|buf| Arc::strong_count(buf) == 1) {
+            Some(slot) => slot,
+            None => {
+                self.pool.push(Arc::new(Vec::new()));
+                self.pool.len() - 1
+            }
+        };
+        // Sole owner: `make_mut` returns the buffer in place. Only a shared slot would be cloned,
+        // and the slot selection above rules that out, so no held frame is ever written to.
+        let buf = Arc::make_mut(&mut self.pool[slot]);
+        buf.resize(len, 0);
+        self.rasterizer.render_rgba(&self.ribbons, buf);
+        Arc::clone(&self.pool[slot])
+    }
+
+    /// Renders the animation at `now` as an opaque RGBA image of the lock surface size.
+    /// Owned-buffer form for `RuntimeImage` consumers: one copy out of the pooled raster.
+    pub fn frame(&mut self, now: Instant) -> RuntimeImage {
+        let pixels = Vec::clone(&self.frame_shared(now));
         RuntimeImage {
-            source: "lock-ribbons".to_string(),
+            source: SOURCE.to_string(),
             width: self.width,
             height: self.height,
-            // `set_background` owns the Vec, so the reusable raster is copied into a separate
-            // handoff buffer. Only one copy is made, and no raster is zero-filled or allocated
-            // again while the surface size stays the same.
-            pixels: self.scratch.clone(),
+            pixels,
         }
     }
 }
@@ -175,28 +198,58 @@ mod tests {
 
     /// The render target is allocated once and reused for every frame; a 30 fps screensaver must
     /// not allocate or zero-fill a full-surface raster each tick.
+    /// Frames the caller drops before the next tick reuse one raster: no new allocation per frame.
     #[test]
-    fn the_scratch_raster_is_reused_across_frames() {
+    fn the_raster_pool_is_reused_across_frames() {
         let now = Instant::now();
         let mut frames = RibbonFrames::new(160, 90, &saver(), now);
-        let scratch = frames.scratch.as_ptr();
-        let capacity = frames.scratch.capacity();
+        let slot = Arc::as_ptr(&frames.pool[0]);
         for secs in [1u64, 2, 3, 4, 5, 10, 20] {
-            let image = frames.frame(now + Duration::from_secs(secs));
-            assert_eq!(image.pixels.len(), 160 * 90 * 4);
-            assert_eq!(frames.scratch.as_ptr(), scratch, "scratch was reallocated");
-            assert_eq!(frames.scratch.capacity(), capacity, "scratch grew");
+            let image = frames.frame_shared(now + Duration::from_secs(secs));
+            assert_eq!(image.len(), 160 * 90 * 4);
+            drop(image);
+            assert_eq!(frames.pool.len(), 1, "pool grew");
+            assert_eq!(Arc::as_ptr(&frames.pool[0]), slot, "raster was reallocated");
         }
     }
 
-    /// `set_background` consumes the handed-off `Vec<u8>`, so the image must own its own pixels;
-    /// mutating it cannot corrupt the screensaver's reusable scratch for the next frame.
+    /// Pixels from the shared path are byte-identical to the owned path at the same instant.
     #[test]
-    fn the_handoff_image_does_not_alias_the_scratch() {
+    fn shared_and_owned_frames_are_identical() {
+        let now = Instant::now();
+        let mut shared = RibbonFrames::new(160, 90, &saver(), now);
+        let mut owned = RibbonFrames::new(160, 90, &saver(), now);
+        for secs in [1u64, 2, 7, 40] {
+            let at = now + Duration::from_secs(secs);
+            let a = shared.frame_shared(at);
+            let b = owned.frame(at);
+            assert_eq!(*a, b.pixels, "frame at {secs}s differs");
+        }
+    }
+
+    /// A frame the caller still holds is never rendered over, even after later ticks.
+    #[test]
+    fn a_held_frame_is_never_overwritten() {
+        let now = Instant::now();
+        let mut frames = RibbonFrames::new(160, 90, &saver(), now);
+        let held = frames.frame_shared(now + Duration::from_secs(1));
+        let snapshot = Vec::clone(&held);
+        let later = frames.frame_shared(now + Duration::from_secs(9));
+        assert!(
+            !Arc::ptr_eq(&held, &later),
+            "held frame's buffer was reused"
+        );
+        assert_eq!(*held, snapshot, "held frame changed under the caller");
+        assert_ne!(*later, snapshot, "ribbons must animate between frames");
+    }
+
+    /// The owned `frame()` output does not alias the pool, so mutating it cannot change later frames.
+    #[test]
+    fn the_handoff_image_does_not_alias_the_pool() {
         let now = Instant::now();
         let mut frames = RibbonFrames::new(160, 90, &saver(), now);
         let first = frames.frame(now + Duration::from_secs(1));
-        assert_ne!(first.pixels.as_ptr(), frames.scratch.as_ptr());
+        assert_ne!(first.pixels.as_ptr(), frames.pool[0].as_ptr());
         let mut mutated = first;
         mutated.pixels.fill(0);
         let second = frames.frame(now + Duration::from_secs(2));
