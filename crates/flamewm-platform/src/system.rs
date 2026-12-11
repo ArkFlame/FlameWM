@@ -104,6 +104,13 @@ impl SystemService {
         &self.snapshot
     }
 
+    /// Change counter of the whole snapshot. It moves only when a stored field changes, so a
+    /// caller can skip a deep copy of the snapshot while the revision it last saw still holds.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.snapshot.revision
+    }
+
     pub fn update_network(&mut self, update: NetworkSnapshot) -> bool {
         if update.generation < self.snapshot.network.generation {
             return false;
@@ -239,14 +246,15 @@ impl SystemService {
             }
             _ => {}
         }
-        let snapshot = self.snapshot.clone();
+        // Resolve the handler before copying the snapshot: the copy deep-clones every
+        // String and Vec in the state, so it must not run when no provider can consume it.
         let Some(handler) = self.action_handler.as_mut() else {
             return Err(FlameError::new(
                 ErrorCode::Unsupported,
                 "system action provider is unavailable",
             ));
         };
-        handler(action, snapshot)
+        handler(action, self.snapshot.clone())
     }
 
     /// Applies a media key to the default output sink through `perform_action`,

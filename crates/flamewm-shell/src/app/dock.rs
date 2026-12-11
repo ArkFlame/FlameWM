@@ -89,8 +89,10 @@ pub(crate) struct DockStage {
     layout_cache: Option<DockLayoutCache>,
 }
 
-/// Inputs that can change the dock layout or frame. Deliberately excludes the menu open state:
-/// pointer motion with the menu open reuses the cached layout instead of rebuilding it.
+/// Inputs that can change the dock layout or frame. Deliberately excludes the menu open state
+/// and the hovered slot: pointer motion with the menu open reuses the cached layout instead of
+/// rebuilding it, and a hover change only rewrites the two hovered icon nodes
+/// (`set_dock_hover_scale`), so it never invalidates the layout or frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DockLayoutKey {
     /// Settings revision and whether a snapshot was present.
@@ -101,8 +103,6 @@ struct DockLayoutKey {
     output: (i32, i32, i32, i32, u16),
     /// Auto-hide animation state: eased offset bits and whether it is fully hidden.
     autohide: (u32, bool),
-    /// Hovered slot, whose scale is projected from the cached frame.
-    hover: Option<usize>,
 }
 
 /// Last layout and frame computed for one `DockLayoutKey`.
@@ -308,7 +308,6 @@ mod dock_layout_key_tests {
             catalog: Some(3),
             output: (0, 0, 1920, 1080, 100),
             autohide: (0, false),
-            hover: None,
         }
     }
 
@@ -361,13 +360,6 @@ mod dock_layout_key_tests {
             base,
             DockLayoutKey {
                 autohide: (1, false),
-                ..base
-            }
-        );
-        assert_ne!(
-            base,
-            DockLayoutKey {
-                hover: Some(2),
                 ..base
             }
         );
@@ -529,7 +521,6 @@ impl ShellLoop {
                 output.shell_scale_percent,
             ),
             autohide: autohide_key(self.dock_stage.autohide),
-            hover: self.dock_hover,
         };
         // Windows are not in the key: a changed window domain bypasses the cache instead of
         // fingerprinting the whole list. The entry is dropped on a bypass so a later call with

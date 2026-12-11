@@ -66,6 +66,18 @@ impl Service {
     /// The host borrow is released before the signal is emitted, so a D-Bus callback cannot see a
     /// half-updated host through a re-entrant read.
     pub(super) fn publish_system(&self) {
+        // The last published revision is the cached snapshot's own revision, so an unchanged system
+        // state returns before the snapshot is deep-cloned. `restore_on_error` keeps this in step:
+        // a failed send restores the previous snapshot and therefore its previous revision.
+        let host_revision = self.host.borrow().system_revision();
+        let published_revision = self
+            .published_system
+            .borrow()
+            .as_ref()
+            .map(|published| published.revision);
+        if published_revision == Some(host_revision) {
+            return;
+        }
         let snapshot = self.host.borrow().system_snapshot();
         let Some((snapshot, before)) =
             replace_if_changed(&mut self.published_system.borrow_mut(), snapshot)

@@ -379,7 +379,20 @@ impl SurfaceController {
         })
     }
 
+    /// Reactor wait for the slide/overlay loop. Wakes at [`FRAME_INTERVAL`] while a transition is
+    /// still running, and immediately (zero wait) when a transition on a live surface has reached
+    /// its end, so `advance_motion` lands it on this cycle instead of after an unrelated event.
+    /// Settled entries on surfaces that no longer exist never wake the loop. When nothing runs the
+    /// reactor blocks with no timer.
     pub(super) fn motion_frame_timeout(&self) -> Option<Duration> {
-        motion_frame_wait(!self.slides.is_empty())
+        let now = Instant::now();
+        let landing_due = self
+            .surfaces
+            .keys()
+            .any(|id| self.slides.finished(id.get(), now) == Some(true));
+        if landing_due {
+            return Some(Duration::ZERO);
+        }
+        motion_frame_wait(self.slides.next_deadline(now).is_some())
     }
 }

@@ -38,6 +38,29 @@ pub mod progress;
 /// Row widgets in the template. The list viewport decides how many of them are shown.
 pub const ROW_SLOTS: usize = 24;
 
+thread_local! {
+    static LOCAL_NOW: RefCell<Option<(std::time::Instant, chrono::DateTime<chrono::Local>)>>
+        = const { RefCell::new(None) };
+}
+/// Local time, read at most once per second per thread. `Local::now` resolves the time zone on every
+/// call, and the listing asks for it once per stale row; the labels only need the day, which a
+/// one-second-old reading gets right except in the same second as midnight.
+#[must_use]
+pub fn local_now() -> chrono::DateTime<chrono::Local> {
+    LOCAL_NOW.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let instant = std::time::Instant::now();
+        if let Some((taken, now)) = cell.as_ref()
+            && instant.duration_since(*taken) < std::time::Duration::from_secs(1)
+        {
+            return *now;
+        }
+        let now = chrono::Local::now();
+        *cell = Some((instant, now));
+        now
+    })
+}
+
 /// Window row shown by DOM list slot `slot`. The smooth-scroll glide keeps slot 0 as a buffer above
 /// the window, so slot k shows window row k-1. Paint and hit-testing both use this mapping.
 #[must_use] pub fn row_slot_index(origin: usize, slot: usize) -> isize {
@@ -79,7 +102,7 @@ impl Entry {
         flamewm_api::format::human_size(self.size)
     }
     #[must_use] pub fn modified_label(&self) -> String {
-        self.modified.map_or_else(|| "—".into(), |m| view::date_label(m, chrono::Local::now()))
+        self.modified.map_or_else(|| "—".into(), |m| view::date_label(m, local_now()))
     }
 }
 

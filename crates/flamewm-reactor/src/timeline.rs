@@ -226,10 +226,16 @@ impl<K: Copy> Timeline<K> {
             .retain(|(_, t)| now.saturating_duration_since(t.start) < t.duration);
     }
 
-    /// Time until the earliest active transition completes, or `None` when empty.
+    /// Time until the earliest still-running transition completes. Returns `None` when empty or
+    /// when every entry has already reached its end (finished entries are not pruned by this
+    /// call, so they must not read as a zero deadline that would spin the owning loop).
     #[must_use]
     pub fn next_deadline(&self, now: Instant) -> Option<Duration> {
-        self.transitions.iter().map(|(_, t)| t.remaining(now)).min()
+        self.transitions
+            .iter()
+            .map(|(_, t)| t.remaining(now))
+            .filter(|remaining| !remaining.is_zero())
+            .min()
     }
 
     /// Number of active transitions.
@@ -409,6 +415,42 @@ mod tests {
         );
         tl.prune(t0 + Duration::from_millis(200));
         assert_eq!(tl.next_deadline(t0 + Duration::from_millis(200)), None);
+    }
+
+    #[test]
+    fn finished_but_unpruned_entries_have_no_deadline() {
+        let t0 = base();
+        let mut tl = Timeline::new();
+        tl.start(1, Kind::Open, t0, 100, Easing::Linear);
+        let at = t0 + Duration::from_millis(150);
+        // Entry is past its end but still stored: it must not report a zero deadline.
+        assert_eq!(tl.len(), 1);
+        assert_eq!(tl.next_deadline(at), None);
+        assert_eq!(tl.finished(1, at), Some(true));
+    }
+
+    #[test]
+    fn next_deadline_ignores_finished_entries_when_others_run() {
+        let t0 = base();
+        let mut tl = Timeline::new();
+        tl.start(1, Kind::Open, t0, 100, Easing::Linear);
+        tl.start(2, Kind::Close, t0, 400, Easing::Linear);
+        let at = t0 + Duration::from_millis(150);
+        assert_eq!(tl.next_deadline(at), Some(Duration::from_millis(250)));
+        // Zero-duration entries are finished from the start and never a deadline.
+        tl.start(3, Kind::Open, at, 0, Easing::Linear);
+        assert_eq!(tl.next_deadline(at), Some(Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn next_deadline_matches_prune_boundary() {
+        let t0 = base();
+        let mut tl = Timeline::new();
+        tl.start(1, Kind::Open, t0, 100, Easing::Linear);
+        let edge = t0 + Duration::from_millis(100);
+        assert_eq!(tl.next_deadline(edge), None);
+        tl.prune(edge);
+        assert!(tl.is_empty());
     }
 
     #[test]

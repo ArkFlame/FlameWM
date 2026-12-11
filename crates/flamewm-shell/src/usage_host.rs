@@ -128,9 +128,11 @@ impl UsageHost {
                         .iter()
                         .any(|snapshot| matches!(snapshot.state, ProviderState::Ready(_)));
                     self.record_outcome(now, usable);
+                    // Typed comparison: a refetch that returns the same states is not a change, so the
+                    // card is not reprojected. The new snapshots are still stored (fresh `updated_at`).
+                    changed = !same_provider_states(&self.snapshots, &snapshots);
                     self.snapshots = snapshots;
                     self.inflight = None;
-                    changed = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -162,6 +164,15 @@ impl UsageHost {
             .clamp(USAGE_RETRY_MIN, USAGE_BACKOFF_CAP);
         self.retry_at = Some(now + delay);
     }
+}
+
+/// True when two fetch results carry the same provider states in the same order. `updated_at` is
+/// ignored: it changes on every fetch and the card only renders it at minute resolution.
+fn same_provider_states(a: &[ProviderSnapshot], b: &[ProviderSnapshot]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.provider == y.provider && x.state == y.state)
 }
 
 /// Production fetch on a worker thread: one request per enabled provider, bounded by the
@@ -309,6 +320,32 @@ mod tests {
         ));
         assert!(host.due(start + USAGE_REFRESH_INTERVAL));
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn identical_states_from_a_refetch_store_new_snapshots_without_a_change() {
+        let mut host = UsageHost::default();
+        let start = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        host.tick(start, |_| rx);
+        tx.send(vec![ProviderSnapshot {
+            provider: UsageProvider::Claude,
+            state: ProviderState::Ready(vec![]),
+            updated_at: Some(1),
+        }])
+        .unwrap();
+        assert!(host.tick(start, |_| panic!("inside interval")));
+        let later = start + USAGE_REFRESH_INTERVAL;
+        let (tx2, rx2) = mpsc::channel();
+        host.tick(later, |_| rx2);
+        tx2.send(vec![ProviderSnapshot {
+            provider: UsageProvider::Claude,
+            state: ProviderState::Ready(vec![]),
+            updated_at: Some(2),
+        }])
+        .unwrap();
+        assert!(!host.tick(later, |_| panic!("in flight")));
+        assert_eq!(host.snapshots[0].updated_at, Some(2));
     }
 
     #[test]

@@ -1382,11 +1382,21 @@ impl State {
             }
             return;
         }
-        // Not yet managed (decoration bound before the toplevel was mapped in the model).
-        toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(crate::state::decoration_mode_for(client_side));
+        // Not yet managed (decoration bound before the toplevel was mapped in the model). Only a real
+        // change to the pending mode, or a toplevel whose initial configure has not gone out yet,
+        // needs a configure; a repeated identical request would otherwise re-send an identical one.
+        let mode = crate::state::decoration_mode_for(client_side);
+        let changed = toplevel.with_pending_state(|state| {
+            if state.decoration_mode == Some(mode) {
+                false
+            } else {
+                state.decoration_mode = Some(mode);
+                true
+            }
         });
-        toplevel.send_configure();
+        if changed || !toplevel.is_initial_configure_sent() {
+            toplevel.send_configure();
+        }
     }
 }
 

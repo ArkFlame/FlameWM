@@ -346,10 +346,16 @@ const SOURCE_EXTENSIONS: [&str; 30] = [
     "json", "html", "md",
 ];
 
-fn extension_lower(path: &Path) -> Option<String> {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
+/// The raw extension, borrowed. Matching uses `eq_ignore_ascii_case`, which is the same test as
+/// lowercasing first, without allocating a copy per call (`file_icon` runs for every visible row).
+fn extension_of(path: &Path) -> Option<&str> {
+    path.extension().and_then(|e| e.to_str())
+}
+
+fn is_source_extension(ext: &str) -> bool {
+    SOURCE_EXTENSIONS
+        .iter()
+        .any(|source| source.eq_ignore_ascii_case(ext))
 }
 
 /// Row icon family: folder, pdf, source or generic file. Names match `ui/explorer/icons/row-*.svg`.
@@ -362,9 +368,9 @@ pub fn file_icon(entry: &Entry) -> &'static str {
     if entry.directory {
         return "folder";
     }
-    match extension_lower(&entry.path) {
-        Some(ext) if ext == "pdf" => "pdf",
-        Some(ext) if SOURCE_EXTENSIONS.contains(&ext.as_str()) => "source",
+    match extension_of(&entry.path) {
+        Some(ext) if ext.eq_ignore_ascii_case("pdf") => "pdf",
+        Some(ext) if is_source_extension(ext) => "source",
         _ => "file",
     }
 }
@@ -379,10 +385,10 @@ pub fn kind_name(entry: &Entry) -> String {
     if entry.symlink {
         return "Link".into();
     }
-    match extension_lower(&entry.path) {
-        Some(ext) if ext == "pdf" => "PDF Document".into(),
-        Some(ext) if ext == "desktop" => "Application".into(),
-        Some(ext) if SOURCE_EXTENSIONS.contains(&ext.as_str()) => "Source file".into(),
+    match extension_of(&entry.path) {
+        Some(ext) if ext.eq_ignore_ascii_case("pdf") => "PDF Document".into(),
+        Some(ext) if ext.eq_ignore_ascii_case("desktop") => "Application".into(),
+        Some(ext) if is_source_extension(ext) => "Source file".into(),
         Some(ext) => format!("{} File", ext.to_ascii_uppercase()),
         None => "File".into(),
     }

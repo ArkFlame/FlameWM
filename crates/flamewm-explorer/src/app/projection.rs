@@ -272,20 +272,10 @@ thread_local! {
     /// lookups per visible row per full projection, the largest per-row cost left in a scroll frame.
     static TYPE_ICON_SHOWN:RefCell<[Option<&'static str>;ROW_SLOTS]>=const { RefCell::new([None;ROW_SLOTS]) };
 }
-// Local date, refreshed at most once per second: `Local::now` resolves the time zone and the date is
-// only used to invalidate "Today"/"Yesterday" labels.
-thread_local! {
-    static TODAY:RefCell<Option<(Instant,chrono::NaiveDate)>>=const { RefCell::new(None) };
-}
+// Local date for the "Today"/"Yesterday" labels. Shares the once-per-second clock with the row labels
+// (`flamewm_explorer::local_now`), so one projection never resolves the time zone twice.
 fn today_cached()->chrono::NaiveDate {
-    TODAY.with(|cell|{
-        let mut cell=cell.borrow_mut();
-        let now=Instant::now();
-        if let Some((taken,day))=cell.as_ref() && now.duration_since(*taken)<Duration::from_secs(1) {return *day;}
-        let day=chrono::Local::now().date_naive();
-        *cell=Some((now,day));
-        day
-    })
+    flamewm_explorer::local_now().date_naive()
 }
 
 /// Labels for row `slot`, rebuilt only when its entry or the local date changes.

@@ -55,9 +55,26 @@ pub fn parse_chord(raw: &str) -> Option<Chord> {
 #[derive(Debug, Default)]
 pub struct Shortcuts {
     by_mods: HashMap<Mods, HashMap<String, String>>,
+    /// Lowercase keysym names keyed by keysym code. A keysym's name never changes, so each one is
+    /// formatted once instead of on every key press (see [`Shortcuts::intern_name`]).
+    names: HashMap<u32, String>,
 }
 
 impl Shortcuts {
+    /// Caches the lowercase name of keysym `code`, formatting it with `name` only on first use.
+    pub fn intern_name(&mut self, code: u32, name: impl FnOnce() -> String) {
+        self.names.entry(code).or_insert_with(|| {
+            let mut name = name();
+            name.make_ascii_lowercase();
+            name
+        });
+    }
+
+    /// Cached lowercase name of keysym `code`; empty when it was never interned.
+    pub fn name(&self, code: u32) -> &str {
+        self.names.get(&code).map_or("", String::as_str)
+    }
+
     pub fn from_bindings(bindings: &BTreeMap<String, KeyBinding>) -> Self {
         Self::from_chords(bindings.iter().filter_map(|(action, binding)| {
             let chord = parse_chord(binding.0.as_deref()?)?;
@@ -79,7 +96,10 @@ impl Shortcuts {
                 .entry(chord.key)
                 .or_insert(action);
         }
-        Self { by_mods }
+        Self {
+            by_mods,
+            names: HashMap::new(),
+        }
     }
 
     /// Action for an exact modifier+key match; `key` is the keysym name (any case).

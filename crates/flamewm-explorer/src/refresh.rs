@@ -204,6 +204,25 @@ pub fn reusable(fresh: &Entry, known: &Entry) -> bool {
     !fresh.symlink && !known.symlink && !known.facts_pending && fresh.directory == known.directory
 }
 
+/// Whether a fresh listing would paint exactly what the shown one paints: same rows in the same order,
+/// with the same name, kind, size, time and lock badge. A burst that changes nothing visible (a write
+/// that leaves size and time equal, an attribute touch) then skips the repaint and the row rebuild.
+/// Pairwise on purpose: the order is part of what is shown.
+#[must_use]
+pub fn listing_unchanged(shown: &[Entry], fresh: &[Entry]) -> bool {
+    shown.len() == fresh.len()
+        && shown.iter().zip(fresh).all(|(a, b)| {
+            a.path == b.path
+                && a.name == b.name
+                && a.directory == b.directory
+                && a.symlink == b.symlink
+                && a.size == b.size
+                && a.modified == b.modified
+                && a.locked == b.locked
+                && a.facts_pending == b.facts_pending
+        })
+}
+
 /// Most entry names one refresh may re-stat by name. Past this (or any overflow, invalidation, or
 /// name that is not UTF-8) the change set is unknown and the rotating window bounds staleness.
 pub const MAX_CHANGED_NAMES: usize = 256;

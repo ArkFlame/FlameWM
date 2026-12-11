@@ -503,7 +503,7 @@ impl State {
             });
             return false;
         }
-        let shortcuts = std::mem::take(&mut self.shortcuts);
+        let mut shortcuts = std::mem::take(&mut self.shortcuts);
         // Read before the input call: `pressed_keys` locks smithay's keyboard mutex, which the filter
         // closure already holds. Only needed while a swallow is pending.
         let held_before = key_state == KeyState::Pressed
@@ -519,9 +519,8 @@ impl State {
             |state, mods, handle| {
                 // Super is recognised by keysym code, so the common release and every forwarded
                 // key allocate no keysym name. Names are only built on the press path below.
-                let raw_code = handle
-                    .raw_latin_sym_or_raw_current_sym()
-                    .map(|sym| sym.raw());
+                let raw_sym = handle.raw_latin_sym_or_raw_current_sym();
+                let raw_code = raw_sym.as_ref().map(|sym| sym.raw());
                 let modified_code = handle.modified_sym().raw();
                 let is_super =
                     raw_code.is_some_and(is_super_keysym) || is_super_keysym(modified_code);
@@ -583,23 +582,27 @@ impl State {
                     // Unshifted symbol first: `Ctrl+Alt` is level 3 on several layouts, where
                     // `modified_sym` names a different keysym than the chord (or no single keysym).
                     // Lowercase in place: the lookup needs lowercase names only.
-                    let mut raw = handle
-                        .raw_latin_sym_or_raw_current_sym()
-                        .map_or_else(String::new, xkb::keysym_get_name);
-                    raw.make_ascii_lowercase();
-                    // The modified name is built only when it can differ from the raw one; on an
-                    // unshifted, unmodified key both keysyms are equal and the second String is skipped.
-                    let modified_owned: String;
-                    let modified: &str = if modified_name_needed(raw_code, modified_code) {
-                        let mut name = xkb::keysym_get_name(handle.modified_sym());
-                        name.make_ascii_lowercase();
-                        modified_owned = name;
-                        &modified_owned
+                    // Names come from the keysym-name cache in `shortcuts`: a keysym's name never
+                    // changes, so it is formatted once, not on every press (no String per key).
+                    if let Some(sym) = raw_sym {
+                        shortcuts.intern_name(sym.raw(), move || xkb::keysym_get_name(sym));
+                    }
+                    // The modified name is looked up only when it can differ from the raw one; on an
+                    // unshifted, unmodified key both keysyms are equal and the lookup is skipped.
+                    let need_modified = modified_name_needed(raw_code, modified_code);
+                    if need_modified {
+                        shortcuts.intern_name(modified_code, || {
+                            xkb::keysym_get_name(handle.modified_sym())
+                        });
+                    }
+                    let raw_name = raw_code.map_or("", |code| shortcuts.name(code));
+                    let modified = if need_modified {
+                        shortcuts.name(modified_code)
                     } else {
-                        &raw
+                        raw_name
                     };
                     let mods = mods_of(mods);
-                    let found = name_candidates(&raw, modified)
+                    let found = name_candidates(raw_name, modified)
                         .find_map(|name| shortcuts.action_for(mods, name))
                         .map(str::to_owned);
                     return match found {

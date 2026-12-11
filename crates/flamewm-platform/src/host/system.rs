@@ -6,6 +6,12 @@ impl<E: EnginePorts> PlatformHost<E> {
         self.system.snapshot().clone()
     }
 
+    /// Revision of the system state without copying it; pair with `system_snapshot` only when it moved.
+    #[must_use]
+    pub fn system_revision(&self) -> u64 {
+        self.system.revision()
+    }
+
     pub fn set_system_action_handler(&mut self, handler: SystemActionHandler) {
         self.system.set_action_handler(handler);
     }
