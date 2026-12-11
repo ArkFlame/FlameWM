@@ -3241,7 +3241,11 @@ impl Drm {
                                 }
                                 let (decision, waited) =
                                     frame_sync_wait(&result, already_waited, budget);
-                                cadence_diag::record_draw(paint_elapsed, waited.saturating_sub(already_waited), || refresh_interval(&out.output));
+                                cadence_diag::record_draw(
+                                    paint_elapsed,
+                                    waited.saturating_sub(already_waited),
+                                    || refresh_interval(&out.output),
+                                );
                                 match decision {
                                     SyncWait::Wait => {
                                         // Read after the bounded wait: a signaled frame carries no in-fence.
@@ -3261,7 +3265,9 @@ impl Drm {
                                             let queued_ns =
                                                 flip_clock_now_ns(out, Instant::now()).unwrap_or(0);
                                             out.pending_frames.note_queued(queued_ns);
-                                            cadence_diag::on_queued();
+                                            cadence_diag::on_queued(index, render_started, || {
+                                                refresh_interval(&out.output)
+                                            });
                                             queued.push(u32::from(out.crtc));
                                             crate::pointer_stats::bump(
                                                 crate::pointer_stats::Event::FrameQueued,
@@ -3605,7 +3611,11 @@ impl Drm {
         let Some(index) = self.surfaces.iter().position(|out| out.crtc == crtc) else {
             return;
         };
-        cadence_diag::on_vblank(vblank.map(|m| m.sequence));
+        // C4 lost: read before `apply_vblank` below, so the flip state is the one this vblank met.
+        cadence_diag::on_vblank(vblank.map(|m| m.sequence), || {
+            let out = &self.surfaces[index];
+            out.flips.is_empty() && (out.frames.dirty || out.frames.needs_retry)
+        });
         // Every vblank (and a failed submission, which carries no sequence) clears the tracker, so a
         // skipped paint is re-armed by the retry debt set in `draw_pass`. Bookkeeping only when off.
         self.surfaces[index].pending_frames.note_vblank(vblank.map(|m| m.sequence));
@@ -3665,6 +3675,11 @@ impl Drm {
         match disposition {
             VblankDisposition::Presented => {
                 cadence_diag::on_presented(vblank.map(|m| m.sequence));
+                // C7: kernel vblank stamp to this handler, the skew the handler adds to the flip clock.
+                cadence_diag::note_kernel_stamp(|| match vblank.map(|m| m.time) {
+                    Some(DrmEventTime::Monotonic(time)) => Some(time),
+                    _ => None,
+                });
                 let presented_ts =
                     feed_frame_clock(&mut self.surfaces[index], vblank, Instant::now());
                 // Only the flip that completed retires the watchdog and restarts the stall count.

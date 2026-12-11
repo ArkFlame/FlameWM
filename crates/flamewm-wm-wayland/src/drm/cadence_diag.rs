@@ -15,6 +15,9 @@ use crate::state::FrameDecision;
 /// Vblanks between summary lines.
 pub(crate) const SUMMARY_VBLANKS: u64 = 300;
 
+/// Outputs tracked for queue-gap spacing. An output past this index is counted but not spaced.
+pub(crate) const OUTPUT_SLOTS: usize = 8;
+
 /// `FLAMEWM_CADENCE_DIAG=1` turns the counters on. Read once per process.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -59,6 +62,17 @@ pub(crate) fn phase_bucket(ms: f64) -> usize {
     }
 }
 
+/// C6: true when two queue calls on one output are at least 1.5 vblank periods apart
+/// (`gap >= 1.5 * period`, integer form). An unknown (zero) period is never a gap.
+pub(crate) fn is_double_gap(gap_us: u64, period_us: u64) -> bool {
+    period_us > 0 && gap_us.saturating_mul(2) >= period_us.saturating_mul(3)
+}
+
+/// Whole microseconds of `duration`, saturating at `u64::MAX`.
+pub(crate) fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
 /// Pure counter set. `ZERO` is const so the global can start empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Counters {
@@ -79,6 +93,17 @@ pub(crate) struct Counters {
     pub c4_queued: u64,
     /// C5 per output per paint pass: `[Draw, Deferred, CallbackOnly, Idle]`.
     pub c5: [u64; 4],
+    /// Lost vblanks: no flip in flight when the vblank arrived, and the output was dirty or owed a retry.
+    pub c4_lost: u64,
+    /// Paint start to `queue_frame` latency in microseconds: last, max and count of the window.
+    pub c5_qlat_last_us: u64,
+    pub c5_qlat_max_us: u64,
+    pub c5_qlat_n: u64,
+    /// Queue calls on one output spaced at least 1.5 vblank periods apart.
+    pub c6_gap2: u64,
+    /// Kernel vblank timestamp to handler time in microseconds: last and max of the window.
+    pub c7_skew_last_us: u64,
+    pub c7_skew_max_us: u64,
 }
 
 impl Counters {
@@ -93,6 +118,13 @@ impl Counters {
         c4_requests: 0,
         c4_queued: 0,
         c5: [0; 4],
+        c4_lost: 0,
+        c5_qlat_last_us: 0,
+        c5_qlat_max_us: 0,
+        c5_qlat_n: 0,
+        c6_gap2: 0,
+        c7_skew_last_us: 0,
+        c7_skew_max_us: 0,
     };
 
     /// Counts one vblank. Returns true when this vblank closes a summary window.
@@ -131,6 +163,27 @@ impl Counters {
         }
     }
 
+    pub(crate) fn record_lost(&mut self) {
+        self.c4_lost += 1;
+    }
+
+    pub(crate) fn record_queue_latency(&mut self, us: u64) {
+        self.c5_qlat_last_us = us;
+        self.c5_qlat_max_us = self.c5_qlat_max_us.max(us);
+        self.c5_qlat_n += 1;
+    }
+
+    pub(crate) fn record_gap(&mut self, double: bool) {
+        if double {
+            self.c6_gap2 += 1;
+        }
+    }
+
+    pub(crate) fn record_skew(&mut self, us: u64) {
+        self.c7_skew_last_us = us;
+        self.c7_skew_max_us = self.c7_skew_max_us.max(us);
+    }
+
     pub(crate) fn record_plan(&mut self, decision: FrameDecision) {
         let slot = match decision {
             FrameDecision::Draw => 0,
@@ -148,7 +201,9 @@ impl Counters {
              c2_ratio[<.5,<.9,<1,<1.5,>=1.5]={} c2_draws={} \
              c3_phase[0-1,1-4,4-8,8+]={} c3_suppressed={} \
              c4_phase[0-1,1-4,4-8,8+]={} c4_requests={} c4_queued={} \
-             c5[draw,deferred,callback,idle]={}",
+             c5[draw,deferred,callback,idle]={} c4_lost={} \
+             c5_qlat_last_us={} c5_qlat_max_us={} c5_qlat_n={} \
+             c6_gap2={} c7_skew_last_us={} c7_skew_max_us={}",
             self.vblanks,
             list(&self.c1),
             list(&self.c2),
@@ -159,6 +214,13 @@ impl Counters {
             self.c4_requests,
             self.c4_queued,
             list(&self.c5),
+            self.c4_lost,
+            self.c5_qlat_last_us,
+            self.c5_qlat_max_us,
+            self.c5_qlat_n,
+            self.c6_gap2,
+            self.c7_skew_last_us,
+            self.c7_skew_max_us,
         )
     }
 }
@@ -178,6 +240,8 @@ struct Shared {
     last_seq: Option<u32>,
     queued_seq: Option<u32>,
     in_flight: u32,
+    /// Last `queue_frame` instant per output slot, for C6 spacing. Survives summary windows.
+    last_queue: [Option<Instant>; OUTPUT_SLOTS],
 }
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
@@ -186,6 +250,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     last_seq: None,
     queued_seq: None,
     in_flight: 0,
+    last_queue: [None; OUTPUT_SLOTS],
 });
 
 fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
@@ -199,8 +264,10 @@ fn phase_ms(shared: &Shared) -> Option<f64> {
         .map(|at| at.elapsed().as_secs_f64() * 1000.0)
 }
 
-/// Called at the top of every vblank. Prints and resets the window when it closes.
-pub(crate) fn on_vblank(seq: Option<u32>) {
+/// Called at the top of every vblank, before the flip state is applied. `lost` is evaluated only
+/// when enabled and reports "no flip in flight and the output is dirty or owed a retry" (C4 lost).
+/// Prints and resets the window when it closes.
+pub(crate) fn on_vblank(seq: Option<u32>, lost: impl FnOnce() -> bool) {
     if !enabled() {
         return;
     }
@@ -208,6 +275,9 @@ pub(crate) fn on_vblank(seq: Option<u32>) {
         shared.last_vblank = Some(Instant::now());
         if seq.is_some() {
             shared.last_seq = seq;
+        }
+        if lost() {
+            shared.counters.record_lost();
         }
         if shared.counters.record_vblank() {
             let line = shared.counters.summary_line();
@@ -222,15 +292,43 @@ pub(crate) fn on_vblank(seq: Option<u32>) {
     }
 }
 
-/// Called when an atomic commit is queued (C1 start).
-pub(crate) fn on_queued() {
+/// Called when an atomic commit is queued (C1 start). `started` is this pass's paint start (C5
+/// latency), `slot` the output index for C6 spacing, `period` the output's refresh interval (read
+/// only when enabled).
+pub(crate) fn on_queued(slot: usize, started: Instant, period: impl FnOnce() -> Duration) {
     if !enabled() {
         return;
     }
+    let period_us = micros(period());
     with(|shared| {
+        let now = Instant::now();
         shared.queued_seq = shared.last_seq;
         shared.in_flight += 1;
+        shared
+            .counters
+            .record_queue_latency(micros(now.saturating_duration_since(started)));
+        if let Some(last) = shared.last_queue.get_mut(slot) {
+            if let Some(prev) = last.replace(now) {
+                let gap = micros(now.saturating_duration_since(prev));
+                shared.counters.record_gap(is_double_gap(gap, period_us));
+            }
+        }
     });
+}
+
+/// C7: handler time minus the kernel's `CLOCK_MONOTONIC` vblank stamp. `kernel` is `None` for a
+/// realtime-stamped or missing timestamp, which is not counted. Read only when enabled.
+pub(crate) fn note_kernel_stamp(kernel: impl FnOnce() -> Option<Duration>) {
+    if !enabled() {
+        return;
+    }
+    let Some(kernel) = kernel() else {
+        return;
+    };
+    let now: Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
+        .now()
+        .into();
+    with(|shared| shared.counters.record_skew(micros(now.saturating_sub(kernel))));
 }
 
 /// Called when a queued flip is presented at vblank `seq` (C1 end).
@@ -392,6 +490,14 @@ mod tests {
             c4_requests: 3,
             c4_queued: 1,
             c5: [100, 20, 30, 40],
+            c4_lost: 4,
+            c5_qlat_last_us: 11,
+            c5_qlat_max_us: 12,
+            c5_qlat_n: 13,
+            c6_gap2: 14,
+            c7_skew_last_us: 15,
+            c7_skew_max_us: 16,
+            ..Counters::ZERO
         };
         assert_eq!(
             counters.summary_line(),
@@ -399,8 +505,44 @@ mod tests {
              c2_ratio[<.5,<.9,<1,<1.5,>=1.5]=0,1,2,3,4 c2_draws=10 \
              c3_phase[0-1,1-4,4-8,8+]=5,6,7,8 c3_suppressed=9 \
              c4_phase[0-1,1-4,4-8,8+]=1,0,0,2 c4_requests=3 c4_queued=1 \
-             c5[draw,deferred,callback,idle]=100,20,30,40"
+             c5[draw,deferred,callback,idle]=100,20,30,40 c4_lost=4 \
+             c5_qlat_last_us=11 c5_qlat_max_us=12 c5_qlat_n=13 \
+             c6_gap2=14 c7_skew_last_us=15 c7_skew_max_us=16"
         );
+    }
+
+    #[test]
+    fn double_gap_is_one_and_a_half_periods_or_more() {
+        // 1.5 * 16000 us = 24000 us.
+        assert!(is_double_gap(24_000, 16_000));
+        assert!(is_double_gap(48_000, 16_000));
+        assert!(!is_double_gap(23_999, 16_000));
+        assert!(!is_double_gap(16_000, 16_000));
+        // Unknown period is never a gap.
+        assert!(!is_double_gap(u64::MAX, 0));
+    }
+
+    #[test]
+    fn window_fields_reset_and_track_max_and_last() {
+        let mut counters = Counters::ZERO;
+        counters.record_lost();
+        counters.record_queue_latency(900);
+        counters.record_queue_latency(400);
+        counters.record_gap(true);
+        counters.record_gap(false);
+        counters.record_skew(70);
+        counters.record_skew(30);
+        assert_eq!(counters.c4_lost, 1);
+        assert_eq!((counters.c5_qlat_last_us, counters.c5_qlat_max_us), (400, 900));
+        assert_eq!(counters.c5_qlat_n, 2);
+        assert_eq!(counters.c6_gap2, 1);
+        assert_eq!((counters.c7_skew_last_us, counters.c7_skew_max_us), (30, 70));
+    }
+
+    #[test]
+    fn micros_saturates_instead_of_wrapping() {
+        assert_eq!(micros(Duration::from_millis(3)), 3_000);
+        assert_eq!(micros(Duration::MAX), u64::MAX);
     }
 
     #[test]
@@ -426,6 +568,7 @@ mod tests {
             last_seq: None,
             queued_seq: None,
             in_flight: 2,
+            last_queue: [None; OUTPUT_SLOTS],
         };
         retire_in_flight(&mut shared);
         assert_eq!(shared.in_flight, 1);
