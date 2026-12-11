@@ -367,3 +367,7 @@ launcher_icon/desktop_item_label borrow (no alloc), SlotInputs::matches allocati
 No X11 shortcut inhibitor exists (smithay Wayland protocol only; xwayland.rs has no inhibit/XGrab): XWayland games are NOT blocked by an inhibitor, so that residual is closed. keyboard.rs: AltReturnRoute::Registry added (non-toggle presses fall through to registry lookup; switcher/inhibitor still Forward; Toggle returns early); swallowed keycode re-inserted after dispatch when a focus change cleared it (release no longer orphaned). No default registry Alt+Return, no double fire.
 ## GS-3 (af2fc2624e9ddb3cd): gpu_failure.rs created, integration dispatched (afe0e3a6ee76f4df3).
 ## Dock (a0d783ac61422ff49): dock_icon_node_id table; catalog revision dispatched (a224f371e65b9ff61).
+
+## Widgets samples-only (a4458e8f2c4d27122) + dock catalog revision (a224f371e65b9ff61) UNBUILT
+desktop widgets/render.rs: samples-only branch (sample_slots/reads_samples), key_is_current split, clock/calendar fast path without widget clone; samples.rs count_cpus only while cpu_count==0; 3 tests. Proof obligation for first build: samples-only output == full path for sample slots. sample_key cheapening dispatched (a5918b66dd53388ed).
+applications app_catalog.rs: AtomicU64 revision bumped on replace + revision() + revision_refetch_needed (weak monotonic test); shell app/dock.rs dock_idle compares DockStage.catalog_revision, fetch only on change; shell dock.rs icon_node_id pub (bin crate cannot reach lib pub(crate)); table length MAX_SLOTS=24, 24..31 fall back to format!.
