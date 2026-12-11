@@ -33,7 +33,8 @@ impl LockLoop {
                     )
                 });
                 self.next_frame = now;
-                self.frame_pacer.set_running(true);
+                // An obscured window gets no frames; the uncover path starts the cadence again.
+                self.frame_pacer.set_running(!self.obscured);
             }
             Phase::DisplayOff => {
                 self.frame_pacer.set_running(false);
@@ -80,11 +81,28 @@ impl LockLoop {
         }
     }
 
+    /// Records whether the lock window is fully obscured. While obscured the frame cadence is
+    /// parked: the reactor gets no frame wake and no frame is rendered into a hidden window. The
+    /// screensaver phase timers are unaffected, so DisplayOff still arrives on schedule. On uncover
+    /// the next frame is due at once, so the first frame after the uncover is a catch-up frame.
+    pub(super) fn set_obscured(&mut self, obscured: bool, now: Instant) {
+        if self.obscured == obscured {
+            return;
+        }
+        self.obscured = obscured;
+        if obscured {
+            self.frame_pacer.set_running(false);
+        } else if self.saver.phase() == Phase::RibbonsActive && self.frames.is_some() {
+            self.next_frame = now;
+            self.frame_pacer.set_running(true);
+        }
+    }
+
     /// Renders the next Ribbons frame into the background when one is due.
     /// A failed frame keeps the previous background; `next_frame` already moved on, so the
     /// next due frame retries.
     pub(super) fn animate(&mut self, runtime: &mut SurfaceRuntime, now: Instant) {
-        if self.saver.phase() != Phase::RibbonsActive || now < self.next_frame {
+        if self.obscured || self.saver.phase() != Phase::RibbonsActive || now < self.next_frame {
             return;
         }
         let Some(frames) = self.frames.as_mut() else {

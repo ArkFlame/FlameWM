@@ -18,7 +18,7 @@ use flamewm_control_dbus::{ControlSignal, ControlSignalClient};
 use flamewm_reactor::{FdAction, Reactor, ReactorHandle, WakeDeadline};
 use flamewm_ui_x11::{
     ActionPhase, RuntimeImage, SurfaceConfig, SurfaceHandle, SurfaceInputMode, SurfaceRole,
-    SurfaceRuntime, UiBackendError, run_surface_runtime_with_reactor_access,
+    SurfaceRuntime, UiBackendError, run_surface_runtime_with_reactor_access, surface_visibility,
 };
 
 use crate::document;
@@ -175,6 +175,7 @@ fn lock_on(
     let reactor_wakes = Rc::new(Cell::new(0));
     let clock_due = Rc::new(Cell::new(false));
     let safety_due = Rc::new(Cell::new(false));
+    let visibility_seen = Rc::new(Cell::new(None::<bool>));
     let mut lock = LockLoop {
         waker,
         surfaces,
@@ -206,6 +207,8 @@ fn lock_on(
         reactor_wakes: Rc::clone(&reactor_wakes),
         clock_due: Rc::clone(&clock_due),
         safety_due: Rc::clone(&safety_due),
+        visibility_seen: Rc::clone(&visibility_seen),
+        obscured: false,
         saver_deadline: None,
         wakes: WakeBookkeeping::default(),
         last_housekeeping: Instant::now(),
@@ -282,6 +285,12 @@ fn lock_on(
         runtime,
         &mut reactor,
         move |event, _runtime| {
+            // The window's VisibilityNotify verdict is server state, not user input: it must not
+            // wake a dark display or reset the idle clock. The next tick applies it.
+            if let Some(obscured) = surface_visibility(&event) {
+                visibility_seen.set(Some(obscured));
+                return Ok(());
+            }
             // Power icons, the confirm strip and the Other list are action nodes; only
             // a primary press means a click. Queued here, applied in the tick.
             input_wakes.set(input_wakes.get() + 1);
@@ -378,6 +387,10 @@ struct LockLoop {
     /// One-shot reactor deadline for the next screensaver phase change; set after the
     /// reactor exists. `None` means no phase change is pending.
     saver_deadline: Option<WakeDeadline>,
+    /// Latest VisibilityNotify verdict (`Some(true)` obscured) from the event callback, taken by the next tick.
+    visibility_seen: Rc<Cell<Option<bool>>>,
+    /// The lock window is fully obscured. Ribbons frames stop while it is set; see `set_obscured`.
+    obscured: bool,
     wakes: WakeBookkeeping,
     /// Last grab/stacking safety-net pass; see [`HOUSEKEEPING`].
     last_housekeeping: Instant,

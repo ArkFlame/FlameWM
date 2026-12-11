@@ -54,6 +54,7 @@ impl LockLoop {
         let input_wake = self.wakes.input_is_new(input_wakes);
         self.wakes.commit(input_wakes, reactor_wakes);
         self.last_tick = now;
+        let handles_before: Vec<_> = self.surfaces.iter().map(|surface| surface.handle).collect();
 
         if let Some((width, height)) = self.pending_root_geometry
             && self.refresh_root_geometry(runtime, width, height)
@@ -65,6 +66,14 @@ impl LockLoop {
             && let Some(snapshot) = self.pending_display_snapshot.take()
         {
             self.apply_display_snapshot(runtime, &snapshot);
+        }
+        // A rebuilt surface set is new windows whose visibility is not known yet. The old verdict
+        // described destroyed windows, so drop it; otherwise a latched "obscured" parks the
+        // Ribbons cadence on the new windows until some unrelated uncover arrives.
+        let handles_now: Vec<_> = self.surfaces.iter().map(|surface| surface.handle).collect();
+        if handles_now != handles_before {
+            self.visibility_seen.set(None);
+            self.set_obscured(false, now);
         }
         self.sync_live_settings(runtime);
 
@@ -126,6 +135,9 @@ impl LockLoop {
             crate::document::release_wallpaper_caches();
             return Ok(());
         }
+        if let Some(obscured) = self.visibility_seen.take() {
+            self.set_obscured(obscured, now);
+        }
         self.settle_display();
         self.sync_ui_visibility(runtime);
         // A refused restore keeps the Ribbons frame up; retried here, never while Ribbons runs.
@@ -163,6 +175,7 @@ impl LockLoop {
             || !control.is_empty()
             || self.pending_root_geometry.is_some()
             || self.pending_display_snapshot.is_some()
+            || self.visibility_seen.get().is_some()
             || self.pending_auth_success
             || self.background_stale
             || self.display_on_pending
