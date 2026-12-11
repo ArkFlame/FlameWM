@@ -290,18 +290,22 @@ impl<C: Connection> Wm<'_, C> {
             self.conn.unmap_window(state.frame)?;
             state.frame_mapped = false;
         }
-        // A window that left the current workspace cannot stay the EWMH active window,
-        // mirroring move_to_workspace. Its focus-restoration slot is cleared too.
-        if !visible && self.active == Some(client) {
-            self.active = None;
-            if let Some(slot) = self.workspace_focus.get_mut(current)
-                && *slot == Some(client)
-            {
-                *slot = None;
-            }
-            self.publish_active()?;
+        self.release_hidden_active(client, visible)
+    }
+
+    /// A window that left the current workspace cannot stay the EWMH active window. Its
+    /// focus-restoration slot is cleared too. A still-visible client is left alone.
+    fn release_hidden_active(&mut self, client: Window, visible: bool) -> Result<(), ReplyError> {
+        if visible || self.active != Some(client) {
+            return Ok(());
         }
-        Ok(())
+        self.active = None;
+        if let Some(slot) = self.workspace_focus.get_mut(self.current_workspace)
+            && *slot == Some(client)
+        {
+            *slot = None;
+        }
+        self.publish_active()
     }
 
     pub(super) fn move_to_workspace(
@@ -324,15 +328,7 @@ impl<C: Connection> Wm<'_, C> {
         // A window moved out of the active workspace cannot remain the
         // EWMH active window. Clear its old focus-restoration slot too, or
         // switching back can try to refocus a window that now lives elsewhere.
-        if !visible && self.active == Some(client) {
-            self.active = None;
-            if let Some(slot) = self.workspace_focus.get_mut(self.current_workspace)
-                && *slot == Some(client)
-            {
-                *slot = None;
-            }
-            self.publish_active()?;
-        }
+        self.release_hidden_active(client, visible)?;
         self.mark_windows();
         self.mark_workspaces();
         // A minimized window or a window moved between two inactive

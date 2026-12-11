@@ -286,16 +286,20 @@ impl<C: Connection> Wm<'_, C> {
         // bypasses the overlay (animations disabled, or the transition was skipped), the
         // cached capture is dead once the frame maps again, so release it here as well.
         self.minimized_captures.remove(client);
-        let frame = {
+        let (frame, visible) = {
             let Some(state) = self.clients.get_mut(&client) else {
                 return Ok(());
             };
             state.minimized = false;
-            state.frame_mapped = true;
-            state.frame
+            // A restored client on another workspace stays unmapped until a switch shows it.
+            let visible = state.visible_on(self.current_workspace);
+            state.frame_mapped = visible;
+            (state.frame, visible)
         };
         // Mapping the frame produces no UnmapNotify, so no ignore count is added here.
-        self.conn.map_window(frame)?;
+        if visible {
+            self.conn.map_window(frame)?;
+        }
         self.set_wm_state(client, WM_STATE_NORMAL)?;
         self.mark_windows();
         self.publish_window_state(client)?;

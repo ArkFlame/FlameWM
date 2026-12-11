@@ -576,6 +576,14 @@ impl<C: Connection> Wm<'_, C> {
         {
             return Ok(());
         }
+        // An unexpected unmap of the frame itself: the frame is no longer mapped, so the flag must
+        // say so or a later visibility pass would skip a map it needs.
+        if window != client_id
+            && let Some(state) = self.clients.get_mut(&client_id)
+            && state.frame == window
+        {
+            state.frame_mapped = false;
+        }
         self.cancel_open_for(client_id)?;
         if window == client_id {
             self.note_client_gone_for_desktop_mode();

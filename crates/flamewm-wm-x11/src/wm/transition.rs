@@ -175,6 +175,11 @@ impl<C: Connection> Wm<'_, C> {
     /// Maps a frame that a flight unmapped for its backdrop snapshot, recording the new state.
     fn map_frame_for_flight(&mut self, client: Window) -> Result<(), ReplyError> {
         if let Some(state) = self.clients.get_mut(&client) {
+            // A client moved off the current workspace mid-flight stays unmapped; the next
+            // workspace switch maps it through the normal visibility path.
+            if !state.visible_on(self.current_workspace) {
+                return Ok(());
+            }
             let frame = state.frame;
             state.frame_mapped = true;
             self.conn.map_window(frame)?;
@@ -197,7 +202,8 @@ impl<C: Connection> Wm<'_, C> {
                     let size = capture.argb.len();
                     self.minimized_captures.insert(client, capture, size);
                 }
-                self.commit_minimize(client, true)
+                // Unmaps the frame only if it is still mapped (a switch back may have remapped it).
+                self.commit_minimize(client, false)
             }
             Effect::Restore => {
                 self.commit_restore(client)?;
