@@ -156,3 +156,6 @@ gpu_select.rs log_once + copy_fallback_line/dmabuf_downgrade_line (+tests), devi
 
 ## Audio helper publish (a712a867fff1fa83b) UNBUILT
 session.rs set_volume/set_mute Ok arms publish backend.snapshot() via reconcile; tests updated/added (accepted_write_publishes..., mute test; key write then ack expects two identical entries). No dedupe (subscription publishes outside serve; duplicates identical).
+
+## Screencopy monotonic timestamp (a376da47e6b01a45b) UNBUILT
+screencopy.rs timestamp() uses smithay Clock<Monotonic> (like presentation_scale.rs); pure split_timestamp_nanos + test. Clock domain vs wlr-screencopy spec unverified (no XML local; matches wp_presentation stamps).
