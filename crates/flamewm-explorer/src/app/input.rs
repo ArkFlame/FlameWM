@@ -457,7 +457,7 @@ impl ExplorerApp {
                             self.clear_search();
                             *self.model.tab_mut()=candidate;
                             self.model.apply_listing(generation,&path,Ok(items),self.column_sort);
-                            if !view::is_sorted_by(&self.model.tab().entries,self.column_sort) {view::sort_entries(&mut self.model.tab_mut().entries,self.column_sort);}
+                            if !view::is_sorted_by(&self.model.tab().entries,self.column_sort) {self.model.tab_mut().sort_entries(self.column_sort);}
                             self.request_listing();
                         },
                         Err(error)=>{
@@ -480,7 +480,7 @@ impl ExplorerApp {
                     // The worker sorted in the display column order; re-sort here only when the user
                     // changed the column while this listing was being read.
                     let tab=self.model.tab_mut();
-                    if !view::is_sorted_by(&tab.entries,self.column_sort) {view::sort_entries(&mut tab.entries,self.column_sort);}
+                    if !view::is_sorted_by(&tab.entries,self.column_sort) {tab.sort_entries(self.column_sort);}
                 }
                 if let Some(kind)=refused && applied && path==*self.model.tab().path() && self.dialog.is_none() {
                     self.open_access_dialog(&path,kind,flamewm_explorer::access::Operation::Open);
@@ -501,7 +501,7 @@ impl ExplorerApp {
                     // Servers usually return rows already in order: the sortedness scan is O(n) where
                     // the unconditional sort was O(n log n) and ran again for every appended chunk.
                     let tab=self.model.tab_mut();
-                    if !view::is_sorted_by(&tab.entries,self.column_sort) {view::sort_entries(&mut tab.entries,self.column_sort);}
+                    if !view::is_sorted_by(&tab.entries,self.column_sort) {tab.sort_entries(self.column_sort);}
                 }
             },
             WorkerResult::RemoteDone{generation,path,failure}=>{

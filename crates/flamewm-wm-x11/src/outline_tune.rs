@@ -8,7 +8,7 @@
 //! byte for byte. This is an internal tool, not a product feature: no settings key, no UI.
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::UNIX_EPOCH;
 
 /// Environment variable naming the tune file.
@@ -98,12 +98,15 @@ fn state() -> MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Tune file named by the environment; `None` when unset or empty (no file is touched).
-fn env_path() -> Option<String> {
-    match std::env::var(ENV) {
+/// Tune file named by the environment, read once per process; `None` when unset or empty (no
+/// file is touched, and the lookup is a load of a `OnceLock`).
+fn env_path() -> Option<&'static str> {
+    static PATH: OnceLock<Option<String>> = OnceLock::new();
+    PATH.get_or_init(|| match std::env::var(ENV) {
         Ok(path) if !path.is_empty() => Some(path),
         _ => None,
-    }
+    })
+    .as_deref()
 }
 
 fn file_stamp(path: &Path) -> Option<(u128, u64)> {
@@ -125,30 +128,19 @@ pub(crate) fn current() -> OutlineTune {
     };
     let mut guard = state();
     let state = guard.get_or_insert_with(State::new);
-    state.sync(&path);
+    state.sync(path);
     state.tune
 }
 
 /// The overrides when they changed since the previous poll, so the event loop re-shapes and
-/// repaints once per edit instead of every tick. Clearing the variable also reports a change, so
-/// the settings values own the outline again.
+/// repaints once per edit instead of every tick. The variable is read once per process, so when
+/// it is unset this returns `None` without touching the state mutex or the file.
 #[must_use]
 pub(crate) fn poll() -> Option<OutlineTune> {
-    let path = env_path();
+    let path = env_path()?;
     let mut guard = state();
-    // Unset and never tuned: no state, no file, nothing to report.
-    if path.is_none()
-        && guard
-            .as_ref()
-            .is_none_or(|state| state.published == OutlineTune::default())
-    {
-        return None;
-    }
     let state = guard.get_or_insert_with(State::new);
-    match path {
-        Some(path) => state.sync(&path),
-        None => state.tune = OutlineTune::default(),
-    }
+    state.sync(path);
     if state.published == state.tune {
         return None;
     }

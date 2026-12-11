@@ -2,7 +2,7 @@
 //! Filesystem work must be performed by the worker; the UI thread only projects snapshots.
 #![cfg_attr(rustfmt, rustfmt::skip)]
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -209,8 +209,9 @@ pub fn list_directory(dir: &Path, show_hidden: bool, sort: SortBy) -> io::Result
     Ok(entries)
 }
 
-/// Case-insensitive substring test against a name. Both-ASCII input compares bytes in place, so a
-/// keystroke's filter pass allocates nothing; a non-ASCII name or needle folds both sides once.
+/// Case-insensitive substring test against a name. Both-ASCII input compares bytes in place. Any
+/// non-ASCII side folds character by character (the folding `search.rs` uses), so a filter pass
+/// allocates no lowercase copy of a name or of the needle.
 fn contains_lower(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() { return true; }
     if needle.is_ascii() && haystack.is_ascii() {
@@ -218,13 +219,27 @@ fn contains_lower(haystack: &str, needle: &str) -> bool {
             && haystack.as_bytes().windows(needle.len())
                 .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()));
     }
-    haystack.to_lowercase().contains(&needle.to_lowercase())
+    haystack.char_indices().any(|(at, _)| folded_starts_with(&haystack[at..], needle))
+}
+
+/// True when `text` starts with `prefix`, comparing both sides as lowercase character streams.
+fn folded_starts_with(text: &str, prefix: &str) -> bool {
+    let mut folded = text.chars().flat_map(char::to_lowercase);
+    prefix.chars().flat_map(char::to_lowercase).all(|wanted| folded.next() == Some(wanted))
 }
 
 /// Filter match against `entry.name`, case-insensitive in `query` without allocating per call.
 fn entry_matches(entry: &Entry, query: &str) -> bool {
     contains_lower(&entry.name, query)
 }
+
+/// Filtered row indexes into `Tab::entries` for one listing revision and one query, in list order.
+#[derive(Clone, Debug)]
+struct FilterIndex { revision: u64, query: String, rows: Vec<usize> }
+
+/// Row index of each path for one listing revision. Built on first lookup after a mutation.
+#[derive(Clone, Debug)]
+struct PathIndex { revision: u64, rows: HashMap<PathBuf, usize> }
 
 #[derive(Clone, Debug)]
 pub struct Tab {
@@ -243,10 +258,11 @@ pub struct Tab {
     streaming: bool,
     /// Bumped by every entries mutation; with the query it keys `filter_cache`.
     revision: u64,
-    filter_cache: RefCell<Option<(u64, String, usize)>>,
+    filter_cache: RefCell<Option<FilterIndex>>,
+    path_index: RefCell<Option<PathIndex>>,
 }
 impl Tab {
-    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, revision:0, filter_cache:RefCell::new(None) } }
+    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, revision:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None) } }
     /// Navigation candidate: history and cursor only. A full `Clone` copies the current listing
     /// (100k `Entry` values on a large folder) before `visit` clears it again.
     #[must_use] pub fn clone_for_navigation(&self) -> Self {
@@ -400,13 +416,18 @@ impl Tab {
     }
     /// Filtered rows starting at the scroll offset, at most `rows` of them.
     pub fn visible_window(&self, rows: usize) -> Vec<&Entry> {
-        let start=self.window_start(rows);
-        // No active query (the normal case): slice the listing instead of filtering from row 0.
+        self.visible_slice(self.window_start(rows), rows)
+    }
+    /// Filtered rows from filtered position `start`, at most `take` of them. With a query the
+    /// position is read from the cached match index, so a scroll never re-tests the rows above it.
+    pub fn visible_slice(&self, start: usize, take: usize) -> Vec<&Entry> {
+        // No active query (the normal case): slice the listing directly.
         if self.search.is_empty() {
-            let take=rows.min(self.entries.len().saturating_sub(start));
-            return self.entries[start..start+take].iter().collect();
+            return self.entries.get(start..).unwrap_or_default().iter().take(take).collect();
         }
-        self.visible().skip(start).take(rows).collect()
+        self.with_matches(|rows| {
+            rows.iter().skip(start).take(take).filter_map(|&row| self.entries.get(row)).collect()
+        })
     }
     /// Scroll offset clamped to the filtered list, so a shorter list never shows blank space.
     pub fn window_start(&self, rows: usize) -> usize {
@@ -425,7 +446,8 @@ impl Tab {
     pub fn visible_nth(&self, index:usize) -> Option<&Entry> {
         // Without a query every row is visible, so the nth filtered row is the nth entry.
         if self.search.is_empty() {return self.entries.get(index);}
-        self.visible().nth(index)
+        let row=self.with_matches(|rows|rows.get(index).copied())?;
+        self.entries.get(row)
     }
     /// Typeahead over the filtered listing: index of the first visible row, starting at `from` and
     /// wrapping, whose name starts with `prefix` case-insensitively. Walks the filter in place, so a
@@ -433,20 +455,56 @@ impl Tab {
     #[must_use] pub fn typeahead_match(&self,prefix:&str,from:usize) -> Option<usize> {
         crate::view::typeahead_match_iter(self.visible().map(|entry|entry.name.as_str()),self.filtered_count(),prefix,from)
     }
+    /// Position of `path` among the filtered rows: one path lookup, then a binary search of the
+    /// cached match index (ascending by construction), so a keystroke never walks the listing.
     pub fn visible_index_of(&self, path:&Path) -> Option<usize> {
-        if self.search.is_empty() {return self.entries.iter().position(|entry|entry.path==path);}
-        self.visible().position(|entry| entry.path==path)
+        let row=self.entry_row_of(path)?;
+        if self.search.is_empty() {return Some(row);}
+        self.with_matches(|rows|rows.binary_search(&row).ok())
+    }
+    /// The listed row at `path`, if any. Reads the path index, never the whole listing.
+    pub fn entry_for_path(&self, path:&Path) -> Option<&Entry> {
+        self.entries.get(self.entry_row_of(path)?)
+    }
+    fn entry_row_of(&self, path:&Path) -> Option<usize> {
+        let mut slot=self.path_index.borrow_mut();
+        if !slot.as_ref().is_some_and(|index|index.revision==self.revision) {
+            let mut rows=HashMap::with_capacity(self.entries.len());
+            for (row,entry) in self.entries.iter().enumerate() {
+                rows.entry(entry.path.clone()).or_insert(row);
+            }
+            *slot=Some(PathIndex{revision:self.revision,rows});
+        }
+        slot.as_ref().and_then(|index|index.rows.get(path).copied())
     }
     pub fn filtered_count(&self) -> usize {
         // No query: every entry is a row, which keeps the count O(1) while a 100k-row listing is
         // still streaming in (each batch bumps the revision) and on every full projection.
         if self.search.is_empty() {return self.entries.len();}
-        // The cache key is the raw query; the match itself folds case, so no lowercase copy is made.
-        if let Some((revision,cached_query,count))=self.filter_cache.borrow().as_ref()
-            && *revision==self.revision && *cached_query==self.search {return *count;}
-        let count=self.entries.iter().filter(|entry| entry_matches(entry, &self.search)).count();
-        *self.filter_cache.borrow_mut()=Some((self.revision,self.search.clone(),count));
-        count
+        self.with_matches(|rows|rows.len())
+    }
+    /// Runs `f` over the filtered row indexes for the current revision and query. The index is
+    /// rebuilt whenever either differs: every listing mutation bumps `revision`, and the query is
+    /// compared in full, so a stale index is never read.
+    fn with_matches<R>(&self, f: impl FnOnce(&[usize]) -> R) -> R {
+        let mut slot=self.filter_cache.borrow_mut();
+        let fresh=slot.as_ref().is_some_and(|index|
+            index.revision==self.revision&&index.query==self.search);
+        if !fresh {
+            let rows=self.entries.iter().enumerate()
+                .filter(|(_,entry)|entry_matches(entry,&self.search)).map(|(row,_)|row).collect();
+            *slot=Some(FilterIndex{revision:self.revision,query:self.search.clone(),rows});
+        }
+        match slot.as_ref() {
+            Some(index)=>f(&index.rows),
+            None=>f(&[]),
+        }
+    }
+    /// Sorts the listing in the shared display order. Row positions move, so the revision is bumped
+    /// and every cached index (filter and path) is rebuilt on its next use.
+    pub fn sort_entries(&mut self, sort: view::ColumnSort) {
+        view::sort_entries(&mut self.entries, sort);
+        self.revision+=1;
     }
 }
 
@@ -745,7 +803,7 @@ pub fn places(home:&Path,unmounted:&[places::BlockDevice]) -> Vec<Place> {
     if let Ok(source)=fs::read_to_string(config.join("gtk-3.0/bookmarks")) {
         for line in source.lines().take(128) {
             let mut words=line.splitn(2,' ');
-            if let Some(path)=words.next().and_then(unescape_uri).filter(|p|p.is_dir()) {
+            if let Some(path)=words.next().and_then(unescape_uri).filter(|p|probe::is_dir(p)) {
                 let name=words.next().map_or_else(||path.file_name().unwrap_or_default().to_string_lossy().into_owned(), str::to_owned);
                 places.push(Place{name,path,removable:false,group:PlaceGroup::Pinned,icon:"folder",device:None});
             }
@@ -754,7 +812,7 @@ pub fn places(home:&Path,unmounted:&[places::BlockDevice]) -> Vec<Place> {
     // One mountinfo snapshot feeds both the removable and the network sections.
     let mountinfo=fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     for device in places::parse_mountinfo(&mountinfo) {
-        if device.mount_point.is_dir() {
+        if probe::is_dir(&device.mount_point) {
             let name=places::sanitize_label(&device.mount_point.file_name().unwrap_or_default().to_string_lossy());
             // Nameless mounts are not listed, matching Dolphin's sidebar.
             if name.is_empty() {continue;}
@@ -781,7 +839,7 @@ pub fn places(home:&Path,unmounted:&[places::BlockDevice]) -> Vec<Place> {
             }
             continue;
         }
-        if !mount.mount_point.is_dir() {continue;}
+        if !probe::is_dir(&mount.mount_point) {continue;}
         let name=places::sanitize_label(&mount.mount_point.file_name().unwrap_or_default().to_string_lossy());
         if !name.is_empty() {out.push(network_place(name,mount.mount_point));}
     }

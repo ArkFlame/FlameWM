@@ -174,6 +174,9 @@ struct LiveCache {
     damaged: Cell<bool>,
     /// Lock property value and when it was read; a PropertyNotify clears it for a fresh read.
     locked: Cell<Option<(Instant, bool)>>,
+    /// Published desktop frame and its atom; a PropertyNotify on the atom or a scene reset clears
+    /// the frame.
+    desktop_frame: crate::backdrop::DesktopFrameCache,
 }
 
 impl LiveCache {
@@ -523,8 +526,12 @@ fn classify_event(event: &XEvent, ctx: &ClassifyContext<'_>) -> (bool, bool) {
                 ctx.cache.invalidate_lock();
                 ctx.cache.note_damage();
                 (true, true)
-            } else if property.atom == ctx.desktop_atom && ctx.desktop_atom != 0 {
-                // The published pixmap may now hold different pixels.
+            } else if (property.atom == ctx.desktop_atom && ctx.desktop_atom != 0)
+                || ctx.cache.desktop_frame.is_desktop_atom(property.atom)
+            {
+                // The published pixmap may now hold different pixels; the cached frame (pixmap,
+                // origin) may be stale too.
+                ctx.cache.desktop_frame.invalidate();
                 ctx.cache.note_damage();
                 (true, true)
             } else {
@@ -662,6 +669,7 @@ impl LiveScene {
     pub(crate) fn forget_composed(&mut self) {
         forget_key(&mut self.last_small);
         self.clean = None;
+        self.cache.desktop_frame.invalidate();
     }
 
     /// Cached, TTL-bounded read of the lock property. `force` bypasses the TTL for the TOCTOU
@@ -918,7 +926,8 @@ impl LiveScene {
         factor: u32,
         size: (u32, u32),
     ) {
-        let Some(frame) = (unsafe { crate::backdrop::published_desktop_frame(display) }) else {
+        // SAFETY: live display per the caller contract.
+        let Some(frame) = (unsafe { self.cache.desktop_frame.get(display) }) else {
             return;
         };
         if self

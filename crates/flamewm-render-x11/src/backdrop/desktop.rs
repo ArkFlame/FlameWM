@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::Cell;
 
 /// Root property on which the desktop surface publishes its presented frame for in-process readers:
 /// `CARDINAL[6]` = backbuffer pixmap, window root `x`, `y` (two's complement), `width`, `height`,
@@ -43,6 +44,77 @@ pub(super) fn desktop_frame_from_words(words: &[u32]) -> Option<DesktopFrame> {
 pub(crate) unsafe fn published_desktop_frame(display: *mut Display) -> Option<DesktopFrame> {
     // SAFETY: live display per the contract.
     desktop_frame_from_words(&unsafe { root_cardinals(display, DESKTOP_FRAME_PROPERTY, 6) })
+}
+
+/// Interns [`DESKTOP_FRAME_PROPERTY`] without creating it; `0` while nothing publishes it yet.
+///
+/// # Safety
+///
+/// `display` must be live.
+pub(crate) unsafe fn desktop_frame_atom(display: *mut Display) -> Atom {
+    let Ok(name) = std::ffi::CString::new(DESKTOP_FRAME_PROPERTY) else {
+        return 0;
+    };
+    // SAFETY: live display per the contract; `only_if_exists` keeps the lookup from creating it.
+    unsafe { XInternAtom(display, name.as_ptr(), 1) }
+}
+
+/// The published desktop frame as last read from the root, plus the property's atom. A read
+/// hits the server only after an invalidation: a PropertyNotify on the atom
+/// ([`Self::is_desktop_atom`]) or a scene reset. An absent property is cached too, since
+/// publishing it sends that notify. Nothing is cached while the atom does not exist, so the
+/// first publish is always read.
+#[derive(Default)]
+pub(crate) struct DesktopFrameCache {
+    /// `0` until the atom exists on the server.
+    atom: Cell<Atom>,
+    /// Outer `None`: unknown, read again. Inner `None`: the property is absent.
+    frame: Cell<Option<Option<DesktopFrame>>>,
+}
+
+impl DesktopFrameCache {
+    /// Forgets the frame; the next [`Self::get`] reads the root again. The atom is kept.
+    pub(crate) fn invalidate(&self) {
+        self.frame.set(None);
+    }
+
+    /// Whether `atom` is the desktop frame property, once this cache has resolved its atom.
+    pub(crate) fn is_desktop_atom(&self, atom: Atom) -> bool {
+        atom != 0 && atom == self.atom.get()
+    }
+
+    /// The published desktop frame: the cached value, or a fresh read that is kept.
+    ///
+    /// # Safety
+    ///
+    /// `display` must be live.
+    pub(crate) unsafe fn get(&self, display: *mut Display) -> Option<DesktopFrame> {
+        cached_frame(&self.frame, || {
+            if self.atom.get() == 0 {
+                // SAFETY: live display per the contract.
+                self.atom.set(unsafe { desktop_frame_atom(display) });
+            }
+            let atom = self.atom.get();
+            // SAFETY: live display per the contract; `atom` is interned on it.
+            (atom != 0).then(|| {
+                desktop_frame_from_words(&unsafe { root_cardinals_by_atom(display, atom, 6) })
+            })
+        })
+    }
+}
+
+/// The value in `slot` when known, else the result of `read`, which is stored. `read` returns
+/// `None` when it could not resolve the property; that result is not stored.
+fn cached_frame(
+    slot: &Cell<Option<Option<DesktopFrame>>>,
+    read: impl FnOnce() -> Option<Option<DesktopFrame>>,
+) -> Option<DesktopFrame> {
+    if let Some(frame) = slot.get() {
+        return frame;
+    }
+    let frame = read()?;
+    slot.set(Some(frame));
+    frame
 }
 
 /// Root property on which the WM publishes the wallpaper layout the desktop draws:
@@ -102,6 +174,16 @@ pub(super) unsafe fn root_cardinals(
     if atom == 0 {
         return Vec::new();
     }
+    // SAFETY: live display per the contract; `atom` was just interned on it.
+    unsafe { root_cardinals_by_atom(display, atom, max_words) }
+}
+
+/// [`root_cardinals`] for an atom already interned on `display`.
+///
+/// # Safety
+///
+/// `display` must be live and `atom` must be interned on it.
+unsafe fn root_cardinals_by_atom(display: *mut Display, atom: Atom, max_words: usize) -> Vec<u32> {
     let root = unsafe { XRootWindow(display, XDefaultScreen(display)) };
     let (mut actual_type, mut actual_format, mut items, mut after) = (0, 0, 0, 0);
     let mut data: *mut u8 = std::ptr::null_mut();
@@ -308,4 +390,88 @@ pub(crate) fn wallpaper_canvas(
         root,
         spec.blur_percent,
     )
+}
+
+#[cfg(test)]
+mod frame_cache_tests {
+    use super::*;
+
+    fn frame() -> DesktopFrame {
+        desktop_frame_from_words(&[7, 0, 0, 1920, 1080, 3]).expect("well-formed frame")
+    }
+
+    #[test]
+    fn a_known_value_is_returned_without_a_read() {
+        let slot = Cell::new(Some(Some(frame())));
+        let reads = Cell::new(0);
+        let got = cached_frame(&slot, || {
+            reads.set(reads.get() + 1);
+            Some(None)
+        });
+        assert_eq!(got, Some(frame()));
+        assert_eq!(reads.get(), 0);
+    }
+
+    #[test]
+    fn an_unknown_slot_reads_once_and_keeps_the_value() {
+        let slot = Cell::new(None);
+        let reads = Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some(Some(frame()))
+        };
+        assert_eq!(cached_frame(&slot, read), Some(frame()));
+        assert_eq!(cached_frame(&slot, read), Some(frame()));
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn an_unresolved_atom_is_never_cached() {
+        let slot = Cell::new(None);
+        let reads = Cell::new(0);
+        for _ in 0..2 {
+            let got = cached_frame(&slot, || {
+                reads.set(reads.get() + 1);
+                None
+            });
+            assert_eq!(got, None);
+        }
+        assert_eq!(reads.get(), 2);
+        assert_eq!(slot.get(), None);
+    }
+
+    #[test]
+    fn an_absent_property_is_cached() {
+        let slot = Cell::new(None);
+        let reads = Cell::new(0);
+        for _ in 0..2 {
+            let got = cached_frame(&slot, || {
+                reads.set(reads.get() + 1);
+                Some(None)
+            });
+            assert_eq!(got, None);
+        }
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn invalidate_forces_a_fresh_read_and_keeps_the_atom() {
+        let cache = DesktopFrameCache::default();
+        cache.atom.set(42);
+        cache.frame.set(Some(Some(frame())));
+        cache.invalidate();
+        assert_eq!(cache.frame.get(), None);
+        assert_eq!(cache.atom.get(), 42);
+    }
+
+    #[test]
+    fn only_the_resolved_nonzero_atom_matches() {
+        let cache = DesktopFrameCache::default();
+        assert!(!cache.is_desktop_atom(0));
+        assert!(!cache.is_desktop_atom(42));
+        cache.atom.set(42);
+        assert!(cache.is_desktop_atom(42));
+        assert!(!cache.is_desktop_atom(0));
+        assert!(!cache.is_desktop_atom(41));
+    }
 }

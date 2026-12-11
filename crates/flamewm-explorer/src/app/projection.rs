@@ -407,11 +407,11 @@ impl ExplorerApp {
 
     /// Listed fact: the row at `path` is a folder. Reads the lister's row, never the filesystem.
     fn listed_is_dir(&self,path:&Path)->bool {
-        self.model.tab().entries.iter().any(|entry|entry.path==path && entry.directory)
+        self.model.tab().entry_for_path(path).is_some_and(|entry|entry.directory)
     }
     /// Listed fact: the row at `path` is not a folder (a file, or a symlink the fill has not resolved).
     fn listed_is_file(&self,path:&Path)->bool {
-        self.model.tab().entries.iter().any(|entry|entry.path==path && !entry.directory)
+        self.model.tab().entry_for_path(path).is_some_and(|entry|!entry.directory)
     }
 
     pub(crate) fn project(&self, doc:&mut impl UiDocumentAccess)->Result<(),String>{
@@ -743,7 +743,8 @@ impl ExplorerApp {
                 for (slot, entry) in tab.entries.get(first..).unwrap_or_default().iter().take(ROW_SLOTS).enumerate() { window[slot]=Some(entry); }
             },
             None=>{
-                for (slot, entry) in tab.visible().skip(first).take(ROW_SLOTS).enumerate() { window[slot]=Some(entry); }
+                let rows=tab.visible_slice(first, ROW_SLOTS);
+                for (slot, entry) in rows.into_iter().enumerate() { window[slot]=Some(entry); }
             },
         }
         // A full pass replaces the thumbnail requests, but only when the window it shows changed:

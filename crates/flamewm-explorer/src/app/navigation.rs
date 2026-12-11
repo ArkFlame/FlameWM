@@ -94,7 +94,7 @@ impl ExplorerApp {
 
     pub(crate) fn sort_by(&mut self,column:Column) {
         self.column_sort=self.column_sort.click(column);
-        view::sort_entries(&mut self.model.tab_mut().entries,self.column_sort);
+        self.model.tab_mut().sort_entries(self.column_sort);
     }
 
     /// Type-ahead moves the selection to the first visible name starting with the typed prefix.
