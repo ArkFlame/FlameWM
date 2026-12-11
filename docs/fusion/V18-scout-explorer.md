@@ -1,0 +1,7 @@
+# V18 scout: Explorer marquee vs desktop (static, UNVERIFIED; saved by the integrator from the scout's reply)
+
+- Desktop: `crates/flamewm-desktop/src/rubber.rs` live selection with a 128px bucket index; `diff_from_basis` (201-247) visits only touched buckets and no-ops on an equal rect (284-289). Compositor overlay `crates/flamewm-wm-wayland/src/marquee.rs` (134-200): ring only, exact old/new stroke damage, `Whole` when the basis is unknown.
+- Explorer: `crates/flamewm-explorer/src/app/input.rs:119-152`, `lib.rs:404-412`. During the drag only a DOM overlay moves (`app/projection.rs:334-345`, `theme.rs:329`); the band is applied on release via `select_vertical_band`, which rebuilds the selection from the visible window and replaces `selected_paths`. A drag under 5px clears the selection. Motion gate `main.rs:562-582`, `rubber_motion_only` `main.rs:680-681`.
+- Gap: Explorer selects nothing live, and the release replaces the selection outright (Ctrl/Shift prior picks look dropped; modifier handling NOT verified).
+- Plan: freeze a base selection at press, keep a row-range basis, on each motion toggle only rows in the symmetric difference of old/new row ranges, full visible-window pass only when the basis is invalid (scroll change, search change, selection changed elsewhere).
+- Risks: scroll during drag shifts row mapping; search-filtered windows cost O(start) per slice; the `main.rs:575-581` projection gate must be lifted only for changed rows. Unverified: modifier handling outside release, damage cost per overlay move.
