@@ -1026,6 +1026,7 @@ pub(super) fn build_output(
         flip_epoch: None,
         realtime_offset_ns: None,
         failed_scanout: Default::default(),
+        offload_copy_logged: false,
         cursor_snapshot: None,
         cursor_verdict,
         scanout_rung: Some(rung),

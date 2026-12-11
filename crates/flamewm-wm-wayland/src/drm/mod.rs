@@ -1438,6 +1438,8 @@ struct OutputSurface {
     realtime_offset_ns: Option<i64>,
     /// Direct-scanout candidates the kernel refused; cleared on modeset and hotplug.
     failed_scanout: failed_scanout::FailedScanoutCache,
+    /// Set once the first painted multi-GPU offload frame has logged its copy route.
+    offload_copy_logged: bool,
     /// The pointer as this output last showed it; `cursor_plane::plan_update` diffs against it.
     cursor_snapshot: Option<cursor_plane::CursorSnapshot>,
     /// The probe verdict for this CRTC's cursor plane (`outputs.rs`, device cursor size included).
@@ -3495,6 +3497,17 @@ impl Drm {
                         if !offload.is_empty() {
                             render_and_record!(&mut renderer, &offload);
                             offload_painted = true;
+                            // Once per output: names the copy route; smithay INFO lines say which.
+                            if !out.offload_copy_logged {
+                                out.offload_copy_logged = true;
+                                eprintln!(
+                                    "flamewm-wayland: offload copy output={} render_node={render} \
+                                     copy_format={copy:?} detail=see \
+                                     smithay::backend::renderer::multigpu INFO lines \
+                                     (dma-copy set or cpu-copy fallback)",
+                                    out.output.name()
+                                );
+                            }
                         }
                     }
                     Some(Err(error)) => {

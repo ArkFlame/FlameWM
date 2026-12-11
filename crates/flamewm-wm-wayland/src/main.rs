@@ -772,11 +772,25 @@ mod tests {
     fn subscriber_prints_warn_events_and_never_spans() {
         use tracing::Level;
         // smithay's `warn_span!("output_bind")` is a WARN span: it must not print.
-        assert!(!subscriber_wants(Level::WARN, true));
-        assert!(!subscriber_wants(Level::ERROR, true));
-        assert!(subscriber_wants(Level::WARN, false));
-        assert!(subscriber_wants(Level::ERROR, false));
-        assert!(!subscriber_wants(Level::INFO, false));
+        const OTHER: &str = "flamewm_wm_wayland::drm";
+        assert!(!subscriber_wants(Level::WARN, true, OTHER));
+        assert!(!subscriber_wants(Level::ERROR, true, OTHER));
+        assert!(subscriber_wants(Level::WARN, false, OTHER));
+        assert!(subscriber_wants(Level::ERROR, false, OTHER));
+        assert!(!subscriber_wants(Level::INFO, false, OTHER));
+        assert!(!subscriber_wants(Level::DEBUG, false, OTHER));
+    }
+
+    #[test]
+    fn subscriber_admits_info_from_multigpu_target_only() {
+        use tracing::Level;
+        const MULTIGPU: &str = "smithay::backend::renderer::multigpu";
+        assert!(subscriber_wants(Level::INFO, false, MULTIGPU));
+        assert!(subscriber_wants(Level::INFO, false, "smithay::backend::renderer::multigpu::x"));
+        assert!(!subscriber_wants(Level::INFO, true, MULTIGPU));
+        assert!(!subscriber_wants(Level::DEBUG, false, MULTIGPU));
+        assert!(!subscriber_wants(Level::INFO, false, "smithay::backend::renderer::multigpuX"));
+        assert!(!subscriber_wants(Level::INFO, false, "smithay::backend::renderer"));
     }
 
     #[test]

@@ -394,16 +394,29 @@ pub(crate) fn detail_tokens(detail: &str) -> String {
 ///
 /// Smithay reports DRM, EGL/GBM, libinput and `XWayland` failures through `log`. Without a subscriber
 /// every one of them is discarded, which is how a failed hardware start can leave no trace beyond
-/// this crate's own stage lines. Warnings and errors only: smithay logs per-frame detail at
-/// info/debug, and the `eprintln!` stage lines above stay the canonical startup record.
+/// this crate's own stage lines. Warnings and errors only, plus INFO from the multi-GPU copy
+/// target (`subscriber_wants`): smithay logs other per-frame detail at info/debug, and the
+/// `eprintln!` stage lines above stay the canonical startup record.
 /// Receives smithay's `tracing` output. Without a subscriber, `tracing` forwards every span open
 /// to the `log` facade at the span's own level: smithay's `warn_span!("output_bind")` then printed
 /// as WARN on every client bind. This subscriber keeps events at WARN and above and records no spans.
 struct StderrSubscriber;
 
-/// Whether the `tracing` subscriber prints a callsite: warnings and errors that are events.
-pub(crate) fn subscriber_wants(level: tracing::Level, is_span: bool) -> bool {
-    !is_span && level <= tracing::Level::WARN
+/// smithay's multi-GPU copy path (`renderer::multigpu`): its INFO lines report which copy route
+/// each frame took ("Found dma-copy set", "Falling back to cpu-copy.").
+const MULTIGPU_TARGET: &str = "smithay::backend::renderer::multigpu";
+
+/// Whether the `tracing` subscriber prints a callsite: warnings and errors that are events, plus
+/// INFO events from the multi-GPU copy target only (and its submodules).
+pub(crate) fn subscriber_wants(level: tracing::Level, is_span: bool, target: &str) -> bool {
+    if is_span {
+        return false;
+    }
+    let multigpu = target == MULTIGPU_TARGET
+        || target
+            .strip_prefix(MULTIGPU_TARGET)
+            .is_some_and(|rest| rest.starts_with("::"));
+    level <= tracing::Level::WARN || (level == tracing::Level::INFO && multigpu)
 }
 
 struct MessageVisitor(String);
@@ -421,7 +434,7 @@ impl tracing::field::Visit for MessageVisitor {
 
 impl tracing::Subscriber for StderrSubscriber {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        subscriber_wants(*metadata.level(), metadata.is_span())
+        subscriber_wants(*metadata.level(), metadata.is_span(), metadata.target())
     }
 
     fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
