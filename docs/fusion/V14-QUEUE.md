@@ -401,3 +401,6 @@ wm-x11 zoom_transform.rs: IDENTITY/is_identity/needs_apply(level,last_sent_ident
 
 ## Desktop-metadata echo + geometry cookies (a38550f738a16ed22): NO EDIT, correct
 lib.rs:265 get_geometry(..).is_ok() only reports queueing (cookie dropped), not blocking; pipelining would add a reply wait and change results. events.rs:616-637 cookies already pipelined (one RTT); PropertyNotify carries no value so an echo is indistinguishable from an external write without reading. Scout items 3 and 4 dropped.
+
+## X11 edge-drag pointer reuse (a4479293bc3360c11) UNBUILT
+wm/pointer.rs tick_edge_drag(cached, drained_events): reuses the turn's QueryPointer sample only on the same pending edge with zero drained events; EdgeSample + pure edge_tick_needs_query + 3 tests; event_loop.rs call sites :119/:137 pass sample+drained count, drain_pumped_events now returns the count. Hot-corner query NOT reducible (XIRawMotion has only deltas, no root_x/y). RISK: with corners/shake off and no grab the reused sample may be stale by the hook duration (ms): needs runtime check.
