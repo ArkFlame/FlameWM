@@ -274,6 +274,11 @@ impl ShellLoop {
     /// Wake for the next credentials probe, or `None` while the usage widget is hidden (no timer,
     /// no wakeup). Visibility is the probe's last result, read from the taskbar settings.
     pub(super) fn usage_probe_wake(&self) -> Option<Instant> {
+        // The probe is started from tick_usage, which game mode skips, and an in-flight probe wakes
+        // the loop through its result fd. Neither needs a deadline; a past one would busy-spin.
+        if self.game_mode.active() || self.usage_probe_inflight.is_some() {
+            return None;
+        }
         let visible = self.usage_probed_at.is_some()
             && crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
         let period = usage_probe_period(self.game_mode.active());

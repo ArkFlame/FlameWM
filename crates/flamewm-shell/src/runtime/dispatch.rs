@@ -23,18 +23,20 @@ impl ShellRuntime {
         output: Option<flamewm_api::OutputId>,
         interaction: Option<InteractionContext>,
     ) {
+        // Each arm consumes `output`/`interaction` exactly once and neither is read after
+        // the match, so the arms move them instead of cloning.
         let control =
             match action {
                 "start.toggle" => Some(ShellControl::ToggleStart {
-                    output: output.clone(),
-                    interaction: interaction.clone(),
+                    output,
+                    interaction,
                 }),
                 "start.close" => Some(ShellControl::CloseStart),
                 value if value.starts_with("start.category.") => start::category_for_action(value)
                     .map(|category| ShellControl::SelectStartCategory {
                         category,
-                        output: output.clone(),
-                        interaction: interaction.clone(),
+                        output,
+                        interaction,
                     }),
                 "media.open" | "media.toggle" | "volume.open" | "network.open" | "battery.open"
                 | "clock.open" | "weather.open" | "usage.open" => Some(ShellControl::OpenPopover {

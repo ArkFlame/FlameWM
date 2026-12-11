@@ -1267,6 +1267,100 @@ pub(crate) fn panel_usage_fits(view: &PanelView<'_>) -> bool {
     usage_tray_fits(length)
 }
 
+/// Every value the status tray writes, derived from one system snapshot, the bar's items and the
+/// shared taskbar scale. Equal states write the same nodes with the same values, so a retained
+/// state lets an unchanged tray pass skip every setter. Built by [`tray_state`], written by
+/// [`apply_tray_state`]; the two share this one derivation so the key cannot drift from the writes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TrayState {
+    /// Button sizes follow the bar height through the taskbar scale; the key carries it.
+    #[allow(dead_code)]
+    scale_bits: u32,
+    /// `None` when the usage cell is not projected at all.
+    usage: Option<bool>,
+    media: bool,
+    play_icon: bool,
+    pause_icon: bool,
+    assistant: bool,
+    volume: bool,
+    muted: bool,
+    network: bool,
+    battery: BatteryTrayState,
+    clock: bool,
+    desktop: bool,
+}
+
+/// Tray battery values: the entry's visibility, the one glyph and whether it is charging.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BatteryTrayState {
+    tray: bool,
+    glyph: crate::taskbar::status::battery::BatteryGlyph,
+    charging: bool,
+}
+
+/// The tray values for one snapshot. `usage_fits` is `None` when the usage cell is not projected.
+#[must_use]
+pub(crate) fn tray_state(
+    system: &flamewm_api::system::SystemSnapshot,
+    items: TaskbarItems,
+    usage_fits: Option<bool>,
+) -> TrayState {
+    let status = crate::taskbar::status::views(system);
+    TrayState {
+        scale_bits: taskbar_scale::factor().to_bits(),
+        // The widget needs a login (`items.usage`) and a bar wide enough for it.
+        usage: usage_fits.map(|fits| fits && items.usage),
+        media: status.media.visible
+            && matches!(
+                system.media.playback,
+                flamewm_api::system::PlaybackState::Playing
+                    | flamewm_api::system::PlaybackState::Paused
+            ),
+        play_icon: matches!(
+            status.media.play_pause_icon,
+            Some(flamewm_ui_core::IconRole::MediaPlay)
+        ),
+        pause_icon: matches!(
+            status.media.play_pause_icon,
+            Some(flamewm_ui_core::IconRole::MediaPause)
+        ),
+        assistant: items.assistant,
+        volume: status.audio.visible && items.volume,
+        muted: status.audio.muted,
+        network: status.network.visible && items.network,
+        battery: battery_tray_state(&system.power, items),
+        clock: items.clock,
+        desktop: items.desktop_button,
+    }
+}
+
+/// Writes every tray node from `state`, in the order the tray pass always used.
+pub(crate) fn apply_tray_state(
+    document: &mut impl UiDocumentAccess,
+    state: &TrayState,
+) -> Result<(), String> {
+    if let Some(shown) = state.usage {
+        document.visible("tray-usage", shown)?;
+        project_tray_button(document, "tray-usage", shown)?;
+    }
+    document.visible("tray-media", state.media)?;
+    project_tray_button(document, "tray-media", state.media)?;
+    document.visible("tray-play-icon", state.play_icon)?;
+    document.visible("tray-pause-icon", state.pause_icon)?;
+    document.visible("tray-assistant", state.assistant)?;
+    project_tray_button(document, "tray-assistant", state.assistant)?;
+    document.visible("tray-volume", state.volume)?;
+    project_tray_button(document, "tray-volume", state.volume)?;
+    document.visible("tray-volume-icon", !state.muted)?;
+    document.visible("tray-volume-muted-icon", state.muted)?;
+    document.visible("tray-network", state.network)?;
+    project_tray_button(document, "tray-network", state.network)?;
+    apply_battery_tray(document, state.battery)?;
+    document.visible("clock-button", state.clock)?;
+    document.visible("show-desktop", state.desktop)?;
+    Ok(())
+}
+
 /// Projects only the status tray and clock button. The async partial update
 /// path shares this routine without touching task or pager nodes.
 pub(crate) fn project_status_tray(
@@ -1275,50 +1369,7 @@ pub(crate) fn project_status_tray(
     items: TaskbarItems,
     usage_fits: Option<bool>,
 ) -> Result<(), String> {
-    if let Some(fits) = usage_fits {
-        // The widget needs a login (`items.usage`) and a bar wide enough for it.
-        let shown = fits && items.usage;
-        document.visible("tray-usage", shown)?;
-        project_tray_button(document, "tray-usage", shown)?;
-    }
-    let status = crate::taskbar::status::views(system);
-    let media = status.media.visible
-        && matches!(
-            system.media.playback,
-            flamewm_api::system::PlaybackState::Playing
-                | flamewm_api::system::PlaybackState::Paused
-        );
-    document.visible("tray-media", media)?;
-    project_tray_button(document, "tray-media", media)?;
-    document.visible(
-        "tray-play-icon",
-        matches!(
-            status.media.play_pause_icon,
-            Some(flamewm_ui_core::IconRole::MediaPlay)
-        ),
-    )?;
-    document.visible(
-        "tray-pause-icon",
-        matches!(
-            status.media.play_pause_icon,
-            Some(flamewm_ui_core::IconRole::MediaPause)
-        ),
-    )?;
-    let volume = status.audio.visible && items.volume;
-    let assistant = items.assistant;
-    document.visible("tray-assistant", assistant)?;
-    project_tray_button(document, "tray-assistant", assistant)?;
-    document.visible("tray-volume", volume)?;
-    project_tray_button(document, "tray-volume", volume)?;
-    document.visible("tray-volume-icon", !status.audio.muted)?;
-    document.visible("tray-volume-muted-icon", status.audio.muted)?;
-    let network = status.network.visible && items.network;
-    document.visible("tray-network", network)?;
-    project_tray_button(document, "tray-network", network)?;
-    project_battery_tray(document, &system.power, items)?;
-    document.visible("clock-button", items.clock)?;
-    document.visible("show-desktop", items.desktop_button)?;
-    Ok(())
+    apply_tray_state(document, &tray_state(system, items, usage_fits))
 }
 
 /// Tray battery glyph node ids in `BATTERY_GLYPHS` order: `(plain, charging)`.
@@ -1344,20 +1395,36 @@ pub fn project_battery_tray(
     power: &flamewm_api::system::PowerSnapshot,
     items: TaskbarItems,
 ) -> Result<(), String> {
+    apply_battery_tray(document, battery_tray_state(power, items))
+}
+
+/// Battery tray values from the pure `battery` rules. Shared by the tray key and its writes.
+fn battery_tray_state(
+    power: &flamewm_api::system::PowerSnapshot,
+    items: TaskbarItems,
+) -> BatteryTrayState {
     use crate::taskbar::status::battery::{glyph_for_percent, tray_visible};
     use flamewm_api::system::PowerState;
-    let charging = power.state == PowerState::Charging;
-    let glyph = glyph_for_percent(power.percent);
-    let tray = tray_visible(power, items.battery, items.battery_only_when_relevant);
-    document.visible("tray-battery", tray)?;
-    project_tray_button(document, "tray-battery", tray)?;
+    BatteryTrayState {
+        tray: tray_visible(power, items.battery, items.battery_only_when_relevant),
+        glyph: glyph_for_percent(power.percent),
+        charging: power.state == PowerState::Charging,
+    }
+}
+
+fn apply_battery_tray(
+    document: &mut impl UiDocumentAccess,
+    battery: BatteryTrayState,
+) -> Result<(), String> {
+    document.visible("tray-battery", battery.tray)?;
+    project_tray_button(document, "tray-battery", battery.tray)?;
     for (candidate, (plain_id, charging_id)) in crate::taskbar::status::battery::BATTERY_GLYPHS
         .iter()
         .zip(BATTERY_TRAY_GLYPH_IDS)
     {
-        let shown = *candidate == glyph;
-        document.visible(plain_id, shown && !charging)?;
-        document.visible(charging_id, shown && charging)?;
+        let shown = *candidate == battery.glyph;
+        document.visible(plain_id, shown && !battery.charging)?;
+        document.visible(charging_id, shown && battery.charging)?;
     }
     Ok(())
 }

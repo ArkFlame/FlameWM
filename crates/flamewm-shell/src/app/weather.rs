@@ -1,11 +1,59 @@
 //! Weather tick, feed publication.
 
 use super::*;
+use std::time::{Duration, Instant};
+
+/// Delays after a failed tray projection, in order. Once they are spent the tray waits for the
+/// next weather change instead of re-projecting on a timer.
+const TRAY_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(2),
+    Duration::from_secs(8),
+];
+
+/// Delay before retry `failures` (0-based count of failures already recorded), or `None` once
+/// the retry budget is spent.
+fn tray_retry_delay(failures: u8) -> Option<Duration> {
+    TRAY_RETRY_DELAYS.get(usize::from(failures)).copied()
+}
+
+/// Bounded retry state for a failed weather tray projection or redraw. A transient pipe-full
+/// keeps `weather_feed_pending` instead; this only covers a projection that keeps failing.
+#[derive(Debug, Default)]
+pub(crate) struct WeatherTrayRetry {
+    failures: u8,
+    due: Option<Instant>,
+}
+
+impl WeatherTrayRetry {
+    /// Next retry deadline, if one is armed.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.due
+    }
+
+    /// True when an armed retry has come due.
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        self.due.is_some_and(|due| now >= due)
+    }
+
+    /// Clears the budget and any armed retry: on a successful projection or new weather data.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Records a failed projection at `now` and arms the next retry, or disarms when the
+    /// budget is spent. Returns the armed deadline.
+    pub(crate) fn record_failure(&mut self, now: Instant) -> Option<Instant> {
+        self.due = tray_retry_delay(self.failures).map(|delay| now + delay);
+        self.failures = self.failures.saturating_add(1);
+        self.due
+    }
+}
 
 impl ShellLoop {
     /// Weather tick: no timers and no fetch while disabled or while the tray item is hidden.
-    /// Projects the tray and pushes the feed only when the scheduler changed or a settings
-    /// snapshot arrived.
+    /// Projects the tray and pushes the feed only when the scheduler changed, a settings
+    /// snapshot arrived, or a bounded tray retry came due.
     pub(super) fn tick_weather(&mut self, runtime: &mut SurfaceRuntime) {
         let shown =
             crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).weather;
@@ -24,7 +72,12 @@ impl ShellLoop {
         let changed = self.weather.tick(now, |location| {
             flamewm_shell::weather_host::spawn_weather_fetch(location, wake.waker())
         });
-        if !(changed || self.weather_feed_pending) {
+        // New data gets a fresh tray retry budget.
+        if changed {
+            self.weather_tray_retry.reset();
+        }
+        let retry_due = self.weather_tray_retry.is_due(now);
+        if !(changed || self.weather_feed_pending || retry_due) {
             return;
         }
         let feed = self.weather.feed();
@@ -55,8 +108,15 @@ impl ShellLoop {
         }
         self.publish_weather_feed(&feed);
         self.push_weather_feed_value(feed);
-        if !tray_ok {
-            self.weather_feed_pending = true;
+        if tray_ok {
+            self.weather_tray_retry.reset();
+        } else if self.weather_tray_retry.record_failure(now).is_none() {
+            crate::log_limit::emit(
+                "weather tray retries exhausted",
+                format_args!(
+                    "flamewm-shell: weather tray still failing after retries; waiting for the next weather change"
+                ),
+            );
         }
     }
 
@@ -75,10 +135,15 @@ impl ShellLoop {
             Err(flamewm_shell::quick_controls::SupervisorError::WouldBlock) => {
                 self.weather_feed_pending = true;
             }
-            Err(error) => crate::log_limit::emit(
-                "weather feed not sent",
-                format_args!("flamewm-shell: weather feed not sent (nonfatal): {error}"),
-            ),
+            Err(error) => {
+                // A non-transient failure must not keep the 500 ms retry armed: clear the flag
+                // so the loop stops waking for a feed that cannot be sent.
+                self.weather_feed_pending = false;
+                crate::log_limit::emit(
+                    "weather feed not sent",
+                    format_args!("flamewm-shell: weather feed not sent (nonfatal): {error}"),
+                );
+            }
         }
     }
 
@@ -88,5 +153,48 @@ impl ShellLoop {
     pub(super) fn push_weather_feed(&mut self) {
         let feed = self.weather.feed();
         self.push_weather_feed_value(feed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_retry_delays_back_off_then_stop() {
+        assert_eq!(tray_retry_delay(0), Some(Duration::from_millis(500)));
+        assert_eq!(tray_retry_delay(1), Some(Duration::from_secs(2)));
+        assert_eq!(tray_retry_delay(2), Some(Duration::from_secs(8)));
+        assert_eq!(tray_retry_delay(3), None);
+        assert_eq!(tray_retry_delay(u8::MAX), None);
+    }
+
+    #[test]
+    fn tray_retry_arms_three_times_then_disarms_until_reset() {
+        let base = Instant::now();
+        let mut retry = WeatherTrayRetry::default();
+        assert_eq!(retry.next_deadline(), None);
+        assert_eq!(
+            retry.record_failure(base),
+            Some(base + Duration::from_millis(500))
+        );
+        assert!(!retry.is_due(base));
+        assert!(retry.is_due(base + Duration::from_millis(500)));
+        assert_eq!(
+            retry.record_failure(base),
+            Some(base + Duration::from_secs(2))
+        );
+        assert_eq!(
+            retry.record_failure(base),
+            Some(base + Duration::from_secs(8))
+        );
+        assert_eq!(retry.record_failure(base), None);
+        assert_eq!(retry.next_deadline(), None);
+        assert!(!retry.is_due(base + Duration::from_secs(3600)));
+        retry.reset();
+        assert_eq!(
+            retry.record_failure(base),
+            Some(base + Duration::from_millis(500))
+        );
     }
 }

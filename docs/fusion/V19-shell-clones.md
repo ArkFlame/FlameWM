@@ -49,6 +49,40 @@ now project), so equality stays. Behavior-identical was the requirement.
 
 Not read in detail: `crates/flamewm-shell/src/control_actions.rs:331` (`snapshot.clone()`).
 
+## Rc<SystemSnapshot> change: STOPPED before editing (not applied)
+
+Task: make `ShellSnapshot.system` an `Rc<SystemSnapshot>`. The instruction says to stop if any site sits in
+a file outside the owned set. Sites found by `rg -n "\.system\b|system:"` over `crates/flamewm-shell/src`
+include such files, so no code was edited.
+
+Type facts read from source:
+- `runtime.rs:65-73`: `ShellSnapshot` derives `Debug, Clone, PartialEq, Eq`. `Rc<SystemSnapshot>` keeps all four
+  derives if `SystemSnapshot` implements them, which the current derive already requires.
+- `runtime.rs:93` (`Default`) and `runtime.rs:136` (`load_within`, `system: bootstrap.system`) construct the field
+  and need `Rc::new(...)`.
+- `quick_controls/host/projection.rs:25`: `system: snapshot.system.clone()` becomes an `Rc` clone only if the
+  `QuickControlSnapshot.system` field is also `Rc`. Otherwise it needs `Rc::new(snapshot.system.clone())`, which
+  still copies and would not remove the cost. The `QuickControlSnapshot` definition was not located in this pass.
+- Cross-thread use: not verified. `ShellSnapshot` is inside `Rc<ShellSnapshot>` in `runtime/state.rs`, so it is
+  already single-thread. `Rc` is therefore valid there, and `Arc` is not needed for that path. Any `Send` bound on
+  a type that holds the field would need checking before the change.
+
+Sites that would break outside the owned set (mutation through `Rc` needs `Rc::make_mut`, and reads like
+`&snapshot.system` coerce but direct field assignment does not):
+- `crates/flamewm-shell/src/async_projection/panel.rs:470-521, 619-660, 790-812`: `snapshot.system.* = ...` writes.
+- `crates/flamewm-shell/src/projection/media.rs:124-222`: `snapshot.system.media.* = ...` writes.
+- `crates/flamewm-shell/src/projection/panel/template_tests.rs:629-685`: `snapshot.system.power = ...` writes.
+- `crates/flamewm-shell/src/runtime/tests.rs:317`: `runtime.snapshot().system.clone()` yields `Rc`, not
+  `SystemSnapshot`, so any later use as a value changes type.
+- `crates/flamewm-shell/src/event_router/route.rs:116-210` and `projection/panel.rs` (read-only): coercion covers
+  `&snapshot.system` args, but `.system` followed by a method that takes `self` by value needs checking.
+
+Owned-file sites that would change (not yet edited): `quick_controls/host/tests.rs:31-34, 129, 541` and
+`quick_controls/host/projection.rs:25`, plus `runtime.rs` and `runtime/state.rs` constructors.
+
+Next step for whoever owns the foreign files: apply `Rc::make_mut` at each mutation listed above, then
+change `runtime.rs` and `quick_controls/host/projection.rs` in one pass.
+
 ## Risks
 
 - Nothing built or tested (source-only task). The `dispatch.rs` edit is checked only by reading:

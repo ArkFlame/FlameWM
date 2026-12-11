@@ -72,7 +72,7 @@ pub fn project_weather_tray(
         view.visible,
     )?;
     set_icon_tints(document, view.condition, view.tint)?;
-    document.text("tray-weather-temp", view.temperature)
+    document.text_ref("tray-weather-temp", &view.temperature)
 }
 
 /// Location picker rows shown in place of the forecast rows.

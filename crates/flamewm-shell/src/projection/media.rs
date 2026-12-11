@@ -13,15 +13,16 @@ const MEDIA_TITLE_MAX_CHARS: usize = 32;
 /// Returns `title` unchanged when it fits `MEDIA_TITLE_MAX_CHARS`; otherwise
 /// keeps the leading chars, trims trailing whitespace and appends `…` so the
 /// total stays within the budget.
+/// Borrows the title when it already fits, so an unchanged title allocates nothing.
 #[must_use]
-fn fit_media_title(title: &str) -> String {
+fn fit_media_title(title: &str) -> std::borrow::Cow<'_, str> {
     if title.chars().count() <= MEDIA_TITLE_MAX_CHARS {
-        return title.to_owned();
+        return std::borrow::Cow::Borrowed(title);
     }
-    format!(
+    std::borrow::Cow::Owned(format!(
         "{}…",
         flamewm_api::format::char_prefix(title, MEDIA_TITLE_MAX_CHARS - 1).trim_end()
-    )
+    ))
 }
 
 pub fn project_media(
@@ -29,7 +30,10 @@ pub fn project_media(
     snapshot: &ShellSnapshot,
 ) -> Result<(), String> {
     let view = crate::taskbar::status::media::project(&snapshot.system);
-    document.text("media-title", fit_media_title(&snapshot.system.media.title))?;
+    document.text_ref(
+        "media-title",
+        &fit_media_title(&snapshot.system.media.title),
+    )?;
     document.visible(
         "media-play-icon",
         matches!(

@@ -331,10 +331,16 @@ impl ShellLoop {
             self.osd.deadline(),
             self.switcher.deadline(),
             self.zone_settle_at,
-            self.task_progress_deadline,
+            // A held progress change owns the deadline only while it is pending.
+            self.task_progress_deadline
+                .filter(|_| self.task_progress_pending),
             self.drag_hover_at,
             self.clock_next_at,
-            self.weather.next_deadline(now),
+            // Game mode suspends the weather and usage schedulers (their ticks do not run), so a
+            // deadline they report would sit in the past and busy-spin the loop until exit.
+            self.weather
+                .next_deadline(now)
+                .filter(|_| !self.game_mode.active()),
             self.auto_lookup.next_deadline(),
             self.dock_stage
                 .autohide
@@ -360,11 +366,23 @@ impl ShellLoop {
             self.bluetooth_agent
                 .as_ref()
                 .and_then(|agent| agent.borrow().next_deadline()),
-            self.usage.next_deadline(),
+            self.usage
+                .next_deadline()
+                .filter(|_| !self.game_mode.active()),
             self.usage_probe_wake(),
             self.usage_projected_at
-                .filter(|_| self.surfaces.is_usage_open())
+                .filter(|_| self.surfaces.is_usage_open() && !self.game_mode.active())
                 .map(|at| at + super::usage::USAGE_REPROJECT_INTERVAL),
+            // A feed the pipe refused keeps the pending flag set and nothing else wakes the loop
+            // for it: retry on a short one-shot. Game mode defers it to exit.
+            self.weather_feed_pending
+                .then(|| now + std::time::Duration::from_millis(500))
+                .filter(|_| !self.game_mode.active()),
+            // A tray projection that keeps failing retries on a bounded backoff, then waits
+            // for the next weather change. Game mode defers it to exit.
+            self.weather_tray_retry
+                .next_deadline()
+                .filter(|_| !self.game_mode.active()),
         ]));
     }
 

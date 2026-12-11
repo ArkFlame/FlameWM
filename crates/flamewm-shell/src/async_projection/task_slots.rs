@@ -9,6 +9,7 @@ use flamewm_shell_core::TaskVisualState;
 
 use super::panel::PanelGeometryKey;
 use super::*;
+use crate::projection::TrayState;
 
 pub(super) const TASK_LINE_IDLE: UiColor = UiColor {
     r: 135,
@@ -65,6 +66,8 @@ pub struct TaskIconCache {
     applied: Option<AppliedTasks>,
     /// Last applied panel geometry pass for this document; `None` forces the next pass to write.
     pub(super) geometry: Option<PanelGeometryKey>,
+    /// Last applied status tray state for this document; `None` forces the next tray pass to write.
+    pub(super) tray: Option<TrayState>,
 }
 
 impl TaskIconCache {

@@ -59,7 +59,7 @@ pub use network::{
 #[cfg(test)]
 pub(crate) use panel::pager_active_fill;
 pub(crate) use panel::set_start_header_ink;
-pub(crate) use panel::{record_element_inputs, taskbar_border, taskbar_surface};
+pub(crate) use panel::{apply_tray_state, tray_state, TrayState};
 pub use panel::{
     brightness_step_action, for_each_panel_record, power_profile_cycle_action, project,
     project_battery_menu, project_battery_tray, project_brightness_row, project_input_row,
@@ -75,6 +75,7 @@ pub(crate) use panel::{
     task_slot_split, taskbar_is_vertical, tray_any_visible, workspace_pager_visible,
     TASK_ATTENTION, TASK_NOT_RESPONDING,
 };
+pub(crate) use panel::{record_element_inputs, taskbar_border, taskbar_surface};
 pub use polkit::project_polkit;
 pub use start::{
     next_selectable_slot, project_start, project_start_error, start_application_for_slot,

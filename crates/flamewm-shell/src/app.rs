@@ -243,6 +243,8 @@ pub(crate) struct ShellLoop {
     pub(crate) weather: flamewm_shell::weather_host::WeatherHost,
     /// Set when the tray or the popup host must receive the current weather feed.
     pub(crate) weather_feed_pending: bool,
+    /// Bounded retry for a tray projection that keeps failing (see `weather::WeatherTrayRetry`).
+    pub(crate) weather_tray_retry: weather::WeatherTrayRetry,
     /// AI usage scheduler: fetches enabled providers on a timer and feeds the card.
     pub(crate) usage: flamewm_shell::usage_host::UsageHost,
     /// When the open usage card was last projected; drives the one-minute countdown refresh.
@@ -389,6 +391,7 @@ impl ShellLoop {
             switcher: flamewm_shell::switcher::SwitcherController::default(),
             weather: flamewm_shell::weather_host::WeatherHost::new(),
             weather_feed_pending: true,
+            weather_tray_retry: weather::WeatherTrayRetry::default(),
             usage: flamewm_shell::usage_host::UsageHost::default(),
             usage_projected_at: None,
             usage_probed_at: None,

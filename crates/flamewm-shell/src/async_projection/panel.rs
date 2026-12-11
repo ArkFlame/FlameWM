@@ -99,13 +99,25 @@ pub fn project_pager_async(
 /// `SystemChanged` -> status tray visibility only. The open popup content
 /// projects on its own open path (`refresh_dynamic` reprojects media when
 /// open); the panel itself only flips tray visibility nodes.
-pub fn project_status_tray_async(
+///
+/// `retained` holds the state this document last received. An equal state
+/// means every tray node already holds its value, so the pass writes nothing.
+/// The retained state is dropped before the writes, so a failed pass is never trusted.
+pub(crate) fn project_status_tray_async(
     document: &mut impl UiDocumentAccess,
     snapshot: &ShellSnapshot,
     items: TaskbarItems,
     usage_fits: bool,
+    retained: &mut Option<crate::projection::TrayState>,
 ) -> Result<(), String> {
-    crate::projection::project_status_tray(document, &snapshot.system, items, Some(usage_fits))
+    let state = crate::projection::tray_state(&snapshot.system, items, Some(usage_fits));
+    if retained.as_ref() == Some(&state) {
+        return Ok(());
+    }
+    *retained = None;
+    crate::projection::apply_tray_state(document, &state)?;
+    *retained = Some(state);
+    Ok(())
 }
 
 /// `PanelsChanged` -> geometry/layout ownership counts only (slot/pager
@@ -213,14 +225,21 @@ pub(super) fn project_panel_scoped(
     icon_cache: &mut TaskIconCache,
     scope: PanelScope,
 ) -> Result<(), String> {
+    // The full scope is the cold-start / snapshot-replace path: it always rewrites, so every
+    // retained key (geometry, tray) is dropped first.
+    if scope == PanelScope::full() {
+        icon_cache.geometry = None;
+        icon_cache.tray = None;
+    }
+    // A geometry pass is the panel resync path (`changed.panels`), which can rebuild a panel
+    // document from the template while its handle stays the same. The tray key never spans it.
+    if scope.geometry {
+        icon_cache.tray = None;
+    }
     if scope.task_slots {
         project_task_slots_async(document, view, loader, icon_cache)?;
     }
     if scope.geometry {
-        // The full scope is the cold-start / snapshot-replace path: it always rewrites.
-        if scope == PanelScope::full() {
-            icon_cache.geometry = None;
-        }
         project_panel_geometry(document, view, &mut icon_cache.geometry)?;
     }
     if scope.pager {
@@ -235,7 +254,13 @@ pub(super) fn project_panel_scoped(
     }
     if scope.tray {
         let usage_fits = crate::projection::panel_usage_fits(&view);
-        project_status_tray_async(document, view.snapshot, view.items, usage_fits)?;
+        project_status_tray_async(
+            document,
+            view.snapshot,
+            view.items,
+            usage_fits,
+            &mut icon_cache.tray,
+        )?;
     }
     if scope.task_slots && scope.pager && scope.tray && scope.geometry {
         crate::projection::project_clock(document)?;
@@ -753,5 +778,40 @@ mod tests {
                 "async path must not construct resolver"
             );
         }
+    }
+
+    // Tray key: an unchanged state writes no node; a changed state writes what changed.
+    // The document is cleared between passes, so any write would show up in `visible`.
+    #[test]
+    fn unchanged_tray_state_skips_every_write() {
+        use flamewm_api::system::{PowerSnapshot, PowerState, ServiceAvailability};
+        let _guard = icon_test_lock().lock();
+        let mut snapshot = ShellSnapshot::default();
+        snapshot.system.power = PowerSnapshot {
+            available: ServiceAvailability::Available,
+            present: true,
+            percent: 45,
+            state: PowerState::Discharging,
+            cpu_percent: None,
+            power_rate_mw: None,
+        };
+        let items = TaskbarItems::default();
+        let mut doc = FakeDoc::default();
+        let mut retained = None;
+        project_status_tray_async(&mut doc, &snapshot, items, true, &mut retained).unwrap();
+        assert!(retained.is_some(), "a successful pass retains its state");
+        assert_eq!(doc.visible.get("tray-battery-050"), Some(&true));
+
+        doc.visible.clear();
+        project_status_tray_async(&mut doc, &snapshot, items, true, &mut retained).unwrap();
+        assert!(
+            doc.visible.is_empty(),
+            "an unchanged tray state writes nothing"
+        );
+
+        snapshot.system.power.percent = 87;
+        project_status_tray_async(&mut doc, &snapshot, items, true, &mut retained).unwrap();
+        assert_eq!(doc.visible.get("tray-battery-090"), Some(&true));
+        assert_eq!(doc.visible.get("tray-battery-050"), Some(&false));
     }
 }

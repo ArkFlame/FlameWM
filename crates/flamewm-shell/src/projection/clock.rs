@@ -47,8 +47,8 @@ pub fn project_clock_at(
     now: DateTime<Local>,
     display: ClockDisplay,
 ) -> Result<(), String> {
-    document.text("clock-time", clock_time_text(display, now))?;
-    document.text("clock-date", now.format("%-d/%-m/%y").to_string())?;
+    document.text_ref("clock-time", &clock_time_text(display, now))?;
+    document.text_ref("clock-date", &now.format("%-d/%-m/%y").to_string())?;
     document.visible("clock-date", display.show_date)?;
     Ok(())
 }
