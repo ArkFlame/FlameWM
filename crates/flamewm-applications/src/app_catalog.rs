@@ -982,7 +982,11 @@ mod discovery_cache_tests {
         assert_eq!(names(&deferred), ["Other"]);
         expire_file_windows();
         let added = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
-        assert_eq!(reads(), 3, "lapsed window re-stats directories and re-parses");
+        assert_eq!(
+            reads(),
+            3,
+            "lapsed window re-stats directories and re-parses"
+        );
         assert_eq!(names(&added), ["Other", "Added"]);
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
@@ -1004,11 +1008,7 @@ mod discovery_cache_tests {
         // A zero window (watch and explicit refresh paths) never trusts the stamps.
         assert!(!within_revalidate_window(Some(base), base, Duration::ZERO));
         // A clock step backwards saturates to zero elapsed, which is inside a real window.
-        assert!(within_revalidate_window(
-            Some(base + window),
-            base,
-            window
-        ));
+        assert!(within_revalidate_window(Some(base + window), base, window));
     }
 
     #[test]

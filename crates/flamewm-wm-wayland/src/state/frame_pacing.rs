@@ -549,7 +549,10 @@ impl FlipFifo {
         if self.len == FLIP_FIFO_DEPTH {
             self.len -= 1;
         }
-        self.slots[self.len] = Some(FlipSlot { generation, queued_at });
+        self.slots[self.len] = Some(FlipSlot {
+            generation,
+            queued_at,
+        });
         self.len += 1;
     }
 
@@ -626,7 +629,9 @@ pub fn apply_vblank(
     generation: u64,
     submission: VblankSubmission,
 ) -> VblankDisposition {
-    let matched = flips.oldest().is_some_and(|slot| slot.generation == generation);
+    let matched = flips
+        .oldest()
+        .is_some_and(|slot| slot.generation == generation);
     match submission {
         VblankSubmission::Failed if !matched => VblankDisposition::Ignored,
         VblankSubmission::Failed => {
@@ -1459,7 +1464,10 @@ mod wake_invariant_tests {
             if has_owed_work(m) {
                 // The in-flight flip's vblank must leave the owed work servable.
                 let mut after = *m;
-                let tag = m.flips.oldest().map_or(m.generation, |slot| slot.generation);
+                let tag = m
+                    .flips
+                    .oldest()
+                    .map_or(m.generation, |slot| slot.generation);
                 vblank(&mut after, tag, VblankSubmission::Completed);
                 if !can_progress(&after) {
                     orphan("queued debt not served by its vblank", trace, m);

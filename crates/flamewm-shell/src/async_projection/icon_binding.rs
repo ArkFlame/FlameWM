@@ -376,7 +376,10 @@ mod tests {
             44,
         )
         .expect("miss ok");
-        assert_eq!(doc.images, vec![icon_node_id_for_target(target).into_owned()]);
+        assert_eq!(
+            doc.images,
+            vec![icon_node_id_for_target(target).into_owned()]
+        );
     }
 
     #[test]

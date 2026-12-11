@@ -1120,13 +1120,13 @@ mod direct_access_tests {
                     let total = start_program_row_count(&model, category, query);
                     for first in 0..=total + 1 {
                         for count in 0..=total + 1 {
-                            let expected: Vec<bool> =
-                                (first..first.saturating_add(count).min(total))
-                                    .filter_map(|index| {
-                                        start_program_row_at(&model, category, query, index)
-                                    })
-                                    .map(|row| row.is_selectable())
-                                    .collect();
+                            let expected: Vec<bool> = (first
+                                ..first.saturating_add(count).min(total))
+                                .filter_map(|index| {
+                                    start_program_row_at(&model, category, query, index)
+                                })
+                                .map(|row| row.is_selectable())
+                                .collect();
                             assert_eq!(
                                 start_selectable_window(&model, category, query, first, count),
                                 expected,

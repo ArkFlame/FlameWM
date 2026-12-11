@@ -833,7 +833,10 @@ mod tests {
         assert!(badge_shown(true, game), "visible launch shows by default");
         assert!(!badge_shown(false, game), "no launch, no badge");
         game.observe(true);
-        assert!(!badge_shown(true, game), "focused fullscreen hides the badge");
+        assert!(
+            !badge_shown(true, game),
+            "focused fullscreen hides the badge"
+        );
         game.observe(false);
         assert!(badge_shown(true, game), "leaving fullscreen shows it again");
     }

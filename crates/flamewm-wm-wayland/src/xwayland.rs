@@ -1582,10 +1582,12 @@ impl State {
             return;
         };
         let xid = window.window_id();
-        let (previous, stored) = self.props.as_ref().map_or(
-            (fullscreen::Intent::None, None),
-            |props| props.fullscreen_previous(xid),
-        );
+        let (previous, stored) = self
+            .props
+            .as_ref()
+            .map_or((fullscreen::Intent::None, None), |props| {
+                props.fullscreen_previous(xid)
+            });
         let step = fullscreen::explicit_request(previous, on);
         let size = self
             .model
@@ -1750,13 +1752,8 @@ impl State {
             } else {
                 crate::model::FullscreenIntent::Requested
             };
-            self.model.set_fullscreen_on(
-                id,
-                Some(owner.as_str()),
-                output,
-                true,
-                model_intent,
-            );
+            self.model
+                .set_fullscreen_on(id, Some(owner.as_str()), output, true, model_intent);
             // The model now holds the output rect, but the X window still sits where the client
             // left it. Place it on the output origin before the first input: XWayland derives X
             // root coordinates, and so the client's own pointer math, from the window position.
@@ -2603,7 +2600,11 @@ mod dock_poll_tests {
     fn polling_reads_are_spaced_by_the_interval() {
         let start = Instant::now();
         let interval = Duration::from_millis(250);
-        assert!(!dock_poll_due(Some(start), start + Duration::from_millis(249), interval));
+        assert!(!dock_poll_due(
+            Some(start),
+            start + Duration::from_millis(249),
+            interval
+        ));
         assert!(dock_poll_due(Some(start), start + interval, interval));
         assert_eq!(DOCK_POLL_INTERVAL, interval);
     }

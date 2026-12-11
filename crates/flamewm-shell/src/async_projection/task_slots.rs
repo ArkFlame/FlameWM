@@ -273,16 +273,17 @@ pub fn desktop_icon_for_wm_class(
     name: &str,
 ) -> Option<String> {
     // Walks the allocation-free candidate order directly; the same order as `icon_name_candidates`.
-    crate::icon_loader::candidate_names(name)
-        .find_map(|candidate| {
-            applications
-                .iter()
-                .find(|application| {
-                    !application.icon_name.is_empty()
-                        && application.startup_wm_class.eq_ignore_ascii_case(&candidate)
-                })
-                .map(|application| application.icon_name.clone())
-        })
+    crate::icon_loader::candidate_names(name).find_map(|candidate| {
+        applications
+            .iter()
+            .find(|application| {
+                !application.icon_name.is_empty()
+                    && application
+                        .startup_wm_class
+                        .eq_ignore_ascii_case(&candidate)
+            })
+            .map(|application| application.icon_name.clone())
+    })
 }
 
 /// Startup task-icon prime: whether the one-shot task-slot projection may run.

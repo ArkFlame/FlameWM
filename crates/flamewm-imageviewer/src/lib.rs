@@ -17,9 +17,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
-use flamewm_control_dbus::{
-    ControlSignal, ControlSignalClient, IFACE_SETTINGS, initial_settings,
-};
+use flamewm_control_dbus::{ControlSignal, ControlSignalClient, IFACE_SETTINGS, initial_settings};
 use flamewm_image_core::ImageSourceFormat;
 use flamewm_ui_core::surface::surface_fill;
 use flamewm_ui_x11::{

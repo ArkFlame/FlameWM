@@ -21,7 +21,10 @@ fn remove_acknowledged<V: PartialEq>(pending: &mut Vec<(String, V)>, key: &str, 
 impl<T: ControlTransport> SettingsApplication<T> {
     /// Starts a lock or screensaver preview on a worker thread. The control call can wait out the bus timeout, so the
     /// outcome comes back through `pending_open` and `poll_open_uri` reports any failure on a later frame.
-    pub(crate) fn start_session_preview_async(&mut self, action: SessionAction) -> Result<(), String> {
+    pub(crate) fn start_session_preview_async(
+        &mut self,
+        action: SessionAction,
+    ) -> Result<(), String> {
         if self.pending_open.is_some() {
             return Err(
                 "another background action is still running; try again in a moment".to_owned(),

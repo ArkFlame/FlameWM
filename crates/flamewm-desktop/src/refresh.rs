@@ -44,9 +44,7 @@ pub(crate) fn query_workspaces() -> WorkspaceSnapshot {
     query_workspaces_on(&startup_control_client())
 }
 
-pub(crate) fn query_workspaces_on(
-    client: &Result<ControlClient, String>,
-) -> WorkspaceSnapshot {
+pub(crate) fn query_workspaces_on(client: &Result<ControlClient, String>) -> WorkspaceSnapshot {
     let fallback = WorkspaceSnapshot {
         revision: 0,
         count: 1,

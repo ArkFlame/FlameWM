@@ -63,11 +63,17 @@ fn asked_fullscreen_is_sticky_and_not_set_by_the_model_alone() {
     model.add(1, floating(), 0);
     assert!(!model.get(1).unwrap().asked_fullscreen());
     model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Requested);
-    assert!(!model.get(1).unwrap().asked_fullscreen(), "only a client request marks it");
+    assert!(
+        !model.get(1).unwrap().asked_fullscreen(),
+        "only a client request marks it"
+    );
     model.note_fullscreen_requested(1);
     assert!(model.get(1).unwrap().asked_fullscreen());
     model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested);
-    assert!(model.get(1).unwrap().asked_fullscreen(), "leaving fullscreen keeps the record");
+    assert!(
+        model.get(1).unwrap().asked_fullscreen(),
+        "leaving fullscreen keeps the record"
+    );
 }
 
 #[test]
@@ -267,11 +273,19 @@ fn super_grab_detaches_fullscreen_into_a_centred_borderless_window() {
     assert!(model.detach_fullscreen_borderless(1, (960, 540)));
     let window = model.get(1).unwrap();
     assert_eq!(window.mode, Mode::Normal);
-    assert_eq!(window.rect, Rect::new(640, 330, 640, 420), "restore size under the cursor");
+    assert_eq!(
+        window.rect,
+        Rect::new(640, 330, 640, 420),
+        "restore size under the cursor"
+    );
     assert_eq!(window.restore, window.rect);
     assert!(window.borderless_detached());
     assert!(!window.decorated(), "no band while detached");
-    assert_eq!(window.frame(), window.rect, "no outline frame grows around it");
+    assert_eq!(
+        window.frame(),
+        window.rect,
+        "no outline frame grows around it"
+    );
     assert_eq!(window.fullscreen_phase, FullscreenPhase::Windowed);
     assert_eq!(window.fullscreen_owner, None);
     assert_eq!(window.fullscreen_intent, FullscreenIntent::Requested);
@@ -314,8 +328,14 @@ fn requesting_fullscreen_again_after_detach_restores_the_decorated_placement() {
     assert!(model.set_fullscreen_on(1, None, RECT_A, false, FullscreenIntent::Requested));
     let window = model.get(1).unwrap();
     assert_eq!(window.mode, Mode::Normal);
-    assert_eq!(window.rect, detached, "exit restores the detached placement exactly");
-    assert!(window.decorated(), "a fullscreen round trip ends decorated, not borderless");
+    assert_eq!(
+        window.rect, detached,
+        "exit restores the detached placement exactly"
+    );
+    assert!(
+        window.decorated(),
+        "a fullscreen round trip ends decorated, not borderless"
+    );
 }
 
 #[test]
@@ -328,10 +348,17 @@ fn minimised_or_off_workspace_fullscreen_windows_do_not_cover_the_screen() {
     assert_eq!(model.fullscreen_windows().count(), 2);
 
     model.minimize(1);
-    assert_eq!(model.fullscreen_windows().map(|w| w.id).collect::<Vec<_>>(), vec![2]);
+    assert_eq!(
+        model.fullscreen_windows().map(|w| w.id).collect::<Vec<_>>(),
+        vec![2]
+    );
 
     assert!(model.switch_workspace(1));
-    assert_eq!(model.fullscreen_windows().count(), 0, "other workspace is not visible");
+    assert_eq!(
+        model.fullscreen_windows().count(),
+        0,
+        "other workspace is not visible"
+    );
 }
 
 #[test]
@@ -392,7 +419,10 @@ fn inferred_cover_round_trip_restores_borderless_cover() {
     assert_eq!(window.rect, RECT_A);
     assert!(window.borderless_detached());
     assert!(window.borderless_cover());
-    assert!(!window.decorated(), "exit from a cover must not draw a band");
+    assert!(
+        !window.decorated(),
+        "exit from a cover must not draw a band"
+    );
     assert!(!window.fullscreen_restore_borderless);
 
     // Second Alt+Return cycle behaves the same way.

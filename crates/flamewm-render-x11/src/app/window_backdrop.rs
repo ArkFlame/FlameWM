@@ -903,7 +903,10 @@ mod cadence_tests {
         let now = Instant::now();
         assert_eq!(cadence_due(None, MOVE_BACKDROP_INTERVAL, now), None);
         let elapsed = now - MOVE_BACKDROP_INTERVAL;
-        assert_eq!(cadence_due(Some(elapsed), MOVE_BACKDROP_INTERVAL, now), None);
+        assert_eq!(
+            cadence_due(Some(elapsed), MOVE_BACKDROP_INTERVAL, now),
+            None
+        );
         assert_eq!(
             cadence_due(Some(now), MOVE_BACKDROP_INTERVAL, now),
             Some(now + Duration::from_millis(16))

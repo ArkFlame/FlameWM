@@ -1556,7 +1556,11 @@ mod reconnect_tests {
         assert_eq!(session.reconnect_generation(), 0);
         assert!(session.reconnect(), "the first attempt is immediate");
         assert!(!session.reconnecting());
-        assert_eq!(session.reconnect_generation(), 1, "a swapped-in bus bumps the generation");
+        assert_eq!(
+            session.reconnect_generation(),
+            1,
+            "a swapped-in bus bumps the generation"
+        );
         assert_eq!(fresh.count(&Call::Subscribe), 1);
         assert_eq!(fresh.count(&Call::SubscribeSleep), 1);
         assert_eq!(fresh.count(&Call::TakeControl), 1);

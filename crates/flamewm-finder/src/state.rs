@@ -569,14 +569,32 @@ mod tests {
     fn each_input_change_misses() {
         let base = inputs();
         let changed = [
-            QuickInputs { apps_revision: 2, ..base },
-            QuickInputs { frecency_revision: 3, ..base },
+            QuickInputs {
+                apps_revision: 2,
+                ..base
+            },
+            QuickInputs {
+                frecency_revision: 3,
+                ..base
+            },
             // The next second of the same day: the day-granular key used to hit here.
-            QuickInputs { now: base.now + 1, ..base },
+            QuickInputs {
+                now: base.now + 1,
+                ..base
+            },
             // A later time of day, crossing a 24 h tier boundary.
-            QuickInputs { now: base.now + 86_400, ..base },
-            QuickInputs { logout: true, ..base },
-            QuickInputs { frecency_ready: false, ..base },
+            QuickInputs {
+                now: base.now + 86_400,
+                ..base
+            },
+            QuickInputs {
+                logout: true,
+                ..base
+            },
+            QuickInputs {
+                frecency_ready: false,
+                ..base
+            },
         ];
         for next in changed {
             assert!(!quick_rows_current(Some(("fire", base)), "fire", next));

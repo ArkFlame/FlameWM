@@ -146,9 +146,8 @@ pub(crate) fn dock_offset_moving(offset: f32) -> bool {
 /// Read once per process; off by default.
 fn slide_backdrop_reuse() -> bool {
     static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *REUSE.get_or_init(|| {
-        std::env::var("FLAMEWM_DOCK_SLIDE_BACKDROP_REUSE").is_ok_and(|v| v == "1")
-    })
+    *REUSE
+        .get_or_init(|| std::env::var("FLAMEWM_DOCK_SLIDE_BACKDROP_REUSE").is_ok_and(|v| v == "1"))
 }
 
 /// Rect the dock backdrop is keyed and captured on: the rect the dock occupies this tick (`moved`).
@@ -283,7 +282,10 @@ mod dock_icon_node_id_tests {
     #[test]
     fn unchanged_catalog_revision_skips_the_fetch() {
         // Same revision as the snapshot the dock was built from: no refetch, not stale.
-        assert_eq!(catalog_idle_stale(true, Some(4), true, Some(4)), Some(false));
+        assert_eq!(
+            catalog_idle_stale(true, Some(4), true, Some(4)),
+            Some(false)
+        );
         // Revision moved: the caller must fetch and compare.
         assert_eq!(catalog_idle_stale(true, Some(4), true, Some(5)), None);
         // Never built from a catalog yet: must fetch.
@@ -296,7 +298,7 @@ mod dock_icon_node_id_tests {
 
 #[cfg(test)]
 mod dock_layout_key_tests {
-    use super::{DockLayoutKey, autohide_key};
+    use super::{autohide_key, DockLayoutKey};
     use flamewm_shell_core::autohide::AutoHide;
     use std::time::{Duration, Instant};
 
@@ -1791,7 +1793,10 @@ mod catalog_snapshot_tests {
     #[test]
     fn same_catalog_snapshot_is_not_stale() {
         let snapshot = Arc::new(7_u32);
-        assert!(!catalog_snapshot_stale(Some(&snapshot), Some(&snapshot.clone())));
+        assert!(!catalog_snapshot_stale(
+            Some(&snapshot),
+            Some(&snapshot.clone())
+        ));
     }
 
     #[test]
@@ -1923,7 +1928,11 @@ mod backdrop_motion_tests {
         cache.mark(key(PLACED, 80, 50));
         let resized = (PLACED.0, PLACED.1, 480, PLACED.3);
         // Reuse on: the resized resting rect is the key during motion, so it still recomposes.
-        assert!(cache.needs_recompose(key(backdrop_key_rect(true, true, resized, resized), 80, 50)));
+        assert!(cache.needs_recompose(key(
+            backdrop_key_rect(true, true, resized, resized),
+            80,
+            50
+        )));
     }
 
     #[test]

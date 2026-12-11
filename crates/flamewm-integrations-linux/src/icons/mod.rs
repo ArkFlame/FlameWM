@@ -520,7 +520,8 @@ impl RasterCache {
         }
         let stamp = self.next_stamp();
         let shared = std::sync::Arc::new(key);
-        self.order.push_back((std::sync::Arc::clone(&shared), stamp));
+        self.order
+            .push_back((std::sync::Arc::clone(&shared), stamp));
         self.used_bytes += cost;
         self.entries.insert(
             std::sync::Arc::clone(&shared),

@@ -272,31 +272,87 @@ mod plane_move_bypass_tests {
 
     #[test]
     fn bypass_only_when_every_guard_holds() {
-        assert!(plane_move_may_bypass(true, CursorPath::Hardware, &mv(), true, false, false));
+        assert!(plane_move_may_bypass(
+            true,
+            CursorPath::Hardware,
+            &mv(),
+            true,
+            false,
+            false
+        ));
     }
 
     #[test]
     fn default_off_never_bypasses() {
-        assert!(!plane_move_may_bypass(false, CursorPath::Hardware, &mv(), true, false, false));
+        assert!(!plane_move_may_bypass(
+            false,
+            CursorPath::Hardware,
+            &mv(),
+            true,
+            false,
+            false
+        ));
     }
 
     #[test]
     fn software_path_never_bypasses() {
-        assert!(!plane_move_may_bypass(true, CursorPath::Software, &mv(), true, false, false));
+        assert!(!plane_move_may_bypass(
+            true,
+            CursorPath::Software,
+            &mv(),
+            true,
+            false,
+            false
+        ));
     }
 
     #[test]
     fn only_plane_move_bypasses() {
         let reload = CursorPlan::PlaneHide;
-        assert!(!plane_move_may_bypass(true, CursorPath::Hardware, &reload, true, false, false));
-        assert!(!plane_move_may_bypass(true, CursorPath::Hardware, &CursorPlan::Idle, true, false, false));
+        assert!(!plane_move_may_bypass(
+            true,
+            CursorPath::Hardware,
+            &reload,
+            true,
+            false,
+            false
+        ));
+        assert!(!plane_move_may_bypass(
+            true,
+            CursorPath::Hardware,
+            &CursorPlan::Idle,
+            true,
+            false,
+            false
+        ));
     }
 
     #[test]
     fn transform_inflight_and_vrr_block() {
-        assert!(!plane_move_may_bypass(true, CursorPath::Hardware, &mv(), false, false, false));
-        assert!(!plane_move_may_bypass(true, CursorPath::Hardware, &mv(), true, true, false));
-        assert!(!plane_move_may_bypass(true, CursorPath::Hardware, &mv(), true, false, true));
+        assert!(!plane_move_may_bypass(
+            true,
+            CursorPath::Hardware,
+            &mv(),
+            false,
+            false,
+            false
+        ));
+        assert!(!plane_move_may_bypass(
+            true,
+            CursorPath::Hardware,
+            &mv(),
+            true,
+            true,
+            false
+        ));
+        assert!(!plane_move_may_bypass(
+            true,
+            CursorPath::Hardware,
+            &mv(),
+            true,
+            false,
+            true
+        ));
     }
 }
 
@@ -392,14 +448,17 @@ pub fn log_software_reason_once(output: &str, reason: &'static str) -> bool {
 }
 
 /// One-shot log for a failed opt-in `move_cursor_plane` call. The pass falls back to the render path.
-static PLANE_MOVE_ERROR_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PLANE_MOVE_ERROR_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Logs the first `move_cursor_plane` error only, process-wide. Returns `true` when it logged.
 pub fn log_plane_move_error_once(output: &str, error: &dyn std::fmt::Display) -> bool {
     if PLANE_MOVE_ERROR_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    eprintln!("flamewm-wayland: cursor output={output} plane-move error={error}; using render path");
+    eprintln!(
+        "flamewm-wayland: cursor output={output} plane-move error={error}; using render path"
+    );
     true
 }
 
@@ -528,12 +587,24 @@ mod tests {
 
     #[test]
     fn software_reason_is_logged_once_per_output_and_reason() {
-        assert!(log_software_reason_once("test-once-a", "oversize-cursor-test"));
-        assert!(!log_software_reason_once("test-once-a", "oversize-cursor-test"));
+        assert!(log_software_reason_once(
+            "test-once-a",
+            "oversize-cursor-test"
+        ));
+        assert!(!log_software_reason_once(
+            "test-once-a",
+            "oversize-cursor-test"
+        ));
         assert!(log_software_reason_once("test-once-a", "other-reason-test"));
         // Same reason on another output is a distinct pair and must log.
-        assert!(log_software_reason_once("test-once-b", "oversize-cursor-test"));
-        assert!(!log_software_reason_once("test-once-b", "oversize-cursor-test"));
+        assert!(log_software_reason_once(
+            "test-once-b",
+            "oversize-cursor-test"
+        ));
+        assert!(!log_software_reason_once(
+            "test-once-b",
+            "oversize-cursor-test"
+        ));
     }
 
     #[test]

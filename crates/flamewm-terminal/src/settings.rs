@@ -149,12 +149,18 @@ mod font_scan_tests {
         let listing = "Zed Mono,Zed Mono Bold\nDejaVu Sans Mono\n\nDejaVu Sans Mono\n  Fira Code  ,Fira Code Light\n";
         let families = parse_mono_families(listing);
         assert_eq!(families[0], DEFAULT_FONT_FAMILY);
-        assert_eq!(&families[1..], ["DejaVu Sans Mono", "Fira Code", "Zed Mono"]);
+        assert_eq!(
+            &families[1..],
+            ["DejaVu Sans Mono", "Fira Code", "Zed Mono"]
+        );
     }
 
     #[test]
     fn empty_listing_leaves_only_the_alias() {
-        assert_eq!(parse_mono_families(""), vec![DEFAULT_FONT_FAMILY.to_owned()]);
+        assert_eq!(
+            parse_mono_families(""),
+            vec![DEFAULT_FONT_FAMILY.to_owned()]
+        );
     }
 }
 

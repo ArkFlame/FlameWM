@@ -104,8 +104,7 @@ impl SlotBook {
     /// leased. `None` when every slot is busy, in which case the producer skips the export.
     #[must_use]
     pub fn render_target(&self) -> Option<usize> {
-        (0..self.slot_count)
-            .find(|&index| Some(index) != self.current && self.leases(index) == 0)
+        (0..self.slot_count).find(|&index| Some(index) != self.current && self.leases(index) == 0)
     }
 
     /// Makes `slot` the current frame with `damage`. While `locked` the frame is refused and the
@@ -273,7 +272,10 @@ mod tests {
         let other = book.lease(false).unwrap();
         assert!(book.release(held));
         // The second release of the same token must not end the other live lease.
-        assert!(!book.release(held), "a double release reports nothing ended");
+        assert!(
+            !book.release(held),
+            "a double release reports nothing ended"
+        );
         assert_eq!(book.leases(0), 1);
         assert!(book.release(other));
         assert_eq!(book.leases(0), 0);
@@ -291,7 +293,10 @@ mod tests {
         book.publish(0, Vec::new(), false).unwrap();
         let fresh = book.lease(false).unwrap();
         assert_eq!(stale.slot(), fresh.slot(), "same slot, different lease");
-        assert!(!book.release(stale), "the stale token names a lease that ended");
+        assert!(
+            !book.release(stale),
+            "the stale token names a lease that ended"
+        );
         assert_eq!(book.leases(0), 1, "the fresh lease is untouched");
         assert!(book.release(fresh));
     }

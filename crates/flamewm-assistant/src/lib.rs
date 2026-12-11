@@ -291,7 +291,8 @@ impl Assistant {
 
     /// Retires the live ticker, if any, by moving the generation on.
     fn stop_ticker(&self) {
-        self.ticker_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.ticker_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     fn finish_turn(&mut self, result: Result<String, AssistantError>, label: &str) {
@@ -917,7 +918,13 @@ mod tests {
     fn working_label_repaints_only_when_its_text_moves() {
         assert!(working_label_changed(0, 1), "dots appear");
         assert!(!working_label_changed(3, 3), "same step is not a change");
-        assert!(working_label_changed(3, 4), "dots reset to none on the next step");
-        assert!(!working_label_changed(0, 4), "a full dot cycle shows the same text");
+        assert!(
+            working_label_changed(3, 4),
+            "dots reset to none on the next step"
+        );
+        assert!(
+            !working_label_changed(0, 4),
+            "a full dot cycle shows the same text"
+        );
     }
 }

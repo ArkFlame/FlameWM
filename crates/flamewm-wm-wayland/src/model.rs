@@ -227,8 +227,7 @@ impl Managed {
     /// Inferred borderless cover: a `Normal` placement that fills an output without a fullscreen
     /// request and without a band. Unlike [`Mode::Fullscreen`] it stays movable and resizable.
     pub const fn borderless_cover(&self) -> bool {
-        self.borderless_detached()
-            && matches!(self.fullscreen_intent, FullscreenIntent::Borderless)
+        self.borderless_detached() && matches!(self.fullscreen_intent, FullscreenIntent::Borderless)
     }
 
     /// Whether the client must be told it is fullscreen (xdg `fullscreen` state). A borderless
@@ -1491,9 +1490,7 @@ impl WindowModel {
     /// block the game fast path.
     pub fn fullscreen_windows(&self) -> impl Iterator<Item = &Managed> {
         self.windows.iter().filter(|window| {
-            window.mode == Mode::Fullscreen
-                && window.workspace == self.current
-                && !window.minimized
+            window.mode == Mode::Fullscreen && window.workspace == self.current && !window.minimized
         })
     }
 

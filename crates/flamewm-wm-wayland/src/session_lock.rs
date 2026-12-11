@@ -427,9 +427,8 @@ pub fn program_is_launchable(program: &str) -> bool {
     if program.contains('/') {
         return is_exec(std::path::Path::new(program));
     }
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| is_exec(&dir.join(program)))
-    })
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| is_exec(&dir.join(program))))
 }
 
 /// The `flamewm-lock` binary beside the running compositor, if it exists. Pass the result as
@@ -626,11 +625,23 @@ mod tests {
             honour_logind_lock: false,
         };
         assert!(
-            lock_launch_plan(LockTrigger::Sleep, sleep_only, None, Some("x"), any_launchable)
-                .is_some()
+            lock_launch_plan(
+                LockTrigger::Sleep,
+                sleep_only,
+                None,
+                Some("x"),
+                any_launchable
+            )
+            .is_some()
         );
         assert_eq!(
-            lock_launch_plan(LockTrigger::LogindLock, sleep_only, None, Some("x"), any_launchable),
+            lock_launch_plan(
+                LockTrigger::LogindLock,
+                sleep_only,
+                None,
+                Some("x"),
+                any_launchable
+            ),
             None
         );
         let lock_only = LockPolicy {
@@ -638,7 +649,13 @@ mod tests {
             honour_logind_lock: true,
         };
         assert_eq!(
-            lock_launch_plan(LockTrigger::Sleep, lock_only, None, Some("x"), any_launchable),
+            lock_launch_plan(
+                LockTrigger::Sleep,
+                lock_only,
+                None,
+                Some("x"),
+                any_launchable
+            ),
             None
         );
     }
@@ -694,7 +711,13 @@ mod tests {
             None
         );
         assert_eq!(
-            lock_launch_plan(LockTrigger::LogindLock, ON, Some("   "), None, any_launchable),
+            lock_launch_plan(
+                LockTrigger::LogindLock,
+                ON,
+                Some("   "),
+                None,
+                any_launchable
+            ),
             None
         );
         // A set override that cannot run does not fall back to the default: the choice was explicit.
@@ -710,7 +733,13 @@ mod tests {
             None
         );
         assert_eq!(
-            lock_launch_plan(LockTrigger::Sleep, ON, None, Some("/nope/flamewm-lock"), missing),
+            lock_launch_plan(
+                LockTrigger::Sleep,
+                ON,
+                None,
+                Some("/nope/flamewm-lock"),
+                missing
+            ),
             None
         );
     }

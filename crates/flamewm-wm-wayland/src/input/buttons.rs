@@ -1,7 +1,7 @@
 //! Pointer buttons: titlebar clicks, double-click detection, and window grabs.
 
-use super::*;
 use super::pointer::{consume_swallowed_button_release, forget_stale_swallowed_button};
+use super::*;
 
 /// A title-bar release that activated no move, awaiting a possible second click.
 ///

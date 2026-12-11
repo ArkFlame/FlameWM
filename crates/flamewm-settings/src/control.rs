@@ -208,9 +208,9 @@ pub(crate) fn spawn_settings_refresh()
                 .map_err(|error| error.to_string())
                 .and_then(|connection| {
                     let mut client = SettingsClient::new(connection);
-                    client.refresh_settings().map_err(|error| {
-                        format!("{}: {}", error.name, error.message)
-                    })?;
+                    client
+                        .refresh_settings()
+                        .map_err(|error| format!("{}: {}", error.name, error.message))?;
                     client
                         .settings()
                         .cloned()

@@ -6,8 +6,8 @@ use smithay::reexports::calloop::timer::Timer;
 use smithay::reexports::drm::control::{AtomicCommitFlags, ResourceHandle, atomic, property};
 
 use super::gamma::{
-    BlueLightLut, BlueLightPath, ColorLut, decide_blue_light_path, gamma_lut_enabled, lut_write_due,
-    pack_lut,
+    BlueLightLut, BlueLightPath, ColorLut, decide_blue_light_path, gamma_lut_enabled,
+    lut_write_due, pack_lut,
 };
 use flamewm_api::blue_light::gamma_lut;
 
@@ -1150,12 +1150,8 @@ pub(super) fn refresh_scanout_feedback(d: &Drm) {
             .collect();
         let scanout = rung_scanout_formats(&plane_formats, &renderer_formats, rung);
         crate::dmabuf::bind_output_name(&out.output.name(), identity);
-        match crate::dmabuf::install_scanout_feedback(
-            &d.renderer,
-            d.primary_dev,
-            scanout,
-            identity,
-        ) {
+        match crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout, identity)
+        {
             // `false` keeps the default feedback until debounce completes.
             Ok(true) | Ok(false) => {}
             Err(error) => eprintln!("flamewm-wayland: scanout feedback unavailable: {error}"),

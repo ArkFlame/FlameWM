@@ -56,11 +56,25 @@ impl<C: Connection> Wm<'_, C> {
         // Both hint requests are sent before either reply is awaited: one round trip, not two.
         let motif_cookie = self
             .conn
-            .get_property(false, window, self.atoms.motif_wm_hints, AtomEnum::ANY, 0, 5)
+            .get_property(
+                false,
+                window,
+                self.atoms.motif_wm_hints,
+                AtomEnum::ANY,
+                0,
+                5,
+            )
             .ok();
         let gtk_cookie = self
             .conn
-            .get_property(false, window, self.atoms.gtk_frame_extents, AtomEnum::ANY, 0, 4)
+            .get_property(
+                false,
+                window,
+                self.atoms.gtk_frame_extents,
+                AtomEnum::ANY,
+                0,
+                4,
+            )
             .ok();
         let motif = motif_cookie
             .and_then(|cookie| cookie.reply().ok())

@@ -35,7 +35,9 @@ fn table_first_keysym(
     keycode: u8,
 ) -> Option<u32> {
     let row = usize::from(keycode.checked_sub(min_keycode)?);
-    keysyms.get(row.checked_mul(usize::from(per_keycode))?).copied()
+    keysyms
+        .get(row.checked_mul(usize::from(per_keycode))?)
+        .copied()
 }
 
 impl KeymapCache {

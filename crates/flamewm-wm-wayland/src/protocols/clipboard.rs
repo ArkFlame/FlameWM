@@ -793,7 +793,10 @@ mod tests {
             Instant::now() + Duration::from_millis(100),
         );
         assert_eq!(outcome, Err(WriteStop::Deadline));
-        assert!(written < payload.len(), "a stalled pipe cannot take the whole payload");
+        assert!(
+            written < payload.len(),
+            "a stalled pipe cannot take the whole payload"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "gave up near the deadline, not after the reader"
@@ -836,7 +839,10 @@ mod tests {
         let payload: Vec<u8> = (0..1_usize << 20).map(|i| (i % 251) as u8).collect();
         let mut written = 0;
         assert_eq!(write_available(&fd, &payload, &mut written), Ok(false));
-        assert!(written > 0 && written < payload.len(), "stopped partway: {written}");
+        assert!(
+            written > 0 && written < payload.len(),
+            "stopped partway: {written}"
+        );
         let first = written;
         let expected = payload.clone();
         let drain = std::thread::spawn(move || {

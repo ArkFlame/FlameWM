@@ -665,9 +665,7 @@ fn run_writer(slot: &LatestSlot<String>, path: &Path, retry: Duration) {
             match write_snapshot_file(path, &text) {
                 Ok(()) => retry_at = None,
                 Err(error) => {
-                    eprintln!(
-                        "flamewm-notifications: saving notification history failed: {error}"
-                    );
+                    eprintln!("flamewm-notifications: saving notification history failed: {error}");
                     pending = Some(text);
                     retry_at = Some(Instant::now() + retry);
                 }
@@ -679,7 +677,6 @@ fn run_writer(slot: &LatestSlot<String>, path: &Path, retry: Duration) {
         }
     }
 }
-
 
 fn push_entry_line(out: &mut String, entry: &HistoryEntry) {
     out.push_str("entry\t");

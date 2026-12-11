@@ -1,5 +1,5 @@
-use super::*;
 use super::super::window_backdrop::configure_requires_refresh;
+use super::*;
 
 /// Delivers a hover change: `leave` gets `inside == false`, `enter` gets `inside == true`.
 /// Returns whether any owner handled one of the two notifications.
@@ -356,9 +356,9 @@ impl X11App {
                         // the same retained node. Dispatch on each motion and let semantic
                         // owners deduplicate unchanged state. Only changes of hovered node
                         // force a renderer redraw; actual document mutations carry damage.
-                        if let Some(index) = hover.filter(|_| {
-                            hover_dispatch_needed(changed, HOVER_OWNERS_TRACK_POSITION)
-                        }) {
+                        if let Some(index) = hover
+                            .filter(|_| hover_dispatch_needed(changed, HOVER_OWNERS_TRACK_POSITION))
+                        {
                             let mut event = action_event(
                                 document.ui_scale(),
                                 ActionPhase::Hover,

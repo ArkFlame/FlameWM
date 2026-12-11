@@ -269,7 +269,10 @@ impl State {
         // A released owner whose client died has no return to make: forget its record too.
         RELEASED_OWNER.with(|cell| {
             let mut released = cell.borrow_mut();
-            if released.as_ref().is_some_and(|owner| !owner.surface.alive()) {
+            if released
+                .as_ref()
+                .is_some_and(|owner| !owner.surface.alive())
+            {
                 *released = None;
             }
         });
@@ -308,7 +311,9 @@ impl State {
     pub(crate) fn release_unfocused_capture_owner(&mut self) {
         let keyboard_on = |this: &Self, surface: &WlSurface| this.keyboard_on(surface);
         let owner = HIDDEN_CURSOR.with(|cell| cell.borrow().clone());
-        if let Some(owner) = owner.filter(|owner| hidden_owner_unfocused(true, keyboard_on(self, owner))) {
+        if let Some(owner) =
+            owner.filter(|owner| hidden_owner_unfocused(true, keyboard_on(self, owner)))
+        {
             let was_hidden = matches!(self.client_cursor_status, CursorImageStatus::Hidden);
             if let Some(pointer) = self.seat.get_pointer() {
                 self.release_constraint(&owner, &pointer);
@@ -559,7 +564,8 @@ impl State {
         self.release_unfocused_capture_owner();
         if let Some(pointer) = self.seat.get_pointer() {
             let previous_surface = previous.and_then(|id| self.window_wl_surface(id));
-            if let Some(surface) = choose_release_surface(previous_surface, pointer.current_focus()) {
+            if let Some(surface) = choose_release_surface(previous_surface, pointer.current_focus())
+            {
                 self.release_constraint(&surface, &pointer);
             }
         }
@@ -608,7 +614,10 @@ impl State {
 /// The surface whose constraint a keyboard change releases: the old window's surface when it still
 /// resolves, otherwise the pointer's current focus. The pointer focus is a safe fallback because a
 /// release of an inactive constraint is a no-op.
-pub(crate) fn choose_release_surface<T>(previous: Option<T>, pointer_focus: Option<T>) -> Option<T> {
+pub(crate) fn choose_release_surface<T>(
+    previous: Option<T>,
+    pointer_focus: Option<T>,
+) -> Option<T> {
     previous.or(pointer_focus)
 }
 
@@ -640,30 +649,57 @@ mod tests {
     #[test]
     fn hidden_owner_is_released_only_when_owned_and_no_longer_allowed() {
         assert!(hidden_owner_released(true, false));
-        assert!(!hidden_owner_released(true, true), "still fullscreen keeps its cursor");
-        assert!(!hidden_owner_released(false, false), "not the owner: nothing to release");
+        assert!(
+            !hidden_owner_released(true, true),
+            "still fullscreen keeps its cursor"
+        );
+        assert!(
+            !hidden_owner_released(false, false),
+            "not the owner: nothing to release"
+        );
         assert!(!hidden_owner_released(false, true));
     }
 
     #[test]
     fn hidden_owner_loses_capture_when_keyboard_leaves_it() {
-        assert!(hidden_owner_unfocused(true, false), "desktop/layer took the keyboard");
-        assert!(!hidden_owner_unfocused(true, true), "owner still focused keeps capture");
-        assert!(!hidden_owner_unfocused(false, false), "no owner: nothing to release");
+        assert!(
+            hidden_owner_unfocused(true, false),
+            "desktop/layer took the keyboard"
+        );
+        assert!(
+            !hidden_owner_unfocused(true, true),
+            "owner still focused keeps capture"
+        );
+        assert!(
+            !hidden_owner_unfocused(false, false),
+            "no owner: nothing to release"
+        );
     }
 
     #[test]
     fn released_owner_hit_yields_until_it_regains_the_keyboard() {
         assert!(pointer_hit_suppressed_for(true, false));
         assert!(!pointer_hit_suppressed_for(true, true));
-        assert!(!pointer_hit_suppressed_for(false, false), "never-owner hover is untouched");
+        assert!(
+            !pointer_hit_suppressed_for(false, false),
+            "never-owner hover is untouched"
+        );
     }
 
     #[test]
     fn switcher_blocks_every_constraint_while_clamp_is_on() {
-        assert!(constraint_blocked_by_switcher(true, true), "managed, layer and unmanaged owners");
-        assert!(!constraint_blocked_by_switcher(false, true), "no switcher open");
-        assert!(!constraint_blocked_by_switcher(true, false), "kill switch off: old behaviour");
+        assert!(
+            constraint_blocked_by_switcher(true, true),
+            "managed, layer and unmanaged owners"
+        );
+        assert!(
+            !constraint_blocked_by_switcher(false, true),
+            "no switcher open"
+        );
+        assert!(
+            !constraint_blocked_by_switcher(true, false),
+            "kill switch off: old behaviour"
+        );
     }
 
     #[test]
@@ -689,7 +725,10 @@ mod tests {
         // Game owns capture at 5, Alt+Tab to Desktop (6), back to the game (7): the old request dies.
         assert!(!resync_applies(5, 6));
         assert!(!resync_applies(5, 7));
-        assert!(!resync_applies(u64::MAX, 0), "wrap still counts as a change");
+        assert!(
+            !resync_applies(u64::MAX, 0),
+            "wrap still counts as a change"
+        );
     }
 
     #[test]

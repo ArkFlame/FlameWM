@@ -189,7 +189,10 @@ mod generation_tests {
         samples.commit();
         let first = samples.generation;
         samples.commit();
-        assert_eq!(samples.generation, first, "unchanged samples must not repaint");
+        assert_eq!(
+            samples.generation, first,
+            "unchanged samples must not repaint"
+        );
     }
 
     #[test]

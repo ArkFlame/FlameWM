@@ -333,20 +333,29 @@ impl State {
 
     /// Damage the scene paint for `kind` on `target` may change. `Full` unless the opt-in flag is set and
     /// the window is known; the window is the commit context for surface pixels, or the target itself.
-    fn scoped_scene_damage(&self, kind: InvalidationKind, target: &InvalidationTarget) -> SceneDamage {
+    fn scoped_scene_damage(
+        &self,
+        kind: InvalidationKind,
+        target: &InvalidationTarget,
+    ) -> SceneDamage {
         if !scoped_pixel_paint_enabled() {
             return SceneDamage::Full;
         }
         let window = match target {
             InvalidationTarget::Window(id) => Some(*id),
             InvalidationTarget::Surface(_) => SCENE_CONTEXT.with(std::cell::Cell::get),
-            InvalidationTarget::Output(_) | InvalidationTarget::Cursor | InvalidationTarget::Scene => {
-                None
-            }
+            InvalidationTarget::Output(_)
+            | InvalidationTarget::Cursor
+            | InvalidationTarget::Scene => None,
         };
-        let rect = window
-            .and_then(|id| self.model.get(id))
-            .map(|managed| (managed.rect.x, managed.rect.y, managed.rect.w, managed.rect.h));
+        let rect = window.and_then(|id| self.model.get(id)).map(|managed| {
+            (
+                managed.rect.x,
+                managed.rect.y,
+                managed.rect.w,
+                managed.rect.h,
+            )
+        });
         scoped_pixel_damage(true, kind, rect, self.output_scale())
     }
 
@@ -803,10 +812,7 @@ mod resize_timer_tests {
     #[test]
     fn an_owed_scene_build_repaints_even_without_a_due_slot() {
         assert!(resize_timer_repaints(None, true));
-        assert!(resize_timer_repaints(
-            Some(Duration::from_millis(4)),
-            true
-        ));
+        assert!(resize_timer_repaints(Some(Duration::from_millis(4)), true));
     }
 }
 
@@ -1115,11 +1121,18 @@ pub(crate) fn scoped_pixel_damage(
     window: Option<(i32, i32, i32, i32)>,
     scale: f64,
 ) -> SceneDamage {
-    if !enabled || !matches!(kind, InvalidationKind::SurfaceLocalPixels | InvalidationKind::Decoration) {
+    if !enabled
+        || !matches!(
+            kind,
+            InvalidationKind::SurfaceLocalPixels | InvalidationKind::Decoration
+        )
+    {
         return SceneDamage::Full;
     }
     match window {
-        Some((x, y, w, h)) if w > 0 && h > 0 => rect_damage(scoped_window_rect((x, y, w, h), scale)),
+        Some((x, y, w, h)) if w > 0 && h > 0 => {
+            rect_damage(scoped_window_rect((x, y, w, h), scale))
+        }
         _ => SceneDamage::Full,
     }
 }
@@ -1152,13 +1165,22 @@ mod scene_paint_plan_tests {
 
     #[test]
     fn mirror_refresh_always_full_redraw_even_with_a_scoped_rect() {
-        assert_eq!(scene_paint_plan(true, SceneDamage::Rect(RECT)), ScenePaint::FullRedraw);
-        assert_eq!(scene_paint_plan(true, SceneDamage::Full), ScenePaint::FullRedraw);
+        assert_eq!(
+            scene_paint_plan(true, SceneDamage::Rect(RECT)),
+            ScenePaint::FullRedraw
+        );
+        assert_eq!(
+            scene_paint_plan(true, SceneDamage::Full),
+            ScenePaint::FullRedraw
+        );
     }
 
     #[test]
     fn pixel_only_invalidation_keeps_scoped_rect_or_full_paint() {
-        assert_eq!(scene_paint_plan(false, SceneDamage::Rect(RECT)), ScenePaint::Rect(RECT));
+        assert_eq!(
+            scene_paint_plan(false, SceneDamage::Rect(RECT)),
+            ScenePaint::Rect(RECT)
+        );
         assert_eq!(scene_paint_plan(false, SceneDamage::Full), ScenePaint::Full);
     }
 
@@ -1167,13 +1189,20 @@ mod scene_paint_plan_tests {
         let mut set = RectSet::empty();
         set.insert((0, 0, 1, 1));
         set.insert((10, 10, 1, 1));
-        assert_eq!(scene_paint_plan(false, SceneDamage::Rects(set)), ScenePaint::Full);
+        assert_eq!(
+            scene_paint_plan(false, SceneDamage::Rects(set)),
+            ScenePaint::Full
+        );
     }
 }
 
 /// The marquee blocks the game fast path while visible, except when it is exempt: the scoped paint flag is on
 /// and its ring rect is the one already drawn, so the cached scene still carries it.
-pub(crate) const fn marquee_blocks_fast_path(visible: bool, ring_unchanged: bool, exempt_enabled: bool) -> bool {
+pub(crate) const fn marquee_blocks_fast_path(
+    visible: bool,
+    ring_unchanged: bool,
+    exempt_enabled: bool,
+) -> bool {
     visible && !(exempt_enabled && ring_unchanged)
 }
 
@@ -1206,36 +1235,67 @@ mod scoped_pixel_paint_tests {
             unreachable!()
         };
         assert!(x <= 100 - m && y <= 100 - m, "halo reaches the top-left");
-        assert!(x + w >= 300 + m && y + h >= 200 + m, "halo reaches the bottom-right");
+        assert!(
+            x + w >= 300 + m && y + h >= 200 + m,
+            "halo reaches the bottom-right"
+        );
     }
 
     #[test]
     fn scale_applies_before_the_margin() {
         assert_eq!(
             scoped_window_rect(WINDOW, 2.0),
-            (200 - CLIENT_OVERFLOW_MARGIN, 200 - CLIENT_OVERFLOW_MARGIN, 400 + 2 * CLIENT_OVERFLOW_MARGIN, 200 + 2 * CLIENT_OVERFLOW_MARGIN)
+            (
+                200 - CLIENT_OVERFLOW_MARGIN,
+                200 - CLIENT_OVERFLOW_MARGIN,
+                400 + 2 * CLIENT_OVERFLOW_MARGIN,
+                200 + 2 * CLIENT_OVERFLOW_MARGIN
+            )
         );
     }
 
     #[test]
     fn flag_off_stays_full_for_every_kind() {
-        for kind in [InvalidationKind::SurfaceLocalPixels, InvalidationKind::Decoration] {
-            assert_eq!(scoped_pixel_damage(false, kind, Some(WINDOW), 1.0), SceneDamage::Full, "{kind:?}");
+        for kind in [
+            InvalidationKind::SurfaceLocalPixels,
+            InvalidationKind::Decoration,
+        ] {
+            assert_eq!(
+                scoped_pixel_damage(false, kind, Some(WINDOW), 1.0),
+                SceneDamage::Full,
+                "{kind:?}"
+            );
         }
     }
 
     #[test]
     fn geometry_output_and_structural_stay_full_even_with_the_flag_on() {
-        for kind in [InvalidationKind::Geometry, InvalidationKind::Output, InvalidationKind::StructuralScene] {
-            assert_eq!(scoped_pixel_damage(true, kind, Some(WINDOW), 1.0), SceneDamage::Full, "{kind:?}");
+        for kind in [
+            InvalidationKind::Geometry,
+            InvalidationKind::Output,
+            InvalidationKind::StructuralScene,
+        ] {
+            assert_eq!(
+                scoped_pixel_damage(true, kind, Some(WINDOW), 1.0),
+                SceneDamage::Full,
+                "{kind:?}"
+            );
         }
     }
 
     #[test]
     fn unknown_or_empty_window_stays_full() {
-        assert_eq!(scoped_pixel_damage(true, InvalidationKind::SurfaceLocalPixels, None, 1.0), SceneDamage::Full);
         assert_eq!(
-            scoped_pixel_damage(true, InvalidationKind::SurfaceLocalPixels, Some((0, 0, 0, 50)), 1.0),
+            scoped_pixel_damage(true, InvalidationKind::SurfaceLocalPixels, None, 1.0),
+            SceneDamage::Full
+        );
+        assert_eq!(
+            scoped_pixel_damage(
+                true,
+                InvalidationKind::SurfaceLocalPixels,
+                Some((0, 0, 0, 50)),
+                1.0
+            ),
             SceneDamage::Full
         );
     }
@@ -1662,7 +1722,12 @@ mod scene_damage_tests {
     fn a_fifth_rect_joins_the_pair_that_adds_least_area() {
         // Four in a row: each neighbour pair adds 900 px of box; the far rect adds far more.
         let mut damage = None;
-        for rect in [(0, 0, 10, 10), (100, 0, 10, 10), (200, 0, 10, 10), (300, 0, 10, 10)] {
+        for rect in [
+            (0, 0, 10, 10),
+            (100, 0, 10, 10),
+            (200, 0, 10, 10),
+            (300, 0, 10, 10),
+        ] {
             damage = Some(merge_scene_damage(damage, SceneDamage::Rect(rect)));
         }
         let merged = merge_scene_damage(damage, SceneDamage::Rect((0, 1000, 10, 10)));
@@ -1670,8 +1735,14 @@ mod scene_damage_tests {
             panic!("four rects stay rects, got {merged:?}");
         };
         assert_eq!(set.as_slice().len(), 4);
-        assert!(set.as_slice().contains(&(0, 0, 110, 10)), "first neighbour pair joined");
-        assert!(set.as_slice().contains(&(0, 1000, 10, 10)), "far rect kept apart");
+        assert!(
+            set.as_slice().contains(&(0, 0, 110, 10)),
+            "first neighbour pair joined"
+        );
+        assert!(
+            set.as_slice().contains(&(0, 1000, 10, 10)),
+            "far rect kept apart"
+        );
     }
 
     #[test]

@@ -42,13 +42,7 @@ pub fn ignore_panel_opt_in() -> bool {
 #[must_use]
 pub fn overlay_scanout_opt_in() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        flag_enabled(
-            std::env::var("FLAMEWM_OVERLAY_SCANOUT")
-                .ok()
-                .as_deref(),
-        )
-    })
+    *ON.get_or_init(|| flag_enabled(std::env::var("FLAMEWM_OVERLAY_SCANOUT").ok().as_deref()))
 }
 
 /// Whether the frame may request overlay-plane scanout. Every gate must hold: the env opt-in, the
@@ -133,10 +127,7 @@ pub fn panel_ignored_for_scanout(
     is_shell_panel: bool,
     candidate_true_fullscreen: bool,
 ) -> bool {
-    ignore_panel_enabled
-        && tier == LayerTier::Top
-        && is_shell_panel
-        && candidate_true_fullscreen
+    ignore_panel_enabled && tier == LayerTier::Top && is_shell_panel && candidate_true_fullscreen
 }
 
 /// Whether a mapped layer-shell surface, given as its output-local geometry `(x, y, w, h)`, is visible
@@ -303,13 +294,33 @@ mod tests {
         // Panel on Top, shell panel, true fullscreen candidate, opt-in on: ignored.
         assert!(panel_ignored_for_scanout(true, LayerTier::Top, true, true));
         // Opt-in off: keeps vetoing.
-        assert!(!panel_ignored_for_scanout(false, LayerTier::Top, true, true));
+        assert!(!panel_ignored_for_scanout(
+            false,
+            LayerTier::Top,
+            true,
+            true
+        ));
         // Overlay tier keeps vetoing.
-        assert!(!panel_ignored_for_scanout(true, LayerTier::Overlay, true, true));
+        assert!(!panel_ignored_for_scanout(
+            true,
+            LayerTier::Overlay,
+            true,
+            true
+        ));
         // Not the shell panel (any other Top surface) keeps vetoing.
-        assert!(!panel_ignored_for_scanout(true, LayerTier::Top, false, true));
+        assert!(!panel_ignored_for_scanout(
+            true,
+            LayerTier::Top,
+            false,
+            true
+        ));
         // Candidate is not a true fullscreen (borderless cover): keeps vetoing.
-        assert!(!panel_ignored_for_scanout(true, LayerTier::Top, true, false));
+        assert!(!panel_ignored_for_scanout(
+            true,
+            LayerTier::Top,
+            true,
+            false
+        ));
     }
 
     #[test]
@@ -323,9 +334,24 @@ mod tests {
         // No visible shell panel on Top: nothing to move onto the overlay plane.
         assert!(!overlay_plane_requested(true, true, false, None));
         // Any other veto (lock cover, non-panel Top layer, switcher) keeps the frame composited.
-        assert!(!overlay_plane_requested(true, true, true, Some("lock_cover")));
-        assert!(!overlay_plane_requested(true, true, true, Some("top_layer_overlay")));
-        assert!(!overlay_plane_requested(true, true, true, Some("switcher_overlay")));
+        assert!(!overlay_plane_requested(
+            true,
+            true,
+            true,
+            Some("lock_cover")
+        ));
+        assert!(!overlay_plane_requested(
+            true,
+            true,
+            true,
+            Some("top_layer_overlay")
+        ));
+        assert!(!overlay_plane_requested(
+            true,
+            true,
+            true,
+            Some("switcher_overlay")
+        ));
     }
 
     #[test]

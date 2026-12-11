@@ -383,7 +383,9 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
     // The control-bus settings round trip runs here, never on the UI thread; its answer joins the
     // loaded-data channel and wakes the window like the index does.
     let settings_sender = sender.clone();
-    let mut settings_wake = index_writer.try_clone().map_err(|error| error.to_string())?;
+    let mut settings_wake = index_writer
+        .try_clone()
+        .map_err(|error| error.to_string())?;
     std::thread::Builder::new()
         .name("flamewm-finder-settings".into())
         .spawn(move || {

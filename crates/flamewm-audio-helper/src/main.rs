@@ -56,8 +56,10 @@ impl Backend for AudioBackend {
             if now >= deadline {
                 return false;
             }
-            guard = wake.wait_timeout(guard, deadline - now)
-                .unwrap_or_else(|error| error.into_inner()).0;
+            guard = wake
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
         }
     }
 }
@@ -80,12 +82,15 @@ struct RequestQueue {
 fn same_write(left: &str, right: &str) -> bool {
     match (parse_request(left), parse_request(right)) {
         (Ok(AudioRequest::Volume(a)), Ok(AudioRequest::Volume(b))) => {
-            a.percent <= MAX_VOLUME_PERCENT && b.percent <= MAX_VOLUME_PERCENT
-                && a.target == b.target && a.generation == b.generation
+            a.percent <= MAX_VOLUME_PERCENT
+                && b.percent <= MAX_VOLUME_PERCENT
+                && a.target == b.target
+                && a.generation == b.generation
                 && a.server_generation == b.server_generation
         }
         (Ok(AudioRequest::Mute(a)), Ok(AudioRequest::Mute(b))) => {
-            a.target == b.target && a.generation == b.generation
+            a.target == b.target
+                && a.generation == b.generation
                 && a.server_generation == b.server_generation
         }
         _ => false,
@@ -96,11 +101,18 @@ impl RequestQueue {
     fn push(&self, line: String) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         while state.lines.len() == REQUEST_CAPACITY && !state.receiver_closed {
-            if let Some(index) = state.lines.iter().rposition(|pending| same_write(pending, &line)) {
+            if let Some(index) = state
+                .lines
+                .iter()
+                .rposition(|pending| same_write(pending, &line))
+            {
                 state.lines.remove(index);
                 break;
             }
-            state = self.changed.wait(state).unwrap_or_else(|error| error.into_inner());
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
         }
         if state.receiver_closed {
             return false;
@@ -137,8 +149,11 @@ impl Requests for RequestQueue {
             if now >= deadline {
                 return Err(RecvTimeoutError::Timeout);
             }
-            state = self.changed.wait_timeout(state, deadline - now)
-                .unwrap_or_else(|error| error.into_inner()).0;
+            state = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
         }
     }
 }
@@ -157,7 +172,10 @@ fn main() -> ExitCode {
     let callback_wake = Arc::clone(&wake);
     let adapter = match PulseAdapter::connect(move |snapshot| {
         {
-            let _guard = callback_wake.0.lock().unwrap_or_else(|error| error.into_inner());
+            let _guard = callback_wake
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             callback_wake.1.notify_all();
         }
         publish(&publisher, &snapshot);
@@ -217,7 +235,12 @@ mod tests {
         let state = queue.state.lock().unwrap();
         assert_eq!(state.lines.len(), REQUEST_CAPACITY);
         assert_eq!(state.lines.back().unwrap(), "volume sink:1 90 1 1");
-        assert!(!state.lines.iter().any(|line| line == "volume sink:1 10 1 1"));
+        assert!(
+            !state
+                .lines
+                .iter()
+                .any(|line| line == "volume sink:1 10 1 1")
+        );
         assert!(!same_write("volume sink:1 10 1 1", "volume sink:2 90 1 1"));
         assert!(!same_write("volume sink:1 10 1 2", "volume sink:1 90 1 1"));
         assert!(!same_write("volume sink:1 10 1 1", "mute sink:1 1 1 1"));

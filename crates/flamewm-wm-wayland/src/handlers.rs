@@ -1492,13 +1492,22 @@ impl smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitHandl
         &mut self.keyboard_shortcuts_inhibit
     }
 
-    fn new_inhibitor(&mut self, _inhibitor: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor) {
+    fn new_inhibitor(
+        &mut self,
+        _inhibitor: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor,
+    ) {
         // Activation is decided by the focus rule in `sync_shortcuts_inhibitor`, never by the client.
-        let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
+        let focus = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus());
         self.sync_shortcuts_inhibitor(focus);
     }
 
-    fn inhibitor_destroyed(&mut self, inhibitor: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor) {
+    fn inhibitor_destroyed(
+        &mut self,
+        inhibitor: smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor,
+    ) {
         if self.active_shortcuts_inhibitor.as_ref() == Some(&inhibitor) {
             self.active_shortcuts_inhibitor = None;
         }

@@ -431,7 +431,8 @@ impl FontCache {
             // Drop only the coldest eighth: hot fallback characters keep their faces and misses.
             let _ = evict_cold_batch(&mut self.fallbacks, |entry| entry.used);
         }
-        self.fallbacks.insert(key.clone(), FallbackEntry { face, used: now });
+        self.fallbacks
+            .insert(key.clone(), FallbackEntry { face, used: now });
         face
     }
 
@@ -1743,13 +1744,23 @@ mod tests {
         for index in 0..CACHE_LIMIT {
             // Index 0 is the hot entry (a real face); every other entry is a cold cached miss.
             let face = if index == 0 { Some(3) } else { None };
-            let used = if index == 0 { u64::MAX } else { index as u64 + 1 };
+            let used = if index == 0 {
+                u64::MAX
+            } else {
+                index as u64 + 1
+            };
             fallbacks.insert(glyph_key('a', index as u32), FallbackEntry { face, used });
         }
         let evicted = evict_cold_batch(&mut fallbacks, |entry| entry.used);
-        assert_eq!(evicted.len(), CACHE_LIMIT / 8, "one eighth evicted, not the whole table");
+        assert_eq!(
+            evicted.len(),
+            CACHE_LIMIT / 8,
+            "one eighth evicted, not the whole table"
+        );
         assert_eq!(fallbacks.len(), CACHE_LIMIT - CACHE_LIMIT / 8);
-        let hot = fallbacks.get(&glyph_key('a', 0)).expect("hot entry survives");
+        let hot = fallbacks
+            .get(&glyph_key('a', 0))
+            .expect("hot entry survives");
         assert_eq!(hot.face, Some(3), "positive face kept");
         assert!(
             fallbacks.values().any(|entry| entry.face.is_none()),

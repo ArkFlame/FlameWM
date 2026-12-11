@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::ConnectionExt as _;
 use x11rb::protocol::render::{
-    ConnectionExt as _, CreatePictureAux, Fixed, PictOp, Pictforminfo, Pictformat, PictType,
+    ConnectionExt as _, CreatePictureAux, Fixed, PictOp, PictType, Pictformat, Pictforminfo,
     Transform,
 };
 use x11rb::protocol::xproto::{
@@ -508,9 +508,19 @@ mod tests {
             .expect("RENDER scaled capture");
         assert_eq!((cap.width, cap.height), (160, 96));
         // Inner pixels, away from the one-pixel filter fringe at the client edge.
-        for row in cap.data.chunks_exact(cap.stride).take(cap.height as usize).skip(2).take(92) {
+        for row in cap
+            .data
+            .chunks_exact(cap.stride)
+            .take(cap.height as usize)
+            .skip(2)
+            .take(92)
+        {
             for px in row[8..(cap.width as usize - 2) * 4].as_chunks::<4>().0 {
-                assert_eq!(&px[..3], &[0x00, 0xff, 0x00], "scaled pixel must be the drawn colour");
+                assert_eq!(
+                    &px[..3],
+                    &[0x00, 0xff, 0x00],
+                    "scaled pixel must be the drawn colour"
+                );
             }
         }
         let thumb = crate::wm::switcher_thumbs::capture_to_thumb(

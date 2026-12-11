@@ -123,8 +123,14 @@ mod tests {
 
     #[test]
     fn session_lock_event_names_map_to_the_matching_variant() {
-        assert_eq!(SessionLockEvent::from_member("Lock"), Some(SessionLockEvent::Lock));
-        assert_eq!(SessionLockEvent::from_member("Unlock"), Some(SessionLockEvent::Unlock));
+        assert_eq!(
+            SessionLockEvent::from_member("Lock"),
+            Some(SessionLockEvent::Lock)
+        );
+        assert_eq!(
+            SessionLockEvent::from_member("Unlock"),
+            Some(SessionLockEvent::Unlock)
+        );
         assert_eq!(SessionLockEvent::from_member("PauseDevice"), None);
     }
 }
@@ -155,13 +161,11 @@ impl SystemBus {
                 true
             },
         )?;
-        self.conn.add_match(
-            session_signal_rule(path, "Unlock"),
-            move |(), _, _| {
+        self.conn
+            .add_match(session_signal_rule(path, "Unlock"), move |(), _, _| {
                 queue.push(SessionLockEvent::Unlock);
                 true
-            },
-        )?;
+            })?;
         Ok(())
     }
 }
@@ -200,11 +204,9 @@ impl SystemBus {
         property: &str,
         kind: CallKind,
     ) -> Result<R, LogindError> {
-        let session = self.conn.with_proxy(
-            LOGIN,
-            object_path(session_path)?,
-            timeout_for(kind),
-        );
+        let session = self
+            .conn
+            .with_proxy(LOGIN, object_path(session_path)?, timeout_for(kind));
         Ok(session.get(SESSION_IF, property)?)
     }
 

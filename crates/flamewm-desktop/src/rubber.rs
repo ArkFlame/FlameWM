@@ -344,11 +344,10 @@ pub(super) fn sync_selection_visuals(
         Some(mut projected) if !style_changed => {
             // Only ids in the symmetric difference of snapshot and selection changed. Each is
             // written and the snapshot is patched in place, so nothing is rescanned or re-cloned.
-            let changes = selection_changes(
-                &projected.selected,
-                state.selection.selected(),
-                |id| state.model.items().position(|item| item.id.as_str() == id),
-            );
+            let changes =
+                selection_changes(&projected.selected, state.selection.selected(), |id| {
+                    state.model.items().position(|item| item.id.as_str() == id)
+                });
             for (position, id, selected) in changes {
                 if let Some(index) = position {
                     let slot = projection::item_slot_id(index);
@@ -630,8 +629,9 @@ fn capability_retry_delay(failures: u32) -> std::time::Duration {
 /// capability list. `None` on connect failure, timeout or any reply other than the capability list.
 #[cfg(not(test))]
 fn probe_capability() -> Option<bool> {
-    let client = flamewm_control_dbus::ControlClient::connect(flamewm_dbus_reactor::BusKind::Session)
-        .ok()?;
+    let client =
+        flamewm_control_dbus::ControlClient::connect(flamewm_dbus_reactor::BusKind::Session)
+            .ok()?;
     match client.call_with_timeout(
         &flamewm_control_core::ControlRequest::GetCapabilities,
         std::time::Duration::from_millis(250),
@@ -698,7 +698,9 @@ impl MarqueeLink {
         if self.draws_band() {
             if !self.gained_logged {
                 self.gained_logged = true;
-                eprintln!("flamewm: marquee band drawn by the compositor (desktop.marquee-overlay)");
+                eprintln!(
+                    "flamewm: marquee band drawn by the compositor (desktop.marquee-overlay)"
+                );
             }
         } else if !self.fallback_logged {
             self.fallback_logged = true;
@@ -846,7 +848,9 @@ impl MarqueeLink {
         self.send_failures = self.send_failures.saturating_add(1);
         if !self.send_failure_logged {
             self.send_failure_logged = true;
-            eprintln!("flamewm: marquee bus send refused; the band re-arms on the next overlay change");
+            eprintln!(
+                "flamewm: marquee bus send refused; the band re-arms on the next overlay change"
+            );
         }
     }
 }
@@ -857,7 +861,11 @@ impl MarqueeLink {
 /// document node. An undecided drag latches the node for that drag only, so a probe answer that
 /// arrives mid-drag is used by the next drag instead of flipping this one. `None` (release) ends the
 /// drag and clears the latch.
-fn gesture_bus_mode(latched: &mut Option<bool>, capable: Option<bool>, overlay: Option<Rect>) -> bool {
+fn gesture_bus_mode(
+    latched: &mut Option<bool>,
+    capable: Option<bool>,
+    overlay: Option<Rect>,
+) -> bool {
     match overlay {
         Some(_) => *latched.get_or_insert_with(|| capable.unwrap_or(false)),
         None => latched.take().unwrap_or(false),
@@ -1116,7 +1124,11 @@ mod marquee_wire_tests {
     fn undecided_probe_serves_that_drag_on_the_node_and_never_flips_mid_gesture() {
         let mut latched = None;
         assert!(!gesture_bus_mode(&mut latched, None, Some(rect(0))));
-        assert_eq!(latched, Some(false), "undecided fixes the node for this drag");
+        assert_eq!(
+            latched,
+            Some(false),
+            "undecided fixes the node for this drag"
+        );
         // The probe answers mid-drag: this drag keeps the mode it began with.
         assert!(!gesture_bus_mode(&mut latched, Some(true), Some(rect(1))));
         assert_eq!(latched, Some(false), "never flip mid-gesture");
@@ -1522,8 +1534,14 @@ mod rubber_tests {
         assert_eq!(document.writes, 6, "release hides the node once");
         assert!(!link.node_visible);
         paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 70, 70))).expect("next");
-        assert_eq!(document.writes, 6, "the next gesture draws on the compositor");
-        assert!(matches!(link.log.first(), Some(MarqueeWireAction::Begin(_))));
+        assert_eq!(
+            document.writes, 6,
+            "the next gesture draws on the compositor"
+        );
+        assert!(matches!(
+            link.log.first(),
+            Some(MarqueeWireAction::Begin(_))
+        ));
     }
 
     #[test]
@@ -1540,7 +1558,10 @@ mod rubber_tests {
         assert_eq!(document.writes, 6, "release hides the node once");
         paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 70, 70))).expect("next");
         assert_eq!(document.writes, 6, "the next drag draws on the compositor");
-        assert!(matches!(link.log.first(), Some(MarqueeWireAction::Begin(_))));
+        assert!(matches!(
+            link.log.first(),
+            Some(MarqueeWireAction::Begin(_))
+        ));
     }
 
     #[test]
@@ -1559,9 +1580,15 @@ mod rubber_tests {
         link.ensure_capable_at(t0 + std::time::Duration::from_millis(500));
         assert_eq!(link.probes_run, 1, "inside the backoff no probe is sent");
         link.ensure_capable_at(t0 + std::time::Duration::from_millis(1050));
-        assert_eq!(link.probes_run, 1, "the 1 s backoff runs from the failure at 100 ms");
+        assert_eq!(
+            link.probes_run, 1,
+            "the 1 s backoff runs from the failure at 100 ms"
+        );
         link.ensure_capable_at(t0 + std::time::Duration::from_millis(1200));
-        assert_eq!(link.probes_run, 2, "the backoff elapsed, so a new probe starts");
+        assert_eq!(
+            link.probes_run, 2,
+            "the backoff elapsed, so a new probe starts"
+        );
         link.ensure_capable_at(t0 + std::time::Duration::from_millis(1300));
         assert_eq!(link.capable, Some(true), "the late success is found");
         assert!(link.draws_band());
@@ -1583,7 +1610,11 @@ mod rubber_tests {
         assert_eq!(link.probes_run, 1, "Ok(false) is not re-asked every motion");
         link.ensure_capable_at(t0 + CAPABILITY_RECHECK);
         link.ensure_capable_at(t0 + CAPABILITY_RECHECK);
-        assert_eq!(link.capable, Some(true), "a later capability is still gained");
+        assert_eq!(
+            link.capable,
+            Some(true),
+            "a later capability is still gained"
+        );
     }
 
     #[test]
@@ -1598,11 +1629,21 @@ mod rubber_tests {
         link.ensure_capable_at(t0);
         link.ensure_capable_at(t0 + std::time::Duration::from_secs(5));
         assert_eq!(link.probes_run, 1, "one probe in flight, never a second");
-        assert_eq!(link.capable, None, "the node serves while the answer is pending");
+        assert_eq!(
+            link.capable, None,
+            "the node serves while the answer is pending"
+        );
         link.release_held();
         link.ensure_capable_at(t0 + std::time::Duration::from_secs(6));
-        assert_eq!(link.capable, Some(true), "the answer is picked up on a later call");
-        assert!(link.probe_inflight.is_none(), "the single answer is consumed");
+        assert_eq!(
+            link.capable,
+            Some(true),
+            "the answer is picked up on a later call"
+        );
+        assert!(
+            link.probe_inflight.is_none(),
+            "the single answer is consumed"
+        );
         link.ensure_capable_at(t0 + std::time::Duration::from_secs(7));
         assert_eq!(link.probes_run, 1, "the cached answer starts nothing");
     }
@@ -1621,7 +1662,10 @@ mod rubber_tests {
         assert_eq!(link.capable, None, "a dead worker is not 'not capable'");
         assert_eq!(link.capable_failures, 1, "it counts as a failed probe");
         assert!(link.probe_inflight.is_none());
-        assert!(link.capable_retry_at.is_some_and(|at| at > t0 + std::time::Duration::from_millis(10)));
+        assert!(
+            link.capable_retry_at
+                .is_some_and(|at| at > t0 + std::time::Duration::from_millis(10))
+        );
     }
 
     #[test]
@@ -2302,15 +2346,26 @@ mod rubber_tests {
         let mut document = CountingDoc::default();
         let mut selection = SelectionModel::default();
         // Every rect below stays inside item-000 (0,0,16,16) and clears item-001 (x 20) and item-010 (y 20).
-        update(&mut document, &items, &mut selection, Rect::new(2, 2, 10, 10));
+        update(
+            &mut document,
+            &items,
+            &mut selection,
+            Rect::new(2, 2, 10, 10),
+        );
         assert_eq!(selection.selected().len(), 1);
         let before = document.writes;
         for step in 0..100 {
             let rect = Rect::new(2 + step % 3, 2 + step % 2, 10, 10 - step % 4);
             update(&mut document, &items, &mut selection, rect);
         }
-        assert_eq!(document.writes, before, "100 constant-membership motions write 0");
-        assert_eq!(document.fills, 0, "selection is outline-only: no fill writes");
+        assert_eq!(
+            document.writes, before,
+            "100 constant-membership motions write 0"
+        );
+        assert_eq!(
+            document.fills, 0,
+            "selection is outline-only: no fill writes"
+        );
         assert_eq!(
             selection.selected(),
             &reference_hits(&items, Rect::new(2 + 99 % 3, 2 + 99 % 2, 10, 10 - 99 % 4))

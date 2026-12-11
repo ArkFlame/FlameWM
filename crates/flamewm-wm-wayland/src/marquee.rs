@@ -92,8 +92,14 @@ pub(crate) enum MarqueeDamage {
 pub(crate) fn clip_piece(piece: Piece, output: OutputRect) -> Option<Piece> {
     let x0 = piece.0.max(output.0);
     let y0 = piece.1.max(output.1);
-    let x1 = piece.0.saturating_add(piece.2).min(output.0.saturating_add(output.2));
-    let y1 = piece.1.saturating_add(piece.3).min(output.1.saturating_add(output.3));
+    let x1 = piece
+        .0
+        .saturating_add(piece.2)
+        .min(output.0.saturating_add(output.2));
+    let y1 = piece
+        .1
+        .saturating_add(piece.3)
+        .min(output.1.saturating_add(output.3));
     (x1 > x0 && y1 > y0).then(|| (x0, y0, x1 - x0, y1 - y0))
 }
 

@@ -139,7 +139,8 @@ impl FrameRing {
 
     /// The bounds before a mode is negotiated: `FRAME_SLOTS` frames of the 1080p default mode.
     pub fn with_defaults() -> Self {
-        let budget = queue_budget(UNNEGOTIATED_WIDTH, UNNEGOTIATED_HEIGHT).unwrap_or(MAX_QUEUE_BYTES);
+        let budget =
+            queue_budget(UNNEGOTIATED_WIDTH, UNNEGOTIATED_HEIGHT).unwrap_or(MAX_QUEUE_BYTES);
         Self::new(FRAME_SLOTS, budget)
     }
 
@@ -444,7 +445,12 @@ mod tests {
         // The pool is capped at `max_frames`: a third recycled buffer is dropped, not kept.
         let (a, b, c) = (vec![0u8; 4], vec![0u8; 4], vec![0u8; 4]);
         for bytes in [a, b, c] {
-            ring.recycle(QueuedFrame { width: 1, height: 1, stride: 4, bytes });
+            ring.recycle(QueuedFrame {
+                width: 1,
+                height: 1,
+                stride: 4,
+                bytes,
+            });
         }
         assert_eq!(ring.pool.len(), 2);
     }
@@ -519,11 +525,17 @@ mod tests {
         let (mut streams, _) = table();
         streams.open(A, opts()).unwrap();
         let default = streams.ring_mut(A).unwrap().max_bytes();
-        assert_eq!(default, queue_budget(UNNEGOTIATED_WIDTH, UNNEGOTIATED_HEIGHT).unwrap());
+        assert_eq!(
+            default,
+            queue_budget(UNNEGOTIATED_WIDTH, UNNEGOTIATED_HEIGHT).unwrap()
+        );
         assert!(streams.set_mode(A, 640, 480));
         assert_eq!(streams.ring_mut(A).unwrap().max_bytes(), 2 * 640 * 480 * 4);
         assert!(!streams.set_mode(B, 640, 480), "no stream for B");
-        assert!(!streams.set_mode(A, 0, 480), "unusable geometry keeps the budget");
+        assert!(
+            !streams.set_mode(A, 0, 480),
+            "unusable geometry keeps the budget"
+        );
         assert_eq!(streams.ring_mut(A).unwrap().max_bytes(), 2 * 640 * 480 * 4);
     }
 

@@ -11,8 +11,8 @@
 use super::*;
 use x11rb::cookie::Cookie;
 use x11rb::errors::ReplyError;
-use x11rb::protocol::xproto::{GetGeometryReply, GetPropertyReply, QueryTreeReply};
 use x11rb::protocol::ErrorKind;
+use x11rb::protocol::xproto::{GetGeometryReply, GetPropertyReply, QueryTreeReply};
 
 /// A window-snapshot stage failure. `Skip` is an X request that raced a window the
 /// client destroyed (`BadWindow` and friends); `Fatal` is everything else, including a

@@ -516,7 +516,8 @@ impl WatcherState {
         if let Ok(serial) = pump.send(call) {
             // One outstanding request per (kind, item): a chatty item that re-announces itself or
             // never answers must not consume the shared pending budget and starve other items.
-            self.pending.retain(|_, existing| !existing.same_slot(&pending));
+            self.pending
+                .retain(|_, existing| !existing.same_slot(&pending));
             self.pending.insert(serial, pending);
         }
     }
@@ -812,7 +813,10 @@ mod prop_refresh_tests {
     fn each_signal_member_maps_to_its_minimal_prop_set() {
         for member in ["NewIcon", "NewAttentionIcon", "NewOverlayIcon"] {
             let icon = Refresh::for_member(member);
-            assert!(icon.covers("IconPixmap") && icon.covers("IconName"), "{member}");
+            assert!(
+                icon.covers("IconPixmap") && icon.covers("IconName"),
+                "{member}"
+            );
             assert!(!icon.covers("ToolTip") && !icon.covers("Title"), "{member}");
             assert!(!icon.covers("Status") && !icon.is_everything(), "{member}");
         }
@@ -825,7 +829,10 @@ mod prop_refresh_tests {
         for member in ["NewStatus", "NewMenu", "NewIconThemePath", "Unknown"] {
             let every = Refresh::for_member(member);
             assert!(every.is_everything(), "{member}");
-            assert!(every.covers("Status") && every.covers("IconPixmap"), "{member}");
+            assert!(
+                every.covers("Status") && every.covers("IconPixmap"),
+                "{member}"
+            );
         }
     }
 

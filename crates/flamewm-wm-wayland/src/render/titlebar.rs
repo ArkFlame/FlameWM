@@ -249,7 +249,9 @@ fn paint_bar_into(
     let full = Rectangle::<i32, Buffer>::from_size(Size::from((width, TITLEBAR_HEIGHT)));
     let mut ctx = buffer.render();
     let _ = ctx.draw(|mem| {
-        chrome_pixels_into(mem, width, active, maximized, rounded, feedback, title, None);
+        chrome_pixels_into(
+            mem, width, active, maximized, rounded, feedback, title, None,
+        );
         Ok::<_, std::convert::Infallible>(vec![full])
     });
     drop(ctx);
@@ -700,10 +702,8 @@ impl Decorations {
             .as_mut()
             .filter(|upload| upload.generation == generation)
             .and_then(|upload| {
-                let (dx, dy) = upload_offset(
-                    (upload.origin, upload.size),
-                    (region.origin, region.size),
-                )?;
+                let (dx, dy) =
+                    upload_offset((upload.origin, upload.size), (region.origin, region.size))?;
                 upload.src = Rectangle::new(
                     (region.src.loc.x + dx as f64, region.src.loc.y + dy as f64).into(),
                     region.src.size,
@@ -719,9 +719,7 @@ impl Decorations {
             // A previous upload of the same texel size keeps its GL texture: the whole crop is
             // rewritten below and damaged as one rect. A size change allocates a new buffer.
             let mut buffer = match part.desktop.take() {
-                Some(previous)
-                    if super::dock_backdrop::same_size(previous.size, padded.size) =>
-                {
+                Some(previous) if super::dock_backdrop::same_size(previous.size, padded.size) => {
                     previous.buffer
                 }
                 _ => MemoryRenderBuffer::new(Fourcc::Argb8888, size, 1, Transform::Normal, None),
@@ -1185,7 +1183,9 @@ pub(super) fn chrome_pixels_over(
     let w = width.max(1).min(32767) as usize;
     let h = TITLEBAR_HEIGHT as usize;
     let mut out = vec![0u8; w * h * 4];
-    chrome_pixels_into(&mut out, width, active, maximized, rounded, feedback, title, backdrop);
+    chrome_pixels_into(
+        &mut out, width, active, maximized, rounded, feedback, title, backdrop,
+    );
     out
 }
 

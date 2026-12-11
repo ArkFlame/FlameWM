@@ -22,8 +22,7 @@ thread_local! {
 /// Whether a relative-motion report must note activity now. Due when no note was made in the window,
 /// and always when an output is off for idle: the first input after idle must wake it at once.
 pub(crate) fn relative_note_due(last: Option<Instant>, now: Instant, wakes: bool) -> bool {
-    wakes
-        || last.is_none_or(|last| now.saturating_duration_since(last) >= RELATIVE_NOTE_WINDOW)
+    wakes || last.is_none_or(|last| now.saturating_duration_since(last) >= RELATIVE_NOTE_WINDOW)
 }
 
 /// The physical input classes the idle clocks distinguish.
@@ -175,9 +174,15 @@ mod tests {
         let soon = t0 + Duration::from_millis(10);
         let later = t0 + Duration::from_millis(60);
         assert!(relative_note_due(None, t0, false), "first report notes");
-        assert!(!relative_note_due(Some(t0), soon, false), "inside the window");
+        assert!(
+            !relative_note_due(Some(t0), soon, false),
+            "inside the window"
+        );
         assert!(relative_note_due(Some(t0), later, false), "window elapsed");
-        assert!(relative_note_due(Some(t0), soon, true), "outputs off: wake now");
+        assert!(
+            relative_note_due(Some(t0), soon, true),
+            "outputs off: wake now"
+        );
     }
 
     #[test]
@@ -221,18 +226,38 @@ mod tests {
 
     #[test]
     fn relative_motion_counts_only_with_movement() {
-        assert!(counts_as_activity(ActivityClass::PointerMotion { dx: 1.5, dy: 0.0 }));
-        assert!(counts_as_activity(ActivityClass::PointerMotion { dx: 0.0, dy: -2.0 }));
-        assert!(!counts_as_activity(ActivityClass::PointerMotion { dx: 0.0, dy: 0.0 }));
-        assert!(!counts_as_activity(ActivityClass::PointerMotion { dx: -0.0, dy: -0.0 }));
+        assert!(counts_as_activity(ActivityClass::PointerMotion {
+            dx: 1.5,
+            dy: 0.0
+        }));
+        assert!(counts_as_activity(ActivityClass::PointerMotion {
+            dx: 0.0,
+            dy: -2.0
+        }));
+        assert!(!counts_as_activity(ActivityClass::PointerMotion {
+            dx: 0.0,
+            dy: 0.0
+        }));
+        assert!(!counts_as_activity(ActivityClass::PointerMotion {
+            dx: -0.0,
+            dy: -0.0
+        }));
     }
 
     #[test]
     fn wake_swallows_a_key_or_button_only_while_off() {
         assert!(should_swallow_wake(true, ActivityClass::Key, false));
-        assert!(should_swallow_wake(true, ActivityClass::PointerButton, false));
+        assert!(should_swallow_wake(
+            true,
+            ActivityClass::PointerButton,
+            false
+        ));
         assert!(!should_swallow_wake(false, ActivityClass::Key, false));
-        assert!(!should_swallow_wake(false, ActivityClass::PointerButton, false));
+        assert!(!should_swallow_wake(
+            false,
+            ActivityClass::PointerButton,
+            false
+        ));
     }
 
     #[test]

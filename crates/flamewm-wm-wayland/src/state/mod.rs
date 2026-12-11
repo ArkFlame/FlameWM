@@ -467,7 +467,10 @@ mod geometry_answer_tests {
     #[test]
     fn deadline_flushes_only_a_queued_size_whose_transaction_settled() {
         assert!(needs_flush_after_deadline(true, true));
-        assert!(!needs_flush_after_deadline(true, false), "ack still owed: keep holding");
+        assert!(
+            !needs_flush_after_deadline(true, false),
+            "ack still owed: keep holding"
+        );
         assert!(!needs_flush_after_deadline(false, true), "nothing queued");
         assert!(!needs_flush_after_deadline(false, false));
     }
@@ -1647,7 +1650,8 @@ impl State {
         let Some(waiting) = self.geometry_txn.waiting_id() else {
             return false;
         };
-        self.window_wl_surface(waiting).is_some_and(|own| own == *surface)
+        self.window_wl_surface(waiting)
+            .is_some_and(|own| own == *surface)
     }
 
     /// Records the one configure that is now outstanding and arms its bounded recovery timer.

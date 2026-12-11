@@ -795,11 +795,23 @@ mod tests {
         use tracing::Level;
         const MULTIGPU: &str = "smithay::backend::renderer::multigpu";
         assert!(subscriber_wants(Level::INFO, false, MULTIGPU));
-        assert!(subscriber_wants(Level::INFO, false, "smithay::backend::renderer::multigpu::x"));
+        assert!(subscriber_wants(
+            Level::INFO,
+            false,
+            "smithay::backend::renderer::multigpu::x"
+        ));
         assert!(!subscriber_wants(Level::INFO, true, MULTIGPU));
         assert!(!subscriber_wants(Level::DEBUG, false, MULTIGPU));
-        assert!(!subscriber_wants(Level::INFO, false, "smithay::backend::renderer::multigpuX"));
-        assert!(!subscriber_wants(Level::INFO, false, "smithay::backend::renderer"));
+        assert!(!subscriber_wants(
+            Level::INFO,
+            false,
+            "smithay::backend::renderer::multigpuX"
+        ));
+        assert!(!subscriber_wants(
+            Level::INFO,
+            false,
+            "smithay::backend::renderer"
+        ));
     }
 
     #[test]

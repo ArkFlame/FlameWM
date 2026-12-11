@@ -127,22 +127,40 @@ mod pull_decision_tests {
             PullDecision::SkipNoConsumer
         );
         // The window was not charged, so a consumer arriving now pulls at once.
-        assert_eq!(pull_decision(true, &mut pacer, ms(1), true), PullDecision::Pull);
+        assert_eq!(
+            pull_decision(true, &mut pacer, ms(1), true),
+            PullDecision::Pull
+        );
     }
 
     #[test]
     fn undamaged_screen_is_skipped_without_charging_the_window() {
         let mut pacer = FramePacer::new(50);
-        assert_eq!(pull_decision(true, &mut pacer, ms(0), false), PullDecision::SkipPaced);
-        assert_eq!(pull_decision(true, &mut pacer, ms(1), true), PullDecision::Pull);
+        assert_eq!(
+            pull_decision(true, &mut pacer, ms(0), false),
+            PullDecision::SkipPaced
+        );
+        assert_eq!(
+            pull_decision(true, &mut pacer, ms(1), true),
+            PullDecision::Pull
+        );
     }
 
     #[test]
     fn damaged_pulls_are_spaced_by_the_consumer_interval() {
         let mut pacer = FramePacer::new(50); // 20 ms
-        assert_eq!(pull_decision(true, &mut pacer, ms(100), true), PullDecision::Pull);
-        assert_eq!(pull_decision(true, &mut pacer, ms(110), true), PullDecision::SkipPaced);
-        assert_eq!(pull_decision(true, &mut pacer, ms(120), true), PullDecision::Pull);
+        assert_eq!(
+            pull_decision(true, &mut pacer, ms(100), true),
+            PullDecision::Pull
+        );
+        assert_eq!(
+            pull_decision(true, &mut pacer, ms(110), true),
+            PullDecision::SkipPaced
+        );
+        assert_eq!(
+            pull_decision(true, &mut pacer, ms(120), true),
+            PullDecision::Pull
+        );
     }
 }
 

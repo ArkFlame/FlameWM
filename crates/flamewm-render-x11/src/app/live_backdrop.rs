@@ -336,8 +336,9 @@ fn hash_pixels(bytes: &[u8]) -> u64 {
         let word = u64::from_le_bytes(chunk.try_into().expect("chunks_exact yields 8 bytes"));
         (hash ^ word).wrapping_mul(PRIME)
     });
-    tail.iter()
-        .fold(hash, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(PRIME))
+    tail.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+    })
 }
 
 /// Records `key` as the composed image and reports whether it equalled the previous one, so the
@@ -476,7 +477,8 @@ fn classify_event(event: &XEvent, ctx: &ClassifyContext<'_>) -> (bool, bool) {
     let kind = unsafe { event.type_ };
     if kind == ctx.damage_event_base {
         // SAFETY: the discriminator is the damage notify type; the struct is its Xlib prefix.
-        let drawable = unsafe { (*(event as *const XEvent).cast::<XDamageNotifyFields>()).drawable };
+        let drawable =
+            unsafe { (*(event as *const XEvent).cast::<XDamageNotifyFields>()).drawable };
         let relevant = damage_relevant(ctx.cache.attrs.get(&drawable).copied(), ctx.rect);
         if relevant {
             ctx.cache.note_damage();
@@ -1593,7 +1595,11 @@ mod tests {
             for at in 0..len {
                 let mut changed = base.clone();
                 changed[at] ^= 0x80;
-                assert_ne!(hash_pixels(&base), hash_pixels(&changed), "len {len} byte {at}");
+                assert_ne!(
+                    hash_pixels(&base),
+                    hash_pixels(&changed),
+                    "len {len} byte {at}"
+                );
             }
         }
         assert_ne!(hash_pixels(&[0; 8]), hash_pixels(&[0; 9]));

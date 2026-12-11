@@ -522,7 +522,10 @@ mod tests {
         assert_eq!(turn(&mut p, &mut s, &mut b), 1);
         let thumb = p.request(resized).expect("new size cached");
         assert_eq!((thumb.width, thumb.height), (160, 100));
-        assert_eq!(thumb.hash, pixel_hash(thumb.width, thumb.height, &thumb.pixels));
+        assert_eq!(
+            thumb.hash,
+            pixel_hash(thumb.width, thumb.height, &thumb.pixels)
+        );
         assert!(p.request(key(1)).is_none(), "old size evicted");
     }
 

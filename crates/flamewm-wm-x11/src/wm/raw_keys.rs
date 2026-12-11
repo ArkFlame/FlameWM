@@ -512,7 +512,8 @@ impl<C: Connection> Wm<'_, C> {
                 None => crate::shortcut_action_for_key(key.keycode, state),
             }
         };
-        raw.memo.store(key.time, key.keycode, state, generation, action.clone());
+        raw.memo
+            .store(key.time, key.keycode, state, generation, action.clone());
         if super::key_diag_enabled() {
             eprintln!(
                 "flamewm: raw keypress detail={} state={state:04x} action={}",
@@ -909,7 +910,13 @@ mod lookup_memo_tests {
     const TIME: u32 = 500;
 
     fn bound(memo: &mut LookupMemo, state: u16, generation: u64) {
-        memo.store(TIME, KEY, state, generation, Some("workspace.left".to_owned()));
+        memo.store(
+            TIME,
+            KEY,
+            state,
+            generation,
+            Some("workspace.left".to_owned()),
+        );
     }
 
     #[test]

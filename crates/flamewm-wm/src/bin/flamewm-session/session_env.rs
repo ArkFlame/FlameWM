@@ -703,11 +703,8 @@ fn prerequisites_succeeded(step: PreWmStep, steps: &[PreWmStep], done: &PreWmRes
         .iter()
         .filter(|prerequisite| steps.contains(*prerequisite))
         .all(|prerequisite| {
-            done.get(prerequisite).is_some_and(|result| {
-                result
-                    .as_ref()
-                    .is_ok_and(|output| output.status.success())
-            })
+            done.get(prerequisite)
+                .is_some_and(|result| result.as_ref().is_ok_and(|output| output.status.success()))
         })
 }
 
@@ -884,10 +881,9 @@ pub(super) fn run_pre_wm_commands(
     let mut activation = None;
     let mut done = run_pre_wm_waves(&steps, |step, results| match step {
         PreWmStep::BusctlProbe => Some(program_command("busctl", ["--version"])),
-        PreWmStep::ManagerBaseline => Some(program_command(
-            "systemctl",
-            ["--user", "show-environment"],
-        )),
+        PreWmStep::ManagerBaseline => {
+            Some(program_command("systemctl", ["--user", "show-environment"]))
+        }
         PreWmStep::DisplayQuery => Some(program_command("xrandr", ["--query"])),
         PreWmStep::ActivationPublish => {
             let (snapshot, command) = prepare_activation_publish(environment, results)?;
@@ -912,7 +908,10 @@ pub(super) fn run_pre_wm_commands(
     if activation.is_none() {
         for (step, name) in [
             (PreWmStep::BusctlProbe, "busctl --version"),
-            (PreWmStep::ManagerBaseline, "systemctl --user show-environment"),
+            (
+                PreWmStep::ManagerBaseline,
+                "systemctl --user show-environment",
+            ),
         ] {
             match done.get(&step) {
                 Some(Err(error)) => eprintln!("{SESSION_LOG_PREFIX}: {name} failed: {error}"),
@@ -948,7 +947,13 @@ mod wave_tests {
 
     #[test]
     fn full_request_runs_probes_then_publish_and_display_apply() {
-        let steps = [BusctlProbe, ManagerBaseline, DisplayQuery, ActivationPublish, DisplayApply];
+        let steps = [
+            BusctlProbe,
+            ManagerBaseline,
+            DisplayQuery,
+            ActivationPublish,
+            DisplayApply,
+        ];
         assert_eq!(
             pre_wm_waves(&steps),
             vec![
@@ -960,7 +965,13 @@ mod wave_tests {
 
     #[test]
     fn publish_waits_for_both_probes_and_every_step_runs_once() {
-        let steps = [ActivationPublish, ManagerBaseline, BusctlProbe, DisplayApply, DisplayQuery];
+        let steps = [
+            ActivationPublish,
+            ManagerBaseline,
+            BusctlProbe,
+            DisplayApply,
+            DisplayQuery,
+        ];
         let waves = pre_wm_waves(&steps);
         assert_eq!(waves.len(), 2);
         assert!(waves[0].contains(&BusctlProbe) && waves[0].contains(&ManagerBaseline));
@@ -982,7 +993,10 @@ mod wave_tests {
 
     #[test]
     fn absent_prerequisites_are_not_awaited() {
-        assert_eq!(pre_wm_waves(&[ActivationPublish]), vec![vec![ActivationPublish]]);
+        assert_eq!(
+            pre_wm_waves(&[ActivationPublish]),
+            vec![vec![ActivationPublish]]
+        );
         assert_eq!(pre_wm_waves(&[DisplayApply]), vec![vec![DisplayApply]]);
         assert!(pre_wm_waves(&[]).is_empty());
     }
@@ -998,10 +1012,19 @@ mod wave_tests {
 
     #[test]
     fn display_order_is_skipped_when_a_saved_output_is_missing_or_inactive() {
-        assert_eq!(display_order_arguments(&names(&["DP-1", "DP-3"]), QUERY), None);
-        assert_eq!(display_order_arguments(&names(&["DP-1", "DP-2"]), QUERY), None);
+        assert_eq!(
+            display_order_arguments(&names(&["DP-1", "DP-3"]), QUERY),
+            None
+        );
+        assert_eq!(
+            display_order_arguments(&names(&["DP-1", "DP-2"]), QUERY),
+            None
+        );
         let no_mode = "DP-1 connected (normal left inverted)\nHDMI-1 connected (normal)\n";
-        assert_eq!(display_order_arguments(&names(&["DP-1", "HDMI-1"]), no_mode), None);
+        assert_eq!(
+            display_order_arguments(&names(&["DP-1", "HDMI-1"]), no_mode),
+            None
+        );
     }
 
     #[test]
@@ -1016,7 +1039,11 @@ mod wave_tests {
         let done = run_pre_wm_waves(&steps, |step, _| {
             built.push(step);
             // `true` and `false` stand in for a successful and a failed probe.
-            let program = if step == ManagerBaseline { "false" } else { "true" };
+            let program = if step == ManagerBaseline {
+                "false"
+            } else {
+                "true"
+            };
             Some(program_command(program, Vec::<&str>::new()))
         });
         assert_eq!(built, vec![BusctlProbe, ManagerBaseline]);

@@ -265,7 +265,13 @@ pub(super) fn render_budget(
         // when no deadline is known.
         flip_capped_budget(sync_wait_budget(estimate), floor, until_flip)
     } else {
-        legacy_wait_budget(legacy_wait_cap_enabled(), estimate, floor, until_flip, vblank)
+        legacy_wait_budget(
+            legacy_wait_cap_enabled(),
+            estimate,
+            floor,
+            until_flip,
+            vblank,
+        )
     }
 }
 
@@ -513,7 +519,10 @@ mod tests {
             for until in [ms(2), ms(5), ms(10), ms(16), ms(40)] {
                 let got = legacy_wait_budget(true, estimate, floor, Some(until), vblank);
                 let cap = until.saturating_sub(ms(2)).max(ms(2));
-                assert!(got <= cap, "estimate {estimate:?} until {until:?} got {got:?}");
+                assert!(
+                    got <= cap,
+                    "estimate {estimate:?} until {until:?} got {got:?}"
+                );
                 assert!(got >= ms(2));
             }
         }
@@ -525,9 +534,15 @@ mod tests {
         let vblank = ms(16);
         let floor = vblank.min(ms(50));
         // Estimate of 3 ms is raised to the 16 ms floor; a 40 ms deadline leaves room.
-        assert_eq!(legacy_wait_budget(true, Some(ms(3)), floor, Some(ms(40)), vblank), ms(16));
+        assert_eq!(
+            legacy_wait_budget(true, Some(ms(3)), floor, Some(ms(40)), vblank),
+            ms(16)
+        );
         // Large estimate with a 40 ms deadline is capped at 38 ms.
-        assert_eq!(legacy_wait_budget(true, Some(ms(400)), floor, Some(ms(40)), vblank), ms(38));
+        assert_eq!(
+            legacy_wait_budget(true, Some(ms(400)), floor, Some(ms(40)), vblank),
+            ms(38)
+        );
     }
 
     #[test]
@@ -548,8 +563,14 @@ mod tests {
         let ms = Duration::from_millis;
         let vblank = ms(16);
         let floor = vblank.min(ms(50));
-        assert_eq!(legacy_wait_budget(true, Some(ms(12)), floor, Some(ms(0)), vblank), ms(2));
-        assert_eq!(legacy_wait_budget(true, None, floor, Some(Duration::ZERO), vblank), ms(2));
+        assert_eq!(
+            legacy_wait_budget(true, Some(ms(12)), floor, Some(ms(0)), vblank),
+            ms(2)
+        );
+        assert_eq!(
+            legacy_wait_budget(true, None, floor, Some(Duration::ZERO), vblank),
+            ms(2)
+        );
     }
 
     #[test]
@@ -558,22 +579,46 @@ mod tests {
         let vblank = ms(16);
         let floor = vblank.min(ms(50));
         // Exactly 2 ms deadline margin leaves a 2 ms wait; one ns more gives 2 ms plus the ns.
-        assert_eq!(legacy_wait_budget(true, Some(ms(12)), floor, Some(ms(2)), vblank), ms(2));
-        assert_eq!(legacy_wait_budget(true, Some(ms(12)), floor, Some(ms(4)), vblank), ms(2));
+        assert_eq!(
+            legacy_wait_budget(true, Some(ms(12)), floor, Some(ms(2)), vblank),
+            ms(2)
+        );
+        assert_eq!(
+            legacy_wait_budget(true, Some(ms(12)), floor, Some(ms(4)), vblank),
+            ms(2)
+        );
         // A deadline exactly at the floor plus margin is honoured.
-        assert_eq!(legacy_wait_budget(true, Some(ms(40)), floor, Some(ms(18)), vblank), ms(16));
+        assert_eq!(
+            legacy_wait_budget(true, Some(ms(40)), floor, Some(ms(18)), vblank),
+            ms(16)
+        );
     }
 
     /// A watched frame is submitted only when its fence is signaled and in-fences are allowed.
     /// A hung (still unsignaled) fence repaints: queuing it would break the in-fence contract.
     #[test]
     fn a_watched_frame_is_queued_only_when_in_fences_are_allowed() {
-        assert_eq!(held_frame_action(Readiness::Signaled, false), HeldFrame::Queue);
-        assert_eq!(held_frame_action(Readiness::Hung, false), HeldFrame::Repaint);
-        assert_eq!(held_frame_action(Readiness::Errored, false), HeldFrame::Repaint);
-        assert_eq!(held_frame_action(Readiness::Signaled, true), HeldFrame::Repaint);
+        assert_eq!(
+            held_frame_action(Readiness::Signaled, false),
+            HeldFrame::Queue
+        );
+        assert_eq!(
+            held_frame_action(Readiness::Hung, false),
+            HeldFrame::Repaint
+        );
+        assert_eq!(
+            held_frame_action(Readiness::Errored, false),
+            HeldFrame::Repaint
+        );
+        assert_eq!(
+            held_frame_action(Readiness::Signaled, true),
+            HeldFrame::Repaint
+        );
         assert_eq!(held_frame_action(Readiness::Hung, true), HeldFrame::Repaint);
-        assert_eq!(held_frame_action(Readiness::Errored, true), HeldFrame::Repaint);
+        assert_eq!(
+            held_frame_action(Readiness::Errored, true),
+            HeldFrame::Repaint
+        );
     }
 
     #[test]
@@ -628,7 +673,10 @@ mod tests {
         let base = Duration::from_millis(40);
         let vblank = Duration::from_micros(16_667);
         // No deadline known: the old full-vblank floor still applies.
-        assert_eq!(flip_capped_budget(Duration::from_millis(1), vblank, None), vblank);
+        assert_eq!(
+            flip_capped_budget(Duration::from_millis(1), vblank, None),
+            vblank
+        );
         // Deadline 10 ms away: wait at most 8 ms (margin 2 ms), never above the base.
         assert_eq!(
             flip_capped_budget(base, vblank, Some(Duration::from_millis(10))),
@@ -636,7 +684,11 @@ mod tests {
         );
         // Deadline far away: the base budget wins.
         assert_eq!(
-            flip_capped_budget(Duration::from_millis(5), vblank, Some(Duration::from_millis(12))),
+            flip_capped_budget(
+                Duration::from_millis(5),
+                vblank,
+                Some(Duration::from_millis(12))
+            ),
             Duration::from_millis(5)
         );
         // Deadline already passed or inside the margin: never below the 2 ms floor.

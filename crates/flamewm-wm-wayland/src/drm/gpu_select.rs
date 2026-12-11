@@ -317,7 +317,8 @@ pub(crate) enum Failure {
     /// `dmabuf::settle_pending_with_pool` (called from `drm/mod.rs`, its `_cross_failures` count).
     /// The per-connector construction is decided by `gpu_failure::copy_failure_action`, called from
     /// `Drm::note_cross_copy_failures` (multi-gpu builds). `recover` downgrades that route to a CPU upload.
-    #[allow(dead_code)] // constructed only in multi-gpu builds (drm/mod.rs note_cross_copy_failures)
+    #[allow(dead_code)]
+    // constructed only in multi-gpu builds (drm/mod.rs note_cross_copy_failures)
     DmaBufCopy { connector: u64 },
 }
 
@@ -1465,7 +1466,10 @@ mod tests {
         assert_eq!(p.reason, PlanReason::GameOutput);
         assert_eq!(
             p.routes,
-            vec![route(1, A, CopyPath::DmaBuf), route(2, B, CopyPath::InPlace)]
+            vec![
+                route(1, A, CopyPath::DmaBuf),
+                route(2, B, CopyPath::InPlace)
+            ]
         );
     }
 
@@ -1583,7 +1587,10 @@ mod tests {
         assert!(!p.needs_copy());
         assert_eq!(
             p.routes,
-            vec![route(1, A, CopyPath::InPlace), route(2, A, CopyPath::InPlace)]
+            vec![
+                route(1, A, CopyPath::InPlace),
+                route(2, A, CopyPath::InPlace)
+            ]
         );
     }
 
@@ -1616,7 +1623,11 @@ mod tests {
         let gpus = [with_outputs(A, 2), with_outputs(B, 1)];
         let outs = [out(1, A), out(2, A), out(3, B)];
         let mut p = plan(&input(&gpus, &outs));
-        let dmabuf_before = p.routes.iter().filter(|r| r.copy == CopyPath::DmaBuf).count();
+        let dmabuf_before = p
+            .routes
+            .iter()
+            .filter(|r| r.copy == CopyPath::DmaBuf)
+            .count();
         assert_eq!(dmabuf_before, 1);
         let mut changes = 0;
         for _ in 0..5 {

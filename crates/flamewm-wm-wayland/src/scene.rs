@@ -811,6 +811,9 @@ mod cover_tests {
         assert!(!rect_covers_output(Rect::new(0, 0, 1365, 768), output));
         assert!(!rect_covers_output(Rect::new(0, 0, 1366, 767), output));
         assert!(!rect_covers_output(Rect::new(1366, 0, 1366, 768), output));
-        assert!(!rect_covers_output(Rect::new(0, 0, 0, 0), Rect::new(0, 0, 0, 0)));
+        assert!(!rect_covers_output(
+            Rect::new(0, 0, 0, 0),
+            Rect::new(0, 0, 0, 0)
+        ));
     }
 }

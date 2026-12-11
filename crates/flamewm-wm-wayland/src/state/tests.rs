@@ -213,7 +213,10 @@ fn deferred_fence_keeps_the_output_pending_and_accumulates() {
         ..OutputFrames::default()
     };
     assert_eq!(frames.plan(false, false), FrameDecision::Draw);
-    frames.defer_sync(SYNC_WAIT_BUDGET_MS, &super::frame_pacing::FlipFifo::default());
+    frames.defer_sync(
+        SYNC_WAIT_BUDGET_MS,
+        &super::frame_pacing::FlipFifo::default(),
+    );
     // Not queued (the GPU is still writing that buffer), still wanting a frame, retry owed.
     assert!(!frames.queued);
     assert!(frames.dirty);
@@ -239,8 +242,14 @@ fn deferred_fence_keeps_the_output_pending_and_accumulates() {
         SyncWait::Defer
     );
     // Waiting accumulates across passes until the decision becomes Fail.
-    frames.defer_sync(SYNC_WAIT_BUDGET_MS, &super::frame_pacing::FlipFifo::default());
-    frames.defer_sync(SYNC_WAIT_BUDGET_MS, &super::frame_pacing::FlipFifo::default());
+    frames.defer_sync(
+        SYNC_WAIT_BUDGET_MS,
+        &super::frame_pacing::FlipFifo::default(),
+    );
+    frames.defer_sync(
+        SYNC_WAIT_BUDGET_MS,
+        &super::frame_pacing::FlipFifo::default(),
+    );
     assert!(frames.sync_waited_ms >= SYNC_WAIT_LIMIT_MS);
     assert_eq!(
         sync_wait_decision(true, frames.sync_waited_ms),

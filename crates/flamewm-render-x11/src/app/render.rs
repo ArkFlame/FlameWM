@@ -28,9 +28,8 @@ fn partial_fill_clip(part: Rect, region: Option<Rect>) -> Option<Rect> {
 use super::damage_plan::{
     DamagePaintPlan, PixelRegion, RedrawPlan, RegionInput, command_bounds, damage_buffer_from_base,
     log_redraw_counters, plan_damage_paint, plan_exact_strip_paint, plan_region_paint,
-    planning_base_after_paint,
-    pointer_gesture_ended, region_translucent, stroke_coverage_xor, tile_damage_enabled,
-    tile_damage_env_override, tile_damage_strips,
+    planning_base_after_paint, pointer_gesture_ended, region_translucent, stroke_coverage_xor,
+    tile_damage_enabled, tile_damage_env_override, tile_damage_strips,
 };
 
 use flamewm_render_core::{ImageTreatment, PaintCommand};
@@ -589,10 +588,19 @@ mod tests {
 
     #[test]
     fn tile_damage_requires_desktop_role_and_opt_in() {
-        assert!(desktop_tile_damage_enabled(X11WindowRole::Desktop, Some("1")));
+        assert!(desktop_tile_damage_enabled(
+            X11WindowRole::Desktop,
+            Some("1")
+        ));
         assert!(!desktop_tile_damage_enabled(X11WindowRole::Desktop, None));
-        assert!(!desktop_tile_damage_enabled(X11WindowRole::Desktop, Some("0")));
-        assert!(!desktop_tile_damage_enabled(X11WindowRole::PopupMenu, Some("1")));
+        assert!(!desktop_tile_damage_enabled(
+            X11WindowRole::Desktop,
+            Some("0")
+        ));
+        assert!(!desktop_tile_damage_enabled(
+            X11WindowRole::PopupMenu,
+            Some("1")
+        ));
     }
 
     fn node_backdrop() -> PaintCommand {

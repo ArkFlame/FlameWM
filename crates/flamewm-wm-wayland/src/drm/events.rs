@@ -1018,7 +1018,12 @@ pub(super) fn send_frame_callbacks_at_vblank(
 ) {
     let mut streaks = COVER_STREAKS.with(|cell| cell.borrow().clone());
     let throttled = step_covered_streaks(state, covered, &mut streaks);
-    send_frame_callbacks_with(state, &throttled, Some(answer), time.unwrap_or_else(callback_time));
+    send_frame_callbacks_with(
+        state,
+        &throttled,
+        Some(answer),
+        time.unwrap_or_else(callback_time),
+    );
 }
 
 fn send_frame_callbacks_with(
@@ -1039,7 +1044,9 @@ fn send_frame_callbacks_with(
         let surface = top.wl_surface();
         let on = state.output_handle_of(surface);
         let throttle = toplevel_throttle(hidden || throttled.contains(id), output_millihertz(&on));
-        cadence_diag::note_throttled(|| (hidden || throttled.contains(id)) && has_pending_frame_callback(surface));
+        cadence_diag::note_throttled(|| {
+            (hidden || throttled.contains(id)) && has_pending_frame_callback(surface)
+        });
         // Only a surface that owes a callback is visited: smithay stamps its throttle `last` on every
         // surface it walks, so an unowed visit would push back the next owed callback.
         if has_pending_frame_callback(surface) {

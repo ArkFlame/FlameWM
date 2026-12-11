@@ -417,7 +417,11 @@ mod crop_into_tests {
         for origin in [(0, 0), (-7, 5), (12, -3), (30, 20), (3, 4), (-1, -1)] {
             for size in [(17, 23), (1, 1), (9, 4), (w, h), (0, 5)] {
                 scaled.crop_into_with(origin, size, &mut out, &mut scratch);
-                assert_eq!(out, scaled.crop(origin, size), "origin {origin:?} size {size:?}");
+                assert_eq!(
+                    out,
+                    scaled.crop(origin, size),
+                    "origin {origin:?} size {size:?}"
+                );
             }
         }
     }

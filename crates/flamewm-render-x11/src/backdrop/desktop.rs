@@ -183,11 +183,7 @@ pub(super) unsafe fn root_cardinals(
 /// # Safety
 ///
 /// `display` must be live and `atom` must be interned on it.
-unsafe fn root_cardinals_by_atom(
-    display: *mut Display,
-    atom: Atom,
-    max_words: usize,
-) -> Vec<u32> {
+unsafe fn root_cardinals_by_atom(display: *mut Display, atom: Atom, max_words: usize) -> Vec<u32> {
     let root = unsafe { XRootWindow(display, XDefaultScreen(display)) };
     let (mut actual_type, mut actual_format, mut items, mut after) = (0, 0, 0, 0);
     let mut data: *mut u8 = std::ptr::null_mut();

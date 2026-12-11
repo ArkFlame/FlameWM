@@ -504,7 +504,14 @@ fn read_region_with(
     buf.resize(total, 0);
     if row_bytes == stride {
         let first = if y_invert { rect.h - 1 } else { 0 };
-        let offset = region_row_offset(stride, height, rect.x as u32, rect.y as u32, first, y_invert);
+        let offset = region_row_offset(
+            stride,
+            height,
+            rect.x as u32,
+            rect.y as u32,
+            first,
+            y_invert,
+        );
         read_at(&mut buf, offset)?;
         if y_invert {
             for row in 0..rect.h as usize / 2 {

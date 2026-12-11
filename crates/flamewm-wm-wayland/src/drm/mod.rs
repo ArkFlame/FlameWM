@@ -160,11 +160,11 @@ mod init;
 pub use init::*;
 pub(crate) mod sync;
 use sync::*;
+pub(crate) mod cadence_diag;
+mod gamma;
 pub(crate) mod lease;
 mod outputs;
-mod gamma;
 pub(crate) mod pacing;
-pub(crate) mod cadence_diag;
 mod rollback;
 mod scaling;
 use outputs::*;
@@ -741,7 +741,10 @@ mod vrr_retry_tests {
         assert!(!retry.first_toggle_failure());
         assert!(!retry.first_toggle_failure());
         let mut other = VrrRetry::default();
-        assert!(other.first_toggle_failure(), "a second output logs its own failure");
+        assert!(
+            other.first_toggle_failure(),
+            "a second output logs its own failure"
+        );
     }
 }
 
@@ -1835,8 +1838,10 @@ fn submit_held_frame(state: &State, d: &mut Drm, index: usize, drm: &Rc<RefCell<
         let out = &mut d.surfaces[index];
         match out
             .compositor
-            .queue_frame(Some(presentation_scale::collect_feedback(state, &out.output)))
-        {
+            .queue_frame(Some(presentation_scale::collect_feedback(
+                state,
+                &out.output,
+            ))) {
             Ok(()) => {
                 commit_errno::note_queued();
                 out.frames.queue();
@@ -1856,11 +1861,8 @@ fn submit_held_frame(state: &State, d: &mut Drm, index: usize, drm: &Rc<RefCell<
             Err(error) => {
                 let errno = commit_errno::frame_errno(&error);
                 // The watched fence is this frame's in-fence, so the refusal is judged as an in-fence commit.
-                let action = commit_errno::decide(
-                    errno,
-                    true,
-                    commit_errno::fence_state().retry_pending,
-                );
+                let action =
+                    commit_errno::decide(errno, true, commit_errno::fence_state().retry_pending);
                 commit_errno::note_action(action);
                 match action {
                     // Device gone: a counted failure, so the bounded retry escalates.
@@ -2099,17 +2101,18 @@ impl Drm {
             None => return,
         };
         for connector in connectors {
-            let previous = self.cross_failure_streaks.get(&connector).copied().unwrap_or(0);
+            let previous = self
+                .cross_failure_streaks
+                .get(&connector)
+                .copied()
+                .unwrap_or(0);
             let consecutive = gpu_failure::next_consecutive(previous, failures);
             let action =
                 gpu_failure::copy_failure_action(consecutive, gpu_select::CopyPath::DmaBuf);
             if action == gpu_failure::CopyFailureAction::Downgrade {
                 self.cross_failure_streaks.remove(&connector);
                 if let Some(decision) = self.render_decision.as_mut() {
-                    device::recover_render(
-                        decision,
-                        gpu_select::Failure::DmaBufCopy { connector },
-                    );
+                    device::recover_render(decision, gpu_select::Failure::DmaBufCopy { connector });
                 }
             } else {
                 self.cross_failure_streaks.insert(connector, consecutive);
@@ -2380,9 +2383,8 @@ impl Drm {
             ) == gamma::BlueLightPath::Lut;
             every_warm_output_on_lut &= out.blue_light_lut;
         }
-        let veil_suppressed = state.blue_light_intensity > 0
-            && !self.surfaces.is_empty()
-            && every_warm_output_on_lut;
+        let veil_suppressed =
+            state.blue_light_intensity > 0 && !self.surfaces.is_empty() && every_warm_output_on_lut;
         let veil_changed = veil_suppressed != state.blue_light_veil_suppressed;
         state.blue_light_veil_suppressed = veil_suppressed;
         // Client dmabufs queued by `DmabufHandler` are imported here, where the renderer is.
@@ -2694,7 +2696,8 @@ impl Drm {
                 // The probe verdict with this frame's image size: an oversize pointer is software, logged once.
                 // The same verdict picks the path that is planned, so an oversize pointer never plans a plane move.
                 let out_path = match pointer_next.image {
-                    Some(image) => match cursor_plane::verdict_for_image(out.cursor_verdict, image) {
+                    Some(image) => match cursor_plane::verdict_for_image(out.cursor_verdict, image)
+                    {
                         cursor_plane::CursorPlaneVerdict::Software { reason } => {
                             cursor_plane::log_software_reason_once(&out.output.name(), reason);
                             crate::cursor::CursorPath::Software
@@ -3196,7 +3199,9 @@ impl Drm {
             // planned while the pending counter is under its cap; the default (cap 1) is unchanged.
             let queue_open = !out.frames.queued
                 || (pacing::pending_frames_max() >= 2
-                    && out.pending_frames.can_start_with(pacing::pending_frames_max()));
+                    && out
+                        .pending_frames
+                        .can_start_with(pacing::pending_frames_max()));
             let wanted = out.frames.dirty && queue_open && !self.paused;
             if let Some(flip_now) = flip_clock_now_ns(out, now)
                 .filter(|_| wanted && !vrr && sync::pacing_hold_enabled())
@@ -3241,7 +3246,9 @@ impl Drm {
             // Opt-in pending-frame gate (`FLAMEWM_PENDING_FRAMES=1`). Skipped paint keeps `dirty` and takes
             // the retry debt, so the bounded retry repaints once the vblank clears the tracker. Off: no effect.
             if pacing::pending_frames_enabled()
-                && !out.pending_frames.can_start_with(pacing::pending_frames_max())
+                && !out
+                    .pending_frames
+                    .can_start_with(pacing::pending_frames_max())
             {
                 out.frames.needs_retry = true;
                 continue;
@@ -3843,7 +3850,9 @@ impl Drm {
         });
         // Every vblank (and a failed submission, which carries no sequence) clears the tracker, so a
         // skipped paint is re-armed by the retry debt set in `draw_pass`. Bookkeeping only when off.
-        self.surfaces[index].pending_frames.note_vblank(vblank.map(|m| m.sequence));
+        self.surfaces[index]
+            .pending_frames
+            .note_vblank(vblank.map(|m| m.sequence));
         let (feedback, disposition) = {
             let out = &mut self.surfaces[index];
             match out.compositor.frame_submitted() {
@@ -3853,12 +3862,8 @@ impl Drm {
                     } else {
                         VblankSubmission::None
                     };
-                    let disposition = apply_vblank(
-                        &mut out.frames,
-                        &mut out.flips,
-                        out.generation,
-                        submission,
-                    );
+                    let disposition =
+                        apply_vblank(&mut out.frames, &mut out.flips, out.generation, submission);
                     (submitted.flatten(), disposition)
                 }
                 Err(error) => {
@@ -4081,9 +4086,8 @@ mod tests {
         latch_cursor_change, marquee_touches, next_refresh_deadline, note_cursor_change,
         note_rejection, note_stats, opaque_candidate, pauses_scanout, plan_frame_not_before,
         planned_target, present_not_before, presentation_line, presentation_stats,
-        screencopy_vetoes_output,
         presented_cursor_change, quiesce_drm_error, retry_delay_from, retry_owed_not_before,
-        scanout_eligible, sweep_dead_surface_outputs, sync_wait_budget,
+        scanout_eligible, screencopy_vetoes_output, sweep_dead_surface_outputs, sync_wait_budget,
         sync_wait_decision_with_budget, vrr_decision,
     };
     use smithay::reexports::rustix::fs::makedev;
@@ -4311,12 +4315,18 @@ mod tests {
         assert!(!screencopy_vetoes_output(none, "DP-1"));
         assert!(screencopy_vetoes_output([Some("DP-1")], "DP-1"));
         assert!(!screencopy_vetoes_output([Some("DP-1")], "DP-2"));
-        assert!(screencopy_vetoes_output([Some("DP-2"), Some("DP-1")], "DP-1"));
+        assert!(screencopy_vetoes_output(
+            [Some("DP-2"), Some("DP-1")],
+            "DP-1"
+        ));
         // An unknown target (`None`) vetoes every output.
         assert!(screencopy_vetoes_output([None], "DP-2"));
         assert!(screencopy_vetoes_output([None], "DP-1"));
         // Mixed queue: the targeted output stays vetoed, the other is not unless a `None` is present.
-        assert!(screencopy_vetoes_output([Some("DP-1"), Some("DP-2")], "DP-2"));
+        assert!(screencopy_vetoes_output(
+            [Some("DP-1"), Some("DP-2")],
+            "DP-2"
+        ));
         assert!(!screencopy_vetoes_output([Some("DP-1")], "DP-2"));
     }
 

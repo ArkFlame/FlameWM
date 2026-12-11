@@ -753,11 +753,19 @@ mod tests {
         for index in 0..(PENDING_PER_TARGET_CAP + 8) {
             pending.insert(&request(IconTarget::TaskSlot(0), index));
         }
-        assert_eq!(pending.len(), PENDING_PER_TARGET_CAP, "one target stops at the cap");
+        assert_eq!(
+            pending.len(),
+            PENDING_PER_TARGET_CAP,
+            "one target stops at the cap"
+        );
         assert!(!pending.contains(IconTarget::TaskSlot(0), "icon-40", 24, 24));
         pending.insert(&request(IconTarget::DockSlot(1), 0));
         assert!(pending.contains(IconTarget::DockSlot(1), "icon-0", 24, 24));
-        assert_eq!(pending.len(), PENDING_PER_TARGET_CAP + 1, "task at cap, plus one dock key");
+        assert_eq!(
+            pending.len(),
+            PENDING_PER_TARGET_CAP + 1,
+            "task at cap, plus one dock key"
+        );
         pending.remove(IconTarget::TaskSlot(0), "icon-0", 24, 24);
         pending.insert(&request(IconTarget::TaskSlot(0), 99));
         assert!(pending.contains(IconTarget::TaskSlot(0), "icon-99", 24, 24));

@@ -149,8 +149,18 @@ mod tests {
         assert_eq!(
             entries,
             vec![
-                ColorLut { red: 1, green: 3, blue: 5, reserved: 0 },
-                ColorLut { red: 2, green: 4, blue: 6, reserved: 0 },
+                ColorLut {
+                    red: 1,
+                    green: 3,
+                    blue: 5,
+                    reserved: 0
+                },
+                ColorLut {
+                    red: 2,
+                    green: 4,
+                    blue: 6,
+                    reserved: 0
+                },
             ]
         );
     }
@@ -189,44 +199,77 @@ mod tests {
 
     #[test]
     fn no_table_keeps_the_veil() {
-        assert_eq!(decide_blue_light_path(true, false, false), BlueLightPath::Veil);
+        assert_eq!(
+            decide_blue_light_path(true, false, false),
+            BlueLightPath::Veil
+        );
     }
 
     #[test]
     fn opt_in_with_table_takes_the_lut() {
-        assert_eq!(decide_blue_light_path(true, true, false), BlueLightPath::Lut);
+        assert_eq!(
+            decide_blue_light_path(true, true, false),
+            BlueLightPath::Lut
+        );
     }
 
     #[test]
     fn a_remembered_failure_falls_back_to_the_veil() {
-        assert_eq!(decide_blue_light_path(true, true, true), BlueLightPath::Veil);
+        assert_eq!(
+            decide_blue_light_path(true, true, true),
+            BlueLightPath::Veil
+        );
     }
 
     #[test]
     fn table_is_written_only_on_intensity_change() {
         let fresh = BlueLightLut::default();
         assert_eq!(fresh.applied, None);
-        assert!(lut_write_due(fresh, 0), "unknown table at identity is still rewritten");
+        assert!(
+            lut_write_due(fresh, 0),
+            "unknown table at identity is still rewritten"
+        );
         assert!(lut_write_due(fresh, 40));
-        let applied = BlueLightLut { applied: Some(40), failed: false };
-        assert!(!lut_write_due(applied, 40), "same intensity is not rewritten");
-        assert!(lut_write_due(applied, 0), "clearing back to identity is a write");
+        let applied = BlueLightLut {
+            applied: Some(40),
+            failed: false,
+        };
+        assert!(
+            !lut_write_due(applied, 40),
+            "same intensity is not rewritten"
+        );
+        assert!(
+            lut_write_due(applied, 0),
+            "clearing back to identity is a write"
+        );
     }
 
     #[test]
     fn a_table_left_by_a_crashed_run_is_cleared_at_zero() {
         let stale = BlueLightLut::default();
-        assert!(lut_write_due(stale, 0), "intensity 0 must clear a leftover table");
-        let known_identity = BlueLightLut { applied: Some(0), failed: false };
+        assert!(
+            lut_write_due(stale, 0),
+            "intensity 0 must clear a leftover table"
+        );
+        let known_identity = BlueLightLut {
+            applied: Some(0),
+            failed: false,
+        };
         assert!(!lut_write_due(known_identity, 0));
     }
 
     #[test]
     fn a_failed_output_is_never_rewritten() {
-        let failed = BlueLightLut { applied: Some(0), failed: true };
+        let failed = BlueLightLut {
+            applied: Some(0),
+            failed: true,
+        };
         assert!(!lut_write_due(failed, 40));
         assert!(!lut_write_due(failed, 0));
-        let failed_unknown = BlueLightLut { applied: None, failed: true };
+        let failed_unknown = BlueLightLut {
+            applied: None,
+            failed: true,
+        };
         assert!(!lut_write_due(failed_unknown, 0));
     }
 

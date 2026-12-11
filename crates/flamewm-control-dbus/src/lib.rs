@@ -675,7 +675,9 @@ fn check_shape(value: &WireValue) -> FlameResult<()> {
             for item in items {
                 check_shape(item)?;
                 if value_signature(item) != element {
-                    return Err(FlameError::invalid("D-Bus array elements must share one type"));
+                    return Err(FlameError::invalid(
+                        "D-Bus array elements must share one type",
+                    ));
                 }
             }
             Ok(())

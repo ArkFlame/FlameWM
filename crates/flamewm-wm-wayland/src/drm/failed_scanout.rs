@@ -158,7 +158,10 @@ mod tests {
         let mut cache = FailedScanoutCache::default();
         cache.record(key(7), base);
         assert!(cache.contains(&key(7)), "same buffer stays refused");
-        assert!(!cache.contains(&key(8)), "a new buffer gets a fresh attempt");
+        assert!(
+            !cache.contains(&key(8)),
+            "a new buffer gets a fresh attempt"
+        );
     }
 
     #[test]
@@ -185,9 +188,15 @@ mod tests {
         let mut cache = FailedScanoutCache::default();
         cache.record(key(1), at(base, 0));
         cache.record(key(2), at(base, 300));
-        assert!(!cache.contains(&key(3)), "two refusals are still within budget");
+        assert!(
+            !cache.contains(&key(3)),
+            "two refusals are still within budget"
+        );
         cache.record(key(3), at(base, 600));
-        assert!(cache.contains(&key(4)), "third refusal in 2 s backs the surface off");
+        assert!(
+            cache.contains(&key(4)),
+            "third refusal in 2 s backs the surface off"
+        );
         assert!(
             !cache.contains(&key_on(2, 4)),
             "other surfaces keep their budget"

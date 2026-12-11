@@ -188,7 +188,11 @@ fn present_wayland(username: &str) -> ExitCode {
         if base.template.is_none() {
             base.template = Some(document::template()?.into_runtime_document());
         }
-        if !base.sized.iter().any(|(w, h, _)| (*w, *h) == (width, height)) {
+        if !base
+            .sized
+            .iter()
+            .any(|(w, h, _)| (*w, *h) == (width, height))
+        {
             let template = base
                 .template
                 .as_ref()

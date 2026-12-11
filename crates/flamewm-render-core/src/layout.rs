@@ -473,6 +473,10 @@ mod memo_key_tests {
             "different constraint opens new entries"
         );
         probe.measure_node(1, 100.0, 50.0);
-        assert_eq!(probe.measures.borrow().len(), 6, "measured node hits its entry");
+        assert_eq!(
+            probe.measures.borrow().len(),
+            6,
+            "measured node hits its entry"
+        );
     }
 }

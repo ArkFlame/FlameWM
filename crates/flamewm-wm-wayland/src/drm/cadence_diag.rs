@@ -328,7 +328,11 @@ pub(crate) fn note_kernel_stamp(kernel: impl FnOnce() -> Option<Duration>) {
     let now: Duration = smithay::utils::Clock::<smithay::utils::Monotonic>::new()
         .now()
         .into();
-    with(|shared| shared.counters.record_skew(micros(now.saturating_sub(kernel))));
+    with(|shared| {
+        shared
+            .counters
+            .record_skew(micros(now.saturating_sub(kernel)))
+    });
 }
 
 /// Called when a queued flip is presented at vblank `seq` (C1 end).
@@ -339,7 +343,9 @@ pub(crate) fn on_presented(seq: Option<u32>) {
     with(|shared| {
         retire_in_flight(shared);
         if let (Some(queued), Some(now)) = (shared.queued_seq.take(), seq) {
-            shared.counters.record_present_delta(now.wrapping_sub(queued));
+            shared
+                .counters
+                .record_present_delta(now.wrapping_sub(queued));
         }
     });
 }
@@ -359,7 +365,11 @@ fn retire_in_flight(shared: &mut Shared) {
 }
 
 /// C2 per Draw. `fence_wait_ms` is this pass's bounded wait; `period` is read only when enabled.
-pub(crate) fn record_draw(render: Duration, fence_wait_ms: u128, period: impl FnOnce() -> Duration) {
+pub(crate) fn record_draw(
+    render: Duration,
+    fence_wait_ms: u128,
+    period: impl FnOnce() -> Duration,
+) {
     if !enabled() {
         return;
     }
@@ -533,10 +543,16 @@ mod tests {
         counters.record_skew(70);
         counters.record_skew(30);
         assert_eq!(counters.c4_lost, 1);
-        assert_eq!((counters.c5_qlat_last_us, counters.c5_qlat_max_us), (400, 900));
+        assert_eq!(
+            (counters.c5_qlat_last_us, counters.c5_qlat_max_us),
+            (400, 900)
+        );
         assert_eq!(counters.c5_qlat_n, 2);
         assert_eq!(counters.c6_gap2, 1);
-        assert_eq!((counters.c7_skew_last_us, counters.c7_skew_max_us), (30, 70));
+        assert_eq!(
+            (counters.c7_skew_last_us, counters.c7_skew_max_us),
+            (30, 70)
+        );
     }
 
     #[test]

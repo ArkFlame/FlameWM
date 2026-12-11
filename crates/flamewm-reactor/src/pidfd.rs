@@ -27,7 +27,10 @@ fn raw_pid(pid: u32) -> Option<Pid> {
 /// EPERM under seccomp). Either one means the caller falls back to polling.
 pub fn open(pid: u32) -> io::Result<OwnedFd> {
     let pid = raw_pid(pid).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "pid out of range for pidfd_open")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pid out of range for pidfd_open",
+        )
     })?;
     rustix::process::pidfd_open(pid, PidfdFlags::empty()).map_err(io::Error::from)
 }

@@ -157,10 +157,7 @@ pub(crate) const fn relative_deliverable_for(
 /// Whether the client's hidden cursor must be replaced by the desktop cursor after an owner change:
 /// the cursor is hidden and its owner no longer holds the keyboard. The pointer's hover is not an input:
 /// a hover on the keyboard surface must not keep a hidden cursor that belongs to another surface.
-pub(crate) const fn cursor_reset_on_owner_change(
-    hidden: bool,
-    owner_keeps_keyboard: bool,
-) -> bool {
+pub(crate) const fn cursor_reset_on_owner_change(hidden: bool, owner_keeps_keyboard: bool) -> bool {
     hidden && !owner_keeps_keyboard
 }
 

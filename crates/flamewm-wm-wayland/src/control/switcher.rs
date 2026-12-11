@@ -515,7 +515,8 @@ impl Service {
         };
         // Only the highlighted window is refreshed; the origin keeps its preview from earlier opens.
         let highlighted = switcher.order.get(switcher.selected).copied();
-        if highlighted != Some(id) || switcher.origin == Some(id) || switcher.pending.contains(&id) {
+        if highlighted != Some(id) || switcher.origin == Some(id) || switcher.pending.contains(&id)
+        {
             return false;
         }
         if !switcher.dirty.contains(&id) {

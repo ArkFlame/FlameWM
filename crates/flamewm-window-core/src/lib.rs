@@ -119,8 +119,8 @@ pub fn snap_target_in_output_with(
     let left = pointer.x >= work_area.x && pointer.x < work_area.x.saturating_add(edge);
     let right = pointer.x >= work_area.right().saturating_sub(edge)
         && pointer.x < work_area.right().max(output.right());
-    let top = pointer.y >= work_area.y.min(output.y)
-        && pointer.y < work_area.y.saturating_add(corner);
+    let top =
+        pointer.y >= work_area.y.min(output.y) && pointer.y < work_area.y.saturating_add(corner);
     let bottom = pointer.y >= work_area.bottom().saturating_sub(corner)
         && pointer.y < work_area.bottom().max(output.bottom());
     match (left, right, top, bottom) {

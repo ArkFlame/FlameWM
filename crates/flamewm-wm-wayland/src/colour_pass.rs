@@ -373,13 +373,28 @@ mod tests {
         let context = ContextId::<GlesTexture>::new().erased();
         let other_display = ContextId::<GlesTexture>::new().erased();
         let base = key(1920, 1080, Fourcc::Abgr8888, &context);
-        assert!(may_reuse(Some(&base), &key(1920, 1080, Fourcc::Abgr8888, &context)));
+        assert!(may_reuse(
+            Some(&base),
+            &key(1920, 1080, Fourcc::Abgr8888, &context)
+        ));
         assert!(!may_reuse(None, &base), "an empty slot allocates");
-        assert!(!may_reuse(Some(&base), &key(1280, 1080, Fourcc::Abgr8888, &context)));
-        assert!(!may_reuse(Some(&base), &key(1920, 1081, Fourcc::Abgr8888, &context)));
-        assert!(!may_reuse(Some(&base), &key(1920, 1080, Fourcc::Xbgr8888, &context)));
+        assert!(!may_reuse(
+            Some(&base),
+            &key(1280, 1080, Fourcc::Abgr8888, &context)
+        ));
+        assert!(!may_reuse(
+            Some(&base),
+            &key(1920, 1081, Fourcc::Abgr8888, &context)
+        ));
+        assert!(!may_reuse(
+            Some(&base),
+            &key(1920, 1080, Fourcc::Xbgr8888, &context)
+        ));
         assert!(
-            !may_reuse(Some(&base), &key(1920, 1080, Fourcc::Abgr8888, &other_display)),
+            !may_reuse(
+                Some(&base),
+                &key(1920, 1080, Fourcc::Abgr8888, &other_display)
+            ),
             "a rebuilt display must not reuse textures of the old one"
         );
     }
@@ -388,16 +403,32 @@ mod tests {
     fn full_clear_is_skipped_only_for_a_texture_exactly_the_output_size() {
         let mode: Size<i32, Physical> = Size::from((1920, 1080));
         assert!(!needs_full_clear(mode, Some(mode)));
-        assert!(needs_full_clear(Size::from((2048, 1080)), Some(mode)), "larger keeps the clear");
-        assert!(needs_full_clear(Size::from((1280, 720)), Some(mode)), "smaller keeps the clear");
-        assert!(needs_full_clear(mode, None), "an unknown mode keeps the clear");
+        assert!(
+            needs_full_clear(Size::from((2048, 1080)), Some(mode)),
+            "larger keeps the clear"
+        );
+        assert!(
+            needs_full_clear(Size::from((1280, 720)), Some(mode)),
+            "smaller keeps the clear"
+        );
+        assert!(
+            needs_full_clear(mode, None),
+            "an unknown mode keeps the clear"
+        );
     }
 
     #[test]
     fn an_inaccessible_slot_yields_no_cached_target() {
         assert_eq!(cached_slot_value::<u8, ()>(Ok(Some(3))), Some(3));
-        assert_eq!(cached_slot_value::<u8, ()>(Ok(None)), None, "an empty slot allocates");
-        assert_eq!(cached_slot_value::<u8, ()>(Err(())), None, "a torn-down slot allocates");
+        assert_eq!(
+            cached_slot_value::<u8, ()>(Ok(None)),
+            None,
+            "an empty slot allocates"
+        );
+        assert_eq!(
+            cached_slot_value::<u8, ()>(Err(())),
+            None,
+            "a torn-down slot allocates"
+        );
     }
-
 }

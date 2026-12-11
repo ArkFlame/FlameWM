@@ -158,9 +158,7 @@ pub(crate) fn parse_igpu_hint(
     }
     match vendor {
         Some("0x8086") => true,
-        Some("0x1002") => {
-            boot_vga != Some("0") && vram_total.is_some_and(|total| total <= TWO_GIB)
-        }
+        Some("0x1002") => boot_vga != Some("0") && vram_total.is_some_and(|total| total <= TWO_GIB),
         _ => false,
     }
 }
@@ -877,8 +875,14 @@ mod gpu_selection_tests {
         ];
         let off = super::gpu_facts(&caps, false);
         let on = super::gpu_facts(&caps, true);
-        assert_eq!(off.iter().map(|g| g.integrated).collect::<Vec<_>>(), [false, true]);
-        assert_eq!(on.iter().map(|g| g.integrated).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(
+            off.iter().map(|g| g.integrated).collect::<Vec<_>>(),
+            [false, true]
+        );
+        assert_eq!(
+            on.iter().map(|g| g.integrated).collect::<Vec<_>>(),
+            [true, false]
+        );
         // Flag-off key (Reverse(scanout), integrated, dev_id) over the 0.2.44 proxy: card 10 has the
         // output and wins on scanout_outputs, so the tie-break order itself is unchanged.
         let pick = off

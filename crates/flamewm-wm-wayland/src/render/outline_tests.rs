@@ -155,7 +155,10 @@ fn ring_radius_matches_the_client_clip_radius() {
     assert_eq!(ring(&model), 0, "maximized is square");
     model.set_fullscreen(1, work, true);
     assert_eq!(ring(&model), 0, "fullscreen is square");
-    assert!(!outline_allowed(Mode::Fullscreen, false), "fullscreen draws no ring");
+    assert!(
+        !outline_allowed(Mode::Fullscreen, false),
+        "fullscreen draws no ring"
+    );
 }
 
 /// Fullscreen and an inferred borderless cover draw no ring; a windowed placement keeps it.

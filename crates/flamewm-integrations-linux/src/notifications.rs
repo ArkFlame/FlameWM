@@ -337,16 +337,16 @@ impl NotificationProvider {
             self.persisted_revision = revision;
             return;
         };
-        let written = self
-            .history
-            .snapshot_for_save()
-            .and_then(|encoded| match &self.history_writer {
-                Some(writer) => {
-                    writer.submit(encoded);
-                    Ok(())
-                }
-                None => write_snapshot_file(path, &encoded),
-            });
+        let written =
+            self.history
+                .snapshot_for_save()
+                .and_then(|encoded| match &self.history_writer {
+                    Some(writer) => {
+                        writer.submit(encoded);
+                        Ok(())
+                    }
+                    None => write_snapshot_file(path, &encoded),
+                });
         match written {
             Ok(()) => {
                 self.history.mark_saved();

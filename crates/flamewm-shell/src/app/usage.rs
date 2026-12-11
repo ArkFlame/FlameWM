@@ -78,12 +78,10 @@ pub(super) fn credential_files(
     providers
         .iter()
         .filter_map(|provider| match provider {
-            UsageProvider::Codex => Some(
-                dir(home.join(".codex"), codex_home).join("auth.json"),
-            ),
-            UsageProvider::Claude => Some(
-                dir(home.join(".claude"), config_dir).join(".credentials.json"),
-            ),
+            UsageProvider::Codex => Some(dir(home.join(".codex"), codex_home).join("auth.json")),
+            UsageProvider::Claude => {
+                Some(dir(home.join(".claude"), config_dir).join(".credentials.json"))
+            }
             _ => None,
         })
         .collect()
@@ -123,7 +121,14 @@ fn probe_widget_visible_cached(providers: &[UsageProvider], now: Instant, force:
     let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
     let codex_home = std::env::var("CODEX_HOME").ok();
     let files = std::env::var_os("FLAMEWM_USAGE_FIXTURE").map_or_else(
-        || credential_files(&home, config_dir.as_deref(), codex_home.as_deref(), providers),
+        || {
+            credential_files(
+                &home,
+                config_dir.as_deref(),
+                codex_home.as_deref(),
+                providers,
+            )
+        },
         |fixture| vec![PathBuf::from(fixture)],
     );
     let command_code_token =
@@ -174,7 +179,10 @@ pub(super) fn card_text_key(snapshots: &[ProviderSnapshot], now: i64) -> CardTex
         .collect();
     CardTextKey {
         rows,
-        updated: snapshots.iter().filter_map(|snapshot| snapshot.updated_at).max(),
+        updated: snapshots
+            .iter()
+            .filter_map(|snapshot| snapshot.updated_at)
+            .max(),
         any_snapshot: !snapshots.is_empty(),
     }
 }
@@ -418,7 +426,10 @@ mod tests {
             state: ProviderState::Failed("HTTP 500"),
             updated_at: Some(100),
         }];
-        assert_eq!(card_text_key(&failed, 1_000), card_text_key(&failed, 99_000));
+        assert_eq!(
+            card_text_key(&failed, 1_000),
+            card_text_key(&failed, 99_000)
+        );
     }
 
     #[test]
@@ -436,7 +447,10 @@ mod tests {
             visible: false,
         };
         let later = now + USAGE_PROBE_INTERVAL;
-        assert_eq!(cached_visibility(Some(&cache), &without, later), Some(false));
+        assert_eq!(
+            cached_visibility(Some(&cache), &without, later),
+            Some(false)
+        );
         let with = ProbeKey {
             command_code_token: true,
             ..without
@@ -474,7 +488,10 @@ mod tests {
         let touched = key(&providers, Some(mtime + Duration::from_secs(1)));
         assert_eq!(cached_visibility(Some(&cache), &touched, later), None);
         let other_settings = key(&[UsageProvider::Codex], Some(mtime));
-        assert_eq!(cached_visibility(Some(&cache), &other_settings, later), None);
+        assert_eq!(
+            cached_visibility(Some(&cache), &other_settings, later),
+            None
+        );
         assert_eq!(cached_visibility(None, &touched, later), None);
     }
 

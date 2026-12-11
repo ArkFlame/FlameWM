@@ -938,15 +938,12 @@ pub(crate) fn refresh_dock_backdrops(
     let mut unmanaged_positions =
         UNMANAGED_POSITIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
     if !sites.is_empty() {
-        unmanaged_positions.extend(
-            scene_order
-                .iter()
-                .enumerate()
-                .filter_map(|(position, item)| match item {
-                    crate::scene::SceneItem::Unmanaged(index) => Some((*index, position)),
-                    _ => None,
-                }),
-        );
+        unmanaged_positions.extend(scene_order.iter().enumerate().filter_map(
+            |(position, item)| match item {
+                crate::scene::SceneItem::Unmanaged(index) => Some((*index, position)),
+                _ => None,
+            },
+        ));
     }
     for site in &mut sites {
         if let Some(position) = unmanaged_positions.get(&site.index) {
@@ -983,15 +980,12 @@ pub(crate) fn refresh_dock_backdrops(
                 continue;
             }
             if !positions_built {
-                managed_positions.extend(
-                    scene_order
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(position, item)| match item {
-                            crate::scene::SceneItem::Managed(id) => Some((*id, position)),
-                            _ => None,
-                        }),
-                );
+                managed_positions.extend(scene_order.iter().enumerate().filter_map(
+                    |(position, item)| match item {
+                        crate::scene::SceneItem::Managed(id) => Some((*id, position)),
+                        _ => None,
+                    },
+                ));
                 positions_built = true;
             }
             let Some(index) = managed_positions.get(&id).copied() else {

@@ -558,7 +558,12 @@ pub(crate) fn node_backdrop_words(
     }
     let (cx, cy, width, height) = clip;
     let mut words = crate::backdrop::blurred_argb_words(width, height, rgba, 0, blur_percent);
-    let key: MaskKey = (width, height, (node.0 - cx, node.1 - cy, node.2, node.3), radius);
+    let key: MaskKey = (
+        width,
+        height,
+        (node.0 - cx, node.1 - cy, node.2, node.3),
+        radius,
+    );
     NODE_MASK.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
@@ -695,7 +700,12 @@ mod tests {
     fn node_mask_matches_the_per_pixel_shape_test_across_radii() {
         // Clip-relative masks must equal the device-space per-pixel test they replace.
         let clips = [(0, 0, 40, 30), (-7, 5, 33, 21), (100, 60, 1, 1)];
-        let nodes = [(0, 0, 40, 30), (3, -2, 20, 40), (-4, 1, 60, 9), (110, 62, 1, 1)];
+        let nodes = [
+            (0, 0, 40, 30),
+            (3, -2, 20, 40),
+            (-4, 1, 60, 9),
+            (110, 62, 1, 1),
+        ];
         for &(cx, cy, w, h) in &clips {
             for &node in &nodes {
                 for radius in [0_u32, 1, 2, 3, 6, 10, 15, 40] {

@@ -321,7 +321,10 @@ mod tests {
         let other = observed_step(again.intent, managed((1280, 720)), Some(FHD), true);
         assert_eq!((other.intent, other.edge), (Intent::None, Edge::None));
         let cover = observed_step(other.intent, managed(FHD), Some(FHD), true);
-        assert_eq!((cover.intent, cover.edge), (Intent::CoversOutput, Edge::Enter));
+        assert_eq!(
+            (cover.intent, cover.edge),
+            (Intent::CoversOutput, Edge::Enter)
+        );
     }
 
     #[test]
@@ -447,7 +450,10 @@ mod tests {
         assert_eq!((left.intent, left.edge), (Intent::Left, Edge::Leave));
         // Next configure at output size: stays windowed, no Enter, no placement.
         let configure = observed_step(left.intent, managed(FHD), Some(FHD), false);
-        assert_eq!((configure.intent, configure.edge), (Intent::Left, Edge::None));
+        assert_eq!(
+            (configure.intent, configure.edge),
+            (Intent::Left, Edge::None)
+        );
         assert!(!configure.intent.is_fullscreen());
         // Repeated configures keep suppressing.
         let again = observed_step(configure.intent, managed(FHD), Some(FHD), false);
@@ -461,7 +467,10 @@ mod tests {
         assert_eq!((shrunk.intent, shrunk.edge), (Intent::None, Edge::None));
         // After the size changed, a later return to output size is a genuine new cover.
         let back = observed_step(shrunk.intent, managed(FHD), Some(FHD), true);
-        assert_eq!((back.intent, back.edge), (Intent::CoversOutput, Edge::Enter));
+        assert_eq!(
+            (back.intent, back.edge),
+            (Intent::CoversOutput, Edge::Enter)
+        );
     }
 
     #[test]
@@ -473,7 +482,10 @@ mod tests {
         assert_eq!(transition(Intent::Left, managed(FHD), None), Intent::None);
         // A zero-size configure is not a size change from the output, but it is not a cover either:
         // it drops the record to None rather than keeping the suppression on invalid geometry.
-        assert_eq!(transition(Intent::Left, managed((0, 0)), Some(FHD)), Intent::None);
+        assert_eq!(
+            transition(Intent::Left, managed((0, 0)), Some(FHD)),
+            Intent::None
+        );
     }
 
     #[test]
@@ -485,7 +497,10 @@ mod tests {
         assert_eq!(transition(left, ev, Some(FHD)), Intent::Explicit);
         let step = explicit_request(left, true);
         assert_eq!((step.intent, step.edge), (Intent::Explicit, Edge::Enter));
-        assert_eq!(remembered_size(step.edge, Some(FHD), (800, 600)), (800, 600));
+        assert_eq!(
+            remembered_size(step.edge, Some(FHD), (800, 600)),
+            (800, 600)
+        );
     }
 
     #[test]
@@ -533,9 +548,18 @@ mod tests {
         assert_eq!(remembered_size(Edge::Enter, Some((800, 600)), FHD), FHD);
         assert_eq!(remembered_size(Edge::Enter, None, (800, 600)), (800, 600));
         // Leave, None and Resize keep the stored windowed size, never the fullscreen rect.
-        assert_eq!(remembered_size(Edge::Leave, Some((800, 600)), FHD), (800, 600));
-        assert_eq!(remembered_size(Edge::None, Some((800, 600)), FHD), (800, 600));
-        assert_eq!(remembered_size(Edge::Resize, Some((800, 600)), (1280, 720)), (800, 600));
+        assert_eq!(
+            remembered_size(Edge::Leave, Some((800, 600)), FHD),
+            (800, 600)
+        );
+        assert_eq!(
+            remembered_size(Edge::None, Some((800, 600)), FHD),
+            (800, 600)
+        );
+        assert_eq!(
+            remembered_size(Edge::Resize, Some((800, 600)), (1280, 720)),
+            (800, 600)
+        );
         // Nothing stored yet: the current size is the only candidate.
         assert_eq!(remembered_size(Edge::Leave, None, (800, 600)), (800, 600));
     }
@@ -545,7 +569,10 @@ mod tests {
         // Implied cover -> explicit: no edge, so the windowed size recorded at entry survives.
         let step = explicit_request(Intent::CoversOutput, true);
         assert_eq!(step.edge, Edge::None);
-        assert_eq!(remembered_size(step.edge, Some((800, 600)), FHD), (800, 600));
+        assert_eq!(
+            remembered_size(step.edge, Some((800, 600)), FHD),
+            (800, 600)
+        );
     }
 
     #[test]

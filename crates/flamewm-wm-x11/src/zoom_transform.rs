@@ -218,7 +218,8 @@ mod tests {
             None,
         );
         assert!(is_identity(magnify_matrix(whole, OUTPUT)));
-        let magnified = zoom::viewport(zoom::FollowMode::Centred, OUTPUT, 2.0, (400.0, 300.0), None);
+        let magnified =
+            zoom::viewport(zoom::FollowMode::Centred, OUTPUT, 2.0, (400.0, 300.0), None);
         assert!(!is_identity(magnify_matrix(magnified, OUTPUT)));
     }
 

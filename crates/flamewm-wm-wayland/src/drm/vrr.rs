@@ -157,9 +157,8 @@ pub(super) fn parse_vrr_exit_frames(value: Option<&str>) -> u32 {
 /// The effective exit hold, read from [`VRR_EXIT_FRAMES_ENV`] once per process.
 pub(super) fn vrr_exit_frames() -> u32 {
     static FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *FRAMES.get_or_init(|| {
-        parse_vrr_exit_frames(std::env::var(VRR_EXIT_FRAMES_ENV).ok().as_deref())
-    })
+    *FRAMES
+        .get_or_init(|| parse_vrr_exit_frames(std::env::var(VRR_EXIT_FRAMES_ENV).ok().as_deref()))
 }
 
 /// Holds VRR across short ineligible stretches. An eligible frame arms `hold` with `hold_frames`;

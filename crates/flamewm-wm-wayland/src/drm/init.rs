@@ -295,10 +295,7 @@ pub(super) fn init_backend(
     // session and dispatched here, outside the session borrow.
     let (session_fd, session_generation) = {
         let d = drm.borrow();
-        let fd = d
-            .session
-            .bus_fd()
-            .ok_or("logind bus has no descriptor")?;
+        let fd = d.session.bus_fd().ok_or("logind bus has no descriptor")?;
         (fd, d.session.reconnect_generation())
     };
     // The watch is reinstalled after a reconnect, so its shared state lives in `shared`.
@@ -1015,7 +1012,10 @@ fn track_lock_spawn(
     arm_lock_relaunch_timer(relaunch, loop_handle);
 }
 
-fn arm_lock_relaunch_timer(relaunch: &Rc<RefCell<LockRelaunch>>, loop_handle: &LoopHandle<'static, State>) {
+fn arm_lock_relaunch_timer(
+    relaunch: &Rc<RefCell<LockRelaunch>>,
+    loop_handle: &LoopHandle<'static, State>,
+) {
     {
         let mut r = relaunch.borrow_mut();
         if r.timer_armed {
@@ -1052,7 +1052,12 @@ fn poll_lock_relaunch(
         .retain(|at| now.saturating_duration_since(*at) < crate::session_lock::RELAUNCH_WINDOW);
     let allowed = crate::session_lock::relaunch_allowed(&r.history, now);
     let surface_present = state.lock_surface().is_some();
-    let decision = lock_poll_decision(r.exit_latched, state.session_locked, surface_present, allowed);
+    let decision = lock_poll_decision(
+        r.exit_latched,
+        state.session_locked,
+        surface_present,
+        allowed,
+    );
     match decision {
         LockPollDecision::KeepPolling => TimeoutAction::ToDuration(LOCK_RELAUNCH_POLL),
         LockPollDecision::Relaunch => match r.command.clone() {
@@ -1101,7 +1106,10 @@ pub(super) fn parse_lock_on_sleep(value: Option<&str>) -> bool {
 /// Conservative: a lock is requested only for a suspend (`prepare_for_sleep == true`), only when the
 /// user enabled `lock_on_sleep`, and only when a lock client can actually paint. Resume never locks.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn sleep_lock_policy(prepare_for_sleep: bool, config: SleepLockConfig) -> SleepLockAction {
+pub(super) fn sleep_lock_policy(
+    prepare_for_sleep: bool,
+    config: SleepLockConfig,
+) -> SleepLockAction {
     if prepare_for_sleep && config.lock_on_sleep && config.lock_client_available {
         SleepLockAction::LockBeforeSuspend
     } else {
@@ -1123,7 +1131,10 @@ mod sleep_hold_tests {
     fn second_spawn_is_suppressed_inside_window_only() {
         let t0 = Instant::now();
         assert!(spawn_suppressed(Some(t0), t0 + Duration::from_secs(1)));
-        assert!(spawn_suppressed(Some(t0), t0 + LOCK_SPAWN_SUPPRESS - Duration::from_millis(1)));
+        assert!(spawn_suppressed(
+            Some(t0),
+            t0 + LOCK_SPAWN_SUPPRESS - Duration::from_millis(1)
+        ));
         assert!(!spawn_suppressed(Some(t0), t0 + LOCK_SPAWN_SUPPRESS));
     }
 
@@ -1136,7 +1147,11 @@ mod sleep_hold_tests {
         assert!(!hold_inhibitor(t0, t0 + Duration::from_millis(100), true));
         // Deadline reached without a surface: give up waiting so the suspend proceeds.
         assert!(!hold_inhibitor(t0, t0 + SLEEP_LOCK_HOLD, false));
-        assert!(hold_inhibitor(t0, t0 + SLEEP_LOCK_HOLD - Duration::from_millis(1), false));
+        assert!(hold_inhibitor(
+            t0,
+            t0 + SLEEP_LOCK_HOLD - Duration::from_millis(1),
+            false
+        ));
     }
 }
 
@@ -1221,31 +1236,58 @@ mod lock_relaunch_decision_tests {
     #[test]
     fn exit_with_surface_still_present_keeps_polling() {
         // Reaper reported the exit before Wayland tore down the dead client's surface.
-        assert_eq!(lock_poll_decision(true, true, true, true), LockPollDecision::KeepPolling);
-        assert_eq!(lock_poll_decision(true, true, true, false), LockPollDecision::KeepPolling);
+        assert_eq!(
+            lock_poll_decision(true, true, true, true),
+            LockPollDecision::KeepPolling
+        );
+        assert_eq!(
+            lock_poll_decision(true, true, true, false),
+            LockPollDecision::KeepPolling
+        );
     }
 
     #[test]
     fn running_client_keeps_polling_while_locked() {
-        assert_eq!(lock_poll_decision(false, true, false, true), LockPollDecision::KeepPolling);
-        assert_eq!(lock_poll_decision(false, true, true, true), LockPollDecision::KeepPolling);
+        assert_eq!(
+            lock_poll_decision(false, true, false, true),
+            LockPollDecision::KeepPolling
+        );
+        assert_eq!(
+            lock_poll_decision(false, true, true, true),
+            LockPollDecision::KeepPolling
+        );
     }
 
     #[test]
     fn surface_gone_after_exit_and_allowed_relaunches() {
-        assert_eq!(lock_poll_decision(true, true, false, true), LockPollDecision::Relaunch);
+        assert_eq!(
+            lock_poll_decision(true, true, false, true),
+            LockPollDecision::Relaunch
+        );
     }
 
     #[test]
     fn surface_gone_after_exit_at_limit_stops() {
-        assert_eq!(lock_poll_decision(true, true, false, false), LockPollDecision::Stop);
+        assert_eq!(
+            lock_poll_decision(true, true, false, false),
+            LockPollDecision::Stop
+        );
     }
 
     #[test]
     fn unlocked_always_stops() {
-        assert_eq!(lock_poll_decision(false, false, false, true), LockPollDecision::Stop);
-        assert_eq!(lock_poll_decision(true, false, false, true), LockPollDecision::Stop);
-        assert_eq!(lock_poll_decision(true, false, true, true), LockPollDecision::Stop);
+        assert_eq!(
+            lock_poll_decision(false, false, false, true),
+            LockPollDecision::Stop
+        );
+        assert_eq!(
+            lock_poll_decision(true, false, false, true),
+            LockPollDecision::Stop
+        );
+        assert_eq!(
+            lock_poll_decision(true, false, true, true),
+            LockPollDecision::Stop
+        );
     }
 }
 

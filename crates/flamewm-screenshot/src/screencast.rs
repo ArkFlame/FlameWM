@@ -1165,7 +1165,9 @@ mod owner_tests {
         let mut backend = Backend::new();
         assert_eq!(backend.next_expiry(), None);
         let session = selected(&mut backend, OWNER, "org.example.Expiry");
-        let deadline = backend.next_expiry().expect("a live session arms a deadline");
+        let deadline = backend
+            .next_expiry()
+            .expect("a live session arms a deadline");
         assert!(deadline > Instant::now());
         assert!(deadline <= Instant::now() + session::IDLE_TIMEOUT);
         // Before the deadline the sweep keeps the session and re-arms the poll.
@@ -1182,7 +1184,9 @@ mod owner_tests {
         let destroyed = Destroyed::default();
         let mut backend = wired(Box::new(Grant), &destroyed);
         let session = started(&mut backend, OWNER, "org.example.Deadline");
-        let deadline = backend.next_expiry().expect("a started session arms a deadline");
+        let deadline = backend
+            .next_expiry()
+            .expect("a started session arms a deadline");
         assert_eq!(backend.sweep(deadline), 1);
         assert!(backend.streams.is_empty());
         assert_eq!(destroyed.0.borrow().as_slice(), [session]);
@@ -1253,14 +1257,30 @@ mod owner_tests {
         let mut backend = wired(Box::new(Grant), &destroyed);
         let session = started(&mut backend, OWNER, "org.example.Paced");
         let at = |ms: u64| Duration::from_millis(ms);
-        assert!(backend.pump(&mut Solid, &session, OWNER, at(0), false).is_ok());
+        assert!(
+            backend
+                .pump(&mut Solid, &session, OWNER, at(0), false)
+                .is_ok()
+        );
         assert_eq!(ring_len(&mut backend, &session), 0);
-        assert!(backend.pump(&mut Solid, &session, OWNER, at(0), true).is_ok());
+        assert!(
+            backend
+                .pump(&mut Solid, &session, OWNER, at(0), true)
+                .is_ok()
+        );
         assert_eq!(ring_len(&mut backend, &session), 1);
         // The default rate is 60 fps (about 16.7 ms): 1 ms later is too soon.
-        assert!(backend.pump(&mut Solid, &session, OWNER, at(1), true).is_ok());
+        assert!(
+            backend
+                .pump(&mut Solid, &session, OWNER, at(1), true)
+                .is_ok()
+        );
         assert_eq!(ring_len(&mut backend, &session), 1);
-        assert!(backend.pump(&mut Solid, &session, OWNER, at(17), true).is_ok());
+        assert!(
+            backend
+                .pump(&mut Solid, &session, OWNER, at(17), true)
+                .is_ok()
+        );
         assert_eq!(ring_len(&mut backend, &session), 2);
     }
 
@@ -1639,7 +1659,10 @@ mod owner_lifecycle_tests {
         assert_eq!(lifecycle.apply(OwnerEvent::Lock), OwnerAction::Idle);
         assert_eq!(lifecycle.state(), OwnerState::Abandoned);
         // The open completes after the close: its node is torn down, never leaked.
-        assert_eq!(lifecycle.apply(OwnerEvent::Opened(4)), OwnerAction::Close(4));
+        assert_eq!(
+            lifecycle.apply(OwnerEvent::Opened(4)),
+            OwnerAction::Close(4)
+        );
         assert_eq!(lifecycle.state(), OwnerState::Closed);
         // A failed open after abandonment leaves nothing pending.
         let mut lifecycle = OwnerLifecycle::default();
@@ -1688,7 +1711,10 @@ mod owner_lifecycle_tests {
         lifecycle.apply(OwnerEvent::Start);
         lifecycle.apply(OwnerEvent::Opened(3));
         assert_eq!(lifecycle.apply(OwnerEvent::Opened(3)), OwnerAction::Idle);
-        assert_eq!(lifecycle.apply(OwnerEvent::Opened(4)), OwnerAction::Close(4));
+        assert_eq!(
+            lifecycle.apply(OwnerEvent::Opened(4)),
+            OwnerAction::Close(4)
+        );
         assert_eq!(lifecycle.state(), OwnerState::Open(3));
     }
 

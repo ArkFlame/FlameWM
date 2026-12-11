@@ -521,13 +521,7 @@ fn client_backdrop_rect(rect: Rect, scale: f64) -> Rectangle<i32, Physical> {
 /// bottom-left, physical px): a full rectangle painted black pixels outside the arcs, where the
 /// windows and desktop behind the frame must show through. The client's own rounded clip covers
 /// the arcs themselves.
-fn client_backdrop(
-    id: WindowId,
-    rect: Rect,
-    scale: f64,
-    radii: [u8; 4],
-    out: &mut Vec<Elem>,
-) {
+fn client_backdrop(id: WindowId, rect: Rect, scale: f64, radii: [u8; 4], out: &mut Vec<Elem>) {
     let rgb = current_titlebar_material() & 0x00ff_ffff;
     let channel = |shift: u32| f32::from(((rgb >> shift) & 0xff) as u8) / 255.0;
     let color = [channel(16), channel(8), channel(0), 1.0];
@@ -1288,7 +1282,10 @@ mod scene_buffer_tests {
         give_scene_buffer(buffer);
         let again = take_scene_buffer();
         assert!(again.is_empty());
-        assert!(again.capacity() >= capacity, "steady state reuses the allocation");
+        assert!(
+            again.capacity() >= capacity,
+            "steady state reuses the allocation"
+        );
     }
 }
 
@@ -2072,7 +2069,10 @@ fn render_into(
                             *slot = element;
                         }
                     } else {
-                        cache.elements.splice(0..cache.cursor_len, cursor).for_each(drop);
+                        cache
+                            .elements
+                            .splice(0..cache.cursor_len, cursor)
+                            .for_each(drop);
                     }
                     (
                         cache.elements,
@@ -2207,7 +2207,10 @@ fn render_into(
                 Option<(dock_backdrop::TrackerKey, OutputDamageTracker)>,
             > = const { RefCell::new(None) };
         }
-        let mode = state.output.current_mode().map_or((0, 0), |m| (m.size.w, m.size.h));
+        let mode = state
+            .output
+            .current_mode()
+            .map_or((0, 0), |m| (m.size.w, m.size.h));
         let key = dock_backdrop::tracker_key(
             mode,
             state.output.current_scale().fractional_scale(),
@@ -2319,9 +2322,8 @@ pub fn with_offscreen_pixels<R>(
         output.current_scale().fractional_scale(),
         output.current_transform(),
     );
-    let cached = crate::colour_pass::cached_slot_value(
-        OFFSCREEN.try_with(|slot| slot.borrow_mut().take()),
-    );
+    let cached =
+        crate::colour_pass::cached_slot_value(OFFSCREEN.try_with(|slot| slot.borrow_mut().take()));
     let reusable = match &cached {
         Some((cached_key, cached_tracker_key, _, _)) => {
             crate::colour_pass::may_reuse(Some(cached_key), &key)
@@ -2390,7 +2392,9 @@ fn split_for_output<T>(
     output_of: impl Fn(&T) -> &str,
     output: &str,
 ) -> (Vec<T>, Vec<T>) {
-    pending.into_iter().partition(|item| output_of(item) == output)
+    pending
+        .into_iter()
+        .partition(|item| output_of(item) == output)
 }
 
 /// The elements one readback draws. The first `cursor_len` entries are the cursor prefix (cursor,

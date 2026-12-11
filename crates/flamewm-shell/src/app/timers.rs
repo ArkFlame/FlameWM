@@ -188,27 +188,33 @@ impl ShellLoop {
                     for handle in self.surfaces.panel_handles() {
                         let changed =
                             runtime.with_document(handle, |document| -> Result<bool, String> {
-                            if write_date {
-                                self.clock_text_cache.set(document, "clock-time", &time_text)?;
-                                return projection::project_clock_at(document, now, clock)
-                                    .map(|()| true);
-                            }
-                            match time_changed {
-                                None => {
-                                    let fresh = self
-                                        .clock_text_cache
-                                        .set(document, "clock-time", &time_text)?;
-                                    time_changed = Some(fresh);
-                                    Ok(fresh)
+                                if write_date {
+                                    self.clock_text_cache.set(
+                                        document,
+                                        "clock-time",
+                                        &time_text,
+                                    )?;
+                                    return projection::project_clock_at(document, now, clock)
+                                        .map(|()| true);
                                 }
-                                Some(known) => {
-                                    if known {
-                                        document.text_ref("clock-time", &time_text)?;
+                                match time_changed {
+                                    None => {
+                                        let fresh = self.clock_text_cache.set(
+                                            document,
+                                            "clock-time",
+                                            &time_text,
+                                        )?;
+                                        time_changed = Some(fresh);
+                                        Ok(fresh)
                                     }
-                                    Ok(known)
+                                    Some(known) => {
+                                        if known {
+                                            document.text_ref("clock-time", &time_text)?;
+                                        }
+                                        Ok(known)
+                                    }
                                 }
-                            }
-                        })?;
+                            })?;
                         if changed {
                             runtime.redraw(handle)?;
                         }

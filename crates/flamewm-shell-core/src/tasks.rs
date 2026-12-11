@@ -511,8 +511,18 @@ mod tests {
             assert_eq!(
                 got,
                 vec![
-                    (Some(WindowRef::new(1, 1)), "utilities-terminal", true, false),
-                    (Some(WindowRef::new(2, 1)), "utilities-terminal", true, false),
+                    (
+                        Some(WindowRef::new(1, 1)),
+                        "utilities-terminal",
+                        true,
+                        false
+                    ),
+                    (
+                        Some(WindowRef::new(2, 1)),
+                        "utilities-terminal",
+                        true,
+                        false
+                    ),
                     (None, "web", false, false),
                     (None, "missing", false, false),
                 ]

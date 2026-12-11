@@ -4,7 +4,9 @@ use super::*;
 use flamewm_platform::shortcuts::ACTION_WINDOW_TRUE_FULLSCREEN;
 use smithay::backend::input::{GestureBeginEvent, GestureEndEvent, GestureSwipeUpdateEvent};
 use smithay::input::keyboard::ModifiersState;
-use smithay::wayland::keyboard_shortcuts_inhibit::{KeyboardShortcutsInhibitorSeat, KeyboardShortcutsInhibitor};
+use smithay::wayland::keyboard_shortcuts_inhibit::{
+    KeyboardShortcutsInhibitor, KeyboardShortcutsInhibitorSeat,
+};
 
 /// Keymap for the seat's one keyboard, from the saved `keyboardLayout`.
 ///
@@ -197,7 +199,10 @@ impl State {
 
     /// Activates the inhibitor of `focus` (if it has one) and releases the previously activated one.
     /// An inhibitor is active only while its surface holds keyboard focus.
-    pub(crate) fn sync_shortcuts_inhibitor(&mut self, focus: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>) {
+    pub(crate) fn sync_shortcuts_inhibitor(
+        &mut self,
+        focus: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    ) {
         let next: Option<KeyboardShortcutsInhibitor> = focus
             .as_ref()
             .and_then(|surface| self.seat.keyboard_shortcuts_inhibitor_for_surface(surface));
@@ -227,7 +232,13 @@ fn modified_name_needed(raw_code: Option<u32>, modified_code: u32) -> bool {
 
 /// XF86 keysyms (keysymdef.h) of the brightness and volume keys. They belong to the platform service,
 /// so they never wake dark outputs or get swallowed.
-const MEDIA_KEYSYMS: [u32; 5] = [0x1008_ff02, 0x1008_ff03, 0x1008_ff11, 0x1008_ff12, 0x1008_ff13];
+const MEDIA_KEYSYMS: [u32; 5] = [
+    0x1008_ff02,
+    0x1008_ff03,
+    0x1008_ff11,
+    0x1008_ff12,
+    0x1008_ff13,
+];
 
 /// Remembers a keycode whose press a shortcut or grab consumed, so its release is consumed too.
 fn record_swallowed(swallowed: &mut Vec<u32>, keycode: u32) {
@@ -519,8 +530,12 @@ impl State {
                     // drop the stale swallow so this press and its release run normally.
                     clear_stale_swallow(&mut state.swallowed_keys, keycode.raw(), held_before);
                     // A focused client with an active shortcuts-inhibitor owns every chord but Escape.
-                    let escape_key = raw_code == Some(KEYSYM_ESCAPE) || modified_code == KEYSYM_ESCAPE;
-                    if inhibited_press_forwards(state.keyboard_shortcuts_inhibited_for_focus(), escape_key) {
+                    let escape_key =
+                        raw_code == Some(KEYSYM_ESCAPE) || modified_code == KEYSYM_ESCAPE;
+                    if inhibited_press_forwards(
+                        state.keyboard_shortcuts_inhibited_for_focus(),
+                        escape_key,
+                    ) {
                         // A bare Super press before the inhibitor must not open the menu on release.
                         state.super_tap = false;
                         return FilterResult::Forward;
@@ -653,7 +668,10 @@ mod alt_return_tests {
 
     #[test]
     fn borderless_window_enters_fullscreen_without_asking() {
-        let focus = AltReturnFocus { borderless: true, ..IDLE };
+        let focus = AltReturnFocus {
+            borderless: true,
+            ..IDLE
+        };
         assert!(!focus.asked_fullscreen && !focus.fullscreen_now);
         assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
     }
@@ -661,21 +679,32 @@ mod alt_return_tests {
     #[test]
     fn borderless_without_pointer_capture_still_toggles() {
         // A borderless window that holds no lock, confine or hidden-cursor capture is routed the same way.
-        let focus = AltReturnFocus { borderless: true, captured: false, ..IDLE };
+        let focus = AltReturnFocus {
+            borderless: true,
+            captured: false,
+            ..IDLE
+        };
         assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
     }
 
     #[test]
     fn captured_windowed_window_toggles_in() {
         // A windowed game that owns a hidden cursor or a constraint (captured) toggles like a borderless one.
-        let focus = AltReturnFocus { captured: true, ..IDLE };
+        let focus = AltReturnFocus {
+            captured: true,
+            ..IDLE
+        };
         assert!(!focus.fullscreen_now && !focus.asked_fullscreen && !focus.borderless);
         assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
     }
 
     #[test]
     fn captured_window_behind_open_switcher_forwards() {
-        let focus = AltReturnFocus { captured: true, switcher_open: true, ..IDLE };
+        let focus = AltReturnFocus {
+            captured: true,
+            switcher_open: true,
+            ..IDLE
+        };
         assert_eq!(alt_return_route(focus), AltReturnRoute::Forward);
     }
 
@@ -702,19 +731,29 @@ mod alt_return_tests {
     #[test]
     fn large_windowed_window_without_cover_forwards_to_registry() {
         // Covering most of the output is not enough: only a detached borderless placement is borderless.
-        let focus = AltReturnFocus { borderless: false, captured: false, ..IDLE };
+        let focus = AltReturnFocus {
+            borderless: false,
+            captured: false,
+            ..IDLE
+        };
         assert_eq!(alt_return_route(focus), AltReturnRoute::Registry);
     }
 
     #[test]
     fn fullscreen_window_toggles_back_out() {
-        let focus = AltReturnFocus { fullscreen_now: true, ..IDLE };
+        let focus = AltReturnFocus {
+            fullscreen_now: true,
+            ..IDLE
+        };
         assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
     }
 
     #[test]
     fn asked_fullscreen_toggles_in() {
-        let focus = AltReturnFocus { asked_fullscreen: true, ..IDLE };
+        let focus = AltReturnFocus {
+            asked_fullscreen: true,
+            ..IDLE
+        };
         assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
     }
 
@@ -731,13 +770,19 @@ mod alt_return_tests {
 
     #[test]
     fn fullscreen_game_toggles_out_without_asking_or_capture() {
-        let focus = AltReturnFocus { fullscreen_now: true, ..IDLE };
+        let focus = AltReturnFocus {
+            fullscreen_now: true,
+            ..IDLE
+        };
         assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
     }
 
     #[test]
     fn windowed_asked_fullscreen_toggles_in_without_capture() {
-        let focus = AltReturnFocus { asked_fullscreen: true, ..IDLE };
+        let focus = AltReturnFocus {
+            asked_fullscreen: true,
+            ..IDLE
+        };
         assert_eq!(alt_return_route(focus), AltReturnRoute::Toggle);
     }
 
@@ -783,11 +828,26 @@ mod alt_return_tests {
         let with_shift = AltChordMods { shift: true, ..ALT };
         let with_super = AltChordMods { logo: true, ..ALT };
         let no_alt = AltChordMods { alt: false, ..ALT };
-        assert!(!is_alt_return(Some(KEYSYM_RETURN), KEYSYM_RETURN, with_ctrl));
-        assert!(!is_alt_return(Some(KEYSYM_RETURN), KEYSYM_RETURN, with_shift));
-        assert!(!is_alt_return(Some(KEYSYM_RETURN), KEYSYM_RETURN, with_super));
+        assert!(!is_alt_return(
+            Some(KEYSYM_RETURN),
+            KEYSYM_RETURN,
+            with_ctrl
+        ));
+        assert!(!is_alt_return(
+            Some(KEYSYM_RETURN),
+            KEYSYM_RETURN,
+            with_shift
+        ));
+        assert!(!is_alt_return(
+            Some(KEYSYM_RETURN),
+            KEYSYM_RETURN,
+            with_super
+        ));
         assert!(!is_alt_return(Some(KEYSYM_RETURN), KEYSYM_RETURN, no_alt));
-        assert!(!is_alt_return(Some(0x61), 0x61, ALT), "Alt+a is not the chord");
+        assert!(
+            !is_alt_return(Some(0x61), 0x61, ALT),
+            "Alt+a is not the chord"
+        );
     }
 }
 

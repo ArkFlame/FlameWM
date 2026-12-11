@@ -584,4 +584,3 @@ fn execute() -> Result<(), String> {
     };
     combine_activation_restore_result(session_result, activation_restore_result)
 }
-

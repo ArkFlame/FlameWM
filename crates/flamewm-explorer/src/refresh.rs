@@ -194,11 +194,7 @@ pub fn next_rotation(total: usize, rotation: usize) -> usize {
         return 0;
     }
     let next = rotation % total + ROTATING_RESTAT_ROWS;
-    if next >= total {
-        0
-    } else {
-        next
-    }
+    if next >= total { 0 } else { next }
 }
 
 /// A cached row may supply facts only when the fresh readdir row has the same kind. Symlinks always
@@ -219,7 +215,10 @@ pub const MAX_CHANGED_NAMES: usize = 256;
 pub fn changed_names(events: &[WatchEvent]) -> Option<Vec<OsString>> {
     let mut names: Vec<OsString> = Vec::new();
     for event in events {
-        if matches!(event.kind, WatchEventKind::Overflow | WatchEventKind::Invalidated) {
+        if matches!(
+            event.kind,
+            WatchEventKind::Overflow | WatchEventKind::Invalidated
+        ) {
             return None;
         }
         let name = event.path.as_os_str();
@@ -425,8 +424,7 @@ impl DirWatch {
                         // which rows re-stat. A rescanned burst reports unknown names, so the
                         // rotating window takes over. The names are capped in `changed_names`.
                         let names = changed_names(&events);
-                        plan_refresh(&events)
-                            .apply(|| notify(None), |_| notify(names.clone()));
+                        plan_refresh(&events).apply(|| notify(None), |_| notify(names.clone()));
                     }
                 }
             })?;
@@ -712,7 +710,14 @@ mod fact_cache_tests {
 
     /// A readdir-only row: facts pending, as the lister returns it.
     fn pending(name: &str, directory: bool) -> Entry {
-        Entry::new(PathBuf::from("/d").join(name), name.into(), directory, false, 0, None)
+        Entry::new(
+            PathBuf::from("/d").join(name),
+            name.into(),
+            directory,
+            false,
+            0,
+            None,
+        )
     }
 
     /// A row whose facts were filled by a stat.
@@ -724,11 +729,15 @@ mod fact_cache_tests {
     }
 
     fn folder(count: usize) -> Vec<Entry> {
-        (0..count).map(|i| filled(&format!("f{i}"), i as u64)).collect()
+        (0..count)
+            .map(|i| filled(&format!("f{i}"), i as u64))
+            .collect()
     }
 
     fn readdir(count: usize) -> Vec<Entry> {
-        (0..count).map(|i| pending(&format!("f{i}"), false)).collect()
+        (0..count)
+            .map(|i| pending(&format!("f{i}"), false))
+            .collect()
     }
 
     #[test]
@@ -763,7 +772,10 @@ mod fact_cache_tests {
                 }
                 rotation = next_rotation(total, rotation);
             }
-            assert!(seen.iter().all(|&s| s), "total {total} left a row unrestatted");
+            assert!(
+                seen.iter().all(|&s| s),
+                "total {total} left a row unrestatted"
+            );
         }
     }
 
@@ -900,7 +912,10 @@ mod fact_cache_tests {
         let at_cap: Vec<WatchEvent> = (0..MAX_CHANGED_NAMES)
             .map(|i| event(WatchEventKind::Create, &format!("n{i}")))
             .collect();
-        assert_eq!(changed_names(&at_cap).map(|v| v.len()), Some(MAX_CHANGED_NAMES));
+        assert_eq!(
+            changed_names(&at_cap).map(|v| v.len()),
+            Some(MAX_CHANGED_NAMES)
+        );
         let mut over = at_cap.clone();
         over.push(event(WatchEventKind::Create, "one_more"));
         assert_eq!(changed_names(&over), None);

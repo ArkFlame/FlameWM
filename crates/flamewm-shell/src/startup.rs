@@ -1058,8 +1058,7 @@ fn arm_bus_retry_attempt(
                 // that just fired drops itself after the callback returns. The next attempt waits
                 // longer, bounded by `bus_retry_delay`.
                 let next = if fast { 0 } else { attempt.saturating_add(1) };
-                let _ =
-                    arm_bus_retry_attempt(&retry_reactor, Rc::clone(&retry_state), next, false);
+                let _ = arm_bus_retry_attempt(&retry_reactor, Rc::clone(&retry_state), next, false);
             }
         })
         .map(|_| ())

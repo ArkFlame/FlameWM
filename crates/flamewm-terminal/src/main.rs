@@ -11,9 +11,7 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::settings::SettingsSnapshot;
 use flamewm_control_core::{ControlRequest, ControlResponse};
-use flamewm_control_dbus::{
-    ControlClient, ControlSignal, ControlSignalClient, IFACE_SETTINGS,
-};
+use flamewm_control_dbus::{ControlClient, ControlSignal, ControlSignalClient, IFACE_SETTINGS};
 use flamewm_dbus_reactor::BusKind;
 use flamewm_ui_x11::{
     UiControllerEvent, UiKeyPhase, UiWakeDrain, UiWindowConfig, UiWindowRole, X11WindowIdentity,
@@ -196,26 +194,26 @@ fn run() -> Result<(), String> {
     let notifications = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS))
         .ok()
         .map(|signals| {
-        let fd = signals.watch().fd;
-        let queue = Rc::clone(&pending_snapshot);
-        (
-            fd,
-            Box::new(move || {
-                if signals
-                    .on_ready(|signal| {
-                        if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
-                            *queue.borrow_mut() = Some(snapshot);
-                        }
-                    })
-                    .is_ok()
-                {
-                    UiWakeDrain::Keep
-                } else {
-                    UiWakeDrain::Retire
-                }
-            }) as Box<dyn FnMut() -> UiWakeDrain>,
-        )
-    });
+            let fd = signals.watch().fd;
+            let queue = Rc::clone(&pending_snapshot);
+            (
+                fd,
+                Box::new(move || {
+                    if signals
+                        .on_ready(|signal| {
+                            if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
+                                *queue.borrow_mut() = Some(snapshot);
+                            }
+                        })
+                        .is_ok()
+                    {
+                        UiWakeDrain::Keep
+                    } else {
+                        UiWakeDrain::Retire
+                    }
+                }) as Box<dyn FnMut() -> UiWakeDrain>,
+            )
+        });
     // Output pulled off the session channel and held per tab between wakes, so one tab's flood cannot starve others.
     let wake_backlog = std::cell::RefCell::new(wake::OutputBacklog::default());
     run_with_controller_events_role_and_two_readable_fds(

@@ -89,7 +89,10 @@ fn filtered_index_slices_follow_query_order_and_listing() {
     assert!(tab.visible_nth(3).is_none());
     assert_eq!(tab.visible_index_of(Path::new("a5")), Some(2));
     assert_eq!(tab.visible_index_of(Path::new("b2")), None);
-    assert_eq!(tab.entry_for_path(Path::new("c4")).map(|e| e.name.as_str()), Some("c4"));
+    assert_eq!(
+        tab.entry_for_path(Path::new("c4")).map(|e| e.name.as_str()),
+        Some("c4")
+    );
 
     tab.search = "b".into();
     assert_eq!(names(&tab.visible_slice(0, 9)), ["b2"]);
@@ -101,7 +104,10 @@ fn filtered_index_is_rebuilt_after_a_sort() {
     let mut tab = tab_with(&["a1", "b2", "a3", "c4", "a5"]);
     tab.search = "a".into();
     assert_eq!(tab.visible_index_of(Path::new("a1")), Some(0));
-    let sort = view::ColumnSort { descending: true, ..view::ColumnSort::default() };
+    let sort = view::ColumnSort {
+        descending: true,
+        ..view::ColumnSort::default()
+    };
     tab.sort_entries(sort);
     let expected: Vec<String> = tab
         .entries
@@ -115,5 +121,8 @@ fn filtered_index_is_rebuilt_after_a_sort() {
         expected.iter().position(|name| name == "a1"),
         "the cached index follows the sorted rows"
     );
-    assert_eq!(tab.visible_nth(0).map(|e| e.name.clone()), expected.first().cloned());
+    assert_eq!(
+        tab.visible_nth(0).map(|e| e.name.clone()),
+        expected.first().cloned()
+    );
 }

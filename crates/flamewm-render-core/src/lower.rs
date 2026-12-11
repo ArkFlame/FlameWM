@@ -835,7 +835,10 @@ mod tests {
             },
         ];
         snap_commands_in_place(&mut commands, scale);
-        assert_eq!(commands, expected, "in-place snap must match the per-field values");
+        assert_eq!(
+            commands, expected,
+            "in-place snap must match the per-field values"
+        );
         assert_eq!(
             snap_commands(&original, scale),
             expected,

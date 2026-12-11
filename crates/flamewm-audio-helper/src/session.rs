@@ -87,24 +87,20 @@ pub fn serve(
                 );
                 reconcile(backend, publish);
             }
-            Ok(AudioRequest::Volume(action)) => {
-                match backend.set_volume(action) {
-                    Ok(()) => reconcile(backend, publish),
-                    Err(error) => {
-                        eprintln!("flamewm-audio-helper: volume rejected: {error}");
-                        reconcile(backend, publish);
-                    }
+            Ok(AudioRequest::Volume(action)) => match backend.set_volume(action) {
+                Ok(()) => reconcile(backend, publish),
+                Err(error) => {
+                    eprintln!("flamewm-audio-helper: volume rejected: {error}");
+                    reconcile(backend, publish);
                 }
-            }
-            Ok(AudioRequest::Mute(action)) => {
-                match backend.set_mute(action) {
-                    Ok(()) => reconcile(backend, publish),
-                    Err(error) => {
-                        eprintln!("flamewm-audio-helper: mute rejected: {error}");
-                        reconcile(backend, publish);
-                    }
+            },
+            Ok(AudioRequest::Mute(action)) => match backend.set_mute(action) {
+                Ok(()) => reconcile(backend, publish),
+                Err(error) => {
+                    eprintln!("flamewm-audio-helper: mute rejected: {error}");
+                    reconcile(backend, publish);
                 }
-            }
+            },
             Err(error) => eprintln!("flamewm-audio-helper: {error}"),
         }
     }

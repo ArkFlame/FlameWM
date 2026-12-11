@@ -932,7 +932,10 @@ fn raster_lru_evicts_oldest_stamp_and_get_refreshes() {
         cache.get(&raster_key("b")).is_none(),
         "the least recently used entry must be evicted"
     );
-    assert!(cache.get(&raster_key("a")).is_some(), "refreshed entry survives");
+    assert!(
+        cache.get(&raster_key("a")).is_some(),
+        "refreshed entry survives"
+    );
     assert!(cache.get(&raster_key("c")).is_some());
     assert!(cache.get(&raster_key("d")).is_some());
     assert_eq!(cache.used_bytes, 300);
@@ -968,8 +971,14 @@ fn request_cache_evicts_least_recently_used_request() {
     assert!(resolver.cache_get(&key("a")).is_some());
     resolver.cache_put(key("c"), miss());
     resolver.enforce_request_bound();
-    assert!(resolver.cache.contains_key(&key("a")), "refreshed request survives");
-    assert!(!resolver.cache.contains_key(&key("b")), "stalest request is evicted");
+    assert!(
+        resolver.cache.contains_key(&key("a")),
+        "refreshed request survives"
+    );
+    assert!(
+        !resolver.cache.contains_key(&key("b")),
+        "stalest request is evicted"
+    );
     assert!(resolver.cache.contains_key(&key("c")));
     assert_eq!(resolver.cache_len(), 2);
 }

@@ -394,8 +394,15 @@ impl GpuBlur {
                 (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                 if !pixels.is_null() {
                     (self.gl.tex_image_2d)(
-                        GL_TEXTURE_2D, 0, GL_RGBA as GlInt, width, height, 0, GL_RGBA,
-                        GL_UNSIGNED_BYTE, pixels,
+                        GL_TEXTURE_2D,
+                        0,
+                        GL_RGBA as GlInt,
+                        width,
+                        height,
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        pixels,
                     );
                 }
                 (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, target.framebuffer);
@@ -586,7 +593,8 @@ impl Drop for GpuBlur {
         // SAFETY: every handle below was created on this display/context, which is made current first.
         unsafe {
             let current =
-                (self.egl.make_current)(self.display, self.surface, self.surface, self.context) != 0;
+                (self.egl.make_current)(self.display, self.surface, self.surface, self.context)
+                    != 0;
             if current {
                 for target in self.targets.get_mut().drain(..) {
                     (self.gl.delete_framebuffers)(1, &target.framebuffer);

@@ -737,7 +737,8 @@ impl FeedbackState {
         if !self.hold_active(output) {
             return false;
         }
-        self.output_slots.insert(output.id, (output, feedback.clone()));
+        self.output_slots
+            .insert(output.id, (output, feedback.clone()));
         if self.primary_output == Some(output) {
             self.snapshot = Some(feedback);
             self.hint_output = Some(output);

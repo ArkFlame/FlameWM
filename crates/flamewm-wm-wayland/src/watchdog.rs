@@ -699,7 +699,11 @@ mod tests {
     #[test]
     fn parked_stale_outside_poll_strikes_and_aborts_on_second_sample() {
         // Futex (202 on x86_64, 98 on aarch64) and read: not a poll-family wait.
-        let futex = if cfg!(target_arch = "aarch64") { 98 } else { 202 };
+        let futex = if cfg!(target_arch = "aarch64") {
+            98
+        } else {
+            202
+        };
         let first = evaluate(9_002, 2, 8_000, false, true, || blocked(futex));
         assert_eq!(first, Verdict::ParkedStale { stale_ms: 9_001 });
         let strikes = next_strikes(0, first);
@@ -879,7 +883,14 @@ mod tests {
         let stored = HEARTBEAT.load(Ordering::Relaxed);
         assert!(stored >= 1, "beat must store a non-zero value");
         assert_eq!(
-            evaluate(elapsed_ms(), stored, DEFAULT_LIMIT_MS, false, false, running),
+            evaluate(
+                elapsed_ms(),
+                stored,
+                DEFAULT_LIMIT_MS,
+                false,
+                false,
+                running
+            ),
             Verdict::Fresh
         );
     }

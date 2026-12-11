@@ -68,9 +68,8 @@ impl ShellLoop {
         };
         for res in results {
             let Some(raster) = res.raster else { continue };
-            let image = async_projection::IconRaster::from(flamewm_ui_x11::RuntimeImage::from(
-                raster,
-            ));
+            let image =
+                async_projection::IconRaster::from(flamewm_ui_x11::RuntimeImage::from(raster));
             // Cache at the drawn request edge, never the source raster's own
             // (possibly larger) dimensions; the node paints at res.width x res.height.
             async_projection::note_icon_result(&res.name, res.width, res.height, image.clone());

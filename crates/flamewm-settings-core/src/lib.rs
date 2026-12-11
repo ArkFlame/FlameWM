@@ -1023,7 +1023,10 @@ mod drag_queue_tests {
         queue.offer("opacity", int(10));
         assert!(queue.take_next().is_some());
         queue.offer("opacity", int(50));
-        assert!(queue.take_next().is_none(), "second write waits for the first");
+        assert!(
+            queue.take_next().is_none(),
+            "second write waits for the first"
+        );
         queue.complete(Some(2));
         let write = queue.take_next().expect("latest sample after completion");
         assert_eq!(write.value, int(50));

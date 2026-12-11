@@ -325,7 +325,10 @@ enum Backend {
     /// The SYNC probe has not run yet.
     Unprobed,
     /// SYNC and `IDLETIME` are available. `pair` is `None` until the first arm.
-    Alarms { counter: u32, pair: Option<AlarmPair> },
+    Alarms {
+        counter: u32,
+        pair: Option<AlarmPair>,
+    },
     /// MIT-SCREEN-SAVER polling fallback (the original path).
     Polling,
 }
@@ -658,7 +661,10 @@ mod tests {
     #[test]
     fn negative_edge_clears_latch_whatever_its_state() {
         assert_eq!(alarm_action(true, AlarmEdge::Negative), IdleDecision::Rearm);
-        assert_eq!(alarm_action(false, AlarmEdge::Negative), IdleDecision::Rearm);
+        assert_eq!(
+            alarm_action(false, AlarmEdge::Negative),
+            IdleDecision::Rearm
+        );
     }
 
     #[test]
