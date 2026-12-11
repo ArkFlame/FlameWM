@@ -18,6 +18,8 @@ use calloop::{EventLoop, Mode, PostAction, Readiness, RegistrationToken};
 /// callers need no direct `calloop` dependency (`.vendor/smithay-master/src/reexports.rs:5`).
 pub use calloop::Interest;
 
+mod pidfd;
+
 pub mod child_pipe;
 pub mod timeline;
 pub use child_pipe::ChildPipe;

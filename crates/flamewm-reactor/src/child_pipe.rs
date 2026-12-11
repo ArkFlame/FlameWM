@@ -12,7 +12,7 @@
 use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+
+use crate::pidfd;
 
 /// Longest [`ChildPipe::wait`] blocks its caller. The shell calls it on the event-loop thread, so it
 /// never waits longer than this. A child still running at the limit is not killed: `wait` returns
@@ -376,20 +378,39 @@ impl ChildPipe {
         }
         let status = match &mut self.transport {
             Transport::Socket { .. } => ExitStatus::from_raw(0),
-            Transport::Process { child, .. } => {
+            Transport::Process { child, pid, .. } => {
                 let deadline = Instant::now() + limit;
                 let child = child.as_mut().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "child already released")
                 })?;
-                loop {
+                // The child is still unreaped here, so the pid cannot have been recycled.
+                let pid_fd = pidfd::usable(pidfd::open(*pid));
+                let kernel_waited = pid_fd.as_ref().is_some_and(|fd| {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    pidfd::wait_readable(fd.as_fd(), left).is_ok()
+                });
+                if kernel_waited {
+                    // Exited, or the deadline passed; one try_wait decides which.
                     match child.try_wait()? {
-                        Some(status) => break status,
-                        None if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+                        Some(status) => status,
                         None => {
                             return Err(io::Error::new(
                                 io::ErrorKind::TimedOut,
                                 "child still running at the wait deadline; not killed",
                             ));
+                        }
+                    }
+                } else {
+                    loop {
+                        match child.try_wait()? {
+                            Some(status) => break status,
+                            None if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+                            None => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "child still running at the wait deadline; not killed",
+                                ));
+                            }
                         }
                     }
                 }
@@ -485,9 +506,11 @@ impl Drop for ChildPipe {
 /// `grace` passes, then kills it and reaps it. The caller never blocks.
 fn detach_reaper(child: Child, grace: Duration) {
     let pid = child.id();
+    // Opened before the thread starts: the child is still unreaped, so the pid is still ours.
+    let pid_fd = pidfd::usable(pidfd::open(pid));
     let spawned = thread::Builder::new()
         .name("child-reaper".into())
-        .spawn(move || reap_or_kill(child, grace));
+        .spawn(move || reap_or_kill(child, grace, pid_fd));
     if spawned.is_err() {
         // No thread could be started, so the child cannot be reaped here. Kill it at least, so it
         // does not outlive the pipe; it stays a zombie until the process exits.
@@ -495,8 +518,24 @@ fn detach_reaper(child: Child, grace: Duration) {
     }
 }
 
-fn reap_or_kill(mut child: Child, grace: Duration) {
+fn reap_or_kill(mut child: Child, grace: Duration, pid_fd: Option<OwnedFd>) {
     let deadline = Instant::now() + grace;
+    if let Some(fd) = pid_fd.as_ref() {
+        match pidfd::wait_readable(fd.as_fd(), grace) {
+            // Readable means the child has exited, so this reap does not block.
+            Ok(true) => {
+                let _ = child.wait();
+                return;
+            }
+            Ok(false) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            // Poll failed: use the polling loop below for the rest of the grace.
+            Err(_) => {}
+        }
+    }
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return,
