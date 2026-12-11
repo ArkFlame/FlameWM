@@ -155,6 +155,10 @@ unsafe extern "C" {
 
 type DpmsEnableFn = unsafe extern "C" fn(*mut Display) -> c_int;
 type DpmsForceLevelFn = unsafe extern "C" fn(*mut Display, u16) -> c_int;
+/// `Status DPMSInfo(Display *, CARD16 *power_level, BOOL *state)`; X11/extensions/dpms.h:47.
+/// `BOOL` is `CARD8` (one byte, X11/Xmd.h:124), so `state` must be a one-byte slot: a `c_int`
+/// slot would leave three bytes unwritten and read garbage on big-endian targets.
+type DpmsInfoFn = unsafe extern "C" fn(*mut Display, *mut u16, *mut u8) -> c_int;
 /// Resolved from libXi at run time; no build-time Xi dependency is added.
 type XiSelectEventsFn =
     unsafe extern "C" fn(*mut Display, c_ulong, *const XIEventMask, c_int) -> c_int;
@@ -164,6 +168,7 @@ type XiSelectEventsFn =
 struct Dpms {
     enable: DpmsEnableFn,
     force_level: DpmsForceLevelFn,
+    info: DpmsInfoFn,
 }
 
 impl Dpms {
@@ -177,13 +182,15 @@ impl Dpms {
             }
             let enable = dlsym(handle, c"DPMSEnable".as_ptr());
             let force_level = dlsym(handle, c"DPMSForceLevel".as_ptr());
-            if enable.is_null() || force_level.is_null() {
+            let info = dlsym(handle, c"DPMSInfo".as_ptr());
+            if enable.is_null() || force_level.is_null() || info.is_null() {
                 return None;
             }
             Some(Self {
                 // SAFETY: the symbols are the documented libXext signatures.
                 enable: std::mem::transmute::<*mut c_void, DpmsEnableFn>(enable),
                 force_level: std::mem::transmute::<*mut c_void, DpmsForceLevelFn>(force_level),
+                info: std::mem::transmute::<*mut c_void, DpmsInfoFn>(info),
             })
         }
     }
@@ -193,8 +200,11 @@ impl Dpms {
 pub trait DpmsCalls {
     /// `DPMSEnable`: the server must have DPMS enabled before a forced level takes effect.
     fn enable(&mut self) -> bool;
-    /// `DPMSForceLevel` with a DPMS level (0 = on, 3 = off).
+    /// `DPMSForceLevel` with a DPMS level (0 = on, 3 = off). libXext always returns 1 here,
+    /// so a success result is not proof; `info` is the check.
     fn force_level(&mut self, level: u16) -> bool;
+    /// `DPMSInfo`: `(power_level, state)`, or `None` when no reply arrives.
+    fn info(&mut self) -> Option<(u16, bool)>;
 }
 
 /// Result of a power request when the DPMS extension is absent. Turning the display on is already
@@ -206,12 +216,16 @@ pub fn power_without_dpms(on: bool) -> bool {
     on
 }
 
-/// Display off is enable-then-force-off; display on is force-on. Returns the force result.
+/// Both paths enable DPMS first: the server refuses `DPMSForceLevel` with BadMatch while DPMS is
+/// disabled (xserver Xext/dpms.c:428), and that async error would kill the lock through Xlib's
+/// default handler. Display on then reads back `DPMSInfo` and only reports success when the server
+/// shows level ON and DPMS enabled, so a refusal reaches the retry branch in `settle_display`.
 pub fn set_power(calls: &mut impl DpmsCalls, on: bool) -> bool {
+    calls.enable();
     if on {
-        calls.force_level(DPMS_MODE_ON)
+        let forced = calls.force_level(DPMS_MODE_ON);
+        forced && calls.info() == Some((DPMS_MODE_ON, true))
     } else {
-        calls.enable();
         calls.force_level(DPMS_MODE_OFF)
     }
 }
@@ -255,6 +269,15 @@ impl DpmsCalls for XDpms {
     fn force_level(&mut self, level: u16) -> bool {
         // SAFETY: as above.
         unsafe { (self.dpms.force_level)(self.display, level) != 0 }
+    }
+
+    fn info(&mut self) -> Option<(u16, bool)> {
+        let mut power_level: u16 = 0;
+        let mut state: u8 = 0;
+        // SAFETY: both out-pointers are live locals of the exact width libXext writes (CARD16, BOOL=CARD8);
+        // the symbol came from libXext.
+        let ok = unsafe { (self.dpms.info)(self.display, &mut power_level, &mut state) } != 0;
+        ok.then_some((power_level, state != 0))
     }
 }
 
@@ -622,6 +645,7 @@ mod tests {
     struct Recorder {
         calls: Vec<String>,
         result: bool,
+        info: Option<(u16, bool)>,
     }
 
     impl DpmsCalls for Recorder {
@@ -633,6 +657,11 @@ mod tests {
         fn force_level(&mut self, level: u16) -> bool {
             self.calls.push(format!("force({level})"));
             self.result
+        }
+
+        fn info(&mut self) -> Option<(u16, bool)> {
+            self.calls.push("info".to_string());
+            self.info
         }
     }
 
@@ -647,13 +676,30 @@ mod tests {
     }
 
     #[test]
-    fn display_on_forces_on_without_enable() {
+    fn display_on_enables_dpms_then_forces_on_and_confirms() {
         let mut calls = Recorder {
             result: true,
+            info: Some((DPMS_MODE_ON, true)),
             ..Recorder::default()
         };
         assert!(set_power(&mut calls, true));
-        assert_eq!(calls.calls, vec!["force(0)"]);
+        assert_eq!(calls.calls, vec!["enable", "force(0)", "info"]);
+    }
+
+    #[test]
+    fn display_on_refused_by_server_state_reports_failure() {
+        // Server still at standby, or DPMS reported disabled: the retry branch must run.
+        for info in [Some((3, true)), Some((DPMS_MODE_ON, false)), None] {
+            let mut calls = Recorder {
+                result: true,
+                info,
+                ..Recorder::default()
+            };
+            assert!(
+                !set_power(&mut calls, true),
+                "info {info:?} must not settle"
+            );
+        }
     }
 
     #[test]
