@@ -121,3 +121,6 @@ dock.rs reads SharedApplicationCatalog::current() (no UI-thread discover), catal
 
 ## Marquee scoped pixel paint (a549ac8bdea77c2f4) UNBUILT, opt-in FLAMEWM_SCOPED_PIXEL_PAINT=1
 redraw.rs: invalidate() routes SurfaceLocalPixels/Decoration via request_paint_in(window rect + CLIENT_OVERFLOW_MARGIN); marquee exempt from game_fast_path_overlay_clear only when flag on and ring rect unchanged (MARQUEE_PAINTED); pure helpers + tests. LIMITS: PAINT_DAMAGE has no consumer until the frame_pacing/scene_owed_to_output hunk lands (no paint saved yet); Decoration branch has no production call site; XWayland marquee surface may not set SCENE_CONTEXT (handlers.rs:480-493). Rect field types need compile check. NEXT: wire consumer in drm/mod.rs scene_owed_to_output + verify XWayland SCENE_CONTEXT.
+
+## Shortcuts-inhibit (adbf056467d30b030) UNBUILT
+state/mod.rs keyboard_shortcuts_inhibit + active inhibitor; handlers.rs handler impl + delegate macro, focus_changed sync; keyboard.rs alt_return_focus reads inhibited-for-focus, inhibited_press_forwards (+test), all chords forwarded while inhibited except Escape. Global was NOT created before (now created in new()); verify sandbox filter still hides it (PRIVILEGED_INTERFACES). Third_party smithay vs registry smithay-0.7.0 path: confirm module exists in vendored copy.
