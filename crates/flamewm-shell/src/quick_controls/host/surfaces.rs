@@ -13,8 +13,6 @@ pub struct HelperSurfaces {
     /// and destroying a live display surface defers native library unloads.
     pub(crate) handles: [Option<SurfaceHandle>; 5],
     pub open: Option<QuickControlKind>,
-    /// Slide armed for the open popup; `Some` closes it through `hide` (slide-out).
-    pub slide: Option<SlideConfig>,
 }
 
 impl Default for HelperSurfaces {
@@ -29,7 +27,6 @@ impl HelperSurfaces {
         Self {
             handles: [None; 5],
             open: None,
-            slide: None,
         }
     }
 
@@ -81,8 +78,6 @@ impl HelperSurfaces {
     }
 
     pub fn close(&mut self, runtime: &mut SurfaceRuntime) {
-        // Disarm the slide for the next open; the close itself plays no slide arg.
-        self.slide = None;
         let Some(surface) = self.close_handle() else {
             return;
         };

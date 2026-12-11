@@ -58,13 +58,9 @@ pub(crate) fn open_request(
     }));
     // Same Start slide preference and speed as the Start menu, on this panel edge.
     let slide = popup_slide(&snapshot.settings, request.panel_edge);
-    let slide = match arm_slide(runtime, surface, slide) {
-        Ok(()) => slide,
-        Err(error) => {
-            eprintln!("flamewm-quick-control: popup slide skipped (nonfatal): {error}");
-            None
-        }
-    };
+    if let Err(error) = arm_slide(runtime, surface, slide) {
+        eprintln!("flamewm-quick-control: popup slide skipped (nonfatal): {error}");
+    }
     let present_start = std::time::Instant::now();
     let _present = crate::runtime::shell_span("shell.quick.present").start();
     present(runtime, surface).map_err(OpenFailure::refused)?;
@@ -104,7 +100,6 @@ pub(crate) fn open_request(
     let grab_elapsed = grab_start.elapsed();
     drop(_grab);
     surfaces.open = Some(request.kind);
-    surfaces.slide = slide;
     let total = total_start.elapsed();
     if host_debug_enabled() {
         eprintln!(
