@@ -19,12 +19,12 @@ mod session;
 mod stream;
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use flamewm_dbus_reactor::{Message, MessageItem, MessageItemDict, MessageType};
 
 use crate::record::FrameSource;
-use frame_sink::{Delivery, FeedError, feed_one};
+use frame_sink::{Delivery, FeedError, PullDecision, feed_one, pull_decision};
 use session::{
     ConsentGate, ConsentSource, FailClosed, LockState, Refusal, SelectOpts, SessionTable,
 };
@@ -259,22 +259,27 @@ impl Backend {
         }
     }
 
-    /// Delivers one frame from `source` into the stream of `session` for `owner`. The frame is
-    /// pulled only if the session still permits delivery; a revoked session tears its stream down
-    /// and nothing is pulled. A delivered frame resets the session's idle clock.
+    /// Delivers one frame from `source` into the stream of `session` for `owner`. The session is
+    /// checked first; a revoked session tears its stream down and nothing is pulled. Then the
+    /// pull is admitted: it needs a connected PipeWire consumer and, when `damaged`, the stream's
+    /// pacer interval to have passed (`now` is a monotonic offset). A skipped pull is `Ok` and
+    /// touches nothing. A delivered frame resets the session's idle clock.
     pub fn pump<S: FrameSource + ?Sized>(
         &mut self,
         source: &mut S,
         session: &str,
         owner: &str,
+        now: Duration,
+        damaged: bool,
     ) -> Result<(), FeedError> {
-        let result = {
+        let result: Result<bool, FeedError> = {
             let Self {
                 table,
                 lock,
                 streams,
                 ..
             } = self;
+            let consumer = streams.consumer_connected(session);
             let Some(ring) = streams.ring_mut(session) else {
                 return Err(FeedError::Revoked(Refusal::UnknownSession));
             };
@@ -284,19 +289,31 @@ impl Backend {
                 owner,
                 lock: &*lock,
             };
-            feed_one(source, ring, &delivery)
+            match delivery
+                .table
+                .delivery_allowed(delivery.handle, delivery.owner, delivery.lock)
+            {
+                Err(refusal) => Err(FeedError::Revoked(refusal)),
+                // A revoked caller is refused before the pacer is charged.
+                Ok(()) => match pull_decision(consumer, &mut ring.pacer, now, damaged) {
+                    PullDecision::Pull => feed_one(source, ring, &delivery).map(|()| true),
+                    _ => Ok(false),
+                },
+            }
         };
         match &result {
-            Ok(()) => {
+            Ok(true) => {
+                // Only a pull, which needs a connected consumer, resets the idle clock.
                 let _ = self.table.touch(session, owner);
                 self.arm_expiry(Instant::now());
             }
+            Ok(false) => {}
             Err(FeedError::Revoked(_)) => {
                 self.reconcile();
             }
             Err(_) => {}
         }
-        result
+        result.map(|_| ())
     }
 
     /// Answers one call, or `None` when the message is not a ScreenCast, Session.Close or
@@ -832,7 +849,7 @@ mod owner_tests {
         assert_eq!(backend.owner_vanished(":1.1"), 0);
     }
 
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
@@ -862,6 +879,8 @@ mod owner_tests {
     struct FakeStreams {
         destroyed: Destroyed,
         next: u32,
+        /// Shared switch for whether a PipeWire consumer is attached to every stream.
+        connected: Rc<Cell<bool>>,
     }
 
     impl StreamBackend for FakeStreams {
@@ -872,6 +891,10 @@ mod owner_tests {
 
         fn destroy(&mut self, handle: &str) {
             self.destroyed.0.borrow_mut().push(handle.to_owned());
+        }
+
+        fn consumer_connected(&self, _handle: &str) -> bool {
+            self.connected.get()
         }
     }
 
@@ -889,11 +912,20 @@ mod owner_tests {
     }
 
     fn wired(consent: Box<dyn session::ConsentSource>, destroyed: &Destroyed) -> Backend {
+        wired_with_consumer(consent, destroyed, Rc::new(Cell::new(true)))
+    }
+
+    fn wired_with_consumer(
+        consent: Box<dyn session::ConsentSource>,
+        destroyed: &Destroyed,
+        connected: Rc<Cell<bool>>,
+    ) -> Backend {
         Backend::wired(
             consent,
             Box::new(FakeStreams {
                 destroyed: destroyed.clone(),
                 next: 40,
+                connected,
             }),
         )
     }
@@ -1166,25 +1198,63 @@ mod owner_tests {
         assert!(backend.streams.is_empty());
     }
 
+    fn ring_len(backend: &mut Backend, session: &str) -> usize {
+        backend.streams.ring_mut(session).unwrap().len()
+    }
+
     #[test]
     fn pump_delivers_only_into_a_live_stream() {
         let destroyed = Destroyed::default();
         let mut backend = wired(Box::new(Grant), &destroyed);
         let session = started(&mut backend, OWNER, "org.example.Pump");
-        assert!(backend.pump(&mut Solid, &session, OWNER).is_ok());
-        assert_eq!(backend.streams.ring_mut(&session).unwrap().len(), 1);
+        let t0 = Duration::ZERO;
+        assert!(backend.pump(&mut Solid, &session, OWNER, t0, true).is_ok());
+        assert_eq!(ring_len(&mut backend, &session), 1);
         // A foreign caller pulls nothing and does not disturb the owner's stream.
         assert_eq!(
-            backend.pump(&mut Solid, &session, ":1.64"),
+            backend.pump(&mut Solid, &session, ":1.64", t0, true),
             Err(FeedError::Revoked(Refusal::UnknownSession))
         );
         assert!(backend.streams.contains(&session));
         // A lock revokes the stream, so the next pull is refused before any capture.
         backend.screensaver_changed(":1.65", true);
         assert_eq!(
-            backend.pump(&mut Solid, &session, OWNER),
+            backend.pump(&mut Solid, &session, OWNER, t0, true),
             Err(FeedError::Revoked(Refusal::UnknownSession))
         );
+    }
+
+    #[test]
+    fn pump_pulls_nothing_without_a_connected_consumer() {
+        let destroyed = Destroyed::default();
+        let connected = Rc::new(Cell::new(false));
+        let mut backend = wired_with_consumer(Box::new(Grant), &destroyed, connected.clone());
+        let session = started(&mut backend, OWNER, "org.example.NoConsumer");
+        let t0 = Duration::ZERO;
+        assert!(backend.pump(&mut Solid, &session, OWNER, t0, true).is_ok());
+        assert_eq!(ring_len(&mut backend, &session), 0);
+        // The skipped pull did not charge the pacer, so a consumer arriving at the same instant
+        // gets its frame at once, and the idle clock was not reset by the skip.
+        connected.set(true);
+        assert!(backend.pump(&mut Solid, &session, OWNER, t0, true).is_ok());
+        assert_eq!(ring_len(&mut backend, &session), 1);
+    }
+
+    #[test]
+    fn pump_is_paced_and_skips_undamaged_screens() {
+        let destroyed = Destroyed::default();
+        let mut backend = wired(Box::new(Grant), &destroyed);
+        let session = started(&mut backend, OWNER, "org.example.Paced");
+        let at = |ms: u64| Duration::from_millis(ms);
+        assert!(backend.pump(&mut Solid, &session, OWNER, at(0), false).is_ok());
+        assert_eq!(ring_len(&mut backend, &session), 0);
+        assert!(backend.pump(&mut Solid, &session, OWNER, at(0), true).is_ok());
+        assert_eq!(ring_len(&mut backend, &session), 1);
+        // The default rate is 60 fps (about 16.7 ms): 1 ms later is too soon.
+        assert!(backend.pump(&mut Solid, &session, OWNER, at(1), true).is_ok());
+        assert_eq!(ring_len(&mut backend, &session), 1);
+        assert!(backend.pump(&mut Solid, &session, OWNER, at(17), true).is_ok());
+        assert_eq!(ring_len(&mut backend, &session), 2);
     }
 
     #[test]

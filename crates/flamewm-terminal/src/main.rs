@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::settings::SettingsSnapshot;
 use flamewm_control_core::{ControlRequest, ControlResponse};
-use flamewm_control_dbus::{ControlClient, ControlSignal, ControlSignalClient};
+use flamewm_control_dbus::{
+    ControlClient, ControlSignal, ControlSignalClient, IFACE_SETTINGS,
+};
 use flamewm_dbus_reactor::BusKind;
 use flamewm_ui_x11::{
     UiControllerEvent, UiKeyPhase, UiWakeDrain, UiWindowConfig, UiWindowRole, X11WindowIdentity,
@@ -191,7 +193,9 @@ fn run() -> Result<(), String> {
     let wake_visible = Rc::clone(&visible);
     let pending_snapshot = Rc::new(RefCell::new(None::<SettingsSnapshot>));
     let wake_snapshot = Rc::clone(&pending_snapshot);
-    let notifications = ControlSignalClient::connect_session().ok().map(|signals| {
+    let notifications = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS))
+        .ok()
+        .map(|signals| {
         let fd = signals.watch().fd;
         let queue = Rc::clone(&pending_snapshot);
         (

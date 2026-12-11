@@ -17,7 +17,9 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
-use flamewm_control_dbus::{ControlSignal, ControlSignalClient, initial_settings};
+use flamewm_control_dbus::{
+    ControlSignal, ControlSignalClient, IFACE_SETTINGS, initial_settings,
+};
 use flamewm_image_core::ImageSourceFormat;
 use flamewm_ui_core::surface::surface_fill;
 use flamewm_ui_x11::{
@@ -535,7 +537,9 @@ pub fn run() -> Result<(), String> {
     let wake_replies = Rc::clone(&replies);
     let incoming = Rc::new(RefCell::new(None::<SettingsSnapshot>));
     let settings_incoming = Rc::clone(&incoming);
-    let settings = ControlSignalClient::connect_session().ok().map(|signals| {
+    let settings = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS))
+        .ok()
+        .map(|signals| {
         let fd = signals.watch().fd;
         (
             fd,

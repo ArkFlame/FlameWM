@@ -26,6 +26,7 @@ use flamewm_control_wire::{
 use flamewm_dbus_reactor::{BusKind, BusPump, MessageDisposition};
 use flamewm_platform::host::PlatformHost;
 
+pub use flamewm_control_core::IFACE_SETTINGS;
 pub use flamewm_control_wire::ControlSignal;
 
 pub struct ControlServer {
@@ -571,13 +572,23 @@ pub struct ControlSignalClient {
 
 impl ControlSignalClient {
     pub fn connect(kind: BusKind) -> FlameResult<Self> {
+        Self::connect_scoped(kind, None)
+    }
+
+    /// Connects with the match rule narrowed to `interface` when given. The bus daemon then
+    /// delivers only that interface's signals, so the subscriber never decodes the others.
+    pub fn connect_scoped(kind: BusKind, interface: Option<&str>) -> FlameResult<Self> {
         let pump = BusPump::connect(kind)?;
-        add_match_rule(&pump, &signal_match_rule())?;
+        add_match_rule(&pump, &signal_match_rule(interface))?;
         Ok(Self { pump })
     }
 
     pub fn connect_session() -> FlameResult<Self> {
         Self::connect(BusKind::Session)
+    }
+
+    pub fn connect_session_scoped(interface: Option<&str>) -> FlameResult<Self> {
+        Self::connect_scoped(BusKind::Session, interface)
     }
 
     #[must_use]
@@ -599,9 +610,11 @@ impl ControlSignalClient {
 
 /// Match only signals sent by the Flame Control service. The well-known name is resolved by the
 /// bus daemon to its current owner, so a signal from any other peer on this object path is dropped.
-fn signal_match_rule() -> String {
+/// `interface` narrows the rule to one Flame interface; `None` keeps every Flame signal.
+fn signal_match_rule(interface: Option<&str>) -> String {
+    let scope = interface.map_or_else(String::new, |name| format!(",interface='{name}'"));
     format!(
-        "type='signal',sender='{}',path='{OBJECT_PATH}'",
+        "type='signal',sender='{}',path='{OBJECT_PATH}'{scope}",
         flamewm_control_core::BUS_NAME
     )
 }
@@ -999,10 +1012,22 @@ mod tests {
 
     #[test]
     fn signal_match_rule_is_scoped_to_the_service_name_and_path() {
-        let rule = signal_match_rule();
+        let rule = signal_match_rule(None);
         assert!(rule.contains(&format!("sender='{}'", flamewm_control_core::BUS_NAME)));
         assert!(rule.contains(&format!("path='{OBJECT_PATH}'")));
         assert!(rule.starts_with("type='signal'"));
+        assert!(!rule.contains("interface="));
+    }
+
+    #[test]
+    fn signal_match_rule_narrows_to_a_given_interface() {
+        assert_eq!(
+            signal_match_rule(Some(IFACE_SETTINGS)),
+            format!(
+                "type='signal',sender='{}',path='{OBJECT_PATH}',interface='{IFACE_SETTINGS}'",
+                flamewm_control_core::BUS_NAME
+            )
+        );
     }
 
     fn signal_message(signal: &ControlSignal) -> Message {
@@ -1348,7 +1373,7 @@ mod tests {
     #[test]
     fn signal_match_rule_scopes_to_control_object_path() {
         assert_eq!(
-            signal_match_rule(),
+            signal_match_rule(None),
             format!(
                 "type='signal',sender='{}',path='{OBJECT_PATH}'",
                 flamewm_control_core::BUS_NAME

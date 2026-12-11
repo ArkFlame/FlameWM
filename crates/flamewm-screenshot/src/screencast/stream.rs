@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 
 use flamewm_frame_source::FrameFormat;
 
-use super::frame_sink::{FrameRef, FrameSink, SinkError};
+use super::frame_sink::{FramePacer, FrameRef, FrameSink, SinkError};
 use super::session::{MAX_SESSIONS, SelectOpts};
 
 /// Frames a stream may hold before the oldest is dropped. Two is enough for a latest-frame
@@ -63,6 +63,11 @@ pub enum StreamError {
 pub trait StreamBackend {
     fn create(&mut self, handle: &str, opts: SelectOpts) -> Result<u32, StreamError>;
     fn destroy(&mut self, handle: &str);
+    /// True while a PipeWire consumer is connected to the stream of `handle`. Defaults to false,
+    /// so a backend that cannot report a consumer never causes a capture.
+    fn consumer_connected(&self, _handle: &str) -> bool {
+        false
+    }
 }
 
 /// The production stand-in until a PipeWire connection exists: every stream is refused.
@@ -99,6 +104,8 @@ pub struct FrameRing {
     pub dropped: u64,
     /// Pushes that reused a pooled buffer instead of allocating.
     reused: u64,
+    /// Pull pacing for this stream. Lives and dies with the stream's ring.
+    pub pacer: FramePacer,
 }
 
 /// Counters for one ring, for diagnostics and tests.
@@ -120,6 +127,7 @@ impl FrameRing {
             pool: Vec::new(),
             dropped: 0,
             reused: 0,
+            pacer: FramePacer::new(0),
         }
     }
 
@@ -337,6 +345,11 @@ impl StreamTable {
     /// The ring of one live stream, for the producer to deliver into.
     pub fn ring_mut(&mut self, handle: &str) -> Option<&mut FrameRing> {
         self.streams.get_mut(handle)
+    }
+
+    /// True when `handle` names a live stream and its PipeWire consumer is connected.
+    pub fn consumer_connected(&self, handle: &str) -> bool {
+        self.streams.contains_key(handle) && self.backend.consumer_connected(handle)
     }
 
     pub fn contains(&self, handle: &str) -> bool {

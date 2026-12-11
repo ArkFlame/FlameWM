@@ -707,12 +707,12 @@ impl<C: Connection> Wm<'_, C> {
             src_w: u32::from(src_w),
             src_h: u32::from(src_h),
         };
-        let Some((w, h, px)) = self.switcher_thumbs.request(key) else {
+        let Some(thumb) = self.switcher_thumbs.request(key) else {
             self.switcher_previews.forget(window);
             return None;
         };
-        let (w, h) = (*w, *h);
-        let hash = pixel_hash(w, h, px);
+        // The hash was computed once when the capture was stored; no per-signal rehash.
+        let (w, h, hash) = (thumb.width, thumb.height, thumb.hash);
         if let Some(generation) = self.switcher_previews.current(window, hash) {
             return Some(SwitcherThumb {
                 width: w,
@@ -721,7 +721,7 @@ impl<C: Connection> Wm<'_, C> {
                 rgba: Vec::new(),
             });
         }
-        let rgba = thumb_rgba(w, h, px)?;
+        let rgba = thumb_rgba(w, h, &thumb.pixels)?;
         let generation = self.switcher_previews.record(window, hash);
         Some(SwitcherThumb {
             width: w,

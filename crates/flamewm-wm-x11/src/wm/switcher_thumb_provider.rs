@@ -9,6 +9,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use super::switcher::pixel_hash;
 use super::switcher_thumbs::{ThumbCache, ThumbKey, capture_to_thumb, thumb_size};
 
 /// A capture is accepted when it is the key's source size (full-size pixels) or the key's thumbnail
@@ -23,7 +24,15 @@ fn capture_fits_key(key: ThumbKey, width: u32, height: u32) -> bool {
 pub(crate) const LOCK_TTL_MS: u64 = 200;
 
 /// Cached thumbnail: `(w, h, pixels)`.
-pub(crate) type Thumb = (u32, u32, Vec<u8>);
+/// A cached preview. `hash` is `pixel_hash` of `pixels`, computed once when the capture is stored,
+/// so every switcher signal reuses it instead of rehashing the buffer.
+#[derive(Debug)]
+pub(crate) struct Thumb {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) hash: u64,
+    pub(crate) pixels: Vec<u8>,
+}
 
 /// Window state the skip rules read. Only a mapped, viewable, non-iconic window is captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,7 +226,16 @@ impl ThumbProvider {
             if self.observe_lock(source, true) {
                 break;
             }
-            if let Some(thumb) = capture_to_thumb(&cap.data, cap.width, cap.height, cap.stride) {
+            if let Some((width, height, pixels)) =
+                capture_to_thumb(&cap.data, cap.width, cap.height, cap.stride)
+            {
+                let hash = pixel_hash(width, height, &pixels);
+                let thumb = Thumb {
+                    width,
+                    height,
+                    hash,
+                    pixels,
+                };
                 // One size per window: a resize replaces the old thumbnail instead of adding one.
                 self.cache.remove_window(key.window);
                 self.cache.insert(key, thumb);
@@ -502,8 +520,9 @@ mod tests {
         );
         s.sizes.insert(1, (1280, 800));
         assert_eq!(turn(&mut p, &mut s, &mut b), 1);
-        let (w, h, _) = p.request(resized).expect("new size cached");
-        assert_eq!((*w, *h), (160, 100));
+        let thumb = p.request(resized).expect("new size cached");
+        assert_eq!((thumb.width, thumb.height), (160, 100));
+        assert_eq!(thumb.hash, pixel_hash(thumb.width, thumb.height, &thumb.pixels));
         assert!(p.request(key(1)).is_none(), "old size evicted");
     }
 

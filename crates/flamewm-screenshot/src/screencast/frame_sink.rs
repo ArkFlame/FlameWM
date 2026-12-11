@@ -81,6 +81,71 @@ impl FramePacer {
     }
 }
 
+/// What the producer does with one frame request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullDecision {
+    /// Capture one frame now.
+    Pull,
+    /// No PipeWire consumer is connected, so nothing would read the frame.
+    SkipNoConsumer,
+    /// The screen is undamaged, or the last pull is too recent for the consumer's rate.
+    SkipPaced,
+}
+
+/// Decides whether `pump` captures a frame. A missing consumer is checked first and leaves the
+/// pacer untouched, so a stream that nobody reads never advances its pull window. Only an
+/// admitted pull is recorded by the pacer.
+pub fn pull_decision(
+    consumer_connected: bool,
+    pacer: &mut FramePacer,
+    now: Duration,
+    damaged: bool,
+) -> PullDecision {
+    if !consumer_connected {
+        return PullDecision::SkipNoConsumer;
+    }
+    if pacer.admit(now, damaged) {
+        PullDecision::Pull
+    } else {
+        PullDecision::SkipPaced
+    }
+}
+
+#[cfg(test)]
+mod pull_decision_tests {
+    use super::*;
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    #[test]
+    fn no_consumer_skips_and_leaves_the_pacer_untouched() {
+        let mut pacer = FramePacer::new(50);
+        assert_eq!(
+            pull_decision(false, &mut pacer, ms(0), true),
+            PullDecision::SkipNoConsumer
+        );
+        // The window was not charged, so a consumer arriving now pulls at once.
+        assert_eq!(pull_decision(true, &mut pacer, ms(1), true), PullDecision::Pull);
+    }
+
+    #[test]
+    fn undamaged_screen_is_skipped_without_charging_the_window() {
+        let mut pacer = FramePacer::new(50);
+        assert_eq!(pull_decision(true, &mut pacer, ms(0), false), PullDecision::SkipPaced);
+        assert_eq!(pull_decision(true, &mut pacer, ms(1), true), PullDecision::Pull);
+    }
+
+    #[test]
+    fn damaged_pulls_are_spaced_by_the_consumer_interval() {
+        let mut pacer = FramePacer::new(50); // 20 ms
+        assert_eq!(pull_decision(true, &mut pacer, ms(100), true), PullDecision::Pull);
+        assert_eq!(pull_decision(true, &mut pacer, ms(110), true), PullDecision::SkipPaced);
+        assert_eq!(pull_decision(true, &mut pacer, ms(120), true), PullDecision::Pull);
+    }
+}
+
 #[cfg(test)]
 mod pacer_tests {
     use super::*;
