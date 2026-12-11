@@ -14,3 +14,7 @@ MARQUEE desktop side (agent a9622e2e50db95eab): per-motion doc/tile writes alrea
 ## Input capture (agent aa7962f819784badb) UNBUILT
 reveal_desktop now refocus()+capture_owner_transition(); root cause: minimised game stayed keyboard-focused so lock/capture/hidden cursor survived. pointer.rs: CAPTURE_OWNER_GENERATION, capture_owner_transition (bump gen, drop stale lock hint, re-hit-test w/o motion, reset Hidden cursor), relative_target no longer falls back to non-keyboard-owner. Tests capture_owner_tests.
 OPEN: stamp generation onto deferred resync (capture.rs drain_capture_resync / state/mod.rs capture_resync_pending); cursor stays desktop after returning to game until client re-sends hidden cursor; hover-only windows lose relative deltas (intended).
+
+## Same-frame fence submit (agent a07fe434f3aeebb77) UNBUILT, opt-in only
+drm/sync.rs: Readiness/HeldFrame/held_frame_action (+test). drm/mod.rs: on_render_fence -> resolve_held_frame -> submit_held_frame (queue_frame, mirrors draw_pass Ok arm) else arm_fence_repaint; hung guard tries queue first; cancel_fence_watch extracted (cancel_surface_timers, escalate_retry). Default legacy unchanged.
+RISKS: queued-after-watch sets dirty (one extra empty render); hung-guard queue arms 1 s stall watchdog (possible recovery reset); drm/resume.rs kept_fd_resume (13-22) does not cancel fence watch (UNOWNED gap, TODO); outputs.rs ~370-378 reset path unverified; device reset cancels only escalating output's watch. vblank frame_submitted()==None: no provably safe fix, left to watchdog.
