@@ -350,3 +350,8 @@ Alt+Enter: keyboard.rs two-way toggle (x11_fullscreen early-forward removed; bor
 
 ## Exact cursor reset (ad2a59dc5cd05d0b7) UNBUILT
 capture.rs hidden_cursor_keeps_keyboard(); pointer.rs cursor_reset_on_owner_change(hidden, owner_keeps_keyboard) = hidden && !owner_keeps_keyboard (hover input dropped; resets on the capture_owner_transition itself). Re-lock on return: no change needed, apply_pointer_capture->sync_constraints_for_focus re-activates persistent constraints once pointer is over the owner; oneshot locks are gone after release (a oneshot-lock game must re-request).
+
+## note_fullscreen review (a8e9eb0f58aa9d752) UNBUILT, read-only
+xwayland.rs:1487 stores probe size every edge on purpose (feeds size_changed); :1662 map store safe (forget_fullscreen on Remove). Alt+Enter compositor leave reaches explicit_request(off) => Intent::Left via set_fullscreen_id(false)->x11_fullscreen_request: hook exists. Both open items closed, no edits.
+## Switcher card output (ae34d5bff1b4bd80d) UNBUILT
+control/switcher.rs: pure card_bound_for_focus(fullscreen, focus_rect, outputs) via output_layout::output_for_rect (largest overlap); missing/no-overlap output => None so veto holds; 5 tests. Note: switcher_card_bound as read earlier used output_rect_on(window_output_name); verify the writer's final body replaced it consistently on first build.
