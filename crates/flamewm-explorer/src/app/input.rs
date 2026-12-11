@@ -8,6 +8,38 @@ pub(crate) fn dialog_focus_slot(slots:&[Option<&str>;4],wanted:usize)->Option<us
     if slots.get(wanted).is_some_and(Option::is_some) {Some(wanted)} else {slots.iter().position(Option::is_some)}
 }
 
+/// Window rows (inclusive slots from the scroll offset) that a rubber rectangle covers, or `None` while
+/// the drag is still a click: both sides within 5px.
+pub(crate) fn rubber_rows(a:(f32,f32),b:(f32,f32),top:f32,rows:usize)->Option<(usize,usize)> {
+    if (b.0-a.0).abs()<=5.0 && (b.1-a.1).abs()<=5.0 {return None;}
+    let start=((a.1.min(b.1)-top)/ROW_HEIGHT).floor().max(0.0) as usize;
+    let end=((a.1.max(b.1)-top)/ROW_HEIGHT).floor().max(0.0) as usize;
+    Some((start.min(rows),end.min(rows)))
+}
+
+#[cfg(test)]
+mod rubber_rows_tests {
+    use super::*;
+
+    #[test]
+    fn a_click_within_five_pixels_covers_no_rows() {
+        assert_eq!(rubber_rows((10.0,100.0),(13.0,103.0),100.0,8),None);
+        assert_eq!(rubber_rows((10.0,100.0),(15.0,105.0),100.0,8),None);
+    }
+
+    #[test]
+    fn rows_follow_the_rectangle_in_either_drag_direction() {
+        assert_eq!(rubber_rows((10.0,100.0),(50.0,180.0),100.0,8),Some((0,2)));
+        assert_eq!(rubber_rows((50.0,180.0),(10.0,100.0),100.0,8),Some((0,2)));
+    }
+
+    #[test]
+    fn rows_clamp_at_the_list_top_and_the_window_bottom() {
+        assert_eq!(rubber_rows((10.0,50.0),(10.0,120.0),100.0,8),Some((0,0)));
+        assert_eq!(rubber_rows((10.0,100.0),(10.0,400.0),100.0,1),Some((0,1)));
+    }
+}
+
 impl ExplorerApp {
     /// Clamps a rubber-band point into the file list: right of the sidebar, below the header, above the status strip.
     pub(crate) fn clamp_to_list(&self,x:f32,y:f32)->(f32,f32) {
@@ -121,28 +153,29 @@ impl ExplorerApp {
                 self.context_on_entry=false;
                 self.context=Some((e.x,e.y));self.menu_overflow=false;self.context_scroll=0;
                 self.rubber=None;
+                // A context click during a band drag cancels it and restores the selection from press.
+                self.model.tab_mut().band_cancel();
             } else {
                 match e.phase {
                     UiActionPhase::Press if e.button==1 && e.inside && (SIDEBAR_WIDTH..).contains(&e.x) => {
                         self.context=None;
                         let p=self.clamp_to_list(e.x,e.y);
                         self.rubber=Some((p,p));
+                        // Plain press: the base is empty, so the selection follows the band from here on.
+                        self.model.tab_mut().band_begin(false);
                     },
                     UiActionPhase::Motion => if let Some((start,_))=self.rubber {
                         let p=self.clamp_to_list(e.x,e.y);
                         self.rubber=Some((start,p));
+                        let top=list_top(self.model.tabs.len()>1);
+                        let rows=self.visible_rows();
+                        self.model.tab_mut().band_update(rubber_rows(start,p,top,rows),rows);
                     },
                     UiActionPhase::Release => {
-                        if let Some(((x0,y0),(x1,y1)))=self.rubber.take() {
+                        if let Some((start,end))=self.rubber.take() {
                             let top=list_top(self.model.tabs.len()>1);
-                            if (x1-x0).abs()>5.0 || (y1-y0).abs()>5.0 {
-                                let start=((y0.min(y1)-top)/ROW_HEIGHT).floor().max(0.0) as usize;
-                                let end=((y0.max(y1)-top)/ROW_HEIGHT).floor().max(0.0) as usize;
-                                let rows=self.visible_rows();
-                                self.model.tab_mut().select_vertical_band(start.min(rows),end.min(rows),rows);
-                            } else {
-                                self.model.tab_mut().clear_selection();
-                            }
+                            let rows=self.visible_rows();
+                            self.model.tab_mut().band_release(rubber_rows(start,end,top,rows),rows);
                         }
                     },
                     _=>{},

@@ -560,6 +560,7 @@ fn run()->Result<(),String>{
             match event {
                 UiControllerEvent::Action(action)=>{
                     let rubber_before=app.rubber;
+                    let band_before=app.model.tab().band_epoch;
                     // Sidebar and breadcrumb boxes come from the layout engine; read them once per pointer event of a row drag.
                     if app.row_drag.is_some() && matches!(action.phase,UiActionPhase::Motion|UiActionPhase::Release) {app.refresh_drop_zones(&*document);}
                     app.event(action);
@@ -574,11 +575,13 @@ fn run()->Result<(),String>{
                     // state, so every pointer move over a row would otherwise re-project the whole window.
                     let pointer_drag=app.row_drag.is_some()||app.rubber.is_some()||app.col_drag.is_some()||app.scroll_drag.is_some();
                     if hover_skips_projection(action.phase,app.list_dirty,pointer_drag) {return Ok(());}
-                    // A rubber drag changes only the overlay until release (rows commit on Release).
+                    // A rubber drag changes only the overlay and the rows it crosses (selection is live).
                     if rubber_motion_only(action.phase,app.list_dirty,app.rubber.is_some(),app.row_drag.is_some()||app.col_drag.is_some()||app.scroll_drag.is_some()) {
                         // Sub-pixel pointer moves clamp to the same rubber corners: the overlay is already right.
-                        if app.rubber==rubber_before {return Ok(());}
-                        return app.project_rubber(document);
+                        let band_changed=app.model.tab().band_epoch!=band_before;
+                        if app.rubber==rubber_before && !band_changed {return Ok(());}
+                        // Rows joined or left the band: fall through to the full projection so they repaint.
+                        if !band_changed {return app.project_rubber(document);}
                     }
                 },
                 UiControllerEvent::Key(key)=>{app.key(key);app.sync_scroll();},

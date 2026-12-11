@@ -241,6 +241,19 @@ struct FilterIndex { revision: u64, query: String, rows: Vec<usize> }
 #[derive(Clone, Debug)]
 struct PathIndex { revision: u64, rows: HashMap<PathBuf, usize> }
 
+/// One rubber-band drag. `base` is the selection frozen at press; `applied` is the window band last
+/// written on top of it, with the state it was cut from (the basis that decides incremental or full).
+#[derive(Clone, Debug)]
+struct BandDrag { base: HashSet<PathBuf>, applied: Option<BandApplied> }
+
+#[derive(Clone, Debug)]
+struct BandApplied { rows: Option<(usize, usize)>, scroll: usize, search: String, revision: u64, selected_len: usize }
+
+/// Inclusive window slots of a band; an empty range when there is no band.
+fn band_span(rows: Option<(usize, usize)>) -> std::ops::RangeInclusive<usize> {
+    match rows { Some((lo, hi)) => lo..=hi, None => 1..=0 }
+}
+
 #[derive(Clone, Debug)]
 pub struct Tab {
     pub selected_paths: HashSet<PathBuf>,
@@ -260,9 +273,13 @@ pub struct Tab {
     revision: u64,
     filter_cache: RefCell<Option<FilterIndex>>,
     path_index: RefCell<Option<PathIndex>>,
+    /// Live rubber-band drag state; `None` outside a drag.
+    band: Option<BandDrag>,
+    /// Bumped whenever a drag changes the applied band rows, so the shell re-projects them.
+    pub band_epoch: u64,
 }
 impl Tab {
-    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, revision:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None) } }
+    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, revision:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0 } }
     /// Navigation candidate: history and cursor only. A full `Clone` copies the current listing
     /// (100k `Entry` values on a large folder) before `visit` clears it again.
     #[must_use] pub fn clone_for_navigation(&self) -> Self {
@@ -350,7 +367,7 @@ impl Tab {
         if let Some(p)=self.path().parent().map(Path::to_path_buf) && p != self.path() { self.visit(p); return true; } false }
     pub fn can_back(&self) -> bool { self.cursor > 0 }
     pub fn can_forward(&self) -> bool { self.cursor + 1 < self.history.len() }
-    fn reset(&mut self) { self.clear_entries(); self.selected_paths.clear(); self.selected=None; self.anchor=None; self.scroll=0; self.search.clear(); self.loading=true; self.streaming=true; }
+    fn reset(&mut self) { self.clear_entries(); self.selected_paths.clear(); self.selected=None; self.anchor=None; self.scroll=0; self.search.clear(); self.loading=true; self.streaming=true; self.band=None; }
     /// Filter once per request, retaining at most the currently rendered page.
     /// Avoid allocating a Vec of every match on each UI projection.
     pub fn select_one(&mut self, path: PathBuf) {
@@ -409,6 +426,78 @@ impl Tab {
         self.selected=paths.first().cloned();
         self.anchor=self.selected.clone();
         self.selected_paths=paths.into_iter().collect();
+    }
+    /// Path of the filtered row at position `index`, if there is one.
+    fn visible_path_at(&self, index: usize) -> Option<PathBuf> {
+        self.visible_slice(index, 1).first().map(|entry| entry.path.clone())
+    }
+    /// Freezes the base of a rubber-band drag at press. A plain press (`additive` false) replaces the
+    /// selection, as the release always has, so its base is empty and the selection clears now.
+    /// `additive` keeps the current selection as the base instead; no caller passes it yet.
+    pub fn band_begin(&mut self, additive: bool) {
+        let base = if additive { self.selected_paths.clone() } else { self.clear_selection(); HashSet::new() };
+        self.band = Some(BandDrag { base, applied: None });
+    }
+    /// Applies the drag's window band (inclusive slots from the scroll offset; `None` for a click)
+    /// on top of the base. While the basis holds (same scroll, query, listing and selection size as
+    /// the last write) only rows in the symmetric difference with the last band are toggled. Otherwise
+    /// the window is rewritten from the base. Returns true when the applied rows changed.
+    pub fn band_update(&mut self, desired: Option<(usize, usize)>, rows: usize) -> bool {
+        let mut drag = self.band.take().unwrap_or_else(|| BandDrag { base: HashSet::new(), applied: None });
+        let start = self.window_start(rows);
+        let window_len = self.visible_slice(start, rows).len();
+        let wanted = desired.and_then(|(a, b)| {
+            let lo = a.min(b);
+            (lo < window_len).then(|| (lo, a.max(b).min(window_len - 1)))
+        });
+        let valid = drag.applied.as_ref().is_some_and(|a| {
+            a.scroll == start && a.revision == self.revision && a.search == self.search && a.selected_len == self.selected_paths.len()
+        });
+        let previous = drag.applied.as_ref().and_then(|a| a.rows);
+        let changed = !valid || previous != wanted;
+        if valid {
+            let mut leave = Vec::new();
+            let mut enter = Vec::new();
+            for i in band_span(previous).filter(|i| !band_span(wanted).contains(i)) {
+                leave.extend(self.visible_path_at(start + i));
+            }
+            for i in band_span(wanted).filter(|i| !band_span(previous).contains(i)) {
+                enter.extend(self.visible_path_at(start + i));
+            }
+            for path in leave {
+                if !drag.base.contains(&path) { self.selected_paths.remove(&path); }
+            }
+            self.selected_paths.extend(enter);
+        } else {
+            let window: Vec<PathBuf> = self.visible_window(rows).into_iter().map(|entry| entry.path.clone()).collect();
+            let mut selection = drag.base.clone();
+            if let Some((lo, hi)) = wanted { selection.extend(window[lo..=hi].iter().cloned()); }
+            self.selected_paths = selection;
+        }
+        drag.applied = Some(BandApplied { rows: wanted, scroll: start, search: self.search.clone(), revision: self.revision, selected_len: self.selected_paths.len() });
+        if changed { self.band_epoch += 1; }
+        self.band = Some(drag);
+        changed
+    }
+    /// Right-click ends the drag without a commit: the base selection comes back.
+    pub fn band_cancel(&mut self) {
+        let Some(drag) = self.band.take() else { return };
+        self.selected_paths = drag.base;
+        self.reconcile_selection();
+    }
+    /// Release commits the drag. A click under 5px (`desired` None) clears the selection. Otherwise the
+    /// final band is applied, and its first row becomes the selection and the anchor.
+    pub fn band_release(&mut self, desired: Option<(usize, usize)>, rows: usize) {
+        if desired.is_none() {
+            self.band = None;
+            self.clear_selection();
+            return;
+        }
+        self.band_update(desired, rows);
+        self.band = None;
+        let first = desired.and_then(|(lo, _)| self.visible_path_at(self.window_start(rows) + lo));
+        self.selected = first.clone();
+        self.anchor = first;
     }
     /// Entries that pass the search filter, in list order.
     pub fn visible(&self) -> impl Iterator<Item=&Entry> + '_ {
@@ -505,6 +594,112 @@ impl Tab {
     pub fn sort_entries(&mut self, sort: view::ColumnSort) {
         view::sort_entries(&mut self.entries, sort);
         self.revision+=1;
+    }
+}
+
+#[cfg(test)]
+mod rubber_band_tests {
+    use super::*;
+
+    fn tab_with_rows(count: usize) -> Tab {
+        let mut tab = Tab::new(PathBuf::from("/tmp"));
+        tab.set_entries((0..count).map(|i| Entry::new(PathBuf::from(format!("/tmp/file{i}")), format!("file{i}"), false, false, 0, None)).collect());
+        tab
+    }
+    fn selected_names(tab: &Tab) -> Vec<String> {
+        let mut names: Vec<String> = tab.selected_paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn live_band_toggles_only_the_changed_rows_and_keeps_the_base() {
+        let mut tab = tab_with_rows(10);
+        tab.select_one(PathBuf::from("/tmp/file3"));
+        tab.band_begin(true);
+        assert!(tab.band_update(Some((0, 1)), 4));
+        assert_eq!(selected_names(&tab), ["file0", "file1", "file3"]);
+        assert!(tab.band_update(Some((1, 2)), 4));
+        assert_eq!(selected_names(&tab), ["file1", "file2", "file3"]);
+        assert!(!tab.band_update(Some((1, 2)), 4), "an unchanged band reports no change");
+        assert!(tab.band_update(None, 4));
+        assert_eq!(selected_names(&tab), ["file3"]);
+    }
+
+    #[test]
+    fn scroll_change_falls_back_to_a_full_window_pass() {
+        let mut tab = tab_with_rows(10);
+        tab.band_begin(false);
+        tab.band_update(Some((0, 1)), 4);
+        tab.scroll = 2;
+        tab.band_update(Some((0, 1)), 4);
+        assert_eq!(selected_names(&tab), ["file2", "file3"]);
+    }
+
+    #[test]
+    fn query_change_falls_back_even_when_the_band_rows_stay_the_same() {
+        let mut tab = tab_with_rows(12);
+        tab.band_begin(false);
+        tab.search = "1".into();
+        tab.band_update(Some((0, 1)), 4);
+        assert_eq!(selected_names(&tab), ["file1", "file10"]);
+        tab.search.clear();
+        tab.band_update(Some((0, 1)), 4);
+        assert_eq!(selected_names(&tab), ["file0", "file1"]);
+    }
+
+    #[test]
+    fn selection_changed_elsewhere_falls_back_to_a_full_window_pass() {
+        let mut tab = tab_with_rows(10);
+        tab.band_begin(false);
+        tab.band_update(Some((0, 1)), 4);
+        tab.selected_paths.insert(PathBuf::from("/tmp/file9"));
+        tab.band_update(Some((0, 1)), 4);
+        assert_eq!(selected_names(&tab), ["file0", "file1"]);
+    }
+
+    #[test]
+    fn cancel_restores_the_base_and_ends_the_drag() {
+        let mut tab = tab_with_rows(10);
+        tab.select_one(PathBuf::from("/tmp/file3"));
+        tab.band_begin(true);
+        tab.band_update(Some((0, 2)), 4);
+        tab.band_cancel();
+        assert_eq!(selected_names(&tab), ["file3"]);
+        assert!(tab.band.is_none());
+    }
+
+    #[test]
+    fn release_flushes_the_final_band_and_selects_its_first_row() {
+        let mut tab = tab_with_rows(10);
+        tab.band_begin(false);
+        tab.band_update(Some((0, 1)), 4);
+        tab.band_release(Some((2, 3)), 4);
+        assert_eq!(selected_names(&tab), ["file2", "file3"]);
+        assert_eq!(tab.selected, Some(PathBuf::from("/tmp/file2")));
+        assert_eq!(tab.anchor, Some(PathBuf::from("/tmp/file2")));
+        assert!(tab.band.is_none());
+    }
+
+    #[test]
+    fn release_of_a_click_clears_the_selection() {
+        let mut tab = tab_with_rows(10);
+        tab.select_one(PathBuf::from("/tmp/file4"));
+        tab.band_begin(false);
+        tab.band_update(Some((0, 1)), 4);
+        tab.band_release(None, 4);
+        assert!(tab.selected_paths.is_empty());
+        assert!(tab.selected.is_none());
+    }
+
+    #[test]
+    fn band_past_the_last_row_selects_nothing_and_does_not_panic() {
+        let mut tab = tab_with_rows(2);
+        tab.band_begin(false);
+        tab.band_update(Some((3, 5)), 4);
+        assert!(tab.selected_paths.is_empty());
+        tab.band_release(Some((3, 5)), 4);
+        assert!(tab.selected.is_none());
     }
 }
 

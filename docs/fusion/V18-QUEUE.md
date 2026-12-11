@@ -6,6 +6,6 @@
 | G15-G18 | P0 | frame lifecycle scout done; scene-skip dirty clear fixed (drm/mod.rs ~2576) | integrator | LANDED-UNBUILT (test owed; doc fix mod.rs:31-41 owed) | drm/mod.rs |
 | H01-H15, S01-S09 | P0/P1 | hover scout done (V18-scout-hover.md). H02/H11 F3 pending-hover flushed before LEAVE_NOTIFY: LANDED-UNBUILT. F4, F5, F7 LANDED-UNBUILT (reviewed by reading). READY next: F1 dock region paint, F2 per-owner hover flag | integrator | PARTIAL-UNBUILT | render-x11 event_loop.rs |
 | W01-W10, T01-T05, A01-A05 | P1 | widgets idle scout done (see V18-scout-widgets.md); first check: Wayland set_obscured callers | unassigned | READY | desktop widgets, task-manager |
-| E01-E05 | P1 | Explorer live marquee (scout done, see V18-scout-explorer.md) | unassigned | READY | flamewm-explorer input.rs, lib.rs, projection.rs, main.rs |
+| E01-E05 | P1 | Explorer live marquee: Tab band_begin/update/cancel/release (symmetric-difference rows, base frozen at press), 11 tests written not run | integrator | LANDED-UNBUILT (risks: each band-row crossing runs a full app.project(); press now clears selection at once; external-change check is a length compare; Ctrl-additive hook unused) | flamewm-explorer lib.rs, app/input.rs, main.rs |
 
 Next: when a scout reports, assign a writer per confirmed finding (disjoint paths), then an independent reviewer.
