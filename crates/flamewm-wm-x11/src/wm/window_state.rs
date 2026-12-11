@@ -53,8 +53,21 @@ impl<C: Connection> Wm<'_, C> {
     /// GTK3/4 CSD (Firefox, GNOME apps) report client-drawn frames; Flame adds
     /// no titlebar, border or resize handles for them.
     pub(super) fn read_decoration(&self, window: Window, kind: WindowKind) -> Decoration {
-        let motif = self.read_cardinals(window, self.atoms.motif_wm_hints, 5);
-        let gtk = self.read_cardinals(window, self.atoms.gtk_frame_extents, 4);
+        // Both hint requests are sent before either reply is awaited: one round trip, not two.
+        let motif_cookie = self
+            .conn
+            .get_property(false, window, self.atoms.motif_wm_hints, AtomEnum::ANY, 0, 5)
+            .ok();
+        let gtk_cookie = self
+            .conn
+            .get_property(false, window, self.atoms.gtk_frame_extents, AtomEnum::ANY, 0, 4)
+            .ok();
+        let motif = motif_cookie
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| reply.value32().map(|values| values.collect::<Vec<u32>>()));
+        let gtk = gtk_cookie
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| reply.value32().map(|values| values.collect::<Vec<u32>>()));
         decoration_policy(&DecorationHints {
             override_redirect: false,
             kind,

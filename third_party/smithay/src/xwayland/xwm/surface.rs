@@ -24,12 +24,13 @@ use wayland_server::protocol::wl_surface::WlSurface;
 
 use x11rb::{
     connection::Connection as _,
+    cookie::Cookie,
     properties::{WmClass, WmHints, WmSizeHints},
     protocol::{
         res::{query_client_ids, ClientIdSpec},
         xproto::{
             Atom, AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
-            InputFocus, PropMode, Window as X11Window,
+            GetPropertyReply, InputFocus, PropMode, Window as X11Window,
         },
     },
     rust_connection::{ConnectionError, RustConnection},
@@ -829,9 +830,22 @@ impl X11Surface {
     }
 
     fn update_title(&self) -> Result<(), ConnectionError> {
+        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
+        // Both requests are sent before either reply is awaited, so the WM_NAME fallback
+        // does not add a second serial round trip.
+        let net_cookie = conn.get_property(
+            false,
+            self.window,
+            self.atoms._NET_WM_NAME,
+            AtomEnum::ANY,
+            0,
+            2048,
+        )?;
+        let legacy_cookie =
+            conn.get_property(false, self.window, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 2048)?;
         let title = self
-            .read_window_property_string(self.atoms._NET_WM_NAME)?
-            .or(self.read_window_property_string(AtomEnum::WM_NAME)?)
+            .string_from_property_cookie(net_cookie)?
+            .or(self.string_from_property_cookie(legacy_cookie)?)
             .unwrap_or_default();
 
         let mut state = self.state.lock().unwrap();
@@ -866,10 +880,15 @@ impl X11Surface {
 
     fn read_window_property_string(&self, atom: impl Into<Atom>) -> Result<Option<String>, ConnectionError> {
         let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-        let reply = match conn
-            .get_property(false, self.window, atom, AtomEnum::ANY, 0, 2048)?
-            .reply_unchecked()
-        {
+        let cookie = conn.get_property(false, self.window, atom, AtomEnum::ANY, 0, 2048)?;
+        self.string_from_property_cookie(cookie)
+    }
+
+    fn string_from_property_cookie(
+        &self,
+        cookie: Cookie<'_, RustConnection, GetPropertyReply>,
+    ) -> Result<Option<String>, ConnectionError> {
+        let reply = match cookie.reply_unchecked() {
             Ok(Some(reply)) => reply,
             Ok(None) | Err(ConnectionError::ParseError(_)) => return Ok(None),
             Err(err) => return Err(err),

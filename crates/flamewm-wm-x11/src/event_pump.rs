@@ -3,12 +3,16 @@
 //! Owner of the buffered-drain collapse: contiguous `MotionNotify` events for
 //! the same `event` + `child` window collapse to the latest, and contiguous
 //! `ConfigureRequest` events for the same `window` merge into one request that
-//! keeps the latest value of every axis the client set. Any other event stops
+//! keeps the latest value of every axis the client set. Contiguous
+//! `PropertyNotify` events for the same `window` + `atom` collapse to the last
+//! one, which carries the current property state. Any other event stops
 //! the collapse, is stashed in `pending` exactly once, and a release is
 //! therefore never crossed. No reordering.
 
 use x11rb::protocol::Event;
-use x11rb::protocol::xproto::{ConfigWindow, ConfigureRequestEvent, MotionNotifyEvent};
+use x11rb::protocol::xproto::{
+    ConfigWindow, ConfigureRequestEvent, MotionNotifyEvent, PropertyNotifyEvent,
+};
 
 /// One pumped event plus coalescing metadata.
 #[derive(Debug)]
@@ -97,6 +101,7 @@ pub fn collapse_motions_result<E>(
     match first {
         Event::MotionNotify(seed) => collapse_motion_run_result(seed, drain, pending_slot),
         Event::ConfigureRequest(seed) => collapse_configure_run_result(seed, drain, pending_slot),
+        Event::PropertyNotify(seed) => collapse_property_run_result(seed, drain, pending_slot),
         other => Ok(PumpedEvent {
             event: other,
             received: 1,
@@ -165,6 +170,42 @@ fn collapse_configure_run_result<E>(
     })
 }
 
+/// Pure predicate: may `next` join a run seeded by `seed`? Only the same window and
+/// the same atom collapse; adjacency is enforced by the caller's drain loop.
+#[must_use]
+pub fn property_run_absorbs(seed: &PropertyNotifyEvent, next: &PropertyNotifyEvent) -> bool {
+    seed.window == next.window && seed.atom == next.atom
+}
+
+/// PropertyNotify-only run: same window + atom events collapse to the latest one,
+/// which is the most recent state change. Lookahead stashed once.
+fn collapse_property_run_result<E>(
+    seed: PropertyNotifyEvent,
+    drain: &mut dyn FnMut() -> Result<Option<Event>, E>,
+    pending_slot: &mut Option<Event>,
+) -> Result<PumpedEvent, E> {
+    debug_assert!(pending_slot.is_none());
+    let mut latest = seed;
+    let mut received: usize = 1;
+    while let Some(next) = drain()? {
+        match next {
+            Event::PropertyNotify(notify) if property_run_absorbs(&latest, &notify) => {
+                latest = notify;
+                received += 1;
+            }
+            other => {
+                *pending_slot = Some(other);
+                break;
+            }
+        }
+    }
+    Ok(PumpedEvent {
+        event: Event::PropertyNotify(latest),
+        received,
+        coalesced: received.saturating_sub(1),
+    })
+}
+
 /// Merge two same-window `ConfigureRequest`s. The later request wins for every
 /// axis it sets; axes only the earlier request set keep that value and stay in
 /// the unioned mask. Applying the merge is equivalent to applying both requests
@@ -205,7 +246,8 @@ mod tests {
     use super::*;
     use x11rb::protocol::xproto::{
         ButtonPressEvent, ButtonReleaseEvent, ConfigWindow, ConfigureNotifyEvent,
-        ConfigureRequestEvent, KeyButMask, Motion, MotionNotifyEvent, StackMode,
+        ConfigureRequestEvent, KeyButMask, Motion, MotionNotifyEvent, PropertyNotifyEvent,
+        PropertyState, StackMode,
     };
 
     fn motion(event: u32, child: u32, root_x: i16) -> Event {
@@ -394,6 +436,81 @@ mod tests {
         assert_eq!((first.received, first.coalesced), (1, 0));
         let second = pump.pump_next(script(vec![])).expect("event");
         assert!(matches!(second.event, Event::ButtonPress(_)));
+        assert!(!pump.has_pending());
+    }
+
+    fn property(window: u32, atom: u32, state: PropertyState, time: u32) -> Event {
+        Event::PropertyNotify(PropertyNotifyEvent {
+            response_type: 28,
+            sequence: 0,
+            window,
+            atom,
+            time,
+            state,
+        })
+    }
+
+    fn property_time_of(event: &Event) -> u32 {
+        match event {
+            Event::PropertyNotify(notify) => notify.time,
+            _ => panic!("expected property notify"),
+        }
+    }
+
+    #[test]
+    fn property_notify_same_window_and_atom_collapses_to_last() {
+        let mut pump = WmEventPump::new();
+        let out = pump
+            .pump_next(script(vec![
+                property(7, 40, PropertyState::NEW_VALUE, 1),
+                property(7, 40, PropertyState::NEW_VALUE, 2),
+                property(7, 40, PropertyState::DELETE, 3),
+            ]))
+            .expect("event");
+        assert_eq!(property_time_of(&out.event), 3);
+        assert_eq!((out.received, out.coalesced), (3, 2));
+        assert!(!pump.has_pending());
+    }
+
+    #[test]
+    fn property_notify_different_atom_or_window_does_not_collapse() {
+        let mut pump = WmEventPump::new();
+        let first = pump
+            .pump_next(script(vec![
+                property(7, 40, PropertyState::NEW_VALUE, 1),
+                property(7, 41, PropertyState::NEW_VALUE, 2),
+                property(8, 41, PropertyState::NEW_VALUE, 3),
+            ]))
+            .expect("event");
+        assert_eq!(property_time_of(&first.event), 1);
+        assert_eq!((first.received, first.coalesced), (1, 0));
+        let second = pump.pump_next(script(vec![])).expect("event");
+        assert_eq!(property_time_of(&second.event), 2);
+        assert_eq!((second.received, second.coalesced), (1, 0));
+        let third = pump.pump_next(script(vec![])).expect("event");
+        assert_eq!(property_time_of(&third.event), 3);
+        assert!(!pump.has_pending());
+    }
+
+    #[test]
+    fn property_run_stops_at_other_event_and_keeps_order() {
+        let mut pump = WmEventPump::new();
+        let first = pump
+            .pump_next(script(vec![
+                property(7, 40, PropertyState::NEW_VALUE, 1),
+                press(),
+            ]))
+            .expect("event");
+        assert_eq!(property_time_of(&first.event), 1);
+        assert_eq!((first.received, first.coalesced), (1, 0));
+        let second = pump
+            .pump_next(script(vec![property(7, 40, PropertyState::NEW_VALUE, 2)]))
+            .expect("event");
+        assert!(matches!(second.event, Event::ButtonPress(_)));
+        let third = pump
+            .pump_next(script(vec![property(7, 40, PropertyState::NEW_VALUE, 2)]))
+            .expect("event");
+        assert_eq!(property_time_of(&third.event), 2);
         assert!(!pump.has_pending());
     }
 

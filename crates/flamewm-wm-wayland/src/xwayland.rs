@@ -658,16 +658,6 @@ impl Props {
             .contains(&self.fullscreen)
     }
 
-    /// The floating taskbar band a Dock published as `_FLAMEWM_DOCK_BAND` (window px). `None` when
-    /// unset or malformed: the Dock is then a whole-window surface.
-    pub fn dock_band(&self, window: X11Window) -> Option<[u32; 4]> {
-        let values = self.read32(window, self.dock_band, AtomEnum::CARDINAL);
-        match values.as_slice() {
-            [x, y, w, h, ..] if *w > 0 && *h > 0 => Some([*x, *y, *w, *h]),
-            _ => None,
-        }
-    }
-
     /// `_GTK_FRAME_EXTENTS` has a non-zero edge: a GTK client draws its own frame (CSD). With the
     /// property source live the verdict is cached until its `PropertyNotify` drains; otherwise every
     /// call reads, as before.
@@ -705,10 +695,6 @@ impl Props {
             self.last_dock_poll.set(Some(now));
         }
         due
-    }
-
-    pub fn window_material(&self, window: X11Window) -> (u8, u8) {
-        parse_window_material(&self.read32(window, self.window_material, AtomEnum::CARDINAL))
     }
 
     /// Everything `manage_x11` needs from a mapped window, in one pipelined batch: fullscreen

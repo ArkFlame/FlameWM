@@ -21,3 +21,13 @@ Decision helpers `holder_blocks` and `may_unlock` have unit tests; the protocol 
 end-to-end test (this vendored crate cannot run its own tests offline).
 
 Drop this patch when upstream enforces single-holder semantics.
+
+## Third patch: title read pipelined (`src/xwayland/xwm/surface.rs`, `update_title`)
+
+Why: `update_title` awaited `_NET_WM_NAME` before it even sent the `WM_NAME` request, so every title
+notify paid two serial round trips on the XWayland properties connection. The patch sends both
+`GetProperty` requests first, then collects replies in the same order; the fallback still applies
+only when `_NET_WM_NAME` is absent (`None`), exactly as before. Helper `string_from_property_cookie`
+decodes a reply; `read_window_property_string` is unchanged in behaviour.
+
+Drop this patch when upstream smithay pipelines title reads.

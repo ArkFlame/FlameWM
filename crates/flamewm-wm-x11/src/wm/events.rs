@@ -697,7 +697,8 @@ impl<C: Connection> Wm<'_, C> {
             }
         } else if atom == self.atoms.net_wm_icon {
             // A fresh icon property invalidates every catalog result/request.
-            let (wm_instance, wm_class) = self.wm_identity(client_id);
+            // WM_CLASS identity is cached at manage time (manage.rs), so this notify
+            // issues one blocking read (the icon) instead of two.
             let (icon, fallback) = self.read_native_frame_icon(client_id);
             self.deferred_icon_jobs.remove(&client_id);
             for requesters in self.icon_requests.values_mut() {
@@ -706,8 +707,6 @@ impl<C: Connection> Wm<'_, C> {
             self.icon_requests
                 .retain(|_, requesters| !requesters.is_empty());
             if let Some(client) = self.clients.get_mut(&client_id) {
-                client.wm_instance = wm_instance.into();
-                client.wm_class = wm_class.into();
                 client.icon = icon;
                 client.icon_fallback = fallback;
                 client.icon_request_token = self.next_client_lifetime;
