@@ -21,6 +21,34 @@ pub(crate) fn spawn_frame_ticker(period:Duration,mut on_tick:impl FnMut()->bool+
     requests
 }
 
+/// Starts the one long-lived hidden-grace thread. A request means "a deadline may be pending": the thread
+/// reads the shared `GraceClock` and sleeps until its deadline, reading again each time, because a re-cover
+/// moves the deadline and an uncover cancels it. `on_due` runs once when the grace elapses while covered.
+/// The UI sends a request only when `GraceClock::cover` says so, so at most one request is outstanding.
+pub(crate) fn spawn_hidden_grace(clock:Arc<std::sync::Mutex<thumbs::GraceClock>>,mut on_due:impl FnMut()->bool+Send+'static)->Sender<()> {
+    let (requests,pending)=mpsc::channel::<()>();
+    let spawned=std::thread::Builder::new()
+        .name("flamewm-explorer-hidden".into())
+        .spawn(move||{
+            while pending.recv().is_ok() {
+                loop {
+                    let step=clock.lock().unwrap_or_else(|poisoned|poisoned.into_inner()).step(Instant::now());
+                    match step {
+                        thumbs::GraceStep::Sleep(delay)=>std::thread::sleep(delay),
+                        thumbs::GraceStep::Fire=>{if !on_due() {return;} break;},
+                        thumbs::GraceStep::Idle=>break,
+                    }
+                }
+            }
+        });
+    if spawned.is_err() {
+        // Without the thread the covered cache is never dropped. Warn once; the UI keeps working.
+        static WARNED:std::sync::OnceLock<()>=std::sync::OnceLock::new();
+        if WARNED.set(()).is_ok() {eprintln!("flamewm-explorer: hidden-cache grace thread could not start; covered thumbnails are kept");}
+    }
+    requests
+}
+
 impl ExplorerApp {
     /// Tracks the window origin after every input or wake. A small step glides from the old position;
     /// a folder change or a jump larger than the window snaps.

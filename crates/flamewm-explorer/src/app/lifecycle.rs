@@ -1,5 +1,5 @@
 use super::super::*;
-use super::scroll::spawn_frame_ticker;
+use super::scroll::spawn_hidden_grace;
 use flamewm_explorer::{places,places_quick};
 
 impl ExplorerApp {
@@ -65,14 +65,14 @@ impl ExplorerApp {
 
     /// Window visibility. A covered window keeps its decoded rows through one short grace (a quick
     /// alt-tab back stays warm), then drops the cache and abandons queued decodes. One long-lived
-    /// timer lane is reused for every hidden period, so no thread is spawned per event and no poll
-    /// wake is added while the window is covered.
+    /// grace thread serves every hidden period. The shared `GraceClock` keeps at most one request
+    /// outstanding and measures the grace from the first covered moment, so repeated covers do not
+    /// queue sleeps and an uncover cancels the pending drop.
     pub(crate) fn visibility(&mut self,obscured:bool) {
-        // Only a covered transition arms the grace timer: a repeated "still obscured" event would
-        // otherwise queue one more 30 s sleep and one more wake, each of which finds nothing new.
-        let was_hidden=self.hidden.is_hidden();
-        self.hidden.set_hidden(obscured,Instant::now());
+        let now=Instant::now();
+        self.hidden.set_hidden(obscured,now);
         if !obscured {
+            self.hidden.grace_uncover();
             // Uncover resumes any display scan that the grace parked. A parked walk keeps its progress.
             self.set_display_scans_paused(false);
             self.relist_deferred_if_idle();
@@ -80,15 +80,16 @@ impl ExplorerApp {
         }
         if self.hidden_timer.is_none() {
             let events=self.events.as_ref().and_then(|(tx,wake)|Some((tx.clone(),wake.try_clone().ok()?)));
-            self.hidden_timer=Some(spawn_frame_ticker(thumbs::HIDDEN_CACHE_GRACE,move||{
+            self.hidden_timer=Some(spawn_hidden_grace(self.hidden.grace_clock(),move||{
                 if let Some((tx,wake))=&events
                     && tx.send(WorkerResult::HiddenCacheDue).is_ok()
                     && let Ok(mut wake)=wake.try_clone() {let _=wake.write_all(&[1]);}
                 true
             }));
         }
-        if was_hidden {return;}
-        if let Some(timer)=self.hidden_timer.as_ref() {let _=timer.send(());}
+        if self.hidden.grace_cover(now) {
+            if let Some(timer)=self.hidden_timer.as_ref() {let _=timer.send(());}
+        }
     }
 
     /// Parks or resumes the display-only scans: the filename search walk and the Properties folder size.

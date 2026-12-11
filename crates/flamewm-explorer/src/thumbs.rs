@@ -810,16 +810,76 @@ pub fn hidden_cache_expired(hidden_for: Duration) -> bool {
     hidden_for >= HIDDEN_CACHE_GRACE
 }
 
+/// Shared state of the hidden-grace thread. `deadline` is the end of the current covered period's
+/// grace (its first covered moment plus `HIDDEN_CACHE_GRACE`) and is cleared by an uncover. `armed`
+/// means one thread request is outstanding, so covered transitions never queue more than one wake.
+#[derive(Debug, Default)]
+pub struct GraceClock {
+    deadline: Option<Instant>,
+    armed: bool,
+}
+
+/// What the grace thread does after reading a `GraceClock`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GraceStep {
+    /// The grace is not over (or a re-cover moved the deadline): sleep this long and read again.
+    Sleep(Duration),
+    /// The grace elapsed while covered: send one `HiddenCacheDue` wake. The clock is disarmed.
+    Fire,
+    /// Uncovered, so the pending drop is cancelled. The clock is disarmed.
+    Idle,
+}
+
+impl GraceClock {
+    /// A covered transition at `now`. Returns true when the caller must send one thread request. A
+    /// covered period that already has a deadline keeps it, and an outstanding request is reused.
+    pub fn cover(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some() {
+            return false;
+        }
+        self.deadline = Some(now + HIDDEN_CACHE_GRACE);
+        if self.armed {
+            false
+        } else {
+            self.armed = true;
+            true
+        }
+    }
+
+    /// An uncover cancels the pending drop. An outstanding request stays armed and finds no deadline.
+    pub fn uncover(&mut self) {
+        self.deadline = None;
+    }
+
+    /// One read by the grace thread at `now`.
+    pub fn step(&mut self, now: Instant) -> GraceStep {
+        match self.deadline {
+            None => {
+                self.armed = false;
+                GraceStep::Idle
+            }
+            Some(due) if now < due => GraceStep::Sleep(due - now),
+            Some(_) => {
+                self.armed = false;
+                GraceStep::Fire
+            }
+        }
+    }
+}
+
 /// Hidden-window policy for the thumbnail and app-icon cache. The UI forwards each `Visibility`
 /// change and each wake; once the window has stayed covered for `HIDDEN_CACHE_GRACE` the cache and
-/// its queued decodes are dropped, so a background explorer holds no thumbnail pixels. The UI arms
-/// one wake at `deadline()` instead of polling, and revealed rows decode again on demand.
+/// its queued decodes are dropped, so a background explorer holds no thumbnail pixels. The grace
+/// thread (`scroll::spawn_hidden_grace`) reads the shared `GraceClock` for its wake, and revealed
+/// rows decode again on demand.
 #[derive(Debug, Default)]
 pub struct HiddenCache {
     hidden_since: Option<Instant>,
     /// The grace has already dropped the cache for this covered period. The window stays covered
     /// (`is_hidden` is still true), so the drop is charged once and no new decode is requested.
     dropped: bool,
+    /// Shared with the grace thread. Only `grace_cover` and `grace_uncover` change it from the UI.
+    grace: Arc<Mutex<GraceClock>>,
 }
 
 impl HiddenCache {
@@ -832,6 +892,28 @@ impl HiddenCache {
             self.hidden_since = None;
             self.dropped = false;
         }
+    }
+
+    /// The clock the grace thread reads.
+    #[must_use]
+    pub fn grace_clock(&self) -> Arc<Mutex<GraceClock>> {
+        Arc::clone(&self.grace)
+    }
+
+    /// Forwards a covered transition at `now`. True when one thread request must be sent.
+    pub fn grace_cover(&self, now: Instant) -> bool {
+        self.clock().cover(now)
+    }
+
+    /// Forwards an uncover, which cancels the pending drop.
+    pub fn grace_uncover(&self) {
+        self.clock().uncover();
+    }
+
+    fn clock(&self) -> std::sync::MutexGuard<'_, GraceClock> {
+        self.grace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// True while the window is covered (hidden since a change and not yet uncovered). It stays true
@@ -881,6 +963,57 @@ impl HiddenCache {
             bytes: cache.clear(),
             jobs: queue.clear(),
         })
+    }
+}
+
+#[cfg(test)]
+mod grace_clock_tests {
+    use super::*;
+
+    #[test]
+    fn covered_period_arms_one_request_and_measures_from_first_cover() {
+        let t0 = Instant::now();
+        let mut clock = GraceClock::default();
+        assert!(clock.cover(t0), "first cover needs a request");
+        // Still covered later: no second request, and the deadline stays at t0 + grace.
+        assert!(!clock.cover(t0 + Duration::from_secs(5)));
+        assert!(!clock.cover(t0 + Duration::from_secs(20)));
+        assert_eq!(
+            clock.step(t0 + Duration::from_secs(5)),
+            GraceStep::Sleep(Duration::from_secs(25))
+        );
+        assert_eq!(clock.step(t0 + HIDDEN_CACHE_GRACE), GraceStep::Fire);
+        // Fired but still covered: a repeated cover queues nothing.
+        assert!(!clock.cover(t0 + Duration::from_secs(40)));
+    }
+
+    #[test]
+    fn uncover_cancels_and_recover_reuses_the_outstanding_request() {
+        let t0 = Instant::now();
+        let mut clock = GraceClock::default();
+        assert!(clock.cover(t0));
+        clock.uncover();
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(!clock.cover(t1), "the request from t0 is still outstanding");
+        // The old deadline is not the grace end: the drop waits for t1 + grace.
+        assert_eq!(
+            clock.step(t0 + HIDDEN_CACHE_GRACE),
+            GraceStep::Sleep(Duration::from_secs(10))
+        );
+        assert_eq!(clock.step(t1 + HIDDEN_CACHE_GRACE), GraceStep::Fire);
+    }
+
+    #[test]
+    fn uncovered_wake_goes_idle_and_the_next_cover_requests_again() {
+        let t0 = Instant::now();
+        let mut clock = GraceClock::default();
+        assert!(clock.cover(t0));
+        clock.uncover();
+        assert_eq!(clock.step(t0 + HIDDEN_CACHE_GRACE), GraceStep::Idle);
+        assert!(
+            clock.cover(t0 + HIDDEN_CACHE_GRACE + Duration::from_secs(1)),
+            "the disarmed clock needs a fresh request"
+        );
     }
 }
 
