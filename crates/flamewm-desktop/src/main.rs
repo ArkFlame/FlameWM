@@ -290,6 +290,8 @@ pub fn main() -> Result<(), String> {
             icons_pending: Arc::clone(&icons_pending),
             rename: None,
             drag_ghost: None,
+            rename_hidden_written: false,
+            drag_ghost_hidden_written: false,
             conversion_preview: None,
             workspace: workspace_sync::WorkspaceAuthority::new(workspace),
             workspace_visual_dirty: false,

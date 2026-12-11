@@ -68,12 +68,16 @@ pub(crate) fn rename_target_for_f2(state: &DesktopState) -> Option<String> {
 
 pub(crate) fn sync_rename_editor(
     document: &mut impl UiDocumentAccess,
-    state: &DesktopState,
+    state: &mut DesktopState,
 ) -> Result<(), String> {
     let Some(rename) = state.rename.as_ref() else {
-        let _ = document.visible("desktop-rename", false);
+        if hidden_write_due(state.rename_hidden_written) {
+            state.rename_hidden_written = true;
+            let _ = document.visible("desktop-rename", false);
+        }
         return Ok(());
     };
+    state.rename_hidden_written = false;
     let cells = projected_cells(state);
     // One model scan for both the anchor cell and the work area; each keystroke used to walk
     // the item list twice.

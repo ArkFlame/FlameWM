@@ -30,6 +30,7 @@ pub(super) fn show_drag_ghost(
     let gx = x - ghost.offset_x;
     let gy = y - ghost.offset_y;
     ghost.visible = true;
+    state.drag_ghost_hidden_written = false;
     document.position("desktop-drag-ghost", gx, gy)?;
     if !first_show {
         drag_ghost_motion_counter().increment();
@@ -87,6 +88,10 @@ pub(super) fn sync_drag_ghost(
     state: &mut DesktopState,
 ) -> Result<(), String> {
     let Some(ghost) = state.drag_ghost.as_ref().filter(|ghost| ghost.visible) else {
+        if !hidden_write_due(state.drag_ghost_hidden_written) {
+            return Ok(());
+        }
+        state.drag_ghost_hidden_written = true;
         return document.visible("desktop-drag-ghost", false);
     };
     if !ghost.chrome_projected || ghost.icon_resolved {

@@ -180,6 +180,10 @@ pub(crate) struct DesktopState {
     pub(crate) icons_pending: Arc<AtomicBool>,
     pub(crate) rename: Option<RenameState>,
     pub(crate) drag_ghost: Option<DragGhost>,
+    /// Last closed sync wrote `desktop-rename` hidden; skip repeats until it opens again.
+    pub(crate) rename_hidden_written: bool,
+    /// Last closed sync wrote `desktop-drag-ghost` hidden; skip repeats until it shows again.
+    pub(crate) drag_ghost_hidden_written: bool,
     pub(crate) conversion_preview: Option<ConversionPreview>,
     pub(crate) workspace: workspace_sync::WorkspaceAuthority,
     pub(crate) workspace_visual_dirty: bool,

@@ -657,6 +657,13 @@ pub(crate) fn launcher_icon<'a>(
         })
 }
 
+/// Gate for a closed-state `visible(false)` write. The write is due only when the previous closed
+/// sync did not already hide the element; opening the element clears the flag so the next close
+/// writes again.
+pub(crate) fn hidden_write_due(last_hidden: bool) -> bool {
+    !last_hidden
+}
+
 pub(crate) fn sync_document(
     document: &mut impl UiDocumentAccess,
     state: &mut DesktopState,
@@ -692,6 +699,21 @@ pub(crate) fn sync_document(
     widgets::sync_widgets(document, state)?;
     update_gauges(state);
     Ok(())
+}
+
+#[cfg(test)]
+mod hidden_write_gate_tests {
+    use super::hidden_write_due;
+
+    #[test]
+    fn first_closed_sync_always_writes_hidden() {
+        assert!(hidden_write_due(false));
+    }
+
+    #[test]
+    fn repeated_closed_sync_skips_hidden_write() {
+        assert!(!hidden_write_due(true));
+    }
 }
 
 #[cfg(test)]

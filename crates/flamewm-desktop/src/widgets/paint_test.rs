@@ -85,6 +85,8 @@ pub(super) fn desktop_state(cards: &[(Rect, &str)]) -> DesktopState {
         icons_pending: Arc::new(AtomicBool::new(false)),
         rename: None,
         drag_ghost: None,
+        rename_hidden_written: false,
+        drag_ghost_hidden_written: false,
         conversion_preview: None,
         workspace: crate::entry::workspace_sync::WorkspaceAuthority::new(
             crate::entry::refresh::query_workspaces(),
