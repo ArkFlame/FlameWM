@@ -678,7 +678,10 @@ fn run_session(
             // "before" snapshot was taken after refresh, so monitor rearrangements
             // compared equal and emitted neither the display nor panel update.
             let display_before = host.cached_display_snapshot();
-            let panels_before = host.panels_snapshot();
+            // Panels state is compared by revision: every mutator bumps it on a real change, and the
+            // snapshot is built only from revision-covered state, so an equal revision is an equal
+            // snapshot. This keeps the per-turn check free of a full panels clone.
+            let panels_revision_before = host.panels_revision();
             // RandR hotplug/mode notifications mark the topology dirty.
             // While a fullscreen client holds a temporary mode, the desktop stays at its recorded
             // geometry: skip the snapshot refresh but still consume the topology flag.
@@ -721,8 +724,8 @@ fn run_session(
             // The panel service is changed by resync_panels_for_displays(), not
             // by WmChangeSet. Emit its authoritative snapshot explicitly, including
             // when the only change was an XRandR output-coordinate swap.
-            let panels_after = host.panels_snapshot();
-            if panels_after != panels_before {
+            if host.panels_revision() != panels_revision_before {
+                let panels_after = host.panels_snapshot();
                 emit_control(
                     &control_for_hook,
                     &ControlSignal::PanelsSnapshotChanged {
