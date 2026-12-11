@@ -349,9 +349,8 @@ impl WeatherHost {
             changed |= !unchanged;
             if failed {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                self.retry_at = Some(
-                    now + weather_retry_delay(self.consecutive_failures, WEATHER_RETRY_CAP),
-                );
+                self.retry_at =
+                    Some(now + weather_retry_delay(self.consecutive_failures, WEATHER_RETRY_CAP));
             } else {
                 self.consecutive_failures = 0;
                 self.retry_at = None;
@@ -647,7 +646,10 @@ mod tests {
         host.tick(start, fetch);
         assert_eq!(calls.get(), 2);
 
-        host.tick(start + WEATHER_REFRESH_INTERVAL - Duration::from_secs(1), fetch);
+        host.tick(
+            start + WEATHER_REFRESH_INTERVAL - Duration::from_secs(1),
+            fetch,
+        );
         assert_eq!(calls.get(), 2, "still inside the refresh window");
         host.tick(start + WEATHER_REFRESH_INTERVAL, fetch);
         assert_eq!(calls.get(), 3);
@@ -804,11 +806,23 @@ mod tests {
         host.apply_settings(settings(true, true));
         let start = Instant::now();
         host.set_tray_visible(true, start);
-        assert!(!host.tick(start, |_| fixture_rx()), "fetch start while Loading is quiet");
-        assert!(host.tick(start, |_| unreachable!()), "first forecast is a change");
+        assert!(
+            !host.tick(start, |_| fixture_rx()),
+            "fetch start while Loading is quiet"
+        );
+        assert!(
+            host.tick(start, |_| unreachable!()),
+            "first forecast is a change"
+        );
         let later = start + WEATHER_REFRESH_INTERVAL;
-        assert!(!host.tick(later, |_| fixture_rx()), "fetch start on Ready is quiet");
-        assert!(!host.tick(later, |_| unreachable!()), "same forecast is quiet");
+        assert!(
+            !host.tick(later, |_| fixture_rx()),
+            "fetch start on Ready is quiet"
+        );
+        assert!(
+            !host.tick(later, |_| unreachable!()),
+            "same forecast is quiet"
+        );
         assert!(matches!(host.state, WeatherState::Ready(_)));
     }
 
@@ -832,7 +846,11 @@ mod tests {
         host.tick(later, fetch);
         assert_eq!(calls.get(), 0, "offline does not fetch when due");
         host.set_online(true, later);
-        assert_eq!(host.next_deadline(later), Some(later), "network back fetches now");
+        assert_eq!(
+            host.next_deadline(later),
+            Some(later),
+            "network back fetches now"
+        );
         host.tick(later, fetch);
         assert_eq!(calls.get(), 1);
     }

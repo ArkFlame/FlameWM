@@ -1,12 +1,50 @@
 use super::*;
 
+/// A node id formatted into a fixed stack buffer. The clock and analog syncs run every second,
+/// and each `format!` id used to allocate a fresh `String`. Widget ids are `widget-N` with
+/// N <= `MAX_WIDGETS`, so 64 bytes always fits.
+struct NodeId {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl NodeId {
+    fn new(args: std::fmt::Arguments<'_>) -> Self {
+        let mut id = Self {
+            buf: [0; 64],
+            len: 0,
+        };
+        std::fmt::Write::write_fmt(&mut id, args)
+            .expect("widget node id fits its 64-byte stack buffer");
+        id
+    }
+
+    fn as_str(&self) -> &str {
+        // Only `write_str` fills the buffer, and it copies whole `&str`s, so it stays valid UTF-8.
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Write for NodeId {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let end = self.len + text.len();
+        let dst = self.buf.get_mut(self.len..end).ok_or(std::fmt::Error)?;
+        dst.copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Writes the analog clock. `analog_label` and `face` are the slot's own cache entries, borrowed
+/// from the card caches, so the widget itself can be read from a borrow.
 pub(super) fn sync_analog(
     document: &mut impl UiDocumentAccess,
-    state: &mut DesktopState,
     slot: usize,
     widget: &Widget,
     time: WallTime,
     accent: Rgb,
+    analog_label: &mut Option<AnalogLabelKey>,
+    face: &mut Option<FaceKey>,
 ) -> Result<(), String> {
     let id = widget_id(slot);
     let side = (widget.rect.width.min(widget.rect.height) as f32 - WIDGET_PADDING * 2.0)
@@ -16,8 +54,11 @@ pub(super) fn sync_analog(
     // Absolute children are placed from the widget's content box, so the padding is subtracted.
     let left = ((widget.rect.width as f32 - side) / 2.0 - WIDGET_PADDING).floor();
     let top = ((widget.rect.height as f32 - side) / 2.0 - WIDGET_PADDING).floor();
-    document.position(&format!("{id}-analog"), left, top)?;
-    document.size(&format!("{id}-analog"), side, side)?;
+    // The document's `position` and `size` setters return early on an unchanged value, so these
+    // per-tick writes mark no damage; the id is stack-formatted to keep the tick allocation-free.
+    let analog = NodeId::new(format_args!("{id}-analog"));
+    document.position(analog.as_str(), left, top)?;
+    document.size(analog.as_str(), side, side)?;
     let hands = widget.color("textColor");
     let accent = widget.color_or_accent("accentColor", accent);
     let key = FaceKey {
@@ -29,15 +70,15 @@ pub(super) fn sync_analog(
     // The twelve numeral nodes do not read the clock: write them only when their size or hand
     // colour changes, instead of reformatting twelve ids on every one-second face refresh.
     let label_key = AnalogLabelKey { size, hands };
-    if state.widgets.analog_labels[slot] != Some(label_key) {
+    if *analog_label != Some(label_key) {
         for number in 1..=12 {
             let numeral = format!("{id}-analog-n{number}");
             document.foreground(&numeral, color(hands, 255))?;
             document.font_size(&numeral, (side * 0.11).clamp(9.0, 22.0))?;
         }
-        state.widgets.analog_labels[slot] = Some(label_key);
+        *analog_label = Some(label_key);
     }
-    if state.widgets.faces[slot] != Some(key) {
+    if *face != Some(key) {
         document.image_rgba8(
             &format!("{id}-analog-image"),
             RuntimeImage {
@@ -47,7 +88,7 @@ pub(super) fn sync_analog(
                 pixels: analog_face_pixels(size, time, hands, accent),
             },
         )?;
-        state.widgets.faces[slot] = Some(key);
+        *face = Some(key);
     }
     Ok(())
 }
@@ -78,35 +119,38 @@ pub(super) fn sync_clock(
     let date_color = color(widget.color_or_accent("accentColor", accent), 255);
     let weight = if widget.flag("bold") { 700 } else { 400 };
     let align = widget.align();
-    // Node ids that appear twice below are formatted once; a seconds clock paid these
-    // allocations on every tick.
-    let stack_id = format!("{id}-clock-stack");
-    let row_id = format!("{id}-clock-row");
-    let time_line_id = format!("{id}-clock-time-line");
-    let date_line_id = format!("{id}-clock-date-line");
-    document.visible(&stack_id, !side_by_side)?;
-    document.visible(&row_id, side_by_side)?;
-    for (time_id, date_id) in [
-        (format!("{id}-clock-time"), format!("{id}-clock-date")),
+    // Node ids are stack-formatted (`NodeId`), so a seconds tick allocates no id strings.
+    let stack_id = NodeId::new(format_args!("{id}-clock-stack"));
+    let row_id = NodeId::new(format_args!("{id}-clock-row"));
+    let time_line_id = NodeId::new(format_args!("{id}-clock-time-line"));
+    let date_line_id = NodeId::new(format_args!("{id}-clock-date-line"));
+    document.visible(stack_id.as_str(), !side_by_side)?;
+    document.visible(row_id.as_str(), side_by_side)?;
+    for (time_node, date_node) in [
         (
-            format!("{id}-clock-row-time"),
-            format!("{id}-clock-row-date"),
+            NodeId::new(format_args!("{id}-clock-time")),
+            NodeId::new(format_args!("{id}-clock-date")),
+        ),
+        (
+            NodeId::new(format_args!("{id}-clock-row-time")),
+            NodeId::new(format_args!("{id}-clock-row-date")),
         ),
     ] {
-        document.text_ref(&time_id, &time_text)?;
+        let (time_id, date_id) = (time_node.as_str(), date_node.as_str());
+        document.text_ref(time_id, &time_text)?;
         if let Some(date_text) = date_text.as_deref() {
-            document.text_ref(&date_id, date_text)?;
+            document.text_ref(date_id, date_text)?;
         }
-        document.font_size(&time_id, time_size)?;
-        document.font_size(&date_id, WIDGET_DATE_SIZE)?;
-        document.font_weight(&time_id, weight)?;
-        document.foreground(&time_id, time_color)?;
-        document.foreground(&date_id, date_color)?;
-        document.visible(&time_id, show_time)?;
-        document.visible(&date_id, show_date)?;
+        document.font_size(time_id, time_size)?;
+        document.font_size(date_id, WIDGET_DATE_SIZE)?;
+        document.font_weight(time_id, weight)?;
+        document.foreground(time_id, time_color)?;
+        document.foreground(date_id, date_color)?;
+        document.visible(time_id, show_time)?;
+        document.visible(date_id, show_date)?;
     }
-    document.visible(&time_line_id, show_time)?;
-    document.visible(&date_line_id, show_date)?;
+    document.visible(time_line_id.as_str(), show_time)?;
+    document.visible(date_line_id.as_str(), show_date)?;
     for line in [
         time_line_id.as_str(),
         date_line_id.as_str(),
@@ -117,15 +161,16 @@ pub(super) fn sync_clock(
     Ok(())
 }
 
+/// Writes a ring or CPU/RAM gauge. `samples` is read-only; `ring` is the slot's cache entry.
 pub(super) fn sync_gauge(
     document: &mut impl UiDocumentAccess,
-    state: &mut DesktopState,
+    samples: &Samples,
+    ring: &mut Option<RingKey>,
     slot: usize,
     widget: &Widget,
     accent: Rgb,
 ) -> Result<(), String> {
     let id = widget_id(slot);
-    let samples = &state.widgets.samples;
     // A ring picks its metric from the widget option; the CPU and RAM gauges fix theirs.
     let metric = match widget.kind {
         WidgetKind::Ring if widget.value("metric") == 0 => WidgetKind::Cpu,
@@ -209,7 +254,7 @@ pub(super) fn sync_gauge(
         ring: widget.color_or_accent("ringColor", accent),
         track: widget.color("trackColor"),
     };
-    if state.widgets.rings[slot] != Some(key) {
+    if *ring != Some(key) {
         // The ring node's size is part of the key, so an unchanged ring would only rewrite
         // the same width/height on every sample.
         document.size(&format!("{id}-gauge-ring"), ring_size, ring_size)?;
@@ -228,7 +273,7 @@ pub(super) fn sync_gauge(
                 ),
             },
         )?;
-        state.widgets.rings[slot] = Some(key);
+        *ring = Some(key);
     }
     Ok(())
 }

@@ -118,7 +118,10 @@ impl<D: UiDocumentAccess + ?Sized> UiDocumentAccess for NodeFailures<'_, D> {
         height: u32,
         pixels: std::sync::Arc<Vec<u8>>,
     ) -> Result<(), String> {
-        if let Err(error) = self.inner.image_rgba8_shared(id, source, width, height, pixels) {
+        if let Err(error) = self
+            .inner
+            .image_rgba8_shared(id, source, width, height, pixels)
+        {
             self.failures.push(error);
         }
         Ok(())

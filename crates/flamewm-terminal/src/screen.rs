@@ -90,6 +90,8 @@ pub struct Screen {
     scrollback_drops: u64,
     /// Last graphic character printed, the source for REP (`CSI b`).
     last_char: Option<char>,
+    /// Bumped by every change to cell content, scroll, resize or scrollback. Kept across `ESC c`, so it only grows.
+    generation: u64,
 }
 
 /// Default tab stops: every eighth column, excluding column 0.
@@ -142,7 +144,19 @@ impl Screen {
             scroll_shift: 0,
             scrollback_drops: 0,
             last_char: None,
+            generation: 0,
         }
+    }
+
+    /// Content generation: changes whenever cell text or attributes, scroll position, size or scrollback may have
+    /// changed. Equal values mean the visible content is the same as when it was read.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn bump(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 
     #[must_use]
@@ -176,6 +190,7 @@ impl Screen {
     /// One live-grid row, for cell writes that touch only that row.
     fn row_mut(&mut self, row: usize) -> &mut Line {
         self.dirty_rows[row] = true;
+        self.bump();
         let grid = if self.alt_active {
             &mut self.alt
         } else {
@@ -229,6 +244,7 @@ impl Screen {
         // describes the visible rows.
         self.scroll_shift = 0;
         self.dirty_all = true;
+        self.bump();
     }
 
     /// Visible row `row` of the live grid (not scrollback).
@@ -263,6 +279,7 @@ impl Screen {
     /// place so both producers (resize drain and live scroll) share a single owner of the bound.
     #[allow(dead_code)]
     fn push_history(&mut self, history: History) {
+        self.bump();
         Self::push_history_into(
             &mut self.scrollback,
             self.scrollback_limit,
@@ -452,6 +469,7 @@ impl Screen {
     }
 
     fn scroll_up(&mut self, count: usize) {
+        self.bump();
         let (top, bottom) = (self.scroll_top, self.scroll_bottom);
         let capture = self.full_region() && !self.alt_active;
         let blank = self.blank();
@@ -499,6 +517,7 @@ impl Screen {
     }
 
     fn scroll_down(&mut self, count: usize) {
+        self.bump();
         let (top, bottom) = (self.scroll_top, self.scroll_bottom);
         let blank = self.blank();
         // Only the scrolled region changed, so narrow the damage instead of rebuilding the whole grid.
@@ -1103,9 +1122,12 @@ impl Perform for Screen {
                 let (cols, rows, limit) = (self.cols, self.rows, self.scrollback_limit);
                 let title = self.title.take();
                 let replies = std::mem::take(&mut self.replies);
+                let generation = self.generation;
                 *self = Self::new(cols, rows, limit);
                 self.replies = replies;
                 self.title = title;
+                // The fresh screen starts at zero; keep the counter running so no earlier key can match again.
+                self.generation = generation.wrapping_add(1);
             }
             ([], b'=') => self.app_keypad = true,
             ([], b'>') => self.app_keypad = false,

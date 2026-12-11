@@ -69,7 +69,10 @@ struct PublishedIntegrationRevisions {
     bluetooth: Option<u64>,
     media: Option<u64>,
     /// Panels revision and live Dock reserve the window manager's output work areas were last computed at.
-    panels: Option<(u64, Option<(flamewm_window_core::dock_reserve::ReserveEdge, i32)>)>,
+    panels: Option<(
+        u64,
+        Option<(flamewm_window_core::dock_reserve::ReserveEdge, i32)>,
+    )>,
 }
 
 /// Wake source for a settings owner (for example the `XSettings` manager). `fd`

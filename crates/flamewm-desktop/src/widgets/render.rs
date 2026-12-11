@@ -198,21 +198,21 @@ pub(crate) fn sync_widgets(
                     placeholders.as_ref(),
                 )?;
             }
-            for slot in sample_slots(state.widgets.store.widgets()).collect::<Vec<_>>() {
+            let (widgets, mut caches) = split_cards(state);
+            for slot in sample_slots(widgets) {
                 let id = widget_id(slot);
-                // Cloned because sync_card_content needs `&mut state` for graph and analog state.
-                let widget = state.widgets.store.widgets()[slot].clone();
-                let editing = editing_buffer(state, &widget);
+                let widget = &widgets[slot];
+                let editing = editing_text(caches.editing, widget);
                 sync_card_content(
                     document,
-                    state,
+                    &mut caches,
                     slot,
                     id,
-                    &widget,
+                    widget,
                     time,
                     accent,
                     placeholders.as_ref(),
-                    editing.as_deref(),
+                    editing,
                 )?;
             }
             let samples = state.widgets.sample_key();
@@ -245,28 +245,30 @@ pub(crate) fn sync_widgets(
     // The key already owns a snapshot of every widget; borrow it instead of cloning each slot a
     // second time. Full syncs run on every sample tick, so the duplicate allocations were idle
     // cost on a desktop with sampling widgets.
+    // Only the caches are needed here: the widgets come from `key`, which owns its snapshot.
+    let (_, mut caches) = split_cards(state);
     for slot in 0..MAX_WIDGETS {
         let id = widget_id(slot);
         let Some(widget) = key.widgets.get(slot) else {
             document.visible(id, false)?;
-            state.widgets.rings[slot] = None;
-            state.widgets.graphs[slot] = None;
-            state.widgets.faces[slot] = None;
-            state.widgets.analog_labels[slot] = None;
+            caches.rings[slot] = None;
+            caches.graphs[slot] = None;
+            caches.faces[slot] = None;
+            caches.analog_labels[slot] = None;
             continue;
         };
-        let editing = editing_buffer(state, widget);
-        sync_card_chrome(document, id, widget, surface, editing.as_deref())?;
+        let editing = editing_text(caches.editing, widget);
+        sync_card_chrome(document, id, widget, surface, editing)?;
         sync_card_content(
             document,
-            state,
+            &mut caches,
             slot,
             id,
             widget,
             time,
             accent,
             placeholders.as_ref(),
-            editing.as_deref(),
+            editing,
         )?;
         document.visible(id, true)?;
     }
@@ -286,14 +288,59 @@ fn widget_placeholders_if_used(state: &DesktopState, time: WallTime) -> Option<P
         .then(|| widget_placeholders(state, time))
 }
 
-/// Live template buffer of `widget`, when it is being edited.
-fn editing_buffer(state: &DesktopState, widget: &Widget) -> Option<String> {
-    state
-        .widgets
-        .editing
-        .as_ref()
+/// Live template buffer of `widget`, when it is being edited. Borrowed from the edit state, so
+/// the caller holds no copy of the text.
+fn editing_text<'a>(editing: Option<&'a TemplateEdit>, widget: &Widget) -> Option<&'a str> {
+    editing
         .filter(|edit| edit.widget == widget.id)
-        .map(|edit| edit.buffer.clone())
+        .map(|edit| edit.buffer.as_str())
+}
+
+/// Everything a card draws from besides its own `Widget`: the per-slot caches it writes and the
+/// read-only sample, media, weather and edit inputs it reads. Each field is a disjoint field of
+/// `DesktopState`, so the widget list (`WidgetStore`) can be borrowed alongside them, and a card
+/// is drawn from a borrow rather than a clone.
+struct CardCaches<'a> {
+    editing: Option<&'a TemplateEdit>,
+    samples: &'a Samples,
+    media: &'a MediaSnapshot,
+    weather: &'a WeatherFeedSnapshot,
+    rings: &'a mut [Option<RingKey>; MAX_WIDGETS],
+    graphs: &'a mut [Option<GraphKey>; MAX_WIDGETS],
+    faces: &'a mut [Option<FaceKey>; MAX_WIDGETS],
+    analog_labels: &'a mut [Option<AnalogLabelKey>; MAX_WIDGETS],
+}
+
+/// Splits `state` into the read-only widget list and the card caches. The borrows are of
+/// disjoint fields, so both are live at once.
+fn split_cards(state: &mut DesktopState) -> (&[Widget], CardCaches<'_>) {
+    let DesktopState {
+        widgets, weather, ..
+    } = state;
+    let WidgetState {
+        store,
+        samples,
+        media,
+        editing,
+        rings,
+        graphs,
+        faces,
+        analog_labels,
+        ..
+    } = widgets;
+    (
+        store.widgets(),
+        CardCaches {
+            editing: editing.as_ref(),
+            samples,
+            media,
+            weather,
+            rings,
+            graphs,
+            faces,
+            analog_labels,
+        },
+    )
 }
 
 /// Writes the card's geometry, surface and part visibility. Every input here is part of the
@@ -358,7 +405,7 @@ fn sync_card_chrome(
 #[allow(clippy::too_many_arguments)]
 fn sync_card_content(
     document: &mut impl UiDocumentAccess,
-    state: &mut DesktopState,
+    caches: &mut CardCaches<'_>,
     slot: usize,
     id: &str,
     widget: &Widget,
@@ -369,27 +416,42 @@ fn sync_card_content(
 ) -> Result<(), String> {
     match widget.kind {
         WidgetKind::Clock if is_analog(widget) => {
-            sync_analog(document, state, slot, widget, time, accent)?;
+            sync_analog(
+                document,
+                slot,
+                widget,
+                time,
+                accent,
+                &mut caches.analog_labels[slot],
+                &mut caches.faces[slot],
+            )?;
         }
         WidgetKind::Clock => sync_clock(document, id, widget, time, accent)?,
         WidgetKind::Cpu | WidgetKind::Memory | WidgetKind::Ring => {
-            sync_gauge(document, state, slot, widget, accent)?;
+            sync_gauge(
+                document,
+                caches.samples,
+                &mut caches.rings[slot],
+                slot,
+                widget,
+                accent,
+            )?;
         }
-        WidgetKind::Media => sync_media(document, id, widget, &state.widgets.media, accent)?,
-        WidgetKind::Weather => sync_weather(document, id, widget, &state.weather, accent)?,
+        WidgetKind::Media => sync_media(document, id, widget, caches.media, accent)?,
+        WidgetKind::Weather => sync_weather(document, id, widget, caches.weather, accent)?,
         WidgetKind::Calendar => sync_calendar(document, id, widget, time, accent)?,
         WidgetKind::History => sync_history(
             document,
-            &mut state.widgets.graphs[slot],
-            &state.widgets.samples,
+            &mut caches.graphs[slot],
+            caches.samples,
             accent,
             slot,
             widget,
         )?,
         WidgetKind::Network => sync_network(
             document,
-            &mut state.widgets.graphs[slot],
-            &state.widgets.samples,
+            &mut caches.graphs[slot],
+            caches.samples,
             accent,
             slot,
             widget,
@@ -409,7 +471,10 @@ fn sync_custom_card(
     placeholders: Option<&Placeholders>,
 ) -> Result<(), String> {
     if let Some(buffer) = editing {
-        document.text(&format!("{id}-editor"), projection::caret_text(buffer, true))?;
+        document.text(
+            &format!("{id}-editor"),
+            projection::caret_text(buffer, true),
+        )?;
     } else if let Some(placeholders) = placeholders {
         sync_custom(document, id, widget, placeholders)?;
     }
@@ -421,9 +486,6 @@ pub(super) fn projection_accent(state: &DesktopState) -> Rgb {
     Rgb::new(accent.r, accent.g, accent.b)
 }
 
-/// Field-wise equality between the last stored sync key and the live inputs. Equivalent to
-/// `SyncKey` equality, but compares borrowed state so an unchanged turn clones and formats
-/// nothing (the placeholder text is derived from these raw inputs).
 /// Redraws every wall-time slot after the clock moved from `previous_time`. The calendar is
 /// skipped while its date is unchanged, since its cells depend only on the day.
 fn sync_wall_time_slots(
@@ -434,8 +496,9 @@ fn sync_wall_time_slots(
     accent: Rgb,
     placeholders: Option<&Placeholders>,
 ) -> Result<(), String> {
+    let (widgets, mut caches) = split_cards(state);
     for slot in 0..MAX_WIDGETS {
-        let Some(widget) = state.widgets.store.widgets().get(slot) else {
+        let Some(widget) = widgets.get(slot) else {
             continue;
         };
         if !uses_wall_time(widget) {
@@ -449,31 +512,29 @@ fn sync_wall_time_slots(
             continue;
         }
         let id = widget_id(slot);
-        // Clock and calendar only read `widget` and the time, so they draw from a borrow.
-        // Other slots need `&mut state`, so only those are cloned.
+        // Every slot draws from the borrowed widget; the caches are split off `state`, so no
+        // widget is cloned on the per-second path.
         match widget.kind {
             WidgetKind::Clock if !is_analog(widget) => {
                 sync_clock(document, id, widget, time, accent)?;
             }
             WidgetKind::Calendar => sync_calendar(document, id, widget, time, accent)?,
-            // A clock template draws from the borrow too: its text needs no `&mut state`, so the
-            // per-second path does not clone the widget.
             WidgetKind::Custom => {
-                let editing = editing_buffer(state, widget);
-                sync_custom_card(document, id, widget, editing.as_deref(), placeholders)?;
+                let editing = editing_text(caches.editing, widget);
+                sync_custom_card(document, id, widget, editing, placeholders)?;
             }
             _ => {
-                let widget = widget.clone();
+                let editing = editing_text(caches.editing, widget);
                 sync_card_content(
                     document,
-                    state,
+                    &mut caches,
                     slot,
                     id,
-                    &widget,
+                    widget,
                     time,
                     accent,
                     placeholders,
-                    editing.as_deref(),
+                    editing,
                 )?;
             }
         }
@@ -481,6 +542,9 @@ fn sync_wall_time_slots(
     Ok(())
 }
 
+/// Field-wise equality between the last stored sync key and the live inputs. Equivalent to
+/// `SyncKey` equality, but compares borrowed state so an unchanged turn clones and formats
+/// nothing (the placeholder text is derived from these raw inputs).
 fn sync_key_matches(
     key: &SyncKey,
     state: &DesktopState,

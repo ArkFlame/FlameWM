@@ -511,7 +511,11 @@ fn read_u32_bounded(path: &Path) -> Option<u32> {
     if filled == buf.len() {
         return None;
     }
-    std::str::from_utf8(&buf[..filled]).ok()?.trim().parse().ok()
+    std::str::from_utf8(&buf[..filled])
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn write_sysfs(root: &Path, device: &str, raw: u32) -> FlameResult<()> {

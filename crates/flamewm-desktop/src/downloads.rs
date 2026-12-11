@@ -444,8 +444,8 @@ impl Organizer {
         let mut due = Vec::new();
         let mut vanished = Vec::new();
         for (name, entry) in &mut self.tracked {
-            let settled_due = entry.finished
-                || now.saturating_duration_since(entry.changed_at) >= STABLE_AFTER;
+            let settled_due =
+                entry.finished || now.saturating_duration_since(entry.changed_at) >= STABLE_AFTER;
             let needs_stat = entry.noted || entry.stat.is_none() || settled_due;
             entry.noted = false;
             if !needs_stat {

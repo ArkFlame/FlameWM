@@ -37,7 +37,11 @@ impl History {
     /// Appends one sample. Returns `false` when the logical history is unchanged, which only happens
     /// when the whole window already holds this value: a flat idle line then needs no redraw.
     pub fn push(&mut self, value: f32) -> bool {
-        let value = if value.is_finite() { value.max(0.0) } else { 0.0 };
+        let value = if value.is_finite() {
+            value.max(0.0)
+        } else {
+            0.0
+        };
         let unchanged = self.run == SAMPLES && self.last == value;
         let same = self.len > 0 && self.last == value;
         self.run = if same { (self.run + 1).min(SAMPLES) } else { 1 };

@@ -1,15 +1,102 @@
 //! Painted chrome over the grid: the shell ghost suggestion, the startup banner and the context menu.
 
 use super::grid::overlay;
-use super::layout::Axis;
+use super::layout::{Axis, Rect};
 use super::tabs::Rename;
 use super::{App, View};
 use crate::glyphs::blend;
 use crate::screen::Line;
 use crate::screen::char_width;
+use crate::search::Search;
 use crate::view::Row;
 use crate::view::Run;
 use crate::view::text_run;
+use std::cell::RefCell;
+use std::sync::Arc;
+
+/// Last find-bar label row and the inputs it was built from. The label is a pure function of these, so while they
+/// hold, the same `Row` (same `Arc`) is handed to the projector, which then skips comparing the row's contents.
+struct FindLabel {
+    query: String,
+    match_case: bool,
+    matches: usize,
+    current: usize,
+    fg: u32,
+    bg: u32,
+    row: Row,
+}
+
+/// Every input the find-match paint reads apart from the query text. Equal inputs with the same base rows give the
+/// same painted rows.
+// The fields are read only through the derived `PartialEq`, which dead-code analysis ignores (same precedent as
+// `suggest.rs`), so the lint would flag them although the cache depends on each one.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FindInputs {
+    session: u64,
+    /// `Screen::generation` of the pane: bumped by every change to the cells, scroll, size or scrollback.
+    generation: u64,
+    match_case: bool,
+    current: usize,
+    matches: usize,
+    top: usize,
+    rect: Rect,
+    banner: usize,
+    strip: usize,
+    /// Foreground, background, cursor and selection colours, in that order.
+    colours: [u32; 4],
+}
+
+/// A grid row the find paint changed: its window row index, the row as it came into the paint (kept to compare by
+/// allocation) and the row as it left the paint.
+type Painted = (usize, Row, Row);
+
+/// The find-match rows of the last paint with the inputs they came from.
+struct FindHighlight {
+    inputs: FindInputs,
+    query: String,
+    painted: Vec<Painted>,
+}
+
+thread_local! {
+    static FIND_LABEL: RefCell<Option<FindLabel>> = const { RefCell::new(None) };
+    static FIND_HIGHLIGHT: RefCell<Option<FindHighlight>> = const { RefCell::new(None) };
+}
+
+/// The find-bar label row. Rebuilt only when the query, case mode, match count, current index or colours change.
+fn find_label_row(search: &Search, fg: u32, bg: u32) -> Row {
+    FIND_LABEL.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(hit) = cache.as_ref().filter(|hit| {
+            hit.match_case == search.match_case
+                && hit.matches == search.matches.len()
+                && hit.current == search.current
+                && hit.fg == fg
+                && hit.bg == bg
+                && hit.query == search.query
+        }) {
+            return hit.row.clone();
+        }
+        let position = if search.matches.is_empty() {
+            String::from("0/0")
+        } else {
+            format!("{}/{}", search.current + 1, search.matches.len())
+        };
+        let case = if search.match_case { "[Aa]" } else { "Aa" };
+        let label = format!(" Find: {}  {position}  {case} ", search.query);
+        let row: Row = Row::from(vec![text_run(0, &label, fg, Some(bg), false)]);
+        *cache = Some(FindLabel {
+            query: search.query.clone(),
+            match_case: search.match_case,
+            matches: search.matches.len(),
+            current: search.current,
+            fg,
+            bg,
+            row: row.clone(),
+        });
+        row
+    })
+}
 
 /// The old in-window ASCII overlay is retired. Flamefetch renders on the PTY instead.
 pub(super) const BANNER: [&str; 0] = [];
@@ -176,6 +263,75 @@ impl App {
             .total_lines()
             .saturating_sub(screen.rows() + pane.view_offset.min(screen.scrollback_len()));
         let palette = &self.palette;
+        let strip = self.strip_rows();
+        let inputs = FindInputs {
+            session: pane.session.id,
+            generation: screen.generation(),
+            match_case: search.match_case,
+            current: search.current,
+            matches: search.matches.len(),
+            top,
+            rect,
+            banner,
+            strip,
+            colours: [
+                palette.foreground,
+                palette.background,
+                palette.cursor,
+                palette.selection,
+            ],
+        };
+        // The last paint is reused when every input matches and each row it changed is still the same allocation
+        // the paint started from. A ghost, selection or menu drawn into a row earlier in the frame changes that row
+        // and so falls back to a full paint.
+        let reused = FIND_HIGHLIGHT.with(|cache| {
+            let cache = cache.borrow();
+            let Some(hit) = cache
+                .as_ref()
+                .filter(|hit| hit.inputs == inputs && hit.query == search.query)
+            else {
+                return false;
+            };
+            let same_base = hit
+                .painted
+                .iter()
+                .all(|(at, base, _)| rows.get(*at).is_some_and(|row| Arc::ptr_eq(row, base)));
+            if same_base {
+                for (at, _, painted) in &hit.painted {
+                    rows[*at] = painted.clone();
+                }
+            }
+            same_base
+        });
+        if !reused {
+            let mut painted: Vec<Painted> = Vec::new();
+            self.paint_matches(rows, banner, search, rect, screen, top, &mut painted);
+            FIND_HIGHLIGHT.with(|cache| {
+                *cache.borrow_mut() = Some(FindHighlight {
+                    inputs,
+                    query: search.query.clone(),
+                    painted,
+                });
+            });
+        }
+        if let Some(bar) = rows.first_mut() {
+            *bar = find_label_row(search, palette.foreground, palette.selection);
+        }
+    }
+
+    /// Overlays the visible matches onto `rows`, recording each changed row in `painted`.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_matches(
+        &self,
+        rows: &mut [Row],
+        banner: usize,
+        search: &Search,
+        rect: Rect,
+        screen: &crate::screen::Screen,
+        top: usize,
+        painted: &mut Vec<Painted>,
+    ) {
+        let palette = &self.palette;
         let end = top + rect.rows;
         // Matches are in reading order, so only the visible line window is walked: a long scrollback full of hits
         // does not cost a scan per frame.
@@ -188,8 +344,8 @@ impl App {
                 break;
             }
             let index = first + offset;
-            let Some(row) = rows.get_mut(self.strip_rows() + banner + rect.y0 + (found.line - top))
-            else {
+            let at = self.strip_rows() + banner + rect.y0 + (found.line - top);
+            let Some(row) = rows.get_mut(at) else {
                 continue;
             };
             // A live row is borrowed; only a scrollback line is decoded into the reused buffer.
@@ -219,23 +375,13 @@ impl App {
             };
             let run = text_run(col, &text, fg, Some(bg), false);
             let overlaid = Row::from(overlay(row, col, found.len, run));
+            // Matches come in reading order, so a row's hits are consecutive: its entry keeps the row as the paint
+            // found it and is refreshed with each further hit.
+            match painted.last_mut() {
+                Some(last) if last.0 == at => last.2 = overlaid.clone(),
+                _ => painted.push((at, row.clone(), overlaid.clone())),
+            }
             *row = overlaid;
-        }
-        let position = if search.matches.is_empty() {
-            String::from("0/0")
-        } else {
-            format!("{}/{}", search.current + 1, search.matches.len())
-        };
-        let case = if search.match_case { "[Aa]" } else { "Aa" };
-        let label = format!(" Find: {}  {position}  {case} ", search.query);
-        if let Some(bar) = rows.first_mut() {
-            *bar = Row::from(vec![text_run(
-                0,
-                &label,
-                palette.foreground,
-                Some(palette.selection),
-                false,
-            )]);
         }
     }
 

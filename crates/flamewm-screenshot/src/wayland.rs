@@ -490,9 +490,9 @@ fn receive<T>(
     // The compositor rewrites every byte of the frame on each copy, so a matching slot needs no
     // clearing. It is reused only when the compositor has released its buffer; otherwise it is
     // replaced, which costs the old allocation but never shows stale pixels.
-    let reusable = slot.as_ref().is_some_and(|cached| {
-        cached.key == key && client.busy_buffer != Some(cached.buffer.id())
-    });
+    let reusable = slot
+        .as_ref()
+        .is_some_and(|cached| cached.key == key && client.busy_buffer != Some(cached.buffer.id()));
     if !reusable {
         retire(slot, client);
         let file = temp_file(len as u64).map_err(ScreencopyError::Failed)?;

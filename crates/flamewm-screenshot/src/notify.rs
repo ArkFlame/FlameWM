@@ -298,7 +298,12 @@ mod tests {
         let wake = wake_call(":1.42").expect("valid wake call");
         assert!(is_shutdown_wake(&wake));
         assert!(!is_stop_action(&wake, 7));
-        assert!(!is_shutdown_wake(&signal(7, "stop", NOTIFY_NAME, "ActionInvoked")));
+        assert!(!is_shutdown_wake(&signal(
+            7,
+            "stop",
+            NOTIFY_NAME,
+            "ActionInvoked"
+        )));
     }
 
     #[test]
@@ -414,6 +419,9 @@ mod tests {
         assert!(is_dismissal(&closed(7, 2), 7));
         assert!(!is_dismissal(&closed(7, 3), 7)); // closed by CloseNotification
         assert!(!is_dismissal(&closed(8, 2), 7)); // another notification
-        assert!(!is_dismissal(&signal(7, "stop", NOTIFY_NAME, "ActionInvoked"), 7));
+        assert!(!is_dismissal(
+            &signal(7, "stop", NOTIFY_NAME, "ActionInvoked"),
+            7
+        ));
     }
 }

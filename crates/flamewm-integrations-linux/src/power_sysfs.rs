@@ -146,7 +146,11 @@ fn read_battery(reader: &mut AttrReader, dir: &Path) -> Option<Battery> {
     let percent = percent_in(reader);
     let state = state_of(reader.text("status"));
     let power_uw = reader.u64("power_now").filter(|value| *value > 0);
-    Some(Battery { percent, state, power_uw })
+    Some(Battery {
+        percent,
+        state,
+        power_uw,
+    })
 }
 
 /// Percentage from the first readable field: `capacity`, energy, charge, then `capacity_level`.

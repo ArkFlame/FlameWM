@@ -327,10 +327,7 @@ mod tests {
     #[test]
     fn unknown_slot_is_refused() {
         let mut book = SlotBook::new(1);
-        assert_eq!(
-            book.publish(5, &[], false),
-            Err(PublishError::UnknownSlot)
-        );
+        assert_eq!(book.publish(5, &[], false), Err(PublishError::UnknownSlot));
         assert_eq!(book.render_target(), Some(0));
     }
 }

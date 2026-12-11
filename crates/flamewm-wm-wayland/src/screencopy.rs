@@ -322,6 +322,12 @@ fn live_pending<T>(pending: Vec<T>, is_alive: impl Fn(&T) -> bool) -> Vec<T> {
     pending.into_iter().filter(|item| is_alive(item)).collect()
 }
 
+/// Drops queued copies whose frame died (client destroyed it or disconnected), keeping order. The
+/// render path calls this before any readback, so a group of dead frames costs no GPU work.
+pub fn live_copies(pending: Vec<PendingCopy>) -> Vec<PendingCopy> {
+    live_pending(pending, |copy: &PendingCopy| copy.frame.is_alive())
+}
+
 /// Per-frame user data: whether `copy` has already been used, whether a `failed` event has been
 /// sent (or is due), and the size announced to the client, which the copied buffer must match.
 pub struct FrameData {
@@ -969,9 +975,7 @@ mod tests {
             .publish("DP-1", 1, test_buffer("b"), &[])
             .expect("publish b");
         assert!(
-            export
-                .publish("DP-1", 0, test_buffer("c"), &[])
-                .is_err(),
+            export.publish("DP-1", 0, test_buffer("c"), &[]).is_err(),
             "slot 0 is leased by the consumer"
         );
         export.release(held);

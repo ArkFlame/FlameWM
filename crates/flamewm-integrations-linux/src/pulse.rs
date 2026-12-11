@@ -1004,17 +1004,32 @@ fn apply_patch(
             endpoint.is_default = endpoint.name == cache.default_sink_name;
             endpoint
         });
-        upsert(&mut cache.sinks, id, entry, |endpoint: &AudioEndpointSnapshot| endpoint.id);
+        upsert(
+            &mut cache.sinks,
+            id,
+            entry,
+            |endpoint: &AudioEndpointSnapshot| endpoint.id,
+        );
     }
     for (id, entry) in sources {
         let entry = entry.map(|mut endpoint| {
             endpoint.is_default = endpoint.name == cache.default_source_name;
             endpoint
         });
-        upsert(&mut cache.sources, id, entry, |endpoint: &AudioEndpointSnapshot| endpoint.id);
+        upsert(
+            &mut cache.sources,
+            id,
+            entry,
+            |endpoint: &AudioEndpointSnapshot| endpoint.id,
+        );
     }
     for (id, entry) in streams {
-        upsert(&mut cache.streams, id, entry, |stream: &AudioStreamSnapshot| stream.id);
+        upsert(
+            &mut cache.streams,
+            id,
+            entry,
+            |stream: &AudioStreamSnapshot| stream.id,
+        );
     }
 }
 
