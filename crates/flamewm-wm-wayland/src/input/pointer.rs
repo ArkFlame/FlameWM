@@ -1041,10 +1041,11 @@ impl State {
     fn relative_deliverable(&self, surface: &WlSurface) -> bool {
         // An unmanaged or layer surface is never focus-gated (`relative_focus_allowed`), so only its
         // liveness decides. Skipping the keyboard-ownership read saves its window scans per report.
-        if self.window_for_surface_cached(surface).is_none() {
+        let window = self.window_for_surface_cached(surface);
+        if window.is_none() {
             return surface.is_alive();
         }
-        let keyboard_owner = self.constraint_focus_allowed(surface);
+        let keyboard_owner = self.constraint_focus_allowed_for(surface, window);
         relative_deliverable_for(surface.is_alive(), true, keyboard_owner)
     }
 

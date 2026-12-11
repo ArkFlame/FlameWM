@@ -205,14 +205,24 @@ impl State {
     /// while the pointer is over them.
     /// Kill switch off restores the pre-0118aaa62 rule: constraints are not focus-gated.
     pub(crate) fn constraint_focus_allowed(&self, surface: &WlSurface) -> bool {
+        self.constraint_focus_allowed_for(surface, self.window_for_surface_cached(surface))
+    }
+
+    /// `constraint_focus_allowed` for a caller that already looked up the surface's managed window
+    /// (`window`, from `window_for_surface_cached`), so the per-report relative path does one lookup.
+    pub(crate) fn constraint_focus_allowed_for(
+        &self,
+        surface: &WlSurface,
+        window: Option<WindowId>,
+    ) -> bool {
         if constraint_blocked_by_switcher(self.switcher_active, clamp_enabled()) {
             return false;
         }
         if !clamp_enabled() {
             return true;
         }
-        // One lookup answers both "is this a managed window" and "does it hold focus".
-        match self.window_for_surface_cached(surface) {
+        // The lookup answers both "is this a managed window" and "does it hold focus".
+        match window {
             None => true,
             Some(window) => Some(window) == self.focused && self.keyboard_on(surface),
         }
