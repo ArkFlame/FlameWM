@@ -84,6 +84,18 @@ pub fn mono_fonts() -> Vec<String> {
     vec![DEFAULT_FONT_FAMILY.to_owned()]
 }
 
+/// Starts the fontconfig scan without waiting for it. Called at app start so the picker usually opens with the
+/// full list already published.
+pub fn prewarm_mono_fonts() {
+    start_font_scan();
+}
+
+/// True once the background scan has published the full list. One atomic load; safe to poll every frame.
+#[must_use]
+pub fn mono_fonts_ready() -> bool {
+    MONO_FAMILIES.get().is_some()
+}
+
 static MONO_FAMILIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 static MONO_SCAN_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -191,6 +203,8 @@ pub struct SettingsView {
     /// Working copy of the user theme being edited. Its palette is the live preview.
     pub edit: Option<Theme>,
     pub message: String,
+    /// The font list is the full scan, not the loading placeholder. `poll_fonts` clears the wait once.
+    fonts_settled: bool,
 }
 
 impl Default for SettingsView {
@@ -212,6 +226,7 @@ impl SettingsView {
             mode: Mode::Browse,
             edit: None,
             message: String::new(),
+            fonts_settled: false,
         }
     }
 
@@ -225,10 +240,27 @@ impl SettingsView {
             .position(|font| *font == config.font_family)
             .unwrap_or(0);
         view.fonts = fonts;
+        view.fonts_settled = mono_fonts_ready();
         view.opacity_selected = (0..OPACITY_COUNT)
             .position(|index| opacity_at(index) == config.background_opacity)
             .unwrap_or(0);
         view
+    }
+
+    /// Swaps in the full font list once the background scan publishes it, and highlights `current_family`.
+    /// Returns true when the list changed. After it settles this is one bool check, so the caller may run it every frame.
+    pub fn poll_fonts(&mut self, current_family: &str) -> bool {
+        if self.fonts_settled || !mono_fonts_ready() {
+            return false;
+        }
+        self.fonts_settled = true;
+        let fonts = mono_fonts();
+        self.font_selected = fonts
+            .iter()
+            .position(|font| font == current_family)
+            .unwrap_or(0);
+        self.fonts = fonts;
+        true
     }
 
     /// Palette the view should preview while editing, if any.
@@ -568,7 +600,14 @@ impl SettingsView {
                 }
             }
             Tab::Font => {
-                if self.fonts.is_empty() {
+                if !self.fonts_settled {
+                    out.push(line(
+                        " Scanning monospace fonts (fc-list)...".into(),
+                        muted,
+                        None,
+                        false,
+                    ));
+                } else if self.fonts.len() <= 1 {
                     out.push(line(
                         " No monospace fonts found (fc-list)".into(),
                         muted,

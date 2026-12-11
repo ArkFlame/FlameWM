@@ -75,7 +75,8 @@ thread_local! {
     static MEASURE_HOOK: std::cell::Cell<Option<MeasureFn<'static>>> =
         const { std::cell::Cell::new(None) };
     /// Identity of the scoped measure installed on this thread; `None` when none is installed.
-    static MEASURE_SCOPE: std::cell::Cell<Option<MeasureSource>> = const { std::cell::Cell::new(None) };
+    static MEASURE_SCOPE: std::cell::Cell<Option<MeasureSource>> =
+        const { std::cell::Cell::new(None) };
     /// Source of fresh tokens. A token is never handed out twice on a thread: it names one install.
     static NEXT_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
@@ -106,7 +107,11 @@ pub fn with_measure_epoch<R>(epoch: u64, measure: MeasureFn<'_>, f: impl FnOnce(
     install_measure(measure, MeasureSource::Epoch(epoch), f)
 }
 
-fn install_measure<R>(measure: MeasureFn<'_>, source: MeasureSource, f: impl FnOnce() -> R) -> R {
+fn install_measure<R>(
+    measure: MeasureFn<'_>,
+    source: MeasureSource,
+    f: impl FnOnce() -> R,
+) -> R {
     struct Restore(Option<MeasureFn<'static>>, Option<MeasureSource>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1034,7 +1039,9 @@ mod tests {
     #[test]
     fn same_measure_epoch_hits_across_installs() {
         clear_layout_cache();
-        let fake = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
+        let fake = |text: &str, size: f32, _weight: u16| {
+            text.chars().count() as f32 * size * 0.5
+        };
         assert_eq!(epoch_probe_layout(7, &fake), 1);
         assert_eq!(epoch_probe_layout(7, &fake), 0);
     }
@@ -1043,7 +1050,9 @@ mod tests {
     #[test]
     fn different_measure_epoch_misses() {
         clear_layout_cache();
-        let fake = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
+        let fake = |text: &str, size: f32, _weight: u16| {
+            text.chars().count() as f32 * size * 0.5
+        };
         assert_eq!(epoch_probe_layout(7, &fake), 1);
         assert_eq!(epoch_probe_layout(8, &fake), 1);
         assert_eq!(epoch_probe_layout(7, &fake), 0);
@@ -1053,7 +1062,9 @@ mod tests {
     #[test]
     fn epoch_and_install_token_keys_do_not_alias() {
         clear_layout_cache();
-        let fake = |text: &str, size: f32, _weight: u16| text.chars().count() as f32 * size * 0.5;
+        let fake = |text: &str, size: f32, _weight: u16| {
+            text.chars().count() as f32 * size * 0.5
+        };
         assert_eq!(epoch_probe_layout(1, &fake), 1);
         let before = layout_pass_count();
         with_measure(&fake, || {
