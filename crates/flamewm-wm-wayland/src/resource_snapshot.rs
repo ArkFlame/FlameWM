@@ -1,0 +1,290 @@
+//! Builds authoritative resource snapshots from borrowed compositor facts.
+
+use flamewm_api::resource_mailbox::Mailbox;
+use flamewm_api::resource_policy::{
+    App, Fact, MAX_IDENTITY_BYTES, MAX_SNAPSHOT_ITEMS, MemberSafety, Output, OutputId, Rect,
+    SessionId, UnitId, Window, WindowKind, WindowResourceSnapshot,
+};
+
+/// Borrowed session facts supplied by the compositor.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionView<'a> {
+    /// Session epoch identity.
+    pub id: &'a str,
+    /// Whether resource control is enabled.
+    pub enabled: bool,
+    /// Whether the session seat is active.
+    pub seat_active: Fact,
+    /// Whether the session is locked.
+    pub locked: Fact,
+}
+
+/// Borrowed output facts supplied by the compositor.
+#[derive(Clone, Copy, Debug)]
+pub struct OutputView<'a> {
+    /// Output identity.
+    pub name: &'a str,
+    /// Whether the output is powered.
+    pub powered: Fact,
+    /// Global logical bounds when proven.
+    pub bounds: Option<Rect>,
+}
+
+/// Borrowed window facts supplied by the compositor.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowView {
+    /// Whether the window is mapped.
+    pub mapped: Fact,
+    /// Whether the window's workspace is shown and it is not minimized.
+    pub workspace_visible: Fact,
+    /// Whether another window covers this window.
+    pub occluded: Fact,
+    /// Whether the window has keyboard focus.
+    pub focused: Fact,
+    /// Authoritative fullscreen state.
+    pub fullscreen: WindowKind,
+    /// Committed logical geometry when proven.
+    pub bounds: Option<Rect>,
+    /// Index into the outputs slice of the output holding the window.
+    pub output: Option<usize>,
+}
+
+/// Borrowed verified resource unit identity.
+#[derive(Clone, Copy, Debug)]
+pub struct UnitView<'a> {
+    /// Resource manager identity.
+    pub manager: &'a str,
+    /// Manager-specific unit name.
+    pub unit: &'a str,
+    /// Verified cgroup identity.
+    pub cgroup_identity: &'a str,
+    /// Unit reuse generation.
+    pub generation: u64,
+}
+
+/// Borrowed app membership facts with its complete window inventory.
+#[derive(Clone, Copy, Debug)]
+pub struct AppView<'a> {
+    /// Verified unit identity, or none when unproven.
+    pub unit: Option<UnitView<'a>>,
+    /// Safety of the represented membership.
+    pub safety: MemberSafety,
+    /// Whether the unit is excluded from control.
+    pub excluded: bool,
+    /// Whether fullscreen boost is disabled for this app.
+    pub fullscreen_opt_out: bool,
+    /// Complete window inventory for this app.
+    pub windows: &'a [WindowView],
+}
+
+/// Reasons a complete snapshot cannot be produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotError {
+    /// A session or output identity is empty or exceeds the identity bound.
+    InvalidIdentity,
+    /// Outputs, apps or windows exceed the snapshot bound.
+    TooManyItems,
+    /// The generation counter cannot advance.
+    GenerationExhausted,
+}
+
+/// Builds snapshots with monotonic generations and posts only changed ones.
+#[derive(Debug, Default)]
+pub struct ResourceSnapshotBuilder {
+    /// Highest generation issued by this builder.
+    issued: u64,
+    /// Most recently built snapshot, used for change detection.
+    last: Option<WindowResourceSnapshot>,
+    /// Generation of the most recently posted snapshot.
+    emitted: Option<u64>,
+}
+
+impl ResourceSnapshotBuilder {
+    /// Creates a builder that has issued no generation.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds a complete snapshot; the generation advances only when facts change.
+    pub fn build(
+        &mut self,
+        session: SessionView<'_>,
+        outputs: Option<&[OutputView<'_>]>,
+        apps: &[AppView<'_>],
+    ) -> Result<WindowResourceSnapshot, SnapshotError> {
+        let window_count = apps
+            .iter()
+            .fold(0_usize, |count, app| count.saturating_add(app.windows.len()));
+        if apps.len() > MAX_SNAPSHOT_ITEMS
+            || window_count > MAX_SNAPSHOT_ITEMS
+            || outputs.is_some_and(|views| views.len() > MAX_SNAPSHOT_ITEMS)
+        {
+            return Err(SnapshotError::TooManyItems);
+        }
+        let views = outputs.unwrap_or_default();
+        let mut snapshot = WindowResourceSnapshot {
+            session: SessionId(identity(session.id).ok_or(SnapshotError::InvalidIdentity)?),
+            generation: 0,
+            enabled: session.enabled,
+            seat_active: session.seat_active,
+            locked: session.locked,
+            outputs: outputs
+                .map(|list| list.iter().map(output_facts).collect::<Result<Vec<_>, _>>())
+                .transpose()?,
+            apps: apps.iter().map(|app| app_facts(app, views)).collect(),
+        };
+        snapshot.generation = match &self.last {
+            Some(previous) if same_facts(previous, &snapshot) => previous.generation,
+            _ => {
+                let next = self
+                    .issued
+                    .checked_add(1)
+                    .ok_or(SnapshotError::GenerationExhausted)?;
+                self.issued = next;
+                next
+            }
+        };
+        self.last = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// Posts the snapshot as the latest value unless a newer or equal generation was posted.
+    #[must_use]
+    pub fn emit<U>(
+        &mut self,
+        snapshot: WindowResourceSnapshot,
+        mailbox: &Mailbox<WindowResourceSnapshot, U>,
+    ) -> bool {
+        if self
+            .emitted
+            .is_some_and(|posted| snapshot.generation <= posted)
+        {
+            return false;
+        }
+        self.emitted = Some(snapshot.generation);
+        mailbox.post_latest(snapshot);
+        true
+    }
+}
+
+fn identity(value: &str) -> Option<String> {
+    (!value.is_empty() && value.len() <= MAX_IDENTITY_BYTES).then(|| value.to_owned())
+}
+
+fn output_facts(view: &OutputView<'_>) -> Result<Output, SnapshotError> {
+    Ok(Output {
+        id: OutputId(identity(view.name).ok_or(SnapshotError::InvalidIdentity)?),
+        powered: view.powered,
+        bounds: view.bounds,
+    })
+}
+
+fn unit_facts(view: UnitView<'_>) -> Option<UnitId> {
+    Some(UnitId {
+        manager: identity(view.manager)?,
+        unit: identity(view.unit)?,
+        cgroup_identity: identity(view.cgroup_identity)?,
+        generation: view.generation,
+    })
+}
+
+fn app_facts(app: &AppView<'_>, outputs: &[OutputView<'_>]) -> App {
+    let unit = app.unit.and_then(unit_facts);
+    let safety = if unit.is_none() && app.safety == MemberSafety::Eligible {
+        MemberSafety::Untouchable
+    } else {
+        app.safety
+    };
+    App {
+        unit,
+        safety,
+        excluded: app.excluded,
+        fullscreen_opt_out: app.fullscreen_opt_out,
+        windows: app
+            .windows
+            .iter()
+            .map(|window| window_facts(window, outputs))
+            .collect(),
+    }
+}
+
+fn window_facts(view: &WindowView, outputs: &[OutputView<'_>]) -> Window {
+    let area = view
+        .output
+        .and_then(|index| outputs.get(index))
+        .and_then(|output| output.bounds);
+    let kind = match (view.fullscreen, view.bounds, area) {
+        (WindowKind::Fullscreen, Some(bounds), Some(area)) if covers(bounds, area) => {
+            WindowKind::Fullscreen
+        }
+        (WindowKind::Fullscreen, Some(_), Some(_)) => WindowKind::Other,
+        (WindowKind::Fullscreen, _, _) => WindowKind::Unknown,
+        (kind, _, _) => kind,
+    };
+    let visible = match (view.workspace_visible, view.occluded) {
+        (Fact::No, _) | (_, Fact::Yes) => Fact::No,
+        (Fact::Yes, Fact::No) => Fact::Yes,
+        _ => Fact::Unknown,
+    };
+    Window {
+        mapped: view.mapped,
+        visible,
+        focused: view.focused,
+        kind,
+        bounds: view.bounds,
+    }
+}
+
+/// Whether `outer` contains all of the non-empty rectangle `inner`.
+fn covers(outer: Rect, inner: Rect) -> bool {
+    outer.width > 0
+        && outer.height > 0
+        && inner.width > 0
+        && inner.height > 0
+        && i64::from(outer.x) <= i64::from(inner.x)
+        && i64::from(outer.y) <= i64::from(inner.y)
+        && i64::from(outer.x) + i64::from(outer.width)
+            >= i64::from(inner.x) + i64::from(inner.width)
+        && i64::from(outer.y) + i64::from(outer.height)
+            >= i64::from(inner.y) + i64::from(inner.height)
+}
+
+/// Compares every field except the generation.
+fn same_facts(a: &WindowResourceSnapshot, b: &WindowResourceSnapshot) -> bool {
+    a.session == b.session
+        && a.enabled == b.enabled
+        && a.seat_active == b.seat_active
+        && a.locked == b.locked
+        && same_outputs(a.outputs.as_deref(), b.outputs.as_deref())
+        && a.apps.len() == b.apps.len()
+        && a.apps.iter().zip(&b.apps).all(|(x, y)| same_app(x, y))
+}
+
+fn same_outputs(a: Option<&[Output]>, b: Option<&[Output]>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            x.len() == y.len()
+                && x.iter().zip(y).all(|(p, q)| {
+                    p.id == q.id && p.powered == q.powered && p.bounds == q.bounds
+                })
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn same_app(a: &App, b: &App) -> bool {
+    a.unit == b.unit
+        && a.safety == b.safety
+        && a.excluded == b.excluded
+        && a.fullscreen_opt_out == b.fullscreen_opt_out
+        && a.windows.len() == b.windows.len()
+        && a.windows.iter().zip(&b.windows).all(|(p, q)| {
+            p.mapped == q.mapped
+                && p.visible == q.visible
+                && p.focused == q.focused
+                && p.kind == q.kind
+                && p.bounds == q.bounds
+        })
+}

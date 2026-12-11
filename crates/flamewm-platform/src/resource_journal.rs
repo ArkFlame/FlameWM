@@ -7,10 +7,36 @@ use rustix::fs::{self, AtFlags, FlockOperation, Mode, OFlags};
 
 use crate::resource_lease::{self, MAX_LEASE_LINE_BYTES, MAX_LEASES};
 
-const HEADER: &str = "flamewm-resource-leases v1";
-const MAX_BYTES: usize = HEADER.len() + 1 + MAX_LEASES * (MAX_LEASE_LINE_BYTES + 1);
+const HEADER: &str = "flamewm-resource-leases v2";
+const LEGACY_HEADER: &str = "flamewm-resource-leases v1";
+const BOOT_PREFIX: &str = "boot ";
+/// Longest accepted boot identity; a kernel boot UUID is 36 bytes.
+const MAX_BOOT_ID_BYTES: usize = 64;
+const MAX_BYTES: usize = HEADER.len()
+    + 1
+    + BOOT_PREFIX.len()
+    + MAX_BOOT_ID_BYTES
+    + 1
+    + MAX_LEASES * (MAX_LEASE_LINE_BYTES + 1);
 const SNAPSHOT: &str = "leases.v1";
 const TEMP: &str = "leases.v1.tmp";
+
+fn valid_boot_id(boot_id: &str) -> bool {
+    !boot_id.is_empty()
+        && boot_id.len() <= MAX_BOOT_ID_BYTES
+        && boot_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// A validated journal snapshot and the boot identity it was written under.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Writer boot identity. `None` for legacy or unstamped snapshots, which are never restored.
+    pub boot_id: Option<String>,
+    /// Validated, bounded lease records in journal order.
+    pub records: Vec<String>,
+}
 
 fn validate_records(lines: &[String], kind: io::ErrorKind) -> io::Result<()> {
     if lines.len() > MAX_LEASES {
@@ -124,11 +150,17 @@ impl Journal {
 }
 
 impl LockGuard<'_> {
-    /// Atomically replaces the snapshot with bounded newline-delimited records.
+    /// Atomically replaces the snapshot with bounded newline-delimited records stamped with `boot_id`.
     ///
     /// # Errors
-    /// Returns an error for invalid records or a failed filesystem operation.
-    pub fn write(&self, lines: &[String]) -> io::Result<()> {
+    /// Returns an error for an invalid boot identity, invalid records or a failed filesystem operation.
+    pub fn write(&self, boot_id: &str, lines: &[String]) -> io::Result<()> {
+        if !valid_boot_id(boot_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid boot identity",
+            ));
+        }
         validate_records(lines, io::ErrorKind::InvalidInput)?;
         match fs::unlinkat(&self.journal.dir, TEMP, AtFlags::empty()) {
             Ok(()) | Err(rustix::io::Errno::NOENT) => {}
@@ -154,6 +186,9 @@ impl LockGuard<'_> {
             }
             file.write_all(HEADER.as_bytes())?;
             file.write_all(b"\n")?;
+            file.write_all(BOOT_PREFIX.as_bytes())?;
+            file.write_all(boot_id.as_bytes())?;
+            file.write_all(b"\n")?;
             for line in lines {
                 file.write_all(line.as_bytes())?;
                 file.write_all(b"\n")?;
@@ -169,11 +204,13 @@ impl LockGuard<'_> {
         result
     }
 
-    /// Reads and validates the bounded snapshot, or returns no records if absent.
+    /// Reads and validates the bounded snapshot, or returns an empty snapshot if absent.
+    ///
+    /// A `v1` snapshot or a `v2` snapshot without a boot line yields `boot_id: None`.
     ///
     /// # Errors
     /// Returns an error for an insecure or invalid snapshot or a failed read.
-    pub fn read(&self) -> io::Result<Vec<String>> {
+    pub fn read(&self) -> io::Result<Snapshot> {
         let fd = match fs::openat(
             &self.journal.dir,
             SNAPSHOT,
@@ -181,7 +218,7 @@ impl LockGuard<'_> {
             Mode::empty(),
         ) {
             Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return Ok(Vec::new()),
+            Err(rustix::io::Errno::NOENT) => return Ok(Snapshot::default()),
             Err(error) => return Err(error.into()),
         };
         let stat = fs::fstat(&fd)?;
@@ -205,16 +242,34 @@ impl LockGuard<'_> {
                 "invalid journal contents",
             ));
         }
-        let mut records = data.split_terminator('\n');
-        if records.next() != Some(HEADER) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unknown journal schema version",
-            ));
-        }
-        let lines: Vec<String> = records.map(str::to_owned).collect();
-        validate_records(&lines, io::ErrorKind::InvalidData)?;
-        Ok(lines)
+        let mut lines = data.split_terminator('\n');
+        let boot_id = match lines.next() {
+            Some(LEGACY_HEADER) => None,
+            Some(HEADER) => {
+                match lines.clone().next().and_then(|line| line.strip_prefix(BOOT_PREFIX)) {
+                    Some(boot_id) => {
+                        if !valid_boot_id(boot_id) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid journal boot identity",
+                            ));
+                        }
+                        lines.next();
+                        Some(boot_id.to_owned())
+                    }
+                    None => None,
+                }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unknown journal schema version",
+                ));
+            }
+        };
+        let records: Vec<String> = lines.map(str::to_owned).collect();
+        validate_records(&records, io::ErrorKind::InvalidData)?;
+        Ok(Snapshot { boot_id, records })
     }
 
     /// Removes the snapshot and persists the directory update.

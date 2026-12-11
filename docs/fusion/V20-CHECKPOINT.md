@@ -22,3 +22,4 @@
 - packaging/systemd/user/flamewm-resource-worker@.service exists but is NOT SAFE TO SHIP: the session binary has no worker/recovery mode dispatch (would start a normal session). Do not wire into packaging until the dispatch + recovery sweep land.
 - BLOCKED/open: systemd backend implementation (split: trait submit/poll, resource_systemd.rs codec), worker coordinator (needs mailbox + FactSource), settings bounds/UI, control status hunks, wayland/x11 emit hunks (sender decision: Mailbox in flamewm-api), consolidation.
 - Nothing built or tested. Local commit 2aaa31c09 is slice 1; later slices uncommitted.
+- PUSH BLOCKER: .githooks/pre-push runs 'cargo fmt --all --check' and python3 tools/architecture_guard.py; both are forbidden in the source-only phase (python3 also by user rule). Commits stay local: 2aaa31c09, 836ee17a9 + manifest commit.

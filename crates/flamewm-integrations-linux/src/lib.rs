@@ -43,14 +43,15 @@ pub mod portal_file_chooser;
 pub mod power;
 pub mod power_profiles;
 pub mod power_sysfs;
-#[cfg(feature = "pulse-audio")]
 pub mod process_identity;
 pub mod pulse;
 pub mod realtime;
 pub mod removable_mounts;
 pub mod resource_backend;
 pub mod resource_conflicts;
+pub mod resource_facts;
 pub mod resource_systemd;
+pub mod resource_systemd_backend;
 pub mod sender_pin;
 pub mod themes;
 

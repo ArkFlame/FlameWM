@@ -12,6 +12,7 @@ pub mod panel;
 pub mod product;
 pub mod resource_journal;
 pub mod resource_lease;
+pub mod resource_recovery;
 pub mod scale;
 pub mod services;
 pub mod settings;

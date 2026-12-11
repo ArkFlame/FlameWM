@@ -1,8 +1,4 @@
-//! Game mode: one pure decision for "a fullscreen window holds focus".
-//!
-//! The shell feeds the decision from its own snapshot (the same `focused` and fullscreen facts
-//! the WM publishes on the control channel). The helper keeps only the last decision, so every
-//! consumer reads one answer and no second fullscreen detector exists.
+//! Thin derived view of the last fullscreen-presentation decision; `observe` is the policy feed.
 
 /// Whether the desktop is in game mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -54,6 +54,14 @@ pub struct OwnedUnit {
 }
 
 impl OwnedUnit {
+    /// Records a scope this backend just created and read back.
+    pub(crate) fn new(unit: UnitId, control_group: String) -> Self {
+        Self {
+            unit,
+            control_group,
+        }
+    }
+
     /// Returns the name recorded at creation.
     pub fn unit(&self) -> &UnitId {
         &self.unit

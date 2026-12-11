@@ -32,6 +32,7 @@ pub mod resource_mailbox;
 pub mod resource_policy;
 pub mod resource_sampler;
 pub mod resource_status;
+pub mod resource_worker;
 pub mod rules;
 pub mod safe_config;
 pub mod session;

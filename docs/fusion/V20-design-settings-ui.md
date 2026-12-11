@@ -212,3 +212,52 @@ both WM reconciliation paths, API status fields and producer, complete
 versioned read/subscribe wiring, and settings-core and UI row hunks. None of
 the candidate Rust was compiled or tested. This document is still not the
 requested ready-to-apply end-to-end design.
+
+## Exclusions editor hunks (UNBUILT, UNTESTED)
+
+Status: `crates/flamewm-settings/src/exclusions_editor.rs` is written but NOT
+declared in the module tree yet, so it is not compiled. Bounds come from
+`flamewm-platform/src/settings/slots.rs:202-223`: at most 64 ids, each at most
+128 bytes, ids valid per `is_valid_dock_app_id` (`slots.rs:259`). The typed
+buffer is capped at `EXCLUSIONS_MAX_CHARS = 64 * 129 - 1`. Enter trims and drops
+empty entries, joins with commas and calls `apply_text("gameModeExclusions", ..)`.
+The platform slot is the single validator (duplicates, count, length, charset);
+its message is shown inline. Empty clears the list.
+
+The file owns `ExclusionsDraft`, `exclusions_text`, `apply_exclusions_draft` and
+`sync_exclusions`. It mirrors `api_key_text` / `apply_api_key_draft` /
+`sync_api_key` (`app_impl_2.rs:266-336`).
+
+Hunks for the reserved files (not applied by the editor agent):
+
+1. `crates/flamewm-settings/src/lib.rs`, module list, between `mod dock_page;`
+   and `mod hotkeys;`:
+   `mod exclusions_editor;`
+2. `crates/flamewm-settings/src/lib.rs`, struct, after `api_key_draft` (line ~145):
+   `exclusions_draft: Option<exclusions_editor::ExclusionsDraft>,`
+3. `crates/flamewm-settings/src/app_impl_1.rs`, constructor (line ~89), next to
+   `api_key_draft: None,`: `exclusions_draft: None,`
+4. `crates/flamewm-settings/src/app_impl_1.rs`, key routing (line ~212), after the
+   `api_key_draft` branch:
+   `if event.action == KEYBOARD_INPUT_ACTION && self.exclusions_draft.is_some() { self.exclusions_text(event.text.as_deref().unwrap_or_default()); return self.settle(document); }`
+5. `crates/flamewm-settings/src/app_impl_1.rs`, `keyboard_captured` (line ~636): add
+   `|| self.exclusions_draft.is_some()`.
+6. `crates/flamewm-settings/src/app_impl_1.rs`, reset block (line ~1276): add
+   `ExclusionsFocus` to the matches that keep the draft, and clear
+   `exclusions_draft` for any other control, using the same shape as the
+   `api_key_draft` block.
+7. `crates/flamewm-settings/src/actions.rs` (reserved; apply after the toggle-row
+   agent finishes): add variant `ExclusionsFocus` to `SettingsAction` and map the
+   page's field control id to it in `parse_action`.
+8. `crates/flamewm-settings/src/app_impl_1.rs`, dispatch arm next to
+   `SettingsAction::ApiKeyFocus` (line ~1337):
+   `SettingsAction::ExclusionsFocus => { if self.exclusions_draft.is_none() { let buffer = self.text_setting("gameModeExclusions").unwrap_or_default(); self.exclusions_draft = Some(exclusions_editor::ExclusionsDraft { buffer, error: None }); } }`
+9. `crates/flamewm-settings/src/app_impl_3.rs` (reserved; Performance page
+   projection): call `self.sync_exclusions(document)?;` in the page projection, and
+   add document nodes `game-mode-exclusions` (focusable text field wired to
+   `ExclusionsFocus`) and `game-mode-exclusions-error` (text) in the Performance
+   page definition. The node-building location was not inspected in this pass;
+   find it with `rg -n "game-mode|gameMode" crates/flamewm-settings/src` first.
+10. No change to `flamewm-platform`: the platform slot already validates on write.
+
+Items 2-9 are not applied. No build or test was run.

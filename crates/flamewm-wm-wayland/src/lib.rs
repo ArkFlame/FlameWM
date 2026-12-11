@@ -11,5 +11,6 @@ pub mod lock_global;
 pub mod output_power;
 /// Pure policy for the external protocols (toplevel listing, gamma ramps).
 pub mod protocols;
+pub mod resource_snapshot;
 /// Pure xdg parent placement and transient close ordering (unit-tested without a compositor).
 pub mod transient;
