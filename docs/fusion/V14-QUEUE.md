@@ -95,3 +95,8 @@ capture.rs stale resync re-stamps when cursor Hidden (stale_resync_restamp + 2 t
 
 ## Scanout reasons / cursor fit (a517a24b9402186bc) UNBUILT
 drm/mod.rs scanout_eligible checks fullscreen first (not_fullscreen truthful, +test); cursor_plane.rs verdict_for_image + log_software_reason_once (+tests), NOT WIRED: device cursor max_size computed only in drm/outputs.rs:756-771, needs storing on state.cursors then call at cursor-only plan site (mod.rs ~2231). frame_flags comments corrected: ALLOW_OVERLAY_PLANE_SCANOUT cleared on every frame (flag unchanged; decision open).
+
+## Fullscreen-request record (ab3582699863d6071) UNBUILT
+Managed.fullscreen_requested sticky, asked_fullscreen(), note_fullscreen_requested; handlers.rs set_fullscreen_requested marks on client request, set_fullscreen_id saves/restores so compositor toggles never set it; keyboard.rs reads it. OPEN: state/mod.rs:1461 output-return re-request calls set_fullscreen_requested(on=true) and could flag a compositor-toggled window; model.remove on unmap not traced; shortcuts_inhibited still hardcoded false.
+## VT/lock capture release (a8f0eed19f9872524) UNBUILT
+drm/events.rs: drop_capture_for_pause on Pause, refresh_capture on Resume/Activate; session_lock.rs lock() calls capture_owner_transition; focus.rs pin_focus_to_lock runs on_keyboard_focus_changed + capture_owner_transition. output_power: no edit needed (pending/in_flight intact when paused, every Apply reaches finish_apply). Trade-off: pause clears hidden-cursor owner, so a game regains hide only after resending its cursor. CHECK borrow in focus.rs.
