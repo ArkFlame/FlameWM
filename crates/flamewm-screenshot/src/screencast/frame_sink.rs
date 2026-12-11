@@ -327,6 +327,14 @@ pub fn feed_one<S: FrameSource + ?Sized>(
     negotiate(&[FrameFormat::ShmRgba8], sink.format_offer())
         .ok_or(FeedError::Sink(SinkError::NoCommonFormat))?;
     let image: Image = source.next_frame().map_err(FeedError::Source)?;
+    let outcome = offer_shm(&image, sink);
+    // `FrameRef` borrows `image` only for the call above, so the buffer is free to go back now.
+    source.recycle(image);
+    outcome
+}
+
+/// Lends one captured RGBA8 frame to `sink` for the duration of `accept`.
+fn offer_shm(image: &Image, sink: &mut dyn FrameSink) -> Result<(), FeedError> {
     let stride = image
         .width
         .checked_mul(4)

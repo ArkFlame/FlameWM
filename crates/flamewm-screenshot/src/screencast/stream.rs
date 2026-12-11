@@ -377,6 +377,13 @@ impl StreamTable {
     }
 }
 
+/// A table that is dropped stops its streams, so no `PipeWire` stream outlives its owner.
+impl Drop for StreamTable {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
