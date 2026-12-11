@@ -1,7 +1,8 @@
 # V19: notification image decode wake fd (design)
 
-Status: design only. No code edited. The service accessor does not exist yet, so the
-shell registration below is documented, not implemented (per the unit brief).
+Status: implemented, UNBUILT, UNTESTED. The worker wake pair, accessors, shell registration
+(`startup.rs`) and host forwards are in the working tree, uncommitted. Nothing has been compiled or
+run; the verification list at the end is still open.
 
 ## Current behaviour (what polls today)
 

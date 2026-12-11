@@ -1,5 +1,8 @@
 //! Notification image hint validation, decoding and icon downscaling.
 
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Weak, mpsc};
 
 use dbus::arg::{ArgType, Iter};
@@ -124,9 +127,61 @@ pub(super) struct ImageWorker {
     // results arrive in this order and each consumed result pops the front. Empty exactly when
     // `pending` is empty.
     submitted: VecDeque<Instant>,
+    // Wake pair. The decode thread writes one byte after each finished result is sent, so the
+    // reactor reads the fd instead of polling. Created once per worker, not per thread: a respawned
+    // thread writes to a clone of the same writer, so the registered reader stays valid.
+    wake_reader: Option<UnixStream>,
+    wake_writer: Option<UnixStream>,
 }
 
 impl ImageWorker {
+    /// Builds the worker with its wake pair already open, so the shell can register the reader
+    /// at startup, before the first decode is submitted.
+    pub(super) fn new() -> Self {
+        let mut worker = Self::default();
+        worker.ensure_wake();
+        worker
+    }
+
+    /// Opens the wake pair if it is missing. Both ends are nonblocking; `UnixStream::pair` and
+    /// `try_clone` set close-on-exec on Linux. A failed pair leaves the ramped poll as the fallback.
+    fn ensure_wake(&mut self) {
+        if self.wake_reader.is_some() {
+            return;
+        }
+        let Ok((reader, writer)) = UnixStream::pair() else {
+            return;
+        };
+        if reader.set_nonblocking(true).is_err() || writer.set_nonblocking(true).is_err() {
+            return;
+        }
+        self.wake_reader = Some(reader);
+        self.wake_writer = Some(writer);
+    }
+
+    /// Raw fd readable once per finished decode. `None` when the pair could not be created.
+    pub(super) fn wake_fd(&self) -> Option<RawFd> {
+        self.wake_reader.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    /// Reads every pending wake byte until `WouldBlock`. Returns false when the pipe is dead
+    /// (EOF, a hard error, or no pair), so the caller unregisters the fd instead of spinning on it.
+    pub(super) fn wake_drain(&mut self) -> bool {
+        let Some(reader) = self.wake_reader.as_mut() else {
+            return false;
+        };
+        let mut buf = [0_u8; 64];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => return false,
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
     /// True while the newest outstanding job is younger than `IMAGE_JOB_GIVE_UP`. Once it is older,
     /// every outstanding job is stuck or queued behind a stuck decode, so nothing polls for it.
     pub(super) fn has_work(&self) -> bool {
@@ -163,9 +218,16 @@ impl ImageWorker {
         if self.pending.get(&sender).copied().unwrap_or(0) >= MAX_IMAGE_JOBS_PER_SENDER {
             return None;
         }
+        // Retries a pair that failed at construction; a healthy worker keeps its pair across respawns.
+        self.ensure_wake();
         if self.channels.is_none() {
             let (jobs, work) = mpsc::sync_channel::<ImageJob>(MAX_IMAGE_JOBS);
             let (finished, results) = mpsc::sync_channel(MAX_IMAGE_JOBS);
+            // The thread owns a clone of the write end; the worker keeps the reader.
+            let mut wake = self
+                .wake_writer
+                .as_ref()
+                .and_then(|writer| writer.try_clone().ok());
             let _worker = std::thread::Builder::new()
                 .name("flamewm-notification-image".to_owned())
                 .spawn(move || {
@@ -187,6 +249,12 @@ impl ImageWorker {
                             .is_err()
                         {
                             break;
+                        }
+                        // Sent before the byte, so the reader that wakes on it finds the result.
+                        // WouldBlock means the pipe already holds a wake: the error is ignored and
+                        // the worker never blocks.
+                        if let Some(stream) = wake.as_mut() {
+                            let _ = stream.write(&[1]);
                         }
                     }
                 })
@@ -298,6 +366,7 @@ mod worker_tests {
             channels: Some((jobs, results)),
             pending: BTreeMap::from([(None, 2)]),
             submitted: VecDeque::from([Instant::now(), Instant::now()]),
+            ..ImageWorker::default()
         };
         let stale = Arc::new(());
         let current = Arc::new(());

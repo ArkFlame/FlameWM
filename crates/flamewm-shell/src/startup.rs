@@ -696,6 +696,29 @@ pub(super) fn execute() -> Result<(), String> {
                 .map_err(|error| format!("register toast icon result source: {error}"))?;
         }
     }
+    // Notification image decodes: each finished job writes one wake byte, so the reactor applies
+    // the raster at once instead of waiting for the 16-100 ms ramp. The 2 s give-up is unchanged.
+    if let Some(host) = notifications.as_ref() {
+        let image_fd = host.borrow().image_wake_fd();
+        if let Some(image_fd) = image_fd {
+            let image_state = Rc::clone(host);
+            let image_wake = reactor.wake_deadline();
+            reactor
+                .register_raw_fd_with_action(image_fd, calloop::Interest::READ, move |_, _| {
+                    let alive = image_state.borrow_mut().on_image_wake();
+                    // Publish the applied result on this turn so the tick drains it now.
+                    image_wake.set(Some(std::time::Instant::now()));
+                    if alive {
+                        flamewm_reactor::FdAction::Continue
+                    } else {
+                        // The wake pipe failed or reads EOF forever: unregister it so a dead fd
+                        // cannot spin the loop. The ramped poll still applies pending decodes.
+                        flamewm_reactor::FdAction::Remove
+                    }
+                })
+                .map_err(|error| format!("register notification image source: {error}"))?;
+        }
+    }
     if flamewm_profiler::enabled() {
         reactor
             .register_timer(Duration::from_secs(profile_interval), true, move || {

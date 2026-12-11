@@ -493,6 +493,18 @@ impl NotificationHost {
         self.icons.as_ref().is_some_and(IconLoader::wake_drain)
     }
 
+    /// Wake fd of the notification image decode worker, registered on the shell reactor so a
+    /// finished decode wakes the loop that applies it.
+    pub(super) fn image_wake_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        self.provider.image_wake_fd()
+    }
+
+    /// Drains the image wake and applies finished decodes. False means the wake pipe is dead and
+    /// the source must be unregistered; the ramped poll stays as the fallback.
+    pub(super) fn on_image_wake(&mut self) -> bool {
+        self.provider.on_image_wake(std::time::Instant::now())
+    }
+
     pub(super) fn on_ready(&mut self) -> Result<(), String> {
         self.provider
             .on_ready()

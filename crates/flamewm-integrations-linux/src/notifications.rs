@@ -247,7 +247,7 @@ impl NotificationProvider {
             history_writer: None,
             history_deadline: None,
             image_deadline: None,
-            images: ImageWorker::default(),
+            images: ImageWorker::new(),
         })
     }
 
@@ -283,7 +283,7 @@ impl NotificationProvider {
             history_writer,
             history_deadline: None,
             image_deadline: None,
-            images: ImageWorker::default(),
+            images: ImageWorker::new(),
         })
     }
 
@@ -437,6 +437,21 @@ impl NotificationProvider {
     #[must_use]
     pub fn watch(&self) -> BusWatch {
         self.pump.watch()
+    }
+
+    /// Wake fd of the image decode worker: one byte per finished decode. The shell registers it
+    /// once at startup, so a finished raster is applied without waiting for the ramped poll.
+    #[must_use]
+    pub fn image_wake_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        self.images.wake_fd()
+    }
+
+    /// Drains the decode wake and applies finished images. False means the wake pipe is dead and
+    /// the reactor source must be removed; the ramped poll remains the fallback.
+    pub fn on_image_wake(&mut self, now: Instant) -> bool {
+        let alive = self.images.wake_drain();
+        self.apply_images(now);
+        alive
     }
 
     /// Handles one bounded reactor turn and sends generated closure signals after dispatch.
