@@ -101,6 +101,9 @@ impl SurfaceController {
         }
         instance.shown = false;
         instance.slide_drawn = None;
+        // A popup closed mid-flight never reaches the landing that consumes `grab_pending`
+        // (`slides.cancel` above drops that flight), so clear it or the next open grabs unasked.
+        instance.grab_pending = false;
         // Drops a Fade/Lamp overlay still in flight; it is not played (as `close_surface` did).
         instance.overlay = None;
         // The snapshot is recaptured on the next show, so a closed popup keeps no stale pixels.

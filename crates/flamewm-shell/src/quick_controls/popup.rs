@@ -125,14 +125,14 @@ pub fn arm_slide(
     runtime.set_slide(popup, slide).map_err(surface_error)
 }
 
-/// Shared close transaction over the existing single-turn close owner. `slide` is the
-/// slide armed at open; `Some` slides out, `None` unmaps at once.
+/// Shared close transaction over the existing single-turn close owner. Always closes through
+/// `hide`; `_slide` is kept only so existing callers compile and is no longer read.
 pub fn close_helper(
     runtime: &mut SurfaceRuntime,
     popup: SurfaceHandle,
-    slide: Option<SlideConfig>,
+    _slide: Option<SlideConfig>,
 ) -> Result<(), PopupError> {
-    popup_controller::close_popup(runtime, popup, slide.is_some())
+    popup_controller::close_popup(runtime, popup)
 }
 
 #[cfg(test)]

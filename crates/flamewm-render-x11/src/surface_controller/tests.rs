@@ -1080,7 +1080,7 @@ mod slide_exit_shape_regression {
     }
 
     #[test]
-    fn every_close_path_releases_the_backbuffer() {
+    fn every_close_path_releases_the_backbuffer_including_hide_now() {
         let controller = include_str!("../surface_controller.rs");
         let end = controller
             .split_once("// Never restore the full shape while still mapped")
@@ -1092,10 +1092,25 @@ mod slide_exit_shape_regression {
                 < close.find("release_backbuffer_on_unmap()").unwrap(),
             "slide-out landing must drop the enlarged backbuffer after clearing backdrops"
         );
-        let hide = include_str!("../surface_controller/window_state.rs");
+        let window_state = include_str!("../surface_controller/window_state.rs");
         assert!(
-            hide.contains("release_backbuffer_on_unmap()"),
-            "immediate close in hide() must release the backbuffer too"
+            window_state.contains("self.hide_now(id)"),
+            "immediate close in hide() must route through hide_now"
+        );
+        let hide_now = window_state
+            .split_once("pub fn hide_now(")
+            .unwrap()
+            .1
+            .split_once("/// Paints pending popup content")
+            .unwrap()
+            .0;
+        assert!(
+            hide_now.contains("release_backbuffer_on_unmap()"),
+            "hide_now must release the backbuffer on close"
+        );
+        assert!(
+            hide_now.contains("instance.grab_pending = false"),
+            "hide_now must clear grab_pending so a closed popup cannot grab on its next open"
         );
     }
 }

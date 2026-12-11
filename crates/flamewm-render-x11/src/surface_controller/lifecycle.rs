@@ -203,8 +203,10 @@ impl SurfaceController {
         }
     }
 
-    /// Close one surface in the same turn: ungrab-once (only when grabbed),
-    /// then unmap + Expose-present (retained re-blit) + flush. No repaint.
+    /// Immediate close without slide-out: ungrab (only when grabbed), unmap, present the retained
+    /// scene and flush, then drop slide/overlay bookkeeping. It does NOT clear the backdrops, release
+    /// the backbuffer or forget the live composition; those run only in `hide_now`. Popup closes
+    /// must go through `hide` so they reach that cleanup.
     pub fn close_surface(&mut self, id: SurfaceId) -> Result<(), String> {
         let display = self.display;
         let root = self.root_window();

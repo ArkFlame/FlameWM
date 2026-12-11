@@ -263,13 +263,7 @@ pub const fn dismiss_animates(slide_configured: bool) -> bool {
 /// Shared close transaction. Always through `hide`: a configured slide slides out, and without one
 /// `hide` unmaps at once while running the full close cleanup (backdrop clear, backbuffer shrink,
 /// live composition forget) that `close_surface` skips and that leaves a ghost on reopen.
-pub fn close_popup(
-    runtime: &mut SurfaceRuntime,
-    popup: SurfaceHandle,
-    slide_configured: bool,
-) -> Result<(), PopupError> {
-    // Both arms of `dismiss_animates` now close through `hide`; the flag only documents the slide.
-    let _ = slide_configured;
+pub fn close_popup(runtime: &mut SurfaceRuntime, popup: SurfaceHandle) -> Result<(), PopupError> {
     runtime
         .hide(popup)
         .map_err(|error| PopupError::Surface(format!("{error:?}")))
